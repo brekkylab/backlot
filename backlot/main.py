@@ -1218,14 +1218,14 @@ async def route_a_google_path_the_way_google_does(request: Request, call_next):
     return await call_next(request)
 
 
-#: The batch mount of www.googleapis.com that answers a `GET` with the front end's 404 page.
-_BATCH_MOUNTS = ("/batch/drive/v3",)
+#: The prefixes of the Drive and Gmail batch endpoints of www.googleapis.com.
+_BATCH_ENDPOINTS = ("/batch/drive/", "/batch/gmail/")
 
 
 def _a_www_googleapis_target_the_front_end_answers(scope: Scope) -> bool:
     """Whether this scope's path is one of www.googleapis.com that no route here serves and the
-    front end answers itself: a path under `/drive` that is no family path, a `GET` on a batch
-    mount (:data:`_BATCH_MOUNTS`, which a `POST` serves) and a `GET` or a `HEAD` under
+    front end answers itself: a path under `/drive` that is no family path, a `GET`, a `PUT`, a
+    `PATCH` or a `DELETE` under a batch endpoint (:data:`_BATCH_ENDPOINTS`), and a path under
     `/upload/drive`."""
     path = _url_path(scope).rstrip("/")
     method = scope["method"]
@@ -1235,23 +1235,24 @@ def _a_www_googleapis_target_the_front_end_answers(scope: Scope) -> bool:
         return path == "/upload/drive" or path.startswith("/upload/drive/")
     if path.startswith("/drive"):
         return True
-    return method == "GET" and path in _BATCH_MOUNTS
+    return path.startswith(_BATCH_ENDPOINTS) and method in ("GET", "PUT", "PATCH", "DELETE")
 
 
 @_middleware(_a_www_googleapis_target_the_front_end_answers)
 async def answer_a_www_googleapis_target_no_route_serves_as_the_front_end_does(
     request: Request, call_next
 ):
-    """Answer a `/drive` path of www.googleapis.com that is no Drive family path
-    (`/drive`, `/drive/`, `/drive/v1/about`, `/drivex`), and a `GET` on `/batch/drive/v3`, with the
-    front end's 404 page (``google.front_end_not_found``), where Starlette answered a JSON 404 or a JSON 405, and a
-    `GET` or a `HEAD` under `/upload/drive` with the uploads' 405 (``google.upload_server_refusal``).
-    Measured on www.googleapis.com, 2026-11-27 (UTC), with no credential and one connection per
-    request: `GET /drive`, `/drive/v3x`, `/drive/v2x`, `/drive/v1/about`, `/batch/drive/v3`
-    and `/batch/drive/v3/` were that page, echoing the target. A `POST` to `/batch/drive/v3` is the batch endpoint's own, and a method but the five
-    ``route_a_google_path_the_way_google_does`` takes is left as it was."""
+    """Answer a target :func:`_a_www_googleapis_target_the_front_end_answers` names: a `GET`, a
+    `HEAD` or a `DELETE` under `/upload/drive` with the uploads' 405
+    (``google.upload_server_refusal``), and a `GET`, a `POST`, a `PUT`, a `PATCH` or a `DELETE`
+    elsewhere with the 404 page (``google.front_end_not_found``); another method goes on to the
+    router. Measured on www.googleapis.com with no credential and one connection per request:
+    `GET /drive`, `/drive/v1/about`, `/batch/drive/v3` and `/batch/drive/v3/` were that page on
+    2026-11-27 (UTC), and so were a `POST`, a `PUT`, a `PATCH` and a `DELETE` on `/drive`,
+    `GET /batch/drive/v2`, `/batch/gmail/v1` and `/batch/drive/v3/x`, and a `PUT`, a `PATCH` and a
+    `DELETE` on `/batch/drive/v3` on 2026-11-28."""
     if request.url.path.startswith("/upload/"):
-        if request.method in ("GET", "HEAD"):
+        if request.method in ("GET", "HEAD", "DELETE"):
             return google.upload_server_refusal()
         return await call_next(request)
     if request.method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
@@ -1679,7 +1680,8 @@ app.add_middleware(_ReadAGoogleBodyUnderItsCoding)
 # 401 and `HEAD /v1/nonexistent_thing/xyz` the URL's 400 on 2026-09-22, each with the
 # `content-length` and `content-type` of the GET body beside it (178 and 145 bytes). Drive and
 # Gmail answered each route served here that way on 2026-10-11, refusals included
-# (``errors.google.head_content_length`` lists them), and the other three Google hosts refuse the
+# (``errors.google.head_content_length`` lists them), and so did Drive v2's `about` and
+# `/drive/v2/nope` on 2026-11-28 (UTC), with no credential; the other three Google hosts refuse the
 # method (``errors.google.refuses_head``, asked by the middleware above). What the vendors do NOT
 # share is the length — see ``errors.head_content_length``, asked below. `/health` and `/_meta` are
 # Backlot's own routes, with no vendor to measure against: a `HEAD /health` is the shape a liveness
@@ -1690,6 +1692,7 @@ _HEAD_IS_THE_GET_WITHOUT_ITS_BODY = (
     "/atlassian",
     "/notion",
     "/drive/v3",
+    "/drive/v2",
     "/gmail/v1",
     "/hubspot",
     "/health",
@@ -2451,14 +2454,16 @@ async def answer_a_github_request_target_past_its_bound(request: Request, call_n
 # `documents.get` and Sheets' `spreadsheets.get` and `values.get` read `GET` as spelt and not `get`,
 # `Get`, `HEAD` or `head`. On Drive's `about`, Gmail's `labels.list` and Sheets' `values.get`,
 # `\xa0GET`, `\x85GET` and two `X-HTTP-Method-Override` headers, `GET` both times among them, were
-# not read.
+# not read. On 2026-11-28 (UTC), with no credential, Drive v2's `about` read `GET`, `get`, `HEAD`
+# and `hEAD`.
 _GOOGLE_READ_OVERRIDES = {
     "/drive/v3": ("GET", "HEAD"),
+    "/drive/v2": ("GET", "HEAD"),
     "/gmail/v1": ("GET", "HEAD"),
     "/docs/v1": ("GET",),
     "/sheets/v4": ("GET",),
 }
-_GOOGLE_OVERRIDE_IN_ANY_CASE = "/drive/v3"
+_GOOGLE_OVERRIDE_IN_ANY_CASE = ("/drive/v3", "/drive/v2")
 _FORM_MEDIA_TYPE = "application/x-www-form-urlencoded"
 _BYTE_PAST_0X7F = re.compile(rb"[\x80-\xff]")
 
@@ -2529,7 +2534,7 @@ async def answer_a_google_read_sent_as_a_post(request: Request, call_next):
     prefix = next(p for p in _GOOGLE_READ_OVERRIDES if path.startswith(f"{p}/"))
     sent = request.headers.getlist("x-http-method-override")
     override = sent[0].strip(" \t") if len(sent) == 1 else ""
-    if prefix == _GOOGLE_OVERRIDE_IN_ANY_CASE:
+    if prefix in _GOOGLE_OVERRIDE_IN_ANY_CASE:
         override = override.upper()
     if override in _GOOGLE_READ_OVERRIDES[prefix]:
         form = _FORM_MEDIA_TYPE in request.headers.get("content-type", "").lower()

@@ -391,16 +391,19 @@ def _resolve_jira_key(request: Request, conn, key: str, ids):
     """One issue by its served key or its numeric id, ACL-scoped (see store.jira_by_key and
     store.jira_by_numeric_id).
 
-    The key is matched whole, in any letter case. Measured on Jira Cloud 2026-11-28:
-    `issue/{key}` and `issue/{key}/comment` under v3 are the 200 for the lower- and mixed-case
-    spellings, and the issue's `key` stays upper case. Stored keys are upper case (the jira
-    schema's pattern), so upper-casing the request's key is enough. Only an ASCII key is
-    upper-cased, since `str.upper` turns some other letters into ASCII ones.
+    The key is matched whole, upper-cased by `str.upper`, since stored keys are upper case (the
+    jira schema's pattern). Measured on Jira Cloud 2026-11-28 over an issue keyed `SCRUM-7`: under
+    `/rest/api/2` and `/rest/api/3` the issue's `GET` and `PUT` and its comments' `GET` and `POST`
+    found it by `scrum-7` and `Scrum-7` as by `SCRUM-7`, and its `GET` by `sCRUM-7`, the issue's
+    `key` upper case; under `/rest/api/3` the same four found it by `ſcrum-7`, whose `ſ` (U+017F)
+    `str.upper` turns into `S`, and its `GET` was the 404 for `ＳＣＲＵＭ-7`, in fullwidth letters,
+    which `str.upper` keeps. The other letters `str.upper` turns into ASCII ones, `ß`, `ı` and the
+    ligatures U+FB00 to U+FB06, upper-case to no spelling of `SCRUM-7`, and are not measured.
 
     It is not resolved in parts: splitting the key and mapping the prefix to a project through
     `_jira_container_for_key` would also take a project NAME there, making `payments-7` resolve to
     `PAY-7`'s issue."""
-    row = store.jira_by_key(conn, key.upper() if key.isascii() else key, visible_ids=ids)
+    row = store.jira_by_key(conn, key.upper(), visible_ids=ids)
     if row is None and key.isascii() and key.isdigit():
         return store.jira_by_numeric_id(conn, key, visible_ids=ids)
     return row

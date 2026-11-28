@@ -9524,8 +9524,7 @@ def test_atlassian_answers_by_which_mount_the_path_is_under(
 @pytest.mark.parametrize("version", [2, 3])
 def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, tokens, version):
     """An issue's numeric id, and its key in lower or mixed case, read as its key does, for the
-    admin and each scoped token; the id with a leading zero is a 404 (see
-    store.jira_by_numeric_id).
+    admin and each scoped token; the id with a leading zero is a 404 (see store.jira_by_numeric_id).
     """
     issues = client.get(
         "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=50", headers=admin_h
@@ -9551,6 +9550,59 @@ def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, toke
                 assert numbered.json() == keyed.json()
                 lowered = client.get(path + key.lower() + suffix, headers=h)
                 assert (lowered.status_code, lowered.json()) == (keyed.status_code, keyed.json())
+
+
+_FOUND, _MISSING = ("SCRUM-7", "scrum-7", "Scrum-7"), ("SCRUM-999", "scrum-999")
+_LONG_S = "\N{LATIN SMALL LETTER LONG S}crum-7"
+_FULLWIDTH = "".join(chr(ord(letter) + 0xFEE0) for letter in "SCRUM") + "-7"
+_WRITES = (("PUT", "", {"fields": {"zzqqnofield": "x"}}), ("POST", "/comment", {}))
+#: Requests measured on Jira Cloud (see `_resolve_jira_key`), each with the status and `key` it gets
+#: from a corpus whose one issue is `SCRUM-7`. A write that finds the issue is the 405 a route here
+#: that takes only `GET` gives, where real went on to refuse the body.
+_JIRA_KEY_SPELLING_ROWS = [
+    *(("GET", v, k, "", None, 200, "SCRUM-7") for v in "23" for k in (*_FOUND, "sCRUM-7")),
+    *(("GET", v, k, "/comment", None, 200, None) for v in "23" for k in _FOUND),
+    ("GET", "3", _LONG_S, "", None, 200, "SCRUM-7"),
+    ("GET", "3", _LONG_S, "/comment", None, 200, None),
+    ("GET", "3", _FULLWIDTH, "", None, 404, None),
+    *(("GET", "3", k, "", None, 404, None) for k in _MISSING),
+    *((m, v, k, tail, body, 405, None) for v in "23" for m, tail, body in _WRITES for k in _FOUND),
+    *(
+        (m, v, k, tail, body, 404, None)
+        for v in "23"
+        for m, tail, body in _WRITES
+        for k in _MISSING
+    ),
+    *((m, "3", _LONG_S, tail, body, 405, None) for m, tail, body in _WRITES),
+]
+
+
+def test_jira_finds_an_issue_by_its_key_in_any_letter_case(tmp_path):
+    """A corpus of its own, since no key in SAMPLE holds an `S` for `ſ` (U+017F) to stand for."""
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "jira",
+                "doc_id": "j-scrum",
+                "project": "scrum",
+                "key": "SCRUM-7",
+                "title": "T",
+                "content": "c",
+                "author_email": "a@x.com",
+                "visibility": "public",
+            }
+        ],
+    )
+    got = {}
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        for method, version, key, tail, body, _, _ in _JIRA_KEY_SPELLING_ROWS:
+            path = f"/atlassian/rest/api/{version}/issue/{quote(key)}{tail}"
+            r = c.request(method, path, headers=h, json=body)
+            got[method, version, key, tail] = (r.status_code, r.json().get("key"))
+    assert len(got) == len(_JIRA_KEY_SPELLING_ROWS)
+    assert got == {row[:4]: row[5:] for row in _JIRA_KEY_SPELLING_ROWS}
 
 
 def test_jira_issue_ids_that_hash_alike_each_read_back_their_own_issue(tmp_path):

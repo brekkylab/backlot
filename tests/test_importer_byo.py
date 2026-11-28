@@ -3899,7 +3899,6 @@ def test_byo_a_displaced_jira_key_moves_and_stays_reachable(tmp_path):
             resp = c.get(f"/atlassian/rest/api/3/issue/{alt_key}", headers=hdr)
             assert resp.status_code == 404, alt_key
 
-        # A lower- or mixed-case spelling of the served key reads the same issue.
         for cased_key in (stolen.lower(), stolen[0] + stolen[1:].lower()):
             assert cased_key != stolen  # sanity: an actually different spelling
             resp = c.get(f"/atlassian/rest/api/3/issue/{cased_key}", headers=hdr)

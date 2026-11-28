@@ -6173,6 +6173,63 @@ def test_github_answers_over_uvicorn_carry_one_date_no_earlier_than_their_reques
 # --- a pull is a pull, not an issue with extra keys -------------
 
 
+def test_github_pull_listing_filters_base_and_qualified_head(gh_client, gh_admin_h, gh_org):
+    """Exercise the measured base and head filters documented in list_pulls.
+
+    An unqualified or empty head leaves the listing unfiltered; an empty base filters
+    to no pulls. Filtering happens before pagination, so the links keep the filters.
+    """
+    c, _ = gh_client
+    path = f"/github/repos/{gh_org}/diffable/pulls"
+    params = {"state": "all"}
+    unfiltered = c.get(path, headers=gh_admin_h, params=params)
+    assert unfiltered.status_code == 200
+    pulls = unfiltered.json()
+    assert len(pulls) >= 2
+    base_ref = pulls[0]["base"]["ref"]
+    qualified = pulls[0]["head"]["label"]
+    assert ":" in qualified and qualified != qualified.upper()
+
+    for base, count in (
+        (base_ref, sum(p["base"]["ref"] == base_ref for p in pulls)),
+        ("zz-no-branch", 0),
+        (base_ref.upper(), 0),
+        ("", 0),
+    ):
+        r = c.get(path, headers=gh_admin_h, params={**params, "base": base})
+        assert r.status_code == 200
+        assert len(r.json()) == count
+
+    for head, count in (
+        (qualified, sum(p["head"]["label"] == qualified for p in pulls)),
+        (f"{gh_org}:zz-no-branch", 0),
+        (qualified.upper(), 0),
+        (qualified.split(":", 1)[1], len(pulls)),
+        ("", len(pulls)),
+    ):
+        r = c.get(path, headers=gh_admin_h, params={**params, "head": head})
+        assert r.status_code == 200
+        assert len(r.json()) == count
+
+    forked = [p for p in pulls if p["head"]["repo"]["full_name"] != f"{gh_org}/diffable"]
+    assert forked
+    fork_head = forked[0]["head"]["label"]
+    fork_match = c.get(path, headers=gh_admin_h, params={**params, "head": fork_head})
+    assert [p["head"]["label"] for p in fork_match.json()] == [fork_head]
+
+    base_page = c.get(path, headers=gh_admin_h, params={**params, "base": base_ref, "per_page": 1})
+    assert len(base_page.json()) == 1
+    assert f"base={base_ref}" in base_page.headers["link"]
+
+    page = c.get(
+        path,
+        headers=gh_admin_h,
+        params={**params, "base": base_ref, "head": qualified, "per_page": 1},
+    )
+    assert page.status_code == 200
+    assert [p["head"]["label"] for p in page.json()] == [qualified]
+
+
 def test_github_pull_and_issue_views_are_distinct_objects(gh_client, gh_admin_h, gh_org):
     """Real GitHub models a PR's issue view and its pull view as two distinct nodes with two
     distinct field sets, so neither the id nor the body may be the other's.

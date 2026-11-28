@@ -3980,6 +3980,8 @@ async def list_pulls(
     repo: str,
     request: Request,
     state: str = _state_param(_PULL_STATE_DESCRIPTION),
+    base: str | None = Query(None, description="Filter by the base branch."),
+    head: str | None = Query(None, description="Filter by owner:branch head label."),
     sort: str = _enum_param("created", _PULL_SORT_DESCRIPTION, _PULL_ORDERING.sorts),
     direction: str = _enum_param(None, _PULL_DIRECTION_DESCRIPTION, _DIRECTIONS),
     page: PageParam = None,
@@ -3999,6 +4001,18 @@ async def list_pulls(
         for r in store.list_documents(conn, "github", repo, ids, limit=10_000, state=state_filter)
         if r["kind"] == "pull_request"
     ]
+    if base is not None:
+        default_branch = _default_branch(conn, repo)
+        prs = [r for r in prs if (r["base_ref"] or default_branch) == base]
+    # api.github.com GET /repos/{owner}/{repo}/pulls, 2026-11-28: an unqualified
+    # head is ignored; owner:branch matches the returned head label exactly.
+    if head and ":" in head:
+        prs = [
+            r
+            for r in prs
+            if f"{(r['head_repo'] or f'{owner}/{repo}').split('/', 1)[0]}:"
+            f"{r['head_ref'] or _UNSTATED_HEAD_REF}" == head
+        ]
     sort, descending = _order(request, _PULL_ORDERING)
     prs = _ordered(prs, _issue_sort_keys(conn, repo, sort, ids), _PULL_ORDERING, sort, descending)
     page, per_page = _clamp(page, per_page)
@@ -4013,7 +4027,7 @@ async def list_pulls(
     return _paged(
         request,
         len(prs),
-        _echo(request, state=state, **_sent(request, "sort", "direction")),
+        _echo(request, state=state, **_sent(request, "base", "head", "sort", "direction")),
         body,
         page,
         per_page,

@@ -974,6 +974,7 @@ _GMAIL_KEYS = {
     "label",
     "in",
     "has",
+    "filename",
     "newer_than",
     "older_than",
     "newer",
@@ -1768,7 +1769,7 @@ _GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.I
 
 def _parse_gmail_q(q: str) -> tuple[str, dict]:
     """Split a Gmail search `q` into (free_text, operators). Honors from:/to:/cc:/bcc:/subject:/
-    after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has: — the rest is free text
+    after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename: — the rest is free text
     matched full-text."""
     q = _gmail_brace_leads(q)
     q, any_groups, not_any_groups = _gmail_braces(q)
@@ -1885,8 +1886,8 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             elif m.group(0).startswith("-"):
                 if key in _GMAIL_AGE_NEGATION:
                     stored = _GMAIL_AGE_NEGATION[key]
-                elif key == "has":
-                    stored = "-has"
+                elif key in {"has", "filename"}:
+                    stored = f"-{key}"
                 else:
                     return m.group(0)
             if key in _GMAIL_PLUS_ENDS and not value.startswith('"'):
@@ -2185,6 +2186,13 @@ def _gmail_subject_value(value: str) -> str:
     return re.sub(r"^[^\w&]+|[^\w&]+$", "", value.lower())
 
 
+def _gmail_filename_match(filename: object, value: str) -> bool:
+    # Workspace measurements on 2026-11-28 matched an extension regardless of
+    # case or a leading dot, and excluded matching attachments under negation.
+    needle = value.removeprefix(".").casefold()
+    return isinstance(filename, str) and bool(needle) and filename.casefold().endswith(f".{needle}")
+
+
 def _gmail_op_match(row, ops: dict) -> bool:
     if _GMAIL_NOTHING in ops:
         return False
@@ -2232,6 +2240,14 @@ def _gmail_op_match(row, ops: dict) -> bool:
         return False
     if any(v == "attachment" for v in ops.get("-has", [])) and store.jcol(row, "attachments"):
         return False
+    if "filename" in ops or "-filename" in ops:
+        filenames = [attachment.get("filename") for attachment in store.jcol(row, "attachments")]
+        for value in ops.get("filename", []):
+            if not any(_gmail_filename_match(name, value) for name in filenames):
+                return False
+        for value in ops.get("-filename", []):
+            if any(_gmail_filename_match(name, value) for name in filenames):
+                return False
     # A `has:` value Gmail does not know matches nothing: `has:x` and `has:zzzq` each
     # answered no messages on a Workspace mailbox on 2026-11-22, where `-has:x` answered
     # every message, and on 2026-11-23 so did a value in another case: `has:Attachment` and

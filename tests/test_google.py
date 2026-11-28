@@ -26150,3 +26150,35 @@ def test_a_file_shared_with_no_one_but_its_owner_is_not_shared(wc, wh):
     }
     perms = wc.get(f"/drive/v3/files/{fid}/permissions", headers=h).json()["permissions"]
     assert [p["role"] for p in perms] == ["owner"]
+
+
+def test_gmail_filename_search_matches_attachment_extensions(tmp_path):
+    rows = [
+        ("filename:pdf", ["plan"]),
+        ("filename:PDF", ["plan"]),
+        ("filename:txt", ["notes"]),
+        ("filename:.txt", ["notes"]),
+        ("filename:csv", []),
+        ("has:attachment -filename:pdf", ["notes"]),
+    ]
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": "Files for the meeting",
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **({"attachments": [{"filename": name, "mime": mime}]} if name else {}),
+        }
+        for doc_id, title, name, mime in [
+            ("plan", "Rollout plan", "rollout.PDF", "application/pdf"),
+            ("notes", "Meeting notes", "notes.txt", "text/plain"),
+            ("reply", "PDF and TXT mentioned in a subject", None, None),
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)

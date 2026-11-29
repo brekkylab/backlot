@@ -1202,7 +1202,21 @@ async def jira_search(request: Request):
         # the unfiltered corpus.
         return {"issues": [], "isLast": True}
     term = _text_from_jql(jql)
-    if term:  # text ~ / summary ~ / description ~ → full-text search (FTS), scoped to project
+    assignee_match = _assignee_from_jql(jql, caller)
+    if assignee_match is not None:
+        # An `assignee` clause narrows the rows the project and the text term leave, so it is read
+        # over the whole match set and the page cut from what it keeps: a count taken before it
+        # would make `nextPageToken` promise rows the clause then drops.
+        if term:
+            matched = store.search_documents(
+                conn, term, "jira", ids, limit=100_000, offset=0, container=container
+            )
+        else:
+            matched = store.list_documents(conn, "jira", container, ids, limit=100_000, offset=0)
+        kept = [r for r in matched if assignee_match(r["assignee_email"])]
+        total = len(kept)
+        rows = kept[offset : offset + limit]
+    elif term:  # text ~ / summary ~ / description ~ → full-text search (FTS), scoped to project
         total = store.count_search(conn, term, "jira", ids, container=container)
         rows = store.search_documents(
             conn, term, "jira", ids, limit=limit, offset=offset, container=container
@@ -2108,6 +2122,54 @@ def _text_from_jql(jql: str) -> str | None:
         or re.search(r"\b(?:text|summary|description)\s*~\s*([^\s()]+)", jql)
     )
     return m.group(1).strip() if m else None
+
+
+_JQL_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s,()"']+(?:\s*\(\s*\))?)"""
+_JQL_ASSIGNEE_CLAUSE = re.compile(
+    rf"""\bassignee\s*(?:
+        (?P<cmp>!?=)\s*(?P<one>{_JQL_VALUE})
+        | (?P<in>not\s+in|in)\s*\((?P<many>[^)]*)\)
+        | is\s+(?P<neg>not\s+)?(?:empty|null)\b
+    )""",
+    re.IGNORECASE | re.VERBOSE,
+)
+
+
+def _assignee_from_jql(jql: str, caller: Caller):
+    """A test of a row's `assignee_email` for an `assignee` clause in ``jql``, or ``None`` when it
+    carries none.
+
+    As measured against a Jira Cloud site on 2026-11-28 by the report this follows: `assignee = X` and `assignee in (X, Y)` keep
+    the issues whose assignee is named by X, where X is the account id (case-sensitive: the id in
+    upper case matched nothing), the email or the display name (both ignoring case), or
+    `currentUser()`; a name nobody has matches nothing. `!=` and `not in` keep only issues that HAVE
+    an assignee other than the ones named, so an unassigned issue is in neither `=` nor `!=`.
+    `is EMPTY` keeps the unassigned issues and `is not EMPTY` the assigned ones."""
+    m = _JQL_ASSIGNEE_CLAUSE.search(jql)
+    if m is None:
+        return None
+    if m["cmp"] is None and m["in"] is None:
+        want_empty = m["neg"] is None
+        return lambda email: (not email) == want_empty
+    negate = m["cmp"] == "!=" or (m["in"] is not None and m["in"].lower() != "in")
+    raw = [m["one"]] if m["one"] is not None else re.findall(_JQL_VALUE, m["many"])
+    names = [v[1:-1] if v[0] in "\"'" else v for v in raw]
+    me = synth.atlassian_account_id(caller.email) if caller.email else None
+
+    def named(email: str) -> bool:
+        actor = _jira_actor(email)
+        for name in names:
+            if re.fullmatch(r"currentuser\s*\(\s*\)", name, re.IGNORECASE):
+                if me is not None and actor["accountId"] == me:
+                    return True
+            elif name == actor["accountId"] or name.lower() in (
+                email.lower(),
+                actor["displayName"].lower(),
+            ):
+                return True
+        return False
+
+    return lambda email: bool(email) and named(email) != negate
 
 
 # Jira Cloud has exactly three status categories; a status name maps to one of them.

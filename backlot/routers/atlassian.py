@@ -1611,6 +1611,13 @@ def _jql_text(text: str) -> str:
     )
 
 
+def _jql_got(text: str) -> str:
+    """A token as `_JqlParser._or_and` and `_JqlParser._parse_order_by` name it after `but got`:
+    the text `_jql_text` reads, with each CR and each LF a space, sent raw or escaped alike
+    (`"x\\r\\ny"` is `x  y`, where `"x\\ty"` keeps its tab; Jira Cloud, 2026-11-27)."""
+    return _jql_text(text).translate({0x0D: " ", 0x0A: " "})
+
+
 def _jql_operand(text: str) -> str:
     """A value in `_JqlParser._refuse_history`'s sentence: `EMPTY` for an unquoted `empty` or
     `null`, an unquoted whole number that fits a Java `long` as that number (`05` is `5`, `-0` is
@@ -1752,7 +1759,8 @@ class _JqlParser:
     def _or_and(self, tok: tuple[str, int, bool]) -> _JqlParseError:
         self._reserved_word(tok)
         return _JqlParseError(
-            f"{_JQL_PREFIX}Expecting either 'OR' or 'AND' but got '{tok[0]}'.{self._at(tok[1])}"
+            f"{_JQL_PREFIX}Expecting either 'OR' or 'AND' but got '{_jql_got(tok[0])}'."
+            f"{self._at(tok[1])}"
         )
 
     def parse(self) -> None:
@@ -2026,8 +2034,8 @@ class _JqlParser:
             elif tok[0] != ",":
                 self._reserved_word(tok)
                 raise _JqlParseError(
-                    f"{_JQL_PREFIX}Expecting either 'ASC' or 'DESC' but got '{tok[0]}'."
-                    f"{self._at(tok[1])}"
+                    f"{_JQL_PREFIX}Expecting either 'ASC' or 'DESC' but got"
+                    f" '{_jql_got(tok[0])}'.{self._at(tok[1])}"
                 )
             self._next()
             self._expect_field()
@@ -3106,6 +3114,7 @@ async def confluence_content_list(request: Request):
     answer = _CONTENT_TYPES.get(content_type)
     if answer is not None and start > _CONTENT_START_BOUND:
         raise errors_atlassian.start_too_large()
+    _refuse_a_malformed_escape(request)
     space_key = _str_param(request, "spaceKey")
     container = _content_space(conn, ids, space_key) if space_key else None
     if answer == "unfetchable":
@@ -3270,7 +3279,7 @@ async def confluence_attachments(content_id: str, request: Request):
     caller = _confluence_caller(request)
     requested_id = content_id
     content_id, _ = _content_id(content_id)
-    limit, start = _confluence_page_params(request, default=50)
+    limit, start = _confluence_page_params(request, default=50, absolute_uri=True)
     _refuse_a_start_past_java_int(limit, start)
     ids = auth.visible_ids(request, caller)
     if store.get_document(conn, "confluence", content_id, visible_ids=ids) is None:
@@ -3318,13 +3327,14 @@ async def confluence_labels(content_id: str, request: Request):
     caller = _confluence_caller(request)
     requested_id = content_id
     content_id, attachment = _content_id(content_id)
-    # Real converts `limit` and `start`, then reads `prefix`, before it looks the page up, and
-    # refuses a negative or zero one after it: on an id naming nothing, `?limit=abc` and
-    # `?prefix=bogus` are their 400s and `?limit=-1` and `?limit=0` the 404 (Confluence Cloud,
-    # 2026-10-14, 2026-10-16 and 2026-10-21).
+    # Real converts `limit` and `start`, then reads `prefix`, then refuses a broken escape in the
+    # query, before it looks the page up, and refuses a negative or zero one after it: on an id
+    # naming nothing, `?limit=abc` and `?prefix=bogus` are their 400s and `?limit=-1` and
+    # `?limit=0` the 404 (Confluence Cloud, 2026-10-14, 2026-10-16, 2026-10-21 and 2026-11-27).
     _int_param(request, "limit", 200)
     _int_param(request, "start", 0)
     _refuse_a_label_prefix(request)
+    _refuse_a_malformed_escape(request)
     ids = auth.visible_ids(request, caller)
     row = store.get_document(conn, "confluence", content_id, visible_ids=ids)
     if row is None or attachment:
@@ -4288,6 +4298,7 @@ def _confluence_page_params(
     default: int = 25,
     cap: int | None = None,
     refuse_zero: bool = False,
+    absolute_uri: bool = False,
 ) -> tuple[int, int]:
     """Confluence's `limit` and `start`, which refuse a negative where Jira's clamp one.
 
@@ -4305,7 +4316,9 @@ def _confluence_page_params(
     Order is measured too, because both parameters can be wrong at once. Conversion comes first for
     BOTH — `?limit=-1&start=abc` is the conversion failure about `abc`, not the negative about
     `limit` — and among two negatives `start` is the one named: `?limit=-1&start=-1` reports
-    `start cannot be less than zero`.
+    `start cannot be less than zero`. A broken escape in the query is refused after the conversion
+    and ahead of the negatives (:func:`_refuse_a_malformed_escape`), in the absolute URI where
+    ``absolute_uri`` is set, as `child/attachment` sets it.
 
     The CQL search reads its own pair (:func:`_cql_page_param`), JAX-RS-bound rather than Spring's,
     and shares :func:`_refuse_negative_page_params`, which is measured on that route too.
@@ -4324,6 +4337,7 @@ def _confluence_page_params(
     """
     limit = _int_param(request, "limit", default)
     start = _int_param(request, "start", 0)
+    _refuse_a_malformed_escape(request, absolute_uri=absolute_uri)
     _refuse_negative_page_params(limit, start)
     if refuse_zero and limit == 0:
         raise errors_atlassian.zero_limit_not_allowed()
@@ -6054,12 +6068,13 @@ _CONTENT_START_BOUND = 100_000
 # 2026-10-10, each type alone, beside a known space, an unknown one and a title, and beside a
 # `limit` or `start` below zero and a `start` past `_CONTENT_START_BOUND`, matched as sent (`Page`,
 # `Blogpost` and `COMMENT` are no type). After the conversion 400, a known type refuses a `start`
-# past the bound, where a type Confluence does not have never reads it; then an unknown space is the
-# 404; then `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit`
-# or `start` is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s
-# 400 and `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone.
-# A type not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known
-# space or a title, whatever `start` is.
+# past the bound, where a type Confluence does not have never reads it; then a broken escape in the
+# query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is the 404; then
+# `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit` or `start`
+# is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s 400 and
+# `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone. A type
+# not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known space or
+# a title, whatever `start` is.
 _CONTENT_TYPES = {
     "page": "listed",
     "blogpost": "listed",
@@ -6183,6 +6198,25 @@ def _confluence_envelope(
     return links
 
 
+def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) -> None:
+    """Raise :func:`backlot.errors.atlassian.malformed_escape_pair` for this request's URI, with
+    :func:`_site` before it where ``absolute_uri`` is set.
+
+    Measured on Confluence Cloud on 2026-11-27 with `x=%zz` beside each: on `space`, the anonymous
+    403, the 406 and the 401 for an unreadable Basic credential came ahead of the escape's 400, and
+    so did a `limit` or `start` it could not convert on each listing, `content?start=100001` and
+    `label?prefix=bogus`; a negative `limit` or `start` on each listing, a page ending past Java's
+    `int` on the `child` ones and an id naming nothing on those and `label` came behind it.
+    `_confluence_page_params`, `confluence_content_list` and `confluence_labels` raise it there."""
+    query = request.scope["query_string"].decode("latin-1")
+    uri = f"{_vendor_path(_echoed_path(request))}?{query}"
+    if absolute_uri:
+        uri = _site(request) + uri
+    refused = errors_atlassian.malformed_escape_pair(uri)
+    if refused is not None:
+        raise refused
+
+
 def _refuse_negative_page_params(limit: int, start: int) -> None:
     """Confluence's refusal of a negative page parameter, shared by every listing measured to give
     it. `start` is checked first because it is the one real names when both are negative."""
@@ -6265,13 +6299,22 @@ def _published_not_served(source: str) -> tuple[tuple[str, re.Pattern[str]], ...
     return _operations(e["operation"] for e in entries if e["status"] == "missing")
 
 
-_JIRA_PUBLISHED = _published_not_served("jira")
+_JIRA_PUBLISHED = _published_not_served("jira") + _operations(errors_atlassian.JIRA_V2_SPELLINGS)
 _CONFLUENCE_PUBLISHED = _published_not_served("confluence")
 #: What real answers before each Jira operation of those runs, operation by operation;
 #: ``scripts/gen_jira_unserved.py`` writes the file from Jira's documents and says how that was
-#: measured.
+#: measured. A `/rest/api/2` spelling of a ``refused`` row is refused as its row is; the generator
+#: sorts no row of ``errors.atlassian.JIRA_V2_SPELLINGS`` into ``run``, so ``run`` gets none.
 _JIRA_UNSERVED = json.loads((_PACKAGE / "data" / "jira_unserved.json").read_text(encoding="utf-8"))
-_JIRA_ENTRIES = {**_JIRA_UNSERVED["refused"], **_JIRA_UNSERVED["run"]}
+_JIRA_REFUSED = {
+    **_JIRA_UNSERVED["refused"],
+    **{
+        spelling: _JIRA_UNSERVED["refused"][row]
+        for spelling, row in errors_atlassian.JIRA_V2_SPELLINGS.items()
+        if row in _JIRA_UNSERVED["refused"]
+    },
+}
+_JIRA_ENTRIES = {**_JIRA_REFUSED, **_JIRA_UNSERVED["run"]}
 _JIRA_OPERATIONS = tuple(
     (row, method, pattern)
     for row, (method, pattern) in zip(_JIRA_ENTRIES, _operations(_JIRA_ENTRIES), strict=True)
@@ -6475,6 +6518,18 @@ _CONFLUENCE_CONSUMES = tuple(
         ),
     )
     for method, pattern in _operations(rows)
+)
+
+#: The three Confluence attachment writes a credentialled caller reaches past the caller's refusal,
+#: which ``errors.atlassian.refuse_a_credentialled_attachment_write`` answers. They are the
+#: `multipart/form-data` rows of :data:`_CONFLUENCE_CONSUMES`, named here because the refusal is
+#: theirs alone, not every operation that consumes the type.
+_CONFLUENCE_ATTACHMENT_WRITES = _operations(
+    [
+        "POST /wiki/rest/api/content/{}/child/attachment",
+        "PUT /wiki/rest/api/content/{}/child/attachment",
+        "POST /wiki/rest/api/content/{}/child/attachment/{}/data",
+    ]
 )
 
 
@@ -6744,7 +6799,7 @@ def refuse_a_spring_confluence_charset(request: Request) -> Response | None:
     return Response(refused.body, status_code=refused.status_code)
 
 
-def _published_answer(request: Request, vendor_path: str) -> Response | None:
+async def _published_answer(request: Request, vendor_path: str) -> Response | None:
     """What real answers before an operation it publishes at ``vendor_path`` and no route here
     serves runs for this caller, or None where it would run, which is where Backlot has nothing to
     give but the gap the baseline's `missing` operation acknowledges.
@@ -6759,14 +6814,17 @@ def _published_answer(request: Request, vendor_path: str) -> Response | None:
     the caller can see is its 404, and a role write's is followed by the 401
     :func:`_require_project_admin` gives. The operation is the one :func:`_jira_operation` names.
 
-    Confluence answers a Basic value it cannot read with Tomcat's 401 first, then checks the media
-    type where the operation does (:data:`_CONFLUENCE_CONSUMES`, and its JAX-RS operations their
-    own way, :func:`_confluence_jaxrs_media_refusal`), then `Accept` (on every operation but
+    Confluence answers a Basic value it cannot read with Tomcat's 401 first, then fails an
+    attachment write whose multipart request its parser cannot read
+    (``errors.atlassian.refuse_a_multipart_it_cannot_read``), then checks the media type where the
+    operation does (:data:`_CONFLUENCE_CONSUMES`, and its JAX-RS operations their own way,
+    :func:`_confluence_jaxrs_media_refusal`), then `Accept` (on every operation but
     :data:`_CONFLUENCE_REFUSED_BY_ACCEPT`, and with no body on the JAX-RS ones), then refuses a
     caller with no credential it resolves on every operation but :data:`_CONFLUENCE_RUN_ANONYMOUSLY`
     (:func:`_confluence_refusal`); the 401's place was measured 2026-10-12 with an undecodable value
     and with one holding no colon, each with a body of a type the operation does not take, and the
-    `Accept` check's 2026-10-13.
+    `Accept` check's 2026-10-13. A credentialled caller's attachment write is then checked before
+    it runs (``errors.atlassian.refuse_a_credentialled_attachment_write``).
     """
     method = request.method
     # `request.url.path` here classifies the path by product and mount only; nothing echoes it (the
@@ -6781,6 +6839,12 @@ def _published_answer(request: Request, vendor_path: str) -> Response | None:
             _confluence_caller(request)  # Tomcat's 401, ahead of the media-type check too
         for verb, pattern, consumes in _CONFLUENCE_CONSUMES:
             if verb == method and pattern.fullmatch(vendor_path):
+                if "multipart/form-data" in consumes:
+                    unreadable = errors_atlassian.refuse_a_multipart_it_cannot_read(
+                        request.headers, await request.body()
+                    )
+                    if unreadable is not None:
+                        raise unreadable
                 refused = errors_atlassian.refuse_a_confluence_media_type(request.headers, consumes)
                 if refused is not None:
                     raise refused
@@ -6811,7 +6875,16 @@ def _published_answer(request: Request, vendor_path: str) -> Response | None:
                     produces=produces,
                 ),
             )
-        return _confluence_refusal(request, vendor_path)
+        refusal = _confluence_refusal(request, vendor_path)
+        if refusal is not None:
+            return refusal
+        if _is(_CONFLUENCE_ATTACHMENT_WRITES, method, vendor_path):
+            refused = errors_atlassian.refuse_a_credentialled_attachment_write(
+                method, request.headers, await request.body()
+            )
+            if refused is not None:
+                raise refused
+        return None
     if not errors_atlassian.serves_the_jira_api(request.url.path):
         return None
     operation = _jira_operation(method, vendor_path)
@@ -6831,7 +6904,7 @@ def _published_answer(request: Request, vendor_path: str) -> Response | None:
     if operation in _JIRA_ROLE_WRITES:
         _role_id(request, vendor_path.split("/")[7])
     if auth.atlassian_caller(request).is_anonymous and (
-        operation in _JIRA_UNSERVED["refused"]
+        operation in _JIRA_REFUSED
         or (method == "OPTIONS" and _is(_JIRA_PUBLISHED, None, vendor_path))
     ):
         return _jira_unauthenticated(request)
@@ -7235,7 +7308,7 @@ async def unmatched_path(request: Request, rest: str) -> Response:
     served = _some_atlassian_route_matches(request)
     if served and request.method == "OPTIONS":
         return _options_answer(request)
-    published = _published_answer(request, vendor_path)
+    published = await _published_answer(request, vendor_path)
     if published is not None:
         return published
     if served and not _is(_CONFLUENCE_CONVERSION_WRITES, request.method, vendor_path):

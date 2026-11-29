@@ -4806,6 +4806,25 @@ async def get_commit(owner: str, repo: str, sha: str, request: Request):
     # own answer.
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         sha = _repo_commit_sha(repo)
+    # `sha` is a representation of the commit, beside the `diff` and `patch` a pull is served as:
+    # the 40-hex sha alone, in the `Accept` spelling sent (measured 2026-11-29 on psf/requests, at
+    # 2022-11-28, for `application/vnd.github.sha`, `…sha+json` and `…v3.sha` on a branch name, a
+    # 7-character prefix and the full sha alike). A diff named beside it is the diff, whichever
+    # comes first and at whatever weight, and so is a heavier `*/*` the JSON; a `sha` at `q=0` is
+    # still the sha. The commit has no diff to serve here (nothing in a corpus states a commit's
+    # changes), so a diff or a patch named alone is left to the JSON.
+    if (
+        _github_media(request, "sha")
+        and not _wildcard_leads(request)
+        and not (_github_media(request, "diff") or _github_media(request, "patch"))
+    ):
+        return Response(
+            content=sha.encode(),
+            headers={
+                "Content-Type": _representation_content_type(request),
+                "ETag": f'"{sha}"',
+            },
+        )
     ab = _api_base(request)
     tree_sha = _repo_tree_sha(repo)
     return {

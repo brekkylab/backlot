@@ -11,15 +11,17 @@ bound's last gets past a head bound unless :attr:`Bound.refuses_its_end`; a line
 so a line holding that many bytes is refused whether its LF follows or not. A bound answer is the
 front door's status line, `Content-Type` and body, with `Content-Length` and `Connection: close`,
 and none of the front door's other headers (`Server`, `Date`, `Via`, `Cache-Control`,
-`Referrer-Policy`, `X-Cache`, `X-Amz-Cf-Pop` and the request ids). The S3 leading-line refusal
-below carries request ids and a chunked body.
+`Referrer-Policy`, `X-Cache`, `X-Amz-Cf-Pop` and the request ids). The S3 leading-line refusals
+below carry a request id, and the parse 400 the extended id and a chunked body.
 
 Bytes are counted as the client sent them but for the prefix a path starts with here and real never
 receives (``backlot.request_target.front_door``): the head real gets is that much shorter. Where the
 path is the prefix alone, real gets `/` in its place, and that byte is counted (Slack's `/`,
 measured on 2026-11-01). The rest of the head is counted as sent, `Host` and all, and so are the
 empty lines ahead of the request line, which httptools skips, but on Slack and Google
-(:attr:`Bound.counts_blank`). With a CRLF there, measured on 2026-11-02 as the bounds below were, a
+(:attr:`Bound.counts_blank`), and on S3 the other lines ahead of it: on 2026-11-28 a GET of 84
+bytes behind 5,000 lines of a space, 15,084 bytes in all, drew the parse 400, and behind 5,440,
+16,404 bytes, the bound's 400. With a CRLF there, measured on 2026-11-02 as the bounds below were, a
 request line and headers two bytes short of the bound were refused on GitHub, Graph and S3 and three
 short waited; on Slack and Google, and on Jira Cloud and Notion, whose bound is a line's, a byte
 short waited and the bound's length was refused. A path no vendor owns has no bound.
@@ -140,15 +142,21 @@ def written(
     return f"{head}Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body
 
 
-def s3_leading_line(line: bytes) -> bytes:
-    """Amazon S3's parse 400 to a head with empty lines ahead of its request line, ``line``, which
-    seeds its ids. Measured anonymously on s3.us-east-1.amazonaws.com on 2026-11-26 (UTC): a CRLF
-    or an LF, each pair of them and three, five and twenty CRLFs ahead of a service-root GET drew
-    it, and one CRLF drew it ahead of each of the other requests sent, among them HTTP/1.0, lines
+def s3_leading_line(line: bytes, empty: bool = False) -> bytes:
+    """Amazon S3's parse 400 to a head with lines ahead of its request line, ``line``, which seeds
+    its ids, or where ``empty`` its empty 400, which carries the parse 400's request id alone.
+    Measured anonymously on s3.us-east-1.amazonaws.com (UTC). On 2026-11-26 a CRLF or an LF, each
+    pair of them and three, five and twenty CRLFs ahead of a service-root GET drew the parse 400,
+    and one CRLF drew it ahead of each of the other requests sent, among them HTTP/1.0, lines
     ended by a bare LF, `HEAD` (with the body), `PUT`, `POST`, `DELETE`, `OPTIONS`, `FOOBAR`, a
     missing bucket, a key in it and a signed request, and ahead of the second request on a
-    connection. Real answered once the head had ended, chunked, and closed the connection.
-    ``tests/test_head_bounds.py`` holds the requests."""
+    connection. On 2026-11-28, ahead of a service-root GET, a line of a space, two spaces, a space
+    and a tab, `x`, `~` or `GET` drew it too, and the empty 400 came where the first line's bytes
+    before its first space held a byte that is not a token character (a tab, a CR, 0x00, 0x01,
+    0x0B, 0x0C, 0x1F, 0x7F, 0xE9, `"`, `@` or `(`) or a line ahead held 0x00 or a CR no LF
+    followed; a tab, 0x01, 0x0B, 0xE9 or `"` leading a later line drew the parse 400. Real answered
+    once the head had ended and closed the connection. ``tests/test_head_bounds.py`` holds the
+    requests."""
     method, _, rest = line.rstrip(b"\r").partition(b" ")
     path, _, query = rest.rpartition(b" ")[0].partition(b"?")
     request_id, host_id = s3.request_ids(
@@ -157,6 +165,8 @@ def s3_leading_line(line: bytes) -> bytes:
         query.decode("latin-1"),
     )
     request_id = errors.s3.parse_request_id(request_id)
+    if empty:
+        return written("HTTP/1.1 400 Bad Request", None, b"", {"x-amz-request-id": request_id})
     body = (
         '<?xml version="1.0" encoding="UTF-8"?><Error><Code>BadRequest</Code>'
         "<Message>An error occurred when parsing the HTTP request.</Message>"

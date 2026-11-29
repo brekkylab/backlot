@@ -10703,6 +10703,19 @@ _UNENDED_PART = _FILE_PART.replace(b"Content-Type: text/plain\r\n\r\nhello\r\n",
 #: `Authorization`, `Content-Type`, `Accept`, status, `content-type`) as real answered it with the
 #: body `x`, or with the body an eighth value names; ``"admin"`` is the admin's token.
 _MULTIPART_IT_CANNOT_READ = [
+    # The comma-separated boundary measured in ``errors.atlassian._multipart_boundary``:
+    # the parser finds it, then Spring refuses the media type.
+    *(
+        (method, _UNNAMED_UPLOAD, caller, f"multipart/form-data,boundary={boundary}", "*/*")
+        + (415, "application/json", _FILE_PART)
+        for method, caller, boundary in (
+            ("PUT", None, "x"),
+            ("POST", None, "x"),
+            ("PUT", "admin", "x"),
+            ("POST", "admin", "x"),
+            ("PUT", None, "y"),
+        )
+    ),
     *(
         (method, path, caller, ctype, None, 500, "application/json")
         for method, path in _ATTACHMENT_WRITES
@@ -10807,10 +10820,39 @@ def _multipart_it_cannot_read(
     assert (r.status_code, r.headers.get("content-type")) == (status, media_type), r.text[:200]
     if status == 500:
         assert r.content == (_PARSER_500 if media_type else b"")
+    elif status == 415 and ctype.startswith("multipart/form-data,boundary="):
+        assert r.json() == {
+            "errors": [
+                {
+                    "status": 415,
+                    "code": "UNSUPPORTED_MEDIA_TYPE",
+                    "title": _SPRING_415
+                    + f'Invalid mime type "{ctype}": Invalid token character '
+                    + f"',' in token \"{ctype.split('/', 1)[1]}\"",
+                }
+            ]
+        }
 
 
 def test_confluence_fails_a_multipart_upload_it_cannot_read(client, admin_h):
     assert _failures(_multipart_it_cannot_read, _MULTIPART_IT_CANNOT_READ, client, admin_h) == {}
+    # The shared reader keeps quoted commas in the boundary rather than turning them into
+    # parameter separators; semicolon parameters, quotes, case and the last value stay as before.
+    boundaries = {
+        value: errors_atlassian._multipart_boundary(value)
+        for value in (
+            'multipart/form-data; boundary="x,y"',
+            'multipart/form-data; BOUNDARY="x"',
+            "multipart/form-data; boundary=x;boundary=",
+            "multipart/form-data",
+        )
+    }
+    assert boundaries == {
+        'multipart/form-data; boundary="x,y"': "x,y",
+        'multipart/form-data; BOUNDARY="x"': "x",
+        "multipart/form-data; boundary=x;boundary=": "",
+        "multipart/form-data": "",
+    }
 
 
 #: Rows for ``errors.atlassian.refuse_a_credentialled_attachment_write``, each (method, path,

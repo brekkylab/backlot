@@ -1403,9 +1403,12 @@ def refuse_a_confluence_media_type(headers, consumes: tuple[str, ...]) -> Atlass
 def _multipart_boundary(value: str) -> str:
     """The boundary the `Content-Type` ``value`` names: the last parameter named `boundary` in any
     case, its value trimmed of :data:`_JAVA_WHITESPACE` and of one pair of quotes around it, and
-    empty where there is none."""
+    empty where there is none. Commas outside quotes also separate parameters: measured on
+    Confluence Cloud on 2026-11-28 at POST and PUT content/{id}/child/attachment, where a
+    `multipart/form-data,boundary=x` reaches the media-type check's 415."""
     boundary = ""
-    for parameter in value.split(";")[1:]:
+    parameters = ";".join(_spring_members(value)).split(";")
+    for parameter in parameters[1:]:
         name, _, given = parameter.partition("=")
         if name.strip(_JAVA_WHITESPACE).lower() == "boundary":
             given = given.strip(_JAVA_WHITESPACE)
@@ -1567,13 +1570,13 @@ def refuse_a_multipart_write_with_no_boundary(
 ) -> AtlassianError | None:
     """Confluence's multipart failure (:func:`_multipart_failure`, ``v2`` choosing the v2 API's
     member) where the `Content-Type` starts `multipart/` in any case and names no boundary, or None.
-    The boundary is read as :func:`_multipart_boundary` reads it, with a `,` between parameters
-    taken as a `;`. ``tests/test_atlassian.py::_MULTIPART_NO_BOUNDARY`` holds the types and the
+    The boundary is read as :func:`_multipart_boundary` reads it.
+    ``tests/test_atlassian.py::_MULTIPART_NO_BOUNDARY`` holds the types and the
     `Accept` values measured on Confluence Cloud on 2026-11-28 at `POST content` and
     `POST /wiki/api/v2/pages`.
     """
     value = (headers.get("content-type") or "").strip(" \t")
-    if value[:10].lower() != "multipart/" or _multipart_boundary(value.replace(",", ";")):
+    if value[:10].lower() != "multipart/" or _multipart_boundary(value):
         return None
     return _multipart_failure(headers.get("accept"), v2=v2)
 

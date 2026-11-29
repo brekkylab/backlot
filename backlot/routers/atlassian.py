@@ -391,13 +391,19 @@ def _resolve_jira_key(request: Request, conn, key: str, ids):
     """One issue by its served key or its numeric id, ACL-scoped (see store.jira_by_key and
     store.jira_by_numeric_id).
 
-    The key is matched whole, as it is stored. Resolving it in parts instead — split the key, map
-    the prefix to a project through `_jira_container_for_key`, look the suffix up scoped to it —
-    lets that function's three-way tolerance into the ISSUE-KEY namespace. The tolerance is a
-    deliberate and correct affordance for the JQL project TOKEN, where real Jira pickers accept a
-    key OR a name, but here it makes `payments-7` resolve to `PAY-7`'s issue and issue-key lookup
-    case-insensitive. Matching the stored key directly has no seam for either to enter."""
-    row = store.jira_by_key(conn, key, visible_ids=ids)
+    The key is matched whole, upper-cased by `str.upper`, since stored keys are upper case (the
+    jira schema's pattern). Measured on Jira Cloud 2026-11-28 over an issue keyed `SCRUM-7`: under
+    `/rest/api/2` and `/rest/api/3` the issue's `GET` and `PUT` and its comments' `GET` and `POST`
+    found it by `scrum-7` and `Scrum-7` as by `SCRUM-7`, and its `GET` by `sCRUM-7`, the issue's
+    `key` upper case; under `/rest/api/3` the same four found it by `ſcrum-7`, whose `ſ` (U+017F)
+    `str.upper` turns into `S`, and its `GET` was the 404 for `ＳＣＲＵＭ-7`, in fullwidth letters,
+    which `str.upper` keeps. The other letters `str.upper` turns into ASCII ones, `ß`, `ı` and the
+    ligatures U+FB00 to U+FB06, upper-case to no spelling of `SCRUM-7`, and are not measured.
+
+    It is not resolved in parts: splitting the key and mapping the prefix to a project through
+    `_jira_container_for_key` would also take a project NAME there, making `payments-7` resolve to
+    `PAY-7`'s issue."""
+    row = store.jira_by_key(conn, key.upper(), visible_ids=ids)
     if row is None and key.isascii() and key.isdigit():
         return store.jira_by_numeric_id(conn, key, visible_ids=ids)
     return row

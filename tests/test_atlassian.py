@@ -12674,8 +12674,6 @@ _CQL_PARSE_ROWS = [
                 "id in recentlyViewedContent(5, 6) and type = page",
                 "id in recentlyViewedContent ( 5 , 6 ) and type = page",
             ),
-            # `type in (recentlyViewedContent(5, 1))` answers 200 with no results on this
-            # server: the call stands for the ids it gives, and it gives none here.
             (
                 "type in (recentlyViewedContent(5, 1))",
                 "type in ( recentlyViewedContent ( 5 , 1 ) )",

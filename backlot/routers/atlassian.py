@@ -5163,6 +5163,7 @@ def _cql_refusal(tokens: list[tuple[str, str]]):
         nonlocal at
         kind, field = peek()
         if kind != "WORD" or field.lower() in _CQL_KEYWORDS:
+            # A clause missing inside a group never closed is the missing parenthesis, not the
             # missing clause: `type = page and (` and `(type = page or` answered
             # `Missing closing parenthesis near field (()`, and a fault recorded ahead of the
             # group — an unknown field, a reserved word, a function that returns no single value —

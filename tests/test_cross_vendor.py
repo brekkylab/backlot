@@ -12,6 +12,7 @@ these share are in ``tests/_helpers.py``.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import sqlite3
 import urllib.parse
 
@@ -572,6 +573,76 @@ def test_cloudflare_refuses_a_repeated_header(client, tokens_yaml):
             label = f"{vendor} {name} twice"
             answered[label] = (r.status_code, page in r.content)
             expected[label] = (200, False)
+    assert answered == expected
+
+
+def test_cloudflare_reads_a_large_body_after_its_repeated_header_page():
+    """A request Cloudflare answers with its 400 page that carries a large body is answered with
+    the page and the body read, on each of the four vendors, with `Content-Length` or chunked,
+    as :func:`backlot.main._cloudflare_page_then_read_the_body` records. Backlot used to close
+    the connection with the body unread, so a client that writes the whole body before reading
+    the answer was cut off mid-write: `http.client` raised `BrokenPipeError` or
+    `ConnectionResetError` on a 4 MiB body. Over a live server: the in-process client hands the
+    app the whole body whether or not it is read, so it cannot show the cut."""
+    import backlot
+
+    def _chunks(body):
+        for at in range(0, len(body), 65536):
+            yield body[at : at + 65536]
+
+    rows = [
+        ("linear", "/linear/graphql", "Authorization", "{key}", 64 * 1024, False),
+        ("linear", "/linear/graphql", "Authorization", "{key}", 4 * 1024 * 1024, False),
+        ("linear", "/linear/graphql", "Authorization", "{key}", 4 * 1024 * 1024, True),
+        ("fireflies", "/fireflies/graphql", "Authorization", "{key}", 64 * 1024, False),
+        ("fireflies", "/fireflies/graphql", "Authorization", "{key}", 4 * 1024 * 1024, False),
+        ("notion", "/notion/v1/search", "If-None-Match", '"x"', 4 * 1024 * 1024, False),
+        (
+            "hubspot",
+            "/hubspot/crm/v3/objects/contacts/search",
+            "If-None-Match",
+            '"x"',
+            4 * 1024 * 1024,
+            False,
+        ),
+    ]
+    answered, expected = {}, {}
+    with backlot.serve() as s:
+        url = urllib.parse.urlsplit(s.base_url)
+        for vendor, path, name, value, size, chunked in rows:
+            key = s.token if vendor == "linear" else f"Bearer {s.token}"
+            body = b'{"query":"' + b"x" * size + b'"}'
+            c = http.client.HTTPConnection(url.hostname, url.port)
+            c.putrequest("POST", path)
+            headers = [(name, value.format(key=key))] * 2
+            if name != "Authorization":
+                headers.append(("Authorization", key))
+            headers.append(("Content-Type", "application/json"))
+            for header, header_value in headers:
+                c.putheader(header, header_value)
+            try:
+                if chunked:
+                    c.putheader("Transfer-Encoding", "chunked")
+                    c.endheaders(_chunks(body), encode_chunked=True)
+                else:
+                    c.putheader("Content-Length", str(len(body)))
+                    c.endheaders(body)
+                r = c.getresponse()
+                answered[f"{vendor} {size}{' chunked' if chunked else ''}"] = (
+                    r.status,
+                    r.getheader("content-type"),
+                    r.getheader("content-length"),
+                    len(r.read()),
+                )
+            except OSError as e:
+                answered[f"{vendor} {size}{' chunked' if chunked else ''}"] = type(e).__name__
+            c.close()
+            expected[f"{vendor} {size}{' chunked' if chunked else ''}"] = (
+                400,
+                "text/html",
+                "155",
+                155,
+            )
     assert answered == expected
 
 

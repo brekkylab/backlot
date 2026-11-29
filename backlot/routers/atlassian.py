@@ -3114,6 +3114,7 @@ async def confluence_content_list(request: Request):
     answer = _CONTENT_TYPES.get(content_type)
     if answer is not None and start > _CONTENT_START_BOUND:
         raise errors_atlassian.start_too_large()
+    _refuse_a_malformed_escape(request)
     space_key = _str_param(request, "spaceKey")
     container = _content_space(conn, ids, space_key) if space_key else None
     if answer == "unfetchable":
@@ -3278,7 +3279,7 @@ async def confluence_attachments(content_id: str, request: Request):
     caller = _confluence_caller(request)
     requested_id = content_id
     content_id, _ = _content_id(content_id)
-    limit, start = _confluence_page_params(request, default=50)
+    limit, start = _confluence_page_params(request, default=50, absolute_uri=True)
     _refuse_a_start_past_java_int(limit, start)
     ids = auth.visible_ids(request, caller)
     if store.get_document(conn, "confluence", content_id, visible_ids=ids) is None:
@@ -3326,13 +3327,14 @@ async def confluence_labels(content_id: str, request: Request):
     caller = _confluence_caller(request)
     requested_id = content_id
     content_id, attachment = _content_id(content_id)
-    # Real converts `limit` and `start`, then reads `prefix`, before it looks the page up, and
-    # refuses a negative or zero one after it: on an id naming nothing, `?limit=abc` and
-    # `?prefix=bogus` are their 400s and `?limit=-1` and `?limit=0` the 404 (Confluence Cloud,
-    # 2026-10-14, 2026-10-16 and 2026-10-21).
+    # Real converts `limit` and `start`, then reads `prefix`, then refuses a broken escape in the
+    # query, before it looks the page up, and refuses a negative or zero one after it: on an id
+    # naming nothing, `?limit=abc` and `?prefix=bogus` are their 400s and `?limit=-1` and
+    # `?limit=0` the 404 (Confluence Cloud, 2026-10-14, 2026-10-16, 2026-10-21 and 2026-11-27).
     _int_param(request, "limit", 200)
     _int_param(request, "start", 0)
     _refuse_a_label_prefix(request)
+    _refuse_a_malformed_escape(request)
     ids = auth.visible_ids(request, caller)
     row = store.get_document(conn, "confluence", content_id, visible_ids=ids)
     if row is None or attachment:
@@ -4296,6 +4298,7 @@ def _confluence_page_params(
     default: int = 25,
     cap: int | None = None,
     refuse_zero: bool = False,
+    absolute_uri: bool = False,
 ) -> tuple[int, int]:
     """Confluence's `limit` and `start`, which refuse a negative where Jira's clamp one.
 
@@ -4313,7 +4316,9 @@ def _confluence_page_params(
     Order is measured too, because both parameters can be wrong at once. Conversion comes first for
     BOTH — `?limit=-1&start=abc` is the conversion failure about `abc`, not the negative about
     `limit` — and among two negatives `start` is the one named: `?limit=-1&start=-1` reports
-    `start cannot be less than zero`.
+    `start cannot be less than zero`. A broken escape in the query is refused after the conversion
+    and ahead of the negatives (:func:`_refuse_a_malformed_escape`), in the absolute URI where
+    ``absolute_uri`` is set, as `child/attachment` sets it.
 
     The CQL search reads its own pair (:func:`_cql_page_param`), JAX-RS-bound rather than Spring's,
     and shares :func:`_refuse_negative_page_params`, which is measured on that route too.
@@ -4332,6 +4337,7 @@ def _confluence_page_params(
     """
     limit = _int_param(request, "limit", default)
     start = _int_param(request, "start", 0)
+    _refuse_a_malformed_escape(request, absolute_uri=absolute_uri)
     _refuse_negative_page_params(limit, start)
     if refuse_zero and limit == 0:
         raise errors_atlassian.zero_limit_not_allowed()
@@ -4446,10 +4452,11 @@ _CQL_VALUES = frozenset(("WORD", "QUOTED", "NUMBER", "DATE"))
 
 # The CQL query functions real runs, and how many arguments each takes, measured on Confluence
 # Cloud on 2026-10-31: `currentUser`, `currentContent`, `currentSpace`, `now`, `startOfDay`,
-# `startOfWeek`, `startOfMonth`, `startOfYear`, `endOfMonth` and `recentlyViewedContent` are
-# known, and any other name is refused with `Unable to find query function`. No other name was
-# sent, so no other is known here. A date function takes an optional relative date, and
-# `recentlyViewedContent` takes exactly one count.
+# `startOfWeek`, `startOfMonth`, `startOfYear`, `endOfDay`, `endOfWeek`, `endOfMonth`,
+# `endOfYear` and `recentlyViewedContent` are known, and any other name is refused with
+# `Unable to find query function`. No other name was sent, so no other is known here. A date
+# function takes an optional relative date, and `recentlyViewedContent` takes a count and an
+# optional offset.
 _CQL_FUNCTIONS = {
     "currentUser": (0, 0),
     "currentContent": (0, 0),
@@ -4459,11 +4466,24 @@ _CQL_FUNCTIONS = {
     "startOfWeek": (0, 1),
     "startOfMonth": (0, 1),
     "startOfYear": (0, 1),
+    "endOfDay": (0, 1),
+    "endOfWeek": (0, 1),
     "endOfMonth": (0, 1),
-    "recentlyViewedContent": (1, 1),
+    "endOfYear": (0, 1),
+    "recentlyViewedContent": (1, 2),
 }
 _CQL_DATE_FUNCTIONS = frozenset(
-    ("now", "startOfDay", "startOfWeek", "startOfMonth", "startOfYear", "endOfMonth")
+    (
+        "now",
+        "startOfDay",
+        "startOfWeek",
+        "startOfMonth",
+        "startOfYear",
+        "endOfDay",
+        "endOfWeek",
+        "endOfMonth",
+        "endOfYear",
+    )
 )
 # A relative date as a date function reads it: a sign, a number, and a unit. `now("-1d")` and
 # `now("-4w")` were measured, and `now("x")` and `now("a'b")` (Confluence Cloud, 2026-10-31) and
@@ -4558,6 +4578,26 @@ _CQL_FIELD_INFO = {
     for fields, ops, listing, shape in _CQL_FIELD_GROUPS
     for field in fields
 }
+# The fields `order by` does not take, by their lower-case spelling: real answered
+# `type = page order by <field>` with `Could not parse cql : ` for each of them (Confluence
+# Cloud, 2026-11-28).
+_CQL_UNORDERED_FIELDS = frozenset(
+    (
+        "ancestor",
+        "container",
+        "content.property",
+        "hasdecision",
+        "isverified",
+        "label",
+        "macro",
+        "parent",
+        "sitesearch",
+        "space.key",
+        "space.title",
+        "space.type",
+        "text",
+    )
+)
 # The 58 fields in the fixed order the Did-you-mean tie-break reads: by first letter, then
 # shorter first, with the same-length ties in the order real offers them (measured on
 # Confluence Cloud on 2026-11-04): `created, content, creator`, `favorite, filesize`,
@@ -4727,12 +4767,12 @@ def _cql_function_arity(name: str, args: list[tuple[str, str]]) -> bool:
     what :data:`_CQL_FUNCTIONS` records, for `recentlyViewedContent` a quoted count that is no
     integer, and for a date function an unquoted number. A `recentlyViewedContent` count that is a
     word takes any argument count: real answered `recentlyViewedContent(x, 6)` as it answered
-    `recentlyViewedContent(x)`, the invalid size limit of :func:`_cql_function_cannot_run`, where
-    `recentlyViewedContent(5, 6)` was ``cql_not_parsed`` (Confluence Cloud, 2026-10-31 and
-    2026-11-07). A negative number among a call's arguments is :func:`_cql_grammar_refusal`'s, and a
-    reserved word for the count :func:`_cql_refusal`'s. Real answered `startOfMonth(-1)` with
-    ``cql_not_parsed`` where it read `startOfMonth("-1")` as a relative date (Confluence Cloud,
-    2026-10-31)."""
+    `recentlyViewedContent(x)`, the invalid size limit of :func:`_cql_function_cannot_run`
+    (Confluence Cloud, 2026-10-31 and 2026-11-07), and `id in recentlyViewedContent(5, 6)` ran
+    (2026-11-25 and 2026-11-26). A negative number among a call's arguments is
+    :func:`_cql_grammar_refusal`'s, and a reserved word for the count :func:`_cql_refusal`'s. Real
+    answered `startOfMonth(-1)` with ``cql_not_parsed`` where it read `startOfMonth("-1")` as a
+    relative date (Confluence Cloud, 2026-10-31)."""
     if name == "recentlyViewedContent" and args and args[0][0] == "WORD":
         return False
     low, high = _CQL_FUNCTIONS[name]
@@ -4754,9 +4794,14 @@ def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
     cannot read as a relative date, and `recentlyViewedContent` with a word or a decimal for its
     count, which real cannot read as a size limit: `id in recentlyViewedContent(x)` answered
     `Invalid size limit : x`, and `1.5`, `a.b` and `x, 6` for the `x` the same naming `1.5`, `a.b`
-    and `x` (Confluence Cloud, 2026-11-05 and 2026-11-07); a reserved word for the count is
-    :func:`_cql_refusal`'s, read before this. `currentContent()` runs on this route, and
-    `currentUser()`, `now()` and `recentlyViewedContent()` run with what the route has."""
+    and `x` (Confluence Cloud, 2026-11-05 and 2026-11-07); and `recentlyViewedContent` with a
+    second argument real cannot read as an offset, a Java `int` as :func:`_parse_long` reads its
+    digits: `id in recentlyViewedContent(5, x)` answered `Invalid offset : x` (Confluence Cloud,
+    2026-11-25 and 2026-11-26), and `1.5`, `" 6"`, `2147483648` and `"-2147483649"` for the `x`
+    the same naming the offset with its quotes off, where `"+1"` and `"٥"` ran (2026-11-28). A
+    reserved word for the count is :func:`_cql_refusal`'s, read before this. `currentContent()`
+    runs on this route, and `currentUser()`, `now()` and `recentlyViewedContent()` run with what
+    the route has."""
     if name == "currentSpace":
         return errors_atlassian.cql_function_needs_context(name, "space")
     if name in _CQL_DATE_FUNCTIONS and args:
@@ -4768,6 +4813,12 @@ def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
         kind, text = args[0]
         if kind == "WORD" or kind == "NUMBER" and "." in text:
             return errors_atlassian.cql_invalid_size_limit(text)
+        if len(args) == 2:
+            kind, text = args[1]
+            value = _cql_unquote(kind, text) if kind == "QUOTED" else text
+            offset = _parse_long(value) if kind in ("NUMBER", "QUOTED") else None
+            if offset is None or not JAVA_INT[0] <= offset <= JAVA_INT[1]:
+                return errors_atlassian.cql_invalid_offset(value)
     return None
 
 
@@ -4866,15 +4917,16 @@ def _cql_written_back(tokens: list[tuple[str, str]], space_key) -> str:
 def _cql_grammar_refusal(tokens: list[tuple[str, str]]):
     """The 400 real answers a CQL the grammar cannot read with, or None for one it can, before
     :func:`_cql_refusal` reads the faults it walks from the left: a function call with the wrong
-    arguments, a second argument or an empty `recentlyViewedContent()` (a `recentlyViewedContent`
+    arguments, a third argument or an empty `recentlyViewedContent()` (a `recentlyViewedContent`
     straight after an operator is :func:`_cql_refusal`'s), a negative number among a call's
     arguments, a function other than `recentlyViewedContent` in place of an `in` list, and a `(`
     never closed with a `)` anywhere after it, a list's or a call's `)` included; a `(` never closed
     with no `)` after it is the missing parenthesis of :func:`_cql_refusal`. Measured on
-    Confluence Cloud on 2026-10-31: a second argument or an empty `recentlyViewedContent()` was
-    answered `Could not parse cql : ` beside any other wrong in the CQL, even a missing value or an
-    unknown field earlier in it, and `(label = foo()`, `(space = currentSpace()` and
-    `(created > now("x")` the same, where `(type=page` is the missing parenthesis refusal. On
+    Confluence Cloud on 2026-10-31: an empty `recentlyViewedContent()` was answered
+    `Could not parse cql : ` beside any other wrong in the CQL, even a missing value or an unknown
+    field earlier in it, and `(label = foo()`, `(space = currentSpace()` and `(created > now("x")`
+    the same, where `(type=page` is the missing parenthesis refusal. On 2026-11-28
+    `id in recentlyViewedContent(5, x, 7)` was answered `Could not parse cql : ` too. On
     2026-11-04 `id in now("-1d")`, `label in currentUser()`, `id in currentContent()`,
     `id in currentSpace()`, `id in foo()`, `id in recentlyviewedcontent(5)` and
     `space.key in now("-1d")` were answered `Could not parse cql : ` as well, and `id in now("-1d")`
@@ -4923,8 +4975,8 @@ def _cql_refusal(tokens: list[tuple[str, str]]):
     takes, a `not` anywhere but straight after `and`, `order by` with no clause before it, a list
     that is empty or ends in a comma, and anything left after `order by`; ``cql_expecting_value`` at
     an operator followed by nothing or by a token that is no value, and at an `in` list never
-    closed; ``cql_missing_closing_parenthesis`` at a `(` never closed, a value or an `in` list
-    missing inside it included (a `(` never closed with a `)` after it is
+    closed; ``cql_missing_closing_parenthesis`` at a `(` never closed, a value, an `in` list or a
+    clause missing inside it included (a `(` never closed with a `)` after it is
     :func:`_cql_grammar_refusal`'s); a `)` where a value goes is ``cql_expecting_value`` without
     ` but got ')'` where it closes a group, and with it where it closes none; and
     ``cql_unrecognised_clause`` at words or quoted values left after a whole query. A function call
@@ -5111,6 +5163,13 @@ def _cql_refusal(tokens: list[tuple[str, str]]):
         nonlocal at
         kind, field = peek()
         if kind != "WORD" or field.lower() in _CQL_KEYWORDS:
+            # A clause missing inside a group never closed is the missing parenthesis, not the
+            # missing clause: `type = page and (` and `(type = page or` answered
+            # `Missing closing parenthesis near field (()`, and a fault recorded ahead of the
+            # group — an unknown field, a reserved word, a function that returns no single value —
+            # answers instead (Confluence Cloud, 2026-11-25, 2026-11-26 and 2026-11-28).
+            if kind is None and groups:
+                raise missing_parenthesis()
             raise not_parsed()
         info = _CQL_FIELD_INFO.get(field.lower())
         if info is None:
@@ -5193,8 +5252,6 @@ def _cql_refusal(tokens: list[tuple[str, str]]):
             at += 1
             if conjunction == "and" and keyword("not"):
                 at += 1
-            if peek()[0] is None:
-                raise not_parsed()
 
     try:
         if not tokens:
@@ -5214,6 +5271,12 @@ def _cql_refusal(tokens: list[tuple[str, str]]):
             while True:
                 kind, text = peek()
                 if kind != "WORD" or text.lower() in _CQL_KEYWORDS:
+                    raise not_parsed()
+                # `order by` takes a field it orders by: `type = page order by bogus` answered
+                # `Could not parse cql : `, where `type = page order by title` ran (Confluence
+                # Cloud, 2026-11-25 and 2026-11-26), and `_CQL_UNORDERED_FIELDS` holds the fields
+                # it does not order by.
+                if text.lower() not in _CQL_FIELD_INFO or text.lower() in _CQL_UNORDERED_FIELDS:
                     raise not_parsed()
                 at += 1
                 if keyword("asc") or keyword("desc"):
@@ -5306,7 +5369,12 @@ def _cql_named_value(kind: str, text: str, call, current_user: str | None, now: 
     `currentUser()` the caller's account id and a date function as `yyyy-MM-dd HH:mm` (Confluence
     Cloud, 2026-11-24). `recentlyViewedContent` gives None: real refused
     `type = recentlyViewedContent(5)` as no function that returns a single value, which
-    :func:`_cql_refusal` answers before a value is named."""
+    :func:`_cql_refusal` answers before a value is named. In an `in` list that refusal does not
+    apply, and the call stands for the ids it gives: on an account that had viewed one page, real
+    answered `type in (recentlyViewedContent(5))` with `Unsupported value for type` naming that
+    page's id, and `type in (recentlyViewedContent(5, 1))`, which gives no id, with 200 and no
+    results (Confluence Cloud, 2026-11-28). This server keeps no recently viewed content, so the
+    call gives no id here and no value is named for the field to refuse."""
     if call is None:
         return _cql_unquote(kind, text)
     name, args = call
@@ -5511,11 +5579,13 @@ def _cql_date_function_moment(
     name: str, args: list[tuple[str, str]], now: datetime, tz: timezone = timezone.utc
 ) -> datetime:
     """The moment a call of the date function ``name`` with ``args`` reads at ``now``, in ``tz``:
-    `now` itself, the start of its day, week, month or year, or the start of the next month, moved
-    by the relative date in its one quoted argument, if any. :func:`_cql_cannot_run` refuses an
-    argument that is no relative date before this reads it. `endOfMonth()` is the start of the next
-    month, not its last minute: real named it `2026-12-01 00:00` for November (Confluence Cloud,
-    2026-11-24)."""
+    `now` itself, the start of its day, week, month or year, or the start of the next day, week,
+    month or year, moved by the relative date in its one quoted argument, if any.
+    :func:`_cql_cannot_run` refuses an argument that is no relative date before this reads it.
+    `endOfMonth()` is the start of the next month, not its last minute: real named it
+    `2026-12-01 00:00` for November (Confluence Cloud, 2026-11-24), and on 2026-11-25 and
+    2026-11-26 `endOfDay()` `2026-11-27 00:00`, `endOfWeek()` `2026-11-30 00:00`, a Monday, and
+    `endOfYear()` `2027-01-01 00:00`."""
     base = now
     if name == "startOfYear":
         base = datetime(now.year, 1, 1, tzinfo=tz)
@@ -5525,8 +5595,14 @@ def _cql_date_function_moment(
         base = datetime(now.year, now.month, now.day, tzinfo=tz)
     elif name == "startOfWeek":
         base = datetime(now.year, now.month, now.day, tzinfo=tz) - timedelta(days=now.weekday())
+    elif name == "endOfDay":
+        base = datetime(now.year, now.month, now.day, tzinfo=tz) + timedelta(days=1)
+    elif name == "endOfWeek":
+        base = datetime(now.year, now.month, now.day, tzinfo=tz) + timedelta(days=7 - now.weekday())
     elif name == "endOfMonth":
         base = _cql_add_months(datetime(now.year, now.month, 1, tzinfo=tz), 1)
+    elif name == "endOfYear":
+        base = datetime(now.year + 1, 1, 1, tzinfo=tz)
     if args:
         match = _CQL_RELATIVE_DATE.fullmatch(_cql_unquote(*args[0]))
         base = _cql_apply_offset(base, int(match.group(1)), match.group(2))
@@ -5993,12 +6069,13 @@ _CONTENT_START_BOUND = 100_000
 # 2026-10-10, each type alone, beside a known space, an unknown one and a title, and beside a
 # `limit` or `start` below zero and a `start` past `_CONTENT_START_BOUND`, matched as sent (`Page`,
 # `Blogpost` and `COMMENT` are no type). After the conversion 400, a known type refuses a `start`
-# past the bound, where a type Confluence does not have never reads it; then an unknown space is the
-# 404; then `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit`
-# or `start` is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s
-# 400 and `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone.
-# A type not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known
-# space or a title, whatever `start` is.
+# past the bound, where a type Confluence does not have never reads it; then a broken escape in the
+# query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is the 404; then
+# `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit` or `start`
+# is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s 400 and
+# `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone. A type
+# not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known space or
+# a title, whatever `start` is.
 _CONTENT_TYPES = {
     "page": "listed",
     "blogpost": "listed",
@@ -6120,6 +6197,25 @@ def _confluence_envelope(
         )
     )
     return links
+
+
+def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) -> None:
+    """Raise :func:`backlot.errors.atlassian.malformed_escape_pair` for this request's URI, with
+    :func:`_site` before it where ``absolute_uri`` is set.
+
+    Measured on Confluence Cloud on 2026-11-27 with `x=%zz` beside each: on `space`, the anonymous
+    403, the 406 and the 401 for an unreadable Basic credential came ahead of the escape's 400, and
+    so did a `limit` or `start` it could not convert on each listing, `content?start=100001` and
+    `label?prefix=bogus`; a negative `limit` or `start` on each listing, a page ending past Java's
+    `int` on the `child` ones and an id naming nothing on those and `label` came behind it.
+    `_confluence_page_params`, `confluence_content_list` and `confluence_labels` raise it there."""
+    query = request.scope["query_string"].decode("latin-1")
+    uri = f"{_vendor_path(_echoed_path(request))}?{query}"
+    if absolute_uri:
+        uri = _site(request) + uri
+    refused = errors_atlassian.malformed_escape_pair(uri)
+    if refused is not None:
+        raise refused
 
 
 def _refuse_negative_page_params(limit: int, start: int) -> None:
@@ -6680,21 +6776,7 @@ def refuse_a_spring_confluence_charset(request: Request) -> Response | None:
     `OPTIONS` and `DELETE` at `space`, `POST space/{key}/permission` and `GET space/{key}/nope`
     answered the 401.
     """
-    vendor_path = _vendor_path(request.scope["path"])
-    # with its trailing slash, which the routed path has lost: `/wiki/rest/api/` is Jersey's 404
-    # where `/wiki/rest/api` is the page
-    sent = _vendor_path(_echoed_path(request))
-    if not (sent.startswith("/wiki/rest/") or sent.startswith("/wiki/api/v2/")):
-        return None
-    if _is(_CONFLUENCE_JAXRS, None, vendor_path) or _is(_CONFLUENCE_JAXRS_GETS, None, vendor_path):
-        return None
-    spring = (
-        sent.startswith("/wiki/api/v2/")
-        or _is(_CONFLUENCE_PUBLISHED, None, vendor_path)
-        or _is(_CONFLUENCE_OUTSIDE_THE_DOCUMENT, None, vendor_path)
-        or _confluence_serves_html(sent)
-    )
-    if not spring or auth.basic_credential_kind(request) == auth.BASIC_UNPARSEABLE:
+    if not _spring_answers_confluence(request):
         return None
     refused = errors_atlassian.refuse_a_confluence_charset(request.headers)
     if refused is None:
@@ -6702,6 +6784,59 @@ def refuse_a_spring_confluence_charset(request: Request) -> Response | None:
     # the vendor's answer to a wrong request, which the telemetry classes by this mark
     request.state.answered_5xx = True
     return Response(refused.body, status_code=refused.status_code)
+
+
+def refuse_a_spring_confluence_multipart(request: Request) -> Response | None:
+    """The 500 Confluence answers a `POST` or a `PUT` whose multipart `Content-Type` names no
+    boundary (``errors.atlassian.refuse_a_multipart_write_with_no_boundary``) wherever its Spring
+    application answers the path (:func:`_spring_answers_confluence`), in the v2 API's shape below
+    `/wiki/api/v2/`, or None.
+
+    Measured on Confluence Cloud on 2026-11-28 with `multipart/form-data` and the body `x`, with a
+    credential and with none: a `POST` at `space`, `content`, `space/{key}/permission` and
+    `/wiki/rest/api` and at `label`, `restriction`, `property`, `version` and `child/attachment`
+    below `content/{id}`, a `PUT` at `space/{key}`, `content`, `content/{id}` and
+    `content/{id}/property/x`, and below `/wiki/api/v2/` a `POST` at `pages`, `spaces`, `blogposts`,
+    `footer-comments` and `nosuch` and a `PUT` at `pages/{id}` answered the 500, and with no
+    credential so did a `POST` at `content/{id}`, `space/{key}/nope` and `/wiki/rest/nope`. A `POST`
+    at `contentbody/convert/storage` answered Jersey's empty 415, at `search` its empty 405, and at
+    `/wiki/rest/api/` and `/wiki/rest/api/nosuch` its 404. A `GET` at `pages` below `/wiki/api/v2/`
+    and a `DELETE` at `content/{id}`, with a credential and with none, and with none a `HEAD` and an
+    `OPTIONS` at `content`, an `OPTIONS` at `pages` and a `DELETE` at `pages/{id}` below
+    `/wiki/api/v2/`, answered no 500. `multipart/form-data; charset=` was the charset's empty 500
+    (:func:`refuse_a_spring_confluence_charset`), and a `Basic !!!` beside the type Tomcat's 401.
+    """
+    if request.method not in ("POST", "PUT") or not _spring_answers_confluence(request):
+        return None
+    refused = errors_atlassian.refuse_a_multipart_write_with_no_boundary(
+        request.headers, v2=_vendor_path(_echoed_path(request)).startswith("/wiki/api/v2/")
+    )
+    if refused is None:
+        return None
+    # the vendor's answer to a wrong request, which the telemetry classes by this mark
+    request.state.answered_5xx = True
+    return Response(refused.body, status_code=refused.status_code, headers=refused.headers)
+
+
+def _spring_answers_confluence(request: Request) -> bool:
+    """Whether Confluence's Spring application answers ``request``'s path, which
+    :func:`refuse_a_spring_confluence_charset` names and measures, under a Basic value Tomcat can
+    read or none."""
+    vendor_path = _vendor_path(request.scope["path"])
+    # with its trailing slash, which the routed path has lost: `/wiki/rest/api/` is Jersey's 404
+    # where `/wiki/rest/api` is the page
+    sent = _vendor_path(_echoed_path(request))
+    if not (sent.startswith("/wiki/rest/") or sent.startswith("/wiki/api/v2/")):
+        return False
+    if _is(_CONFLUENCE_JAXRS, None, vendor_path) or _is(_CONFLUENCE_JAXRS_GETS, None, vendor_path):
+        return False
+    spring = (
+        sent.startswith("/wiki/api/v2/")
+        or _is(_CONFLUENCE_PUBLISHED, None, vendor_path)
+        or _is(_CONFLUENCE_OUTSIDE_THE_DOCUMENT, None, vendor_path)
+        or _confluence_serves_html(sent)
+    )
+    return spring and auth.basic_credential_kind(request) != auth.BASIC_UNPARSEABLE
 
 
 async def _published_answer(request: Request, vendor_path: str) -> Response | None:

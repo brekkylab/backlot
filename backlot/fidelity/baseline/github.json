@@ -3,7 +3,7 @@
   "endpoints": [
     "https://raw.githubusercontent.com/github/rest-api-description/main/descriptions/api.github.com/api.github.com.json"
   ],
-  "measured": "2026-11-15",
+  "measured": "2026-11-30",
   "operations": [
     {
       "operation": "DELETE /agents/repos/{}/{}/automations/{}",
@@ -4571,10 +4571,6 @@
       "status": "implemented",
       "params": {
         "assignee": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "creator": {
           "kind": "missing_param",
           "severity": "gap"
         },

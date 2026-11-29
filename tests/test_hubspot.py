@@ -2037,6 +2037,155 @@ def test_hubspot_search_compares_an_enumeration_value_exactly(tmp_path, object_t
         assert (total("NOT_IN", values=[stored]), total("NOT_IN", values=[other])) == (0, 1)
 
 
+def test_hubspot_serves_a_number_or_a_boolean_property_as_its_text(tmp_path):
+    """The text `_served_property` describes, on the listing, GET by id, search and batch/read, and
+    on a projection of one number. Search still reads the stored value. `lifecyclestage` is compared
+    exactly, so `EQ` `True` matches a stored boolean and `EQ` `true` does not. `rank` orders that
+    boolean before the integer `2`."""
+    from tests._helpers import client_for
+
+    typed = {
+        "name": "Typed",
+        "numberofemployees": 420,
+        "annualrevenue": 1.5,
+        "ratio": 1.0,
+        "offset": -0.0,
+        "is_public": False,
+        "lifecyclestage": True,
+        "rank": True,
+        "code": "420",
+        "flag_text": "true",
+        "closedate": None,
+    }
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "hs-typed",
+            "object_type": "companies",
+            "title": "Typed",
+            "properties": typed,
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "hs-numbered",
+            "object_type": "companies",
+            "title": "Numbered",
+            "properties": {"name": "Numbered", "rank": 2},
+        },
+    ]
+    served = {
+        "name": "Typed",
+        "numberofemployees": "420",
+        "annualrevenue": "1.5",
+        "ratio": "1.0",
+        "offset": "-0.0",
+        "is_public": "false",
+        "lifecyclestage": "true",
+        "rank": "true",
+        "code": "420",
+        "flag_text": "true",
+        "closedate": None,
+    }
+    projected = {"numberofemployees": "420"}
+    s = tiny_corpus(tmp_path, records)
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        base = "/hubspot/crm/v3/objects/companies"
+
+        def body(response):
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        listed = body(c.get(base, headers=h))["results"]
+        by_name = {r["properties"]["name"]: r for r in listed}
+        rid = by_name["Typed"]["id"]
+        full = {
+            "list": by_name["Typed"]["properties"],
+            "by id": body(c.get(f"{base}/{rid}", headers=h))["properties"],
+            "search": next(
+                r["properties"]
+                for r in body(c.post(f"{base}/search", headers=h, json={}))["results"]
+                if r["properties"]["name"] == "Typed"
+            ),
+            "batch/read": body(
+                c.post(f"{base}/batch/read", headers=h, json={"inputs": [{"id": rid}]})
+            )["results"][0]["properties"],
+        }
+        kept = {
+            "list": next(
+                r["properties"]
+                for r in body(c.get(base, headers=h, params={"properties": "numberofemployees"}))[
+                    "results"
+                ]
+                if r["id"] == rid
+            ),
+            "by id": body(
+                c.get(
+                    f"{base}/{rid}",
+                    headers=h,
+                    params={"properties": "numberofemployees"},
+                )
+            )["properties"],
+            "search": next(
+                r["properties"]
+                for r in body(
+                    c.post(
+                        f"{base}/search",
+                        headers=h,
+                        json={"properties": ["numberofemployees"]},
+                    )
+                )["results"]
+                if r["id"] == rid
+            ),
+            "batch/read": body(
+                c.post(
+                    f"{base}/batch/read",
+                    headers=h,
+                    json={"inputs": [{"id": rid}], "properties": ["numberofemployees"]},
+                )
+            )["results"][0]["properties"],
+        }
+
+        def totals(value):
+            found = body(
+                c.post(
+                    f"{base}/search",
+                    headers=h,
+                    json={
+                        "filterGroups": [
+                            {
+                                "filters": [
+                                    {
+                                        "propertyName": "lifecyclestage",
+                                        "operator": "EQ",
+                                        "value": value,
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                )
+            )
+            return found["total"], [r["properties"].get("lifecyclestage") for r in found["results"]]
+
+        ordered = body(
+            c.post(
+                f"{base}/search",
+                headers=h,
+                json={"sorts": [{"propertyName": "rank", "direction": "ASCENDING"}]},
+            )
+        )["results"]
+        matched_true, matched_lower = totals("True"), totals("true")
+
+    assert full == {route: served for route in ("list", "by id", "search", "batch/read")}
+    assert kept == {route: projected for route in ("list", "by id", "search", "batch/read")}
+    assert (matched_true, matched_lower) == ((1, ["true"]), (0, []))
+    assert [(r["properties"]["name"], r["properties"]["rank"]) for r in ordered] == [
+        ("Typed", "true"),
+        ("Numbered", "2"),
+    ]
+
+
 _WILDCARD_ROWS = [
     ("name", "Clin*", {"Borealis Clinics"}),
     ("name", "*lini*", {"Borealis Clinics"}),

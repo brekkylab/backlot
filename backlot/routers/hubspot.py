@@ -680,6 +680,24 @@ def _props(row) -> dict:
     return store.jcol(row, "properties", {}) or {}
 
 
+def _served_property(value):
+    """One CRM property as the object reads serve it.
+
+    Measured against api.hubapi.com on 2026-11-28, on the listing, ``GET`` by id, search and
+    batch/read. A property of type number is the text of the number, ``"0.1"`` on all four and
+    ``"1.0"``, ``"1.5"``, ``"100"``, ``"-0.0"`` and ``"100.0"`` on ``GET`` by id. A property of
+    type bool, and a booleancheckbox enumeration, is ``"true"`` or ``"false"``. A string and null
+    are served as stored. A list or an object is served as stored: the multi-select read that day
+    had been written as one semicolon-joined string, and a corpus states no property type.
+    """
+    # A bool is an int, and str(True) is "True". HubSpot serves "true".
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return value
+
+
 def _crm_time(second: int | float) -> str:
     """HubSpot `createdAt` and `updatedAt` carry milliseconds (api.hubapi.com,
     `POST /crm/v3/objects/{objectType}/search` on nine object types, measured 2026-11-13)."""
@@ -694,6 +712,7 @@ def _record(row, keep: list[str] | None = None) -> dict:
     props = _props(row)
     if keep:
         props = {k: v for k, v in props.items() if k in keep}
+    props = {k: _served_property(v) for k, v in props.items()}
     out = {
         # The stored column (assigned at import, see backlot.importer.byo), not a re-hash of
         # HubSpot's id space is probed on a collision, so the row's own stored value

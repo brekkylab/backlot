@@ -23,10 +23,22 @@ or a `#` after its path (:data:`backlot.request_target.FOLLOWED`).
 What else httptools refuses, uvicorn answers with that 400 as well; where the front door has an
 answer of its own, :class:`Protocol` writes that answer in its place
 (:mod:`backlot.parser_refusals`).
+
+A head on S3 with a line ahead of its request line is answered once it ends, as S3 answers it
+(:func:`backlot.head_bounds.s3_leading_line`): from the read whose bytes name S3 on, the parser,
+which refuses most such lines and reads past a line of CRs, is handed none of the head, and
+:class:`_Head` answers. A read before that goes to the parser as it comes, though S3 waited for the
+rest of the head (2026-11-28): the line could lead any vendor's request line, and api.github.com,
+slack.com and www.googleapis.com answered a 400 at once to a line of a space or `hello` with nothing
+after it (2026-11-28). A head on S3 is handed to the parser with each bare LF read as a CRLF, which
+is how S3 reads one: a bare LF ending the request line alone or the empty line alone, and bare LFs
+ending the header lines and the empty line or every line, drew the 307 the same head with CRLFs
+drew (s3.us-east-1.amazonaws.com, 2026-11-26 and 2026-11-28).
 """
 
 from __future__ import annotations
 
+import re
 import sys
 
 import httptools
@@ -62,6 +74,7 @@ class Protocol(HttpToolsProtocol):
         self._sent: bytes | None = None
         self._with_a_fragment: bytes | None = None
         self._no_version = False
+        self._prev_cr = False
         self._head = _Head()
         self._body: _Body | None = None
         self._refusal: bytes | None = None
@@ -75,7 +88,8 @@ class Protocol(HttpToolsProtocol):
     def _read(self, data: bytes) -> bytes:
         """Hand the parser ``data`` as far as the end of the request it is in, where its head ends
         or, for a body after it, where :class:`_Body` says the body ends, and return the bytes after
-        that end."""
+        that end, though none of a head on S3 from the read the module docstring says :class:`_Head`
+        answers it from."""
         if self._refused is not None:
             answer = self._head.read(data)
             if answer is not None:
@@ -97,6 +111,10 @@ class Protocol(HttpToolsProtocol):
             self._hold(answer)
             return b""
         data, rest = data[: self._head.read_to], data[self._head.read_to :]
+        if self._head.ahead and self._head.bound is not None:
+            self._held = b""
+            self._unset_keepalive_if_required()
+            return b""
         if self._between_requests:
             data = self._held + data
             self._held = b""
@@ -110,6 +128,9 @@ class Protocol(HttpToolsProtocol):
             elif _starts_a_request_line(data[at:]):
                 data, self._held = data[:at], data[at:]
                 self._unset_keepalive_if_required()
+        if self._head.bound is not None and self._head.bound.door == "s3":
+            data = _to_crlf(data, self._prev_cr)
+        self._prev_cr = data.endswith(b"\r")
         super().data_received(data)
         if self.parser is None or self.parser.should_upgrade():
             return b""
@@ -151,6 +172,7 @@ class Protocol(HttpToolsProtocol):
         self._handed_on = False
         self._head = _Head()
         self._body = None
+        self._prev_cr = False
 
     def on_response_complete(self) -> None:
         super().on_response_complete()
@@ -276,7 +298,13 @@ class _Body:
 class _Head:
     """The head of one request as it arrives, counted as :meth:`backlot.head_bounds.Bound.answer`
     reads it, its request line, whose first bytes name the vendor and which is kept only where
-    they name one, and of the header lines what :meth:`_read_header` keeps."""
+    they name one, of the lines ahead of it what :meth:`_read_ahead` keeps, and of the header lines
+    what :meth:`_read_header` keeps.
+
+    A line ahead of the request line is an empty one, or one that ends before the head names its
+    front door and holds no space between two other bytes, which a request line holds between its
+    method and its target. Off S3 a head with a line ahead that is not empty has no bound here:
+    the parser refuses that line, or reads past a line of CRs."""
 
     def __init__(self) -> None:
         self.size = 0
@@ -285,6 +313,11 @@ class _Head:
         self.request_line = bytearray()
         self.in_request_line = True
         self.blank = 0
+        self.ahead = False
+        self.s3_empty = False
+        self.odd = False
+        self.cr = False
+        self.token = True
         self.ended = False
         self.bound: head_bounds.Bound | None = None
         self.named = False
@@ -308,6 +341,8 @@ class _Head:
             end = len(data) if lf < 0 else lf
             if self.line == 0:
                 self.first = data[pos : pos + 1]
+            if self.in_request_line:
+                self._read_ahead(data[pos:end])
             if self.in_request_line and (not self.named or self.bound is not None):
                 self.request_line += data[pos:end]
             elif not self.in_request_line:
@@ -321,19 +356,40 @@ class _Head:
             self.line = 0
             if not self.in_request_line:
                 self._end_header()
-            if self.in_request_line and empty:
+            if self.in_request_line and (empty or self._came_ahead()):
                 self.blank = self.size
+                self.ahead = self.ahead or not empty
+                self.s3_empty = self.s3_empty or self.odd
                 self.request_line = bytearray()
             elif self.in_request_line:
                 self.in_request_line = False
             elif empty:
                 self.ended = True
+            self.odd = self.cr = self.token = False
             if (answer := self._over()) is not None:
                 return answer
             pos = lf + 1
         if self.ended:
             self.read_to = pos
         return None
+
+    def _read_ahead(self, part: bytes) -> None:
+        """Read ``part``, the next bytes of a line that can come ahead of the request line, for
+        what :func:`backlot.head_bounds.s3_leading_line` is given: whether the line holds 0x00 or a
+        CR no LF follows, or, in the head's first line, a byte before its first space that is not a
+        token character."""
+        inner = part[:-1] if part.endswith(b"\r") else part
+        self.odd = self.odd or b"\x00" in part or b"\r" in inner or (self.cr and part != b"")
+        if self.token:
+            method, space, _ = inner.partition(b" ")
+            self.odd = self.odd or not _TOKEN.fullmatch(method)
+            self.token = not space
+        self.cr = part.endswith(b"\r")
+
+    def _came_ahead(self) -> bool:
+        """Whether the line that has just ended, not an empty one, came ahead of the request
+        line."""
+        return not self.named and b" " not in bytes(self.request_line).rstrip(b"\r").strip(b" ")
 
     def _read_header(self, part: bytes) -> None:
         """Read ``part``, the next bytes of a header line: its name up to the colon, whether its
@@ -374,6 +430,8 @@ class _Head:
         ):
             self.named = True
             self.bound = head_bounds.bound(bytes(self.request_line[: head_bounds.NAMED_WITHIN]))
+            if self.ahead and self.bound is not None and self.bound.door != "s3":
+                self.bound = None
         if self.bound is None:
             return None
         answer = self.bound.answer(
@@ -382,14 +440,15 @@ class _Head:
         if answer is not None:
             line = bytes(self.request_line)
             return self.bound.refused(line, not self.in_request_line, self.blank) or answer
-        # The heads measured for this answer ended well within S3's bound.
+        # The heads measured for this answer ended well within S3's bound. One ``self.ahead`` marks
+        # is answered at the bound's last byte too, the parser having none of it.
         if (
             self.ended
             and self.bound.door == "s3"
             and self.blank
-            and self.size - self.bound.mount < self.bound.limit
+            and (self.ahead or self.size - self.bound.mount < self.bound.limit)
         ):
-            return head_bounds.s3_leading_line(bytes(self.request_line))
+            return head_bounds.s3_leading_line(bytes(self.request_line), self.s3_empty)
         return None
 
 
@@ -397,6 +456,22 @@ class _Head:
 #: enough for the names it reads (`authorization`, `content-length`) and the codings
 #: (``backlot.parser_refusals.Cause``) to be told from any longer one.
 _NAMES_READ = 32
+
+
+#: The bytes a method is made of, token characters.
+_TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]*")
+
+
+#: An LF not after a CR.
+_BARE_LF = re.compile(rb"(?<!\r)\n")
+
+
+def _to_crlf(data: bytes, after_cr: bool) -> bytes:
+    """``data`` with each bare LF turned into a CRLF, where ``after_cr`` says the byte ahead of
+    ``data`` was a CR, so a leading LF of ``data`` is the second half of one."""
+    if data.startswith(b"\n") and after_cr:
+        return data[:1] + _BARE_LF.sub(b"\r\n", data[1:])
+    return _BARE_LF.sub(b"\r\n", data)
 
 
 def _has_no_version(line: bytes) -> bool:

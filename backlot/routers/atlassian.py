@@ -6463,6 +6463,7 @@ _CONFLUENCE_ATTACHMENT_WRITES = _operations(
     ]
 )
 
+
 #: The Confluence operation that answers an `Accept` admitting no JSON with its anonymous 403, in
 #: the shape that `Accept` asks for (``errors.atlassian.confluence_refusal``), rather than the 406,
 #: under each method it is published for, measured 2026-10-13. Of the 69 GETs swept the same day,

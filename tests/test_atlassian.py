@@ -11012,7 +11012,7 @@ def test_confluence_fails_a_charset_java_cannot_name_where_spring_answers(client
 #: alone. Each row is as real answered it, the admin's token sent as a non-administrator's Basic
 #: credential.
 _MULTIPART_NO_BOUNDARY = [
-    # the writes the issue measures, with a credential or without one
+    # writes each API publishes, with a credential or without one
     ("POST", "/wiki/rest/api/space/ZZQ/permission", None, "multipart/form-data", None, 500, "v1"),
     (
         "POST",
@@ -11067,42 +11067,10 @@ _MULTIPART_NO_BOUNDARY = [
     ("POST", "/wiki/rest/api/content", None, "MULTIPART/FORM-DATA", None, 500, "v1"),
     ("POST", "/wiki/rest/api/content", None, "multipart/mixed", None, 500, "v1"),
     ("POST", "/wiki/rest/api/content", None, "multipart/", None, 500, "v1"),
-    (
-        "POST",
-        "/wiki/rest/api/content",
-        None,
-        "multipart/form-data; charset=utf-8",
-        None,
-        500,
-        "v1",
-    ),
-    (
-        "POST",
-        "/wiki/rest/api/content",
-        None,
-        "multipart/form-data; boundary=",
-        None,
-        500,
-        "v1",
-    ),
-    (
-        "POST",
-        "/wiki/rest/api/content",
-        None,
-        'multipart/form-data; boundary=""',
-        None,
-        500,
-        "v1",
-    ),
-    (
-        "POST",
-        "/wiki/rest/api/content",
-        None,
-        "multipart/form-data;boundary",
-        None,
-        500,
-        "v1",
-    ),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; charset=utf-8", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; boundary=", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, 'multipart/form-data; boundary=""', None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data;boundary", None, 500, "v1"),
     # `Accept` choosing the 500's type, or leaving it empty
     ("POST", "/wiki/rest/api/content", None, "multipart/form-data", "*/*", 500, "v1"),
     (
@@ -11123,7 +11091,6 @@ _MULTIPART_NO_BOUNDARY = [
         500,
         ("v2", "application/problem+json"),
     ),
-    # `Accept: text/html` leaves the 500 with no body and no `content-type`
     ("POST", "/wiki/rest/api/content", None, "multipart/form-data", "text/html", 500, b""),
     ("POST", "/wiki/rest/api/content", "admin", "multipart/form-data", "text/html", 500, b""),
     ("POST", "/wiki/rest/api/content", None, "multipart/form-data", "application/xml", 500, b""),
@@ -11181,41 +11148,13 @@ _MULTIPART_NO_BOUNDARY = [
     ),
     ("POST", "/wiki/rest/api/content", None, "multipart/form-data; boundary=x", None, 403)
     + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
-    (
-        "POST",
-        "/wiki/rest/api/content",
-        None,
-        "multipart/form-data; Boundary=x",
-        None,
-        403,
-    )
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; Boundary=x", None, 403)
     + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
-    (
-        "POST",
-        "/wiki/rest/api/content",
-        None,
-        'multipart/form-data; boundary="x"',
-        None,
-        403,
-    )
+    ("POST", "/wiki/rest/api/content", None, 'multipart/form-data; boundary="x"', None, 403)
     + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
-    (
-        "POST",
-        "/wiki/rest/api/content",
-        None,
-        "multipart/form-data; boundary= x",
-        None,
-        403,
-    )
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; boundary= x", None, 403)
     + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
-    (
-        "POST",
-        "/wiki/rest/api/content",
-        None,
-        "multipart/form-data,boundary=x",
-        None,
-        403,
-    )
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data,boundary=x", None, 403)
     + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
     # a type that is no multipart type
     ("POST", "/wiki/rest/api/content", None, "multipart", None, 403)
@@ -11224,7 +11163,6 @@ _MULTIPART_NO_BOUNDARY = [
     + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
     # Jersey's path, and a `GET` or a `DELETE`, draw no 500
     ("POST", "/wiki/rest/api/search", None, "multipart/form-data", None, 405, b""),
-    # a `GET` or a `DELETE` under the same header answers no 500
     ("GET", "/wiki/rest/api/space", None, "multipart/form-data", None, 403)
     + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
     (

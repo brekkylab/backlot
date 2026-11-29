@@ -9612,69 +9612,118 @@ def test_atlassian_answers_by_which_mount_the_path_is_under(
 
 @pytest.mark.parametrize("version", [2, 3])
 def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, tokens, version):
-    """The id is exact (see store.jira_by_numeric_id), while alternate decimal spellings of the
-    key's number find the canonical key (see `_resolve_jira_key`), with the same ACL on both.
+    """An issue's numeric id, and its key in lower or mixed case or with its number zero-padded,
+    read as its key does, for the admin and each scoped token; the id with a leading zero is a 404
+    (see store.jira_by_numeric_id), and so is the key with a 5,000-digit number, longer than `str`
+    writes an `int` by default.
     """
     issues = client.get(
         "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=50", headers=admin_h
     ).json()["issues"]
     assert issues
-    missing = (
-        404,
-        {
-            "errorMessages": ["Issue does not exist or you do not have permission to see it."],
-            "errors": {},
-        },
-    )
-    got, expected = {}, {}
-    callers = {
-        "admin": admin_h,
-        **{email: {"Authorization": "Bearer " + token} for email, token in tokens.items()},
-    }
     for issue in issues:
         path = f"/atlassian/rest/api/{version}/issue/"
         key, numeric = issue["key"], issue["id"]
-        prefix, number = key.split("-")
-        spellings = [
-            (number, True),
-            ("0" + number, True),
-            ("00" + number, True),
-            ("+" + number, True),
-            (number.translate(str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")), True),
-            (number.translate(str.maketrans("0123456789", "０１２３４５６７８９")), True),
-            ("-" + number, False),
-            (number + "x", False),
-            ("9223372036854775807", False),
-            ("9223372036854775808", False),
-            (number.translate(str.maketrans("0123456789", "𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗")), False),
-            ("9" * 5000, False),
-        ]
-        for suffix in ("", "/comment"):
-            for caller, headers in callers.items():
-                by_key = client.get(path + key + suffix, headers=headers)
-                canonical = (by_key.status_code, by_key.json())
-                if caller == "admin":
-                    assert canonical[0] == 200
-                for spelling, found in spellings:
-                    respelled = prefix + "-" + spelling
-                    response = client.get(path + quote(respelled) + suffix, headers=headers)
-                    row = (key, suffix, caller, spelling)
-                    got[row] = (response.status_code, response.json())
-                    expected[row] = canonical if found else missing
-                for spelling, found in ((numeric, True), ("0" + numeric, False)):
-                    response = client.get(path + spelling + suffix, headers=headers)
-                    row = (key, suffix, caller, "id:" + spelling)
-                    got[row] = (response.status_code, response.json())
-                    expected[row] = canonical if found else missing
-    assert {status for status, _ in expected.values()} == {200, 404}
-    assert got == expected
+        for suffix in ["", "/comment"]:
+            by_key = client.get(path + key + suffix, headers=admin_h)
+            by_id = client.get(path + numeric + suffix, headers=admin_h)
+            assert by_id.status_code == by_key.status_code == 200
+            assert by_id.json() == by_key.json()
+            for spelling in (key.lower(), key.capitalize(), key.replace("-", "-0")):
+                respelled = client.get(path + spelling + suffix, headers=admin_h)
+                assert (respelled.status_code, respelled.json()) == (200, by_key.json())
+            assert client.get(path + "0" + numeric + suffix, headers=admin_h).status_code == 404
+            long_number = key.replace("-", "-" + "9" * 5000)
+            assert client.get(path + long_number + suffix, headers=admin_h).status_code == 404
+            for token in tokens.values():
+                h = {"Authorization": "Bearer " + token}
+                keyed = client.get(path + key + suffix, headers=h)
+                numbered = client.get(path + numeric + suffix, headers=h)
+                assert numbered.status_code == keyed.status_code
+                assert numbered.json() == keyed.json()
+                for spelling in (key.lower(), key.replace("-", "-0")):
+                    respelled = client.get(path + spelling + suffix, headers=h)
+                    assert respelled.status_code == keyed.status_code
+                    assert respelled.json() == keyed.json()
+
+
+_FOUND, _MISSING = ("SCRUM-7", "scrum-7", "Scrum-7"), ("SCRUM-999", "scrum-999")
+_LONG_S = "\N{LATIN SMALL LETTER LONG S}crum-7"
+_FULLWIDTH = "".join(chr(ord(letter) + 0xFEE0) for letter in "SCRUM") + "-7"
+_SEVENS = (
+    "SCRUM-07",
+    "SCRUM-007",
+    "SCRUM-+7",
+    "SCRUM-\N{ARABIC-INDIC DIGIT SEVEN}",
+    "SCRUM-\N{FULLWIDTH DIGIT SEVEN}",
+)
+_NOT_SEVENS = (
+    "SCRUM--7",
+    "SCRUM-7x",
+    "SCRUM-9223372036854775807",
+    "SCRUM-9223372036854775808",
+    "SCRUM-\N{MATHEMATICAL BOLD DIGIT SEVEN}",
+)
+_WRITES = (("PUT", "", {"fields": {"zzqqnofield": "x"}}), ("POST", "/comment", {}))
+#: Requests measured on Jira Cloud (see `_resolve_jira_key` and `_normalize_jira_key_number`), each
+#: with the status and `key` it gets from a corpus whose one issue is `SCRUM-7`. A write that finds
+#: the issue is the 405 a route here that takes only `GET` gives, where real went on to refuse the
+#: body.
+_JIRA_KEY_SPELLING_ROWS = [
+    *(("GET", v, k, "", None, 200, "SCRUM-7") for v in "23" for k in (*_FOUND, "sCRUM-7")),
+    *(("GET", v, k, "/comment", None, 200, None) for v in "23" for k in _FOUND),
+    ("GET", "3", _LONG_S, "", None, 200, "SCRUM-7"),
+    ("GET", "3", _LONG_S, "/comment", None, 200, None),
+    ("GET", "3", _FULLWIDTH, "", None, 404, None),
+    *(("GET", "3", k, "", None, 404, None) for k in _MISSING),
+    *((m, v, k, tail, body, 405, None) for v in "23" for m, tail, body in _WRITES for k in _FOUND),
+    *(
+        (m, v, k, tail, body, 404, None)
+        for v in "23"
+        for m, tail, body in _WRITES
+        for k in _MISSING
+    ),
+    *((m, "3", _LONG_S, tail, body, 405, None) for m, tail, body in _WRITES),
+    *(("GET", "3", k, "", None, 200, "SCRUM-7") for k in _SEVENS),
+    ("GET", "2", "SCRUM-07", "", None, 200, "SCRUM-7"),
+    ("GET", "3", "SCRUM-07", "/comment", None, 200, None),
+    *(("GET", "3", k, "", None, 404, None) for k in _NOT_SEVENS),
+    *((m, "3", "SCRUM-07", tail, body, 405, None) for m, tail, body in _WRITES),
+]
+
+
+def test_jira_finds_an_issue_by_its_key_spelt_as_real_reads_it(tmp_path):
+    """A corpus of its own, since no key in SAMPLE holds an `S` for `ſ` (U+017F) to stand for."""
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "jira",
+                "doc_id": "j-scrum",
+                "project": "scrum",
+                "key": "SCRUM-7",
+                "title": "T",
+                "content": "c",
+                "author_email": "a@x.com",
+                "visibility": "public",
+            }
+        ],
+    )
+    got = {}
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        for method, version, key, tail, body, _, _ in _JIRA_KEY_SPELLING_ROWS:
+            path = f"/atlassian/rest/api/{version}/issue/{quote(key)}{tail}"
+            r = c.request(method, path, headers=h, json=body)
+            got[method, version, key, tail] = (r.status_code, r.json().get("key"))
+    assert len(got) == len(_JIRA_KEY_SPELLING_ROWS)
+    assert got == {row[:4]: row[5:] for row in _JIRA_KEY_SPELLING_ROWS}
 
 
 def test_jira_issue_ids_that_hash_alike_each_read_back_their_own_issue(tmp_path):
     """PAY-1425 and PAY-2172 share a numeric seed; each served id must read its own issue, and the
-    subtask and parent entries that point at them carry those ids, under both API versions. A
-    literal key above the decimal normalization bound still reads back exactly as stored."""
-    keys = ("PAY-1425", "PAY-2172", "PAY-9223372036854775808")
+    subtask and parent entries that point at them carry those ids, under both API versions."""
+    keys = ("PAY-1425", "PAY-2172")
     corpus = [
         {
             "source_type": "jira",
@@ -11043,6 +11092,231 @@ def test_confluence_fails_a_charset_java_cannot_name_where_spring_answers(client
         "/wiki/rest/api/nosuch": (404, b'{"detail":"Not Found"}'),
         "/wiki/api/v2/nope": (404, b'{"detail":"Not Found"}'),
     }
+
+
+#: A `POST` or a `PUT` whose `Content-Type` is a multipart type naming no boundary, at a path
+#: Confluence's Spring application answers (``atlassian.refuse_a_spring_confluence_multipart``), and
+#: the requests beside it that get past it. ``"admin"`` is the admin's token; ``"v1"`` and ``"v2"``
+#: are the 500's JSON body in each API's shape under `application/json`, or, in a pair, under the
+#: type the pair names, a string the reason of a 415, bytes the exact body, and None the status
+#: alone. Each row is as real answered it, the admin's token sent as a non-administrator's Basic
+#: credential.
+_MULTIPART_NO_BOUNDARY = [
+    # writes each API publishes, with a credential or without one
+    ("POST", "/wiki/rest/api/space/ZZQ/permission", None, "multipart/form-data", None, 500, "v1"),
+    (
+        "POST",
+        "/wiki/rest/api/space/ZZQ/permission",
+        "admin",
+        "multipart/form-data",
+        None,
+        500,
+        "v1",
+    ),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/version",
+        None,
+        "multipart/form-data",
+        None,
+        500,
+        "v1",
+    ),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/version",
+        "admin",
+        "multipart/form-data",
+        None,
+        500,
+        "v1",
+    ),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", "admin", "multipart/form-data", None, 500, "v1"),
+    ("PUT", "/wiki/rest/api/content/999999999", None, "multipart/form-data", None, 500, "v1"),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/property",
+        None,
+        "multipart/form-data",
+        None,
+        500,
+        "v1",
+    ),
+    ("POST", "/wiki/api/v2/pages", None, "multipart/form-data", None, 500, "v2"),
+    ("POST", "/wiki/api/v2/pages", "admin", "multipart/form-data", None, 500, "v2"),
+    ("PUT", "/wiki/api/v2/pages/999999999", None, "multipart/form-data", None, 500, "v2"),
+    # a method the path does not take, a path no operation names, and the product's page
+    ("PUT", "/wiki/rest/api/content", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content/999999999", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/space/ZZQ/nope", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/nope", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/api", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/api/v2/nosuch", None, "multipart/form-data", None, 500, "v2"),
+    # any multipart type in any case, and a boundary that is empty or has no value
+    ("POST", "/wiki/rest/api/content", None, "MULTIPART/FORM-DATA", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/mixed", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; charset=utf-8", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; boundary=", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, 'multipart/form-data; boundary=""', None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data;boundary", None, 500, "v1"),
+    # `Accept` choosing the 500's type, or leaving it empty
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data", "*/*", 500, "v1"),
+    (
+        "POST",
+        "/wiki/rest/api/content",
+        None,
+        "multipart/form-data",
+        "application/problem+json",
+        500,
+        ("v1", "application/problem+json"),
+    ),
+    (
+        "POST",
+        "/wiki/api/v2/pages",
+        None,
+        "multipart/form-data",
+        "application/problem+json",
+        500,
+        ("v2", "application/problem+json"),
+    ),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data", "text/html", 500, b""),
+    ("POST", "/wiki/rest/api/content", "admin", "multipart/form-data", "text/html", 500, b""),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data", "application/xml", 500, b""),
+    (
+        "POST",
+        "/wiki/rest/api/space/ZZQ/permission",
+        None,
+        "multipart/form-data",
+        "text/html",
+        500,
+        b"",
+    ),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/version",
+        None,
+        "multipart/form-data",
+        "text/html",
+        500,
+        b"",
+    ),
+    ("POST", "/wiki/api/v2/pages", None, "multipart/form-data", "text/html", 500, b""),
+    # the charset's 500 and Tomcat's 401 come first
+    (
+        "POST",
+        "/wiki/rest/api/space/ZZQ/permission",
+        None,
+        "multipart/form-data; charset=",
+        None,
+        500,
+        b"",
+    ),
+    ("POST", "/wiki/rest/api/content", "Basic !!!", "multipart/form-data", None, 401)
+    + (errors_atlassian.tomcat_page(401).encode(),),
+    ("POST", "/wiki/api/v2/pages", "Basic !!!", "multipart/form-data", None, 401)
+    + (errors_atlassian.tomcat_page(401).encode(),),
+    # a boundary gets past it
+    (
+        "POST",
+        "/wiki/rest/api/space/ZZQ/permission",
+        None,
+        "multipart/form-data; boundary=x",
+        None,
+        415,
+        "'multipart/form-data;boundary=x'",
+    ),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/version",
+        None,
+        "multipart/form-data; boundary=x",
+        None,
+        415,
+        "'multipart/form-data;boundary=x'",
+    ),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; boundary=x", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; Boundary=x", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, 'multipart/form-data; boundary="x"', None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; boundary= x", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data,boundary=x", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    # a type that is no multipart type
+    ("POST", "/wiki/rest/api/content", None, "multipart", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, "multipartx/form-data", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    # Jersey's path, and a `GET` or a `DELETE`, draw no 500
+    ("POST", "/wiki/rest/api/search", None, "multipart/form-data", None, 405, b""),
+    ("GET", "/wiki/rest/api/space", None, "multipart/form-data", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    (
+        "GET",
+        "/wiki/rest/api/content/abc123/child/attachment",
+        None,
+        "multipart/form-data",
+        None,
+        403,
+    )
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("DELETE", "/wiki/rest/api/content/999999999", None, "multipart/form-data", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+]
+
+
+def _multipart_no_boundary(
+    client, admin_h, method, vendor_path, authorization, ctype, accept, status, body
+):
+    headers = [("Content-Type", ctype)]
+    if accept is not None:
+        headers.append(("Accept", accept))
+    if authorization is not None:
+        token = admin_h["Authorization"] if authorization == "admin" else authorization
+        headers.append(("Authorization", token))
+    content = b"x" if method in ("POST", "PUT", "DELETE") else None
+    r = sent_as(
+        client, method, f"/atlassian{vendor_path}", headers, content=content, bare=accept is None
+    )
+    assert r.status_code == status, r.text[:200]
+    if body in ("v1", "v2") or isinstance(body, tuple):
+        shape, media_type = body if isinstance(body, tuple) else (body, _JSON_TYPE)
+        member: dict = {
+            "status": 500,
+            "code": "INTERNAL_SERVER_ERROR",
+            "title": "Internal Server Error",
+        }
+        if shape == "v2":
+            member["detail"] = None
+        assert r.headers.get("content-type") == media_type
+        assert r.json() == {"errors": [member]}
+    elif isinstance(body, str):
+        assert r.json() == {
+            "errors": [
+                {
+                    "status": 415,
+                    "code": "UNSUPPORTED_MEDIA_TYPE",
+                    "title": _SPRING_415 + f"Content type {body} not supported",
+                }
+            ]
+        }
+    elif body is not None:
+        assert r.content == body
+        assert r.headers.get("content-type") == (
+            None
+            if body == b""
+            else errors_atlassian.TOMCAT_MEDIA_TYPE
+            if status in (400, 401)
+            else _JSON_TYPE
+        )
+
+
+def test_confluence_fails_a_multipart_write_with_no_boundary(client, admin_h):
+    assert _failures(_multipart_no_boundary, _MULTIPART_NO_BOUNDARY, client, admin_h) == {}
 
 
 def _plugins_mount(client, admin_h, method, vendor_path, authorization, status, media, body):

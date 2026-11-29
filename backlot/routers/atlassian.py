@@ -388,13 +388,15 @@ def _jira_container_for_key(conn, token: str, request: Request | None = None) ->
 
 
 def _normalize_jira_key_number(key: str) -> str:
-    """Spell the number canonically without resolving the project prefix.
+    """``key`` with its number, what follows the first `-`, written in plain decimal where it is
+    an optional `+` and then digits :func:`_java_digit` reads, within a Java `long`; any other
+    ``key`` comes back as sent.
 
-    Measured on Jira Cloud 2026-11-28: `/rest/api/3/issue/SCRUM-7` also reads by `SCRUM-07`,
-    `SCRUM-007`, `SCRUM-+7`, `SCRUM-٧` and `SCRUM-７`, returning `SCRUM-7`; `/rest/api/2/issue/{key}`
-    and `/rest/api/3/issue/{key}/comment` also find `SCRUM-07`. Negative, nondecimal, astral-digit
-    and oversized numbers found no issue. Read BMP decimal digits with a bounded accumulator;
-    leave an unparsed spelling unchanged so literal corpus keys keep their exact lookup.
+    Measured on Jira Cloud 2026-11-28 over an issue keyed `SCRUM-7`: `/rest/api/3/issue/{key}`
+    found it by `SCRUM-07`, `SCRUM-007`, `SCRUM-+7`, `SCRUM-٧` and `SCRUM-７`, its `key` `SCRUM-7`,
+    as `/rest/api/2/issue/{key}` and `/rest/api/3/issue/{key}/comment` did by `SCRUM-07`, and
+    answered the issue's 404 to `SCRUM--7`, `SCRUM-7x`, `SCRUM-9223372036854775807`,
+    `SCRUM-9223372036854775808` and `SCRUM-𝟕` (U+1D7D5).
     """
     prefix, separator, number = key.partition("-")
     digits = number[1:] if number.startswith("+") else number
@@ -415,14 +417,21 @@ def _resolve_jira_key(request: Request, conn, key: str, ids):
     """One issue by its served key or its numeric id, ACL-scoped (see store.jira_by_key and
     store.jira_by_numeric_id).
 
-    The key is matched whole, as it is stored. Resolving it in parts instead — split the key, map
-    the prefix to a project through `_jira_container_for_key`, look the suffix up scoped to it —
-    lets that function's three-way tolerance into the ISSUE-KEY namespace. The tolerance is a
-    deliberate and correct affordance for the JQL project TOKEN, where real Jira pickers accept a
-    key OR a name, but here it makes `payments-7` resolve to `PAY-7`'s issue and issue-key lookup
-    case-insensitive. Matching the stored key directly has no seam for either to enter."""
+    The key is matched whole, upper-cased by `str.upper` after `_normalize_jira_key_number` has
+    rewritten its number, since stored keys are upper case (the jira schema's pattern). Measured on
+    Jira Cloud 2026-11-28 over an issue keyed `SCRUM-7`: under `/rest/api/2` and `/rest/api/3` the
+    issue's `GET` and `PUT` and its comments' `GET` and `POST` found it by `scrum-7` and `Scrum-7`
+    as by `SCRUM-7`, and its `GET` by `sCRUM-7`, the issue's `key` upper case; under `/rest/api/3`
+    the same four found it by `ſcrum-7`, whose `ſ` (U+017F) `str.upper` turns into `S`, and its
+    `GET` was the 404 for `ＳＣＲＵＭ-7`, in fullwidth letters, which `str.upper` keeps. The other
+    letters `str.upper` turns into ASCII ones, `ß`, `ı` and the ligatures U+FB00 to U+FB06,
+    upper-case to no spelling of `SCRUM-7`, and are not measured.
+
+    It is not resolved in parts: splitting the key and mapping the prefix to a project through
+    `_jira_container_for_key` would also take a project NAME there, making `payments-7` resolve to
+    `PAY-7`'s issue."""
     key = _normalize_jira_key_number(key)
-    row = store.jira_by_key(conn, key, visible_ids=ids)
+    row = store.jira_by_key(conn, key.upper(), visible_ids=ids)
     if row is None and key.isascii() and key.isdigit():
         return store.jira_by_numeric_id(conn, key, visible_ids=ids)
     return row
@@ -6801,21 +6810,7 @@ def refuse_a_spring_confluence_charset(request: Request) -> Response | None:
     `OPTIONS` and `DELETE` at `space`, `POST space/{key}/permission` and `GET space/{key}/nope`
     answered the 401.
     """
-    vendor_path = _vendor_path(request.scope["path"])
-    # with its trailing slash, which the routed path has lost: `/wiki/rest/api/` is Jersey's 404
-    # where `/wiki/rest/api` is the page
-    sent = _vendor_path(_echoed_path(request))
-    if not (sent.startswith("/wiki/rest/") or sent.startswith("/wiki/api/v2/")):
-        return None
-    if _is(_CONFLUENCE_JAXRS, None, vendor_path) or _is(_CONFLUENCE_JAXRS_GETS, None, vendor_path):
-        return None
-    spring = (
-        sent.startswith("/wiki/api/v2/")
-        or _is(_CONFLUENCE_PUBLISHED, None, vendor_path)
-        or _is(_CONFLUENCE_OUTSIDE_THE_DOCUMENT, None, vendor_path)
-        or _confluence_serves_html(sent)
-    )
-    if not spring or auth.basic_credential_kind(request) == auth.BASIC_UNPARSEABLE:
+    if not _spring_answers_confluence(request):
         return None
     refused = errors_atlassian.refuse_a_confluence_charset(request.headers)
     if refused is None:
@@ -6823,6 +6818,59 @@ def refuse_a_spring_confluence_charset(request: Request) -> Response | None:
     # the vendor's answer to a wrong request, which the telemetry classes by this mark
     request.state.answered_5xx = True
     return Response(refused.body, status_code=refused.status_code)
+
+
+def refuse_a_spring_confluence_multipart(request: Request) -> Response | None:
+    """The 500 Confluence answers a `POST` or a `PUT` whose multipart `Content-Type` names no
+    boundary (``errors.atlassian.refuse_a_multipart_write_with_no_boundary``) wherever its Spring
+    application answers the path (:func:`_spring_answers_confluence`), in the v2 API's shape below
+    `/wiki/api/v2/`, or None.
+
+    Measured on Confluence Cloud on 2026-11-28 with `multipart/form-data` and the body `x`, with a
+    credential and with none: a `POST` at `space`, `content`, `space/{key}/permission` and
+    `/wiki/rest/api` and at `label`, `restriction`, `property`, `version` and `child/attachment`
+    below `content/{id}`, a `PUT` at `space/{key}`, `content`, `content/{id}` and
+    `content/{id}/property/x`, and below `/wiki/api/v2/` a `POST` at `pages`, `spaces`, `blogposts`,
+    `footer-comments` and `nosuch` and a `PUT` at `pages/{id}` answered the 500, and with no
+    credential so did a `POST` at `content/{id}`, `space/{key}/nope` and `/wiki/rest/nope`. A `POST`
+    at `contentbody/convert/storage` answered Jersey's empty 415, at `search` its empty 405, and at
+    `/wiki/rest/api/` and `/wiki/rest/api/nosuch` its 404. A `GET` at `pages` below `/wiki/api/v2/`
+    and a `DELETE` at `content/{id}`, with a credential and with none, and with none a `HEAD` and an
+    `OPTIONS` at `content`, an `OPTIONS` at `pages` and a `DELETE` at `pages/{id}` below
+    `/wiki/api/v2/`, answered no 500. `multipart/form-data; charset=` was the charset's empty 500
+    (:func:`refuse_a_spring_confluence_charset`), and a `Basic !!!` beside the type Tomcat's 401.
+    """
+    if request.method not in ("POST", "PUT") or not _spring_answers_confluence(request):
+        return None
+    refused = errors_atlassian.refuse_a_multipart_write_with_no_boundary(
+        request.headers, v2=_vendor_path(_echoed_path(request)).startswith("/wiki/api/v2/")
+    )
+    if refused is None:
+        return None
+    # the vendor's answer to a wrong request, which the telemetry classes by this mark
+    request.state.answered_5xx = True
+    return Response(refused.body, status_code=refused.status_code, headers=refused.headers)
+
+
+def _spring_answers_confluence(request: Request) -> bool:
+    """Whether Confluence's Spring application answers ``request``'s path, which
+    :func:`refuse_a_spring_confluence_charset` names and measures, under a Basic value Tomcat can
+    read or none."""
+    vendor_path = _vendor_path(request.scope["path"])
+    # with its trailing slash, which the routed path has lost: `/wiki/rest/api/` is Jersey's 404
+    # where `/wiki/rest/api` is the page
+    sent = _vendor_path(_echoed_path(request))
+    if not (sent.startswith("/wiki/rest/") or sent.startswith("/wiki/api/v2/")):
+        return False
+    if _is(_CONFLUENCE_JAXRS, None, vendor_path) or _is(_CONFLUENCE_JAXRS_GETS, None, vendor_path):
+        return False
+    spring = (
+        sent.startswith("/wiki/api/v2/")
+        or _is(_CONFLUENCE_PUBLISHED, None, vendor_path)
+        or _is(_CONFLUENCE_OUTSIDE_THE_DOCUMENT, None, vendor_path)
+        or _confluence_serves_html(sent)
+    )
+    return spring and auth.basic_credential_kind(request) != auth.BASIC_UNPARSEABLE
 
 
 async def _published_answer(request: Request, vendor_path: str) -> Response | None:

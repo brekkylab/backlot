@@ -1574,9 +1574,9 @@ def test_jira_serves_one_key_column(tmp_path, monkeypatch):
 
     Storing only the numeric suffix meant the key had to be taken apart to look one up and put back
     together to serve it, and that round trip is what let `_jira_container_for_key`'s three-way
-    tolerance — correct for the JQL project TOKEN — leak into the ISSUE-KEY namespace twice, once as
-    `payments-7` resolving and once as case-insensitivity. Storing the key whole makes the lookup
-    `WHERE key = ?` and removes the round trip that caused both.
+    tolerance — correct for the JQL project TOKEN — leak into the ISSUE-KEY namespace, as
+    `payments-7` resolving. Storing the key whole makes the lookup `WHERE key = ?` and removes the
+    round trip that caused it.
 
     The UNIQUE is global, matching real Jira where a key is unique site-wide. That also closes the
     residual where two projects synthesizing the same prefix could serve the same key while a

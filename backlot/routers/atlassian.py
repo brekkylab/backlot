@@ -6776,21 +6776,7 @@ def refuse_a_spring_confluence_charset(request: Request) -> Response | None:
     `OPTIONS` and `DELETE` at `space`, `POST space/{key}/permission` and `GET space/{key}/nope`
     answered the 401.
     """
-    vendor_path = _vendor_path(request.scope["path"])
-    # with its trailing slash, which the routed path has lost: `/wiki/rest/api/` is Jersey's 404
-    # where `/wiki/rest/api` is the page
-    sent = _vendor_path(_echoed_path(request))
-    if not (sent.startswith("/wiki/rest/") or sent.startswith("/wiki/api/v2/")):
-        return None
-    if _is(_CONFLUENCE_JAXRS, None, vendor_path) or _is(_CONFLUENCE_JAXRS_GETS, None, vendor_path):
-        return None
-    spring = (
-        sent.startswith("/wiki/api/v2/")
-        or _is(_CONFLUENCE_PUBLISHED, None, vendor_path)
-        or _is(_CONFLUENCE_OUTSIDE_THE_DOCUMENT, None, vendor_path)
-        or _confluence_serves_html(sent)
-    )
-    if not spring or auth.basic_credential_kind(request) == auth.BASIC_UNPARSEABLE:
+    if not _spring_answers_confluence(request):
         return None
     refused = errors_atlassian.refuse_a_confluence_charset(request.headers)
     if refused is None:
@@ -6798,6 +6784,59 @@ def refuse_a_spring_confluence_charset(request: Request) -> Response | None:
     # the vendor's answer to a wrong request, which the telemetry classes by this mark
     request.state.answered_5xx = True
     return Response(refused.body, status_code=refused.status_code)
+
+
+def refuse_a_spring_confluence_multipart(request: Request) -> Response | None:
+    """The 500 Confluence answers a `POST` or a `PUT` whose multipart `Content-Type` names no
+    boundary (``errors.atlassian.refuse_a_multipart_write_with_no_boundary``) wherever its Spring
+    application answers the path (:func:`_spring_answers_confluence`), in the v2 API's shape below
+    `/wiki/api/v2/`, or None.
+
+    Measured on Confluence Cloud on 2026-11-28 with `multipart/form-data` and the body `x`, with a
+    credential and with none: a `POST` at `space`, `content`, `space/{key}/permission` and
+    `/wiki/rest/api` and at `label`, `restriction`, `property`, `version` and `child/attachment`
+    below `content/{id}`, a `PUT` at `space/{key}`, `content`, `content/{id}` and
+    `content/{id}/property/x`, and below `/wiki/api/v2/` a `POST` at `pages`, `spaces`, `blogposts`,
+    `footer-comments` and `nosuch` and a `PUT` at `pages/{id}` answered the 500, and with no
+    credential so did a `POST` at `content/{id}`, `space/{key}/nope` and `/wiki/rest/nope`. A `POST`
+    at `contentbody/convert/storage` answered Jersey's empty 415, at `search` its empty 405, and at
+    `/wiki/rest/api/` and `/wiki/rest/api/nosuch` its 404. A `GET` at `pages` below `/wiki/api/v2/`
+    and a `DELETE` at `content/{id}`, with a credential and with none, and with none a `HEAD` and an
+    `OPTIONS` at `content`, an `OPTIONS` at `pages` and a `DELETE` at `pages/{id}` below
+    `/wiki/api/v2/`, answered no 500. `multipart/form-data; charset=` was the charset's empty 500
+    (:func:`refuse_a_spring_confluence_charset`), and a `Basic !!!` beside the type Tomcat's 401.
+    """
+    if request.method not in ("POST", "PUT") or not _spring_answers_confluence(request):
+        return None
+    refused = errors_atlassian.refuse_a_multipart_write_with_no_boundary(
+        request.headers, v2=_vendor_path(_echoed_path(request)).startswith("/wiki/api/v2/")
+    )
+    if refused is None:
+        return None
+    # the vendor's answer to a wrong request, which the telemetry classes by this mark
+    request.state.answered_5xx = True
+    return Response(refused.body, status_code=refused.status_code, headers=refused.headers)
+
+
+def _spring_answers_confluence(request: Request) -> bool:
+    """Whether Confluence's Spring application answers ``request``'s path, which
+    :func:`refuse_a_spring_confluence_charset` names and measures, under a Basic value Tomcat can
+    read or none."""
+    vendor_path = _vendor_path(request.scope["path"])
+    # with its trailing slash, which the routed path has lost: `/wiki/rest/api/` is Jersey's 404
+    # where `/wiki/rest/api` is the page
+    sent = _vendor_path(_echoed_path(request))
+    if not (sent.startswith("/wiki/rest/") or sent.startswith("/wiki/api/v2/")):
+        return False
+    if _is(_CONFLUENCE_JAXRS, None, vendor_path) or _is(_CONFLUENCE_JAXRS_GETS, None, vendor_path):
+        return False
+    spring = (
+        sent.startswith("/wiki/api/v2/")
+        or _is(_CONFLUENCE_PUBLISHED, None, vendor_path)
+        or _is(_CONFLUENCE_OUTSIDE_THE_DOCUMENT, None, vendor_path)
+        or _confluence_serves_html(sent)
+    )
+    return spring and auth.basic_credential_kind(request) != auth.BASIC_UNPARSEABLE
 
 
 async def _published_answer(request: Request, vendor_path: str) -> Response | None:

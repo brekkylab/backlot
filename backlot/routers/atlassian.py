@@ -387,6 +387,30 @@ def _jira_container_for_key(conn, token: str, request: Request | None = None) ->
     return None
 
 
+def _normalize_jira_key_number(key: str) -> str:
+    """Spell the number canonically without resolving the project prefix.
+
+    Measured on Jira Cloud 2026-11-28: `/rest/api/3/issue/SCRUM-7` also reads by `SCRUM-07`,
+    `SCRUM-007`, `SCRUM-+7`, `SCRUM-٧` and `SCRUM-７`, returning `SCRUM-7`; `/rest/api/2/issue/{key}`
+    and `/rest/api/3/issue/{key}/comment` also find `SCRUM-07`. Negative, nondecimal, astral-digit
+    and oversized numbers found no issue. Read BMP decimal digits with a bounded accumulator;
+    leave an unparsed spelling unchanged so literal corpus keys keep their exact lookup.
+    """
+    prefix, separator, number = key.partition("-")
+    digits = number[1:] if number.startswith("+") else number
+    if not separator or not digits:
+        return key
+    value = 0
+    for char in digits:
+        digit = _java_digit(char, 10)
+        if digit is None:
+            return key
+        value = value * 10 + digit
+        if value > 2**63 - 1:
+            return key
+    return f"{prefix}-{value}"
+
+
 def _resolve_jira_key(request: Request, conn, key: str, ids):
     """One issue by its served key or its numeric id, ACL-scoped (see store.jira_by_key and
     store.jira_by_numeric_id).
@@ -397,6 +421,7 @@ def _resolve_jira_key(request: Request, conn, key: str, ids):
     deliberate and correct affordance for the JQL project TOKEN, where real Jira pickers accept a
     key OR a name, but here it makes `payments-7` resolve to `PAY-7`'s issue and issue-key lookup
     case-insensitive. Matching the stored key directly has no seam for either to enter."""
+    key = _normalize_jira_key_number(key)
     row = store.jira_by_key(conn, key, visible_ids=ids)
     if row is None and key.isascii() and key.isdigit():
         return store.jira_by_numeric_id(conn, key, visible_ids=ids)

@@ -9612,34 +9612,69 @@ def test_atlassian_answers_by_which_mount_the_path_is_under(
 
 @pytest.mark.parametrize("version", [2, 3])
 def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, tokens, version):
-    """An issue's numeric id reads as its key does, for the admin and each scoped token, and with a
-    leading zero is a 404 (see store.jira_by_numeric_id).
+    """The id is exact (see store.jira_by_numeric_id), while alternate decimal spellings of the
+    key's number find the canonical key (see `_resolve_jira_key`), with the same ACL on both.
     """
     issues = client.get(
         "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=50", headers=admin_h
     ).json()["issues"]
     assert issues
+    missing = (
+        404,
+        {
+            "errorMessages": ["Issue does not exist or you do not have permission to see it."],
+            "errors": {},
+        },
+    )
+    got, expected = {}, {}
+    callers = {
+        "admin": admin_h,
+        **{email: {"Authorization": "Bearer " + token} for email, token in tokens.items()},
+    }
     for issue in issues:
         path = f"/atlassian/rest/api/{version}/issue/"
         key, numeric = issue["key"], issue["id"]
-        for suffix in ["", "/comment"]:
-            by_key = client.get(path + key + suffix, headers=admin_h)
-            by_id = client.get(path + numeric + suffix, headers=admin_h)
-            assert by_id.status_code == by_key.status_code == 200
-            assert by_id.json() == by_key.json()
-            assert client.get(path + "0" + numeric + suffix, headers=admin_h).status_code == 404
-            for token in tokens.values():
-                h = {"Authorization": "Bearer " + token}
-                keyed = client.get(path + key + suffix, headers=h)
-                numbered = client.get(path + numeric + suffix, headers=h)
-                assert numbered.status_code == keyed.status_code
-                assert numbered.json() == keyed.json()
+        prefix, number = key.split("-")
+        spellings = [
+            (number, True),
+            ("0" + number, True),
+            ("00" + number, True),
+            ("+" + number, True),
+            (number.translate(str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")), True),
+            (number.translate(str.maketrans("0123456789", "０１２３４５６７８９")), True),
+            ("-" + number, False),
+            (number + "x", False),
+            ("9223372036854775807", False),
+            ("9223372036854775808", False),
+            (number.translate(str.maketrans("0123456789", "𝟎𝟏𝟐𝟑𝟒𝟓𝟔𝟕𝟖𝟗")), False),
+            ("9" * 5000, False),
+        ]
+        for suffix in ("", "/comment"):
+            for caller, headers in callers.items():
+                by_key = client.get(path + key + suffix, headers=headers)
+                canonical = (by_key.status_code, by_key.json())
+                if caller == "admin":
+                    assert canonical[0] == 200
+                for spelling, found in spellings:
+                    respelled = prefix + "-" + spelling
+                    response = client.get(path + quote(respelled) + suffix, headers=headers)
+                    row = (key, suffix, caller, spelling)
+                    got[row] = (response.status_code, response.json())
+                    expected[row] = canonical if found else missing
+                for spelling, found in ((numeric, True), ("0" + numeric, False)):
+                    response = client.get(path + spelling + suffix, headers=headers)
+                    row = (key, suffix, caller, "id:" + spelling)
+                    got[row] = (response.status_code, response.json())
+                    expected[row] = canonical if found else missing
+    assert {status for status, _ in expected.values()} == {200, 404}
+    assert got == expected
 
 
 def test_jira_issue_ids_that_hash_alike_each_read_back_their_own_issue(tmp_path):
     """PAY-1425 and PAY-2172 share a numeric seed; each served id must read its own issue, and the
-    subtask and parent entries that point at them carry those ids, under both API versions."""
-    keys = ("PAY-1425", "PAY-2172")
+    subtask and parent entries that point at them carry those ids, under both API versions. A
+    literal key above the decimal normalization bound still reads back exactly as stored."""
+    keys = ("PAY-1425", "PAY-2172", "PAY-9223372036854775808")
     corpus = [
         {
             "source_type": "jira",

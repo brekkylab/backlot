@@ -1505,6 +1505,149 @@ _JIRA_FIELDS = [
     },
 ]
 
+# The other 29 system fields Jira Cloud listed on `/rest/api/3/field` and `/rest/api/2/field` (both
+# 44 system fields, 2026-11-28), each with the `orderable`, `navigable`, `searchable`, `clauseNames`
+# and `schema` it read with. `issuekey` and `thumbnail` read no schema.
+_JIRA_MORE_SYSTEM_FIELDS = [
+    # (id, name, orderable, navigable, searchable, clauseNames, schema)
+    ("aggregateprogress", "Σ Progress", False, True, False, [], {"type": "progress"}),
+    ("aggregatetimeestimate", "Σ Remaining Estimate", False, True, False, [], {"type": "number"}),
+    (
+        "aggregatetimeoriginalestimate",
+        "Σ Original Estimate",
+        False,
+        True,
+        False,
+        [],
+        {"type": "number"},
+    ),
+    ("aggregatetimespent", "Σ Time Spent", False, True, False, [], {"type": "number"}),
+    (
+        "attachment",
+        "Attachment",
+        True,
+        False,
+        True,
+        ["attachments"],
+        {"type": "array", "items": "attachment"},
+    ),
+    (
+        "components",
+        "Components",
+        True,
+        True,
+        True,
+        ["component"],
+        {"type": "array", "items": "component"},
+    ),
+    ("creator", "Creator", False, True, True, ["creator"], {"type": "user"}),
+    ("duedate", "Due date", True, True, True, ["due", "duedate"], {"type": "date"}),
+    ("environment", "Environment", True, True, True, ["environment"], {"type": "string"}),
+    (
+        "fixVersions",
+        "Fix versions",
+        True,
+        True,
+        True,
+        ["fixVersion"],
+        {"type": "array", "items": "version"},
+    ),
+    (
+        "issuekey",
+        "Key",
+        False,
+        True,
+        False,
+        ["id", "issue", "issuekey", "key", "workItem", "workItemKey"],
+        None,
+    ),
+    ("issuerestriction", "Restrict to", True, False, True, [], {"type": "issuerestriction"}),
+    ("lastViewed", "Last Viewed", False, True, False, ["lastViewed"], {"type": "datetime"}),
+    ("progress", "Progress", False, True, False, ["progress"], {"type": "progress"}),
+    ("resolution", "Resolution", True, True, True, ["resolution"], {"type": "resolution"}),
+    (
+        "resolutiondate",
+        "Resolved",
+        False,
+        True,
+        True,
+        ["resolutiondate", "resolved"],
+        {"type": "datetime"},
+    ),
+    ("security", "Security Level", True, True, True, ["level"], {"type": "securitylevel"}),
+    (
+        "statusCategory",
+        "Status category",
+        False,
+        True,
+        True,
+        ["statusCategory"],
+        {"type": "statusCategory"},
+    ),
+    (
+        "statuscategorychangedate",
+        "Status category changed",
+        False,
+        True,
+        True,
+        ["statusCategoryChangedDate"],
+        {"type": "datetime"},
+    ),
+    ("thumbnail", "Images", False, True, False, [], None),
+    (
+        "timeestimate",
+        "Remaining Estimate",
+        False,
+        True,
+        False,
+        ["remainingEstimate", "timeestimate"],
+        {"type": "number"},
+    ),
+    (
+        "timeoriginalestimate",
+        "Original estimate",
+        False,
+        True,
+        False,
+        ["originalEstimate", "timeoriginalestimate"],
+        {"type": "number"},
+    ),
+    ("timespent", "Time Spent", False, True, False, ["timespent"], {"type": "number"}),
+    ("timetracking", "Time tracking", True, False, True, [], {"type": "timetracking"}),
+    (
+        "versions",
+        "Affects versions",
+        True,
+        True,
+        True,
+        ["affectedVersion"],
+        {"type": "array", "items": "version"},
+    ),
+    ("votes", "Votes", False, True, False, ["votes"], {"type": "votes"}),
+    ("watches", "Watchers", False, True, False, ["watchers"], {"type": "watches"}),
+    ("worklog", "Log Work", True, False, True, [], {"type": "array", "items": "worklog"}),
+    ("workratio", "Work Ratio", False, True, True, ["workratio"], {"type": "number"}),
+]
+
+
+def _jira_system_field(field_id, name, orderable, navigable, searchable, clause_names, schema):
+    field = {
+        "id": field_id,
+        "key": field_id,
+        "name": name,
+        "custom": False,
+        "orderable": orderable,
+        "navigable": navigable,
+        "searchable": searchable,
+        "clauseNames": clause_names,
+    }
+    if schema is not None:
+        field["schema"] = {**schema, "system": field_id}
+    return field
+
+
+_JIRA_FIELDS += [_jira_system_field(*row) for row in _JIRA_MORE_SYSTEM_FIELDS]
+
 
 @router.get(
     "/rest/api/2/field", response_model=list[JiraField]

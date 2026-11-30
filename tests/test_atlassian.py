@@ -124,6 +124,40 @@ def test_jira_serves_its_field_metadata_to_an_anonymous_caller(client):
     assert client.get("/atlassian/rest/api/3/field", headers=FAILED_PAIR).status_code == 200
 
 
+@pytest.mark.parametrize("version", [3, 2])
+def test_jira_field_lists_the_44_system_fields_real_lists(client, admin_h, version):
+    """Jira Cloud listed 44 system fields on both `field` routes; the 29 beside
+    `_JIRA_MORE_SYSTEM_FIELDS` with the members real read them with."""
+    r = client.get(f"/atlassian/rest/api/{version}/field", headers=admin_h)
+    assert r.status_code == 200
+    fields = {f["id"]: f for f in r.json() if not f["custom"]}
+    assert len(fields) == 44
+    assert fields["progress"] == {
+        "id": "progress",
+        "key": "progress",
+        "name": "Progress",
+        "custom": False,
+        "orderable": False,
+        "navigable": True,
+        "searchable": False,
+        "clauseNames": ["progress"],
+        "schema": {"type": "progress", "system": "progress"},
+    }
+    assert fields["worklog"]["schema"] == {"type": "array", "items": "worklog", "system": "worklog"}
+    assert (fields["worklog"]["orderable"], fields["worklog"]["navigable"]) == (True, False)
+    assert fields["duedate"]["clauseNames"] == ["due", "duedate"]
+    assert fields["votes"]["name"] == "Votes"
+    assert "schema" not in fields["issuekey"]
+    assert fields["issuekey"]["clauseNames"] == [
+        "id",
+        "issue",
+        "issuekey",
+        "key",
+        "workItem",
+        "workItemKey",
+    ]
+
+
 @pytest.mark.parametrize("host", [None, "jira.example.test"])
 def test_jira_link_types_match_measured_metadata(client, admin_h, host):
     """The default four types and self links measured beside `jira_link_types`, members in real's

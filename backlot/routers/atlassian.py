@@ -1226,6 +1226,11 @@ async def jira_search(request: Request):
 )
 @router.get("/rest/api/3/issue/{key}", response_model=JiraIssue, openapi_extra=_P_EXPAND)
 async def jira_get_issue(key: str, request: Request):
+    # Jira Cloud GET issue validates the flags before looking up the issue, including with
+    # no credential. Both API versions reject a lone empty value and use this priority
+    # regardless of query order (2026-11-29).
+    for name in ("fieldsByKeys", "updateHistory", "failFast"):
+        _bool_param(request, name, empty_as_default=False)
     conn = auth.conn(request)
     row = _require_issue(request, conn, key)
     return _jira_issue(conn, request, row, expand=_str_param(request, "expand", ""))
@@ -4145,19 +4150,22 @@ _JIRA_QUERY_BOOLEANS = {
 }
 
 
-def _bool_param(request: Request, name: str, default: bool | None = None) -> bool | None:
+def _bool_param(
+    request: Request, name: str, default: bool | None = None, *, empty_as_default: bool = True
+) -> bool | None:
     """One query parameter as a boolean, read the way Jira reads `search/jql`'s `fieldsByKeys` and
-    `failFast` (Jira Cloud, 2026-10-12 and 2026-10-13).
+    `failFast` (Jira Cloud, 2026-10-12 and 2026-10-13), and as ``jira_get_issue`` reads its three.
 
     The first value is the one read. What Java's `String.trim` removes comes off it, every character
     up to U+0020 at either end (`%01true` is read), and no character past U+0020 does (`%C2%A0true`
     and `%E2%80%80true` are refused). What is left matches a key of :data:`_JIRA_QUERY_BOOLEANS` in
     any case, compared the way Java's `equalsIgnoreCase` compares, which also reads `ſ` (U+017F) as
-    `s`. A lone empty value is the default. A value the trim empties is refused (`%20`, `%01`), and
-    so is an empty first value of a repeated parameter (`?fieldsByKeys=&fieldsByKeys=yes`).
+    `s`. A lone empty value uses the default on `search/jql` and is refused on `GET issue`.
+    A value the trim empties is refused (`%20`, `%01`), as is an empty first value of a repeated
+    parameter (`?fieldsByKeys=&fieldsByKeys=yes`).
     """
     values = request.query_params.getlist(name)
-    if not values or values == [""]:
+    if not values or (empty_as_default and values == [""]):
         return default
     word = values[0].strip(_JAVA_TRIMMED).lower().replace("\u017f", "s")
     if word not in _JIRA_QUERY_BOOLEANS:

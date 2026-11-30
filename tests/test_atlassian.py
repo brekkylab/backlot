@@ -4340,6 +4340,119 @@ def _page(paged, **params):
     return r, r.json()
 
 
+#: Rows for ``jira_get_issue``'s boolean parameters, each as Jira Cloud answered it: the issue path,
+#: the query, whether the admin's credential goes with it, and the parameter the 400 names with the
+#: value it names as sent, or ``None`` for the value where the parameter repeats and the 400 names
+#: the array. A row without one is served.
+_ISSUE_GET_ROWS = [
+    ("/rest/api/3/issue/PAY-7", "", True, None),
+    # the first value, Java's trim off it, matched in any case
+    ("/rest/api/3/issue/PAY-7", "updateHistory=true", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=yes", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=1", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=0", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=on", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=off", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=TRUE", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=no", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=%20true", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=%01true", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=ye%C5%BF", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=true&updateHistory=abc", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=true", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=1", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=yes", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=on", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=false", True, None),
+    ("/rest/api/3/issue/PAY-7", "failFast=true", True, None),
+    ("/rest/api/2/issue/PAY-7", "updateHistory=true", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=t", True, ("updateHistory", "t")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=%20", True, ("updateHistory", " ")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=%C2%A0true", True, ("updateHistory", "\xa0true")),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=abc", True, ("fieldsByKeys", "abc")),
+    ("/rest/api/3/issue/PAY-7", "failFast=abc", True, ("failFast", "abc")),
+    (
+        "/rest/api/3/issue/PAY-7",
+        "updateHistory=abc&updateHistory=true",
+        True,
+        ("updateHistory", None),
+    ),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=&updateHistory=true", True, ("updateHistory", None)),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=&fieldsByKeys=yes", True, ("fieldsByKeys", None)),
+    # a lone empty value
+    ("/rest/api/3/issue/PAY-7", "updateHistory=", True, ("updateHistory", "")),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=", True, ("fieldsByKeys", "")),
+    ("/rest/api/3/issue/PAY-7", "failFast=", True, ("failFast", "")),
+    # two at once, and one beside another parameter
+    (
+        "/rest/api/3/issue/PAY-7",
+        "updateHistory=abc&fieldsByKeys=abc",
+        True,
+        ("fieldsByKeys", "abc"),
+    ),
+    (
+        "/rest/api/3/issue/PAY-7",
+        "fieldsByKeys=abc&updateHistory=abc",
+        True,
+        ("fieldsByKeys", "abc"),
+    ),
+    ("/rest/api/3/issue/PAY-7", "failFast=abc&updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "failFast=abc&fieldsByKeys=abc", True, ("fieldsByKeys", "abc")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=abc&expand=bogus", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=abc&fields=bogus", True, ("updateHistory", "abc")),
+    # v2 as v3
+    ("/rest/api/2/issue/PAY-7", "updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/2/issue/PAY-7", "fieldsByKeys=abc", True, ("fieldsByKeys", "abc")),
+    ("/rest/api/2/issue/PAY-7", "failFast=abc", True, ("failFast", "abc")),
+    ("/rest/api/2/issue/PAY-7", "updateHistory=", True, ("updateHistory", "")),
+    ("/rest/api/2/issue/PAY-7", "fieldsByKeys=", True, ("fieldsByKeys", "")),
+    (
+        "/rest/api/2/issue/PAY-7",
+        "updateHistory=abc&fieldsByKeys=abc",
+        True,
+        ("fieldsByKeys", "abc"),
+    ),
+    # ahead of the lookup: an issue that does not exist, and no credential
+    ("/rest/api/3/issue/PAY-99999", "updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-99999", "fieldsByKeys=abc", True, ("fieldsByKeys", "abc")),
+    ("/rest/api/3/issue/PAY-99999", "failFast=abc", True, ("failFast", "abc")),
+    ("/rest/api/3/issue/PAY-99999", "updateHistory=", True, ("updateHistory", "")),
+    ("/rest/api/3/issue/PAY-99999", "fieldsByKeys=", True, ("fieldsByKeys", "")),
+    ("/rest/api/2/issue/PAY-99999", "updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=abc", False, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=", False, ("fieldsByKeys", "")),
+    ("/rest/api/3/issue/PAY-99999", "updateHistory=abc", False, ("updateHistory", "abc")),
+    ("/rest/api/2/issue/PAY-99999", "failFast=", False, ("failFast", "")),
+]
+
+
+def _issue_get(client, admin_h, path, query, signed, named):
+    url = f"/atlassian{path}?{query}" if query else f"/atlassian{path}"
+    r = client.get(url, headers=admin_h if signed else {})
+    if named is None:
+        assert r.status_code == 200, r.text
+        assert r.json()["key"] == "PAY-7"
+        return
+    param, shown = named
+    assert r.status_code == 400, r.text
+    assert r.headers["content-type"] == "application/problem+json;charset=UTF-8"
+    body = r.json()
+    detail = body.pop("detail")
+    if shown is None:
+        assert re.fullmatch(
+            rf"Failed to convert '{param}' with value: '\[Ljava\.lang\.String;@[0-9a-f]+'", detail
+        ), detail
+    else:
+        assert detail == f"Failed to convert '{param}' with value: '{shown}'"
+    assert body == {"type": "about:blank", "title": "Bad Request", "status": 400, "instance": path}
+
+
+def test_jira_get_issue_converts_its_boolean_parameters_ahead_of_the_lookup(paged):
+    client, headers = paged
+    assert _failures(_issue_get, _ISSUE_GET_ROWS, client, headers) == {}
+
+
 def _bodies(d):
     return [c["body"]["content"][0]["content"][0]["text"] for c in d["comments"]]
 

@@ -3713,6 +3713,7 @@ async def list_issues(
     labels: str = Query(
         None, description="A list of comma separated label names. Example: `bug,ui,@high`"
     ),
+    creator: str = Query(None, description="The login that opened the issue"),
     page: PageParam = None,
     per_page: PageParam = None,
 ):
@@ -3756,6 +3757,17 @@ async def list_issues(
             for row in all_rows
             if wanted <= {name.lower() for name in store.jcol(row, "labels")}
         ]
+    # Measured on psf/requests, api.github.com, 2026-11-29: `creator` keeps the rows whose opening
+    # login it names, compared without case, and a login that opened none is `[]` with a 200 rather
+    # than a 422. An empty value filters nothing, and of a repeated parameter the last is read, as
+    # `labels` is. The login is the one `_shared_obj` serves under `user.login` for the row, built
+    # by the same `synth.github_login` from the same email, so the filter and the answer cannot
+    # disagree about who opened an issue.
+    if creator:
+        wanted_creator = creator.lower()
+        all_rows = [
+            r for r in all_rows if synth.github_login(r["author_email"]).lower() == wanted_creator
+        ]
     sort, descending = _order(request, _ISSUE_ORDERING)
     all_rows = _ordered(
         all_rows,
@@ -3783,7 +3795,7 @@ async def list_issues(
     return _paged_by_cursor(
         request,
         len(all_rows),
-        _echo(request, state=state, **_sent(request, "sort", "direction", "labels")),
+        _echo(request, state=state, **_sent(request, "sort", "direction", "labels", "creator")),
         body,
         link_page,
         per_page,
@@ -4806,6 +4818,30 @@ async def get_commit(owner: str, repo: str, sha: str, request: Request):
     # own answer.
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         sha = _repo_commit_sha(repo)
+    # `sha` is a representation of the commit, beside the `diff` and `patch` a pull is served as:
+    # the 40-hex sha alone, in the `Accept` spelling sent (measured 2026-11-29 on psf/requests, at
+    # 2022-11-28, for `application/vnd.github.sha`, `…sha+json` and `…v3.sha` on a branch name, a
+    # 7-character prefix and the full sha alike). A `sha` at `q=0` is still the sha, and a `*/*`
+    # weighted above it is the JSON. A diff or a patch named on either side of it is the diff or the
+    # patch, and so is a diff at `q=0` (`diff;q=0, sha` and `sha;q=0, diff;q=0` on 2026-11-30),
+    # which `_accept_types` leaves out; the names here are read from every member. The commit has no
+    # diff to serve (nothing in a corpus states a commit's changes), so where a diff or a patch is
+    # named, alone or beside the sha, the answer is the JSON.
+    named = {
+        m[2] for member in _accept_members(request) if (m := _GITHUB_MEDIA.fullmatch(member[1]))
+    }
+    if (
+        _github_media(request, "sha")
+        and not _wildcard_leads(request)
+        and not named & {"diff", "patch"}
+    ):
+        return Response(
+            content=sha.encode(),
+            headers={
+                "Content-Type": _representation_content_type(request),
+                "ETag": f'"{sha}"',
+            },
+        )
     ab = _api_base(request)
     tree_sha = _repo_tree_sha(repo)
     return {

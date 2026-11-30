@@ -27,6 +27,7 @@ from backlot.routers import atlassian as routers_atlassian
 from tests._helpers import (
     bare_request,
     client_for,
+    corpus_client,
     crawl_confluence,
     crawl_jira,
     db_count,
@@ -1222,6 +1223,79 @@ def test_jira_search_filtered_by_project(client, admin_h):
         "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project is not EMPTY"}
     ).json()
     assert {i["fields"]["summary"] for i in unfiltered["issues"]} == titles
+
+
+def test_jira_search_filters_on_an_assignee_clause(tmp_path):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
+    what each clause was measured to keep is at `_assignee_from_jql`."""
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": doc_id,
+            "project": "pay",
+            "title": title,
+            "content": "c",
+            "author_email": assignee or "ann.lee@x.com",
+            **({"assignee": assignee} if assignee else {}),
+        }
+        for doc_id, title, assignee in (
+            ("j1", "ann's", "ann.lee@x.com"),
+            ("j2", "bo's", "bo.kim@x.com"),
+            ("j3", "nobody's", None),
+        )
+    ]
+    ann = synth.atlassian_account_id("ann.lee@x.com")
+    bo = synth.atlassian_account_id("bo.kim@x.com")
+    rows = [
+        (f"assignee = {ann}", ["ann's"]),
+        (f'assignee = "{ann}"', ["ann's"]),
+        (f"assignee = {ann.upper()}", []),
+        ('assignee = "ANN.LEE@x.com"', ["ann's"]),
+        ('assignee = "Ann Lee"', ["ann's"]),
+        ('assignee = "ann lee"', ["ann's"]),
+        ("assignee = nosuchuser", []),
+        (f"assignee in ({ann}, {bo})", ["ann's", "bo's"]),
+        ('assignee in ("Ann Lee", nosuchuser)', ["ann's"]),
+        (f"assignee != {ann}", ["bo's"]),
+        (f"assignee not in ({ann})", ["bo's"]),
+        ("assignee is EMPTY", ["nobody's"]),
+        ("assignee is not EMPTY", ["ann's", "bo's"]),
+        ("assignee = EMPTY", ["nobody's"]),
+        ("assignee = null", ["nobody's"]),
+        ("assignee in (EMPTY)", ["nobody's"]),
+        ('assignee = "EMPTY"', []),
+        ("assignee in (currentUser())", ["bo's"]),
+        ("assignee in (EMPTY, currentUser())", ["bo's", "nobody's"]),
+        ("(assignee is EMPTY OR assignee is not EMPTY)", ["ann's", "bo's", "nobody's"]),
+        (f"assignee = {ann} AND summary ~ ann", ["ann's"]),
+        ("assignee = currentUser()", ["bo's"]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        tokens = {u["email"]: u["token"] for u in written["users"]}
+
+        def titles(clause, token, **params):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"jql": f"project = pay AND {clause}", "maxResults": 50, **params},
+            )
+            assert r.status_code == 200, r.text
+            return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
+
+        admin = written["admin_token"]
+        answers = {
+            clause: titles(clause, tokens["bo.kim@x.com"] if "currentUser" in clause else admin)[0]
+            for clause, _ in rows
+        }
+        assert answers == {clause: want for clause, want in rows}
+
+        # the page is cut from what the clause keeps, so `isLast` and `nextPageToken` agree with it
+        first, page = titles("assignee is not EMPTY", admin, maxResults=1)
+        assert len(first) == 1 and page["isLast"] is False and page["nextPageToken"]
+        token = page["nextPageToken"]
+        second, page = titles("assignee is not EMPTY", admin, maxResults=1, nextPageToken=token)
+        assert sorted(first + second) == ["ann's", "bo's"] and page["isLast"] is True
 
 
 def _service(status, exception, message):
@@ -4338,6 +4412,119 @@ def _page(paged, **params):
     client, h = paged
     r = client.get("/atlassian/rest/api/3/issue/PAY-7/comment", headers=h, params=params)
     return r, r.json()
+
+
+#: Rows for ``jira_get_issue``'s boolean parameters, each as Jira Cloud answered it: the issue path,
+#: the query, whether the admin's credential goes with it, and the parameter the 400 names with the
+#: value it names as sent, or ``None`` for the value where the parameter repeats and the 400 names
+#: the array. A row without one is served.
+_ISSUE_GET_ROWS = [
+    ("/rest/api/3/issue/PAY-7", "", True, None),
+    # the first value, Java's trim off it, matched in any case
+    ("/rest/api/3/issue/PAY-7", "updateHistory=true", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=yes", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=1", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=0", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=on", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=off", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=TRUE", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=no", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=%20true", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=%01true", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=ye%C5%BF", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=true&updateHistory=abc", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=true", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=1", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=yes", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=on", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=false", True, None),
+    ("/rest/api/3/issue/PAY-7", "failFast=true", True, None),
+    ("/rest/api/2/issue/PAY-7", "updateHistory=true", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=t", True, ("updateHistory", "t")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=%20", True, ("updateHistory", " ")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=%C2%A0true", True, ("updateHistory", "\xa0true")),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=abc", True, ("fieldsByKeys", "abc")),
+    ("/rest/api/3/issue/PAY-7", "failFast=abc", True, ("failFast", "abc")),
+    (
+        "/rest/api/3/issue/PAY-7",
+        "updateHistory=abc&updateHistory=true",
+        True,
+        ("updateHistory", None),
+    ),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=&updateHistory=true", True, ("updateHistory", None)),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=&fieldsByKeys=yes", True, ("fieldsByKeys", None)),
+    # a lone empty value
+    ("/rest/api/3/issue/PAY-7", "updateHistory=", True, ("updateHistory", "")),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=", True, ("fieldsByKeys", "")),
+    ("/rest/api/3/issue/PAY-7", "failFast=", True, ("failFast", "")),
+    # two at once, and one beside another parameter
+    (
+        "/rest/api/3/issue/PAY-7",
+        "updateHistory=abc&fieldsByKeys=abc",
+        True,
+        ("fieldsByKeys", "abc"),
+    ),
+    (
+        "/rest/api/3/issue/PAY-7",
+        "fieldsByKeys=abc&updateHistory=abc",
+        True,
+        ("fieldsByKeys", "abc"),
+    ),
+    ("/rest/api/3/issue/PAY-7", "failFast=abc&updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "failFast=abc&fieldsByKeys=abc", True, ("fieldsByKeys", "abc")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=abc&expand=bogus", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=abc&fields=bogus", True, ("updateHistory", "abc")),
+    # v2 as v3
+    ("/rest/api/2/issue/PAY-7", "updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/2/issue/PAY-7", "fieldsByKeys=abc", True, ("fieldsByKeys", "abc")),
+    ("/rest/api/2/issue/PAY-7", "failFast=abc", True, ("failFast", "abc")),
+    ("/rest/api/2/issue/PAY-7", "updateHistory=", True, ("updateHistory", "")),
+    ("/rest/api/2/issue/PAY-7", "fieldsByKeys=", True, ("fieldsByKeys", "")),
+    (
+        "/rest/api/2/issue/PAY-7",
+        "updateHistory=abc&fieldsByKeys=abc",
+        True,
+        ("fieldsByKeys", "abc"),
+    ),
+    # ahead of the lookup: an issue that does not exist, and no credential
+    ("/rest/api/3/issue/PAY-99999", "updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-99999", "fieldsByKeys=abc", True, ("fieldsByKeys", "abc")),
+    ("/rest/api/3/issue/PAY-99999", "failFast=abc", True, ("failFast", "abc")),
+    ("/rest/api/3/issue/PAY-99999", "updateHistory=", True, ("updateHistory", "")),
+    ("/rest/api/3/issue/PAY-99999", "fieldsByKeys=", True, ("fieldsByKeys", "")),
+    ("/rest/api/2/issue/PAY-99999", "updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=abc", False, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=", False, ("fieldsByKeys", "")),
+    ("/rest/api/3/issue/PAY-99999", "updateHistory=abc", False, ("updateHistory", "abc")),
+    ("/rest/api/2/issue/PAY-99999", "failFast=", False, ("failFast", "")),
+]
+
+
+def _issue_get(client, admin_h, path, query, signed, named):
+    url = f"/atlassian{path}?{query}" if query else f"/atlassian{path}"
+    r = client.get(url, headers=admin_h if signed else {})
+    if named is None:
+        assert r.status_code == 200, r.text
+        assert r.json()["key"] == "PAY-7"
+        return
+    param, shown = named
+    assert r.status_code == 400, r.text
+    assert r.headers["content-type"] == "application/problem+json;charset=UTF-8"
+    body = r.json()
+    detail = body.pop("detail")
+    if shown is None:
+        assert re.fullmatch(
+            rf"Failed to convert '{param}' with value: '\[Ljava\.lang\.String;@[0-9a-f]+'", detail
+        ), detail
+    else:
+        assert detail == f"Failed to convert '{param}' with value: '{shown}'"
+    assert body == {"type": "about:blank", "title": "Bad Request", "status": 400, "instance": path}
+
+
+def test_jira_get_issue_converts_its_boolean_parameters_ahead_of_the_lookup(paged):
+    client, headers = paged
+    assert _failures(_issue_get, _ISSUE_GET_ROWS, client, headers) == {}
 
 
 def _bodies(d):
@@ -9612,8 +9799,10 @@ def test_atlassian_answers_by_which_mount_the_path_is_under(
 
 @pytest.mark.parametrize("version", [2, 3])
 def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, tokens, version):
-    """An issue's numeric id, and its key in lower or mixed case, read as its key does, for the
-    admin and each scoped token; the id with a leading zero is a 404 (see store.jira_by_numeric_id).
+    """An issue's numeric id, and its key in lower or mixed case or with its number zero-padded,
+    read as its key does, for the admin and each scoped token; the id with a leading zero is a 404
+    (see store.jira_by_numeric_id), and so is the key with a 5,000-digit number, longer than `str`
+    writes an `int` by default.
     """
     issues = client.get(
         "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=50", headers=admin_h
@@ -9627,27 +9816,46 @@ def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, toke
             by_id = client.get(path + numeric + suffix, headers=admin_h)
             assert by_id.status_code == by_key.status_code == 200
             assert by_id.json() == by_key.json()
-            for spelling in (key.lower(), key.capitalize()):
+            for spelling in (key.lower(), key.capitalize(), key.replace("-", "-0")):
                 respelled = client.get(path + spelling + suffix, headers=admin_h)
                 assert (respelled.status_code, respelled.json()) == (200, by_key.json())
             assert client.get(path + "0" + numeric + suffix, headers=admin_h).status_code == 404
+            long_number = key.replace("-", "-" + "9" * 5000)
+            assert client.get(path + long_number + suffix, headers=admin_h).status_code == 404
             for token in tokens.values():
                 h = {"Authorization": "Bearer " + token}
                 keyed = client.get(path + key + suffix, headers=h)
                 numbered = client.get(path + numeric + suffix, headers=h)
                 assert numbered.status_code == keyed.status_code
                 assert numbered.json() == keyed.json()
-                lowered = client.get(path + key.lower() + suffix, headers=h)
-                assert (lowered.status_code, lowered.json()) == (keyed.status_code, keyed.json())
+                for spelling in (key.lower(), key.replace("-", "-0")):
+                    respelled = client.get(path + spelling + suffix, headers=h)
+                    assert respelled.status_code == keyed.status_code
+                    assert respelled.json() == keyed.json()
 
 
 _FOUND, _MISSING = ("SCRUM-7", "scrum-7", "Scrum-7"), ("SCRUM-999", "scrum-999")
 _LONG_S = "\N{LATIN SMALL LETTER LONG S}crum-7"
 _FULLWIDTH = "".join(chr(ord(letter) + 0xFEE0) for letter in "SCRUM") + "-7"
+_SEVENS = (
+    "SCRUM-07",
+    "SCRUM-007",
+    "SCRUM-+7",
+    "SCRUM-\N{ARABIC-INDIC DIGIT SEVEN}",
+    "SCRUM-\N{FULLWIDTH DIGIT SEVEN}",
+)
+_NOT_SEVENS = (
+    "SCRUM--7",
+    "SCRUM-7x",
+    "SCRUM-9223372036854775807",
+    "SCRUM-9223372036854775808",
+    "SCRUM-\N{MATHEMATICAL BOLD DIGIT SEVEN}",
+)
 _WRITES = (("PUT", "", {"fields": {"zzqqnofield": "x"}}), ("POST", "/comment", {}))
-#: Requests measured on Jira Cloud (see `_resolve_jira_key`), each with the status and `key` it gets
-#: from a corpus whose one issue is `SCRUM-7`. A write that finds the issue is the 405 a route here
-#: that takes only `GET` gives, where real went on to refuse the body.
+#: Requests measured on Jira Cloud (see `_resolve_jira_key` and `_normalize_jira_key_number`), each
+#: with the status and `key` it gets from a corpus whose one issue is `SCRUM-7`. A write that finds
+#: the issue is the 405 a route here that takes only `GET` gives, where real went on to refuse the
+#: body.
 _JIRA_KEY_SPELLING_ROWS = [
     *(("GET", v, k, "", None, 200, "SCRUM-7") for v in "23" for k in (*_FOUND, "sCRUM-7")),
     *(("GET", v, k, "/comment", None, 200, None) for v in "23" for k in _FOUND),
@@ -9663,10 +9871,15 @@ _JIRA_KEY_SPELLING_ROWS = [
         for k in _MISSING
     ),
     *((m, "3", _LONG_S, tail, body, 405, None) for m, tail, body in _WRITES),
+    *(("GET", "3", k, "", None, 200, "SCRUM-7") for k in _SEVENS),
+    ("GET", "2", "SCRUM-07", "", None, 200, "SCRUM-7"),
+    ("GET", "3", "SCRUM-07", "/comment", None, 200, None),
+    *(("GET", "3", k, "", None, 404, None) for k in _NOT_SEVENS),
+    *((m, "3", "SCRUM-07", tail, body, 405, None) for m, tail, body in _WRITES),
 ]
 
 
-def test_jira_finds_an_issue_by_its_key_in_any_letter_case(tmp_path):
+def test_jira_finds_an_issue_by_its_key_spelt_as_real_reads_it(tmp_path):
     """A corpus of its own, since no key in SAMPLE holds an `S` for `ſ` (U+017F) to stand for."""
     settings = tiny_corpus(
         tmp_path,
@@ -10701,8 +10914,33 @@ _UNENDED_PART = _FILE_PART.replace(b"Content-Type: text/plain\r\n\r\nhello\r\n",
 
 #: Rows for ``errors.atlassian.refuse_a_multipart_it_cannot_read``, each (method, path,
 #: `Authorization`, `Content-Type`, `Accept`, status, `content-type`) as real answered it with the
-#: body `x`, or with the body an eighth value names; ``"admin"`` is the admin's token.
+#: body `x`, or with the body an eighth value names; a ninth is the reason Spring gives a 415, and
+#: ``"admin"`` is the admin's token.
 _MULTIPART_IT_CANNOT_READ = [
+    # The comma-separated boundary measured in ``errors.atlassian._multipart_boundary``:
+    # the parser finds it, then Spring refuses the media type.
+    *(
+        (method, _UNNAMED_UPLOAD, caller, f"multipart/form-data,boundary={boundary}", "*/*")
+        + (415, "application/json", _FILE_PART)
+        + (
+            f'Invalid mime type "multipart/form-data,boundary={boundary}": '
+            f"Invalid token character ',' in token \"form-data,boundary={boundary}\"",
+        )
+        for method, caller, boundary in (
+            ("PUT", None, "x"),
+            ("POST", None, "x"),
+            ("PUT", "admin", "x"),
+            ("POST", "admin", "x"),
+            ("PUT", None, "y"),
+        )
+    ),
+    # and a comma inside the quotes around a boundary is part of it
+    *(
+        (method, _UNNAMED_UPLOAD, None, 'multipart/form-data; boundary="x,y"', "*/*", status)
+        + ("application/json", body.replace(b"--x", b"--x,y"))
+        for method in ("PUT", "POST")
+        for status, body in ((403, _FILE_PART), (500, _LF_PART))
+    ),
     *(
         (method, path, caller, ctype, None, 500, "application/json")
         for method, path in _ATTACHMENT_WRITES
@@ -10796,6 +11034,7 @@ def _multipart_it_cannot_read(
     status,
     media_type,
     body=b"x",
+    reason=None,
 ):
     headers = [("Content-Type", ctype)]
     if authorization is not None:
@@ -10807,6 +11046,12 @@ def _multipart_it_cannot_read(
     assert (r.status_code, r.headers.get("content-type")) == (status, media_type), r.text[:200]
     if status == 500:
         assert r.content == (_PARSER_500 if media_type else b"")
+    elif reason is not None:
+        assert r.json() == {
+            "errors": [
+                {"status": 415, "code": "UNSUPPORTED_MEDIA_TYPE", "title": _SPRING_415 + reason}
+            ]
+        }
 
 
 def test_confluence_fails_a_multipart_upload_it_cannot_read(client, admin_h):

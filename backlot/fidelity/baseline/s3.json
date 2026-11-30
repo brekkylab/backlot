@@ -3,7 +3,7 @@
   "endpoints": [
     "https://raw.githubusercontent.com/boto/botocore/develop/botocore/data/s3/2006-03-01/service-2.json"
   ],
-  "measured": "2026-10-15",
+  "measured": "2026-11-30",
   "operations": [
     {
       "operation": "AbortMultipartUpload: DELETE /{object}?uploadId",
@@ -172,6 +172,11 @@
     {
       "operation": "GetBucketCors: GET /{bucket}?cors",
       "id": "GetBucketCors",
+      "status": "implemented"
+    },
+    {
+      "operation": "GetBucketDefaultStorageClass: GET /{bucket}?default-storage-class",
+      "id": "GetBucketDefaultStorageClass",
       "status": "implemented"
     },
     {
@@ -419,6 +424,11 @@
     {
       "operation": "PutBucketCors: PUT /{bucket}?cors",
       "id": "PutBucketCors",
+      "status": "refused"
+    },
+    {
+      "operation": "PutBucketDefaultStorageClass: PUT /{bucket}?default-storage-class",
+      "id": "PutBucketDefaultStorageClass",
       "status": "refused"
     },
     {

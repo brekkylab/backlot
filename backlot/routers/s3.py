@@ -184,6 +184,7 @@ _P_BUCKET_GET = [
                 "acl",
                 "analytics",
                 "cors",
+                "default-storage-class",
                 "encryption",
                 "intelligent-tiering",
                 "inventory",
@@ -300,6 +301,7 @@ _BUCKET_SELECTORS = frozenset(
         "acl",
         "analytics",
         "cors",
+        "default-storage-class",
         "encryption",
         "intelligent-tiering",
         "inventory",
@@ -346,6 +348,8 @@ _KEY_REQUIRED_FOR_UPLOAD = "A key must be specified"
 # created, whose answers at a key it has and one it does not were the bucket's own, byte for byte).
 # Here they are what the bucket's path answers them with (``_bucket_configuration``), apart from
 # `?logging` and `?versions`, which real refuses at a key with a 400 of their own.
+# `?default-storage-class` is ignored at a key: on 2026-11-30 a GET and a HEAD of a key with it got
+# the object, beside `acl` or `versioning` that selector's answer, and each write the bare key's.
 _KEY_BUCKET_SELECTORS = frozenset(
     {
         "accelerate",
@@ -396,6 +400,13 @@ _OBJECT_GETS = (_KEY_BUCKET_SELECTORS - _KEY_BUCKET_REFUSALS.keys()) | {
 _ANSWERED = {
     "abac": (f'<AbacStatus xmlns="{NS}"><Status>Disabled</Status></AbacStatus>', None),
     "accelerate": (f'<AccelerateConfiguration xmlns="{NS}"/>', None),
+    # Measured 2026-11-30 on a bucket this account created that day, signed by its owner, and on
+    # `noaa-ghcn-pds`, signed and unsigned, with this answer each time.
+    "default-storage-class": (
+        f'<DefaultStorageClassConfiguration xmlns="{NS}"><DefaultStorageClass>STANDARD'
+        "</DefaultStorageClass></DefaultStorageClassConfiguration>",
+        None,
+    ),
     "encryption": (
         f'<ServerSideEncryptionConfiguration xmlns="{NS}"><Rule>'
         "<BucketKeyEnabled>false</BucketKeyEnabled><ApplyServerSideEncryptionByDefault>"
@@ -2615,6 +2626,8 @@ _BUCKET_WRITE_SELECTORS: dict[str, tuple[str, frozenset[str]]] = {
     "acl": ("ACL", frozenset({"PUT"})),
     "analytics": ("ANALYTICS", frozenset({"DELETE", "PUT"})),
     "cors": ("CORS", frozenset({"DELETE", "PUT"})),
+    # Each write method at the absent name on 2026-11-30, answered by the same rule.
+    "default-storage-class": ("BUCKET_DEFAULT_STORAGE_CLASS", frozenset({"PUT"})),
     "delete": ("MULTI_OBJECT_DELETE", frozenset({"POST"})),
     "encryption": ("ENCRYPTION", frozenset({"DELETE", "PUT"})),
     "intelligent-tiering": ("INTELLIGENT_TIERING", frozenset({"DELETE", "PUT"})),
@@ -2673,14 +2686,14 @@ _UPLOAD_PART = ("PART", frozenset({"PUT"}))
 # bucket is looked up: those whose operations are all on the methods above, which is every selector
 # of a write table outside `_BUCKET_SELECTORS` and `_OBJECT_SELECTORS`, a key's `uploads` and a
 # bucket's `torrent` and `uploadId` apart. Measured 2026-09-29 against `s3.us-east-1.amazonaws.com`:
-# the selectors of both tables but the three `metadata*Table` ones, and `partNumber`,
-# `renameObject`, `select-type` and `session`, 40 in all, each on a GET and a HEAD at a bucket
-# nobody owns and at a key in it, 160 requests. These are the ones a GET answered with a 405, which
-# named the type and carried an `Allow` of the write methods, and a HEAD answered each with the 405
-# and the same `Allow`; the public bucket `noaa-ghcn-pds` and one of its objects answered them the
-# same, and so did a bucket's three `metadata*Table` selectors in a later sweep of every selector at
-# both paths (same date). The `Allow` is not repeated, since this server serves no method at these
-# selectors, which is the line `_head_refusal` draws.
+# the selectors of both tables but `default-storage-class` and the three `metadata*Table` ones, and
+# `partNumber`, `renameObject`, `select-type` and `session`, 40 in all, each on a GET and a HEAD at
+# a bucket nobody owns and at a key in it, 160 requests. These are the ones a GET answered with a
+# 405, which named the type and carried an `Allow` of the write methods, and a HEAD answered each
+# with the 405 and the same `Allow`; the public bucket `noaa-ghcn-pds` and one of its objects
+# answered them the same, and so did a bucket's three `metadata*Table` selectors in a later sweep of
+# every selector at both paths (same date). The `Allow` is not repeated, since this server serves no
+# method at these selectors, which is the line `_head_refusal` draws.
 _BUCKET_READ_REFUSED = {
     selector: resource_type
     for selector, (resource_type, _) in _BUCKET_WRITE_SELECTORS.items()

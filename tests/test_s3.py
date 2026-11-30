@@ -243,6 +243,16 @@ _REFUSAL_ROWS = [
     (f"{_KEY}?restore", "DELETE", 405, "MethodNotAllowed", ">RESTORE</", None),
     (f"{_KEY}?partNumber=1&uploadId=u", "PATCH", 405, "MethodNotAllowed", ">PART</", None),
     ("/s3/?acl", "PATCH", 405, "MethodNotAllowed", "<ResourceType>SERVICE</", "GET"),
+    # `default-storage-class`, a bucket's selector that a key's path ignores (2026-11-30).
+    *[
+        ("/s3/eng-artifacts?default-storage-class", method, 405, "MethodNotAllowed",
+         ">BUCKET_DEFAULT_STORAGE_CLASS</", "GET")
+        for method in ("POST", "DELETE", "PATCH")
+    ],
+    (f"{_KEY}?default-storage-class", "PATCH", 405, "MethodNotAllowed", "<ResourceType>OBJECT</",
+     "GET, HEAD"),
+    (f"{_KEY}?default-storage-class", "POST", 405, "MethodNotAllowed", "<Method>POST</Method>",
+     "GET, HEAD"),
     # A GET naming a selector whose operations are all on another method, before the bucket.
     ("/s3/eng-artifacts?delete", "GET", 405, "MethodNotAllowed", ">MULTI_OBJECT_DELETE</", None),
     ("/s3/eng-artifacts?restore", "GET", 405, "MethodNotAllowed", ">RESTORE</", None),
@@ -445,6 +455,7 @@ _WRITE_ROWS = [
     (f"{_KEY}?delete", "POST", _DELETE_BODY),
     ("/s3/eng-artifacts?acl", "PUT", None),
     ("/s3/eng-artifacts?cors", "DELETE", None),
+    ("/s3/eng-artifacts?default-storage-class", "PUT", None),
     (_KEY, "DELETE", None),
     (_KEY, "PUT", b"new bytes"),
     (f"{_KEY}?uploads", "POST", None),
@@ -740,6 +751,7 @@ def test_s3_a_request_in_a_bucket_the_caller_cannot_see_is_nosuchbucket(live_ser
         ("GET", "/s3/people-vault?versioning", 200),
         ("GET", "/s3/people-vault?acl", 200),
         ("GET", "/s3/people-vault?versions", 200),
+        ("GET", "/s3/people-vault?default-storage-class", 200),
         ("GET", "/s3/people-vault/comp/bands.csv?cors", 404),
         ("PUT", "/s3/people-vault/x.txt", 501),
         ("DELETE", "/s3/people-vault/x.txt?tagging", 501),
@@ -1792,8 +1804,8 @@ def test_list_objects_v2_delimiter_common_prefixes(live_server):
 # case-sensitive, two selectors conflict, and HEAD with a selector is 405.
 
 # What real answered each selector's GET with on a bucket nobody configured: status, Content-Type
-# and the body as sent, request ids aside (2026-09-29, us-east-1), and the framing
-# ``backlot.routers.s3._xml`` records.
+# and the body as sent, request ids aside (2026-09-29, us-east-1; `default-storage-class` on
+# 2026-11-30), and the framing ``backlot.routers.s3._xml`` records.
 # fmt: off
 _CONFIGURATION_ROWS = [
     ("abac", 200, None, "chunked",
@@ -1806,6 +1818,8 @@ _CONFIGURATION_ROWS = [
      '<ListBucketAnalyticsConfigurationsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated></ListBucketAnalyticsConfigurationsResult>'),
     ("cors", 404, "application/xml", "chunked",
      '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>NoSuchCORSConfiguration</Code><Message>The CORS configuration does not exist</Message><BucketName>{bucket}</BucketName><RequestId/><HostId/></Error>'),
+    ("default-storage-class", 200, None, "chunked",
+     '<?xml version="1.0" encoding="UTF-8"?>\n<DefaultStorageClassConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><DefaultStorageClass>STANDARD</DefaultStorageClass></DefaultStorageClassConfiguration>'),
     ("encryption", 200, None, "chunked",
      '<?xml version="1.0" encoding="UTF-8"?>\n<ServerSideEncryptionConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><BucketKeyEnabled>false</BucketKeyEnabled><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault><BlockedEncryptionTypes><EncryptionType>SSE-C</EncryptionType></BlockedEncryptionTypes></Rule></ServerSideEncryptionConfiguration>'),
     ("intelligent-tiering", 200, None, "length",
@@ -3451,6 +3465,10 @@ _MEMBER_ROWS = [
     ("GET", "/s3/eng-artifacts?list-type=2&max-keys=-1", *_bad_argument("maxKeys", "-1")),
     ("GET", "/s3/eng-artifacts?list-type=2&marker=x", *_bad_argument("marker")),
     ("GET", "/s3/eng-artifacts?acl&versioning", *_bad_argument("ResourceType", "acl")),
+    ("GET", "/s3/eng-artifacts?default-storage-class&versioning",
+     *_bad_argument("ResourceType", "default-storage-class")),
+    ("GET", "/s3/eng-artifacts?default-storage-class&partNumber=1",
+     *_bad_argument("ResourceType", "default-storage-class")),
     ("GET", "/s3/eng-artifacts?delete", *_not_allowed("GET", "MULTI_OBJECT_DELETE")),
     ("GET", f"{OBJECT_PATH}?uploads", *_INVALID_REQUEST),
     ("GET", f"{OBJECT_PATH}?uploadId=abc123", 404, "NoSuchUpload", "<UploadId>abc123</UploadId>"),
@@ -3653,6 +3671,7 @@ _PARAMETER_ROWS = [
     ("GET", "/s3/eng-artifacts?session&versionId=x", *_VERSION_ID_X),
     ("GET", "/s3/eng-artifacts?versions&versionId=x", *_VERSION_ID_X),
     ("GET", "/s3/eng-artifacts?uploads&versionId=x", *_VERSION_ID_X),
+    ("GET", "/s3/eng-artifacts?default-storage-class&versionId=x", *_VERSION_ID_X),
     ("GET", "/s3/eng-artifacts?versioning&versionId=", 400, _NO_VERSION_ID,
      _argued("versionId", "")),
     ("GET", "/s3/eng-artifacts?versioning&versionId=null", 400, _NO_VERSION_ID,

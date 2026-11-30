@@ -387,22 +387,50 @@ def _jira_container_for_key(conn, token: str, request: Request | None = None) ->
     return None
 
 
+def _normalize_jira_key_number(key: str) -> str:
+    """``key`` with its number, what follows the first `-`, written in plain decimal where it is
+    an optional `+` and then digits :func:`_java_digit` reads, within a Java `long`; any other
+    ``key`` comes back as sent.
+
+    Measured on Jira Cloud 2026-11-28 over an issue keyed `SCRUM-7`: `/rest/api/3/issue/{key}`
+    found it by `SCRUM-07`, `SCRUM-007`, `SCRUM-+7`, `SCRUM-٧` and `SCRUM-７`, its `key` `SCRUM-7`,
+    as `/rest/api/2/issue/{key}` and `/rest/api/3/issue/{key}/comment` did by `SCRUM-07`, and
+    answered the issue's 404 to `SCRUM--7`, `SCRUM-7x`, `SCRUM-9223372036854775807`,
+    `SCRUM-9223372036854775808` and `SCRUM-𝟕` (U+1D7D5).
+    """
+    prefix, separator, number = key.partition("-")
+    digits = number[1:] if number.startswith("+") else number
+    if not separator or not digits:
+        return key
+    value = 0
+    for char in digits:
+        digit = _java_digit(char, 10)
+        if digit is None:
+            return key
+        value = value * 10 + digit
+        if value > 2**63 - 1:
+            return key
+    return f"{prefix}-{value}"
+
+
 def _resolve_jira_key(request: Request, conn, key: str, ids):
     """One issue by its served key or its numeric id, ACL-scoped (see store.jira_by_key and
     store.jira_by_numeric_id).
 
-    The key is matched whole, upper-cased by `str.upper`, since stored keys are upper case (the
-    jira schema's pattern). Measured on Jira Cloud 2026-11-28 over an issue keyed `SCRUM-7`: under
-    `/rest/api/2` and `/rest/api/3` the issue's `GET` and `PUT` and its comments' `GET` and `POST`
-    found it by `scrum-7` and `Scrum-7` as by `SCRUM-7`, and its `GET` by `sCRUM-7`, the issue's
-    `key` upper case; under `/rest/api/3` the same four found it by `ſcrum-7`, whose `ſ` (U+017F)
-    `str.upper` turns into `S`, and its `GET` was the 404 for `ＳＣＲＵＭ-7`, in fullwidth letters,
-    which `str.upper` keeps. The other letters `str.upper` turns into ASCII ones, `ß`, `ı` and the
-    ligatures U+FB00 to U+FB06, upper-case to no spelling of `SCRUM-7`, and are not measured.
+    The key is matched whole, upper-cased by `str.upper` after `_normalize_jira_key_number` has
+    rewritten its number, since stored keys are upper case (the jira schema's pattern). Measured on
+    Jira Cloud 2026-11-28 over an issue keyed `SCRUM-7`: under `/rest/api/2` and `/rest/api/3` the
+    issue's `GET` and `PUT` and its comments' `GET` and `POST` found it by `scrum-7` and `Scrum-7`
+    as by `SCRUM-7`, and its `GET` by `sCRUM-7`, the issue's `key` upper case; under `/rest/api/3`
+    the same four found it by `ſcrum-7`, whose `ſ` (U+017F) `str.upper` turns into `S`, and its
+    `GET` was the 404 for `ＳＣＲＵＭ-7`, in fullwidth letters, which `str.upper` keeps. The other
+    letters `str.upper` turns into ASCII ones, `ß`, `ı` and the ligatures U+FB00 to U+FB06,
+    upper-case to no spelling of `SCRUM-7`, and are not measured.
 
     It is not resolved in parts: splitting the key and mapping the prefix to a project through
     `_jira_container_for_key` would also take a project NAME there, making `payments-7` resolve to
     `PAY-7`'s issue."""
+    key = _normalize_jira_key_number(key)
     row = store.jira_by_key(conn, key.upper(), visible_ids=ids)
     if row is None and key.isascii() and key.isdigit():
         return store.jira_by_numeric_id(conn, key, visible_ids=ids)

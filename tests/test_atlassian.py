@@ -9725,8 +9725,10 @@ def test_atlassian_answers_by_which_mount_the_path_is_under(
 
 @pytest.mark.parametrize("version", [2, 3])
 def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, tokens, version):
-    """An issue's numeric id, and its key in lower or mixed case, read as its key does, for the
-    admin and each scoped token; the id with a leading zero is a 404 (see store.jira_by_numeric_id).
+    """An issue's numeric id, and its key in lower or mixed case or with its number zero-padded,
+    read as its key does, for the admin and each scoped token; the id with a leading zero is a 404
+    (see store.jira_by_numeric_id), and so is the key with a 5,000-digit number, longer than `str`
+    writes an `int` by default.
     """
     issues = client.get(
         "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=50", headers=admin_h
@@ -9740,27 +9742,46 @@ def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, toke
             by_id = client.get(path + numeric + suffix, headers=admin_h)
             assert by_id.status_code == by_key.status_code == 200
             assert by_id.json() == by_key.json()
-            for spelling in (key.lower(), key.capitalize()):
+            for spelling in (key.lower(), key.capitalize(), key.replace("-", "-0")):
                 respelled = client.get(path + spelling + suffix, headers=admin_h)
                 assert (respelled.status_code, respelled.json()) == (200, by_key.json())
             assert client.get(path + "0" + numeric + suffix, headers=admin_h).status_code == 404
+            long_number = key.replace("-", "-" + "9" * 5000)
+            assert client.get(path + long_number + suffix, headers=admin_h).status_code == 404
             for token in tokens.values():
                 h = {"Authorization": "Bearer " + token}
                 keyed = client.get(path + key + suffix, headers=h)
                 numbered = client.get(path + numeric + suffix, headers=h)
                 assert numbered.status_code == keyed.status_code
                 assert numbered.json() == keyed.json()
-                lowered = client.get(path + key.lower() + suffix, headers=h)
-                assert (lowered.status_code, lowered.json()) == (keyed.status_code, keyed.json())
+                for spelling in (key.lower(), key.replace("-", "-0")):
+                    respelled = client.get(path + spelling + suffix, headers=h)
+                    assert respelled.status_code == keyed.status_code
+                    assert respelled.json() == keyed.json()
 
 
 _FOUND, _MISSING = ("SCRUM-7", "scrum-7", "Scrum-7"), ("SCRUM-999", "scrum-999")
 _LONG_S = "\N{LATIN SMALL LETTER LONG S}crum-7"
 _FULLWIDTH = "".join(chr(ord(letter) + 0xFEE0) for letter in "SCRUM") + "-7"
+_SEVENS = (
+    "SCRUM-07",
+    "SCRUM-007",
+    "SCRUM-+7",
+    "SCRUM-\N{ARABIC-INDIC DIGIT SEVEN}",
+    "SCRUM-\N{FULLWIDTH DIGIT SEVEN}",
+)
+_NOT_SEVENS = (
+    "SCRUM--7",
+    "SCRUM-7x",
+    "SCRUM-9223372036854775807",
+    "SCRUM-9223372036854775808",
+    "SCRUM-\N{MATHEMATICAL BOLD DIGIT SEVEN}",
+)
 _WRITES = (("PUT", "", {"fields": {"zzqqnofield": "x"}}), ("POST", "/comment", {}))
-#: Requests measured on Jira Cloud (see `_resolve_jira_key`), each with the status and `key` it gets
-#: from a corpus whose one issue is `SCRUM-7`. A write that finds the issue is the 405 a route here
-#: that takes only `GET` gives, where real went on to refuse the body.
+#: Requests measured on Jira Cloud (see `_resolve_jira_key` and `_normalize_jira_key_number`), each
+#: with the status and `key` it gets from a corpus whose one issue is `SCRUM-7`. A write that finds
+#: the issue is the 405 a route here that takes only `GET` gives, where real went on to refuse the
+#: body.
 _JIRA_KEY_SPELLING_ROWS = [
     *(("GET", v, k, "", None, 200, "SCRUM-7") for v in "23" for k in (*_FOUND, "sCRUM-7")),
     *(("GET", v, k, "/comment", None, 200, None) for v in "23" for k in _FOUND),
@@ -9776,10 +9797,15 @@ _JIRA_KEY_SPELLING_ROWS = [
         for k in _MISSING
     ),
     *((m, "3", _LONG_S, tail, body, 405, None) for m, tail, body in _WRITES),
+    *(("GET", "3", k, "", None, 200, "SCRUM-7") for k in _SEVENS),
+    ("GET", "2", "SCRUM-07", "", None, 200, "SCRUM-7"),
+    ("GET", "3", "SCRUM-07", "/comment", None, 200, None),
+    *(("GET", "3", k, "", None, 404, None) for k in _NOT_SEVENS),
+    *((m, "3", "SCRUM-07", tail, body, 405, None) for m, tail, body in _WRITES),
 ]
 
 
-def test_jira_finds_an_issue_by_its_key_in_any_letter_case(tmp_path):
+def test_jira_finds_an_issue_by_its_key_spelt_as_real_reads_it(tmp_path):
     """A corpus of its own, since no key in SAMPLE holds an `S` for `ſ` (U+017F) to stand for."""
     settings = tiny_corpus(
         tmp_path,

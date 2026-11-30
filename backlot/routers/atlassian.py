@@ -387,22 +387,50 @@ def _jira_container_for_key(conn, token: str, request: Request | None = None) ->
     return None
 
 
+def _normalize_jira_key_number(key: str) -> str:
+    """``key`` with its number, what follows the first `-`, written in plain decimal where it is
+    an optional `+` and then digits :func:`_java_digit` reads, within a Java `long`; any other
+    ``key`` comes back as sent.
+
+    Measured on Jira Cloud 2026-11-28 over an issue keyed `SCRUM-7`: `/rest/api/3/issue/{key}`
+    found it by `SCRUM-07`, `SCRUM-007`, `SCRUM-+7`, `SCRUM-٧` and `SCRUM-７`, its `key` `SCRUM-7`,
+    as `/rest/api/2/issue/{key}` and `/rest/api/3/issue/{key}/comment` did by `SCRUM-07`, and
+    answered the issue's 404 to `SCRUM--7`, `SCRUM-7x`, `SCRUM-9223372036854775807`,
+    `SCRUM-9223372036854775808` and `SCRUM-𝟕` (U+1D7D5).
+    """
+    prefix, separator, number = key.partition("-")
+    digits = number[1:] if number.startswith("+") else number
+    if not separator or not digits:
+        return key
+    value = 0
+    for char in digits:
+        digit = _java_digit(char, 10)
+        if digit is None:
+            return key
+        value = value * 10 + digit
+        if value > 2**63 - 1:
+            return key
+    return f"{prefix}-{value}"
+
+
 def _resolve_jira_key(request: Request, conn, key: str, ids):
     """One issue by its served key or its numeric id, ACL-scoped (see store.jira_by_key and
     store.jira_by_numeric_id).
 
-    The key is matched whole, upper-cased by `str.upper`, since stored keys are upper case (the
-    jira schema's pattern). Measured on Jira Cloud 2026-11-28 over an issue keyed `SCRUM-7`: under
-    `/rest/api/2` and `/rest/api/3` the issue's `GET` and `PUT` and its comments' `GET` and `POST`
-    found it by `scrum-7` and `Scrum-7` as by `SCRUM-7`, and its `GET` by `sCRUM-7`, the issue's
-    `key` upper case; under `/rest/api/3` the same four found it by `ſcrum-7`, whose `ſ` (U+017F)
-    `str.upper` turns into `S`, and its `GET` was the 404 for `ＳＣＲＵＭ-7`, in fullwidth letters,
-    which `str.upper` keeps. The other letters `str.upper` turns into ASCII ones, `ß`, `ı` and the
-    ligatures U+FB00 to U+FB06, upper-case to no spelling of `SCRUM-7`, and are not measured.
+    The key is matched whole, upper-cased by `str.upper` after `_normalize_jira_key_number` has
+    rewritten its number, since stored keys are upper case (the jira schema's pattern). Measured on
+    Jira Cloud 2026-11-28 over an issue keyed `SCRUM-7`: under `/rest/api/2` and `/rest/api/3` the
+    issue's `GET` and `PUT` and its comments' `GET` and `POST` found it by `scrum-7` and `Scrum-7`
+    as by `SCRUM-7`, and its `GET` by `sCRUM-7`, the issue's `key` upper case; under `/rest/api/3`
+    the same four found it by `ſcrum-7`, whose `ſ` (U+017F) `str.upper` turns into `S`, and its
+    `GET` was the 404 for `ＳＣＲＵＭ-7`, in fullwidth letters, which `str.upper` keeps. The other
+    letters `str.upper` turns into ASCII ones, `ß`, `ı` and the ligatures U+FB00 to U+FB06,
+    upper-case to no spelling of `SCRUM-7`, and are not measured.
 
     It is not resolved in parts: splitting the key and mapping the prefix to a project through
     `_jira_container_for_key` would also take a project NAME there, making `payments-7` resolve to
     `PAY-7`'s issue."""
+    key = _normalize_jira_key_number(key)
     row = store.jira_by_key(conn, key.upper(), visible_ids=ids)
     if row is None and key.isascii() and key.isdigit():
         return store.jira_by_numeric_id(conn, key, visible_ids=ids)
@@ -1198,6 +1226,11 @@ async def jira_search(request: Request):
 )
 @router.get("/rest/api/3/issue/{key}", response_model=JiraIssue, openapi_extra=_P_EXPAND)
 async def jira_get_issue(key: str, request: Request):
+    # Jira Cloud GET issue validates the flags before looking up the issue, including with
+    # no credential. Both API versions reject a lone empty value and use this priority
+    # regardless of query order (2026-11-29).
+    for name in ("fieldsByKeys", "updateHistory", "failFast"):
+        _bool_param(request, name, empty_as_default=False)
     conn = auth.conn(request)
     row = _require_issue(request, conn, key)
     return _jira_issue(conn, request, row, expand=_str_param(request, "expand", ""))
@@ -4117,19 +4150,22 @@ _JIRA_QUERY_BOOLEANS = {
 }
 
 
-def _bool_param(request: Request, name: str, default: bool | None = None) -> bool | None:
+def _bool_param(
+    request: Request, name: str, default: bool | None = None, *, empty_as_default: bool = True
+) -> bool | None:
     """One query parameter as a boolean, read the way Jira reads `search/jql`'s `fieldsByKeys` and
-    `failFast` (Jira Cloud, 2026-10-12 and 2026-10-13).
+    `failFast` (Jira Cloud, 2026-10-12 and 2026-10-13), and as ``jira_get_issue`` reads its three.
 
     The first value is the one read. What Java's `String.trim` removes comes off it, every character
     up to U+0020 at either end (`%01true` is read), and no character past U+0020 does (`%C2%A0true`
     and `%E2%80%80true` are refused). What is left matches a key of :data:`_JIRA_QUERY_BOOLEANS` in
     any case, compared the way Java's `equalsIgnoreCase` compares, which also reads `ſ` (U+017F) as
-    `s`. A lone empty value is the default. A value the trim empties is refused (`%20`, `%01`), and
-    so is an empty first value of a repeated parameter (`?fieldsByKeys=&fieldsByKeys=yes`).
+    `s`. A lone empty value uses the default on `search/jql` and is refused on `GET issue`.
+    A value the trim empties is refused (`%20`, `%01`), as is an empty first value of a repeated
+    parameter (`?fieldsByKeys=&fieldsByKeys=yes`).
     """
     values = request.query_params.getlist(name)
-    if not values or values == [""]:
+    if not values or (empty_as_default and values == [""]):
         return default
     word = values[0].strip(_JAVA_TRIMMED).lower().replace("\u017f", "s")
     if word not in _JIRA_QUERY_BOOLEANS:

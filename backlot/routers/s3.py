@@ -19,8 +19,9 @@ a different operation at the same path. Every one of a bucket's is answered, as 
 bucket nobody configured, which is what every bucket here is (``_bucket_configuration``), and
 ``?versions`` is ListObjectVersions over the bucket's keys; ``?uploads`` (ListMultipartUploads) is
 always the empty page, since data enters through ``backlot import`` and no upload is ever in
-progress, and ``?uploadId`` at a key (ListParts) is ``NoSuchUpload`` for the same reason. A selector
-whose operations are all on another method is the 405 a GET gets on real (``_BUCKET_READ_REFUSED``,
+progress, and ``?uploadId`` at a key (ListParts) and a GET's ``?part&uploadId=…&partNumber=…``
+(GetPart, ``_get_part``) are ``NoSuchUpload`` for the same reason. A selector whose operations are
+all on another method is the 405 a GET gets on real (``_BUCKET_READ_REFUSED``,
 ``_OBJECT_READ_REFUSED``), and a few more are refused at one path the way real refuses them there
 (``_BUCKET_OBJECT_SELECTORS``, ``_KEY_BUCKET_REFUSALS``). An object's own are answered as real
 answers an object with no tags and no annotations, written with no checksum header, in a bucket
@@ -184,6 +185,7 @@ _P_BUCKET_GET = [
                 "acl",
                 "analytics",
                 "cors",
+                "default-storage-class",
                 "encryption",
                 "intelligent-tiering",
                 "inventory",
@@ -300,6 +302,7 @@ _BUCKET_SELECTORS = frozenset(
         "acl",
         "analytics",
         "cors",
+        "default-storage-class",
         "encryption",
         "intelligent-tiering",
         "inventory",
@@ -346,6 +349,8 @@ _KEY_REQUIRED_FOR_UPLOAD = "A key must be specified"
 # created, whose answers at a key it has and one it does not were the bucket's own, byte for byte).
 # Here they are what the bucket's path answers them with (``_bucket_configuration``), apart from
 # `?logging` and `?versions`, which real refuses at a key with a 400 of their own.
+# `?default-storage-class` is ignored at a key: on 2026-11-30 a GET and a HEAD of a key with it got
+# the object, beside `acl` or `versioning` that selector's answer, and each write the bare key's.
 _KEY_BUCKET_SELECTORS = frozenset(
     {
         "accelerate",
@@ -396,6 +401,13 @@ _OBJECT_GETS = (_KEY_BUCKET_SELECTORS - _KEY_BUCKET_REFUSALS.keys()) | {
 _ANSWERED = {
     "abac": (f'<AbacStatus xmlns="{NS}"><Status>Disabled</Status></AbacStatus>', None),
     "accelerate": (f'<AccelerateConfiguration xmlns="{NS}"/>', None),
+    # Real sent this answer on 2026-11-30 to a GET signed by its owner of a bucket this account
+    # created that day, and to a signed and an unsigned GET of `noaa-ghcn-pds`.
+    "default-storage-class": (
+        f'<DefaultStorageClassConfiguration xmlns="{NS}"><DefaultStorageClass>STANDARD'
+        "</DefaultStorageClass></DefaultStorageClassConfiguration>",
+        None,
+    ),
     "encryption": (
         f'<ServerSideEncryptionConfiguration xmlns="{NS}"><Rule>'
         "<BucketKeyEnabled>false</BucketKeyEnabled><ApplyServerSideEncryptionByDefault>"
@@ -2094,10 +2106,23 @@ async def object_get(request: Request, bucket: str, key: str):
     `versionId`, the part's refusals and a range or a part the object does not have, and on a GET,
     not a HEAD, ahead of a key the bucket does not hold. A sub-resource reads no mode. Real's front
     ends disagree on a bad `versionId` beside a bad mode or a bad part: 11 of 16 requests of each
-    pair refused the version first (all measured 2026-09-30)."""
+    pair refused the version first (all measured 2026-09-30).
+
+    A GET whose first `part` is empty is GetPart (``_get_part``) beside no selector but `uploadId`
+    and an `annotationName` without `annotation`, `uploadId&partNumber=1` included. Real ignored a
+    `part` beside another selector, which answered as it does alone (`acl`, `tagging`,
+    `versioning`, `location`, `uploads`, `torrent`, and the conflict "acl, partNumber, uploadId"),
+    and a valued one (`?part=x` is GetObject, `?part=x&uploadId=b&partNumber=1` the 405 naming
+    `PART`), and so did a HEAD, each measured 2026-11-30."""
     head = request.method == "HEAD"
     q = request.query_params
     selected = _key_selected(q)
+    if (
+        not head
+        and _first(q, "part", None) == ""
+        and set(selected) <= {"annotationName", "uploadId"}
+    ):
+        return _get_part(request, bucket)
     if selected == ["uploadId"] and "partNumber" in q:
         # UploadPart, which real refuses a GET and a HEAD of with the 405 naming `PART`, before the
         # bucket (measured 2026-09-29).
@@ -2308,16 +2333,13 @@ _KEY_VERSIONLESS = _KEY_BUCKET_SELECTORS | {"torrent", "uploadId", "uploads"}
 _MAX_ANNOTATIONS = 1000
 
 
-def _part_refusal(request: Request, part: str) -> Response | None:
-    """GetObject's `partNumber`, which real refuses after the credential and the bucket and before
-    the key, a HEAD as its status alone: beside a `Range` header, an empty or unreadable one
-    included, and then anything but a run of digits whose value is 1 to 10000, leading zeros and
-    all, named as sent (`00`, ` 1`, `1.0`, an empty value); a `versionId` it cannot read comes
-    first (measured 2026-09-29 on an object this account wrote)."""
-    if "range" in request.headers:
-        return _error(
-            "InvalidRequest", "Cannot specify both Range header and partNumber query parameter"
-        )
+_PART_RANGE = f"Part number must be an integer between 1 and {_MAX_PARTS}, inclusive"
+
+
+def _part_number(part: str) -> int | None:
+    """A `partNumber` as real reads it: a run of digits whose value is 1 to 10000, leading zeros
+    and all, or ``None`` for anything else, `00`, ` 1`, `1.0` and an empty value among them
+    (measured 2026-09-29 for GetObject and 2026-11-30 for GetPart)."""
     digits = part.lstrip("0")
     if (
         not re.fullmatch(r"[0-9]+", part)
@@ -2325,12 +2347,102 @@ def _part_refusal(request: Request, part: str) -> Response | None:
         or len(digits) > 5
         or int(digits) > _MAX_PARTS
     ):
-        return _argument_error(
-            f"Part number must be an integer between 1 and {_MAX_PARTS}, inclusive",
-            "partNumber",
-            part,
+        return None
+    return int(digits)
+
+
+def _part_refusal(request: Request, part: str) -> Response | None:
+    """GetObject's `partNumber`, which real refuses after the credential and the bucket and before
+    the key, a HEAD as its status alone: beside a `Range` header, an empty or unreadable one
+    included, and then one ``_part_number`` cannot read, named as sent; a `versionId` it cannot
+    read comes first (measured 2026-09-29 on an object this account wrote)."""
+    if "range" in request.headers:
+        return _error(
+            "InvalidRequest", "Cannot specify both Range header and partNumber query parameter"
         )
+    if _part_number(part) is None:
+        return _argument_error(_PART_RANGE, "partNumber", part)
     return None
+
+
+_V4_ALGORITHM_ONLY = (
+    "The authorization mechanism you have provided is not supported. Please use AWS4-HMAC-SHA256."
+)
+
+
+def _get_part(request: Request, bucket: str) -> Response:
+    """GetPart, a part of an upload in progress, which no upload here ever is: once its query
+    reads, the answer is `NoSuchUpload` naming the id, an empty one included, for a key the bucket
+    holds and for one it does not. Its message ends "deleted." where ListParts' ends "completed.".
+
+    Real refused it in this order (us-east-1, 2026-11-30, on a bucket this account created and an
+    object in it, signed by its owner and unsigned, and on an object of `noaa-ghcn-pds`, signed by
+    another account and unsigned): a signature that does not verify and an access key AWS does not
+    know; `NoSuchBucket` for a bucket that does not exist; on one that does, a payload hash for an
+    upload (``_trailer_refusal``), which `noaa-ghcn-pds` did not refuse; a missing `uploadId`, then
+    a missing `partNumber`, each 400 `InvalidRequest` naming it; a `partNumber` ``_part_number``
+    cannot read, named as sent; one of ``_RESPONSE_HEADERS``'s overrides, the first by code point,
+    and then a `versionId`, an empty one and `null` included, each "not supported for this
+    operation" under its own name and value; and an `x-amz-checksum-mode` ``_checksum_mode`` cannot
+    read, named as sent. A `Range` header, `max-parts` and a `response-` name outside
+    ``_RESPONSE_HEADERS`` changed nothing. Unsigned, the bucket this account created got the same
+    answer to the five it was asked, the two missing parameters, a part number, an override and
+    `NoSuchUpload`; here an anonymous caller sees no bucket (``_auth``).
+
+    A request signed with Signature Version 2 (``backlot.auth.signed_with_v2``) is refused with 400
+    `InvalidRequest`, ``_V4_ALGORITHM_ONLY``, ahead of the trailer and the query. On `noaa-ghcn-pds`
+    real refused a V2 header or query with it after the bucket, one that verifies, one whose
+    signature does not and one with an access key AWS does not know alike, and one refused for its
+    shape got that refusal instead, a header with no date the 403 naming the date, `AWS garbage`
+    among them, and a query past `Expires` the 403 saying so; at a bucket that does not exist, each
+    of them got `NoSuchBucket` (2026-11-30). Here only a V2 credential that verifies gets the bucket
+    looked up first: one whose key or signature does not gets the 400 and one refused for its shape
+    ``backlot.auth.resolve_sigv4``'s refusal, whatever the bucket, so that neither tells a caller
+    whose credential does not verify which names the corpus holds (``_auth``). That refusal reads a
+    header's body ahead of its date, as real's GetObject did, so `AWS garbage` with no date is the
+    400 naming the header here."""
+    caller, refusal = auth.resolve_sigv4(request)
+    v2 = auth.signed_with_v2(request)
+    if refusal is not None and not (
+        v2 and refusal.code in ("InvalidAccessKeyId", "SignatureDoesNotMatch")
+    ):
+        return _refused_credential(refusal)
+    if refusal is None and not _bucket_visible(
+        auth.conn(request), bucket, auth.visible_ids(request, caller)
+    ):
+        return _no_such_bucket(bucket)
+    if v2:
+        return _error("InvalidRequest", _V4_ALGORITHM_ONLY)
+    trailer = _trailer_refusal(request)
+    if trailer is not None:
+        return trailer
+    q = request.query_params
+    for name in ("uploadId", "partNumber"):
+        if name not in q:
+            return _error(
+                "InvalidRequest", f"Missing required query parameter for this request: {name}."
+            )
+    part = _first(q, "partNumber")
+    if _part_number(part) is None:
+        return _argument_error(_PART_RANGE, "partNumber", part)
+    for name in (*sorted(_RESPONSE_HEADERS), "versionId"):
+        if name in q:
+            return _argument_error(
+                f"{name} query parameter is not supported for this operation.",
+                name,
+                _first(q, name),
+            )
+    if _checksum_mode(request) is None:
+        mode = request.headers["x-amz-checksum-mode"]
+        return _argument_error(
+            "Value for x-amz-checksum-mode is invalid.", "x-amz-checksum-mode", mode
+        )
+    return _error(
+        "NoSuchUpload",
+        "The specified upload does not exist. The upload ID may be invalid, or the upload may have "
+        "been aborted or deleted.",
+        f"<UploadId>{_xml_text(_first(q, 'uploadId'))}</UploadId>",
+    )
 
 
 def _object_parse(request: Request, selected: list[str], head: bool) -> Response | None:
@@ -2615,6 +2727,8 @@ _BUCKET_WRITE_SELECTORS: dict[str, tuple[str, frozenset[str]]] = {
     "acl": ("ACL", frozenset({"PUT"})),
     "analytics": ("ANALYTICS", frozenset({"DELETE", "PUT"})),
     "cors": ("CORS", frozenset({"DELETE", "PUT"})),
+    # Each write method at the absent name on 2026-11-30, answered by the same rule.
+    "default-storage-class": ("BUCKET_DEFAULT_STORAGE_CLASS", frozenset({"PUT"})),
     "delete": ("MULTI_OBJECT_DELETE", frozenset({"POST"})),
     "encryption": ("ENCRYPTION", frozenset({"DELETE", "PUT"})),
     "intelligent-tiering": ("INTELLIGENT_TIERING", frozenset({"DELETE", "PUT"})),
@@ -2673,14 +2787,14 @@ _UPLOAD_PART = ("PART", frozenset({"PUT"}))
 # bucket is looked up: those whose operations are all on the methods above, which is every selector
 # of a write table outside `_BUCKET_SELECTORS` and `_OBJECT_SELECTORS`, a key's `uploads` and a
 # bucket's `torrent` and `uploadId` apart. Measured 2026-09-29 against `s3.us-east-1.amazonaws.com`:
-# the selectors of both tables but the three `metadata*Table` ones, and `partNumber`,
-# `renameObject`, `select-type` and `session`, 40 in all, each on a GET and a HEAD at a bucket
-# nobody owns and at a key in it, 160 requests. These are the ones a GET answered with a 405, which
-# named the type and carried an `Allow` of the write methods, and a HEAD answered each with the 405
-# and the same `Allow`; the public bucket `noaa-ghcn-pds` and one of its objects answered them the
-# same, and so did a bucket's three `metadata*Table` selectors in a later sweep of every selector at
-# both paths (same date). The `Allow` is not repeated, since this server serves no method at these
-# selectors, which is the line `_head_refusal` draws.
+# the selectors of both tables but `default-storage-class` and the three `metadata*Table` ones, and
+# `partNumber`, `renameObject`, `select-type` and `session`, 40 in all, each on a GET and a HEAD at
+# a bucket nobody owns and at a key in it, 160 requests. These are the ones a GET answered with a
+# 405, which named the type and carried an `Allow` of the write methods, and a HEAD answered each
+# with the 405 and the same `Allow`; the public bucket `noaa-ghcn-pds` and one of its objects
+# answered them the same, and so did a bucket's three `metadata*Table` selectors in a later sweep of
+# every selector at both paths (same date). The `Allow` is not repeated, since this server serves no
+# method at these selectors, which is the line `_head_refusal` draws.
 _BUCKET_READ_REFUSED = {
     selector: resource_type
     for selector, (resource_type, _) in _BUCKET_WRITE_SELECTORS.items()
@@ -2742,7 +2856,8 @@ def _cors_preflight(request: Request, message: str) -> Response:
     2026-10-13 against s3.amazonaws.com (us-east-1), path-style, at `noaa-ghcn-pds`, a bucket name
     nobody owns, a key in each and the service root: every selector of `_BUCKET_WRITE_SELECTORS`
     and `_OBJECT_WRITE_SELECTORS` alone and beside `acl` at both paths unsigned, and the three
-    refusals signed and over a bad secret as well.
+    refusals signed and over a bad secret as well; on 2026-11-30 `default-storage-class` the same
+    way, and `part`, which both paths ignore.
 
     Without an `Origin`, or with an empty one, it is the same 400 on a bucket, a key and the service
     root; with one it is a 403 whose message says which way the lookup failed, whose `ResourceType`

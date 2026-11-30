@@ -1818,6 +1818,7 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         ("type=page and id in recentlyViewedContent(5)", set()),
         (three + " and id in recentlyViewedContent(5)", set()),
         ("id in ({Guide}, recentlyViewedContent(5))", {"Guide"}),
+        ("id in ({Guide}, recentlyViewedContent(5, 6))", {"Guide"}),
         (three + " and not lastmodified > 2999-01-01", {"Guide", "Child", "Grand"}),
         ('id={Guide} or id={Child} and created >= now("-4w")', {"Guide"}),
         (three + ' and (created >= now("-4w") or id={Guide})', {"Guide"}),
@@ -1849,6 +1850,11 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         (three + ' and created > startOfWeek("-7w")', set()),
         (three + ' and created > endOfMonth("-1M")', set()),
         (three + ' and created > endOfMonth("-120M")', {"Guide", "Child", "Grand"}),
+        (three + " and created > endOfDay()", set()),
+        (three + " and created < endOfDay()", {"Guide", "Child", "Grand"}),
+        (three + " and created < endOfWeek()", {"Guide", "Child", "Grand"}),
+        (three + " and created < endOfYear()", {"Guide", "Child", "Grand"}),
+        (three + ' and created > endOfDay("-10y")', {"Guide", "Child", "Grand"}),
         # `title` under `=` and `in (...)`: the whole title, case aside
         (three + ' and title = "Guide"', {"Guide"}),
         (three + ' and title != "Guide"', {"Child", "Grand"}),
@@ -9719,8 +9725,8 @@ def test_atlassian_answers_by_which_mount_the_path_is_under(
 
 @pytest.mark.parametrize("version", [2, 3])
 def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, tokens, version):
-    """An issue's numeric id reads as its key does, for the admin and each scoped token, and with a
-    leading zero is a 404 (see store.jira_by_numeric_id).
+    """An issue's numeric id, and its key in lower or mixed case, read as its key does, for the
+    admin and each scoped token; the id with a leading zero is a 404 (see store.jira_by_numeric_id).
     """
     issues = client.get(
         "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=50", headers=admin_h
@@ -9734,6 +9740,9 @@ def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, toke
             by_id = client.get(path + numeric + suffix, headers=admin_h)
             assert by_id.status_code == by_key.status_code == 200
             assert by_id.json() == by_key.json()
+            for spelling in (key.lower(), key.capitalize()):
+                respelled = client.get(path + spelling + suffix, headers=admin_h)
+                assert (respelled.status_code, respelled.json()) == (200, by_key.json())
             assert client.get(path + "0" + numeric + suffix, headers=admin_h).status_code == 404
             for token in tokens.values():
                 h = {"Authorization": "Bearer " + token}
@@ -9741,6 +9750,61 @@ def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, toke
                 numbered = client.get(path + numeric + suffix, headers=h)
                 assert numbered.status_code == keyed.status_code
                 assert numbered.json() == keyed.json()
+                lowered = client.get(path + key.lower() + suffix, headers=h)
+                assert (lowered.status_code, lowered.json()) == (keyed.status_code, keyed.json())
+
+
+_FOUND, _MISSING = ("SCRUM-7", "scrum-7", "Scrum-7"), ("SCRUM-999", "scrum-999")
+_LONG_S = "\N{LATIN SMALL LETTER LONG S}crum-7"
+_FULLWIDTH = "".join(chr(ord(letter) + 0xFEE0) for letter in "SCRUM") + "-7"
+_WRITES = (("PUT", "", {"fields": {"zzqqnofield": "x"}}), ("POST", "/comment", {}))
+#: Requests measured on Jira Cloud (see `_resolve_jira_key`), each with the status and `key` it gets
+#: from a corpus whose one issue is `SCRUM-7`. A write that finds the issue is the 405 a route here
+#: that takes only `GET` gives, where real went on to refuse the body.
+_JIRA_KEY_SPELLING_ROWS = [
+    *(("GET", v, k, "", None, 200, "SCRUM-7") for v in "23" for k in (*_FOUND, "sCRUM-7")),
+    *(("GET", v, k, "/comment", None, 200, None) for v in "23" for k in _FOUND),
+    ("GET", "3", _LONG_S, "", None, 200, "SCRUM-7"),
+    ("GET", "3", _LONG_S, "/comment", None, 200, None),
+    ("GET", "3", _FULLWIDTH, "", None, 404, None),
+    *(("GET", "3", k, "", None, 404, None) for k in _MISSING),
+    *((m, v, k, tail, body, 405, None) for v in "23" for m, tail, body in _WRITES for k in _FOUND),
+    *(
+        (m, v, k, tail, body, 404, None)
+        for v in "23"
+        for m, tail, body in _WRITES
+        for k in _MISSING
+    ),
+    *((m, "3", _LONG_S, tail, body, 405, None) for m, tail, body in _WRITES),
+]
+
+
+def test_jira_finds_an_issue_by_its_key_in_any_letter_case(tmp_path):
+    """A corpus of its own, since no key in SAMPLE holds an `S` for `ſ` (U+017F) to stand for."""
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "jira",
+                "doc_id": "j-scrum",
+                "project": "scrum",
+                "key": "SCRUM-7",
+                "title": "T",
+                "content": "c",
+                "author_email": "a@x.com",
+                "visibility": "public",
+            }
+        ],
+    )
+    got = {}
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        for method, version, key, tail, body, _, _ in _JIRA_KEY_SPELLING_ROWS:
+            path = f"/atlassian/rest/api/{version}/issue/{quote(key)}{tail}"
+            r = c.request(method, path, headers=h, json=body)
+            got[method, version, key, tail] = (r.status_code, r.json().get("key"))
+    assert len(got) == len(_JIRA_KEY_SPELLING_ROWS)
+    assert got == {row[:4]: row[5:] for row in _JIRA_KEY_SPELLING_ROWS}
 
 
 def test_jira_issue_ids_that_hash_alike_each_read_back_their_own_issue(tmp_path):
@@ -11115,6 +11179,231 @@ def test_confluence_fails_a_charset_java_cannot_name_where_spring_answers(client
         "/wiki/rest/api/nosuch": (404, b'{"detail":"Not Found"}'),
         "/wiki/api/v2/nope": (404, b'{"detail":"Not Found"}'),
     }
+
+
+#: A `POST` or a `PUT` whose `Content-Type` is a multipart type naming no boundary, at a path
+#: Confluence's Spring application answers (``atlassian.refuse_a_spring_confluence_multipart``), and
+#: the requests beside it that get past it. ``"admin"`` is the admin's token; ``"v1"`` and ``"v2"``
+#: are the 500's JSON body in each API's shape under `application/json`, or, in a pair, under the
+#: type the pair names, a string the reason of a 415, bytes the exact body, and None the status
+#: alone. Each row is as real answered it, the admin's token sent as a non-administrator's Basic
+#: credential.
+_MULTIPART_NO_BOUNDARY = [
+    # writes each API publishes, with a credential or without one
+    ("POST", "/wiki/rest/api/space/ZZQ/permission", None, "multipart/form-data", None, 500, "v1"),
+    (
+        "POST",
+        "/wiki/rest/api/space/ZZQ/permission",
+        "admin",
+        "multipart/form-data",
+        None,
+        500,
+        "v1",
+    ),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/version",
+        None,
+        "multipart/form-data",
+        None,
+        500,
+        "v1",
+    ),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/version",
+        "admin",
+        "multipart/form-data",
+        None,
+        500,
+        "v1",
+    ),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", "admin", "multipart/form-data", None, 500, "v1"),
+    ("PUT", "/wiki/rest/api/content/999999999", None, "multipart/form-data", None, 500, "v1"),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/property",
+        None,
+        "multipart/form-data",
+        None,
+        500,
+        "v1",
+    ),
+    ("POST", "/wiki/api/v2/pages", None, "multipart/form-data", None, 500, "v2"),
+    ("POST", "/wiki/api/v2/pages", "admin", "multipart/form-data", None, 500, "v2"),
+    ("PUT", "/wiki/api/v2/pages/999999999", None, "multipart/form-data", None, 500, "v2"),
+    # a method the path does not take, a path no operation names, and the product's page
+    ("PUT", "/wiki/rest/api/content", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content/999999999", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/space/ZZQ/nope", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/nope", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/api", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/api/v2/nosuch", None, "multipart/form-data", None, 500, "v2"),
+    # any multipart type in any case, and a boundary that is empty or has no value
+    ("POST", "/wiki/rest/api/content", None, "MULTIPART/FORM-DATA", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/mixed", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; charset=utf-8", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; boundary=", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, 'multipart/form-data; boundary=""', None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data;boundary", None, 500, "v1"),
+    # `Accept` choosing the 500's type, or leaving it empty
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data", "*/*", 500, "v1"),
+    (
+        "POST",
+        "/wiki/rest/api/content",
+        None,
+        "multipart/form-data",
+        "application/problem+json",
+        500,
+        ("v1", "application/problem+json"),
+    ),
+    (
+        "POST",
+        "/wiki/api/v2/pages",
+        None,
+        "multipart/form-data",
+        "application/problem+json",
+        500,
+        ("v2", "application/problem+json"),
+    ),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data", "text/html", 500, b""),
+    ("POST", "/wiki/rest/api/content", "admin", "multipart/form-data", "text/html", 500, b""),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data", "application/xml", 500, b""),
+    (
+        "POST",
+        "/wiki/rest/api/space/ZZQ/permission",
+        None,
+        "multipart/form-data",
+        "text/html",
+        500,
+        b"",
+    ),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/version",
+        None,
+        "multipart/form-data",
+        "text/html",
+        500,
+        b"",
+    ),
+    ("POST", "/wiki/api/v2/pages", None, "multipart/form-data", "text/html", 500, b""),
+    # the charset's 500 and Tomcat's 401 come first
+    (
+        "POST",
+        "/wiki/rest/api/space/ZZQ/permission",
+        None,
+        "multipart/form-data; charset=",
+        None,
+        500,
+        b"",
+    ),
+    ("POST", "/wiki/rest/api/content", "Basic !!!", "multipart/form-data", None, 401)
+    + (errors_atlassian.tomcat_page(401).encode(),),
+    ("POST", "/wiki/api/v2/pages", "Basic !!!", "multipart/form-data", None, 401)
+    + (errors_atlassian.tomcat_page(401).encode(),),
+    # a boundary gets past it
+    (
+        "POST",
+        "/wiki/rest/api/space/ZZQ/permission",
+        None,
+        "multipart/form-data; boundary=x",
+        None,
+        415,
+        "'multipart/form-data;boundary=x'",
+    ),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/version",
+        None,
+        "multipart/form-data; boundary=x",
+        None,
+        415,
+        "'multipart/form-data;boundary=x'",
+    ),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; boundary=x", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; Boundary=x", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, 'multipart/form-data; boundary="x"', None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; boundary= x", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data,boundary=x", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    # a type that is no multipart type
+    ("POST", "/wiki/rest/api/content", None, "multipart", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, "multipartx/form-data", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    # Jersey's path, and a `GET` or a `DELETE`, draw no 500
+    ("POST", "/wiki/rest/api/search", None, "multipart/form-data", None, 405, b""),
+    ("GET", "/wiki/rest/api/space", None, "multipart/form-data", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    (
+        "GET",
+        "/wiki/rest/api/content/abc123/child/attachment",
+        None,
+        "multipart/form-data",
+        None,
+        403,
+    )
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("DELETE", "/wiki/rest/api/content/999999999", None, "multipart/form-data", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+]
+
+
+def _multipart_no_boundary(
+    client, admin_h, method, vendor_path, authorization, ctype, accept, status, body
+):
+    headers = [("Content-Type", ctype)]
+    if accept is not None:
+        headers.append(("Accept", accept))
+    if authorization is not None:
+        token = admin_h["Authorization"] if authorization == "admin" else authorization
+        headers.append(("Authorization", token))
+    content = b"x" if method in ("POST", "PUT", "DELETE") else None
+    r = sent_as(
+        client, method, f"/atlassian{vendor_path}", headers, content=content, bare=accept is None
+    )
+    assert r.status_code == status, r.text[:200]
+    if body in ("v1", "v2") or isinstance(body, tuple):
+        shape, media_type = body if isinstance(body, tuple) else (body, _JSON_TYPE)
+        member: dict = {
+            "status": 500,
+            "code": "INTERNAL_SERVER_ERROR",
+            "title": "Internal Server Error",
+        }
+        if shape == "v2":
+            member["detail"] = None
+        assert r.headers.get("content-type") == media_type
+        assert r.json() == {"errors": [member]}
+    elif isinstance(body, str):
+        assert r.json() == {
+            "errors": [
+                {
+                    "status": 415,
+                    "code": "UNSUPPORTED_MEDIA_TYPE",
+                    "title": _SPRING_415 + f"Content type {body} not supported",
+                }
+            ]
+        }
+    elif body is not None:
+        assert r.content == body
+        assert r.headers.get("content-type") == (
+            None
+            if body == b""
+            else errors_atlassian.TOMCAT_MEDIA_TYPE
+            if status in (400, 401)
+            else _JSON_TYPE
+        )
+
+
+def test_confluence_fails_a_multipart_write_with_no_boundary(client, admin_h):
+    assert _failures(_multipart_no_boundary, _MULTIPART_NO_BOUNDARY, client, admin_h) == {}
 
 
 def _plugins_mount(client, admin_h, method, vendor_path, authorization, status, media, body):
@@ -12767,6 +13056,37 @@ _CQL_PARSE_ROWS = [
             ("space.key in (x, currentUser())", "space.key in ( 'x' , currentUser() )"),
             ("id in recentlyViewedContent(5)", "id in recentlyViewedContent ( 5 )"),
             ("id in recentlyViewedContent(50)", "id in recentlyViewedContent ( 50 )"),
+            ("id in recentlyViewedContent(5, 6)", "id in recentlyViewedContent ( 5 , 6 )"),
+            ("id in recentlyViewedContent(5,6)", "id in recentlyViewedContent ( 5 , 6 )"),
+            (
+                'id in recentlyViewedContent("5", 6)',
+                'id in recentlyViewedContent ( "5" , 6 )',
+            ),
+            (
+                "id not in recentlyViewedContent(5, 6)",
+                "id not in recentlyViewedContent ( 5 , 6 )",
+            ),
+            (
+                "id in recentlyViewedContent(5, 6) and type = page",
+                "id in recentlyViewedContent ( 5 , 6 ) and type = page",
+            ),
+            (
+                "type in (recentlyViewedContent(5, 1))",
+                "type in ( recentlyViewedContent ( 5 , 1 ) )",
+            ),
+            (
+                'id in recentlyViewedContent(5, "+1")',
+                'id in recentlyViewedContent ( 5 , "+1" )',
+            ),
+            (
+                'id in recentlyViewedContent(5, "٥")',
+                'id in recentlyViewedContent ( 5 , "٥" )',
+            ),
+            ("created > endOfDay()", "created > endOfDay ( )"),
+            ("created < endOfWeek()", "created < endOfWeek ( )"),
+            ("created < endOfYear()", "created < endOfYear ( )"),
+            ('created < endOfDay("-1d")', 'created < endOfDay ( "-1d" )'),
+            ("type = page order by title", "type = page order by title"),
             (
                 "id in (1, recentlyViewedContent(5))",
                 "id in ( 1 , recentlyViewedContent ( 5 ) )",
@@ -12850,6 +13170,31 @@ _CQL_PARSE_ROWS = [
             ("label in (a b)", _CQL_NOT_PARSED),
             ("type=page order by", _CQL_NOT_PARSED),
             ("type=page order by created b", _CQL_NOT_PARSED),
+            ("type = page order by bogus", _CQL_NOT_PARSED),
+            ("label = select order by bogus", _CQL_NOT_PARSED),
+            ("bogus = x order by bogus", _CQL_NOT_PARSED),
+            ("type = recentlyViewedContent(5) order by bogus", _CQL_NOT_PARSED),
+            *[
+                (f"type = page order by {field}", _CQL_NOT_PARSED)
+                for field in (
+                    "ancestor",
+                    "container",
+                    "content.property",
+                    "hasdecision",
+                    "isverified",
+                    "label",
+                    "macro",
+                    "parent",
+                    "sitesearch",
+                    "space.key",
+                    "space.title",
+                    "space.type",
+                    "text",
+                )
+            ],
+            ("type = page order by Label", _CQL_NOT_PARSED),
+            ("type = page order by title, label desc", _CQL_NOT_PARSED),
+            ("bogus = x order by label", _CQL_NOT_PARSED),
             ("type=page b and type=page", _CQL_NOT_PARSED),
             ("type=page and label = 5b16", "Unrecognised clause at : b16"),
             ("type=page and title = 5b16", "Unrecognised clause at : b16"),
@@ -12991,6 +13336,22 @@ _CQL_PARSE_ROWS = [
             ("(type = page type", "Missing closing parenthesis near field (()"),
             ("(type = page b", "Missing closing parenthesis near field (()"),
             ("(type = page) and (type = page", "Missing closing parenthesis near field (()"),
+            ("type = page and (", "Missing closing parenthesis near field (()"),
+            ("type = page or (", "Missing closing parenthesis near field (()"),
+            ("(type = page or", "Missing closing parenthesis near field (()"),
+            ("(type = page and not", "Missing closing parenthesis near field (()"),
+            ("(bogus = x and", "Missing closing parenthesis near field (()"),
+            ("bogus = x and (type = page or", "No field exists with the name: 'bogus'"),
+            ("bogus = x and (", "No field exists with the name: 'bogus'"),
+            ("label = select and (", _cql_reserved("select")),
+            (
+                "type = recentlyViewedContent(5) and (",
+                _CQL_NO_SINGLE_VALUE,
+            ),
+            (
+                "type = recentlyViewedContent(5) or (",
+                _CQL_NO_SINGLE_VALUE,
+            ),
             (
                 "((type = page) and type = page) and (type = page",
                 "Missing closing parenthesis near field (()",
@@ -13037,6 +13398,8 @@ _CQL_PARSE_ROWS = [
             ('created > now("x")', "Invalid relative date : x"),
             ('label = now("x")', "Invalid relative date : x"),
             ('created > startOfDay("x")', "Invalid relative date : x"),
+            ('created > endOfDay("x")', "Invalid relative date : x"),
+            ('type = endOfDay("x")', "Invalid relative date : x"),
             ('created > now("a\'b")', "Invalid relative date : a'b"),
             ('space.key = now("a\'b")', "Invalid relative date : a'b"),
             ('created > now("1")', "Invalid relative date : 1"),
@@ -13045,11 +13408,16 @@ _CQL_PARSE_ROWS = [
             ('label = now("1")', "Invalid relative date : 1"),
             ('created > now("-1d", "x")', _CQL_NOT_PARSED),
             ("id in recentlyViewedContent()", _CQL_NOT_PARSED),
-            ("id in recentlyViewedContent(5, 6)", _CQL_NOT_PARSED),
             ('label = currentUser("x")', _CQL_NOT_PARSED),
             ('id in recentlyViewedContent("x")', _CQL_NOT_PARSED),
             ("id in recentlyViewedContent(x)", "Invalid size limit : x"),
             ("id in recentlyViewedContent(1.5)", "Invalid size limit : 1.5"),
+            ("id in recentlyViewedContent(5, x)", "Invalid offset : x"),
+            ("id in recentlyViewedContent(5, 1.5)", "Invalid offset : 1.5"),
+            ('id in recentlyViewedContent(5, " 6")', "Invalid offset :  6"),
+            ("id in recentlyViewedContent(5, 2147483648)", "Invalid offset : 2147483648"),
+            ('id in recentlyViewedContent(5, "-2147483649")', "Invalid offset : -2147483649"),
+            ("id in recentlyViewedContent(5, 6, 7)", _CQL_NOT_PARSED),
             ("id in recentlyViewedContent(-1)", _CQL_NOT_PARSED),
             ("id in recentlyViewedContent(-1.5)", _CQL_NOT_PARSED),
             ("id in recentlyViewedContent(a.b)", "Invalid size limit : a.b"),
@@ -15867,7 +16235,8 @@ def test_confluence_cql_value_refusals_name_a_function_at_a_moment():
     (:func:`backlot.routers.atlassian._cql_named_value`) for a caller and a moment. Called
     directly: the route names the moment it answers at. A date function is named in the site's
     time zone, Asia/Seoul on the site measured, and `endOfMonth()` is the next month's first
-    minute, as :func:`backlot.routers.atlassian._cql_named_value` records."""
+    minute, as are `endOfDay()`, `endOfWeek()` and `endOfYear()` the next day's, the next Monday's
+    and the next year's, as :func:`backlot.routers.atlassian._cql_named_value` records."""
     from backlot.routers.atlassian import _cql_cannot_run, _cql_tokens
 
     account = "5b0123456789abcdef012345"
@@ -15876,6 +16245,10 @@ def test_confluence_cql_value_refusals_name_a_function_at_a_moment():
         ('type = now("-1d")', _CQL_PREFIX + _cql_unsupported_type("2026-11-24 01:15")),
         ("type = startOfDay()", _CQL_PREFIX + _cql_unsupported_type("2026-11-25 00:00")),
         ("type = endOfMonth()", _CQL_PREFIX + _cql_unsupported_type("2026-12-01 00:00")),
+        ("type = endOfDay()", _CQL_PREFIX + _cql_unsupported_type("2026-11-26 00:00")),
+        ("type = endOfWeek()", _CQL_PREFIX + _cql_unsupported_type("2026-11-30 00:00")),
+        ("type = endOfYear()", _CQL_PREFIX + _cql_unsupported_type("2027-01-01 00:00")),
+        ('type = endOfDay("-1d")', _CQL_PREFIX + _cql_unsupported_type("2026-11-25 00:00")),
         ("filesize = currentUser()", _CQL_PREFIX + _CQL_FILESIZE + account),
         ('filesize > now("-1d")', _CQL_PREFIX + _CQL_FILESIZE + "2026-11-24 01:15"),
         ("filesize = startOfDay()", _CQL_PREFIX + _CQL_FILESIZE + "2026-11-25 00:00"),

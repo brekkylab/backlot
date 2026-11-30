@@ -3713,6 +3713,7 @@ async def list_issues(
     labels: str = Query(
         None, description="A list of comma separated label names. Example: `bug,ui,@high`"
     ),
+    creator: str = Query(None, description="The login that opened the issue"),
     page: PageParam = None,
     per_page: PageParam = None,
 ):
@@ -3756,6 +3757,17 @@ async def list_issues(
             for row in all_rows
             if wanted <= {name.lower() for name in store.jcol(row, "labels")}
         ]
+    # Measured on psf/requests, api.github.com, 2026-11-29: `creator` keeps the rows whose opening
+    # login it names, compared without case, and a login that opened none is `[]` with a 200 rather
+    # than a 422. An empty value filters nothing, and of a repeated parameter the last is read, as
+    # `labels` is. The login is the one `_shared_obj` serves under `user.login` for the row, built
+    # by the same `synth.github_login` from the same email, so the filter and the answer cannot
+    # disagree about who opened an issue.
+    if creator:
+        wanted_creator = creator.lower()
+        all_rows = [
+            r for r in all_rows if synth.github_login(r["author_email"]).lower() == wanted_creator
+        ]
     sort, descending = _order(request, _ISSUE_ORDERING)
     all_rows = _ordered(
         all_rows,
@@ -3783,7 +3795,7 @@ async def list_issues(
     return _paged_by_cursor(
         request,
         len(all_rows),
-        _echo(request, state=state, **_sent(request, "sort", "direction", "labels")),
+        _echo(request, state=state, **_sent(request, "sort", "direction", "labels", "creator")),
         body,
         link_page,
         per_page,

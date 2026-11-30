@@ -539,7 +539,7 @@ def test_github_pulls_filtered_by_state(client, admin_h, org):
 @pytest.fixture(scope="module")
 def gh_labelled(tmp_path_factory):
     """One repository whose issues carry labels spelt in two cases, one of them a pull and one
-    private to hana, beside a labelled source file, for the issue listing's `labels` filter."""
+    private to hana, beside a labelled source file, for the issue listing's filters."""
     rows = [
         ("Bug", ["bug"], "issue", "public"),
         ("Docs", ["documentation"], "issue", "public"),
@@ -610,52 +610,99 @@ _LABEL_FILTER = {
 }
 
 
-def test_github_the_issue_listing_serves_the_issues_carrying_every_named_label(gh_labelled):
-    """Each entry is the answer real gave that spelling on psf/requests, transposed to this corpus
-    (the rule and its dates are in :func:`backlot.routers.github.list_issues`), asked by the admin
-    and by a token that cannot see the private issue. The pull is served like the issues, and the
-    source file never is."""
+# The logins that opened the `triage` rows, as `synth.github_login` builds them from the emails:
+# hana's the private issue, bob's every other row.
+_BOB = synth.github_login("bob@acme.com")
+_HANA = synth.github_login("hana@acme.com")
+_BY_BOB = {"Bug", "Docs", "Fix"}
+
+#: What api.github.com served `GET /repos/psf/requests/issues?state=all` for each `creator`,
+#: transposed to this corpus (the rule and its date are in
+#: :func:`backlot.routers.github.list_issues`): the rows that login opened, compared without case;
+#: `[]` for a login that opened none; nothing filtered for an empty value; and of a repeated
+#: parameter the last one read.
+_CREATOR_FILTER = {
+    f"creator={_BOB}": _BY_BOB,
+    f"creator={_BOB.upper()}": _BY_BOB,
+    f"creator={_HANA}": {"Private bug"},
+    "creator=zz-no-such-login": set(),
+    "creator=": _LABELLED,
+    f"creator={_BOB}&creator=zz-no-such-login": set(),
+    f"creator=zz-no-such-login&creator={_BOB}": _BY_BOB,
+    f"creator={_BOB}&creator=": _LABELLED,
+    # beside `labels`, the two filters are both applied
+    f"creator={_BOB}&labels=documentation": {"Docs", "Fix"},
+}
+
+
+def test_github_the_issue_listing_serves_the_issues_its_filters_keep(gh_labelled):
+    """Each entry of the two tables is the answer real gave that spelling on psf/requests,
+    transposed to this corpus (the rules and their dates are in
+    :func:`backlot.routers.github.list_issues`), asked by the admin and by a token that cannot see
+    the private issue, to which hana's login serves `[]`. The pull is served like the issues, and
+    the source file never is."""
     c, url, admin, scoped = gh_labelled
     callers = {"admin": (admin, set()), "scoped": (scoped, {"Private bug"})}
+    filters = _LABEL_FILTER | _CREATOR_FILTER
     answered = {}
     for who, (headers, _) in callers.items():
-        for query in _LABEL_FILTER:
+        for query in filters:
             r = c.get(f"{url}?{query}", headers=headers)
             answered[who, query] = (r.status_code, {row["title"] for row in r.json()})
     assert answered == {
         (who, query): (200, titles - hidden)
         for who, (_, hidden) in callers.items()
-        for query, titles in _LABEL_FILTER.items()
+        for query, titles in filters.items()
     }
 
 
-@pytest.mark.parametrize(
-    "query, titles, linked",
-    [
-        ("labels=BUG", _BUG, ["labels=BUG"]),
-        ("labels=documentation&labels=bug", _BUG, ["labels=bug"]),
-        ("labels=,", _LABELLED, ["labels=%2C"]),
-    ],
-)
-def test_github_the_issue_listing_filters_by_label_before_it_pages(
-    gh_labelled, query, titles, linked
-):
-    """The filter runs before the page is cut, so a walk of one-row pages serves each match once,
-    and every `next` carries `labels` once, the value the listing read, as it was spelt (see
-    :func:`backlot.routers.github.list_issues`). A separate walk rather than rows of the table
-    above, since what it reads is the page links."""
+#: Walks of one-row pages, each query with the titles it serves and the filter parameters its page
+#: links carry.
+_FILTERED_WALKS = {
+    "labels=BUG": (_BUG, ["labels=BUG"]),
+    "labels=documentation&labels=bug": (_BUG, ["labels=bug"]),
+    "labels=,": (_LABELLED, ["labels=%2C"]),
+    f"creator={_BOB}": (_BY_BOB, [f"creator={_BOB}"]),
+    f"creator={_BOB.upper()}": (_BY_BOB, [f"creator={_BOB.upper()}"]),
+    f"creator={_BOB}&labels=documentation": (
+        {"Docs", "Fix"},
+        [f"creator={_BOB}", "labels=documentation"],
+    ),
+}
+
+
+def test_github_the_issue_listing_filters_before_it_pages(gh_labelled):
+    """The filters run before the page is cut, so a walk of one-row pages serves each match once,
+    and every `next` carries once each filter the listing read, its value as it was spelt (see
+    :func:`backlot.routers.github.list_issues`): real echoed `creator=YASHMAHAMULKAR` for that login
+    sent in upper case. A separate walk rather than rows of the table above, since what it reads is
+    the page links."""
     c, url, admin, _ = gh_labelled
-    r = c.get(f"{url}?{query}&per_page=1", headers=admin)
-    seen = []
-    while True:
-        assert r.status_code == 200, r.text
-        seen += [row["title"] for row in r.json()]
-        nxt = _link_rels(r.headers.get("Link", "")).get("next")
-        if nxt is None:
-            break
-        assert [p for p in nxt.partition("?")[2].split("&") if p.startswith("labels=")] == linked
-        r = c.get(nxt, headers=admin)
-    assert sorted(seen) == sorted(titles)
+    answered = {}
+    for query in _FILTERED_WALKS:
+        r = c.get(f"{url}?{query}&per_page=1", headers=admin)
+        statuses, titles, links = [], [], []
+        for _ in range(len(_LABELLED) + 1):  # Bound the probe if a next link loops.
+            statuses.append(r.status_code)
+            if r.status_code != 200:
+                break
+            titles.extend(row["title"] for row in r.json())
+            nxt = _link_rels(r.headers.get("Link", "")).get("next")
+            if nxt is None:
+                break
+            links.append(
+                sorted(
+                    param
+                    for param in nxt.partition("?")[2].split("&")
+                    if param.startswith(("labels=", "creator="))
+                )
+            )
+            r = c.get(nxt, headers=admin)
+        answered[query] = (statuses, sorted(titles), links)
+    assert answered == {
+        query: ([200] * len(titles), sorted(titles), [sorted(params)] * (len(titles) - 1))
+        for query, (titles, params) in _FILTERED_WALKS.items()
+    }
 
 
 def test_github_state_is_reals_enum_refused_on_issues_and_absorbed_on_pulls(tmp_path):

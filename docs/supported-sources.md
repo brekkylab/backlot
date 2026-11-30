@@ -919,6 +919,7 @@ virtual-hosted client looks for `acme-artifacts.localhost:8000` and finds nothin
 | `HeadObject` | |
 | `GetObjectAcl`, `GetObjectTagging`, `GetObjectAttributes` and the rest of an object's sub-resources | Each as real answers an object with no tags or annotations, written with no checksum header, in a bucket without Object Lock, byte for byte: `?acl` the owner's `FULL_CONTROL`, `?tagging` an empty `TagSet`, `?attributes` the ETag, checksum, storage class and size asked for, `?annotation` no annotations and `NoSuchAnnotation` for one named, `?legal-hold` and `?retention` real's 400 for a bucket without Object Lock, and `?torrent` real's 405 |
 | `ListParts` | Always `NoSuchUpload`, since no upload is ever in progress; `max-parts` and `part-number-marker` validated first, as real does |
+| `GetPart` | A GET of `?part` with an empty value, beside no sub-resource but `uploadId`. Always `NoSuchUpload`, since no upload is ever in progress, once real's 400s pass: a missing `uploadId` or `partNumber`, a part number outside 1 to 10000, a `response-*` override, a `versionId` and a checksum mode real does not take. Beside another sub-resource, and on a HEAD, `?part` is ignored, as on real |
 
 An object's GET and HEAD also read the six `response-*` query parameters, `response-content-type`,
 `response-content-language`, `response-expires`, `response-cache-control`,
@@ -947,9 +948,9 @@ and on the writes that refuse it there, and at a key's beside a selector whose o
 a `?website` with a value real's 400 at either path, and an `annotationName` at a key without the
 `annotation` it belongs to real's 400, which most of real's front ends answer a GET with and a few
 answer as if it were absent. An `annotation` with a value, `?annotation=x`, is GetObject, as on
-real, the one sub-resource a value turns into another operation; the rest of the query is read
-without it, an `annotationName` beside it ignored. Two sub-resources at once are `InvalidArgument`,
-as on real S3, and an unknown query key is ignored, as on real S3.
+real, and the rest of the query is read without it, an `annotationName` beside it ignored; a `part`
+with a value, `?part=x`, is GetObject too. Two sub-resources at once are `InvalidArgument`, as on
+real S3, and an unknown query key is ignored, as on real S3.
 
 A method no operation above serves answers what real answers: the 405 that names the method and
 whether the resource is a `BUCKET`, an `OBJECT` or the `SERVICE`, the 400 an `OPTIONS` without an
@@ -999,7 +1000,11 @@ own shape, and ahead of the bucket, of the 405 a signed HEAD gets and of a V2 ke
 The same credential check applies to `PUT`, `POST`, `DELETE` and `PATCH` of `?annotation` at a
 key, with or without `annotationName`, after a selector conflict and before body or checksum
 checks. These methods read the first `annotation` value as a GET does: a nonempty value selects
-the ordinary object operation. They do not parse the listing's `max-annotation-results`.
+the ordinary object operation. They do not parse the listing's `max-annotation-results`. GetPart
+does not take Signature Version 2 either: a V2 credential that verifies is real's 400
+`InvalidRequest` asking for `AWS4-HMAC-SHA256` once the bucket is found, ahead of GetPart's own
+400s, and so is one whose key or signature real does not take, whatever the bucket, where real says
+`NoSuchBucket` for a bucket that does not exist; one refused for its shape is that refusal.
 
 ### Slack — `/slack/api`
 

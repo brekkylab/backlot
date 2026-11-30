@@ -325,6 +325,11 @@
       "status": "implemented"
     },
     {
+      "operation": "GetPart: GET /{object}?part",
+      "id": "GetPart",
+      "status": "implemented"
+    },
+    {
       "operation": "GetPublicAccessBlock: GET /{bucket}?publicAccessBlock",
       "id": "GetPublicAccessBlock",
       "status": "implemented"

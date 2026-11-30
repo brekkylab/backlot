@@ -2643,6 +2643,25 @@ def bad_page_token() -> AtlassianError:
     )
 
 
+def page_token_for_another_query() -> AtlassianError:
+    """Jira's 400 for a ``nextPageToken`` minted by one JQL and presented with another,
+    measured 2026-11-28 on Jira Cloud on both methods: the same JQL with another
+    `maxResults` or by POST is served at the token's offset, while another JQL, one with
+    `ORDER BY` added or its spaces doubled, and a POST with another JQL are each this 400.
+
+    The sentence is real's own, transcribed from the measured `errorMessages`: it differs
+    from :func:`bad_page_token`'s, which is the refusal for a token real cannot decode at
+    all. The two refusals are distinct on real, so they stay distinct here.
+    """
+    return AtlassianError(
+        400,
+        {
+            "errorMessages": ["The provided next page token is invalid or expired."],
+            "errors": {},
+        },
+    )
+
+
 # What real answers in `Allow` on a Jira 405, per route. Measured on Jira Cloud,
 # 2026-09-17, by sending a method the vendor defines on no route of that path. Both Jira mounts were
 # measured and agreed, which is why one row binds `{version}` to both: `PUT /rest/api/2/search/jql`

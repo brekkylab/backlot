@@ -44,6 +44,29 @@ def test_decode_cursor_is_the_or_none_variant_with_a_zero_floor():
         assert pg.decode_cursor(tok) == (0 if strict is None else strict), tok
 
 
+def test_cursor_bound_to_a_query():
+    """A token minted for one query decodes for that query and for no other — not for a
+    query that differs only in whitespace — while an unbound decode still answers its
+    offset, and a second part that is not a digest stays undecodable."""
+    import base64
+
+    token = pg.encode_cursor(7, bind="project = payments")
+    assert pg.decode_cursor_or_none(token, bind="project = payments") == 7
+    assert pg.decode_cursor_or_none(token, bind="project is not EMPTY") is None
+    assert pg.decode_cursor_or_none(token, bind="project  =  payments") is None
+    assert pg.decode_cursor_or_none(token) == 7
+    assert pg.decode_cursor_or_none(pg.encode_cursor(7)) == 7
+    assert pg.decode_cursor_or_none(pg.encode_cursor(7), bind="project = payments") is None
+    assert pg.decode_cursor_or_none(base64.urlsafe_b64encode(b"o:7:xyz").decode()) is None
+    assert pg.next_page_token(0, 10, 25, bind="project = payments") is not None
+    assert (
+        pg.decode_cursor_or_none(
+            pg.next_page_token(0, 10, 25, bind="project = payments"), bind="project = payments"
+        )
+        == 10
+    )
+
+
 def test_next_cursor_terminates():
     # 25 items, page of 10
     assert pg.next_cursor(0, 10, 25) != ""

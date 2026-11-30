@@ -1162,6 +1162,15 @@ async def jira_search(request: Request):
     offset = decode_cursor_or_none(None if token is None else str(token))
     if offset is None:
         raise errors_atlassian.bad_page_token()
+    if token is not None and decode_cursor_or_none(str(token), bind=jql) is None:
+        # A token minted by one JQL is refused for another, verbatim: another JQL, one
+        # with `ORDER BY` added or its spaces doubled, and a POST with another JQL are
+        # each refused, while the same JQL with another `maxResults` or by POST is served
+        # at the token's offset (measured 2026-11-28; see
+        # test_jira_search_binds_a_page_token_to_the_jql_that_minted_it). Checked here,
+        # beside the decode, so it precedes the project clause and the JQL parse as the
+        # decode refusal does.
+        raise errors_atlassian.page_token_for_another_query()
     if reconcile_count > 50:
         # Real counts every value it was sent, a blank one on GET and a null element on POST
         # included, and answers this after the page token and ahead of the range and the unbounded
@@ -1225,7 +1234,7 @@ async def jira_search(request: Request):
         total = store.count_documents(conn, "jira", container, ids)
         rows = store.list_documents(conn, "jira", container, ids, limit=limit, offset=offset)
     issues = [_jira_issue(conn, request, r, fields_only=True) for r in rows]
-    token = next_page_token(offset, len(rows), total)
+    token = next_page_token(offset, len(rows), total, bind=jql)
     return {
         "issues": issues,
         "isLast": token is None,

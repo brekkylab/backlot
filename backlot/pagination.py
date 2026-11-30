@@ -8,6 +8,7 @@ offset and the vendor's token/header representation.
 from __future__ import annotations
 
 import base64
+import hashlib
 from typing import Annotated
 from urllib.parse import quote, quote_plus
 
@@ -17,8 +18,21 @@ from pydantic import BeforeValidator
 # --- opaque offset cursor (Slack next_cursor, Gmail/Drive pageToken, Jira token) ---
 
 
-def encode_cursor(offset: int) -> str:
-    return base64.urlsafe_b64encode(f"o:{offset}".encode()).decode()
+def _bind_digest(bind: str) -> str:
+    """The short digest a query-bound cursor carries: the first 16 hex characters of the
+    query's SHA-256, enough that two queries do not collide by accident and short enough
+    that the token stays one opaque string."""
+    return hashlib.sha256(bind.encode()).hexdigest()[:16]
+
+
+def encode_cursor(offset: int, *, bind: str | None = None) -> str:
+    """The offset as an opaque token, bound to ``bind`` when one is given: a token minted
+    for one query is refused for another (see :func:`decode_cursor_or_none`). With no
+    binding the token is exactly the ``o:<offset>`` string it always was, so the other
+    vendors' cursors do not change shape."""
+    if bind is None:
+        return base64.urlsafe_b64encode(f"o:{offset}".encode()).decode()
+    return base64.urlsafe_b64encode(f"o:{offset}:{_bind_digest(bind)}".encode()).decode()
 
 
 def decode_cursor(token: str | None) -> int:
@@ -29,10 +43,16 @@ def decode_cursor(token: str | None) -> int:
     return 0 if offset is None else offset
 
 
-def decode_cursor_or_none(token: str | None) -> int | None:
+def decode_cursor_or_none(token: str | None, *, bind: str | None = None) -> int | None:
     """Like ``decode_cursor``, but ``None`` for a token that does not decode. Slack answers
     ``invalid_cursor``; silently restarting at page 0 makes a client with a corrupted cursor loop
-    on the first page instead of failing."""
+    on the first page instead of failing.
+
+    With ``bind`` given, the token must also carry that query's digest: a token minted for
+    one query is ``None`` for another, even one that differs only in whitespace or in an
+    added `ORDER BY`. Jira's `search/jql` binds its tokens to the JQL that minted them
+    (measured on Jira Cloud 2026-11-28, see ``routers.atlassian.jira_search``); the other
+    vendors' tokens carry no binding and decode exactly as before."""
     if not token:
         return 0
     try:
@@ -41,8 +61,27 @@ def decode_cursor_or_none(token: str | None) -> int | None:
         return None
     if not raw.startswith("o:"):
         return None
+    parts = raw[2:].split(":")
+    if bind is None:
+        # A bound token is still a cursor: its offset answers without a binding, and a
+        # second part that is not a digest (16 hex characters) is not a bound token at
+        # all, so `o:3:xyz` stays undecodable as before.
+        if len(parts) == 1:
+            offset = parts[0]
+        elif (
+            len(parts) == 2
+            and len(parts[1]) == 16
+            and all(c in "0123456789abcdef" for c in parts[1])
+        ):
+            offset = parts[0]
+        else:
+            return None
+    else:
+        if len(parts) != 2 or parts[1] != _bind_digest(bind):
+            return None
+        offset = parts[0]
     try:
-        return max(0, int(raw[2:]))
+        return max(0, int(offset))
     except ValueError:
         return None
 
@@ -53,10 +92,13 @@ def next_cursor(offset: int, page_len: int, total: int) -> str:
     return encode_cursor(nxt) if nxt < total else ""
 
 
-def next_page_token(offset: int, page_len: int, total: int) -> str | None:
-    """Google/Jira-style token: omitted (None) when exhausted."""
+def next_page_token(
+    offset: int, page_len: int, total: int, *, bind: str | None = None
+) -> str | None:
+    """Google/Jira-style token: omitted (None) when exhausted. ``bind`` is passed through
+    to :func:`encode_cursor`, so a bound token is minted for the query that asked for it."""
     nxt = offset + page_len
-    return encode_cursor(nxt) if nxt < total else None
+    return encode_cursor(nxt, bind=bind) if nxt < total else None
 
 
 # --- GraphQL sources ------------------------------------------------------------

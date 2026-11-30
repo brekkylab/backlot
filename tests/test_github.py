@@ -6704,6 +6704,108 @@ _PULL_CONTENT_TYPE = [
 ]
 
 
+#: The `Content-Type` a commit is served with under each `Accept`, in the measurement `get_commit`
+#: records (`psf/requests` `commits/{sha}`): the `sha` representation (`_github_media`), in each
+#: spelling the real API honours, echoes the members in the order `_representation_content_type`
+#: gives, and `application/json; charset=utf-8` is the commit's JSON. The rows that also name a
+#: `diff` or a `patch` are Backlot's answer rather than real's (see `get_commit`).
+_COMMIT_SERVED_AS = {
+    "application/vnd.github.sha": "application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha+json": "application/vnd.github.sha+json; charset=utf-8",
+    "application/vnd.github.v3.sha": "application/vnd.github.v3.sha; charset=utf-8",
+    "application/vnd.github.v3.sha+json": "application/vnd.github.v3.sha+json; charset=utf-8",
+    "application/vnd.GitHub.sha": "application/vnd.GitHub.sha; charset=utf-8",
+    "application/vnd.github.V3.sha": "application/vnd.github.V3.sha; charset=utf-8",
+    "application/vnd.github.sha;q=0": "application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha x;q=0, application/json": (
+        "application/vnd.github.sha,application/json; charset=utf-8"
+    ),
+    "application/vnd.github.sha; q=0, application/json": (
+        "application/json,application/vnd.github.sha; charset=utf-8"
+    ),
+    "application/vnd.github.sha;q=1;q=0": "application/vnd.github.sha; charset=utf-8",
+    'application/vnd.github.sha;q="0"': "application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha;q=00": "application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha;charset=utf-8;q=0": "application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha;q=0;charset=utf-8": "application/vnd.github.sha; charset=utf-8",
+    "text/html, application/vnd.github.sha": "text/html,application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha, text/html": "application/vnd.github.sha,text/html; charset=utf-8",
+    "application/vnd.github.sha, application/vnd.github.raw": (
+        "application/vnd.github.sha,application/vnd.github.raw; charset=utf-8"
+    ),
+    "application/vnd.github.sha, application/json;q=0.9": (
+        "application/vnd.github.sha,application/json; charset=utf-8"
+    ),
+    "*/*, application/vnd.github.sha": "application/vnd.github.sha,*/*; charset=utf-8",
+    "Application/vnd.github.SHA": "application/json; charset=utf-8",
+    "*/*": "application/json; charset=utf-8",
+    "*/*;q=0.9, application/vnd.github.sha;q=0.5": "application/json; charset=utf-8",
+    "application/vnd.github.sha;q=0, */*": "application/json; charset=utf-8",
+    "application/vnd.github.sha, application/vnd.github.diff": "application/json; charset=utf-8",
+    "application/vnd.github.diff, application/vnd.github.sha": "application/json; charset=utf-8",
+    "application/vnd.github.sha, application/vnd.github.patch": "application/json; charset=utf-8",
+    "application/vnd.github.diff;q=0, application/vnd.github.sha": (
+        "application/json; charset=utf-8"
+    ),
+    "application/vnd.github.sha;q=0, application/vnd.github.diff;q=0": (
+        "application/json; charset=utf-8"
+    ),
+}
+
+
+def test_github_commit_is_served_as_the_sha_representation_accept_names(
+    gh_client, gh_admin_h, gh_org
+):
+    """Under the `sha` media type `commits/{ref}` is the commit's 40-hex sha and nothing else, with
+    the sha in quotes as its `etag`, and otherwise the commit's JSON."""
+    c, _ = gh_client
+    repo = f"/github/repos/{gh_org}/gateway"
+    commit = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()
+    sha = commit["sha"]
+    answers, etags = {}, {}
+    for accept in _COMMIT_SERVED_AS:
+        headers = {
+            **{k: v.encode() for k, v in gh_admin_h.items()},
+            "Accept": accept.encode("latin-1"),
+        }
+        r = _sent_raw(c, f"{repo}/commits/main", headers)
+        if r.content == sha.encode():
+            body, etags[accept] = "sha", r.headers.get("etag")
+        else:
+            body = "json" if r.text.startswith("{") and r.json() == commit else r.text[:20]
+        answers[accept] = (r.status_code, r.headers["content-type"], body)
+    json_type = "application/json; charset=utf-8"
+    want = {a: (200, t, "json" if t == json_type else "sha") for a, t in _COMMIT_SERVED_AS.items()}
+    assert answers == want
+    assert etags == {a: f'"{sha}"' for a, (_, _, body) in want.items() if body == "sha"}
+
+
+def test_github_commit_sha_representation_names_the_commit_each_ref_stands_for(
+    gh_client, gh_admin_h, gh_org
+):
+    """A branch name and the full sha each answer with the one commit's sha, and under the media
+    type a ref naming no commit is still real's 422, as JSON.
+
+    An abbreviated sha is left out: api.github.com answers a prefix of 7 characters or more with
+    the full sha and a shorter one with the 422, where this route refuses every prefix under 40
+    characters whatever the `Accept` — a divergence in how a ref resolves, not in the media type."""
+    c, _ = gh_client
+    repo = f"/github/repos/{gh_org}/gateway"
+    accept = {**gh_admin_h, "Accept": "application/vnd.github.sha"}
+    sha = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()["sha"]
+    answers = {}
+    for ref in ("main", sha):
+        r = c.get(f"{repo}/commits/{ref}", headers=accept)
+        answers[ref] = r.text
+    r = c.get(f"{repo}/commits/zz-no-such-ref", headers=accept)
+    assert answers == {"main": sha, sha: sha}
+    assert (r.status_code, r.headers["content-type"], r.json()["message"]) == (
+        422,
+        "application/json; charset=utf-8",
+        "No commit found for SHA: zz-no-such-ref",
+    )
+
+
 def test_github_pull_representation_content_type_echoes_accept(diff_pr):
     """The live measurement beside `_representation_content_type`: pull 7619, version 2022-11-28.
     Parameters are removed, not members with q=0; case and duplicates survive the stable sort.

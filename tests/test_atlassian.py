@@ -10914,8 +10914,33 @@ _UNENDED_PART = _FILE_PART.replace(b"Content-Type: text/plain\r\n\r\nhello\r\n",
 
 #: Rows for ``errors.atlassian.refuse_a_multipart_it_cannot_read``, each (method, path,
 #: `Authorization`, `Content-Type`, `Accept`, status, `content-type`) as real answered it with the
-#: body `x`, or with the body an eighth value names; ``"admin"`` is the admin's token.
+#: body `x`, or with the body an eighth value names; a ninth is the reason Spring gives a 415, and
+#: ``"admin"`` is the admin's token.
 _MULTIPART_IT_CANNOT_READ = [
+    # The comma-separated boundary measured in ``errors.atlassian._multipart_boundary``:
+    # the parser finds it, then Spring refuses the media type.
+    *(
+        (method, _UNNAMED_UPLOAD, caller, f"multipart/form-data,boundary={boundary}", "*/*")
+        + (415, "application/json", _FILE_PART)
+        + (
+            f'Invalid mime type "multipart/form-data,boundary={boundary}": '
+            f"Invalid token character ',' in token \"form-data,boundary={boundary}\"",
+        )
+        for method, caller, boundary in (
+            ("PUT", None, "x"),
+            ("POST", None, "x"),
+            ("PUT", "admin", "x"),
+            ("POST", "admin", "x"),
+            ("PUT", None, "y"),
+        )
+    ),
+    # and a comma inside the quotes around a boundary is part of it
+    *(
+        (method, _UNNAMED_UPLOAD, None, 'multipart/form-data; boundary="x,y"', "*/*", status)
+        + ("application/json", body.replace(b"--x", b"--x,y"))
+        for method in ("PUT", "POST")
+        for status, body in ((403, _FILE_PART), (500, _LF_PART))
+    ),
     *(
         (method, path, caller, ctype, None, 500, "application/json")
         for method, path in _ATTACHMENT_WRITES
@@ -11009,6 +11034,7 @@ def _multipart_it_cannot_read(
     status,
     media_type,
     body=b"x",
+    reason=None,
 ):
     headers = [("Content-Type", ctype)]
     if authorization is not None:
@@ -11020,6 +11046,12 @@ def _multipart_it_cannot_read(
     assert (r.status_code, r.headers.get("content-type")) == (status, media_type), r.text[:200]
     if status == 500:
         assert r.content == (_PARSER_500 if media_type else b"")
+    elif reason is not None:
+        assert r.json() == {
+            "errors": [
+                {"status": 415, "code": "UNSUPPORTED_MEDIA_TYPE", "title": _SPRING_415 + reason}
+            ]
+        }
 
 
 def test_confluence_fails_a_multipart_upload_it_cannot_read(client, admin_h):

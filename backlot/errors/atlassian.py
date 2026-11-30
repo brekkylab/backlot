@@ -1403,9 +1403,13 @@ def refuse_a_confluence_media_type(headers, consumes: tuple[str, ...]) -> Atlass
 def _multipart_boundary(value: str) -> str:
     """The boundary the `Content-Type` ``value`` names: the last parameter named `boundary` in any
     case, its value trimmed of :data:`_JAVA_WHITESPACE` and of one pair of quotes around it, and
-    empty where there is none. Commas outside quotes also separate parameters: measured on
-    Confluence Cloud on 2026-11-28 at POST and PUT content/{id}/child/attachment, where a
-    `multipart/form-data,boundary=x` reaches the media-type check's 415."""
+    empty where there is none. A comma outside double quotes separates parameters as a `;` does,
+    and one inside them is part of the value. Measured on Confluence Cloud at `POST` and
+    `PUT content/{id}/child/attachment`, where a body delimited by `--x` under
+    `multipart/form-data,boundary=x` was the media-type check's 415 rather than the parser's 500
+    (2026-11-28), and under `multipart/form-data; boundary="x,y"` a body delimited by `--x,y` was
+    the caller's 403 with no credential and the parser's 500 with its lines ended in LF alone
+    (2026-11-30)."""
     boundary = ""
     parameters = ";".join(_spring_members(value)).split(";")
     for parameter in parameters[1:]:
@@ -1571,9 +1575,8 @@ def refuse_a_multipart_write_with_no_boundary(
     """Confluence's multipart failure (:func:`_multipart_failure`, ``v2`` choosing the v2 API's
     member) where the `Content-Type` starts `multipart/` in any case and names no boundary, or None.
     The boundary is read as :func:`_multipart_boundary` reads it.
-    ``tests/test_atlassian.py::_MULTIPART_NO_BOUNDARY`` holds the types and the
-    `Accept` values measured on Confluence Cloud on 2026-11-28 at `POST content` and
-    `POST /wiki/api/v2/pages`.
+    ``tests/test_atlassian.py::_MULTIPART_NO_BOUNDARY`` holds the types and the `Accept` values
+    measured on Confluence Cloud on 2026-11-28 at `POST content` and `POST /wiki/api/v2/pages`.
     """
     value = (headers.get("content-type") or "").strip(" \t")
     if value[:10].lower() != "multipart/" or _multipart_boundary(value):

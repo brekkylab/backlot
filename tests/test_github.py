@@ -6704,127 +6704,80 @@ _PULL_CONTENT_TYPE = [
 ]
 
 
-#: What api.github.com served a commit for each `Accept`, in the measurement `get_commit` records
-#: (`psf/requests` `commits/{sha}`): the `sha` representation (`_github_media`) in each spelling the
-#: real API honours, and the JSON otherwise. A `diff` or a `patch` named beside it is that diff or
-#: patch on real, whichever comes first, and is the JSON here: nothing in a corpus states a commit's
-#: changes, so Backlot has no commit diff to serve. Those rows are left out of this table.
+#: The `Content-Type` a commit is served with under each `Accept`, in the measurement `get_commit`
+#: records (`psf/requests` `commits/{sha}`): the `sha` representation (`_github_media`), in each
+#: spelling the real API honours, echoes the members in the order `_representation_content_type`
+#: gives, and `application/json; charset=utf-8` is the commit's JSON. The rows that also name a
+#: `diff` or a `patch` are Backlot's answer rather than real's (see `get_commit`).
 _COMMIT_SERVED_AS = {
-    "application/vnd.github.sha": "sha",
-    "application/vnd.github.sha+json": "sha",
-    "application/vnd.github.v3.sha": "sha",
-    "application/vnd.github.v3.sha+json": "sha",
-    "application/vnd.GitHub.sha": "sha",
-    "application/vnd.github.V3.sha": "sha",
-    "application/vnd.github.sha;q=0": "sha",
-    "application/vnd.github.sha x;q=0, application/json": "sha",
-    "application/vnd.github.sha; q=0, application/json": "sha",
-    "application/vnd.github.sha;q=1;q=0": "sha",
-    'application/vnd.github.sha;q="0"': "sha",
-    "application/vnd.github.sha;q=00": "sha",
-    "application/vnd.github.sha;charset=utf-8;q=0": "sha",
-    "application/vnd.github.sha;q=0;charset=utf-8": "sha",
-    "text/html, application/vnd.github.sha": "sha",
-    "application/vnd.github.sha, text/html": "sha",
-    "application/vnd.github.sha, application/vnd.github.raw": "sha",
-    "application/vnd.github.sha, application/json;q=0.9": "sha",
-    "Application/vnd.github.SHA": "json",
-    "APPLICATION/VND.GITHUB.SHA": "json",
-    "*/*": "json",
-    "*/*;q=0.9, application/vnd.github.sha;q=0.5": "json",
+    "application/vnd.github.sha": "application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha+json": "application/vnd.github.sha+json; charset=utf-8",
+    "application/vnd.github.v3.sha": "application/vnd.github.v3.sha; charset=utf-8",
+    "application/vnd.github.v3.sha+json": "application/vnd.github.v3.sha+json; charset=utf-8",
+    "application/vnd.GitHub.sha": "application/vnd.GitHub.sha; charset=utf-8",
+    "application/vnd.github.V3.sha": "application/vnd.github.V3.sha; charset=utf-8",
+    "application/vnd.github.sha;q=0": "application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha x;q=0, application/json": (
+        "application/vnd.github.sha,application/json; charset=utf-8"
+    ),
+    "application/vnd.github.sha; q=0, application/json": (
+        "application/json,application/vnd.github.sha; charset=utf-8"
+    ),
+    "application/vnd.github.sha;q=1;q=0": "application/vnd.github.sha; charset=utf-8",
+    'application/vnd.github.sha;q="0"': "application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha;q=00": "application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha;charset=utf-8;q=0": "application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha;q=0;charset=utf-8": "application/vnd.github.sha; charset=utf-8",
+    "text/html, application/vnd.github.sha": "text/html,application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha, text/html": "application/vnd.github.sha,text/html; charset=utf-8",
+    "application/vnd.github.sha, application/vnd.github.raw": (
+        "application/vnd.github.sha,application/vnd.github.raw; charset=utf-8"
+    ),
+    "application/vnd.github.sha, application/json;q=0.9": (
+        "application/vnd.github.sha,application/json; charset=utf-8"
+    ),
+    "*/*, application/vnd.github.sha": "application/vnd.github.sha,*/*; charset=utf-8",
+    "Application/vnd.github.SHA": "application/json; charset=utf-8",
+    "*/*": "application/json; charset=utf-8",
+    "*/*;q=0.9, application/vnd.github.sha;q=0.5": "application/json; charset=utf-8",
+    "application/vnd.github.sha;q=0, */*": "application/json; charset=utf-8",
+    "application/vnd.github.sha, application/vnd.github.diff": "application/json; charset=utf-8",
+    "application/vnd.github.diff, application/vnd.github.sha": "application/json; charset=utf-8",
+    "application/vnd.github.sha, application/vnd.github.patch": "application/json; charset=utf-8",
+    "application/vnd.github.diff;q=0, application/vnd.github.sha": (
+        "application/json; charset=utf-8"
+    ),
+    "application/vnd.github.sha;q=0, application/vnd.github.diff;q=0": (
+        "application/json; charset=utf-8"
+    ),
 }
 
 
 def test_github_commit_is_served_as_the_sha_representation_accept_names(
     gh_client, gh_admin_h, gh_org
 ):
-    """`commits/{ref}` under the `sha` media type is the commit's 40-hex sha and nothing else, as
-    real answers it, where this route served the commit object under every `Accept`."""
+    """Under the `sha` media type `commits/{ref}` is the commit's 40-hex sha and nothing else, with
+    the sha in quotes as its `etag`, and otherwise the commit's JSON."""
     c, _ = gh_client
     repo = f"/github/repos/{gh_org}/gateway"
-    sha = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()["sha"]
-    served, bodies, statuses = {}, {}, {}
+    commit = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()
+    sha = commit["sha"]
+    answers, etags = {}, {}
     for accept in _COMMIT_SERVED_AS:
         headers = {
             **{k: v.encode() for k, v in gh_admin_h.items()},
             "Accept": accept.encode("latin-1"),
         }
         r = _sent_raw(c, f"{repo}/commits/main", headers)
-        served[accept] = (
-            "sha"
-            if r.content == sha.encode()
-            else ("json" if r.text.startswith("{") else r.text[:20])
-        )
-        bodies[accept] = len(r.content) if served[accept] == "sha" else None
-        statuses[accept] = r.status_code
-    assert statuses == dict.fromkeys(_COMMIT_SERVED_AS, 200)
-    assert served == _COMMIT_SERVED_AS
-    assert bodies == {a: (40 if kind == "sha" else None) for a, kind in _COMMIT_SERVED_AS.items()}
-
-
-#: The `Content-Type` of each `sha` answer above, as real echoed it in the measurement
-#: `get_commit` records: each `Accept` member with nothing after its `;`, in the order
-#: `_representation_content_type` gives.
-_COMMIT_SHA_CONTENT_TYPE = [
-    ("application/vnd.github.sha", "application/vnd.github.sha; charset=utf-8"),
-    ("application/vnd.github.sha+json", "application/vnd.github.sha+json; charset=utf-8"),
-    ("application/vnd.github.v3.sha", "application/vnd.github.v3.sha; charset=utf-8"),
-    ("application/vnd.GitHub.sha", "application/vnd.GitHub.sha; charset=utf-8"),
-    (
-        "application/vnd.github.sha x;q=0, application/json",
-        "application/vnd.github.sha,application/json; charset=utf-8",
-    ),
-    (
-        "application/vnd.github.sha; q=0, application/json",
-        "application/json,application/vnd.github.sha; charset=utf-8",
-    ),
-    (
-        "text/html, application/vnd.github.sha",
-        "text/html,application/vnd.github.sha; charset=utf-8",
-    ),
-]
-
-
-def test_github_commit_sha_representation_echoes_accept_as_the_content_type(
-    gh_client, gh_admin_h, gh_org
-):
-    """The `sha` answer's `Content-Type` names the `Accept` spelling sent, and its `etag` is the sha
-    in quotes, as on real."""
-    c, _ = gh_client
-    repo = f"/github/repos/{gh_org}/gateway"
-    sha = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()["sha"]
-    content_types, etags = {}, {}
-    for accept, _ in _COMMIT_SHA_CONTENT_TYPE:
-        headers = {**{k: v.encode() for k, v in gh_admin_h.items()}, "Accept": accept.encode()}
-        r = _sent_raw(c, f"{repo}/commits/main", headers)
-        content_types[accept] = r.headers["content-type"]
-        etags[accept] = r.headers.get("etag")
-    assert content_types == dict(_COMMIT_SHA_CONTENT_TYPE)
-    assert etags == dict.fromkeys(dict(_COMMIT_SHA_CONTENT_TYPE), f'"{sha}"')
-
-
-def test_github_commit_is_the_json_under_a_sha_beside_a_diff_or_a_wildcard_that_leads(
-    gh_client, gh_admin_h, gh_org
-):
-    """A diff named beside the sha is the diff on real, whichever comes first, and a heavier `*/*`
-    is the JSON; this route has no commit diff to serve, so each is the commit's JSON. A `sha` at
-    `q=0` is the sha, as it is on a pull's diff."""
-    c, _ = gh_client
-    repo = f"/github/repos/{gh_org}/gateway"
-    commit = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()
-    served = {}
-    for accept in (
-        "application/vnd.github.sha, application/vnd.github.diff",
-        "application/vnd.github.diff, application/vnd.github.sha",
-        "application/vnd.github.sha, application/vnd.github.patch",
-        "*/*",
-        "*/*;q=0.9, application/vnd.github.sha;q=0.5",
-    ):
-        r = c.get(f"{repo}/commits/main", headers={**gh_admin_h, "Accept": accept})
-        served[accept] = (r.status_code, r.headers["content-type"], r.json() == commit)
-    assert served == {
-        accept: (200, "application/json; charset=utf-8", True) for accept in list(served)
-    }
+        if r.content == sha.encode():
+            body, etags[accept] = "sha", r.headers.get("etag")
+        else:
+            body = "json" if r.text.startswith("{") and r.json() == commit else r.text[:20]
+        answers[accept] = (r.status_code, r.headers["content-type"], body)
+    json_type = "application/json; charset=utf-8"
+    want = {a: (200, t, "json" if t == json_type else "sha") for a, t in _COMMIT_SERVED_AS.items()}
+    assert answers == want
+    assert etags == {a: f'"{sha}"' for a, (_, _, body) in want.items() if body == "sha"}
 
 
 def test_github_commit_sha_representation_names_the_commit_each_ref_stands_for(

@@ -27,6 +27,7 @@ from backlot.routers import atlassian as routers_atlassian
 from tests._helpers import (
     bare_request,
     client_for,
+    corpus_client,
     crawl_confluence,
     crawl_jira,
     db_count,
@@ -1222,6 +1223,79 @@ def test_jira_search_filtered_by_project(client, admin_h):
         "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project is not EMPTY"}
     ).json()
     assert {i["fields"]["summary"] for i in unfiltered["issues"]} == titles
+
+
+def test_jira_search_filters_on_an_assignee_clause(tmp_path):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
+    what each clause was measured to keep is at `_assignee_from_jql`."""
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": doc_id,
+            "project": "pay",
+            "title": title,
+            "content": "c",
+            "author_email": assignee or "ann.lee@x.com",
+            **({"assignee": assignee} if assignee else {}),
+        }
+        for doc_id, title, assignee in (
+            ("j1", "ann's", "ann.lee@x.com"),
+            ("j2", "bo's", "bo.kim@x.com"),
+            ("j3", "nobody's", None),
+        )
+    ]
+    ann = synth.atlassian_account_id("ann.lee@x.com")
+    bo = synth.atlassian_account_id("bo.kim@x.com")
+    rows = [
+        (f"assignee = {ann}", ["ann's"]),
+        (f'assignee = "{ann}"', ["ann's"]),
+        (f"assignee = {ann.upper()}", []),
+        ('assignee = "ANN.LEE@x.com"', ["ann's"]),
+        ('assignee = "Ann Lee"', ["ann's"]),
+        ('assignee = "ann lee"', ["ann's"]),
+        ("assignee = nosuchuser", []),
+        (f"assignee in ({ann}, {bo})", ["ann's", "bo's"]),
+        ('assignee in ("Ann Lee", nosuchuser)', ["ann's"]),
+        (f"assignee != {ann}", ["bo's"]),
+        (f"assignee not in ({ann})", ["bo's"]),
+        ("assignee is EMPTY", ["nobody's"]),
+        ("assignee is not EMPTY", ["ann's", "bo's"]),
+        ("assignee = EMPTY", ["nobody's"]),
+        ("assignee = null", ["nobody's"]),
+        ("assignee in (EMPTY)", ["nobody's"]),
+        ('assignee = "EMPTY"', []),
+        ("assignee in (currentUser())", ["bo's"]),
+        ("assignee in (EMPTY, currentUser())", ["bo's", "nobody's"]),
+        ("(assignee is EMPTY OR assignee is not EMPTY)", ["ann's", "bo's", "nobody's"]),
+        (f"assignee = {ann} AND summary ~ ann", ["ann's"]),
+        ("assignee = currentUser()", ["bo's"]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        tokens = {u["email"]: u["token"] for u in written["users"]}
+
+        def titles(clause, token, **params):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"jql": f"project = pay AND {clause}", "maxResults": 50, **params},
+            )
+            assert r.status_code == 200, r.text
+            return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
+
+        admin = written["admin_token"]
+        answers = {
+            clause: titles(clause, tokens["bo.kim@x.com"] if "currentUser" in clause else admin)[0]
+            for clause, _ in rows
+        }
+        assert answers == {clause: want for clause, want in rows}
+
+        # the page is cut from what the clause keeps, so `isLast` and `nextPageToken` agree with it
+        first, page = titles("assignee is not EMPTY", admin, maxResults=1)
+        assert len(first) == 1 and page["isLast"] is False and page["nextPageToken"]
+        token = page["nextPageToken"]
+        second, page = titles("assignee is not EMPTY", admin, maxResults=1, nextPageToken=token)
+        assert sorted(first + second) == ["ann's", "bo's"] and page["isLast"] is True
 
 
 def _service(status, exception, message):

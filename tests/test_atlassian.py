@@ -1225,9 +1225,11 @@ def test_jira_search_filtered_by_project(client, admin_h):
     assert {i["fields"]["summary"] for i in unfiltered["issues"]} == titles
 
 
-def test_jira_search_filters_on_an_assignee_clause(tmp_path):
+def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
-    what each clause was measured to keep is at `_assignee_from_jql`."""
+    what each clause was measured to keep is at `_assignee_from_jql` and `_key_from_jql`. In a row,
+    `{ann_key}`, `{ann_key_lower}`, `{bo_key}` and `{ann_id}` are the served keys and id of ann's
+    and bo's issues, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1269,6 +1271,23 @@ def test_jira_search_filters_on_an_assignee_clause(tmp_path):
         ("(assignee is EMPTY OR assignee is not EMPTY)", ["ann's", "bo's", "nobody's"]),
         (f"assignee = {ann} AND summary ~ ann", ["ann's"]),
         ("assignee = currentUser()", ["bo's"]),
+        ("key = {ann_key}", ["ann's"]),
+        ("key = {ann_key_lower}", ["ann's"]),
+        ("issuekey = {ann_key}", ["ann's"]),
+        ('key = "{ann_key}"', ["ann's"]),
+        ("id = {ann_id}", ["ann's"]),
+        ("key in ({ann_key}, {bo_key})", ["ann's", "bo's"]),
+        ("key = PAY-99999", []),
+        ("key = NOPE-1", []),
+        ("key != {ann_key}", ["bo's", "nobody's"]),
+        ("key in ({ann_key}, {bo_key}) AND key != {bo_key}", ["ann's"]),
+        ("key = {bo_key} AND assignee = {ann}", []),
+        ("(key = {ann_key} OR key != {ann_key})", ["ann's", "bo's", "nobody's"]),
+        ("key != {ann_key} ORDER BY key", ["bo's", "nobody's"]),
+        ("key = {ann_key} AND key = {bo_key}", []),
+        ("key = {ann_key} && key != {ann_key}", []),
+        ("(key = {ann_key} || key != {ann_key})", ["ann's", "bo's", "nobody's"]),
+        ('summary ~ "key = NOPE-1"', []),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
@@ -1284,8 +1303,22 @@ def test_jira_search_filters_on_an_assignee_clause(tmp_path):
             return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
 
         admin = written["admin_token"]
+        served = {
+            i["fields"]["summary"]: i
+            for i in titles("(assignee is EMPTY OR assignee is not EMPTY)", admin)[1]["issues"]
+        }
+        names = {
+            "ann": ann,
+            "ann_key": served["ann's"]["key"],
+            "ann_key_lower": served["ann's"]["key"].lower(),
+            "ann_id": served["ann's"]["id"],
+            "bo_key": served["bo's"]["key"],
+        }
         answers = {
-            clause: titles(clause, tokens["bo.kim@x.com"] if "currentUser" in clause else admin)[0]
+            clause: titles(
+                clause.format(**names),
+                tokens["bo.kim@x.com"] if "currentUser" in clause else admin,
+            )[0]
             for clause, _ in rows
         }
         assert answers == {clause: want for clause, want in rows}
@@ -1296,6 +1329,12 @@ def test_jira_search_filters_on_an_assignee_clause(tmp_path):
         token = page["nextPageToken"]
         second, page = titles("assignee is not EMPTY", admin, maxResults=1, nextPageToken=token)
         assert sorted(first + second) == ["ann's", "bo's"] and page["isLast"] is True
+        key_clause = "key != {ann_key}".format(**names)
+        first, page = titles(key_clause, admin, maxResults=1)
+        assert len(first) == 1 and page["isLast"] is False and page["nextPageToken"]
+        token = page["nextPageToken"]
+        second, page = titles(key_clause, admin, maxResults=1, nextPageToken=token)
+        assert sorted(first + second) == ["bo's", "nobody's"] and page["isLast"] is True
 
 
 def _service(status, exception, message):

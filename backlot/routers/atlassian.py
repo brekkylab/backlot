@@ -1203,17 +1203,23 @@ async def jira_search(request: Request):
         return {"issues": [], "isLast": True}
     term = _text_from_jql(jql)
     assignee_match = _assignee_from_jql(jql, caller)
-    if assignee_match is not None:
-        # An `assignee` clause narrows the rows the project and the text term leave, so it is read
-        # over the whole match set and the page cut from what it keeps: a count taken before it
-        # would make `nextPageToken` promise rows the clause then drops.
+    key_match = _key_from_jql(jql)
+    if assignee_match is not None or key_match is not None:
+        # An `assignee` or a `key` clause narrows the rows the project and the text term leave, so
+        # it is read over the whole match set and the page cut from what it keeps: a count taken
+        # before it would make `nextPageToken` promise rows the clause then drops.
         if term:
             matched = store.search_documents(
                 conn, term, "jira", ids, limit=100_000, offset=0, container=container
             )
         else:
             matched = store.list_documents(conn, "jira", container, ids, limit=100_000, offset=0)
-        kept = [r for r in matched if assignee_match(r["assignee_email"])]
+        kept = [
+            r
+            for r in matched
+            if (assignee_match is None or assignee_match(r["assignee_email"]))
+            and (key_match is None or key_match(r))
+        ]
         total = len(kept)
         rows = kept[offset : offset + limit]
     elif term:  # text ~ / summary ~ / description ~ → full-text search (FTS), scoped to project
@@ -2180,6 +2186,86 @@ def _assignee_from_jql(jql: str, caller: Caller):
     if negate:
         return lambda email: bool(email) and not named(email)
     return lambda email: named(email) if email else empty
+
+
+#: What a value of each field is read as: a key of letters, digits and `_`, a `-` and a number, or
+#: a numeric id. A value of another shape leaves its clause unread.
+_JQL_KEY_VALUE = {
+    "key": re.compile(r"[A-Za-z][A-Za-z0-9_]*-[0-9]+", re.ASCII),
+    "issuekey": re.compile(r"[A-Za-z][A-Za-z0-9_]*-[0-9]+", re.ASCII),
+    "id": re.compile(r"[0-9]+", re.ASCII),
+}
+
+
+def _key_from_jql(jql: str):
+    """A test of a row for the `key`, `issuekey` and `id` clauses in ``jql``, or ``None`` when it
+    carries none, joins its clauses with `OR` or negates one with `NOT`.
+
+    Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues: `key = K`,
+    `key = k` (the key in lower case) and `issuekey = K` kept the issue keyed K, `id = N` the issue
+    whose id is N, and `key in (K, L)` the two issues named; `key != K` kept the five others, and a
+    key no issue has, in the project or in a project the site does not have, kept none.
+
+    Read beyond those, by the same rules: a key value is compared upper-cased, as stored keys are,
+    and an id value as spelled; `!=` and `in` take an `issuekey` or an `id` as they take a `key`;
+    a quoted value is read as the same value unquoted; each clause narrows the answer, as `AND`
+    does. Left unread: `not in`, the range operators, `is`, a function call, and a value that is
+    not a key under `key` or `issuekey` or not a number under `id` (`EMPTY` and `null` among them),
+    none of which was measured."""
+    parser = _JqlParser(jql)
+    parser.parse()
+    tokens = parser.tokens
+
+    def word(i: int) -> str | None:
+        """Token ``i`` in lower case when it is an unquoted word, else ``None``."""
+        if 0 <= i < len(tokens) and tokens[i][2] and tokens[i][0][0] not in "\"'":
+            return tokens[i][0].lower()
+        return None
+
+    def raw(i: int) -> str | None:
+        return tokens[i][0] if 0 <= i < len(tokens) else None
+
+    def opens_clause(i: int) -> bool:
+        return i == 0 or raw(i - 1) in ("(", "&&", "&") or word(i - 1) == "and"
+
+    tests = []
+    for i in range(len(tokens)):
+        text = word(i)
+        if text == "or" or raw(i) in ("||", "|", "!") and not tokens[i][2]:
+            return None
+        if text == "not" and opens_clause(i):
+            return None
+        if text not in _JQL_KEY_VALUE or not opens_clause(i):
+            continue
+        shape = _JQL_KEY_VALUE[text]
+        if raw(i + 1) in ("=", "!=") and i + 2 < len(tokens) and tokens[i + 2][2]:
+            if raw(i + 3) == "(":  # a function call
+                continue
+            values = [_jql_text(tokens[i + 2][0])]
+            negate = raw(i + 1) == "!="
+        elif word(i + 1) == "in" and raw(i + 2) == "(":
+            values, j = [], i + 3
+            while raw(j) not in (")", None):
+                if raw(j) == "(":  # a function call among the values
+                    values = None
+                    break
+                if tokens[j][2]:
+                    values.append(_jql_text(tokens[j][0]))
+                j += 1
+            negate = False
+        else:
+            continue
+        if values and all(shape.fullmatch(value) for value in values):
+            tests.append((text == "id", values, negate))
+    if not tests:
+        return None
+
+    def named(row, by_id: bool, values: list[str]) -> bool:
+        if by_id:
+            return str(row["numeric_id"]) in values
+        return row["key"] in (value.upper() for value in values)
+
+    return lambda row: all(named(row, by_id, values) != negate for by_id, values, negate in tests)
 
 
 # Jira Cloud has exactly three status categories; a status name maps to one of them.

@@ -610,136 +610,88 @@ _LABEL_FILTER = {
 }
 
 
-def test_github_the_issue_listing_serves_the_issues_carrying_every_named_label(gh_labelled):
-    """Each entry is the answer real gave that spelling on psf/requests, transposed to this corpus
-    (the rule and its dates are in :func:`backlot.routers.github.list_issues`), asked by the admin
-    and by a token that cannot see the private issue. The pull is served like the issues, and the
-    source file never is."""
+_BOB = synth.github_login("bob@acme.com")
+_HANA = synth.github_login("hana@acme.com")
+_BY_BOB = {"Bug", "Docs", "Fix"}
+
+# The creator cases use the same corpus and callers as the labels above.
+_CREATOR_FILTER = {
+    f"creator={_BOB}": _BY_BOB,
+    f"creator={_BOB.upper()}": _BY_BOB,
+    f"creator={_HANA}": {"Private bug"},
+    "creator=zz-no-such-login": set(),
+    "creator=": _LABELLED,
+    f"creator={_BOB}&creator=zz-no-such-login": set(),
+    f"creator=zz-no-such-login&creator={_BOB}": _BY_BOB,
+    f"creator={_BOB}&creator=": _LABELLED,
+    f"creator={_BOB}&labels=documentation": {"Docs", "Fix"},
+}
+
+
+def test_github_the_issue_listing_serves_the_issues_its_filters_keep(gh_labelled):
+    """Check measured filters on the local corpus, with the private row visible only to admin.
+
+    The pull is served like the issues; the source file is never served.
+    """
     c, url, admin, scoped = gh_labelled
     callers = {"admin": (admin, set()), "scoped": (scoped, {"Private bug"})}
+    filters = _LABEL_FILTER | _CREATOR_FILTER
     answered = {}
     for who, (headers, _) in callers.items():
-        for query in _LABEL_FILTER:
+        for query in filters:
             r = c.get(f"{url}?{query}", headers=headers)
             answered[who, query] = (r.status_code, {row["title"] for row in r.json()})
     assert answered == {
         (who, query): (200, titles - hidden)
         for who, (_, hidden) in callers.items()
-        for query, titles in _LABEL_FILTER.items()
+        for query, titles in filters.items()
     }
 
 
-@pytest.mark.parametrize(
-    "query, titles, linked",
-    [
-        ("labels=BUG", _BUG, ["labels=BUG"]),
-        ("labels=documentation&labels=bug", _BUG, ["labels=bug"]),
-        ("labels=,", _LABELLED, ["labels=%2C"]),
-    ],
-)
-def test_github_the_issue_listing_filters_by_label_before_it_pages(
-    gh_labelled, query, titles, linked
-):
-    """The filter runs before the page is cut, so a walk of one-row pages serves each match once,
-    and every `next` carries `labels` once, the value the listing read, as it was spelt (see
-    :func:`backlot.routers.github.list_issues`). A separate walk rather than rows of the table
-    above, since what it reads is the page links."""
+_FILTERED_WALKS = {
+    "labels=BUG": (_BUG, ["labels=BUG"]),
+    "labels=documentation&labels=bug": (_BUG, ["labels=bug"]),
+    "labels=,": (_LABELLED, ["labels=%2C"]),
+    f"creator={_BOB}": (_BY_BOB, [f"creator={_BOB}"]),
+    f"creator={_BOB.upper()}": (_BY_BOB, [f"creator={_BOB.upper()}"]),
+    f"creator={_BOB}&labels=documentation": (
+        {"Docs", "Fix"},
+        [f"creator={_BOB}", "labels=documentation"],
+    ),
+}
+
+
+def test_github_the_issue_listing_filters_before_it_pages(gh_labelled):
+    """Every match appears once, and page links keep both filters as read and spelled.
+
+    GitHub echoed `creator=YASHMAHAMULKAR` for that upper-case spelling.
+    """
     c, url, admin, _ = gh_labelled
-    r = c.get(f"{url}?{query}&per_page=1", headers=admin)
-    seen = []
-    while True:
-        assert r.status_code == 200, r.text
-        seen += [row["title"] for row in r.json()]
-        nxt = _link_rels(r.headers.get("Link", "")).get("next")
-        if nxt is None:
-            break
-        assert [p for p in nxt.partition("?")[2].split("&") if p.startswith("labels=")] == linked
-        r = c.get(nxt, headers=admin)
-    assert sorted(seen) == sorted(titles)
-
-
-#: Who opened each issue of the `triage` corpus: the public rows come from `bob@acme.com`, the
-#: private one from `hana@acme.com` (see :func:`gh_labelled`), and the login each is served under
-#: is the one `synth.github_login` builds for it.
-_BY_BOB = {"Bug", "Docs", "Fix"}
-
-
-def _login_of(email: str) -> str:
-    from backlot import synth
-
-    return synth.github_login(email)
-
-
-#: What api.github.com served `GET /issues?state=all` for each `creator`, transposed to this corpus
-#: (the rule and its date are in :func:`backlot.routers.github.list_issues`): the rows that login
-#: opened, compared without case; `[]` for a login that opened none; nothing filtered for an empty
-#: value; and of a repeated parameter the last one read.
-_CREATOR_FILTER = [
-    ("creator={bob}", _BY_BOB),
-    ("creator={BOB}", _BY_BOB),
-    ("creator=zz-no-such-login", set()),
-    ("creator=", _LABELLED),
-    ("creator={bob}&creator=zz-no-such-login", set()),
-    ("creator=zz-no-such-login&creator={bob}", _BY_BOB),
-    ("creator={bob}&creator=", _LABELLED),
-    # beside `labels`, the two filters are both applied
-    ("creator={bob}&labels=documentation", {"Docs", "Fix"}),
-]
-
-
-def test_github_the_issue_listing_keeps_the_rows_the_creator_login_opened(gh_labelled):
-    """Each entry is the answer real gave that spelling on psf/requests, asked by the admin and by a
-    token that cannot see the private issue; the pull is served like the issues, and the source file
-    never is. The scoped caller's own rows are the ones it may read, so a login whose rows are all
-    private serves it `[]` and not a 404 or a leak of their count."""
-    c, url, admin, scoped = gh_labelled
-    bob = _login_of("bob@acme.com")
-    callers = {"admin": (admin, set()), "scoped": (scoped, {"Private bug"})}
-    spelled = {"bob": bob, "BOB": bob.upper()}
     answered = {}
-    for who, (headers, hidden) in callers.items():
-        for template, titles in _CREATOR_FILTER:
-            query = template.format(**spelled)
-            r = c.get(f"{url}?{query}", headers=headers)
-            answered[who, query] = (r.status_code, {row["title"] for row in r.json()})
+    for query in _FILTERED_WALKS:
+        r = c.get(f"{url}?{query}&per_page=1", headers=admin)
+        statuses, titles, links = [], [], []
+        for _ in range(len(_LABELLED) + 1):  # Bound the probe if a next link loops.
+            statuses.append(r.status_code)
+            if r.status_code != 200:
+                break
+            titles.extend(row["title"] for row in r.json())
+            nxt = _link_rels(r.headers.get("Link", "")).get("next")
+            if nxt is None:
+                break
+            links.append(
+                sorted(
+                    param
+                    for param in nxt.partition("?")[2].split("&")
+                    if param.startswith(("labels=", "creator="))
+                )
+            )
+            r = c.get(nxt, headers=admin)
+        answered[query] = (statuses, sorted(titles), links)
     assert answered == {
-        (who, template.format(**spelled)): (200, titles - hidden)
-        for who, (_, hidden) in callers.items()
-        for template, titles in _CREATOR_FILTER
+        query: ([200] * len(titles), sorted(titles), [sorted(params)] * (len(titles) - 1))
+        for query, (titles, params) in _FILTERED_WALKS.items()
     }
-
-
-@pytest.mark.parametrize(
-    "template, titles, linked",
-    [
-        ("creator={bob}", _BY_BOB, ["creator={bob}"]),
-        ("creator={BOB}", _BY_BOB, ["creator={BOB}"]),
-        ("creator={bob}&labels=documentation", {"Docs", "Fix"}, ["creator={bob}"]),
-    ],
-)
-def test_github_the_issue_listing_filters_by_creator_before_it_pages(
-    gh_labelled, template, titles, linked
-):
-    """The filter runs before the page is cut, so a walk of one-row pages serves each match once,
-    and every `next` carries `creator` once, the value the listing read, as it was spelt — real
-    echoed `creator=YASHMAHAMULKAR` for that upper-case spelling (see
-    :func:`backlot.routers.github.list_issues`). A separate walk rather than rows of the table
-    above, since what it reads is the page links."""
-    c, url, admin, _ = gh_labelled
-    bob = _login_of("bob@acme.com")
-    spelled = {"bob": bob, "BOB": bob.upper()}
-    query, linked = template.format(**spelled), [value.format(**spelled) for value in linked]
-    r = c.get(f"{url}?{query}&per_page=1", headers=admin)
-    seen = []
-    while True:
-        assert r.status_code == 200, r.text
-        seen += [row["title"] for row in r.json()]
-        nxt = _link_rels(r.headers.get("Link", "")).get("next")
-        if nxt is None:
-            break
-        assert [p for p in nxt.partition("?")[2].split("&") if p.startswith("creator=")] == linked
-        r = c.get(nxt, headers=admin)
-    assert sorted(seen) == sorted(titles)
 
 
 def test_github_state_is_reals_enum_refused_on_issues_and_absorbed_on_pulls(tmp_path):

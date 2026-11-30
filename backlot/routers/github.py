@@ -3763,7 +3763,6 @@ async def list_issues(
     # `labels` is. The login is the one `_shared_obj` serves under `user.login` for the row, built
     # by the same `synth.github_login` from the same email, so the filter and the answer cannot
     # disagree about who opened an issue.
-    creator = creator or ""
     if creator:
         wanted_creator = creator.lower()
         all_rows = [

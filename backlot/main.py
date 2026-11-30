@@ -7,6 +7,7 @@ see `backlot/overlay.py`.
 
 from __future__ import annotations
 
+import asyncio
 import email.utils
 import json
 import logging
@@ -2213,6 +2214,46 @@ async def answer_a_header_value_cloudflare_blocks_on_hubspot(request: Request, c
     return hubspot.cloudflare_block(request)
 
 
+#: How long Cloudflare keeps reading a request body after it answers a repeated header with its
+#: 400 page, and how long a pause in the writing it tolerates before it stops.
+_CLOUDFLARE_BODY_READ_SECONDS = 30.0
+_CLOUDFLARE_BODY_PAUSE_SECONDS = 5.0
+
+
+class _CloudflarePageThenTheBody(Response):
+    """:data:`backlot.request_target.CLOUDFLARE_PAGE`'s 400, sent ahead of the request body, which
+    it then reads to its end, stopping at 30 seconds from ``head_at`` or at a 5-second pause in the
+    writing, as Cloudflare did: on 2026-10-31 (UTC) it took every byte of bodies up to 256 MiB on
+    Linear and 32 MiB on Fireflies, Notion and HubSpot, the page readable after the first 196,608
+    bytes, and closed at 29.1 to 29.7 seconds, or at a 5-second pause where a 4-second one kept the
+    connection. It reads ``receive`` itself: uvicorn's scope names ASGI 2.3, and below 2.4 a
+    ``StreamingResponse`` also listens for the disconnect on ``receive``, taking the body's chunks
+    from a reader beside it."""
+
+    def __init__(self, head_at: float) -> None:
+        super().__init__(
+            request_target.CLOUDFLARE_PAGE,
+            status_code=400,
+            headers={"Content-Type": "text/html", "Connection": "close"},
+        )
+        self.head_at = head_at
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 400, "headers": self.raw_headers})
+        await send({"type": "http.response.body", "body": self.body, "more_body": True})
+        deadline = self.head_at + _CLOUDFLARE_BODY_READ_SECONDS
+        more = True
+        while more and (left := deadline - time.monotonic()) > 0:
+            try:
+                message = await asyncio.wait_for(
+                    receive(), min(_CLOUDFLARE_BODY_PAUSE_SECONDS, left)
+                )
+            except TimeoutError:
+                break
+            more = message["type"] == "http.request" and message.get("more_body", False)
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
 @_middleware(
     lambda scope: (
         _at_or_under(_url_path(scope), ("/notion", "/linear", "/fireflies", "/hubspot"))
@@ -2224,20 +2265,16 @@ async def refuse_a_repeated_header_on_notion_linear_fireflies_and_hubspot(
 ):
     """Answer a `/notion`, `/linear`, `/fireflies` or `/hubspot` request that carries
     `Authorization` or one of the five conditional headers more than once with
-    :data:`backlot.request_target.CLOUDFLARE_PAGE`'s 400, ahead of the route, the body and the
-    credential. api.linear.app and api.fireflies.ai answered a repeated `Authorization` on
-    2026-10-19 (UTC) to two copies of a key, a key and `nope` in either order, a key and an empty
-    value, two empty values, three copies and a second header named in lower case; on
-    `POST /graphql` with a query, with no bytes, with `{` and with a body past each vendor's size
-    limit, on `GET /graphql`, on `HEAD /graphql`, which declared the 155 bytes and sent none, and
-    on `POST /nosuch` and `POST /`. Both closed the connection after it (`GET /graphql`,
-    2026-10-23). Which headers, on all four vendors, is
+    :data:`backlot.request_target.CLOUDFLARE_PAGE`'s 400, ahead of the route and the credential, and
+    read the request body after it (:class:`_CloudflarePageThenTheBody`). api.linear.app and
+    api.fireflies.ai answered a repeated `Authorization` on 2026-10-19 (UTC) to two copies of a key,
+    a key and `nope` in either order, a key and an empty value, two empty values, three copies and a
+    second header named in lower case; on `POST /graphql` with a query, with no bytes, with `{` and
+    with a body past each vendor's size limit, on `GET /graphql`, on `HEAD /graphql`, which declared
+    the 155 bytes and sent none, and on `POST /nosuch` and `POST /`. Both closed the connection
+    after it (`GET /graphql`, 2026-10-23). Which headers, on all four vendors, is
     :func:`backlot.auth.repeated_cloudflare_refused_header`'s."""
-    return Response(
-        request_target.CLOUDFLARE_PAGE,
-        status_code=400,
-        headers={"Content-Type": "text/html", "Connection": "close"},
-    )
+    return _CloudflarePageThenTheBody(time.monotonic())
 
 
 @_middleware(

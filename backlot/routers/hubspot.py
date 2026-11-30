@@ -681,20 +681,20 @@ def _props(row) -> dict:
 
 
 def _served_property(value):
-    """One CRM property as the object reads serve it.
-
-    Measured against api.hubapi.com on 2026-11-28, on the listing, ``GET`` by id, search and
-    batch/read. A property of type number is the text of the number, ``"0.1"`` on all four and
-    ``"1.0"``, ``"1.5"``, ``"100"``, ``"-0.0"`` and ``"100.0"`` on ``GET`` by id. A property of
-    type bool, and a booleancheckbox enumeration, is ``"true"`` or ``"false"``. A string and null
-    are served as stored. A list or an object is served as stored: the multi-select read that day
-    had been written as one semicolon-joined string, and a corpus states no property type.
+    """One CRM property as the object reads serve it. Measured against api.hubapi.com on 2026-11-28,
+    every property the listing, ``GET`` by id, search and batch/read served was a string or null: a
+    number its text (``"1.0"``, ``"1.5"``, ``"100"``, ``"-0.0"``), a bool or a booleancheckbox
+    enumeration ``"true"`` or ``"false"``, and a multi-select its options joined by ``;``. A list of
+    strings, numbers and booleans is a multi-select here, as :func:`_values_of` reads it. An object
+    and any other list are served as stored, since no property read was one.
     """
     # A bool is an int, and str(True) is "True". HubSpot serves "true".
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return str(value)
+    if isinstance(value, list) and all(isinstance(v, (str, int, float)) for v in value):
+        return ";".join(_served_property(v) for v in value)
     return value
 
 

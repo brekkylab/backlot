@@ -1003,8 +1003,8 @@ checks. These methods read the first `annotation` value as a GET does: a nonempt
 the ordinary object operation. They do not parse the listing's `max-annotation-results`. GetPart
 does not take Signature Version 2 either: a V2 credential that verifies is real's 400
 `InvalidRequest` asking for `AWS4-HMAC-SHA256` once the bucket is found, ahead of GetPart's own
-400s, and so is one whose key or signature real does not take, whatever the bucket, where real says
-`NoSuchBucket` for a bucket that does not exist; one refused for its shape is that refusal.
+400s, and so is one whose key or signature real does not take, whatever the bucket, where real
+looks the bucket up first for those too; one refused for its shape is that refusal.
 
 ### Slack — `/slack/api`
 

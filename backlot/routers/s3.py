@@ -401,8 +401,8 @@ _OBJECT_GETS = (_KEY_BUCKET_SELECTORS - _KEY_BUCKET_REFUSALS.keys()) | {
 _ANSWERED = {
     "abac": (f'<AbacStatus xmlns="{NS}"><Status>Disabled</Status></AbacStatus>', None),
     "accelerate": (f'<AccelerateConfiguration xmlns="{NS}"/>', None),
-    # Measured 2026-11-30 on a bucket this account created that day, signed by its owner, and on
-    # `noaa-ghcn-pds`, signed and unsigned, with this answer each time.
+    # Real sent this answer on 2026-11-30 to a GET signed by its owner of a bucket this account
+    # created that day, and to a signed and an unsigned GET of `noaa-ghcn-pds`.
     "default-storage-class": (
         f'<DefaultStorageClassConfiguration xmlns="{NS}"><DefaultStorageClass>STANDARD'
         "</DefaultStorageClass></DefaultStorageClassConfiguration>",
@@ -998,16 +998,16 @@ def _key_selected(q, selectors: frozenset[str] | None = None) -> list[str]:
     annotationName, partNumber", on a GET and on each write, where `?annotation&annotationName=x`
     alone is the annotation's own operation (2026-10-17).
 
-    `annotation` is read from its first value, as ``_first`` reads it, and names the operation only
-    when that value is empty: `?annotation=x` is GetObject, so an `annotationName` beside it is
+    `annotation` is read from its first value, as ``_first`` reads it, and names the operation
+    only when that value is empty: `?annotation=x` is GetObject, so an `annotationName` beside it is
     ignored rather than refused as it is on its own (the check reads ``q``, not ``selected``), a
     `max-annotation-results` is not parsed, a second selector is that selector's operation alone,
     and a version id, a part number and a response override are read as GetObject reads them;
-    `?annotation=x&annotation=` is GetObject where `?annotation=&annotation=x` is the listing.
-    GetPart's `part`, which ``object_get`` reads on its own, picks its operation by its value too
-    (2026-11-30), where `?acl=x`, `?tagging=x`, `?attributes=x`, `?torrent=x`, `?uploads=x`,
-    `?legal-hold=x` and `?retention=x` at a key and `?acl=x`, `?versioning=x` and `?location=x` at a
-    bucket each got the selector's own answer (us-east-1, 2026-10-14).
+    `?annotation=x&annotation=` is GetObject where `?annotation=&annotation=x` is the listing. No
+    other selector picks its operation by its value: `?acl=x`, `?tagging=x`, `?attributes=x`,
+    `?torrent=x`, `?uploads=x`, `?legal-hold=x` and `?retention=x` at a key and `?acl=x`,
+    `?versioning=x` and `?location=x` at a bucket each got the selector's own answer (us-east-1,
+    2026-10-14).
 
     An `OPTIONS` at a key's path reads them the same way (``_cors_preflight``)."""
     selected = _selected(q, _OBJECT_READ_SELECTORS if selectors is None else selectors)
@@ -2856,9 +2856,8 @@ def _cors_preflight(request: Request, message: str) -> Response:
     2026-10-13 against s3.amazonaws.com (us-east-1), path-style, at `noaa-ghcn-pds`, a bucket name
     nobody owns, a key in each and the service root: every selector of `_BUCKET_WRITE_SELECTORS`
     and `_OBJECT_WRITE_SELECTORS` alone and beside `acl` at both paths unsigned, and the three
-    refusals signed and over a bad secret as well; `default-storage-class` and `part` the same way
-    on 2026-11-30, where `part` alone, beside `acl` and beside `uploadId&partNumber=1` was ignored
-    at both paths.
+    refusals signed and over a bad secret as well; on 2026-11-30 `default-storage-class` the same
+    way, and `part`, which both paths ignore.
 
     Without an `Origin`, or with an empty one, it is the same 400 on a bucket, a key and the service
     root; with one it is a 403 whose message says which way the lookup failed, whose `ResourceType`

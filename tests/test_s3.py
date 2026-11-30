@@ -243,7 +243,8 @@ _REFUSAL_ROWS = [
     (f"{_KEY}?restore", "DELETE", 405, "MethodNotAllowed", ">RESTORE</", None),
     (f"{_KEY}?partNumber=1&uploadId=u", "PATCH", 405, "MethodNotAllowed", ">PART</", None),
     ("/s3/?acl", "PATCH", 405, "MethodNotAllowed", "<ResourceType>SERVICE</", "GET"),
-    # `default-storage-class`, a bucket's selector that a key's path ignores (2026-11-30).
+    # `default-storage-class`, a bucket's selector that a key's path ignores
+    # (``backlot.routers.s3._KEY_BUCKET_SELECTORS``).
     *[
         ("/s3/eng-artifacts?default-storage-class", method, 405, "MethodNotAllowed",
          ">BUCKET_DEFAULT_STORAGE_CLASS</", "GET")
@@ -526,7 +527,7 @@ _OPTIONS_CONFLICTS = [
 ]
 # Each path conflicts over its own selectors only: beside `acl`, a bucket's `analytics` and
 # `default-storage-class` are the preflight at a key, and a key's `retention` and `annotationName`
-# at a bucket; `part` is neither's (`default-storage-class` and `part` 2026-11-30).
+# at a bucket.
 _OPTIONS_BUCKET_CONFLICTS = [
     *_OPTIONS_CONFLICTS,
     ("acl&analytics", "acl, analytics"),
@@ -2580,10 +2581,7 @@ _OBJECT_ORDER_ROWS = [
     ("unsigned-absent", "acl", {}, *_BUCKET_ABSENT),
     ("unsigned-absent", "annotation=x", {}, *_BUCKET_ABSENT),
     ("sigv2-tampered", "acl", {}, *_SIGNATURE_MISMATCH),
-    # GetPart, a `part` with no value beside no selector but `uploadId`: the bucket and the
-    # credential, a missing `uploadId` and then `partNumber`, the part number, an override, a
-    # `versionId` and the checksum mode, in that order, and then `NoSuchUpload`
-    # (``backlot.routers.s3._get_part``). The rest of what GetObject reads changes nothing.
+    # GetPart, its refusals in the order ``backlot.routers.s3._get_part`` gives them.
     ("present", "part", {}, *_PART_NO_UPLOAD_ID),
     ("missing", "part", {}, *_PART_NO_UPLOAD_ID),
     ("present", "part&partNumber=abc", {}, *_PART_NO_UPLOAD_ID),
@@ -2668,11 +2666,9 @@ _OBJECT_ORDER_ROWS = [
      405, "MethodNotAllowed", "<Method>GET</Method><ResourceType>TORRENT</ResourceType>"),
     ("present", "part=x&uploadId=b&partNumber=1", {},
      405, "MethodNotAllowed", "<Method>GET</Method><ResourceType>PART</ResourceType>"),
-    # Unsigned, the bucket an anonymous caller does not see. Signature Version 2, refused for it
-    # after the bucket when the credential verifies and whatever the bucket when it does not, and
-    # refused for its shape with that refusal, whatever the bucket, where real names a bucket that
-    # does not exist first (the rows ending `-absent` with the 400 or the 403); and a valued `part`
-    # beside a V2 credential, which is GetObject's.
+    # Unsigned, the bucket an anonymous caller does not see; Signature Version 2 as
+    # ``backlot.routers.s3._get_part`` refuses it, at the object and, in the rows ending `-absent`,
+    # where no bucket has the name; and a valued `part` beside a V2 credential, GetObject's.
     ("unsigned", "part", {}, 404, "NoSuchBucket", "<BucketName>eng-artifacts</BucketName>"),
     ("unsigned-absent", "part&uploadId=b&partNumber=1", {}, *_BUCKET_ABSENT),
     ("sigv2", "part", {}, *_PART_V4_ONLY),
@@ -3007,7 +3003,7 @@ _OBJECT_ANSWER_ROWS = [
     ("annotation=x&versionId=null", {}, 200, None, False),
     ("annotation=x&partNumber=1", {}, 206, _FULL_RANGE, False),
     # A key's `default-storage-class`, a bucket selector real ignores there, and a `part` with a
-    # value or spelt `Part`, which is not GetPart's (2026-11-30).
+    # value or spelt `Part`, which is not GetPart's.
     ("default-storage-class", {}, 200, None, False),
     ("part=x", {}, 200, None, False),
     ("Part", {}, 200, None, False),
@@ -3571,8 +3567,7 @@ def test_head_with_a_subresource_names_what_a_get_serves_and_a_bare_head_still_a
         ("/s3/no-such-bucket/a.txt?uploadId=x", "GET"),
         ("/s3/no-such-bucket?metadataAnnotationTable", None),
         ("/s3/eng-artifacts?metadataJournalTable", None),
-        # GetPart's two parameters with `part` beside them, refused as they are without it
-        # (2026-11-30).
+        # GetPart's two parameters with `part` beside them, refused as they are without it.
         (f"{OBJECT_PATH}?part&uploadId=x", "GET"),
         (f"{OBJECT_PATH}?part&uploadId=x&partNumber=1", None),
     ):
@@ -3581,7 +3576,7 @@ def test_head_with_a_subresource_names_what_a_get_serves_and_a_bare_head_still_a
         assert err.headers.get("Content-Type") == "application/xml", path
         assert err.headers.get("Allow") == allow, path
     # The bucket selectors real ignores at a key's path, `metrics` among them, leave its HEAD the
-    # object's (same date), and so do `default-storage-class` and a `part` alone (2026-11-30).
+    # object's (same date), and so do `default-storage-class` and a `part` alone.
     for path in (
         "/s3/eng-artifacts",
         OBJECT_PATH,

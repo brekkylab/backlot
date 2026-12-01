@@ -4882,17 +4882,7 @@
     {
       "operation": "GET /repos/{}/{}/pulls",
       "id": "pulls/list",
-      "status": "implemented",
-      "params": {
-        "base": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "head": {
-          "kind": "missing_param",
-          "severity": "gap"
-        }
-      }
+      "status": "implemented"
     },
     {
       "operation": "GET /repos/{}/{}/pulls/comments",

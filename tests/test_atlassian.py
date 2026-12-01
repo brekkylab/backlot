@@ -125,6 +125,73 @@ def test_jira_serves_its_field_metadata_to_an_anonymous_caller(client):
     assert client.get("/atlassian/rest/api/3/field", headers=FAILED_PAIR).status_code == 200
 
 
+#: The 29 system fields a Jira Cloud site lists beside the first 15 entries of `_JIRA_FIELDS`, by
+#: id: the `name`, `navigable` and `searchable` real answered, and the `schema` without its `system`
+#: member (the id), or `None` where real's entry has no `schema`. The comment above them in
+#: `_JIRA_FIELDS` records the measurement.
+_MEASURED_OTHER_SYSTEM_FIELDS = {
+    "aggregateprogress": ("Σ Progress", True, False, {"type": "progress"}),
+    "aggregatetimeestimate": ("Σ Remaining Estimate", True, False, {"type": "number"}),
+    "aggregatetimeoriginalestimate": ("Σ Original Estimate", True, False, {"type": "number"}),
+    "aggregatetimespent": ("Σ Time Spent", True, False, {"type": "number"}),
+    "attachment": ("Attachment", False, True, {"type": "array", "items": "attachment"}),
+    "components": ("Components", True, True, {"type": "array", "items": "component"}),
+    "creator": ("Creator", True, True, {"type": "user"}),
+    "duedate": ("Due date", True, True, {"type": "date"}),
+    "environment": ("Environment", True, True, {"type": "string"}),
+    "fixVersions": ("Fix versions", True, True, {"type": "array", "items": "version"}),
+    "issuekey": ("Key", True, False, None),
+    "issuerestriction": ("Restrict to", False, True, {"type": "issuerestriction"}),
+    "lastViewed": ("Last Viewed", True, False, {"type": "datetime"}),
+    "progress": ("Progress", True, False, {"type": "progress"}),
+    "resolution": ("Resolution", True, True, {"type": "resolution"}),
+    "resolutiondate": ("Resolved", True, True, {"type": "datetime"}),
+    "security": ("Security Level", True, True, {"type": "securitylevel"}),
+    "statusCategory": ("Status category", True, True, {"type": "statusCategory"}),
+    "statuscategorychangedate": ("Status category changed", True, True, {"type": "datetime"}),
+    "thumbnail": ("Images", True, False, None),
+    "timeestimate": ("Remaining Estimate", True, False, {"type": "number"}),
+    "timeoriginalestimate": ("Original estimate", True, False, {"type": "number"}),
+    "timespent": ("Time Spent", True, False, {"type": "number"}),
+    "timetracking": ("Time tracking", False, True, {"type": "timetracking"}),
+    "versions": ("Affects versions", True, True, {"type": "array", "items": "version"}),
+    "votes": ("Votes", True, False, {"type": "votes"}),
+    "watches": ("Watchers", True, False, {"type": "watches"}),
+    "worklog": ("Log Work", False, True, {"type": "array", "items": "worklog"}),
+    "workratio": ("Work Ratio", True, True, {"type": "number"}),
+}
+
+
+def test_jira_field_lists_the_measured_system_fields(client, admin_h):
+    """`field` lists 44 system fields under 44 distinct ids on `/2` and `/3`, among them the entries
+    of `_MEASURED_OTHER_SYSTEM_FIELDS`, member for member."""
+    expected = {
+        field_id: {
+            "id": field_id,
+            "key": field_id,
+            "name": name,
+            "custom": False,
+            "navigable": navigable,
+            "searchable": searchable,
+            **({} if schema is None else {"schema": {**schema, "system": field_id}}),
+        }
+        for field_id, (name, navigable, searchable, schema) in _MEASURED_OTHER_SYSTEM_FIELDS.items()
+    }
+    rows = ["/atlassian/rest/api/3/field", "/atlassian/rest/api/2/field"]
+    answers = []
+    for path in rows:
+        fields = client.get(path, headers=admin_h).json()
+        system = [f for f in fields if not f["custom"]]
+        answers.append(
+            (
+                len(system),
+                len({f["id"] for f in system}),
+                {f["id"]: f for f in system if f["id"] in expected},
+            )
+        )
+    assert answers == [(44, 44, expected)] * len(rows)
+
+
 @pytest.mark.parametrize("host", [None, "jira.example.test"])
 def test_jira_link_types_match_measured_metadata(client, admin_h, host):
     """The default four types and self links measured beside `jira_link_types`, members in real's
@@ -1225,9 +1292,12 @@ def test_jira_search_filtered_by_project(client, admin_h):
     assert {i["fields"]["summary"] for i in unfiltered["issues"]} == titles
 
 
-def test_jira_search_filters_on_an_assignee_clause(tmp_path):
+def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
-    what each clause was measured to keep is at `_assignee_from_jql`."""
+    what each clause was measured to keep is at `_assignee_from_jql` and `_key_from_jql`. In a row,
+    `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's
+    issues, `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a
+    zero before its number, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1269,6 +1339,36 @@ def test_jira_search_filters_on_an_assignee_clause(tmp_path):
         ("(assignee is EMPTY OR assignee is not EMPTY)", ["ann's", "bo's", "nobody's"]),
         (f"assignee = {ann} AND summary ~ ann", ["ann's"]),
         ("assignee = currentUser()", ["bo's"]),
+        ("key = {ann_key}", ["ann's"]),
+        ("key = {ann_key_lower}", ["ann's"]),
+        ("issuekey = {ann_key}", ["ann's"]),
+        ('key = "{ann_key}"', ["ann's"]),
+        ("id = {ann_id}", ["ann's"]),
+        ('id = "{ann_id}"', ["ann's"]),
+        ("key = {ann_key_zero}", []),
+        ("id = 0{ann_id}", []),
+        ("key in ({ann_key}, {bo_key})", ["ann's", "bo's"]),
+        ("key in ({ann_key_lower}, {bo_key})", ["ann's", "bo's"]),
+        ("id in ({ann_id}, {bo_id})", ["ann's", "bo's"]),
+        ("issuekey in ({ann_key}, {bo_key})", ["ann's", "bo's"]),
+        ("key = PAY-99999", []),
+        ("key = NOPE-1", []),
+        ("key != {ann_key}", ["bo's", "nobody's"]),
+        ("key != {ann_key_lower}", ["bo's", "nobody's"]),
+        ("issuekey != {ann_key}", ["bo's", "nobody's"]),
+        ("id != {ann_id}", ["bo's", "nobody's"]),
+        ("key is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("key not in (NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("key in ({ann_key}, {bo_key}) AND key != {bo_key}", ["ann's"]),
+        ("key = {bo_key} AND assignee = {ann}", []),
+        ("(key = {ann_key} OR key != {ann_key})", ["ann's", "bo's", "nobody's"]),
+        ("key != {ann_key} ORDER BY key", ["bo's", "nobody's"]),
+        ("key = {ann_key} AND key = {bo_key}", []),
+        ("key = {ann_key} && key != {ann_key}", []),
+        ("(key = {ann_key} || key != {ann_key})", ["ann's", "bo's", "nobody's"]),
+        ("NOT (key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("!(key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ('summary ~ "key = NOPE-1"', []),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
@@ -1284,8 +1384,24 @@ def test_jira_search_filters_on_an_assignee_clause(tmp_path):
             return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
 
         admin = written["admin_token"]
+        served = {
+            i["fields"]["summary"]: i
+            for i in titles("(assignee is EMPTY OR assignee is not EMPTY)", admin)[1]["issues"]
+        }
+        names = {
+            "ann": ann,
+            "ann_key": served["ann's"]["key"],
+            "ann_key_lower": served["ann's"]["key"].lower(),
+            "ann_key_zero": served["ann's"]["key"].replace("-", "-0"),
+            "ann_id": served["ann's"]["id"],
+            "bo_key": served["bo's"]["key"],
+            "bo_id": served["bo's"]["id"],
+        }
         answers = {
-            clause: titles(clause, tokens["bo.kim@x.com"] if "currentUser" in clause else admin)[0]
+            clause: titles(
+                clause.format(**names),
+                tokens["bo.kim@x.com"] if "currentUser" in clause else admin,
+            )[0]
             for clause, _ in rows
         }
         assert answers == {clause: want for clause, want in rows}
@@ -1296,6 +1412,12 @@ def test_jira_search_filters_on_an_assignee_clause(tmp_path):
         token = page["nextPageToken"]
         second, page = titles("assignee is not EMPTY", admin, maxResults=1, nextPageToken=token)
         assert sorted(first + second) == ["ann's", "bo's"] and page["isLast"] is True
+        key_clause = "key != {ann_key}".format(**names)
+        first, page = titles(key_clause, admin, maxResults=1)
+        assert len(first) == 1 and page["isLast"] is False and page["nextPageToken"]
+        token = page["nextPageToken"]
+        second, page = titles(key_clause, admin, maxResults=1, nextPageToken=token)
+        assert sorted(first + second) == ["bo's", "nobody's"] and page["isLast"] is True
 
 
 def _service(status, exception, message):

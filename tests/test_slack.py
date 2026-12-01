@@ -773,7 +773,7 @@ def test_slack_by_id_methods_refuse_a_channel_the_caller_cannot_see(
 
 def test_slack_conversations_list_rejects_an_unknown_type(client, admin_h):
     """Real Slack answers `invalid_types`; Backlot accepted anything, so a typo'd filter silently
-    returned the unfiltered list. A piece carrying white space outside ASCII is not trimmed, so it
+    returned the unfiltered list. A piece carrying a no-break space or U+001C is not trimmed, so it
     names no type, as `_slack_types` records."""
     rows = ["bogus_type", "public_channel,bogus_type", "\xa0", "\x1c", "\xa0public_channel"]
     got = {}

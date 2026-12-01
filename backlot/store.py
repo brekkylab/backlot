@@ -1724,8 +1724,8 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
     separator = f"instr({key}, '-')"
     created = f"{prefix}created_ts"
     # Jira Cloud's issue search put To Do first for status ASC and In Progress first for status
-    # DESC or without a direction. The corpus has no site status-order setting; the order of
-    # other names is unmeasured, so use a separate rank and the lowercased name for them.
+    # DESC or without a direction (2026-11-28 and 2026-12-01). The corpus has no site status
+    # order, so any other name takes the rank after In Progress and sorts by its lowercased name.
     status = f"lower({prefix}status)"
     columns = {
         "created": (created,),

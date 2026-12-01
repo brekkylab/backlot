@@ -1294,10 +1294,10 @@ def test_jira_search_filtered_by_project(client, admin_h):
 
 def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
-    what each clause was measured to keep is at `_assignee_from_jql` and `_key_from_jql`. In a row,
-    `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's
-    issues, `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a
-    zero before its number, and `{ann}` is ann's account id."""
+    what each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql` and
+    `_name_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served
+    keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
+    `{ann_key_zero}` the same key with a zero before its number, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1306,12 +1306,14 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
             "title": title,
             "content": "c",
             "author_email": assignee or "ann.lee@x.com",
+            "status": status,
+            "issuetype": issuetype,
             **({"assignee": assignee} if assignee else {}),
         }
-        for doc_id, title, assignee in (
-            ("j1", "ann's", "ann.lee@x.com"),
-            ("j2", "bo's", "bo.kim@x.com"),
-            ("j3", "nobody's", None),
+        for doc_id, title, assignee, status, issuetype in (
+            ("j1", "ann's", "ann.lee@x.com", "To Do", "Task"),
+            ("j2", "bo's", "bo.kim@x.com", "In Progress", "Bug"),
+            ("j3", "nobody's", None, "Done", "Task"),
         )
     ]
     ann = synth.atlassian_account_id("ann.lee@x.com")
@@ -1369,6 +1371,22 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
         ("NOT (key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
         ("!(key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
         ('summary ~ "key = NOPE-1"', []),
+        ('status = "To Do"', ["ann's"]),
+        ('status = "to do"', ["ann's"]),
+        ('status = "In Progress"', ["bo's"]),
+        ("status = Done", ["nobody's"]),
+        ('status in ("To Do", "In Progress")', ["ann's", "bo's"]),
+        ('status != "To Do"', ["bo's", "nobody's"]),
+        ('status = "No Such Status"', []),
+        ("issuetype = Task", ["ann's", "nobody's"]),
+        ("issuetype = Nope", []),
+        ('status = "To Do" AND issuetype = Task', ["ann's"]),
+        ("status = Done AND assignee is not EMPTY", []),
+        ('status not in ("No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ("status = EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("issuetype = null", ["ann's", "bo's", "nobody's"]),
+        ("(status = Done OR status != Done)", ["ann's", "bo's", "nobody's"]),
+        ('NOT (status = "No Such Status")', ["ann's", "bo's", "nobody's"]),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))

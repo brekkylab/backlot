@@ -1204,11 +1204,12 @@ async def jira_search(request: Request):
     term = _text_from_jql(jql)
     assignee_match = _assignee_from_jql(jql, caller)
     key_match = _key_from_jql(jql)
-    if assignee_match is not None or key_match is not None:
-        # A clause `_assignee_from_jql` or `_key_from_jql` reads narrows the rows the project and
-        # the text term leave, so it is read over the whole match set and the page cut from what it
-        # keeps: a count taken before it would make `nextPageToken` promise rows the clause then
-        # drops.
+    name_match = _name_from_jql(jql)
+    if assignee_match is not None or key_match is not None or name_match is not None:
+        # A clause `_assignee_from_jql`, `_key_from_jql` or `_name_from_jql` reads narrows the rows
+        # the project and the text term leave, so it is read over the whole match set and the page
+        # cut from what it keeps: a count taken before it would make `nextPageToken` promise rows
+        # the clause then drops.
         if term:
             matched = store.search_documents(
                 conn, term, "jira", ids, limit=100_000, offset=0, container=container
@@ -1220,6 +1221,7 @@ async def jira_search(request: Request):
             for r in matched
             if (assignee_match is None or assignee_match(r["assignee_email"]))
             and (key_match is None or key_match(r))
+            and (name_match is None or name_match(r))
         ]
         total = len(kept)
         rows = kept[offset : offset + limit]
@@ -2476,6 +2478,30 @@ def _key_from_jql(jql: str):
     beyond those: each clause narrows the answer, as `AND` does. Left unread: `not in`, the range
     operators, `is`, a function call, and a value that is not a key under `key` or `issuekey` or not
     a number under `id` (`EMPTY` and `null` among them)."""
+    clauses = _jql_value_clauses(jql, _JQL_KEY_VALUE)
+    if clauses is None:
+        return None
+    tests = [
+        (field == "id", values, negate)
+        for field, values, negate in clauses
+        if all(_JQL_KEY_VALUE[field].fullmatch(value) for value in values)
+    ]
+    if not tests:
+        return None
+
+    def named(row, by_id: bool, values: list[str]) -> bool:
+        if by_id:
+            return str(row["numeric_id"]) in values
+        return row["key"] in (value.upper() for value in values)
+
+    return lambda row: all(named(row, by_id, values) != negate for by_id, values, negate in tests)
+
+
+def _jql_value_clauses(jql: str, fields):
+    """The `=`, `!=` and `in` clauses ``jql`` puts on a field named in ``fields``, each as the
+    field, its values and whether it is negated, or ``None`` when ``jql`` joins its clauses with
+    `OR` or negates one with `NOT`. A value is its text, unquoted. A clause whose value is a function
+    call is left out."""
     parser = _JqlParser(jql)
     parser.parse()
     tokens = parser.tokens
@@ -2492,16 +2518,15 @@ def _key_from_jql(jql: str):
     def opens_clause(i: int) -> bool:
         return i == 0 or raw(i - 1) in ("(", "&&", "&") or word(i - 1) == "and"
 
-    tests = []
+    clauses = []
     for i in range(len(tokens)):
         text = word(i)
         if text == "or" or raw(i) in ("||", "|", "!"):
             return None
         if text == "not" and opens_clause(i):
             return None
-        if text not in _JQL_KEY_VALUE or not opens_clause(i):
+        if text not in fields or not opens_clause(i):
             continue
-        shape = _JQL_KEY_VALUE[text]
         if raw(i + 1) in ("=", "!=") and i + 2 < len(tokens) and tokens[i + 2][2]:
             if raw(i + 3) == "(":  # a function call
                 continue
@@ -2519,17 +2544,46 @@ def _key_from_jql(jql: str):
             negate = False
         else:
             continue
-        if values and all(shape.fullmatch(value) for value in values):
-            tests.append((text == "id", values, negate))
+        if values:
+            clauses.append((text, values, negate))
+    return clauses
+
+
+#: The name each field's clause is compared with: the one the issue serves under that field.
+_JQL_NAME_FIELD = {
+    "status": lambda row: row["status"] or "",
+    "issuetype": lambda row: row["issuetype"] or "Task",
+}
+
+
+def _name_from_jql(jql: str):
+    """A test of a row for the `status` and `issuetype` clauses in ``jql``, or ``None`` when it
+    carries none, joins its clauses with `OR` or negates one with `NOT`.
+
+    Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, four `To Do` and
+    two `In Progress`: `status = "To Do"` and `status = "to do"` kept the four `To Do` issues,
+    `status = "In Progress"` the two others, `status in ("To Do", "In Progress")` all six and
+    `status != "To Do"` the two `In Progress`; `status = Done` and `status = "No Such Status"` kept
+    none. `issuetype = Task` kept four of the six and `issuetype = Nope` none.
+
+    So a value is compared with the name the issue serves, ignoring case, and each clause narrows
+    the answer, as `AND` does. Not measured, and read as under `status`: `!=`, `in` and a value in
+    another case under `issuetype`; nor was a numeric value, which is compared as a name. Left
+    unread: `not in`, `is`, `was`, `changed`, a function call, and `EMPTY` or
+    `null` as a value."""
+    clauses = _jql_value_clauses(jql, _JQL_NAME_FIELD)
+    if clauses is None:
+        return None
+    tests = [
+        (_JQL_NAME_FIELD[field], {value.lower() for value in values}, negate)
+        for field, values, negate in clauses
+        if not any(value.lower() in ("empty", "null") for value in values)
+    ]
     if not tests:
         return None
-
-    def named(row, by_id: bool, values: list[str]) -> bool:
-        if by_id:
-            return str(row["numeric_id"]) in values
-        return row["key"] in (value.upper() for value in values)
-
-    return lambda row: all(named(row, by_id, values) != negate for by_id, values, negate in tests)
+    return lambda row: all(
+        (served(row).lower() in values) != negate for served, values, negate in tests
+    )
 
 
 # Jira Cloud has exactly three status categories; a status name maps to one of them.

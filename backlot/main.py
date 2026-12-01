@@ -7,6 +7,7 @@ see `backlot/overlay.py`.
 
 from __future__ import annotations
 
+import asyncio
 import email.utils
 import json
 import logging
@@ -1160,9 +1161,15 @@ def _google_route_match(scope: Scope) -> Match:
 
 def _google_path_not_routed_as_sent(scope: Scope) -> bool:
     """Whether this scope's path is a Google family path whose raw path ends in a slash, or that no
-    Google route serves under its method."""
+    Google route serves under its method. Drive's and Gmail's mounts alone and a path that runs on
+    from one (`/drive/v3x`) are family paths too, where the editor APIs' are those under their
+    mount."""
     path = scope["path"]
-    if not any(path.startswith(f"{p}/") for p in errors.google.PREFIXES):
+    family = errors.google.family(path)
+    if family is None or (
+        family == errors.google.EDITOR
+        and not any(path.startswith(f"{p}/") for p in errors.google.PREFIXES)
+    ):
         return False
     raw = scope.get("raw_path") or path.encode()
     return raw.endswith(b"/") or _google_route_match(scope) is not Match.FULL
@@ -1212,15 +1219,60 @@ async def route_a_google_path_the_way_google_does(request: Request, call_next):
     return await call_next(request)
 
 
+#: The prefixes of the Drive and Gmail batch endpoints of www.googleapis.com.
+_BATCH_ENDPOINTS = ("/batch/drive/", "/batch/gmail/")
+
+
+def _a_www_googleapis_target_the_front_end_answers(scope: Scope) -> bool:
+    """Whether this scope's path is one of www.googleapis.com that no route here serves and the
+    front end answers itself: a path under `/drive` that is no family path, a `GET`, a `PUT`, a
+    `PATCH` or a `DELETE` under a batch endpoint (:data:`_BATCH_ENDPOINTS`), and a path under
+    `/upload/drive`."""
+    path = _url_path(scope).rstrip("/")
+    method = scope["method"]
+    if errors.google.family(path) is not None:
+        return False
+    if path.startswith("/upload/drive"):
+        return path == "/upload/drive" or path.startswith("/upload/drive/")
+    if path.startswith("/drive"):
+        return True
+    return path.startswith(_BATCH_ENDPOINTS) and method in ("GET", "PUT", "PATCH", "DELETE")
+
+
+@_middleware(_a_www_googleapis_target_the_front_end_answers)
+async def answer_a_www_googleapis_target_no_route_serves_as_the_front_end_does(
+    request: Request, call_next
+):
+    """Answer a target :func:`_a_www_googleapis_target_the_front_end_answers` names: a `GET`, a
+    `HEAD` or a `DELETE` under `/upload/drive` with the uploads' 405
+    (``google.upload_server_refusal``), and a `GET`, a `POST`, a `PUT`, a `PATCH` or a `DELETE`
+    elsewhere with the 404 page (``google.front_end_not_found``); another method goes on to the
+    router. Measured on www.googleapis.com with no credential and one connection per request:
+    `GET /drive`, `/drive/v1/about`, `/batch/drive/v3` and `/batch/drive/v3/` were that page on
+    2026-11-27 (UTC), and so were a `POST`, a `PUT`, a `PATCH` and a `DELETE` on `/drive`,
+    `GET /batch/drive/v2`, `/batch/gmail/v1` and `/batch/drive/v3/x`, and a `PUT`, a `PATCH` and a
+    `DELETE` on `/batch/drive/v3` on 2026-11-28."""
+    if request.url.path.startswith("/upload/"):
+        if request.method in ("GET", "HEAD", "DELETE"):
+            return google.upload_server_refusal()
+        return await call_next(request)
+    if request.method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+        return google.front_end_not_found(request)
+    return await call_next(request)
+
+
 @_middleware(lambda scope: errors.atlassian.is_confluence(_url_path(scope)))
-async def refuse_an_illegal_confluence_charset(request: Request, call_next):
+async def refuse_a_confluence_content_type_spring_fails(request: Request, call_next):
     """Answer a Spring Confluence request whose `Content-Type` carries a charset Java cannot name
-    with the empty 500 real answers (``atlassian.refuse_a_spring_confluence_charset``), ahead of
+    with the empty 500 real answers (``atlassian.refuse_a_spring_confluence_charset``), and then one
+    its multipart parser fails (``atlassian.refuse_a_spring_confluence_multipart``), ahead of
     routing. Registered before the slash rewrite, which makes it the inner of the two, so it reads
     the path that rewrite leaves and the spelling it keeps; the front door stays outside both, so
     the gateway's `PATCH` 405 still comes first.
     """
     refused = atlassian.refuse_a_spring_confluence_charset(request)
+    if refused is None:
+        refused = atlassian.refuse_a_spring_confluence_multipart(request)
     if refused is not None:
         return refused
     return await call_next(request)
@@ -1632,7 +1684,8 @@ app.add_middleware(_ReadAGoogleBodyUnderItsCoding)
 # 401 and `HEAD /v1/nonexistent_thing/xyz` the URL's 400 on 2026-09-22, each with the
 # `content-length` and `content-type` of the GET body beside it (178 and 145 bytes). Drive and
 # Gmail answered each route served here that way on 2026-10-11, refusals included
-# (``errors.google.head_content_length`` lists them), and the other three Google hosts refuse the
+# (``errors.google.head_content_length`` lists them), and so did Drive v2's `about` and
+# `/drive/v2/nope` on 2026-11-28 (UTC), with no credential; the other three Google hosts refuse the
 # method (``errors.google.refuses_head``, asked by the middleware above). What the vendors do NOT
 # share is the length — see ``errors.head_content_length``, asked below. `/health` and `/_meta` are
 # Backlot's own routes, with no vendor to measure against: a `HEAD /health` is the shape a liveness
@@ -1643,6 +1696,7 @@ _HEAD_IS_THE_GET_WITHOUT_ITS_BODY = (
     "/atlassian",
     "/notion",
     "/drive/v3",
+    "/drive/v2",
     "/gmail/v1",
     "/hubspot",
     "/health",
@@ -2160,6 +2214,46 @@ async def answer_a_header_value_cloudflare_blocks_on_hubspot(request: Request, c
     return hubspot.cloudflare_block(request)
 
 
+#: How long Cloudflare keeps reading a request body after it answers a repeated header with its
+#: 400 page, and how long a pause in the writing it tolerates before it stops.
+_CLOUDFLARE_BODY_READ_SECONDS = 30.0
+_CLOUDFLARE_BODY_PAUSE_SECONDS = 5.0
+
+
+class _CloudflarePageThenTheBody(Response):
+    """:data:`backlot.request_target.CLOUDFLARE_PAGE`'s 400, sent ahead of the request body, which
+    it then reads to its end, stopping at 30 seconds from ``head_at`` or at a 5-second pause in the
+    writing, as Cloudflare did: on 2026-10-31 (UTC) it took every byte of bodies up to 256 MiB on
+    Linear and 32 MiB on Fireflies, Notion and HubSpot, the page readable after the first 196,608
+    bytes, and closed at 29.1 to 29.7 seconds, or at a 5-second pause where a 4-second one kept the
+    connection. It reads ``receive`` itself: uvicorn's scope names ASGI 2.3, and below 2.4 a
+    ``StreamingResponse`` also listens for the disconnect on ``receive``, taking the body's chunks
+    from a reader beside it."""
+
+    def __init__(self, head_at: float) -> None:
+        super().__init__(
+            request_target.CLOUDFLARE_PAGE,
+            status_code=400,
+            headers={"Content-Type": "text/html", "Connection": "close"},
+        )
+        self.head_at = head_at
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 400, "headers": self.raw_headers})
+        await send({"type": "http.response.body", "body": self.body, "more_body": True})
+        deadline = self.head_at + _CLOUDFLARE_BODY_READ_SECONDS
+        more = True
+        while more and (left := deadline - time.monotonic()) > 0:
+            try:
+                message = await asyncio.wait_for(
+                    receive(), min(_CLOUDFLARE_BODY_PAUSE_SECONDS, left)
+                )
+            except TimeoutError:
+                break
+            more = message["type"] == "http.request" and message.get("more_body", False)
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
 @_middleware(
     lambda scope: (
         _at_or_under(_url_path(scope), ("/notion", "/linear", "/fireflies", "/hubspot"))
@@ -2171,20 +2265,16 @@ async def refuse_a_repeated_header_on_notion_linear_fireflies_and_hubspot(
 ):
     """Answer a `/notion`, `/linear`, `/fireflies` or `/hubspot` request that carries
     `Authorization` or one of the five conditional headers more than once with
-    :data:`backlot.request_target.CLOUDFLARE_PAGE`'s 400, ahead of the route, the body and the
-    credential. api.linear.app and api.fireflies.ai answered a repeated `Authorization` on
-    2026-10-19 (UTC) to two copies of a key, a key and `nope` in either order, a key and an empty
-    value, two empty values, three copies and a second header named in lower case; on
-    `POST /graphql` with a query, with no bytes, with `{` and with a body past each vendor's size
-    limit, on `GET /graphql`, on `HEAD /graphql`, which declared the 155 bytes and sent none, and
-    on `POST /nosuch` and `POST /`. Both closed the connection after it (`GET /graphql`,
-    2026-10-23). Which headers, on all four vendors, is
+    :data:`backlot.request_target.CLOUDFLARE_PAGE`'s 400, ahead of the route and the credential, and
+    read the request body after it (:class:`_CloudflarePageThenTheBody`). api.linear.app and
+    api.fireflies.ai answered a repeated `Authorization` on 2026-10-19 (UTC) to two copies of a key,
+    a key and `nope` in either order, a key and an empty value, two empty values, three copies and a
+    second header named in lower case; on `POST /graphql` with a query, with no bytes, with `{` and
+    with a body past each vendor's size limit, on `GET /graphql`, on `HEAD /graphql`, which declared
+    the 155 bytes and sent none, and on `POST /nosuch` and `POST /`. Both closed the connection
+    after it (`GET /graphql`, 2026-10-23). Which headers, on all four vendors, is
     :func:`backlot.auth.repeated_cloudflare_refused_header`'s."""
-    return Response(
-        request_target.CLOUDFLARE_PAGE,
-        status_code=400,
-        headers={"Content-Type": "text/html", "Connection": "close"},
-    )
+    return _CloudflarePageThenTheBody(time.monotonic())
 
 
 @_middleware(
@@ -2404,14 +2494,16 @@ async def answer_a_github_request_target_past_its_bound(request: Request, call_n
 # `documents.get` and Sheets' `spreadsheets.get` and `values.get` read `GET` as spelt and not `get`,
 # `Get`, `HEAD` or `head`. On Drive's `about`, Gmail's `labels.list` and Sheets' `values.get`,
 # `\xa0GET`, `\x85GET` and two `X-HTTP-Method-Override` headers, `GET` both times among them, were
-# not read.
+# not read. On 2026-11-28 (UTC), with no credential, Drive v2's `about` read `GET`, `get`, `HEAD`
+# and `hEAD`.
 _GOOGLE_READ_OVERRIDES = {
     "/drive/v3": ("GET", "HEAD"),
+    "/drive/v2": ("GET", "HEAD"),
     "/gmail/v1": ("GET", "HEAD"),
     "/docs/v1": ("GET",),
     "/sheets/v4": ("GET",),
 }
-_GOOGLE_OVERRIDE_IN_ANY_CASE = "/drive/v3"
+_GOOGLE_OVERRIDE_IN_ANY_CASE = ("/drive/v3", "/drive/v2")
 _FORM_MEDIA_TYPE = "application/x-www-form-urlencoded"
 _BYTE_PAST_0X7F = re.compile(rb"[\x80-\xff]")
 
@@ -2482,7 +2574,7 @@ async def answer_a_google_read_sent_as_a_post(request: Request, call_next):
     prefix = next(p for p in _GOOGLE_READ_OVERRIDES if path.startswith(f"{p}/"))
     sent = request.headers.getlist("x-http-method-override")
     override = sent[0].strip(" \t") if len(sent) == 1 else ""
-    if prefix == _GOOGLE_OVERRIDE_IN_ANY_CASE:
+    if prefix in _GOOGLE_OVERRIDE_IN_ANY_CASE:
         override = override.upper()
     if override in _GOOGLE_READ_OVERRIDES[prefix]:
         form = _FORM_MEDIA_TYPE in request.headers.get("content-type", "").lower()

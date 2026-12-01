@@ -9,7 +9,9 @@ from __future__ import annotations
 import gzip
 import json
 import re
+import time
 import zlib
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import pytest
@@ -651,13 +653,14 @@ def test_notion_answers_an_if_none_match_of_a_star_as_real_does(client, notion_h
     """Each request below is answered as ``backlot.routers.notion.not_modified`` records real
     answering it: with the 304 ``backlot.main.report_notion_etag`` makes of the answer it stands
     for, under the `vary` ``backlot.main.report_notion_cors`` gives an answer with no
-    `content-type`, or with the status it gets without `If-None-Match`."""
+    `content-type` and the `date` ``backlot.main._Dated`` gives it, or with the status it gets
+    without `If-None-Match`."""
     me, page = "/notion/v1/users/me", f"/notion/v1/pages/{synth.notion_id('nt-runbook')}"
     stands_for = {}
     for path in (me, page):
         headers = dict(client.get(path, headers=notion_h).headers)
         del headers["content-type"], headers["content-length"]
-        stands_for[path] = (304, b"", {**headers, "vary": "Origin"})
+        stands_for[path] = (304, b"", {**headers, "vary": "Origin", "date": True})
     star = ("If-None-Match", "*")
     wanted = {
         ("GET", me, (star,)): stands_for[me],
@@ -688,8 +691,12 @@ def test_notion_answers_an_if_none_match_of_a_star_as_real_does(client, notion_h
     answered = {}
     for method, path, sent in wanted:
         body = b"{}" if method == "POST" else None
+        sent_at = int(time.time())
         r = sent_as(client, method, path, [*notion_h.items(), *sent], content=body)
-        answer = (304, r.content, dict(r.headers)) if r.status_code == 304 else r.status_code
+        answer = r.status_code
+        if r.status_code == 304:
+            second = parsedate_to_datetime(r.headers["date"]).timestamp()
+            answer = (304, r.content, {**r.headers, "date": sent_at <= second <= time.time()})
         answered[method, path, sent] = answer
     assert answered == wanted
 

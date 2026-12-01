@@ -1519,8 +1519,7 @@ _JIRA_FIELDS = [
     },
     # The other 29 system fields of a Jira Cloud site, as `GET /rest/api/3/field` and
     # `GET /rest/api/2/field` listed them on 2026-11-28 (both answered the same 44 system fields).
-    # `issuekey` and `thumbnail` read as null for `schema`; Atlassian's v3 document declares
-    # `FieldDetails.schema` neither required nor nullable, so they carry no `schema` member.
+    # `issuekey` and `thumbnail` had no `schema` member on either version (measured 2026-12-01).
     {
         "id": "aggregateprogress",
         "key": "aggregateprogress",

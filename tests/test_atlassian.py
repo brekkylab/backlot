@@ -125,9 +125,10 @@ def test_jira_serves_its_field_metadata_to_an_anonymous_caller(client):
     assert client.get("/atlassian/rest/api/3/field", headers=FAILED_PAIR).status_code == 200
 
 
-#: The 29 system fields a Jira Cloud site lists beside the 15 Backlot served before them, with the
-#: name, navigable, searchable and schema real answered for each, from the measurement recorded
-#: over them in `_JIRA_FIELDS`. Both versions listed the same 44 system fields.
+#: The 29 system fields a Jira Cloud site lists beside the first 15 entries of `_JIRA_FIELDS`, by
+#: id: the `name`, `navigable` and `searchable` real answered, and the `schema` without its `system`
+#: member (the id), or `None` where real's entry has no `schema`. The comment above them in
+#: `_JIRA_FIELDS` records the measurement.
 _MEASURED_OTHER_SYSTEM_FIELDS = {
     "aggregateprogress": ("Σ Progress", True, False, {"type": "progress"}),
     "aggregatetimeestimate": ("Σ Remaining Estimate", True, False, {"type": "number"}),
@@ -162,10 +163,8 @@ _MEASURED_OTHER_SYSTEM_FIELDS = {
 
 
 def test_jira_field_lists_the_measured_system_fields(client, admin_h):
-    """`field` lists the 44 system fields a Jira Cloud site lists under `/2` and `/3`, each of the
-    29 beside the first 15 as real answered it (recorded in `_JIRA_FIELDS`). `issuekey` and `thumbnail` read as
-    null for `schema`; Atlassian's v3 document declares `FieldDetails.schema` neither required nor
-    nullable, so they carry no `schema` member."""
+    """`field` lists 44 system fields under 44 distinct ids on `/2` and `/3`, among them the entries
+    of `_MEASURED_OTHER_SYSTEM_FIELDS`, member for member."""
     expected = {
         field_id: {
             "id": field_id,

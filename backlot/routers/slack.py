@@ -1689,7 +1689,9 @@ async def conversations_replies(request: Request):
     limit, err = _replies_limit(request)
     if err is not None:
         return err
-    ts = _param(request, "ts")
+    # Real serves the thread for a ts with a trailing space or tab, as for the bare ts (measured
+    # 2026-11-28 with %20 and %09 after a root's ts); leading whitespace was not measured.
+    ts = (_param(request, "ts") or "").rstrip(" \t")
     name = _channel_name(conn, _param(request, "channel") or "")
     ids = auth.visible_ids(request, caller)
     # The channel is answered before the thread, and answered the same way its siblings answer it.

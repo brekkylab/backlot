@@ -558,6 +558,22 @@ def gh_labelled(tmp_path_factory):
             "visibility": visibility,
             "author_email": "hana@acme.com" if visibility == "private" else "bob@acme.com",
             "state": "open",
+            "created": "2026-11-01T00:00:00Z",
+            "updated": [
+                "2026-11-19T00:00:00Z",
+                "2026-11-20T00:00:00Z",
+                "2026-11-20T01:00:00Z",
+                "2026-11-21T00:00:00Z",
+                "2026-11-22T00:00:00Z",
+            ][i],
+            "comments": [
+                {"content": body, "created_ts": stamp, "author_email": "bob@acme.com"}
+                for body, stamp in (
+                    ("Old", "2026-11-19T00:00:00Z"),
+                    ("Boundary", "2026-11-20T00:00:00Z"),
+                    ("New", "2026-11-21T00:00:00Z"),
+                )
+            ],
             **({"path": "src/main.py"} if kind == "file" else {}),
         }
         for i, (title, labels, kind, visibility) in enumerate(rows)
@@ -635,15 +651,42 @@ _CREATOR_FILTER = {
 }
 
 
+# GitHub's measured issue and comment cutoff rules are in :func:`backlot.routers.github._since`.
+# Fixed update times distinguish the inclusive cutoff from creation time and pin each route's
+# precision: issues use whole seconds, while comments retain the cutoff's fraction.
+_SINCE_FILTER = {
+    "since=2999-01-01T00:00:00Z": set(),
+    "since=2999-02-30": set(),
+    "since=2026-02-30": _LABELLED,
+    "since=2026-02-31T09:00:00%2B09:00": _LABELLED,
+    "since=2026-04-31%2000:00:00": _LABELLED,
+    "since=2026-11-19T23:59:59Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T00:00:00Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T00:00:00": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20%2000:00:00": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T09:00:00%2B09:00": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19T19:00:00-05:00": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T00:00:00.000001Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T00:00:00.500Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T00:00:00.999999Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T00:00:01Z": {"Fix", "Private bug"},
+    "since=2026-11-20T01:00:00Z": {"Fix", "Private bug"},
+    "since=2026-11-20&labels=bug": {"Fix", "Private bug"},
+    f"since=2026-11-20&creator={_BOB}": {"Docs", "Fix"},
+}
+_SINCE_MESSAGE = "The since parameter needs to be in ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ"
+
+
 def test_github_the_issue_listing_serves_the_issues_its_filters_keep(gh_labelled):
-    """Each entry of the two tables is the answer real gave that spelling on psf/requests,
-    transposed to this corpus (the rules and their dates are in
-    :func:`backlot.routers.github.list_issues`), asked by the admin and by a token that cannot see
+    """The listing's measured filters, transposed to this corpus (the rules and their dates are in
+    :func:`backlot.routers.github.list_issues` and :func:`backlot.routers.github._since`), asked by
+    the admin and by a token that cannot see
     the private issue, to which hana's login serves `[]`. The pull is served like the issues, and
     the source file never is."""
     c, url, admin, scoped = gh_labelled
     callers = {"admin": (admin, set()), "scoped": (scoped, {"Private bug"})}
-    filters = _LABEL_FILTER | _CREATOR_FILTER
+    filters = _LABEL_FILTER | _CREATOR_FILTER | _SINCE_FILTER
     answered = {}
     for who, (headers, _) in callers.items():
         for query in filters:
@@ -654,11 +697,45 @@ def test_github_the_issue_listing_serves_the_issues_its_filters_keep(gh_labelled
         for who, (_, hidden) in callers.items()
         for query, titles in filters.items()
     }
+    # The same measured validation vocabulary on both endpoints, except for an empty value.
+    issue = next(row for row in c.get(url, headers=admin).json() if row["title"] == "Bug")
+    comments_url = f"{url}/{issue['number']}/comments"
+    comments = c.get(comments_url, headers=admin).json()
+    answered, expected = {}, {}
+    for endpoint in (url, comments_url):
+        for value in ("nope", "1700000000", "2026-02-32", "2026-00-01", ""):
+            response = c.get(endpoint, headers=admin, params={"since": value})
+            answered[endpoint, value] = (response.status_code, response.json())
+            empty_issues = endpoint == url and not value
+            if endpoint == comments_url and not value:
+                expected[endpoint, value] = (200, comments)
+            else:
+                anchor = (
+                    "v3/issues/#list-issues"
+                    if empty_issues
+                    else "rest/issues/issues#list-repository-issues"
+                    if endpoint == url
+                    else "rest/issues/comments#list-issue-comments"
+                )
+                expected[endpoint, value] = (
+                    422,
+                    {
+                        "message": "Invalid datetime for since" if empty_issues else _SINCE_MESSAGE,
+                        "documentation_url": f"https://docs.github.com/{anchor}",
+                        "status": "422",
+                    },
+                )
+    assert answered == expected
 
 
 #: Walks of one-row pages, each query with the titles it serves and the filter parameters its page
 #: links carry.
 _FILTERED_WALKS = {
+    "since=2026-11-19T23:59:59Z": (
+        {"Docs", "Fix", "Private bug"},
+        ["since=2026-11-19T23%3A59%3A59Z"],
+    ),
+    "since=2026-11-20&labels=bug": ({"Fix", "Private bug"}, ["since=2026-11-20", "labels=bug"]),
     "labels=BUG": (_BUG, ["labels=BUG"]),
     "labels=documentation&labels=bug": (_BUG, ["labels=bug"]),
     "labels=,": (_LABELLED, ["labels=%2C"]),
@@ -694,7 +771,7 @@ def test_github_the_issue_listing_filters_before_it_pages(gh_labelled):
                 sorted(
                     param
                     for param in nxt.partition("?")[2].split("&")
-                    if param.startswith(("labels=", "creator="))
+                    if param.startswith(("labels=", "creator=", "since="))
                 )
             )
             r = c.get(nxt, headers=admin)
@@ -702,6 +779,45 @@ def test_github_the_issue_listing_filters_before_it_pages(gh_labelled):
     assert answered == {
         query: ([200] * len(titles), sorted(titles), [sorted(params)] * (len(titles) - 1))
         for query, (titles, params) in _FILTERED_WALKS.items()
+    }
+    issue = next(row for row in c.get(url, headers=admin).json() if row["title"] == "Bug")
+    comments_url = f"{url}/{issue['number']}/comments"
+    cases = {
+        "2999-01-01T00:00:00Z": [],
+        "2999-02-30": [],
+        "2026-02-30": ["Old", "Boundary", "New"],
+        "2026-02-31T09:00:00+09:00": ["Old", "Boundary", "New"],
+        "2026-04-31 00:00:00": ["Old", "Boundary", "New"],
+        "2026-11-19T23:59:59Z": ["Boundary", "New"],
+        "2026-11-20T00:00:00Z": ["Boundary", "New"],
+        "2026-11-20T09:00:00+09:00": ["Boundary", "New"],
+        "2026-11-20": ["Boundary", "New"],
+        "2026-11-20 00:00:00": ["Boundary", "New"],
+        "2026-11-20T00:00:00": ["Boundary", "New"],
+        "2026-11-20T00:00:00.000001Z": ["New"],
+        "2026-11-20T00:00:00.500Z": ["New"],
+        "2026-11-20T00:00:00.999999Z": ["New"],
+        "2026-11-20T00:00:01Z": ["New"],
+        "": ["Old", "Boundary", "New"],
+    }
+    answered = {}
+    for value in cases:
+        response = c.get(comments_url, headers=admin, params={"since": value, "per_page": 1})
+        bodies, page_sizes = [], []
+        for _ in range(4):
+            assert response.status_code == 200, response.text
+            page_sizes.append(len(response.json()))
+            bodies.extend(row["body"] for row in response.json())
+            nxt = _link_rels(response.headers.get("Link", "")).get("next")
+            if nxt is None:
+                break
+            assert "since=" in nxt
+            response = c.get(nxt, headers=admin)
+        else:
+            pytest.fail("the filtered comment walk did not end")
+        answered[value] = (bodies, page_sizes)
+    assert answered == {
+        value: (bodies, [1] * len(bodies) if bodies else [0]) for value, bodies in cases.items()
     }
 
 

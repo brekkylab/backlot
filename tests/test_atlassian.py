@@ -1292,6 +1292,64 @@ def test_jira_search_filtered_by_project(client, admin_h):
     assert {i["fields"]["summary"] for i in unfiltered["issues"]} == titles
 
 
+def test_jira_search_orders_the_match_set_before_paging(tmp_path):
+    """The Jira Cloud measurement in store._jira_order_by governs each page."""
+    corpus = [
+        {
+            "source_type": "jira",
+            "key": f"PAY-{number}",
+            "project": "pay",
+            "title": f"Payment {number}",
+            "content": "Relevant payment work",
+            "author_email": "owner@example.com",
+            "assignee": "owner@example.com",
+            "status": status,
+            "created": f"2026-02-{created:02}T00:00:00Z",
+            "updated": f"2026-03-{updated:02}T00:00:00Z",
+        }
+        for number, status, created, updated in (
+            (1, "In Progress", 2, 3),
+            (2, "To Do", 3, 1),
+            (10, "To Do", 1, 2),
+        )
+    ]
+    rows = [
+        ("", [2, 1, 10]),
+        (" ORDER BY created", [2, 1, 10]),
+        (" order by created asc", [10, 1, 2]),
+        (' ORDER BY "updated" ASC', [2, 10, 1]),
+        (" ORDER BY key ASC", [1, 2, 10]),
+        (" ORDER BY key DESC", [10, 2, 1]),
+        (" ORDER BY issueKey ASC", [1, 2, 10]),
+        (" ORDER BY workItemKey DESC", [10, 2, 1]),
+        (" ORDER BY createdDate ASC", [10, 1, 2]),
+        (" ORDER BY updatedDate ASC", [2, 10, 1]),
+        (" ORDER BY status ASC, key DESC", [10, 2, 1]),
+        (" ORDER BY nosuch", [2, 1, 10]),
+        (" AND summary ~ Payment ORDER BY key DESC", [10, 2, 1]),
+        (" AND assignee is not EMPTY ORDER BY key ASC", [1, 2, 10]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        answers = {}
+        for suffix, _ in rows:
+            params = {"jql": f"project = PAY{suffix}", "maxResults": 1}
+            answers[suffix] = []
+            for _ in range(len(corpus)):
+                response = client.get(
+                    "/atlassian/rest/api/3/search/jql", headers=headers, params=params
+                )
+                assert response.status_code == 200, response.text
+                page = response.json()
+                answers[suffix].extend(issue["key"] for issue in page["issues"])
+                if page["isLast"]:
+                    break
+                params["nextPageToken"] = page["nextPageToken"]
+            assert page["isLast"], page
+        assert answers == {suffix: [f"PAY-{number}" for number in want] for suffix, want in rows}
+
+
 def test_jira_search_filters_on_an_assignee_clause(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
     what each clause was measured to keep is at `_assignee_from_jql`."""

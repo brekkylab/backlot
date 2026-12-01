@@ -542,6 +542,13 @@ def test_slack_conversations_list_honours_types(client, admin_h):
         "im": set(),
         "mpim": set(),
         "im,mpim": set(),
+        # A value that names no type selects nothing, however it is spelled; a type beside an
+        # empty piece or a space is read (measured on `_slack_types`).
+        "": set(),
+        " ": set(),
+        ",": set(),
+        "public_channel,": _PUBLIC_CHANNELS,
+        " public_channel": _PUBLIC_CHANNELS,
     }
     got = {}
     for types in expected:

@@ -231,9 +231,14 @@ _CHANNEL_TYPES = {"public_channel", "private_channel"}
 
 def _slack_types(request: Request):
     """The requested conversation types, or ``None`` if the value is not a Slack type. Omitted
-    defaults to ``public_channel``, which is Slack's documented default."""
+    defaults to ``public_channel``, which is Slack's documented default.
+
+    A `types` that is sent but names no type selects nothing. Measured against slack.com/api on
+    2026-11-28 on a workspace of 9 public channels: `types=` (empty), `types=%20` and `types=,`
+    answered `"channels": []`, while `types=public_channel,` and `types=%20public_channel` listed
+    the 9 channels and `types=bogus` answered `invalid_types`."""
     raw = _param(request, "types")
-    if raw is None or not raw.strip():
+    if raw is None:
         return {"public_channel"}
     want = {t.strip() for t in raw.split(",") if t.strip()}
     return want if want <= _SLACK_TYPES else None

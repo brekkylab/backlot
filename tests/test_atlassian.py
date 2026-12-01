@@ -456,6 +456,133 @@ def test_jira_project_search_refuses_an_order_by_naming_no_field(
     }
 
 
+def test_jira_project_search_status_and_action(tmp_path):
+    """`project/search` validates `status` and `action` case-sensitively via
+    `_jira_project_enum_param` with `application/problem+json` 400s and filters `status`."""
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "jira",
+                "doc_id": "issue-scrum",
+                "project": "scrum",
+                "title": "scrum",
+                "content": "Issue",
+                "author_email": "a@x.com",
+                "visibility": "public",
+            }
+        ],
+    )
+    with client_for(settings, reload=True) as client:
+        admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
+        url = "/atlassian/rest/api/3/project/search"
+
+        for param, bad in (
+            ("status", "bogus"),
+            ("status", "LIVE"),
+            ("action", "bogus"),
+            ("action", "BROWSE"),
+        ):
+            r = client.get(url, params={param: bad}, headers=admin_h)
+            assert r.status_code == 400
+            assert r.headers["content-type"] == "application/problem+json;charset=UTF-8"
+            assert r.json()["detail"] == f"Failed to convert '{param}' with value: '{bad}'"
+            assert r.json()["instance"] == "/rest/api/3/project/search"
+
+        assert client.get(url, params={"status": "live"}, headers=admin_h).json()["total"] == 1
+        assert client.get(url, params={"status": "archived"}, headers=admin_h).json()["total"] == 0
+        assert (
+            client.get(url, params={"status": "live,archived"}, headers=admin_h).json()["total"]
+            == 1
+        )
+        assert client.get(url, params={"action": "browse"}, headers=admin_h).json()["total"] == 1
+
+
+def test_jira_issue_and_search_expand_names_schema(tmp_path):
+    """GET issue and GET/POST search/jql support `expand=names` and `expand=schema`
+    (case-sensitive, see `_jira_expand_tokens`) and include `expand` on each issue."""
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "jira",
+                "doc_id": "issue-scrum-1",
+                "project": "scrum",
+                "title": "First issue",
+                "content": "Body",
+                "author_email": "a@x.com",
+                "visibility": "public",
+            }
+        ],
+    )
+    with client_for(settings, reload=True) as client:
+        admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
+        key = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": "project = SCRUM", "maxResults": 1},
+            headers=admin_h,
+        ).json()["issues"][0]["key"]
+
+        expected_expand = (
+            "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations"
+        )
+
+        issue = client.get(f"/atlassian/rest/api/3/issue/{key}", headers=admin_h).json()
+        assert issue["expand"] == expected_expand
+        assert "names" not in issue
+        assert "schema" not in issue
+
+        expanded = client.get(
+            f"/atlassian/rest/api/3/issue/{key}",
+            params={"expand": "names,schema"},
+            headers=admin_h,
+        ).json()
+        assert expanded["expand"] == expected_expand
+        assert expanded["names"]["issuetype"] == "Issue Type"
+        assert expanded["schema"]["issuetype"] == {"type": "issuetype", "system": "issuetype"}
+
+        for ignored in ("NAMES", "bogus"):
+            resp = client.get(
+                f"/atlassian/rest/api/3/issue/{key}",
+                params={"expand": ignored},
+                headers=admin_h,
+            ).json()
+            assert "names" not in resp
+            assert "schema" not in resp
+
+        page_names = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": "project = SCRUM", "maxResults": 1, "expand": "names"},
+            headers=admin_h,
+        ).json()
+        assert page_names["names"]["summary"] == "Summary"
+        assert "schema" not in page_names
+        assert page_names["issues"][0]["expand"] == expected_expand
+
+        page_schema = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": "project = SCRUM", "maxResults": 1, "expand": "schema"},
+            headers=admin_h,
+        ).json()
+        assert page_schema["schema"]["summary"] == {"type": "string", "system": "summary"}
+        assert "names" not in page_schema
+
+        page_changelog = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": "project = SCRUM", "maxResults": 1, "expand": "changelog"},
+            headers=admin_h,
+        ).json()
+        assert "names" not in page_changelog
+        assert "schema" not in page_changelog
+
+        post_names = client.post(
+            "/atlassian/rest/api/3/search/jql",
+            json={"jql": "project = SCRUM", "maxResults": 1, "expand": "names"},
+            headers=admin_h,
+        ).json()
+        assert post_names["names"]["summary"] == "Summary"
+
+
 def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
     """`project/search` applies `query`, `keys`, `typeKey` and `categoryId`, so a value that
     matches no project is an empty page (`_jira_project_kept`)."""

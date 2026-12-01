@@ -583,7 +583,37 @@ _JIRA_TYPE_KEY_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3
 )
 
 
-def _jira_project_kept(request: Request, name: str, key: str, category: int | None) -> bool:
+_JIRA_PROJECT_STATUSES = frozenset({"live", "archived"})
+_JIRA_PROJECT_ACTIONS = frozenset({"view", "browse", "edit"})
+
+
+def _jira_project_enum_param(
+    request: Request, name: str, allowed: frozenset[str], *, multi: bool
+) -> set[str]:
+    """Validate Jira `project/search` enum query params (`status`, `action`),
+    raising Jira's 400 ``application/problem+json`` conversion failure on unknown values.
+
+    Measured against Jira Cloud on 2026-11-28: `status=bogus`, `status=LIVE`, `action=bogus`, and
+    `action=BROWSE` all return 400 with ``Failed to convert '<name>' with value: '<val>'``;
+    `status=live`, `status=archived`, `status=live,archived`, and `action=browse` return 200.
+    """
+    values = request.query_params.getlist(name)
+    if not values or values == [""]:
+        return set()
+    parts = [p for v in values for p in (v.split(",") if multi else (v,)) if p != ""]
+    for part in parts:
+        if part not in allowed:
+            raise errors_atlassian.integer_conversion_failure(_echoed_path(request), name, values)
+    return set(parts)
+
+
+def _jira_project_kept(
+    request: Request,
+    name: str,
+    key: str,
+    category: int | None,
+    statuses: set[str] | None = None,
+) -> bool:
     """Whether ``project/search`` keeps this project under `query`, `keys`, `typeKey` and the
     ``category`` its `categoryId` converted to.
 
@@ -618,6 +648,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
     }
     if types - {""} and _JIRA_PROJECT_TYPE not in types:
         return False
+    if statuses and "live" not in statuses:
+        return False
     return category is None
 
 
@@ -631,6 +663,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
             qp("keys"),
             qp("typeKey"),
             qp("categoryId", "integer"),
+            qp("status"),
+            qp("action"),
         ]
     },
 )
@@ -641,6 +675,8 @@ async def jira_project_search(request: Request):
     limit = min(100, max(1, _int_param(request, "maxResults", 50)))
     # Converted after `startAt` and `maxResults` and before `orderBy` is read, as real converts it.
     category = _int_param(request, "categoryId", None, width=JAVA_LONG)
+    statuses = _jira_project_enum_param(request, "status", _JIRA_PROJECT_STATUSES, multi=True)
+    _jira_project_enum_param(request, "action", _JIRA_PROJECT_ACTIONS, multi=False)
     # Read for the refusal above. The sort itself is not served, so `orderBy` stays undeclared:
     # `qp` is for a parameter Backlot honours, and advertising this one would offer a client an
     # order the listing never applies. `backlot diff --source jira` keeps the gap.
@@ -653,7 +689,7 @@ async def jira_project_search(request: Request):
     values = []
     for r in _reachable_projects(conn, ids):
         key = _project_key(conn, r["name"])
-        if not _jira_project_kept(request, r["name"], key, category):
+        if not _jira_project_kept(request, r["name"], key, category, statuses):
             continue
         values.append(
             {
@@ -1140,6 +1176,8 @@ async def jira_search(request: Request):
         # A JSON null is the parameter unsent, not the string "None": real answers
         # `{"jql": null}` with the same unbounded-JQL refusal it gives `{}` (measured 2026-09-16).
         jql = "" if raw_jql is None else str(raw_jql)
+        raw_expand = body.get("expand")
+        search_expand = "" if raw_expand is None else str(raw_expand)
         max_results_sent = "maxResults" in body
         limit = _jira_search_max_results(body["maxResults"]) if max_results_sent else default_size
         if raw_properties is not None and None in raw_properties:
@@ -1152,6 +1190,7 @@ async def jira_search(request: Request):
         reconcile_count = len(raw_reconcile) if isinstance(raw_reconcile, list) else 0
     else:
         jql = _str_param(request, "jql") or ""
+        search_expand = _str_param(request, "expand", "") or ""
         max_results_sent = _jira_max_results_was_sent(request)
         limit = _int_param(request, "maxResults", default_size)
         # Each conversion is refused ahead of the page token, the range and the unbounded JQL:
@@ -1256,11 +1295,18 @@ async def jira_search(request: Request):
         )
     issues = [_jira_issue(conn, request, r, fields_only=True) for r in rows]
     token = next_page_token(offset, len(rows), total, bind=jql)
-    return {
+    page = {
         "issues": issues,
         "isLast": token is None,
         **({"nextPageToken": token} if token else {}),
     }
+    expand_tokens = _jira_expand_tokens(search_expand)
+    field_keys = issues[0]["fields"] if issues else _JIRA_FIELD_BY_ID
+    if "names" in expand_tokens:
+        page["names"] = _jira_expand_names(field_keys)
+    if "schema" in expand_tokens:
+        page["schema"] = _jira_expand_schema(field_keys)
+    return page
 
 
 @router.get(
@@ -2649,6 +2695,30 @@ def _issuetype(name: str, seed: str) -> dict:
     }
 
 
+_JIRA_ISSUE_EXPAND = (
+    "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations"
+)
+_JIRA_FIELD_BY_ID = {f["id"]: f for f in _JIRA_FIELDS}
+
+
+def _jira_expand_tokens(expand: str | None) -> set[str]:
+    """Parse Jira `expand` tokens case-sensitively (`names`, `schema`).
+
+    Measured against Jira Cloud on 2026-11-28: `expand=names` and `expand=schema` add
+    the matching maps on `GET /rest/api/3/issue/{key}` and on `GET`/`POST /rest/api/3/search/jql`
+    pages, while `NAMES` and `bogus` add neither; issues carry the `expand` member string.
+    """
+    return {part.strip() for part in (expand or "").split(",") if part.strip()}
+
+
+def _jira_expand_names(field_keys) -> dict[str, str]:
+    return {k: _JIRA_FIELD_BY_ID[k]["name"] for k in field_keys if k in _JIRA_FIELD_BY_ID}
+
+
+def _jira_expand_schema(field_keys) -> dict[str, dict]:
+    return {k: _JIRA_FIELD_BY_ID[k]["schema"] for k in field_keys if k in _JIRA_FIELD_BY_ID}
+
+
 def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool = False) -> dict:
     site = _site(request)
     # `is not None`: an issue dated 1970-01-01T00:00:00Z stores 0 and must serve it.
@@ -2737,11 +2807,18 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
                 fields["parent"] = _jira_ref(request, prow, site)
     nid = row["numeric_id"]
     issue = {
+        "expand": _JIRA_ISSUE_EXPAND,
         "id": str(nid),
         "key": _issue_key(request, row),
         "self": f"{site}/rest/api/3/issue/{nid}",
         "fields": fields,
     }
+    expand_tokens = _jira_expand_tokens(expand)
+    if not fields_only:
+        if "names" in expand_tokens:
+            issue["names"] = _jira_expand_names(fields)
+        if "schema" in expand_tokens:
+            issue["schema"] = _jira_expand_schema(fields)
     if not fields_only and "changelog" in (expand or ""):
         hist = store.jcol(row, "changelog")
         issue["changelog"] = {

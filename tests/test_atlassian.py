@@ -13542,6 +13542,17 @@ _CQL_PARSE_ROWS = [
             ("created > now(1)", "Invalid relative date : 1"),
             ("type = now(1.5)", "Invalid relative date : 1.5"),
             ("created > startOfDay(1.5)", "Invalid relative date : 1.5"),
+            ("type = now(0)", "Invalid relative date : 0"),
+            ("type = now(.5)", "Invalid relative date : .5"),
+            ("type = now(1.0)", "Invalid relative date : 1.0"),
+            ("type = now(01.5)", "Invalid relative date : 01.5"),
+            ("type = now(1, 2)", _CQL_NOT_PARSED),
+            ("created > now(1) and id=abc", "Invalid relative date : 1"),
+            ("id=abc and created > now(1)", _CQL_CONTENT_ID),
+            (
+                "created > now(1) and type =",
+                "Expecting a value for operator '=' after field 'type'",
+            ),
             ('created > startOfMonth("1w", "2d")', _CQL_NOT_PARSED),
             (
                 'created > startOfMonth("now()")',

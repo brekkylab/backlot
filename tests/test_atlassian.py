@@ -1287,6 +1287,8 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
         ("key = {ann_key} AND key = {bo_key}", []),
         ("key = {ann_key} && key != {ann_key}", []),
         ("(key = {ann_key} || key != {ann_key})", ["ann's", "bo's", "nobody's"]),
+        ("NOT (key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("!(key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
         ('summary ~ "key = NOPE-1"', []),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):

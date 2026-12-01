@@ -1205,9 +1205,10 @@ async def jira_search(request: Request):
     assignee_match = _assignee_from_jql(jql, caller)
     key_match = _key_from_jql(jql)
     if assignee_match is not None or key_match is not None:
-        # An `assignee` or a `key` clause narrows the rows the project and the text term leave, so
-        # it is read over the whole match set and the page cut from what it keeps: a count taken
-        # before it would make `nextPageToken` promise rows the clause then drops.
+        # A clause `_assignee_from_jql` or `_key_from_jql` reads narrows the rows the project and
+        # the text term leave, so it is read over the whole match set and the page cut from what it
+        # keeps: a count taken before it would make `nextPageToken` promise rows the clause then
+        # drops.
         if term:
             matched = store.search_documents(
                 conn, term, "jira", ids, limit=100_000, offset=0, container=container
@@ -2231,7 +2232,7 @@ def _key_from_jql(jql: str):
     tests = []
     for i in range(len(tokens)):
         text = word(i)
-        if text == "or" or raw(i) in ("||", "|", "!") and not tokens[i][2]:
+        if text == "or" or raw(i) in ("||", "|", "!"):
             return None
         if text == "not" and opens_clause(i):
             return None

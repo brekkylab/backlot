@@ -1012,7 +1012,7 @@ Each method answers on `GET` and `POST` alike, as the real Web API does.
 
 | Method | Notes |
 |---|---|
-| `conversations.list` | `types` defaults to `public_channel` as the real API does — pass `public_channel,private_channel` to crawl both. This corpus has no DMs, so `im`/`mpim` select nothing, and an unknown value is `invalid_types` |
+| `conversations.list` | `types` left out defaults to `public_channel` as the real API does, and a `types` of commas and ASCII white space alone lists no channels — pass `public_channel,private_channel` to crawl both. This corpus has no DMs, so `im`/`mpim` select nothing, and an unknown value is `invalid_types` |
 | `conversations.info` | |
 | `conversations.history` | `oldest`, `latest`, `inclusive` |
 | `conversations.replies` | `oldest`, `latest`, `inclusive`, paginated |

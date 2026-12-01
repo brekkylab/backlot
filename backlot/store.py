@@ -1717,6 +1717,50 @@ def _scope(
 DRIVE_MODIFIED = "COALESCE(updated_ts, created_ts + 3600)"
 
 
+def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str:
+    """A total order over the fields supported by Jira issue search."""
+    prefix = f"{alias}." if alias else ""
+    key = f"{prefix}key"
+    separator = f"instr({key}, '-')"
+    created = f"{prefix}created_ts"
+    # Jira Cloud's issue search put To Do first for status ASC and In Progress first for status
+    # DESC or without a direction (2026-11-28 and 2026-12-01). The corpus has no site status
+    # order, so any other name takes the rank after In Progress and sorts by its lowercased name.
+    status = f"lower({prefix}status)"
+    columns = {
+        "created": (created,),
+        "updated": (f"COALESCE({prefix}updated_ts, {created} + 3600)",),
+        "key": (
+            f"substr({key}, 1, {separator} - 1)",
+            f"CAST(substr({key}, {separator} + 1) AS INTEGER)",
+        ),
+        "status": (
+            f"CASE {status} WHEN 'to do' THEN 0 WHEN 'in progress' THEN 1 ELSE 2 END",
+            status,
+        ),
+    }
+    # These aliases sorted as their mapped fields in Jira Cloud issue search on 2026-12-01.
+    # On that site, issue IDs rose with the issue keys.
+    aliases = {
+        "createddate": "created",
+        "updateddate": "updated",
+        "issuekey": "key",
+        "issue": "key",
+        "id": "key",
+        "workitemkey": "key",
+        "workitem": "key",
+    }
+    terms = []
+    for field, direction in fields:
+        field = aliases.get(field, field)
+        if field in columns:
+            asc = direction == "asc" or (direction is None and field == "key")
+            terms.extend(f"{column} {'ASC' if asc else 'DESC'}" for column in columns[field])
+    # Jira Cloud GET /rest/api/3/search/jql used created DESC without a recognized sort field
+    # (2026-11-28). On 2026-12-01, issues tied on status kept that order under both directions.
+    return ", ".join([*terms, f"{created} DESC", key])
+
+
 def list_documents(
     conn,
     source_type,
@@ -1731,6 +1775,7 @@ def list_documents(
     subtype=None,
     trash=True,
     newest_first=False,
+    jira_order=None,
 ) -> list[sqlite3.Row]:
     # state: only valid for source_type="github" — it's the only items table with a `state`
     # column; passing it for any other source_type raises sqlite3.OperationalError. Likewise trash
@@ -1752,7 +1797,10 @@ def list_documents(
         sql += " AND COALESCE(subtype, 'page') = ?"
         params.append(subtype)
     clause, cparams = _acl_clause(source_type, visible_ids=visible_ids)
-    order = f"{DRIVE_MODIFIED} DESC, id" if newest_first else _order_by(source_type)
+    if jira_order is not None:
+        order = _jira_order_by(jira_order)
+    else:
+        order = f"{DRIVE_MODIFIED} DESC, id" if newest_first else _order_by(source_type)
     sql += clause + f" ORDER BY {order} LIMIT ? OFFSET ?"
     params += cparams + [limit, offset]
     return conn.execute(sql, params).fetchall()
@@ -3804,6 +3852,7 @@ def search_documents(
     container=None,
     phrase=False,
     order_by=None,
+    jira_order=None,
 ) -> list:
     """Keyword search over title + content within one source (FTS5-ranked; LIKE fallback), optionally
     scoped to one grouping unit. ``phrase=True`` matches the tokens adjacently and ranks a literal
@@ -3827,7 +3876,9 @@ def search_documents(
         on = _fts_join(source_type, "t")
         # A recency order wins outright: sort=timestamp asks for the doc's own clock, and the
         # literal-substring tier _fts_relevance_order applies would reorder by relevance under it.
-        if order_by in ("recency", "recency_asc"):
+        if jira_order is not None:
+            order_sql, order_p = _jira_order_by(jira_order, "t"), []
+        elif order_by in ("recency", "recency_asc"):
             # Slack sort=timestamp: order matches by the message's own ts, not relevance. NULL
             # created_ts (a synthesized ts) sorts last on desc / first on asc — an acceptable edge.
             direction = "ASC" if order_by == "recency_asc" else "DESC"
@@ -3888,11 +3939,15 @@ def search_documents(
     sql = f"SELECT * FROM {src} WHERE ({ttl} LIKE ? OR content LIKE ?){cont_sql.format(a=tbl)}"
     params: list = [like, like, *cont_p]
     clause, cparams = _acl_clause(source_type, visible_ids=visible_ids)
-    sql += (
-        clause + f" ORDER BY (CASE WHEN {ttl} LIKE ? THEN 0 ELSE 1 END), "
-        f"{_order_by(source_type)} LIMIT ? OFFSET ?"
-    )
-    params += cparams + [like, limit, offset]
+    if jira_order is not None:
+        sql += clause + f" ORDER BY {_jira_order_by(jira_order)} LIMIT ? OFFSET ?"
+        params += cparams + [limit, offset]
+    else:
+        sql += (
+            clause + f" ORDER BY (CASE WHEN {ttl} LIKE ? THEN 0 ELSE 1 END), "
+            f"{_order_by(source_type)} LIMIT ? OFFSET ?"
+        )
+        params += cparams + [like, limit, offset]
     return conn.execute(sql, params).fetchall()
 
 

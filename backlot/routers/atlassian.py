@@ -2489,12 +2489,13 @@ def _key_from_jql(jql: str):
     key no issue has, in the project or in a project the site does not have, kept none. On the same
     site on 2026-12-01, `!=` and `in` kept under `issuekey` and `id` what they keep under `key`, `k`
     inside `in` or `!=` and a quoted K or N what the value unquoted keeps, and K with a zero before
-    its number, or `0N`, none.
+    its number, or `0N`, none; `key not in (K)` and `id not in (N)` kept the five others, and
+    `issuekey not in (K, L)` the four others.
 
     So a key value is compared upper-cased, as stored keys are, and an id value as spelled. Read
-    beyond those: each clause narrows the answer, as `AND` does. Left unread: `not in`, the range
-    operators, `is`, a function call, and a value that is not a key under `key` or `issuekey` or not
-    a number under `id` (`EMPTY` and `null` among them)."""
+    beyond those: each clause narrows the answer, as `AND` does. Left unread: the range operators,
+    `is`, a function call, and a value that is not a key under `key` or `issuekey` or not a number
+    under `id` (`EMPTY` and `null` among them)."""
     clauses = _jql_value_clauses(jql, _JQL_KEY_VALUE)
     if clauses is None:
         return None
@@ -2515,9 +2516,10 @@ def _key_from_jql(jql: str):
 
 
 def _jql_value_clauses(jql: str, fields):
-    """The `=`, `!=` and `in` clauses ``jql`` puts on a field named in ``fields``, each as the
-    field, its values and whether it is negated, or ``None`` when ``jql`` joins its clauses with
-    `OR` or negates one with `NOT`. A value is its text, unquoted. A clause whose value is a function
+    """The `=`, `!=`, `in`, `not in`, `is` and `is not` clauses ``jql`` puts on a field named in
+    ``fields``, each as the field, its values and whether it is negated, or ``None`` when ``jql``
+    joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted. An `is`
+    clause is kept only when its value is `EMPTY` or `null`, and a clause whose value is a function
     call is left out."""
     parser = _JqlParser(jql)
     parser.parse()
@@ -2549,8 +2551,16 @@ def _jql_value_clauses(jql: str, fields):
                 continue
             values = [_jql_text(tokens[i + 2][0])]
             negate = raw(i + 1) == "!="
-        elif word(i + 1) == "in" and raw(i + 2) == "(":
-            values, j = [], i + 3
+        elif word(i + 1) == "is" and word(i + 2) in ("empty", "null"):
+            values, negate = [word(i + 2)], False
+        elif (word(i + 1), word(i + 2)) == ("is", "not") and word(i + 3) in ("empty", "null"):
+            values, negate = [word(i + 3)], True
+        else:
+            negate = word(i + 1) == "not"
+            j = i + 2 if negate else i + 1
+            if word(j) != "in" or raw(j + 1) != "(":
+                continue
+            values, j = [], j + 2
             while raw(j) not in (")", None):
                 if raw(j) == "(":  # a function call among the values
                     values = None
@@ -2558,24 +2568,22 @@ def _jql_value_clauses(jql: str, fields):
                 if tokens[j][2]:
                     values.append(_jql_text(tokens[j][0]))
                 j += 1
-            negate = False
-        else:
-            continue
         if values:
             clauses.append((text, values, negate))
     return clauses
 
 
-#: The name each field's clause is compared with: the one the issue serves under that field.
+#: The status or the issue type each field's clause is compared with: the one the issue serves.
 _JQL_NAME_FIELD = {
-    "status": lambda row: row["status"] or "",
-    "issuetype": lambda row: row["issuetype"] or "Task",
+    "status": lambda row: _jira_status(row["status"]),
+    "issuetype": lambda row: _issuetype(row["issuetype"], row["key"]),
+    "type": lambda row: _issuetype(row["issuetype"], row["key"]),
 }
 
 
 def _name_from_jql(jql: str):
-    """A test of a row for the `status` and `issuetype` clauses in ``jql``, or ``None`` when it
-    carries none, joins its clauses with `OR` or negates one with `NOT`.
+    """A test of a row for the `status`, `issuetype` and `type` clauses in ``jql``, or ``None``
+    when it carries none, joins its clauses with `OR` or negates one with `NOT`.
 
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, four `To Do` and
     two `In Progress`: `status = "To Do"` and `status = "to do"` kept the four `To Do` issues,
@@ -2583,24 +2591,32 @@ def _name_from_jql(jql: str):
     `status != "To Do"` the two `In Progress`; `status = Done` and `status = "No Such Status"` kept
     none. `issuetype = Task` kept four of the six and `issuetype = Nope` none.
 
-    So a value is compared with the name the issue serves, ignoring case, and each clause narrows
-    the answer, as `AND` does. Not measured, and read as under `status`: `!=`, `in` and a value in
-    another case under `issuetype`; nor was a numeric value, which is compared as a name. Left
-    unread: `not in`, `is`, `was`, `changed`, a function call, and `EMPTY` or
-    `null` as a value."""
+    On the same site on 2026-12-01, `type` kept what `issuetype` keeps under `=`, `!=`, `in` and
+    `not in`, and `not in` the issues whose status or type it does not name. An id kept what the
+    name of its status or type keeps, as `status = 10000`, `status = "10001"`, `issuetype = 10003`
+    and `type = 10004` did, and `99999` kept none. Under `status`, `= EMPTY`, `= null`,
+    `in (EMPTY)`, `is EMPTY` and `= "EMPTY"` kept none, as `issuetype = null` and
+    `issuetype is EMPTY` did, and `!= EMPTY`, `!= null`, `not in (EMPTY)` and `is not EMPTY` all
+    six. `"TO DO"` kept the `To Do` issues and `Tas` with a Kelvin sign (U+212A) after it the four
+    tasks, where `" To Do"`, `"To  Do"`, `"To Do "`, `"İn Progress"` (U+0130), `"ın progress"`
+    (U+0131) and `"In Progreſs"` (U+017F) kept none.
+
+    So a value is compared with the name the issue serves, both in lower case, or with its id, and
+    each clause narrows the answer, as `AND` does. `EMPTY` and `null` name no issue, as every issue
+    has a status and a type. Left unread: `was`, `changed`, a function call, and `is` with another
+    value."""
     clauses = _jql_value_clauses(jql, _JQL_NAME_FIELD)
-    if clauses is None:
+    if not clauses:
         return None
     tests = [
-        (_JQL_NAME_FIELD[field], {value.lower() for value in values}, negate)
+        (_JQL_NAME_FIELD[field], {value.lower() for value in values} - {"empty", "null"}, negate)
         for field, values, negate in clauses
-        if not any(value.lower() in ("empty", "null") for value in values)
     ]
-    if not tests:
-        return None
-    return lambda row: all(
-        (served(row).lower() in values) != negate for served, values, negate in tests
-    )
+
+    def named(served: dict, values: set[str]) -> bool:
+        return served["name"].lower() in values or served["id"] in values
+
+    return lambda row: all(named(served(row), values) != negate for served, values, negate in tests)
 
 
 # Jira Cloud has exactly three status categories; a status name maps to one of them.
@@ -2627,6 +2643,14 @@ def _status_category(status: str) -> dict:
         (status or "").strip().lower(), (2, "new", "blue-gray", "To Do")
     )
     return {"id": cid, "key": key, "colorName": color, "name": name}
+
+
+def _jira_status(status: str) -> dict:
+    return {
+        "id": str(synth.github_user_id("status:" + status)),
+        "name": status,
+        "statusCategory": _status_category(status),
+    }
 
 
 def _jira_actor(email: str, site: str = "") -> dict:
@@ -2735,11 +2759,7 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
             "self": f"{site}/rest/api/3/project/{pkey}",
             "avatarUrls": synth.avatar_urls("proj:" + pkey),
         },
-        "status": {
-            "id": str(synth.github_user_id("status:" + status)),
-            "name": status,
-            "statusCategory": _status_category(status),
-        },
+        "status": _jira_status(status),
         "priority": {
             "id": str(synth.github_user_id("prio:" + (row["priority"] or "Medium"))),
             "name": row["priority"] or "Medium",

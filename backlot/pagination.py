@@ -21,18 +21,15 @@ from pydantic import BeforeValidator
 def _bind_digest(bind: str) -> str:
     """The short digest a query-bound cursor carries: the first 16 hex characters of the
     query's SHA-256, enough that two queries do not collide by accident and short enough
-    that the token stays one opaque string."""
-    return hashlib.sha256(bind.encode()).hexdigest()[:16]
+    that the token stays one opaque string. A lone surrogate, which a JSON string can spell
+    as an escape, is encoded rather than refused."""
+    return hashlib.sha256(bind.encode("utf-8", "surrogatepass")).hexdigest()[:16]
 
 
 def encode_cursor(offset: int, *, bind: str | None = None) -> str:
-    """The offset as an opaque token, bound to ``bind`` when one is given: a token minted
-    for one query is refused for another (see :func:`decode_cursor_or_none`). With no
-    binding the token is exactly the ``o:<offset>`` string it always was, so the other
-    vendors' cursors do not change shape."""
-    if bind is None:
-        return base64.urlsafe_b64encode(f"o:{offset}".encode()).decode()
-    return base64.urlsafe_b64encode(f"o:{offset}:{_bind_digest(bind)}".encode()).decode()
+    """The offset as an opaque token, carrying the digest of ``bind`` when one is given."""
+    raw = f"o:{offset}" if bind is None else f"o:{offset}:{_bind_digest(bind)}"
+    return base64.urlsafe_b64encode(raw.encode()).decode()
 
 
 def decode_cursor(token: str | None) -> int:
@@ -48,11 +45,8 @@ def decode_cursor_or_none(token: str | None, *, bind: str | None = None) -> int 
     ``invalid_cursor``; silently restarting at page 0 makes a client with a corrupted cursor loop
     on the first page instead of failing.
 
-    With ``bind`` given, the token must also carry that query's digest: a token minted for
-    one query is ``None`` for another, even one that differs only in whitespace or in an
-    added `ORDER BY`. Jira's `search/jql` binds its tokens to the JQL that minted them
-    (measured on Jira Cloud 2026-11-28, see ``routers.atlassian.jira_search``); the other
-    vendors' tokens carry no binding and decode exactly as before."""
+    With ``bind``, ``None`` too for a token :func:`encode_cursor` minted with another ``bind`` or
+    with none; without ``bind``, ``None`` for a token minted with one."""
     if not token:
         return 0
     try:
@@ -61,25 +55,11 @@ def decode_cursor_or_none(token: str | None, *, bind: str | None = None) -> int 
         return None
     if not raw.startswith("o:"):
         return None
-    parts = raw[2:].split(":")
-    if bind is None:
-        # A bound token is still a cursor: its offset answers without a binding, and a
-        # second part that is not a digest (16 hex characters) is not a bound token at
-        # all, so `o:3:xyz` stays undecodable as before.
-        if len(parts) == 1:
-            offset = parts[0]
-        elif (
-            len(parts) == 2
-            and len(parts[1]) == 16
-            and all(c in "0123456789abcdef" for c in parts[1])
-        ):
-            offset = parts[0]
-        else:
+    offset = raw[2:]
+    if bind is not None:
+        offset, colon, digest = offset.rpartition(":")
+        if not colon or digest != _bind_digest(bind):
             return None
-    else:
-        if len(parts) != 2 or parts[1] != _bind_digest(bind):
-            return None
-        offset = parts[0]
     try:
         return max(0, int(offset))
     except ValueError:

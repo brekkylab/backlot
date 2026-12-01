@@ -2627,31 +2627,13 @@ def max_results_out_of_range() -> AtlassianError:
 
 
 def bad_page_token() -> AtlassianError:
-    """Jira's 400 for a ``nextPageToken`` it cannot decode, measured 2026-09-16 on both methods —
-    the query string's token and the body's are refused alike.
+    """Jira's 400 for a ``nextPageToken`` it will not read: one it cannot decode, measured
+    2026-09-16 on both methods (the query string's token and the body's are refused alike), and
+    one minted by another `jql` (see ``routers.atlassian.jira_search``).
 
-    The sentence is Backlot's own, not a transcription: real localises this one to the account's
-    language, as it does the ``orderBy`` refusal (see ``routers.atlassian._jira_order_desc``,
-    measured against the same account). The envelope is reproduced, the wording is not.
-    """
-    return AtlassianError(
-        400,
-        {
-            "errorMessages": ["The provided nextPageToken is invalid or has expired."],
-            "errors": {},
-        },
-    )
-
-
-def page_token_for_another_query() -> AtlassianError:
-    """Jira's 400 for a ``nextPageToken`` minted by one JQL and presented with another,
-    measured 2026-11-28 on Jira Cloud on both methods: the same JQL with another
-    `maxResults` or by POST is served at the token's offset, while another JQL, one with
-    `ORDER BY` added or its spaces doubled, and a POST with another JQL are each this 400.
-
-    The sentence is real's own, transcribed from the measured `errorMessages`: it differs
-    from :func:`bad_page_token`'s, which is the refusal for a token real cannot decode at
-    all. The two refusals are distinct on real, so they stay distinct here.
+    Real localises the sentence to the account's language (2026-09-16), as it does the
+    ``orderBy`` refusal (see ``routers.atlassian._jira_order_desc``); this is the English one,
+    which Jira Cloud gave for `BOGUS` on both methods on 2026-12-01.
     """
     return AtlassianError(
         400,

@@ -7475,7 +7475,7 @@ def test_jira_search_max_results_range_loses_to_a_bad_page_token_on_get(client, 
         params={"jql": "project = payments", "maxResults": -1, "nextPageToken": "not-a-token"},
     )
     assert r.status_code == 400, r.text
-    assert r.json()["errorMessages"] == ["The provided nextPageToken is invalid or has expired."]
+    assert r.json()["errorMessages"] == ["The provided next page token is invalid or expired."]
 
 
 def test_jira_search_max_results_range_wins_over_the_unbounded_jql_refusal_on_get(client, admin_h):
@@ -8039,7 +8039,7 @@ def test_jira_search_refuses_a_page_token_it_cannot_decode(client, admin_h, meth
         r = _search_post(client, admin_h, jql=jql, nextPageToken="BOGUS")
     assert r.status_code == 400, r.text
     assert r.json()["errors"] == {}
-    assert "nextPageToken" in r.json()["errorMessages"][0]
+    assert r.json()["errorMessages"] == ["The provided next page token is invalid or expired."]
 
 
 def test_jira_search_still_pages_on_a_token_it_issued(client, admin_h):
@@ -8060,6 +8060,8 @@ def test_jira_search_still_pages_on_a_token_it_issued(client, admin_h):
 # Method, JQL, whether real refuses a token minted by `project = payments` for it.
 # The served rows carry another `maxResults` than the minting request, and one of them
 # arrives by POST: the binding is on the JQL alone, not on the page size or the method.
+# Without a token the last four JQLs draw another answer: a refusal, or no issues for the
+# project no one has.
 _PAGE_TOKEN_ROWS = [
     ("get", "project is not EMPTY", True),
     ("get", "project = payments ORDER BY created ASC", True),
@@ -8067,10 +8069,14 @@ _PAGE_TOKEN_ROWS = [
     ("post", "project is not EMPTY", True),
     ("get", "project = payments", False),
     ("post", "project = payments", False),
+    ("get", "", True),
+    ("get", "ORDER BY created", True),
+    ("get", "project = = payments", True),
+    ("get", "project = ZZZNOPE999", True),
 ]
 
 
-def _jql_page_token(client, admin_h, first, method, jql, refused):
+def _jql_page_token(client, admin_h, first, keys, method, jql, refused):
     token = first["nextPageToken"]
     if method == "get":
         r = client.get(
@@ -8088,20 +8094,17 @@ def _jql_page_token(client, admin_h, first, method, jql, refused):
         }
     else:
         assert r.status_code == 200, r.text
-        assert r.json()["issues"][0]["key"] != first["issues"][0]["key"]
+        assert [i["key"] for i in r.json()["issues"]] == keys[1:]
 
 
 def test_jira_search_binds_a_page_token_to_the_jql_that_minted_it(client, admin_h):
-    """A page token minted by one JQL is refused for another, on either method: another
-    JQL, one with `ORDER BY` added or its spaces doubled, and a POST with another JQL are
-    each the 400 `The provided next page token is invalid or expired.`, while the same
-    JQL with another `maxResults` or by POST is the page at the token's offset. The
-    measurement behind the refusal is recorded where it lives, in
-    `errors.atlassian.page_token_for_another_query`."""
-    first = client.get(
-        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1", headers=admin_h
-    ).json()
-    assert _failures(_jql_page_token, _PAGE_TOKEN_ROWS, client, admin_h, first) == {}
+    """A token from the first page of `project = payments` is served with that `jql` alone, at
+    the issues after the first; what real was measured to answer is at `jira_search`."""
+    url = "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments"
+    first = client.get(f"{url}&maxResults=1", headers=admin_h).json()
+    keys = [i["key"] for i in client.get(f"{url}&maxResults=4", headers=admin_h).json()["issues"]]
+    assert len(keys) == 3
+    assert _failures(_jql_page_token, _PAGE_TOKEN_ROWS, client, admin_h, first, keys) == {}
 
 
 # --- a wrong method: two products, two shapes (#233) ---------------------------------------

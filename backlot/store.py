@@ -1723,8 +1723,9 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
     key = f"{prefix}key"
     separator = f"instr({key}, '-')"
     created = f"{prefix}created_ts"
-    # The Jira Cloud measurement below put To Do before In Progress.
-    # An imported corpus has status names but no vendor-wide status ordering configuration.
+    # Jira Cloud's issue search put To Do first for status ASC and In Progress first for status
+    # DESC or without a direction. The corpus has no site status-order setting; the order of
+    # other names is unmeasured, so use a separate rank and the lowercased name for them.
     status = f"lower({prefix}status)"
     columns = {
         "created": (created,),
@@ -1738,7 +1739,8 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
             status,
         ),
     }
-    # Aliases from Jira's JQL field reference, including its legacy issue terminology.
+    # These aliases sorted as their mapped fields in Jira Cloud issue search on 2026-12-01.
+    # On that site, issue IDs rose with the issue keys.
     aliases = {
         "createddate": "created",
         "updateddate": "updated",
@@ -1752,11 +1754,11 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
     for field, direction in fields:
         field = aliases.get(field, field)
         if field in columns:
-            asc = direction == "asc" or (direction is None and field in ("key", "status"))
+            asc = direction == "asc" or (direction is None and field == "key")
             terms.extend(f"{column} {'ASC' if asc else 'DESC'}" for column in columns[field])
-    # Jira Cloud GET /rest/api/3/search/jql on 2026-11-28 used created DESC for
-    # a bounded query without ORDER BY and for a query with an unknown sort field.
-    return ", ".join([*(terms or [f"{created} DESC"]), key])
+    # Jira Cloud GET /rest/api/3/search/jql used created DESC without a recognized sort field
+    # (2026-11-28). On 2026-12-01, issues tied on status kept that order under both directions.
+    return ", ".join([*terms, f"{created} DESC", key])
 
 
 def list_documents(

@@ -1293,7 +1293,9 @@ def test_jira_search_filtered_by_project(client, admin_h):
 
 
 def test_jira_search_orders_the_match_set_before_paging(tmp_path):
-    """The Jira Cloud measurement in store._jira_order_by governs each page."""
+    """Each row appends a clause to 'project = PAY' and lists the keys in page order.
+    See store._jira_order_by for the measurements of statuses, aliases, and tie order.
+    """
     corpus = [
         {
             "source_type": "jira",
@@ -1308,9 +1310,9 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
             "updated": f"2026-03-{updated:02}T00:00:00Z",
         }
         for number, status, created, updated in (
-            (1, "In Progress", 2, 3),
+            (1, "To Do", 2, 3),
             (2, "To Do", 3, 1),
-            (10, "To Do", 1, 2),
+            (10, "In Progress", 1, 2),
         )
     ]
     rows = [
@@ -1324,7 +1326,10 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
         (" ORDER BY workItemKey DESC", [10, 2, 1]),
         (" ORDER BY createdDate ASC", [10, 1, 2]),
         (" ORDER BY updatedDate ASC", [2, 10, 1]),
-        (" ORDER BY status ASC, key DESC", [10, 2, 1]),
+        (" ORDER BY status ASC, key DESC", [2, 1, 10]),
+        (" ORDER BY status ASC", [2, 1, 10]),
+        (" ORDER BY status DESC", [10, 2, 1]),
+        (" ORDER BY status", [10, 2, 1]),
         (" ORDER BY nosuch", [2, 1, 10]),
         (" AND summary ~ Payment ORDER BY key DESC", [10, 2, 1]),
         (" AND assignee is not EMPTY ORDER BY key ASC", [1, 2, 10]),
@@ -1337,19 +1342,23 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
         answers = {}
         for suffix, _ in rows:
             params = {"jql": f"project = PAY{suffix}", "maxResults": 1}
-            answers[suffix] = []
-            for _ in range(len(corpus)):
+            pages = []
+            for _ in corpus:
                 response = client.get(
                     "/atlassian/rest/api/3/search/jql", headers=headers, params=params
                 )
-                assert response.status_code == 200, response.text
                 page = response.json()
-                answers[suffix].extend(issue["key"] for issue in page["issues"])
-                if page["isLast"]:
+                pages.append(
+                    (response.status_code, [issue["key"] for issue in page.get("issues", [])])
+                )
+                if page.get("isLast") or "nextPageToken" not in page:
                     break
                 params["nextPageToken"] = page["nextPageToken"]
-            assert page["isLast"], page
-        assert answers == {suffix: [f"PAY-{number}" for number in want] for suffix, want in rows}
+            answers[suffix] = (pages, page.get("isLast"))
+    expected = {
+        suffix: ([(200, [f"PAY-{number}"]) for number in keys], True) for suffix, keys in rows
+    }
+    assert answers == expected
 
 
 def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):

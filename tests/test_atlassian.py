@@ -124,6 +124,35 @@ def test_jira_serves_its_field_metadata_to_an_anonymous_caller(client):
     assert client.get("/atlassian/rest/api/3/field", headers=FAILED_PAIR).status_code == 200
 
 
+@pytest.mark.parametrize("version", [2, 3])
+def test_jira_field_entries_carry_orderable_and_clause_names(client, admin_h, version):
+    """Each entry carries `orderable` and `clauseNames` as Jira Cloud's `field` did on 2026-11-28,
+    and `parent` is searchable with no schema while `subtasks` is named `Sub-tasks`."""
+    fields = client.get(f"/atlassian/rest/api/{version}/field", headers=admin_h).json()
+    by_id = {f["id"]: f for f in fields}
+    assert {i: (f["orderable"], f["clauseNames"]) for i, f in by_id.items()} == {
+        "summary": (True, ["summary"]),
+        "description": (True, ["description"]),
+        "status": (False, ["status"]),
+        "issuetype": (True, ["issuetype", "type", "worktype"]),
+        "priority": (True, ["priority"]),
+        "labels": (True, ["labels"]),
+        "assignee": (True, ["assignee"]),
+        "reporter": (True, ["reporter"]),
+        "created": (False, ["created", "createdDate"]),
+        "updated": (False, ["updated", "updatedDate"]),
+        "project": (False, ["project", "spaceJira"]),
+        "comment": (True, ["comment"]),
+        "issuelinks": (True, ["issueLink", "workItemLink"]),
+        "parent": (True, ["parent"]),
+        "subtasks": (False, ["subtasks"]),
+    }
+    assert [i for i, f in by_id.items() if not f["navigable"]] == ["comment"]
+    assert [i for i, f in by_id.items() if not f["searchable"]] == ["subtasks"]
+    assert by_id["parent"].get("schema") is None
+    assert by_id["subtasks"]["name"] == "Sub-tasks"
+
+
 @pytest.mark.parametrize("host", [None, "jira.example.test"])
 def test_jira_link_types_match_measured_metadata(client, admin_h, host):
     """The default four types and self links measured beside `jira_link_types`, members in real's

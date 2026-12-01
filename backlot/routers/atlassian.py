@@ -1491,19 +1491,41 @@ _JIRA_FIELDS = [
         "name": "Parent",
         "custom": False,
         "navigable": True,
-        "searchable": False,
-        "schema": {"type": "issuelink", "system": "parent"},
+        "searchable": True,
     },
     {
         "id": "subtasks",
         "key": "subtasks",
-        "name": "Sub-Tasks",
+        "name": "Sub-tasks",
         "custom": False,
         "navigable": True,
         "searchable": False,
         "schema": {"type": "array", "items": "issuelinks", "system": "subtasks"},
     },
 ]
+
+# `orderable` and `clauseNames` of each field above, as Jira Cloud's `/2/field` and `/3/field`
+# answered them on 2026-11-28; real's `parent` carried no schema.
+_JIRA_FIELD_JQL = {
+    "summary": (True, ["summary"]),
+    "description": (True, ["description"]),
+    "status": (False, ["status"]),
+    "issuetype": (True, ["issuetype", "type", "worktype"]),
+    "priority": (True, ["priority"]),
+    "labels": (True, ["labels"]),
+    "assignee": (True, ["assignee"]),
+    "reporter": (True, ["reporter"]),
+    "created": (False, ["created", "createdDate"]),
+    "updated": (False, ["updated", "updatedDate"]),
+    "project": (False, ["project", "spaceJira"]),
+    "comment": (True, ["comment"]),
+    "issuelinks": (True, ["issueLink", "workItemLink"]),
+    "parent": (True, ["parent"]),
+    "subtasks": (False, ["subtasks"]),
+}
+for _field in _JIRA_FIELDS:
+    _field["orderable"], _field["clauseNames"] = _JIRA_FIELD_JQL[_field["id"]]
+del _field
 
 
 @router.get(

@@ -16,6 +16,7 @@ import math
 import re
 import time
 import urllib.parse
+from collections.abc import Callable
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
@@ -1941,66 +1942,25 @@ def _parse_slack_query(raw: str) -> tuple[str, str | None, bool]:
     return text.strip(), container, phrase
 
 
-def _search_page(sent: int, pages: int) -> tuple[int, list[str]]:
-    """The page a search serves for `page` sent as ``sent`` over ``pages`` pages of hits, and the
-    `warnings` it answers with. Measured against slack.com/api on 2026-11-28 at the default `count`
-    of 20. On search.messages and search.all, 0 and below and 1 serve page 1 with no warning, a
-    page above 100 serves page 1 with `max_page_limit`, and any other page past the last serves
-    that page, empty, with `max_total_pages`, each warning in both `paging` and `pagination`. On
-    search.files, with one page of hits, `page=2` answered `paging.page` 2 with `max_total_pages`
-    and `page=101` answered `paging.page` 1 with `max_page_limit`, both read in `paging`."""
-    page = max(1, sent)
+def _search_block(total: int, count: int, sent: int, matches_on: Callable[[int], list]) -> dict:
+    """A `messages` or `files` block of ``total`` hits, ``count`` to a page, on the page `page` sent
+    as ``sent`` serves: ``matches_on(offset)`` returns that page's matches. Measured against
+    slack.com/api on 2026-11-28 on search.messages, search.files and search.all, at `count` 0, 1,
+    20 and 100: `count=0` answers no pages, 0 and -1 serve page 1, a page above 100 serves page 1
+    with `max_page_limit` however many pages there are, a page past the last of one or more pages
+    serves that page, empty, with `max_total_pages`, and a page past no pages serves that page with
+    no warning. Each warning is in both `paging` and `pagination`, whose `first` and `last` count
+    from the page's first slot, so past the last page `first` is one above `last`. Each block of
+    search.all reads `page` against its own pages: over 37 message hits and 20 file hits,
+    `count=1&page=21` served page 21 of the messages and `max_total_pages` on the files."""
+    pages = (total + count - 1) // count if count else 0
+    page, warnings = max(1, sent), []
     if page > 100:
-        return 1, ["max_page_limit"]
-    if page > max(pages, 1):
-        return page, ["max_total_pages"]
-    return page, []
-
-
-def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
-    """Shared message-search core for search.messages and search.all. Returns (query, block) or
-    (error_dict, None). `empty_sort_dir_ok` is search.messages' half of the rule on `_SORT_DIRS`."""
-    conn = auth.conn(request)
-    caller, err = _caller_or_error(request)
-    if err is not None:
-        return err, None
-    if err := _missing_argument(request, "query"):
-        return err, None
-    counts, err = _numbers(request, ("count", 20), ("page", 1), sort_dir_ok=empty_sort_dir_ok)
-    if err is not None:
-        return err, None
-    query = _param(request, "query") or ""
-    if isinstance(query, Undecodable):
-        return _err("internal_error"), None
-    # Absent is `invalid_arguments` above, and blank is `no_query` (`_QUERY_BLANKS`).
-    if not query.strip(_QUERY_BLANKS):
-        return _err("no_query"), None
-    terms, container, phrase = _parse_slack_query(query)
-    ids = auth.visible_ids(request, caller)  # results are scoped to the caller's ACL
-    count = counts["count"]
-    total = store.count_search(conn, terms, "slack", ids, container=container, phrase=phrase)
-    pages = (total + count - 1) // count if count else 1
-    page, warnings = _search_page(counts["page"], pages)
+        page, warnings = 1, ["max_page_limit"]
+    elif 0 < pages < page:
+        warnings = ["max_total_pages"]
     offset = (page - 1) * count
-    # Honor Slack's sort: "score" (default) = relevance; "timestamp" = by message time. sort_dir
-    # defaults to desc (newest first). Previously Backlot always ranked by relevance regardless.
-    sort = (_param(request, "sort") or "score").lower()
-    sort_dir = _param(request, "sort_dir") or "desc"
-    order_by = None
-    if sort == "timestamp":
-        order_by = "recency_asc" if sort_dir == "asc" else "recency"
-    rows = store.search_documents(
-        conn,
-        terms,
-        "slack",
-        ids,
-        limit=count,
-        offset=offset,
-        container=container,
-        phrase=phrase,
-        order_by=order_by,
-    )
-    matches = [_search_match(conn, r) for r in rows]
+    matches = matches_on(offset)
     block = {
         "total": total,
         "pagination": {
@@ -2016,7 +1976,55 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
     }
     if warnings:
         block["pagination"]["warnings"] = block["paging"]["warnings"] = warnings
-    return query, block
+    return block
+
+
+def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
+    """Shared message-search core for search.messages and search.all. Returns (query, block,
+    counts) or (error_dict, None, None). `empty_sort_dir_ok` is search.messages' half of the rule on
+    `_SORT_DIRS`."""
+    conn = auth.conn(request)
+    caller, err = _caller_or_error(request)
+    if err is not None:
+        return err, None, None
+    if err := _missing_argument(request, "query"):
+        return err, None, None
+    counts, err = _numbers(request, ("count", 20), ("page", 1), sort_dir_ok=empty_sort_dir_ok)
+    if err is not None:
+        return err, None, None
+    query = _param(request, "query") or ""
+    if isinstance(query, Undecodable):
+        return _err("internal_error"), None, None
+    # Absent is `invalid_arguments` above, and blank is `no_query` (`_QUERY_BLANKS`).
+    if not query.strip(_QUERY_BLANKS):
+        return _err("no_query"), None, None
+    terms, container, phrase = _parse_slack_query(query)
+    ids = auth.visible_ids(request, caller)  # results are scoped to the caller's ACL
+    count = counts["count"]
+    total = store.count_search(conn, terms, "slack", ids, container=container, phrase=phrase)
+    # Honor Slack's sort: "score" (default) = relevance; "timestamp" = by message time. sort_dir
+    # defaults to desc (newest first). Previously Backlot always ranked by relevance regardless.
+    sort = (_param(request, "sort") or "score").lower()
+    sort_dir = _param(request, "sort_dir") or "desc"
+    order_by = None
+    if sort == "timestamp":
+        order_by = "recency_asc" if sort_dir == "asc" else "recency"
+
+    def matches_on(offset: int) -> list:
+        rows = store.search_documents(
+            conn,
+            terms,
+            "slack",
+            ids,
+            limit=count,
+            offset=offset,
+            container=container,
+            phrase=phrase,
+            order_by=order_by,
+        )
+        return [_search_match(conn, r) for r in rows]
+
+    return query, _search_block(total, count, counts["page"], matches_on), counts
 
 
 @router.api_route(
@@ -2026,7 +2034,7 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
     openapi_extra={"parameters": _P_SEARCH},
 )
 async def search_messages(request: Request):
-    query, block = _messages_block(request, empty_sort_dir_ok=True)
+    query, block, _ = _messages_block(request, empty_sort_dir_ok=True)
     if block is None:
         return query  # error dict
     return {"ok": True, "query": query, "messages": block}
@@ -2056,24 +2064,8 @@ async def search_files(request: Request):
         return _err("internal_error")
     if not query.strip(_QUERY_BLANKS):
         return _err("no_query")
-    count = counts["count"]
-    page, warnings = _search_page(counts["page"], 0)
-    empty = {
-        "total": 0,
-        "matches": [],
-        "pagination": {
-            "total_count": 0,
-            "page": 1,
-            "per_page": count,
-            "page_count": 0,
-            "first": 0,
-            "last": 0,
-        },
-        "paging": {"count": count, "total": 0, "page": page, "pages": 0},
-    }
-    if warnings:
-        empty["paging"]["warnings"] = warnings
-    return {"ok": True, "query": query, "files": empty}
+    files = _search_block(0, counts["count"], counts["page"], lambda offset: [])
+    return {"ok": True, "query": query, "files": files}
 
 
 @router.api_route(
@@ -2085,23 +2077,11 @@ async def search_files(request: Request):
 async def search_all(request: Request):
     """Slack's combined search (the slack-go SDK's Search()/SearchContext() hits this). Backlot
     has no file corpus, so ``files`` is always empty; ``messages`` matches search.messages."""
-    query, block = _messages_block(request, empty_sort_dir_ok=False)
+    query, block, counts = _messages_block(request, empty_sort_dir_ok=False)
     if block is None:
         return query  # error dict
-    empty = {
-        "total": 0,
-        "matches": [],
-        "pagination": {
-            "total_count": 0,
-            "page": 1,
-            "per_page": block["paging"]["count"],
-            "page_count": 0,
-            "first": 0,
-            "last": 0,
-        },
-        "paging": {"count": block["paging"]["count"], "total": 0, "page": 1, "pages": 0},
-    }
-    return {"ok": True, "query": query, "messages": block, "files": empty}
+    files = _search_block(0, counts["count"], counts["page"], lambda offset: [])
+    return {"ok": True, "query": query, "messages": block, "files": files}
 
 
 # --- writes ---------------------------------------------------------------------------------

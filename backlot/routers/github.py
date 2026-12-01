@@ -3743,9 +3743,11 @@ async def list_issues(
     state_filter = state if state != "all" else None
     # Measured on microsoft/vscode, api.github.com, 2026-12-01: an issue or pull stays
     # for its milestone number, for `*` with any milestone or for `none` without one.
-    # The number takes leading spaces, a plus sign, leading zeros and a trailing decimal
-    # point. Missing numbers, empty values and unknown spellings each give this route's
-    # 422 Validation Failed envelope. The last repeated value is read and echoed in links.
+    # The number takes leading spaces, a plus sign and leading zeros, and ignores a suffix:
+    # `8.5`, `8abc` and `8e0` each selected milestone 8, and `1.5` selected milestone 1.
+    # An empty value, a value with no leading number and a number the repository does not
+    # have each give the route's 422 Validation Failed envelope. Of repeated values the last
+    # is read and echoed in links.
     milestone_number = None
     if milestone is not None and milestone not in {"none", "*"}:
         try:

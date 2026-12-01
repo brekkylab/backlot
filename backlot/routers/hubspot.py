@@ -680,6 +680,24 @@ def _props(row) -> dict:
     return store.jcol(row, "properties", {}) or {}
 
 
+def _served_property(value):
+    """One CRM property as the object reads serve it. Measured against api.hubapi.com on 2026-11-28,
+    every property the listing, ``GET`` by id, search and batch/read served was a string or null: a
+    number its text (``"1.0"``, ``"1.5"``, ``"100"``, ``"-0.0"``), a bool or a booleancheckbox
+    enumeration ``"true"`` or ``"false"``, and a multi-select its options joined by ``;``. A list of
+    strings, numbers and booleans is a multi-select here, as :func:`_values_of` reads it. An object
+    and any other list are served as stored, since no property read was one.
+    """
+    # A bool is an int, and str(True) is "True". HubSpot serves "true".
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list) and all(isinstance(v, (str, int, float)) for v in value):
+        return ";".join(_served_property(v) for v in value)
+    return value
+
+
 def _crm_time(second: int | float) -> str:
     """HubSpot `createdAt` and `updatedAt` carry milliseconds (api.hubapi.com,
     `POST /crm/v3/objects/{objectType}/search` on nine object types, measured 2026-11-13)."""
@@ -694,6 +712,7 @@ def _record(row, keep: list[str] | None = None) -> dict:
     props = _props(row)
     if keep:
         props = {k: v for k, v in props.items() if k in keep}
+    props = {k: _served_property(v) for k, v in props.items()}
     out = {
         # The stored column (assigned at import, see backlot.importer.byo), not a re-hash of
         # HubSpot's id space is probed on a collision, so the row's own stored value

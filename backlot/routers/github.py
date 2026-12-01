@@ -3992,6 +3992,15 @@ async def list_pulls(
     repo: str,
     request: Request,
     state: str = _state_param(_PULL_STATE_DESCRIPTION),
+    head: str | None = Query(
+        None,
+        description="Filter pulls by head user or head organization and branch name in the format "
+        "of `user:ref-name` or `organization:ref-name`. For example: `github:new-script-format` or "
+        "`octocat:test-branch`.",
+    ),
+    base: str | None = Query(
+        None, description="Filter pulls by base branch name. Example: `gh-pages`."
+    ),
     sort: str = _enum_param("created", _PULL_SORT_DESCRIPTION, _PULL_ORDERING.sorts),
     direction: str = _enum_param(None, _PULL_DIRECTION_DESCRIPTION, _DIRECTIONS),
     page: PageParam = None,
@@ -4011,6 +4020,22 @@ async def list_pulls(
         for r in store.list_documents(conn, "github", repo, ids, limit=10_000, state=state_filter)
         if r["kind"] == "pull_request"
     ]
+    # Measured on psf/requests, 2026-11-28 and 2026-11-30: `base` matches the base branch as
+    # spelt, and an empty `base` matches none. `head` matches the owner before its last colon in
+    # upper case too (`PSF:main`) and the branch after it as spelt (`psf:MAIN` matches none); a
+    # `head` with no colon, or with nothing after its last one (`psf:`, `psf::`, `:`), filters
+    # nothing.
+    if base is not None:
+        default_branch = _default_branch(conn, repo)
+        prs = [r for r in prs if (r["base_ref"] or default_branch) == base]
+    head_owner, colon, head_ref = (head or "").rpartition(":")
+    if colon and head_ref:
+        prs = [
+            r
+            for r in prs
+            if (r["head_repo"] or f"{owner}/{repo}").split("/", 1)[0].lower() == head_owner.lower()
+            and (r["head_ref"] or _UNSTATED_HEAD_REF) == head_ref
+        ]
     sort, descending = _order(request, _PULL_ORDERING)
     prs = _ordered(prs, _issue_sort_keys(conn, repo, sort, ids), _PULL_ORDERING, sort, descending)
     page, per_page = _clamp(page, per_page)
@@ -4025,7 +4050,7 @@ async def list_pulls(
     return _paged(
         request,
         len(prs),
-        _echo(request, state=state, **_sent(request, "sort", "direction")),
+        _echo(request, state=state, **_sent(request, "base", "head", "sort", "direction")),
         body,
         page,
         per_page,

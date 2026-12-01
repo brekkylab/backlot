@@ -13535,6 +13535,13 @@ _CQL_PARSE_ROWS = [
             ),
             ("created > startOfMonth(-1M)", _CQL_NOT_PARSED),
             ("created > startOfMonth(-1)", _CQL_NOT_PARSED),
+            ("type = startOfDay(1)", "Invalid relative date : 1"),
+            ("type = now(1)", "Invalid relative date : 1"),
+            ("type = endOfMonth(1)", "Invalid relative date : 1"),
+            ("label = startOfMonth(1)", "Invalid relative date : 1"),
+            ("created > now(1)", "Invalid relative date : 1"),
+            ("type = now(1.5)", "Invalid relative date : 1.5"),
+            ("created > startOfDay(1.5)", "Invalid relative date : 1.5"),
             ('created > startOfMonth("1w", "2d")', _CQL_NOT_PARSED),
             (
                 'created > startOfMonth("now()")',

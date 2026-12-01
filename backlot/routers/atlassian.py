@@ -5228,9 +5228,10 @@ def _cql_function_call(tokens: list[tuple[str, str]], at: int):
 
 def _cql_function_arity(name: str, args: list[tuple[str, str]]) -> bool:
     """Whether a call of ``name`` with ``args`` has the wrong arguments: too many or too few for
-    what :data:`_CQL_FUNCTIONS` records, for `recentlyViewedContent` a quoted count that is no
-    integer, and for a date function an unquoted number. A `recentlyViewedContent` count that is a
-    word takes any argument count: real answered `recentlyViewedContent(x, 6)` as it answered
+    what :data:`_CQL_FUNCTIONS` records, and for `recentlyViewedContent` a quoted count that is no
+    integer. An unquoted number given to a date function is a relative date it cannot read, left to
+    :func:`_cql_function_cannot_run`: real answered `type = now(1)` `Invalid relative date : 1`
+    (Confluence Cloud, 2026-11-28). A `recentlyViewedContent` count that is a word takes any argument count: real answered `recentlyViewedContent(x, 6)` as it answered
     `recentlyViewedContent(x)`, the invalid size limit of :func:`_cql_function_cannot_run`
     (Confluence Cloud, 2026-10-31 and 2026-11-07), and `id in recentlyViewedContent(5, 6)` ran
     (2026-11-25 and 2026-11-26). A negative number among a call's arguments is
@@ -5247,8 +5248,6 @@ def _cql_function_arity(name: str, args: list[tuple[str, str]]) -> bool:
         if kind == "NUMBER":
             return False
         return kind != "QUOTED" or not re.fullmatch(r"[+-]?[0-9]+", _cql_unquote(kind, text))
-    if name in _CQL_DATE_FUNCTIONS and args:
-        return args[0][0] == "NUMBER"
     return False
 
 

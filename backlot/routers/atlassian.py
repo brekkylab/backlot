@@ -583,7 +583,37 @@ _JIRA_TYPE_KEY_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3
 )
 
 
-def _jira_project_kept(request: Request, name: str, key: str, category: int | None) -> bool:
+_JIRA_PROJECT_STATUSES = frozenset({"live", "archived"})
+_JIRA_PROJECT_ACTIONS = frozenset({"view", "browse", "edit"})
+
+
+def _jira_project_enum_param(
+    request: Request, name: str, allowed: frozenset[str], *, multi: bool
+) -> set[str]:
+    """Validate Jira `project/search` enum query params (`status`, `action`),
+    raising Jira's 400 ``application/problem+json`` conversion failure on unknown values.
+
+    Measured against Jira Cloud on 2026-11-28: `status=bogus`, `status=LIVE`, `action=bogus`, and
+    `action=BROWSE` all return 400 with ``Failed to convert '<name>' with value: '<val>'``;
+    `status=live`, `status=archived`, `status=live,archived`, and `action=browse` return 200.
+    """
+    values = request.query_params.getlist(name)
+    if not values or values == [""]:
+        return set()
+    parts = [p for v in values for p in (v.split(",") if multi else (v,)) if p != ""]
+    for part in parts:
+        if part not in allowed:
+            raise errors_atlassian.integer_conversion_failure(_echoed_path(request), name, values)
+    return set(parts)
+
+
+def _jira_project_kept(
+    request: Request,
+    name: str,
+    key: str,
+    category: int | None,
+    statuses: set[str] | None = None,
+) -> bool:
     """Whether ``project/search`` keeps this project under `query`, `keys`, `typeKey` and the
     ``category`` its `categoryId` converted to.
 
@@ -618,6 +648,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
     }
     if types - {""} and _JIRA_PROJECT_TYPE not in types:
         return False
+    if statuses and "live" not in statuses:
+        return False
     return category is None
 
 
@@ -631,6 +663,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
             qp("keys"),
             qp("typeKey"),
             qp("categoryId", "integer"),
+            qp("status"),
+            qp("action"),
         ]
     },
 )
@@ -641,6 +675,8 @@ async def jira_project_search(request: Request):
     limit = min(100, max(1, _int_param(request, "maxResults", 50)))
     # Converted after `startAt` and `maxResults` and before `orderBy` is read, as real converts it.
     category = _int_param(request, "categoryId", None, width=JAVA_LONG)
+    statuses = _jira_project_enum_param(request, "status", _JIRA_PROJECT_STATUSES, multi=True)
+    _jira_project_enum_param(request, "action", _JIRA_PROJECT_ACTIONS, multi=False)
     # Read for the refusal above. The sort itself is not served, so `orderBy` stays undeclared:
     # `qp` is for a parameter Backlot honours, and advertising this one would offer a client an
     # order the listing never applies. `backlot diff --source jira` keeps the gap.
@@ -653,7 +689,7 @@ async def jira_project_search(request: Request):
     values = []
     for r in _reachable_projects(conn, ids):
         key = _project_key(conn, r["name"])
-        if not _jira_project_kept(request, r["name"], key, category):
+        if not _jira_project_kept(request, r["name"], key, category, statuses):
             continue
         values.append(
             {

@@ -4582,10 +4582,6 @@
           "kind": "missing_param",
           "severity": "gap"
         },
-        "milestone": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "since": {
           "kind": "missing_param",
           "severity": "gap"

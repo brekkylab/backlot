@@ -559,6 +559,7 @@ def gh_labelled(tmp_path_factory):
             "author_email": "hana@acme.com" if visibility == "private" else "bob@acme.com",
             "state": "open",
             **({"path": "src/main.py"} if kind == "file" else {}),
+            **({"milestone": "v2"} if title in {"Bug", "Fix"} else {}),
         }
         for i, (title, labels, kind, visibility) in enumerate(rows)
     ]
@@ -703,6 +704,75 @@ def test_github_the_issue_listing_filters_before_it_pages(gh_labelled):
         query: ([200] * len(titles), sorted(titles), [sorted(params)] * (len(titles) - 1))
         for query, (titles, params) in _FILTERED_WALKS.items()
     }
+
+
+def test_github_the_issue_listing_filters_milestones_and_carries_them_into_pages(gh_labelled):
+    """Match the milestone numbers served by this corpus and the listing behavior measured
+    against the public vscode repository (see the route's measurement)."""
+    c, url, admin, _ = gh_labelled
+    unfiltered = c.get(url, headers=admin)
+    assert unfiltered.status_code == 200
+    milestone = next(
+        row["milestone"]["number"] for row in unfiltered.json() if row["title"] == "Bug"
+    )
+    matches_number = {
+        row["title"]
+        for row in unfiltered.json()
+        if row["milestone"] is not None and row["milestone"]["number"] == milestone
+    }
+    validation = {
+        "message": "Validation Failed",
+        "documentation_url": "https://docs.github.com/v3/issues/#list-issues",
+        "status": "422",
+    }
+    table = {
+        str(milestone): (200, matches_number),
+        f"%2B{milestone}": (200, matches_number),
+        f"00{milestone}": (200, matches_number),
+        "none": (200, {"Docs", "Private bug"}),
+        "%2A": (200, {"Bug", "Fix"}),
+        f"{milestone}&state=closed": (200, set()),
+        f"{milestone}&labels=nonexistent": (200, set()),
+        f"{milestone}&milestone=none": (200, {"Docs", "Private bug"}),
+        "999999999": (422, "999999999"),
+        "NONE": (422, "NONE"),
+        "": (422, ""),
+    }
+    actual, expected = {}, {}
+    for value, (status, answer) in table.items():
+        response = c.get(f"{url}?milestone={value}", headers=admin)
+        body = response.json()
+        actual[value] = (
+            response.status_code,
+            {row["title"] for row in body} if isinstance(body, list) else body,
+        )
+        expected[value] = (
+            (status, answer)
+            if status == 200
+            else (
+                status,
+                {
+                    **validation,
+                    "errors": [
+                        {
+                            "value": answer,
+                            "resource": "Issue",
+                            "field": "milestone",
+                            "code": "invalid",
+                        }
+                    ],
+                },
+            )
+        )
+    first = c.get(f"{url}?milestone=%2A&per_page=1", headers=admin)
+    next_url = _link_rels(first.headers.get("Link", "")).get("next", "")
+    second = c.get(next_url, headers=admin) if next_url else first
+    assert (
+        actual,
+        "milestone=%2A" in next_url,
+        second.status_code,
+        {row["title"] for row in first.json() + second.json()},
+    ) == (expected, True, 200, {"Bug", "Fix"})
 
 
 def test_github_state_is_reals_enum_refused_on_issues_and_absorbed_on_pulls(tmp_path):

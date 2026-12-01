@@ -3692,10 +3692,14 @@ def _invalid_issue_state(value: str) -> HTTPException:
     and `all` each answer a different, larger set (same day). So the pull listing applies `open`
     for a value it does not know, and this exception is the issue listing's alone.
     """
+    return _invalid_issue_filter("state", value)
+
+
+def _invalid_issue_filter(field: str, value: str) -> HTTPException:
     exc = HTTPException(status_code=422, detail="Validation Failed")
     exc.github_body = {
         "message": "Validation Failed",
-        "errors": [{"value": value, "resource": "Issue", "field": "state", "code": "invalid"}],
+        "errors": [{"value": value, "resource": "Issue", "field": field, "code": "invalid"}],
         "documentation_url": "https://docs.github.com/v3/issues/#list-issues",
         "status": "422",
     }
@@ -3714,6 +3718,9 @@ async def list_issues(
         None, description="A list of comma separated label names. Example: `bug,ui,@high`"
     ),
     creator: str = Query(None, description="The login that opened the issue"),
+    milestone: str | None = Query(
+        None, description="Filter by milestone number, any milestone (*) or no milestone (none)"
+    ),
     page: PageParam = None,
     per_page: PageParam = None,
 ):
@@ -3734,13 +3741,47 @@ async def list_issues(
     if state not in ISSUE_STATES:
         raise _invalid_issue_state(state)
     state_filter = state if state != "all" else None
+    # Measured on microsoft/vscode, api.github.com, 2026-12-01: an issue or pull stays
+    # for its milestone number, for `*` with any milestone or for `none` without one.
+    # The number takes leading spaces, a plus sign, leading zeros and a trailing decimal
+    # point. Missing numbers, empty values and unknown spellings each give this route's
+    # 422 Validation Failed envelope. The last repeated value is read and echoed in links.
+    milestone_number = None
+    if milestone is not None and milestone not in {"none", "*"}:
+        try:
+            milestone_number = _read_path_number(milestone)
+        except ValueError:
+            raise _invalid_issue_filter("milestone", milestone) from None
     # kind='file' docs (source code, not issues/PRs) never appear here — fetch generously and
     # filter+paginate in Python, mirroring list_pulls below.
     all_rows = [
         r
-        for r in store.list_documents(conn, "github", repo, ids, limit=10_000, state=state_filter)
+        for r in store.list_documents(
+            conn,
+            "github",
+            repo,
+            ids,
+            limit=10_000,
+            state=state_filter if milestone_number is None else None,
+        )
         if r["kind"] != "file"
     ]
+    if milestone_number is not None:
+        # The corpus represents milestones on rows. Validate against all visible issue and
+        # pull rows in the repository before applying the state or the other filters.
+        all_rows = [
+            r for r in all_rows if r["milestone"] and _milestone_number(r) == milestone_number
+        ]
+        if not all_rows:
+            raise _invalid_issue_filter("milestone", milestone)
+        if state_filter is not None:
+            all_rows = [
+                r
+                for r in all_rows
+                if (r["state"] if r["state"] is not None else "open") == state_filter
+            ]
+    elif milestone in {"none", "*"}:
+        all_rows = [r for r in all_rows if bool(r["milestone"]) == (milestone == "*")]
     # Measured on psf/requests, api.github.com, 2026-10-12 and 2026-10-13: an issue is served when
     # its labels include every name the value lists, comma-separated and compared without case, and
     # the last repeated parameter is the one read and the one a page link carries. A space is part
@@ -3795,7 +3836,11 @@ async def list_issues(
     return _paged_by_cursor(
         request,
         len(all_rows),
-        _echo(request, state=state, **_sent(request, "sort", "direction", "labels", "creator")),
+        _echo(
+            request,
+            state=state,
+            **_sent(request, "sort", "direction", "labels", "creator", "milestone"),
+        ),
         body,
         link_page,
         per_page,
@@ -5463,11 +5508,15 @@ def _resolve(conn, repo: str, number: int, ids):
     return row if row is not None and row["kind"] != "file" else None
 
 
+def _milestone_number(row) -> int:
+    return synth.github_number(_seed(row) + ":ms") % 100
+
+
 def _milestone(row, owner, repo, api_base):
     title = row["milestone"]
     if not title:
         return None
-    num = synth.github_number(_seed(row) + ":ms") % 100
+    num = _milestone_number(row)
     return {
         "number": num,
         "title": title,

@@ -1228,8 +1228,9 @@ def test_jira_search_filtered_by_project(client, admin_h):
 def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
     what each clause was measured to keep is at `_assignee_from_jql` and `_key_from_jql`. In a row,
-    `{ann_key}`, `{ann_key_lower}`, `{bo_key}` and `{ann_id}` are the served keys and id of ann's
-    and bo's issues, and `{ann}` is ann's account id."""
+    `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's
+    issues, `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a
+    zero before its number, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1276,10 +1277,21 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
         ("issuekey = {ann_key}", ["ann's"]),
         ('key = "{ann_key}"', ["ann's"]),
         ("id = {ann_id}", ["ann's"]),
+        ('id = "{ann_id}"', ["ann's"]),
+        ("key = {ann_key_zero}", []),
+        ("id = 0{ann_id}", []),
         ("key in ({ann_key}, {bo_key})", ["ann's", "bo's"]),
+        ("key in ({ann_key_lower}, {bo_key})", ["ann's", "bo's"]),
+        ("id in ({ann_id}, {bo_id})", ["ann's", "bo's"]),
+        ("issuekey in ({ann_key}, {bo_key})", ["ann's", "bo's"]),
         ("key = PAY-99999", []),
         ("key = NOPE-1", []),
         ("key != {ann_key}", ["bo's", "nobody's"]),
+        ("key != {ann_key_lower}", ["bo's", "nobody's"]),
+        ("issuekey != {ann_key}", ["bo's", "nobody's"]),
+        ("id != {ann_id}", ["bo's", "nobody's"]),
+        ("key is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("key not in (NOPE-1)", ["ann's", "bo's", "nobody's"]),
         ("key in ({ann_key}, {bo_key}) AND key != {bo_key}", ["ann's"]),
         ("key = {bo_key} AND assignee = {ann}", []),
         ("(key = {ann_key} OR key != {ann_key})", ["ann's", "bo's", "nobody's"]),
@@ -1313,8 +1325,10 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
             "ann": ann,
             "ann_key": served["ann's"]["key"],
             "ann_key_lower": served["ann's"]["key"].lower(),
+            "ann_key_zero": served["ann's"]["key"].replace("-", "-0"),
             "ann_id": served["ann's"]["id"],
             "bo_key": served["bo's"]["key"],
+            "bo_id": served["bo's"]["id"],
         }
         answers = {
             clause: titles(

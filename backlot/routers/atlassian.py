@@ -2205,14 +2205,15 @@ def _key_from_jql(jql: str):
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues: `key = K`,
     `key = k` (the key in lower case) and `issuekey = K` kept the issue keyed K, `id = N` the issue
     whose id is N, and `key in (K, L)` the two issues named; `key != K` kept the five others, and a
-    key no issue has, in the project or in a project the site does not have, kept none.
+    key no issue has, in the project or in a project the site does not have, kept none. On the same
+    site on 2026-12-01, `!=` and `in` kept under `issuekey` and `id` what they keep under `key`, `k`
+    inside `in` or `!=` and a quoted K or N what the value unquoted keeps, and K with a zero before
+    its number, or `0N`, none.
 
-    Read beyond those, by the same rules: a key value is compared upper-cased, as stored keys are,
-    and an id value as spelled; `!=` and `in` take an `issuekey` or an `id` as they take a `key`;
-    a quoted value is read as the same value unquoted; each clause narrows the answer, as `AND`
-    does. Left unread: `not in`, the range operators, `is`, a function call, and a value that is
-    not a key under `key` or `issuekey` or not a number under `id` (`EMPTY` and `null` among them),
-    none of which was measured."""
+    So a key value is compared upper-cased, as stored keys are, and an id value as spelled. Read
+    beyond those: each clause narrows the answer, as `AND` does. Left unread: `not in`, the range
+    operators, `is`, a function call, and a value that is not a key under `key` or `issuekey` or not
+    a number under `id` (`EMPTY` and `null` among them)."""
     parser = _JqlParser(jql)
     parser.parse()
     tokens = parser.tokens

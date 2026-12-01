@@ -1159,8 +1159,14 @@ async def jira_search(request: Request):
         reconcile_count = len(request.query_params.getlist("reconcileIssues"))
     # An undecodable token is refused before the project clause is resolved (measured
     # 2026-09-16; see test_jira_search_refuses_a_page_token_it_cannot_decode).
-    offset = decode_cursor_or_none(None if token is None else str(token))
+    offset = decode_cursor_or_none(None if token is None else str(token), bind=jql)
     if offset is None:
+        # A token is bound to the `jql` that minted it, as spelt: real refused one for another
+        # `jql`, for the minting `jql` with `ORDER BY` added or its spaces doubled, and by POST with
+        # another `jql`, and served it for the minting `jql` with another `maxResults` and by POST
+        # (Jira Cloud, 2026-11-28). Real worded that refusal as the one `BOGUS` draws and gave it
+        # ahead of an out-of-range `maxResults`, an empty `jql`, one that is only an `ORDER BY`, a
+        # parse error and an unresolved project (2026-12-01).
         raise errors_atlassian.bad_page_token()
     if reconcile_count > 50:
         # Real counts every value it was sent, a blank one on GET and a null element on POST
@@ -1232,7 +1238,7 @@ async def jira_search(request: Request):
         total = store.count_documents(conn, "jira", container, ids)
         rows = store.list_documents(conn, "jira", container, ids, limit=limit, offset=offset)
     issues = [_jira_issue(conn, request, r, fields_only=True) for r in rows]
-    token = next_page_token(offset, len(rows), total)
+    token = next_page_token(offset, len(rows), total, bind=jql)
     return {
         "issues": issues,
         "isLast": token is None,

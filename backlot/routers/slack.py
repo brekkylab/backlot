@@ -2076,12 +2076,20 @@ async def search_files(request: Request):
 )
 async def search_all(request: Request):
     """Slack's combined search (the slack-go SDK's Search()/SearchContext() hits this). Backlot
-    has no file corpus, so ``files`` is always empty; ``messages`` matches search.messages."""
+    has no file corpus, so ``files`` is always empty; ``messages`` matches search.messages.
+
+    ``posts`` sits beside them. Measured against slack.com/api on 2026-11-28: search.all answers
+    the keys `files`, `messages`, `ok`, `posts` and `query`, with
+    `"posts": {"total": 0, "matches": []}` on `query=<word>&count=1`. On 2026-12-01 ``posts`` was
+    that same value at `count=0`, `count=-1`, `count=101`, `page=0`, `page=2`, `page=1000`,
+    `cursor=*`, `highlight=true` and `sort=timestamp`, and on the two queries whose ``messages``
+    and ``files`` had matches, 38 and 20 on one and 7 and 4 on the other."""
     query, block, counts = _messages_block(request, empty_sort_dir_ok=False)
     if block is None:
         return query  # error dict
     files = _search_block(0, counts["count"], counts["page"], lambda offset: [])
-    return {"ok": True, "query": query, "messages": block, "files": files}
+    posts = {"total": 0, "matches": []}
+    return {"ok": True, "query": query, "messages": block, "files": files, "posts": posts}
 
 
 # --- writes ---------------------------------------------------------------------------------

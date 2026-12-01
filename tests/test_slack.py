@@ -1591,12 +1591,16 @@ def test_slack_conversations_history_large_limits(tmp_path, monkeypatch):
     assert got == _HISTORY_LIMITS
 
 
-def test_slack_search_all_answers_both_blocks_and_search_files_only_its_own(client, admin_h):
-    # slack-go's Search()/SearchContext() hits search.all; it must return both messages + files.
+def test_slack_search_all_answers_its_three_blocks_and_search_files_only_its_own(client, admin_h):
+    # slack-go's Search()/SearchContext() hits search.all; it must return messages, files and posts.
     j = client.post("/slack/api/search.all", headers=admin_h, data={"query": "the"}).json()
     assert j["ok"] is True
     assert "messages" in j and "files" in j
     assert j["files"]["total"] == 0 and j["files"]["matches"] == []
+    # `posts` is a third member, and holds no paging: search.all answers these five keys and
+    # `"posts": {"total": 0, "matches": []}`, as the measurement on `search_all` records.
+    assert set(j) == {"ok", "query", "messages", "files", "posts"}
+    assert j["posts"] == {"total": 0, "matches": []}
     # search.files must not carry `messages`: a client reading it off a file search gets a
     # KeyError from the real API (see SlackFileSearch's docstring in backlot/routers/slack.py).
     f = client.post("/slack/api/search.files", headers=admin_h, data={"query": "the"}).json()

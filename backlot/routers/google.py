@@ -4881,11 +4881,22 @@ async def drive_files_list(request: Request):
             _DRIVE_FILE_UNSERVED,
             _DRIVE_FILE_SUBFIELDS,
         )
+    # Drive resolves every parent in a query, including one under `or` or `not`: measured on
+    # files.list on 2026-11-28, an unknown id is 404 `File not found: .`, with no id in the
+    # message, while an existing non-folder file is a readable parent with no children.
+    roots = _drive_roots(me)
+    for parent in {t.value for t in _drive_q_terms(query) if t.field == "parents"} - roots:
+        folder = _drive_folder_name_by_id(conn, parent)
+        if folder is not None:
+            exists = store.drive_folder_has_visible(conn, folder, ids)
+        else:
+            exists = store.gdrive_by_id(conn, parent, visible_ids=ids) is not None
+        if not exists:
+            raise gerr.not_found_file("")
     conjuncts = _drive_q_conjuncts(query)
     hits = _drive_q_fulltext(conn, query, ids)
     # A parent every match has to be under; one under an `or` scopes nothing.
     parent_ids = [t.value for t in conjuncts if t.field == "parents"]
-    roots = _drive_roots(me)
     in_root = any(pid in roots for pid in parent_ids)
     # A folder-scoped parent resolves to one container name (for the SQL-scoped paths below).
     scoped = [pid for pid in parent_ids if pid not in roots]

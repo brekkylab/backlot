@@ -11441,30 +11441,74 @@ def test_drive_q_evaluates_the_operators_the_reference_lists(q_corpus):
             assert files(q) == expected, q
 
 
-def test_drive_q_or_spans_folders_and_files(q_corpus):
-    """The synthesized folders go through the same evaluator as stored rows, so a disjunction that
-    names a folder by its mimeType and a file by its name answers both. A `'root' in parents`
-    under an `or` scopes nothing — the parent shortcut reads only the terms every match must
-    satisfy — so the files still come back."""
+def test_drive_q_spans_folders_and_files_and_resolves_parents(q_corpus):
+    """Folders and files pass through one evaluator. A parent under `or` scopes nothing, but
+    Drive still resolves it: an unknown id is a 404 even under `or` or `not`, while a readable
+    non-folder file has no children (see :func:`backlot.routers.google.drive_files_list`)."""
+    from backlot import synth
+
     settings = q_corpus
+    missing = {
+        "code": 404,
+        "message": "File not found: .",
+        "errors": [
+            {
+                "message": "File not found: .",
+                "domain": "global",
+                "reason": "notFound",
+                "location": "fileId",
+                "locationType": "parameter",
+            }
+        ],
+    }
+    cases = {
+        f"mimeType = '{_FOLDER}' or name = 'Q1 Deck'": (200, {"mk", "fin", "Q1 Deck"}),
+        "'root' in parents or name contains 'Q1'": (200, {"mk", "fin", "Q1 Deck", "Q1 Revenue"}),
+        "'nope' in parents": (404, missing),
+        f"'{'a' * 33}' in parents": (404, missing),
+        "'nope' in parents or name contains 'Q1'": (404, missing),
+        "not 'nope' in parents": (404, missing),
+        "'nope' in parents and trashed = false": (404, missing),
+        f"'{served_id('google_drive', 'deck')}' in parents": (200, set()),
+        f"'{synth.drive_folder_id('fin')}' in parents": (200, {"Q1 Revenue"}),
+        "'root' in parents": (200, {"mk", "fin"}),
+    }
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}
-        r = client.get(
+        answered = {}
+        for q in cases:
+            response = client.get(
+                "/drive/v3/files", headers=h, params={"q": q, "fields": "files(name)"}
+            )
+            body = response.json()
+            answered[q] = (
+                response.status_code,
+                body["error"] if "error" in body else {row["name"] for row in body["files"]},
+            )
+    assert answered == cases
+
+
+@pytest.mark.parametrize("caller,status", [("admin", 200), ("b@x.com", 404)])
+def test_drive_parent_lookup_is_scoped_to_the_caller(newest_first, caller, status):
+    """A query cannot use the parent lookup to distinguish an unreadable file from a missing id."""
+    with client_for(newest_first) as client:
+        token = newest_first.admin_token
+        if caller != "admin":
+            token = next(
+                row["token"]
+                for row in client.get("/_meta/users").json()["users"]
+                if row["email"] == caller
+            )
+        response = client.get(
             "/drive/v3/files",
-            headers=h,
-            params={
-                "q": f"mimeType = '{_FOLDER}' or name = 'Q1 Deck'",
-                "fields": "files(name)",
-                "pageSize": 100,
-            },
+            headers={"Authorization": f"Bearer {token}"},
+            params={"q": f"'{served_id('google_drive', 'mid')}' in parents", "fields": "files(id)"},
         )
-        assert {f["name"] for f in r.json()["files"]} == {"mk", "fin", "Q1 Deck"}
-        r = client.get(
-            "/drive/v3/files",
-            headers=h,
-            params={"q": "'root' in parents or name contains 'Q1'", "fields": "files(name)"},
-        )
-        assert {f["name"] for f in r.json()["files"]} == {"mk", "fin", "Q1 Deck", "Q1 Revenue"}
+    assert response.status_code == status
+    if status == 200:
+        assert response.json() == {"files": []}
+    else:
+        assert response.json()["error"]["message"] == "File not found: ."
 
 
 def test_drive_q_refuses_a_clause_it_cannot_parse(q_corpus):

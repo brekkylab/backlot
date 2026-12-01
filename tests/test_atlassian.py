@@ -2702,11 +2702,11 @@ _SPACE_KEYS = {
     "po_lower": synth.confluence_space_key("people-ops").lower(),
 }
 
-# What `space?spaceKey=` lists, as `_space_keys` and `confluence_spaces` record real reading it:
-# the query, whose token asks, the spaces listed, and whether the page answers a `next`. ava
-# reaches `handbook` alone.
+# What `space?spaceKey=` and `space?type=` list, as `_space_keys` and `confluence_spaces` record
+# real reading them: the query, whose token asks, the spaces listed, and whether the page answers a
+# `next`. ava reaches `handbook` alone, and both spaces are served as `global`.
 # fmt: off
-_SPACE_KEY_ROWS = [
+_SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "admin", ["people-ops"], False),
     ([("spaceKey", "{po_lower}")], "admin", ["people-ops"], False),
     ([("spaceKey", "NOSUCH")], "admin", [], False),
@@ -2726,12 +2726,15 @@ _SPACE_KEY_ROWS = [
     ([("spaceKey", "{po},{hb}"), ("limit", "1")], "admin", ["handbook"], True),
     ([("spaceKey", "{po}")], "ava", [], False),
     ([("spaceKey", "{po},{hb}"), ("limit", "1")], "ava", ["handbook"], False),
+    ([("type", "global")], "admin", ["handbook", "people-ops"], False),
+    ([("type", "personal")], "admin", [], False),
+    ([("type", "bogus")], "admin", [], False),
 ]
 # fmt: on
 
 
-@pytest.mark.parametrize("params, caller, names, has_next", _SPACE_KEY_ROWS)
-def test_confluence_space_listing_lists_the_spaces_space_key_names(
+@pytest.mark.parametrize("params, caller, names, has_next", _SPACE_FILTER_ROWS)
+def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
     client, admin_h, tokens, params, caller, names, has_next
 ):
     """Over the bundled corpus, for an admin and for ava, the scoped token the narrowing must not
@@ -2750,10 +2753,10 @@ def test_confluence_space_listing_lists_the_spaces_space_key_names(
 
 
 def test_confluence_space_listing_declares_the_parameters_it_reads(client):
-    """The served spec names `spaceKey` beside the page pair and `expand`, so a generated client
-    can find the narrowing."""
+    """The served spec names `spaceKey` and `type` beside the page pair and `expand`, so a
+    generated client can find the narrowings."""
     op = client.app.openapi()["paths"]["/atlassian/wiki/rest/api/space"]["get"]
-    assert {p["name"] for p in op["parameters"]} == {"expand", "spaceKey", "limit", "start"}
+    assert {p["name"] for p in op["parameters"]} == {"expand", "spaceKey", "type", "limit", "start"}
 
 
 def test_confluence_single_space_get(client, admin_h):

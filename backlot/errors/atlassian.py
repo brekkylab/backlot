@@ -2627,17 +2627,18 @@ def max_results_out_of_range() -> AtlassianError:
 
 
 def bad_page_token() -> AtlassianError:
-    """Jira's 400 for a ``nextPageToken`` it cannot decode, measured 2026-09-16 on both methods —
-    the query string's token and the body's are refused alike.
+    """Jira's 400 for a ``nextPageToken`` it will not read: one it cannot decode, measured
+    2026-09-16 on both methods (the query string's token and the body's are refused alike), and
+    one minted by another `jql` (see ``routers.atlassian.jira_search``).
 
-    The sentence is Backlot's own, not a transcription: real localises this one to the account's
-    language, as it does the ``orderBy`` refusal (see ``routers.atlassian._jira_order_desc``,
-    measured against the same account). The envelope is reproduced, the wording is not.
+    Real localises the sentence to the account's language (2026-09-16), as it does the
+    ``orderBy`` refusal (see ``routers.atlassian._jira_order_desc``); this is the English one,
+    which Jira Cloud gave for `BOGUS` on both methods on 2026-12-01.
     """
     return AtlassianError(
         400,
         {
-            "errorMessages": ["The provided nextPageToken is invalid or has expired."],
+            "errorMessages": ["The provided next page token is invalid or expired."],
             "errors": {},
         },
     )

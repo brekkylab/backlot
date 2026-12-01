@@ -542,13 +542,16 @@ def test_slack_conversations_list_honours_types(client, admin_h):
         "im": set(),
         "mpim": set(),
         "im,mpim": set(),
-        # A value that names no type selects nothing, however it is spelled; a type beside an
-        # empty piece or a space is read (measured on `_slack_types`).
+        # A value of commas and ASCII white space alone selects nothing, and a type beside an
+        # empty piece or such a space is read, as `_slack_types` records.
         "": set(),
         " ": set(),
         ",": set(),
+        "\x0c": set(),
+        "\t,\n": set(),
         "public_channel,": _PUBLIC_CHANNELS,
         " public_channel": _PUBLIC_CHANNELS,
+        "\x0bpublic_channel": _PUBLIC_CHANNELS,
     }
     got = {}
     for types in expected:
@@ -770,17 +773,15 @@ def test_slack_by_id_methods_refuse_a_channel_the_caller_cannot_see(
 
 def test_slack_conversations_list_rejects_an_unknown_type(client, admin_h):
     """Real Slack answers `invalid_types`; Backlot accepted anything, so a typo'd filter silently
-    returned the unfiltered list."""
-    j = client.get(
-        "/slack/api/conversations.list", headers=admin_h, params={"types": "bogus_type"}
-    ).json()
-    assert j == {"ok": False, "error": "invalid_types"}
-    mixed = client.get(
-        "/slack/api/conversations.list",
-        headers=admin_h,
-        params={"types": "public_channel,bogus_type"},
-    ).json()
-    assert mixed == {"ok": False, "error": "invalid_types"}
+    returned the unfiltered list. A piece carrying white space outside ASCII is not trimmed, so it
+    names no type, as `_slack_types` records."""
+    rows = ["bogus_type", "public_channel,bogus_type", "\xa0", "\x1c", "\xa0public_channel"]
+    got = {}
+    for types in rows:
+        got[types] = client.get(
+            "/slack/api/conversations.list", headers=admin_h, params={"types": types}
+        ).json()
+    assert got == {types: {"ok": False, "error": "invalid_types"} for types in rows}
 
 
 @pytest.mark.parametrize("path", ["conversations.list", "users.list"])

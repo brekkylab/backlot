@@ -215,7 +215,13 @@ _P_CONTENT = {
     ]
 }
 _P_SPACE = {
-    "parameters": [qp("expand"), qp("spaceKey"), qp("limit", "integer"), qp("start", "integer")]
+    "parameters": [
+        qp("expand"),
+        qp("spaceKey"),
+        qp("type"),
+        qp("limit", "integer"),
+        qp("start", "integer"),
+    ]
 }
 # The four listings under `content/{id}`, which read the same pair with their own defaults and
 # caps. `child/page` is the one of them this router also reads an `expand` on.
@@ -3032,6 +3038,16 @@ async def confluence_spaces(request: Request):
     once, and a key naming no space is no refusal, so `spaceKey=NOSUCH` is a 200 with no results
     where `content?spaceKey=NOSUCH` is a 404. The narrowing applies to the spaces the caller
     reaches, so a key naming a space they reach no page in is left out as a key naming nothing is.
+
+    `type` narrows the listing to the spaces of that type. Measured 2026-11-28 on a Confluence
+    Cloud site with one global and two personal spaces: `type=global` listed the global one,
+    `type=personal` the two personal ones, and `type=bogus` was a 200 with no results. On
+    2026-12-01 the same site matched the type in any case (`GLOBAL`, `Global` and `gLoBaL` listed
+    the global space, `PERSONAL` the personal ones) but trimmed nothing (`%20global` and `global%20`
+    listed none), read an empty `type` as no narrowing, as an empty `spaceKey` is, and listed
+    nothing for a repeated `type`, `type=global&type=global` and `type=&type=global` among them.
+    Every space Backlot serves is `global` (:func:`_space`), so `global` in any case keeps the
+    listing, and any other value or a repeated `type` empties it.
     """
     conn = auth.conn(request)
     ids = auth.visible_ids(request, _confluence_caller(request))
@@ -3044,6 +3060,9 @@ async def confluence_spaces(request: Request):
     if keys is not None:
         named = {_space_container_for_key(conn, key) for key in keys}
         reachable = [r for r in reachable if r["name"] in named]
+    space_type = ",".join(request.query_params.getlist("type"))
+    if space_type and space_type.lower() != "global":
+        reachable = []
     total = len(reachable)
     results = [
         _space(request, conn, r["name"], expand, listed=True)

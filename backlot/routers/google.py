@@ -2266,6 +2266,19 @@ def _gmail_filename_match(filename: object, value: str) -> bool:
     )
 
 
+def _gmail_label_search_name(label_id: str) -> str:
+    """Return the searchable name for a Gmail label ID.
+
+    Measured against gmail.googleapis.com on 2026-11-28: `label:promotions` matches messages
+    carrying `CATEGORY_PROMOTIONS`, whereas `label:CATEGORY_PROMOTIONS` and
+    `label:category_promotions` match none.
+    """
+    lower = label_id.lower()
+    if lower.startswith("category_"):
+        return lower[len("category_") :]
+    return lower
+
+
 def _gmail_op_match(row, ops: dict) -> bool:
     if _GMAIL_NOTHING in ops:
         return False
@@ -2300,7 +2313,9 @@ def _gmail_op_match(row, ops: dict) -> bool:
     # have to see the label a message is served under rather than only a stated one. `in:anywhere`
     # is the exception: it widens the search to spam and trash, which Backlot holds none of, so
     # it restricts nothing.
-    labels = [x.lower() for x in store.jcol(row, "label_ids")] or [_GMAIL_DEFAULT_LABEL.lower()]
+    labels = [_gmail_label_search_name(x) for x in store.jcol(row, "label_ids")] or [
+        _GMAIL_DEFAULT_LABEL.lower()
+    ]
     for v in ops.get("label", []) + [x for x in ops.get("in", []) if x.lower() != "anywhere"]:
         if v.lower() not in labels:
             return False

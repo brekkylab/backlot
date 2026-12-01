@@ -207,6 +207,70 @@ def test_a_message_with_no_recipient_serves_no_to_header(tmp_path, mailbox):
     }
 
 
+def test_gmail_label_matches_category_name_not_id(tmp_path):
+    """`label:` matches a category label's searchable name via `_gmail_label_search_name`,
+    not its `CATEGORY_*` id."""
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "gmail",
+                "doc_id": "lunch",
+                "mailbox": "ava",
+                "title": "Lunch on Friday",
+                "content": "Pizza or sushi?",
+                "author_email": "mia@acme.com",
+                "to": "ava@acme.com",
+                "label_ids": ["INBOX", "CATEGORY_PROMOTIONS"],
+                "readers": ["ava@acme.com"],
+            }
+        ],
+    )
+    with client_for(settings, reload=True) as client:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        assert (
+            len(
+                client.get(
+                    "/gmail/v1/users/me/messages", params={"q": "label:promotions"}, headers=h
+                )
+                .json()
+                .get("messages", [])
+            )
+            == 1
+        )
+        assert (
+            len(
+                client.get(
+                    "/gmail/v1/users/me/threads", params={"q": "label:promotions"}, headers=h
+                )
+                .json()
+                .get("threads", [])
+            )
+            == 1
+        )
+        for bad in ("label:CATEGORY_PROMOTIONS", "label:category_promotions"):
+            assert (
+                client.get("/gmail/v1/users/me/messages", params={"q": bad}, headers=h)
+                .json()
+                .get("messages", [])
+                == []
+            )
+            assert (
+                client.get("/gmail/v1/users/me/threads", params={"q": bad}, headers=h)
+                .json()
+                .get("threads", [])
+                == []
+            )
+        assert (
+            len(
+                client.get("/gmail/v1/users/me/messages", params={"q": "label:inbox"}, headers=h)
+                .json()
+                .get("messages", [])
+            )
+            == 1
+        )
+
+
 def test_gmail_messages_list_serves_hex_ids(client, admin_h):
     """The ids a client receives must look like Gmail's, not like the corpus's dsids: `dsid_…` is
     not hex, so real Gmail would call it an invalid id value.

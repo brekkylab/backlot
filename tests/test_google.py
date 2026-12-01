@@ -26262,3 +26262,94 @@ def test_a_file_shared_with_no_one_but_its_owner_is_not_shared(wc, wh):
     }
     perms = wc.get(f"/drive/v3/files/{fid}/permissions", headers=h).json()["permissions"]
     assert [p["role"] for p in perms] == ["owner"]
+
+
+#: Attachment names made up in the shapes Gmail answered `filename:` for, and a message with no
+#: attachment whose subject holds the five names.
+_GMAIL_FILENAME_ROWS = [
+    ("filename:pdf", ["plan", "deck"]),
+    ("filename:PDF", ["plan", "deck"]),
+    ("filename:.PDF", ["plan", "deck"]),
+    ("filename:*.pdf", ["plan", "deck"]),
+    ("FILENAME:pdf", ["plan", "deck"]),
+    ("filename:txt", ["notes", "log"]),
+    ("filename:.txt", ["notes", "log"]),
+    ("filename:rollout.pdf", ["plan"]),
+    ("filename:ROLLOUT.PDF", ["plan"]),
+    ("filename:rollout", ["plan"]),
+    ("filename:rollout.", ["plan"]),
+    ('filename:"rollout"', ["plan"]),
+    ("filename:roll", []),
+    ("filename:pd", []),
+    ("filename:pptx", ["deck"]),
+    ('filename:"board deck"', ["deck"]),
+    ("filename:deck.pdf", []),
+    ("filename:log", ["log"]),
+    ("filename:build-log", ["log"]),
+    ("filename:build-v2", []),
+    ("filename:log-build", []),
+    ("filename:build_log", []),
+    ("filename:notes_v2_final", ["notes"]),
+    ("filename:notes", ["notes"]),
+    ("filename:v2", ["notes", "log"]),
+    ("filename:final", ["notes"]),
+    ("filename:notes_v2", []),
+    ("filename:v2_final", []),
+    ("filename:notes-v2", ["notes"]),
+    ('filename:"meeting notes"', ["notes"]),
+    ("filename:image001", ["photo"]),
+    ("filename:image", []),
+    ("filename:001", []),
+    ("filename:jpg", ["photo"]),
+    ("filename:jpeg", []),
+    ("filename:", ["plan", "deck", "notes", "log", "photo", "reply"]),
+    ('filename:""', ["plan", "deck", "notes", "log", "photo", "reply"]),
+    ("filename:.", ["plan", "deck", "notes", "log", "photo", "reply"]),
+    ("-filename:", ["plan", "deck", "notes", "log", "photo", "reply"]),
+    ("-filename:pdf", ["notes", "log", "photo", "reply"]),
+    ("NOT filename:pdf", ["notes", "log", "photo", "reply"]),
+    ('-filename:"board deck"', ["plan", "notes", "log", "photo", "reply"]),
+    ("has:attachment -filename:pdf", ["notes", "log", "photo"]),
+    ("x" * 522 + " filename:pdf", ["plan", "deck"]),
+    ("filename:pdf " + "x" * 522, ["plan", "deck"]),
+    ("filename:" + "x" * 522, ["plan", "deck", "notes", "log", "photo", "reply"]),
+]
+
+
+_GMAIL_FILENAME_RECORDS = [
+    {"doc_id": doc_id, "title": title, **({"attachments": [attachment]} if attachment else {})}
+    for doc_id, title, attachment in [
+        ("plan", "Plan", {"filename": "rollout.pdf", "mime": "application/pdf"}),
+        ("deck", "Slides", {"filename": "board deck.pptx.pdf", "mime": "application/pdf"}),
+        ("notes", "Minutes", {"filename": "meeting notes_v2_final.txt", "mime": "text/plain"}),
+        ("log", "CI output", {"filename": "build-log-v2.TXT", "mime": "text/plain"}),
+        ("photo", "Snapshot", {"filename": "image001.jpg", "mime": "image/jpeg"}),
+        (
+            "reply",
+            "rollout.pdf board deck.pptx.pdf meeting notes_v2_final.txt build-log-v2.TXT"
+            " image001.jpg",
+            None,
+        ),
+    ]
+]
+
+
+def test_gmail_filename_search_matches_the_words_of_an_attachment_name(tmp_path):
+    """The rule `_gmail_filename_match` records, and what `_gmail_long_runs` leaves of a run of 522
+    letters beside a `filename:` or in its value, on both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_FILENAME_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_FILENAME_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)

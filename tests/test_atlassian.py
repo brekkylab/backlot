@@ -125,6 +125,73 @@ def test_jira_serves_its_field_metadata_to_an_anonymous_caller(client):
     assert client.get("/atlassian/rest/api/3/field", headers=FAILED_PAIR).status_code == 200
 
 
+#: The 29 system fields a Jira Cloud site lists beside the first 15 entries of `_JIRA_FIELDS`, by
+#: id: the `name`, `navigable` and `searchable` real answered, and the `schema` without its `system`
+#: member (the id), or `None` where real's entry has no `schema`. The comment above them in
+#: `_JIRA_FIELDS` records the measurement.
+_MEASURED_OTHER_SYSTEM_FIELDS = {
+    "aggregateprogress": ("Σ Progress", True, False, {"type": "progress"}),
+    "aggregatetimeestimate": ("Σ Remaining Estimate", True, False, {"type": "number"}),
+    "aggregatetimeoriginalestimate": ("Σ Original Estimate", True, False, {"type": "number"}),
+    "aggregatetimespent": ("Σ Time Spent", True, False, {"type": "number"}),
+    "attachment": ("Attachment", False, True, {"type": "array", "items": "attachment"}),
+    "components": ("Components", True, True, {"type": "array", "items": "component"}),
+    "creator": ("Creator", True, True, {"type": "user"}),
+    "duedate": ("Due date", True, True, {"type": "date"}),
+    "environment": ("Environment", True, True, {"type": "string"}),
+    "fixVersions": ("Fix versions", True, True, {"type": "array", "items": "version"}),
+    "issuekey": ("Key", True, False, None),
+    "issuerestriction": ("Restrict to", False, True, {"type": "issuerestriction"}),
+    "lastViewed": ("Last Viewed", True, False, {"type": "datetime"}),
+    "progress": ("Progress", True, False, {"type": "progress"}),
+    "resolution": ("Resolution", True, True, {"type": "resolution"}),
+    "resolutiondate": ("Resolved", True, True, {"type": "datetime"}),
+    "security": ("Security Level", True, True, {"type": "securitylevel"}),
+    "statusCategory": ("Status category", True, True, {"type": "statusCategory"}),
+    "statuscategorychangedate": ("Status category changed", True, True, {"type": "datetime"}),
+    "thumbnail": ("Images", True, False, None),
+    "timeestimate": ("Remaining Estimate", True, False, {"type": "number"}),
+    "timeoriginalestimate": ("Original estimate", True, False, {"type": "number"}),
+    "timespent": ("Time Spent", True, False, {"type": "number"}),
+    "timetracking": ("Time tracking", False, True, {"type": "timetracking"}),
+    "versions": ("Affects versions", True, True, {"type": "array", "items": "version"}),
+    "votes": ("Votes", True, False, {"type": "votes"}),
+    "watches": ("Watchers", True, False, {"type": "watches"}),
+    "worklog": ("Log Work", False, True, {"type": "array", "items": "worklog"}),
+    "workratio": ("Work Ratio", True, True, {"type": "number"}),
+}
+
+
+def test_jira_field_lists_the_measured_system_fields(client, admin_h):
+    """`field` lists 44 system fields under 44 distinct ids on `/2` and `/3`, among them the entries
+    of `_MEASURED_OTHER_SYSTEM_FIELDS`, member for member."""
+    expected = {
+        field_id: {
+            "id": field_id,
+            "key": field_id,
+            "name": name,
+            "custom": False,
+            "navigable": navigable,
+            "searchable": searchable,
+            **({} if schema is None else {"schema": {**schema, "system": field_id}}),
+        }
+        for field_id, (name, navigable, searchable, schema) in _MEASURED_OTHER_SYSTEM_FIELDS.items()
+    }
+    rows = ["/atlassian/rest/api/3/field", "/atlassian/rest/api/2/field"]
+    answers = []
+    for path in rows:
+        fields = client.get(path, headers=admin_h).json()
+        system = [f for f in fields if not f["custom"]]
+        answers.append(
+            (
+                len(system),
+                len({f["id"] for f in system}),
+                {f["id"]: f for f in system if f["id"] in expected},
+            )
+        )
+    assert answers == [(44, 44, expected)] * len(rows)
+
+
 @pytest.mark.parametrize("host", [None, "jira.example.test"])
 def test_jira_link_types_match_measured_metadata(client, admin_h, host):
     """The default four types and self links measured beside `jira_link_types`, members in real's

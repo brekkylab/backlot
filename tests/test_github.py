@@ -6220,6 +6220,66 @@ def test_github_answers_over_uvicorn_carry_one_date_no_earlier_than_their_reques
 # --- a pull is a pull, not an issue with extra keys -------------
 
 
+# `diffable`'s pulls as the admin lists them with `state=all`, by `head.label`, newest first.
+_DIFFABLE_PULLS = [
+    "acme:chore/rename",
+    "outsider:fix/from-a-fork",
+    "acme:hana/key-rotation",
+    "acme:feature",
+    "acme:fix/argv",
+    "acme:feature",
+    "acme:chore/own-head-repo",
+]
+
+# `base` and `head` on `diffable`'s pull listing, spelt as the requests on psf/requests that
+# `list_pulls` names were, with the `head.label`s of the pulls each answers.
+_PULL_BASE_HEAD_ROWS = [
+    ({"base": "main"}, _DIFFABLE_PULLS),
+    ({"base": "zz-no-branch"}, []),
+    ({"base": "MAIN"}, []),
+    ({"base": ""}, []),
+    ({"head": "acme:fix/argv"}, ["acme:fix/argv"]),
+    ({"head": "ACME:fix/argv"}, ["acme:fix/argv"]),
+    ({"head": "acme:FIX/ARGV"}, []),
+    ({"head": "ACME:FIX/ARGV"}, []),
+    ({"head": "acme:zz-no-branch"}, []),
+    # the two pulls whose records state no head branch
+    ({"head": "acme:feature"}, ["acme:feature", "acme:feature"]),
+    ({"head": "outsider:fix/from-a-fork"}, ["outsider:fix/from-a-fork"]),
+    ({"head": "OUTSIDER:fix/from-a-fork"}, ["outsider:fix/from-a-fork"]),
+    ({"head": "fix/argv"}, _DIFFABLE_PULLS),
+    ({"head": "acme"}, _DIFFABLE_PULLS),
+    ({"head": ""}, _DIFFABLE_PULLS),
+    ({"head": "acme:"}, _DIFFABLE_PULLS),
+    ({"head": "acme::"}, _DIFFABLE_PULLS),
+    ({"head": ":"}, _DIFFABLE_PULLS),
+    ({"head": ":fix/argv"}, []),
+    ({"head": "::fix/argv"}, []),
+    ({"head": "acme:fix/argv:x"}, []),
+    ({"head": "acme/diffable:fix/argv"}, []),
+    ({"base": "main", "head": "acme:fix/argv"}, ["acme:fix/argv"]),
+    ({"base": "zz-no-branch", "head": "acme:fix/argv"}, []),
+]
+
+
+def test_github_pull_listing_filters_by_base_and_by_owner_and_branch(gh_client, gh_admin_h, gh_org):
+    c, _ = gh_client
+    path = f"/github/repos/{gh_org}/diffable/pulls"
+    got = {}
+    for params, _ in _PULL_BASE_HEAD_ROWS:
+        r = c.get(path, headers=gh_admin_h, params={"state": "all", **params})
+        got[str(params)] = (r.status_code, [p["head"]["label"] for p in r.json()])
+    assert got == {str(params): (200, labels) for params, labels in _PULL_BASE_HEAD_ROWS}
+    # the next-page link carries `base` and `head` as sent, a `head` that filters nothing too
+    for params, echoed in (
+        ({"base": "main"}, "base=main"),
+        ({"head": "acme"}, "head=acme"),
+        ({"head": ""}, "head=&"),
+    ):
+        r = c.get(path, headers=gh_admin_h, params={"state": "all", **params, "per_page": 1})
+        assert echoed in r.headers["link"], params
+
+
 def test_github_pull_and_issue_views_are_distinct_objects(gh_client, gh_admin_h, gh_org):
     """Real GitHub models a PR's issue view and its pull view as two distinct nodes with two
     distinct field sets, so neither the id nor the body may be the other's.

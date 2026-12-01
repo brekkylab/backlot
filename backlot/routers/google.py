@@ -2266,6 +2266,30 @@ def _gmail_filename_match(filename: object, value: str) -> bool:
     )
 
 
+# The letters and digits of the Latin script: ASCII, the Latin-1 and Latin Extended-A and -B
+# blocks, and Latin Extended Additional.
+_GMAIL_SUBJECT_LATIN = "0-9A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff"
+_GMAIL_SUBJECT_LATIN_END = re.compile(f"[{_GMAIL_SUBJECT_LATIN}]$")
+_GMAIL_SUBJECT_LATIN_NEXT = f"(?![{_GMAIL_SUBJECT_LATIN}])"
+
+
+def _gmail_subject_has(title: object, value: str) -> bool:
+    """Whether a subject holds the `subject:` ``value`` (already lowercased), which may not stop
+    inside a word when it ends in a Latin letter or digit. Measured against gmail.googleapis.com
+    on 2026-11-28 between 06:53 and 06:55 UTC, with `messages.list` and `threads.list` over a
+    mailbox of 876 messages: `subject:probe` answered 18 messages, and `subject:prob` and
+    `subject:probes` none. Nothing else is measured. A value that starts inside a word, one that
+    ends in another script, `&` or `_`, and a letter of another script after the match are
+    matched as a substring is. A quoted phrase, a letter next to a digit and a combining mark
+    after the match follow the rule above."""
+    if not isinstance(title, str):
+        return not value
+    pattern = re.escape(value)
+    if _GMAIL_SUBJECT_LATIN_END.search(value):
+        pattern += _GMAIL_SUBJECT_LATIN_NEXT
+    return re.search(pattern, title.lower()) is not None
+
+
 def _gmail_op_match(row, ops: dict) -> bool:
     if _GMAIL_NOTHING in ops:
         return False
@@ -2290,11 +2314,11 @@ def _gmail_op_match(row, ops: dict) -> bool:
             if _gmail_address_match(row[key], v):
                 return False
     for v in ops.get("subject", []):
-        if _gmail_subject_value(v) not in (row["title"] or "").lower():
+        if not _gmail_subject_has(row["title"], _gmail_subject_value(v)):
             return False
     for v in ops.get("-subject", []):
         value = _gmail_subject_value(v)
-        if value and value in (row["title"] or "").lower():
+        if value and _gmail_subject_has(row["title"], value):
             return False
     # `in:` and `label:` ask the same question of a message — Gmail's folders ARE labels — and both
     # have to see the label a message is served under rather than only a stated one. `in:anywhere`

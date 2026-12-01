@@ -4761,6 +4761,7 @@ _NO_CREDENTIAL_ROWS = [
     ("POST", "/drive/v3/files/{doc}/download", 403, 404),
     ("GET", "/drive/v3/apps", 403, 404),
     ("GET", "/drive/v3/apps/a1", 401, 404),
+    ("GET", "/drive/v2/about", 401, 404),
     ("PATCH", "/drive/v3/files/{doc}", 401, 405),
     ("DELETE", "/drive/v3/files/{doc}", 401, 405),
     ("POST", "/drive/v3/files/{doc}/copy", 401, 404),
@@ -5907,6 +5908,117 @@ def test_a_family_path_with_no_route_is_not_answered_by_calling_an_unchecked_nam
                 client.get(path.split("?")[0]).text,
             )
     assert got == expected
+
+
+# What www.googleapis.com answered, with no credential and one connection per request, to targets
+# no route here serves: (method, target, answer). A page is the 404 as (its `Server`, the echoed
+# target, its length in bytes), with no `Server` where the front end answers it itself; the
+# uploads' 405 is `upload`. The dates are where each answer is built:
+# ``routers.google._DRIVE_MOUNTS``, ``routers.google.upload_server_refusal`` and
+# ``backlot.main.answer_a_www_googleapis_target_no_route_serves_as_the_front_end_does``.
+# fmt: off
+_FRONT_END_ROWS = [
+    ("GET", "/drive", (None, "/drive", 1566)),
+    ("GET", "/drive/", (None, "/drive/", 1567)),
+    ("GET", "/drive/v3x", (None, "/drive/v3x", 1570)),
+    ("GET", "/drive?x=1", (None, "/drive", 1566)),
+    ("GET", "/drive/v3x?x=%80", (None, "/drive/v3x", 1570)),
+    ("GET", "/drive/v3", ("ESF", "/drive/v3", 1569)),
+    ("GET", "/drive/v3/nope?x=1", ("ESF", "/drive/v3/nope?x=1", 1578)),
+    ("GET", "/batch/drive/v3", ("ESF", "/batch/drive/v3", 1575)),
+    ("GET", "/batch/drive/v3/", ("ESF", "/batch/drive/v3/", 1576)),
+    ("PUT", "/batch/drive/v3", ("ESF", "/batch/drive/v3", 1575)),
+    ("PATCH", "/batch/drive/v3", ("ESF", "/batch/drive/v3", 1575)),
+    ("DELETE", "/batch/drive/v3", ("ESF", "/batch/drive/v3", 1575)),
+    ("GET", "/batch/drive/v2", ("ESF", "/batch/drive/v2", 1575)),
+    ("GET", "/batch/drive/v3/x", ("ESF", "/batch/drive/v3/x", 1577)),
+    ("GET", "/batch/gmail/v1", ("ESF", "/batch/gmail/v1", 1575)),
+    ("DELETE", "/batch/gmail/v1", ("ESF", "/batch/gmail/v1", 1575)),
+    ("GET", "/upload/drive", "upload"),
+    ("GET", "/upload/drive/v3", "upload"),
+    ("GET", "/upload/drive/v3/files", "upload"),
+    ("GET", "/upload/drive/v3/files?uploadType=media", "upload"),
+    ("GET", "/upload/drive/v3/files/x", "upload"),
+    ("HEAD", "/upload/drive/v3/files", "upload"),
+    ("DELETE", "/upload/drive", "upload"),
+    ("DELETE", "/upload/drive/v3/files", "upload"),
+    ("DELETE", "/upload/drive/v3/files/x", "upload"),
+]
+# fmt: on
+
+
+def test_a_target_the_front_end_answers_is_answered_as_it_does(client):
+    """The rows `_FRONT_END_ROWS` records, each as www.googleapis.com answered it: the 404 page for
+    `/drive`, for a path that runs on from a mount (`/drive/v3x`) and for a `GET`, a `PUT`, a
+    `PATCH` or a `DELETE` under a batch endpoint, and the uploads' own 405 under `/upload/drive`.
+    Each length is the one real sent."""
+
+    def answer(method, target):
+        r = client.request(method, target)
+        if r.status_code == 405:
+            ident = r.headers["x-guploader-uploadid"]
+            return (
+                405,
+                r.headers["content-type"],
+                r.headers["server"],
+                re.fullmatch(r"AFy3sg[0-3][A-Za-z0-9_-]{65}", ident) is not None,
+                r.content,
+            )
+        echoed = re.search(rb"<code>(.*?)</code>", r.content)
+        return (
+            r.status_code,
+            r.headers["content-type"],
+            r.headers.get("server"),
+            r.headers.get("referrer-policy"),
+            echoed.group(1).decode() if echoed else None,
+            len(r.content),
+        )
+
+    def expected(method, want):
+        if want == "upload":
+            body = b"" if method == "HEAD" else b"Method Not Allowed"
+            return 405, "text/plain; charset=utf-8", "UploadServer", True, body
+        server, *page = want
+        return 404, "text/html; charset=UTF-8", server, None if server else "no-referrer", *page
+
+    assert {(m, t): answer(m, t) for m, t, _ in _FRONT_END_ROWS} == {
+        (m, t): expected(m, want) for m, t, want in _FRONT_END_ROWS
+    }
+    # a `POST` is the batch endpoint's own
+    posted = client.post("/batch/drive/v3", content=b"x", headers={"Content-Type": "text/plain"})
+    assert (posted.status_code, posted.text) == (400, "expected multipart/mixed")
+    # the uploads' 405 has an id of its own on each answer
+    ids = {client.get("/upload/drive/v3/files").headers["x-guploader-uploadid"] for _ in range(3)}
+    assert len(ids) == 3
+
+
+def test_drive_v2_about_is_the_401_of_an_operation_with_no_credential(client, admin_h):
+    """Drive v2's `about` answered 401 with the ErrorInfo naming
+    `google.apps.drive.v2.DriveAbout.Get` on www.googleapis.com, and so did a `HEAD` with no body
+    and a `POST` naming `get` in `X-HTTP-Method-Override`, where `/drive/v2/nope` was the 404 page.
+    No route here serves it, so a credential that resolves reaches the router's 404."""
+    r = client.get("/drive/v2/about")
+    assert r.status_code == 401
+    assert r.headers["www-authenticate"] == 'Bearer realm="https://accounts.google.com/"'
+    error = r.json()["error"]
+    assert error["message"] == gerr.MISSING_CREDENTIALS_MESSAGE
+    assert error["status"] == "UNAUTHENTICATED"
+    assert error["details"] == [
+        {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "CREDENTIALS_MISSING",
+            "domain": "googleapis.com",
+            "metadata": {
+                "method": "google.apps.drive.v2.DriveAbout.Get",
+                "service": "drive.googleapis.com",
+            },
+        }
+    ]
+    head = client.head("/drive/v2/about")
+    assert (head.status_code, head.content, "content-length" in head.headers) == (401, b"", False)
+    posted = client.post("/drive/v2/about", headers={"X-HTTP-Method-Override": "get"})
+    assert (posted.status_code, posted.json()) == (401, r.json())
+    assert client.get("/drive/v2/about", headers=admin_h).status_code == 404
 
 
 def test_a_post_ignores_a_callback_the_way_real_does(base, admin_h, sheet_id):

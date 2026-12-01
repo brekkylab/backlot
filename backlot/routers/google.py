@@ -18,6 +18,7 @@ import html
 import json
 import quopri
 import re
+import secrets
 import string
 import time
 import unicodedata
@@ -477,8 +478,8 @@ _EDITOR_MOUNTS = (("/v4/", "/sheets"), ("/v1/documents", "/docs"), ("/v1/present
 
 
 def _published_not_served() -> tuple[tuple[str, re.Pattern[str]], ...]:
-    """The two Google baselines' `missing` operations as (method, path pattern), each at the
-    path Backlot mounts it on and each `{}` one path segment."""
+    """The two Google baselines' `missing` operations, and Drive v2's `about`, as (method, path
+    pattern), each at the path Backlot mounts it on and each `{}` one path segment."""
     operations = []
     for source in ("gmail", "google_drive"):
         entries = json.loads((_BASELINES / f"{source}.json").read_text(encoding="utf-8"))[
@@ -491,6 +492,9 @@ def _published_not_served() -> tuple[tuple[str, re.Pattern[str]], ...]:
             mount = next((m for spelled, m in _EDITOR_MOUNTS if path.startswith(spelled)), "")
             pattern = "[^/]+".join(re.escape(part) for part in (mount + path).split("{}"))
             operations.append((method, re.compile(pattern)))
+    # Drive v2's `about`, which no baseline lists: with no credential it answered the 401 of an
+    # operation on 2026-11-27 (UTC), where `/drive/v2/nope` was the front end's 404 page.
+    operations.append(("GET", re.compile(r"/drive/v2/about")))
     return tuple(operations)
 
 
@@ -503,6 +507,16 @@ _PUBLISHED_NOT_SERVED = _published_not_served()
 QUERY_AS_SENT = "google_query_as_sent"
 
 
+#: The Drive mounts of www.googleapis.com whose 404 page comes with `Server: ESF`. On a path under
+#: `/drive` beside them the front end answers the page itself, with no `Server`,
+#: `Referrer-Policy: no-referrer` and the path echoed without its query: `/drive`, `/drive/`,
+#: `/drivex`, `/drive/v1`, `/drive/v1/about`, `/drive/v3x` and `/drive/v2x/about` were, and
+#: `/drive?x=1`, `/drive/v3x?x=%80` and `/drive/v1/about?` echoed `/drive`, `/drive/v3x` and
+#: `/drive/v1/about`, where `/drive/v3`, `/drive/v3/nope?x=1` and `/drive/v2/x/y` came with ESF and
+#: their query (www.googleapis.com, 2026-11-28 (UTC), with no credential).
+_DRIVE_MOUNTS = ("/drive/v2", "/drive/v3")
+
+
 def front_end_not_found(request: Request) -> Response:
     """Google's front end's 404 for a path and method no operation serves. Measured on Google
     Drive, 2026-10-22, with a Workspace member's token and with none, and on Gmail, 2026-10-23,
@@ -511,11 +525,16 @@ def front_end_not_found(request: Request) -> Response:
     slash and an empty `?`, dropped a raw `#` and what followed it, and escaped `&` and quotes as
     HTML. A credential, `callback` and `$.xgafv` do not change the page. On Drive, 2026-11-21,
     `?x=%80` and `?x=%00` were echoed as sent, and on Drive and Gmail a POST read as a GET through
-    `X-HTTP-Method-Override` echoed the URL's query without its form body.
+    `X-HTTP-Method-Override` echoed the URL's query without its form body. A path under `/drive`
+    beside :data:`_DRIVE_MOUNTS` has the page of the front end itself.
     """
     from backlot import request_target
 
     scope = request.scope
+    path = scope["path"]
+    itself = path.startswith("/drive") and not any(
+        path == mount or path.startswith(f"{mount}/") for mount in _DRIVE_MOUNTS
+    )
     fragment = scope.get(request_target.WITH_A_FRAGMENT)
     if fragment is not None:
         target = fragment.partition(b"#")[0]
@@ -524,6 +543,8 @@ def front_end_not_found(request: Request) -> Response:
         query = scope.get(QUERY_AS_SENT, scope["query_string"])
         if query or scope.get(request_target.FOLLOWED):
             target += b"?" + query
+    if itself:
+        target = target.partition(b"?")[0]
     target = _batch_escapes(target.decode("latin-1"), "-._~")
     echoed = html.escape(target).replace("&#x27;", "&#39;").replace("&quot;", "&#34;")
     body = request_target.google_page(
@@ -534,10 +555,30 @@ def front_end_not_found(request: Request) -> Response:
         + b"</code> was not found on this server.  "
         b"<ins>That\xe2\x80\x99s all we know.</ins>\n",
     )
+    headers = {"content-type": "text/html; charset=UTF-8"}
+    headers.update({"referrer-policy": "no-referrer"} if itself else {"server": "ESF"})
+    return Response(body, status_code=404, headers=headers)
+
+
+def upload_server_refusal() -> Response:
+    """The uploads' front end's answer to a `GET`, a `HEAD` or a `DELETE` under `/upload/drive`: a
+    405 with its own `text/plain` body, `Server` and `X-GUploader-UploadID`, a 72-character id that
+    starts with `AFy3sg` and then a digit from `0` to `3` and differs on each answer. Measured on
+    www.googleapis.com with no credential and one connection per request: on 2026-11-27 (UTC) a
+    `GET` on `/upload/drive`, `/upload/drive/v3`, `/upload/drive/v3/files`,
+    `/upload/drive/v3/files/x` and `/upload/drive/v2/files` each, and a `HEAD` on `files` with no
+    body; on 2026-11-28 a `DELETE` on `/upload/drive`, `files` and `files/x`, and the ids of 39 such
+    405s, where `/upload/`, `/upload/x` and `/upload/drivex` were a 404 of the same kind
+    (`Not Found`), which this server does not answer."""
+    upload_id = "AFy3sg" + secrets.choice("0123") + secrets.token_urlsafe(50)[:65]
     return Response(
-        body,
-        status_code=404,
-        headers={"content-type": "text/html; charset=UTF-8", "server": "ESF"},
+        b"Method Not Allowed",
+        status_code=405,
+        headers={
+            "content-type": "text/plain; charset=utf-8",
+            "x-guploader-uploadid": upload_id,
+            "server": "UploadServer",
+        },
     )
 
 

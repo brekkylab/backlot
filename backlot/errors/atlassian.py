@@ -595,6 +595,14 @@ def cql_invalid_size_limit(value: str) -> AtlassianError:
     return _service_refusal(400, "api.BadRequestException", f"Invalid size limit : {value}")
 
 
+def cql_invalid_offset(value: str) -> AtlassianError:
+    """The CQL search's refusal of a `recentlyViewedContent` offset real cannot read as an offset,
+    the offset as sent: `id in recentlyViewedContent(5, x)` answered `Invalid offset : x`
+    (Confluence Cloud, 2026-11-25 and 2026-11-26). Where it falls among the search's other
+    refusals is ``routers.atlassian._cql_cannot_run``'s."""
+    return _service_refusal(400, "api.BadRequestException", f"Invalid offset : {value}")
+
+
 def cql_function_returns_no_single_value(name: str) -> AtlassianError:
     """The CQL search's refusal of a function that returns more than one value where a single
     value goes, worded as real answered `type = recentlyViewedContent(5)` (Confluence Cloud,
@@ -1395,9 +1403,16 @@ def refuse_a_confluence_media_type(headers, consumes: tuple[str, ...]) -> Atlass
 def _multipart_boundary(value: str) -> str:
     """The boundary the `Content-Type` ``value`` names: the last parameter named `boundary` in any
     case, its value trimmed of :data:`_JAVA_WHITESPACE` and of one pair of quotes around it, and
-    empty where there is none."""
+    empty where there is none. A comma outside double quotes separates parameters as a `;` does,
+    and one inside them is part of the value. Measured on Confluence Cloud at `POST` and
+    `PUT content/{id}/child/attachment`, where a body delimited by `--x` under
+    `multipart/form-data,boundary=x` was the media-type check's 415 rather than the parser's 500
+    (2026-11-28), and under `multipart/form-data; boundary="x,y"` a body delimited by `--x,y` was
+    the caller's 403 with no credential and the parser's 500 with its lines ended in LF alone
+    (2026-11-30)."""
     boundary = ""
-    for parameter in value.split(";")[1:]:
+    parameters = ";".join(_spring_members(value)).split(";")
+    for parameter in parameters[1:]:
         name, _, given = parameter.partition("=")
         if name.strip(_JAVA_WHITESPACE).lower() == "boundary":
             given = given.strip(_JAVA_WHITESPACE)
@@ -1441,12 +1456,10 @@ def refuse_a_multipart_it_cannot_read(headers, body: bytes) -> AtlassianError | 
     `Content-Type` starts `multipart/` in any case where its parser cannot read the request, or None
     where it can or the type is no multipart type: the type holds no boundary
     (:func:`_multipart_boundary`, an empty one being none), or the body does not split at it
-    (:func:`_multipart_parts`). The body is Spring's `errors` list, under `application/json` where
-    `Accept` admits JSON (:func:`accepts`), under the first `+json` type it names where it admits
-    none but names one, and empty under no `content-type` where it names neither or cannot be read.
-    Measured on Confluence Cloud on 2026-10-16 at `POST content/{id}/child/attachment`, on
-    2026-11-26 at each of the attachment writes, and with a body that does not split on 2026-11-27
-    at both writes to `content/{id}/child/attachment`. Which refusals come before it and after it is
+    (:func:`_multipart_parts`). The 500 is :func:`_multipart_failure`'s. Measured on Confluence
+    Cloud on 2026-10-16 at `POST content/{id}/child/attachment`, on 2026-11-26 at each of the
+    attachment writes, and with a body that does not split on 2026-11-27 at both writes to
+    `content/{id}/child/attachment`. Which refusals come before it and after it is
     ``backlot.routers.atlassian._published_answer``'s to say."""
     value = (headers.get("content-type") or "").strip(" \t")
     if value[:10].lower() != "multipart/":
@@ -1454,14 +1467,7 @@ def refuse_a_multipart_it_cannot_read(headers, body: bytes) -> AtlassianError | 
     boundary = _multipart_boundary(value)
     if boundary and _multipart_parts(boundary, body) is not None:
         return None
-    accept = headers.get("accept")
-    takes = accepts(accept, reader="spring")
-    media_type = "application/json" if takes else _json_family(accept) if takes is False else None
-    if media_type is None:
-        return AtlassianError(500, b"")
-    body = {"status": 500, "code": "INTERNAL_SERVER_ERROR", "title": "Internal Server Error"}
-    encoded = json.dumps({"errors": [body]}, separators=(",", ":")).encode()
-    return AtlassianError(500, encoded, headers={"Content-Type": media_type})
+    return _multipart_failure(headers.get("accept"))
 
 
 def refuse_a_credentialled_attachment_write(
@@ -1541,6 +1547,41 @@ def malformed_escape_pair(uri: str) -> AtlassianError | None:
             ),
         },
     )
+
+
+def _multipart_failure(accept: str | None, *, v2: bool = False) -> AtlassianError:
+    """The 500 Confluence's multipart parser fails a request with: Spring's `errors` list, under
+    `application/json` where ``accept`` admits JSON (:func:`accepts`), under the first `+json` type
+    it names where it admits none but names one, and empty under no `content-type` where it names
+    neither or cannot be read. ``v2`` adds the v2 API's `"detail":null` to its member."""
+    takes = accepts(accept, reader="spring")
+    media_type = "application/json" if takes else _json_family(accept) if takes is False else None
+    if media_type is None:
+        return AtlassianError(500, b"")
+    member: dict = {
+        "status": 500,
+        "code": "INTERNAL_SERVER_ERROR",
+        "title": "Internal Server Error",
+    }
+    if v2:
+        member["detail"] = None
+    encoded = json.dumps({"errors": [member]}, separators=(",", ":")).encode()
+    return AtlassianError(500, encoded, headers={"Content-Type": media_type})
+
+
+def refuse_a_multipart_write_with_no_boundary(
+    headers, *, v2: bool = False
+) -> AtlassianError | None:
+    """Confluence's multipart failure (:func:`_multipart_failure`, ``v2`` choosing the v2 API's
+    member) where the `Content-Type` starts `multipart/` in any case and names no boundary, or None.
+    The boundary is read as :func:`_multipart_boundary` reads it.
+    ``tests/test_atlassian.py::_MULTIPART_NO_BOUNDARY`` holds the types and the `Accept` values
+    measured on Confluence Cloud on 2026-11-28 at `POST content` and `POST /wiki/api/v2/pages`.
+    """
+    value = (headers.get("content-type") or "").strip(" \t")
+    if value[:10].lower() != "multipart/" or _multipart_boundary(value):
+        return None
+    return _multipart_failure(headers.get("accept"), v2=v2)
 
 
 #: The one `Accept` holding a member Jira cannot read that it reads all the same, as

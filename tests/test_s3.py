@@ -243,6 +243,17 @@ _REFUSAL_ROWS = [
     (f"{_KEY}?restore", "DELETE", 405, "MethodNotAllowed", ">RESTORE</", None),
     (f"{_KEY}?partNumber=1&uploadId=u", "PATCH", 405, "MethodNotAllowed", ">PART</", None),
     ("/s3/?acl", "PATCH", 405, "MethodNotAllowed", "<ResourceType>SERVICE</", "GET"),
+    # `default-storage-class`, a bucket's selector that a key's path ignores
+    # (``backlot.routers.s3._KEY_BUCKET_SELECTORS``).
+    *[
+        ("/s3/eng-artifacts?default-storage-class", method, 405, "MethodNotAllowed",
+         ">BUCKET_DEFAULT_STORAGE_CLASS</", "GET")
+        for method in ("POST", "DELETE", "PATCH")
+    ],
+    (f"{_KEY}?default-storage-class", "PATCH", 405, "MethodNotAllowed", "<ResourceType>OBJECT</",
+     "GET, HEAD"),
+    (f"{_KEY}?default-storage-class", "POST", 405, "MethodNotAllowed", "<Method>POST</Method>",
+     "GET, HEAD"),
     # A GET naming a selector whose operations are all on another method, before the bucket.
     ("/s3/eng-artifacts?delete", "GET", 405, "MethodNotAllowed", ">MULTI_OBJECT_DELETE</", None),
     ("/s3/eng-artifacts?restore", "GET", 405, "MethodNotAllowed", ">RESTORE</", None),
@@ -445,6 +456,7 @@ _WRITE_ROWS = [
     (f"{_KEY}?delete", "POST", _DELETE_BODY),
     ("/s3/eng-artifacts?acl", "PUT", None),
     ("/s3/eng-artifacts?cors", "DELETE", None),
+    ("/s3/eng-artifacts?default-storage-class", "PUT", None),
     (_KEY, "DELETE", None),
     (_KEY, "PUT", b"new bytes"),
     (f"{_KEY}?uploads", "POST", None),
@@ -513,9 +525,14 @@ _OPTIONS_CONFLICTS = [
     ("uploads&acl", "acl, uploads"),
     ("partNumber=1&acl", "acl, partNumber"),
 ]
-# Each path conflicts over its own selectors only: beside `acl`, a bucket's `analytics` is the
-# preflight at a key, and a key's `retention` and `annotationName` at a bucket.
-_OPTIONS_BUCKET_CONFLICTS = [*_OPTIONS_CONFLICTS, ("acl&analytics", "acl, analytics")]
+# Each path conflicts over its own selectors only: beside `acl`, a bucket's `analytics` and
+# `default-storage-class` are the preflight at a key, and a key's `retention` and `annotationName`
+# at a bucket.
+_OPTIONS_BUCKET_CONFLICTS = [
+    *_OPTIONS_CONFLICTS,
+    ("acl&analytics", "acl, analytics"),
+    ("default-storage-class&acl", "acl, default-storage-class"),
+]
 _OPTIONS_KEY_CONFLICTS = [
     *_OPTIONS_CONFLICTS,
     ("acl&retention", "acl, retention"),
@@ -557,7 +574,14 @@ _OPTIONS_QUERY_ROWS = [
     *[
         (path, query, None, None, None)
         for path in _OPTIONS_BUCKET_PATHS
-        for query in ("acl", "partNumber=1&uploadId=u", "acl&retention", "annotationName=x")
+        for query in (
+            "acl",
+            "partNumber=1&uploadId=u",
+            "acl&retention",
+            "annotationName=x",
+            "part",
+            "part&acl",
+        )
     ],
     *[
         (path, query, None, None, None)
@@ -569,6 +593,10 @@ _OPTIONS_QUERY_ROWS = [
             "partNumber=abc",
             "partNumber=1&uploadId=u",
             "acl&analytics",
+            "default-storage-class&acl",
+            "part",
+            "part&acl",
+            "part&uploadId=u&partNumber=1",
         )
     ],
     *[
@@ -740,7 +768,10 @@ def test_s3_a_request_in_a_bucket_the_caller_cannot_see_is_nosuchbucket(live_ser
         ("GET", "/s3/people-vault?versioning", 200),
         ("GET", "/s3/people-vault?acl", 200),
         ("GET", "/s3/people-vault?versions", 200),
+        ("GET", "/s3/people-vault?default-storage-class", 200),
         ("GET", "/s3/people-vault/comp/bands.csv?cors", 404),
+        ("GET", "/s3/people-vault/comp/bands.csv?part", 400),
+        ("GET", "/s3/people-vault/comp/bands.csv?part&uploadId=b&partNumber=1", 404),
         ("PUT", "/s3/people-vault/x.txt", 501),
         ("DELETE", "/s3/people-vault/x.txt?tagging", 501),
         ("GET", "/s3/people-vault/comp/bands.csv", 200),
@@ -1792,8 +1823,8 @@ def test_list_objects_v2_delimiter_common_prefixes(live_server):
 # case-sensitive, two selectors conflict, and HEAD with a selector is 405.
 
 # What real answered each selector's GET with on a bucket nobody configured: status, Content-Type
-# and the body as sent, request ids aside (2026-09-29, us-east-1), and the framing
-# ``backlot.routers.s3._xml`` records.
+# and the body as sent, request ids aside (2026-09-29, us-east-1; `default-storage-class` on
+# 2026-11-30), and the framing ``backlot.routers.s3._xml`` records.
 # fmt: off
 _CONFIGURATION_ROWS = [
     ("abac", 200, None, "chunked",
@@ -1806,6 +1837,8 @@ _CONFIGURATION_ROWS = [
      '<ListBucketAnalyticsConfigurationsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated></ListBucketAnalyticsConfigurationsResult>'),
     ("cors", 404, "application/xml", "chunked",
      '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>NoSuchCORSConfiguration</Code><Message>The CORS configuration does not exist</Message><BucketName>{bucket}</BucketName><RequestId/><HostId/></Error>'),
+    ("default-storage-class", 200, None, "chunked",
+     '<?xml version="1.0" encoding="UTF-8"?>\n<DefaultStorageClassConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><DefaultStorageClass>STANDARD</DefaultStorageClass></DefaultStorageClassConfiguration>'),
     ("encryption", 200, None, "chunked",
      '<?xml version="1.0" encoding="UTF-8"?>\n<ServerSideEncryptionConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule><BucketKeyEnabled>false</BucketKeyEnabled><ApplyServerSideEncryptionByDefault><SSEAlgorithm>AES256</SSEAlgorithm></ApplyServerSideEncryptionByDefault><BlockedEncryptionTypes><EncryptionType>SSE-C</EncryptionType></BlockedEncryptionTypes></Rule></ServerSideEncryptionConfiguration>'),
     ("intelligent-tiering", 200, None, "length",
@@ -2319,13 +2352,32 @@ def _not_overridable(name, value):
 _FOO_REFUSED = _not_overridable("response-foo", "x")
 _SIGV4_ONLY = (400, "InvalidRequest", "Please use Signature Version 4.")
 
+# GetPart's refusals (``backlot.routers.s3._get_part``).
+_MISSING = "Missing required query parameter for this request: {}."
+_PART_NO_UPLOAD_ID = (400, "InvalidRequest", _MISSING.format("uploadId"))
+_PART_NO_NUMBER = (400, "InvalidRequest", _MISSING.format("partNumber"))
+_PART_NO_SUCH_UPLOAD = (404, "NoSuchUpload", "or deleted.</Message><UploadId>b</UploadId>")
+_PART_V4_ONLY = (400, "InvalidRequest", "Please use AWS4-HMAC-SHA256.")
+
+
+def _part_number_refused(value):
+    """GetPart's refusal of a part number, naming it as sent."""
+    return (400, "InvalidArgument", _PART_RANGE + "</Message>" + _argued("partNumber", value))
+
+
+def _not_for_get_part(name, value="x"):
+    """GetPart's refusal of a parameter GetObject takes, naming it and its value."""
+    message = f"{name} query parameter is not supported for this operation."
+    return (400, "InvalidArgument", message + "</Message>" + _argued(name, value))
+
+
 # Where each of an object's refusals sits against the bucket and the credential, as real answered
 # (us-east-1, each rule's date in its docstring): at a key in a bucket that does not exist
 # (`absent`), at the object over a bad secret (`tampered`), at the object signed (`present`) and at
 # a key the bucket does not hold (`missing`), two refusals at once among them; the query, the
 # headers, and the status, code and message fragment. The first column's other values are
-# credentials ``_unsigned_or_v2`` sends, each to the object but `unsigned-absent`, which goes where
-# `absent` does.
+# credentials ``_unsigned_or_v2`` sends, each to the object but those ending `-absent`, which go
+# where `absent` does.
 # fmt: off
 _OBJECT_ORDER_ROWS = [
     ("absent", "annotation&max-annotation-results=0", {}, *_ANNOTATION_COUNT_RANGE),
@@ -2529,16 +2581,122 @@ _OBJECT_ORDER_ROWS = [
     ("unsigned-absent", "acl", {}, *_BUCKET_ABSENT),
     ("unsigned-absent", "annotation=x", {}, *_BUCKET_ABSENT),
     ("sigv2-tampered", "acl", {}, *_SIGNATURE_MISMATCH),
+    # GetPart, its refusals in the order ``backlot.routers.s3._get_part`` gives them.
+    ("present", "part", {}, *_PART_NO_UPLOAD_ID),
+    ("missing", "part", {}, *_PART_NO_UPLOAD_ID),
+    ("present", "part&partNumber=abc", {}, *_PART_NO_UPLOAD_ID),
+    ("present", "part&annotationName=x", {}, *_PART_NO_UPLOAD_ID),
+    ("present", "part&versionId=x", {}, *_PART_NO_UPLOAD_ID),
+    ("present", "part&response-content-type=x", {}, *_PART_NO_UPLOAD_ID),
+    ("present", "part", _GARBAGE_MODE, *_PART_NO_UPLOAD_ID),
+    ("present", "part&uploadId=b", {}, *_PART_NO_NUMBER),
+    ("present", "part&uploadId=b&versionId=x", {}, *_PART_NO_NUMBER),
+    ("present", "part&uploadId=b&response-content-type=x", {}, *_PART_NO_NUMBER),
+    ("present", "part&uploadId=b", _GARBAGE_MODE, *_PART_NO_NUMBER),
+    ("present", "part&uploadId=b&partNumber=abc", {}, *_part_number_refused("abc")),
+    ("present", "part&uploadId=b&partNumber=0", {}, *_part_number_refused("0")),
+    ("present", "part&uploadId=b&partNumber=10001", {}, *_part_number_refused("10001")),
+    ("present", "part&uploadId=b&partNumber=-1", {}, *_part_number_refused("-1")),
+    ("present", "part&uploadId=b&partNumber=", {}, *_part_number_refused("")),
+    ("present", "part&uploadId=b&partNumber=%201", {}, *_part_number_refused(" 1")),
+    ("present", "part&uploadId=b&partNumber=1.0", {}, *_part_number_refused("1.0")),
+    ("present", "part&uploadId=b&partNumber=abc&versionId=x", {}, *_part_number_refused("abc")),
+    ("present", "part&uploadId=b&partNumber=abc&response-content-type=x", {},
+     *_part_number_refused("abc")),
+    ("present", "part&uploadId=b&partNumber=abc", _GARBAGE_MODE, *_part_number_refused("abc")),
+    ("present", "part&uploadId=b&partNumber=1&response-content-type=x", {},
+     *_not_for_get_part("response-content-type")),
+    ("present", "part&uploadId=b&partNumber=1&response-content-type=x&response-cache-control=x", {},
+     *_not_for_get_part("response-cache-control")),
+    ("present", "part&uploadId=b&partNumber=1&response-cache-control=x&response-content-type=x", {},
+     *_not_for_get_part("response-cache-control")),
+    ("present",
+     "part&uploadId=b&partNumber=1&response-expires=x&response-content-disposition=x", {},
+     *_not_for_get_part("response-content-disposition")),
+    ("present",
+     "part&uploadId=b&partNumber=1&response-content-encoding=x&response-content-language=x", {},
+     *_not_for_get_part("response-content-encoding")),
+    ("present", "part&uploadId=b&partNumber=1&versionId=x&response-content-type=x", {},
+     *_not_for_get_part("response-content-type")),
+    ("present", "part&uploadId=b&partNumber=1&response-content-type=x", _GARBAGE_MODE,
+     *_not_for_get_part("response-content-type")),
+    ("present", "part&uploadId=b&partNumber=1&versionId=x", {}, *_not_for_get_part("versionId")),
+    ("present", "part&uploadId=b&partNumber=1&versionId=null", {},
+     *_not_for_get_part("versionId", "null")),
+    ("present", "part&uploadId=b&partNumber=1&versionId=", {}, *_not_for_get_part("versionId", "")),
+    ("present", "part&uploadId=b&partNumber=1&versionId=x", _GARBAGE_MODE,
+     *_not_for_get_part("versionId")),
+    ("present", "part&uploadId=b&partNumber=1", _GARBAGE_MODE,
+     400, "InvalidArgument",
+     "x-amz-checksum-mode is invalid.</Message>" + _argued("x-amz-checksum-mode", "garbage")),
+    ("present", "part&uploadId=b&partNumber=1", {"x-amz-checksum-mode": ""},
+     400, "InvalidArgument",
+     "x-amz-checksum-mode is invalid.</Message>" + _argued("x-amz-checksum-mode", "")),
+    ("present", "part&uploadId=b&partNumber=1", {}, *_PART_NO_SUCH_UPLOAD),
+    ("missing", "part&uploadId=b&partNumber=1", {}, *_PART_NO_SUCH_UPLOAD),
+    ("present", "part&uploadId=b&partNumber=01", {}, *_PART_NO_SUCH_UPLOAD),
+    ("present", "part&uploadId=b&partNumber=00001", {}, *_PART_NO_SUCH_UPLOAD),
+    ("present", "part&uploadId=b&partNumber=010000", {}, *_PART_NO_SUCH_UPLOAD),
+    ("present", "part&uploadId=b&partNumber=10000", {}, *_PART_NO_SUCH_UPLOAD),
+    ("present", "part&uploadId=b&partNumber=1&response-foo=x", {}, *_PART_NO_SUCH_UPLOAD),
+    ("present", "part&uploadId=b&partNumber=1&max-parts=abc", {}, *_PART_NO_SUCH_UPLOAD),
+    ("present", "part&uploadId=b&partNumber=1&x-id=GetPart", {}, *_PART_NO_SUCH_UPLOAD),
+    ("present", "part&uploadId=b&partNumber=1", {"Range": "bytes=0-1"}, *_PART_NO_SUCH_UPLOAD),
+    ("present", "part&uploadId=b&partNumber=1", {"x-amz-checksum-mode": "ENABLED"},
+     *_PART_NO_SUCH_UPLOAD),
+    ("present", "part&uploadId=b&partNumber=1", {"x-amz-checksum-mode": "enabled"},
+     *_PART_NO_SUCH_UPLOAD),
+    ("present", "part&uploadId=&partNumber=1", {},
+     404, "NoSuchUpload", "or deleted.</Message><UploadId></UploadId>"),
+    ("absent", "part", {}, *_BUCKET_ABSENT),
+    ("absent", "part&uploadId=b&partNumber=abc", {}, *_BUCKET_ABSENT),
+    ("tampered", "part", {}, *_SIGNATURE_MISMATCH),
+    ("tampered", "part&uploadId=b&partNumber=abc", {}, *_SIGNATURE_MISMATCH),
+    ("present", "part&uploadId=b&partNumber=abc", _TRAILER_SENT,
+     400, "InvalidRequest", "x-amz-content-sha256 header is invalid."),
+    ("absent", "part", _TRAILER_SENT, *_BUCKET_ABSENT),
+    # Another selector beside `part` is that selector's operation, and so is a valued `part`.
+    ("present", "part&uploadId=b&partNumber=1&acl", {},
+     400, "InvalidArgument", "Conflicting query string parameters: acl, partNumber, uploadId"),
+    ("present", "part&uploadId=b&partNumber=1&website=x", {},
+     400, "InvalidArgument", "Conflicting query string parameters: partNumber, uploadId, website"),
+    ("present", "part&uploads", {},
+     400, "InvalidRequest", "Key is not expected for the GET method ?uploads subresource"),
+    ("present", "part&torrent", {},
+     405, "MethodNotAllowed", "<Method>GET</Method><ResourceType>TORRENT</ResourceType>"),
+    ("present", "part=x&uploadId=b&partNumber=1", {},
+     405, "MethodNotAllowed", "<Method>GET</Method><ResourceType>PART</ResourceType>"),
+    # Unsigned, the bucket an anonymous caller does not see; Signature Version 2 as
+    # ``backlot.routers.s3._get_part`` refuses it, at the object and, in the rows ending `-absent`,
+    # where no bucket has the name; and a valued `part` beside a V2 credential, GetObject's.
+    ("unsigned", "part", {}, 404, "NoSuchBucket", "<BucketName>eng-artifacts</BucketName>"),
+    ("unsigned-absent", "part&uploadId=b&partNumber=1", {}, *_BUCKET_ABSENT),
+    ("sigv2", "part", {}, *_PART_V4_ONLY),
+    ("sigv2", "part&uploadId=b&partNumber=1", {}, *_PART_V4_ONLY),
+    ("sigv2-tampered", "part", {}, *_PART_V4_ONLY),
+    ("sigv2-tampered", "part&uploadId=b&partNumber=1", {}, *_PART_V4_ONLY),
+    ("sigv2-unknown-key", "part", {}, *_PART_V4_ONLY),
+    ("sigv2-query", "part", {}, *_PART_V4_ONLY),
+    ("sigv2-query", "part&uploadId=b&partNumber=1", {}, *_PART_V4_ONLY),
+    ("sigv2-absent", "part", {}, *_BUCKET_ABSENT),
+    ("sigv2-absent", "part&uploadId=b&partNumber=1", {}, *_BUCKET_ABSENT),
+    ("sigv2-tampered-absent", "part", {}, *_PART_V4_ONLY),
+    ("sigv2-no-date", "part", {}, 403, "AccessDenied", "requires a valid Date or x-amz-date"),
+    ("sigv2-expired", "part&uploadId=b&partNumber=1", {}, 403, "AccessDenied", "Request has expired"),
+    ("sigv2-no-date-absent", "part", {}, 403, "AccessDenied", "requires a valid Date or x-amz-date"),
+    ("sigv2-tampered", "part=x", {}, *_SIGNATURE_MISMATCH),
+    ("sigv2-unknown-key", "part=x", {}, 403, "InvalidAccessKeyId", "does not exist in our records"),
 ]
 # fmt: on
 
 
 def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
-    """``(url, headers)`` for a request sent unsigned (`unsigned`, `unsigned-absent`), with an
-    empty `Authorization` (`empty`), with Signature Version 2 in the header over the string real
-    signs (`sigv2`), over a bad secret (`sigv2-tampered`), with an access key no token holds
-    (`sigv2-unknown-key`) or dated two hours back (`sigv2-skewed`), in the query over the string
-    real signs (`sigv2-query`), or with a header refused for its shape (`bearer`, `no-space`)."""
+    """``(url, headers)`` for a request sent unsigned (`unsigned`), with an empty `Authorization`
+    (`empty`), with Signature Version 2 in the header over the string real signs (`sigv2`), over a
+    bad secret (`sigv2-tampered`), with an access key no token holds (`sigv2-unknown-key`), dated
+    two hours back (`sigv2-skewed`) or with no date (`sigv2-no-date`), in the query over the string
+    real signs (`sigv2-query`) or past its `Expires` (`sigv2-expired`), or with a header refused for
+    its shape (`bearer`, `no-space`)."""
     import time
     from email.utils import formatdate
     from urllib.parse import quote
@@ -2548,11 +2706,14 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
         "empty": {"Authorization": ""},
         "bearer": {"Authorization": "Bearer x"},
         "no-space": {"Authorization": "AWS"},
+        "sigv2-no-date": {"Authorization": f"AWS {_UNKNOWN}:bad"},
     }
     if where in fixed:
         return url, fixed[where]
-    if where.startswith("unsigned"):
+    if where == "unsigned":
         return url, {}
+    if where == "sigv2-expired":
+        return f"{url}&AWSAccessKeyId={_UNKNOWN}&Expires=1&Signature=bad", {}
     key, secret = synth.s3_access_key_id(token), synth.s3_secret_access_key(token)
     raw_path, _, query = path.partition("?")
     if where == "sigv2-query":
@@ -2581,11 +2742,11 @@ def test_an_objects_subresource_refusals_sit_where_real_puts_them(live_server):
     base_url, settings = live_server
     answers, expected = {}, {}
     for where, query, headers, status, code, fragment in _OBJECT_ORDER_ROWS:
-        path = {
-            "absent": "/s3/no-such-bucket/k.txt",
-            "unsigned-absent": "/s3/no-such-bucket/k.txt",
-            "missing": "/s3/eng-artifacts/no/such.md",
-        }.get(where, OBJECT_PATH) + (f"?{query}" if query else "")
+        path = (
+            "/s3/no-such-bucket/k.txt"
+            if where.endswith("absent")
+            else {"missing": "/s3/eng-artifacts/no/such.md"}.get(where, OBJECT_PATH)
+        ) + (f"?{query}" if query else "")
         if where in ("absent", "missing", "present", "tampered"):
             url, signed = _sign_get(
                 base_url,
@@ -2595,7 +2756,9 @@ def test_an_objects_subresource_refusals_sit_where_real_puts_them(live_server):
                 extra_headers=headers,
             )
         else:
-            url, signed = _unsigned_or_v2(base_url, path, settings.admin_token, where)
+            url, signed = _unsigned_or_v2(
+                base_url, path, settings.admin_token, where.removesuffix("-absent")
+            )
         r = httpx.get(url, headers=signed)
         row = f"{where}-{query}" + "".join(f"-{name}:{value}" for name, value in headers.items())
         answers[row] = (
@@ -2839,6 +3002,11 @@ _OBJECT_ANSWER_ROWS = [
     ("annotation=x&max-annotation-results=abc", {}, 200, None, False),
     ("annotation=x&versionId=null", {}, 200, None, False),
     ("annotation=x&partNumber=1", {}, 206, _FULL_RANGE, False),
+    # A key's `default-storage-class`, a bucket selector real ignores there, and a `part` with a
+    # value or spelt `Part`, which is not GetPart's.
+    ("default-storage-class", {}, 200, None, False),
+    ("part=x", {}, 200, None, False),
+    ("Part", {}, 200, None, False),
 ]
 
 
@@ -3399,18 +3567,23 @@ def test_head_with_a_subresource_names_what_a_get_serves_and_a_bare_head_still_a
         ("/s3/no-such-bucket/a.txt?uploadId=x", "GET"),
         ("/s3/no-such-bucket?metadataAnnotationTable", None),
         ("/s3/eng-artifacts?metadataJournalTable", None),
+        # GetPart's two parameters with `part` beside them, refused as they are without it.
+        (f"{OBJECT_PATH}?part&uploadId=x", "GET"),
+        (f"{OBJECT_PATH}?part&uploadId=x&partNumber=1", None),
     ):
         err = _refused(base_url, path, token, method="HEAD")
         assert err.code == 405 and err.read() == b"", path
         assert err.headers.get("Content-Type") == "application/xml", path
         assert err.headers.get("Allow") == allow, path
     # The bucket selectors real ignores at a key's path, `metrics` among them, leave its HEAD the
-    # object's (same date).
+    # object's (same date), and so do `default-storage-class` and a `part` alone.
     for path in (
         "/s3/eng-artifacts",
         OBJECT_PATH,
         f"{OBJECT_PATH}?metrics",
         f"{OBJECT_PATH}?metadataInventoryTable",
+        f"{OBJECT_PATH}?default-storage-class",
+        f"{OBJECT_PATH}?part",
     ):
         url, headers = _sign_get(base_url, path, token, method="HEAD")
         with urllib.request.urlopen(
@@ -3451,6 +3624,10 @@ _MEMBER_ROWS = [
     ("GET", "/s3/eng-artifacts?list-type=2&max-keys=-1", *_bad_argument("maxKeys", "-1")),
     ("GET", "/s3/eng-artifacts?list-type=2&marker=x", *_bad_argument("marker")),
     ("GET", "/s3/eng-artifacts?acl&versioning", *_bad_argument("ResourceType", "acl")),
+    ("GET", "/s3/eng-artifacts?default-storage-class&versioning",
+     *_bad_argument("ResourceType", "default-storage-class")),
+    ("GET", "/s3/eng-artifacts?default-storage-class&partNumber=1",
+     *_bad_argument("ResourceType", "default-storage-class")),
     ("GET", "/s3/eng-artifacts?delete", *_not_allowed("GET", "MULTI_OBJECT_DELETE")),
     ("GET", f"{OBJECT_PATH}?uploads", *_INVALID_REQUEST),
     ("GET", f"{OBJECT_PATH}?uploadId=abc123", 404, "NoSuchUpload", "<UploadId>abc123</UploadId>"),
@@ -3653,6 +3830,7 @@ _PARAMETER_ROWS = [
     ("GET", "/s3/eng-artifacts?session&versionId=x", *_VERSION_ID_X),
     ("GET", "/s3/eng-artifacts?versions&versionId=x", *_VERSION_ID_X),
     ("GET", "/s3/eng-artifacts?uploads&versionId=x", *_VERSION_ID_X),
+    ("GET", "/s3/eng-artifacts?default-storage-class&versionId=x", *_VERSION_ID_X),
     ("GET", "/s3/eng-artifacts?versioning&versionId=", 400, _NO_VERSION_ID,
      _argued("versionId", "")),
     ("GET", "/s3/eng-artifacts?versioning&versionId=null", 400, _NO_VERSION_ID,

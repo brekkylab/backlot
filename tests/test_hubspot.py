@@ -2037,6 +2037,83 @@ def test_hubspot_search_compares_an_enumeration_value_exactly(tmp_path, object_t
         assert (total("NOT_IN", values=[stored]), total("NOT_IN", values=[other])) == (0, 1)
 
 
+def test_hubspot_serves_a_number_a_boolean_or_a_list_property_as_its_text(tmp_path):
+    """Each object read serves the text `_served_property` describes, for the whole record and for a
+    projection of one number."""
+    from tests._helpers import client_for
+
+    typed = {
+        "name": "Typed",
+        "numberofemployees": 420,
+        "annualrevenue": 1.5,
+        "ratio": 1.0,
+        "offset": -0.0,
+        "is_public": False,
+        "hs_is_target_account": True,
+        "tags": ["machine_learning", "ai_agents"],
+        "scores": [1, 2.5, True],
+        "code": "420",
+        "flag_text": "true",
+        "closedate": None,
+        "nested": [["a"], "b"],
+        "address": {"city": "Lyon"},
+    }
+    served = {
+        "name": "Typed",
+        "numberofemployees": "420",
+        "annualrevenue": "1.5",
+        "ratio": "1.0",
+        "offset": "-0.0",
+        "is_public": "false",
+        "hs_is_target_account": "true",
+        "tags": "machine_learning;ai_agents",
+        "scores": "1;2.5;true",
+        "code": "420",
+        "flag_text": "true",
+        "closedate": None,
+        "nested": [["a"], "b"],
+        "address": {"city": "Lyon"},
+    }
+    record = {
+        "source_type": "hubspot",
+        "doc_id": "hs-typed",
+        "object_type": "companies",
+        "title": "Typed",
+        "properties": typed,
+    }
+    s = tiny_corpus(tmp_path, [record])
+    base = "/hubspot/crm/v3/objects/companies"
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        rid = c.get(base, headers=h).json()["results"][0]["id"]
+        answered = {}
+        # each projection as the query string carries it and as the body does
+        for keep, query, body in [
+            ("all", {}, {}),
+            ("one", {"properties": "numberofemployees"}, {"properties": ["numberofemployees"]}),
+        ]:
+            for route, r in [
+                ("list", c.get(base, headers=h, params=query)),
+                ("by id", c.get(f"{base}/{rid}", headers=h, params=query)),
+                ("search", c.post(f"{base}/search", headers=h, json=body)),
+                (
+                    "batch/read",
+                    c.post(f"{base}/batch/read", headers=h, json={"inputs": [{"id": rid}], **body}),
+                ),
+            ]:
+                got = r.json()
+                answered[keep, route] = (
+                    r.status_code,
+                    got.get("results", [got])[0].get("properties"),
+                )
+    expected = {"all": served, "one": {"numberofemployees": "420"}}
+    assert answered == {
+        (keep, route): (200, properties)
+        for keep, properties in expected.items()
+        for route in ("list", "by id", "search", "batch/read")
+    }
+
+
 _WILDCARD_ROWS = [
     ("name", "Clin*", {"Borealis Clinics"}),
     ("name", "*lini*", {"Borealis Clinics"}),

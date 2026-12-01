@@ -1159,8 +1159,14 @@ async def jira_search(request: Request):
         reconcile_count = len(request.query_params.getlist("reconcileIssues"))
     # An undecodable token is refused before the project clause is resolved (measured
     # 2026-09-16; see test_jira_search_refuses_a_page_token_it_cannot_decode).
-    offset = decode_cursor_or_none(None if token is None else str(token))
+    offset = decode_cursor_or_none(None if token is None else str(token), bind=jql)
     if offset is None:
+        # A token is bound to the `jql` that minted it, as spelt: real refused one for another
+        # `jql`, for the minting `jql` with `ORDER BY` added or its spaces doubled, and by POST with
+        # another `jql`, and served it for the minting `jql` with another `maxResults` and by POST
+        # (Jira Cloud, 2026-11-28). Real worded that refusal as the one `BOGUS` draws and gave it
+        # ahead of an out-of-range `maxResults`, an empty `jql`, one that is only an `ORDER BY`, a
+        # parse error and an unresolved project (2026-12-01).
         raise errors_atlassian.bad_page_token()
     if reconcile_count > 50:
         # Real counts every value it was sent, a blank one on GET and a null element on POST
@@ -1178,15 +1184,15 @@ async def jira_search(request: Request):
     if not jql.strip():
         raise errors_atlassian.unbounded_jql()
     try:
-        parse_error = _jql_parse_error(jql)
+        order_by = _JqlParser(jql).parse()
     except _JqlTooDeep:
         # A `jql` nested past the depth real's parser answers with a 500 (see `_JqlParser`).
         raise errors_atlassian.jql_stack_overflow()
-    if parse_error is not None:
+    except _JqlParseError as exc:
         # A `jql` Jira's parser cannot parse is its 400 naming what the parser expected, not
         # the unbounded refusal below: the parser runs first, so an `ORDER BY` with no field
         # or with junk after it is this 400, while one that parses still draws the refusal.
-        raise errors_atlassian.jql_parse_error(parse_error)
+        raise errors_atlassian.jql_parse_error(str(exc))
     # One with nothing before its `ORDER BY` (measured 2026-11-21 and 2026-11-22) is refused
     # rather than answered as the unfiltered corpus: the requests real refused with this on Jira
     # Cloud, and those it served beside them, are rows of test_jira_search_reads_a_jql_as_real_does.
@@ -1211,10 +1217,12 @@ async def jira_search(request: Request):
         # drops.
         if term:
             matched = store.search_documents(
-                conn, term, "jira", ids, limit=100_000, offset=0, container=container
+                conn, term, "jira", ids, limit=100_000, container=container, jira_order=order_by
             )
         else:
-            matched = store.list_documents(conn, "jira", container, ids, limit=100_000, offset=0)
+            matched = store.list_documents(
+                conn, "jira", container, ids, limit=100_000, jira_order=order_by
+            )
         kept = [
             r
             for r in matched
@@ -1226,13 +1234,22 @@ async def jira_search(request: Request):
     elif term:  # text ~ / summary ~ / description ~ → full-text search (FTS), scoped to project
         total = store.count_search(conn, term, "jira", ids, container=container)
         rows = store.search_documents(
-            conn, term, "jira", ids, limit=limit, offset=offset, container=container
+            conn,
+            term,
+            "jira",
+            ids,
+            limit=limit,
+            offset=offset,
+            container=container,
+            jira_order=order_by,
         )
     else:
         total = store.count_documents(conn, "jira", container, ids)
-        rows = store.list_documents(conn, "jira", container, ids, limit=limit, offset=offset)
+        rows = store.list_documents(
+            conn, "jira", container, ids, limit=limit, offset=offset, jira_order=order_by
+        )
     issues = [_jira_issue(conn, request, r, fields_only=True) for r in rows]
-    token = next_page_token(offset, len(rows), total)
+    token = next_page_token(offset, len(rows), total, bind=jql)
     return {
         "issues": issues,
         "isLast": token is None,
@@ -1954,7 +1971,7 @@ def _jql_operand(text: str) -> str:
 
 
 class _JqlParseError(Exception):
-    """Raised with the sentence `_jql_parse_error` returns."""
+    """Raised with Jira's error message for a malformed query."""
 
 
 class _JqlTooDeep(Exception):
@@ -2085,14 +2102,14 @@ class _JqlParser:
             f"{self._at(tok[1])}"
         )
 
-    def parse(self) -> None:
+    def parse(self) -> list[tuple[str, str | None]]:
         if not self._is_word(self._peek(), "order"):
             self._parse_clause()
-        if self._is_word(self._peek(), "order"):
-            self._parse_order_by()
+        order = self._parse_order_by() if self._is_word(self._peek(), "order") else []
         rest = self._peek()
         if rest is not None:
             raise self._or_and(rest)
+        return order
 
     def _parse_clause(self) -> None:
         open_ = 0
@@ -2131,7 +2148,7 @@ class _JqlParser:
                     f" quotation marks to use it in a query.{self._at(tok[1])}"
                 )
 
-    def _expect_field(self) -> None:
+    def _expect_field(self) -> str:
         tok = self._next()
         if tok is None:
             raise _JqlParseError(f"{_JQL_PREFIX}Expecting a field name at the end of the query.")
@@ -2143,6 +2160,7 @@ class _JqlParser:
             )
         if tok[0].lower() == "cf":
             self._custom_field_id()
+        return _jql_text(tok[0]).lower()
 
     def _custom_field_id(self) -> None:
         """The `[10016]` after `cf`, in any case and with spaces inside the brackets (each served
@@ -2335,43 +2353,36 @@ class _JqlParser:
                 arguments.append(_jql_text(tok[0]))
         raise _JqlParseError(_JQL_CLOSE_AT_END)
 
-    def _parse_order_by(self) -> None:
+    def _parse_order_by(self) -> list[tuple[str, str | None]]:
         self._next()  # `order`
         by = self._next()
         if by is None:
             raise _JqlParseError(f"{_JQL_PREFIX}Expecting 'by' before the end of the query.")
         if not self._is_word(by, "by"):
             raise _JqlParseError(f"{_JQL_PREFIX}Expecting 'by' but got '{by[0]}'.{self._at(by[1])}")
-        self._expect_field()
-        while (tok := self._peek()) is not None:
-            if self._is_word(tok, "asc", "desc"):
+        order = []
+        while True:
+            field = self._expect_field()
+            direction = None
+            tok = self._peek()
+            if tok is not None and self._is_word(tok, "asc", "desc"):
+                direction = tok[0].lower()
                 self._next()
                 tok = self._peek()
-                if tok is None:
-                    return
-                if tok[0] != ",":
+                if tok is not None and tok[0] != ",":
                     raise _JqlParseError(
                         f"{_JQL_PREFIX}Expecting ',' but got '{tok[0]}'.{self._at(tok[1])}"
                     )
-            elif tok[0] != ",":
+            elif tok is not None and tok[0] != ",":
                 self._reserved_word(tok)
                 raise _JqlParseError(
                     f"{_JQL_PREFIX}Expecting either 'ASC' or 'DESC' but got"
                     f" '{_jql_got(tok[0])}'.{self._at(tok[1])}"
                 )
+            order.append((field, direction))
+            if tok is None:
+                return order
             self._next()
-            self._expect_field()
-
-
-def _jql_parse_error(jql: str) -> str | None:
-    """Real's `errorMessages` sentence for a `jql` its parser refuses, or ``None`` for one it
-    parses. A `jql` nested past the depth real answers with a 500 raises `_JqlTooDeep` instead.
-    """
-    try:
-        _JqlParser(jql).parse()
-    except _JqlParseError as exc:
-        return str(exc)
-    return None
 
 
 def _project_from_jql(conn, jql: str, request: Request | None = None):

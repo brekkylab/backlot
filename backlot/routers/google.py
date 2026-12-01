@@ -1016,6 +1016,7 @@ _GMAIL_KEYS = {
     "in",
     "has",
     "filename",
+    "rfc822msgid",
     "newer_than",
     "older_than",
     "newer",
@@ -1142,8 +1143,8 @@ _GMAIL_NEGATABLE = {"subject", "label", "in"}
 # separator in the run: `NOT<no-break space>from:me` answered nothing, as one term no message holds.
 _GMAIL_NOT = re.compile(
     r"(?:^|(?<=[^\S\xa0]))((?:(?:-*)NOT[^\S\xa0]+(?:-+[^\S\xa0]+)*)+)(-*)"
-    r"(?=(?i:from|to|cc|bcc|subject|label|in|has|filename|after|before|newer|older|newer_than"
-    r"|older_than):)"
+    r"(?=(?i:from|to|cc|bcc|subject|label|in|has|filename|rfc822msgid|after|before|newer|older"
+    r"|newer_than|older_than):)"
 )
 _GMAIL_NOT_DASH = re.compile(r"-(?=NOT)")
 # A `NOT` in a run of them, with any `-` touching it.
@@ -1812,8 +1813,8 @@ _GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.I
 
 def _parse_gmail_q(q: str) -> tuple[str, dict]:
     """Split a Gmail search `q` into (free_text, operators). Honors from:/to:/cc:/bcc:/subject:/
-    after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename: — the rest is
-    free text matched full-text."""
+    after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename:/rfc822msgid: —
+    the rest is free text matched full-text."""
     q = _gmail_brace_leads(q)
     q, any_groups, not_any_groups = _gmail_braces(q)
     q = _GMAIL_QUOTED_OPERATOR.sub(r"\1\2", q)
@@ -1877,6 +1878,9 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             # A `filename:` value with no word in it is no term (`_gmail_filename_match`).
             if key == "filename" and not _GMAIL_FILENAME_WORD.search(value):
                 return " "
+            # An `rfc822msgid:` with nothing inside its quotes stays the text it was.
+            if key == "rfc822msgid" and not _gmail_msgid_value(value.strip('"')):
+                return m.group(0)
             if not value and key not in _GMAIL_ADDRESS_KEYS:
                 if key in _GMAIL_DROPPED_WHEN_EMPTY:
                     return " "
@@ -2232,6 +2236,20 @@ def _gmail_subject_value(value: str) -> str:
     return re.sub(r"^[^\w&]+|[^\w&]+$", "", value.lower())
 
 
+def _gmail_message_id(row) -> str:
+    """The `Message-ID` header a message is served with: the corpus's, or one made from its id."""
+    return row["message_id"] or f"<{row['id']}@{get_settings().org_domain}>"
+
+
+def _gmail_msgid_value(value: str) -> str:
+    """A `Message-ID`, or an `rfc822msgid:` value with its quotes taken off, read the way Gmail
+    compares them: without the angle brackets around it and ignoring case. Measured against gmail.googleapis.com on
+    2026-11-28, `messages.list` and `threads.list` answered `rfc822msgid:` with a message's own
+    Message-ID in angle brackets, without them, in upper case without them and in double quotes with
+    that one message, and `rfc822msgid:nope@example.com` with none."""
+    return value.strip("<>").lower()
+
+
 _GMAIL_FILENAME_WORD = re.compile(r"\w+")
 
 
@@ -2295,6 +2313,9 @@ def _gmail_op_match(row, ops: dict) -> bool:
     for v in ops.get("-subject", []):
         value = _gmail_subject_value(v)
         if value and value in (row["title"] or "").lower():
+            return False
+    for v in ops.get("rfc822msgid", []):
+        if _gmail_msgid_value(v) != _gmail_msgid_value(_gmail_message_id(row)):
             return False
     # `in:` and `label:` ask the same question of a message — Gmail's folders ARE labels — and both
     # have to see the label a message is served under rather than only a stated one. `in:anywhere`
@@ -3007,7 +3028,7 @@ def _gmail_message(
     ts = _gmail_ts(row)
     author = row["author_email"]
     display = author.split("@")[0].replace(".", " ").title()
-    msg_id = row["message_id"] or f"<{row['id']}@{get_settings().org_domain}>"
+    msg_id = _gmail_message_id(row)
     headers = [
         {
             "name": "Delivered-To",

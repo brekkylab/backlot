@@ -26353,3 +26353,41 @@ def test_gmail_filename_search_matches_the_words_of_an_attachment_name(tmp_path)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_FILENAME_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+_GMAIL_RFC822MSGID_RECORDS = [
+    {"doc_id": "plan", "title": "Rollout plan", "message_id": "<plan-2026-02-01@acme.com>"},
+    {"doc_id": "lunch", "title": "Lunch on Friday", "message_id": "<lunch-2026-02-02@acme.com>"},
+    {"doc_id": "bare", "title": "No Message-ID of its own"},
+]
+_GMAIL_RFC822MSGID_ROWS = [
+    ("rfc822msgid:<plan-2026-02-01@acme.com>", ["plan"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com", ["plan"]),
+    ("rfc822msgid:PLAN-2026-02-01@ACME.COM", ["plan"]),
+    ('rfc822msgid:"plan-2026-02-01@acme.com"', ["plan"]),
+    ("rfc822msgid:lunch-2026-02-02@acme.com", ["lunch"]),
+    ("rfc822msgid:nope@example.com", []),
+    # the Message-ID a message with none in the corpus is served with
+    (f"rfc822msgid:{served_id('gmail', 'bare')}@acme.com", ["bare"]),
+]
+
+
+def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
+    """The rule `_gmail_msgid_value` records, on both listings: the message whose `Message-ID` the
+    value names."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-02-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_RFC822MSGID_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_RFC822MSGID_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)

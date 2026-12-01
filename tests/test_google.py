@@ -207,6 +207,74 @@ def test_a_message_with_no_recipient_serves_no_to_header(tmp_path, mailbox):
     }
 
 
+def test_gmail_rfc822msgid_matches_message_id_header(tmp_path):
+    """`rfc822msgid:` matches a message by its `Message-ID` header via `_gmail_rfc822msgid_match`,
+    with or without angle brackets, case-insensitively, and in quotes."""
+    msgid = "<plan-2026-02-01@acme.com>"
+    bare = msgid.strip("<>")
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "gmail",
+                "doc_id": "plan",
+                "mailbox": "ava",
+                "title": "Rollout plan",
+                "content": "Plan attached.",
+                "author_email": "bob@acme.com",
+                "to": "ava@acme.com",
+                "message_id": msgid,
+                "readers": ["ava@acme.com"],
+            },
+            {
+                "source_type": "gmail",
+                "doc_id": "lunch",
+                "mailbox": "ava",
+                "title": "Lunch on Friday",
+                "content": "Pizza or sushi?",
+                "author_email": "mia@acme.com",
+                "to": "ava@acme.com",
+                "message_id": "<lunch-2026-02-02@acme.com>",
+                "readers": ["ava@acme.com"],
+            },
+        ],
+    )
+    with client_for(settings, reload=True) as client:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        for q in (
+            f"rfc822msgid:{msgid}",
+            f"rfc822msgid:{bare}",
+            f"rfc822msgid:{bare.upper()}",
+            f'rfc822msgid:"{bare}"',
+        ):
+            assert (
+                len(
+                    client.get("/gmail/v1/users/me/messages", params={"q": q}, headers=h)
+                    .json()
+                    .get("messages", [])
+                )
+                == 1
+            )
+            assert (
+                len(
+                    client.get("/gmail/v1/users/me/threads", params={"q": q}, headers=h)
+                    .json()
+                    .get("threads", [])
+                )
+                == 1
+            )
+        assert (
+            client.get(
+                "/gmail/v1/users/me/messages",
+                params={"q": "rfc822msgid:nope@example.com"},
+                headers=h,
+            )
+            .json()
+            .get("messages", [])
+            == []
+        )
+
+
 def test_gmail_messages_list_serves_hex_ids(client, admin_h):
     """The ids a client receives must look like Gmail's, not like the corpus's dsids: `dsid_…` is
     not hex, so real Gmail would call it an invalid id value.

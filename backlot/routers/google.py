@@ -1020,6 +1020,7 @@ _GMAIL_KEYS = {
     "older_than",
     "newer",
     "older",
+    "rfc822msgid",
 }
 # Real reads `newer:` as `after:` and `older:` as `before:`, so each is folded into the operator
 # it is another name for. Measured on a Workspace mailbox on 2026-10-15: messages.list and
@@ -2266,6 +2267,18 @@ def _gmail_filename_match(filename: object, value: str) -> bool:
     )
 
 
+def _gmail_rfc822msgid_match(row, value: str) -> bool:
+    """Match Gmail `rfc822msgid:` against a message's `Message-ID` header.
+
+    Measured against gmail.googleapis.com on 2026-11-28: `rfc822msgid:` matches a message's
+    `Message-ID` with or without angle brackets, in upper case, and in double quotes.
+    """
+    msg_id = row["message_id"] or f"<{row['id']}@{get_settings().org_domain}>"
+    target = value.strip().strip('"').strip("<>").lower()
+    actual = msg_id.strip().strip("<>").lower()
+    return bool(target) and actual == target
+
+
 def _gmail_op_match(row, ops: dict) -> bool:
     if _GMAIL_NOTHING in ops:
         return False
@@ -2335,6 +2348,12 @@ def _gmail_op_match(row, ops: dict) -> bool:
     for v in ops.get("before", []):
         d = _gmail_date(v)
         if d is not None and ts >= d:
+            return False
+    for v in ops.get("rfc822msgid", []):
+        if not _gmail_rfc822msgid_match(row, v):
+            return False
+    for v in ops.get("-rfc822msgid", []):
+        if _gmail_rfc822msgid_match(row, v):
             return False
     return True
 

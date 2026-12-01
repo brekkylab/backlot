@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from typing import Annotated, NamedTuple
 from urllib.parse import quote, unquote_plus
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -3715,13 +3716,19 @@ def _since(value: str | None, *, comments: bool = False) -> datetime | None:
     """GitHub's listing cutoff: api.github.com issue measurements on 2026-11-28, supplemented
     for both listings on 2026-12-01.
 
-    Both accept dates alone, a space or T separator, omitted zones and explicit offsets. Both
-    refuse `nope` and epoch-second text with the same message but their own documentation anchor,
-    and neither refusal carries `errors`. An empty value is refused only on the issue listing,
-    with its older documentation anchor and different message; on comments it filters nothing.
-    Despite the published description's "after", both include the exact updated second. Issues
-    also include that second for fractional cutoffs through .999999; comments exclude it for
-    even .000001. So issues compare whole seconds, while comments preserve the cutoff's fraction.
+    Both accept dates alone, a space or T separator, omitted zones and explicit offsets, and read a
+    value with no zone, a date alone among them, as US Pacific time with daylight saving: on
+    2026-12-01 `2026-11-20T16:04:20` kept an issue updated at `2026-11-21T00:04:20Z` and
+    `2026-09-28T17:54:10` a comment updated at `2026-09-29T00:54:10Z`, one second later left each
+    out, and `2026-11-21` left the issue out. Both refuse `nope` and epoch-second text with the same
+    message but their own documentation anchor, and neither refusal carries `errors`. An empty value
+    is refused only on the issue listing, with its older documentation anchor and different message;
+    on comments it filters nothing. The 404 for an unknown repository or issue and
+    :func:`_invalid_issue_state` answer ahead of a refused `since`, which answers ahead of
+    `sort=bogus`, `direction=bogus` and `per_page=abc`. Despite the published description's "after",
+    both include the exact updated second. Issues also include that second for fractional cutoffs
+    through .999999; comments exclude it for even .000001. So issues compare whole seconds, while
+    comments preserve the cutoff's fraction.
     """
     if value is None or (comments and not value):
         return None
@@ -3758,7 +3765,9 @@ def _since(value: str | None, *, comments: bool = False) -> datetime | None:
             "status": "422",
         }
         raise exc from None
-    when = when.astimezone(timezone.utc) if when.tzinfo else when.replace(tzinfo=timezone.utc)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=ZoneInfo("America/Los_Angeles"))
+    when = when.astimezone(timezone.utc)
     return when if comments else when.replace(microsecond=0)
 
 

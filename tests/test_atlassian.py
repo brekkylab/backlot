@@ -1292,9 +1292,81 @@ def test_jira_search_filtered_by_project(client, admin_h):
     assert {i["fields"]["summary"] for i in unfiltered["issues"]} == titles
 
 
-def test_jira_search_filters_on_an_assignee_clause(tmp_path):
+def test_jira_search_orders_the_match_set_before_paging(tmp_path):
+    """Each row appends a clause to 'project = PAY' and lists the keys in page order.
+    See store._jira_order_by for the measurements of statuses, aliases, and tie order.
+    """
+    corpus = [
+        {
+            "source_type": "jira",
+            "key": f"PAY-{number}",
+            "project": "pay",
+            "title": f"Payment {number}",
+            "content": "Relevant payment work",
+            "author_email": "owner@example.com",
+            "assignee": "owner@example.com",
+            "status": status,
+            "created": f"2026-02-{created:02}T00:00:00Z",
+            "updated": f"2026-03-{updated:02}T00:00:00Z",
+        }
+        for number, status, created, updated in (
+            (1, "To Do", 2, 3),
+            (2, "To Do", 3, 1),
+            (10, "In Progress", 1, 2),
+        )
+    ]
+    rows = [
+        ("", [2, 1, 10]),
+        (" ORDER BY created", [2, 1, 10]),
+        (" order by created asc", [10, 1, 2]),
+        (' ORDER BY "updated" ASC', [2, 10, 1]),
+        (" ORDER BY key ASC", [1, 2, 10]),
+        (" ORDER BY key DESC", [10, 2, 1]),
+        (" ORDER BY issueKey ASC", [1, 2, 10]),
+        (" ORDER BY workItemKey DESC", [10, 2, 1]),
+        (" ORDER BY createdDate ASC", [10, 1, 2]),
+        (" ORDER BY updatedDate ASC", [2, 10, 1]),
+        (" ORDER BY status ASC, key DESC", [2, 1, 10]),
+        (" ORDER BY status ASC", [2, 1, 10]),
+        (" ORDER BY status DESC", [10, 2, 1]),
+        (" ORDER BY status", [10, 2, 1]),
+        (" ORDER BY nosuch", [2, 1, 10]),
+        (" AND summary ~ Payment ORDER BY key DESC", [10, 2, 1]),
+        (" AND assignee is not EMPTY ORDER BY key ASC", [1, 2, 10]),
+        (" AND key != PAY-1 ORDER BY key DESC", [10, 2]),
+        (" AND summary ~ Payment AND issuekey in (PAY-1, PAY-10) ORDER BY key DESC", [10, 1]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        answers = {}
+        for suffix, _ in rows:
+            params = {"jql": f"project = PAY{suffix}", "maxResults": 1}
+            pages = []
+            for _ in corpus:
+                response = client.get(
+                    "/atlassian/rest/api/3/search/jql", headers=headers, params=params
+                )
+                page = response.json()
+                pages.append(
+                    (response.status_code, [issue["key"] for issue in page.get("issues", [])])
+                )
+                if page.get("isLast") or "nextPageToken" not in page:
+                    break
+                params["nextPageToken"] = page["nextPageToken"]
+            answers[suffix] = (pages, page.get("isLast"))
+    expected = {
+        suffix: ([(200, [f"PAY-{number}"]) for number in keys], True) for suffix, keys in rows
+    }
+    assert answers == expected
+
+
+def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
-    what each clause was measured to keep is at `_assignee_from_jql`."""
+    what each clause was measured to keep is at `_assignee_from_jql` and `_key_from_jql`. In a row,
+    `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's
+    issues, `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a
+    zero before its number, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1336,6 +1408,36 @@ def test_jira_search_filters_on_an_assignee_clause(tmp_path):
         ("(assignee is EMPTY OR assignee is not EMPTY)", ["ann's", "bo's", "nobody's"]),
         (f"assignee = {ann} AND summary ~ ann", ["ann's"]),
         ("assignee = currentUser()", ["bo's"]),
+        ("key = {ann_key}", ["ann's"]),
+        ("key = {ann_key_lower}", ["ann's"]),
+        ("issuekey = {ann_key}", ["ann's"]),
+        ('key = "{ann_key}"', ["ann's"]),
+        ("id = {ann_id}", ["ann's"]),
+        ('id = "{ann_id}"', ["ann's"]),
+        ("key = {ann_key_zero}", []),
+        ("id = 0{ann_id}", []),
+        ("key in ({ann_key}, {bo_key})", ["ann's", "bo's"]),
+        ("key in ({ann_key_lower}, {bo_key})", ["ann's", "bo's"]),
+        ("id in ({ann_id}, {bo_id})", ["ann's", "bo's"]),
+        ("issuekey in ({ann_key}, {bo_key})", ["ann's", "bo's"]),
+        ("key = PAY-99999", []),
+        ("key = NOPE-1", []),
+        ("key != {ann_key}", ["bo's", "nobody's"]),
+        ("key != {ann_key_lower}", ["bo's", "nobody's"]),
+        ("issuekey != {ann_key}", ["bo's", "nobody's"]),
+        ("id != {ann_id}", ["bo's", "nobody's"]),
+        ("key is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("key not in (NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("key in ({ann_key}, {bo_key}) AND key != {bo_key}", ["ann's"]),
+        ("key = {bo_key} AND assignee = {ann}", []),
+        ("(key = {ann_key} OR key != {ann_key})", ["ann's", "bo's", "nobody's"]),
+        ("key != {ann_key} ORDER BY key", ["bo's", "nobody's"]),
+        ("key = {ann_key} AND key = {bo_key}", []),
+        ("key = {ann_key} && key != {ann_key}", []),
+        ("(key = {ann_key} || key != {ann_key})", ["ann's", "bo's", "nobody's"]),
+        ("NOT (key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("!(key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ('summary ~ "key = NOPE-1"', []),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
@@ -1351,8 +1453,24 @@ def test_jira_search_filters_on_an_assignee_clause(tmp_path):
             return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
 
         admin = written["admin_token"]
+        served = {
+            i["fields"]["summary"]: i
+            for i in titles("(assignee is EMPTY OR assignee is not EMPTY)", admin)[1]["issues"]
+        }
+        names = {
+            "ann": ann,
+            "ann_key": served["ann's"]["key"],
+            "ann_key_lower": served["ann's"]["key"].lower(),
+            "ann_key_zero": served["ann's"]["key"].replace("-", "-0"),
+            "ann_id": served["ann's"]["id"],
+            "bo_key": served["bo's"]["key"],
+            "bo_id": served["bo's"]["id"],
+        }
         answers = {
-            clause: titles(clause, tokens["bo.kim@x.com"] if "currentUser" in clause else admin)[0]
+            clause: titles(
+                clause.format(**names),
+                tokens["bo.kim@x.com"] if "currentUser" in clause else admin,
+            )[0]
             for clause, _ in rows
         }
         assert answers == {clause: want for clause, want in rows}
@@ -1363,6 +1481,12 @@ def test_jira_search_filters_on_an_assignee_clause(tmp_path):
         token = page["nextPageToken"]
         second, page = titles("assignee is not EMPTY", admin, maxResults=1, nextPageToken=token)
         assert sorted(first + second) == ["ann's", "bo's"] and page["isLast"] is True
+        key_clause = "key != {ann_key}".format(**names)
+        first, page = titles(key_clause, admin, maxResults=1)
+        assert len(first) == 1 and page["isLast"] is False and page["nextPageToken"]
+        token = page["nextPageToken"]
+        second, page = titles(key_clause, admin, maxResults=1, nextPageToken=token)
+        assert sorted(first + second) == ["bo's", "nobody's"] and page["isLast"] is True
 
 
 def _service(status, exception, message):
@@ -2647,11 +2771,11 @@ _SPACE_KEYS = {
     "po_lower": synth.confluence_space_key("people-ops").lower(),
 }
 
-# What `space?spaceKey=` lists, as `_space_keys` and `confluence_spaces` record real reading it:
-# the query, whose token asks, the spaces listed, and whether the page answers a `next`. ava
-# reaches `handbook` alone.
+# What `space?spaceKey=` and `space?type=` list, as `_space_keys` and `confluence_spaces` record
+# real reading them: the query, whose token asks, the spaces listed, and whether the page answers a
+# `next`. ava reaches `handbook` alone, and both spaces are served as `global`.
 # fmt: off
-_SPACE_KEY_ROWS = [
+_SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "admin", ["people-ops"], False),
     ([("spaceKey", "{po_lower}")], "admin", ["people-ops"], False),
     ([("spaceKey", "NOSUCH")], "admin", [], False),
@@ -2671,12 +2795,20 @@ _SPACE_KEY_ROWS = [
     ([("spaceKey", "{po},{hb}"), ("limit", "1")], "admin", ["handbook"], True),
     ([("spaceKey", "{po}")], "ava", [], False),
     ([("spaceKey", "{po},{hb}"), ("limit", "1")], "ava", ["handbook"], False),
+    ([("type", "global")], "admin", ["handbook", "people-ops"], False),
+    ([("type", "GLOBAL")], "admin", ["handbook", "people-ops"], False),
+    ([("type", "")], "admin", ["handbook", "people-ops"], False),
+    ([("type", " global")], "admin", [], False),
+    ([("type", "personal")], "admin", [], False),
+    ([("type", "bogus")], "admin", [], False),
+    ([("type", "global"), ("type", "global")], "admin", [], False),
+    ([("type", ""), ("type", "global")], "admin", [], False),
 ]
 # fmt: on
 
 
-@pytest.mark.parametrize("params, caller, names, has_next", _SPACE_KEY_ROWS)
-def test_confluence_space_listing_lists_the_spaces_space_key_names(
+@pytest.mark.parametrize("params, caller, names, has_next", _SPACE_FILTER_ROWS)
+def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
     client, admin_h, tokens, params, caller, names, has_next
 ):
     """Over the bundled corpus, for an admin and for ava, the scoped token the narrowing must not
@@ -2695,10 +2827,10 @@ def test_confluence_space_listing_lists_the_spaces_space_key_names(
 
 
 def test_confluence_space_listing_declares_the_parameters_it_reads(client):
-    """The served spec names `spaceKey` beside the page pair and `expand`, so a generated client
-    can find the narrowing."""
+    """The served spec names `spaceKey` and `type` beside the page pair and `expand`, so a
+    generated client can find the narrowings."""
     op = client.app.openapi()["paths"]["/atlassian/wiki/rest/api/space"]["get"]
-    assert {p["name"] for p in op["parameters"]} == {"expand", "spaceKey", "limit", "start"}
+    assert {p["name"] for p in op["parameters"]} == {"expand", "spaceKey", "type", "limit", "start"}
 
 
 def test_confluence_single_space_get(client, admin_h):
@@ -7542,7 +7674,7 @@ def test_jira_search_max_results_range_loses_to_a_bad_page_token_on_get(client, 
         params={"jql": "project = payments", "maxResults": -1, "nextPageToken": "not-a-token"},
     )
     assert r.status_code == 400, r.text
-    assert r.json()["errorMessages"] == ["The provided nextPageToken is invalid or has expired."]
+    assert r.json()["errorMessages"] == ["The provided next page token is invalid or expired."]
 
 
 def test_jira_search_max_results_range_wins_over_the_unbounded_jql_refusal_on_get(client, admin_h):
@@ -8106,7 +8238,7 @@ def test_jira_search_refuses_a_page_token_it_cannot_decode(client, admin_h, meth
         r = _search_post(client, admin_h, jql=jql, nextPageToken="BOGUS")
     assert r.status_code == 400, r.text
     assert r.json()["errors"] == {}
-    assert "nextPageToken" in r.json()["errorMessages"][0]
+    assert r.json()["errorMessages"] == ["The provided next page token is invalid or expired."]
 
 
 def test_jira_search_still_pages_on_a_token_it_issued(client, admin_h):
@@ -8122,6 +8254,56 @@ def test_jira_search_still_pages_on_a_token_it_issued(client, admin_h):
         ).json()["issues"][0]["key"]
         != first["issues"][0]["key"]
     )
+
+
+# Method, JQL, whether real refuses a token minted by `project = payments` for it.
+# The served rows carry another `maxResults` than the minting request, and one of them
+# arrives by POST: the binding is on the JQL alone, not on the page size or the method.
+# Without a token the last four JQLs draw another answer: a refusal, or no issues for the
+# project no one has.
+_PAGE_TOKEN_ROWS = [
+    ("get", "project is not EMPTY", True),
+    ("get", "project = payments ORDER BY created ASC", True),
+    ("get", "project  =  payments", True),
+    ("post", "project is not EMPTY", True),
+    ("get", "project = payments", False),
+    ("post", "project = payments", False),
+    ("get", "", True),
+    ("get", "ORDER BY created", True),
+    ("get", "project = = payments", True),
+    ("get", "project = ZZZNOPE999", True),
+]
+
+
+def _jql_page_token(client, admin_h, first, keys, method, jql, refused):
+    token = first["nextPageToken"]
+    if method == "get":
+        r = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            headers=admin_h,
+            params={"jql": jql, "maxResults": 3, "nextPageToken": token},
+        )
+    else:
+        r = _search_post(client, admin_h, jql=jql, maxResults=3, nextPageToken=token)
+    if refused:
+        assert r.status_code == 400, r.text
+        assert r.json() == {
+            "errorMessages": ["The provided next page token is invalid or expired."],
+            "errors": {},
+        }
+    else:
+        assert r.status_code == 200, r.text
+        assert [i["key"] for i in r.json()["issues"]] == keys[1:]
+
+
+def test_jira_search_binds_a_page_token_to_the_jql_that_minted_it(client, admin_h):
+    """A token from the first page of `project = payments` is served with that `jql` alone, at
+    the issues after the first; what real was measured to answer is at `jira_search`."""
+    url = "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments"
+    first = client.get(f"{url}&maxResults=1", headers=admin_h).json()
+    keys = [i["key"] for i in client.get(f"{url}&maxResults=4", headers=admin_h).json()["issues"]]
+    assert len(keys) == 3
+    assert _failures(_jql_page_token, _PAGE_TOKEN_ROWS, client, admin_h, first, keys) == {}
 
 
 # --- a wrong method: two products, two shapes (#233) ---------------------------------------
@@ -13480,6 +13662,24 @@ _CQL_PARSE_ROWS = [
             ),
             ("created > startOfMonth(-1M)", _CQL_NOT_PARSED),
             ("created > startOfMonth(-1)", _CQL_NOT_PARSED),
+            ("type = startOfDay(1)", "Invalid relative date : 1"),
+            ("type = now(1)", "Invalid relative date : 1"),
+            ("type = endOfMonth(1)", "Invalid relative date : 1"),
+            ("label = startOfMonth(1)", "Invalid relative date : 1"),
+            ("created > now(1)", "Invalid relative date : 1"),
+            ("type = now(1.5)", "Invalid relative date : 1.5"),
+            ("created > startOfDay(1.5)", "Invalid relative date : 1.5"),
+            ("type = now(0)", "Invalid relative date : 0"),
+            ("type = now(.5)", "Invalid relative date : .5"),
+            ("type = now(1.0)", "Invalid relative date : 1.0"),
+            ("type = now(01.5)", "Invalid relative date : 01.5"),
+            ("type = now(1, 2)", _CQL_NOT_PARSED),
+            ("created > now(1) and id=abc", "Invalid relative date : 1"),
+            ("id=abc and created > now(1)", _CQL_CONTENT_ID),
+            (
+                "created > now(1) and type =",
+                "Expecting a value for operator '=' after field 'type'",
+            ),
             ('created > startOfMonth("1w", "2d")', _CQL_NOT_PARSED),
             (
                 'created > startOfMonth("now()")',

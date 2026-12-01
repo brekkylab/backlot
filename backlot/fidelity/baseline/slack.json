@@ -3199,10 +3199,6 @@
         "messages.matches[].previous": {
           "kind": "missing_field",
           "severity": "gap"
-        },
-        "posts": {
-          "kind": "missing_field",
-          "severity": "gap"
         }
       }
     },

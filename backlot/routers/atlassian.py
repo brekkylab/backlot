@@ -655,6 +655,7 @@ async def jira_project_search(request: Request):
         key = _project_key(conn, r["name"])
         if not _jira_project_kept(request, r["name"], key, category):
             continue
+        project_uuid = synth._uuid_from("proj-uuid:" + key)
         values.append(
             {
                 "id": str(synth.github_user_id(r["name"])),
@@ -666,6 +667,10 @@ async def jira_project_search(request: Request):
                 "isPrivate": False,
                 "avatarUrls": synth.avatar_urls("proj:" + key),
                 "self": f"{_site(request)}/rest/api/3/project/{key}",
+                "entityId": project_uuid,
+                "uuid": project_uuid,
+                "expand": "description,lead,issueTypes,url,projectKeys,permissions,insight",
+                "properties": {},
             }
         )
     total = len(values)

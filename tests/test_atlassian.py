@@ -1292,6 +1292,75 @@ def test_jira_search_filtered_by_project(client, admin_h):
     assert {i["fields"]["summary"] for i in unfiltered["issues"]} == titles
 
 
+def test_jira_search_orders_the_match_set_before_paging(tmp_path):
+    """Each row appends a clause to 'project = PAY' and lists the keys in page order.
+    See store._jira_order_by for the measurements of statuses, aliases, and tie order.
+    """
+    corpus = [
+        {
+            "source_type": "jira",
+            "key": f"PAY-{number}",
+            "project": "pay",
+            "title": f"Payment {number}",
+            "content": "Relevant payment work",
+            "author_email": "owner@example.com",
+            "assignee": "owner@example.com",
+            "status": status,
+            "created": f"2026-02-{created:02}T00:00:00Z",
+            "updated": f"2026-03-{updated:02}T00:00:00Z",
+        }
+        for number, status, created, updated in (
+            (1, "To Do", 2, 3),
+            (2, "To Do", 3, 1),
+            (10, "In Progress", 1, 2),
+        )
+    ]
+    rows = [
+        ("", [2, 1, 10]),
+        (" ORDER BY created", [2, 1, 10]),
+        (" order by created asc", [10, 1, 2]),
+        (' ORDER BY "updated" ASC', [2, 10, 1]),
+        (" ORDER BY key ASC", [1, 2, 10]),
+        (" ORDER BY key DESC", [10, 2, 1]),
+        (" ORDER BY issueKey ASC", [1, 2, 10]),
+        (" ORDER BY workItemKey DESC", [10, 2, 1]),
+        (" ORDER BY createdDate ASC", [10, 1, 2]),
+        (" ORDER BY updatedDate ASC", [2, 10, 1]),
+        (" ORDER BY status ASC, key DESC", [2, 1, 10]),
+        (" ORDER BY status ASC", [2, 1, 10]),
+        (" ORDER BY status DESC", [10, 2, 1]),
+        (" ORDER BY status", [10, 2, 1]),
+        (" ORDER BY nosuch", [2, 1, 10]),
+        (" AND summary ~ Payment ORDER BY key DESC", [10, 2, 1]),
+        (" AND assignee is not EMPTY ORDER BY key ASC", [1, 2, 10]),
+        (" AND key != PAY-1 ORDER BY key DESC", [10, 2]),
+        (" AND summary ~ Payment AND issuekey in (PAY-1, PAY-10) ORDER BY key DESC", [10, 1]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        answers = {}
+        for suffix, _ in rows:
+            params = {"jql": f"project = PAY{suffix}", "maxResults": 1}
+            pages = []
+            for _ in corpus:
+                response = client.get(
+                    "/atlassian/rest/api/3/search/jql", headers=headers, params=params
+                )
+                page = response.json()
+                pages.append(
+                    (response.status_code, [issue["key"] for issue in page.get("issues", [])])
+                )
+                if page.get("isLast") or "nextPageToken" not in page:
+                    break
+                params["nextPageToken"] = page["nextPageToken"]
+            answers[suffix] = (pages, page.get("isLast"))
+    expected = {
+        suffix: ([(200, [f"PAY-{number}"]) for number in keys], True) for suffix, keys in rows
+    }
+    assert answers == expected
+
+
 def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
     what each clause was measured to keep is at `_assignee_from_jql` and `_key_from_jql`. In a row,

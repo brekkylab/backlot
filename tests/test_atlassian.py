@@ -2727,8 +2727,13 @@ _SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "ava", [], False),
     ([("spaceKey", "{po},{hb}"), ("limit", "1")], "ava", ["handbook"], False),
     ([("type", "global")], "admin", ["handbook", "people-ops"], False),
+    ([("type", "GLOBAL")], "admin", ["handbook", "people-ops"], False),
+    ([("type", "")], "admin", ["handbook", "people-ops"], False),
+    ([("type", " global")], "admin", [], False),
     ([("type", "personal")], "admin", [], False),
     ([("type", "bogus")], "admin", [], False),
+    ([("type", "global"), ("type", "global")], "admin", [], False),
+    ([("type", ""), ("type", "global")], "admin", [], False),
 ]
 # fmt: on
 

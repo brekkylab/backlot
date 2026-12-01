@@ -3030,9 +3030,13 @@ async def confluence_spaces(request: Request):
 
     `type` narrows the listing to the spaces of that type. Measured 2026-11-28 on a Confluence
     Cloud site with one global and two personal spaces: `type=global` listed the global one,
-    `type=personal` the two personal ones, and `type=bogus` was a 200 with no results. Every space
-    Backlot serves is `global` (:func:`_space`), so `global` keeps the listing and any other value
-    empties it. An empty `type` is read as no narrowing, as an empty `spaceKey` is.
+    `type=personal` the two personal ones, and `type=bogus` was a 200 with no results. On
+    2026-12-01 the same site matched the type in any case (`GLOBAL`, `Global` and `gLoBaL` listed
+    the global space, `PERSONAL` the personal ones) but trimmed nothing (`%20global` and `global%20`
+    listed none), read an empty `type` as no narrowing, as an empty `spaceKey` is, and listed
+    nothing for a repeated `type`, `type=global&type=global` and `type=&type=global` among them.
+    Every space Backlot serves is `global` (:func:`_space`), so `global` in any case keeps the
+    listing, and any other value or a repeated `type` empties it.
     """
     conn = auth.conn(request)
     ids = auth.visible_ids(request, _confluence_caller(request))
@@ -3045,8 +3049,8 @@ async def confluence_spaces(request: Request):
     if keys is not None:
         named = {_space_container_for_key(conn, key) for key in keys}
         reachable = [r for r in reachable if r["name"] in named]
-    space_type = request.query_params.get("type")
-    if space_type and space_type != "global":
+    space_type = ",".join(request.query_params.getlist("type"))
+    if space_type and space_type.lower() != "global":
         reachable = []
     total = len(reachable)
     results = [

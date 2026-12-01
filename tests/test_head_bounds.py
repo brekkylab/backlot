@@ -335,34 +335,103 @@ _S3_PARSE_400 = (
     "application/xml",
     True,
     None,
+    True,
     r"[1-9A-F][0-9A-F]{0,15}",
     '<?xml version="1.0" encoding="UTF-8"?><Error><Code>BadRequest</Code>'
     "<Message>An error occurred when parsing the HTTP request.</Message>"
     "<RequestId>{request_id}</RequestId><HostId>{host_id}</HostId></Error>",
 )
+_S3_EMPTY_400 = (400, "Bad Request", None, None, False, "0", False, r"[1-9A-F][0-9A-F]{0,15}", "")
+_S3_307 = (
+    307,
+    "Temporary Redirect",
+    "https://aws.amazon.com/s3/",
+    None,
+    False,
+    "0",
+    True,
+    r"[0-9A-HJKMNP-TV-Z]{16}",
+    "",
+)
 
 
 _S3_TAIL = b"Host: x\r\nUser-Agent: backlot-test\r\nConnection: close\r\n\r\n"
 _S3_GET = b"GET /s3/?_=probe HTTP/1.1\r\n" + _S3_TAIL
+_S3_CLOSE = b"GET /s3/?_=probe HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+_S3_REAL_GET = (
+    b"GET /s3/?_=1234567890 HTTP/1.1\r\nHost: s3.us-east-1.amazonaws.com\r\n"
+    b"Connection: close\r\n\r\n"
+)
+
+#: Heads on S3 with bare LFs (``backlot.protocol``).
+_S3_BARE_LF_HEADS = {
+    "lf-head": b"GET /s3/?_=probe HTTP/1.1\nHost: x\nConnection: close\n\n",
+    "crlf-line-lf-headers": b"GET /s3/?_=probe HTTP/1.1\r\nHost: x\nConnection: close\n\n",
+    "lf-line-crlf-headers": b"GET /s3/?_=probe HTTP/1.1\nHost: x\r\nConnection: close\r\n\r\n",
+    "crlf-head-lf-end": b"GET /s3/?_=probe HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\n",
+    "double-space-lf": b"GET  /s3/?_=probe HTTP/1.1\nHost: x\nConnection: close\n\n",
+}
+
+#: Lines ahead of :data:`_S3_CLOSE` that draw S3's parse 400, and those that draw its empty 400
+#: (``backlot.head_bounds.s3_leading_line``).
+_S3_PARSE_AHEAD = {
+    "space": b" \r\n",
+    "space-lf": b" \n",
+    "two-spaces": b"  \r\n",
+    "space-tab-one-line": b" \t\r\n",
+    "x": b"x\r\n",
+    "blank-space": b"\r\n \r\n",
+    "space-blank": b" \r\n\r\n",
+    "space-tab": b" \r\n\t\r\n",
+    "blank-tab": b"\r\n\t\r\n",
+    "blank-vt": b"\r\n\x0b\r\n",
+    "space-vt": b" \r\n\x0b\r\n",
+    "x-tab": b"x\r\n\t\r\n",
+    "get-only": b"GET\r\n",
+    "tilde-line": b"~\r\n",
+    "space-x-line": b" x\r\n",
+    "x-lf-cr-lf": b"x\n\r\n",
+    "high-after-x": b"x\r\n\xe9\r\n",
+    "blank-then-quote": b'\r\n"\r\n',
+    "x-then-quote": b'x\r\n"\r\n',
+    "x-then-soh": b"x\r\n\x01\r\n",
+}
+_S3_EMPTY_AHEAD = {
+    "tab": b"\t\r\n",
+    "cr": b"\r\r\n",
+    "tab-lf": b"\t\n",
+    "vt": b"\x0b\r\n",
+    "ff": b"\x0c\r\n",
+    "two-crs": b"\r\r\r\n",
+    "tab-space": b"\t\r\n \r\n",
+    "tab-blank": b"\t\r\n\r\n",
+    "blank-cr": b"\r\n\r\r\n",
+    "cr-space": b"\r\r\n \r\n",
+    "space-cr": b" \r\n\r\r\n",
+    "x-cr": b"x\r\n\r\r\n",
+    "space-mid-cr": b" \r\r\n",
+    "x-mid-cr": b"x\ry\r\n",
+    "vt-space": b"\x0b\r\n \r\n",
+    "nul-line": b"\x00\r\n",
+    "soh-line": b"\x01\r\n",
+    "del-line": b"\x7f\r\n",
+    "high-line": b"\xe9\r\n",
+    "quote-line": b'"\r\n',
+    "at-line": b"@\r\n",
+    "paren-line": b"(\r\n",
+    "us-line": b"\x1f\r\n",
+    "x-nul": b"x\x00\r\n",
+    "x-then-y-nul": b"x\r\ny\x00\r\n",
+    "x-then-nul": b"x\r\n\x00\r\n",
+    "blank-then-nul": b"\r\n\x00\r\n",
+    "x-soh": b"x\x01\r\n",
+}
 
 
 @pytest.mark.parametrize(
     "leading, head, expected",
     [
-        (
-            b"",
-            _S3_GET,
-            (
-                307,
-                "Temporary Redirect",
-                "https://aws.amazon.com/s3/",
-                None,
-                False,
-                "0",
-                r"[0-9A-HJKMNP-TV-Z]{16}",
-                "",
-            ),
-        ),
+        (b"", _S3_GET, _S3_307),
         (b"\r\n", _S3_GET, _S3_PARSE_400),
         (b"\n", _S3_GET, _S3_PARSE_400),
         (b"\r\n\r\n", _S3_GET, _S3_PARSE_400),
@@ -400,6 +469,9 @@ _S3_GET = b"GET /s3/?_=probe HTTP/1.1\r\n" + _S3_TAIL
             b"GET /s3/?_=probe HTTP/1.1\r\nHost: x\r\nUser-Agent: backlot-test\r\n\r\n",
             _S3_PARSE_400,
         ),
+        *[(b"", head, _S3_307) for head in _S3_BARE_LF_HEADS.values()],
+        *[(leading, _S3_CLOSE, _S3_PARSE_400) for leading in _S3_PARSE_AHEAD.values()],
+        *[(leading, _S3_CLOSE, _S3_EMPTY_400) for leading in _S3_EMPTY_AHEAD.values()],
     ],
     ids=[
         "clean",
@@ -426,16 +498,20 @@ _S3_GET = b"GET /s3/?_=probe HTTP/1.1\r\n" + _S3_TAIL
         "bucket-list",
         "signed",
         "no-connection-close",
+        *_S3_BARE_LF_HEADS,
+        *_S3_PARSE_AHEAD,
+        *_S3_EMPTY_AHEAD,
     ],
 )
-def test_s3_refuses_an_empty_line_ahead_of_the_request_line(live_server, leading, head, expected):
+def test_s3_refuses_a_line_ahead_of_the_request_line(live_server, leading, head, expected):
     base_url, _ = live_server
-    # The requests measured in head_bounds.s3_leading_line.
+    # The requests measured in head_bounds.s3_leading_line, and the heads of bare LFs.
     with _connect(base_url) as c:
         c.sendall(leading + head)
         with http.client.HTTPResponse(c) as response:
             response.begin()
-            status, reason, location, media_type, chunked, length, id_pattern, body = expected
+            status, reason, location, media_type, chunked, length, host, id_pattern, body = expected
+            host_id = response.getheader("x-amz-id-2")
             assert (
                 response.status,
                 response.reason,
@@ -443,11 +519,10 @@ def test_s3_refuses_an_empty_line_ahead_of_the_request_line(live_server, leading
                 response.getheader("Content-Type"),
                 response.chunked,
                 response.getheader("Content-Length"),
-            ) == (status, reason, location, media_type, chunked, length)
+                host_id is not None,
+            ) == (status, reason, location, media_type, chunked, length, host)
             request_id = response.getheader("x-amz-request-id")
-            host_id = response.getheader("x-amz-id-2")
             assert request_id and re.fullmatch(id_pattern, request_id)
-            assert host_id
             assert response.read() == body.format(request_id=request_id, host_id=host_id).encode()
 
 
@@ -631,14 +706,15 @@ def _connection(reads: list[bytes]) -> tuple[list[str], list[list[str]], bool]:
 
 
 def _named(answer: bytes) -> str:
-    """The :data:`_REAL` entry ``answer`` is, or its status line."""
+    """The :data:`_REAL` entry ``answer`` is, or its status line, which names one carrying a request
+    id, as no bound answer here does."""
     head, _, body = answer.partition(b"\r\n\r\n")
     status_line, *lines = head.decode("latin-1").split("\r\n")
     headers = {}
     for line in lines:
         name, _, value = line.partition(":")
         headers[name.strip().lower()] = value.strip()
-    if "connection" in headers and "transfer-encoding" not in headers:
+    if "connection" in headers and not {"transfer-encoding", "x-amz-request-id"} & headers.keys():
         shape = _as_real((status_line, headers, body))
         return next((name for name, real in _REAL.items() if real == shape), status_line)
     return status_line
@@ -696,7 +772,10 @@ _MARKDOWN_CHUNKED = (
 #: after it passes the bound, as slack.com, api.linear.app and S3 answered it (2026-11-03).
 #: A CRLF ahead of a second head on S3, a service-root GET, draws its parse 400 and closes the
 #: connection, in the read that holds the head or in one before it
-#: (``backlot.head_bounds.s3_leading_line``).
+#: (``backlot.head_bounds.s3_leading_line``). A line of a space ahead draws S3's answer to it in
+#: the read that holds the request line, the head ending there or in a read after it, and a line of
+#: a CR, which the parser reads past, in a read of its own before that read; lines of a space ahead
+#: count against S3's bound (``backlot.head_bounds``).
 _CONNECTIONS = [
     (
         "s3 heads in reads of their own",
@@ -782,6 +861,37 @@ _CONNECTIONS = [
         [["HTTP/1.1 200 OK"], [], ["HTTP/1.1 400 Bad Request"]],
         True,
     ),
+    (
+        "s3 a line of a space ahead, the head ending in a read after its request line",
+        [b" \r\nGET /s3/?_=probe HTTP/1.1\r\nHost: x\r\n", b"Connection: close\r\n\r\n"],
+        [],
+        [[], ["HTTP/1.1 400 Bad Request"]],
+        True,
+    ),
+    (
+        "s3 a line of a CR in a read of its own",
+        [b"\r\r\n", _S3_CLOSE],
+        [],
+        [[], ["HTTP/1.1 400 Bad Request"]],
+        True,
+    ),
+    (
+        "s3 a line of a space ahead of the second head in the same read",
+        [b"GET /s3/?_=probe HTTP/1.1\r\nHost: x\r\n\r\n \r\n" + _S3_CLOSE],
+        ["GET /s3/ 0 False"],
+        [["HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request"]],
+        True,
+    ),
+    *[
+        (
+            f"s3 {lines:,} lines of a space ahead of a service-root GET",
+            [b" \r\n" * lines + _S3_REAL_GET],
+            [],
+            [[answer]],
+            True,
+        )
+        for lines, answer in [(5_000, "HTTP/1.1 400 Bad Request"), (5_440, "s3")]
+    ],
     (
         "github a line past the bound in the same read",
         [_GITHUB + _GITHUB_LINE],

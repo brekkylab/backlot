@@ -1603,6 +1603,94 @@ def test_slack_search_all_answers_both_blocks_and_search_files_only_its_own(clie
     assert set(f) == {"ok", "query", "files"}
 
 
+def _paged(n, total, count, page, pages, first, last, *warnings):
+    """A search block's match count, `paging` and `pagination`."""
+    paging = {"count": count, "total": total, "page": page, "pages": pages}
+    pagination = {
+        "total_count": total,
+        "page": page,
+        "per_page": count,
+        "page_count": pages,
+        "first": first,
+        "last": last,
+    }
+    if warnings:
+        paging["warnings"] = pagination["warnings"] = list(warnings)
+    return n, paging, pagination
+
+
+_PAST, _LIMIT = "max_total_pages", "max_page_limit"
+_NONE = {"query": "zzqqxxnohit"}
+_TWO = {"query": "502", "count": "1"}
+#: The rule on `_search_block` over SAMPLE, where `502` matches two messages, `zzqqxxnohit` none,
+#: and no query a file.
+_SEARCH_PAGE_ROWS = [
+    ("search.messages", {**_TWO, "page": "2"}, {"messages": _paged(1, 2, 1, 2, 2, 2, 2)}),
+    ("search.messages", {**_TWO, "page": "3"}, {"messages": _paged(0, 2, 1, 3, 2, 3, 2, _PAST)}),
+    (
+        "search.messages",
+        {**_TWO, "page": "100"},
+        {"messages": _paged(0, 2, 1, 100, 2, 100, 99, _PAST)},
+    ),
+    ("search.messages", {**_TWO, "page": "101"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1, _LIMIT)}),
+    ("search.messages", {**_TWO, "page": "0"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "page": "-1"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "count": "0"}, {"messages": _paged(0, 2, 0, 1, 0, 1, 0)}),
+    ("search.messages", {**_NONE, "page": "2"}, {"messages": _paged(0, 0, 20, 2, 0, 21, 20)}),
+    (
+        "search.messages",
+        {**_NONE, "page": "100"},
+        {"messages": _paged(0, 0, 20, 100, 0, 1981, 1980)},
+    ),
+    (
+        "search.messages",
+        {**_NONE, "page": "101"},
+        {"messages": _paged(0, 0, 20, 1, 0, 1, 0, _LIMIT)},
+    ),
+    ("search.files", {**_NONE, "page": "0"}, {"files": _paged(0, 0, 20, 1, 0, 1, 0)}),
+    ("search.files", {**_NONE, "page": "2"}, {"files": _paged(0, 0, 20, 2, 0, 21, 20)}),
+    ("search.files", {**_NONE, "page": "101"}, {"files": _paged(0, 0, 20, 1, 0, 1, 0, _LIMIT)}),
+    ("search.files", {**_TWO, "count": "0", "page": "2"}, {"files": _paged(0, 0, 0, 2, 0, 1, 0)}),
+    (
+        "search.all",
+        {**_NONE, "page": "2"},
+        {"messages": _paged(0, 0, 20, 2, 0, 21, 20), "files": _paged(0, 0, 20, 2, 0, 21, 20)},
+    ),
+    (
+        "search.all",
+        {**_NONE, "page": "101"},
+        {
+            "messages": _paged(0, 0, 20, 1, 0, 1, 0, _LIMIT),
+            "files": _paged(0, 0, 20, 1, 0, 1, 0, _LIMIT),
+        },
+    ),
+    (
+        "search.all",
+        {**_TWO, "page": "3"},
+        {"messages": _paged(0, 2, 1, 3, 2, 3, 2, _PAST), "files": _paged(0, 0, 1, 3, 0, 3, 2)},
+    ),
+    (
+        "search.all",
+        {**_TWO, "page": "101"},
+        {
+            "messages": _paged(1, 2, 1, 1, 2, 1, 1, _LIMIT),
+            "files": _paged(0, 0, 1, 1, 0, 1, 0, _LIMIT),
+        },
+    ),
+]
+
+
+def test_slack_search_warns_past_the_last_page_and_above_page_100(client, admin_h):
+    got, expected = {}, {}
+    for method, params, want in _SEARCH_PAGE_ROWS:
+        j = client.get(f"/slack/api/{method}", headers=admin_h, params=params).json()
+        row = f"{method}?{urllib.parse.urlencode(params)}"
+        got[row] = {k: (len(j[k]["matches"]), j[k]["paging"], j[k]["pagination"]) for k in want}
+        expected[row] = want
+    assert len(got) == len(_SEARCH_PAGE_ROWS)
+    assert got == expected
+
+
 def test_slack_replies_answer_a_reply_ts_with_that_reply(client, admin_h):
     # A search hit that lands on a REPLY yields that reply's ts, and `conversations_replies` answers
     # it with the reply alone. The SAMPLE 'incidents' 502 thread's replies include "Rolled back;

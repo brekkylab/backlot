@@ -18,6 +18,7 @@ import html
 import json
 import quopri
 import re
+import secrets
 import string
 import time
 import unicodedata
@@ -477,8 +478,8 @@ _EDITOR_MOUNTS = (("/v4/", "/sheets"), ("/v1/documents", "/docs"), ("/v1/present
 
 
 def _published_not_served() -> tuple[tuple[str, re.Pattern[str]], ...]:
-    """The two Google baselines' `missing` operations as (method, path pattern), each at the
-    path Backlot mounts it on and each `{}` one path segment."""
+    """The two Google baselines' `missing` operations, and Drive v2's `about`, as (method, path
+    pattern), each at the path Backlot mounts it on and each `{}` one path segment."""
     operations = []
     for source in ("gmail", "google_drive"):
         entries = json.loads((_BASELINES / f"{source}.json").read_text(encoding="utf-8"))[
@@ -491,6 +492,9 @@ def _published_not_served() -> tuple[tuple[str, re.Pattern[str]], ...]:
             mount = next((m for spelled, m in _EDITOR_MOUNTS if path.startswith(spelled)), "")
             pattern = "[^/]+".join(re.escape(part) for part in (mount + path).split("{}"))
             operations.append((method, re.compile(pattern)))
+    # Drive v2's `about`, which no baseline lists: with no credential it answered the 401 of an
+    # operation on 2026-11-27 (UTC), where `/drive/v2/nope` was the front end's 404 page.
+    operations.append(("GET", re.compile(r"/drive/v2/about")))
     return tuple(operations)
 
 
@@ -503,6 +507,16 @@ _PUBLISHED_NOT_SERVED = _published_not_served()
 QUERY_AS_SENT = "google_query_as_sent"
 
 
+#: The Drive mounts of www.googleapis.com whose 404 page comes with `Server: ESF`. On a path under
+#: `/drive` beside them the front end answers the page itself, with no `Server`,
+#: `Referrer-Policy: no-referrer` and the path echoed without its query: `/drive`, `/drive/`,
+#: `/drivex`, `/drive/v1`, `/drive/v1/about`, `/drive/v3x` and `/drive/v2x/about` were, and
+#: `/drive?x=1`, `/drive/v3x?x=%80` and `/drive/v1/about?` echoed `/drive`, `/drive/v3x` and
+#: `/drive/v1/about`, where `/drive/v3`, `/drive/v3/nope?x=1` and `/drive/v2/x/y` came with ESF and
+#: their query (www.googleapis.com, 2026-11-28 (UTC), with no credential).
+_DRIVE_MOUNTS = ("/drive/v2", "/drive/v3")
+
+
 def front_end_not_found(request: Request) -> Response:
     """Google's front end's 404 for a path and method no operation serves. Measured on Google
     Drive, 2026-10-22, with a Workspace member's token and with none, and on Gmail, 2026-10-23,
@@ -511,11 +525,16 @@ def front_end_not_found(request: Request) -> Response:
     slash and an empty `?`, dropped a raw `#` and what followed it, and escaped `&` and quotes as
     HTML. A credential, `callback` and `$.xgafv` do not change the page. On Drive, 2026-11-21,
     `?x=%80` and `?x=%00` were echoed as sent, and on Drive and Gmail a POST read as a GET through
-    `X-HTTP-Method-Override` echoed the URL's query without its form body.
+    `X-HTTP-Method-Override` echoed the URL's query without its form body. A path under `/drive`
+    beside :data:`_DRIVE_MOUNTS` has the page of the front end itself.
     """
     from backlot import request_target
 
     scope = request.scope
+    path = scope["path"]
+    itself = path.startswith("/drive") and not any(
+        path == mount or path.startswith(f"{mount}/") for mount in _DRIVE_MOUNTS
+    )
     fragment = scope.get(request_target.WITH_A_FRAGMENT)
     if fragment is not None:
         target = fragment.partition(b"#")[0]
@@ -524,6 +543,8 @@ def front_end_not_found(request: Request) -> Response:
         query = scope.get(QUERY_AS_SENT, scope["query_string"])
         if query or scope.get(request_target.FOLLOWED):
             target += b"?" + query
+    if itself:
+        target = target.partition(b"?")[0]
     target = _batch_escapes(target.decode("latin-1"), "-._~")
     echoed = html.escape(target).replace("&#x27;", "&#39;").replace("&quot;", "&#34;")
     body = request_target.google_page(
@@ -534,10 +555,30 @@ def front_end_not_found(request: Request) -> Response:
         + b"</code> was not found on this server.  "
         b"<ins>That\xe2\x80\x99s all we know.</ins>\n",
     )
+    headers = {"content-type": "text/html; charset=UTF-8"}
+    headers.update({"referrer-policy": "no-referrer"} if itself else {"server": "ESF"})
+    return Response(body, status_code=404, headers=headers)
+
+
+def upload_server_refusal() -> Response:
+    """The uploads' front end's answer to a `GET`, a `HEAD` or a `DELETE` under `/upload/drive`: a
+    405 with its own `text/plain` body, `Server` and `X-GUploader-UploadID`, a 72-character id that
+    starts with `AFy3sg` and then a digit from `0` to `3` and differs on each answer. Measured on
+    www.googleapis.com with no credential and one connection per request: on 2026-11-27 (UTC) a
+    `GET` on `/upload/drive`, `/upload/drive/v3`, `/upload/drive/v3/files`,
+    `/upload/drive/v3/files/x` and `/upload/drive/v2/files` each, and a `HEAD` on `files` with no
+    body; on 2026-11-28 a `DELETE` on `/upload/drive`, `files` and `files/x`, and the ids of 39 such
+    405s, where `/upload/`, `/upload/x` and `/upload/drivex` were a 404 of the same kind
+    (`Not Found`), which this server does not answer."""
+    upload_id = "AFy3sg" + secrets.choice("0123") + secrets.token_urlsafe(50)[:65]
     return Response(
-        body,
-        status_code=404,
-        headers={"content-type": "text/html; charset=UTF-8", "server": "ESF"},
+        b"Method Not Allowed",
+        status_code=405,
+        headers={
+            "content-type": "text/plain; charset=utf-8",
+            "x-guploader-uploadid": upload_id,
+            "server": "UploadServer",
+        },
     )
 
 
@@ -974,6 +1015,7 @@ _GMAIL_KEYS = {
     "label",
     "in",
     "has",
+    "filename",
     "newer_than",
     "older_than",
     "newer",
@@ -1100,7 +1142,8 @@ _GMAIL_NEGATABLE = {"subject", "label", "in"}
 # separator in the run: `NOT<no-break space>from:me` answered nothing, as one term no message holds.
 _GMAIL_NOT = re.compile(
     r"(?:^|(?<=[^\S\xa0]))((?:(?:-*)NOT[^\S\xa0]+(?:-+[^\S\xa0]+)*)+)(-*)"
-    r"(?=(?i:from|to|cc|bcc|subject|label|in|has|after|before|newer|older|newer_than|older_than):)"
+    r"(?=(?i:from|to|cc|bcc|subject|label|in|has|filename|after|before|newer|older|newer_than"
+    r"|older_than):)"
 )
 _GMAIL_NOT_DASH = re.compile(r"-(?=NOT)")
 # A `NOT` in a run of them, with any `-` touching it.
@@ -1726,7 +1769,8 @@ def _gmail_long_runs(q: str) -> str:
     `R "the"`, `R (the)`, `R {the}`, `R +the`, `R &`, `R the:x`, `rollout R the`, `+R the`,
     `(R) the`, `{R} the`, `"R the"`, `R.x300`, `R NOT`, `label:R`, `label:"R"`, `in:R`, `has:R` and
     `newer_than:R` answered nothing, as `x300.x300`, `x521.`, `label:x521`, `in:x521` and `NOT` did;
-    `x600é` answered the ids of `é`, and 2000 of `é` nothing."""
+    `x600é` answered the ids of `é`, and 2000 of `é` nothing. On 2026-11-29, `R filename:pdf` and
+    `filename:pdf R` answered the ids of `filename:pdf`, and `filename:R` every message."""
     terms = [[m.start(), m.end(), m.group()] for m in re.finditer(r"[^ \t\n\r\f\v]+", q)]
     for i, (_, end, term) in enumerate(terms):
         run = _GMAIL_LONG_RUN.search(term)
@@ -1768,8 +1812,8 @@ _GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.I
 
 def _parse_gmail_q(q: str) -> tuple[str, dict]:
     """Split a Gmail search `q` into (free_text, operators). Honors from:/to:/cc:/bcc:/subject:/
-    after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has: — the rest is free text
-    matched full-text."""
+    after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename: — the rest is
+    free text matched full-text."""
     q = _gmail_brace_leads(q)
     q, any_groups, not_any_groups = _gmail_braces(q)
     q = _GMAIL_QUOTED_OPERATOR.sub(r"\1\2", q)
@@ -1830,6 +1874,9 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
         if key in _GMAIL_KEYS:
             key = _GMAIL_KEY_ALIASES.get(key, key)
             value = m.group(2)
+            # A `filename:` value with no word in it is no term (`_gmail_filename_match`).
+            if key == "filename" and not _GMAIL_FILENAME_WORD.search(value):
+                return " "
             if not value and key not in _GMAIL_ADDRESS_KEYS:
                 if key in _GMAIL_DROPPED_WHEN_EMPTY:
                     return " "
@@ -1885,8 +1932,8 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             elif m.group(0).startswith("-"):
                 if key in _GMAIL_AGE_NEGATION:
                     stored = _GMAIL_AGE_NEGATION[key]
-                elif key == "has":
-                    stored = "-has"
+                elif key in {"has", "filename"}:
+                    stored = f"-{key}"
                 else:
                     return m.group(0)
             if key in _GMAIL_PLUS_ENDS and not value.startswith('"'):
@@ -2185,6 +2232,40 @@ def _gmail_subject_value(value: str) -> str:
     return re.sub(r"^[^\w&]+|[^\w&]+$", "", value.lower())
 
 
+_GMAIL_FILENAME_WORD = re.compile(r"\w+")
+
+
+def _gmail_filename_match(filename: object, value: str) -> bool:
+    """Whether attachment name ``filename`` holds the words of a `filename:` ``value`` in a row,
+    case folded. A word is a run of letters, digits and `_`, and a word `_` joins also reads as the
+    parts it joins: `a_b_c` holds `a_b_c`, `a`, `b` and `c`, and not `a_b` or `b_c`.
+
+    Measured against gmail.googleapis.com on 2026-11-29 between 06:36 and 06:46 UTC, comparing the
+    `messages.list` and `threads.list` id sets of a mailbox of 877 messages with the attachment
+    names of its 230 `has:attachment` messages. `filename:pdf`, `filename:.PDF`, `filename:*.pdf`
+    and `FILENAME:pdf` answered the messages with a name ending in `.pdf`, and `filename:pptx`
+    those with `.pptx` in the middle of a name as well. A whole name in another case, a word of it
+    with a `.` after it or in quotes, words in a row a `-`, a `.` or a space joins, and of a word
+    `_` joins the whole word and each part, alone or two in a row sent with a `-` or a space,
+    matched. A word's start, the digits ending a word, `jpeg` for `.jpg`, two words out of order
+    or with one between them, two words a `-` or a space joins sent with a `_`, and two of the
+    three parts of a word `_` joins sent with their `_` matched nothing. `filename:`,
+    `filename:""`, `filename:.` and `-filename:` answered every message, and `NOT filename:pdf`
+    what `-filename:pdf` answers. A run of Hangul letters between separators matched as a word,
+    and a run of two Hangul words with nothing between them matched a search for either word and
+    none for two letters inside a word or across the two; here that run is one word."""
+    if not isinstance(filename, str):
+        return False
+    wanted = _GMAIL_FILENAME_WORD.findall(value.casefold())
+    words = _GMAIL_FILENAME_WORD.findall(filename.casefold())
+    parts = [part for word in words for part in word.split("_") if part]
+    return any(
+        held[i : i + len(wanted)] == wanted
+        for held in (words, parts)
+        for i in range(len(held) - len(wanted) + 1)
+    )
+
+
 def _gmail_op_match(row, ops: dict) -> bool:
     if _GMAIL_NOTHING in ops:
         return False
@@ -2232,6 +2313,14 @@ def _gmail_op_match(row, ops: dict) -> bool:
         return False
     if any(v == "attachment" for v in ops.get("-has", [])) and store.jcol(row, "attachments"):
         return False
+    if "filename" in ops or "-filename" in ops:
+        filenames = [attachment.get("filename") for attachment in store.jcol(row, "attachments")]
+        for value in ops.get("filename", []):
+            if not any(_gmail_filename_match(name, value) for name in filenames):
+                return False
+        for value in ops.get("-filename", []):
+            if any(_gmail_filename_match(name, value) for name in filenames):
+                return False
     # A `has:` value Gmail does not know matches nothing: `has:x` and `has:zzzq` each
     # answered no messages on a Workspace mailbox on 2026-11-22, where `-has:x` answered
     # every message, and on 2026-11-23 so did a value in another case: `has:Attachment` and

@@ -4453,6 +4453,37 @@ def test_jira_get_issue_converts_its_boolean_parameters_ahead_of_the_lookup(page
     assert _failures(_issue_get, _ISSUE_GET_ROWS, client, headers) == {}
 
 
+@pytest.mark.parametrize("version", ["2", "3"])
+def test_jira_get_issue_serves_the_progress_time_tracking_and_status_category_fields(
+    paged, version
+):
+    """Measured on Jira Cloud on 2026-11-28, a task with no time logged: these values."""
+    client, headers = paged
+    r = client.get(f"/atlassian/rest/api/{version}/issue/PAY-7", headers=headers)
+    assert r.status_code == 200, r.text
+    fields = r.json()["fields"]
+    empty = {"progress": 0, "total": 0}
+    assert {k: fields[k] for k in ("progress", "aggregateprogress", "workratio", "worklog")} == {
+        "progress": empty,
+        "aggregateprogress": empty,
+        "workratio": -1,
+        "worklog": {"startAt": 0, "maxResults": 20, "total": 0, "worklogs": []},
+    }
+    for name in (
+        "timespent",
+        "timeestimate",
+        "timeoriginalestimate",
+        "aggregatetimespent",
+        "aggregatetimeestimate",
+        "aggregatetimeoriginalestimate",
+        "environment",
+        "security",
+    ):
+        assert name in fields and fields[name] is None, name
+    assert fields["statusCategory"] == fields["status"]["statusCategory"]
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT.+", fields["statuscategorychangedate"])
+
+
 def _bodies(d):
     return [c["body"]["content"][0]["content"][0]["text"] for c in d["comments"]]
 

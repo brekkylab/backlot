@@ -1607,7 +1607,8 @@ def test_slack_search_all_answers_its_three_blocks_and_search_files_only_its_own
     assert j["files"]["total"] == 0 and j["files"]["matches"] == []
     # `posts` is a third member, and holds no paging: search.all answers these five keys and
     # `"posts": {"total": 0, "matches": []}`, as the measurement on `search_all` records.
-    assert set(j) == {"ok", "query", "messages", "files", "posts"}
+    # In the order real lists them, measured on 2026-12-01.
+    assert list(j) == ["ok", "query", "messages", "files", "posts"]
     assert j["posts"] == {"total": 0, "matches": []}
     # search.files must not carry `messages`: a client reading it off a file search gets a
     # KeyError from the real API (see SlackFileSearch's docstring in backlot/routers/slack.py).

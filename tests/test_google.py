@@ -26369,12 +26369,20 @@ _GMAIL_RFC822MSGID_ROWS = [
     ("rfc822msgid:nope@example.com", []),
     # the Message-ID a message with none in the corpus is served with
     (f"rfc822msgid:{served_id('gmail', 'bare')}@acme.com", ["bare"]),
+    ("rfc822msgid:<plan-2026-02-01@acme.com", ["plan"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com>", ["plan"]),
+    ("rfc822msgid:<<plan-2026-02-01@acme.com>>", []),
+    ("rfc822msgid:<plan-2026-02-01@acme.com>>", []),
+    ("rfc822msgid:>plan-2026-02-01@acme.com<", []),
+    ("-rfc822msgid:plan-2026-02-01@acme.com", ["lunch", "bare"]),
+    ("NOT rfc822msgid:<plan-2026-02-01@acme.com>", ["lunch", "bare"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:plan-2026-02-01@acme.com", []),
 ]
 
 
 def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
     """The rule `_gmail_msgid_value` records, on both listings: the message whose `Message-ID` the
-    value names."""
+    value names, and with `-` or `NOT` in front every other message."""
     records = [
         {
             "source_type": "gmail",

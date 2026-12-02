@@ -1936,7 +1936,7 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             elif m.group(0).startswith("-"):
                 if key in _GMAIL_AGE_NEGATION:
                     stored = _GMAIL_AGE_NEGATION[key]
-                elif key in {"has", "filename"}:
+                elif key in {"has", "filename", "rfc822msgid"}:
                     stored = f"-{key}"
                 else:
                     return m.group(0)
@@ -2243,11 +2243,14 @@ def _gmail_message_id(row) -> str:
 
 def _gmail_msgid_value(value: str) -> str:
     """A `Message-ID`, or an `rfc822msgid:` value with its quotes taken off, read the way Gmail
-    compares them: without the angle brackets around it and ignoring case. Measured against gmail.googleapis.com on
-    2026-11-28, `messages.list` and `threads.list` answered `rfc822msgid:` with a message's own
-    Message-ID in angle brackets, without them, in upper case without them and in double quotes with
-    that one message, and `rfc822msgid:nope@example.com` with none."""
-    return value.strip("<>").lower()
+    compares them: without one `<` in front and one `>` behind, and ignoring case. Measured against
+    gmail.googleapis.com with `messages.list` and `threads.list`. On 2026-11-28, `rfc822msgid:` with
+    a message's own Message-ID in angle brackets, without them, in upper case without them and in
+    double quotes answered that one message, and `rfc822msgid:nope@example.com` none. On 2026-12-02
+    between 04:30 and 04:36 UTC, the Message-ID with only its `<` or only its `>` answered that
+    message, and with `<<` in front, `>>` behind or the two brackets swapped none; `-rfc822msgid:`
+    and `NOT rfc822msgid:` with it answered every other message."""
+    return value.removeprefix("<").removesuffix(">").lower()
 
 
 _GMAIL_FILENAME_WORD = re.compile(r"\w+")
@@ -2316,6 +2319,9 @@ def _gmail_op_match(row, ops: dict) -> bool:
             return False
     for v in ops.get("rfc822msgid", []):
         if _gmail_msgid_value(v) != _gmail_msgid_value(_gmail_message_id(row)):
+            return False
+    for v in ops.get("-rfc822msgid", []):
+        if _gmail_msgid_value(v) == _gmail_msgid_value(_gmail_message_id(row)):
             return False
     # `in:` and `label:` ask the same question of a message — Gmail's folders ARE labels — and both
     # have to see the label a message is served under rather than only a stated one. `in:anywhere`

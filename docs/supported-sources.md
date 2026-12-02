@@ -47,7 +47,7 @@ Ordered as the table above, by `source_type`.
 | `contentbody/convert/async/{id}` | Invalid ids get the pattern's 400; a valid id naming no task gets 401 anonymously or 403 authenticated |
 | `contentbody/convert/async/bulk/tasks` | One FAILED task per `ids` value in request order, or an empty list. No route starts conversions |
 | `search` | CQL |
-| `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `expand=description,permissions` |
+| `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `status` (any case; every space is `current`, so `archived` lists nothing, an empty `status` narrows nothing, and any other value or a repeated `status` is a 400), `expand=description,permissions` |
 | `space/{key}` | `expand=description,permissions` |
 
 `expand=permissions` carries the space's permission roster on either read, one entry per ACL grant
@@ -147,8 +147,8 @@ Field names are snake_case, as Fireflies' own schema has them. Full introspectio
 | `user/repos` | The token's own reach. `visibility`, `sort`, `direction`; `type` and `affiliation` select on what the caller is to a repository, which a corpus does not state, and stay undeclared |
 | `rate_limit` | The windows the `x-ratelimit-*` headers report, `core`, `search` and `code_search`; a read of it does not count, and it answers with no credential at the anonymous limits, the one route here that does |
 | `repos/{o}/{r}` | |
-| `repos/{o}/{r}/issues[/{n}]` | `state` on the listing: `open`\|`closed`\|`all`; any other value is real's 422, and the repository is checked first, so an unknown repo is the 404 instead. `sort`, `direction`: real's enums and defaults, each order as measured. `labels`: comma-separated names, all required, matched without case; the last repeated parameter is read, and commas alone or whitespace alone filter nothing |
-| `repos/{o}/{r}/issues/{n}/comments` | |
+| `repos/{o}/{r}/issues[/{n}]` | `state` on the listing: `open`\|`closed`\|`all`; any other value is real's 422, and the repository is checked first, so an unknown repo is the 404 instead. `sort`, `direction`: real's enums and defaults, each order as measured. `labels`: comma-separated names, all required, matched without case; the last repeated parameter is read, and commas alone or whitespace alone filter nothing. `since`: rows updated at or after the given ISO 8601 time, which is US Pacific time when it names no zone, with fractional cutoffs read as whole seconds; malformed text and an empty value are a 422, with different messages |
+| `repos/{o}/{r}/issues/{n}/comments` | `since`: read as on `repos/{o}/{r}/issues`, but retaining the cutoff's fractional seconds; an empty value filters nothing, and malformed text is a 422 |
 | `repos/{o}/{r}/issues/comments/{id}` | |
 | `repos/{o}/{r}/pulls[/{n}]` | `state` on the listing: `open`\|`closed`\|`all`; any other value is served as `open`, which is what real does here where the issue listing refuses it. `sort`, `direction` as on issues; `long-running` orders by creation and filters nothing, as it does on the wire |
 | `repos/{o}/{r}/pulls/{n}/reviews` | |
@@ -324,7 +324,7 @@ One `source_type` (`google_drive`) across four prefixes.
 
 | Endpoint | Notes |
 |---|---|
-| `/drive/v3/files` | `q`, parsed as the reference's grammar (`and`, `or`, `not`, parentheses, `\'` inside a value): `name` and `mimeType` with `contains`/`=`/`!=`, `fullText contains`, `modifiedTime`, `createdTime` and `viewedByMeTime` with `<`/`<=`/`=`/`!=`/`>`/`>=`, `trashed` and `starred`, each alone meaning `= true`, `sharedWithMe` as `= true` alone and never under a `not`, `… in parents` incl. `'root'`, `… in owners`; nothing is viewed or starred. A term Backlot cannot evaluate is a 400 on `q`, never a silently unfiltered listing, and so are a `q` of white space alone and a `not` straight before another. `orderBy`: the eleven keys the reference lists, each with or without ` asc` or ` desc`; `name_natural` as an English-language account lists it, in ICU's root collation as Python's `unicodedata` and a few tables give it (`backlot.collation` says where they sort otherwise), `recency` newest first whichever way, and files a key ties newest modification first. `fields` projection, validated |
+| `/drive/v3/files` | `q`, parsed as the reference's grammar (`and`, `or`, `not`, parentheses, `\'` inside a value): `name` and `mimeType` with `contains`/`=`/`!=`, `fullText contains`, `modifiedTime`, `createdTime` and `viewedByMeTime` with `<`/`<=`/`=`/`!=`/`>`/`>=`, `trashed` and `starred`, each alone meaning `= true`, `sharedWithMe` as `= true` alone and never under a `not`, `… in parents` incl. `'root'`, `… in owners`; nothing is viewed or starred. A parent id that names no file or folder the token can read is a 404, even under `or` or `not`; an existing non-folder file and `appDataFolder` have no children, and `root` is read in any ASCII case. A term Backlot cannot evaluate is a 400 on `q`, never a silently unfiltered listing, and so are a `q` of white space alone and a `not` straight before another. `orderBy`: the eleven keys the reference lists, each with or without ` asc` or ` desc`; `name_natural` as an English-language account lists it, in ICU's root collation as Python's `unicodedata` and a few tables give it (`backlot.collation` says where they sort otherwise), `recency` newest first whichever way, and files a key ties newest modification first. `fields` projection, validated |
 | `/drive/v3/files/{id}` | `fields` |
 | `/drive/v3/files/{id}/export` | |
 | `/drive/v3/files/{id}/permissions` | `fields`, validated and applied to the list and its entries |
@@ -711,6 +711,9 @@ call.
 Relay pagination (`first`/`after`, `last`/`before` → `{nodes, pageInfo}`), server-side `filter`
 compiled into SQL, and full introspection.
 
+`contains`, `startsWith` and `endsWith` are case-sensitive; `containsIgnoreCase` and
+`eqIgnoreCase` are not (see `_Comparator.render` in `backlot.graphql.linear_filters`).
+
 ### Microsoft Teams — `/msgraph/v1.0`
 
 Microsoft Graph's own base path, so a Graph client changes its base URL and nothing else.
@@ -910,7 +913,7 @@ virtual-hosted client looks for `acme-artifacts.localhost:8000` and finds nothin
 | `ListBuckets` | `max-buckets`, `prefix`, `continuation-token` and `bucket-region`, paged and refused as real pages and refuses them, with each bucket's region beside its ARN once one is sent. An unsigned request is real's 307 to the product page |
 | `HeadBucket` | The listing's parameters are refused as the listing refuses them, apart from the `max-keys` range, as on real |
 | `GetBucketLocation` | |
-| `GetBucketVersioning`, `GetBucketAcl` and the rest of a bucket's configurations | Each as real answers a bucket nobody configured, byte for byte: the default where real has one (`?acl` the owner's `FULL_CONTROL`, `?encryption` SSE-S3, `?versioning` and `?accelerate` empty) and real's 404 where it has none (`NoSuchCORSConfiguration`, `NoSuchBucketPolicy`, `NoSuchTagSet` and the rest). The four configuration lists are empty and read `id` and `continuation-token` as real does |
+| `GetBucketVersioning`, `GetBucketAcl` and the rest of a bucket's configurations | Each as real answers a bucket nobody configured, byte for byte: the default where real has one (`?acl` the owner's `FULL_CONTROL`, `?encryption` SSE-S3, `?default-storage-class` `STANDARD`, `?versioning` and `?accelerate` empty) and real's 404 where it has none (`NoSuchCORSConfiguration`, `NoSuchBucketPolicy`, `NoSuchTagSet` and the rest). The four configuration lists are empty and read `id` and `continuation-token` as real does |
 | `ListObjectVersions` | Every key as its one version, `null` and the latest, since no bucket here is versioned. `prefix`, `delimiter`, `key-marker`, `version-id-marker`, `max-keys`, `encoding-type`, paged and refused as real pages and refuses them |
 | `ListMultipartUploads` | Always the empty page, since data enters through `backlot import` and no upload is ever in progress. `prefix`, `delimiter` and `key-marker` are echoed, `max-uploads` and `encoding-type` validated and echoed, as real does |
 | `ListObjects` | The bare bucket GET, and what any `list-type` other than `2` selects. `prefix`, `delimiter`, `marker`, `max-keys`, `encoding-type`; `Marker` echoed, `NextMarker` under a delimiter, an `Owner` on every object |
@@ -919,6 +922,7 @@ virtual-hosted client looks for `acme-artifacts.localhost:8000` and finds nothin
 | `HeadObject` | |
 | `GetObjectAcl`, `GetObjectTagging`, `GetObjectAttributes` and the rest of an object's sub-resources | Each as real answers an object with no tags or annotations, written with no checksum header, in a bucket without Object Lock, byte for byte: `?acl` the owner's `FULL_CONTROL`, `?tagging` an empty `TagSet`, `?attributes` the ETag, checksum, storage class and size asked for, `?annotation` no annotations and `NoSuchAnnotation` for one named, `?legal-hold` and `?retention` real's 400 for a bucket without Object Lock, and `?torrent` real's 405 |
 | `ListParts` | Always `NoSuchUpload`, since no upload is ever in progress; `max-parts` and `part-number-marker` validated first, as real does |
+| `GetPart` | A GET of `?part` with an empty value, beside no sub-resource but `uploadId`. Always `NoSuchUpload`, since no upload is ever in progress, once real's 400s pass: a missing `uploadId` or `partNumber`, a part number outside 1 to 10000, a `response-*` override, a `versionId` and a checksum mode real does not take. Beside another sub-resource, and on a HEAD, `?part` is ignored, as on real |
 
 An object's GET and HEAD also read the six `response-*` query parameters, `response-content-type`,
 `response-content-language`, `response-expires`, `response-cache-control`,
@@ -947,9 +951,9 @@ and on the writes that refuse it there, and at a key's beside a selector whose o
 a `?website` with a value real's 400 at either path, and an `annotationName` at a key without the
 `annotation` it belongs to real's 400, which most of real's front ends answer a GET with and a few
 answer as if it were absent. An `annotation` with a value, `?annotation=x`, is GetObject, as on
-real, the one sub-resource a value turns into another operation; the rest of the query is read
-without it, an `annotationName` beside it ignored. Two sub-resources at once are `InvalidArgument`,
-as on real S3, and an unknown query key is ignored, as on real S3.
+real, and the rest of the query is read without it, an `annotationName` beside it ignored; a `part`
+with a value, `?part=x`, is GetObject too. Two sub-resources at once are `InvalidArgument`, as on
+real S3, and an unknown query key is ignored, as on real S3.
 
 A method no operation above serves answers what real answers: the 405 that names the method and
 whether the resource is a `BUCKET`, an `OBJECT` or the `SERVICE`, the 400 an `OPTIONS` without an
@@ -999,7 +1003,11 @@ own shape, and ahead of the bucket, of the 405 a signed HEAD gets and of a V2 ke
 The same credential check applies to `PUT`, `POST`, `DELETE` and `PATCH` of `?annotation` at a
 key, with or without `annotationName`, after a selector conflict and before body or checksum
 checks. These methods read the first `annotation` value as a GET does: a nonempty value selects
-the ordinary object operation. They do not parse the listing's `max-annotation-results`.
+the ordinary object operation. They do not parse the listing's `max-annotation-results`. GetPart
+does not take Signature Version 2 either: a V2 credential that verifies is real's 400
+`InvalidRequest` asking for `AWS4-HMAC-SHA256` once the bucket is found, ahead of GetPart's own
+400s, and so is one whose key or signature real does not take, whatever the bucket, where real
+looks the bucket up first for those too; one refused for its shape is that refusal.
 
 ### Slack — `/slack/api`
 
@@ -1007,9 +1015,9 @@ Each method answers on `GET` and `POST` alike, as the real Web API does.
 
 | Method | Notes |
 |---|---|
-| `conversations.list` | `types` defaults to `public_channel` as the real API does — pass `public_channel,private_channel` to crawl both. This corpus has no DMs, so `im`/`mpim` select nothing, and an unknown value is `invalid_types` |
+| `conversations.list` | `types` left out defaults to `public_channel` as the real API does, and a `types` of commas and ASCII white space alone lists no channels — pass `public_channel,private_channel` to crawl both. This corpus has no DMs, so `im`/`mpim` select nothing, and an unknown value is `invalid_types` |
 | `conversations.info` | |
-| `conversations.history` | `oldest`, `latest`, `inclusive` |
+| `conversations.history` | `oldest`, `latest`, `inclusive`; a `limit` from 1001 to 9223372036854775807 serves the default page and adds `"warnings": ["max_count_limit"]` |
 | `conversations.replies` | `oldest`, `latest`, `inclusive`, paginated |
 | `conversations.members` | Per-channel, paginated |
 | `users.list` | |

@@ -321,17 +321,18 @@ def head_method_not_allowed(request: Request, response: Response) -> Response | 
     (2026-11-23). On an `/agents/repos` or `/agents/tasks` operation the 405 names the methods of
     :data:`backlot.routers.github._AGENT_HEAD_ALLOW`, one `Allow` line each. The credential is read
     before the 405 — with no `Authorization` or a bad bearer each was the 401 — so the GET's answer
-    decides: only its 404, the answer a token that resolves gets, is refused this way. A `HEAD` on a
-    path no operation names keeps the GET's answer: the JSON 404 on `/agents/automations/1/nosuch`
-    and `/agents/automations/`, and the text 404 on `/agents/repos/{o}/{r}/nosuch` and
-    `/agents/tasks/1/nosuch` (2026-11-24). One on an operation spelt in another case keeps the
-    GET's text 404 (`/AGENTS/automations`, 2026-11-23; `/AGENTS/repos/{o}/{r}/tasks`, 2026-11-24).
+    decides: only its 404, the answer a token that resolves gets, is refused this way, and the 405
+    of a tag membership, which gets its `Allow` lines once. A `HEAD` on a path no operation names
+    keeps the GET's answer: the JSON 404 on `/agents/automations/1/nosuch` and
+    `/agents/automations/`, and the text 404 on `/agents/repos/{o}/{r}/nosuch` and
+    `/agents/tasks/1/nosuch` (2026-11-24). One on an operation spelt in another case keeps the GET's
+    text 404 (`/AGENTS/automations`, 2026-11-23; `/AGENTS/repos/{o}/{r}/tasks`, 2026-11-24).
     Imported lazily, as :func:`_routes` is, so the dependency between this package and the router
     stays one-way.
     """
     from backlot.routers.github import agent_head_allow, is_an_automations_operation
 
-    if response.status_code != 404:
+    if response.status_code not in (404, 405):
         return None
     if is_an_automations_operation("GET", request.scope["path"]):
         allow = ("GET",)
@@ -342,7 +343,7 @@ def head_method_not_allowed(request: Request, response: Response) -> Response | 
     headers = {
         name: value
         for name, value in response.headers.items()
-        if name.lower() not in ("content-type", "content-length")
+        if name.lower() not in ("content-type", "content-length", "allow")
     }
     refusal = Response(status_code=405, headers=headers)
     for method in allow:

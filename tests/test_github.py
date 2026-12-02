@@ -13,7 +13,7 @@ import json
 import re
 import string
 import time
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 import yaml
@@ -539,7 +539,7 @@ def test_github_pulls_filtered_by_state(client, admin_h, org):
 @pytest.fixture(scope="module")
 def gh_labelled(tmp_path_factory):
     """One repository whose issues carry labels spelt in two cases, one of them a pull and one
-    private to hana, beside a labelled source file, for the issue listing's `labels` filter."""
+    private to hana, beside a labelled source file, for the issue listing's filters."""
     rows = [
         ("Bug", ["bug"], "issue", "public"),
         ("Docs", ["documentation"], "issue", "public"),
@@ -558,7 +558,24 @@ def gh_labelled(tmp_path_factory):
             "visibility": visibility,
             "author_email": "hana@acme.com" if visibility == "private" else "bob@acme.com",
             "state": "open",
+            "created": "2026-09-01T00:00:00Z",
+            "updated": [
+                "2026-11-19T00:00:00Z",
+                "2026-11-20T00:00:00Z",
+                "2026-11-20T01:00:00Z",
+                "2026-11-21T00:00:00Z",
+                "2026-11-22T00:00:00Z",
+            ][i],
+            "comments": [
+                {"content": body, "created_ts": stamp, "author_email": "bob@acme.com"}
+                for body, stamp in (
+                    ("Old", "2026-09-29T00:54:10Z"),
+                    ("Boundary", "2026-11-20T00:00:00Z"),
+                    ("New", "2026-11-21T00:00:00Z"),
+                )
+            ],
             **({"path": "src/main.py"} if kind == "file" else {}),
+            **({"milestone": "v2"} if title in {"Bug", "Fix"} else {}),
         }
         for i, (title, labels, kind, visibility) in enumerate(rows)
     ]
@@ -610,52 +627,322 @@ _LABEL_FILTER = {
 }
 
 
-def test_github_the_issue_listing_serves_the_issues_carrying_every_named_label(gh_labelled):
-    """Each entry is the answer real gave that spelling on psf/requests, transposed to this corpus
-    (the rule and its dates are in :func:`backlot.routers.github.list_issues`), asked by the admin
-    and by a token that cannot see the private issue. The pull is served like the issues, and the
-    source file never is."""
+# The logins that opened the `triage` rows, as `synth.github_login` builds them from the emails:
+# hana's the private issue, bob's every other row.
+_BOB = synth.github_login("bob@acme.com")
+_HANA = synth.github_login("hana@acme.com")
+_BY_BOB = {"Bug", "Docs", "Fix"}
+
+#: What api.github.com served `GET /repos/psf/requests/issues?state=all` for each `creator`,
+#: transposed to this corpus (the rule and its date are in
+#: :func:`backlot.routers.github.list_issues`): the rows that login opened, compared without case;
+#: `[]` for a login that opened none; nothing filtered for an empty value; and of a repeated
+#: parameter the last one read.
+_CREATOR_FILTER = {
+    f"creator={_BOB}": _BY_BOB,
+    f"creator={_BOB.upper()}": _BY_BOB,
+    f"creator={_HANA}": {"Private bug"},
+    "creator=zz-no-such-login": set(),
+    "creator=": _LABELLED,
+    f"creator={_BOB}&creator=zz-no-such-login": set(),
+    f"creator=zz-no-such-login&creator={_BOB}": _BY_BOB,
+    f"creator={_BOB}&creator=": _LABELLED,
+    # beside `labels`, the two filters are both applied
+    f"creator={_BOB}&labels=documentation": {"Docs", "Fix"},
+}
+
+
+# GitHub's measured issue and comment cutoff rules are in :func:`backlot.routers.github._since`.
+# Fixed update times distinguish the inclusive cutoff from creation time and pin each route's
+# precision: issues use whole seconds, while comments retain the cutoff's fraction. A time with no
+# zone is Pacific time, eight hours behind UTC in November and seven in September.
+_SINCE_FILTER = {
+    "since=2999-01-01T00:00:00Z": set(),
+    "since=2999-02-30": set(),
+    "since=2026-02-30": _LABELLED,
+    "since=2026-02-31T09:00:00%2B09:00": _LABELLED,
+    "since=2026-04-31%2000:00:00": _LABELLED,
+    "since=2026-11-19T23:59:59Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T00:00:00Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19T16:00:00": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19T16:00:01": {"Fix", "Private bug"},
+    "since=2026-11-20T00:00:00": {"Private bug"},
+    "since=2026-11-20": {"Private bug"},
+    "since=2026-11-20%2000:00:00": {"Private bug"},
+    "since=2026-11-20T09:00:00%2B09:00": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19T19:00:00-05:00": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T00:00:00.000001Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T00:00:00.500Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T00:00:00.999999Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T00:00:01Z": {"Fix", "Private bug"},
+    "since=2026-11-20T01:00:00Z": {"Fix", "Private bug"},
+    "since=2026-11-19T16:00:00&labels=bug": {"Fix", "Private bug"},
+    f"since=2026-11-19T16:00:00&creator={_BOB}": {"Docs", "Fix"},
+}
+_SINCE_MESSAGE = "The since parameter needs to be in ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ"
+
+
+def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_labelled):
+    """The issue listing's measured filters, transposed to this corpus (the rules and their dates
+    are in :func:`backlot.routers.github.list_issues` and :func:`backlot.routers.github._since`),
+    asked by the admin and by a token that cannot see the private issue, to which hana's login
+    serves `[]`. The pull is served like the issues, and the source file never is. Then the answer
+    each listing, the issues and an issue's comments, gives a `since` it cannot read, alone and
+    beside another refused value."""
     c, url, admin, scoped = gh_labelled
     callers = {"admin": (admin, set()), "scoped": (scoped, {"Private bug"})}
+    filters = _LABEL_FILTER | _CREATOR_FILTER | _SINCE_FILTER
     answered = {}
     for who, (headers, _) in callers.items():
-        for query in _LABEL_FILTER:
+        for query in filters:
             r = c.get(f"{url}?{query}", headers=headers)
             answered[who, query] = (r.status_code, {row["title"] for row in r.json()})
     assert answered == {
         (who, query): (200, titles - hidden)
         for who, (_, hidden) in callers.items()
-        for query, titles in _LABEL_FILTER.items()
+        for query, titles in filters.items()
+    }
+    issue = next(row for row in c.get(url, headers=admin).json() if row["title"] == "Bug")
+    comments_url = f"{url}/{issue['number']}/comments"
+    comments = c.get(comments_url, headers=admin).json()
+    missing_repo = f"{url.rsplit('/', 2)[0]}/no-such-repo/issues"
+
+    def refused(status, message, anchor):
+        body = {"message": message, "documentation_url": f"https://docs.github.com/{anchor}"}
+        return (status, {**body, "status": str(status)})
+
+    issues_anchor = "rest/issues/issues#list-repository-issues"
+    comments_anchor = "rest/issues/comments#list-issue-comments"
+    on_issues = refused(422, _SINCE_MESSAGE, issues_anchor)
+    on_comments = refused(422, _SINCE_MESSAGE, comments_anchor)
+    on_empty = refused(422, "Invalid datetime for since", "v3/issues/#list-issues")
+    bad_state = (
+        422,
+        {
+            "message": "Validation Failed",
+            "errors": [
+                {"value": "bogus", "resource": "Issue", "field": "state", "code": "invalid"}
+            ],
+            "documentation_url": "https://docs.github.com/v3/issues/#list-issues",
+            "status": "422",
+        },
+    )
+    expected = {
+        (url, "since=nope"): on_issues,
+        (url, "since=1700000000"): on_issues,
+        (url, "since=2026-02-32"): on_issues,
+        (url, "since=2026-00-01"): on_issues,
+        (url, "since=2026-11-00"): on_issues,
+        (url, "since=2026-13-01"): on_issues,
+        (url, "since="): on_empty,
+        (url, "since=nope&state=bogus"): bad_state,
+        (url, "since=&state=bogus"): bad_state,
+        (url, "since=nope&sort=bogus"): on_issues,
+        (url, "since=&sort=bogus"): on_empty,
+        (url, "since=nope&direction=bogus"): on_issues,
+        (url, "since=nope&per_page=abc"): on_issues,
+        (missing_repo, "since=nope"): refused(404, "Not Found", issues_anchor),
+        (missing_repo, "since="): refused(404, "Not Found", issues_anchor),
+        (comments_url, "since=nope"): on_comments,
+        (comments_url, "since=1700000000"): on_comments,
+        (comments_url, "since=2026-02-32"): on_comments,
+        (comments_url, "since=2026-00-01"): on_comments,
+        (comments_url, "since=nope&per_page=abc"): on_comments,
+        (comments_url, "since="): (200, comments),
+        (f"{url}/999999/comments", "since=nope"): refused(404, "Not Found", comments_anchor),
+    }
+    answered = {}
+    for endpoint, query in expected:
+        response = c.get(f"{endpoint}?{query}", headers=admin)
+        answered[endpoint, query] = (response.status_code, response.json())
+    assert answered == expected
+
+
+#: Walks of one-row pages, each query with the titles it serves and the filter parameters its page
+#: links carry.
+_FILTERED_WALKS = {
+    "since=2026-11-19T23:59:59Z": (
+        {"Docs", "Fix", "Private bug"},
+        ["since=2026-11-19T23%3A59%3A59Z"],
+    ),
+    "since=2026-11-19T16:00:00&labels=bug": (
+        {"Fix", "Private bug"},
+        ["since=2026-11-19T16%3A00%3A00", "labels=bug"],
+    ),
+    "labels=BUG": (_BUG, ["labels=BUG"]),
+    "labels=documentation&labels=bug": (_BUG, ["labels=bug"]),
+    "labels=,": (_LABELLED, ["labels=%2C"]),
+    f"creator={_BOB}": (_BY_BOB, [f"creator={_BOB}"]),
+    f"creator={_BOB.upper()}": (_BY_BOB, [f"creator={_BOB.upper()}"]),
+    f"creator={_BOB}&labels=documentation": (
+        {"Docs", "Fix"},
+        [f"creator={_BOB}", "labels=documentation"],
+    ),
+}
+
+
+def test_github_the_issue_and_comment_listings_filter_before_they_page(gh_labelled):
+    """The filters run before the page is cut, so a walk of one-row pages serves each match once,
+    and every `next` carries once each filter the listing read, its value as it was spelt (see
+    :func:`backlot.routers.github.list_issues`): real echoed `creator=YASHMAHAMULKAR` for that login
+    sent in upper case. A separate walk rather than rows of the table above, since what it reads is
+    the page links. An issue's comments are walked the same way, with `since`, the one filter that
+    listing reads."""
+    c, url, admin, _ = gh_labelled
+    answered = {}
+    for query in _FILTERED_WALKS:
+        r = c.get(f"{url}?{query}&per_page=1", headers=admin)
+        statuses, titles, links = [], [], []
+        for _ in range(len(_LABELLED) + 1):  # Bound the probe if a next link loops.
+            statuses.append(r.status_code)
+            if r.status_code != 200:
+                break
+            titles.extend(row["title"] for row in r.json())
+            nxt = _link_rels(r.headers.get("Link", "")).get("next")
+            if nxt is None:
+                break
+            links.append(
+                sorted(
+                    param
+                    for param in nxt.partition("?")[2].split("&")
+                    if param.startswith(("labels=", "creator=", "since="))
+                )
+            )
+            r = c.get(nxt, headers=admin)
+        answered[query] = (statuses, sorted(titles), links)
+    assert answered == {
+        query: ([200] * len(titles), sorted(titles), [sorted(params)] * (len(titles) - 1))
+        for query, (titles, params) in _FILTERED_WALKS.items()
+    }
+    issue = next(row for row in c.get(url, headers=admin).json() if row["title"] == "Bug")
+    comments_url = f"{url}/{issue['number']}/comments"
+    cases = {
+        "2999-01-01T00:00:00Z": [],
+        "2999-02-30": [],
+        "2026-02-30": ["Old", "Boundary", "New"],
+        "2026-02-31T09:00:00+09:00": ["Old", "Boundary", "New"],
+        "2026-04-31 00:00:00": ["Old", "Boundary", "New"],
+        "2026-09-28T17:54:10": ["Old", "Boundary", "New"],
+        "2026-09-28T17:54:11": ["Boundary", "New"],
+        "2026-11-19T23:59:59Z": ["Boundary", "New"],
+        "2026-11-20T00:00:00Z": ["Boundary", "New"],
+        "2026-11-20T09:00:00+09:00": ["Boundary", "New"],
+        "2026-11-20": ["New"],
+        "2026-11-20 00:00:00": ["New"],
+        "2026-11-20T00:00:00": ["New"],
+        "2026-11-20T00:00:00.000001Z": ["New"],
+        "2026-11-20T00:00:00.500Z": ["New"],
+        "2026-11-20T00:00:00.999999Z": ["New"],
+        "2026-11-20T00:00:01Z": ["New"],
+        "": ["Old", "Boundary", "New"],
+    }
+    answered = {}
+    for value in cases:
+        response = c.get(comments_url, headers=admin, params={"since": value, "per_page": 1})
+        pages, bodies, links = [], [], []
+        for _ in range(4):  # Bound the probe if a next link loops.
+            rows = response.json()
+            pages.append((response.status_code, len(rows)))
+            if response.status_code != 200:
+                break
+            bodies.extend(row["body"] for row in rows)
+            nxt = _link_rels(response.headers.get("Link", "")).get("next")
+            if nxt is None:
+                break
+            links.append(parse_qs(urlsplit(nxt).query, keep_blank_values=True).get("since"))
+            response = c.get(nxt, headers=admin)
+        answered[value] = (pages, bodies, links)
+    assert answered == {
+        value: ([(200, 1)] * len(bodies) or [(200, 0)], bodies, [[value]] * (len(bodies) - 1))
+        for value, bodies in cases.items()
     }
 
 
-@pytest.mark.parametrize(
-    "query, titles, linked",
-    [
-        ("labels=BUG", _BUG, ["labels=BUG"]),
-        ("labels=documentation&labels=bug", _BUG, ["labels=bug"]),
-        ("labels=,", _LABELLED, ["labels=%2C"]),
-    ],
-)
-def test_github_the_issue_listing_filters_by_label_before_it_pages(
-    gh_labelled, query, titles, linked
-):
-    """The filter runs before the page is cut, so a walk of one-row pages serves each match once,
-    and every `next` carries `labels` once, the value the listing read, as it was spelt (see
-    :func:`backlot.routers.github.list_issues`). A separate walk rather than rows of the table
-    above, since what it reads is the page links."""
+def test_github_the_issue_listing_filters_milestones_and_carries_them_into_pages(gh_labelled):
     c, url, admin, _ = gh_labelled
-    r = c.get(f"{url}?{query}&per_page=1", headers=admin)
-    seen = []
-    while True:
-        assert r.status_code == 200, r.text
-        seen += [row["title"] for row in r.json()]
-        nxt = _link_rels(r.headers.get("Link", "")).get("next")
-        if nxt is None:
-            break
-        assert [p for p in nxt.partition("?")[2].split("&") if p.startswith("labels=")] == linked
-        r = c.get(nxt, headers=admin)
-    assert sorted(seen) == sorted(titles)
+    unfiltered = c.get(url, headers=admin)
+    assert unfiltered.status_code == 200
+    milestone = next(
+        row["milestone"]["number"] for row in unfiltered.json() if row["title"] == "Bug"
+    )
+    matches_number = {"Bug", "Fix"}
+    validation = {
+        "message": "Validation Failed",
+        "documentation_url": "https://docs.github.com/v3/issues/#list-issues",
+        "status": "422",
+    }
+
+    def invalid(field, value):
+        return {
+            **validation,
+            "errors": [{"value": value, "resource": "Issue", "field": field, "code": "invalid"}],
+        }
+
+    since_error = {
+        **validation,
+        "message": _SINCE_MESSAGE,
+        "documentation_url": "https://docs.github.com/rest/issues/issues#list-repository-issues",
+    }
+    table = {
+        str(milestone): (200, matches_number),
+        f"%2B{milestone}": (200, matches_number),
+        f"00{milestone}": (200, matches_number),
+        f"{milestone}.5": (200, matches_number),
+        f"{milestone}abc": (200, matches_number),
+        f"{milestone}e0": (200, matches_number),
+        f"0d{milestone}": (200, matches_number),
+        f"{milestone // 10}_{milestone % 10}": (200, matches_number),
+        "none": (200, {"Docs", "Private bug"}),
+        "%2A": (200, matches_number),
+        f"{milestone}&state=closed": (200, set()),
+        f"{milestone}&labels=nonexistent": (200, set()),
+        f"{milestone}&since=2026-11-20T00:00:00Z": (200, {"Fix"}),
+        f"{milestone}&since=2999-01-01T00:00:00Z": (200, set()),
+        f"{milestone}&milestone=none": (200, {"Docs", "Private bug"}),
+        f"{milestone}&milestone": (200, {"Bug", "Docs", "Fix", "Private bug"}),
+        f"{milestone}&milestone=": (422, invalid("milestone", "")),
+        f"{milestone}&milestone=abc": (422, invalid("milestone", "abc")),
+        f"-{milestone}": (422, invalid("milestone", f"-{milestone}")),
+        "999999999": (422, invalid("milestone", "999999999")),
+        "0": (422, invalid("milestone", "0")),
+        "not-a-number": (422, invalid("milestone", "not-a-number")),
+        "NONE": (422, invalid("milestone", "NONE")),
+        "%20none": (422, invalid("milestone", " none")),
+        "%2A%20": (422, invalid("milestone", "* ")),
+        "": (422, invalid("milestone", "")),
+        "abc&state=bogus": (422, invalid("state", "bogus")),
+        "abc&since=nope": (422, invalid("milestone", "abc")),
+        "999999999&since=nope": (422, invalid("milestone", "999999999")),
+        f"{milestone}&since=nope": (422, since_error),
+    }
+    actual = {}
+    for value in table:
+        response = c.get(f"{url}?milestone={value}", headers=admin)
+        body = response.json()
+        actual[value] = (
+            response.status_code,
+            {row["title"] for row in body} if isinstance(body, list) else body,
+        )
+    since = "2026-11-18T00:00:00Z"
+    first = c.get(url, headers=admin, params={"milestone": "*", "since": since, "per_page": 1})
+    next_url = _link_rels(first.headers.get("Link", "")).get("next", "")
+    query = parse_qs(urlsplit(next_url).query)
+    second = c.get(next_url, headers=admin) if next_url else first
+    bare = c.get(f"{url}?milestone&per_page=1", headers=admin)
+    bare_next = _link_rels(bare.headers.get("Link", "")).get("next", "")
+    bare_query = parse_qs(urlsplit(bare_next).query, keep_blank_values=True)
+    bare_followed = c.get(bare_next, headers=admin) if bare_next else bare
+    assert (
+        actual,
+        query.get("milestone"),
+        query.get("since"),
+        second.status_code,
+        {row["title"] for row in first.json() + second.json()},
+        bare.status_code,
+        bare_query.get("milestone"),
+        bare_followed.status_code,
+        bare_followed.json(),
+    ) == (table, ["*"], [since], 200, matches_number, 200, [""], 422, invalid("milestone", ""))
 
 
 def test_github_state_is_reals_enum_refused_on_issues_and_absorbed_on_pulls(tmp_path):
@@ -6173,6 +6460,66 @@ def test_github_answers_over_uvicorn_carry_one_date_no_earlier_than_their_reques
 # --- a pull is a pull, not an issue with extra keys -------------
 
 
+# `diffable`'s pulls as the admin lists them with `state=all`, by `head.label`, newest first.
+_DIFFABLE_PULLS = [
+    "acme:chore/rename",
+    "outsider:fix/from-a-fork",
+    "acme:hana/key-rotation",
+    "acme:feature",
+    "acme:fix/argv",
+    "acme:feature",
+    "acme:chore/own-head-repo",
+]
+
+# `base` and `head` on `diffable`'s pull listing, spelt as the requests on psf/requests that
+# `list_pulls` names were, with the `head.label`s of the pulls each answers.
+_PULL_BASE_HEAD_ROWS = [
+    ({"base": "main"}, _DIFFABLE_PULLS),
+    ({"base": "zz-no-branch"}, []),
+    ({"base": "MAIN"}, []),
+    ({"base": ""}, []),
+    ({"head": "acme:fix/argv"}, ["acme:fix/argv"]),
+    ({"head": "ACME:fix/argv"}, ["acme:fix/argv"]),
+    ({"head": "acme:FIX/ARGV"}, []),
+    ({"head": "ACME:FIX/ARGV"}, []),
+    ({"head": "acme:zz-no-branch"}, []),
+    # the two pulls whose records state no head branch
+    ({"head": "acme:feature"}, ["acme:feature", "acme:feature"]),
+    ({"head": "outsider:fix/from-a-fork"}, ["outsider:fix/from-a-fork"]),
+    ({"head": "OUTSIDER:fix/from-a-fork"}, ["outsider:fix/from-a-fork"]),
+    ({"head": "fix/argv"}, _DIFFABLE_PULLS),
+    ({"head": "acme"}, _DIFFABLE_PULLS),
+    ({"head": ""}, _DIFFABLE_PULLS),
+    ({"head": "acme:"}, _DIFFABLE_PULLS),
+    ({"head": "acme::"}, _DIFFABLE_PULLS),
+    ({"head": ":"}, _DIFFABLE_PULLS),
+    ({"head": ":fix/argv"}, []),
+    ({"head": "::fix/argv"}, []),
+    ({"head": "acme:fix/argv:x"}, []),
+    ({"head": "acme/diffable:fix/argv"}, []),
+    ({"base": "main", "head": "acme:fix/argv"}, ["acme:fix/argv"]),
+    ({"base": "zz-no-branch", "head": "acme:fix/argv"}, []),
+]
+
+
+def test_github_pull_listing_filters_by_base_and_by_owner_and_branch(gh_client, gh_admin_h, gh_org):
+    c, _ = gh_client
+    path = f"/github/repos/{gh_org}/diffable/pulls"
+    got = {}
+    for params, _ in _PULL_BASE_HEAD_ROWS:
+        r = c.get(path, headers=gh_admin_h, params={"state": "all", **params})
+        got[str(params)] = (r.status_code, [p["head"]["label"] for p in r.json()])
+    assert got == {str(params): (200, labels) for params, labels in _PULL_BASE_HEAD_ROWS}
+    # the next-page link carries `base` and `head` as sent, a `head` that filters nothing too
+    for params, echoed in (
+        ({"base": "main"}, "base=main"),
+        ({"head": "acme"}, "head=acme"),
+        ({"head": ""}, "head=&"),
+    ):
+        r = c.get(path, headers=gh_admin_h, params={"state": "all", **params, "per_page": 1})
+        assert echoed in r.headers["link"], params
+
+
 def test_github_pull_and_issue_views_are_distinct_objects(gh_client, gh_admin_h, gh_org):
     """Real GitHub models a PR's issue view and its pull view as two distinct nodes with two
     distinct field sets, so neither the id nor the body may be the other's.
@@ -9140,9 +9487,10 @@ def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_c
 
 #: (method, a path under `/github/agents/repos` or `/github/agents/tasks`, and what a token that
 #: resolves gets, in the columns of `_AUTOMATIONS_ROWS`): the router's JSON 404 with the five
-#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, the agents backend's
-#: text `404 page not found` for a path no operation names or an operation spelt in another case,
-#: and for a `HEAD` the agents backend's 405 with the `Allow` lines of
+#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation tags
+#: the answers ``backlot.routers.github._AGENT_TAG_OPERATIONS`` records; the agents backend's text
+#: `404 page not found` for a path no operation names or an operation spelt in another case; and
+#: for a `HEAD` the agents backend's 405 with the `Allow` lines of
 #: ``backlot.routers.github._AGENT_HEAD_ALLOW`` and the GET's answer with no body elsewhere.
 _JSON_404_CORE = (
     404,
@@ -9158,6 +9506,8 @@ _HEAD_405_DELETE_GET_PATCH = (405, None, b"", "core", 1, ("DELETE", "GET", "PATC
 _HEAD_405_GET = (405, None, b"", "core", 1, ("GET",))
 _HEAD_405_DELETE_GET_PUT = (405, None, b"", "core", 1, ("DELETE", "GET", "PUT"))
 _HEAD_405_GET_PATCH = (405, None, b"", "core", 1, ("GET", "PATCH"))
+_405_DELETE_PUT = (405, None, b"", "core", 1, ("DELETE", "PUT"))
+_COPILOT_403 = (403, "application/json", _COPILOT, "core", 1, None)
 _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/automations/available-tools", _JSON_404_CORE),
@@ -9172,10 +9522,20 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/tasks/1", _JSON_404_CORE),
     ("GET", "/agents/tasks", _JSON_404_CORE),
     ("GET", "/agents/tasks/1", _JSON_404_CORE),
+    ("GET", "/agents/repos/psf/requests/automation-tags", _EMPTY_404),
+    ("GET", "/agents/repos/psf/requests/automation-tags/1", _EMPTY_404),
+    ("GET", "/agents/repos/psf/requests/automation-tags/abc", _EMPTY_404),
+    ("GET", "/agents/repos/nosuch-owner-q7x/nosuch/automation-tags", _EMPTY_404),
+    ("GET", "/agents/repos/psf/requests/automations/1/tags/1", _405_DELETE_PUT),
+    ("GET", "/agents/repos/psf/requests/automations/abc/tags/xyz", _405_DELETE_PUT),
     ("GET", "/agents/repos/psf/requests/nosuch", _TEXT_404),
     ("GET", "/agents/tasks/1/nosuch", _TEXT_404),
     ("GET", "/AGENTS/repos/psf/requests/tasks", _TEXT_404),
     ("GET", "/agents/REPOS/psf/requests/tasks", _TEXT_404),
+    ("GET", "/agents/repos/psf/requests/automation-tags/", _TEXT_404),
+    ("GET", "/agents/repos/psf/requests/AUTOMATION-TAGS", _TEXT_404),
+    ("GET", "/agents/repos/psf/requests/automation-tags/1/nosuch", _TEXT_404),
+    ("GET", "/agents/repos/psf/requests/automations/1/tags", _TEXT_404),
     ("HEAD", "/agents/repos/psf/requests/automations", _HEAD_405_GET_POST),
     ("HEAD", "/agents/repos/psf/requests/automations/available-tools", _HEAD_405_GET_PATCH_DELETE),
     (
@@ -9193,10 +9553,23 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("HEAD", "/agents/repos/psf/requests/tasks/1", _HEAD_405_GET_PATCH),
     ("HEAD", "/agents/tasks", _HEAD_405_GET_POST),
     ("HEAD", "/agents/tasks/1", _HEAD_405_DELETE_GET_PATCH),
+    ("HEAD", "/agents/repos/psf/requests/automation-tags", _HEAD_405_GET_POST),
+    ("HEAD", "/agents/repos/psf/requests/automation-tags/1", _HEAD_405_DELETE_GET_PATCH),
+    ("HEAD", "/agents/repos/psf/requests/automation-tags/abc", _HEAD_405_DELETE_GET_PATCH),
+    ("HEAD", "/agents/repos/psf/requests/automations/1/tags/1", _405_DELETE_PUT),
+    ("HEAD", "/agents/repos/psf/requests/automations/abc/tags/xyz", _405_DELETE_PUT),
     ("HEAD", "/agents/repos/psf/requests/nosuch", _HEAD_TEXT_404),
     ("HEAD", "/agents/tasks/1/nosuch", _HEAD_TEXT_404),
     ("HEAD", "/AGENTS/repos/psf/requests/tasks", _HEAD_TEXT_404),
     ("HEAD", "/agents/REPOS/psf/requests/tasks", _HEAD_TEXT_404),
+    ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
+    ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
+    ("DELETE", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
+    ("PUT", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT_403),
+    ("DELETE", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT_403),
+    ("POST", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
+    ("PUT", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
+    ("PATCH", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT_403),
 ]
 
 

@@ -559,6 +559,24 @@ def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
         assert listing.status_code == 200, listing.text
         projects = listing.json()["values"]
         assert len(projects) == 2
+        for project in projects:  # the members `jira_project_search` records, in real's order
+            assert list(project) == [
+                "expand",
+                "self",
+                "id",
+                "key",
+                "name",
+                "avatarUrls",
+                "projectTypeKey",
+                "simplified",
+                "style",
+                "isPrivate",
+                "properties",
+            ]
+            assert project["expand"] == (
+                "description,lead,issueTypes,url,projectKeys,permissions,insight"
+            )
+            assert project["properties"] == {}
         one, other = projects[0], projects[1]
 
         def keys_of(params):

@@ -1330,6 +1330,8 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
         (" ORDER BY status ASC", [2, 1, 10]),
         (" ORDER BY status DESC", [10, 2, 1]),
         (" ORDER BY status", [10, 2, 1]),
+        (" ORDER BY summary ASC", [1, 10, 2]),
+        (" ORDER BY summary DESC", [2, 10, 1]),
         (" ORDER BY nosuch", [2, 1, 10]),
         (" AND summary ~ Payment ORDER BY key DESC", [10, 2, 1]),
         (" AND assignee is not EMPTY ORDER BY key ASC", [1, 2, 10]),

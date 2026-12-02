@@ -1726,6 +1726,9 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
     # Jira Cloud's issue search put To Do first for status ASC and In Progress first for status
     # DESC or without a direction (2026-11-28 and 2026-12-01). The corpus has no site status
     # order, so any other name takes the rank after In Progress and sorts by its lowercased name.
+    # `summary` sorts by the issue's title: the same endpoint listed `ORDER BY summary ASC` in
+    # ascending summary order (2026-12-01). Only that direction was measured; DESC and no
+    # direction follow the same convention as the other fields here.
     status = f"lower({prefix}status)"
     columns = {
         "created": (created,),
@@ -1738,6 +1741,7 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
             f"CASE {status} WHEN 'to do' THEN 0 WHEN 'in progress' THEN 1 ELSE 2 END",
             status,
         ),
+        "summary": (f"{prefix}title",),
     }
     # These aliases sorted as their mapped fields in Jira Cloud issue search on 2026-12-01.
     # On that site, issue IDs rose with the issue keys.

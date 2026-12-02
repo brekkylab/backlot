@@ -1148,6 +1148,8 @@ async def jira_search(request: Request):
             # below (measured 2026-10-11).
             raise errors_atlassian.properties_null_element(raw_properties.index(None))
         token = raw_token
+        raw_expand = body.get("expand")
+        expand = "" if raw_expand is None else str(raw_expand)
         reconcile_null = "reconcileIssues" in body and raw_reconcile is None
         reconcile_count = len(raw_reconcile) if isinstance(raw_reconcile, list) else 0
     else:
@@ -1161,6 +1163,7 @@ async def jira_search(request: Request):
         _bool_param(request, "failFast")
         _jira_long_list_param(request, "reconcileIssues")
         token = _str_param(request, "nextPageToken")
+        expand = _str_param(request, "expand") or ""
         reconcile_null = False
         reconcile_count = len(request.query_params.getlist("reconcileIssues"))
     # An undecodable token is refused before the project clause is resolved (measured
@@ -1208,11 +1211,17 @@ async def jira_search(request: Request):
         # Real answers this after the page token, the range and the JQL, and before it looks up
         # the project (measured 2026-10-11).
         raise errors_atlassian.reconcile_issues_null()
+    expand_tokens = _jira_expand_tokens(expand)
     container = _project_from_jql(conn, jql, request)
     if container is _JIRA_PROJECT_UNRESOLVED:
         # a project= clause was present but didn't match any project: strict 0 matches, not
         # the unfiltered corpus.
-        return {"issues": [], "isLast": True}
+        return {
+            "issues": [],
+            "isLast": True,
+            **({"names": {}} if "names" in expand_tokens else {}),
+            **({"schema": {}} if "schema" in expand_tokens else {}),
+        }
     term = _text_from_jql(jql)
     assignee_match = _assignee_from_jql(jql, caller)
     key_match = _key_from_jql(jql)
@@ -1256,10 +1265,19 @@ async def jira_search(request: Request):
         )
     issues = [_jira_issue(conn, request, r, fields_only=True) for r in rows]
     token = next_page_token(offset, len(rows), total, bind=jql)
+    extra: dict[str, object] = {}
+    if "names" in expand_tokens or "schema" in expand_tokens:
+        field_ids = list(dict.fromkeys(fid for item in issues for fid in item.get("fields", ())))
+        names, schema = _jira_expanded_fields(field_ids)
+        if "names" in expand_tokens:
+            extra["names"] = names
+        if "schema" in expand_tokens:
+            extra["schema"] = schema
     return {
         "issues": issues,
         "isLast": token is None,
         **({"nextPageToken": token} if token else {}),
+        **extra,
     }
 
 
@@ -1810,6 +1828,26 @@ _JIRA_FIELDS = [
         "schema": {"type": "number", "system": "workratio"},
     },
 ]
+
+_JIRA_ISSUE_EXPAND = (
+    "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations"
+)
+_JIRA_FIELD_NAMES = {f["id"]: f["name"] for f in _JIRA_FIELDS}
+_JIRA_FIELD_SCHEMAS = {f["id"]: f["schema"] for f in _JIRA_FIELDS if "schema" in f}
+
+
+def _jira_expand_tokens(expand: str | None) -> set[str]:
+    """Comma-separated case-sensitive expand tokens for Jira issue and search endpoints."""
+    if not expand:
+        return set()
+    return {part.strip() for part in expand.split(",") if part.strip()}
+
+
+def _jira_expanded_fields(field_ids) -> tuple[dict[str, str], dict[str, dict]]:
+    """Field display names and schemas for the given issue field ids, sourced from `_JIRA_FIELDS`."""
+    names = {fid: _JIRA_FIELD_NAMES[fid] for fid in field_ids if fid in _JIRA_FIELD_NAMES}
+    schema = {fid: _JIRA_FIELD_SCHEMAS[fid] for fid in field_ids if fid in _JIRA_FIELD_SCHEMAS}
+    return names, schema
 
 
 @router.get(
@@ -2737,19 +2775,28 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
                 fields["parent"] = _jira_ref(request, prow, site)
     nid = row["numeric_id"]
     issue = {
+        "expand": _JIRA_ISSUE_EXPAND,
         "id": str(nid),
         "key": _issue_key(request, row),
         "self": f"{site}/rest/api/3/issue/{nid}",
         "fields": fields,
     }
-    if not fields_only and "changelog" in (expand or ""):
-        hist = store.jcol(row, "changelog")
-        issue["changelog"] = {
-            "startAt": 0,
-            "maxResults": len(hist),
-            "total": len(hist),
-            "histories": hist,
-        }
+    tokens = _jira_expand_tokens(expand)
+    if not fields_only:
+        if "names" in tokens or "schema" in tokens:
+            names, schema = _jira_expanded_fields(fields)
+            if "names" in tokens:
+                issue["names"] = names
+            if "schema" in tokens:
+                issue["schema"] = schema
+        if "changelog" in tokens:
+            hist = store.jcol(row, "changelog")
+            issue["changelog"] = {
+                "startAt": 0,
+                "maxResults": len(hist),
+                "total": len(hist),
+                "histories": hist,
+            }
     return issue
 
 

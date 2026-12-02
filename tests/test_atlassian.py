@@ -16782,3 +16782,83 @@ def test_confluence_reads_conversion_tasks_that_do_not_exist(client, admin_h):
         )
     assert len(answered) == len(rows)
     assert answered == dict(rows)
+
+
+def test_jira_issue_and_search_expand_names_and_schema(client, admin_h):
+    """`GET issue` and `GET`/`POST search/jql` echo Jira's `expand` string on every issue and add
+    case-sensitive `names` and `schema` maps from `_JIRA_FIELDS` when expanded."""
+    expected_expand = (
+        "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations"
+    )
+    proj = client.get("/atlassian/rest/api/3/project/search", headers=admin_h).json()["values"][0]
+    jql = f"project = {proj['key']}"
+    page = client.get(
+        "/atlassian/rest/api/3/search/jql",
+        params={"jql": jql, "maxResults": 1},
+        headers=admin_h,
+    )
+    assert page.status_code == 200, page.text
+    key = page.json()["issues"][0]["key"]
+
+    # GET issue without expand and with case-mismatched / unknown expand tokens
+    for params in ({}, {"expand": "NAMES"}, {"expand": "bogus"}):
+        r = client.get(f"/atlassian/rest/api/3/issue/{key}", params=params, headers=admin_h)
+        assert r.status_code == 200, r.text
+        data = r.json()
+        assert data["expand"] == expected_expand
+        assert "names" not in data
+        assert "schema" not in data
+
+    # GET issue with names, schema, and both
+    r_names = client.get(
+        f"/atlassian/rest/api/3/issue/{key}", params={"expand": "names"}, headers=admin_h
+    ).json()
+    assert r_names["expand"] == expected_expand
+    assert set(r_names["names"]) == set(r_names["fields"])
+    assert r_names["names"]["issuetype"] == "Issue Type"
+    assert r_names["names"]["project"] == "Project"
+    assert "schema" not in r_names
+
+    r_schema = client.get(
+        f"/atlassian/rest/api/3/issue/{key}", params={"expand": "schema"}, headers=admin_h
+    ).json()
+    assert set(r_schema["schema"]) == set(r_schema["fields"])
+    assert r_schema["schema"]["issuetype"] == {"type": "issuetype", "system": "issuetype"}
+    assert "names" not in r_schema
+
+    r_both = client.get(
+        f"/atlassian/rest/api/3/issue/{key}", params={"expand": "names,schema"}, headers=admin_h
+    ).json()
+    assert "names" in r_both and "schema" in r_both
+
+    # GET search/jql puts names/schema on the page and expand string on each issue
+    for exp, want_names, want_schema in (
+        ("names", True, False),
+        ("schema", False, True),
+        ("names,schema", True, True),
+        ("changelog", False, False),
+        ("NAMES", False, False),
+    ):
+        sr = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": jql, "maxResults": 1, "expand": exp},
+            headers=admin_h,
+        )
+        assert sr.status_code == 200, sr.text
+        body = sr.json()
+        assert ("names" in body) is want_names
+        assert ("schema" in body) is want_schema
+        assert body["issues"][0]["expand"] == expected_expand
+        assert "names" not in body["issues"][0]
+        assert "schema" not in body["issues"][0]
+
+    # POST search/jql with expand="names"
+    pr = client.post(
+        "/atlassian/rest/api/3/search/jql",
+        json={"jql": jql, "maxResults": 1, "expand": "names"},
+        headers=admin_h,
+    )
+    assert pr.status_code == 200, pr.text
+    pbody = pr.json()
+    assert "names" in pbody and pbody["names"]["summary"] == "Summary"
+    assert pbody["issues"][0]["expand"] == expected_expand

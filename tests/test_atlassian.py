@@ -1301,7 +1301,7 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
             "source_type": "jira",
             "key": f"PAY-{number}",
             "project": "pay",
-            "title": f"Payment {number}",
+            "title": title,
             "content": "Relevant payment work",
             "author_email": "owner@example.com",
             "assignee": "owner@example.com",
@@ -1309,10 +1309,10 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
             "created": f"2026-02-{created:02}T00:00:00Z",
             "updated": f"2026-03-{updated:02}T00:00:00Z",
         }
-        for number, status, created, updated in (
-            (1, "To Do", 2, 3),
-            (2, "To Do", 3, 1),
-            (10, "In Progress", 1, 2),
+        for number, title, status, created, updated in (
+            (1, "Payment 1", "To Do", 2, 3),
+            (2, "Payment 2", "To Do", 3, 1),
+            (10, "payment 10", "In Progress", 1, 2),
         )
     ]
     rows = [
@@ -1332,6 +1332,7 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
         (" ORDER BY status", [10, 2, 1]),
         (" ORDER BY summary ASC", [1, 10, 2]),
         (" ORDER BY summary DESC", [2, 10, 1]),
+        (" ORDER BY summary", [1, 10, 2]),
         (" ORDER BY nosuch", [2, 1, 10]),
         (" AND summary ~ Payment ORDER BY key DESC", [10, 2, 1]),
         (" AND assignee is not EMPTY ORDER BY key ASC", [1, 2, 10]),

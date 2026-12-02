@@ -1726,9 +1726,6 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
     # Jira Cloud's issue search put To Do first for status ASC and In Progress first for status
     # DESC or without a direction (2026-11-28 and 2026-12-01). The corpus has no site status
     # order, so any other name takes the rank after In Progress and sorts by its lowercased name.
-    # `summary` sorts by the issue's title: the same endpoint listed `ORDER BY summary ASC` in
-    # ascending summary order (2026-12-01). Only that direction was measured; DESC and no
-    # direction follow the same convention as the other fields here.
     status = f"lower({prefix}status)"
     columns = {
         "created": (created,),
@@ -1741,7 +1738,11 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
             f"CASE {status} WHEN 'to do' THEN 0 WHEN 'in progress' THEN 1 ELSE 2 END",
             status,
         ),
-        "summary": (f"{prefix}title",),
+        # Jira Cloud's issue search sorted the summaries `alpha`, `Payment 10`, `Payment 2`,
+        # `payment 3` and `Zeta` in that order for `summary ASC` and without a direction, and in the
+        # reverse order for `summary DESC`; two equal summaries came newest first in all three
+        # (2026-12-02).
+        "summary": (f"lower({prefix}title)",),
     }
     # These aliases sorted as their mapped fields in Jira Cloud issue search on 2026-12-01.
     # On that site, issue IDs rose with the issue keys.
@@ -1758,7 +1759,7 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
     for field, direction in fields:
         field = aliases.get(field, field)
         if field in columns:
-            asc = direction == "asc" or (direction is None and field == "key")
+            asc = direction == "asc" or (direction is None and field in ("key", "summary"))
             terms.extend(f"{column} {'ASC' if asc else 'DESC'}" for column in columns[field])
     # Jira Cloud GET /rest/api/3/search/jql used created DESC without a recognized sort field
     # (2026-11-28). On 2026-12-01, issues tied on status kept that order under both directions.

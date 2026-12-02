@@ -1519,6 +1519,7 @@ def test_slack_negative_and_out_of_range_limits(paged_slack, method):
     assert one["ok"] is True and one != every
 
     def read_as(got):
+        got = {k: v for k, v in got.items() if k != "warnings"}  # `_HISTORY_LIMITS` pins it
         if got == {"ok": False, "error": "fatal_error"}:
             return _FATAL
         if got["ok"] is True and got == every:
@@ -1555,17 +1556,18 @@ def test_slack_users_list_reads_the_cursor_before_a_negative_limit(client, admin
     assert got == {(c, limit): {"ok": False, "error": e} for c, limit, e in rows}
 
 
-# (max_page_size, limit, messages served, has_more): the measurement on `_limit` at the default
-# `max_page_size`, then a `max_page_size` above real's 1000 and one below it.
+# (max_page_size, limit, messages served, has_more, warnings): the measurement on `_limit` at the
+# default `max_page_size`, then a `max_page_size` above real's 1000 and one below it.
 _HISTORY_LIMITS = [
-    (1000, "201", 201, True),
-    (1000, "1000", 330, False),
-    (1000, "1000.5", 330, False),
-    (1000, "1001", 100, True),
-    (1000, "2000", 100, True),
-    (1000, "9223372036854775807", 100, True),
-    (5000, "2000", 100, True),
-    (250, "300", 250, True),
+    (1000, "201", 201, True, None),
+    (1000, "999", 330, False, None),
+    (1000, "1000", 330, False, None),
+    (1000, "1000.5", 330, False, None),
+    (1000, "1001", 100, True, ["max_count_limit"]),
+    (1000, "2000", 100, True, ["max_count_limit"]),
+    (1000, "9223372036854775807", 100, True, ["max_count_limit"]),
+    (5000, "2000", 100, True, ["max_count_limit"]),
+    (250, "300", 250, True, None),
 ]
 
 
@@ -1588,14 +1590,14 @@ def test_slack_conversations_history_large_limits(tmp_path, monkeypatch):
         channels = c.get("/slack/api/conversations.list", headers=h).json()["channels"]
         cid = next(ch["id"] for ch in channels if ch["name"] == "general")
         got = []
-        for ceiling, limit, _, _ in _HISTORY_LIMITS:
+        for ceiling, limit, *_ in _HISTORY_LIMITS:
             monkeypatch.setattr(slack.get_settings(), "max_page_size", ceiling)
             j = c.get(
                 "/slack/api/conversations.history",
                 headers=h,
                 params={"channel": cid, "limit": limit},
             ).json()
-            got.append((ceiling, limit, len(j["messages"]), j["has_more"]))
+            got.append((ceiling, limit, len(j["messages"]), j["has_more"], j.get("warnings")))
     assert got == _HISTORY_LIMITS
 
 

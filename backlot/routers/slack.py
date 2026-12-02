@@ -1670,6 +1670,12 @@ async def conversations_history(request: Request):
     # even with nothing more), so the two are not a shared convention to factor out.
     if more:
         body["response_metadata"] = {"next_cursor": _cursor_at(more[0]["ts"])}
+    # A `limit` past 1000 is served as none, and real says so in a top-level `warnings` list,
+    # beside `ok` and not inside `response_metadata`; 999 and 1000 carry none (slack.com/api,
+    # 2026-11-28, 330-message channel, `limit` 999, 1000, 1001 and 5000).
+    sent = _param(request, "limit")
+    if sent is not None and (_slack_number("limit", sent) or 0) > 1000:
+        body["warnings"] = ["max_count_limit"]
     return body
 
 

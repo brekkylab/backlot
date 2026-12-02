@@ -4933,9 +4933,10 @@ async def drive_files_list(request: Request):
     # Drive resolves every parent in a query, including one under `or` or `not`: measured on
     # files.list on 2026-11-28, an unknown id is 404 `File not found: .`, with no id in the
     # message, while an existing non-folder file is a readable parent with no children. A file or
-    # folder the caller cannot read is answered as an unknown id; real was not measured with one.
-    # `appDataFolder`, spelt so, listed no files, and `APPDATAFOLDER` was the 404 (Drive files.list,
-    # 2026-12-02), so only that spelling is left out of the lookup.
+    # folder the caller cannot read is answered as an unknown id; real was not measured with one,
+    # which takes another account's file. `appDataFolder`, spelt so, listed no files, and
+    # `APPDATAFOLDER` answered as an unknown id (Drive files.list, 2026-12-02), so only that
+    # spelling is left out of the lookup.
     roots = _drive_roots(me)
     for parent in (
         {t.value for t in _drive_q_terms(query) if t.field == "parents"} - roots - {"appDataFolder"}

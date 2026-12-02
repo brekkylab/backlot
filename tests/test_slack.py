@@ -1567,14 +1567,15 @@ def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_of
 ):
     """Every page answers `cache_ts`, the epoch second, and a page with a next page answers
     `offset`, the id of the next page's first member, as `users_list` records: the `limit=3` pages
-    walked by `next_cursor`, then `limit=1000`, whose one page has no next."""
+    walked by `next_cursor`, then `limit=1000`, whose one page has no next, and `limit=-1`, whose
+    empty page names the first member."""
     users = "/slack/api/users.list"
     every = [
         m["id"]
         for m in client.get(users, headers=admin_h, params={"limit": 1000}).json()["members"]
     ]
     assert len(every) > 6  # three `limit=3` pages or more
-    keys = ["ok", "members", "cache_ts", "offset", "response_metadata"]
+    keys = ["ok", "offset", "members", "cache_ts", "response_metadata"]
     got, expected = {}, {}
 
     def read(row, params):
@@ -1594,6 +1595,8 @@ def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_of
             expected[f"limit=3 from {start}"] = ([k for k in keys if k != "offset"], True, None)
     read("limit=1000", {"limit": 1000})
     expected["limit=1000"] = ([k for k in keys if k != "offset"], True, None)
+    read("limit=-1", {"limit": -1})
+    expected["limit=-1"] = (keys, True, every[0])
     assert got == expected
 
 

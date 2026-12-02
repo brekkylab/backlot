@@ -71,6 +71,9 @@ class SlackMembers(_SlackOk):
 
 
 class SlackUsersList(_SlackOk):
+    # Declared ahead of `members` so `offset` serves right after `ok`; `users_list` leaves it out
+    # on a page with no next page.
+    offset: str | None = None
     members: list[dict] = []
 
 
@@ -1840,6 +1843,7 @@ async def conversations_members(request: Request):
     "/users.list",
     methods=["GET", "POST"],
     response_model=SlackUsersList,
+    response_model_exclude_unset=True,
     openapi_extra={"parameters": _P_PAGED},
 )
 async def users_list(request: Request):
@@ -1858,11 +1862,14 @@ async def users_list(request: Request):
             return _err("fatal_error")
         if sent:
             return _err("internal_error")
-        total = len(store.all_user_emails(conn))
-        return {
+        emails = store.all_user_emails(conn)
+        cursor = next_cursor(0, 1, len(emails))
+        return {  # what real answers here is recorded with the pages below
             "ok": True,
+            **({"offset": synth.slack_user_id(emails[0])} if cursor else {}),
             "members": [],
-            "response_metadata": {"next_cursor": next_cursor(0, 1, total)},
+            "cache_ts": int(time.time()),
+            "response_metadata": {"next_cursor": cursor},
         }
     # The roster is the registered user principals — the employee directory plus internal mail/doc
     # authors. Slack transcript speakers are NOT added, and that is a limitation of the upstream
@@ -1884,17 +1891,21 @@ async def users_list(request: Request):
     page = emails[offset : offset + limit]
     members = [_user_obj(conn, e, caller) for e in page]
     cursor = next_cursor(offset, len(page), len(emails))
-    # Measured on slack.com/api 2026-11-28 on a workspace of 27 members: the four `limit=3` pages
-    # walked by `next_cursor`, each with a next page, answered `cache_ts` as an integer and
-    # `offset` as the id of the member after the page, the next page's first; `limit=1000`, every
-    # member and an empty `next_cursor`, answered `cache_ts` and no `offset`. On 3 reads `cache_ts`
-    # was within 0.5 s of the local epoch second. The reference's example puts `cache_ts` after
-    # `members`; where real puts `offset`, and what the empty page `limit=-1` serves above
-    # answers, were not read.
-    body = {"ok": True, "members": members, "cache_ts": int(time.time())}
-    if cursor:
-        body["offset"] = synth.slack_user_id(emails[offset + len(page)])
-    return {**body, "response_metadata": {"next_cursor": cursor}}
+    # Real answers `offset` right after `ok` on a page with a next page, naming the next page's
+    # first member, and `cache_ts`, the second of the answer's `Date` header, after `members`
+    # (slack.com/api, 2026-12-02, a workspace of 27 members): the first three `limit=3` pages and
+    # the first two `limit=13` pages answered `offset`, and the last `limit=13` page, `limit=1000`,
+    # no `limit` and `limit=0`, each with an empty `next_cursor`, answered none; `cache_ts` was the
+    # `Date` second on each of 6 reads. On `limit=-1`, the empty page above, real answered `offset`
+    # naming the first member, though its `next_cursor` led to a page starting at the second.
+    after = {"offset": synth.slack_user_id(emails[offset + len(page)])} if cursor else {}
+    return {
+        "ok": True,
+        **after,
+        "members": members,
+        "cache_ts": int(time.time()),
+        "response_metadata": {"next_cursor": cursor},
+    }
 
 
 @router.api_route(

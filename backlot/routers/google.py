@@ -2286,6 +2286,46 @@ def _gmail_filename_match(filename: object, value: str) -> bool:
     )
 
 
+# The letters and digits of the Latin script: ASCII, the Latin-1 and Latin Extended-A and -B
+# blocks, and Latin Extended Additional.
+_GMAIL_SUBJECT_LATIN = "0-9A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff"
+# A value that starts or ends in one of those or in `&` or `_` may not meet, at that end, one of
+# those, an `&` or `_` with one of those beyond it, or, when the value's own character there is a
+# digit, a `.` or `,` with a digit beyond it (`_gmail_subject_has`).
+_GMAIL_SUBJECT_WORD_END = re.compile(f"[{_GMAIL_SUBJECT_LATIN}&_]")
+_GMAIL_SUBJECT_WORD_BEFORE = (
+    f"(?<![{_GMAIL_SUBJECT_LATIN}])(?<![{_GMAIL_SUBJECT_LATIN}][&_])(?:(?<![0-9][.,])|(?![0-9]))"
+)
+_GMAIL_SUBJECT_WORD_AFTER = (
+    f"(?![{_GMAIL_SUBJECT_LATIN}])(?![&_][{_GMAIL_SUBJECT_LATIN}])(?:(?![.,][0-9])|(?<![0-9]))"
+)
+
+
+def _gmail_subject_has(title: object, value: str) -> bool:
+    """Whether a subject holds the `subject:` ``value`` (already lowercased) without the value
+    starting or stopping inside a word: a run of Latin letters and digits, which an `&` or `_`
+    between two of them continues, as does a `.` or `,` between two digits. Measured against
+    gmail.googleapis.com with `messages.list` and `threads.list`. On 2026-11-28 between 06:53 and
+    06:55 UTC, over a mailbox of 876 messages, `subject:probe` answered 18 messages, and
+    `subject:prob` and `subject:probes` none. On 2026-12-02 between 04:30 and 04:49 UTC,
+    `subject:robe` answered none as well and `-subject:robe` every message, and each value measured
+    that starts or stops inside a word matched no subject at that word, whether at a digit next to a
+    letter, at an `&` or `_` between two letters or digits, or at a `.` or `,` between two digits. A
+    value did match at a `.` between two letters or between a digit and a letter, at a `:`, `/` or
+    `-` between two digits and at a `'` between two letters. Hangul is matched as a substring is
+    here, though a value of one Hangul syllable answered fewer messages than a substring match finds
+    (the values of two syllables measured answered as many), and a value running from Hangul into
+    Latin letters answered none where its Latin part answered one."""
+    if not isinstance(title, str):
+        return not value
+    pattern = re.escape(value)
+    if _GMAIL_SUBJECT_WORD_END.match(value):
+        pattern = _GMAIL_SUBJECT_WORD_BEFORE + pattern
+    if _GMAIL_SUBJECT_WORD_END.match(value[-1:]):
+        pattern += _GMAIL_SUBJECT_WORD_AFTER
+    return re.search(pattern, title.lower()) is not None
+
+
 def _gmail_op_match(row, ops: dict) -> bool:
     if _GMAIL_NOTHING in ops:
         return False
@@ -2310,11 +2350,11 @@ def _gmail_op_match(row, ops: dict) -> bool:
             if _gmail_address_match(row[key], v):
                 return False
     for v in ops.get("subject", []):
-        if _gmail_subject_value(v) not in (row["title"] or "").lower():
+        if not _gmail_subject_has(row["title"], _gmail_subject_value(v)):
             return False
     for v in ops.get("-subject", []):
         value = _gmail_subject_value(v)
-        if value and value in (row["title"] or "").lower():
+        if value and _gmail_subject_has(row["title"], value):
             return False
     for v in ops.get("rfc822msgid", []):
         if _gmail_msgid_value(v) != _gmail_msgid_value(_gmail_message_id(row)):
@@ -3373,6 +3413,10 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
                 raise unmodelled(field)
             if field not in terms.collections:
                 raise _drive_q_refused()
+            if field == "parents" and _ascii_lower(text or "") == "root":
+                # `ROOT`, `Root` and `rOoT` listed the files `root` lists, and ` root` and `root `
+                # were the 404 (Drive files.list, 2026-12-02), so only ASCII case is folded.
+                text = "root"
             return _QTerm(field, "in", text or "")
         if kind != "word" or text is None:
             raise _drive_q_refused()
@@ -4859,7 +4903,8 @@ async def drive_files_list(request: Request):
     # `fullText` term between `q` and `pageToken`, measured 2026-10-05 and 2026-10-07, and the 500
     # for `starred` after another key between `pageToken` and `fields`, measured 2026-10-04 and
     # 2026-10-07. A `fields` ending in a comma comes right after `pageSize`, as
-    # `_drive_refuse_a_trailing_comma` says.
+    # `_drive_refuse_a_trailing_comma` says. The 404 for an unknown parent comes between the
+    # `fullText` 403 and `pageToken`, ahead of even a blank `fields` (Drive files.list, 2026-12-02).
     params = request.query_params
     typed = _drive_typed(
         request,
@@ -4885,6 +4930,24 @@ async def drive_files_list(request: Request):
     fulltext = any(t.field == "fullText" for t in _drive_q_terms(query))
     if order and fulltext:
         raise gerr.sorting_not_supported_fulltext()
+    # Drive resolves every parent in a query, including one under `or` or `not`: measured on
+    # files.list on 2026-11-28, an unknown id is 404 `File not found: .`, with no id in the
+    # message, while an existing non-folder file is a readable parent with no children. A file or
+    # folder the caller cannot read is answered as an unknown id; real was not measured with one,
+    # which takes another account's file. `appDataFolder`, spelt so, listed no files, and
+    # `APPDATAFOLDER` answered as an unknown id (Drive files.list, 2026-12-02), so only that
+    # spelling is left out of the lookup.
+    roots = _drive_roots(me)
+    for parent in (
+        {t.value for t in _drive_q_terms(query) if t.field == "parents"} - roots - {"appDataFolder"}
+    ):
+        folder = _drive_folder_name_by_id(conn, parent)
+        if folder is not None:
+            exists = store.drive_folder_has_visible(conn, folder, ids)
+        else:
+            exists = store.gdrive_by_id(conn, parent, visible_ids=ids) is not None
+        if not exists:
+            raise gerr.not_found_file("")
     # Measured 2026-09-23: a token the API did not issue is 400 `Invalid Value`, where an empty one
     # is the first page.
     offset = decode_cursor_or_none(gerr.first_repeat(params, "pageToken"))
@@ -4911,7 +4974,6 @@ async def drive_files_list(request: Request):
     hits = _drive_q_fulltext(conn, query, ids)
     # A parent every match has to be under; one under an `or` scopes nothing.
     parent_ids = [t.value for t in conjuncts if t.field == "parents"]
-    roots = _drive_roots(me)
     in_root = any(pid in roots for pid in parent_ids)
     # A folder-scoped parent resolves to one container name (for the SQL-scoped paths below).
     scoped = [pid for pid in parent_ids if pid not in roots]

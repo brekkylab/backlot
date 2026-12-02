@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 import urllib.parse
 
 import pytest
@@ -1187,6 +1188,12 @@ def test_slack_search_sort_dir_outside_the_enum_is_invalid_arguments(client, adm
     assert got == expected
 
 
+def _unstamped(answer: dict) -> dict:
+    """``answer`` without `cache_ts`, the epoch second `users.list` answers at, so two requests
+    for the same page compare equal when a second turns between them."""
+    return {k: v for k, v in answer.items() if k != "cache_ts"}
+
+
 _UNSET = "<the argument left out>"
 _LIMIT_METHODS = [
     "conversations.list",
@@ -1336,7 +1343,7 @@ def test_slack_numeric_arguments_are_read_as_real_reads_them(client, admin_h, se
                 url, headers={**admin_h, "Content-Type": _MULTIPART}, content=_parts(ps)
             )
         assert r.status_code == 200
-        return r.json()
+        return _unstamped(r.json())
 
     rows = [row[:3] for row in _numeric_cases() if row[3] == sent_as]
     got, expected, not_a_page = {}, {}, []
@@ -1513,12 +1520,13 @@ def test_slack_negative_and_out_of_range_limits(paged_slack, method):
     def get(**ps):
         r = client.get(f"/slack/api/{method}", headers=admin_h, params={**channel, **ps})
         assert r.status_code == 200
-        return r.json()
+        return _unstamped(r.json())
 
     every, one = get(), get(limit="1")
     assert one["ok"] is True and one != every
 
     def read_as(got):
+        got = {k: v for k, v in got.items() if k != "warnings"}  # `_HISTORY_LIMITS` pins it
         if got == {"ok": False, "error": "fatal_error"}:
             return _FATAL
         if got["ok"] is True and got == every:
@@ -1532,6 +1540,44 @@ def test_slack_negative_and_out_of_range_limits(paged_slack, method):
 
     rows = [(limit, want) for m, limit, want in _OUT_OF_RANGE_LIMITS if m == method]
     assert {limit: read_as(get(limit=limit)) for limit, _ in rows} == dict(rows)
+
+
+def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_offset(
+    client, admin_h
+):
+    """Every page answers `cache_ts`, the epoch second, and a page with a next page answers
+    `offset`, the id of the next page's first member, as `users_list` records: the `limit=3` pages
+    walked by `next_cursor`, then `limit=1000`, whose one page has no next, and `limit=-1`, whose
+    empty page names the first member."""
+    users = "/slack/api/users.list"
+    every = [
+        m["id"]
+        for m in client.get(users, headers=admin_h, params={"limit": 1000}).json()["members"]
+    ]
+    assert len(every) > 6  # three `limit=3` pages or more
+    keys = ["ok", "offset", "members", "cache_ts", "response_metadata"]
+    got, expected = {}, {}
+
+    def read(row, params):
+        before = int(time.time())
+        j = client.get(users, headers=admin_h, params=params).json()
+        after = int(time.time())
+        in_time = type(j.get("cache_ts")) is int and before <= j["cache_ts"] <= after
+        got[row] = (list(j), in_time, j.get("offset"))
+        return j["response_metadata"]["next_cursor"]
+
+    cursor = ""
+    for start in range(0, len(every), 3):
+        cursor = read(f"limit=3 from {start}", {"limit": 3, "cursor": cursor})
+        if start + 3 < len(every):
+            expected[f"limit=3 from {start}"] = (keys, True, every[start + 3])
+        else:
+            expected[f"limit=3 from {start}"] = ([k for k in keys if k != "offset"], True, None)
+    read("limit=1000", {"limit": 1000})
+    expected["limit=1000"] = ([k for k in keys if k != "offset"], True, None)
+    read("limit=-1", {"limit": -1})
+    expected["limit=-1"] = (keys, True, every[0])
+    assert got == expected
 
 
 def test_slack_users_list_reads_the_cursor_before_a_negative_limit(client, admin_h):
@@ -1555,17 +1601,23 @@ def test_slack_users_list_reads_the_cursor_before_a_negative_limit(client, admin
     assert got == {(c, limit): {"ok": False, "error": e} for c, limit, e in rows}
 
 
-# (max_page_size, limit, messages served, has_more): the measurement on `_limit` at the default
-# `max_page_size`, then a `max_page_size` above real's 1000 and one below it.
+# (max_page_size, limit, messages served, has_more, warnings, the members after
+# `channel_actions_count`): real's answers at the default `max_page_size`, as `_limit` and
+# `conversations_history` record them, then a `max_page_size` above real's 1000 and one below it.
+_WARNED = ["max_count_limit"]
 _HISTORY_LIMITS = [
-    (1000, "201", 201, True),
-    (1000, "1000", 330, False),
-    (1000, "1000.5", 330, False),
-    (1000, "1001", 100, True),
-    (1000, "2000", 100, True),
-    (1000, "9223372036854775807", 100, True),
-    (5000, "2000", 100, True),
-    (250, "300", 250, True),
+    (1000, "201", 201, True, None, ["response_metadata"]),
+    (1000, "999", 330, False, None, []),
+    (1000, "1000", 330, False, None, []),
+    (1000, "1000.5", 330, False, None, []),
+    (1000, "1001", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (1000, "1.001e3", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (1000, "2000", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (1000, "9223372036854775807", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (1000, "9223372036854775808", 1, True, None, ["response_metadata"]),
+    (1000, "1e300", 100, True, None, ["response_metadata"]),
+    (5000, "2000", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (250, "300", 250, True, None, ["response_metadata"]),
 ]
 
 
@@ -1588,14 +1640,17 @@ def test_slack_conversations_history_large_limits(tmp_path, monkeypatch):
         channels = c.get("/slack/api/conversations.list", headers=h).json()["channels"]
         cid = next(ch["id"] for ch in channels if ch["name"] == "general")
         got = []
-        for ceiling, limit, _, _ in _HISTORY_LIMITS:
+        for ceiling, limit, *_ in _HISTORY_LIMITS:
             monkeypatch.setattr(slack.get_settings(), "max_page_size", ceiling)
             j = c.get(
                 "/slack/api/conversations.history",
                 headers=h,
                 params={"channel": cid, "limit": limit},
             ).json()
-            got.append((ceiling, limit, len(j["messages"]), j["has_more"]))
+            after = list(j)[list(j).index("channel_actions_count") + 1 :]
+            got.append(
+                (ceiling, limit, len(j["messages"]), j["has_more"], j.get("warnings"), after)
+            )
     assert got == _HISTORY_LIMITS
 
 
@@ -3953,7 +4008,9 @@ def test_slack_refuses_a_body_before_the_method_runs(
     r = client.post(url, headers=sent, params=params, content=body)
     assert r.content == JSONResponse({"ok": False, "error": error}).body
     got = client.request("GET", url, headers=sent, params=params, content=body)
-    assert got.json() == client.get(url, headers=headers, params=params).json()
+    assert _unstamped(got.json()) == _unstamped(
+        client.get(url, headers=headers, params=params).json()
+    )
     elsewhere = client.post("/slack/api/nonexistent-xyz", headers=sent, params=params, content=body)
     assert elsewhere.status_code == 404
 

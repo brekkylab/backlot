@@ -662,12 +662,44 @@ _CONVERSION_ROWS = [
     ([("maxResults", "0xZ")], "maxResults", "0xZ"),
     ([("categoryId", "0x8000000000000000")], "categoryId", "0x8000000000000000"),
     ([("categoryId", "#")], "categoryId", "#"),
+    ([("nullsLast", "abc")], "nullsLast", "abc"),
+    ([("nullsLast", "2")], "nullsLast", "2"),
+    ([("nullsLast", " abc ")], "nullsLast", " abc "),
+    ([("nullsLast", " ")], "nullsLast", " "),
+    ([("nullsLast", "\xa0true")], "nullsLast", "\xa0true"),
+    ([("nullsLast", "abc"), ("orderBy", "bogus")], "nullsLast", "abc"),
+    ([("nullsLast", "abc"), ("startAt", "x")], "startAt", "x"),
+    ([("nullsLast", "abc"), ("maxResults", "x")], "maxResults", "x"),
+    ([("maxResults", "x"), ("nullsLast", "abc")], "maxResults", "x"),
+    ([("nullsLast", "abc"), ("categoryId", "x")], "categoryId", "x"),
+    ([("categoryId", "x"), ("nullsLast", "abc")], "categoryId", "x"),
+    ([("nullsLast", "true")], None, None),
+    ([("nullsLast", "false")], None, None),
+    ([("nullsLast", "")], None, None),
+    ([("nullsLast", "TRUE")], None, None),
+    ([("nullsLast", "yes")], None, None),
+    ([("nullsLast", "on")], None, None),
+    ([("nullsLast", "no")], None, None),
+    ([("nullsLast", "0")], None, None),
+    ([("nullsLast", "\x01true")], None, None),
+    ([("nullsLast", "ye\u017f")], None, None),
+    ([("nullsLast", "true"), ("nullsLast", "abc")], None, None),
 ]
 
 
 def _conversion(client, admin_h, query, name, value):
-    """The measured integer refusal precedes orderBy validation in either URL order."""
+    """The measured refusal of a value that does not convert, ahead of orderBy validation in
+    either URL order, or the listing where ``name`` is None."""
     response = client.get("/atlassian/rest/api/3/project/search", params=query, headers=admin_h)
+    if name is None:
+        assert response.status_code == 200, response.text
+        listing = client.get("/atlassian/rest/api/3/project/search", headers=admin_h).json()
+        # the links carry the query as sent (`_project_search_link`), so they are left out
+        unlinked = ("self", "nextPage")
+        assert {k: v for k, v in response.json().items() if k not in unlinked} == {
+            k: v for k, v in listing.items() if k not in unlinked
+        }
+        return
     assert response.status_code == 400, response.text
     assert response.headers["content-type"] == "application/problem+json;charset=UTF-8"
     assert response.json() == {
@@ -679,7 +711,7 @@ def _conversion(client, admin_h, query, name, value):
     }
 
 
-def test_jira_project_search_integer_conversion_precedes_order(client, admin_h):
+def test_jira_project_search_conversion_precedes_order(client, admin_h):
     assert _failures(_conversion, _CONVERSION_ROWS, client, admin_h) == {}
 
 
@@ -1361,12 +1393,13 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
     assert answers == expected
 
 
-def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
+def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
-    what each clause was measured to keep is at `_assignee_from_jql` and `_key_from_jql`. In a row,
-    `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's
-    issues, `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a
-    zero before its number, and `{ann}` is ann's account id."""
+    what each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql` and
+    `_name_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served
+    keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
+    `{ann_key_zero}` the same key with a zero before its number, `{todo_id}` and `{task_id}` are the
+    ids of the status and the type ann's issue serves, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1375,12 +1408,14 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
             "title": title,
             "content": "c",
             "author_email": assignee or "ann.lee@x.com",
+            "status": status,
+            "issuetype": issuetype,
             **({"assignee": assignee} if assignee else {}),
         }
-        for doc_id, title, assignee in (
-            ("j1", "ann's", "ann.lee@x.com"),
-            ("j2", "bo's", "bo.kim@x.com"),
-            ("j3", "nobody's", None),
+        for doc_id, title, assignee, status, issuetype in (
+            ("j1", "ann's", "ann.lee@x.com", "To Do", "Task"),
+            ("j2", "bo's", "bo.kim@x.com", "In Progress", "Bug"),
+            ("j3", "nobody's", None, "Done", "Task"),
         )
     ]
     ann = synth.atlassian_account_id("ann.lee@x.com")
@@ -1428,6 +1463,7 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
         ("id != {ann_id}", ["bo's", "nobody's"]),
         ("key is not EMPTY", ["ann's", "bo's", "nobody's"]),
         ("key not in (NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("key not in ({ann_key})", ["bo's", "nobody's"]),
         ("key in ({ann_key}, {bo_key}) AND key != {bo_key}", ["ann's"]),
         ("key = {bo_key} AND assignee = {ann}", []),
         ("(key = {ann_key} OR key != {ann_key})", ["ann's", "bo's", "nobody's"]),
@@ -1438,6 +1474,50 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
         ("NOT (key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
         ("!(key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
         ('summary ~ "key = NOPE-1"', []),
+        ('status = "To Do"', ["ann's"]),
+        ('status = "to do"', ["ann's"]),
+        ('status = "In Progress"', ["bo's"]),
+        ("status = Done", ["nobody's"]),
+        ('status in ("To Do", "In Progress")', ["ann's", "bo's"]),
+        ('status != "To Do"', ["bo's", "nobody's"]),
+        ('status = "No Such Status"', []),
+        ("issuetype = Task", ["ann's", "nobody's"]),
+        ("issuetype = Nope", []),
+        ('status = "To Do" AND issuetype = Task', ["ann's"]),
+        ("status = Done AND assignee is not EMPTY", []),
+        ('status not in ("No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ('status not in ("To Do")', ["bo's", "nobody's"]),
+        ("issuetype not in (Task)", ["bo's"]),
+        ("type = Task", ["ann's", "nobody's"]),
+        ("type != Task", ["bo's"]),
+        ('STATUS = "TO DO"', ["ann's"]),
+        ('issuetype = "Tas\u212a"', ["ann's", "nobody's"]),
+        ('status = "In Progre\u017fs"', []),
+        ('status = " To Do"', []),
+        ("status = {todo_id}", ["ann's"]),
+        ('status = "{todo_id}"', ["ann's"]),
+        ("issuetype = {task_id}", ["ann's", "nobody's"]),
+        ("status = EMPTY", []),
+        ("issuetype = null", []),
+        ("status is EMPTY", []),
+        ('status in ("To Do", EMPTY)', ["ann's"]),
+        ("status != EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("status is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("status in (EMPTY)", []),
+        ('status = "EMPTY"', []),
+        ("issuetype is EMPTY", []),
+        ("status != null", ["ann's", "bo's", "nobody's"]),
+        ("status not in (EMPTY)", ["ann's", "bo's", "nobody's"]),
+        ("status = 99999", []),
+        ("status != {todo_id}", ["bo's", "nobody's"]),
+        ("status not in ({todo_id})", ["bo's", "nobody's"]),
+        ('status in ({todo_id}, "In Progress")', ["ann's", "bo's"]),
+        ("type = {task_id}", ["ann's", "nobody's"]),
+        ("type in (Bug, Nope)", ["bo's"]),
+        ("type not in (Task)", ["bo's"]),
+        ('status not in ("To Do") AND type = Task', ["nobody's"]),
+        ("(status = Done OR status != Done)", ["ann's", "bo's", "nobody's"]),
+        ('NOT (status = "No Such Status")', ["ann's", "bo's", "nobody's"]),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
@@ -1465,6 +1545,8 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
             "ann_id": served["ann's"]["id"],
             "bo_key": served["bo's"]["key"],
             "bo_id": served["bo's"]["id"],
+            "todo_id": served["ann's"]["fields"]["status"]["id"],
+            "task_id": served["ann's"]["fields"]["issuetype"]["id"],
         }
         answers = {
             clause: titles(
@@ -2659,14 +2741,25 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
             site="http://testserver",
         ),
         broken(f"{missing}/label?limit=0&x=%zz", 49),
-        # behind the conversion, the bound on `start`, the label prefix and the anonymous 403
+        # behind the conversion, the bound on `start`, the label prefix, `space`'s `status` and the
+        # anonymous 403
         ("/wiki/rest/api/space?limit=abc&x=%zz", "admin", *abc),
+        ("/wiki/rest/api/space?limit=abc&status=bogus&x=%zz", "admin", *abc),
         (f"{missing}/child/attachment?limit=abc&x=%zz", "admin", *abc),
         (f"{content}?start=100001&x=%zz", "admin", *_START),
         (
             f"{missing}/label?prefix=bogus&x=%zz",
             "admin",
             *_service(400, "api.BadRequestException", "Could not convert label prefixes :[bogus]"),
+        ),
+        (
+            "/wiki/rest/api/space?status=bogus&x=%zz",
+            "admin",
+            *_service(
+                400,
+                "api.BadRequestException",
+                "Could not fetch spaces with unrecognized status bogus",
+            ),
         ),
         (
             "/wiki/rest/api/space?x=%zz",
@@ -2747,8 +2840,8 @@ def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
         == "/rest/api/space?expand=description&prev=true&limit=1&start=0"
     )
 
-    # a negative or unconvertible value is refused the same way `content` refuses it — shared
-    # through `_confluence_page_params` — proved once here rather than the whole matrix again.
+    # a negative value is refused the same way `content` refuses it, through the shared
+    # `_refuse_negative_page_params`, proved once here rather than the whole matrix again.
     negative = client.get("/atlassian/wiki/rest/api/space?limit=-1", headers=admin_h)
     assert negative.status_code == 400
     assert (
@@ -2771,9 +2864,10 @@ _SPACE_KEYS = {
     "po_lower": synth.confluence_space_key("people-ops").lower(),
 }
 
-# What `space?spaceKey=` and `space?type=` list, as `_space_keys` and `confluence_spaces` record
-# real reading them: the query, whose token asks, the spaces listed, and whether the page answers a
-# `next`. ava reaches `handbook` alone, and both spaces are served as `global`.
+# What `space?spaceKey=`, `space?type=` and `space?status=` list, as `_space_keys` and
+# `confluence_spaces` record real reading them: the query, whose token asks, the spaces listed, or
+# the 400 and the status its refusal names, and whether the page answers a `next`. ava reaches
+# `handbook` alone, and both spaces are served as `global` and `current`.
 # fmt: off
 _SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "admin", ["people-ops"], False),
@@ -2803,12 +2897,28 @@ _SPACE_FILTER_ROWS = [
     ([("type", "bogus")], "admin", [], False),
     ([("type", "global"), ("type", "global")], "admin", [], False),
     ([("type", ""), ("type", "global")], "admin", [], False),
+    ([("status", "current")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "CURRENT")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "archived")], "admin", [], False),
+    ([("status", "ARCHIVED")], "admin", [], False),
+    ([("status", "bogus")], "admin", (400, "bogus"), False),
+    ([("status", "BOGUS")], "admin", (400, "BOGUS"), False),
+    ([("status", " current")], "admin", (400, " current"), False),
+    ([("status", "arch\u0131ved")], "admin", (400, "arch\u0131ved"), False),
+    ([("status", "current,archived")], "admin", (400, "current,archived"), False),
+    ([("status", "current"), ("status", "current")], "admin", (400, "current,current"), False),
+    ([("status", ""), ("status", "archived")], "admin", (400, ",archived"), False),
+    ([("status", ""), ("status", "")], "admin", (400, ","), False),
+    ([("status", "bogus"), ("start", "-1")], "admin", (400, "bogus"), False),
+    ([("status", "current"), ("limit", "1")], "admin", ["handbook"], True),
+    ([("status", "current"), ("limit", "1")], "ava", ["handbook"], False),
 ]
 # fmt: on
 
 
 @pytest.mark.parametrize("params, caller, names, has_next", _SPACE_FILTER_ROWS)
-def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
+def test_confluence_space_listing_lists_the_spaces_space_key_type_and_status_name(
     client, admin_h, tokens, params, caller, names, has_next
 ):
     """Over the bundled corpus, for an admin and for ava, the scoped token the narrowing must not
@@ -2819,6 +2929,11 @@ def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
     )
     sent = [(name, value.format(**_SPACE_KEYS)) for name, value in params]
     r = client.get("/atlassian/wiki/rest/api/space", params=sent, headers=headers)
+    if isinstance(names, tuple):
+        status, named = names
+        message = f"Could not fetch spaces with unrecognized status {named}"
+        assert (r.status_code, r.json()) == _service(status, "api.BadRequestException", message)
+        return
     assert r.status_code == 200, r.text
     body = r.json()
     assert [s["name"] for s in body["results"]] == names
@@ -2827,10 +2942,17 @@ def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
 
 
 def test_confluence_space_listing_declares_the_parameters_it_reads(client):
-    """The served spec names `spaceKey` and `type` beside the page pair and `expand`, so a
-    generated client can find the narrowings."""
+    """The served spec names `spaceKey`, `type` and `status` beside the page pair and `expand`, so
+    a generated client can find the narrowings."""
     op = client.app.openapi()["paths"]["/atlassian/wiki/rest/api/space"]["get"]
-    assert {p["name"] for p in op["parameters"]} == {"expand", "spaceKey", "type", "limit", "start"}
+    assert {p["name"] for p in op["parameters"]} == {
+        "expand",
+        "spaceKey",
+        "type",
+        "status",
+        "limit",
+        "start",
+    }
 
 
 def test_confluence_single_space_get(client, admin_h):

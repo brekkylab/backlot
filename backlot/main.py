@@ -510,9 +510,10 @@ async def refuse_a_credential_on_an_agent_path(request: Request, call_next):
     path, published or not; an `OPTIONS` whose credential resolves goes on to the router.
 
     Registered after `refuse_an_unserved_github_operation`, which keeps the paths an operation of
-    the baseline publishes on a family, and before the version echo and the rate-limit headers, so
-    the answers leave through them: no echo, and the five `x-ratelimit-*` as ``_github_routes``
-    and the state :func:`github.refused_an_unserved_operation_uncounted` reads give them.
+    ``backlot.routers.github._PUBLISHED_NOT_SERVED`` names on a family, and before the version echo
+    and the rate-limit headers, so the answers leave through them: no echo, and the five
+    `x-ratelimit-*` as ``_github_routes`` and the state
+    :func:`github.refused_an_unserved_operation_uncounted` reads give them.
     """
     try:
         answer = await github.refuse_a_credential_on_an_agent_path(request)

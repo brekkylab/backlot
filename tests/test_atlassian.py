@@ -662,12 +662,44 @@ _CONVERSION_ROWS = [
     ([("maxResults", "0xZ")], "maxResults", "0xZ"),
     ([("categoryId", "0x8000000000000000")], "categoryId", "0x8000000000000000"),
     ([("categoryId", "#")], "categoryId", "#"),
+    ([("nullsLast", "abc")], "nullsLast", "abc"),
+    ([("nullsLast", "2")], "nullsLast", "2"),
+    ([("nullsLast", " abc ")], "nullsLast", " abc "),
+    ([("nullsLast", " ")], "nullsLast", " "),
+    ([("nullsLast", "\xa0true")], "nullsLast", "\xa0true"),
+    ([("nullsLast", "abc"), ("orderBy", "bogus")], "nullsLast", "abc"),
+    ([("nullsLast", "abc"), ("startAt", "x")], "startAt", "x"),
+    ([("nullsLast", "abc"), ("maxResults", "x")], "maxResults", "x"),
+    ([("maxResults", "x"), ("nullsLast", "abc")], "maxResults", "x"),
+    ([("nullsLast", "abc"), ("categoryId", "x")], "categoryId", "x"),
+    ([("categoryId", "x"), ("nullsLast", "abc")], "categoryId", "x"),
+    ([("nullsLast", "true")], None, None),
+    ([("nullsLast", "false")], None, None),
+    ([("nullsLast", "")], None, None),
+    ([("nullsLast", "TRUE")], None, None),
+    ([("nullsLast", "yes")], None, None),
+    ([("nullsLast", "on")], None, None),
+    ([("nullsLast", "no")], None, None),
+    ([("nullsLast", "0")], None, None),
+    ([("nullsLast", "\x01true")], None, None),
+    ([("nullsLast", "ye\u017f")], None, None),
+    ([("nullsLast", "true"), ("nullsLast", "abc")], None, None),
 ]
 
 
 def _conversion(client, admin_h, query, name, value):
-    """The measured integer refusal precedes orderBy validation in either URL order."""
+    """The measured refusal of a value that does not convert, ahead of orderBy validation in
+    either URL order, or the listing where ``name`` is None."""
     response = client.get("/atlassian/rest/api/3/project/search", params=query, headers=admin_h)
+    if name is None:
+        assert response.status_code == 200, response.text
+        listing = client.get("/atlassian/rest/api/3/project/search", headers=admin_h).json()
+        # the links carry the query as sent (`_project_search_link`), so they are left out
+        unlinked = ("self", "nextPage")
+        assert {k: v for k, v in response.json().items() if k not in unlinked} == {
+            k: v for k, v in listing.items() if k not in unlinked
+        }
+        return
     assert response.status_code == 400, response.text
     assert response.headers["content-type"] == "application/problem+json;charset=UTF-8"
     assert response.json() == {
@@ -679,7 +711,7 @@ def _conversion(client, admin_h, query, name, value):
     }
 
 
-def test_jira_project_search_integer_conversion_precedes_order(client, admin_h):
+def test_jira_project_search_conversion_precedes_order(client, admin_h):
     assert _failures(_conversion, _CONVERSION_ROWS, client, admin_h) == {}
 
 

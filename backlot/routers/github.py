@@ -3858,16 +3858,19 @@ async def list_issues(
     if state not in ISSUE_STATES:
         raise _invalid_issue_state(state)
     state_filter = state if state != "all" else None
-    # Measured on microsoft/vscode, api.github.com, 2026-12-01: an issue or pull stays
-    # for its milestone number, for `*` with any milestone or for `none` without one.
-    # The number takes leading spaces, a plus sign and leading zeros, and ignores a suffix:
-    # `8.5`, `8abc` and `8e0` each selected milestone 8, and `1.5` selected milestone 1.
-    # An empty value, a value with no leading number and a number the repository does not
-    # have each give the route's 422 Validation Failed envelope. Of repeated values the last
-    # is read and echoed in links.
-    # Measured on api.github.com GET /repos/{owner}/{repo}/issues, 2026-12-02: a bare
-    # milestone filters nothing but is echoed as milestone= in links. An invalid or
-    # unknown milestone is refused before an invalid since value.
+    # Measured on api.github.com, on microsoft/vscode on 2026-12-01 and psf/requests on 2026-12-02:
+    # an issue or pull stays for its milestone number, for `*` with any milestone or for `none`
+    # without one. The number is read as `_read_path_number` reads a path number: on vscode `8.5`,
+    # `8abc` and `8e0` each selected milestone 8 and `1.5` milestone 1, and on psf/requests `+6`,
+    # `%206`, `006`, `0d6`, `6.5`, `6abc` and `6e0` each selected milestone 6 and `1_0` selected 10,
+    # while `-6` and a full-width digit were refused. `none` and `*` are matched as spelt (`NONE`,
+    # `%20none` and `*%20` were refused). An empty value, a value with no leading number and a
+    # number the repository does not have each give the route's 422 Validation Failed envelope.
+    # With an invalid `state` the only error is the `state` one, and the envelope comes ahead of a
+    # `since` that cannot be read: `since=nope` beside `milestone=abc` or `milestone=999` was the
+    # `milestone` 422, and beside `milestone=6` the `since` one, so the cutoff is read after the
+    # milestone. A `milestone` with no `=` filters nothing, and links carry it as `milestone=`. Of
+    # repeated values the last is read and echoed in links.
     milestone_number = None
     if milestone not in {None, "none", "*"} and not _written_bare(request, "milestone"):
         try:

@@ -1333,7 +1333,7 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
             "source_type": "jira",
             "key": f"PAY-{number}",
             "project": "pay",
-            "title": f"Payment {number}",
+            "title": title,
             "content": "Relevant payment work",
             "author_email": "owner@example.com",
             "assignee": "owner@example.com",
@@ -1341,10 +1341,10 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
             "created": f"2026-02-{created:02}T00:00:00Z",
             "updated": f"2026-03-{updated:02}T00:00:00Z",
         }
-        for number, status, created, updated in (
-            (1, "To Do", 2, 3),
-            (2, "To Do", 3, 1),
-            (10, "In Progress", 1, 2),
+        for number, title, status, created, updated in (
+            (1, "Payment 1", "To Do", 2, 3),
+            (2, "Payment 2", "To Do", 3, 1),
+            (10, "payment 10", "In Progress", 1, 2),
         )
     ]
     rows = [
@@ -1362,6 +1362,9 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
         (" ORDER BY status ASC", [2, 1, 10]),
         (" ORDER BY status DESC", [10, 2, 1]),
         (" ORDER BY status", [10, 2, 1]),
+        (" ORDER BY summary ASC", [1, 10, 2]),
+        (" ORDER BY summary DESC", [2, 10, 1]),
+        (" ORDER BY summary", [1, 10, 2]),
         (" ORDER BY nosuch", [2, 1, 10]),
         (" AND summary ~ Payment ORDER BY key DESC", [10, 2, 1]),
         (" AND assignee is not EMPTY ORDER BY key ASC", [1, 2, 10]),
@@ -2741,14 +2744,25 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
             site="http://testserver",
         ),
         broken(f"{missing}/label?limit=0&x=%zz", 49),
-        # behind the conversion, the bound on `start`, the label prefix and the anonymous 403
+        # behind the conversion, the bound on `start`, the label prefix, `space`'s `status` and the
+        # anonymous 403
         ("/wiki/rest/api/space?limit=abc&x=%zz", "admin", *abc),
+        ("/wiki/rest/api/space?limit=abc&status=bogus&x=%zz", "admin", *abc),
         (f"{missing}/child/attachment?limit=abc&x=%zz", "admin", *abc),
         (f"{content}?start=100001&x=%zz", "admin", *_START),
         (
             f"{missing}/label?prefix=bogus&x=%zz",
             "admin",
             *_service(400, "api.BadRequestException", "Could not convert label prefixes :[bogus]"),
+        ),
+        (
+            "/wiki/rest/api/space?status=bogus&x=%zz",
+            "admin",
+            *_service(
+                400,
+                "api.BadRequestException",
+                "Could not fetch spaces with unrecognized status bogus",
+            ),
         ),
         (
             "/wiki/rest/api/space?x=%zz",
@@ -2829,8 +2843,8 @@ def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
         == "/rest/api/space?expand=description&prev=true&limit=1&start=0"
     )
 
-    # a negative or unconvertible value is refused the same way `content` refuses it — shared
-    # through `_confluence_page_params` — proved once here rather than the whole matrix again.
+    # a negative value is refused the same way `content` refuses it, through the shared
+    # `_refuse_negative_page_params`, proved once here rather than the whole matrix again.
     negative = client.get("/atlassian/wiki/rest/api/space?limit=-1", headers=admin_h)
     assert negative.status_code == 400
     assert (
@@ -2853,9 +2867,10 @@ _SPACE_KEYS = {
     "po_lower": synth.confluence_space_key("people-ops").lower(),
 }
 
-# What `space?spaceKey=` and `space?type=` list, as `_space_keys` and `confluence_spaces` record
-# real reading them: the query, whose token asks, the spaces listed, and whether the page answers a
-# `next`. ava reaches `handbook` alone, and both spaces are served as `global`.
+# What `space?spaceKey=`, `space?type=` and `space?status=` list, as `_space_keys` and
+# `confluence_spaces` record real reading them: the query, whose token asks, the spaces listed, or
+# the 400 and the status its refusal names, and whether the page answers a `next`. ava reaches
+# `handbook` alone, and both spaces are served as `global` and `current`.
 # fmt: off
 _SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "admin", ["people-ops"], False),
@@ -2885,12 +2900,28 @@ _SPACE_FILTER_ROWS = [
     ([("type", "bogus")], "admin", [], False),
     ([("type", "global"), ("type", "global")], "admin", [], False),
     ([("type", ""), ("type", "global")], "admin", [], False),
+    ([("status", "current")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "CURRENT")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "archived")], "admin", [], False),
+    ([("status", "ARCHIVED")], "admin", [], False),
+    ([("status", "bogus")], "admin", (400, "bogus"), False),
+    ([("status", "BOGUS")], "admin", (400, "BOGUS"), False),
+    ([("status", " current")], "admin", (400, " current"), False),
+    ([("status", "arch\u0131ved")], "admin", (400, "arch\u0131ved"), False),
+    ([("status", "current,archived")], "admin", (400, "current,archived"), False),
+    ([("status", "current"), ("status", "current")], "admin", (400, "current,current"), False),
+    ([("status", ""), ("status", "archived")], "admin", (400, ",archived"), False),
+    ([("status", ""), ("status", "")], "admin", (400, ","), False),
+    ([("status", "bogus"), ("start", "-1")], "admin", (400, "bogus"), False),
+    ([("status", "current"), ("limit", "1")], "admin", ["handbook"], True),
+    ([("status", "current"), ("limit", "1")], "ava", ["handbook"], False),
 ]
 # fmt: on
 
 
 @pytest.mark.parametrize("params, caller, names, has_next", _SPACE_FILTER_ROWS)
-def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
+def test_confluence_space_listing_lists_the_spaces_space_key_type_and_status_name(
     client, admin_h, tokens, params, caller, names, has_next
 ):
     """Over the bundled corpus, for an admin and for ava, the scoped token the narrowing must not
@@ -2901,6 +2932,11 @@ def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
     )
     sent = [(name, value.format(**_SPACE_KEYS)) for name, value in params]
     r = client.get("/atlassian/wiki/rest/api/space", params=sent, headers=headers)
+    if isinstance(names, tuple):
+        status, named = names
+        message = f"Could not fetch spaces with unrecognized status {named}"
+        assert (r.status_code, r.json()) == _service(status, "api.BadRequestException", message)
+        return
     assert r.status_code == 200, r.text
     body = r.json()
     assert [s["name"] for s in body["results"]] == names
@@ -2909,10 +2945,17 @@ def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
 
 
 def test_confluence_space_listing_declares_the_parameters_it_reads(client):
-    """The served spec names `spaceKey` and `type` beside the page pair and `expand`, so a
-    generated client can find the narrowings."""
+    """The served spec names `spaceKey`, `type` and `status` beside the page pair and `expand`, so
+    a generated client can find the narrowings."""
     op = client.app.openapi()["paths"]["/atlassian/wiki/rest/api/space"]["get"]
-    assert {p["name"] for p in op["parameters"]} == {"expand", "spaceKey", "type", "limit", "start"}
+    assert {p["name"] for p in op["parameters"]} == {
+        "expand",
+        "spaceKey",
+        "type",
+        "status",
+        "limit",
+        "start",
+    }
 
 
 def test_confluence_single_space_get(client, admin_h):

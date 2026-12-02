@@ -15,9 +15,11 @@ import re
 import time
 import unicodedata
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from typing import Annotated, NamedTuple
 from urllib.parse import quote, unquote_plus
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -3702,6 +3704,73 @@ def _invalid_issue_state(value: str) -> HTTPException:
     return exc
 
 
+# The `since` description on GitHub's repository issues and issue comments documentation,
+# docs.github.com/en/rest/issues/{issues,comments}, read 2026-12-01.
+_SINCE_DESCRIPTION = (
+    "Only show results that were last updated after the given time. "
+    "This is a timestamp in ISO 8601 format: `YYYY-MM-DDTHH:MM:SSZ`."
+)
+
+
+def _since(value: str | None, *, comments: bool = False) -> datetime | None:
+    """GitHub's listing cutoff: api.github.com issue measurements on 2026-11-28, supplemented
+    for both listings on 2026-12-01.
+
+    Both accept dates alone, a space or T separator, omitted zones and explicit offsets, and read a
+    value with no zone, a date alone among them, as US Pacific time with daylight saving: on
+    2026-12-01 `2026-11-20T16:04:20` kept an issue updated at `2026-11-21T00:04:20Z` and
+    `2026-09-28T17:54:10` a comment updated at `2026-09-29T00:54:10Z`, one second later left each
+    out, and `2026-11-21` left the issue out. Both refuse `nope` and epoch-second text with the same
+    message but their own documentation anchor, and neither refusal carries `errors`. An empty value
+    is refused only on the issue listing, with its older documentation anchor and different message;
+    on comments it filters nothing. The 404 for an unknown repository or issue and
+    :func:`_invalid_issue_state` answer ahead of a refused `since`, which answers ahead of
+    `sort=bogus`, `direction=bogus` and `per_page=abc`. Despite the published description's "after",
+    both include the exact updated second. Issues also include that second for fractional cutoffs
+    through .999999; comments exclude it for even .000001. So issues compare whole seconds, while
+    comments preserve the cutoff's fraction.
+    """
+    if value is None or (comments and not value):
+        return None
+    # GitHub's two listings normalize February 30/31 and April 31 into the following month,
+    # but refuse day 32 and month 0 (api.github.com, measured 2026-12-01). Keep the time/zone
+    # suffix intact so normalizing a calendar day cannot discard its offset or fractional second.
+    form = re.match(r"([0-9]{4})-([0-9]{2})-([0-9]{2})", value)
+    if form and 1 <= int(form[3]) <= 31:
+        try:
+            day = datetime(int(form[1]), int(form[2]), 1) + timedelta(days=int(form[3]) - 1)
+            value = day.date().isoformat() + value[10:]
+        except ValueError:
+            pass  # The original text still receives the listing's malformed-value refusal.
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        empty_issues = not value and not comments
+        message = (
+            "Invalid datetime for since"
+            if empty_issues
+            else "The since parameter needs to be in ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ"
+        )
+        anchor = (
+            "v3/issues/#list-issues"
+            if empty_issues
+            else "rest/issues/comments#list-issue-comments"
+            if comments
+            else "rest/issues/issues#list-repository-issues"
+        )
+        exc = HTTPException(status_code=422, detail=message)
+        exc.github_body = {
+            "message": message,
+            "documentation_url": f"https://docs.github.com/{anchor}",
+            "status": "422",
+        }
+        raise exc from None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=ZoneInfo("America/Los_Angeles"))
+    when = when.astimezone(timezone.utc)
+    return when if comments else when.replace(microsecond=0)
+
+
 @router.get("/repos/{owner}/{repo}/issues", response_model=list[GitHubIssue])
 async def list_issues(
     owner: str,
@@ -3714,6 +3783,7 @@ async def list_issues(
         None, description="A list of comma separated label names. Example: `bug,ui,@high`"
     ),
     creator: str = Query(None, description="The login that opened the issue"),
+    since: str | None = Query(None, description=_SINCE_DESCRIPTION),
     page: PageParam = None,
     per_page: PageParam = None,
 ):
@@ -3733,13 +3803,14 @@ async def list_issues(
     _require_repo(conn, repo, ids)
     if state not in ISSUE_STATES:
         raise _invalid_issue_state(state)
+    cutoff = _since(since)
     state_filter = state if state != "all" else None
     # kind='file' docs (source code, not issues/PRs) never appear here — fetch generously and
     # filter+paginate in Python, mirroring list_pulls below.
     all_rows = [
         r
         for r in store.list_documents(conn, "github", repo, ids, limit=10_000, state=state_filter)
-        if r["kind"] != "file"
+        if r["kind"] != "file" and (cutoff is None or synth.utc_datetime(_updated_ts(r)) >= cutoff)
     ]
     # Measured on psf/requests, api.github.com, 2026-10-12 and 2026-10-13: an issue is served when
     # its labels include every name the value lists, comma-separated and compared without case, and
@@ -3795,7 +3866,11 @@ async def list_issues(
     return _paged_by_cursor(
         request,
         len(all_rows),
-        _echo(request, state=state, **_sent(request, "sort", "direction", "labels", "creator")),
+        _echo(
+            request,
+            state=state,
+            **_sent(request, "sort", "direction", "labels", "creator", "since"),
+        ),
         body,
         link_page,
         per_page,
@@ -3967,6 +4042,7 @@ async def issue_comments(
     repo: str,
     number: _PathNumber,
     request: Request,
+    since: str | None = Query(None, description=_SINCE_DESCRIPTION),
     page: PageParam = None,
     per_page: PageParam = None,
 ):
@@ -3978,12 +4054,17 @@ async def issue_comments(
         raise HTTPException(status_code=404, detail="Not Found")
     # anchored=False: a line-anchored review comment belongs to /pulls/{n}/comments, and serving it
     # here too would duplicate it under a resource that means something else
-    rows = store.github_comments(conn, row["repo"], row["number"], anchored=False)
+    cutoff = _since(since, comments=True)
+    rows = [
+        c
+        for c in store.github_comments(conn, row["repo"], row["number"], anchored=False)
+        if cutoff is None or synth.utc_datetime(_comment_ts(c)) >= cutoff
+    ]
     page, per_page = _clamp(page, per_page)
     start = (page - 1) * per_page
     ab = _api_base(request)
     body = [_gh_comment(owner, repo, number, c, ab) for c in rows[start : start + per_page]]
-    return _paged(request, len(rows), {}, body, page, per_page)
+    return _paged(request, len(rows), _sent(request, "since"), body, page, per_page)
 
 
 @router.get("/repos/{owner}/{repo}/pulls")
@@ -6101,11 +6182,15 @@ def _hunk_around(file_row, line: int | None) -> str:
     return header + "\n" + "".join(" " + ln for ln in _nl_terminated(window))
 
 
-def _gh_comment(owner: str, repo: str, number: int, c, api_base: str = "") -> dict:
+def _comment_ts(c) -> int:
     # `is not None`, and str(): a comment's id is an INTEGER, and 0 is a second a corpus can write,
     # so under truthiness a comment dated 1970-01-01T00:00:00Z reaches `synth.epoch` — which hashes
     # a STRING.
-    ts = c["created_ts"] if c["created_ts"] is not None else synth.epoch(str(c["id"]))
+    return c["created_ts"] if c["created_ts"] is not None else synth.epoch(str(c["id"]))
+
+
+def _gh_comment(owner: str, repo: str, number: int, c, api_base: str = "") -> dict:
+    ts = _comment_ts(c)
     email = c["author_email"] or "unknown@x"
     cid = c["id"]
     self_url = f"{api_base}/repos/{owner}/{repo}/issues/comments/{cid}"

@@ -3780,6 +3780,12 @@ def _since(value: str | None, *, comments: bool = False) -> datetime | None:
     both include the exact updated second. Issues also include that second for fractional cutoffs
     through .999999; comments exclude it for even .000001. So issues compare whole seconds, while
     comments preserve the cutoff's fraction.
+
+    The same measurement (2026-12-01, `psf/requests`) found five readings `datetime.fromisoformat`
+    does not give on every Python, so they are made here: an ISO week date (`2026-W47-5`) is
+    refused; a lowercase `z` is `Z`; second 60 is the next minute's first second
+    (`2026-11-20T23:59:60Z` is `2026-11-21T00:00:00Z`); `T24:00:00`, with or without a zone, is
+    the next midnight; and `T24` with nothing after it is `T00`. Any other hour 24 is refused.
     """
     if value is None or (comments and not value):
         return None
@@ -3793,8 +3799,20 @@ def _since(value: str | None, *, comments: bool = False) -> datetime | None:
             value = day.date().isoformat() + value[10:]
         except ValueError:
             pass  # The original text still receives the listing's malformed-value refusal.
+    carry = timedelta(0)
+    if re.match(r"[0-9]{4}-?W", value):
+        value = "week date"  # `fromisoformat` reads it as its day, where real refuses it
+    value = re.sub(r"(?<=[0-9])z$", "Z", value)
+    if re.search(r"(?<=[T ][0-9]{2}:[0-9]{2}):60(?=[.,]|[Z+-]|$)", value):
+        value = re.sub(r"(?<=[T ][0-9]{2}:[0-9]{2}):60", ":59", value, count=1)
+        carry = timedelta(seconds=1)
+    if re.search(r"(?<=[0-9])[T ]24:00:00(?=[.,]|[Z+-]|$)", value):
+        value = re.sub(r"(?<=[0-9])([T ])24:00:00", r"\g<1>00:00:00", value, count=1)
+        carry += timedelta(days=1)
+    elif re.search(r"(?<=[0-9])[T ]24$", value):
+        value = value[:-2] + "00"
     try:
-        when = datetime.fromisoformat(value)
+        when = datetime.fromisoformat(value) + carry
     except ValueError:
         empty_issues = not value and not comments
         message = (

@@ -836,15 +836,31 @@ def _region_set_mismatch(region_set: str) -> SigV4Refusal:
     )
 
 
+def _header_date_refusal(hdrs: dict[str, str], now: datetime) -> SigV4Refusal | None:
+    """Read `x-amz-date` when sent, readable or not, and otherwise `Date`, in any form
+    ``sigv2.parse_date`` reads: past the year 9999 is real's 500, missing or unreadable is the
+    403 naming the date, and then a skewed one is refused naming the date as sent."""
+    date = hdrs["x-amz-date"] if "x-amz-date" in hdrs else hdrs.get("date", "")
+    try:
+        request_time = sigv2.parse_date(date)
+    except sigv2.DateOutOfRange:
+        return SigV4Refusal("InternalError", _INTERNAL_ERROR)
+    if request_time is None:
+        return SigV4Refusal("AccessDenied", _NO_DATE)
+    if sigv4.is_skewed(request_time, now):
+        return _skewed(date, now)
+    return None
+
+
 def resolve_sigv4(
-    request: Request, *, v2_missing_date_first: bool = False
+    request: Request, *, date_first: bool = False
 ) -> tuple[Caller | None, SigV4Refusal | None]:
     """Verify an S3 request's credential: Signature Version 4 or SigV4a (``backlot.sigv4a``) in the
     header or the query (``_resolve_v4_header``, ``_resolve_v4_query``), or Signature Version 2 in
     either (``_resolve_v2_header``, ``_resolve_v2_query``).
 
-    ``v2_missing_date_first`` gives GetPart its missing V2 header date check ahead of the
-    header body; other operations retain their existing order (``routers.s3._get_part``).
+    ``date_first`` reads a header's date and the skew (``_header_date_refusal``) ahead of its space
+    and its scheme, and lets V2's body follow a second space (``routers.s3._get_part``).
 
     Returns ``(caller, None)`` on a valid signature, ``(ANONYMOUS, None)`` for a request carrying
     no credential at all, and ``(None, refusal)`` otherwise. Real S3 reads an unsigned request as
@@ -881,12 +897,12 @@ def resolve_sigv4(
         return None, SigV4Refusal("InvalidArgument", _ONE_MECHANISM, argument)
     if authz:
         scheme, space, rest = authz.partition(" ")
+        if date_first and (refusal := _header_date_refusal(hdrs, now)) is not None:
+            return None, refusal
         if not space:
             return None, SigV4Refusal("InvalidArgument", _NO_SPACE, argument)
         if scheme.upper() == "AWS":
-            return _resolve_v2_header(
-                request, hdrs, rest, argument, now, missing_date_first=v2_missing_date_first
-            )
+            return _resolve_v2_header(request, hdrs, rest, argument, now, one_space=not date_first)
         if scheme.upper() not in (sigv4.ALGORITHM, sigv4a.ALGORITHM):
             return None, SigV4Refusal("InvalidArgument", "Unsupported Authorization Type", argument)
         return _resolve_v4_header(request, hdrs, scheme, authz, now)
@@ -1143,37 +1159,26 @@ def _resolve_v2_header(
     argument: tuple,
     now: datetime,
     *,
-    missing_date_first: bool = False,
+    one_space: bool = True,
 ) -> tuple[Caller | None, SigV4Refusal | None]:
     """`Authorization: AWS <key>:<signature>`, refused as real refuses it (measured 2026-09-29).
 
     In real's order: a second space after the scheme, which V4's header may carry and this one may
-    not; a body that is not one key, one colon and a signature (`garbage`, `<key>:` and `<key>:a:b`
-    alike, where an empty key reads as a key); the date; the skew, naming the date as sent; the
-    access key; the signature. The date is `x-amz-date` when one is sent, readable or not, and
-    otherwise `Date`, in any of the forms ``sigv2.parse_date`` reads, a date past the year 9999
-    being real's 500, and the line signed for it is empty beside an `x-amz-date`, which is signed
-    among the `x-amz-*` headers instead."""
-    if rest.startswith(" "):
+    not (GetPart's reads it as part of the body, ``one_space`` false); a body that is not one key,
+    one colon and a signature (`garbage`, `<key>:` and `<key>:a:b` alike, where an empty key reads
+    as a key); the date and the skew (``_header_date_refusal``); the access key; the signature. The
+    line signed for the date is empty beside an `x-amz-date`, which is signed among the `x-amz-*`
+    headers instead."""
+    if one_space and rest.startswith(" "):
         return None, SigV4Refusal("InvalidArgument", _NO_SPACE, argument)
-    if missing_date_first and "date" not in hdrs and "x-amz-date" not in hdrs:
-        return None, SigV4Refusal("AccessDenied", _NO_DATE)
     access_key, colon, signature = rest.partition(":")
     if not colon or not signature or ":" in signature:
         message = "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"
         return None, SigV4Refusal("InvalidArgument", message, argument)
-    if "x-amz-date" in hdrs:
-        date, date_line = hdrs["x-amz-date"], ""
-    else:
-        date = date_line = hdrs.get("date", "")
-    try:
-        request_time = sigv2.parse_date(date)
-    except sigv2.DateOutOfRange:
-        return None, SigV4Refusal("InternalError", _INTERNAL_ERROR)
-    if request_time is None:
-        return None, SigV4Refusal("AccessDenied", _NO_DATE)
-    if sigv4.is_skewed(request_time, now):
-        return None, _skewed(date, now)
+    refusal = _header_date_refusal(hdrs, now)
+    if refusal is not None:
+        return None, refusal
+    date_line = "" if "x-amz-date" in hdrs else hdrs.get("date", "")
     return _verify_v2(request, hdrs, access_key, signature, date_line)
 
 

@@ -2590,8 +2590,6 @@ _OBJECT_ORDER_ROWS = [
      "AWS authentication requires a valid Date or x-amz-date header"),
     ("sigv2-malformed", "part", {}, 400, "InvalidArgument",
      "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
-    ("sigv2-malformed-no-date", "", {}, 400, "InvalidArgument",
-     "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
     ("sigv2-malformed", "", {}, 400, "InvalidArgument",
      "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
     ("present", "part&part=x", {}, 400, "InvalidArgument",
@@ -2600,6 +2598,23 @@ _OBJECT_ORDER_ROWS = [
      "Only one value may be specified.</Message>" + _argued("part", "")),
     ("present", "part&uploadId=b&partNumber=1&partNumber=2", {}, 400, "InvalidArgument",
      "Only one value may be specified.</Message>" + _argued("partNumber", "2")),
+    ("present", "part=x&part=y&part", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("part", "y")),
+    ("present", "part=x&part&part=y", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("part", "")),
+    ("present", "part&part=x&uploadId=b&partNumber=1&partNumber=2", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("part", "x")),
+    ("present", "part&uploadId=a&uploadId=b%26%3Cc", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("uploadId", "b&amp;&lt;c")),
+    ("present", "part&uploadId=a&uploadId=b", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("uploadId", "b")),
+    ("present", "part&uploadId&uploadId=b&partNumber=1", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("uploadId", "b")),
+    ("present", "part&uploadId=a&uploadId=b&partNumber=1&partNumber=2", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("uploadId", "b")),
+    ("present", "part&partNumber=1&partNumber=2&uploadId=a&uploadId=b", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("uploadId", "b")),
+    ("present", "part&partNumber=1&partNumber=2", {}, *_PART_NO_UPLOAD_ID),
     ("present", "part", {}, *_PART_NO_UPLOAD_ID),
     ("missing", "part", {}, *_PART_NO_UPLOAD_ID),
     ("present", "part&partNumber=abc", {}, *_PART_NO_UPLOAD_ID),
@@ -2684,6 +2699,8 @@ _OBJECT_ORDER_ROWS = [
      405, "MethodNotAllowed", "<Method>GET</Method><ResourceType>TORRENT</ResourceType>"),
     ("present", "part=x&uploadId=b&partNumber=1", {},
      405, "MethodNotAllowed", "<Method>GET</Method><ResourceType>PART</ResourceType>"),
+    ("present", "part=x&part=y&uploadId=b&partNumber=1", {},
+     405, "MethodNotAllowed", "<Method>GET</Method><ResourceType>PART</ResourceType>"),
     # Unsigned, the bucket an anonymous caller does not see; Signature Version 2 as
     # ``backlot.routers.s3._get_part`` refuses it, at the object and, in the rows ending `-absent`,
     # where no bucket has the name; and a valued `part` beside a V2 credential, GetObject's.
@@ -2700,6 +2717,9 @@ _OBJECT_ORDER_ROWS = [
     ("sigv2-absent", "part&uploadId=b&partNumber=1", {}, *_BUCKET_ABSENT),
     ("sigv2-tampered-absent", "part", {}, *_PART_V4_ONLY),
     ("sigv2-no-date", "part", {}, 403, "AccessDenied", "requires a valid Date or x-amz-date"),
+    ("bearer", "part", {}, 403, "AccessDenied", "requires a valid Date or x-amz-date"),
+    ("no-space", "part", {}, 403, "AccessDenied", "requires a valid Date or x-amz-date"),
+    ("sigv2-two-spaces", "part", {}, *_PART_V4_ONLY),
     ("sigv2-expired", "part&uploadId=b&partNumber=1", {}, 403, "AccessDenied", "Request has expired"),
     ("sigv2-no-date-absent", "part", {}, 403, "AccessDenied", "requires a valid Date or x-amz-date"),
     ("sigv2-tampered", "part=x", {}, *_SIGNATURE_MISMATCH),
@@ -2714,7 +2734,8 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
     bad secret (`sigv2-tampered`), with an access key no token holds (`sigv2-unknown-key`), dated
     two hours back (`sigv2-skewed`) or with no date (`sigv2-no-date`), in the query over the string
     real signs (`sigv2-query`) or past its `Expires` (`sigv2-expired`), or with a header refused for
-    its shape (`bearer`, `no-space`)."""
+    its shape (`bearer`, `no-space`, `sigv2-malformed` or `sigv2-malformed-no-date`), or dated
+    with a second space before an unknown key (`sigv2-two-spaces`)."""
     import time
     from email.utils import formatdate
     from urllib.parse import quote
@@ -2727,6 +2748,10 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
         "sigv2-no-date": {"Authorization": f"AWS {_UNKNOWN}:bad"},
         "sigv2-malformed-no-date": {"Authorization": "AWS garbage"},
         "sigv2-malformed": {"Authorization": "AWS garbage", "Date": formatdate(usegmt=True)},
+        "sigv2-two-spaces": {
+            "Authorization": f"AWS  {_UNKNOWN}:bad",
+            "Date": formatdate(usegmt=True),
+        },
     }
     if where in fixed:
         return url, fixed[where]
@@ -3023,9 +3048,11 @@ _OBJECT_ANSWER_ROWS = [
     ("annotation=x&versionId=null", {}, 200, None, False),
     ("annotation=x&partNumber=1", {}, 206, _FULL_RANGE, False),
     # A key's `default-storage-class`, a bucket selector real ignores there, and a `part` with a
-    # value or spelt `Part`, which is not GetPart's.
+    # value, once or twice, or spelt `Part`, which is not GetPart's.
     ("default-storage-class", {}, 200, None, False),
     ("part=x", {}, 200, None, False),
+    ("part=x&part=y", {}, 200, None, False),
+    ("part=x&part=x", {}, 200, None, False),
     ("Part", {}, 200, None, False),
 ]
 

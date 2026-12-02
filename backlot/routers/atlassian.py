@@ -655,21 +655,23 @@ async def jira_project_search(request: Request):
         key = _project_key(conn, r["name"])
         if not _jira_project_kept(request, r["name"], key, category):
             continue
-        project_uuid = synth._uuid_from("proj-uuid:" + key)
+        # The members real answers for a classic project with no category, in the order it lists
+        # them. Measured 2026-12-02 on the 100 projects ecosystem.atlassian.net lists anonymously:
+        # every one classic, with this `expand` and an empty `properties` and with no `entityId` or
+        # `uuid`, and the 53 with a category adding `projectCategory` after `avatarUrls`. A next-gen
+        # project on another site carried `entityId` and `uuid` after `properties` the same day.
         values.append(
             {
+                "expand": "description,lead,issueTypes,url,projectKeys,permissions,insight",
+                "self": f"{_site(request)}/rest/api/3/project/{key}",
                 "id": str(synth.github_user_id(r["name"])),
                 "key": key,
                 "name": r["name"],
+                "avatarUrls": synth.avatar_urls("proj:" + key),
                 "projectTypeKey": _JIRA_PROJECT_TYPE,
                 "simplified": False,
                 "style": "classic",
                 "isPrivate": False,
-                "avatarUrls": synth.avatar_urls("proj:" + key),
-                "self": f"{_site(request)}/rest/api/3/project/{key}",
-                "entityId": project_uuid,
-                "uuid": project_uuid,
-                "expand": "description,lead,issueTypes,url,projectKeys,permissions,insight",
                 "properties": {},
             }
         )

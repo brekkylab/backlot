@@ -456,34 +456,6 @@ def test_jira_project_search_refuses_an_order_by_naming_no_field(
     }
 
 
-def test_jira_project_search_entry_includes_entity_id_uuid_expand_properties(tmp_path):
-    """Measured against Jira Cloud on 2026-11-28: each `project/search` entry includes
-    `entityId` and `uuid` (equal to each other), `expand`, and `properties`."""
-    settings = tiny_corpus(
-        tmp_path,
-        [
-            {
-                "source_type": "jira",
-                "doc_id": "issue-scrum",
-                "project": "scrum",
-                "title": "scrum",
-                "content": "Issue",
-                "author_email": "a@x.com",
-                "visibility": "public",
-            }
-        ],
-    )
-    with client_for(settings, reload=True) as client:
-        admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
-        listing = client.get("/atlassian/rest/api/3/project/search", headers=admin_h)
-        assert listing.status_code == 200, listing.text
-        entry = listing.json()["values"][0]
-        assert entry["entityId"] == entry["uuid"]
-        assert isinstance(entry["uuid"], str) and entry["uuid"]
-        assert entry["expand"] == "description,lead,issueTypes,url,projectKeys,permissions,insight"
-        assert entry["properties"] == {}
-
-
 def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
     """`project/search` applies `query`, `keys`, `typeKey` and `categoryId`, so a value that
     matches no project is an empty page (`_jira_project_kept`)."""
@@ -508,6 +480,24 @@ def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
         assert listing.status_code == 200, listing.text
         projects = listing.json()["values"]
         assert len(projects) == 2
+        for project in projects:  # the members `jira_project_search` records, in real's order
+            assert list(project) == [
+                "expand",
+                "self",
+                "id",
+                "key",
+                "name",
+                "avatarUrls",
+                "projectTypeKey",
+                "simplified",
+                "style",
+                "isPrivate",
+                "properties",
+            ]
+            assert project["expand"] == (
+                "description,lead,issueTypes,url,projectKeys,permissions,insight"
+            )
+            assert project["properties"] == {}
         one, other = projects[0], projects[1]
 
         def keys_of(params):

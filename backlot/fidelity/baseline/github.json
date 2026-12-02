@@ -4586,10 +4586,6 @@
           "kind": "missing_param",
           "severity": "gap"
         },
-        "since": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "type": {
           "kind": "missing_param",
           "severity": "gap"
@@ -4659,13 +4655,7 @@
     {
       "operation": "GET /repos/{}/{}/issues/{}/comments",
       "id": "issues/list-comments",
-      "status": "implemented",
-      "params": {
-        "since": {
-          "kind": "missing_param",
-          "severity": "gap"
-        }
-      }
+      "status": "implemented"
     },
     {
       "operation": "GET /repos/{}/{}/issues/{}/dependencies/blocked_by",

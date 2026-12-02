@@ -26393,6 +26393,55 @@ def test_a_file_shared_with_no_one_but_its_owner_is_not_shared(wc, wh):
     assert [p["role"] for p in perms] == ["owner"]
 
 
+#: Messages carrying the labels `is:` and `category:` test, read as Gmail answered them (the comment
+#: at `_GMAIL_IS_LABELS`).
+_GMAIL_LABEL_TEST_RECORDS = [
+    {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD", "IMPORTANT"]},
+    {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT"]},
+    {
+        "doc_id": "lunch",
+        "title": "Lunch on Friday",
+        "label_ids": ["INBOX", "STARRED", "CATEGORY_PROMOTIONS"],
+    },
+]
+_GMAIL_LABEL_TEST_ROWS = [
+    ("is:unread", ["plan"]),
+    ("-is:unread", ["reply", "lunch"]),
+    ("is:read", ["reply", "lunch"]),
+    ("-is:read", ["plan"]),
+    ("IS:UNREAD", ["plan"]),
+    ("is:starred", ["lunch"]),
+    ("is:important", ["plan"]),
+    ("-is:important", ["reply", "lunch"]),
+    ("category:promotions", ["lunch"]),
+    ("category:Promotions", ["lunch"]),
+    ("-category:promotions", ["plan", "reply"]),
+    ("category:primary", []),
+    ("is:unread is:important", ["plan"]),
+]
+
+
+def test_gmail_is_and_category_search_test_labels(tmp_path):
+    """`is:unread`, `is:read`, `is:starred`, `is:important` and `category:` read as the label tests
+    `_gmail_label_test` names, on both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_LABEL_TEST_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_LABEL_TEST_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 #: Attachment names made up in the shapes Gmail answered `filename:` for, and a message with no
 #: attachment whose subject holds the five names.
 _GMAIL_FILENAME_ROWS = [

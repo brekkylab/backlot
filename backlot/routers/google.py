@@ -1015,6 +1015,8 @@ _GMAIL_KEYS = {
     "label",
     "in",
     "has",
+    "is",
+    "category",
     "filename",
     "rfc822msgid",
     "newer_than",
@@ -1893,6 +1895,14 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             # message; `newer_than:30d"`, `newer_than:30d""` and `newer_than:30d"""` answered what
             # `newer_than:30d` answers, and `older_than:1d"`, `older_than:30d"` and
             # `older_than:30d"" "` what `older_than:1d` and `older_than:30d` answer.
+            if key in ("is", "category"):
+                read = _gmail_label_test(key, value)
+                if read is None:
+                    return m.group(0)
+                label, kept = read
+                negated = m.group(0).startswith("-") != (not kept)
+                ops.setdefault("-label" if negated else "label", []).append(label)
+                return " "
             if key in _GMAIL_AGE_NEGATION and (value[:1] == '"' or '"' in value.rstrip('"')):
                 if not m.group(0).startswith("-"):
                     ops.setdefault(_GMAIL_NOTHING, []).append(value)
@@ -2324,6 +2334,27 @@ def _gmail_subject_has(title: object, value: str) -> bool:
     if _GMAIL_SUBJECT_WORD_END.match(value[-1:]):
         pattern += _GMAIL_SUBJECT_WORD_AFTER
     return re.search(pattern, title.lower()) is not None
+
+
+# `is:` and `category:` read as label tests. Measured against gmail.googleapis.com on 2026-11-28
+# on a mailbox of 876 messages: `is:unread` answered the 196 messages `label:unread` answers,
+# `is:read` and `-is:unread` the other 680, `is:starred` the 3 of `label:starred`, `is:important`
+# the 587 of `label:important`, and `category:promotions` the 106 of `label:promotions`;
+# `category:updates` answered 350, and `category:social`, `category:primary` and
+# `category:forums` none on that mailbox. Any other `is:` value is left in the free text, as before.
+_GMAIL_IS_LABELS = {"unread": ("unread", True), "read": ("unread", False)} | {
+    name: (name, True) for name in ("starred", "important")
+}
+
+
+def _gmail_label_test(key: str, value: str) -> tuple[str, bool] | None:
+    """The label an `is:` or `category:` value tests, and whether a message carrying it is kept
+    (``False`` for `is:read`, which keeps the messages without `UNREAD`); ``None`` for a value
+    read as no label test."""
+    value = value.strip('"').lower()
+    if key == "is":
+        return _GMAIL_IS_LABELS.get(value)
+    return (f"category_{value}", True) if value.isalpha() else None
 
 
 def _gmail_op_match(row, ops: dict) -> bool:

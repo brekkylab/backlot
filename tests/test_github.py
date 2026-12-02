@@ -859,23 +859,29 @@ def test_github_the_issue_and_comment_listings_filter_before_they_page(gh_labell
 
 
 def test_github_the_issue_listing_filters_milestones_and_carries_them_into_pages(gh_labelled):
-    """Match the milestone numbers served by this corpus and the listing behavior measured
-    against the public vscode repository (see the route's measurement)."""
     c, url, admin, _ = gh_labelled
     unfiltered = c.get(url, headers=admin)
     assert unfiltered.status_code == 200
     milestone = next(
         row["milestone"]["number"] for row in unfiltered.json() if row["title"] == "Bug"
     )
-    matches_number = {
-        row["title"]
-        for row in unfiltered.json()
-        if row["milestone"] is not None and row["milestone"]["number"] == milestone
-    }
+    matches_number = {"Bug", "Fix"}
     validation = {
         "message": "Validation Failed",
         "documentation_url": "https://docs.github.com/v3/issues/#list-issues",
         "status": "422",
+    }
+
+    def invalid(field, value):
+        return {
+            **validation,
+            "errors": [{"value": value, "resource": "Issue", "field": field, "code": "invalid"}],
+        }
+
+    since_error = {
+        **validation,
+        "message": _SINCE_MESSAGE,
+        "documentation_url": "https://docs.github.com/rest/issues/issues#list-repository-issues",
     }
     table = {
         str(milestone): (200, matches_number),
@@ -884,57 +890,54 @@ def test_github_the_issue_listing_filters_milestones_and_carries_them_into_pages
         f"{milestone}.5": (200, matches_number),
         f"{milestone}abc": (200, matches_number),
         f"{milestone}e0": (200, matches_number),
+        f"0d{milestone}": (200, matches_number),
         "none": (200, {"Docs", "Private bug"}),
-        "%2A": (200, {"Bug", "Fix"}),
+        "%2A": (200, matches_number),
         f"{milestone}&state=closed": (200, set()),
         f"{milestone}&labels=nonexistent": (200, set()),
-        f"{milestone}&since=2026-11-20T00:00:00Z": (200, matches_number - {"Bug"}),
+        f"{milestone}&since=2026-11-20T00:00:00Z": (200, {"Fix"}),
         f"{milestone}&since=2999-01-01T00:00:00Z": (200, set()),
         f"{milestone}&milestone=none": (200, {"Docs", "Private bug"}),
-        "999999999": (422, "999999999"),
-        "0": (422, "0"),
-        "not-a-number": (422, "not-a-number"),
-        "NONE": (422, "NONE"),
-        "": (422, ""),
+        f"{milestone}&milestone": (200, {"Bug", "Docs", "Fix", "Private bug"}),
+        f"{milestone}&milestone=": (422, invalid("milestone", "")),
+        "999999999": (422, invalid("milestone", "999999999")),
+        "0": (422, invalid("milestone", "0")),
+        "not-a-number": (422, invalid("milestone", "not-a-number")),
+        "NONE": (422, invalid("milestone", "NONE")),
+        "": (422, invalid("milestone", "")),
+        "abc&state=bogus": (422, invalid("state", "bogus")),
+        "abc&since=nope": (422, invalid("milestone", "abc")),
+        "999999999&since=nope": (422, invalid("milestone", "999999999")),
+        f"{milestone}&since=nope": (422, since_error),
     }
-    actual, expected = {}, {}
-    for value, (status, answer) in table.items():
+    actual = {}
+    for value in table:
         response = c.get(f"{url}?milestone={value}", headers=admin)
         body = response.json()
         actual[value] = (
             response.status_code,
             {row["title"] for row in body} if isinstance(body, list) else body,
         )
-        expected[value] = (
-            (status, answer)
-            if status == 200
-            else (
-                status,
-                {
-                    **validation,
-                    "errors": [
-                        {
-                            "value": answer,
-                            "resource": "Issue",
-                            "field": "milestone",
-                            "code": "invalid",
-                        }
-                    ],
-                },
-            )
-        )
     since = "2026-11-18T00:00:00Z"
     first = c.get(url, headers=admin, params={"milestone": "*", "since": since, "per_page": 1})
     next_url = _link_rels(first.headers.get("Link", "")).get("next", "")
     query = parse_qs(urlsplit(next_url).query)
     second = c.get(next_url, headers=admin) if next_url else first
+    bare = c.get(f"{url}?milestone&per_page=1", headers=admin)
+    bare_next = _link_rels(bare.headers.get("Link", "")).get("next", "")
+    bare_query = parse_qs(urlsplit(bare_next).query, keep_blank_values=True)
+    bare_followed = c.get(bare_next, headers=admin) if bare_next else bare
     assert (
         actual,
         query.get("milestone"),
         query.get("since"),
         second.status_code,
         {row["title"] for row in first.json() + second.json()},
-    ) == (expected, ["*"], [since], 200, {"Bug", "Fix"})
+        bare.status_code,
+        bare_query.get("milestone"),
+        bare_followed.status_code,
+        bare_followed.json(),
+    ) == (table, ["*"], [since], 200, matches_number, 200, [""], 422, invalid("milestone", ""))
 
 
 def test_github_state_is_reals_enum_refused_on_issues_and_absorbed_on_pulls(tmp_path):

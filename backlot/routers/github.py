@@ -3810,7 +3810,6 @@ async def list_issues(
     _require_repo(conn, repo, ids)
     if state not in ISSUE_STATES:
         raise _invalid_issue_state(state)
-    cutoff = _since(since)
     state_filter = state if state != "all" else None
     # Measured on microsoft/vscode, api.github.com, 2026-12-01: an issue or pull stays
     # for its milestone number, for `*` with any milestone or for `none` without one.
@@ -3819,8 +3818,11 @@ async def list_issues(
     # An empty value, a value with no leading number and a number the repository does not
     # have each give the route's 422 Validation Failed envelope. Of repeated values the last
     # is read and echoed in links.
+    # Measured on api.github.com GET /repos/{owner}/{repo}/issues, 2026-12-02: a bare
+    # milestone filters nothing but is echoed as milestone= in links. An invalid or
+    # unknown milestone is refused before an invalid since value.
     milestone_number = None
-    if milestone is not None and milestone not in {"none", "*"}:
+    if milestone not in {None, "none", "*"} and not _written_bare(request, "milestone"):
         try:
             milestone_number = _read_path_number(milestone)
         except ValueError:
@@ -3855,6 +3857,7 @@ async def list_issues(
             ]
     elif milestone in {"none", "*"}:
         all_rows = [r for r in all_rows if bool(r["milestone"]) == (milestone == "*")]
+    cutoff = _since(since)
     if cutoff is not None:
         all_rows = [r for r in all_rows if synth.utc_datetime(_updated_ts(r)) >= cutoff]
     # Measured on psf/requests, api.github.com, 2026-10-12 and 2026-10-13: an issue is served when
@@ -5590,7 +5593,8 @@ def _resolve(conn, repo: str, number: int, ids):
 
 
 def _milestone_number(row) -> int:
-    return synth.github_number(_seed(row) + ":ms") % 100
+    """One positive number per repository and title, shared by issues and pulls."""
+    return synth.github_number(f"{row['repo']}:ms:{row['milestone']}")
 
 
 def _milestone(row, owner, repo, api_base):
@@ -5963,9 +5967,8 @@ def _pr_files(
 
 
 def _seed(row) -> str:
-    """A stable seed for the values GitHub derives rather than stores — a commit sha, a review id,
-     a milestone number. It was the corpus's own document id; it is the row's OWN identity now
-    , which is equally stable and is what the row is actually addressed by."""
+    """A stable seed for derived values tied to one issue or pull, such as a commit SHA or review
+    ID. The row's repository and served number identify it."""
     return f"{row['repo']}#{row['number']}"
 
 

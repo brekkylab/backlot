@@ -3190,6 +3190,17 @@ def test_a_google_route_declares_the_parameters_it_reads(client, route, method, 
 
 
 _REFUSAL_ORDER = [
+    ([("q", "'nope' in parents"), ("pageSize", "1001")], 400, "page_size"),
+    ([("q", "'nope' in parents"), ("fields", "files(id),")], 400, "fields"),
+    ([("q", "'nope' in parents"), ("orderBy", "bogus")], 400, "orderBy"),
+    ([("q", "'nope' in parents"), ("includeItemsFromAllDrives", "true")], 403, None),
+    ([("q", "'nope' in parents and bogus")], 400, "q"),
+    ([("q", "'nope' in parents and fullText contains 'the'"), ("orderBy", "name")], 403, "orderBy"),
+    ([("q", "'nope' in parents"), ("pageToken", "garbage")], 404, "fileId"),
+    ([("q", "'nope' in parents"), ("orderBy", "name,starred")], 404, "fileId"),
+    ([("q", "'nope' in parents"), ("fields", "bogus")], 404, "fileId"),
+    ([("q", "'nope' in parents"), ("fields", "")], 404, "fileId"),
+    ([("q", "'nope' in parents"), ("fields", " ")], 404, "fileId"),
     ([("pageToken", "BOGUS"), ("pageSize", "NOPE")], 400, None),
     ([("fields", "bogus"), ("pageSize", "0")], 400, "page_size"),
     ([("fields", "bogus"), ("pageToken", "BOGUS")], 400, "pageToken"),
@@ -11443,8 +11454,7 @@ def test_drive_q_evaluates_the_operators_the_reference_lists(q_corpus):
 
 def test_drive_q_spans_folders_and_files_and_resolves_parents(q_corpus):
     """Folders and files pass through one evaluator. A parent under `or` scopes nothing, but
-    Drive still resolves it: an unknown id is a 404 even under `or` or `not`, while a readable
-    non-folder file has no children (see :func:`backlot.routers.google.drive_files_list`)."""
+    Drive still resolves it (see :func:`backlot.routers.google.drive_files_list`)."""
     from backlot import synth
 
     settings = q_corpus
@@ -11472,6 +11482,16 @@ def test_drive_q_spans_folders_and_files_and_resolves_parents(q_corpus):
         f"'{served_id('google_drive', 'deck')}' in parents": (200, set()),
         f"'{synth.drive_folder_id('fin')}' in parents": (200, {"Q1 Revenue"}),
         "'root' in parents": (200, {"mk", "fin"}),
+        "'ROOT' in parents": (200, {"mk", "fin"}),
+        "'Root' in parents": (200, {"mk", "fin"}),
+        "'rOoT' in parents": (200, {"mk", "fin"}),
+        "not 'ROOT' in parents": (200, {row["title"] for row in _Q_RECORDS}),
+        "' root' in parents": (404, missing),
+        "'root ' in parents": (404, missing),
+        "'appDataFolder' in parents": (200, set()),
+        "'appDataFolder' in parents or 'nope' in parents": (404, missing),
+        "'APPDATAFOLDER' in parents": (404, missing),
+        "'appdatafolder' in parents": (404, missing),
     }
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}
@@ -11488,27 +11508,65 @@ def test_drive_q_spans_folders_and_files_and_resolves_parents(q_corpus):
     assert answered == cases
 
 
-@pytest.mark.parametrize("caller,status", [("admin", 200), ("b@x.com", 404)])
-def test_drive_parent_lookup_is_scoped_to_the_caller(newest_first, caller, status):
-    """A query cannot use the parent lookup to distinguish an unreadable file from a missing id."""
-    with client_for(newest_first) as client:
-        token = newest_first.admin_token
-        if caller != "admin":
-            token = next(
-                row["token"]
-                for row in client.get("/_meta/users").json()["users"]
-                if row["email"] == caller
-            )
-        response = client.get(
-            "/drive/v3/files",
-            headers={"Authorization": f"Bearer {token}"},
-            params={"q": f"'{served_id('google_drive', 'mid')}' in parents", "fields": "files(id)"},
-        )
-    assert response.status_code == status
-    if status == 200:
-        assert response.json() == {"files": []}
-    else:
-        assert response.json()["error"]["message"] == "File not found: ."
+def test_drive_parent_lookup_is_scoped_to_the_caller(tmp_path):
+    """The parent lookup answers each caller from what that caller can read."""
+    records = [
+        {
+            "source_type": "google_drive",
+            "doc_id": doc,
+            "folder": folder,
+            "title": title,
+            "content": "c",
+            "author_email": author,
+            "visibility": visibility,
+        }
+        for doc, folder, title, author, visibility in [
+            ("mid", "ops", "Mid", "a@x.com", "private"),
+            ("same", "mk", "Same", "b@x.com", "public"),
+        ]
+    ]
+    missing = (404, "File not found: .")
+    cases = {
+        f"'{served_id('google_drive', 'mid')}' in parents": {
+            "admin": (200, set()),
+            "b@x.com": missing,
+        },
+        f"'{synth.drive_folder_id('ops')}' in parents": {
+            "admin": (200, {"Mid"}),
+            "b@x.com": missing,
+        },
+        f"'{served_id('google_drive', 'same')}' in parents": {
+            "admin": (200, set()),
+            "b@x.com": (200, set()),
+        },
+        f"'{synth.drive_folder_id('mk')}' in parents": {
+            "admin": (200, {"Same"}),
+            "b@x.com": (200, {"Same"}),
+        },
+    }
+    with corpus_client(tmp_path, records) as (client, settings):
+        users = client.get("/_meta/users").json()["users"]
+        tokens = {
+            "admin": settings.admin_token,
+            "b@x.com": next(row["token"] for row in users if row["email"] == "b@x.com"),
+        }
+        answered = {}
+        for q, by_caller in cases.items():
+            answered[q] = {}
+            for caller in by_caller:
+                response = client.get(
+                    "/drive/v3/files",
+                    headers={"Authorization": f"Bearer {tokens[caller]}"},
+                    params={"q": q, "fields": "files(name)"},
+                )
+                body = response.json()
+                answered[q][caller] = (
+                    response.status_code,
+                    body["error"]["message"]
+                    if "error" in body
+                    else {row["name"] for row in body["files"]},
+                )
+    assert answered == cases
 
 
 def test_drive_q_refuses_a_clause_it_cannot_parse(q_corpus):

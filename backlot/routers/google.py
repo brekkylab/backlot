@@ -3373,6 +3373,10 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
                 raise unmodelled(field)
             if field not in terms.collections:
                 raise _drive_q_refused()
+            if field == "parents" and _ascii_lower(text or "") == "root":
+                # `ROOT`, `Root` and `rOoT` listed the files `root` lists, and ` root` and `root `
+                # were the 404 (Drive files.list, 2026-12-02), so only ASCII case is folded.
+                text = "root"
             return _QTerm(field, "in", text or "")
         if kind != "word" or text is None:
             raise _drive_q_refused()
@@ -4859,7 +4863,8 @@ async def drive_files_list(request: Request):
     # `fullText` term between `q` and `pageToken`, measured 2026-10-05 and 2026-10-07, and the 500
     # for `starred` after another key between `pageToken` and `fields`, measured 2026-10-04 and
     # 2026-10-07. A `fields` ending in a comma comes right after `pageSize`, as
-    # `_drive_refuse_a_trailing_comma` says.
+    # `_drive_refuse_a_trailing_comma` says. The 404 for an unknown parent comes between the
+    # `fullText` 403 and `pageToken`, ahead of even a blank `fields` (Drive files.list, 2026-12-02).
     params = request.query_params
     typed = _drive_typed(
         request,
@@ -4885,6 +4890,22 @@ async def drive_files_list(request: Request):
     fulltext = any(t.field == "fullText" for t in _drive_q_terms(query))
     if order and fulltext:
         raise gerr.sorting_not_supported_fulltext()
+    # Drive resolves every parent in a query, including one under `or` or `not`: measured on
+    # files.list on 2026-11-28, an unknown id is 404 `File not found: .`, with no id in the
+    # message, while an existing non-folder file is a readable parent with no children. A file or
+    # folder the caller cannot read is answered as an unknown id; real was not measured with one.
+    # `appDataFolder` has no children and is not looked up (Drive files.list, 2026-12-02).
+    roots = _drive_roots(me)
+    for parent in (
+        {t.value for t in _drive_q_terms(query) if t.field == "parents"} - roots - {"appDataFolder"}
+    ):
+        folder = _drive_folder_name_by_id(conn, parent)
+        if folder is not None:
+            exists = store.drive_folder_has_visible(conn, folder, ids)
+        else:
+            exists = store.gdrive_by_id(conn, parent, visible_ids=ids) is not None
+        if not exists:
+            raise gerr.not_found_file("")
     # Measured 2026-09-23: a token the API did not issue is 400 `Invalid Value`, where an empty one
     # is the first page.
     offset = decode_cursor_or_none(gerr.first_repeat(params, "pageToken"))
@@ -4907,18 +4928,6 @@ async def drive_files_list(request: Request):
             _DRIVE_FILE_UNSERVED,
             _DRIVE_FILE_SUBFIELDS,
         )
-    # Drive resolves every parent in a query, including one under `or` or `not`: measured on
-    # files.list on 2026-11-28, an unknown id is 404 `File not found: .`, with no id in the
-    # message, while an existing non-folder file is a readable parent with no children.
-    roots = _drive_roots(me)
-    for parent in {t.value for t in _drive_q_terms(query) if t.field == "parents"} - roots:
-        folder = _drive_folder_name_by_id(conn, parent)
-        if folder is not None:
-            exists = store.drive_folder_has_visible(conn, folder, ids)
-        else:
-            exists = store.gdrive_by_id(conn, parent, visible_ids=ids) is not None
-        if not exists:
-            raise gerr.not_found_file("")
     conjuncts = _drive_q_conjuncts(query)
     hits = _drive_q_fulltext(conn, query, ids)
     # A parent every match has to be under; one under an `or` scopes nothing.

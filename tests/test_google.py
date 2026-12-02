@@ -15273,6 +15273,15 @@ _GMAIL_CATEGORY_LABEL_ROWS = [
     ("label:category_promotions", []),
     ("-label:promotions", ["plan", "reply"]),
     ("-label:category_promotions", ["plan", "lunch", "reply"]),
+    ("in:promotions", ["lunch"]),
+    ("in:CATEGORY_PROMOTIONS", []),
+    ("in:category_promotions", []),
+    ("-in:promotions", ["plan", "reply"]),
+    ("-in:category_promotions", ["plan", "lunch", "reply"]),
+    ("label:personal", ["plan"]),
+    ("in:personal", ["plan"]),
+    ("label:primary", []),
+    ("label:category_personal", []),
     ("label:inbox", ["plan", "lunch"]),
     ("in:inbox", ["plan", "lunch"]),
     ("label:sent", ["reply"]),
@@ -15280,9 +15289,8 @@ _GMAIL_CATEGORY_LABEL_ROWS = [
 ]
 
 
-def test_gmail_label_reads_a_category_by_its_name(tmp_path):
-    """`label:` matches a `CATEGORY_` label by its name, `promotions`, and not by its id, over both
-    listings, as gmail.googleapis.com answered on 2026-11-28; other labels read as before."""
+def test_gmail_label_and_in_read_a_category_by_the_word_after_its_prefix(tmp_path):
+    """Each row is how `_gmail_op_match` reads a `CATEGORY_` label, over both listings."""
     records = [
         {
             "source_type": "gmail",
@@ -15298,7 +15306,7 @@ def test_gmail_label_reads_a_category_by_its_name(tmp_path):
                 "doc_id": "plan",
                 "title": "Rollout plan",
                 "content": "attached",
-                "label_ids": ["INBOX", "UNREAD"],
+                "label_ids": ["INBOX", "UNREAD", "CATEGORY_PERSONAL"],
                 "created": "2026-03-01T09:00:00Z",
             },
             {

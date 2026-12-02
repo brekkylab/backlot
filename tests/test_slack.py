@@ -1687,7 +1687,7 @@ def _paged(n, total, count, page, pages, first, last, *warnings):
     return n, paging, pagination
 
 
-_PAST, _LIMIT = "max_total_pages", "max_page_limit"
+_PAST, _LIMIT, _COUNT = "max_total_pages", "max_page_limit", "max_count_limit"
 _NONE = {"query": "zzqqxxnohit"}
 _TWO = {"query": "502", "count": "1"}
 #: The rule on `_search_block` over SAMPLE, where `502` matches two messages, `zzqqxxnohit` none,
@@ -1704,6 +1704,39 @@ _SEARCH_PAGE_ROWS = [
     ("search.messages", {**_TWO, "page": "0"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
     ("search.messages", {**_TWO, "page": "-1"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
     ("search.messages", {**_TWO, "count": "0"}, {"messages": _paged(0, 2, 0, 1, 0, 1, 0)}),
+    ("search.messages", {**_TWO, "count": "-1"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "count": "-2"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "count": "100"}, {"messages": _paged(2, 2, 100, 1, 1, 1, 2)}),
+    (
+        "search.messages",
+        {**_TWO, "count": "101"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "1000"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "101", "page": "2"},
+        {"messages": _paged(0, 2, 20, 2, 1, 21, 20, _COUNT, _PAST)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "101", "page": "101"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT, _LIMIT)},
+    ),
+    ("search.files", {**_NONE, "count": "-1"}, {"files": _paged(0, 0, 1, 1, 0, 1, 0)}),
+    ("search.files", {**_NONE, "count": "101"}, {"files": _paged(0, 0, 20, 1, 0, 1, 0, _COUNT)}),
+    (
+        "search.all",
+        {**_TWO, "count": "101"},
+        {
+            "messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT),
+            "files": _paged(0, 0, 20, 1, 0, 1, 0, _COUNT),
+        },
+    ),
     ("search.messages", {**_NONE, "page": "2"}, {"messages": _paged(0, 0, 20, 2, 0, 21, 20)}),
     (
         "search.messages",

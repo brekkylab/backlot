@@ -2826,11 +2826,38 @@ def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
     assert ("next" in body["_links"]) is has_next
 
 
+def test_confluence_space_listing_answers_a_status_as_real_does(client, admin_h):
+    """`current` lists every space, `archived` none, and any other `status` is the 400 that names
+    it; the measurement is on :func:`backlot.routers.atlassian.confluence_spaces`."""
+    statuses = ["current", "archived", "bogus"]
+    got = {}
+    for status in statuses:
+        r = client.get("/atlassian/wiki/rest/api/space", params={"status": status}, headers=admin_h)
+        got[status] = (
+            r.status_code,
+            [s["name"] for s in r.json().get("results", [])],
+            r.json().get("message"),
+        )
+    prefix = "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
+    assert got == {
+        "current": (200, ["handbook", "people-ops"], None),
+        "archived": (200, [], None),
+        "bogus": (400, [], prefix + "Could not fetch spaces with unrecognized status bogus"),
+    }
+
+
 def test_confluence_space_listing_declares_the_parameters_it_reads(client):
-    """The served spec names `spaceKey` and `type` beside the page pair and `expand`, so a
-    generated client can find the narrowings."""
+    """The served spec names `spaceKey`, `type` and `status` beside the page pair and `expand`, so
+    a generated client can find the narrowings."""
     op = client.app.openapi()["paths"]["/atlassian/wiki/rest/api/space"]["get"]
-    assert {p["name"] for p in op["parameters"]} == {"expand", "spaceKey", "type", "limit", "start"}
+    assert {p["name"] for p in op["parameters"]} == {
+        "expand",
+        "spaceKey",
+        "type",
+        "status",
+        "limit",
+        "start",
+    }
 
 
 def test_confluence_single_space_get(client, admin_h):

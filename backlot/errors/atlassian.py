@@ -722,6 +722,14 @@ def unknown_content_type(type_value: str) -> AtlassianError:
     )
 
 
+def unrecognized_space_status(status: str) -> AtlassianError:
+    """`space`'s 400 for a `status` that is neither `current` nor `archived`, named as sent
+    (``routers.atlassian.confluence_spaces``)."""
+    return _service_refusal(
+        400, "api.BadRequestException", f"Could not fetch spaces with unrecognized status {status}"
+    )
+
+
 def content_finder_cannot_fetch(content_type: str) -> AtlassianError:
     """`content`'s 501 for `type=comment` and `type=folder`, measured 2026-10-10: the message names
     the type in the plural."""

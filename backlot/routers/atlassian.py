@@ -219,6 +219,7 @@ _P_SPACE = {
         qp("expand"),
         qp("spaceKey"),
         qp("type"),
+        qp("status"),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -3048,11 +3049,21 @@ async def confluence_spaces(request: Request):
     nothing for a repeated `type`, `type=global&type=global` and `type=&type=global` among them.
     Every space Backlot serves is `global` (:func:`_space`), so `global` in any case keeps the
     listing, and any other value or a repeated `type` empties it.
+
+    `status` is `current`, which lists the unfiltered listing, or `archived`, which lists nothing
+    because no space Backlot serves is archived; any other value is a 400 naming it. Measured
+    2026-11-28 on a Confluence Cloud site of 3 spaces: `current` listed 3, `archived` was a 200
+    with no results, and `bogus` was the 400 of :func:`errors_atlassian.unrecognized_space_status`.
+    An empty `status` is read as none; its answer, and the case and spacing of the two values,
+    were not measured.
     """
     conn = auth.conn(request)
     ids = auth.visible_ids(request, _confluence_caller(request))
     limit, start = _confluence_page_params(request, cap=1000)
     expand = _str_param(request, "expand", "") or ""
+    status = _str_param(request, "status")
+    if status and status not in ("current", "archived"):
+        raise errors_atlassian.unrecognized_space_status(status)
     # store.list_containers orders by name; real's own order is none of name, key or id (measured
     # 2026-09-17).
     reachable = _reachable_spaces(conn, ids)
@@ -3061,7 +3072,7 @@ async def confluence_spaces(request: Request):
         named = {_space_container_for_key(conn, key) for key in keys}
         reachable = [r for r in reachable if r["name"] in named]
     space_type = ",".join(request.query_params.getlist("type"))
-    if space_type and space_type.lower() != "global":
+    if (space_type and space_type.lower() != "global") or status == "archived":
         reachable = []
     total = len(reachable)
     results = [

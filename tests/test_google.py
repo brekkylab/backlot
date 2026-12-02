@@ -15446,6 +15446,9 @@ _GMAIL_EMPTY_OPERATOR_ROWS = [
     ('-subject:" from:me', []),
     ('-subject:" from:bob', ["plan", "lunch", "after"]),
     ('in:" subject:lunch', ["lunch"]),
+    ("rfc822msgid:", []),
+    ("-rfc822msgid:", ["plan", "lunch", "after"]),
+    ("NOT rfc822msgid:", ["plan", "lunch", "after"]),
 ]
 
 

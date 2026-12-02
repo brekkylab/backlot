@@ -1038,7 +1038,9 @@ _GMAIL_ADDRESS_KEYS = {"from", "to", "cc", "bcc"}
 # `subject:`, `label:` and `in:` answered every message, with a space after the colon or none,
 # where `subject`, `label` and `in` alone did not; on 2026-10-18 so did `subject:""`, `label:""`
 # and `in:""`, a tab or two spaces after the colon, and `SUBJECT:`. `probe label:` answered as
-# `probe` does, and `threads.list` answered each of the three with every thread.
+# `probe` does, and `threads.list` answered each of the three with every thread. An empty
+# `rfc822msgid:` is not one of them and stays in the free text: measured on 2026-12-02 on both
+# listings, it answered no message and its two negations every message.
 _GMAIL_DROPPED_WHEN_EMPTY = {"subject", "label", "in"}
 # The operators whose value a `+` ends. Measured on a Workspace mailbox on 2026-10-15:
 # `cc:<local>+<word>`, `from:<local>+update` and `to:<local>+update` answered the ids of the
@@ -1878,9 +1880,6 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             # A `filename:` value with no word in it is no term (`_gmail_filename_match`).
             if key == "filename" and not _GMAIL_FILENAME_WORD.search(value):
                 return " "
-            # An `rfc822msgid:` with nothing inside its quotes stays the text it was.
-            if key == "rfc822msgid" and not _gmail_msgid_value(value.strip('"')):
-                return m.group(0)
             if not value and key not in _GMAIL_ADDRESS_KEYS:
                 if key in _GMAIL_DROPPED_WHEN_EMPTY:
                     return " "

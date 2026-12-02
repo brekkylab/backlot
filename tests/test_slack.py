@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 import urllib.parse
 
 import pytest
@@ -1187,6 +1188,12 @@ def test_slack_search_sort_dir_outside_the_enum_is_invalid_arguments(client, adm
     assert got == expected
 
 
+def _unstamped(answer: dict) -> dict:
+    """``answer`` without `cache_ts`, the epoch second `users.list` answers at, so two requests
+    for the same page compare equal when a second turns between them."""
+    return {k: v for k, v in answer.items() if k != "cache_ts"}
+
+
 _UNSET = "<the argument left out>"
 _LIMIT_METHODS = [
     "conversations.list",
@@ -1336,7 +1343,7 @@ def test_slack_numeric_arguments_are_read_as_real_reads_them(client, admin_h, se
                 url, headers={**admin_h, "Content-Type": _MULTIPART}, content=_parts(ps)
             )
         assert r.status_code == 200
-        return r.json()
+        return _unstamped(r.json())
 
     rows = [row[:3] for row in _numeric_cases() if row[3] == sent_as]
     got, expected, not_a_page = {}, {}, []
@@ -1513,7 +1520,7 @@ def test_slack_negative_and_out_of_range_limits(paged_slack, method):
     def get(**ps):
         r = client.get(f"/slack/api/{method}", headers=admin_h, params={**channel, **ps})
         assert r.status_code == 200
-        return r.json()
+        return _unstamped(r.json())
 
     every, one = get(), get(limit="1")
     assert one["ok"] is True and one != every
@@ -1553,6 +1560,41 @@ def test_slack_users_list_reads_the_cursor_before_a_negative_limit(client, admin
         for cursor, limit, _ in rows
     }
     assert got == {(c, limit): {"ok": False, "error": e} for c, limit, e in rows}
+
+
+def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_offset(
+    client, admin_h
+):
+    """Every page answers `cache_ts`, the epoch second, and a page with a next page answers
+    `offset`, the id of the next page's first member, as `users_list` records: the `limit=3` pages
+    walked by `next_cursor`, then `limit=1000`, whose one page has no next."""
+    users = "/slack/api/users.list"
+    every = [
+        m["id"]
+        for m in client.get(users, headers=admin_h, params={"limit": 1000}).json()["members"]
+    ]
+    assert len(every) > 6  # three `limit=3` pages or more
+    keys = ["ok", "members", "cache_ts", "offset", "response_metadata"]
+    got, expected = {}, {}
+
+    def read(row, params):
+        before = int(time.time())
+        j = client.get(users, headers=admin_h, params=params).json()
+        after = int(time.time())
+        in_time = type(j.get("cache_ts")) is int and before <= j["cache_ts"] <= after
+        got[row] = (list(j), in_time, j.get("offset"))
+        return j["response_metadata"]["next_cursor"]
+
+    cursor = ""
+    for start in range(0, len(every), 3):
+        cursor = read(f"limit=3 from {start}", {"limit": 3, "cursor": cursor})
+        if start + 3 < len(every):
+            expected[f"limit=3 from {start}"] = (keys, True, every[start + 3])
+        else:
+            expected[f"limit=3 from {start}"] = ([k for k in keys if k != "offset"], True, None)
+    read("limit=1000", {"limit": 1000})
+    expected["limit=1000"] = ([k for k in keys if k != "offset"], True, None)
+    assert got == expected
 
 
 # (max_page_size, limit, messages served, has_more): the measurement on `_limit` at the default
@@ -3953,7 +3995,9 @@ def test_slack_refuses_a_body_before_the_method_runs(
     r = client.post(url, headers=sent, params=params, content=body)
     assert r.content == JSONResponse({"ok": False, "error": error}).body
     got = client.request("GET", url, headers=sent, params=params, content=body)
-    assert got.json() == client.get(url, headers=headers, params=params).json()
+    assert _unstamped(got.json()) == _unstamped(
+        client.get(url, headers=headers, params=params).json()
+    )
     elsewhere = client.post("/slack/api/nonexistent-xyz", headers=sent, params=params, content=body)
     assert elsewhere.status_code == 404
 

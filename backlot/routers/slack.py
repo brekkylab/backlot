@@ -1884,7 +1884,17 @@ async def users_list(request: Request):
     page = emails[offset : offset + limit]
     members = [_user_obj(conn, e, caller) for e in page]
     cursor = next_cursor(offset, len(page), len(emails))
-    return {"ok": True, "members": members, "response_metadata": {"next_cursor": cursor}}
+    # Measured on slack.com/api 2026-11-28 on a workspace of 27 members: the four `limit=3` pages
+    # walked by `next_cursor`, each with a next page, answered `cache_ts` as an integer and
+    # `offset` as the id of the member after the page, the next page's first; `limit=1000`, every
+    # member and an empty `next_cursor`, answered `cache_ts` and no `offset`. On 3 reads `cache_ts`
+    # was within 0.5 s of the local epoch second. The reference's example puts `cache_ts` after
+    # `members`; where real puts `offset`, and what the empty page `limit=-1` serves above
+    # answers, were not read.
+    body = {"ok": True, "members": members, "cache_ts": int(time.time())}
+    if cursor:
+        body["offset"] = synth.slack_user_id(emails[offset + len(page)])
+    return {**body, "response_metadata": {"next_cursor": cursor}}
 
 
 @router.api_route(

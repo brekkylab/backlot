@@ -3889,10 +3889,6 @@
         }
       },
       "fields": {
-        "cache_ts": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
         "members[].always_active": {
           "kind": "missing_field",
           "severity": "gap"

@@ -711,9 +711,8 @@ call.
 Relay pagination (`first`/`after`, `last`/`before` → `{nodes, pageInfo}`), server-side `filter`
 compiled into SQL, and full introspection.
 
-On an issue's title and state name, `contains`, `startsWith` and `endsWith` match the case as
-written; `containsIgnoreCase` and `eqIgnoreCase` fold it (see `_Comparator.render` in
-`backlot.graphql.linear_filters`).
+`contains`, `startsWith` and `endsWith` are case-sensitive; `containsIgnoreCase` and
+`eqIgnoreCase` are not (see `_Comparator.render` in `backlot.graphql.linear_filters`).
 
 ### Microsoft Teams — `/msgraph/v1.0`
 

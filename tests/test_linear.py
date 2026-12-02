@@ -3753,9 +3753,8 @@ def test_issue_filter_by_id_resolves_both_key_spaces_and_a_bogus_id_matches_noth
 
 
 def test_string_comparators_are_distinct_from_one_another(fclient):
-    """The title and state-name comparators match the case as written; the IgnoreCase ones
-    still fold it (see `_Comparator.render` in `backlot.graphql.linear_filters`). Empty needles
-    keep their literal meaning.
+    """Rows for the case rules in `_Comparator.render` (`backlot.graphql.linear_filters`); empty
+    needles keep their literal meaning.
     """
     cases = {
         '{title: {eq: "Charlie"}}': ["DES-1"],
@@ -3778,6 +3777,12 @@ def test_string_comparators_are_distinct_from_one_another(fclient):
         '{state: {name: {endsWith: "RESS"}}}': [],
         '{state: {name: {containsIgnoreCase: "IN PROGRESS"}}}': ["ENG-1"],
         '{state: {name: {eqIgnoreCase: "in progress"}}}': ["ENG-1"],
+        '{description: {contains: "bucket"}}': ["ENG-1"],
+        '{description: {contains: "Bucket"}}': [],
+        '{team: {name: {endsWith: "ring"}}}': ["ENG-1", "ENG-2"],
+        '{team: {name: {endsWith: "RING"}}}': [],
+        '{creator: {email: {endsWith: "@acme.com"}}}': ALL,
+        '{creator: {email: {endsWith: "@ACME.COM"}}}': [],
         '{title: {contains: ""}}': ALL,
         '{title: {startsWith: ""}}': ALL,
         '{title: {endsWith: ""}}': ALL,

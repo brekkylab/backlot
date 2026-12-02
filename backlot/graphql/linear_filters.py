@@ -399,9 +399,12 @@ class _Comparator:
                     parts.append(f"({self.col} IS NULL OR {self.col} NOT IN ({marks}))")
                 params += vals
             elif op == "contains":
-                # api.linear.app/graphql, 2026-11-28: title and state.name match `contains`,
-                # `startsWith` and `endsWith` in the case written; `containsIgnoreCase`
-                # still folds it. Literal string operations avoid SQLite LIKE's ASCII folding.
+                # api.linear.app/graphql matched `contains`, `startsWith` and `endsWith` in the case
+                # written on an issue's title and state name (2026-11-28) and on its description,
+                # comment body, team name and creator's name, display name and email (2026-12-02),
+                # and `containsIgnoreCase` on the title, state name, description and comment body
+                # with the case folded. instr() and substr() compare the text as stored, where LIKE
+                # folds ASCII case.
                 parts.append(f"instr({self.col}, ?) > 0")
                 params.append(v)
             elif op == "containsIgnoreCase":

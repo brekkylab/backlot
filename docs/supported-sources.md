@@ -47,7 +47,7 @@ Ordered as the table above, by `source_type`.
 | `contentbody/convert/async/{id}` | Invalid ids get the pattern's 400; a valid id naming no task gets 401 anonymously or 403 authenticated |
 | `contentbody/convert/async/bulk/tasks` | One FAILED task per `ids` value in request order, or an empty list. No route starts conversions |
 | `search` | CQL |
-| `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `expand=description,permissions` |
+| `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `status` (any case; every space is `current`, so `archived` lists nothing, an empty `status` narrows nothing, and any other value or a repeated `status` is a 400), `expand=description,permissions` |
 | `space/{key}` | `expand=description,permissions` |
 
 `expand=permissions` carries the space's permission roster on either read, one entry per ACL grant
@@ -1014,7 +1014,7 @@ Each method answers on `GET` and `POST` alike, as the real Web API does.
 |---|---|
 | `conversations.list` | `types` left out defaults to `public_channel` as the real API does, and a `types` of commas and ASCII white space alone lists no channels — pass `public_channel,private_channel` to crawl both. This corpus has no DMs, so `im`/`mpim` select nothing, and an unknown value is `invalid_types` |
 | `conversations.info` | |
-| `conversations.history` | `oldest`, `latest`, `inclusive` |
+| `conversations.history` | `oldest`, `latest`, `inclusive`; a `limit` from 1001 to 9223372036854775807 serves the default page and adds `"warnings": ["max_count_limit"]` |
 | `conversations.replies` | `oldest`, `latest`, `inclusive`, paginated |
 | `conversations.members` | Per-channel, paginated |
 | `users.list` | |

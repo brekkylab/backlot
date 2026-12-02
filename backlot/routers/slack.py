@@ -1955,9 +1955,16 @@ def _parse_slack_query(raw: str) -> tuple[str, str | None, bool]:
     return text.strip(), container, phrase
 
 
-def _search_block(total: int, count: int, sent: int, matches_on: Callable[[int], list]) -> dict:
-    """A `messages` or `files` block of ``total`` hits, ``count`` to a page, on the page `page` sent
-    as ``sent`` serves: ``matches_on(offset)`` returns that page's matches. Measured against
+def _search_block(
+    total: int, count: int, sent: int, matches_on: Callable[[int, int], list]
+) -> dict:
+    """A `messages` or `files` block of ``total`` hits, ``count`` sent to a page, on the page `page`
+    sent as ``sent`` serves: ``matches_on(offset, count)`` returns that page's matches. A `count`
+    past 100 is served as 20 with `max_count_limit` in both `paging` and `pagination`, and a
+    negative one as 1 (slack.com/api, 2026-11-28, on search.messages, search.all and search.files
+    over one query of 10 message hits and 12 file hits: `count=-1` served one match, `paging.count`
+    1 and `pages` equal to the total, and `101` and `1000` served every hit with `paging.count` 20).
+    Measured against
     slack.com/api on 2026-11-28 on search.messages, search.files and search.all, at `count` 0, 1,
     20 and 100: `count=0` answers no pages, 0 and -1 serve page 1, a page above 100 serves page 1
     with `max_page_limit` however many pages there are, a page past the last of one or more pages
@@ -1966,14 +1973,19 @@ def _search_block(total: int, count: int, sent: int, matches_on: Callable[[int],
     from the page's first slot, so past the last page `first` is one above `last`. Each block of
     search.all reads `page` against its own pages: over 37 message hits and 20 file hits,
     `count=1&page=21` served page 21 of the messages and `max_total_pages` on the files."""
+    warnings = []
+    if count > 100:
+        count, warnings = 20, ["max_count_limit"]
+    elif count < 0:
+        count = 1
     pages = (total + count - 1) // count if count else 0
-    page, warnings = max(1, sent), []
+    page = max(1, sent)
     if page > 100:
-        page, warnings = 1, ["max_page_limit"]
+        page, warnings = 1, [*warnings, "max_page_limit"]
     elif 0 < pages < page:
-        warnings = ["max_total_pages"]
+        warnings = [*warnings, "max_total_pages"]
     offset = (page - 1) * count
-    matches = matches_on(offset)
+    matches = matches_on(offset, count)
     block = {
         "total": total,
         "pagination": {
@@ -2023,7 +2035,7 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
     if sort == "timestamp":
         order_by = "recency_asc" if sort_dir == "asc" else "recency"
 
-    def matches_on(offset: int) -> list:
+    def matches_on(offset: int, count: int) -> list:
         rows = store.search_documents(
             conn,
             terms,
@@ -2077,7 +2089,7 @@ async def search_files(request: Request):
         return _err("internal_error")
     if not query.strip(_QUERY_BLANKS):
         return _err("no_query")
-    files = _search_block(0, counts["count"], counts["page"], lambda offset: [])
+    files = _search_block(0, counts["count"], counts["page"], lambda offset, count: [])
     return {"ok": True, "query": query, "files": files}
 
 
@@ -2100,7 +2112,7 @@ async def search_all(request: Request):
     query, block, counts = _messages_block(request, empty_sort_dir_ok=False)
     if block is None:
         return query  # error dict
-    files = _search_block(0, counts["count"], counts["page"], lambda offset: [])
+    files = _search_block(0, counts["count"], counts["page"], lambda offset, count: [])
     posts = {"total": 0, "matches": []}
     return {"ok": True, "query": query, "messages": block, "files": files, "posts": posts}
 

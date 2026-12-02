@@ -1019,8 +1019,8 @@ Each method answers on `GET` and `POST` alike, as the real Web API does.
 | `conversations.members` | Per-channel, paginated |
 | `users.list` | |
 | `users.info` | |
-| `search.messages` | |
-| `search.all` | |
+| `search.messages` | a `count` past 100 serves 20 and adds `max_count_limit` to `paging` and `pagination`, and a negative `count` serves 1 |
+| `search.all` | the same `count` rule on `messages` and `files` |
 | `search.files` | |
 | `auth.test` | |
 | `api.test` | Auth-free connectivity check; a token it is sent meets the checks of the other methods' tokens, and `args` echoes it as `token` |

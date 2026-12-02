@@ -836,10 +836,15 @@ def _region_set_mismatch(region_set: str) -> SigV4Refusal:
     )
 
 
-def resolve_sigv4(request: Request) -> tuple[Caller | None, SigV4Refusal | None]:
+def resolve_sigv4(
+    request: Request, *, v2_missing_date_first: bool = False
+) -> tuple[Caller | None, SigV4Refusal | None]:
     """Verify an S3 request's credential: Signature Version 4 or SigV4a (``backlot.sigv4a``) in the
     header or the query (``_resolve_v4_header``, ``_resolve_v4_query``), or Signature Version 2 in
     either (``_resolve_v2_header``, ``_resolve_v2_query``).
+
+    ``v2_missing_date_first`` gives GetPart its missing V2 header date check ahead of the
+    header body; other operations retain their existing order (``routers.s3._get_part``).
 
     Returns ``(caller, None)`` on a valid signature, ``(ANONYMOUS, None)`` for a request carrying
     no credential at all, and ``(None, refusal)`` otherwise. Real S3 reads an unsigned request as
@@ -879,7 +884,9 @@ def resolve_sigv4(request: Request) -> tuple[Caller | None, SigV4Refusal | None]
         if not space:
             return None, SigV4Refusal("InvalidArgument", _NO_SPACE, argument)
         if scheme.upper() == "AWS":
-            return _resolve_v2_header(request, hdrs, rest, argument, now)
+            return _resolve_v2_header(
+                request, hdrs, rest, argument, now, missing_date_first=v2_missing_date_first
+            )
         if scheme.upper() not in (sigv4.ALGORITHM, sigv4a.ALGORITHM):
             return None, SigV4Refusal("InvalidArgument", "Unsupported Authorization Type", argument)
         return _resolve_v4_header(request, hdrs, scheme, authz, now)
@@ -1130,7 +1137,13 @@ def _verify_v4(
 
 
 def _resolve_v2_header(
-    request: Request, hdrs: dict[str, str], rest: str, argument: tuple, now: datetime
+    request: Request,
+    hdrs: dict[str, str],
+    rest: str,
+    argument: tuple,
+    now: datetime,
+    *,
+    missing_date_first: bool = False,
 ) -> tuple[Caller | None, SigV4Refusal | None]:
     """`Authorization: AWS <key>:<signature>`, refused as real refuses it (measured 2026-09-29).
 
@@ -1143,6 +1156,8 @@ def _resolve_v2_header(
     among the `x-amz-*` headers instead."""
     if rest.startswith(" "):
         return None, SigV4Refusal("InvalidArgument", _NO_SPACE, argument)
+    if missing_date_first and "date" not in hdrs and "x-amz-date" not in hdrs:
+        return None, SigV4Refusal("AccessDenied", _NO_DATE)
     access_key, colon, signature = rest.partition(":")
     if not colon or not signature or ":" in signature:
         message = "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"

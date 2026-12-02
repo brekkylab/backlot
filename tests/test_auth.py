@@ -460,3 +460,40 @@ def test_resolve_basic_takes_the_admin_token_under_any_username(acl, sample_sett
         _request(_basic("svc@example.com", sample_settings.admin_token), app=_app(acl))
     )
     assert caller is not None and caller.is_admin is True
+
+
+def test_resolve_sigv4_can_check_a_missing_v2_date_before_its_body():
+    """GetPart opts into its date-first order; other readers and sent dates keep theirs."""
+    rows = [
+        ("AWS garbage", {}, False, "InvalidArgument"),
+        ("AWS garbage", {}, True, "AccessDenied"),
+        ("AWS garbage", {"date": ""}, True, "InvalidArgument"),
+        ("AWS garbage", {"x-amz-date": ""}, True, "InvalidArgument"),
+        ("AWS garbage", {"date": "not-a-date"}, True, "InvalidArgument"),
+        ("AWS garbage", {"date": "Wed, 02 Dec 2026 06:00:00 GMT"}, True, "InvalidArgument"),
+        ("AWS  garbage", {}, True, "InvalidArgument"),
+        ("AWS", {}, True, "InvalidArgument"),
+        ("Bearer garbage", {}, True, "InvalidArgument"),
+    ]
+    answers = []
+    for authorization, headers, enabled, code in rows:
+        request = _request(authorization)
+        request.scope["headers"].extend(
+            (name.encode(), value.encode()) for name, value in headers.items()
+        )
+        caller, refusal = auth.resolve_sigv4(request, v2_missing_date_first=enabled)
+        assert caller is None and refusal is not None
+        answers.append(refusal.code)
+        if code == "AccessDenied":
+            assert (
+                refusal.message == "AWS authentication requires a valid Date or x-amz-date header"
+            )
+            assert refusal.members == ()
+    assert answers == [row[3] for row in rows]
+    # A conflicting query credential keeps its refusal ahead of the header's date.
+    for query in (b"X-Amz-Algorithm=x", b"Signature=x"):
+        request = _request("AWS garbage")
+        request.scope["query_string"] = query
+        _, refusal = auth.resolve_sigv4(request, v2_missing_date_first=True)
+        assert refusal is not None and refusal.code == "InvalidArgument"
+        assert refusal.message.startswith("Only one auth mechanism allowed")

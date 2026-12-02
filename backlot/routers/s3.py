@@ -2108,7 +2108,8 @@ async def object_get(request: Request, bucket: str, key: str):
     ends disagree on a bad `versionId` beside a bad mode or a bad part: 11 of 16 requests of each
     pair refused the version first (all measured 2026-09-30).
 
-    A GET whose first `part` is empty is GetPart (``_get_part``) beside no selector but `uploadId`
+    A GET whose first `part` is empty, or whose `part` is repeated, is GetPart (``_get_part``)
+    beside no selector but `uploadId`
     and an `annotationName` without `annotation`, `uploadId&partNumber=1` included. Real ignored a
     `part` beside another selector, which answered as it does alone (`acl`, `tagging`,
     `versioning`, `location`, `uploads`, `torrent`, and the conflict "acl, partNumber, uploadId"),
@@ -2119,7 +2120,7 @@ async def object_get(request: Request, bucket: str, key: str):
     selected = _key_selected(q)
     if (
         not head
-        and _first(q, "part", None) == ""
+        and (_first(q, "part", None) == "" or len(q.getlist("part")) > 1)
         and set(selected) <= {"annotationName", "uploadId"}
     ):
         return _get_part(request, bucket)
@@ -2399,9 +2400,16 @@ def _get_part(request: Request, bucket: str) -> Response:
     looked up first: one whose key or signature does not gets the 400 and one refused for its shape
     ``backlot.auth.resolve_sigv4``'s refusal, whatever the bucket, so that neither tells a caller
     whose credential does not verify which names the corpus holds (``_auth``). That refusal reads a
-    header's body ahead of its date, as real's GetObject did, so `AWS garbage` with no date is the
-    400 naming the header here."""
-    caller, refusal = auth.resolve_sigv4(request)
+    header's body ahead of its date for GetObject. GetPart asks it to check for absent `Date` and
+    `x-amz-date` headers first: a raw HTTP/1.1 GET of an object in a public bucket with
+    `Authorization: AWS garbage` got 403 `AccessDenied` for the missing date, while GetObject got
+    400 `InvalidArgument` for the header; with a `Date`, both got that 400 (2026-12-02).
+
+    Two `part` values, or two `partNumber` values once the required parameters are present, get
+    400 `InvalidArgument`, "Only one value may be specified.", naming the parameter and its
+    second value. The owner-signed requests measured on 2026-11-30 used `part&part=x`,
+    `part=x&part`, and `part&uploadId=b&partNumber=1&partNumber=2`."""
+    caller, refusal = auth.resolve_sigv4(request, v2_missing_date_first=True)
     v2 = auth.signed_with_v2(request)
     if refusal is not None and not (
         v2 and refusal.code in ("InvalidAccessKeyId", "SignatureDoesNotMatch")
@@ -2417,11 +2425,17 @@ def _get_part(request: Request, bucket: str) -> Response:
     if trailer is not None:
         return trailer
     q = request.query_params
+    parts = q.getlist("part")
+    if len(parts) > 1:
+        return _argument_error("Only one value may be specified.", "part", parts[1])
     for name in ("uploadId", "partNumber"):
         if name not in q:
             return _error(
                 "InvalidRequest", f"Missing required query parameter for this request: {name}."
             )
+    parts = q.getlist("partNumber")
+    if len(parts) > 1:
+        return _argument_error("Only one value may be specified.", "partNumber", parts[1])
     part = _first(q, "partNumber")
     if _part_number(part) is None:
         return _argument_error(_PART_RANGE, "partNumber", part)

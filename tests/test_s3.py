@@ -2582,6 +2582,24 @@ _OBJECT_ORDER_ROWS = [
     ("unsigned-absent", "annotation=x", {}, *_BUCKET_ABSENT),
     ("sigv2-tampered", "acl", {}, *_SIGNATURE_MISMATCH),
     # GetPart, its refusals in the order ``backlot.routers.s3._get_part`` gives them.
+    ("present", "part&part=x%26%3Cy", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("part", "x&amp;&lt;y")),
+    ("present", "part&uploadId=b&partNumber=1&partNumber=2%26%3C3", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("partNumber", "2&amp;&lt;3")),
+    ("sigv2-malformed-no-date", "part", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("sigv2-malformed", "part", {}, 400, "InvalidArgument",
+     "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
+    ("sigv2-malformed-no-date", "", {}, 400, "InvalidArgument",
+     "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
+    ("sigv2-malformed", "", {}, 400, "InvalidArgument",
+     "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
+    ("present", "part&part=x", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("part", "x")),
+    ("present", "part=x&part", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("part", "")),
+    ("present", "part&uploadId=b&partNumber=1&partNumber=2", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("partNumber", "2")),
     ("present", "part", {}, *_PART_NO_UPLOAD_ID),
     ("missing", "part", {}, *_PART_NO_UPLOAD_ID),
     ("present", "part&partNumber=abc", {}, *_PART_NO_UPLOAD_ID),
@@ -2707,6 +2725,8 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
         "bearer": {"Authorization": "Bearer x"},
         "no-space": {"Authorization": "AWS"},
         "sigv2-no-date": {"Authorization": f"AWS {_UNKNOWN}:bad"},
+        "sigv2-malformed-no-date": {"Authorization": "AWS garbage"},
+        "sigv2-malformed": {"Authorization": "AWS garbage", "Date": formatdate(usegmt=True)},
     }
     if where in fixed:
         return url, fixed[where]

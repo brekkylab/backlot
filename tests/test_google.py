@@ -15446,6 +15446,9 @@ _GMAIL_EMPTY_OPERATOR_ROWS = [
     ('-subject:" from:me', []),
     ('-subject:" from:bob', ["plan", "lunch", "after"]),
     ('in:" subject:lunch', ["lunch"]),
+    ("rfc822msgid:", []),
+    ("-rfc822msgid:", ["plan", "lunch", "after"]),
+    ("NOT rfc822msgid:", ["plan", "lunch", "after"]),
 ]
 
 
@@ -15479,11 +15482,12 @@ def test_gmail_an_empty_or_lone_quoted_operator(tmp_path):
 
 #: A `has:`, `newer_than:` or `older_than:` with a value Gmail does not know, an age in hours, a
 #: `has:` value in another case or in quotes, a value of the three in brackets, a `q` of separators
-#: alone, a `subject:` value with punctuation at an end or of punctuation alone, and an empty `in:`
-#: with punctuation alone after it. The corpus holds `the` in two messages, an attachment on one,
-#: three older than 30 days and one within them, so the controls tell the new rows from the old
-#: ones: the one within 30 days is what `newer_than:30d` answers, and what an age in non-ASCII
-#: digits does not.
+#: alone, a `subject:` value with punctuation at an end or of punctuation alone, a `subject:` value
+#: that starts or stops inside a subject word, and an empty `in:` with punctuation alone after it.
+#: The corpus holds `the` in two messages, an attachment on one, a subject with a digit next to a
+#: letter, an `&` and an `_` inside words and a `.` between digits, three older than 30 days and one
+#: within them, so the controls tell the new rows from the old ones: the one within 30 days is what
+#: `newer_than:30d` answers, and what an age in non-ASCII digits does not.
 _GMAIL_UNKNOWN_VALUE_ROWS = [
     ("has:x", []),
     ("has:zzzq", []),
@@ -15527,6 +15531,28 @@ _GMAIL_UNKNOWN_VALUE_ROWS = [
     ("the .", ["plan", "after"]),
     ("the ?", ["plan", "after"]),
     ("subject:plan", ["plan"]),
+    ("subject:rollout", ["plan"]),
+    ("subject:roll", []),
+    ("subject:rollouts", []),
+    ("subject:lun", []),
+    ("subject:soon", ["recent"]),
+    ("-subject:roll", ["plan", "lunch", "after", "recent"]),
+    ("-subject:lun", ["plan", "lunch", "after", "recent"]),
+    ("subject:lan", []),
+    ("-subject:lan", ["plan", "lunch", "after", "recent"]),
+    ("subject:3pm", ["after"]),
+    ("subject:pm", []),
+    ("subject:r&d", ["after"]),
+    ("subject:r", []),
+    ("subject:r&", []),
+    ("subject:&d", []),
+    ("subject:sync_up", ["after"]),
+    ("subject:sync", []),
+    ("subject:up", []),
+    ("-subject:sync", ["plan", "lunch", "after", "recent"]),
+    ("subject:2.5", ["after"]),
+    ("subject:2", []),
+    ("subject:5", []),
     ("subject:.plan", ["plan"]),
     ("subject:plan.", ["plan"]),
     ("subject:plan,", ["plan"]),
@@ -15564,7 +15590,8 @@ _GMAIL_UNKNOWN_VALUE_ROWS = [
 def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
     """Each row is how the comments at `_GMAIL_SEPARATOR_ONLY`, `_GMAIL_REL_UNIT` and
     `_GMAIL_HAS_VALUES`, those in `_gmail_group_items`, `_parse_gmail_q` and `_gmail_op_match`, and
-    the docstring of `_gmail_subject_value` read its query, over both listings."""
+    the docstrings of `_gmail_subject_value` and `_gmail_subject_has` read its query, over both
+    listings."""
     records = [
         {
             "source_type": "gmail",
@@ -15585,7 +15612,7 @@ def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
                 [{"filename": "deck.pdf", "mime": "application/pdf", "content": "deck"}],
             ),
             ("lunch", "Lunch", "Friday?", None),
-            ("after", "Later", "see after the meeting", None),
+            ("after", "R&D sync_up at 3pm, 2.5 hours", "see after the meeting", None),
         ]
     ]
     # The message within 30 days, dated from now so the row never goes stale.
@@ -26352,4 +26379,50 @@ def test_gmail_filename_search_matches_the_words_of_an_attachment_name(tmp_path)
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_FILENAME_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+_GMAIL_RFC822MSGID_RECORDS = [
+    {"doc_id": "plan", "title": "Rollout plan", "message_id": "<plan-2026-02-01@acme.com>"},
+    {"doc_id": "lunch", "title": "Lunch on Friday", "message_id": "<lunch-2026-02-02@acme.com>"},
+    {"doc_id": "bare", "title": "No Message-ID of its own"},
+]
+_GMAIL_RFC822MSGID_ROWS = [
+    ("rfc822msgid:<plan-2026-02-01@acme.com>", ["plan"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com", ["plan"]),
+    ("rfc822msgid:PLAN-2026-02-01@ACME.COM", ["plan"]),
+    ('rfc822msgid:"plan-2026-02-01@acme.com"', ["plan"]),
+    ("rfc822msgid:lunch-2026-02-02@acme.com", ["lunch"]),
+    ("rfc822msgid:nope@example.com", []),
+    # the Message-ID a message with none in the corpus is served with
+    (f"rfc822msgid:{served_id('gmail', 'bare')}@acme.com", ["bare"]),
+    ("rfc822msgid:<plan-2026-02-01@acme.com", ["plan"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com>", ["plan"]),
+    ("rfc822msgid:<<plan-2026-02-01@acme.com>>", []),
+    ("rfc822msgid:<plan-2026-02-01@acme.com>>", []),
+    ("rfc822msgid:>plan-2026-02-01@acme.com<", []),
+    ("-rfc822msgid:plan-2026-02-01@acme.com", ["lunch", "bare"]),
+    ("NOT rfc822msgid:<plan-2026-02-01@acme.com>", ["lunch", "bare"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:plan-2026-02-01@acme.com", []),
+]
+
+
+def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
+    """The rule `_gmail_msgid_value` records, on both listings: the message whose `Message-ID` the
+    value names, and with `-` or `NOT` in front every other message."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-02-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_RFC822MSGID_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_RFC822MSGID_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)

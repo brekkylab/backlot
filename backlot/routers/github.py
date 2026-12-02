@@ -15,9 +15,11 @@ import re
 import time
 import unicodedata
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from typing import Annotated, NamedTuple
 from urllib.parse import quote, unquote_plus
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -670,14 +672,38 @@ _NOT_ROUTED = frozenset(
         "PUT /repos/{}/{}/dependabot/runner-settings",
     }
 )
-#: The GitHub baseline's ``missing`` operations (``backlot.published``), read as those two say.
-#: One under `/organizations/{}` is matched at `/orgs/{}`, the path ``backlot.main``'s
-#: `resolve_github_id_paths` hands on for it; real answered each of the 13 under both with "Bad
-#: credentials" for `Bearer nope` (2026-10-14).
+#: The baseline's operations on automation tags, answered by
+#: :func:`refuse_a_credential_on_an_agent_path` rather than :func:`refuse_an_unserved_operation`.
+#: Measured against api.github.com on 2026-12-02 on `/agents/repos/psf/requests`, each request on
+#: its own cache-busted URL: each of the seven with no credential and with `Bearer nope`, and each
+#: of the five writes, a `POST` of one tag, a `PUT` of the list and a `PATCH` of a tag membership
+#: with a token that has no Copilot license, with the body `{}` and with none, was refused as that
+#: function records for a path no operation names. With that token,
+#: `X-GitHub-Api-Version: 1999-01-01` sent or not, a `GET` of the list or of one tag (`1`, `abc`,
+#: and the list on a repository that does not exist) was the empty 404 with no `content-type`, a
+#: `GET` of a tag membership, which publishes no `GET`, the 405 with an empty body and the `Allow`
+#: lines of :data:`_AGENT_HEAD_ALLOW`, and a `HEAD` the 405 of that table, each on `core` and
+#: counted; a `GET` of `…/automation-tags/`, `…/AUTOMATION-TAGS`, `…/automation-tags/1/nosuch` and
+#: `…/automations/1/tags` was the text `404 page not found`.
+_AGENT_TAG_OPERATIONS = frozenset(
+    {
+        "GET /agents/repos/{}/{}/automation-tags",
+        "POST /agents/repos/{}/{}/automation-tags",
+        "GET /agents/repos/{}/{}/automation-tags/{}",
+        "PATCH /agents/repos/{}/{}/automation-tags/{}",
+        "DELETE /agents/repos/{}/{}/automation-tags/{}",
+        "PUT /agents/repos/{}/{}/automations/{}/tags/{}",
+        "DELETE /agents/repos/{}/{}/automations/{}/tags/{}",
+    }
+)
+#: The GitHub baseline's ``missing`` operations (``backlot.published``), read as `_ROUTED_AS` and
+#: `_NOT_ROUTED` say, less :data:`_AGENT_TAG_OPERATIONS`. One under `/organizations/{}` is matched
+#: at `/orgs/{}`, the path ``backlot.main``'s `resolve_github_id_paths` hands on for it; real
+#: answered each of the 13 under both with "Bad credentials" for `Bearer nope` (2026-10-14).
 _PUBLISHED_NOT_SERVED = published.operations(
     _ROUTED_AS.get(op, op).replace(" /organizations/", " /orgs/", 1)
     for op in published.missing_operations("github")
-    if op not in _NOT_ROUTED
+    if op not in _NOT_ROUTED and op not in _AGENT_TAG_OPERATIONS
 )
 #: The two operations api.github.com routes though its description does not publish them,
 #: matched one segment at a time: `GET /agents/automations/{available-tools,available-triggers,1}`
@@ -704,7 +730,9 @@ _AUTOMATIONS_OPERATIONS = published.operations(
 #: against api.github.com on 2026-11-23: each `HEAD` the 405 with no `content-type` and no
 #: `content-length`). Real sends one `Allow` line for each method, in an order that changes from one
 #: request to the next: eight `HEAD`s on `/agents/tasks/1` on 2026-11-24 named `GET`, `PATCH`,
-#: `DELETE` twice and `DELETE`, `GET`, `PATCH` six times. Each order below is one real sent.
+#: `DELETE` twice and `DELETE`, `GET`, `PATCH` six times. Each order below is one real sent. The
+#: three rows on automation tags are measured on :data:`_AGENT_TAG_OPERATIONS`;
+#: :func:`refuse_a_credential_on_an_agent_path` reads the tag membership's for its `GET` too.
 _AGENT_HEAD_ALLOW = (
     (published.operations(("GET /agents/repos/{}/{}/automations",)), ("GET", "POST")),
     (
@@ -741,7 +769,19 @@ _AGENT_HEAD_ALLOW = (
     (published.operations(("GET /agents/repos/{}/{}/tasks/{}",)), ("GET", "PATCH")),
     (published.operations(("GET /agents/tasks",)), ("GET", "POST")),
     (published.operations(("GET /agents/tasks/{}",)), ("DELETE", "GET", "PATCH")),
+    (published.operations(("GET /agents/repos/{}/{}/automation-tags",)), ("GET", "POST")),
+    (
+        published.operations(("GET /agents/repos/{}/{}/automation-tags/{}",)),
+        ("DELETE", "GET", "PATCH"),
+    ),
+    (published.operations(("GET /agents/repos/{}/{}/automations/{}/tags/{}",)), ("DELETE", "PUT")),
 )
+#: The `GET`s on automation tags :func:`refuse_a_credential_on_an_agent_path` answers for a token
+#: with an empty 404, and the path of a tag membership, whose `GET` it answers with the 405.
+_AGENT_TAG_READS = published.operations(
+    ("GET /agents/repos/{}/{}/automation-tags", "GET /agents/repos/{}/{}/automation-tags/{}")
+)
+_AGENT_TAG_MEMBERSHIP = published.operations(("GET /agents/repos/{}/{}/automations/{}/tags/{}",))
 
 
 def agent_head_allow(method: str, path: str) -> tuple[str, ...] | None:
@@ -1554,8 +1594,8 @@ def under_an_agent_family(path: str) -> bool:
     :data:`_ROUTED_UNPUBLISHED`'s note).
 
     The paths an operation of the baseline publishes on a family keep their own refusal
-    (:func:`refuse_an_unserved_operation`); ``backlot.main`` asks this and
-    :func:`is_an_unserved_operation` together to draw that line.
+    (:func:`refuse_an_unserved_operation`), but those of :data:`_AGENT_TAG_OPERATIONS`;
+    ``backlot.main`` asks this and :func:`is_an_unserved_operation` together to draw that line.
     """
     if not path.startswith("/github/"):
         return False
@@ -1585,9 +1625,10 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
     (:func:`_validate_bad_credential`); a `Basic` value that names no token is :func:`_require`'s
     401, where real answered 403 "API rate limit exceeded" for the caller's address. A token that
     resolves is answered the text `404 page not found` on a `GET`, which a `HEAD` arrives here as,
-    and :data:`_COPILOT_PLAN_REQUIRED` on a `POST`, `PUT`, `PATCH` or `DELETE`; an `OPTIONS` goes on
-    to the router, though real answered it a 204 with the `access-control-*` headers. No version is
-    read on the way (:func:`honours_api_version`).
+    but for the empty 404 on one of :data:`_AGENT_TAG_READS` and the 405 on a tag membership
+    (:data:`_AGENT_TAG_OPERATIONS`), and :data:`_COPILOT_PLAN_REQUIRED` on a `POST`, `PUT`, `PATCH`
+    or `DELETE`; an `OPTIONS` goes on to the router, though real answered it a 204 with the
+    `access-control-*` headers. No version is read on the way (:func:`honours_api_version`).
 
     Measured against api.github.com on 2026-10-30, each request on its own cache-busted URL, on
     `/agents/repos/{o}/{r}/nosuch`, `/agents/tasks/1/nosuch` and `/agents/repos/{o}/{r}` with each
@@ -1611,6 +1652,14 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
         request.state.github_unserved_refusal = "uncounted"
         _require(request)
     if request.method == "GET":
+        path = request.scope["path"].removeprefix("/github")
+        if published.includes(_AGENT_TAG_READS, "GET", path):
+            return Response(status_code=404)
+        if published.includes(_AGENT_TAG_MEMBERSHIP, "GET", path):
+            refusal = Response(status_code=405)
+            for method in agent_head_allow("GET", request.scope["path"]) or ():
+                refusal.headers.append("allow", method)
+            return refusal
         return PlainTextResponse("404 page not found\n", status_code=404)
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
         return Response(_COPILOT_PLAN_REQUIRED, status_code=403, media_type="application/json")
@@ -3692,14 +3741,85 @@ def _invalid_issue_state(value: str) -> HTTPException:
     and `all` each answer a different, larger set (same day). So the pull listing applies `open`
     for a value it does not know, and this exception is the issue listing's alone.
     """
+    return _invalid_issue_filter("state", value)
+
+
+def _invalid_issue_filter(field: str, value: str) -> HTTPException:
     exc = HTTPException(status_code=422, detail="Validation Failed")
     exc.github_body = {
         "message": "Validation Failed",
-        "errors": [{"value": value, "resource": "Issue", "field": "state", "code": "invalid"}],
+        "errors": [{"value": value, "resource": "Issue", "field": field, "code": "invalid"}],
         "documentation_url": "https://docs.github.com/v3/issues/#list-issues",
         "status": "422",
     }
     return exc
+
+
+# The `since` description on GitHub's repository issues and issue comments documentation,
+# docs.github.com/en/rest/issues/{issues,comments}, read 2026-12-01.
+_SINCE_DESCRIPTION = (
+    "Only show results that were last updated after the given time. "
+    "This is a timestamp in ISO 8601 format: `YYYY-MM-DDTHH:MM:SSZ`."
+)
+
+
+def _since(value: str | None, *, comments: bool = False) -> datetime | None:
+    """GitHub's listing cutoff: api.github.com issue measurements on 2026-11-28, supplemented
+    for both listings on 2026-12-01.
+
+    Both accept dates alone, a space or T separator, omitted zones and explicit offsets, and read a
+    value with no zone, a date alone among them, as US Pacific time with daylight saving: on
+    2026-12-01 `2026-11-20T16:04:20` kept an issue updated at `2026-11-21T00:04:20Z` and
+    `2026-09-28T17:54:10` a comment updated at `2026-09-29T00:54:10Z`, one second later left each
+    out, and `2026-11-21` left the issue out. Both refuse `nope` and epoch-second text with the same
+    message but their own documentation anchor, and neither refusal carries `errors`. An empty value
+    is refused only on the issue listing, with its older documentation anchor and different message;
+    on comments it filters nothing. The 404 for an unknown repository or issue and
+    :func:`_invalid_issue_state` answer ahead of a refused `since`, which answers ahead of
+    `sort=bogus`, `direction=bogus` and `per_page=abc`. Despite the published description's "after",
+    both include the exact updated second. Issues also include that second for fractional cutoffs
+    through .999999; comments exclude it for even .000001. So issues compare whole seconds, while
+    comments preserve the cutoff's fraction.
+    """
+    if value is None or (comments and not value):
+        return None
+    # GitHub's two listings normalize February 30/31 and April 31 into the following month,
+    # but refuse day 32 and month 0 (api.github.com, measured 2026-12-01). Keep the time/zone
+    # suffix intact so normalizing a calendar day cannot discard its offset or fractional second.
+    form = re.match(r"([0-9]{4})-([0-9]{2})-([0-9]{2})", value)
+    if form and 1 <= int(form[3]) <= 31:
+        try:
+            day = datetime(int(form[1]), int(form[2]), 1) + timedelta(days=int(form[3]) - 1)
+            value = day.date().isoformat() + value[10:]
+        except ValueError:
+            pass  # The original text still receives the listing's malformed-value refusal.
+    try:
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        empty_issues = not value and not comments
+        message = (
+            "Invalid datetime for since"
+            if empty_issues
+            else "The since parameter needs to be in ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ"
+        )
+        anchor = (
+            "v3/issues/#list-issues"
+            if empty_issues
+            else "rest/issues/comments#list-issue-comments"
+            if comments
+            else "rest/issues/issues#list-repository-issues"
+        )
+        exc = HTTPException(status_code=422, detail=message)
+        exc.github_body = {
+            "message": message,
+            "documentation_url": f"https://docs.github.com/{anchor}",
+            "status": "422",
+        }
+        raise exc from None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=ZoneInfo("America/Los_Angeles"))
+    when = when.astimezone(timezone.utc)
+    return when if comments else when.replace(microsecond=0)
 
 
 @router.get("/repos/{owner}/{repo}/issues", response_model=list[GitHubIssue])
@@ -3714,6 +3834,10 @@ async def list_issues(
         None, description="A list of comma separated label names. Example: `bug,ui,@high`"
     ),
     creator: str = Query(None, description="The login that opened the issue"),
+    milestone: str | None = Query(
+        None, description="Filter by milestone number, any milestone (*) or no milestone (none)"
+    ),
+    since: str | None = Query(None, description=_SINCE_DESCRIPTION),
     page: PageParam = None,
     per_page: PageParam = None,
 ):
@@ -3734,13 +3858,58 @@ async def list_issues(
     if state not in ISSUE_STATES:
         raise _invalid_issue_state(state)
     state_filter = state if state != "all" else None
+    # Measured on api.github.com, on microsoft/vscode on 2026-12-01 and psf/requests on 2026-12-02:
+    # an issue or pull stays for its milestone number, for `*` with any milestone or for `none`
+    # without one. The number is read as `_read_path_number` reads a path number: on vscode `8.5`,
+    # `8abc` and `8e0` each selected milestone 8 and `1.5` milestone 1, and on psf/requests `+6`,
+    # `%206`, `006`, `0d6`, `6.5`, `6abc` and `6e0` each selected milestone 6 and `1_0` selected 10,
+    # while `-6` and a full-width digit were refused. `none` and `*` are matched as spelt (`NONE`,
+    # `%20none` and `*%20` were refused). An empty value, a value with no leading number and a
+    # number the repository does not have each give the route's 422 Validation Failed envelope.
+    # With an invalid `state` the only error is the `state` one, and the envelope comes ahead of a
+    # `since` that cannot be read: `since=nope` beside `milestone=abc` or `milestone=999` was the
+    # `milestone` 422, and beside `milestone=6` the `since` one, so the cutoff is read after the
+    # milestone. A `milestone` with no `=` filters nothing, and links carry it as `milestone=`. Of
+    # repeated values the last is read and echoed in links.
+    milestone_number = None
+    if milestone not in {None, "none", "*"} and not _written_bare(request, "milestone"):
+        try:
+            milestone_number = _read_path_number(milestone)
+        except ValueError:
+            raise _invalid_issue_filter("milestone", milestone) from None
     # kind='file' docs (source code, not issues/PRs) never appear here — fetch generously and
     # filter+paginate in Python, mirroring list_pulls below.
     all_rows = [
         r
-        for r in store.list_documents(conn, "github", repo, ids, limit=10_000, state=state_filter)
+        for r in store.list_documents(
+            conn,
+            "github",
+            repo,
+            ids,
+            limit=10_000,
+            state=state_filter if milestone_number is None else None,
+        )
         if r["kind"] != "file"
     ]
+    if milestone_number is not None:
+        # The corpus represents milestones on rows. Validate against all visible issue and
+        # pull rows in the repository before applying the state or the other filters.
+        all_rows = [
+            r for r in all_rows if r["milestone"] and _milestone_number(r) == milestone_number
+        ]
+        if not all_rows:
+            raise _invalid_issue_filter("milestone", milestone)
+        if state_filter is not None:
+            all_rows = [
+                r
+                for r in all_rows
+                if (r["state"] if r["state"] is not None else "open") == state_filter
+            ]
+    elif milestone in {"none", "*"}:
+        all_rows = [r for r in all_rows if bool(r["milestone"]) == (milestone == "*")]
+    cutoff = _since(since)
+    if cutoff is not None:
+        all_rows = [r for r in all_rows if synth.utc_datetime(_updated_ts(r)) >= cutoff]
     # Measured on psf/requests, api.github.com, 2026-10-12 and 2026-10-13: an issue is served when
     # its labels include every name the value lists, comma-separated and compared without case, and
     # the last repeated parameter is the one read and the one a page link carries. A space is part
@@ -3795,7 +3964,11 @@ async def list_issues(
     return _paged_by_cursor(
         request,
         len(all_rows),
-        _echo(request, state=state, **_sent(request, "sort", "direction", "labels", "creator")),
+        _echo(
+            request,
+            state=state,
+            **_sent(request, "sort", "direction", "labels", "creator", "milestone", "since"),
+        ),
         body,
         link_page,
         per_page,
@@ -3967,6 +4140,7 @@ async def issue_comments(
     repo: str,
     number: _PathNumber,
     request: Request,
+    since: str | None = Query(None, description=_SINCE_DESCRIPTION),
     page: PageParam = None,
     per_page: PageParam = None,
 ):
@@ -3978,12 +4152,17 @@ async def issue_comments(
         raise HTTPException(status_code=404, detail="Not Found")
     # anchored=False: a line-anchored review comment belongs to /pulls/{n}/comments, and serving it
     # here too would duplicate it under a resource that means something else
-    rows = store.github_comments(conn, row["repo"], row["number"], anchored=False)
+    cutoff = _since(since, comments=True)
+    rows = [
+        c
+        for c in store.github_comments(conn, row["repo"], row["number"], anchored=False)
+        if cutoff is None or synth.utc_datetime(_comment_ts(c)) >= cutoff
+    ]
     page, per_page = _clamp(page, per_page)
     start = (page - 1) * per_page
     ab = _api_base(request)
     body = [_gh_comment(owner, repo, number, c, ab) for c in rows[start : start + per_page]]
-    return _paged(request, len(rows), {}, body, page, per_page)
+    return _paged(request, len(rows), _sent(request, "since"), body, page, per_page)
 
 
 @router.get("/repos/{owner}/{repo}/pulls")
@@ -5463,11 +5642,16 @@ def _resolve(conn, repo: str, number: int, ids):
     return row if row is not None and row["kind"] != "file" else None
 
 
+def _milestone_number(row) -> int:
+    """One positive number per repository and title, shared by issues and pulls."""
+    return synth.github_number(f"{row['repo']}:ms:{row['milestone']}")
+
+
 def _milestone(row, owner, repo, api_base):
     title = row["milestone"]
     if not title:
         return None
-    num = synth.github_number(_seed(row) + ":ms") % 100
+    num = _milestone_number(row)
     return {
         "number": num,
         "title": title,
@@ -5833,9 +6017,8 @@ def _pr_files(
 
 
 def _seed(row) -> str:
-    """A stable seed for the values GitHub derives rather than stores — a commit sha, a review id,
-     a milestone number. It was the corpus's own document id; it is the row's OWN identity now
-    , which is equally stable and is what the row is actually addressed by."""
+    """A stable seed for derived values tied to one issue or pull, such as a commit SHA or review
+    ID. The row's repository and served number identify it."""
     return f"{row['repo']}#{row['number']}"
 
 
@@ -6101,11 +6284,15 @@ def _hunk_around(file_row, line: int | None) -> str:
     return header + "\n" + "".join(" " + ln for ln in _nl_terminated(window))
 
 
-def _gh_comment(owner: str, repo: str, number: int, c, api_base: str = "") -> dict:
+def _comment_ts(c) -> int:
     # `is not None`, and str(): a comment's id is an INTEGER, and 0 is a second a corpus can write,
     # so under truthiness a comment dated 1970-01-01T00:00:00Z reaches `synth.epoch` — which hashes
     # a STRING.
-    ts = c["created_ts"] if c["created_ts"] is not None else synth.epoch(str(c["id"]))
+    return c["created_ts"] if c["created_ts"] is not None else synth.epoch(str(c["id"]))
+
+
+def _gh_comment(owner: str, repo: str, number: int, c, api_base: str = "") -> dict:
+    ts = _comment_ts(c)
     email = c["author_email"] or "unknown@x"
     cid = c["id"]
     self_url = f"{api_base}/repos/{owner}/{repo}/issues/comments/{cid}"

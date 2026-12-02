@@ -2378,11 +2378,19 @@ def _gmail_op_match(row, ops: dict) -> bool:
     # is the exception: it widens the search to spam and trash, which Backlot holds none of, so
     # it restricts nothing.
     labels = [x.lower() for x in store.jcol(row, "label_ids")] or [_GMAIL_DEFAULT_LABEL.lower()]
+    # `label:` and `in:` read a `CATEGORY_` label as the word after that prefix, not as its id.
+    # Measured against gmail.googleapis.com on 2026-12-02 on messages.list and threads.list:
+    # `label:X` and `in:X` answered the ids `labelIds=CATEGORY_X` answers, X each of `promotions`,
+    # `updates` and `personal`, and `label:` and `in:` with `CATEGORY_PROMOTIONS`,
+    # `category_promotions` or `category_personal` answered none. `-label:promotions` and
+    # `-in:promotions` left out the `labelIds=CATEGORY_PROMOTIONS` ids, and
+    # `-label:category_promotions` and `-in:category_promotions` left out none.
+    named = [x.removeprefix("category_") for x in labels]
     for v in ops.get("label", []) + [x for x in ops.get("in", []) if x.lower() != "anywhere"]:
-        if v.lower() not in labels:
+        if v.lower() not in named:
             return False
     for v in ops.get("-label", []) + ops.get("-in", []):
-        if v.lower() in labels:
+        if v.lower() in named:
             return False
     if any(v.lower() == "anywhere" for v in ops.get("-in", [])):
         return False

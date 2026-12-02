@@ -15368,6 +15368,71 @@ def test_gmail_a_negated_word_leaves_out_the_messages_holding_it(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_CATEGORY_LABEL_ROWS = [
+    ("label:promotions", ["lunch"]),
+    ("label:PROMOTIONS", ["lunch"]),
+    ("label:CATEGORY_PROMOTIONS", []),
+    ("label:category_promotions", []),
+    ("-label:promotions", ["plan", "reply"]),
+    ("-label:category_promotions", ["plan", "lunch", "reply"]),
+    ("in:promotions", ["lunch"]),
+    ("in:CATEGORY_PROMOTIONS", []),
+    ("in:category_promotions", []),
+    ("-in:promotions", ["plan", "reply"]),
+    ("-in:category_promotions", ["plan", "lunch", "reply"]),
+    ("label:personal", ["plan"]),
+    ("in:personal", ["plan"]),
+    ("label:primary", []),
+    ("label:category_personal", []),
+    ("label:inbox", ["plan", "lunch"]),
+    ("in:inbox", ["plan", "lunch"]),
+    ("label:sent", ["reply"]),
+    ("in:sent", ["reply"]),
+]
+
+
+def test_gmail_label_and_in_read_a_category_by_the_word_after_its_prefix(tmp_path):
+    """Each row is how `_gmail_op_match` reads a `CATEGORY_` label, over both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "to": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "visibility": "public",
+            "author_email": "bob@acme.com",
+            **r,
+        }
+        for r in [
+            {
+                "doc_id": "plan",
+                "title": "Rollout plan",
+                "content": "attached",
+                "label_ids": ["INBOX", "UNREAD", "CATEGORY_PERSONAL"],
+                "created": "2026-03-01T09:00:00Z",
+            },
+            {
+                "doc_id": "lunch",
+                "title": "Lunch",
+                "content": "Friday?",
+                "label_ids": ["INBOX", "CATEGORY_PROMOTIONS"],
+                "created": "2026-03-02T09:00:00Z",
+            },
+            {
+                "doc_id": "reply",
+                "title": "Re: Rollout plan",
+                "content": "ok",
+                "label_ids": ["SENT"],
+                "created": "2026-03-03T09:00:00Z",
+            },
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_CATEGORY_LABEL_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 _GMAIL_LONG_RUN_ROWS = [
     ("x" * 522, ["plan", "lunch", "reply"]),
     ("1" * 522, ["plan", "lunch", "reply"]),

@@ -2108,20 +2108,17 @@ async def object_get(request: Request, bucket: str, key: str):
     ends disagree on a bad `versionId` beside a bad mode or a bad part: 11 of 16 requests of each
     pair refused the version first (all measured 2026-09-30).
 
-    A GET whose first `part` is empty is GetPart (``_get_part``) beside no selector but `uploadId`
-    and an `annotationName` without `annotation`, `uploadId&partNumber=1` included. Real ignored a
-    `part` beside another selector, which answered as it does alone (`acl`, `tagging`,
+    A GET with an empty `part` among its values is GetPart (``_get_part``) beside no selector but
+    `uploadId` and an `annotationName` without `annotation`, `uploadId&partNumber=1` included. Real
+    ignored a `part` beside another selector, which answered as it does alone (`acl`, `tagging`,
     `versioning`, `location`, `uploads`, `torrent`, and the conflict "acl, partNumber, uploadId"),
     and a valued one (`?part=x` is GetObject, `?part=x&uploadId=b&partNumber=1` the 405 naming
-    `PART`), and so did a HEAD, each measured 2026-11-30."""
+    `PART`), and so did a HEAD, each measured 2026-11-30. `?part=x&part=y` and `?part=x&part=x` were
+    GetObject and `?part=x&part=y&uploadId=b&partNumber=1` the 405 (2026-12-02)."""
     head = request.method == "HEAD"
     q = request.query_params
     selected = _key_selected(q)
-    if (
-        not head
-        and _first(q, "part", None) == ""
-        and set(selected) <= {"annotationName", "uploadId"}
-    ):
+    if not head and "" in q.getlist("part") and set(selected) <= {"annotationName", "uploadId"}:
         return _get_part(request, bucket)
     if selected == ["uploadId"] and "partNumber" in q:
         # UploadPart, which real refuses a GET and a HEAD of with the 405 naming `PART`, before the
@@ -2399,9 +2396,23 @@ def _get_part(request: Request, bucket: str) -> Response:
     looked up first: one whose key or signature does not gets the 400 and one refused for its shape
     ``backlot.auth.resolve_sigv4``'s refusal, whatever the bucket, so that neither tells a caller
     whose credential does not verify which names the corpus holds (``_auth``). That refusal reads a
-    header's body ahead of its date, as real's GetObject did, so `AWS garbage` with no date is the
-    400 naming the header here."""
-    caller, refusal = auth.resolve_sigv4(request)
+    header's date first (``backlot.auth.resolve_sigv4``'s ``date_first``), as real S3 GetPart did
+    on a public bucket (2026-12-02): `AWS garbage`, `AWS  garbage` (two spaces), `AWS`,
+    `Bearer garbage`, `AWS4-HMAC-SHA256 garbage` and `AWS <key>:sig` each got the 403 naming the
+    date with no date and `RequestTimeTooSkewed` dated 2020-01-01; `AWS garbage` got that 403 for an
+    empty or unreadable date and, as `Bearer garbage` did, the 500 for one past the year 9999; and
+    with a current date `AWS  garbage` got the 400 naming the header as sent and `AWS  <key>:sig`
+    ``_V4_ALGORITHM_ONLY``.
+
+    Its query is refused in this order: a repeated `part`, then a missing or repeated `uploadId`,
+    then a missing or repeated `partNumber`, the missing one as above and the repeated one 400
+    `InvalidArgument`, "Only one value may be specified.", naming the parameter and its second
+    value. Owner-signed, `part&part=x`, `part=x&part` and
+    `part&uploadId=b&partNumber=1&partNumber=2` were refused that way (2026-11-30); unsigned on a
+    public bucket, `part&uploadId=a&uploadId=b` named `uploadId` with no `partNumber`,
+    `part&partNumber=1&partNumber=2` got the missing `uploadId`, and
+    `part&part=x&uploadId=b&partNumber=1&partNumber=2` named `part` (2026-12-02)."""
+    caller, refusal = auth.resolve_sigv4(request, date_first=True)
     v2 = auth.signed_with_v2(request)
     if refusal is not None and not (
         v2 and refusal.code in ("InvalidAccessKeyId", "SignatureDoesNotMatch")
@@ -2417,11 +2428,17 @@ def _get_part(request: Request, bucket: str) -> Response:
     if trailer is not None:
         return trailer
     q = request.query_params
+    parts = q.getlist("part")
+    if len(parts) > 1:
+        return _argument_error("Only one value may be specified.", "part", parts[1])
     for name in ("uploadId", "partNumber"):
-        if name not in q:
+        values = q.getlist(name)
+        if not values:
             return _error(
                 "InvalidRequest", f"Missing required query parameter for this request: {name}."
             )
+        if len(values) > 1:
+            return _argument_error("Only one value may be specified.", name, values[1])
     part = _first(q, "partNumber")
     if _part_number(part) is None:
         return _argument_error(_PART_RANGE, "partNumber", part)

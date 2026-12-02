@@ -460,3 +460,72 @@ def test_resolve_basic_takes_the_admin_token_under_any_username(acl, sample_sett
         _request(_basic("svc@example.com", sample_settings.admin_token), app=_app(acl))
     )
     assert caller is not None and caller.is_admin is True
+
+
+def test_resolve_sigv4_reads_a_headers_date_first_when_asked():
+    """Rows for ``resolve_sigv4``'s ``date_first``, and one for the order without it."""
+    from email.utils import formatdate
+
+    now = formatdate(usegmt=True)
+    old = {"date": "Wed, 01 Jan 2020 00:00:00 GMT"}
+    past_9999 = {"date": "Tue, 29 Sep 10000 16:00:00 GMT"}
+    no_date = "requires a valid Date or x-amz-date header"
+    body = "Expected AwsAccessKeyId:signature"
+    shapes = (
+        "AWS garbage",
+        "AWS  garbage",
+        "AWS",
+        "Bearer garbage",
+        "AWS4-HMAC-SHA256 garbage",
+        "AWS AKIAIOSFODNN7EXAMPLE:sig",
+    )
+    rows = [
+        ("AWS garbage", {}, False, "InvalidArgument", body),
+        *[(shape, {}, True, "AccessDenied", no_date) for shape in shapes],
+        *[(shape, old, True, "RequestTimeTooSkewed", "is too large") for shape in shapes],
+        ("AWS a:b:c", {}, True, "AccessDenied", no_date),
+        ("AWS garbage", {"date": ""}, True, "AccessDenied", no_date),
+        ("AWS garbage", {"x-amz-date": ""}, True, "AccessDenied", no_date),
+        ("AWS garbage", {"date": "not-a-date"}, True, "AccessDenied", no_date),
+        ("AWS garbage", {"x-amz-date": "not-a-date", "date": now}, True, "AccessDenied", no_date),
+        ("AWS garbage", past_9999, True, "InternalError", "internal error"),
+        ("Bearer garbage", past_9999, True, "InternalError", "internal error"),
+        ("AWS garbage", {"date": now}, True, "InvalidArgument", body),
+        ("AWS garbage", {"x-amz-date": now}, True, "InvalidArgument", body),
+        ("AWS  garbage", {"date": now}, True, "InvalidArgument", body),
+        ("AWS", {"date": now}, True, "InvalidArgument", "one and only one ' ' (space) required"),
+        (
+            "Bearer garbage",
+            {"date": now},
+            True,
+            "InvalidArgument",
+            "Unsupported Authorization Type",
+        ),
+        (
+            "AWS4-HMAC-SHA256 garbage",
+            {"date": now, "x-amz-content-sha256": "UNSIGNED-PAYLOAD"},
+            True,
+            "AuthorizationHeaderMalformed",
+            "requires three components",
+        ),
+    ]
+    answers, expected = [], []
+    for authorization, headers, date_first, code, fragment in rows:
+        request = _request(authorization)
+        request.scope["headers"].extend(
+            (name.encode(), value.encode()) for name, value in headers.items()
+        )
+        caller, refusal = auth.resolve_sigv4(request, date_first=date_first)
+        assert caller is None and refusal is not None
+        answers.append(
+            (authorization, headers, date_first, refusal.code, fragment in refusal.message)
+        )
+        expected.append((authorization, headers, date_first, code, True))
+    assert answers == expected
+    # A conflicting query credential keeps its refusal ahead of the header's date.
+    for query in (b"X-Amz-Algorithm=x", b"Signature=x"):
+        request = _request("AWS garbage")
+        request.scope["query_string"] = query
+        _, refusal = auth.resolve_sigv4(request, date_first=True)
+        assert refusal is not None and refusal.code == "InvalidArgument"
+        assert refusal.message.startswith("Only one auth mechanism allowed")

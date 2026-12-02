@@ -3190,6 +3190,17 @@ def test_a_google_route_declares_the_parameters_it_reads(client, route, method, 
 
 
 _REFUSAL_ORDER = [
+    ([("q", "'nope' in parents"), ("pageSize", "1001")], 400, "page_size"),
+    ([("q", "'nope' in parents"), ("fields", "files(id),")], 400, "fields"),
+    ([("q", "'nope' in parents"), ("orderBy", "bogus")], 400, "orderBy"),
+    ([("q", "'nope' in parents"), ("includeItemsFromAllDrives", "true")], 403, None),
+    ([("q", "'nope' in parents and bogus")], 400, "q"),
+    ([("q", "'nope' in parents and fullText contains 'the'"), ("orderBy", "name")], 403, "orderBy"),
+    ([("q", "'nope' in parents"), ("pageToken", "garbage")], 404, "fileId"),
+    ([("q", "'nope' in parents"), ("orderBy", "name,starred")], 404, "fileId"),
+    ([("q", "'nope' in parents"), ("fields", "bogus")], 404, "fileId"),
+    ([("q", "'nope' in parents"), ("fields", "")], 404, "fileId"),
+    ([("q", "'nope' in parents"), ("fields", " ")], 404, "fileId"),
     ([("pageToken", "BOGUS"), ("pageSize", "NOPE")], 400, None),
     ([("fields", "bogus"), ("pageSize", "0")], 400, "page_size"),
     ([("fields", "bogus"), ("pageToken", "BOGUS")], 400, "pageToken"),
@@ -11441,30 +11452,121 @@ def test_drive_q_evaluates_the_operators_the_reference_lists(q_corpus):
             assert files(q) == expected, q
 
 
-def test_drive_q_or_spans_folders_and_files(q_corpus):
-    """The synthesized folders go through the same evaluator as stored rows, so a disjunction that
-    names a folder by its mimeType and a file by its name answers both. A `'root' in parents`
-    under an `or` scopes nothing — the parent shortcut reads only the terms every match must
-    satisfy — so the files still come back."""
+def test_drive_q_spans_folders_and_files_and_resolves_parents(q_corpus):
+    """Folders and files pass through one evaluator. A parent under `or` scopes nothing, but
+    Drive still resolves it (see :func:`backlot.routers.google.drive_files_list`)."""
+    from backlot import synth
+
     settings = q_corpus
+    missing = {
+        "code": 404,
+        "message": "File not found: .",
+        "errors": [
+            {
+                "message": "File not found: .",
+                "domain": "global",
+                "reason": "notFound",
+                "location": "fileId",
+                "locationType": "parameter",
+            }
+        ],
+    }
+    cases = {
+        f"mimeType = '{_FOLDER}' or name = 'Q1 Deck'": (200, {"mk", "fin", "Q1 Deck"}),
+        "'root' in parents or name contains 'Q1'": (200, {"mk", "fin", "Q1 Deck", "Q1 Revenue"}),
+        "'nope' in parents": (404, missing),
+        f"'{'a' * 33}' in parents": (404, missing),
+        "'nope' in parents or name contains 'Q1'": (404, missing),
+        "not 'nope' in parents": (404, missing),
+        "'nope' in parents and trashed = false": (404, missing),
+        f"'{served_id('google_drive', 'deck')}' in parents": (200, set()),
+        f"'{synth.drive_folder_id('fin')}' in parents": (200, {"Q1 Revenue"}),
+        "'root' in parents": (200, {"mk", "fin"}),
+        "'ROOT' in parents": (200, {"mk", "fin"}),
+        "'Root' in parents": (200, {"mk", "fin"}),
+        "'rOoT' in parents": (200, {"mk", "fin"}),
+        "not 'ROOT' in parents": (200, {row["title"] for row in _Q_RECORDS}),
+        "' root' in parents": (404, missing),
+        "'root ' in parents": (404, missing),
+        "'appDataFolder' in parents": (200, set()),
+        "'appDataFolder' in parents or 'nope' in parents": (404, missing),
+        "'APPDATAFOLDER' in parents": (404, missing),
+        "'appdatafolder' in parents": (404, missing),
+    }
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}
-        r = client.get(
-            "/drive/v3/files",
-            headers=h,
-            params={
-                "q": f"mimeType = '{_FOLDER}' or name = 'Q1 Deck'",
-                "fields": "files(name)",
-                "pageSize": 100,
-            },
-        )
-        assert {f["name"] for f in r.json()["files"]} == {"mk", "fin", "Q1 Deck"}
-        r = client.get(
-            "/drive/v3/files",
-            headers=h,
-            params={"q": "'root' in parents or name contains 'Q1'", "fields": "files(name)"},
-        )
-        assert {f["name"] for f in r.json()["files"]} == {"mk", "fin", "Q1 Deck", "Q1 Revenue"}
+        answered = {}
+        for q in cases:
+            response = client.get(
+                "/drive/v3/files", headers=h, params={"q": q, "fields": "files(name)"}
+            )
+            body = response.json()
+            answered[q] = (
+                response.status_code,
+                body["error"] if "error" in body else {row["name"] for row in body["files"]},
+            )
+    assert answered == cases
+
+
+def test_drive_parent_lookup_is_scoped_to_the_caller(tmp_path):
+    """The parent lookup answers each caller from what that caller can read."""
+    records = [
+        {
+            "source_type": "google_drive",
+            "doc_id": doc,
+            "folder": folder,
+            "title": title,
+            "content": "c",
+            "author_email": author,
+            "visibility": visibility,
+        }
+        for doc, folder, title, author, visibility in [
+            ("mid", "ops", "Mid", "a@x.com", "private"),
+            ("same", "mk", "Same", "b@x.com", "public"),
+        ]
+    ]
+    missing = (404, "File not found: .")
+    cases = {
+        f"'{served_id('google_drive', 'mid')}' in parents": {
+            "admin": (200, set()),
+            "b@x.com": missing,
+        },
+        f"'{synth.drive_folder_id('ops')}' in parents": {
+            "admin": (200, {"Mid"}),
+            "b@x.com": missing,
+        },
+        f"'{served_id('google_drive', 'same')}' in parents": {
+            "admin": (200, set()),
+            "b@x.com": (200, set()),
+        },
+        f"'{synth.drive_folder_id('mk')}' in parents": {
+            "admin": (200, {"Same"}),
+            "b@x.com": (200, {"Same"}),
+        },
+    }
+    with corpus_client(tmp_path, records) as (client, settings):
+        users = client.get("/_meta/users").json()["users"]
+        tokens = {
+            "admin": settings.admin_token,
+            "b@x.com": next(row["token"] for row in users if row["email"] == "b@x.com"),
+        }
+        answered = {}
+        for q, by_caller in cases.items():
+            answered[q] = {}
+            for caller in by_caller:
+                response = client.get(
+                    "/drive/v3/files",
+                    headers={"Authorization": f"Bearer {tokens[caller]}"},
+                    params={"q": q, "fields": "files(name)"},
+                )
+                body = response.json()
+                answered[q][caller] = (
+                    response.status_code,
+                    body["error"]["message"]
+                    if "error" in body
+                    else {row["name"] for row in body["files"]},
+                )
+    assert answered == cases
 
 
 def test_drive_q_refuses_a_clause_it_cannot_parse(q_corpus):
@@ -15446,6 +15548,9 @@ _GMAIL_EMPTY_OPERATOR_ROWS = [
     ('-subject:" from:me', []),
     ('-subject:" from:bob', ["plan", "lunch", "after"]),
     ('in:" subject:lunch', ["lunch"]),
+    ("rfc822msgid:", []),
+    ("-rfc822msgid:", ["plan", "lunch", "after"]),
+    ("NOT rfc822msgid:", ["plan", "lunch", "after"]),
 ]
 
 
@@ -15479,11 +15584,12 @@ def test_gmail_an_empty_or_lone_quoted_operator(tmp_path):
 
 #: A `has:`, `newer_than:` or `older_than:` with a value Gmail does not know, an age in hours, a
 #: `has:` value in another case or in quotes, a value of the three in brackets, a `q` of separators
-#: alone, a `subject:` value with punctuation at an end or of punctuation alone, and an empty `in:`
-#: with punctuation alone after it. The corpus holds `the` in two messages, an attachment on one,
-#: three older than 30 days and one within them, so the controls tell the new rows from the old
-#: ones: the one within 30 days is what `newer_than:30d` answers, and what an age in non-ASCII
-#: digits does not.
+#: alone, a `subject:` value with punctuation at an end or of punctuation alone, a `subject:` value
+#: that starts or stops inside a subject word, and an empty `in:` with punctuation alone after it.
+#: The corpus holds `the` in two messages, an attachment on one, a subject with a digit next to a
+#: letter, an `&` and an `_` inside words and a `.` between digits, three older than 30 days and one
+#: within them, so the controls tell the new rows from the old ones: the one within 30 days is what
+#: `newer_than:30d` answers, and what an age in non-ASCII digits does not.
 _GMAIL_UNKNOWN_VALUE_ROWS = [
     ("has:x", []),
     ("has:zzzq", []),
@@ -15527,6 +15633,28 @@ _GMAIL_UNKNOWN_VALUE_ROWS = [
     ("the .", ["plan", "after"]),
     ("the ?", ["plan", "after"]),
     ("subject:plan", ["plan"]),
+    ("subject:rollout", ["plan"]),
+    ("subject:roll", []),
+    ("subject:rollouts", []),
+    ("subject:lun", []),
+    ("subject:soon", ["recent"]),
+    ("-subject:roll", ["plan", "lunch", "after", "recent"]),
+    ("-subject:lun", ["plan", "lunch", "after", "recent"]),
+    ("subject:lan", []),
+    ("-subject:lan", ["plan", "lunch", "after", "recent"]),
+    ("subject:3pm", ["after"]),
+    ("subject:pm", []),
+    ("subject:r&d", ["after"]),
+    ("subject:r", []),
+    ("subject:r&", []),
+    ("subject:&d", []),
+    ("subject:sync_up", ["after"]),
+    ("subject:sync", []),
+    ("subject:up", []),
+    ("-subject:sync", ["plan", "lunch", "after", "recent"]),
+    ("subject:2.5", ["after"]),
+    ("subject:2", []),
+    ("subject:5", []),
     ("subject:.plan", ["plan"]),
     ("subject:plan.", ["plan"]),
     ("subject:plan,", ["plan"]),
@@ -15564,7 +15692,8 @@ _GMAIL_UNKNOWN_VALUE_ROWS = [
 def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
     """Each row is how the comments at `_GMAIL_SEPARATOR_ONLY`, `_GMAIL_REL_UNIT` and
     `_GMAIL_HAS_VALUES`, those in `_gmail_group_items`, `_parse_gmail_q` and `_gmail_op_match`, and
-    the docstring of `_gmail_subject_value` read its query, over both listings."""
+    the docstrings of `_gmail_subject_value` and `_gmail_subject_has` read its query, over both
+    listings."""
     records = [
         {
             "source_type": "gmail",
@@ -15585,7 +15714,7 @@ def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
                 [{"filename": "deck.pdf", "mime": "application/pdf", "content": "deck"}],
             ),
             ("lunch", "Lunch", "Friday?", None),
-            ("after", "Later", "see after the meeting", None),
+            ("after", "R&D sync_up at 3pm, 2.5 hours", "see after the meeting", None),
         ]
     ]
     # The message within 30 days, dated from now so the row never goes stale.
@@ -26352,4 +26481,110 @@ def test_gmail_filename_search_matches_the_words_of_an_attachment_name(tmp_path)
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_FILENAME_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+#: A message whose attachment of 1.5 MB is served base64-encoded, at a `sizeEstimate` that rounds
+#: to 1954 KiB, and one of a few hundred bytes.
+_GMAIL_SIZE_RECORDS = [
+    {
+        "doc_id": "plan",
+        "title": "Rollout plan",
+        "attachments": [
+            {"filename": "rollout.pdf", "mime": "application/pdf", "content": "x" * 1_500_000}
+        ],
+    },
+    {"doc_id": "lunch", "title": "Lunch on Friday"},
+]
+_GMAIL_SIZE_ROWS = [
+    ("larger:1M", ["plan"]),
+    ("larger:1m", ["plan"]),
+    ("size:1M", ["plan"]),
+    ("smaller:1000000", ["lunch"]),
+    ("larger:abc", []),
+    ("-larger:abc", ["plan", "lunch"]),
+    ("larger:1k", ["plan"]),
+    ("smaller:1K", ["lunch"]),
+    ("larger:100 smaller:1M", ["lunch"]),
+    ("-larger:1M", ["lunch"]),
+    ("-smaller:1M", ["plan"]),
+    ("larger:2M", []),
+    ("smaller:2M", ["plan", "lunch"]),
+    ("larger:1954k", ["plan"]),
+    ("smaller:1954k", ["plan", "lunch"]),
+    ("larger:-1M", ["plan", "lunch"]),
+    ("-larger:-5", []),
+    ("NOT larger:1M", ["lunch"]),
+    ('larger:"1M"', []),
+    ('-larger:"1M"', ["plan", "lunch"]),
+    ('larger:1M"', ["plan"]),
+    ("larger:1MB", ["plan"]),
+    ("larger:\u0661M", []),
+]
+
+
+def test_gmail_size_search_compares_the_size_estimate(tmp_path):
+    """Each row is how the comment on `_GMAIL_SIZE`, and the one in `_parse_gmail_q` on a quoted
+    value, read its query, over both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_SIZE_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_SIZE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+_GMAIL_RFC822MSGID_RECORDS = [
+    {"doc_id": "plan", "title": "Rollout plan", "message_id": "<plan-2026-02-01@acme.com>"},
+    {"doc_id": "lunch", "title": "Lunch on Friday", "message_id": "<lunch-2026-02-02@acme.com>"},
+    {"doc_id": "bare", "title": "No Message-ID of its own"},
+]
+_GMAIL_RFC822MSGID_ROWS = [
+    ("rfc822msgid:<plan-2026-02-01@acme.com>", ["plan"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com", ["plan"]),
+    ("rfc822msgid:PLAN-2026-02-01@ACME.COM", ["plan"]),
+    ('rfc822msgid:"plan-2026-02-01@acme.com"', ["plan"]),
+    ("rfc822msgid:lunch-2026-02-02@acme.com", ["lunch"]),
+    ("rfc822msgid:nope@example.com", []),
+    # the Message-ID a message with none in the corpus is served with
+    (f"rfc822msgid:{served_id('gmail', 'bare')}@acme.com", ["bare"]),
+    ("rfc822msgid:<plan-2026-02-01@acme.com", ["plan"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com>", ["plan"]),
+    ("rfc822msgid:<<plan-2026-02-01@acme.com>>", []),
+    ("rfc822msgid:<plan-2026-02-01@acme.com>>", []),
+    ("rfc822msgid:>plan-2026-02-01@acme.com<", []),
+    ("-rfc822msgid:plan-2026-02-01@acme.com", ["lunch", "bare"]),
+    ("NOT rfc822msgid:<plan-2026-02-01@acme.com>", ["lunch", "bare"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:plan-2026-02-01@acme.com", []),
+]
+
+
+def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
+    """The rule `_gmail_msgid_value` records, on both listings: the message whose `Message-ID` the
+    value names, and with `-` or `NOT` in front every other message."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-02-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_RFC822MSGID_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_RFC822MSGID_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)

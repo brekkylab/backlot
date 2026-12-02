@@ -229,13 +229,26 @@ _SLACK_TYPES = {"public_channel", "private_channel", "im", "mpim"}
 _CHANNEL_TYPES = {"public_channel", "private_channel"}
 
 
+# What `_slack_types` trims from each piece of `types`: the six ASCII white-space characters.
+_TYPES_TRIMMED = " \t\n\x0b\x0c\r"
+
+
 def _slack_types(request: Request):
     """The requested conversation types, or ``None`` if the value is not a Slack type. Omitted
-    defaults to ``public_channel``, which is Slack's documented default."""
+    defaults to ``public_channel``, which is Slack's documented default.
+
+    A `types` that is sent but names no type selects nothing. Measured against slack.com/api on
+    2026-11-28 on a workspace of 9 public channels: `types=` (empty), `types=%20` and `types=,`
+    answered `"channels": []`, while `types=public_channel,` and `types=%20public_channel` listed
+    the 9 channels and `types=bogus` answered `invalid_types`. On 2026-12-01 a tab, a line feed,
+    a vertical tab, a form feed and a carriage return were trimmed as the space is (`types=%09` and
+    `types=%0C` listed none, `types=%0Bpublic_channel` the 9), while a no-break space, U+001C,
+    U+0085 and U+3000 were not: `types=%C2%A0`, `types=%1C` and `types=%C2%A0public_channel`
+    answered `invalid_types`."""
     raw = _param(request, "types")
-    if raw is None or not raw.strip():
+    if raw is None:
         return {"public_channel"}
-    want = {t.strip() for t in raw.split(",") if t.strip()}
+    want = {t.strip(_TYPES_TRIMMED) for t in raw.split(",") if t.strip(_TYPES_TRIMMED)}
     return want if want <= _SLACK_TYPES else None
 
 
@@ -2076,12 +2089,20 @@ async def search_files(request: Request):
 )
 async def search_all(request: Request):
     """Slack's combined search (the slack-go SDK's Search()/SearchContext() hits this). Backlot
-    has no file corpus, so ``files`` is always empty; ``messages`` matches search.messages."""
+    has no file corpus, so ``files`` is always empty; ``messages`` matches search.messages.
+
+    ``posts`` sits beside them. Measured against slack.com/api on 2026-11-28: search.all answers
+    the keys `files`, `messages`, `ok`, `posts` and `query`, with
+    `"posts": {"total": 0, "matches": []}` on `query=<word>&count=1`. On 2026-12-01 ``posts`` was
+    that same value at `count=0`, `count=-1`, `count=101`, `page=0`, `page=2`, `page=1000`,
+    `cursor=*`, `highlight=true` and `sort=timestamp`, and on the two queries whose ``messages``
+    and ``files`` had matches, 38 and 20 on one and 7 and 4 on the other."""
     query, block, counts = _messages_block(request, empty_sort_dir_ok=False)
     if block is None:
         return query  # error dict
     files = _search_block(0, counts["count"], counts["page"], lambda offset: [])
-    return {"ok": True, "query": query, "messages": block, "files": files}
+    posts = {"total": 0, "matches": []}
+    return {"ok": True, "query": query, "messages": block, "files": files, "posts": posts}
 
 
 # --- writes ---------------------------------------------------------------------------------

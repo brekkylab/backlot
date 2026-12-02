@@ -1505,7 +1505,7 @@ _JIRA_FIELDS = [
 ]
 
 # `orderable` and `clauseNames` of each field above, as Jira Cloud's `/2/field` and `/3/field`
-# answered them on 2026-11-28; real's `parent` carried no schema.
+# answered them on 2026-12-01, the first 15 as on 2026-11-28; real's `parent` carried no schema.
 _JIRA_FIELD_JQL = {
     "summary": (True, ["summary"]),
     "description": (True, ["description"]),
@@ -1522,6 +1522,35 @@ _JIRA_FIELD_JQL = {
     "issuelinks": (True, ["issueLink", "workItemLink"]),
     "parent": (True, ["parent"]),
     "subtasks": (False, ["subtasks"]),
+    "aggregateprogress": (False, []),
+    "aggregatetimeestimate": (False, []),
+    "aggregatetimeoriginalestimate": (False, []),
+    "aggregatetimespent": (False, []),
+    "attachment": (True, ["attachments"]),
+    "components": (True, ["component"]),
+    "creator": (False, ["creator"]),
+    "duedate": (True, ["due", "duedate"]),
+    "environment": (True, ["environment"]),
+    "fixVersions": (True, ["fixVersion"]),
+    "issuekey": (False, ["id", "issue", "issuekey", "key", "workItem", "workItemKey"]),
+    "issuerestriction": (True, []),
+    "lastViewed": (False, ["lastViewed"]),
+    "progress": (False, ["progress"]),
+    "resolution": (True, ["resolution"]),
+    "resolutiondate": (False, ["resolutiondate", "resolved"]),
+    "security": (True, ["level"]),
+    "statusCategory": (False, ["statusCategory"]),
+    "statuscategorychangedate": (False, ["statusCategoryChangedDate"]),
+    "thumbnail": (False, []),
+    "timeestimate": (False, ["remainingEstimate", "timeestimate"]),
+    "timeoriginalestimate": (False, ["originalEstimate", "timeoriginalestimate"]),
+    "timespent": (False, ["timespent"]),
+    "timetracking": (True, []),
+    "versions": (True, ["affectedVersion"]),
+    "votes": (False, ["votes"]),
+    "watches": (False, ["watchers"]),
+    "worklog": (True, []),
+    "workratio": (False, ["workratio"]),
 }
 for _field in _JIRA_FIELDS:
     _field["orderable"], _field["clauseNames"] = _JIRA_FIELD_JQL[_field["id"]]

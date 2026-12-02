@@ -660,6 +660,7 @@ async def jira_project_search(request: Request):
         key = _project_key(conn, r["name"])
         if not _jira_project_kept(request, r["name"], key, category):
             continue
+        project_id = _jira_project_id(r["name"])
         # The members real answers for a classic project with no category, in the order it lists
         # them. Measured 2026-12-02 on the 100 projects ecosystem.atlassian.net lists anonymously:
         # every one classic, with this `expand` and an empty `properties` and with no `entityId` or
@@ -668,8 +669,9 @@ async def jira_project_search(request: Request):
         values.append(
             {
                 "expand": "description,lead,issueTypes,url,projectKeys,permissions,insight",
-                "self": f"{_site(request)}/rest/api/3/project/{key}",
-                "id": str(synth.github_user_id(r["name"])),
+                # Jira Cloud project/search (2026-12-02) uses the project id in self.
+                "self": f"{_site(request)}/rest/api/3/project/{project_id}",
+                "id": project_id,
                 "key": key,
                 "name": r["name"],
                 "avatarUrls": synth.avatar_urls("proj:" + key),
@@ -2796,6 +2798,7 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
     created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(row["key"])
     updated = row["updated_ts"] if row["updated_ts"] is not None else created + 3600
     pkey = _project_key(conn, row["project"])
+    project_id = _jira_project_id(row["project"])
     reporter = _jira_actor(row["reporter_email"] or row["author_email"], site)
     creator = _jira_actor(row["author_email"], site)
     assignee = _jira_actor(row["assignee_email"], site) if row["assignee_email"] else None
@@ -2814,12 +2817,13 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
         "description": _adf(row["content"]),
         "issuetype": _issuetype(row["issuetype"], row["key"]),
         "project": {
-            "id": str(synth.github_user_id(row["project"])),
+            # Jira Cloud issue/{key} and search/jql (2026-12-02) put self first and use the id.
+            "self": f"{site}/rest/api/3/project/{project_id}",
+            "id": project_id,
             "key": pkey,
             "name": row["project"],
             "projectTypeKey": _JIRA_PROJECT_TYPE,
             "simplified": False,
-            "self": f"{site}/rest/api/3/project/{pkey}",
             "avatarUrls": synth.avatar_urls("proj:" + pkey),
         },
         "status": _jira_status(status),

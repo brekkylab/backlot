@@ -3,7 +3,7 @@
   "endpoints": [
     "https://api.linear.app/graphql"
   ],
-  "measured": "2026-11-25",
+  "measured": "2026-12-02",
   "root": {
     "query": "Query"
   },
@@ -870,11 +870,7 @@
           "status": "implemented"
         },
         "parentDocument": {
-          "status": "extra",
-          "kind": "extra_field",
-          "severity": "breaking",
-          "detail": "Backlot serves parentDocument: Document; the vendor has no such field",
-          "note": "Answered by api.linear.app but absent from introspection: measured 2026-11-10, `__type(name:\"Document\")` lists no `parentDocument`, and a query selecting it answers 200 without a validation error, while an unknown field answers 400 `GRAPHQL_VALIDATION_FAILED`. Backlot keeps serving it."
+          "status": "implemented"
         },
         "personalUser": {
           "status": "implemented"
@@ -892,11 +888,7 @@
           "status": "implemented"
         },
         "subDocumentSortOrder": {
-          "status": "extra",
-          "kind": "extra_field",
-          "severity": "breaking",
-          "detail": "Backlot serves subDocumentSortOrder: Float; the vendor has no such field",
-          "note": "Answered by api.linear.app but absent from introspection: measured 2026-11-10, `__type(name:\"Document\")` lists no `subDocumentSortOrder`, and a query selecting it answers 200 without a validation error, while an unknown field answers 400 `GRAPHQL_VALIDATION_FAILED`. Backlot keeps serving it."
+          "status": "implemented"
         },
         "subscribers": {
           "status": "implemented",
@@ -935,11 +927,7 @@
           "note": "Answered by api.linear.app but absent from introspection: measured 2026-11-10, `__type(name:\"Document\")` lists no `summary`, and a query selecting it answers 200 without a validation error, while an unknown field answers 400 `GRAPHQL_VALIDATION_FAILED`. Backlot keeps serving it."
         },
         "team": {
-          "status": "extra",
-          "kind": "extra_field",
-          "severity": "breaking",
-          "detail": "Backlot serves team: Team; the vendor has no such field",
-          "note": "Answered by api.linear.app but absent from introspection: measured 2026-11-10, `__type(name:\"Document\")` lists no `team`, and a query selecting it answers 200 without a validation error, while an unknown field answers 400 `GRAPHQL_VALIDATION_FAILED`. Backlot keeps serving it."
+          "status": "implemented"
         },
         "title": {
           "status": "implemented"

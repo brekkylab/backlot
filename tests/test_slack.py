@@ -1541,27 +1541,6 @@ def test_slack_negative_and_out_of_range_limits(paged_slack, method):
     assert {limit: read_as(get(limit=limit)) for limit, _ in rows} == dict(rows)
 
 
-def test_slack_users_list_reads_the_cursor_before_a_negative_limit(client, admin_h):
-    """The refusals `_limit` records for a negative `limit` beside a cursor on `users.list`."""
-    users = "/slack/api/users.list"
-    page = client.get(users, headers=admin_h, params={"limit": "-1"}).json()
-    paged = page["response_metadata"]["next_cursor"]
-    rows = [
-        ("bogus", "-1", "invalid_cursor"),
-        ("bogus", "-2", "invalid_cursor"),
-        (paged, "-1", "internal_error"),
-        (paged, "-1.5", "internal_error"),
-        (paged, "-5", "fatal_error"),
-    ]
-    got = {
-        (cursor, limit): client.get(
-            users, headers=admin_h, params={"cursor": cursor, "limit": limit}
-        ).json()
-        for cursor, limit, _ in rows
-    }
-    assert got == {(c, limit): {"ok": False, "error": e} for c, limit, e in rows}
-
-
 def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_offset(
     client, admin_h
 ):
@@ -1598,6 +1577,27 @@ def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_of
     read("limit=-1", {"limit": -1})
     expected["limit=-1"] = (keys, True, every[0])
     assert got == expected
+
+
+def test_slack_users_list_reads_the_cursor_before_a_negative_limit(client, admin_h):
+    """The refusals `_limit` records for a negative `limit` beside a cursor on `users.list`."""
+    users = "/slack/api/users.list"
+    page = client.get(users, headers=admin_h, params={"limit": "-1"}).json()
+    paged = page["response_metadata"]["next_cursor"]
+    rows = [
+        ("bogus", "-1", "invalid_cursor"),
+        ("bogus", "-2", "invalid_cursor"),
+        (paged, "-1", "internal_error"),
+        (paged, "-1.5", "internal_error"),
+        (paged, "-5", "fatal_error"),
+    ]
+    got = {
+        (cursor, limit): client.get(
+            users, headers=admin_h, params={"cursor": cursor, "limit": limit}
+        ).json()
+        for cursor, limit, _ in rows
+    }
+    assert got == {(c, limit): {"ok": False, "error": e} for c, limit, e in rows}
 
 
 # (max_page_size, limit, messages served, has_more): the measurement on `_limit` at the default

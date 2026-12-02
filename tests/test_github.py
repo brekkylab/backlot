@@ -701,7 +701,6 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
         for who, (_, hidden) in callers.items()
         for query, titles in filters.items()
     }
-    # The same measured validation vocabulary on both endpoints, except for an empty value.
     issue = next(row for row in c.get(url, headers=admin).json() if row["title"] == "Bug")
     comments_url = f"{url}/{issue['number']}/comments"
     comments = c.get(comments_url, headers=admin).json()

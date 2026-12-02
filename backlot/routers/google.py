@@ -2269,24 +2269,40 @@ def _gmail_filename_match(filename: object, value: str) -> bool:
 # The letters and digits of the Latin script: ASCII, the Latin-1 and Latin Extended-A and -B
 # blocks, and Latin Extended Additional.
 _GMAIL_SUBJECT_LATIN = "0-9A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff"
-_GMAIL_SUBJECT_LATIN_END = re.compile(f"[{_GMAIL_SUBJECT_LATIN}]$")
-_GMAIL_SUBJECT_LATIN_NEXT = f"(?![{_GMAIL_SUBJECT_LATIN}])"
+# A value that starts or ends in one of those or in `&` or `_` may not meet, at that end, one of
+# those, an `&` or `_` with one of those beyond it, or, when the value's own character there is a
+# digit, a `.` or `,` with a digit beyond it (`_gmail_subject_has`).
+_GMAIL_SUBJECT_WORD_END = re.compile(f"[{_GMAIL_SUBJECT_LATIN}&_]")
+_GMAIL_SUBJECT_WORD_BEFORE = (
+    f"(?<![{_GMAIL_SUBJECT_LATIN}])(?<![{_GMAIL_SUBJECT_LATIN}][&_])(?:(?<![0-9][.,])|(?![0-9]))"
+)
+_GMAIL_SUBJECT_WORD_AFTER = (
+    f"(?![{_GMAIL_SUBJECT_LATIN}])(?![&_][{_GMAIL_SUBJECT_LATIN}])(?:(?![.,][0-9])|(?<![0-9]))"
+)
 
 
 def _gmail_subject_has(title: object, value: str) -> bool:
-    """Whether a subject holds the `subject:` ``value`` (already lowercased), which may not stop
-    inside a word when it ends in a Latin letter or digit. Measured against gmail.googleapis.com
-    on 2026-11-28 between 06:53 and 06:55 UTC, with `messages.list` and `threads.list` over a
-    mailbox of 876 messages: `subject:probe` answered 18 messages, and `subject:prob` and
-    `subject:probes` none. Nothing else is measured. A value that starts inside a word, one that
-    ends in another script, `&` or `_`, and a letter of another script after the match are
-    matched as a substring is. A quoted phrase, a letter next to a digit and a combining mark
-    after the match follow the rule above."""
+    """Whether a subject holds the `subject:` ``value`` (already lowercased) without the value
+    starting or stopping inside a word: a run of Latin letters and digits, which an `&` or `_`
+    between two of them continues, as does a `.` or `,` between two digits. Measured against
+    gmail.googleapis.com with `messages.list` and `threads.list`. On 2026-11-28 between 06:53 and
+    06:55 UTC, over a mailbox of 876 messages, `subject:probe` answered 18 messages, and
+    `subject:prob` and `subject:probes` none. On 2026-12-02 between 04:30 and 04:49 UTC,
+    `subject:robe` answered none as well and `-subject:robe` every message, and each value measured
+    that starts or stops inside a word matched no subject at that word, whether at a digit next to a
+    letter, at an `&` or `_` between two letters or digits, or at a `.` or `,` between two digits. A
+    value did match at a `.` between two letters or between a digit and a letter, at a `:`, `/` or
+    `-` between two digits and at a `'` between two letters. Hangul is matched as a substring is
+    here, though a value of one Hangul syllable answered fewer messages than a substring match finds
+    (the values of two syllables measured answered as many), and a value running from Hangul into
+    Latin letters answered none where its Latin part answered one."""
     if not isinstance(title, str):
         return not value
     pattern = re.escape(value)
-    if _GMAIL_SUBJECT_LATIN_END.search(value):
-        pattern += _GMAIL_SUBJECT_LATIN_NEXT
+    if _GMAIL_SUBJECT_WORD_END.match(value):
+        pattern = _GMAIL_SUBJECT_WORD_BEFORE + pattern
+    if _GMAIL_SUBJECT_WORD_END.match(value[-1:]):
+        pattern += _GMAIL_SUBJECT_WORD_AFTER
     return re.search(pattern, title.lower()) is not None
 
 

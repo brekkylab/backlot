@@ -15480,9 +15480,10 @@ def test_gmail_an_empty_or_lone_quoted_operator(tmp_path):
 #: A `has:`, `newer_than:` or `older_than:` with a value Gmail does not know, an age in hours, a
 #: `has:` value in another case or in quotes, a value of the three in brackets, a `q` of separators
 #: alone, a `subject:` value with punctuation at an end or of punctuation alone, a `subject:` value
-#: that stops inside a subject word, and an empty `in:` with punctuation alone after it. The corpus
-#: holds `the` in two messages, an attachment on one, three older than 30 days and one within them,
-#: so the controls tell the new rows from the old ones: the one within 30 days is what
+#: that starts or stops inside a subject word, and an empty `in:` with punctuation alone after it.
+#: The corpus holds `the` in two messages, an attachment on one, a subject with a digit next to a
+#: letter, an `&` and an `_` inside words and a `.` between digits, three older than 30 days and one
+#: within them, so the controls tell the new rows from the old ones: the one within 30 days is what
 #: `newer_than:30d` answers, and what an age in non-ASCII digits does not.
 _GMAIL_UNKNOWN_VALUE_ROWS = [
     ("has:x", []),
@@ -15534,6 +15535,21 @@ _GMAIL_UNKNOWN_VALUE_ROWS = [
     ("subject:soon", ["recent"]),
     ("-subject:roll", ["plan", "lunch", "after", "recent"]),
     ("-subject:lun", ["plan", "lunch", "after", "recent"]),
+    ("subject:lan", []),
+    ("-subject:lan", ["plan", "lunch", "after", "recent"]),
+    ("subject:3pm", ["after"]),
+    ("subject:pm", []),
+    ("subject:r&d", ["after"]),
+    ("subject:r", []),
+    ("subject:r&", []),
+    ("subject:&d", []),
+    ("subject:sync_up", ["after"]),
+    ("subject:sync", []),
+    ("subject:up", []),
+    ("-subject:sync", ["plan", "lunch", "after", "recent"]),
+    ("subject:2.5", ["after"]),
+    ("subject:2", []),
+    ("subject:5", []),
     ("subject:.plan", ["plan"]),
     ("subject:plan.", ["plan"]),
     ("subject:plan,", ["plan"]),
@@ -15593,7 +15609,7 @@ def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
                 [{"filename": "deck.pdf", "mime": "application/pdf", "content": "deck"}],
             ),
             ("lunch", "Lunch", "Friday?", None),
-            ("after", "Later", "see after the meeting", None),
+            ("after", "R&D sync_up at 3pm, 2.5 hours", "see after the meeting", None),
         ]
     ]
     # The message within 30 days, dated from now so the row never goes stale.

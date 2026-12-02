@@ -47,7 +47,7 @@ Ordered as the table above, by `source_type`.
 | `contentbody/convert/async/{id}` | Invalid ids get the pattern's 400; a valid id naming no task gets 401 anonymously or 403 authenticated |
 | `contentbody/convert/async/bulk/tasks` | One FAILED task per `ids` value in request order, or an empty list. No route starts conversions |
 | `search` | CQL |
-| `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `status` (any case; every space is `current`, so `archived` lists nothing, and any other value or a repeated `status` is a 400), `expand=description,permissions` |
+| `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `status` (any case; every space is `current`, so `archived` lists nothing, an empty `status` narrows nothing, and any other value or a repeated `status` is a 400), `expand=description,permissions` |
 | `space/{key}` | `expand=description,permissions` |
 
 `expand=permissions` carries the space's permission roster on either read, one entry per ACL grant

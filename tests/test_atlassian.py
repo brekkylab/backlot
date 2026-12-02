@@ -2659,14 +2659,25 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
             site="http://testserver",
         ),
         broken(f"{missing}/label?limit=0&x=%zz", 49),
-        # behind the conversion, the bound on `start`, the label prefix and the anonymous 403
+        # behind the conversion, the bound on `start`, the label prefix, `space`'s `status` and the
+        # anonymous 403
         ("/wiki/rest/api/space?limit=abc&x=%zz", "admin", *abc),
+        ("/wiki/rest/api/space?limit=abc&status=bogus&x=%zz", "admin", *abc),
         (f"{missing}/child/attachment?limit=abc&x=%zz", "admin", *abc),
         (f"{content}?start=100001&x=%zz", "admin", *_START),
         (
             f"{missing}/label?prefix=bogus&x=%zz",
             "admin",
             *_service(400, "api.BadRequestException", "Could not convert label prefixes :[bogus]"),
+        ),
+        (
+            "/wiki/rest/api/space?status=bogus&x=%zz",
+            "admin",
+            *_service(
+                400,
+                "api.BadRequestException",
+                "Could not fetch spaces with unrecognized status bogus",
+            ),
         ),
         (
             "/wiki/rest/api/space?x=%zz",
@@ -2747,8 +2758,8 @@ def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
         == "/rest/api/space?expand=description&prev=true&limit=1&start=0"
     )
 
-    # a negative or unconvertible value is refused the same way `content` refuses it — shared
-    # through `_confluence_page_params` — proved once here rather than the whole matrix again.
+    # a negative value is refused the same way `content` refuses it, through the shared
+    # `_refuse_negative_page_params`, proved once here rather than the whole matrix again.
     negative = client.get("/atlassian/wiki/rest/api/space?limit=-1", headers=admin_h)
     assert negative.status_code == 400
     assert (
@@ -2808,10 +2819,16 @@ _SPACE_FILTER_ROWS = [
     ([("status", "CURRENT")], "admin", ["handbook", "people-ops"], False),
     ([("status", "")], "admin", ["handbook", "people-ops"], False),
     ([("status", "archived")], "admin", [], False),
+    ([("status", "ARCHIVED")], "admin", [], False),
     ([("status", "bogus")], "admin", (400, "bogus"), False),
+    ([("status", "BOGUS")], "admin", (400, "BOGUS"), False),
     ([("status", " current")], "admin", (400, " current"), False),
+    ([("status", "arch\u0131ved")], "admin", (400, "arch\u0131ved"), False),
+    ([("status", "current,archived")], "admin", (400, "current,archived"), False),
     ([("status", "current"), ("status", "current")], "admin", (400, "current,current"), False),
     ([("status", ""), ("status", "archived")], "admin", (400, ",archived"), False),
+    ([("status", ""), ("status", "")], "admin", (400, ","), False),
+    ([("status", "bogus"), ("start", "-1")], "admin", (400, "bogus"), False),
     ([("status", "current"), ("limit", "1")], "admin", ["handbook"], True),
     ([("status", "current"), ("limit", "1")], "ava", ["handbook"], False),
 ]
@@ -2832,17 +2849,8 @@ def test_confluence_space_listing_lists_the_spaces_space_key_type_and_status_nam
     r = client.get("/atlassian/wiki/rest/api/space", params=sent, headers=headers)
     if isinstance(names, tuple):
         status, named = names
-        assert (r.status_code, r.json()) == (
-            status,
-            {
-                "statusCode": status,
-                "data": {"authorized": True, "valid": True, "errors": [], "successful": True},
-                "message": (
-                    "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
-                    f"Could not fetch spaces with unrecognized status {named}"
-                ),
-            },
-        )
+        message = f"Could not fetch spaces with unrecognized status {named}"
+        assert (r.status_code, r.json()) == _service(status, "api.BadRequestException", message)
         return
     assert r.status_code == 200, r.text
     body = r.json()

@@ -3026,9 +3026,10 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
 
 @router.get("/wiki/rest/api/space", response_model=ConfluenceResults, openapi_extra=_P_SPACE)
 async def confluence_spaces(request: Request):
-    """Paged the way `content` is (`?limit`/`?start`, both through `_confluence_page_params`), and
-    answering the `_links` every paged listing answers (:func:`_confluence_envelope`). `expand` is
-    applied per space through :func:`_space` and carried into `next`/`prev`/`self` too.
+    """Paged the way `content` is (`?limit`/`?start`, read here as `content` reads them, with the
+    `status` refusal below between their conversion and their other refusals), and answering the
+    `_links` every paged listing answers (:func:`_confluence_envelope`). `expand` is applied per
+    space through :func:`_space` and carried into `next`/`prev`/`self` too.
 
     `limit` is capped at 1000, as real caps it.
 
@@ -3053,16 +3054,27 @@ async def confluence_spaces(request: Request):
     `status` narrows the listing to the spaces of that status. Measured on the same site on
     2026-11-28: `status=current` listed its three spaces, `status=archived` was a 200 with no
     results, and `status=bogus` was a 400 whose `message` named the value
-    (:func:`errors_atlassian.unrecognized_space_status`). Every space Backlot serves is `current`
-    (:func:`_space`), so `current` keeps the listing and `archived` empties it. Only those three
-    values were measured for `status`. The rest is read the way the site read `type` above: in any
-    case, with nothing trimmed, an empty `status` as no narrowing, and a repeated `status` as the
-    comma-join of its values, which names no status and so is refused naming that join. Where the
-    refusal falls beside the `limit` and `start` ones was not measured; it comes after them.
+    (:func:`errors_atlassian.unrecognized_space_status`). On 2026-12-02 the site matched the status
+    in any case (`CURRENT` listed the three spaces, `ARCHIVED` none) but trimmed nothing: a space
+    before or after `current`, a lone space and `archıved` with a dotless i (U+0131) were each the
+    400 naming the value as sent, as `BOGUS` was. It read an empty `status` as no narrowing, and
+    refused a repeated `status` naming the comma-join of its values (`current,current`,
+    `,archived`, and `,` for two empty values), as it refused `current,archived` sent as one value.
+    Every space Backlot serves is `current` (:func:`_space`), so `current` keeps the listing and
+    `archived` empties it. The refusal comes after a `limit` or `start` that does not convert, and
+    ahead of a broken escape in the query and of a negative `limit` or `start`, each measured that
+    day beside `status=bogus`.
     """
     conn = auth.conn(request)
     ids = auth.visible_ids(request, _confluence_caller(request))
-    limit, start = _confluence_page_params(request, cap=1000)
+    limit = _int_param(request, "limit", 25)
+    start = _int_param(request, "start", 0)
+    status = ",".join(request.query_params.getlist("status"))
+    if status and status.lower() not in ("current", "archived"):
+        raise errors_atlassian.unrecognized_space_status(status)
+    _refuse_a_malformed_escape(request)
+    _refuse_negative_page_params(limit, start)
+    limit = min(limit, 1000)
     expand = _str_param(request, "expand", "") or ""
     # store.list_containers orders by name; real's own order is none of name, key or id (measured
     # 2026-09-17).
@@ -3071,9 +3083,6 @@ async def confluence_spaces(request: Request):
     if keys is not None:
         named = {_space_container_for_key(conn, key) for key in keys}
         reachable = [r for r in reachable if r["name"] in named]
-    status = ",".join(request.query_params.getlist("status"))
-    if status and status.lower() not in ("current", "archived"):
-        raise errors_atlassian.unrecognized_space_status(status)
     if status.lower() == "archived":
         reachable = []
     space_type = ",".join(request.query_params.getlist("type"))
@@ -4812,11 +4821,12 @@ def _confluence_page_params(
 ) -> tuple[int, int]:
     """Confluence's `limit` and `start`, which refuse a negative where Jira's clamp one.
 
-    Measured on the five routes that call it, `space` on 2026-09-14, `child/page`, `child/comment`
-    and `label` on 2026-09-23 and `child/attachment` on 2026-10-10: `?limit=-1` and `?start=-1` are
-    400. Unclamped, a listing would hand them to SQLite, which reads a negative LIMIT as no limit at
-    all and so would answer `?limit=-1` with the whole collection. `content` reads the pair itself,
-    since it puts refusals of its own between these (``_CONTENT_TYPES``).
+    Measured on `space` on 2026-09-14, and on the four routes that call it, `child/page`,
+    `child/comment` and `label` on 2026-09-23 and `child/attachment` on 2026-10-10: `?limit=-1` and
+    `?start=-1` are 400. Unclamped, a listing would hand them to SQLite, which reads a negative
+    LIMIT as no limit at all and so would answer `?limit=-1` with the whole collection. `content`
+    and `space` read the pair themselves, since each puts a refusal of its own between these
+    (``_CONTENT_TYPES``, :func:`confluence_spaces`).
 
     The three `child/*` listings call it before they look the page up, so on an id naming nothing
     its refusals come ahead of the 404: `?limit=abc` and `?limit=-1` are its 400s there. Measured
@@ -6718,7 +6728,8 @@ def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) 
     so did a `limit` or `start` it could not convert on each listing, `content?start=100001` and
     `label?prefix=bogus`; a negative `limit` or `start` on each listing, a page ending past Java's
     `int` on the `child` ones and an id naming nothing on those and `label` came behind it.
-    `_confluence_page_params`, `confluence_content_list` and `confluence_labels` raise it there."""
+    `_confluence_page_params`, `confluence_content_list`, `confluence_labels` and
+    `confluence_spaces` raise it there."""
     query = request.scope["query_string"].decode("latin-1")
     uri = f"{_vendor_path(_echoed_path(request))}?{query}"
     if absolute_uri:

@@ -575,6 +575,58 @@ def _jira_project_order(raw: str) -> None:
 
 # The `projectTypeKey` of every project served here.
 _JIRA_PROJECT_TYPE = "software"
+# Case-sensitive enum values accepted by Jira Cloud's `GET /rest/api/3/project/search` for `status`
+# (comma-separated or repeated) and `action`.
+_JIRA_PROJECT_STATUSES = frozenset({"live", "archived", "deleted"})
+_JIRA_PROJECT_ACTIONS = frozenset({"view", "browse", "edit", "create"})
+
+
+def _jira_project_statuses(request: Request) -> set[str] | None:
+    """The `status` values ``project/search`` narrows the listing to, or ``None`` when it was sent
+    none or a lone empty one; Jira's conversion 400 for a value naming no status.
+
+    Measured against Jira Cloud on 2026-12-02. A lone `status` is a list split at its commas and a
+    repeated one a value per entry, each trimmed of what Java's `String.trim` removes
+    (:data:`_JAVA_TRIMMED`) and compared in its case. `live`, `live,archived` and `live, archived`
+    kept the project, as did `live` with a space or U+0001 in front or a space or U+001F behind and
+    `live` beside a second `status` of ` archived`; `archived`, `deleted` and `archived,deleted`
+    kept none, and a lone empty value filtered nothing. `LIVE`, `bogus`, ` bogus`, `live` behind a
+    no-break space, `live,bogus` and `bogus,` were the 400 naming the value as sent, and `live`
+    beside a second `status` of `bogus` or of `live,archived` the 400 naming a Java array. A member
+    the trim leaves empty (in `live,`, `,live`, a lone space and `,`, and an empty value or a space
+    beside a second `status`) is the empty string in the set, which :func:`jira_project_search`
+    answers with real's 500.
+    """
+    values = request.query_params.getlist("status")
+    if not values or values == [""]:
+        return None
+    members = values[0].split(",") if len(values) == 1 else values
+    statuses = {member.strip(_JAVA_TRIMMED) for member in members}
+    if statuses - _JIRA_PROJECT_STATUSES - {""}:
+        raise errors_atlassian.integer_conversion_failure(_echoed_path(request), "status", values)
+    return statuses
+
+
+def _jira_project_action(request: Request) -> None:
+    """Jira's conversion 400 for a ``project/search`` `action` naming no action.
+
+    Measured against Jira Cloud on 2026-12-02. The first `action` is the one read, trimmed of
+    :data:`_JAVA_TRIMMED`, compared in its case and not split at its commas: `view`, `browse`,
+    `create`, ` browse`, `browse` behind U+0001, and `browse` or ` browse` before a second `action`
+    of `bogus` listed the project, and `VIEW`, `Browse`, `bogus`, ` bogus`, `browse` behind a
+    no-break space, `browse,view` and `browse,` were the 400 naming the value as sent, as `bogus` or
+    `BROWSE` before a second `action` and a space before `bogus` were the 400 naming a Java array.
+    An empty first value filters nothing, before `browse` and before `bogus`, and so does a lone
+    value the trim leaves empty. `edit` listed no project for the account measured, which is not
+    modelled: an `action` that converts keeps the listing here.
+    """
+    values = request.query_params.getlist("action")
+    if not values or values[0] == "" or (len(values) == 1 and not values[0].strip(_JAVA_TRIMMED)):
+        return
+    if values[0].strip(_JAVA_TRIMMED) not in _JIRA_PROJECT_ACTIONS:
+        raise errors_atlassian.integer_conversion_failure(_echoed_path(request), "action", values)
+
+
 # What `typeKey` trims from each value: the 25 code points of Unicode's White_Space property, each
 # of which kept the project on 2026-10-25 in front of `software` and after it, where U+0001,
 # U+001C to U+001F, U+007F, U+00AD, U+180E, U+200B and U+FEFF kept none. `str.strip()` would take
@@ -584,9 +636,15 @@ _JIRA_TYPE_KEY_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3
 )
 
 
-def _jira_project_kept(request: Request, name: str, key: str, category: int | None) -> bool:
-    """Whether ``project/search`` keeps this project under `query`, `keys`, `typeKey` and the
-    ``category`` its `categoryId` converted to.
+def _jira_project_kept(
+    request: Request,
+    name: str,
+    key: str,
+    category: int | None,
+    statuses: set[str] | None,
+) -> bool:
+    """Whether ``project/search`` keeps this project under `query`, `keys`, `typeKey`, the
+    ``category`` its `categoryId` converted to and the ``statuses`` its `status` named.
 
     Measured against Jira Cloud on 2026-10-09 and 2026-10-22, on a site of one project. `query`
     keeps a project whose name or key holds the text, both lower-cased and nothing trimmed: the
@@ -602,7 +660,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
     `typeKey=business&typeKey=software` kept the project, `business`, `bogus`, `%01software` and
     `ſoftware` kept none, and an empty value or `,` filtered nothing, all at 200. A project here
     is software and carries no category, so any `categoryId` that converts keeps none
-    (`categoryId=99`, `0` and `-1` kept none).
+    (`categoryId=99`, `0` and `-1` kept none). Every project here is `live`, so ``statuses`` without
+    `live` keeps none.
     """
     query = request.query_params.get("query")
     if query:
@@ -619,6 +678,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
     }
     if types - {""} and _JIRA_PROJECT_TYPE not in types:
         return False
+    if statuses is not None and "live" not in statuses:
+        return False
     return category is None
 
 
@@ -632,6 +693,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
             qp("keys"),
             qp("typeKey"),
             qp("categoryId", "integer"),
+            qp("status"),
+            qp("action"),
         ]
     },
 )
@@ -646,19 +709,27 @@ async def jira_project_search(request: Request):
     # 2026-12-02), and read for that refusal alone: the baseline's `nullsLast` entry says why the
     # parameter is a gap.
     _bool_param(request, "nullsLast")
+    # Then `action`, then `status`, each ahead of `orderBy` (Jira Cloud, 2026-12-02).
+    _jira_project_action(request)
+    statuses = _jira_project_statuses(request)
     # Read for the refusal of `_jira_project_order`. The sort itself is not served, so `orderBy`
     # stays undeclared: `qp` is for a parameter Backlot honours, and advertising this one would
     # offer a client an order the listing never applies. `backlot diff --source jira` keeps the gap.
     raw_order = _str_param(request, "orderBy")
     if raw_order is not None:
         _jira_project_order(raw_order)
+    if statuses is not None and "" in statuses:
+        # After the `orderBy` refusal: `orderBy=name`, `query=zzqq` and `startAt=5` beside
+        # `status=live,` left the 500 in place (Jira Cloud, 2026-12-02).
+        request.state.answered_5xx = True  # the vendor's own answer, not this server's
+        raise errors_atlassian.project_search_empty_status()
     conn = auth.conn(request)
     caller = _jira_caller(request)
     ids = auth.visible_ids(request, caller)
     values = []
     for r in _reachable_projects(conn, ids):
         key = _project_key(conn, r["name"])
-        if not _jira_project_kept(request, r["name"], key, category):
+        if not _jira_project_kept(request, r["name"], key, category, statuses):
             continue
         # The members real answers for a classic project with no category, in the order it lists
         # them. Measured 2026-12-02 on the 100 projects ecosystem.atlassian.net lists anonymously:

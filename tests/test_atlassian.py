@@ -781,12 +781,36 @@ _CONVERSION_ROWS = [
     ([("nullsLast", "\x01true")], None, None),
     ([("nullsLast", "ye\u017f")], None, None),
     ([("nullsLast", "true"), ("nullsLast", "abc")], None, None),
+    # `action` and `status` naming none of their values, alone and beside the other refusals
+    ([("status", "LIVE")], "status", "LIVE"),
+    ([("status", " bogus")], "status", " bogus"),
+    ([("status", "\xa0live")], "status", "\xa0live"),
+    ([("status", "live,bogus")], "status", "live,bogus"),
+    ([("status", "bogus,")], "status", "bogus,"),
+    ([("status", "live"), ("status", "bogus")], "status", None),
+    ([("status", "live,archived"), ("status", "live")], "status", None),
+    ([("status", ""), ("status", "bogus")], "status", None),
+    ([("action", "VIEW")], "action", "VIEW"),
+    ([("action", " bogus")], "action", " bogus"),
+    ([("action", "browse,view")], "action", "browse,view"),
+    ([("action", "bogus"), ("action", "browse")], "action", None),
+    ([("action", " "), ("action", "bogus")], "action", None),
+    ([("status", "bogus"), ("startAt", "x")], "startAt", "x"),
+    ([("categoryId", "x"), ("status", "bogus")], "categoryId", "x"),
+    ([("maxResults", "x"), ("action", "bogus")], "maxResults", "x"),
+    ([("status", "bogus"), ("action", "bogus")], "action", "bogus"),
+    ([("action", "bogus"), ("status", "bogus")], "action", "bogus"),
+    ([("status", "bogus"), ("orderBy", "bogus")], "status", "bogus"),
+    ([("action", "bogus"), ("orderBy", "bogus")], "action", "bogus"),
+    ([("status", "live,"), ("action", "bogus")], "action", "bogus"),
+    ([("status", "live,"), ("categoryId", "x")], "categoryId", "x"),
 ]
 
 
 def _conversion(client, admin_h, query, name, value):
-    """The measured refusal of a value that does not convert, ahead of orderBy validation in
-    either URL order, or the listing where ``name`` is None."""
+    """The measured 400 for a value that does not convert, ahead of any `orderBy` refusal, or the
+    listing where ``name`` is None; a ``value`` of None with a ``name`` stands for a Java array's
+    `toString`."""
     response = client.get("/atlassian/rest/api/3/project/search", params=query, headers=admin_h)
     if name is None:
         assert response.status_code == 200, response.text
@@ -799,17 +823,83 @@ def _conversion(client, admin_h, query, name, value):
         return
     assert response.status_code == 400, response.text
     assert response.headers["content-type"] == "application/problem+json;charset=UTF-8"
-    assert response.json() == {
+    body = response.json()
+    detail = body.pop("detail")
+    if value is None:
+        assert re.fullmatch(
+            rf"Failed to convert '{name}' with value: '\[Ljava\.lang\.String;@[0-9a-f]+'", detail
+        ), detail
+    else:
+        assert detail == f"Failed to convert '{name}' with value: '{value}'"
+    assert body == {
         "type": "about:blank",
         "title": "Bad Request",
         "status": 400,
-        "detail": f"Failed to convert '{name}' with value: '{value}'",
         "instance": "/rest/api/3/project/search",
     }
 
 
 def test_jira_project_search_conversion_precedes_order(client, admin_h):
     assert _failures(_conversion, _CONVERSION_ROWS, client, admin_h) == {}
+
+
+def test_jira_project_search_reads_status_and_action(client, admin_h):
+    """The `total` `project/search` lists for each `status` and `action` that converts, and its
+    answer to a `status` member the trim leaves empty (`_jira_project_statuses`)."""
+    url = "/atlassian/rest/api/3/project/search"
+    every = client.get(url, headers=admin_h).json()["total"]
+    assert every > 0
+    failed = (500, "application/json;charset=UTF-8", {"status-code": 500, "stack-trace": ""})
+    order_refused = (
+        400,
+        "application/json;charset=UTF-8",
+        {
+            "errorMessages": [
+                "The field to order by should be one of [name, key, owner, category, issueCount, "
+                "lastIssueUpdatedTime, archivedDate, deletedDate]. Instead, it was: bogus."
+            ],
+            "errors": {},
+        },
+    )
+    rows = [
+        ([("status", "live")], every),
+        ([("status", "archived")], 0),
+        ([("status", "deleted")], 0),
+        ([("status", "archived,deleted")], 0),
+        ([("status", "live,archived")], every),
+        ([("status", "live, archived")], every),
+        ([("status", "\x01live")], every),
+        ([("status", "live\x1f")], every),
+        ([("status", "live"), ("status", " archived")], every),
+        ([("status", "")], every),
+        ([("action", "view")], every),
+        ([("action", "browse")], every),
+        ([("action", "create")], every),
+        ([("action", "\x01browse")], every),
+        ([("action", " ")], every),
+        ([("action", "")], every),
+        ([("action", "browse"), ("action", "bogus")], every),
+        ([("action", ""), ("action", "bogus")], every),
+        ([("status", "live,")], failed),
+        ([("status", ",live")], failed),
+        ([("status", " ")], failed),
+        ([("status", ",")], failed),
+        ([("status", ""), ("status", "live")], failed),
+        ([("status", "live"), ("status", " ")], failed),
+        ([("status", "live,"), ("orderBy", "name")], failed),
+        ([("status", "live,"), ("query", "zzqq")], failed),
+        ([("status", "live,"), ("startAt", "5")], failed),
+        ([("status", "live,"), ("orderBy", "bogus")], order_refused),
+        ([("status", " "), ("orderBy", "bogus")], order_refused),
+    ]
+    answers = []
+    for query, _ in rows:
+        r = client.get(url, params=query, headers=admin_h)
+        if r.status_code == 200:
+            answers.append(r.json()["total"])
+        else:
+            answers.append((r.status_code, r.headers["content-type"], r.json()))
+    assert answers == [want for _, want in rows]
 
 
 _ROLE_SEGMENTS = [

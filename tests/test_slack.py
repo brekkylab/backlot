@@ -1556,18 +1556,23 @@ def test_slack_users_list_reads_the_cursor_before_a_negative_limit(client, admin
     assert got == {(c, limit): {"ok": False, "error": e} for c, limit, e in rows}
 
 
-# (max_page_size, limit, messages served, has_more, warnings): the measurement on `_limit` at the
-# default `max_page_size`, then a `max_page_size` above real's 1000 and one below it.
+# (max_page_size, limit, messages served, has_more, warnings, the members after
+# `channel_actions_count`): real's answers at the default `max_page_size`, as `_limit` and
+# `conversations_history` record them, then a `max_page_size` above real's 1000 and one below it.
+_WARNED = ["max_count_limit"]
 _HISTORY_LIMITS = [
-    (1000, "201", 201, True, None),
-    (1000, "999", 330, False, None),
-    (1000, "1000", 330, False, None),
-    (1000, "1000.5", 330, False, None),
-    (1000, "1001", 100, True, ["max_count_limit"]),
-    (1000, "2000", 100, True, ["max_count_limit"]),
-    (1000, "9223372036854775807", 100, True, ["max_count_limit"]),
-    (5000, "2000", 100, True, ["max_count_limit"]),
-    (250, "300", 250, True, None),
+    (1000, "201", 201, True, None, ["response_metadata"]),
+    (1000, "999", 330, False, None, []),
+    (1000, "1000", 330, False, None, []),
+    (1000, "1000.5", 330, False, None, []),
+    (1000, "1001", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (1000, "1.001e3", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (1000, "2000", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (1000, "9223372036854775807", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (1000, "9223372036854775808", 1, True, None, ["response_metadata"]),
+    (1000, "1e300", 100, True, None, ["response_metadata"]),
+    (5000, "2000", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (250, "300", 250, True, None, ["response_metadata"]),
 ]
 
 
@@ -1597,7 +1602,10 @@ def test_slack_conversations_history_large_limits(tmp_path, monkeypatch):
                 headers=h,
                 params={"channel": cid, "limit": limit},
             ).json()
-            got.append((ceiling, limit, len(j["messages"]), j["has_more"], j.get("warnings")))
+            after = list(j)[list(j).index("channel_actions_count") + 1 :]
+            got.append(
+                (ceiling, limit, len(j["messages"]), j["has_more"], j.get("warnings"), after)
+            )
     assert got == _HISTORY_LIMITS
 
 

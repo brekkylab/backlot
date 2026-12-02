@@ -1665,17 +1665,19 @@ async def conversations_history(request: Request):
         **({"latest": hi} if hi is not None else {}),
         **({"oldest": lo} if lo is not None else {}),
     }
+    # Real adds a top-level `"warnings": ["max_count_limit"]` when `limit` reads as more than 1000,
+    # ahead of `response_metadata` (slack.com/api, 2026-12-02, a channel of 330 messages): `1001`,
+    # `1.001e3`, `2147483648`, `9223372036854775807` and `9.2e18` carry it, and `999`, `1000`,
+    # `1000.5`, `1e3`, `9223372036854775808`, `1e19`, `1e300` and `1e400` do not. The last four
+    # read as negative or as 0, so the bound is on the value as read.
+    sent = _param(request, "limit")
+    if sent is not None and (_slack_number("limit", sent) or 0) > 1000:
+        body["warnings"] = ["max_count_limit"]
     # Omitted entirely on a last page, which is what the live API does here — NOT served with an
     # empty cursor. conversations.list is the other way round (it carries `{"next_cursor": ""}`
     # even with nothing more), so the two are not a shared convention to factor out.
     if more:
         body["response_metadata"] = {"next_cursor": _cursor_at(more[0]["ts"])}
-    # A `limit` past 1000 is served as none, and real says so in a top-level `warnings` list,
-    # beside `ok` and not inside `response_metadata`; 999 and 1000 carry none (slack.com/api,
-    # 2026-11-28, 330-message channel, `limit` 999, 1000, 1001 and 5000).
-    sent = _param(request, "limit")
-    if sent is not None and (_slack_number("limit", sent) or 0) > 1000:
-        body["warnings"] = ["max_count_limit"]
     return body
 
 

@@ -162,21 +162,99 @@ _MEASURED_OTHER_SYSTEM_FIELDS = {
 }
 
 
+#: The pair `_JIRA_FIELD_JQL` holds for each of the 44 system fields, by id, as real answered it.
+_MEASURED_FIELD_JQL = {
+    "summary": (True, ["summary"]),
+    "description": (True, ["description"]),
+    "status": (False, ["status"]),
+    "issuetype": (True, ["issuetype", "type", "worktype"]),
+    "priority": (True, ["priority"]),
+    "labels": (True, ["labels"]),
+    "assignee": (True, ["assignee"]),
+    "reporter": (True, ["reporter"]),
+    "created": (False, ["created", "createdDate"]),
+    "updated": (False, ["updated", "updatedDate"]),
+    "project": (False, ["project", "spaceJira"]),
+    "comment": (True, ["comment"]),
+    "issuelinks": (True, ["issueLink", "workItemLink"]),
+    "parent": (True, ["parent"]),
+    "subtasks": (False, ["subtasks"]),
+    "aggregateprogress": (False, []),
+    "aggregatetimeestimate": (False, []),
+    "aggregatetimeoriginalestimate": (False, []),
+    "aggregatetimespent": (False, []),
+    "attachment": (True, ["attachments"]),
+    "components": (True, ["component"]),
+    "creator": (False, ["creator"]),
+    "duedate": (True, ["due", "duedate"]),
+    "environment": (True, ["environment"]),
+    "fixVersions": (True, ["fixVersion"]),
+    "issuekey": (False, ["id", "issue", "issuekey", "key", "workItem", "workItemKey"]),
+    "issuerestriction": (True, []),
+    "lastViewed": (False, ["lastViewed"]),
+    "progress": (False, ["progress"]),
+    "resolution": (True, ["resolution"]),
+    "resolutiondate": (False, ["resolutiondate", "resolved"]),
+    "security": (True, ["level"]),
+    "statusCategory": (False, ["statusCategory"]),
+    "statuscategorychangedate": (False, ["statusCategoryChangedDate"]),
+    "thumbnail": (False, []),
+    "timeestimate": (False, ["remainingEstimate", "timeestimate"]),
+    "timeoriginalestimate": (False, ["originalEstimate", "timeoriginalestimate"]),
+    "timespent": (False, ["timespent"]),
+    "timetracking": (True, []),
+    "versions": (True, ["affectedVersion"]),
+    "votes": (False, ["votes"]),
+    "watches": (False, ["watchers"]),
+    "worklog": (True, []),
+    "workratio": (False, ["workratio"]),
+}
+
+#: The `parent` and `subtasks` entries real answered, member for member. The comment above
+#: `_JIRA_FIELD_JQL` records the measurement.
+_MEASURED_PARENT_AND_SUBTASKS = {
+    "parent": {
+        "id": "parent",
+        "key": "parent",
+        "name": "Parent",
+        "custom": False,
+        "orderable": True,
+        "navigable": True,
+        "searchable": True,
+        "clauseNames": ["parent"],
+    },
+    "subtasks": {
+        "id": "subtasks",
+        "key": "subtasks",
+        "name": "Sub-tasks",
+        "custom": False,
+        "orderable": False,
+        "navigable": True,
+        "searchable": False,
+        "clauseNames": ["subtasks"],
+        "schema": {"type": "array", "items": "issuelinks", "system": "subtasks"},
+    },
+}
+
+
 def test_jira_field_lists_the_measured_system_fields(client, admin_h):
-    """`field` lists 44 system fields under 44 distinct ids on `/2` and `/3`, among them the entries
-    of `_MEASURED_OTHER_SYSTEM_FIELDS`, member for member."""
+    """`field` lists 44 system fields under 44 distinct ids on `/2` and `/3`, each carrying its pair
+    of `_MEASURED_FIELD_JQL`, among them the entries of `_MEASURED_OTHER_SYSTEM_FIELDS` and
+    `_MEASURED_PARENT_AND_SUBTASKS`, member for member."""
     expected = {
         field_id: {
             "id": field_id,
             "key": field_id,
             "name": name,
             "custom": False,
+            "orderable": _MEASURED_FIELD_JQL[field_id][0],
             "navigable": navigable,
             "searchable": searchable,
+            "clauseNames": _MEASURED_FIELD_JQL[field_id][1],
             **({} if schema is None else {"schema": {**schema, "system": field_id}}),
         }
         for field_id, (name, navigable, searchable, schema) in _MEASURED_OTHER_SYSTEM_FIELDS.items()
-    }
+    } | _MEASURED_PARENT_AND_SUBTASKS
     rows = ["/atlassian/rest/api/3/field", "/atlassian/rest/api/2/field"]
     answers = []
     for path in rows:
@@ -186,10 +264,11 @@ def test_jira_field_lists_the_measured_system_fields(client, admin_h):
             (
                 len(system),
                 len({f["id"] for f in system}),
+                {f["id"]: (f["orderable"], f["clauseNames"]) for f in system},
                 {f["id"]: f for f in system if f["id"] in expected},
             )
         )
-    assert answers == [(44, 44, expected)] * len(rows)
+    assert answers == [(44, 44, _MEASURED_FIELD_JQL, expected)] * len(rows)
 
 
 @pytest.mark.parametrize("host", [None, "jira.example.test"])

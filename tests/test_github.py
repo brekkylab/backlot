@@ -9482,9 +9482,10 @@ def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_c
 
 #: (method, a path under `/github/agents/repos` or `/github/agents/tasks`, and what a token that
 #: resolves gets, in the columns of `_AUTOMATIONS_ROWS`): the router's JSON 404 with the five
-#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, the agents backend's
-#: text `404 page not found` for a path no operation names or an operation spelt in another case,
-#: and for a `HEAD` the agents backend's 405 with the `Allow` lines of
+#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation tags
+#: the answers ``backlot.routers.github._AGENT_TAG_OPERATIONS`` records; the agents backend's text
+#: `404 page not found` for a path no operation names or an operation spelt in another case; and
+#: for a `HEAD` the agents backend's 405 with the `Allow` lines of
 #: ``backlot.routers.github._AGENT_HEAD_ALLOW`` and the GET's answer with no body elsewhere.
 _JSON_404_CORE = (
     404,
@@ -9500,6 +9501,8 @@ _HEAD_405_DELETE_GET_PATCH = (405, None, b"", "core", 1, ("DELETE", "GET", "PATC
 _HEAD_405_GET = (405, None, b"", "core", 1, ("GET",))
 _HEAD_405_DELETE_GET_PUT = (405, None, b"", "core", 1, ("DELETE", "GET", "PUT"))
 _HEAD_405_GET_PATCH = (405, None, b"", "core", 1, ("GET", "PATCH"))
+_405_DELETE_PUT = (405, None, b"", "core", 1, ("DELETE", "PUT"))
+_COPILOT_403 = (403, "application/json", _COPILOT, "core", 1, None)
 _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/automations/available-tools", _JSON_404_CORE),
@@ -9514,10 +9517,20 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/tasks/1", _JSON_404_CORE),
     ("GET", "/agents/tasks", _JSON_404_CORE),
     ("GET", "/agents/tasks/1", _JSON_404_CORE),
+    ("GET", "/agents/repos/psf/requests/automation-tags", _EMPTY_404),
+    ("GET", "/agents/repos/psf/requests/automation-tags/1", _EMPTY_404),
+    ("GET", "/agents/repos/psf/requests/automation-tags/abc", _EMPTY_404),
+    ("GET", "/agents/repos/nosuch-owner-q7x/nosuch/automation-tags", _EMPTY_404),
+    ("GET", "/agents/repos/psf/requests/automations/1/tags/1", _405_DELETE_PUT),
+    ("GET", "/agents/repos/psf/requests/automations/abc/tags/xyz", _405_DELETE_PUT),
     ("GET", "/agents/repos/psf/requests/nosuch", _TEXT_404),
     ("GET", "/agents/tasks/1/nosuch", _TEXT_404),
     ("GET", "/AGENTS/repos/psf/requests/tasks", _TEXT_404),
     ("GET", "/agents/REPOS/psf/requests/tasks", _TEXT_404),
+    ("GET", "/agents/repos/psf/requests/automation-tags/", _TEXT_404),
+    ("GET", "/agents/repos/psf/requests/AUTOMATION-TAGS", _TEXT_404),
+    ("GET", "/agents/repos/psf/requests/automation-tags/1/nosuch", _TEXT_404),
+    ("GET", "/agents/repos/psf/requests/automations/1/tags", _TEXT_404),
     ("HEAD", "/agents/repos/psf/requests/automations", _HEAD_405_GET_POST),
     ("HEAD", "/agents/repos/psf/requests/automations/available-tools", _HEAD_405_GET_PATCH_DELETE),
     (
@@ -9535,10 +9548,23 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("HEAD", "/agents/repos/psf/requests/tasks/1", _HEAD_405_GET_PATCH),
     ("HEAD", "/agents/tasks", _HEAD_405_GET_POST),
     ("HEAD", "/agents/tasks/1", _HEAD_405_DELETE_GET_PATCH),
+    ("HEAD", "/agents/repos/psf/requests/automation-tags", _HEAD_405_GET_POST),
+    ("HEAD", "/agents/repos/psf/requests/automation-tags/1", _HEAD_405_DELETE_GET_PATCH),
+    ("HEAD", "/agents/repos/psf/requests/automation-tags/abc", _HEAD_405_DELETE_GET_PATCH),
+    ("HEAD", "/agents/repos/psf/requests/automations/1/tags/1", _405_DELETE_PUT),
+    ("HEAD", "/agents/repos/psf/requests/automations/abc/tags/xyz", _405_DELETE_PUT),
     ("HEAD", "/agents/repos/psf/requests/nosuch", _HEAD_TEXT_404),
     ("HEAD", "/agents/tasks/1/nosuch", _HEAD_TEXT_404),
     ("HEAD", "/AGENTS/repos/psf/requests/tasks", _HEAD_TEXT_404),
     ("HEAD", "/agents/REPOS/psf/requests/tasks", _HEAD_TEXT_404),
+    ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
+    ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
+    ("DELETE", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
+    ("PUT", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT_403),
+    ("DELETE", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT_403),
+    ("POST", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
+    ("PUT", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
+    ("PATCH", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT_403),
 ]
 
 

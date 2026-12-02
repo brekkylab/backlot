@@ -4293,6 +4293,17 @@ def test_slack_answers_each_published_method_no_route_serves(client):
         "admin.analytics.members.metadata",
         "admin.analytics.slackbot.skills",
         "admin.analytics.slackbot.tools",
+        "apps.user.connection.bulkUpdate",
+        "apps.user.connection.requestAuth",
+        "slackbot.skillSets.create",
+        "slackbot.skillSets.delete",
+        "slackbot.skillSets.info",
+        "slackbot.skillSets.items.add",
+        "slackbot.skillSets.items.remove",
+        "slackbot.skillSets.library.add",
+        "slackbot.skillSets.library.remove",
+        "slackbot.skillSets.list",
+        "slackbot.skillSets.update",
     } <= set(published.missing_operations("slack"))
     for name in sorted(published.missing_operations("slack")):
         answers = _PUBLISHED_ANSWERS.get(name, ("not_authed", "invalid_auth"))

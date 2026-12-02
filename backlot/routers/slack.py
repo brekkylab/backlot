@@ -88,7 +88,8 @@ class SlackSearch(_SlackOk):
 
 class SlackSearchAll(_SlackOk):
     """`search.all` answers `query` before `messages`, measured against slack.com/api on
-    2026-12-01. The answer lists declared fields first, in the order declared here.
+    2026-12-01. A response model serves the fields it declares first, in the order declared
+    (`ok` on :class:`_SlackOk`), then the rest in the order :func:`search_all` returns them.
     """
 
     query: str = ""

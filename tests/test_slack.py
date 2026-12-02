@@ -1605,9 +1605,9 @@ def test_slack_search_all_answers_its_three_blocks_and_search_files_only_its_own
     assert j["ok"] is True
     assert "messages" in j and "files" in j
     assert j["files"]["total"] == 0 and j["files"]["matches"] == []
-    # `posts` is a third member, and holds no paging: search.all answers these five keys and
-    # `"posts": {"total": 0, "matches": []}`, as the measurement on `search_all` records.
-    # In the order real lists them, measured on 2026-12-01.
+    # `posts` is a third member, and holds no paging: search.all answers these five keys in this
+    # order and `"posts": {"total": 0, "matches": []}`, as `SlackSearchAll` and the measurement on
+    # `search_all` record.
     assert list(j) == ["ok", "query", "messages", "files", "posts"]
     assert j["posts"] == {"total": 0, "matches": []}
     # search.files must not carry `messages`: a client reading it off a file search gets a

@@ -89,6 +89,16 @@ class SlackSearch(_SlackOk):
     messages: dict = {}
 
 
+class SlackSearchAll(_SlackOk):
+    """`search.all` answers `query` before `messages`, measured against slack.com/api on
+    2026-12-01. A response model serves the fields it declares first, in the order declared
+    (`ok` on :class:`_SlackOk`), then the rest in the order :func:`search_all` returns them.
+    """
+
+    query: str = ""
+    messages: dict = {}
+
+
 class SlackFileSearch(_SlackOk):
     """`search.files` answers a `files` block and nothing else.
 
@@ -2119,7 +2129,7 @@ async def search_files(request: Request):
 @router.api_route(
     "/search.all",
     methods=["GET", "POST"],
-    response_model=SlackSearch,
+    response_model=SlackSearchAll,
     openapi_extra={"parameters": _P_SEARCH},
 )
 async def search_all(request: Request):

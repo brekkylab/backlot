@@ -26585,6 +26585,13 @@ _GMAIL_SIZE_ROWS = [
     ('larger:1M"', ["plan"]),
     ("larger:1MB", ["plan"]),
     ("larger:\u0661M", []),
+    ("larger:1Mrollout", ["plan"]),
+    ("smaller:1Mfriday", ["lunch"]),
+    ("larger:1Mfriday", []),
+    ("-larger:1Mfriday", ["lunch"]),
+    ("-larger:1Mrollout", []),
+    ("larger:1.5M", []),
+    ("larger:1,000", []),
 ]
 
 

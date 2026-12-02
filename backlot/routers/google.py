@@ -1950,6 +1950,25 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                 if not stored.startswith("-"):
                     ops.setdefault(_GMAIL_NOTHING, []).append(value)
                 return " "
+            # A `larger:` or `smaller:` value with text after the size reads the size and
+            # searches the rest as a word. Measured against gmail.googleapis.com on 2026-12-02:
+            # `larger:1Mx` answered the ids of `larger:1M x`, `larger:1G` those of `larger:1 G`,
+            # `larger:1b` those of `larger:1 b`, `larger:1,000` those of `larger:1 000`,
+            # `smaller:1Mx` those of `smaller:1M x`, and `-larger:1Mx` those of `-larger:1M x`,
+            # where the `-` negates the operator and not the word. A `b` right after the unit
+            # belongs to the size (`larger:1MB` answered what `larger:1M` does), where a `b`
+            # right after the number is the word `b`. A value with no ASCII digit at the front
+            # still names no size (`larger:abc`, `larger:+1M`, `larger:` with U+0661), and a
+            # remainder that is quoted or reads as an operator was not measured, so only a plain
+            # remainder splits: a value the size pattern cannot start stays whole.
+            if key in ("larger", "smaller"):
+                plain = value.strip('"')
+                if plain[:1].isdigit() and plain[:1].isascii():
+                    read = _GMAIL_SIZE.match(plain)
+                    rest = plain[read.end() :] if read else ""
+                    if rest and re.fullmatch(r"[\w.,]+", rest):
+                        ops.setdefault(stored, []).append(plain[: read.end()])
+                        return f" {rest} "
             if key in _GMAIL_PLUS_ENDS and not value.startswith('"'):
                 value = value.lstrip("+")
                 if re.search(r"[^@]@", value):

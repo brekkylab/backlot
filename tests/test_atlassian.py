@@ -2771,9 +2771,10 @@ _SPACE_KEYS = {
     "po_lower": synth.confluence_space_key("people-ops").lower(),
 }
 
-# What `space?spaceKey=` and `space?type=` list, as `_space_keys` and `confluence_spaces` record
-# real reading them: the query, whose token asks, the spaces listed, and whether the page answers a
-# `next`. ava reaches `handbook` alone, and both spaces are served as `global`.
+# What `space?spaceKey=`, `space?type=` and `space?status=` list, as `_space_keys` and
+# `confluence_spaces` record real reading them: the query, whose token asks, the spaces listed, or
+# the 400 and the status its refusal names, and whether the page answers a `next`. ava reaches
+# `handbook` alone, and both spaces are served as `global` and `current`.
 # fmt: off
 _SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "admin", ["people-ops"], False),
@@ -2803,12 +2804,22 @@ _SPACE_FILTER_ROWS = [
     ([("type", "bogus")], "admin", [], False),
     ([("type", "global"), ("type", "global")], "admin", [], False),
     ([("type", ""), ("type", "global")], "admin", [], False),
+    ([("status", "current")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "CURRENT")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "archived")], "admin", [], False),
+    ([("status", "bogus")], "admin", (400, "bogus"), False),
+    ([("status", " current")], "admin", (400, " current"), False),
+    ([("status", "current"), ("status", "current")], "admin", (400, "current,current"), False),
+    ([("status", ""), ("status", "archived")], "admin", (400, ",archived"), False),
+    ([("status", "current"), ("limit", "1")], "admin", ["handbook"], True),
+    ([("status", "current"), ("limit", "1")], "ava", ["handbook"], False),
 ]
 # fmt: on
 
 
 @pytest.mark.parametrize("params, caller, names, has_next", _SPACE_FILTER_ROWS)
-def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
+def test_confluence_space_listing_lists_the_spaces_space_key_type_and_status_name(
     client, admin_h, tokens, params, caller, names, has_next
 ):
     """Over the bundled corpus, for an admin and for ava, the scoped token the narrowing must not
@@ -2819,6 +2830,20 @@ def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
     )
     sent = [(name, value.format(**_SPACE_KEYS)) for name, value in params]
     r = client.get("/atlassian/wiki/rest/api/space", params=sent, headers=headers)
+    if isinstance(names, tuple):
+        status, named = names
+        assert (r.status_code, r.json()) == (
+            status,
+            {
+                "statusCode": status,
+                "data": {"authorized": True, "valid": True, "errors": [], "successful": True},
+                "message": (
+                    "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
+                    f"Could not fetch spaces with unrecognized status {named}"
+                ),
+            },
+        )
+        return
     assert r.status_code == 200, r.text
     body = r.json()
     assert [s["name"] for s in body["results"]] == names
@@ -2827,10 +2852,17 @@ def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
 
 
 def test_confluence_space_listing_declares_the_parameters_it_reads(client):
-    """The served spec names `spaceKey` and `type` beside the page pair and `expand`, so a
-    generated client can find the narrowings."""
+    """The served spec names `spaceKey`, `type` and `status` beside the page pair and `expand`, so
+    a generated client can find the narrowings."""
     op = client.app.openapi()["paths"]["/atlassian/wiki/rest/api/space"]["get"]
-    assert {p["name"] for p in op["parameters"]} == {"expand", "spaceKey", "type", "limit", "start"}
+    assert {p["name"] for p in op["parameters"]} == {
+        "expand",
+        "spaceKey",
+        "type",
+        "status",
+        "limit",
+        "start",
+    }
 
 
 def test_confluence_single_space_get(client, admin_h):

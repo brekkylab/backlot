@@ -219,6 +219,7 @@ _P_SPACE = {
         qp("expand"),
         qp("spaceKey"),
         qp("type"),
+        qp("status"),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -3048,6 +3049,16 @@ async def confluence_spaces(request: Request):
     nothing for a repeated `type`, `type=global&type=global` and `type=&type=global` among them.
     Every space Backlot serves is `global` (:func:`_space`), so `global` in any case keeps the
     listing, and any other value or a repeated `type` empties it.
+
+    `status` narrows the listing to the spaces of that status. Measured on the same site on
+    2026-11-28: `status=current` listed its three spaces, `status=archived` was a 200 with no
+    results, and `status=bogus` was a 400 whose `message` named the value
+    (:func:`errors_atlassian.unrecognized_space_status`). Every space Backlot serves is `current`
+    (:func:`_space`), so `current` keeps the listing and `archived` empties it. Only those three
+    values were measured for `status`. The rest is read the way the site read `type` above: in any
+    case, with nothing trimmed, an empty `status` as no narrowing, and a repeated `status` as the
+    comma-join of its values, which names no status and so is refused naming that join. Where the
+    refusal falls beside the `limit` and `start` ones was not measured; it comes after them.
     """
     conn = auth.conn(request)
     ids = auth.visible_ids(request, _confluence_caller(request))
@@ -3060,6 +3071,11 @@ async def confluence_spaces(request: Request):
     if keys is not None:
         named = {_space_container_for_key(conn, key) for key in keys}
         reachable = [r for r in reachable if r["name"] in named]
+    status = ",".join(request.query_params.getlist("status"))
+    if status and status.lower() not in ("current", "archived"):
+        raise errors_atlassian.unrecognized_space_status(status)
+    if status.lower() == "archived":
+        reachable = []
     space_type = ",".join(request.query_params.getlist("type"))
     if space_type and space_type.lower() != "global":
         reachable = []

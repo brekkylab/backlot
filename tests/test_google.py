@@ -15482,11 +15482,12 @@ def test_gmail_an_empty_or_lone_quoted_operator(tmp_path):
 
 #: A `has:`, `newer_than:` or `older_than:` with a value Gmail does not know, an age in hours, a
 #: `has:` value in another case or in quotes, a value of the three in brackets, a `q` of separators
-#: alone, a `subject:` value with punctuation at an end or of punctuation alone, and an empty `in:`
-#: with punctuation alone after it. The corpus holds `the` in two messages, an attachment on one,
-#: three older than 30 days and one within them, so the controls tell the new rows from the old
-#: ones: the one within 30 days is what `newer_than:30d` answers, and what an age in non-ASCII
-#: digits does not.
+#: alone, a `subject:` value with punctuation at an end or of punctuation alone, a `subject:` value
+#: that starts or stops inside a subject word, and an empty `in:` with punctuation alone after it.
+#: The corpus holds `the` in two messages, an attachment on one, a subject with a digit next to a
+#: letter, an `&` and an `_` inside words and a `.` between digits, three older than 30 days and one
+#: within them, so the controls tell the new rows from the old ones: the one within 30 days is what
+#: `newer_than:30d` answers, and what an age in non-ASCII digits does not.
 _GMAIL_UNKNOWN_VALUE_ROWS = [
     ("has:x", []),
     ("has:zzzq", []),
@@ -15530,6 +15531,28 @@ _GMAIL_UNKNOWN_VALUE_ROWS = [
     ("the .", ["plan", "after"]),
     ("the ?", ["plan", "after"]),
     ("subject:plan", ["plan"]),
+    ("subject:rollout", ["plan"]),
+    ("subject:roll", []),
+    ("subject:rollouts", []),
+    ("subject:lun", []),
+    ("subject:soon", ["recent"]),
+    ("-subject:roll", ["plan", "lunch", "after", "recent"]),
+    ("-subject:lun", ["plan", "lunch", "after", "recent"]),
+    ("subject:lan", []),
+    ("-subject:lan", ["plan", "lunch", "after", "recent"]),
+    ("subject:3pm", ["after"]),
+    ("subject:pm", []),
+    ("subject:r&d", ["after"]),
+    ("subject:r", []),
+    ("subject:r&", []),
+    ("subject:&d", []),
+    ("subject:sync_up", ["after"]),
+    ("subject:sync", []),
+    ("subject:up", []),
+    ("-subject:sync", ["plan", "lunch", "after", "recent"]),
+    ("subject:2.5", ["after"]),
+    ("subject:2", []),
+    ("subject:5", []),
     ("subject:.plan", ["plan"]),
     ("subject:plan.", ["plan"]),
     ("subject:plan,", ["plan"]),
@@ -15567,7 +15590,8 @@ _GMAIL_UNKNOWN_VALUE_ROWS = [
 def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
     """Each row is how the comments at `_GMAIL_SEPARATOR_ONLY`, `_GMAIL_REL_UNIT` and
     `_GMAIL_HAS_VALUES`, those in `_gmail_group_items`, `_parse_gmail_q` and `_gmail_op_match`, and
-    the docstring of `_gmail_subject_value` read its query, over both listings."""
+    the docstrings of `_gmail_subject_value` and `_gmail_subject_has` read its query, over both
+    listings."""
     records = [
         {
             "source_type": "gmail",
@@ -15588,7 +15612,7 @@ def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
                 [{"filename": "deck.pdf", "mime": "application/pdf", "content": "deck"}],
             ),
             ("lunch", "Lunch", "Friday?", None),
-            ("after", "Later", "see after the meeting", None),
+            ("after", "R&D sync_up at 3pm, 2.5 hours", "see after the meeting", None),
         ]
     ]
     # The message within 30 days, dated from now so the row never goes stale.

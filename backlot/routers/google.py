@@ -1149,7 +1149,7 @@ _GMAIL_NEGATABLE = {"subject", "label", "in"}
 _GMAIL_NOT = re.compile(
     r"(?:^|(?<=[^\S\xa0]))((?:(?:-*)NOT[^\S\xa0]+(?:-+[^\S\xa0]+)*)+)(-*)"
     r"(?=(?i:from|to|cc|bcc|subject|label|in|has|filename|rfc822msgid|after|before|newer|older"
-    r"|newer_than|older_than):)"
+    r"|newer_than|older_than|larger|smaller|size):)"
 )
 _GMAIL_NOT_DASH = re.compile(r"-(?=NOT)")
 # A `NOT` in a run of them, with any `-` touching it.
@@ -1818,8 +1818,8 @@ _GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.I
 
 def _parse_gmail_q(q: str) -> tuple[str, dict]:
     """Split a Gmail search `q` into (free_text, operators). Honors from:/to:/cc:/bcc:/subject:/
-    after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename:/rfc822msgid: —
-    the rest is free text matched full-text."""
+    after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename:/rfc822msgid:/
+    larger:/smaller:/size: — the rest is free text matched full-text."""
     q = _gmail_brace_leads(q)
     q, any_groups, not_any_groups = _gmail_braces(q)
     q = _GMAIL_QUOTED_OPERATOR.sub(r"\1\2", q)
@@ -1942,6 +1942,14 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                     stored = f"-{key}"
                 else:
                     return m.group(0)
+            # A quoted `larger:` or `smaller:` value names no size. Measured on 2026-12-02:
+            # `larger:"1M"`, `larger:"1M`, `larger:"5"`, `smaller:"1M"` and `size:"1M"` answered
+            # no message, and `-larger:"1M"`, `-larger:"1M`, `-smaller:"1M"` and
+            # `NOT larger:"1M"` every message, where `larger:1M"` answered what `larger:1M` does.
+            if key in ("larger", "smaller") and value.startswith('"'):
+                if not stored.startswith("-"):
+                    ops.setdefault(_GMAIL_NOTHING, []).append(value)
+                return " "
             if key in _GMAIL_PLUS_ENDS and not value.startswith('"'):
                 value = value.lstrip("+")
                 if re.search(r"[^@]@", value):
@@ -2408,14 +2416,22 @@ def _gmail_op_match(row, ops: dict) -> bool:
     return True
 
 
-# `larger:`, `smaller:` and `size:` compare a message's `sizeEstimate` in bytes. Measured against
-# gmail.googleapis.com on 2026-11-28 on a mailbox of 876 messages: `larger:1M`, `larger:1m` and
-# `size:1M` answered the same 64 messages, `smaller:1000000` the other 812, and `larger:abc` none.
-# A `k` or `m` after the number scales it by 1000 or 1000000; that `smaller:1000000` answered
-# exactly the messages `larger:1M` left out fits a decimal `M`, which the measurement does not
-# tell from 2**20.
-_GMAIL_SIZE = re.compile(r"(\d+)([km]?)", re.IGNORECASE)
-_GMAIL_SIZE_SCALE = {"": 1, "k": 1_000, "m": 1_000_000}
+# `larger:`, `smaller:` and `size:` compare a message's `sizeEstimate` rounded to the nearest
+# 1024 bytes: `larger:N` keeps a message whose rounded size is above N - 512, and `smaller:N` one
+# whose rounded size is below N + 512, so a rounded size within 512 bytes of N passes both. A `k`
+# or `m` after N, in either case and with a `b` after it or not, scales it by 1024 or 1024**2, and
+# a `-` before N makes it negative. Measured against gmail.googleapis.com on 2026-12-02 on a
+# Workspace mailbox: each of 82 searches with such values, alone, negated or two together,
+# answered the messages this rule keeps. Among them, the messages whose rounded size is 10240
+# were answered by both `larger:10000` and `smaller:10k`; `larger:2M` and `larger:2048k` answered
+# the same messages, fewer than `larger:2000000`; `larger:-1M` answered every message and
+# `smaller:-5` none; and `larger:1MB` answered what `larger:1M` does. `-larger:1M` and
+# `NOT larger:1M` answered the messages `larger:1M` does not, and `-smaller:1M` those
+# `smaller:1M` does not. `larger:abc`, `larger:1.5M`, `larger:+1M` and `larger:١M` (U+0661 for
+# the digit) answered none, and `-larger:abc` every message. A size halfway between two multiples
+# of 1024 is rounded up here; no message measured was one.
+_GMAIL_SIZE = re.compile(r"(-?[0-9]+)(?:([km])b?)?", re.IGNORECASE)
+_GMAIL_SIZE_SCALE = {"": 1, "k": 1024, "m": 1024**2}
 
 
 def _gmail_size(value: str) -> int | None:
@@ -2423,13 +2439,15 @@ def _gmail_size(value: str) -> int | None:
     read = _GMAIL_SIZE.fullmatch(value.strip('"'))
     if read is None:
         return None
-    return int(read.group(1)) * _GMAIL_SIZE_SCALE[read.group(2).lower()]
+    return int(read.group(1)) * _GMAIL_SIZE_SCALE[(read.group(2) or "").lower()]
 
 
 def _gmail_size_match(row, sizes: dict, caller_email: str | None) -> bool:
-    """Whether a message's `sizeEstimate`, as `messages.get` serves it to the caller, passes every
-    `larger:` and `smaller:` in *sizes*. A value with no number matches no message."""
+    """Whether a message's size, as `messages.get` serves it to the caller, passes every bound in
+    *sizes* by the rule at `_GMAIL_SIZE`. A value `_gmail_size` reads no number from passes no
+    message, and its negation every message."""
     size = _gmail_message(row, "minimal", caller_email)["sizeEstimate"]
+    rounded = (size + 512) // 1024 * 1024
     for key, values in sizes.items():
         for value in values:
             bound = _gmail_size(value)
@@ -2437,7 +2455,10 @@ def _gmail_size_match(row, sizes: dict, caller_email: str | None) -> bool:
                 if not key.startswith("-"):
                     return False
                 continue
-            hit = size > bound if key.endswith("larger") else size < bound
+            if key.endswith("larger"):
+                hit = rounded > bound - 512
+            else:
+                hit = rounded < bound + 512
             if hit == key.startswith("-"):
                 return False
     return True

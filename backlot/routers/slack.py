@@ -1959,12 +1959,8 @@ def _search_block(
     total: int, count: int, sent: int, matches_on: Callable[[int, int], list]
 ) -> dict:
     """A `messages` or `files` block of ``total`` hits, ``count`` sent to a page, on the page `page`
-    sent as ``sent`` serves: ``matches_on(offset, count)`` returns that page's matches. A `count`
-    past 100 is served as 20 with `max_count_limit` in both `paging` and `pagination`, and a
-    negative one as 1 (slack.com/api, 2026-11-28, on search.messages, search.all and search.files
-    over one query of 10 message hits and 12 file hits: `count=-1` served one match, `paging.count`
-    1 and `pages` equal to the total, and `101` and `1000` served every hit with `paging.count` 20).
-    Measured against
+    sent as ``sent`` serves: ``matches_on(offset, count)`` returns that page's matches for the
+    ``count`` the last paragraph serves, which is not always the one sent. Measured against
     slack.com/api on 2026-11-28 on search.messages, search.files and search.all, at `count` 0, 1,
     20 and 100: `count=0` answers no pages, 0 and -1 serve page 1, a page above 100 serves page 1
     with `max_page_limit` however many pages there are, a page past the last of one or more pages
@@ -1972,7 +1968,14 @@ def _search_block(
     no warning. Each warning is in both `paging` and `pagination`, whose `first` and `last` count
     from the page's first slot, so past the last page `first` is one above `last`. Each block of
     search.all reads `page` against its own pages: over 37 message hits and 20 file hits,
-    `count=1&page=21` served page 21 of the messages and `max_total_pages` on the files."""
+    `count=1&page=21` served page 21 of the messages and `max_total_pages` on the files.
+
+    A `count` past 100 is served as 20, with `max_count_limit` ahead of the page's own warning, and
+    a negative one as 1, on the same three methods (2026-12-02, one query of 63 message hits and 75
+    file hits): `101`, `1000` and `9223372036854775807` served 20 to a page, `count=101&page=5`
+    added `max_total_pages` after `max_count_limit`, `count=101&page=101` served page 1 with
+    `max_page_limit` after it, and `-1`, `-2`, `-100` and `-9223372036854775808` served one match to
+    a page."""
     warnings = []
     if count > 100:
         count, warnings = 20, ["max_count_limit"]

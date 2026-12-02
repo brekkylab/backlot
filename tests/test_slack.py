@@ -1649,6 +1649,7 @@ _SEARCH_PAGE_ROWS = [
     ("search.messages", {**_TWO, "page": "-1"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
     ("search.messages", {**_TWO, "count": "0"}, {"messages": _paged(0, 2, 0, 1, 0, 1, 0)}),
     ("search.messages", {**_TWO, "count": "-1"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "count": "-2"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
     ("search.messages", {**_TWO, "count": "100"}, {"messages": _paged(2, 2, 100, 1, 1, 1, 2)}),
     (
         "search.messages",
@@ -1659,6 +1660,16 @@ _SEARCH_PAGE_ROWS = [
         "search.messages",
         {**_TWO, "count": "1000"},
         {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "101", "page": "2"},
+        {"messages": _paged(0, 2, 20, 2, 1, 21, 20, _COUNT, _PAST)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "101", "page": "101"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT, _LIMIT)},
     ),
     ("search.files", {**_NONE, "count": "-1"}, {"files": _paged(0, 0, 1, 1, 0, 1, 0)}),
     ("search.files", {**_NONE, "count": "101"}, {"files": _paged(0, 0, 20, 1, 0, 1, 0, _COUNT)}),

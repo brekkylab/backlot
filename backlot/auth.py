@@ -860,7 +860,7 @@ def resolve_sigv4(
     either (``_resolve_v2_header``, ``_resolve_v2_query``).
 
     ``date_first`` reads a header's date and the skew (``_header_date_refusal``) ahead of its space
-    and its scheme, and lets V2's body follow a second space (``routers.s3._get_part``).
+    and its scheme, and lets V2's body follow a second space.
 
     Returns ``(caller, None)`` on a valid signature, ``(ANONYMOUS, None)`` for a request carrying
     no credential at all, and ``(None, refusal)`` otherwise. Real S3 reads an unsigned request as

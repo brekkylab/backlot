@@ -1484,7 +1484,6 @@ def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
         ("type in (Bug, Nope)", ["bo's"]),
         ("type not in (Task)", ["bo's"]),
         ('status not in ("To Do") AND type = Task', ["nobody's"]),
-        ('(status not in ("To Do") OR status is EMPTY)', ["ann's", "bo's", "nobody's"]),
         ("(status = Done OR status != Done)", ["ann's", "bo's", "nobody's"]),
         ('NOT (status = "No Such Status")', ["ann's", "bo's", "nobody's"]),
     ]

@@ -399,19 +399,22 @@ class _Comparator:
                     parts.append(f"({self.col} IS NULL OR {self.col} NOT IN ({marks}))")
                 params += vals
             elif op == "contains":
-                parts.append(f"{self.col} LIKE ? ESCAPE '\\'")
-                params.append(f"%{_like(v)}%")
+                # api.linear.app/graphql, 2026-11-28: title and state.name match `contains`,
+                # `startsWith` and `endsWith` in the case written; `containsIgnoreCase`
+                # still folds it. Literal string operations avoid SQLite LIKE's ASCII folding.
+                parts.append(f"instr({self.col}, ?) > 0")
+                params.append(v)
             elif op == "containsIgnoreCase":
                 # SQLite LIKE is already ASCII case-insensitive; lower() on both sides keeps it
                 # correct for non-ASCII too, at the cost of the index (a contains scan anyway).
                 parts.append(f"lower({self.col}) LIKE lower(?) ESCAPE '\\'")
                 params.append(f"%{_like(v)}%")
             elif op == "startsWith":
-                parts.append(f"{self.col} LIKE ? ESCAPE '\\'")
-                params.append(f"{_like(v)}%")
+                parts.append(f"substr({self.col}, 1, length(?)) = ?")
+                params.extend((v, v))
             elif op == "endsWith":
-                parts.append(f"{self.col} LIKE ? ESCAPE '\\'")
-                params.append(f"%{_like(v)}")
+                parts.append(f"substr({self.col}, length({self.col}) - length(?) + 1) = ?")
+                params.extend((v, v))
             elif op == "eqIgnoreCase":
                 parts.append(f"lower({self.col}) = lower(?)")
                 params.append(v)

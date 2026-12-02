@@ -3753,14 +3753,40 @@ def test_issue_filter_by_id_resolves_both_key_spaces_and_a_bogus_id_matches_noth
 
 
 def test_string_comparators_are_distinct_from_one_another(fclient):
-    assert ids(fclient, '{title: {eq: "Charlie"}}') == ["DES-1"]
-    assert ids(fclient, '{title: {contains: "gateway"}}') == ["ENG-1"]
-    assert ids(fclient, '{title: {startsWith: "Alpha"}}') == ["ENG-1"]
-    assert ids(fclient, '{title: {endsWith: "gateway"}}') == ["ENG-1"]
-    # startsWith must NOT behave like contains
-    assert ids(fclient, '{title: {startsWith: "gateway"}}') == []
-    assert ids(fclient, '{title: {containsIgnoreCase: "ALPHA"}}') == ["ENG-1"]
-    assert ids(fclient, '{title: {eqIgnoreCase: "charlie"}}') == ["DES-1"]
+    """The title and state-name comparators match the case as written; the IgnoreCase ones
+    still fold it (see `_Comparator.render` in `backlot.graphql.linear_filters`). Empty needles
+    keep their literal meaning.
+    """
+    cases = {
+        '{title: {eq: "Charlie"}}': ["DES-1"],
+        '{title: {contains: "gateway"}}': ["ENG-1"],
+        '{title: {startsWith: "Alpha"}}': ["ENG-1"],
+        '{title: {endsWith: "gateway"}}': ["ENG-1"],
+        '{title: {startsWith: "gateway"}}': [],
+        '{title: {containsIgnoreCase: "ALPHA"}}': ["ENG-1"],
+        '{title: {eqIgnoreCase: "charlie"}}': ["DES-1"],
+        '{title: {contains: "GATEWAY"}}': [],
+        '{title: {startsWith: "ALPHA"}}': [],
+        '{title: {startsWith: "alpha"}}': [],
+        '{title: {endsWith: "GATEWAY"}}': [],
+        '{state: {name: {contains: "In Progress"}}}': ["ENG-1"],
+        '{state: {name: {contains: "in progress"}}}': [],
+        '{state: {name: {contains: "IN PROGRESS"}}}': [],
+        '{state: {name: {startsWith: "In"}}}': ["ENG-1"],
+        '{state: {name: {startsWith: "in"}}}': [],
+        '{state: {name: {endsWith: "ress"}}}': ["ENG-1"],
+        '{state: {name: {endsWith: "RESS"}}}': [],
+        '{state: {name: {containsIgnoreCase: "IN PROGRESS"}}}': ["ENG-1"],
+        '{state: {name: {eqIgnoreCase: "in progress"}}}': ["ENG-1"],
+        '{title: {contains: ""}}': ALL,
+        '{title: {startsWith: ""}}': ALL,
+        '{title: {endsWith: ""}}': ALL,
+        '{state: {name: {contains: ""}}}': ALL,
+        '{state: {name: {startsWith: ""}}}': ALL,
+        '{state: {name: {endsWith: ""}}}': ALL,
+    }
+    answered = {spec: ids(fclient, spec) for spec in cases}
+    assert answered == cases
 
 
 def test_like_wildcards_in_the_needle_stay_literal(fclient):

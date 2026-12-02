@@ -26484,6 +26484,66 @@ def test_gmail_filename_search_matches_the_words_of_an_attachment_name(tmp_path)
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+#: A message whose attachment of 1.5 MB is served base64-encoded, at a `sizeEstimate` that rounds
+#: to 1954 KiB, and one of a few hundred bytes.
+_GMAIL_SIZE_RECORDS = [
+    {
+        "doc_id": "plan",
+        "title": "Rollout plan",
+        "attachments": [
+            {"filename": "rollout.pdf", "mime": "application/pdf", "content": "x" * 1_500_000}
+        ],
+    },
+    {"doc_id": "lunch", "title": "Lunch on Friday"},
+]
+_GMAIL_SIZE_ROWS = [
+    ("larger:1M", ["plan"]),
+    ("larger:1m", ["plan"]),
+    ("size:1M", ["plan"]),
+    ("smaller:1000000", ["lunch"]),
+    ("larger:abc", []),
+    ("-larger:abc", ["plan", "lunch"]),
+    ("larger:1k", ["plan"]),
+    ("smaller:1K", ["lunch"]),
+    ("larger:100 smaller:1M", ["lunch"]),
+    ("-larger:1M", ["lunch"]),
+    ("-smaller:1M", ["plan"]),
+    ("larger:2M", []),
+    ("smaller:2M", ["plan", "lunch"]),
+    ("larger:1954k", ["plan"]),
+    ("smaller:1954k", ["plan", "lunch"]),
+    ("larger:-1M", ["plan", "lunch"]),
+    ("-larger:-5", []),
+    ("NOT larger:1M", ["lunch"]),
+    ('larger:"1M"', []),
+    ('-larger:"1M"', ["plan", "lunch"]),
+    ('larger:1M"', ["plan"]),
+    ("larger:1MB", ["plan"]),
+    ("larger:\u0661M", []),
+]
+
+
+def test_gmail_size_search_compares_the_size_estimate(tmp_path):
+    """Each row is how the comment on `_GMAIL_SIZE`, and the one in `_parse_gmail_q` on a quoted
+    value, read its query, over both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_SIZE_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_SIZE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 _GMAIL_RFC822MSGID_RECORDS = [
     {"doc_id": "plan", "title": "Rollout plan", "message_id": "<plan-2026-02-01@acme.com>"},
     {"doc_id": "lunch", "title": "Lunch on Friday", "message_id": "<lunch-2026-02-02@acme.com>"},

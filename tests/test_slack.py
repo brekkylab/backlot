@@ -1480,25 +1480,36 @@ _OUT_OF_RANGE_LIMITS = [
     *(
         (m, v, _EVERY)
         for m in ("conversations.list", "conversations.members")
-        for v in ("-1", "-1.5", "-5", "-9223372036854775809", "-1e19", "1e19", "9.3e18")
+        for v in ("-1", "-1.5", "-5", "-9223372036854775809", "-1e19", "1e19", "9.3e18", "1.84e19")
         + _NEGATIVE_PAST_A_FLOAT
     ),
     *(
         ("conversations.history", v, 1)
-        for v in ("-1", "-1.5", "-2", "-9223372036854775808", "-1e19", "1e19", "9.3e18")
+        for v in ("-1", "-1.5", "-2", "-9223372036854775808", "-1e19", "1e19", "9.3e18", "1.84e19")
         + _NEGATIVE_PAST_A_FLOAT
     ),
     *(("users.list", v, 0) for v in ("-1", "-1.5")),
     *(
         ("users.list", v, _FATAL)
         for v in ("-2", "-5", "-9223372036854775808", "-9223372036854775809", "-1e19")
-        + ("9223372036854775808", "9.3e18", "1e19")
+        + ("9223372036854775808", "9.3e18", "1e19", "1.84e19")
         + _NEGATIVE_PAST_A_FLOAT
     ),
     *(
         (m, v, _EVERY)
         for m in ("users.list", "conversations.history")
         for v in ("9223372036854775807", "9.2e18", "1e300")
+    ),
+    # 2**64 is about 1.8447e19: a `limit` at or past it is no `limit`, on every method
+    *(
+        (m, v, _EVERY)
+        for m in (
+            "conversations.list",
+            "conversations.members",
+            "users.list",
+            "conversations.history",
+        )
+        for v in ("1.85e19", "2e19", "3e19", "1e20", "18446744073709551616")
     ),
     *((m, "1", 1) for m in ("conversations.list", "conversations.members", "users.list")),
 ]

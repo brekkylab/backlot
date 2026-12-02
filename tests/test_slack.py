@@ -4601,8 +4601,8 @@ _LESS = ["[ERROR] must be less than 1000 [json-pointer:/limit]"]
 # Each row is what `conversations.replies` is sent beside `channel` and the parent's `ts`, a
 # value of None not being sent; the messages it serves by place in the thread, the parent 0, or
 # the error and its lines; and the place its next cursor names. An int `ts`, bound or cursor is the
-# place of a message, a (place, tail) `ts` is that message's ts with tail after it, and a bytes
-# cursor is sent in base64.
+# place of a message, a (before, place, after) `ts` is that message's ts between the two, and a
+# bytes cursor is sent in base64.
 _REPLIES_ROWS = [
     ({}, [0, 1, 2, 3, 4, 5], None),
     ({"limit": 1}, [0, 5], 4),
@@ -4639,9 +4639,23 @@ _REPLIES_ROWS = [
     ({"limit": 2, "cursor": b"next_ts:" + b"9" * 5000}, [0, 4, 5], 3),
     ({"limit": 2, "oldest": 1, "cursor": b"next_ts:-" + b"9" * 5000}, [0, 2, 3], 4),
     ({"limit": 2, "oldest": 1, "cursor": f"next_ts:{2**63}".encode()}, [0], None),
-    # a trailing space or tab after the parent's ts is the thread
-    ({"ts": (0, " ")}, [0, 1, 2, 3, 4, 5], None),
-    ({"ts": (0, "\t")}, [0, 1, 2, 3, 4, 5], None),
+    # a ts with other characters around it, read as `_slack_ts` reads a bound
+    *(
+        ({"ts": (before, 0, after)}, [0, 1, 2, 3, 4, 5], None)
+        for before, after in (
+            ("", " "),
+            ("", "\t"),
+            ("", "\n"),
+            ("", "\xa0"),
+            ("", "x"),
+            ("", ".9"),
+            (" ", ""),
+            ("x", ""),
+            ("0", ""),
+        )
+    ),
+    ({"ts": ("", 2, "x")}, [2], None),
+    ({"ts": ("", 0, "0")}, ("thread_not_found", None), None),
     # a reply's ts is that reply
     ({"ts": 2, "limit": 1}, [2], None),
     ({"ts": 2, "cursor": 4}, [2], None),
@@ -4696,7 +4710,7 @@ def test_slack_replies_page_a_thread(wclient, slack_thread):
         if isinstance(v, bytes):
             return _b64(v)
         if isinstance(v, tuple):
-            return ts[v[0]] + v[1]
+            return v[0] + ts[v[1]] + v[2]
         if not isinstance(v, int) or k == "limit":
             return v
         return _next_ts_of(ts[v]) if k == "cursor" else ts[v]

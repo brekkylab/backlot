@@ -1689,9 +1689,13 @@ async def conversations_replies(request: Request):
     limit, err = _replies_limit(request)
     if err is not None:
         return err
-    # Real serves the thread for a ts with a trailing space or tab, as for the bare ts (measured
-    # 2026-11-28 with %20 and %09 after a root's ts); leading whitespace was not measured.
-    ts = (_param(request, "ts") or "").rstrip(" \t")
+    # Real reads `ts` as `_slack_ts` reads a bound. Measured against slack.com/api on 2026-11-28
+    # and 2026-12-02, over GET and, for a trailing space and `x`, a form body: the root's ts with a
+    # space, tab, LF, CR, NUL, NBSP, U+3000, `x` or `.9` after it, or a space, tab, NBSP, `x`, `+`
+    # or `0` before it, served the thread, a reply's with a space or `x` after it served that
+    # reply, and the root's with a seventh fraction digit, or its seconds alone, was
+    # `thread_not_found`.
+    ts = _slack_ts(_param(request, "ts"))
     name = _channel_name(conn, _param(request, "channel") or "")
     ids = auth.visible_ids(request, caller)
     # The channel is answered before the thread, and answered the same way its siblings answer it.

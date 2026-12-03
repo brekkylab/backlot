@@ -146,13 +146,24 @@ def json_media_type(path: str, status_code: int) -> str:
     A wrong method on the path is Starlette's 405 here, the gateway's 404 on real, and both are
     the gateway's shape, charset included.
 
+    The agents backend is the other one that is not the rest of the API's: measured on
+    api.github.com on 2026-12-02 with a token that resolves, the 403 `copilot_plan_required` it
+    gives a write under `/agents/repos` or `/agents/tasks` and its 404 `not found` on a
+    repository's automations were each `application/json` with no charset, as code search's own
+    answers are, where the 401 the gateway gives the same paths carries it (2026-10-30).
+    :func:`backlot.routers.github.the_agents_backend_answers_json` draws that line, by path and
+    status as this is asked; the router's own JSON 404 on an agent path Backlot does not measure
+    real's answer for keeps the charset.
+
     The parameter changes no byte of the body, JSON being UTF-8 by definition; what it changes is
     the header a client or a recorded fixture compares as a string. Imported lazily, as
     :func:`_routes` is, so the dependency between this package and the router stays one-way.
     """
-    from backlot.routers.github import CODE_SEARCH_PATH
+    from backlot.routers.github import CODE_SEARCH_PATH, the_agents_backend_answers_json
 
     if path == CODE_SEARCH_PATH and status_code in _CODE_SEARCH_BACKEND_STATUSES:
+        return "application/json"
+    if the_agents_backend_answers_json(path, status_code):
         return "application/json"
     return JSON_MEDIA_TYPE
 

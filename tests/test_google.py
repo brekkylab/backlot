@@ -26528,7 +26528,8 @@ def test_a_file_shared_with_no_one_but_its_owner_is_not_shared(wc, wh):
 
 #: Messages carrying the labels `is:` and `category:` test, one of them holding words some of the
 #: rows spell so that a value searched as text is told from a label test, and the rows read as Gmail
-#: answered them (the comments at `_gmail_label_test` and `_GMAIL_DROPPED_WHEN_EMPTY`).
+#: answered them (the comments at `_gmail_label_test`, `_GMAIL_DROPPED_WHEN_EMPTY`, `_GMAIL_SPACED`,
+#: `_GMAIL_EMPTY_BEFORE` and `_parse_gmail_q`).
 _GMAIL_LABEL_TEST_RECORDS = [
     {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD", "IMPORTANT"]},
     {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT", "CATEGORY_PERSONAL"]},
@@ -26541,6 +26542,9 @@ _GMAIL_LABEL_TEST_RECORDS = [
 ]
 _GMAIL_LABEL_TEST_ROWS = [
     ("is:unread", ["plan"]),
+    ("is: unread", ["plan"]),
+    ("is: unread rollout", ["plan"]),
+    ("is: unread probe", []),
     ("-is:unread", ["reply", "lunch"]),
     ("is:read", ["reply", "lunch"]),
     ("-is:read", ["plan"]),
@@ -26549,6 +26553,7 @@ _GMAIL_LABEL_TEST_ROWS = [
     ("is:important", ["plan"]),
     ("-is:important", ["reply", "lunch"]),
     ("category:promotions", ["lunch"]),
+    ("category: promotions", ["lunch"]),
     ("category:Promotions", ["lunch"]),
     ("-category:promotions", ["plan", "reply"]),
     ("category:primary", []),
@@ -26576,6 +26581,22 @@ _GMAIL_LABEL_TEST_ROWS = [
     ("is:", ["plan", "reply", "lunch"]),
     ("-is:", ["plan", "reply", "lunch"]),
     ("category:", ["plan", "reply", "lunch"]),
+    ("is: label:inbox", ["plan", "lunch"]),
+    ("is:\tlabel:inbox", ["plan", "lunch"]),
+    ("category: label:inbox", ["plan", "lunch"]),
+    ("is: in:sent", ["reply"]),
+    ("is: is:read", ["reply", "lunch"]),
+    ("is: category:promotions", ["lunch"]),
+    ("label: is:unread", ["plan"]),
+    ("is: -unread", ["reply", "lunch"]),
+    ("is: -read", ["plan"]),
+    ("category: -promotions", ["plan", "reply"]),
+    ("is: . unread", ["plan"]),
+    ("category: . promotions", ["lunch"]),
+    ("is:\tunread", ["plan"]),
+    ('is:"" unread', ["plan"]),
+    ("is: from:me", []),
+    ("is:-unread", []),
 ]
 
 

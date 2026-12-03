@@ -3764,7 +3764,8 @@ _SINCE_DESCRIPTION = (
 
 
 def _today() -> date:
-    """The day the request is made, in the zone a `since` with no zone is read in."""
+    """The day of the request in US Pacific time, the day a week date before a time is read on.
+    The week dates measured were sent while US Pacific time and UTC had the same date."""
     return datetime.now(ZoneInfo("America/Los_Angeles")).date()
 
 
@@ -3797,17 +3798,26 @@ def _since(
     before `Z`, and a space and `24` before `Z`, are the date alone (`2026-11-16T24Z` kept what
     `2026-11-16T00:00:00` keeps). Real refused `T24:30:00Z`, `T24:01Z` and `T24:00:01Z`.
 
-    Measured on 2026-12-02 (#1696), an hour alone after `T`, or after a space before `Z`, is
-    the date alone (`2026-11-16T02`, `T02Z`, `T0000Z`, ` 02Z`, `T24-12` and `T24-0100` each
-    kept what `2026-11-16T00:00:00` keeps), where `fromisoformat` reads `T02` as 02:00,
-    `T0000Z` as 00:00 UTC and the hour-24 forms as the next midnight from Python 3.14 on, and
-    refuses them below. An offset with minutes after an hour alone is that time of day, the
-    hour before it and its sign dropped, in US Pacific time: `T02+09:00` kept what
-    `2026-11-16T09:00:00` keeps, `T02-12:00` what `T12:00:00` keeps and `T24+05:30` what
-    `T05:30:00` keeps. A week date before a time is that time on the day of the request,
-    whichever day the week date names: sent on 2026-12-02, `2026-W47-5T00:04:23Z` kept an
-    issue updated at `2026-12-02T00:04:23Z`. So the cutoff depends on the request's day for
-    that one form, read as :func:`_today` unless a test holds it.
+    Measured on 2026-12-02 and 2026-12-03, an hour with no colon after it is the date alone after
+    `T`, alone or with minutes, seconds, `Z` or an offset with no colon (`2026-11-16T02`, `T02Z`,
+    `T0000Z`, `T0230`, `T0230Z`, `T023000Z`, `T1230`, `T2400`, `T240000Z`, `T02+0900`, `T02+09`,
+    `T02-0900`, `T24-12` and `T24-0100` each kept what `2026-11-16T00:00:00` keeps). After a space
+    it is that hour (`2026-11-16 02` kept what `T02:00:00` keeps and ` 12` what `T12:00:00` keeps),
+    and the date alone with minutes, `Z` or an offset with no colon after it (` 02Z`, ` 0230`,
+    ` 0230Z`, ` 1230`, ` 2400`, ` 02+0900`, ` 02+09` and ` 02-0900`). An offset with a colon after
+    an hour with no colon is that time of day in US Pacific time, the hour before it and the
+    offset's sign dropped: `T02+09:00` and ` 02+09:00` kept what `T09:00:00` keeps, `T02-12:00`
+    what `T12:00:00` keeps, `T24+05:30` what `T05:30:00` keeps and ` 02-09:00` what `T09:00:00`
+    keeps.
+
+    A week date with its day before `T` or a space and a time with a colon is that time on the day
+    of the request, whichever day the week date names: sent on 2026-12-02, `2026-W47-5T00:04:23Z`
+    and `2026-W01-1T00:04:23Z` kept an issue updated at `2026-12-02T00:04:23Z`, and
+    `2026-W40-2T00:54:10Z` no comment of 2026-09-29; sent on 2026-12-03, `2026-W47-5T03:00:00Z`,
+    `2026-W47-5 03:00:00Z`, and `W47-8`, `W47-0`, `W53-1`, `W54-1` and `W00-1` before the same
+    time, kept what `2026-12-03T03:00:00Z` keeps. Real refused `2026-W4`, `2026-W`,
+    `2026-W47T03:00:00Z`, `2026W475T03:00:00Z`, `2026-W4T03:00:00Z` and `2026-W47-5T03Z`. The
+    day of the request is :func:`_today`'s unless a caller gives one.
     """
     if value is None or (comments and not value):
         return None
@@ -3823,14 +3833,11 @@ def _since(
             pass  # The original text still receives the listing's malformed-value refusal.
     carry = timedelta(0)
     if re.match(r"[0-9]{4}-?W", value):
-        # Real refuses a week date alone, where `fromisoformat` reads it as its day, and reads a
-        # week date before a time as that time on the day of the request, whichever day the week
-        # date names (#1696): sent on 2026-12-02, `2026-W47-5T00:04:23Z` kept an issue updated at
-        # `2026-12-02T00:04:23Z` and `2026-W40-2T00:54:10Z` kept no comment of 2026-09-29.
-        week_date = re.match(r"[0-9]{4}-?W[0-9]{2}-?[0-9]?", value)
-        # Incomplete week dates (2026-W and 2026-W4) give a 422 on api.github.com's
-        # repository issue listing (measured 2026-12-03).
-        if week_date is None or week_date.end() == len(value):
+        # Real reads a week date with its day before a time with a colon on the day of the request
+        # and refused the other forms measured (the docstring), where `fromisoformat` reads a week
+        # date as its day.
+        week_date = re.match(r"[0-9]{4}-W[0-9]{2}-[0-9](?=[T ][0-9]{2}:)", value)
+        if week_date is None:
             value = "week date"
         else:
             value = (today or _today()).isoformat() + value[week_date.end() :]
@@ -3843,22 +3850,16 @@ def _since(
     if re.search(hour_24, value):
         value = re.sub(hour_24, "00", value, count=1)
         carry += timedelta(days=1)
-    # An hour alone after `T`, or after a space before `Z`, is the date alone, hour 24 included
-    # (`2026-11-16T02`, `T02Z`, `T0000Z`, ` 02Z`, `T24-12`, `T24-0100`), where `fromisoformat`
-    # reads `T02` as 02:00, `T0000Z` as 00:00 UTC and the hour-24 forms as the next midnight from
-    # Python 3.14 on, and refuses them below. An offset with minutes after an hour alone is that
-    # time of day, the hour before it and its sign dropped (`T02+09:00` is 09:00, `T02-12:00` is
-    # 12:00, `T24-01:00` is 01:00, in US Pacific time as a value with no zone is), where
-    # `fromisoformat` reads it as an offset (#1696). After hour 24 an offset with no colon is the
-    # date alone (`T24-12`, `T24-0100`). A full time (`T02:00`, `T02:00:00`) has a colon after the
-    # hour and is not touched.
-    hour_alone = re.fullmatch(r"(.*?)[T ]([0-9]{2})(.*)", value)
-    if hour_alone and not hour_alone[3].startswith(":"):
-        day, hour, rest = hour_alone[1], hour_alone[2], hour_alone[3]
-        offset = re.fullmatch(r"[+-]([0-9]{2}):?([0-9]{2})", rest)
-        if offset and not (hour == "24" and ":" not in rest):
+    # An hour with no colon after it, read as the docstring gives.
+    hour_alone = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2})([T ])[0-9]{2}(?!:)(.*)", value)
+    if hour_alone:
+        day, separator, rest = hour_alone.groups()
+        offset = re.fullmatch(r"[+-]([0-9]{2}):([0-9]{2})", rest)
+        if offset:
             value = f"{day}T{offset[1]}:{offset[2]}"
-        elif rest in {"", "Z"} or re.fullmatch(r"[0-9]{2}Z|[+-][0-9]{2}(?::?[0-9]{2})?", rest):
+        elif (rest or separator == "T") and re.fullmatch(
+            r"(?:[0-9]{2}){0,2}Z?|[+-][0-9]{2}(?:[0-9]{2})?", rest
+        ):
             value = day
     try:
         when = datetime.fromisoformat(value) + carry

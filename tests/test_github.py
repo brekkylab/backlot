@@ -688,6 +688,15 @@ _SINCE_FILTER = {
     "since=2026-11-19%2024": {"Private bug"},
     "since=2026-11-20T24": {"Private bug"},
     "since=2026-11-20T24Z": {"Private bug"},
+    # an hour with no colon after it, and a week date before a time
+    "since=2026-11-19T17": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19T1700": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19%2017": {"Fix", "Private bug"},
+    "since=2026-11-19%201700": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T02Z": {"Private bug"},
+    "since=2026-11-20T24-0100": {"Private bug"},
+    "since=2026-W47-5T00:00:00Z": set(),
+    "since=2026-W47-5%2000:00:00Z": set(),
     "since=2026-11-20T00:00:01Z": {"Fix", "Private bug"},
     "since=2026-11-20T01:00:00Z": {"Fix", "Private bug"},
     "since=2026-11-19T16:00:00&labels=bug": {"Fix", "Private bug"},
@@ -753,6 +762,10 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
         (url, "since=2026-W4"): on_issues,
         (url, "since=2026-W"): on_issues,
         (url, "since=2026W475"): on_issues,
+        (url, "since=2026-W47T03:00:00Z"): on_issues,
+        (url, "since=2026W475T03:00:00Z"): on_issues,
+        (url, "since=2026-W4T03:00:00Z"): on_issues,
+        (url, "since=2026-W47-5T03Z"): on_issues,
         (url, "since=2026-11-20T23:60:00Z"): on_issues,
         (url, "since=2026-11-20T24:30:00Z"): on_issues,
         (url, "since=2026-11-20T24:00:01Z"): on_issues,
@@ -781,21 +794,40 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
     assert answered == expected
 
 
-#: Each `since` form api.github.com reads differently from `datetime.fromisoformat` (#1696), with the
-#: plain value beside it that real kept the rows of (measured 2026-12-02), as the cutoff it becomes.
-#: Real is measured in US Pacific time; the third reading turns on the day of the request.
-_HOUR_ALONE_AND_WEEK_DATE = {
-    # An hour alone after `T`, or after a space before `Z`, is the date alone
+#: Each `since` form with an hour and no colon after it, beside the plain value real kept the rows
+#: of, as the cutoff it becomes (the readings are in :func:`backlot.routers.github._since`).
+_HOUR_ALONE = {
+    # after `T`
     "2026-11-16T02": "2026-11-16T00:00:00",
     "2026-11-16T02Z": "2026-11-16T00:00:00",
     "2026-11-16T0000Z": "2026-11-16T00:00:00",
-    "2026-11-16 02Z": "2026-11-16T00:00:00",
+    "2026-11-16T0230": "2026-11-16T00:00:00",
+    "2026-11-16T0230Z": "2026-11-16T00:00:00",
+    "2026-11-16T023000Z": "2026-11-16T00:00:00",
+    "2026-11-16T1230": "2026-11-16T00:00:00",
+    "2026-11-16T2400": "2026-11-16T00:00:00",
+    "2026-11-16T240000Z": "2026-11-16T00:00:00",
+    "2026-11-16T02+0900": "2026-11-16T00:00:00",
+    "2026-11-16T02+09": "2026-11-16T00:00:00",
+    "2026-11-16T02-0900": "2026-11-16T00:00:00",
     "2026-11-16T24-12": "2026-11-16T00:00:00",
     "2026-11-16T24-0100": "2026-11-16T00:00:00",
     "2026-11-16T24Z": "2026-11-16T00:00:00",
-    # An offset after an hour alone is that time of day, the hour before it and its sign dropped
+    # after a space
+    "2026-11-16 02": "2026-11-16T02:00:00",
+    "2026-11-16 12": "2026-11-16T12:00:00",
+    "2026-11-16 02Z": "2026-11-16T00:00:00",
+    "2026-11-16 0230": "2026-11-16T00:00:00",
+    "2026-11-16 0230Z": "2026-11-16T00:00:00",
+    "2026-11-16 1230": "2026-11-16T00:00:00",
+    "2026-11-16 2400": "2026-11-16T00:00:00",
+    "2026-11-16 02+0900": "2026-11-16T00:00:00",
+    "2026-11-16 02+09": "2026-11-16T00:00:00",
+    "2026-11-16 02-0900": "2026-11-16T00:00:00",
+    # before an offset with a colon
     "2026-11-16T02+09:00": "2026-11-16T09:00:00",
     "2026-11-16 02+09:00": "2026-11-16T09:00:00",
+    "2026-11-16 02-09:00": "2026-11-16T09:00:00",
     "2026-11-16T02-12:00": "2026-11-16T12:00:00",
     "2026-11-16T24-01:00": "2026-11-16T01:00:00",
     "2026-11-16T24+05:30": "2026-11-16T05:30:00",
@@ -803,48 +835,40 @@ _HOUR_ALONE_AND_WEEK_DATE = {
 
 
 def test_github_since_reads_an_hour_alone_and_an_offset_after_it_as_real_does():
-    """The first two readings of #1696, each form beside the plain value real kept the rows of, for
-    the issue listing (whole seconds) and for comments (the fraction kept)."""
-    for value, plain in _HOUR_ALONE_AND_WEEK_DATE.items():
+    """Each row on the issue listing, which compares whole seconds, and on comments, which compare
+    the fraction too."""
+    for value, plain in _HOUR_ALONE.items():
         assert _since(value) == _since(plain), value
         assert _since(value, comments=True) == _since(plain, comments=True), value
 
 
-#: A week date before a time is that time on the day of the request, whichever day the week date names.
+#: Week dates before a time, each with the day it was sent on, and the value real kept the rows of
+#: on that day.
 _WEEK_DATE_BEFORE_TIME = {
-    "2026-W47-5T00:04:23Z": "2026-12-02T00:04:23Z",
-    "2026-W01-1T00:04:23Z": "2026-12-02T00:04:23Z",
-    "2026-W40-2T00:54:10": "2026-12-02T00:54:10",
+    ("2026-W47-5T00:04:23Z", date(2026, 12, 2)): "2026-12-02T00:04:23Z",
+    ("2026-W01-1T00:04:23Z", date(2026, 12, 2)): "2026-12-02T00:04:23Z",
+    ("2026-W40-2T00:54:10", date(2026, 12, 2)): "2026-12-02T00:54:10",
+    ("2026-W47-5T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W47-5 03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W47-8T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W47-0T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W53-1T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W54-1T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W00-1T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
 }
 
 
 def test_github_since_reads_a_week_date_before_a_time_on_the_day_of_the_request():
-    """The third reading of #1696: the week date's own day (`2026-W47-5` is 2026-11-20) is not
-    read, the request's day is, so the clock is held to one day here."""
-    today = date(2026, 12, 2)
-    for value, on_today in _WEEK_DATE_BEFORE_TIME.items():
+    """The week date's own day (`2026-W47-5` is 2026-11-20) is not read, the request's day is, and
+    the same value is read on another day when the request is made on another day. A week date
+    alone is refused."""
+    for (value, today), on_today in _WEEK_DATE_BEFORE_TIME.items():
         assert _since(value, today=today) == _since(on_today), value
         assert _since(value, comments=True, today=today) == _since(on_today, comments=True), value
-    # A week date alone is still refused, and a week date before a time is read on another day
-    # when the request is made on another day.
-    with pytest.raises(HTTPException) as refused:
-        _since("2026-W47-5", today=today)
-    assert refused.value.status_code == 422
     assert _since("2026-W47-5T00:04:23Z", today=date(2026, 12, 3)) == _since("2026-12-03T00:04:23Z")
-
-
-def test_github_the_listings_serve_the_hour_alone_and_week_date_forms(gh_labelled):
-    """Through both routes: each form is a 200 serving what its plain value serves, where the
-    hour-24 forms were a 422 below Python 3.14 and the week date before a time was a 422."""
-    c, url, admin, _ = gh_labelled
-    issues_url = f"{url}?state=all&sort=updated&direction=asc"
-    # The corpus: an hour alone on the day of the last update is the date alone, and keeps that issue.
-    for form, plain in (
-        ("2026-11-20T02Z", "2026-11-20T00:00:00"),
-        ("2026-11-20T24-0100", "2026-11-20T00:00:00"),
-    ):
-        served = c.get(issues_url, params={"since": plain}, headers=admin).json()
-        assert c.get(issues_url, params={"since": form}, headers=admin).json() == served, form
+    with pytest.raises(HTTPException) as refused:
+        _since("2026-W47-5", today=date(2026, 12, 2))
+    assert refused.value.status_code == 422
 
 
 #: Walks of one-row pages, each query with the titles it serves and the filter parameters its page

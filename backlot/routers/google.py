@@ -6108,7 +6108,16 @@ def _drive_file(conn, row, shared: bool | None = None, me: str | None = None) ->
     if native is not None and not is_folder:
         f["exportLinks"] = _drive_export_links(row["id"], mime)
     if native is None:
-        f["md5Checksum"] = hashlib.md5(row["content"].encode()).hexdigest()
+        # Real Drive's `files.get` and `files.list` answered a PDF with `sha1Checksum` (40 hex
+        # characters), `sha256Checksum` (64), `headRevisionId` (51 characters starting `0B`) and
+        # `originalFilename` beside `md5Checksum`, and a Google Doc with none of them (2026-11-28).
+        content = row["content"].encode()
+        f["md5Checksum"] = hashlib.md5(content).hexdigest()
+        f["sha1Checksum"] = hashlib.sha1(content).hexdigest()
+        f["sha256Checksum"] = hashlib.sha256(content).hexdigest()
+        digest = hashlib.sha512(row["id"].encode() + b"\0" + content).digest()
+        f["headRevisionId"] = "0B" + base64.urlsafe_b64encode(digest).decode()[:49]
+        f["originalFilename"] = row["title"]
         f["webContentLink"] = f"https://drive.google.com/uc?id={row['id']}&export=download"
         if ext:
             f["fileExtension"] = ext

@@ -14,6 +14,7 @@ import csv
 import datetime
 import functools
 import gzip
+import hashlib
 import io
 import json
 import re
@@ -6889,14 +6890,14 @@ def test_drive_key_order_differs_between_listing_and_read(owned_and_lent):
         "shared lastModifyingUser owners webViewLink webContentLink size spaces id name "
         "starred trashed explicitlyTrashed createdTime modifiedTime modifiedByMeTime "
         "sharedWithMeTime quotaBytesUsed version ownedByMe fullFileExtension capabilities "
-        "modifiedByMe"
+        "modifiedByMe sha1Checksum sha256Checksum headRevisionId originalFilename"
     ).split()
     get_order = (
         "kind id name mimeType starred trashed explicitlyTrashed parents spaces version "
         "webContentLink webViewLink iconLink viewedByMe createdTime modifiedTime "
         "modifiedByMeTime modifiedByMe sharedWithMeTime owners lastModifyingUser shared "
         "ownedByMe capabilities fullFileExtension fileExtension md5Checksum size "
-        "quotaBytesUsed exportLinks"
+        "quotaBytesUsed exportLinks sha1Checksum sha256Checksum headRevisionId originalFilename"
     ).split()
     s = owned_and_lent
     tokens = yaml.safe_load(s.tokens_path.read_text(encoding="utf-8"))
@@ -11868,11 +11869,27 @@ def test_drive_size_is_populated_for_docs_editors_files(tmp_path):
     native = served("n1")
     assert (native["size"], native["quotaBytesUsed"]) == ("1024", "1024")  # 11 bytes of text
     # checksums and a download link stay binary-only, as they are on real Drive
-    assert "md5Checksum" not in native and "webContentLink" not in native
+    binary_only = (
+        "md5Checksum",
+        "sha1Checksum",
+        "sha256Checksum",
+        "headRevisionId",
+        "originalFilename",
+        "webContentLink",
+    )
+    assert not set(binary_only) & set(native)
     for doc_id, size in [("edge", "1024"), ("big", "1500"), ("wide", "1200")]:
         assert served(doc_id)["size"] == size, doc_id
     binary = served("b1")
-    assert binary["size"] == str(len("%PDF-1.7")) and binary["md5Checksum"]
+    assert binary["size"] == str(len("%PDF-1.7"))
+    assert set(binary_only) <= set(binary)
+    content = b"%PDF-1.7"
+    assert binary["md5Checksum"] == hashlib.md5(content).hexdigest()
+    assert binary["sha1Checksum"] == hashlib.sha1(content).hexdigest()
+    assert binary["sha256Checksum"] == hashlib.sha256(content).hexdigest()
+    head = binary["headRevisionId"]
+    assert len(head) == 51 and head.startswith("0B")
+    assert binary["originalFilename"] == "b1"
 
 
 # --- Gmail -----------------------------------------------------------------------

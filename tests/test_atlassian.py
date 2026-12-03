@@ -1673,8 +1673,8 @@ def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
 
 def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
-    what real was measured to keep is at `_date_from_jql`. `recent` was created ten days and
-    updated two hours before the test ran."""
+    what real was measured to keep is at `_date_from_jql` and `_jql_moment`. `recent` was created
+    ten days and updated two hours before the test ran."""
     now = int(time.time())
     corpus = [
         {
@@ -1704,18 +1704,36 @@ def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
         ('created = "2026-11-16 07:00"', ["november"]),
         ('created <= "2026/11/16 07:00"', ["november", "september"]),
         ('created > "2026/11/16"', ["november", "recent"]),
+        ('created >= "2026-1-5"', every),
+        ('created < "2026-1-5"', []),
+        ('created = "2026-11-16 7:00"', ["november"]),
+        ('created >= "2026-11-16 07:00:30"', ["november", "recent"]),
+        ('created >= "2026-11-16 24:00"', ["recent"]),
+        ('created >= "2026-02-30"', every),
+        ('created < "2026-02-30"', []),
         ('updated >= "2026-11-18"', ["november", "recent"]),
         ('updated >= "2999-01-01"', []),
         ('createdDate < "2026-11-01"', ["september"]),
         ('updatedDate < "2026-11-01"', ["september"]),
         ("created >= -2w", ["recent"]),
         ("created >= -11d", ["recent"]),
+        ("created >= -11D", ["recent"]),
+        ('created >= "-1w 4d"', ["recent"]),
+        ('created <= "-1w 4d"', ["november", "september"]),
         ('created >= "-1d"', []),
         ("created < -1d", every),
         ("updated >= -3h", ["recent"]),
         ("updated >= -60m", []),
+        ("updated >= -60M", []),
+        ('created >= "-1w4d"', []),
+        ("created >= -1y", []),
+        ("created < -1y", []),
         ("created >= nope", []),
         ('created >= "2026-13-45"', []),
+        ('created < "2026-11-16 25:00"', []),
+        ('created < "2026-11-16 11:60"', []),
+        ('created >= "2026-11-16T07:00"', []),
+        ('created >= "16/Nov/26"', []),
         ('created < "2026-11-01" AND summary ~ september', ["september"]),
         ('created < "2026-11-01" AND summary ~ november', []),
         ('(created < "2026-02-01" OR updated < "2026-02-01")', every),

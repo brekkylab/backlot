@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import calendar
 import hashlib
 import json
 import math
@@ -2714,24 +2715,44 @@ _JQL_COMPARISONS = {
     ">": gt,
     ">=": ge,
 }
-_JQL_DATE = re.compile(r"([0-9]{4})([-/])([0-9]{2})\2([0-9]{2})(?: ([0-9]{2}):([0-9]{2}))?")
-_JQL_RELATIVE_DATE = re.compile(r"([+-]?[0-9]{1,9})([wdhm])")
+_JQL_DATE = re.compile(
+    r"([0-9]{4})([-/])([0-9]{1,2})\2([0-9]{1,2})(?: ([0-9]{1,2}):([0-9]{2})(?::[0-9]{2})?)?"
+)
+_JQL_RELATIVE_DATE = re.compile(
+    r"([+-]?)([0-9]{1,9}[wdhm](?: [0-9]{1,9}[wdhm])*)", flags=re.IGNORECASE | re.ASCII
+)
 _JQL_UNIT_SECONDS = {"w": 604800, "d": 86400, "h": 3600, "m": 60}
 
 
 def _jql_moment(value: str, now: float) -> float | None:
     """The epoch second a date value names at ``now``: a date, its midnight when it has no time, in
-    UTC as the users served here are, or an offset from ``now``. NaN, which no comparison matches,
-    for a date no calendar has and for a value with no digit in it. ``None`` for any other shape."""
+    UTC as the users served here are, or an offset from ``now`` of one or more terms, the sign
+    before the first covering them all. A day past the end of its month, up to 31, names the
+    month's last day, `24:00` the next midnight, and seconds are dropped. ``None`` for a number
+    with no unit, and NaN, which no comparison matches, for any other value.
+
+    Measured on Jira Cloud on 2026-12-03, on a project of twelve issues and a user at UTC+9, under
+    `>=`: `-1D`, `-24H` and `-60M` kept what `"-1d"`, `-24h` and `-60m` kept, `"-2w 4d"` two issues
+    created 17 days before beside those `-2w` kept, `"2026-11-16 11:02:20"` one created at 11:02:16
+    on 2026-11-16, `"2026-11-16 24:00"` none of that date's, and `"2026-1-5"`, `"2026-11-16 9:05"`
+    and `"2026-02-30"` what a date there keeps, where `-1y`, `"-2w4d"`, `"-2w -4d"`,
+    `"2026-11-16T11:00"`, `"16/Nov/26"` and `"2026-11-16 25:00"` kept none, as `-1y`, `"2026-1-5"`,
+    `"2026-02-30"`, `"2026-11-16 25:00"` and `"2026-11-16 11:60"` did under `<`."""
     if relative := _JQL_RELATIVE_DATE.fullmatch(value):
-        return now + int(relative[1]) * _JQL_UNIT_SECONDS[relative[2]]
+        terms = relative[2].lower().split(" ")
+        offset = sum(int(term[:-1]) * _JQL_UNIT_SECONDS[term[-1]] for term in terms)
+        return now - offset if relative[1] == "-" else now + offset
     if date := _JQL_DATE.fullmatch(value):
         year, month, day, hour, minute = (int(part or 0) for part in date.group(1, 3, 4, 5, 6))
+        if not (1 <= month <= 12 and 1 <= day <= 31 and minute < 60 and hour * 60 + minute <= 1440):
+            return math.nan
         try:
-            return datetime(year, month, day, hour, minute, tzinfo=timezone.utc).timestamp()
+            day = min(day, calendar.monthrange(year, month)[1])
+            midnight = datetime(year, month, day, tzinfo=timezone.utc).timestamp()
         except ValueError:
             return math.nan
-    return None if re.search("[0-9]", value) else math.nan
+        return midnight + hour * 3600 + minute * 60
+    return None if re.fullmatch("[+-]?[0-9]+", value) else math.nan
 
 
 def _date_from_jql(jql: str):
@@ -2751,8 +2772,7 @@ def _date_from_jql(jql: str):
     formats "yyyy/MM/dd HH:mm", "yyyy-MM-dd HH:mm", "yyyy/MM/dd" and "yyyy-MM-dd" and the relative
     units "w", "d", "h" and "m" (read 2026-12-03).
 
-    Left unread: `!=`, `in`, `is`, a function call, a number with no unit and any other value with
-    a digit in it."""
+    Left unread: `!=`, `in`, `is`, a function call and a number with no unit."""
     found = _jql_clause_starts(jql, _JQL_DATE_FIELDS)
     if found is None:
         return None

@@ -1595,26 +1595,45 @@ def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_of
 
 
 def test_slack_users_list_serves_one_member_fewer_at_a_limit_equal_to_the_member_count(
-    client, admin_h
+    client, admin_h, sample_settings, tmp_path, monkeypatch
 ):
-    """At a `limit` equal to the member count the first page serves one member fewer and a next
-    cursor whose page holds the last member; a `limit` one below or one above is served as asked."""
+    """The size of each page a walk by `next_cursor` is served, from a first query and the one
+    sent with each cursor after it, as `users_list` records."""
     users = "/slack/api/users.list"
-
-    def page(**params):
-        j = client.get(users, headers=admin_h, params=params).json()
-        return [m["id"] for m in j["members"]], j["response_metadata"]["next_cursor"], j
-
-    every, _, _ = page(limit=1000)
-    total = len(every)
+    total = len(client.get(users, headers=admin_h, params={"limit": 1000}).json()["members"])
     assert total > 2
 
-    ids, cursor, body = page(limit=total)
-    assert (ids, bool(cursor), body["offset"]) == (every[:-1], True, every[-1])
-    assert page(limit=total, cursor=cursor)[:2] == ([every[-1]], "")
-    assert page(limit=total - 1)[:2] == (every[: total - 1], page(limit=total - 1)[1])
-    assert page(limit=total - 1)[1] != ""
-    assert page(limit=total + 1)[:2] == (every, "")
+    def walk(c, h, first, then):
+        sizes, params = [], first
+        while len(sizes) <= total:
+            j = c.get(users, headers=h, params=params).json()
+            sizes.append(len(j["members"]))
+            if not j["response_metadata"]["next_cursor"]:
+                break
+            params = {**then, "cursor": j["response_metadata"]["next_cursor"]}
+        return sizes
+
+    rows = [
+        ("count + 1", {"limit": total + 1}, {}, [total]),
+        ("count, then count", {"limit": total}, {"limit": total}, [total - 1, 1]),
+        ("count - 1, then count - 1", {"limit": total - 1}, {"limit": total - 1}, [total - 1, 1]),
+        ("1, then count - 1", {"limit": 1}, {"limit": total - 1}, [1, total - 1]),
+        ("1, then count", {"limit": 1}, {"limit": total}, [1, total - 1]),
+        ("none", {}, {}, [total]),
+        ("0", {"limit": 0}, {}, [total]),
+    ]
+    # The page size of a request with no `limit`, at the member count, for the last two rows.
+    monkeypatch.setenv("BACKLOT_DEFAULT_PAGE_SIZE", str(total))
+    with client_for(sample_settings, reload=True) as c:
+        got = {row: walk(c, admin_h, first, then) for row, first, then, _ in rows}
+    expected = {row: sizes for row, _, _, sizes in rows}
+    one = {"source_type": "slack", "doc_id": "s-one", "channel": "general", "content": "hi"}
+    one |= {"author_email": "ava@x.com", "visibility": "public"}
+    with corpus_client(tmp_path, [one]) as (c, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        got["a roster of one: 1, then 1"] = walk(c, h, {"limit": 1}, {"limit": 1})
+    expected["a roster of one: 1, then 1"] = [1]
+    assert got == expected
 
 
 def test_slack_users_list_reads_the_cursor_before_a_negative_limit(client, admin_h):

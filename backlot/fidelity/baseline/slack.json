@@ -3,7 +3,7 @@
   "endpoints": [
     "https://docs.slack.dev/reference/methods.md"
   ],
-  "measured": "2026-11-19",
+  "measured": "2026-12-02",
   "operations": [
     {
       "operation": "admin.analytics.getFile",
@@ -1197,6 +1197,22 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "apps.user.connection.bulkUpdate",
+      "id": "apps.user.connection.bulkUpdate",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `no_user_ids` to a user token and to a bot token, where `apps.user.connection.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Slack's reference describes it as \"Updates the connection status between an app and many users in one call\"; no corpus record states a user's connection to an app, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "apps.user.connection.requestAuth",
+      "id": "apps.user.connection.requestAuth",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `invalid_arguments` with the message `[ERROR] missing required field: primary_provider` to a user token and to a bot token, where `apps.user.connection.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Slack's reference describes it as \"Opens or updates a standardized authentication modal for the calling app\", which takes the `trigger_id` of a `user_connection` event or the `user_id` of a user whose modal is already open; no corpus record states either, so a successful response shape rests on the reference alone."
     },
     {
       "operation": "apps.user.connection.update",
@@ -3373,6 +3389,78 @@
       "severity": "gap"
     },
     {
+      "operation": "slackbot.skillSets.create",
+      "id": "slackbot.skillSets.create",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.delete",
+      "id": "slackbot.skillSets.delete",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.info",
+      "id": "slackbot.skillSets.info",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:read` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.items.add",
+      "id": "slackbot.skillSets.items.add",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.items.remove",
+      "id": "slackbot.skillSets.items.remove",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.library.add",
+      "id": "slackbot.skillSets.library.add",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.library.remove",
+      "id": "slackbot.skillSets.library.remove",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.list",
+      "id": "slackbot.skillSets.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:read` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.update",
+      "id": "slackbot.skillSets.update",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
       "operation": "slackbot.skills.create",
       "id": "slackbot.skills.create",
       "status": "missing",
@@ -3889,10 +3977,6 @@
         }
       },
       "fields": {
-        "cache_ts": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
         "members[].always_active": {
           "kind": "missing_field",
           "severity": "gap"

@@ -2108,20 +2108,17 @@ async def object_get(request: Request, bucket: str, key: str):
     ends disagree on a bad `versionId` beside a bad mode or a bad part: 11 of 16 requests of each
     pair refused the version first (all measured 2026-09-30).
 
-    A GET whose first `part` is empty is GetPart (``_get_part``) beside no selector but `uploadId`
-    and an `annotationName` without `annotation`, `uploadId&partNumber=1` included. Real ignored a
-    `part` beside another selector, which answered as it does alone (`acl`, `tagging`,
+    A GET with an empty `part` among its values is GetPart (``_get_part``) beside no selector but
+    `uploadId` and an `annotationName` without `annotation`, `uploadId&partNumber=1` included. Real
+    ignored a `part` beside another selector, which answered as it does alone (`acl`, `tagging`,
     `versioning`, `location`, `uploads`, `torrent`, and the conflict "acl, partNumber, uploadId"),
     and a valued one (`?part=x` is GetObject, `?part=x&uploadId=b&partNumber=1` the 405 naming
-    `PART`), and so did a HEAD, each measured 2026-11-30."""
+    `PART`), and so did a HEAD, each measured 2026-11-30. `?part=x&part=y` and `?part=x&part=x` were
+    GetObject and `?part=x&part=y&uploadId=b&partNumber=1` the 405 (2026-12-02)."""
     head = request.method == "HEAD"
     q = request.query_params
     selected = _key_selected(q)
-    if (
-        not head
-        and _first(q, "part", None) == ""
-        and set(selected) <= {"annotationName", "uploadId"}
-    ):
+    if not head and "" in q.getlist("part") and set(selected) <= {"annotationName", "uploadId"}:
         return _get_part(request, bucket)
     if selected == ["uploadId"] and "partNumber" in q:
         # UploadPart, which real refuses a GET and a HEAD of with the 405 naming `PART`, before the
@@ -2282,7 +2279,7 @@ async def object_get(request: Request, bucket: str, key: str):
     status, start, end = 200, 0, total - 1
     if rng:
         parsed = _parse_range(rng, total)
-        if parsed is None:
+        if parsed is _UNSATISFIABLE:
             # No `Content-Range` beside it, on a GET or a HEAD (measured 2026-09-29): real names
             # the size in the body alone.
             if head:
@@ -2293,9 +2290,10 @@ async def object_get(request: Request, bucket: str, key: str):
                 f"<RangeRequested>{escape(rng)}</RangeRequested>"
                 f"<ActualObjectSize>{total}</ActualObjectSize>",
             )
-        start, end = parsed
-        status = 206
-        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        if parsed is not None:
+            start, end = parsed
+            status = 206
+            headers["Content-Range"] = f"bytes {start}-{end}/{total}"
 
     if number is not None:
         # The one part is the whole object, sent as the 206 of its range (2026-09-29).
@@ -2399,9 +2397,23 @@ def _get_part(request: Request, bucket: str) -> Response:
     looked up first: one whose key or signature does not gets the 400 and one refused for its shape
     ``backlot.auth.resolve_sigv4``'s refusal, whatever the bucket, so that neither tells a caller
     whose credential does not verify which names the corpus holds (``_auth``). That refusal reads a
-    header's body ahead of its date, as real's GetObject did, so `AWS garbage` with no date is the
-    400 naming the header here."""
-    caller, refusal = auth.resolve_sigv4(request)
+    header's date first (``backlot.auth.resolve_sigv4``'s ``date_first``), as real S3 GetPart did
+    on a public bucket (2026-12-02): `AWS garbage`, `AWS  garbage` (two spaces), `AWS`,
+    `Bearer garbage`, `AWS4-HMAC-SHA256 garbage` and `AWS <key>:sig` each got the 403 naming the
+    date with no date and `RequestTimeTooSkewed` dated 2020-01-01; `AWS garbage` got that 403 for an
+    empty or unreadable date and, as `Bearer garbage` did, the 500 for one past the year 9999; and
+    with a current date `AWS  garbage` got the 400 naming the header as sent and `AWS  <key>:sig`
+    ``_V4_ALGORITHM_ONLY``.
+
+    Its query is refused in this order: a repeated `part`, then a missing or repeated `uploadId`,
+    then a missing or repeated `partNumber`, the missing one as above and the repeated one 400
+    `InvalidArgument`, "Only one value may be specified.", naming the parameter and its second
+    value. Owner-signed, `part&part=x`, `part=x&part` and
+    `part&uploadId=b&partNumber=1&partNumber=2` were refused that way (2026-11-30); unsigned on a
+    public bucket, `part&uploadId=a&uploadId=b` named `uploadId` with no `partNumber`,
+    `part&partNumber=1&partNumber=2` got the missing `uploadId`, and
+    `part&part=x&uploadId=b&partNumber=1&partNumber=2` named `part` (2026-12-02)."""
+    caller, refusal = auth.resolve_sigv4(request, date_first=True)
     v2 = auth.signed_with_v2(request)
     if refusal is not None and not (
         v2 and refusal.code in ("InvalidAccessKeyId", "SignatureDoesNotMatch")
@@ -2417,11 +2429,17 @@ def _get_part(request: Request, bucket: str) -> Response:
     if trailer is not None:
         return trailer
     q = request.query_params
+    parts = q.getlist("part")
+    if len(parts) > 1:
+        return _argument_error("Only one value may be specified.", "part", parts[1])
     for name in ("uploadId", "partNumber"):
-        if name not in q:
+        values = q.getlist(name)
+        if not values:
             return _error(
                 "InvalidRequest", f"Missing required query parameter for this request: {name}."
             )
+        if len(values) > 1:
+            return _argument_error("Only one value may be specified.", name, values[1])
     part = _first(q, "partNumber")
     if _part_number(part) is None:
         return _argument_error(_PART_RANGE, "partNumber", part)
@@ -2636,25 +2654,66 @@ def _object_subresource(request: Request, bucket: str, key: str, row, selector: 
     )
 
 
+# One range real reads: `bytes=` exactly as spelt, then `first-last`, `first-` or `-suffix`, in
+# ASCII digits with no space and no second range.
+_READABLE_RANGE = re.compile(r"bytes=([0-9]*)-([0-9]*)")
+_UNSATISFIABLE = "unsatisfiable"
+
+
+def _range_number(digits: str) -> int | None:
+    """One number of a `Range` as real reads it, a Java long, or None past 2**63 - 1, where real
+    reads no range and serves the whole object at 200. The leading zeros come off first, so a run
+    of them never reaches `int()`, which refuses a string of more than 4300 digits.
+
+    Measured against s3.us-east-1.amazonaws.com on 2026-12-03, on a 3358-byte object, GET and HEAD
+    alike: `bytes=0-9223372036854775807` and `bytes=-9223372036854775807` were the 206 of the whole
+    object and `bytes=9223372036854775807-` a 416, where `bytes=0-9223372036854775808`,
+    `bytes=9223372036854775808-`, `bytes=-9223372036854775808` and a number of 30 or 4301 nines in
+    each place were a 200; `bytes=0-` then 4301 zeros and a `3` was the 206 of `bytes=0-3`.
+    """
+    digits = digits.lstrip("0") or "0"
+    if len(digits) > 19:
+        return None
+    value = int(digits)
+    return value if value < 2**63 else None
+
+
 def _parse_range(header: str, total: int):
-    """Parse a single-range ``bytes=…`` header -> (start, end) inclusive, or None if unsatisfiable."""
-    if not header.startswith("bytes="):
+    """A `Range` header -> (start, end) inclusive, ``_UNSATISFIABLE`` for a range real reads but
+    the object cannot hold (its 416), or None for one real does not read, which it answers with the
+    whole object at 200 and no `Content-Range`.
+
+    Measured against s3.us-east-1.amazonaws.com on 2026-11-28, path-style and signed. On a
+    3187-byte object real served the whole object at 200 for `bytes=a-b`, `bytes=5-3`, `0-3`,
+    `bytes=`, `bytes=-`, `bits=0-3`, `Bytes=0-3`, `bytes= 0-3`, `bytes=0-3,5-7` and
+    `bytes=0-5,2-7`, and a 416 for `bytes=3187-` and `bytes=-0`. On a 0-byte object it answered
+    `bytes=0-0`, `bytes=0-`, `bytes=-0`, `bytes=1-2` and `bytes=0-99` with a 416, and `bytes=-1`
+    and `bytes=-99` with a 200 holding no `Content-Range`, on a GET and a HEAD alike.
+    """
+    match = _READABLE_RANGE.fullmatch(header)
+    if match is None:
         return None
-    spec = header[len("bytes=") :].split(",")[0].strip()
-    lo, _, hi = spec.partition("-")
-    try:
-        if lo == "":  # suffix: bytes=-N (last N bytes)
-            n = int(hi)
-            if n <= 0:
-                return None
-            return max(0, total - n), total - 1
-        start = int(lo)
-        end = int(hi) if hi else total - 1
-    except ValueError:
+    lo, hi = match.groups()
+    if lo == "":
+        if hi == "":
+            return None
+        n = _range_number(hi)
+        if n is None:
+            return None
+        if n == 0:
+            return _UNSATISFIABLE
+        if total == 0:
+            return None
+        return max(0, total - n), total - 1
+    start = _range_number(lo)
+    end = _range_number(hi) if hi else None
+    if start is None or (hi and end is None):
         return None
-    if start >= total or start > end:
+    if end is not None and start > end:
         return None
-    return start, min(end, total - 1)
+    if start >= total:
+        return _UNSATISFIABLE
+    return start, total - 1 if end is None else min(end, total - 1)
 
 
 # --- methods this router does not serve -----------------------------------------------------

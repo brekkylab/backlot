@@ -71,6 +71,9 @@ class SlackMembers(_SlackOk):
 
 
 class SlackUsersList(_SlackOk):
+    # Declared ahead of `members` so `offset` serves right after `ok`; `users_list` leaves it out
+    # on a page with no next page.
+    offset: str | None = None
     members: list[dict] = []
 
 
@@ -83,6 +86,16 @@ class SlackApiTest(_SlackOk):
 
 
 class SlackSearch(_SlackOk):
+    messages: dict = {}
+
+
+class SlackSearchAll(_SlackOk):
+    """`search.all` answers `query` before `messages`, measured against slack.com/api on
+    2026-12-01. A response model serves the fields it declares first, in the order declared
+    (`ok` on :class:`_SlackOk`), then the rest in the order :func:`search_all` returns them.
+    """
+
+    query: str = ""
     messages: dict = {}
 
 
@@ -1665,6 +1678,15 @@ async def conversations_history(request: Request):
         **({"latest": hi} if hi is not None else {}),
         **({"oldest": lo} if lo is not None else {}),
     }
+    # Real adds a top-level `"warnings": ["max_count_limit"]` when `limit` reads as more than 1000,
+    # ahead of `response_metadata` (slack.com/api, 2026-12-02, a channel of 330 messages): `1001`,
+    # `1.001e3`, `2147483648`, `9223372036854775807` and `9.2e18` carry it, and `999`, `1000`,
+    # `1000.5`, `1e3`, `9223372036854775808`, `1e19`, `1e300` and `1e400` do not, nor do `2e19`,
+    # `3e19` and `1e20` on a channel of more than 100. The last seven read as negative or as 0, so
+    # the bound is on the value as read.
+    sent = _param(request, "limit")
+    if sent is not None and (_slack_number("limit", sent) or 0) > 1000:
+        body["warnings"] = ["max_count_limit"]
     # Omitted entirely on a last page, which is what the live API does here — NOT served with an
     # empty cursor. conversations.list is the other way round (it carries `{"next_cursor": ""}`
     # even with nothing more), so the two are not a shared convention to factor out.
@@ -1689,7 +1711,13 @@ async def conversations_replies(request: Request):
     limit, err = _replies_limit(request)
     if err is not None:
         return err
-    ts = _param(request, "ts")
+    # Real reads `ts` as `_slack_ts` reads a bound. Measured against slack.com/api on 2026-11-28
+    # and 2026-12-02, over GET and, for a trailing space and `x`, a form body: the root's ts with a
+    # space, tab, LF, CR, NUL, NBSP, U+3000, `x` or `.9` after it, or a space, tab, NBSP, `x`, `+`
+    # or `0` before it, served the thread, a reply's with a space or `x` after it served that
+    # reply, and the root's with a seventh fraction digit, or its seconds alone, was
+    # `thread_not_found`.
+    ts = _slack_ts(_param(request, "ts"))
     name = _channel_name(conn, _param(request, "channel") or "")
     ids = auth.visible_ids(request, caller)
     # The channel is answered before the thread, and answered the same way its siblings answer it.
@@ -1840,6 +1868,7 @@ async def conversations_members(request: Request):
     "/users.list",
     methods=["GET", "POST"],
     response_model=SlackUsersList,
+    response_model_exclude_unset=True,
     openapi_extra={"parameters": _P_PAGED},
 )
 async def users_list(request: Request):
@@ -1858,11 +1887,14 @@ async def users_list(request: Request):
             return _err("fatal_error")
         if sent:
             return _err("internal_error")
-        total = len(store.all_user_emails(conn))
-        return {
+        emails = store.all_user_emails(conn)
+        cursor = next_cursor(0, 1, len(emails))
+        return {  # what real answers here is recorded with the pages below
             "ok": True,
+            **({"offset": synth.slack_user_id(emails[0])} if cursor else {}),
             "members": [],
-            "response_metadata": {"next_cursor": next_cursor(0, 1, total)},
+            "cache_ts": int(time.time()),
+            "response_metadata": {"next_cursor": cursor},
         }
     # The roster is the registered user principals — the employee directory plus internal mail/doc
     # authors. Slack transcript speakers are NOT added, and that is a limitation of the upstream
@@ -1884,7 +1916,21 @@ async def users_list(request: Request):
     page = emails[offset : offset + limit]
     members = [_user_obj(conn, e, caller) for e in page]
     cursor = next_cursor(offset, len(page), len(emails))
-    return {"ok": True, "members": members, "response_metadata": {"next_cursor": cursor}}
+    # Real answers `offset` right after `ok` on a page with a next page, naming the next page's
+    # first member, and `cache_ts`, the second of the answer's `Date` header, after `members`
+    # (slack.com/api, 2026-12-02, a workspace of 27 members): the first three `limit=3` pages and
+    # the first two `limit=13` pages answered `offset`, and the last `limit=13` page, `limit=1000`,
+    # no `limit` and `limit=0`, each with an empty `next_cursor`, answered none; `cache_ts` was the
+    # `Date` second on each of 6 reads. On `limit=-1`, the empty page above, real answered `offset`
+    # naming the first member, though its `next_cursor` led to a page starting at the second.
+    after = {"offset": synth.slack_user_id(emails[offset + len(page)])} if cursor else {}
+    return {
+        "ok": True,
+        **after,
+        "members": members,
+        "cache_ts": int(time.time()),
+        "response_metadata": {"next_cursor": cursor},
+    }
 
 
 @router.api_route(
@@ -1955,9 +2001,12 @@ def _parse_slack_query(raw: str) -> tuple[str, str | None, bool]:
     return text.strip(), container, phrase
 
 
-def _search_block(total: int, count: int, sent: int, matches_on: Callable[[int], list]) -> dict:
-    """A `messages` or `files` block of ``total`` hits, ``count`` to a page, on the page `page` sent
-    as ``sent`` serves: ``matches_on(offset)`` returns that page's matches. Measured against
+def _search_block(
+    total: int, count: int, sent: int, matches_on: Callable[[int, int], list]
+) -> dict:
+    """A `messages` or `files` block of ``total`` hits, ``count`` sent to a page, on the page `page`
+    sent as ``sent`` serves: ``matches_on(offset, count)`` returns that page's matches for the
+    ``count`` the last paragraph serves, which is not always the one sent. Measured against
     slack.com/api on 2026-11-28 on search.messages, search.files and search.all, at `count` 0, 1,
     20 and 100: `count=0` answers no pages, 0 and -1 serve page 1, a page above 100 serves page 1
     with `max_page_limit` however many pages there are, a page past the last of one or more pages
@@ -1965,15 +2014,27 @@ def _search_block(total: int, count: int, sent: int, matches_on: Callable[[int],
     no warning. Each warning is in both `paging` and `pagination`, whose `first` and `last` count
     from the page's first slot, so past the last page `first` is one above `last`. Each block of
     search.all reads `page` against its own pages: over 37 message hits and 20 file hits,
-    `count=1&page=21` served page 21 of the messages and `max_total_pages` on the files."""
+    `count=1&page=21` served page 21 of the messages and `max_total_pages` on the files.
+
+    A `count` past 100 is served as 20, with `max_count_limit` ahead of the page's own warning, and
+    a negative one as 1, on the same three methods (2026-12-02, one query of 63 message hits and 75
+    file hits): `101`, `1000` and `9223372036854775807` served 20 to a page, `count=101&page=5`
+    added `max_total_pages` after `max_count_limit`, `count=101&page=101` served page 1 with
+    `max_page_limit` after it, and `-1`, `-2`, `-100` and `-9223372036854775808` served one match to
+    a page."""
+    warnings = []
+    if count > 100:
+        count, warnings = 20, ["max_count_limit"]
+    elif count < 0:
+        count = 1
     pages = (total + count - 1) // count if count else 0
-    page, warnings = max(1, sent), []
+    page = max(1, sent)
     if page > 100:
-        page, warnings = 1, ["max_page_limit"]
+        page, warnings = 1, [*warnings, "max_page_limit"]
     elif 0 < pages < page:
-        warnings = ["max_total_pages"]
+        warnings = [*warnings, "max_total_pages"]
     offset = (page - 1) * count
-    matches = matches_on(offset)
+    matches = matches_on(offset, count)
     block = {
         "total": total,
         "pagination": {
@@ -2023,7 +2084,7 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
     if sort == "timestamp":
         order_by = "recency_asc" if sort_dir == "asc" else "recency"
 
-    def matches_on(offset: int) -> list:
+    def matches_on(offset: int, count: int) -> list:
         rows = store.search_documents(
             conn,
             terms,
@@ -2077,14 +2138,14 @@ async def search_files(request: Request):
         return _err("internal_error")
     if not query.strip(_QUERY_BLANKS):
         return _err("no_query")
-    files = _search_block(0, counts["count"], counts["page"], lambda offset: [])
+    files = _search_block(0, counts["count"], counts["page"], lambda offset, count: [])
     return {"ok": True, "query": query, "files": files}
 
 
 @router.api_route(
     "/search.all",
     methods=["GET", "POST"],
-    response_model=SlackSearch,
+    response_model=SlackSearchAll,
     openapi_extra={"parameters": _P_SEARCH},
 )
 async def search_all(request: Request):
@@ -2100,7 +2161,7 @@ async def search_all(request: Request):
     query, block, counts = _messages_block(request, empty_sort_dir_ok=False)
     if block is None:
         return query  # error dict
-    files = _search_block(0, counts["count"], counts["page"], lambda offset: [])
+    files = _search_block(0, counts["count"], counts["page"], lambda offset, count: [])
     posts = {"total": 0, "matches": []}
     return {"ok": True, "query": query, "messages": block, "files": files, "posts": posts}
 
@@ -3481,9 +3542,11 @@ def _slack_number(key: str, raw: str, *, decimal: bool | None = None) -> int | N
     refuses it. A decimal argument is its integer part (`1.5` is 1, `3.99999` is 3, `-1.5` is -1).
     One too large for a float is zero when it is positive (`1e400`), which `_limit` serves as no
     `limit`, as real served every item, and -2**63 when it is negative, which each method serves
-    as it serves `-2`. An integer part at or past 2**63 wraps around 2**64, so
-    `9223372036854775808` and `1e19` are negative and `1e300` is zero, and one below -2**63 stays
-    negative: the reading that every row of the measurement on `_limit` agrees with.
+    as it serves `-2`. A value at or past 2**63 is read as a double: below 2**64 its integer part
+    wraps around, so `9223372036854775808` and `1e19` are negative, and at or past 2**64 it is
+    zero, as `conversations.history` and `users.list` read them on 2026-12-02: the largest double
+    below 2**64 as negative, and `18446744073709551615`, which a double holds as 2**64, as no
+    `limit`. One below -2**63 stays negative.
 
     Which of the two rules a key takes is a property of the method, not of the name. `limit` is
     decimal on the paged read methods and an integer on `reactions.list`, where `1.5`, `2e0` and
@@ -3498,7 +3561,9 @@ def _slack_number(key: str, raw: str, *, decimal: bool | None = None) -> int | N
         if math.isinf(x):
             return 0 if x > 0 else -(2**63)
         n = int(x)
-        return (n + 2**63) % 2**64 - 2**63 if n >= 2**63 else n
+        if n >= 2**64:
+            return 0
+        return n - 2**64 if n >= 2**63 else n
     if not _SLACK_INTEGER.fullmatch(raw):
         return None
     return _within_64_bits(raw)

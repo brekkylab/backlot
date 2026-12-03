@@ -351,8 +351,10 @@ def _spring_number_failure(text: str) -> str:
 
 def integer_conversion_failure(path: str, name: str, values: list[str]) -> AtlassianError:
     """The 400 either product answers for a query parameter it cannot read as an ``int``, which
-    Jira also answers for one it cannot read as a boolean and for a path variable it cannot read as
-    a `long` (``backlot.routers.atlassian._role_id``).
+    Jira also answers for one it cannot read as a boolean, for a path variable it cannot read as a
+    `long` (``backlot.routers.atlassian._role_id``) and for a `project/search` `status` or `action`
+    naming none of its values (``backlot.routers.atlassian._jira_project_statuses`` and
+    ``_jira_project_action``).
 
     Measured on Jira Cloud and Confluence Cloud, 2026-09-14, on
     `GET /rest/api/3/issue/{key}/comment` and `GET /wiki/rest/api/space`. The two bodies share no
@@ -682,6 +684,15 @@ def cql_user_operator_not_supported() -> AtlassianError:
         400,
         "api.BadRequestException",
         "Operator is not supported for field 'user'. Supported operators are : =, !=, IN, NOT IN",
+    )
+
+
+def unrecognized_space_status(status: str) -> AtlassianError:
+    """The space listing's refusal of a `status` naming no space status, the value as the route
+    reads it. Which values it refuses, and the measurement, are
+    ``routers.atlassian.confluence_spaces``'s."""
+    return _service_refusal(
+        400, "api.BadRequestException", f"Could not fetch spaces with unrecognized status {status}"
     )
 
 
@@ -2566,6 +2577,16 @@ def jql_stack_overflow() -> AtlassianError:
             "stack-trace": "",
         },
         media_type=JIRA_JSON_MEDIA_TYPE,
+    )
+
+
+def project_search_empty_status() -> AtlassianError:
+    """Jira's 500 for a `project/search` `status` holding a member that is empty once trimmed
+    (``backlot.routers.atlassian._jira_project_statuses``), measured 2026-12-02: the status and an
+    empty stack trace with no `message`, on `application/json;charset=UTF-8`.
+    """
+    return AtlassianError(
+        500, {"status-code": 500, "stack-trace": ""}, media_type=JIRA_JSON_MEDIA_TYPE
     )
 
 

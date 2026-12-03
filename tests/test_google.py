@@ -26679,6 +26679,9 @@ _GMAIL_SIZE_ROWS = [
     ("-larger:1,000", []),
     ("larger:-1Mrollout", ["plan"]),
     ('larger:1Mrollout"', ["plan"]),
+    ("-larger:1M_x", []),
+    ("-larger:1M\u0661", []),
+    ("-larger:1M회의", []),
 ]
 
 

@@ -1972,8 +1972,10 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             # `larger:-1Mx` those of `larger:-1M x`, `larger:1M회의` those of `larger:1M 회의` and
             # `larger:1Mx"` those of `larger:1M x`, and `-larger:1Mx` those of `-larger:1M x`, where
             # the `-` negates the operator and not the word. `-larger:1.5M` answered every message,
-            # the ids of `-larger:abc`, where `-larger:1 .5M` answered none. Of text with other
-            # characters, only `.5M` was measured.
+            # the ids of `-larger:abc`, where `-larger:1 .5M` answered none. `-larger:1M_x` and
+            # `-larger:1M` with U+0661 after it answered none, as their spaced forms did, and
+            # `-larger:1M회의` the ids of `-larger:1M 회의`. Of text with other characters, only `.5M`
+            # was measured.
             if key in ("larger", "smaller"):
                 plain = value.strip('"')
                 read = _GMAIL_SIZE.match(plain)

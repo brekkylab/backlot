@@ -6887,17 +6887,17 @@ def test_drive_key_order_differs_between_listing_and_read(owned_and_lent):
     PDF the keys only a binary file has."""
     list_order = (
         "kind fileExtension md5Checksum viewedByMe mimeType exportLinks parents iconLink "
-        "shared lastModifyingUser owners webViewLink webContentLink size spaces id name "
-        "starred trashed explicitlyTrashed createdTime modifiedTime modifiedByMeTime "
-        "sharedWithMeTime quotaBytesUsed version ownedByMe fullFileExtension capabilities "
-        "modifiedByMe sha1Checksum sha256Checksum headRevisionId originalFilename"
+        "shared lastModifyingUser owners headRevisionId webViewLink webContentLink size spaces "
+        "id name starred trashed explicitlyTrashed createdTime modifiedTime modifiedByMeTime "
+        "sharedWithMeTime quotaBytesUsed version originalFilename ownedByMe fullFileExtension "
+        "capabilities modifiedByMe sha1Checksum sha256Checksum"
     ).split()
     get_order = (
         "kind id name mimeType starred trashed explicitlyTrashed parents spaces version "
         "webContentLink webViewLink iconLink viewedByMe createdTime modifiedTime "
         "modifiedByMeTime modifiedByMe sharedWithMeTime owners lastModifyingUser shared "
-        "ownedByMe capabilities fullFileExtension fileExtension md5Checksum size "
-        "quotaBytesUsed exportLinks sha1Checksum sha256Checksum headRevisionId originalFilename"
+        "ownedByMe capabilities originalFilename fullFileExtension fileExtension md5Checksum "
+        "sha1Checksum sha256Checksum size quotaBytesUsed headRevisionId exportLinks"
     ).split()
     s = owned_and_lent
     tokens = yaml.safe_load(s.tokens_path.read_text(encoding="utf-8"))
@@ -11887,8 +11887,7 @@ def test_drive_size_is_populated_for_docs_editors_files(tmp_path):
     assert binary["md5Checksum"] == hashlib.md5(content).hexdigest()
     assert binary["sha1Checksum"] == hashlib.sha1(content).hexdigest()
     assert binary["sha256Checksum"] == hashlib.sha256(content).hexdigest()
-    head = binary["headRevisionId"]
-    assert len(head) == 51 and head.startswith("0B")
+    assert re.fullmatch(r"0B[A-Za-z0-9_-]{47}PQ", binary["headRevisionId"])
     assert binary["originalFilename"] == "b1"
 
 

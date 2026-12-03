@@ -1671,6 +1671,80 @@ def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
         assert sorted(first + second) == ["bo's", "nobody's"] and page["isLast"] is True
 
 
+def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
+    what real was measured to keep is at `_date_from_jql`. `recent` was created ten days and
+    updated two hours before the test ran."""
+    now = int(time.time())
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": title,
+            "project": "pay",
+            "title": title,
+            "content": "c",
+            "author_email": "ann.lee@x.com",
+            "created": created,
+            "updated": updated,
+        }
+        for title, created, updated in (
+            ("september", "2026-09-03T10:00:00Z", "2026-09-04T10:00:00Z"),
+            ("november", "2026-11-16T07:00:00Z", "2026-11-20T07:00:00Z"),
+            ("recent", now - 10 * 86400, now - 7200),
+        )
+    ]
+    every = ["november", "recent", "september"]
+    rows = [
+        ('created >= "2026-03-01"', every),
+        ('created < "2026-02-01"', []),
+        ('created >= "2026-11-01"', ["november", "recent"]),
+        ('created < "2026-11-01"', ["september"]),
+        ('created > "2026-09-03" AND created < "2026-11-16"', ["september"]),
+        ('created = "2026-11-16"', []),
+        ('created = "2026-11-16 07:00"', ["november"]),
+        ('created <= "2026/11/16 07:00"', ["november", "september"]),
+        ('created > "2026/11/16"', ["november", "recent"]),
+        ('updated >= "2026-11-18"', ["november", "recent"]),
+        ('updated >= "2999-01-01"', []),
+        ('createdDate < "2026-11-01"', ["september"]),
+        ('updatedDate < "2026-11-01"', ["september"]),
+        ("created >= -2w", ["recent"]),
+        ("created >= -11d", ["recent"]),
+        ('created >= "-1d"', []),
+        ("created < -1d", every),
+        ("updated >= -3h", ["recent"]),
+        ("updated >= -60m", []),
+        ("created >= nope", []),
+        ('created >= "2026-13-45"', []),
+        ('created < "2026-11-01" AND summary ~ september', ["september"]),
+        ('created < "2026-11-01" AND summary ~ november', []),
+        ('(created < "2026-02-01" OR updated < "2026-02-01")', every),
+        ('NOT created < "2026-02-01"', every),
+        ('summary ~ "created < 2026"', []),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+
+        def search(clause, **params):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params={"jql": f"project = pay AND {clause}", "maxResults": 50, **params},
+            )
+            assert r.status_code == 200, r.text
+            return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
+
+        answers = {clause: search(clause)[0] for clause, _ in rows}
+        assert answers == {clause: want for clause, want in rows}
+
+        # the page is cut from what the clause keeps
+        clause = 'created >= "2026-11-01"'
+        first, page = search(clause, maxResults=1)
+        assert len(first) == 1 and page["isLast"] is False
+        second, page = search(clause, maxResults=1, nextPageToken=page["nextPageToken"])
+        assert sorted(first + second) == ["november", "recent"] and page["isLast"] is True
+
+
 def _service(status, exception, message):
     data = {"authorized": True, "valid": True, "errors": [], "successful": True}
     return status, {

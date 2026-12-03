@@ -2809,8 +2809,9 @@ def _jql_moment(value: str, now: float) -> float | None:
     created 17 days before beside those `-2w` kept, `"2026-11-16 11:02:20"` one created at 11:02:16
     on 2026-11-16, `"2026-11-16 24:00"` none of that date's, and `"2026-1-5"`, `"2026-11-16 9:05"`
     and `"2026-02-30"` what a date there keeps, where `-1y`, `"-2w4d"`, `"-2w -4d"`,
-    `"2026-11-16T11:00"`, `"16/Nov/26"` and `"2026-11-16 25:00"` kept none, as `-1y`, `"2026-1-5"`,
-    `"2026-02-30"`, `"2026-11-16 25:00"` and `"2026-11-16 11:60"` did under `<`."""
+    `"0000-01-01"`, `"2026-11-16T11:00"`, `"16/Nov/26"` and `"2026-11-16 25:00"` kept none, as
+    `-1y`, `"0000-01-01"`, `"2026-1-5"`, `"2026-02-30"`, `"2026-11-16 25:00"` and
+    `"2026-11-16 11:60"` did under `<`."""
     if relative := _JQL_RELATIVE_DATE.fullmatch(value):
         terms = relative[2].lower().split(" ")
         offset = sum(int(term[:-1]) * _JQL_UNIT_SECONDS[term[-1]] for term in terms)

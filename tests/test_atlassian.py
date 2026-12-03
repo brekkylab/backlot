@@ -1819,6 +1819,8 @@ def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
         ('created >= "2026-11-16 24:00"', ["recent"]),
         ('created >= "2026-02-30"', every),
         ('created < "2026-02-30"', []),
+        ('created >= "0000-01-01"', []),
+        ('created < "0000-01-01"', []),
         ('updated >= "2026-11-18"', ["november", "recent"]),
         ('updated >= "2999-01-01"', []),
         ('createdDate < "2026-11-01"', ["september"]),

@@ -3699,6 +3699,12 @@ _DRIVES_Q_REFUSED = [
 ]
 _PAGE_EXPIRED = (403, "pageTokenExpired", None, None)
 _UNKNOWN = (500, None, None, None)
+_PERMISSIONS_VIEW_400 = (
+    400,
+    "invalid",
+    "include_permissions_for_view",
+    "Only a 'published' value is supported.",
+)
 
 # A Drive request beside real's answer, one request per row: the route, its query and who sends it,
 # then the status and `errors[0]`'s reason, location and, for the three 403s a flag spelled `true`
@@ -3768,6 +3774,43 @@ _DRIVE_CHECK_ROWS = [
     # the routes that declare no such check
     ("/drive/v3/files/{doc}/export", "mimeType=text/plain&acknowledgeAbuse=true", "admin", _SERVED),
     ("/drive/v3/about", "fields=user&includeItemsFromAllDrives=true", "admin", _SERVED),
+    # `includePermissionsForView` takes only `published`
+    ("/drive/v3/files", "includePermissionsForView=published", "admin", _SERVED),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=published", "admin", _SERVED),
+    (_PERMS_OF_DOC, "includePermissionsForView=published", "admin", _SERVED),
+    ("/drive/v3/files", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=Published", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=%20published", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=published&includePermissionsForView=bogus", "admin", _SERVED),
+    ("/drive/v3/files", "includePermissionsForView=bogus&includePermissionsForView=published", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{pdf}", "alt=media&includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{pdf}", "alt=media&includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{pdf}", "alt=media&includePermissionsForView=published", "admin", _SERVED),
+    # its place among the other refusals, which `_drive_refuse_a_permissions_view` records
+    ("/drive/v3/files", "includePermissionsForView=bogus&supportsAllDrives=maybe", "admin", _TYPED),
+    ("/drive/v3/files", "includePermissionsForView=bogus&fields=files(id),", "admin", _mask_refused("files(id),")),
+    ("/drive/v3/files", "includePermissionsForView=bogus&orderBy=bogus", "admin", (400, "invalid", "orderBy", None)),
+    ("/drive/v3/files", "includePermissionsForView=bogus&includeItemsFromAllDrives=true", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=bogus&q=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=bogus&pageToken=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=bogus&fields=nope", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus&supportsAllDrives=maybe", "admin", _TYPED),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus&fields=id,", "admin", _mask_refused("id,")),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus&acknowledgeAbuse=true", "admin", _ABUSE),
+    ("/drive/v3/files/{pdf}", "includePermissionsForView=bogus&fields=nope", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{nope}", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&pageSize=abc", "admin", _TYPED),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&pageSize=101", "admin", _RANGE),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&fields=permissions(id),", "admin", _mask_refused("permissions(id),")),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&useDomainAdminAccess=true", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&pageToken=bogus", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&pageSize=1&pageSize=2", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{nope}/permissions", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
     # a domain administrator's access, which no caller here has
     ("/drive/v3/files/{doc}/permissions", "useDomainAdminAccess=true", "admin", (404, "notFound", "fileId", None)),
     ("/drive/v3/files/{doc}/permissions", "useDomainAdminAccess=TRUE", "admin", (404, "notFound", "fileId", None)),

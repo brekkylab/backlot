@@ -2647,18 +2647,6 @@ def _jira_comment(c, site: str = "") -> dict:
     }
 
 
-def _issuetype(name: str, seed: str) -> dict:
-    name = name or "Task"
-    subtask = name.lower() in ("sub-task", "subtask")
-    return {
-        "id": str(synth.github_user_id("itype:" + name)),
-        "name": name,
-        "subtask": subtask,
-        "hierarchyLevel": -1 if subtask else 0,
-        "iconUrl": f"https://jira.example.com/issuetype/{name.lower().replace(' ', '-')}.png",
-    }
-
-
 _JIRA_ISSUE_EXPAND = (
     "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations"
 )
@@ -2681,6 +2669,18 @@ def _jira_expand_names(field_keys) -> dict[str, str]:
 
 def _jira_expand_schema(field_keys) -> dict[str, dict]:
     return {k: _JIRA_FIELD_BY_ID[k]["schema"] for k in field_keys if k in _JIRA_FIELD_BY_ID}
+
+
+def _issuetype(name: str, seed: str) -> dict:
+    name = name or "Task"
+    subtask = name.lower() in ("sub-task", "subtask")
+    return {
+        "id": str(synth.github_user_id("itype:" + name)),
+        "name": name,
+        "subtask": subtask,
+        "hierarchyLevel": -1 if subtask else 0,
+        "iconUrl": f"https://jira.example.com/issuetype/{name.lower().replace(' ', '-')}.png",
+    }
 
 
 def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool = False) -> dict:

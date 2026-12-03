@@ -15523,6 +15523,15 @@ _GMAIL_LONG_RUN_ROWS = [
     ('label:"(inbox)"', ["plan"]),
     ("in:(inbox)", ["plan"]),
     ("in:" + "x" * 522, []),
+    ("is:" + "x" * 522, []),
+    ("IS:" + "x" * 522, []),
+    ('is:"' + "x" * 522 + '"', []),
+    ("is:(" + "x" * 522 + ")", []),
+    ("category:" + "x" * 522, []),
+    ('category:"' + "x" * 522 + '"', []),
+    ("category:(" + "x" * 522 + ")", []),
+    ("x" * 522 + " is:unread", ["plan"]),
+    ("x" * 522 + " category:promotions", ["lunch"]),
     ("subject:" + "x" * 521, []),
     ("é" * 600, []),
 ]
@@ -15546,7 +15555,7 @@ def test_gmail_a_run_of_522_letters_and_digits(tmp_path):
                 "doc_id": "plan",
                 "title": "Rollout plan",
                 "content": "attached",
-                "label_ids": ["INBOX"],
+                "label_ids": ["INBOX", "UNREAD"],
                 "author_email": "bob@acme.com",
                 "created": "2026-03-01T09:00:00Z",
             },
@@ -15554,7 +15563,7 @@ def test_gmail_a_run_of_522_letters_and_digits(tmp_path):
                 "doc_id": "lunch",
                 "title": "Lunch",
                 "content": "Friday after standup?",
-                "label_ids": ["SENT"],
+                "label_ids": ["SENT", "CATEGORY_PROMOTIONS"],
                 "author_email": "mia@acme.com",
                 "created": "2026-03-02T09:00:00Z",
             },
@@ -26456,6 +26465,80 @@ def test_a_file_shared_with_no_one_but_its_owner_is_not_shared(wc, wh):
     }
     perms = wc.get(f"/drive/v3/files/{fid}/permissions", headers=h).json()["permissions"]
     assert [p["role"] for p in perms] == ["owner"]
+
+
+#: Messages carrying the labels `is:` and `category:` test, one of them holding words some of the
+#: rows spell so that a value searched as text is told from a label test, and the rows read as Gmail
+#: answered them (the comments at `_gmail_label_test` and `_GMAIL_DROPPED_WHEN_EMPTY`).
+_GMAIL_LABEL_TEST_RECORDS = [
+    {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD", "IMPORTANT"]},
+    {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT", "CATEGORY_PERSONAL"]},
+    {
+        "doc_id": "lunch",
+        "title": "Lunch on Friday",
+        "content": "Pizza is foo, category promotions, unread.",
+        "label_ids": ["INBOX", "STARRED", "CATEGORY_PROMOTIONS"],
+    },
+]
+_GMAIL_LABEL_TEST_ROWS = [
+    ("is:unread", ["plan"]),
+    ("-is:unread", ["reply", "lunch"]),
+    ("is:read", ["reply", "lunch"]),
+    ("-is:read", ["plan"]),
+    ("IS:UNREAD", ["plan"]),
+    ("is:starred", ["lunch"]),
+    ("is:important", ["plan"]),
+    ("-is:important", ["reply", "lunch"]),
+    ("category:promotions", ["lunch"]),
+    ("category:Promotions", ["lunch"]),
+    ("-category:promotions", ["plan", "reply"]),
+    ("category:primary", []),
+    ("category:personal", ["reply"]),
+    ("is:personal", ["reply"]),
+    ("category:inbox", []),
+    ("category:unread", []),
+    ("category:starred", []),
+    ("category:sent", []),
+    ("category:important", []),
+    ("category:category_promotions", []),
+    ("is:unread is:important", ["plan"]),
+    ("{is:unread is:starred}", ["plan", "lunch"]),
+    ("-{is:unread is:starred}", ["reply"]),
+    ("{category:promotions category:updates}", ["lunch"]),
+    ("is:Sent", ["reply"]),
+    ("-is:sent", ["plan", "lunch"]),
+    ("is:anywhere", ["plan", "reply", "lunch"]),
+    ("-is:anywhere", []),
+    ("is:foo", []),
+    ("-is:foo", ["plan", "reply", "lunch"]),
+    ("is:unread.", []),
+    ("category:promotions.", []),
+    ("-category:promotions.", ["plan", "reply", "lunch"]),
+    ("is:", ["plan", "reply", "lunch"]),
+    ("-is:", ["plan", "reply", "lunch"]),
+    ("category:", ["plan", "reply", "lunch"]),
+]
+
+
+def test_gmail_is_and_category_search_test_labels(tmp_path):
+    """`is:` and `category:` read as the label tests `_gmail_label_test` names, and with no value
+    as no test at all, on both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_LABEL_TEST_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_LABEL_TEST_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
 #: Attachment names made up in the shapes Gmail answered `filename:` for, and a message with no

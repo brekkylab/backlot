@@ -2534,8 +2534,16 @@ class _JqlParser:
             self._next()
 
 
+def _jql_field(*names: str) -> str:
+    """A regex for a clause's field, one of ``names``: unquoted, or in double or single quotes, as
+    Jira Cloud reads `"status" = "In Progress"` and `'project' = SCRUM` (2026-12-03). The caller
+    makes the match case-blind, as `"PROJECT"` is read too."""
+    group = "|".join(names)
+    return rf"""(?:\b(?:{group})|"(?:{group})"|'(?:{group})')"""
+
+
 def _project_from_jql(conn, jql: str, request: Request | None = None):
-    m = re.search(r"project\s*=\s*[\"']?([A-Za-z0-9_]+)", jql)
+    m = re.search(_jql_field("project") + r"\s*=\s*[\"']?([A-Za-z0-9_]+)", jql, re.IGNORECASE)
     if not m:
         return None
     container = _jira_container_for_key(conn, m.group(1), request)
@@ -2545,17 +2553,18 @@ def _project_from_jql(conn, jql: str, request: Request | None = None):
 def _text_from_jql(jql: str) -> str | None:
     """Extract the search term from a ``text ~``/``summary ~``/``description ~`` JQL clause
     (the `~` "contains" operator). Returns None when the JQL carries no text predicate."""
+    field = _jql_field("text", "summary", "description")
     m = (
-        re.search(r'\b(?:text|summary|description)\s*~\s*"([^"]+)"', jql)
-        or re.search(r"\b(?:text|summary|description)\s*~\s*'([^']+)'", jql)
-        or re.search(r"\b(?:text|summary|description)\s*~\s*([^\s()]+)", jql)
+        re.search(field + r'\s*~\s*"([^"]+)"', jql, re.IGNORECASE)
+        or re.search(field + r"\s*~\s*'([^']+)'", jql, re.IGNORECASE)
+        or re.search(field + r"\s*~\s*([^\s()]+)", jql, re.IGNORECASE)
     )
     return m.group(1).strip() if m else None
 
 
 _JQL_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s,()"']+(?:\s*\(\s*\))?)"""
 _JQL_ASSIGNEE_CLAUSE = re.compile(
-    rf"""\bassignee\s*(?:
+    rf"""{_jql_field("assignee")}\s*(?:
         (?P<cmp>!?=)\s*(?P<one>{_JQL_VALUE})
         | (?P<in>not\s+in|in)\s*\((?P<many>(?:[^()]|\(\s*\))*)\)
         | is\s+(?P<neg>not\s+)?(?:empty|null)\b
@@ -2681,8 +2690,10 @@ def _jql_clause_starts(jql: str, fields):
             return None
         if text == "not" and opens_clause(i):
             return None
-        if text in fields and opens_clause(i):
-            starts.append((i, text))
+        # A field is read in quotes too: `"status" = "In Progress"` (Jira Cloud, 2026-12-03).
+        name = _jql_text(tokens[i][0]).lower() if tokens[i][2] else None
+        if name in fields and opens_clause(i):
+            starts.append((i, name))
     return tokens, starts
 
 

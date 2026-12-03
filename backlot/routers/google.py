@@ -4985,10 +4985,10 @@ async def drive_files_list(request: Request):
         page_size=True,
     )
     limit = _drive_page_size(typed["pageSize"])
-    _drive_refuse_a_permissions_view(request)
     _drive_refuse_a_trailing_comma(request)
     # 400 on an unusable key, 403 on a key named twice
     order = _drive_order_specs(gerr.first_repeat(params, "orderBy"))
+    _drive_refuse_a_permissions_view(request)
     shared_items = _drive_true(request, "includeItemsFromAllDrives") or _drive_true(
         request, "includeTeamDriveItems"
     )
@@ -5186,8 +5186,6 @@ async def drive_files_get(file_id: str, request: Request):
     _drive_typed(request, "acknowledgeAbuse", "supportsAllDrives", "supportsTeamDrives")
     if download:
         caller = _require(request, download=True)
-    else:
-        _drive_refuse_a_permissions_view(request)
     _refuse_an_undecodable_path(request)
     if not download:
         _drive_refuse_a_trailing_comma(request)
@@ -5198,6 +5196,7 @@ async def drive_files_get(file_id: str, request: Request):
     outer = _BATCH_OUTER.get()
     if not download and _drive_true(request, "acknowledgeAbuse") and (outer is None or outer.lone):
         raise gerr.abuse_acknowledgment_not_applicable()
+    _drive_refuse_a_permissions_view(request)
     ids = auth.visible_ids(request, caller)
     row = store.gdrive_by_id(conn, file_id, visible_ids=ids)
     if row is None:
@@ -5319,9 +5318,9 @@ async def drive_files_permissions(file_id: str, request: Request):
         request, "supportsAllDrives", "supportsTeamDrives", "useDomainAdminAccess", page_size=True
     )["pageSize"]
     _drive_page_size_in_range(sizes, 100)
-    _drive_refuse_a_permissions_view(request)
     _refuse_an_undecodable_path(request)
     _drive_refuse_a_trailing_comma(request)
+    _drive_refuse_a_permissions_view(request)
     # Refused in real's order, measured by sending two bad values at once: the `pageToken`
     # refusals, a repeated `pageSize`'s 500, the domain-administrator refusal and the file lookup
     # below, and a token issued for another file after those, in `_drive_permission_page`. The
@@ -6323,13 +6322,17 @@ def _drive_typed(request: Request, *bools: str, page_size: bool = False) -> dict
 
 
 def _drive_refuse_a_permissions_view(request: Request) -> None:
-    """The 400 for an `includePermissionsForView` other than `published`. Measured 2026-11-28 on
-    `files.list`, `files.get` and `permissions.list`: `published` was served, while `bogus` and an
-    empty value were each refused with `Only a 'published' value is supported.`, reason `invalid`,
-    at `include_permissions_for_view`. Only metadata reads were measured, so a `files.get` download
-    leaves the parameter unread. Not measured either: its place among the other refusals, a repeat
-    of the parameter (the first repeat is read) and a differently cased `Published` (refused here,
-    as an exact match is required)."""
+    """The 400 for an `includePermissionsForView` other than `published`. Measured on `files.list`,
+    `files.get` and `permissions.list` with a Workspace member's token on 2026-11-28 and
+    2026-12-03: `published` was served, and `bogus`, an empty value and `Published` were each
+    refused with `Only a 'published' value is supported.`, reason `invalid`, at
+    `include_permissions_for_view`, as was ` published` on `files.list`. A `files.get` download
+    answered `published`, `bogus` and an empty value as a metadata read does. The first repeat is
+    read: on `files.list`, `published` then `bogus` was served, and the other order refused. Sent
+    beside another bad value on 2026-12-03, it came after the typed parameters, the `pageSize`
+    range, a `fields` ending in a comma, `orderBy` and the `acknowledgeAbuse` 403, and ahead of the
+    shared-drive 403, `q`, `pageToken`, an unknown name in `fields`, a repeated `pageSize`,
+    `useDomainAdminAccess` and a file that does not exist."""
     view = gerr.first_repeat(request.query_params, "includePermissionsForView")
     if view is not None and view != "published":
         raise gerr.invalid_value(

@@ -26463,7 +26463,7 @@ def test_a_file_shared_with_no_one_but_its_owner_is_not_shared(wc, wh):
 #: answered them (the comments at `_gmail_label_test` and `_GMAIL_DROPPED_WHEN_EMPTY`).
 _GMAIL_LABEL_TEST_RECORDS = [
     {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD", "IMPORTANT"]},
-    {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT"]},
+    {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT", "CATEGORY_PERSONAL"]},
     {
         "doc_id": "lunch",
         "title": "Lunch on Friday",
@@ -26484,6 +26484,14 @@ _GMAIL_LABEL_TEST_ROWS = [
     ("category:Promotions", ["lunch"]),
     ("-category:promotions", ["plan", "reply"]),
     ("category:primary", []),
+    ("category:personal", ["reply"]),
+    ("is:personal", ["reply"]),
+    ("category:inbox", []),
+    ("category:unread", []),
+    ("category:starred", []),
+    ("category:sent", []),
+    ("category:important", []),
+    ("category:category_promotions", []),
     ("is:unread is:important", ["plan"]),
     ("is:Sent", ["reply"]),
     ("-is:sent", ["plan", "lunch"]),

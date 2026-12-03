@@ -2346,7 +2346,7 @@ def _gmail_subject_has(title: object, value: str) -> bool:
 
 
 # `is:` and `category:` read as label tests: `is:` as `in:`, with `is:read` as `-in:unread`, and
-# `category:` as `label:` with `category_` in front of its value, in any letter case and with the
+# `category:` as a test of the `CATEGORY_` label its value names, in any letter case and with the
 # quotes around the value left out. Measured against gmail.googleapis.com on 2026-11-28: `is:unread`
 # answered the 196 messages `label:unread` answers, `is:read` and `-is:unread` the other 680,
 # `is:starred` the 3 of `label:starred`, `is:important` the 587 of `label:important`, and
@@ -2360,13 +2360,16 @@ def _gmail_subject_has(title: object, value: str) -> bool:
 # `CATEGORY:PROMOTIONS` and `category:"promotions"` answered, `category:updates` the 362 carrying
 # `CATEGORY_UPDATES` and `category:personal` the 337 carrying `CATEGORY_PERSONAL`; and `is:foo`,
 # `is:unread.`, `category:foo` and `category:promotions.` none, where each with a `-` in front
-# answered every message.
+# answered every message; `is:personal` answered 337, as many as carry `CATEGORY_PERSONAL`. On
+# 2026-12-03, on the same mailbox, `category:inbox`, `category:unread`, `category:starred`,
+# `category:sent`, `category:important` and `category:category_promotions` answered no message on
+# either listing, where `label:` with each of the first five answered 831, 202, 3, 88 and 611.
 def _gmail_label_test(key: str, value: str, negated: bool) -> tuple[str, str]:
-    """The `ops` key and the label an `is:` or `category:` value is read as, ``negated`` for a
+    """The `ops` key and the value an `is:` or `category:` value is read as, ``negated`` for a
     `-` in front of the operator."""
     value = value.strip('"')
     if key == "category":
-        return ("-label" if negated else "label"), f"category_{value}"
+        return ("-category" if negated else "category"), value
     if value.lower() == "read":
         value, negated = "unread", not negated
     return ("-in" if negated else "in"), value
@@ -2426,6 +2429,12 @@ def _gmail_op_match(row, ops: dict) -> bool:
             return False
     for v in ops.get("-label", []) + ops.get("-in", []):
         if v.lower() in named:
+            return False
+    for v in ops.get("category", []):
+        if f"category_{v.lower()}" not in labels:
+            return False
+    for v in ops.get("-category", []):
+        if f"category_{v.lower()}" in labels:
             return False
     if any(v.lower() == "anywhere" for v in ops.get("-in", [])):
         return False

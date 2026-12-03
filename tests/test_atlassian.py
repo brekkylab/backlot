@@ -577,6 +577,7 @@ def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
                 "description,lead,issueTypes,url,projectKeys,permissions,insight"
             )
             assert project["properties"] == {}
+            assert project["self"] == f"http://testserver/rest/api/3/project/{project['id']}"
         one, other = projects[0], projects[1]
 
         def keys_of(params):
@@ -1486,9 +1487,10 @@ def test_jira_search_filtered_by_project(client, admin_h):
     # the synthesized one above -- the served spelling resolves...
     served_key = by_key["issues"][0]["key"]
     assert served_key.startswith(synth_key + "-")
-    assert (
-        client.get(f"/atlassian/rest/api/3/issue/{served_key}", headers=admin_h).status_code == 200
+    report = client.get(
+        f"/atlassian/rest/api/3/issue/{served_key}", headers=admin_h, params={"fields": "project"}
     )
+    assert report.status_code == 200, report.text
     # ...but the literal container NAME as an issue-key prefix does not, even though it resolves
     # perfectly well as a JQL project TOKEN just above: `_jira_container_for_key`'s three-way
     # tolerance (provided prefix / synthesized key / literal name) is a deliberate affordance for
@@ -1499,6 +1501,16 @@ def test_jira_search_filtered_by_project(client, admin_h):
     suffix = served_key.rsplit("-", 1)[1]
     aliased = client.get(f"/atlassian/rest/api/3/issue/payments-{suffix}", headers=admin_h)
     assert aliased.status_code == 404
+
+    # an issue's `fields.project`, from `issue/{key}` and from `search/jql` alike, lists `self`
+    # first and ends it in the project's `id`
+    project = report.json()["fields"]["project"]
+    assert project["self"] == f"http://testserver/rest/api/3/project/{project['id']}"
+    expected_fields = ["self", "id", "key", "name", "projectTypeKey", "simplified", "avatarUrls"]
+    assert list(project) == expected_fields
+    assert [list(issue["fields"]["project"].items()) for issue in by_key["issues"]] == [
+        list(project.items())
+    ] * len(by_key["issues"])
 
     # an unresolvable project is strict: zero results, not the unfiltered corpus
     bogus = client.get(

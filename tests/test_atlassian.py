@@ -1834,6 +1834,7 @@ def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
         ("updated >= -60m", []),
         ("updated >= -60M", []),
         ('created >= "-1w4d"', []),
+        ('created >= "-1w -4d"', []),
         ("created >= -1y", []),
         ("created < -1y", []),
         ("created >= nope", []),

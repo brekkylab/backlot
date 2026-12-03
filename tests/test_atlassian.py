@@ -804,6 +804,11 @@ _CONVERSION_ROWS = [
     ([("action", "bogus"), ("orderBy", "bogus")], "action", "bogus"),
     ([("status", "live,"), ("action", "bogus")], "action", "bogus"),
     ([("status", "live,"), ("categoryId", "x")], "categoryId", "x"),
+    ([("nullsLast", "x"), ("action", "bogus")], "action", "bogus"),
+    ([("action", "bogus"), ("nullsLast", "x")], "action", "bogus"),
+    ([("nullsLast", "x"), ("status", "bogus")], "status", "bogus"),
+    ([("status", "bogus"), ("nullsLast", "x")], "status", "bogus"),
+    ([("status", "live,"), ("nullsLast", "x")], "nullsLast", "x"),
 ]
 
 
@@ -889,6 +894,7 @@ def test_jira_project_search_reads_status_and_action(client, admin_h):
         ([("status", "live,"), ("orderBy", "name")], failed),
         ([("status", "live,"), ("query", "zzqq")], failed),
         ([("status", "live,"), ("startAt", "5")], failed),
+        ([("nullsLast", "true"), ("status", "live,")], failed),
         ([("status", "live,"), ("orderBy", "bogus")], order_refused),
         ([("status", " "), ("orderBy", "bogus")], order_refused),
     ]

@@ -705,13 +705,13 @@ async def jira_project_search(request: Request):
     limit = min(100, max(1, _int_param(request, "maxResults", 50)))
     # Converted after `startAt` and `maxResults` and before `orderBy` is read, as real converts it.
     category = _int_param(request, "categoryId", None, width=JAVA_LONG)
-    # Converted after `categoryId` and before `orderBy` is read, as real converts it (Jira Cloud,
-    # 2026-12-02), and read for that refusal alone: the baseline's `nullsLast` entry says why the
-    # parameter is a gap.
-    _bool_param(request, "nullsLast")
     # Then `action`, then `status`, each ahead of `orderBy` (Jira Cloud, 2026-12-02).
     _jira_project_action(request)
     statuses = _jira_project_statuses(request)
+    # Converted after `status` (Jira Cloud, 2026-12-03) and before `orderBy` is read (2026-12-02),
+    # as real converts it, and read for that refusal alone: the baseline's `nullsLast` entry says
+    # why the parameter is a gap.
+    _bool_param(request, "nullsLast")
     # Read for the refusal of `_jira_project_order`. The sort itself is not served, so `orderBy`
     # stays undeclared: `qp` is for a parameter Backlot honours, and advertising this one would
     # offer a client an order the listing never applies. `backlot diff --source jira` keeps the gap.

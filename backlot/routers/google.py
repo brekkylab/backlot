@@ -1015,6 +1015,8 @@ _GMAIL_KEYS = {
     "label",
     "in",
     "has",
+    "is",
+    "category",
     "filename",
     "rfc822msgid",
     "newer_than",
@@ -1043,8 +1045,10 @@ _GMAIL_ADDRESS_KEYS = {"from", "to", "cc", "bcc"}
 # and `in:""`, a tab or two spaces after the colon, and `SUBJECT:`. `probe label:` answered as
 # `probe` does, and `threads.list` answered each of the three with every thread. An empty
 # `rfc822msgid:` is not one of them and stays in the free text: measured on 2026-12-02 on both
-# listings, it answered no message and its two negations every message.
-_GMAIL_DROPPED_WHEN_EMPTY = {"subject", "label", "in"}
+# listings, it answered no message and its two negations every message. On the same day `is:`,
+# `category:`, `-is:` and `-category:` answered every message and every thread, and `probe is:` and
+# `probe category:` what `probe` answers.
+_GMAIL_DROPPED_WHEN_EMPTY = {"subject", "label", "in", "is", "category"}
 # The operators whose value a `+` ends. Measured on a Workspace mailbox on 2026-10-15:
 # `cc:<local>+<word>`, `from:<local>+update` and `to:<local>+update` answered the ids of the
 # operator with `+<word>` sent as a search term of its own; `cc:<local>+`, `cc:<local>++` and
@@ -1748,7 +1752,9 @@ def _gmail_closed_quote(m: re.Match) -> str:
 _GMAIL_LONG_RUN = re.compile(r"[A-Za-z0-9]{522,}")
 # The operators whose value keeps a long run, read by `_gmail_long_runs`; after `has:` only an
 # unbracketed one, as the comment on a quoted `has:` value in `_parse_gmail_q` measures.
-_GMAIL_RUN_KEPT_IN = re.compile(r'(?i:(?:label|in|newer_than|older_than):"?[()\[\]]*|has:"?)\Z')
+_GMAIL_RUN_KEPT_IN = re.compile(
+    r'(?i:(?:label|in|is|category|newer_than|older_than):"?[()\[\]]*|has:"?)\Z'
+)
 
 
 def _gmail_long_runs(q: str) -> str:
@@ -1776,7 +1782,10 @@ def _gmail_long_runs(q: str) -> str:
     `(R) the`, `{R} the`, `"R the"`, `R.x300`, `R NOT`, `label:R`, `label:"R"`, `in:R`, `has:R` and
     `newer_than:R` answered nothing, as `x300.x300`, `x521.`, `label:x521`, `in:x521` and `NOT` did;
     `x600é` answered the ids of `é`, and 2000 of `é` nothing. On 2026-11-29, `R filename:pdf` and
-    `filename:pdf R` answered the ids of `filename:pdf`, and `filename:R` every message."""
+    `filename:pdf R` answered the ids of `filename:pdf`, and `filename:R` every message. On
+    2026-12-03, on messages.list and threads.list over a mailbox of 912 messages, `R is:unread` and
+    `R category:promotions` answered the ids of `is:unread` and `category:promotions`, and `is:R`,
+    `IS:R`, `is:"R"`, `is:(R)`, `category:R`, `category:"R"` and `category:(R)` nothing."""
     terms = [[m.start(), m.end(), m.group()] for m in re.finditer(r"[^ \t\n\r\f\v]+", q)]
     for i, (_, end, term) in enumerate(terms):
         run = _GMAIL_LONG_RUN.search(term)
@@ -1816,10 +1825,48 @@ def _gmail_long_runs(q: str) -> str:
 _GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.IGNORECASE)
 
 
+def _gmail_size_words(q: str) -> str:
+    """``q`` with a space after the size `_GMAIL_SIZE` reads at the front of a `larger:` or
+    `smaller:` value, or a `size:` one, when the rest of the value, past any `"`, `)` and `}` at its
+    end, is letters and digits of any script, `_` and `,`: the text is then a term of its own, a
+    word beside the operator and, in a `(…)` or `{…}` group, a term of the group. Other text keeps
+    the value whole, and so does an operator inside a quoted run, as `_parse_gmail_q` reads one.
+
+    Measured against gmail.googleapis.com on 2026-12-02 and 2026-12-03: `larger:1Mx` answered the
+    ids of `larger:1M x`, `larger:1G` those of `larger:1 G`, `larger:1b` those of `larger:1 b`,
+    `larger:1,000` those of `larger:1 000`, `smaller:1Mx` those of `smaller:1M x`, `size:1Mx` those
+    of `size:1M x`, `LARGER:1Mx` those of `LARGER:1M x`, `larger:-1Mx` those of `larger:-1M x`,
+    `larger:1M회의` those of `larger:1M 회의` and `larger:1Mx"` those of `larger:1M x`, and
+    `-larger:1Mx` those of `-larger:1M x`, where the `-` negates the operator and not the word.
+    `-larger:1.5M` answered every message, the ids of `-larger:abc`, where `-larger:1 .5M` answered
+    none. `-larger:1M_x` and `-larger:1M` with U+0661 after it answered none, as their spaced forms
+    did, and `-larger:1M회의` the ids of `-larger:1M 회의`. In a group, `{larger:1Mx}` answered the ids
+    of `{larger:1M x}`, those of `larger:1M` and of `x` together; `{-larger:1Mx}` those of
+    `{-larger:1M x}`; `(larger:1Mx)` those of `larger:1Mx`; and `-(larger:1Mx)` those of
+    `-(larger:1M x)`. Of text with other characters, only `.5M` was measured. The value of another
+    operator keeps its text: `-from:1Mx`, `-to:1Mx`, `-cc:1Mx`, `-bcc:1Mx` and `-label:1Mx` answered
+    every message, where their spaced forms answered the ids of `x`."""
+
+    def split(m):
+        if m.string.count('"', 0, m.start()) % 2 and '"' in m.string[m.end(1) + 1 :]:
+            return m.group(0)
+        key = m.group(1).lower()
+        read = _GMAIL_SIZE.match(m.group(2))
+        if _GMAIL_KEY_ALIASES.get(key, key) not in ("larger", "smaller") or read is None:
+            return m.group(0)
+        if not re.fullmatch(r"[\w,]+", m.group(2)[read.end() :].rstrip('")}')):
+            return m.group(0)
+        cut = m.start(2) + read.end() - m.start()
+        return f"{m.group(0)[:cut]} {m.group(0)[cut:]}"
+
+    return _GMAIL_OP.sub(split, q)
+
+
 def _parse_gmail_q(q: str) -> tuple[str, dict]:
     """Split a Gmail search `q` into (free_text, operators). Honors from:/to:/cc:/bcc:/subject:/
     after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename:/rfc822msgid:/
     larger:/smaller:/size: — the rest is free text matched full-text."""
+    q = _gmail_size_words(q)
     q = _gmail_brace_leads(q)
     q, any_groups, not_any_groups = _gmail_braces(q)
     q = _GMAIL_QUOTED_OPERATOR.sub(r"\1\2", q)
@@ -1887,6 +1934,10 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                 if key in _GMAIL_DROPPED_WHEN_EMPTY:
                     return " "
                 return m.group(0)
+            if key in ("is", "category"):
+                stored, label = _gmail_label_test(key, value, m.group(0).startswith("-"))
+                ops.setdefault(stored, []).append(label)
+                return " "
             # A value is no age when it starts with a `"` or has a `"` followed by anything but
             # quotes, and with a `-` in front it is left out; quotes that end an age are left out of
             # it. Measured on a Workspace mailbox on 2026-10-21 and 2026-10-22: `newer_than:"`,
@@ -2337,6 +2388,36 @@ def _gmail_subject_has(title: object, value: str) -> bool:
     return re.search(pattern, title.lower()) is not None
 
 
+# `is:` and `category:` read as label tests: `is:` as `in:`, with `is:read` as `-in:unread`, and
+# `category:` as a test of the `CATEGORY_` label its value names, in any letter case and with the
+# quotes around the value left out. Measured against gmail.googleapis.com on 2026-11-28: `is:unread`
+# answered the 196 messages `label:unread` answers, `is:read` and `-is:unread` the other 680,
+# `is:starred` the 3 of `label:starred`, `is:important` the 587 of `label:important`, and
+# `category:promotions` the 106 of `label:promotions`; `category:updates` answered 350, and
+# `category:social`, `category:primary` and `category:forums` none there. On 2026-12-02, on a
+# mailbox of 908 messages, `messages.list` and `threads.list` answered `IS:UNREAD`, `is:"unread"`
+# and `-is:read` with the ids of `label:unread`, `IS:READ` and `is:"read"` with those of
+# `-label:unread`, `is:Sent` with those of `in:sent` and `-is:sent` with those of `-in:sent`;
+# `is:anywhere` answered 911 messages, 3 more than no `q`, and `-is:anywhere` none;
+# `category:promotions` the 110 messages carrying `CATEGORY_PROMOTIONS`, as many as
+# `CATEGORY:PROMOTIONS` and `category:"promotions"` answered, `category:updates` the 362 carrying
+# `CATEGORY_UPDATES` and `category:personal` the 337 carrying `CATEGORY_PERSONAL`; and `is:foo`,
+# `is:unread.`, `category:foo` and `category:promotions.` none, where each with a `-` in front
+# answered every message; `is:personal` answered 337, as many as carry `CATEGORY_PERSONAL`. On
+# 2026-12-03, on the same mailbox, `category:inbox`, `category:unread`, `category:starred`,
+# `category:sent`, `category:important` and `category:category_promotions` answered no message on
+# either listing, where `label:` with each of the first five answered 831, 202, 3, 88 and 611.
+def _gmail_label_test(key: str, value: str, negated: bool) -> tuple[str, str]:
+    """The `ops` key and the value an `is:` or `category:` value is read as, ``negated`` for a
+    `-` in front of the operator."""
+    value = value.strip('"')
+    if key == "category":
+        return ("-category" if negated else "category"), value
+    if value.lower() == "read":
+        value, negated = "unread", not negated
+    return ("-in" if negated else "in"), value
+
+
 def _gmail_op_match(row, ops: dict) -> bool:
     if _GMAIL_NOTHING in ops:
         return False
@@ -2391,6 +2472,12 @@ def _gmail_op_match(row, ops: dict) -> bool:
             return False
     for v in ops.get("-label", []) + ops.get("-in", []):
         if v.lower() in named:
+            return False
+    for v in ops.get("category", []):
+        if f"category_{v.lower()}" not in labels:
+            return False
+    for v in ops.get("-category", []):
+        if f"category_{v.lower()}" in labels:
             return False
     if any(v.lower() == "anywhere" for v in ops.get("-in", [])):
         return False

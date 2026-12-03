@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import base64
 import binascii
+import calendar
 import hashlib
 import json
+import math
 import re
 import time
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from html.entities import codepoint2name
+from operator import eq, ge, gt, le, lt
 from pathlib import Path
 from urllib.parse import quote
 
@@ -575,6 +578,58 @@ def _jira_project_order(raw: str) -> None:
 
 # The `projectTypeKey` of every project served here.
 _JIRA_PROJECT_TYPE = "software"
+# Case-sensitive enum values accepted by Jira Cloud's `GET /rest/api/3/project/search` for `status`
+# (comma-separated or repeated) and `action`.
+_JIRA_PROJECT_STATUSES = frozenset({"live", "archived", "deleted"})
+_JIRA_PROJECT_ACTIONS = frozenset({"view", "browse", "edit", "create"})
+
+
+def _jira_project_statuses(request: Request) -> set[str] | None:
+    """The `status` values ``project/search`` narrows the listing to, or ``None`` when it was sent
+    none or a lone empty one; Jira's conversion 400 for a value naming no status.
+
+    Measured against Jira Cloud on 2026-12-02. A lone `status` is a list split at its commas and a
+    repeated one a value per entry, each trimmed of what Java's `String.trim` removes
+    (:data:`_JAVA_TRIMMED`) and compared in its case. `live`, `live,archived` and `live, archived`
+    kept the project, as did `live` with a space or U+0001 in front or a space or U+001F behind and
+    `live` beside a second `status` of ` archived`; `archived`, `deleted` and `archived,deleted`
+    kept none, and a lone empty value filtered nothing. `LIVE`, `bogus`, ` bogus`, `live` behind a
+    no-break space, `live,bogus` and `bogus,` were the 400 naming the value as sent, and `live`
+    beside a second `status` of `bogus` or of `live,archived` the 400 naming a Java array. A member
+    the trim leaves empty (in `live,`, `,live`, a lone space and `,`, and an empty value or a space
+    beside a second `status`) is the empty string in the set, which :func:`jira_project_search`
+    answers with real's 500.
+    """
+    values = request.query_params.getlist("status")
+    if not values or values == [""]:
+        return None
+    members = values[0].split(",") if len(values) == 1 else values
+    statuses = {member.strip(_JAVA_TRIMMED) for member in members}
+    if statuses - _JIRA_PROJECT_STATUSES - {""}:
+        raise errors_atlassian.integer_conversion_failure(_echoed_path(request), "status", values)
+    return statuses
+
+
+def _jira_project_action(request: Request) -> None:
+    """Jira's conversion 400 for a ``project/search`` `action` naming no action.
+
+    Measured against Jira Cloud on 2026-12-02. The first `action` is the one read, trimmed of
+    :data:`_JAVA_TRIMMED`, compared in its case and not split at its commas: `view`, `browse`,
+    `create`, ` browse`, `browse` behind U+0001, and `browse` or ` browse` before a second `action`
+    of `bogus` listed the project, and `VIEW`, `Browse`, `bogus`, ` bogus`, `browse` behind a
+    no-break space, `browse,view` and `browse,` were the 400 naming the value as sent, as `bogus` or
+    `BROWSE` before a second `action` and a space before `bogus` were the 400 naming a Java array.
+    An empty first value filters nothing, before `browse` and before `bogus`, and so does a lone
+    value the trim leaves empty. `edit` listed no project for the account measured, which is not
+    modelled: an `action` that converts keeps the listing here.
+    """
+    values = request.query_params.getlist("action")
+    if not values or values[0] == "" or (len(values) == 1 and not values[0].strip(_JAVA_TRIMMED)):
+        return
+    if values[0].strip(_JAVA_TRIMMED) not in _JIRA_PROJECT_ACTIONS:
+        raise errors_atlassian.integer_conversion_failure(_echoed_path(request), "action", values)
+
+
 # What `typeKey` trims from each value: the 25 code points of Unicode's White_Space property, each
 # of which kept the project on 2026-10-25 in front of `software` and after it, where U+0001,
 # U+001C to U+001F, U+007F, U+00AD, U+180E, U+200B and U+FEFF kept none. `str.strip()` would take
@@ -584,9 +639,15 @@ _JIRA_TYPE_KEY_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3
 )
 
 
-def _jira_project_kept(request: Request, name: str, key: str, category: int | None) -> bool:
-    """Whether ``project/search`` keeps this project under `query`, `keys`, `typeKey` and the
-    ``category`` its `categoryId` converted to.
+def _jira_project_kept(
+    request: Request,
+    name: str,
+    key: str,
+    category: int | None,
+    statuses: set[str] | None,
+) -> bool:
+    """Whether ``project/search`` keeps this project under `query`, `keys`, `typeKey`, the
+    ``category`` its `categoryId` converted to and the ``statuses`` its `status` named.
 
     Measured against Jira Cloud on 2026-10-09 and 2026-10-22, on a site of one project. `query`
     keeps a project whose name or key holds the text, both lower-cased and nothing trimmed: the
@@ -602,7 +663,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
     `typeKey=business&typeKey=software` kept the project, `business`, `bogus`, `%01software` and
     `ſoftware` kept none, and an empty value or `,` filtered nothing, all at 200. A project here
     is software and carries no category, so any `categoryId` that converts keeps none
-    (`categoryId=99`, `0` and `-1` kept none).
+    (`categoryId=99`, `0` and `-1` kept none). Every project here is `live`, so ``statuses`` without
+    `live` keeps none.
     """
     query = request.query_params.get("query")
     if query:
@@ -619,6 +681,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
     }
     if types - {""} and _JIRA_PROJECT_TYPE not in types:
         return False
+    if statuses is not None and "live" not in statuses:
+        return False
     return category is None
 
 
@@ -632,6 +696,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
             qp("keys"),
             qp("typeKey"),
             qp("categoryId", "integer"),
+            qp("status"),
+            qp("action"),
         ]
     },
 )
@@ -642,9 +708,12 @@ async def jira_project_search(request: Request):
     limit = min(100, max(1, _int_param(request, "maxResults", 50)))
     # Converted after `startAt` and `maxResults` and before `orderBy` is read, as real converts it.
     category = _int_param(request, "categoryId", None, width=JAVA_LONG)
-    # Converted after `categoryId` and before `orderBy` is read, as real converts it (Jira Cloud,
-    # 2026-12-02), and read for that refusal alone: the baseline's `nullsLast` entry says why the
-    # parameter is a gap.
+    # Then `action`, then `status`, each ahead of `orderBy` (Jira Cloud, 2026-12-02).
+    _jira_project_action(request)
+    statuses = _jira_project_statuses(request)
+    # Converted after `status` (Jira Cloud, 2026-12-03) and before `orderBy` is read (2026-12-02),
+    # as real converts it, and read for that refusal alone: the baseline's `nullsLast` entry says
+    # why the parameter is a gap.
     _bool_param(request, "nullsLast")
     # Read for the refusal of `_jira_project_order`. The sort itself is not served, so `orderBy`
     # stays undeclared: `qp` is for a parameter Backlot honours, and advertising this one would
@@ -652,24 +721,31 @@ async def jira_project_search(request: Request):
     raw_order = _str_param(request, "orderBy")
     if raw_order is not None:
         _jira_project_order(raw_order)
+    if statuses is not None and "" in statuses:
+        # After the `orderBy` refusal: `orderBy=name`, `query=zzqq` and `startAt=5` beside
+        # `status=live,` left the 500 in place (Jira Cloud, 2026-12-02).
+        request.state.answered_5xx = True  # the vendor's own answer, not this server's
+        raise errors_atlassian.project_search_empty_status()
     conn = auth.conn(request)
     caller = _jira_caller(request)
     ids = auth.visible_ids(request, caller)
     values = []
     for r in _reachable_projects(conn, ids):
         key = _project_key(conn, r["name"])
-        if not _jira_project_kept(request, r["name"], key, category):
+        if not _jira_project_kept(request, r["name"], key, category, statuses):
             continue
+        project_id = _jira_project_id(r["name"])
         # The members real answers for a classic project with no category, in the order it lists
         # them. Measured 2026-12-02 on the 100 projects ecosystem.atlassian.net lists anonymously:
         # every one classic, with this `expand` and an empty `properties` and with no `entityId` or
         # `uuid`, and the 53 with a category adding `projectCategory` after `avatarUrls`. A next-gen
         # project on another site carried `entityId` and `uuid` after `properties` the same day.
+        # Each of the 100 had a `self` ending in its `id`.
         values.append(
             {
                 "expand": "description,lead,issueTypes,url,projectKeys,permissions,insight",
-                "self": f"{_site(request)}/rest/api/3/project/{key}",
-                "id": str(synth.github_user_id(r["name"])),
+                "self": f"{_site(request)}/rest/api/3/project/{project_id}",
+                "id": project_id,
                 "key": key,
                 "name": r["name"],
                 "avatarUrls": synth.avatar_urls("proj:" + key),
@@ -1229,11 +1305,12 @@ async def jira_search(request: Request):
     assignee_match = _assignee_from_jql(jql, caller)
     key_match = _key_from_jql(jql)
     name_match = _name_from_jql(jql)
-    if assignee_match is not None or key_match is not None or name_match is not None:
-        # A clause `_assignee_from_jql`, `_key_from_jql` or `_name_from_jql` reads narrows the rows
-        # the project and the text term leave, so it is read over the whole match set and the page
-        # cut from what it keeps: a count taken before it would make `nextPageToken` promise rows
-        # the clause then drops.
+    date_match = _date_from_jql(jql)
+    if any(match is not None for match in (assignee_match, key_match, name_match, date_match)):
+        # A clause `_assignee_from_jql`, `_key_from_jql`, `_name_from_jql` or `_date_from_jql`
+        # reads narrows the rows the project and the text term leave, so it is read over the whole
+        # match set and the page cut from what it keeps: a count taken before it would make
+        # `nextPageToken` promise rows the clause then drops.
         if term:
             matched = store.search_documents(
                 conn, term, "jira", ids, limit=100_000, container=container, jira_order=order_by
@@ -1248,6 +1325,7 @@ async def jira_search(request: Request):
             if (assignee_match is None or assignee_match(r["assignee_email"]))
             and (key_match is None or key_match(r))
             and (name_match is None or name_match(r))
+            and (date_match is None or date_match(r))
         ]
         total = len(kept)
         rows = kept[offset : offset + limit]
@@ -2578,37 +2656,55 @@ def _key_from_jql(jql: str):
     return lambda row: all(named(row, by_id, values) != negate for by_id, values, negate in tests)
 
 
+def _jql_word(tokens, i: int) -> str | None:
+    """Token ``i`` in lower case when it is an unquoted word, else ``None``."""
+    if 0 <= i < len(tokens) and tokens[i][2] and tokens[i][0][0] not in "\"'":
+        return tokens[i][0].lower()
+    return None
+
+
+def _jql_clause_starts(jql: str, fields):
+    """The tokens of ``jql`` and, for each clause on a field named in ``fields``, the index of the
+    token naming it with that name in lower case, or ``None`` when ``jql`` joins its clauses with
+    `OR` or negates one with `NOT`."""
+    parser = _JqlParser(jql)
+    parser.parse()
+    tokens = parser.tokens
+
+    def opens_clause(i: int) -> bool:
+        return i == 0 or tokens[i - 1][0] in ("(", "&&", "&") or _jql_word(tokens, i - 1) == "and"
+
+    starts = []
+    for i in range(len(tokens)):
+        text = _jql_word(tokens, i)
+        if text == "or" or tokens[i][0] in ("||", "|", "!"):
+            return None
+        if text == "not" and opens_clause(i):
+            return None
+        if text in fields and opens_clause(i):
+            starts.append((i, text))
+    return tokens, starts
+
+
 def _jql_value_clauses(jql: str, fields):
     """The `=`, `!=`, `in`, `not in`, `is` and `is not` clauses ``jql`` puts on a field named in
     ``fields``, each as the field, its values and whether it is negated, or ``None`` when ``jql``
     joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted. An `is`
     clause is kept only when its value is `EMPTY` or `null`, and a clause whose value is a function
     call is left out."""
-    parser = _JqlParser(jql)
-    parser.parse()
-    tokens = parser.tokens
+    found = _jql_clause_starts(jql, fields)
+    if found is None:
+        return None
+    tokens, starts = found
 
     def word(i: int) -> str | None:
-        """Token ``i`` in lower case when it is an unquoted word, else ``None``."""
-        if 0 <= i < len(tokens) and tokens[i][2] and tokens[i][0][0] not in "\"'":
-            return tokens[i][0].lower()
-        return None
+        return _jql_word(tokens, i)
 
     def raw(i: int) -> str | None:
         return tokens[i][0] if 0 <= i < len(tokens) else None
 
-    def opens_clause(i: int) -> bool:
-        return i == 0 or raw(i - 1) in ("(", "&&", "&") or word(i - 1) == "and"
-
     clauses = []
-    for i in range(len(tokens)):
-        text = word(i)
-        if text == "or" or raw(i) in ("||", "|", "!"):
-            return None
-        if text == "not" and opens_clause(i):
-            return None
-        if text not in fields or not opens_clause(i):
-            continue
+    for i, text in starts:
         if raw(i + 1) in ("=", "!=") and i + 2 < len(tokens) and tokens[i + 2][2]:
             if raw(i + 3) == "(":  # a function call
                 continue
@@ -2680,6 +2776,98 @@ def _name_from_jql(jql: str):
         return served["name"].lower() in values or served["id"] in values
 
     return lambda row: all(named(served(row), values) != negate for served, values, negate in tests)
+
+
+#: The date each field's clause is compared with, by the names `field` lists for it in
+#: `clauseNames`: its place in what :func:`_jira_times` returns.
+_JQL_DATE_FIELDS = {"created": 0, "createddate": 0, "updated": 1, "updateddate": 1}
+_JQL_COMPARISONS = {
+    "=": eq,
+    "<": lt,
+    "<=": le,
+    ">": gt,
+    ">=": ge,
+}
+_JQL_DATE = re.compile(
+    r"([0-9]{4})([-/])([0-9]{1,2})\2([0-9]{1,2})(?: ([0-9]{1,2}):([0-9]{2})(?::[0-9]{2})?)?"
+)
+_JQL_RELATIVE_DATE = re.compile(
+    r"([+-]?)([0-9]{1,9}[wdhm](?: [0-9]{1,9}[wdhm])*)", flags=re.IGNORECASE | re.ASCII
+)
+_JQL_UNIT_SECONDS = {"w": 604800, "d": 86400, "h": 3600, "m": 60}
+
+
+def _jql_moment(value: str, now: float) -> float | None:
+    """The epoch second a date value names at ``now``: a date, its midnight when it has no time, in
+    UTC as the users served here are, or an offset from ``now`` of one or more terms, the sign
+    before the first covering them all. A day past the end of its month, up to 31, names the
+    month's last day, `24:00` the next midnight, and seconds are dropped. ``None`` for a number
+    with no unit, and NaN, which no comparison matches, for any other value.
+
+    Measured on Jira Cloud on 2026-12-03, on a project of twelve issues and a user at UTC+9, under
+    `>=`: `-1D`, `-24H` and `-60M` kept what `"-1d"`, `-24h` and `-60m` kept, `"-2w 4d"` two issues
+    created 17 days before beside those `-2w` kept, `"2026-11-16 11:02:20"` one created at 11:02:16
+    on 2026-11-16, `"2026-11-16 24:00"` none of that date's, and `"2026-1-5"`, `"2026-11-16 9:05"`
+    and `"2026-02-30"` what a date there keeps, where `-1y`, `"-2w4d"`, `"-2w -4d"`,
+    `"0000-01-01"`, `"2026-11-16T11:00"`, `"16/Nov/26"` and `"2026-11-16 25:00"` kept none, as
+    `-1y`, `"0000-01-01"`, `"2026-1-5"`, `"2026-02-30"`, `"2026-11-16 25:00"` and
+    `"2026-11-16 11:60"` did under `<`."""
+    if relative := _JQL_RELATIVE_DATE.fullmatch(value):
+        terms = relative[2].lower().split(" ")
+        offset = sum(int(term[:-1]) * _JQL_UNIT_SECONDS[term[-1]] for term in terms)
+        return now - offset if relative[1] == "-" else now + offset
+    if date := _JQL_DATE.fullmatch(value):
+        year, month, day, hour, minute = (int(part or 0) for part in date.group(1, 3, 4, 5, 6))
+        if not (1 <= month <= 12 and 1 <= day <= 31 and minute < 60 and hour * 60 + minute <= 1440):
+            return math.nan
+        try:
+            day = min(day, calendar.monthrange(year, month)[1])
+            midnight = datetime(year, month, day, tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return math.nan
+        return midnight + hour * 3600 + minute * 60
+    return None if re.fullmatch("[+-]?[0-9]+", value) else math.nan
+
+
+def _date_from_jql(jql: str):
+    """A test of a row for the `created` and `updated` clauses in ``jql``, or ``None`` when it
+    carries none, joins its clauses with `OR` or negates one with `NOT`.
+
+    Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, two created on
+    2026-11-16 and four on 2026-09-03: `created >= "2026-03-01"` kept all six and
+    `created < "2026-02-01"` none; `created >= "2026-11-01"` kept the two and
+    `created < "2026-11-01"` the four; `created > "2026-09-03" AND created < "2026-11-16"` kept
+    four, those of the first date; `updated >= "2026-10-01"` kept three and
+    `updated >= "2030-01-01"` none; `created >= -30d` kept the two and `created >= -1d` none; and
+    `created = "2026-11-16"`, `created >= nope` and `created >= "2026-13-45"` kept none, at 200.
+
+    Atlassian's "JQL fields" page says of both fields that "if a time-component is not specified,
+    midnight will be assumed", that results are relative to the user's time zone, and names the
+    formats "yyyy/MM/dd HH:mm", "yyyy-MM-dd HH:mm", "yyyy/MM/dd" and "yyyy-MM-dd" and the relative
+    units "w", "d", "h" and "m" (read 2026-12-03).
+
+    Left unread: `!=`, `in`, `is`, a function call and a number with no unit."""
+    found = _jql_clause_starts(jql, _JQL_DATE_FIELDS)
+    if found is None:
+        return None
+    tokens, starts = found
+    now = time.time()
+    tests = []
+    for i, field in starts:
+        clause = [text for text, _, _ in tokens[i + 1 : i + 4]]
+        if len(clause) < 2 or clause[0] not in _JQL_COMPARISONS or clause[2:] == ["("]:
+            continue
+        moment = _jql_moment(_jql_text(clause[1]), now) if tokens[i + 2][2] else None
+        if moment is not None:
+            tests.append((_JQL_DATE_FIELDS[field], _JQL_COMPARISONS[clause[0]], moment))
+    if not tests:
+        return None
+
+    def kept(row) -> bool:
+        times = _jira_times(row)
+        return all(compare(times[which], moment) for which, compare, moment in tests)
+
+    return kept
 
 
 # Jira Cloud has exactly three status categories; a status name maps to one of them.
@@ -2790,12 +2978,19 @@ def _issuetype(name: str, seed: str) -> dict:
     }
 
 
-def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool = False) -> dict:
-    site = _site(request)
+def _jira_times(row) -> tuple[int, int]:
+    """The epoch seconds an issue was created and last updated, as it is served."""
     # `is not None`: an issue dated 1970-01-01T00:00:00Z stores 0 and must serve it.
     created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(row["key"])
     updated = row["updated_ts"] if row["updated_ts"] is not None else created + 3600
+    return created, updated
+
+
+def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool = False) -> dict:
+    site = _site(request)
+    created, updated = _jira_times(row)
     pkey = _project_key(conn, row["project"])
+    project_id = _jira_project_id(row["project"])
     reporter = _jira_actor(row["reporter_email"] or row["author_email"], site)
     creator = _jira_actor(row["author_email"], site)
     assignee = _jira_actor(row["assignee_email"], site) if row["assignee_email"] else None
@@ -2814,12 +3009,13 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
         "description": _adf(row["content"]),
         "issuetype": _issuetype(row["issuetype"], row["key"]),
         "project": {
-            "id": str(synth.github_user_id(row["project"])),
+            # Jira Cloud issue/{key} and search/jql (2026-12-02) put self first and use the id.
+            "self": f"{site}/rest/api/3/project/{project_id}",
+            "id": project_id,
             "key": pkey,
             "name": row["project"],
             "projectTypeKey": _JIRA_PROJECT_TYPE,
             "simplified": False,
-            "self": f"{site}/rest/api/3/project/{pkey}",
             "avatarUrls": synth.avatar_urls("proj:" + pkey),
         },
         "status": _jira_status(status),

@@ -14,6 +14,7 @@ import csv
 import datetime
 import functools
 import gzip
+import hashlib
 import io
 import json
 import re
@@ -3699,6 +3700,12 @@ _DRIVES_Q_REFUSED = [
 ]
 _PAGE_EXPIRED = (403, "pageTokenExpired", None, None)
 _UNKNOWN = (500, None, None, None)
+_PERMISSIONS_VIEW_400 = (
+    400,
+    "invalid",
+    "include_permissions_for_view",
+    "Only a 'published' value is supported.",
+)
 
 # A Drive request beside real's answer, one request per row: the route, its query and who sends it,
 # then the status and `errors[0]`'s reason, location and, for the three 403s a flag spelled `true`
@@ -3768,6 +3775,43 @@ _DRIVE_CHECK_ROWS = [
     # the routes that declare no such check
     ("/drive/v3/files/{doc}/export", "mimeType=text/plain&acknowledgeAbuse=true", "admin", _SERVED),
     ("/drive/v3/about", "fields=user&includeItemsFromAllDrives=true", "admin", _SERVED),
+    # `includePermissionsForView` takes only `published`
+    ("/drive/v3/files", "includePermissionsForView=published", "admin", _SERVED),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=published", "admin", _SERVED),
+    (_PERMS_OF_DOC, "includePermissionsForView=published", "admin", _SERVED),
+    ("/drive/v3/files", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=Published", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=%20published", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=published&includePermissionsForView=bogus", "admin", _SERVED),
+    ("/drive/v3/files", "includePermissionsForView=bogus&includePermissionsForView=published", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{pdf}", "alt=media&includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{pdf}", "alt=media&includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{pdf}", "alt=media&includePermissionsForView=published", "admin", _SERVED),
+    # its place among the other refusals, which `_drive_refuse_a_permissions_view` records
+    ("/drive/v3/files", "includePermissionsForView=bogus&supportsAllDrives=maybe", "admin", _TYPED),
+    ("/drive/v3/files", "includePermissionsForView=bogus&fields=files(id),", "admin", _mask_refused("files(id),")),
+    ("/drive/v3/files", "includePermissionsForView=bogus&orderBy=bogus", "admin", (400, "invalid", "orderBy", None)),
+    ("/drive/v3/files", "includePermissionsForView=bogus&includeItemsFromAllDrives=true", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=bogus&q=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=bogus&pageToken=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=bogus&fields=nope", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus&supportsAllDrives=maybe", "admin", _TYPED),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus&fields=id,", "admin", _mask_refused("id,")),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus&acknowledgeAbuse=true", "admin", _ABUSE),
+    ("/drive/v3/files/{pdf}", "includePermissionsForView=bogus&fields=nope", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{nope}", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&pageSize=abc", "admin", _TYPED),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&pageSize=101", "admin", _RANGE),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&fields=permissions(id),", "admin", _mask_refused("permissions(id),")),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&useDomainAdminAccess=true", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&pageToken=bogus", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&pageSize=1&pageSize=2", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{nope}/permissions", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
     # a domain administrator's access, which no caller here has
     ("/drive/v3/files/{doc}/permissions", "useDomainAdminAccess=true", "admin", (404, "notFound", "fileId", None)),
     ("/drive/v3/files/{doc}/permissions", "useDomainAdminAccess=TRUE", "admin", (404, "notFound", "fileId", None)),
@@ -6886,17 +6930,17 @@ def test_drive_key_order_differs_between_listing_and_read(owned_and_lent):
     PDF the keys only a binary file has."""
     list_order = (
         "kind fileExtension md5Checksum viewedByMe mimeType exportLinks parents iconLink "
-        "shared lastModifyingUser owners webViewLink webContentLink size spaces id name "
-        "starred trashed explicitlyTrashed createdTime modifiedTime modifiedByMeTime "
-        "sharedWithMeTime quotaBytesUsed version ownedByMe fullFileExtension capabilities "
-        "modifiedByMe"
+        "shared lastModifyingUser owners headRevisionId webViewLink webContentLink size spaces "
+        "id name starred trashed explicitlyTrashed createdTime modifiedTime modifiedByMeTime "
+        "sharedWithMeTime quotaBytesUsed version originalFilename ownedByMe fullFileExtension "
+        "capabilities modifiedByMe sha1Checksum sha256Checksum"
     ).split()
     get_order = (
         "kind id name mimeType starred trashed explicitlyTrashed parents spaces version "
         "webContentLink webViewLink iconLink viewedByMe createdTime modifiedTime "
         "modifiedByMeTime modifiedByMe sharedWithMeTime owners lastModifyingUser shared "
-        "ownedByMe capabilities fullFileExtension fileExtension md5Checksum size "
-        "quotaBytesUsed exportLinks"
+        "ownedByMe capabilities originalFilename fullFileExtension fileExtension md5Checksum "
+        "sha1Checksum sha256Checksum size quotaBytesUsed headRevisionId exportLinks"
     ).split()
     s = owned_and_lent
     tokens = yaml.safe_load(s.tokens_path.read_text(encoding="utf-8"))
@@ -11868,11 +11912,26 @@ def test_drive_size_is_populated_for_docs_editors_files(tmp_path):
     native = served("n1")
     assert (native["size"], native["quotaBytesUsed"]) == ("1024", "1024")  # 11 bytes of text
     # checksums and a download link stay binary-only, as they are on real Drive
-    assert "md5Checksum" not in native and "webContentLink" not in native
+    binary_only = (
+        "md5Checksum",
+        "sha1Checksum",
+        "sha256Checksum",
+        "headRevisionId",
+        "originalFilename",
+        "webContentLink",
+    )
+    assert not set(binary_only) & set(native)
     for doc_id, size in [("edge", "1024"), ("big", "1500"), ("wide", "1200")]:
         assert served(doc_id)["size"] == size, doc_id
     binary = served("b1")
-    assert binary["size"] == str(len("%PDF-1.7")) and binary["md5Checksum"]
+    assert binary["size"] == str(len("%PDF-1.7"))
+    assert set(binary_only) <= set(binary)
+    content = b"%PDF-1.7"
+    assert binary["md5Checksum"] == hashlib.md5(content).hexdigest()
+    assert binary["sha1Checksum"] == hashlib.sha1(content).hexdigest()
+    assert binary["sha256Checksum"] == hashlib.sha256(content).hexdigest()
+    assert re.fullmatch(r"0B[A-Za-z0-9_-]{47}PQ", binary["headRevisionId"])
+    assert binary["originalFilename"] == "b1"
 
 
 # --- Gmail -----------------------------------------------------------------------
@@ -15523,6 +15582,15 @@ _GMAIL_LONG_RUN_ROWS = [
     ('label:"(inbox)"', ["plan"]),
     ("in:(inbox)", ["plan"]),
     ("in:" + "x" * 522, []),
+    ("is:" + "x" * 522, []),
+    ("IS:" + "x" * 522, []),
+    ('is:"' + "x" * 522 + '"', []),
+    ("is:(" + "x" * 522 + ")", []),
+    ("category:" + "x" * 522, []),
+    ('category:"' + "x" * 522 + '"', []),
+    ("category:(" + "x" * 522 + ")", []),
+    ("x" * 522 + " is:unread", ["plan"]),
+    ("x" * 522 + " category:promotions", ["lunch"]),
     ("subject:" + "x" * 521, []),
     ("é" * 600, []),
 ]
@@ -15546,7 +15614,7 @@ def test_gmail_a_run_of_522_letters_and_digits(tmp_path):
                 "doc_id": "plan",
                 "title": "Rollout plan",
                 "content": "attached",
-                "label_ids": ["INBOX"],
+                "label_ids": ["INBOX", "UNREAD"],
                 "author_email": "bob@acme.com",
                 "created": "2026-03-01T09:00:00Z",
             },
@@ -15554,7 +15622,7 @@ def test_gmail_a_run_of_522_letters_and_digits(tmp_path):
                 "doc_id": "lunch",
                 "title": "Lunch",
                 "content": "Friday after standup?",
-                "label_ids": ["SENT"],
+                "label_ids": ["SENT", "CATEGORY_PROMOTIONS"],
                 "author_email": "mia@acme.com",
                 "created": "2026-03-02T09:00:00Z",
             },
@@ -26458,6 +26526,80 @@ def test_a_file_shared_with_no_one_but_its_owner_is_not_shared(wc, wh):
     assert [p["role"] for p in perms] == ["owner"]
 
 
+#: Messages carrying the labels `is:` and `category:` test, one of them holding words some of the
+#: rows spell so that a value searched as text is told from a label test, and the rows read as Gmail
+#: answered them (the comments at `_gmail_label_test` and `_GMAIL_DROPPED_WHEN_EMPTY`).
+_GMAIL_LABEL_TEST_RECORDS = [
+    {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD", "IMPORTANT"]},
+    {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT", "CATEGORY_PERSONAL"]},
+    {
+        "doc_id": "lunch",
+        "title": "Lunch on Friday",
+        "content": "Pizza is foo, category promotions, unread.",
+        "label_ids": ["INBOX", "STARRED", "CATEGORY_PROMOTIONS"],
+    },
+]
+_GMAIL_LABEL_TEST_ROWS = [
+    ("is:unread", ["plan"]),
+    ("-is:unread", ["reply", "lunch"]),
+    ("is:read", ["reply", "lunch"]),
+    ("-is:read", ["plan"]),
+    ("IS:UNREAD", ["plan"]),
+    ("is:starred", ["lunch"]),
+    ("is:important", ["plan"]),
+    ("-is:important", ["reply", "lunch"]),
+    ("category:promotions", ["lunch"]),
+    ("category:Promotions", ["lunch"]),
+    ("-category:promotions", ["plan", "reply"]),
+    ("category:primary", []),
+    ("category:personal", ["reply"]),
+    ("is:personal", ["reply"]),
+    ("category:inbox", []),
+    ("category:unread", []),
+    ("category:starred", []),
+    ("category:sent", []),
+    ("category:important", []),
+    ("category:category_promotions", []),
+    ("is:unread is:important", ["plan"]),
+    ("{is:unread is:starred}", ["plan", "lunch"]),
+    ("-{is:unread is:starred}", ["reply"]),
+    ("{category:promotions category:updates}", ["lunch"]),
+    ("is:Sent", ["reply"]),
+    ("-is:sent", ["plan", "lunch"]),
+    ("is:anywhere", ["plan", "reply", "lunch"]),
+    ("-is:anywhere", []),
+    ("is:foo", []),
+    ("-is:foo", ["plan", "reply", "lunch"]),
+    ("is:unread.", []),
+    ("category:promotions.", []),
+    ("-category:promotions.", ["plan", "reply", "lunch"]),
+    ("is:", ["plan", "reply", "lunch"]),
+    ("-is:", ["plan", "reply", "lunch"]),
+    ("category:", ["plan", "reply", "lunch"]),
+]
+
+
+def test_gmail_is_and_category_search_test_labels(tmp_path):
+    """`is:` and `category:` read as the label tests `_gmail_label_test` names, and with no value
+    as no test at all, on both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_LABEL_TEST_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_LABEL_TEST_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 #: Attachment names made up in the shapes Gmail answered `filename:` for, and a message with no
 #: attachment whose subject holds the five names.
 _GMAIL_FILENAME_ROWS = [
@@ -26585,12 +26727,37 @@ _GMAIL_SIZE_ROWS = [
     ('larger:1M"', ["plan"]),
     ("larger:1MB", ["plan"]),
     ("larger:\u0661M", []),
+    ("larger:1Mrollout", ["plan"]),
+    ("smaller:1Mfriday", ["lunch"]),
+    ("size:1Mrollout", ["plan"]),
+    ("LARGER:1Mrollout", ["plan"]),
+    ("larger:1Mfriday", []),
+    ("-larger:1Mfriday", ["lunch"]),
+    ("-larger:1Mrollout", []),
+    ("larger:1.5M", []),
+    ("-larger:1.5M", ["plan", "lunch"]),
+    ("larger:1,000", []),
+    ("-larger:1,000", []),
+    ("larger:-1Mrollout", ["plan"]),
+    ('larger:1Mrollout"', ["plan"]),
+    ("-larger:1M_x", []),
+    ("-larger:1M\u0661", []),
+    ("-larger:1M회의", []),
+    ("{larger:1Mfriday}", ["plan", "lunch"]),
+    ("{-larger:1Mrollout}", ["plan", "lunch"]),
+    ("(larger:1Mrollout)", ["plan"]),
+    ("-(larger:1Mrollout)", ["lunch"]),
+    ("-from:1Mrollout", ["plan", "lunch"]),
+    ("-to:1Mrollout", ["plan", "lunch"]),
+    ("-cc:1Mrollout", ["plan", "lunch"]),
+    ("-bcc:1Mrollout", ["plan", "lunch"]),
+    ("-label:1Mrollout", ["plan", "lunch"]),
 ]
 
 
 def test_gmail_size_search_compares_the_size_estimate(tmp_path):
-    """Each row is how the comment on `_GMAIL_SIZE`, and the one in `_parse_gmail_q` on a quoted
-    value, read its query, over both listings."""
+    """Each row is how the comment on `_GMAIL_SIZE`, the one in `_parse_gmail_q` on a quoted value
+    and the docstring of `_gmail_size_words` read its query, over both listings."""
     records = [
         {
             "source_type": "gmail",

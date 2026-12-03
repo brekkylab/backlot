@@ -162,21 +162,99 @@ _MEASURED_OTHER_SYSTEM_FIELDS = {
 }
 
 
+#: The pair `_JIRA_FIELD_JQL` holds for each of the 44 system fields, by id, as real answered it.
+_MEASURED_FIELD_JQL = {
+    "summary": (True, ["summary"]),
+    "description": (True, ["description"]),
+    "status": (False, ["status"]),
+    "issuetype": (True, ["issuetype", "type", "worktype"]),
+    "priority": (True, ["priority"]),
+    "labels": (True, ["labels"]),
+    "assignee": (True, ["assignee"]),
+    "reporter": (True, ["reporter"]),
+    "created": (False, ["created", "createdDate"]),
+    "updated": (False, ["updated", "updatedDate"]),
+    "project": (False, ["project", "spaceJira"]),
+    "comment": (True, ["comment"]),
+    "issuelinks": (True, ["issueLink", "workItemLink"]),
+    "parent": (True, ["parent"]),
+    "subtasks": (False, ["subtasks"]),
+    "aggregateprogress": (False, []),
+    "aggregatetimeestimate": (False, []),
+    "aggregatetimeoriginalestimate": (False, []),
+    "aggregatetimespent": (False, []),
+    "attachment": (True, ["attachments"]),
+    "components": (True, ["component"]),
+    "creator": (False, ["creator"]),
+    "duedate": (True, ["due", "duedate"]),
+    "environment": (True, ["environment"]),
+    "fixVersions": (True, ["fixVersion"]),
+    "issuekey": (False, ["id", "issue", "issuekey", "key", "workItem", "workItemKey"]),
+    "issuerestriction": (True, []),
+    "lastViewed": (False, ["lastViewed"]),
+    "progress": (False, ["progress"]),
+    "resolution": (True, ["resolution"]),
+    "resolutiondate": (False, ["resolutiondate", "resolved"]),
+    "security": (True, ["level"]),
+    "statusCategory": (False, ["statusCategory"]),
+    "statuscategorychangedate": (False, ["statusCategoryChangedDate"]),
+    "thumbnail": (False, []),
+    "timeestimate": (False, ["remainingEstimate", "timeestimate"]),
+    "timeoriginalestimate": (False, ["originalEstimate", "timeoriginalestimate"]),
+    "timespent": (False, ["timespent"]),
+    "timetracking": (True, []),
+    "versions": (True, ["affectedVersion"]),
+    "votes": (False, ["votes"]),
+    "watches": (False, ["watchers"]),
+    "worklog": (True, []),
+    "workratio": (False, ["workratio"]),
+}
+
+#: The `parent` and `subtasks` entries real answered, member for member. The comment above
+#: `_JIRA_FIELD_JQL` records the measurement.
+_MEASURED_PARENT_AND_SUBTASKS = {
+    "parent": {
+        "id": "parent",
+        "key": "parent",
+        "name": "Parent",
+        "custom": False,
+        "orderable": True,
+        "navigable": True,
+        "searchable": True,
+        "clauseNames": ["parent"],
+    },
+    "subtasks": {
+        "id": "subtasks",
+        "key": "subtasks",
+        "name": "Sub-tasks",
+        "custom": False,
+        "orderable": False,
+        "navigable": True,
+        "searchable": False,
+        "clauseNames": ["subtasks"],
+        "schema": {"type": "array", "items": "issuelinks", "system": "subtasks"},
+    },
+}
+
+
 def test_jira_field_lists_the_measured_system_fields(client, admin_h):
-    """`field` lists 44 system fields under 44 distinct ids on `/2` and `/3`, among them the entries
-    of `_MEASURED_OTHER_SYSTEM_FIELDS`, member for member."""
+    """`field` lists 44 system fields under 44 distinct ids on `/2` and `/3`, each carrying its pair
+    of `_MEASURED_FIELD_JQL`, among them the entries of `_MEASURED_OTHER_SYSTEM_FIELDS` and
+    `_MEASURED_PARENT_AND_SUBTASKS`, member for member."""
     expected = {
         field_id: {
             "id": field_id,
             "key": field_id,
             "name": name,
             "custom": False,
+            "orderable": _MEASURED_FIELD_JQL[field_id][0],
             "navigable": navigable,
             "searchable": searchable,
+            "clauseNames": _MEASURED_FIELD_JQL[field_id][1],
             **({} if schema is None else {"schema": {**schema, "system": field_id}}),
         }
         for field_id, (name, navigable, searchable, schema) in _MEASURED_OTHER_SYSTEM_FIELDS.items()
-    }
+    } | _MEASURED_PARENT_AND_SUBTASKS
     rows = ["/atlassian/rest/api/3/field", "/atlassian/rest/api/2/field"]
     answers = []
     for path in rows:
@@ -186,10 +264,11 @@ def test_jira_field_lists_the_measured_system_fields(client, admin_h):
             (
                 len(system),
                 len({f["id"] for f in system}),
+                {f["id"]: (f["orderable"], f["clauseNames"]) for f in system},
                 {f["id"]: f for f in system if f["id"] in expected},
             )
         )
-    assert answers == [(44, 44, expected)] * len(rows)
+    assert answers == [(44, 44, _MEASURED_FIELD_JQL, expected)] * len(rows)
 
 
 @pytest.mark.parametrize("host", [None, "jira.example.test"])
@@ -480,6 +559,24 @@ def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
         assert listing.status_code == 200, listing.text
         projects = listing.json()["values"]
         assert len(projects) == 2
+        for project in projects:  # the members `jira_project_search` records, in real's order
+            assert list(project) == [
+                "expand",
+                "self",
+                "id",
+                "key",
+                "name",
+                "avatarUrls",
+                "projectTypeKey",
+                "simplified",
+                "style",
+                "isPrivate",
+                "properties",
+            ]
+            assert project["expand"] == (
+                "description,lead,issueTypes,url,projectKeys,permissions,insight"
+            )
+            assert project["properties"] == {}
         one, other = projects[0], projects[1]
 
         def keys_of(params):
@@ -684,12 +781,41 @@ _CONVERSION_ROWS = [
     ([("nullsLast", "\x01true")], None, None),
     ([("nullsLast", "ye\u017f")], None, None),
     ([("nullsLast", "true"), ("nullsLast", "abc")], None, None),
+    # `action` and `status` naming none of their values, alone and beside the other refusals
+    ([("status", "LIVE")], "status", "LIVE"),
+    ([("status", " bogus")], "status", " bogus"),
+    ([("status", "\xa0live")], "status", "\xa0live"),
+    ([("status", "live,bogus")], "status", "live,bogus"),
+    ([("status", "bogus,")], "status", "bogus,"),
+    ([("status", "live"), ("status", "bogus")], "status", None),
+    ([("status", "live,archived"), ("status", "live")], "status", None),
+    ([("status", ""), ("status", "bogus")], "status", None),
+    ([("action", "VIEW")], "action", "VIEW"),
+    ([("action", " bogus")], "action", " bogus"),
+    ([("action", "browse,view")], "action", "browse,view"),
+    ([("action", "bogus"), ("action", "browse")], "action", None),
+    ([("action", " "), ("action", "bogus")], "action", None),
+    ([("status", "bogus"), ("startAt", "x")], "startAt", "x"),
+    ([("categoryId", "x"), ("status", "bogus")], "categoryId", "x"),
+    ([("maxResults", "x"), ("action", "bogus")], "maxResults", "x"),
+    ([("status", "bogus"), ("action", "bogus")], "action", "bogus"),
+    ([("action", "bogus"), ("status", "bogus")], "action", "bogus"),
+    ([("status", "bogus"), ("orderBy", "bogus")], "status", "bogus"),
+    ([("action", "bogus"), ("orderBy", "bogus")], "action", "bogus"),
+    ([("status", "live,"), ("action", "bogus")], "action", "bogus"),
+    ([("status", "live,"), ("categoryId", "x")], "categoryId", "x"),
+    ([("nullsLast", "x"), ("action", "bogus")], "action", "bogus"),
+    ([("action", "bogus"), ("nullsLast", "x")], "action", "bogus"),
+    ([("nullsLast", "x"), ("status", "bogus")], "status", "bogus"),
+    ([("status", "bogus"), ("nullsLast", "x")], "status", "bogus"),
+    ([("status", "live,"), ("nullsLast", "x")], "nullsLast", "x"),
 ]
 
 
 def _conversion(client, admin_h, query, name, value):
-    """The measured refusal of a value that does not convert, ahead of orderBy validation in
-    either URL order, or the listing where ``name`` is None."""
+    """The measured 400 for a value that does not convert, ahead of any `orderBy` refusal, or the
+    listing where ``name`` is None; a ``value`` of None with a ``name`` stands for a Java array's
+    `toString`."""
     response = client.get("/atlassian/rest/api/3/project/search", params=query, headers=admin_h)
     if name is None:
         assert response.status_code == 200, response.text
@@ -702,17 +828,84 @@ def _conversion(client, admin_h, query, name, value):
         return
     assert response.status_code == 400, response.text
     assert response.headers["content-type"] == "application/problem+json;charset=UTF-8"
-    assert response.json() == {
+    body = response.json()
+    detail = body.pop("detail")
+    if value is None:
+        assert re.fullmatch(
+            rf"Failed to convert '{name}' with value: '\[Ljava\.lang\.String;@[0-9a-f]+'", detail
+        ), detail
+    else:
+        assert detail == f"Failed to convert '{name}' with value: '{value}'"
+    assert body == {
         "type": "about:blank",
         "title": "Bad Request",
         "status": 400,
-        "detail": f"Failed to convert '{name}' with value: '{value}'",
         "instance": "/rest/api/3/project/search",
     }
 
 
 def test_jira_project_search_conversion_precedes_order(client, admin_h):
     assert _failures(_conversion, _CONVERSION_ROWS, client, admin_h) == {}
+
+
+def test_jira_project_search_reads_status_and_action(client, admin_h):
+    """The `total` `project/search` lists for each `status` and `action` that converts, and its
+    answer to a `status` member the trim leaves empty (`_jira_project_statuses`)."""
+    url = "/atlassian/rest/api/3/project/search"
+    every = client.get(url, headers=admin_h).json()["total"]
+    assert every > 0
+    failed = (500, "application/json;charset=UTF-8", {"status-code": 500, "stack-trace": ""})
+    order_refused = (
+        400,
+        "application/json;charset=UTF-8",
+        {
+            "errorMessages": [
+                "The field to order by should be one of [name, key, owner, category, issueCount, "
+                "lastIssueUpdatedTime, archivedDate, deletedDate]. Instead, it was: bogus."
+            ],
+            "errors": {},
+        },
+    )
+    rows = [
+        ([("status", "live")], every),
+        ([("status", "archived")], 0),
+        ([("status", "deleted")], 0),
+        ([("status", "archived,deleted")], 0),
+        ([("status", "live,archived")], every),
+        ([("status", "live, archived")], every),
+        ([("status", "\x01live")], every),
+        ([("status", "live\x1f")], every),
+        ([("status", "live"), ("status", " archived")], every),
+        ([("status", "")], every),
+        ([("action", "view")], every),
+        ([("action", "browse")], every),
+        ([("action", "create")], every),
+        ([("action", "\x01browse")], every),
+        ([("action", " ")], every),
+        ([("action", "")], every),
+        ([("action", "browse"), ("action", "bogus")], every),
+        ([("action", ""), ("action", "bogus")], every),
+        ([("status", "live,")], failed),
+        ([("status", ",live")], failed),
+        ([("status", " ")], failed),
+        ([("status", ",")], failed),
+        ([("status", ""), ("status", "live")], failed),
+        ([("status", "live"), ("status", " ")], failed),
+        ([("status", "live,"), ("orderBy", "name")], failed),
+        ([("status", "live,"), ("query", "zzqq")], failed),
+        ([("status", "live,"), ("startAt", "5")], failed),
+        ([("nullsLast", "true"), ("status", "live,")], failed),
+        ([("status", "live,"), ("orderBy", "bogus")], order_refused),
+        ([("status", " "), ("orderBy", "bogus")], order_refused),
+    ]
+    answers = []
+    for query, _ in rows:
+        r = client.get(url, params=query, headers=admin_h)
+        if r.status_code == 200:
+            answers.append(r.json()["total"])
+        else:
+            answers.append((r.status_code, r.headers["content-type"], r.json()))
+    assert answers == [want for _, want in rows]
 
 
 _ROLE_SEGMENTS = [

@@ -1480,19 +1480,19 @@ _OUT_OF_RANGE_LIMITS = [
     *(
         (m, v, _EVERY)
         for m in ("conversations.list", "conversations.members")
-        for v in ("-1", "-1.5", "-5", "-9223372036854775809", "-1e19", "1e19", "9.3e18")
+        for v in ("-1", "-1.5", "-5", "-9223372036854775809", "-1e19", "1e19", "9.3e18", "1.84e19")
         + _NEGATIVE_PAST_A_FLOAT
     ),
     *(
         ("conversations.history", v, 1)
-        for v in ("-1", "-1.5", "-2", "-9223372036854775808", "-1e19", "1e19", "9.3e18")
+        for v in ("-1", "-1.5", "-2", "-9223372036854775808", "-1e19", "1e19", "9.3e18", "1.84e19")
         + _NEGATIVE_PAST_A_FLOAT
     ),
     *(("users.list", v, 0) for v in ("-1", "-1.5")),
     *(
         ("users.list", v, _FATAL)
         for v in ("-2", "-5", "-9223372036854775808", "-9223372036854775809", "-1e19")
-        + ("9223372036854775808", "9.3e18", "1e19")
+        + ("9223372036854775808", "9.3e18", "1e19", "1.84e19")
         + _NEGATIVE_PAST_A_FLOAT
     ),
     *(
@@ -1500,6 +1500,20 @@ _OUT_OF_RANGE_LIMITS = [
         for m in ("users.list", "conversations.history")
         for v in ("9223372036854775807", "9.2e18", "1e300")
     ),
+    # A `limit` a double holds as 2**64 or more is no `limit`, on every method, and the largest
+    # double below 2**64 is negative (the measurement on `_slack_number`)
+    *(
+        (m, v, _EVERY)
+        for m in (
+            "conversations.list",
+            "conversations.members",
+            "users.list",
+            "conversations.history",
+        )
+        for v in ("1.85e19", "2e19", "3e19", "1e20", "18446744073709551615", "18446744073709551616")
+    ),
+    ("conversations.history", "18446744073709549568", 1),
+    ("users.list", "18446744073709549568", _FATAL),
     *((m, "1", 1) for m in ("conversations.list", "conversations.members", "users.list")),
 ]
 
@@ -1509,7 +1523,7 @@ _OUT_OF_RANGE_LIMITS = [
 )
 def test_slack_negative_and_out_of_range_limits(paged_slack, method):
     """A negative `limit`, and one past a signed 64-bit integer, as slack.com/api answered each:
-    the rows of the measurement on `_limit`, with `limit=1` as the control."""
+    the rows of the measurements on `_limit` and `_slack_number`, with `limit=1` as the control."""
     client, admin_h = paged_slack
     channels = client.get("/slack/api/conversations.list", headers=admin_h).json()["channels"]
     general = next(ch["id"] for ch in channels if ch["name"] == "general")
@@ -1616,6 +1630,7 @@ _HISTORY_LIMITS = [
     (1000, "9223372036854775807", 100, True, _WARNED, ["warnings", "response_metadata"]),
     (1000, "9223372036854775808", 1, True, None, ["response_metadata"]),
     (1000, "1e300", 100, True, None, ["response_metadata"]),
+    (1000, "2e19", 100, True, None, ["response_metadata"]),
     (5000, "2000", 100, True, _WARNED, ["warnings", "response_metadata"]),
     (250, "300", 250, True, None, ["response_metadata"]),
 ]
@@ -1660,9 +1675,10 @@ def test_slack_search_all_answers_its_three_blocks_and_search_files_only_its_own
     assert j["ok"] is True
     assert "messages" in j and "files" in j
     assert j["files"]["total"] == 0 and j["files"]["matches"] == []
-    # `posts` is a third member, and holds no paging: search.all answers these five keys and
-    # `"posts": {"total": 0, "matches": []}`, as the measurement on `search_all` records.
-    assert set(j) == {"ok", "query", "messages", "files", "posts"}
+    # `posts` is a third member, and holds no paging: search.all answers these five keys in this
+    # order and `"posts": {"total": 0, "matches": []}`, as `SlackSearchAll` and the measurement on
+    # `search_all` record.
+    assert list(j) == ["ok", "query", "messages", "files", "posts"]
     assert j["posts"] == {"total": 0, "matches": []}
     # search.files must not carry `messages`: a client reading it off a file search gets a
     # KeyError from the real API (see SlackFileSearch's docstring in backlot/routers/slack.py).
@@ -1686,7 +1702,7 @@ def _paged(n, total, count, page, pages, first, last, *warnings):
     return n, paging, pagination
 
 
-_PAST, _LIMIT = "max_total_pages", "max_page_limit"
+_PAST, _LIMIT, _COUNT = "max_total_pages", "max_page_limit", "max_count_limit"
 _NONE = {"query": "zzqqxxnohit"}
 _TWO = {"query": "502", "count": "1"}
 #: The rule on `_search_block` over SAMPLE, where `502` matches two messages, `zzqqxxnohit` none,
@@ -1703,6 +1719,39 @@ _SEARCH_PAGE_ROWS = [
     ("search.messages", {**_TWO, "page": "0"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
     ("search.messages", {**_TWO, "page": "-1"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
     ("search.messages", {**_TWO, "count": "0"}, {"messages": _paged(0, 2, 0, 1, 0, 1, 0)}),
+    ("search.messages", {**_TWO, "count": "-1"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "count": "-2"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "count": "100"}, {"messages": _paged(2, 2, 100, 1, 1, 1, 2)}),
+    (
+        "search.messages",
+        {**_TWO, "count": "101"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "1000"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "101", "page": "2"},
+        {"messages": _paged(0, 2, 20, 2, 1, 21, 20, _COUNT, _PAST)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "101", "page": "101"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT, _LIMIT)},
+    ),
+    ("search.files", {**_NONE, "count": "-1"}, {"files": _paged(0, 0, 1, 1, 0, 1, 0)}),
+    ("search.files", {**_NONE, "count": "101"}, {"files": _paged(0, 0, 20, 1, 0, 1, 0, _COUNT)}),
+    (
+        "search.all",
+        {**_TWO, "count": "101"},
+        {
+            "messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT),
+            "files": _paged(0, 0, 20, 1, 0, 1, 0, _COUNT),
+        },
+    ),
     ("search.messages", {**_NONE, "page": "2"}, {"messages": _paged(0, 0, 20, 2, 0, 21, 20)}),
     (
         "search.messages",

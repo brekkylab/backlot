@@ -1023,13 +1023,16 @@ _GMAIL_KEYS = {
     "older_than",
     "newer",
     "older",
+    "larger",
+    "smaller",
+    "size",
 }
 # Real reads `newer:` as `after:` and `older:` as `before:`, so each is folded into the operator
 # it is another name for. Measured on a Workspace mailbox on 2026-10-15: messages.list and
 # threads.list answered `newer:X` with the ids `after:X` answers, and `older:X` with those of
 # `before:X`, for each value X tried, read as a date or not. An empty `newer:` is the search term
 # `newer`, as an empty `after:` is `after`, and `_GMAIL_OP` leaves both in the free text.
-_GMAIL_KEY_ALIASES = {"newer": "after", "older": "before"}
+_GMAIL_KEY_ALIASES = {"newer": "after", "older": "before", "size": "larger"}
 # The address operators. A Gmail search ignores one with no value rather than searching it as free
 # text. Measured on a Workspace mailbox: `to:`, `from:` and `bcc:` with no value answered every
 # message, as no `q` does (2026-10-14), and so did `cc:`, `from:""` and `to:""` (2026-10-16).
@@ -1150,7 +1153,7 @@ _GMAIL_NEGATABLE = {"subject", "label", "in"}
 _GMAIL_NOT = re.compile(
     r"(?:^|(?<=[^\S\xa0]))((?:(?:-*)NOT[^\S\xa0]+(?:-+[^\S\xa0]+)*)+)(-*)"
     r"(?=(?i:from|to|cc|bcc|subject|label|in|has|filename|rfc822msgid|after|before|newer|older"
-    r"|newer_than|older_than):)"
+    r"|newer_than|older_than|larger|smaller|size):)"
 )
 _GMAIL_NOT_DASH = re.compile(r"-(?=NOT)")
 # A `NOT` in a run of them, with any `-` touching it.
@@ -1819,8 +1822,8 @@ _GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.I
 
 def _parse_gmail_q(q: str) -> tuple[str, dict]:
     """Split a Gmail search `q` into (free_text, operators). Honors from:/to:/cc:/bcc:/subject:/
-    after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename:/rfc822msgid: —
-    the rest is free text matched full-text."""
+    after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename:/rfc822msgid:/
+    larger:/smaller:/size: — the rest is free text matched full-text."""
     q = _gmail_brace_leads(q)
     q, any_groups, not_any_groups = _gmail_braces(q)
     q = _GMAIL_QUOTED_OPERATOR.sub(r"\1\2", q)
@@ -1943,10 +1946,18 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             elif m.group(0).startswith("-"):
                 if key in _GMAIL_AGE_NEGATION:
                     stored = _GMAIL_AGE_NEGATION[key]
-                elif key in {"has", "filename", "rfc822msgid"}:
+                elif key in {"has", "filename", "rfc822msgid", "larger", "smaller"}:
                     stored = f"-{key}"
                 else:
                     return m.group(0)
+            # A quoted `larger:` or `smaller:` value names no size. Measured on 2026-12-02:
+            # `larger:"1M"`, `larger:"1M`, `larger:"5"`, `smaller:"1M"` and `size:"1M"` answered
+            # no message, and `-larger:"1M"`, `-larger:"1M`, `-smaller:"1M"` and
+            # `NOT larger:"1M"` every message, where `larger:1M"` answered what `larger:1M` does.
+            if key in ("larger", "smaller") and value.startswith('"'):
+                if not stored.startswith("-"):
+                    ops.setdefault(_GMAIL_NOTHING, []).append(value)
+                return " "
             if key in _GMAIL_PLUS_ENDS and not value.startswith('"'):
                 value = value.lstrip("+")
                 if re.search(r"[^@]@", value):
@@ -2402,11 +2413,19 @@ def _gmail_op_match(row, ops: dict) -> bool:
     # is the exception: it widens the search to spam and trash, which Backlot holds none of, so
     # it restricts nothing.
     labels = [x.lower() for x in store.jcol(row, "label_ids")] or [_GMAIL_DEFAULT_LABEL.lower()]
+    # `label:` and `in:` read a `CATEGORY_` label as the word after that prefix, not as its id.
+    # Measured against gmail.googleapis.com on 2026-12-02 on messages.list and threads.list:
+    # `label:X` and `in:X` answered the ids `labelIds=CATEGORY_X` answers, X each of `promotions`,
+    # `updates` and `personal`, and `label:` and `in:` with `CATEGORY_PROMOTIONS`,
+    # `category_promotions` or `category_personal` answered none. `-label:promotions` and
+    # `-in:promotions` left out the `labelIds=CATEGORY_PROMOTIONS` ids, and
+    # `-label:category_promotions` and `-in:category_promotions` left out none.
+    named = [x.removeprefix("category_") for x in labels]
     for v in ops.get("label", []) + [x for x in ops.get("in", []) if x.lower() != "anywhere"]:
-        if v.lower() not in labels:
+        if v.lower() not in named:
             return False
     for v in ops.get("-label", []) + ops.get("-in", []):
-        if v.lower() in labels:
+        if v.lower() in named:
             return False
     if any(v.lower() == "anywhere" for v in ops.get("-in", [])):
         return False
@@ -2437,6 +2456,54 @@ def _gmail_op_match(row, ops: dict) -> bool:
         d = _gmail_date(v)
         if d is not None and ts >= d:
             return False
+    return True
+
+
+# `larger:`, `smaller:` and `size:` compare a message's `sizeEstimate` rounded to the nearest
+# 1024 bytes: `larger:N` keeps a message whose rounded size is above N - 512, and `smaller:N` one
+# whose rounded size is below N + 512, so a rounded size within 512 bytes of N passes both. A `k`
+# or `m` after N, in either case and with a `b` after it or not, scales it by 1024 or 1024**2, and
+# a `-` before N makes it negative. Measured against gmail.googleapis.com on 2026-12-02 on a
+# Workspace mailbox: each of 82 searches with such values, alone, negated or two together,
+# answered the messages this rule keeps. Among them, the messages whose rounded size is 10240
+# were answered by both `larger:10000` and `smaller:10k`; `larger:2M` and `larger:2048k` answered
+# the same messages, fewer than `larger:2000000`; `larger:-1M` answered every message and
+# `smaller:-5` none; and `larger:1MB` answered what `larger:1M` does. `-larger:1M` and
+# `NOT larger:1M` answered the messages `larger:1M` does not, and `-smaller:1M` those
+# `smaller:1M` does not. `larger:abc`, `larger:1.5M`, `larger:+1M` and `larger:١M` (U+0661 for
+# the digit) answered none, and `-larger:abc` every message. A size halfway between two multiples
+# of 1024 is rounded up here; no message measured was one.
+_GMAIL_SIZE = re.compile(r"(-?[0-9]+)(?:([km])b?)?", re.IGNORECASE)
+_GMAIL_SIZE_SCALE = {"": 1, "k": 1024, "m": 1024**2}
+
+
+def _gmail_size(value: str) -> int | None:
+    """The bytes a `larger:` or `smaller:` value names, or ``None`` for one with no number."""
+    read = _GMAIL_SIZE.fullmatch(value.strip('"'))
+    if read is None:
+        return None
+    return int(read.group(1)) * _GMAIL_SIZE_SCALE[(read.group(2) or "").lower()]
+
+
+def _gmail_size_match(row, sizes: dict, caller_email: str | None) -> bool:
+    """Whether a message's size, as `messages.get` serves it to the caller, passes every bound in
+    *sizes* by the rule at `_GMAIL_SIZE`. A value `_gmail_size` reads no number from passes no
+    message, and its negation every message."""
+    size = _gmail_message(row, "minimal", caller_email)["sizeEstimate"]
+    rounded = (size + 512) // 1024 * 1024
+    for key, values in sizes.items():
+        for value in values:
+            bound = _gmail_size(value)
+            if bound is None:
+                if not key.startswith("-"):
+                    return False
+                continue
+            if key.endswith("larger"):
+                hit = rounded > bound - 512
+            else:
+                hit = rounded < bound + 512
+            if hit == key.startswith("-"):
+                return False
     return True
 
 
@@ -2480,7 +2547,10 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         # created_ts DESC, id order is the newest-first listing real Gmail returns — the plain
         # list_documents path ordered by id (a hash), scattering the listing by date.
         cand = store.list_gmail_in_range(conn, mailbox, lo, hi, ids, limit=100_000)
+    sizes = {k: ops.pop(k) for k in ("larger", "smaller", "-larger", "-smaller") if k in ops}
     rows = [r for r in cand if _gmail_op_match(r, ops)]
+    if sizes:
+        rows = [r for r in rows if _gmail_size_match(r, sizes, caller_email)]
     for word in negated_words:
         # The same search the word alone runs, so `-probe` leaves out what `probe` answers.
         # A quoted phrase of several words is matched adjacently, as a quoted free-text term is.

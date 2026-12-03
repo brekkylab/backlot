@@ -15368,6 +15368,71 @@ def test_gmail_a_negated_word_leaves_out_the_messages_holding_it(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_CATEGORY_LABEL_ROWS = [
+    ("label:promotions", ["lunch"]),
+    ("label:PROMOTIONS", ["lunch"]),
+    ("label:CATEGORY_PROMOTIONS", []),
+    ("label:category_promotions", []),
+    ("-label:promotions", ["plan", "reply"]),
+    ("-label:category_promotions", ["plan", "lunch", "reply"]),
+    ("in:promotions", ["lunch"]),
+    ("in:CATEGORY_PROMOTIONS", []),
+    ("in:category_promotions", []),
+    ("-in:promotions", ["plan", "reply"]),
+    ("-in:category_promotions", ["plan", "lunch", "reply"]),
+    ("label:personal", ["plan"]),
+    ("in:personal", ["plan"]),
+    ("label:primary", []),
+    ("label:category_personal", []),
+    ("label:inbox", ["plan", "lunch"]),
+    ("in:inbox", ["plan", "lunch"]),
+    ("label:sent", ["reply"]),
+    ("in:sent", ["reply"]),
+]
+
+
+def test_gmail_label_and_in_read_a_category_by_the_word_after_its_prefix(tmp_path):
+    """Each row is how `_gmail_op_match` reads a `CATEGORY_` label, over both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "to": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "visibility": "public",
+            "author_email": "bob@acme.com",
+            **r,
+        }
+        for r in [
+            {
+                "doc_id": "plan",
+                "title": "Rollout plan",
+                "content": "attached",
+                "label_ids": ["INBOX", "UNREAD", "CATEGORY_PERSONAL"],
+                "created": "2026-03-01T09:00:00Z",
+            },
+            {
+                "doc_id": "lunch",
+                "title": "Lunch",
+                "content": "Friday?",
+                "label_ids": ["INBOX", "CATEGORY_PROMOTIONS"],
+                "created": "2026-03-02T09:00:00Z",
+            },
+            {
+                "doc_id": "reply",
+                "title": "Re: Rollout plan",
+                "content": "ok",
+                "label_ids": ["SENT"],
+                "created": "2026-03-03T09:00:00Z",
+            },
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_CATEGORY_LABEL_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 _GMAIL_LONG_RUN_ROWS = [
     ("x" * 522, ["plan", "lunch", "reply"]),
     ("1" * 522, ["plan", "lunch", "reply"]),
@@ -26544,6 +26609,66 @@ def test_gmail_filename_search_matches_the_words_of_an_attachment_name(tmp_path)
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_FILENAME_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+#: A message whose attachment of 1.5 MB is served base64-encoded, at a `sizeEstimate` that rounds
+#: to 1954 KiB, and one of a few hundred bytes.
+_GMAIL_SIZE_RECORDS = [
+    {
+        "doc_id": "plan",
+        "title": "Rollout plan",
+        "attachments": [
+            {"filename": "rollout.pdf", "mime": "application/pdf", "content": "x" * 1_500_000}
+        ],
+    },
+    {"doc_id": "lunch", "title": "Lunch on Friday"},
+]
+_GMAIL_SIZE_ROWS = [
+    ("larger:1M", ["plan"]),
+    ("larger:1m", ["plan"]),
+    ("size:1M", ["plan"]),
+    ("smaller:1000000", ["lunch"]),
+    ("larger:abc", []),
+    ("-larger:abc", ["plan", "lunch"]),
+    ("larger:1k", ["plan"]),
+    ("smaller:1K", ["lunch"]),
+    ("larger:100 smaller:1M", ["lunch"]),
+    ("-larger:1M", ["lunch"]),
+    ("-smaller:1M", ["plan"]),
+    ("larger:2M", []),
+    ("smaller:2M", ["plan", "lunch"]),
+    ("larger:1954k", ["plan"]),
+    ("smaller:1954k", ["plan", "lunch"]),
+    ("larger:-1M", ["plan", "lunch"]),
+    ("-larger:-5", []),
+    ("NOT larger:1M", ["lunch"]),
+    ('larger:"1M"', []),
+    ('-larger:"1M"', ["plan", "lunch"]),
+    ('larger:1M"', ["plan"]),
+    ("larger:1MB", ["plan"]),
+    ("larger:\u0661M", []),
+]
+
+
+def test_gmail_size_search_compares_the_size_estimate(tmp_path):
+    """Each row is how the comment on `_GMAIL_SIZE`, and the one in `_parse_gmail_q` on a quoted
+    value, read its query, over both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_SIZE_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_SIZE_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 

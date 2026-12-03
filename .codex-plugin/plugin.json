@@ -1,6 +1,6 @@
 {
   "name": "backlot",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Emulate an enterprise SaaS knowledge source over a corpus you supply, then wire a real client to it.",
   "author": {
     "name": "brekkylab",
@@ -27,7 +27,7 @@
     "shortDescription": "Local enterprise SaaS emulator",
     "developerName": "brekkylab",
     "category": "Developer Tools",
-    "longDescription": "Backlot serves Slack, Gmail, Google Drive, GitHub, Jira, Confluence, Notion, Linear, HubSpot, Fireflies and S3 from one local process, over a corpus you supply. It reproduces the response shapes, pagination, authentication, errors and per-document access controls those APIs have, so an integration, an agent or a RAG pipeline can be built and tested against the official vendor SDKs with no vendor account, no OAuth approval, no secrets in CI and no network. Every user in the corpus gets a token, so what one caller may read and another may not is testable too.",
+    "longDescription": "Backlot serves Slack, Gmail, Google Drive, Microsoft Teams, GitHub, Jira, Confluence, Notion, Linear, HubSpot, Fireflies and S3 from one local process, over a corpus you supply. It reproduces the response shapes, pagination, authentication, errors and per-document access controls those APIs have, so an integration, an agent or a RAG pipeline can be built and tested against the official vendor SDKs with no vendor account, no OAuth approval, no secrets in CI and no network. Every user in the corpus gets a token, so what one caller may read and another may not is testable too.",
     "capabilities": [
       "Serve every supported enterprise SaaS API locally from one corpus",
       "Answer the official vendor SDKs unchanged but for a base URL",
@@ -42,8 +42,8 @@
       "Use Backlot to test that my Jira connector returns only the issues each user may read.",
       "Use Backlot to run my RAG pipeline against Gmail and Google Drive with no network."
     ],
-    "composerIcon": "./assets/icon/backlot-mark-light.png",
-    "composerIconDark": "./assets/icon/backlot-mark-dark.png",
+    "composerIcon": "./assets/icon/backlot-mark-light.svg",
+    "composerIconDark": "./assets/icon/backlot-mark-dark.svg",
     "logo": "./assets/icon/backlot-icon-light.png",
     "logoDark": "./assets/icon/backlot-icon-dark.png",
     "screenshots": [

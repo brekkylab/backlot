@@ -4323,10 +4323,6 @@
       "id": "searchProjects",
       "status": "implemented",
       "params": {
-        "action": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "expand": {
           "kind": "missing_param",
           "severity": "gap"
@@ -4349,10 +4345,6 @@
           "severity": "gap"
         },
         "propertyQuery": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "status": {
           "kind": "missing_param",
           "severity": "gap"
         }

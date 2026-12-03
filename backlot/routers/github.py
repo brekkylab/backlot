@@ -696,14 +696,47 @@ _AGENT_TAG_OPERATIONS = frozenset(
         "DELETE /agents/repos/{}/{}/automations/{}/tags/{}",
     }
 )
+#: A repository's automations, answered by :func:`refuse_a_credential_on_an_agent_path` rather
+#: than :func:`refuse_an_unserved_operation`, as :data:`_AGENT_TAG_OPERATIONS` are. Measured against
+#: api.github.com on `/agents/repos/psf/requests` on 2026-12-02 between 08:47 and 08:49 UTC and on
+#: 2026-12-03 between 12:36 and 12:37 UTC, each request on its own cache-busted URL, with
+#: `Accept: application/vnd.github+json` and a token that resolves to an account with no Copilot
+#: license: a `POST` of the list and of an automation's tasks (`1`), and a `PATCH` and a `DELETE` of
+#: one automation (`1`), were each the 403 of :data:`_COPILOT_PLAN_REQUIRED`, 108 bytes, and a `GET`
+#: of the list, of one automation (`1`, `0`, `abc`, `available-tools`, `available-triggers`), of its
+#: revisions and of one revision (`1`) were each 404
+#: `{"documentation_url":"https://docs.github.com/rest","message":"not found"}` and a newline, 75
+#: bytes, each under `content-type: application/json` with no charset, on `core` and counted. The
+#: baseline's other operations on an automation's tasks, a repository's tasks and a pull's agent
+#: merge keep the refusal of :func:`refuse_an_unserved_operation`: real answered
+#: `GET …/automations/1/tasks` with a 404 of its own, `automation_not_found`, and the writes on
+#: `…/tasks` and on `…/pulls/1/agent-merge` with the 403 above on `mission_control`
+#: (2026-12-03).
+_AGENT_AUTOMATION_OPERATIONS = frozenset(
+    {
+        "GET /agents/repos/{}/{}/automations",
+        "POST /agents/repos/{}/{}/automations",
+        "GET /agents/repos/{}/{}/automations/available-tools",
+        "GET /agents/repos/{}/{}/automations/available-triggers",
+        "GET /agents/repos/{}/{}/automations/{}",
+        "PATCH /agents/repos/{}/{}/automations/{}",
+        "DELETE /agents/repos/{}/{}/automations/{}",
+        "GET /agents/repos/{}/{}/automations/{}/revisions",
+        "GET /agents/repos/{}/{}/automations/{}/revisions/{}",
+        "POST /agents/repos/{}/{}/automations/{}/tasks",
+    }
+)
 #: The GitHub baseline's ``missing`` operations (``backlot.published``), read as `_ROUTED_AS` and
-#: `_NOT_ROUTED` say, less :data:`_AGENT_TAG_OPERATIONS`. One under `/organizations/{}` is matched
-#: at `/orgs/{}`, the path ``backlot.main``'s `resolve_github_id_paths` hands on for it; real
-#: answered each of the 13 under both with "Bad credentials" for `Bearer nope` (2026-10-14).
+#: `_NOT_ROUTED` say, less :data:`_AGENT_TAG_OPERATIONS` and :data:`_AGENT_AUTOMATION_OPERATIONS`.
+#: One under `/organizations/{}` is matched at `/orgs/{}`, the path ``backlot.main``'s
+#: `resolve_github_id_paths` hands on for it; real answered each of the 13 under both with "Bad
+#: credentials" for `Bearer nope` (2026-10-14).
 _PUBLISHED_NOT_SERVED = published.operations(
     _ROUTED_AS.get(op, op).replace(" /organizations/", " /orgs/", 1)
     for op in published.missing_operations("github")
-    if op not in _NOT_ROUTED and op not in _AGENT_TAG_OPERATIONS
+    if op not in _NOT_ROUTED
+    and op not in _AGENT_TAG_OPERATIONS
+    and op not in _AGENT_AUTOMATION_OPERATIONS
 )
 #: The two operations api.github.com routes though its description does not publish them,
 #: matched one segment at a time: `GET /agents/automations/{available-tools,available-triggers,1}`
@@ -782,6 +815,23 @@ _AGENT_TAG_READS = published.operations(
     ("GET /agents/repos/{}/{}/automation-tags", "GET /agents/repos/{}/{}/automation-tags/{}")
 )
 _AGENT_TAG_MEMBERSHIP = published.operations(("GET /agents/repos/{}/{}/automations/{}/tags/{}",))
+#: The `GET`s of :data:`_AGENT_AUTOMATION_OPERATIONS`, which
+#: :func:`refuse_a_credential_on_an_agent_path` answers for a token with the agents backend's own
+#: `not found` rather than its text 404; `…/automations/{}` takes `available-tools` and
+#: `available-triggers`, matched one segment at a time.
+_AGENT_AUTOMATION_READS = published.operations(
+    (
+        "GET /agents/repos/{}/{}/automations",
+        "GET /agents/repos/{}/{}/automations/{}",
+        "GET /agents/repos/{}/{}/automations/{}/revisions",
+        "GET /agents/repos/{}/{}/automations/{}/revisions/{}",
+    )
+)
+#: Real's answer to a `GET` of :data:`_AGENT_AUTOMATION_READS` for a token that resolves, as that
+#: data's note measures it.
+_AGENT_AUTOMATION_NOT_FOUND = (
+    b'{"documentation_url":"https://docs.github.com/rest","message":"not found"}\n'
+)
 
 
 def agent_head_allow(method: str, path: str) -> tuple[str, ...] | None:
@@ -1575,6 +1625,24 @@ def is_an_automations_operation(method: str, path: str) -> bool:
     return published.includes(_AUTOMATIONS_OPERATIONS, method, path.removeprefix("/github"))
 
 
+def answered_by_the_agents_backend(request: Request) -> bool:
+    """Whether this request was answered with one of the agents backend's own JSON bodies, the 403
+    of :data:`_COPILOT_PLAN_REQUIRED` or the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND`, which real
+    sends as `application/json` with no charset.
+
+    The answer is marked where it is made because its path and status do not tell it from answers
+    that carry the charset: real's spent-window 403 on `PATCH /agents/repos/1/1/automations/1`,
+    `GET /agents/repos/1/1/tasks/1` and `DELETE /agents/repos/1/1/pulls/1/agent-merge` was
+    `application/json; charset=utf-8` (measured against api.github.com on 2026-10-31 with
+    `Basic eDp5`), as the 401s the gateway gives the same paths are (2026-10-30). Measured with no
+    charset: the 403 on the writes of :data:`_AGENT_TAG_OPERATIONS` and on four paths under
+    `/agents/repos` no operation names (2026-12-02), on `POST /agents/tasks` and on `PATCH` and
+    `DELETE /agents/tasks/1` (2026-12-03), and each answer :data:`_AGENT_AUTOMATION_OPERATIONS`
+    records.
+    """
+    return getattr(request.state, "github_agents_backend", False)
+
+
 def under_an_agent_family(path: str) -> bool:
     """Whether the `/github` path is at or under `/agents/repos` or `/agents/tasks`, the two agent
     families real asks a credential on before anything else answers them, published or not: the
@@ -1594,8 +1662,9 @@ def under_an_agent_family(path: str) -> bool:
     :data:`_ROUTED_UNPUBLISHED`'s note).
 
     The paths an operation of the baseline publishes on a family keep their own refusal
-    (:func:`refuse_an_unserved_operation`), but those of :data:`_AGENT_TAG_OPERATIONS`;
-    ``backlot.main`` asks this and :func:`is_an_unserved_operation` together to draw that line.
+    (:func:`refuse_an_unserved_operation`), but those of :data:`_AGENT_TAG_OPERATIONS` and
+    :data:`_AGENT_AUTOMATION_OPERATIONS`; ``backlot.main`` asks this and
+    :func:`is_an_unserved_operation` together to draw that line.
     """
     if not path.startswith("/github/"):
         return False
@@ -1625,8 +1694,9 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
     (:func:`_validate_bad_credential`); a `Basic` value that names no token is :func:`_require`'s
     401, where real answered 403 "API rate limit exceeded" for the caller's address. A token that
     resolves is answered the text `404 page not found` on a `GET`, which a `HEAD` arrives here as,
-    but for the empty 404 on one of :data:`_AGENT_TAG_READS` and the 405 on a tag membership
-    (:data:`_AGENT_TAG_OPERATIONS`), and :data:`_COPILOT_PLAN_REQUIRED` on a `POST`, `PUT`, `PATCH`
+    but for the empty 404 on one of :data:`_AGENT_TAG_READS`, the 405 on a tag membership
+    (:data:`_AGENT_TAG_OPERATIONS`) and :data:`_AGENT_AUTOMATION_NOT_FOUND` on one of
+    :data:`_AGENT_AUTOMATION_READS`, and :data:`_COPILOT_PLAN_REQUIRED` on a `POST`, `PUT`, `PATCH`
     or `DELETE`; an `OPTIONS` goes on to the router, though real answered it a 204 with the
     `access-control-*` headers. No version is read on the way (:func:`honours_api_version`).
 
@@ -1639,6 +1709,9 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
     value, `Digest x` and `Bearer<TAB>nope` were that 401 with none of the five, and so was the
     `Basic` value's 403. The token's 404 and 403 carried the five (`x-ratelimit-resource: core`) and
     counted, which ``backlot.main._github_routes`` gives them, and "Bad credentials" carried none.
+    A repository's automations are measured on :data:`_AGENT_AUTOMATION_OPERATIONS`. The 403 and
+    the `not found` are the agents backend's own and go without the charset the 401s here carry, so
+    each is marked for :func:`answered_by_the_agents_backend`.
     """
     if "authorization" not in request.headers:
         counted = request.method not in _UNCOUNTED_METHODS and request.method != "OPTIONS"
@@ -1660,8 +1733,14 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
             for method in agent_head_allow("GET", request.scope["path"]) or ():
                 refusal.headers.append("allow", method)
             return refusal
+        if published.includes(_AGENT_AUTOMATION_READS, "GET", path):
+            request.state.github_agents_backend = True
+            return Response(
+                _AGENT_AUTOMATION_NOT_FOUND, status_code=404, media_type="application/json"
+            )
         return PlainTextResponse("404 page not found\n", status_code=404)
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        request.state.github_agents_backend = True
         return Response(_COPILOT_PLAN_REQUIRED, status_code=403, media_type="application/json")
     return None
 

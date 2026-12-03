@@ -750,6 +750,8 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
         (url, "since=2026-13-01"): on_issues,
         (url, "since="): on_empty,
         (url, "since=2026-W47-5"): on_issues,
+        (url, "since=2026-W4"): on_issues,
+        (url, "since=2026-W"): on_issues,
         (url, "since=2026W475"): on_issues,
         (url, "since=2026-11-20T23:60:00Z"): on_issues,
         (url, "since=2026-11-20T24:30:00Z"): on_issues,

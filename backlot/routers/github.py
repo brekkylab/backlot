@@ -3828,7 +3828,9 @@ def _since(
         # date names (#1696): sent on 2026-12-02, `2026-W47-5T00:04:23Z` kept an issue updated at
         # `2026-12-02T00:04:23Z` and `2026-W40-2T00:54:10Z` kept no comment of 2026-09-29.
         week_date = re.match(r"[0-9]{4}-?W[0-9]{2}-?[0-9]?", value)
-        if week_date.end() == len(value):
+        # Incomplete week dates (2026-W and 2026-W4) give a 422 on api.github.com's
+        # repository issue listing (measured 2026-12-03).
+        if week_date is None or week_date.end() == len(value):
             value = "week date"
         else:
             value = (today or _today()).isoformat() + value[week_date.end() :]

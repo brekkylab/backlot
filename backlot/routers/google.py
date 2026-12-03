@@ -1752,7 +1752,9 @@ def _gmail_closed_quote(m: re.Match) -> str:
 _GMAIL_LONG_RUN = re.compile(r"[A-Za-z0-9]{522,}")
 # The operators whose value keeps a long run, read by `_gmail_long_runs`; after `has:` only an
 # unbracketed one, as the comment on a quoted `has:` value in `_parse_gmail_q` measures.
-_GMAIL_RUN_KEPT_IN = re.compile(r'(?i:(?:label|in|newer_than|older_than):"?[()\[\]]*|has:"?)\Z')
+_GMAIL_RUN_KEPT_IN = re.compile(
+    r'(?i:(?:label|in|is|category|newer_than|older_than):"?[()\[\]]*|has:"?)\Z'
+)
 
 
 def _gmail_long_runs(q: str) -> str:
@@ -1780,7 +1782,10 @@ def _gmail_long_runs(q: str) -> str:
     `(R) the`, `{R} the`, `"R the"`, `R.x300`, `R NOT`, `label:R`, `label:"R"`, `in:R`, `has:R` and
     `newer_than:R` answered nothing, as `x300.x300`, `x521.`, `label:x521`, `in:x521` and `NOT` did;
     `x600é` answered the ids of `é`, and 2000 of `é` nothing. On 2026-11-29, `R filename:pdf` and
-    `filename:pdf R` answered the ids of `filename:pdf`, and `filename:R` every message."""
+    `filename:pdf R` answered the ids of `filename:pdf`, and `filename:R` every message. On
+    2026-12-03, on messages.list and threads.list over a mailbox of 912 messages, `R is:unread` and
+    `R category:promotions` answered the ids of `is:unread` and `category:promotions`, and `is:R`,
+    `IS:R`, `is:"R"`, `is:(R)`, `category:R`, `category:"R"` and `category:(R)` nothing."""
     terms = [[m.start(), m.end(), m.group()] for m in re.finditer(r"[^ \t\n\r\f\v]+", q)]
     for i, (_, end, term) in enumerate(terms):
         run = _GMAIL_LONG_RUN.search(term)

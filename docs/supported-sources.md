@@ -592,7 +592,7 @@ carry none and count against neither. Nothing is refused past either count.
 
 | Endpoint | Notes |
 |---|---|
-| `search/jql` | `GET` or `POST`. JQL `project =`, `text`\|`summary`\|`description` `~` |
+| `search/jql` | `GET` or `POST`. JQL `project =`, `text`\|`summary`\|`description` `~`, `created`\|`updated` `=`\|`<`\|`<=`\|`>`\|`>=` |
 | `issue/{key}` | |
 | `issue/{key}/comment` | `startAt`, `maxResults` (max 100), `orderBy` `created`/`+created`/`-created` |
 | `field` | |

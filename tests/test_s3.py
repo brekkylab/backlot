@@ -1183,28 +1183,73 @@ def test_s3_key_containing_a_question_mark_verifies(live_server):
     assert e.value.code == 404 and b"NoSuchKey" in e.value.read()
 
 
+# A range real reads that starts past the object's last byte, or a suffix of no bytes, is its 416
+# (``backlot.routers.s3._parse_range``).
+_UNSATISFIABLE_RANGES = [
+    "bytes=99999-100000",
+    "bytes=42-",
+    "bytes=-0",
+    "bytes=9223372036854775807-",
+]
+
+
 def test_s3_unsatisfiable_range_is_416(live_server):
     import urllib.request
 
     base_url, settings = live_server
-    url, headers = _sign_get(
-        base_url,
-        "/s3/eng-artifacts/runbooks/oncall.md",
-        settings.admin_token,
-        extra_headers={"Range": "bytes=99999-100000"},
-    )
-    with pytest.raises(urllib.error.HTTPError) as e:
-        urllib.request.urlopen(urllib.request.Request(url, headers=headers))
-    body = e.value.read()
     total = len("Check dashboards, roll back, page on-call.")
-    assert e.value.code == 416 and b"<Code>InvalidRange</Code>" in body
-    # The range as sent and the object's size, which is what real names this refusal with.
-    members = f"<RangeRequested>bytes=99999-100000</RangeRequested><ActualObjectSize>{total}"
-    assert f"</Message>{members}</ActualObjectSize><RequestId>".encode() in body
-    # The size is named in the body alone, with no `Content-Range`
-    # (``backlot.routers.s3.object_get``).
-    assert e.value.headers.get("Content-Range") is None
-    assert e.value.headers.get("Content-Type") == "application/xml"
+    answers, expected = {}, {}
+    for spec in _UNSATISFIABLE_RANGES:
+        url, headers = _sign_get(
+            base_url,
+            "/s3/eng-artifacts/runbooks/oncall.md",
+            settings.admin_token,
+            extra_headers={"Range": spec},
+        )
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(urllib.request.Request(url, headers=headers))
+        body = e.value.read()
+        # The range as sent and the object's size, which is what real names this refusal with.
+        members = f"<RangeRequested>{spec}</RangeRequested><ActualObjectSize>{total}"
+        answers[spec] = (
+            e.value.code,
+            b"<Code>InvalidRange</Code>" in body,
+            f"</Message>{members}</ActualObjectSize><RequestId>".encode() in body,
+            # The size is named in the body alone, with no `Content-Range`
+            # (``backlot.routers.s3.object_get``).
+            e.value.headers.get("Content-Range"),
+            e.value.headers.get("Content-Type"),
+        )
+        expected[spec] = (416, True, True, None, "application/xml")
+    assert answers == expected
+
+
+# What ``backlot.routers.s3._parse_range`` reads a `Range` as on a 0-byte object, which the bundled
+# corpus cannot hold (the importer refuses empty content): real's 416 for a range starting at or
+# past byte 0 and for a suffix of no bytes, and the whole, empty, object at 200 for a longer suffix
+# and for a range it does not read, as the measurement in its docstring records.
+_EMPTY_OBJECT_RANGES = [
+    ("bytes=0-0", "unsatisfiable"),
+    ("bytes=0-", "unsatisfiable"),
+    ("bytes=-0", "unsatisfiable"),
+    ("bytes=1-2", "unsatisfiable"),
+    ("bytes=0-99", "unsatisfiable"),
+    ("bytes=-1", None),
+    ("bytes=-99", None),
+    ("bytes=a-b", None),
+    ("bytes=0-0,1-1", None),
+    ("bytes = 0-0", None),
+    ("bytes=5-3", None),
+    ("0-0", None),
+    ("bytes=", None),
+]
+
+
+def test_a_range_on_an_empty_object_is_read_as_real_reads_it():
+    from backlot.routers import s3 as s3_router
+
+    answers = {spec: s3_router._parse_range(spec, 0) for spec, _ in _EMPTY_OBJECT_RANGES}
+    assert answers == dict(_EMPTY_OBJECT_RANGES)
 
 
 # ---------------------------------------------------- S3 large-bucket perf (SQL-pushed listing)
@@ -3030,6 +3075,31 @@ _OBJECT_ANSWER_ROWS = [
     ("partNumber=01", {}, 206, _FULL_RANGE, False),
     ("partNumber=1&versionId=null", {}, 206, _FULL_RANGE, False),
     ("", {"Range": "bytes=0-9"}, 206, _FIRST_TEN, False),
+    ("", {"Range": "bytes=0-99999"}, 206, _FULL_RANGE, False),
+    ("", {"Range": "bytes=-99999"}, 206, _FULL_RANGE, False),
+    ("", {"Range": "bytes=-10"}, 206, f"bytes 32-41/{len(OBJECT_TEXT)}", False),
+    ("", {"Range": "bytes=41-"}, 206, f"bytes 41-41/{len(OBJECT_TEXT)}", False),
+    # A `Range` real does not read is answered with the whole object at 200 and no
+    # `Content-Range`: not a 416, and not the 206 of its first range
+    # (``backlot.routers.s3._parse_range``).
+    ("", {"Range": "bytes=a-b"}, 200, None, False),
+    ("", {"Range": "bytes=5-3"}, 200, None, False),
+    ("", {"Range": "0-3"}, 200, None, False),
+    ("", {"Range": "bytes="}, 200, None, False),
+    ("", {"Range": "bytes=-"}, 200, None, False),
+    ("", {"Range": "bits=0-3"}, 200, None, False),
+    ("", {"Range": "Bytes=0-3"}, 200, None, False),
+    ("", {"Range": "bytes= 0-3"}, 200, None, False),
+    ("", {"Range": "bytes=0-3,5-7"}, 200, None, False),
+    ("", {"Range": "bytes=0-5,2-7"}, 200, None, False),
+    # Each number read as a Java long (``backlot.routers.s3._range_number``).
+    ("", {"Range": "bytes=0-9223372036854775807"}, 206, _FULL_RANGE, False),
+    ("", {"Range": "bytes=-9223372036854775807"}, 206, _FULL_RANGE, False),
+    ("", {"Range": "bytes=0-" + "0" * 4301 + "9"}, 206, _FIRST_TEN, False),
+    ("", {"Range": "bytes=0-9223372036854775808"}, 200, None, False),
+    ("", {"Range": "bytes=9223372036854775808-"}, 200, None, False),
+    ("", {"Range": "bytes=-9223372036854775808"}, 200, None, False),
+    ("", {"Range": "bytes=0-" + "9" * 4301}, 200, None, False),
     ("", {"x-amz-checksum-mode": "ENABLED"}, 200, None, True),
     ("", {"x-amz-checksum-mode": "enabled"}, 200, None, True),
     ("versionId=null", {"x-amz-checksum-mode": "ENABLED"}, 200, None, True),

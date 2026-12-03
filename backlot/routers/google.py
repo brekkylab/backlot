@@ -837,9 +837,18 @@ async def gmail_label_get(user_id: str, label_id: str, request: Request):
 # nothing or only spaces read as whitespace after each operator `_GMAIL_SPACED` names:
 # `label:"" probe`, `subject:" " probe`, `from:"" <word>` and `cc:""<word>` answered what
 # `label: probe`, `subject: probe`, `from: <word>` and `cc: <word>` answer, and `<word> to:""` what
-# `<word>` alone answers.
+# `<word>` alone answers. On 2026-12-02, `is:` and `category:` after a space did too:
+# `is: unread` answered the ids of `label:unread`, `category: promotions` those of
+# `category:promotions`, and `is: unread probe` those of `label:unread probe`, measured against
+# gmail.googleapis.com on a mailbox holding 908 messages in 697 threads. On 2026-12-03, a tab
+# or a pair of quotes after `is:` or `category:` read as after `label:`: `is:<tab>unread`,
+# `is:"" unread`, `is:" " unread` and `is:  unread` answered the ids of `label:unread`, and
+# `category:<tab>promotions` and `category:"" promotions` those of `category:promotions`,
+# measured against gmail.googleapis.com on a mailbox holding 918 messages;
+# `is:<no-break space>unread` and `category:<no-break space>promotions` answered nothing.
 _GMAIL_SPACED = (
     r"(?<=\bfrom:)|(?<=\bto:)|(?<=\bcc:)|(?<=\bbcc:)|(?<=\bsubject:)|(?<=\blabel:)|(?<=\bin:)"
+    r"|(?<=\bis:)|(?<=\bcategory:)"
 )
 # In the whitespace `_GMAIL_SPACED` reads after an operator, a no-break space counts only after
 # `subject:`: measured on 2026-10-22, `subject:<no-break space>probe` answered the ids of
@@ -990,9 +999,19 @@ _GMAIL_QUOTED_OPERATOR = re.compile(
 #             `subject: from:me`, `label: label:""`, `in: label:"inbox"`, `from: label: inbox`,
 #             `subject: after:-` and `subject:<no-break space>label:inbox` answered nothing, and
 #             `_GMAIL_OP` reads the next word as the empty operator's value
+#
+# On 2026-12-03, on a mailbox of 918 messages, an empty `is:` or `category:` was dropped or kept as
+# an empty `label:` is, and `is:` and `category:` were among the operators an empty one is dropped
+# before: `is: label:inbox`, `is:"" label:inbox`, `is:<tab>label:inbox`, `category: label:inbox`,
+# `is: in:sent`, `is: has:attachment`, `is: after:2026/10/01`, `is: newer_than:30d`, `is: is:read`,
+# `is: category:promotions`, `category: is:unread`, `label: is:unread`, `subject: is:unread`,
+# `in: is:unread`, `subject:is:unread`, `from:is:unread` and `label: category:promotions` answered
+# the ids of the operator after the empty one, and `is: from:me`, `is: subject:probe`,
+# `is: label: inbox` and `is:label:inbox` nothing.
 _GMAIL_EMPTY_BEFORE = (
-    r'(?:(?:subject|from|to|cc|bcc):|(?:label|in):(?=[ \t"]))(?:[ \t]|"[ \t]*")*'
-    r'(?=(?:label|in|has|newer_than|older_than):[^\s"]|(?:after|before|newer|older): *[^\s"-])'
+    r'(?:(?:subject|from|to|cc|bcc):|(?:label|in|is|category):(?=[ \t"]))(?:[ \t]|"[ \t]*")*'
+    r"(?=(?:label|in|is|category|has|newer_than|older_than):[^\s\"]"
+    r'|(?:after|before|newer|older): *[^\s"-])'
 )
 # An operator does not start in the middle of a term: a no-break space glues the word before it
 # to what follows, so `(?<!\xa0)` keeps `probe<no-break space>from:me` one free-text term
@@ -1882,6 +1901,8 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # answered every message and `label:"()" . the` nothing; `label:"()" inbox` and
     # `label:"" inbox` answered the ids of `label:inbox`, `label:"()" the` nothing, and
     # `subject:"()" the` the ids of `subject:the`, where `. the` answered the ids of `the`.
+    # Measured on 2026-12-03: `is: . unread` and `is: - unread` answered the ids of
+    # `label:unread`, and `category: . promotions` those of `category:promotions`.
     q = re.sub(
         r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject):)"[^"\w&\xa0]*"',
         r'\1""',
@@ -1892,7 +1913,7 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # A no-break space is no punctuation here: an `in:` value holding one matches nothing
     # (`_GMAIL_SPACED_NBSP`).
     q = re.sub(
-        r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject):(?:"")?)(?:[ \t]+[^\w&"() \t\n\r\f\v\xa0]+)+(?=[ \t\n\r\f\v]|\Z)',
+        r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject|is|category):(?:"")?)(?:[ \t]+[^\w&"() \t\n\r\f\v\xa0]+)+(?=[ \t\n\r\f\v]|\Z)',
         lambda m: m.group(0) if m.string.count('"', 0, m.start()) % 2 else m.group(1),
         q,
         flags=re.IGNORECASE,
@@ -1935,7 +1956,17 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                     return " "
                 return m.group(0)
             if key in ("is", "category"):
-                stored, label = _gmail_label_test(key, value, m.group(0).startswith("-"))
+                # A `-` in front of the value after whitespace or a pair of quotes negates the
+                # test, and one touching the colon stays in the value. Measured on 2026-12-03:
+                # `is: -unread`, `is:"" -unread`, `is: --unread` and `-is: -unread` answered the ids
+                # of `-label:unread`, `is: -read` those of `label:unread`, and
+                # `category: -promotions` and `-category: -promotions` those of
+                # `-category:promotions`, where `is:-unread` and `category:-promotions` answered
+                # nothing.
+                negated = m.group(0).startswith("-")
+                if value[:1] == "-" and m.start(2) > m.end(1) + 1:
+                    value, negated = value.lstrip("-"), True
+                stored, label = _gmail_label_test(key, value, negated)
                 ops.setdefault(stored, []).append(label)
                 return " "
             # A value is no age when it starts with a `"` or has a `"` followed by anything but

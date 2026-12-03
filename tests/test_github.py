@@ -674,13 +674,17 @@ _SINCE_FILTER = {
     "since=2026-11-20T00:00:00.000001Z": {"Docs", "Fix", "Private bug"},
     "since=2026-11-20T00:00:00.500Z": {"Docs", "Fix", "Private bug"},
     "since=2026-11-20T00:00:00.999999Z": {"Docs", "Fix", "Private bug"},
-    # lowercase `z`, second 60 and hour 24 (psf/requests, 2026-12-01): `T24:00:00` is the next
-    # midnight, and `T24` alone is `T00`
+    # lowercase `z`, second 60 and hour 24
     "since=2026-11-20T00:00:00z": {"Docs", "Fix", "Private bug"},
     "since=2026-11-19T23:59:60Z": {"Docs", "Fix", "Private bug"},
     "since=2026-11-19T24:00:00Z": {"Docs", "Fix", "Private bug"},
     "since=2026-11-19T24:00:00": {"Private bug"},
+    "since=2026-11-19T24:00Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19T24:00": {"Private bug"},
+    "since=2026-11-19%2024:00": {"Private bug"},
+    "since=2026-11-19%2024": {"Private bug"},
     "since=2026-11-20T24": {"Private bug"},
+    "since=2026-11-20T24Z": {"Private bug"},
     "since=2026-11-20T00:00:01Z": {"Fix", "Private bug"},
     "since=2026-11-20T01:00:00Z": {"Fix", "Private bug"},
     "since=2026-11-19T16:00:00&labels=bug": {"Fix", "Private bug"},
@@ -746,6 +750,7 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
         (url, "since=2026W475"): on_issues,
         (url, "since=2026-11-20T23:60:00Z"): on_issues,
         (url, "since=2026-11-20T24:30:00Z"): on_issues,
+        (url, "since=2026-11-20T24:00:01Z"): on_issues,
         (url, "since=nope&state=bogus"): bad_state,
         (url, "since=&state=bogus"): bad_state,
         (url, "since=nope&sort=bogus"): on_issues,

@@ -3781,11 +3781,14 @@ def _since(value: str | None, *, comments: bool = False) -> datetime | None:
     through .999999; comments exclude it for even .000001. So issues compare whole seconds, while
     comments preserve the cutoff's fraction.
 
-    The same measurement (2026-12-01, `psf/requests`) found five readings `datetime.fromisoformat`
-    does not give on every Python, so they are made here: an ISO week date (`2026-W47-5`) is
-    refused; a lowercase `z` is `Z`; second 60 is the next minute's first second
-    (`2026-11-20T23:59:60Z` is `2026-11-21T00:00:00Z`); `T24:00:00`, with or without a zone, is
-    the next midnight; and `T24` with nothing after it is `T00`. Any other hour 24 is refused.
+    The same measurement (2026-12-01, `psf/requests`), and one on 2026-12-02, found readings
+    `datetime.fromisoformat` does not give on every Python, so they are made here: an ISO week date
+    (`2026-W47-5`) is refused; a lowercase `z` is `Z`; second 60 is the next minute's first second
+    (`2026-11-20T23:59:60Z` is `2026-11-21T00:00:00Z`); `24:00`, and `24:00:00` with or without a
+    fraction, are the next midnight, with a zone or without one, and so is a space and `24` with
+    nothing after it (`2026-11-16 24` kept what `2026-11-17T00:00:00` keeps); and `T24` alone or
+    before `Z`, and a space and `24` before `Z`, are the date alone (`2026-11-16T24Z` kept what
+    `2026-11-16T00:00:00` keeps). Real refused `T24:30:00Z`, `T24:01Z` and `T24:00:01Z`.
     """
     if value is None or (comments and not value):
         return None
@@ -3801,16 +3804,16 @@ def _since(value: str | None, *, comments: bool = False) -> datetime | None:
             pass  # The original text still receives the listing's malformed-value refusal.
     carry = timedelta(0)
     if re.match(r"[0-9]{4}-?W", value):
-        value = "week date"  # `fromisoformat` reads it as its day, where real refuses it
+        value = "week date"  # real refuses one alone, where `fromisoformat` reads it as its day
     value = re.sub(r"(?<=[0-9])z$", "Z", value)
     if re.search(r"(?<=[T ][0-9]{2}:[0-9]{2}):60(?=[.,]|[Z+-]|$)", value):
         value = re.sub(r"(?<=[T ][0-9]{2}:[0-9]{2}):60", ":59", value, count=1)
         carry = timedelta(seconds=1)
-    if re.search(r"(?<=[0-9])[T ]24:00:00(?=[.,]|[Z+-]|$)", value):
-        value = re.sub(r"(?<=[0-9])([T ])24:00:00", r"\g<1>00:00:00", value, count=1)
+    value = re.sub(r"(?<=[0-9])(?:T24Z?| 24Z)$", "", value)
+    hour_24 = r"(?<=[0-9][T ])24(?=:00(?::00(?:[.,][0-9]+)?)?(?:[Z+-]|$)|$)"
+    if re.search(hour_24, value):
+        value = re.sub(hour_24, "00", value, count=1)
         carry += timedelta(days=1)
-    elif re.search(r"(?<=[0-9])[T ]24$", value):
-        value = value[:-2] + "00"
     try:
         when = datetime.fromisoformat(value) + carry
     except ValueError:

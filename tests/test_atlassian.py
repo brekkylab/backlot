@@ -456,48 +456,6 @@ def test_jira_project_search_refuses_an_order_by_naming_no_field(
     }
 
 
-def test_jira_project_search_status_and_action(tmp_path):
-    """`project/search` validates `status` and `action` case-sensitively via
-    `_jira_project_enum_param` with `application/problem+json` 400s and filters `status`."""
-    settings = tiny_corpus(
-        tmp_path,
-        [
-            {
-                "source_type": "jira",
-                "doc_id": "issue-scrum",
-                "project": "scrum",
-                "title": "scrum",
-                "content": "Issue",
-                "author_email": "a@x.com",
-                "visibility": "public",
-            }
-        ],
-    )
-    with client_for(settings, reload=True) as client:
-        admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
-        url = "/atlassian/rest/api/3/project/search"
-
-        for param, bad in (
-            ("status", "bogus"),
-            ("status", "LIVE"),
-            ("action", "bogus"),
-            ("action", "BROWSE"),
-        ):
-            r = client.get(url, params={param: bad}, headers=admin_h)
-            assert r.status_code == 400
-            assert r.headers["content-type"] == "application/problem+json;charset=UTF-8"
-            assert r.json()["detail"] == f"Failed to convert '{param}' with value: '{bad}'"
-            assert r.json()["instance"] == "/rest/api/3/project/search"
-
-        assert client.get(url, params={"status": "live"}, headers=admin_h).json()["total"] == 1
-        assert client.get(url, params={"status": "archived"}, headers=admin_h).json()["total"] == 0
-        assert (
-            client.get(url, params={"status": "live,archived"}, headers=admin_h).json()["total"]
-            == 1
-        )
-        assert client.get(url, params={"action": "browse"}, headers=admin_h).json()["total"] == 1
-
-
 def test_jira_issue_and_search_expand_names_schema(tmp_path):
     """GET issue and GET/POST search/jql support `expand=names` and `expand=schema`
     (case-sensitive, see `_jira_expand_tokens`) and include `expand` on each issue."""

@@ -4,7 +4,7 @@
     "https://developer.atlassian.com/cloud/jira/platform/swagger-v3.v3.json",
     "https://developer.atlassian.com/cloud/jira/platform/swagger.v3.json"
   ],
-  "measured": "2026-12-01",
+  "measured": "2026-11-23",
   "operations": [
     {
       "operation": "DELETE /rest/api/2/attachment/{}",
@@ -4323,15 +4323,15 @@
       "id": "searchProjects",
       "status": "implemented",
       "params": {
+        "action": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
         "expand": {
           "kind": "missing_param",
           "severity": "gap"
         },
         "id": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "nullsLast": {
           "kind": "missing_param",
           "severity": "gap"
         },
@@ -4344,6 +4344,10 @@
           "severity": "gap"
         },
         "propertyQuery": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "status": {
           "kind": "missing_param",
           "severity": "gap"
         }

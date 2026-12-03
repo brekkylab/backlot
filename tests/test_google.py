@@ -3699,6 +3699,12 @@ _DRIVES_Q_REFUSED = [
 ]
 _PAGE_EXPIRED = (403, "pageTokenExpired", None, None)
 _UNKNOWN = (500, None, None, None)
+_PERMISSIONS_VIEW_400 = (
+    400,
+    "invalid",
+    "include_permissions_for_view",
+    "Only a 'published' value is supported.",
+)
 
 # A Drive request beside real's answer, one request per row: the route, its query and who sends it,
 # then the status and `errors[0]`'s reason, location and, for the three 403s a flag spelled `true`
@@ -3768,6 +3774,16 @@ _DRIVE_CHECK_ROWS = [
     # the routes that declare no such check
     ("/drive/v3/files/{doc}/export", "mimeType=text/plain&acknowledgeAbuse=true", "admin", _SERVED),
     ("/drive/v3/about", "fields=user&includeItemsFromAllDrives=true", "admin", _SERVED),
+    # `includePermissionsForView` takes only `published`
+    ("/drive/v3/files", "includePermissionsForView=published", "admin", _SERVED),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=published", "admin", _SERVED),
+    (_PERMS_OF_DOC, "includePermissionsForView=published", "admin", _SERVED),
+    ("/drive/v3/files", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
     # a domain administrator's access, which no caller here has
     ("/drive/v3/files/{doc}/permissions", "useDomainAdminAccess=true", "admin", (404, "notFound", "fileId", None)),
     ("/drive/v3/files/{doc}/permissions", "useDomainAdminAccess=TRUE", "admin", (404, "notFound", "fileId", None)),

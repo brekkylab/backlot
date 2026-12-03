@@ -4985,6 +4985,7 @@ async def drive_files_list(request: Request):
         page_size=True,
     )
     limit = _drive_page_size(typed["pageSize"])
+    _drive_refuse_a_permissions_view(request)
     _drive_refuse_a_trailing_comma(request)
     # 400 on an unusable key, 403 on a key named twice
     order = _drive_order_specs(gerr.first_repeat(params, "orderBy"))
@@ -5185,6 +5186,8 @@ async def drive_files_get(file_id: str, request: Request):
     _drive_typed(request, "acknowledgeAbuse", "supportsAllDrives", "supportsTeamDrives")
     if download:
         caller = _require(request, download=True)
+    else:
+        _drive_refuse_a_permissions_view(request)
     _refuse_an_undecodable_path(request)
     if not download:
         _drive_refuse_a_trailing_comma(request)
@@ -5316,6 +5319,7 @@ async def drive_files_permissions(file_id: str, request: Request):
         request, "supportsAllDrives", "supportsTeamDrives", "useDomainAdminAccess", page_size=True
     )["pageSize"]
     _drive_page_size_in_range(sizes, 100)
+    _drive_refuse_a_permissions_view(request)
     _refuse_an_undecodable_path(request)
     _drive_refuse_a_trailing_comma(request)
     # Refused in real's order, measured by sending two bad values at once: the `pageToken`
@@ -6316,6 +6320,21 @@ def _drive_typed(request: Request, *bools: str, page_size: bool = False) -> dict
     if page_size:
         readers["pageSize"] = _drive_int32
     return _typed_query(request, readers)
+
+
+def _drive_refuse_a_permissions_view(request: Request) -> None:
+    """The 400 for an `includePermissionsForView` other than `published`. Measured 2026-11-28 on
+    `files.list`, `files.get` and `permissions.list`: `published` was served, while `bogus` and an
+    empty value were each refused with `Only a 'published' value is supported.`, reason `invalid`,
+    at `include_permissions_for_view`. Only metadata reads were measured, so a `files.get` download
+    leaves the parameter unread. Not measured either: its place among the other refusals, a repeat
+    of the parameter (the first repeat is read) and a differently cased `Published` (refused here,
+    as an exact match is required)."""
+    view = gerr.first_repeat(request.query_params, "includePermissionsForView")
+    if view is not None and view != "published":
+        raise gerr.invalid_value(
+            "include_permissions_for_view", "Only a 'published' value is supported."
+        )
 
 
 def _drive_true(request: Request, name: str) -> bool:

@@ -1825,10 +1825,48 @@ def _gmail_long_runs(q: str) -> str:
 _GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.IGNORECASE)
 
 
+def _gmail_size_words(q: str) -> str:
+    """``q`` with a space after the size `_GMAIL_SIZE` reads at the front of a `larger:` or
+    `smaller:` value, or a `size:` one, when the rest of the value, past any `"`, `)` and `}` at its
+    end, is letters and digits of any script, `_` and `,`: the text is then a term of its own, a
+    word beside the operator and, in a `(…)` or `{…}` group, a term of the group. Other text keeps
+    the value whole, and so does an operator inside a quoted run, as `_parse_gmail_q` reads one.
+
+    Measured against gmail.googleapis.com on 2026-12-02 and 2026-12-03: `larger:1Mx` answered the
+    ids of `larger:1M x`, `larger:1G` those of `larger:1 G`, `larger:1b` those of `larger:1 b`,
+    `larger:1,000` those of `larger:1 000`, `smaller:1Mx` those of `smaller:1M x`, `size:1Mx` those
+    of `size:1M x`, `LARGER:1Mx` those of `LARGER:1M x`, `larger:-1Mx` those of `larger:-1M x`,
+    `larger:1M회의` those of `larger:1M 회의` and `larger:1Mx"` those of `larger:1M x`, and
+    `-larger:1Mx` those of `-larger:1M x`, where the `-` negates the operator and not the word.
+    `-larger:1.5M` answered every message, the ids of `-larger:abc`, where `-larger:1 .5M` answered
+    none. `-larger:1M_x` and `-larger:1M` with U+0661 after it answered none, as their spaced forms
+    did, and `-larger:1M회의` the ids of `-larger:1M 회의`. In a group, `{larger:1Mx}` answered the ids
+    of `{larger:1M x}`, those of `larger:1M` and of `x` together; `{-larger:1Mx}` those of
+    `{-larger:1M x}`; `(larger:1Mx)` those of `larger:1Mx`; and `-(larger:1Mx)` those of
+    `-(larger:1M x)`. Of text with other characters, only `.5M` was measured. The value of another
+    operator keeps its text: `-from:1Mx`, `-to:1Mx`, `-cc:1Mx`, `-bcc:1Mx` and `-label:1Mx` answered
+    every message, where their spaced forms answered the ids of `x`."""
+
+    def split(m):
+        if m.string.count('"', 0, m.start()) % 2 and '"' in m.string[m.end(1) + 1 :]:
+            return m.group(0)
+        key = m.group(1).lower()
+        read = _GMAIL_SIZE.match(m.group(2))
+        if _GMAIL_KEY_ALIASES.get(key, key) not in ("larger", "smaller") or read is None:
+            return m.group(0)
+        if not re.fullmatch(r"[\w,]+", m.group(2)[read.end() :].rstrip('")}')):
+            return m.group(0)
+        cut = m.start(2) + read.end() - m.start()
+        return f"{m.group(0)[:cut]} {m.group(0)[cut:]}"
+
+    return _GMAIL_OP.sub(split, q)
+
+
 def _parse_gmail_q(q: str) -> tuple[str, dict]:
     """Split a Gmail search `q` into (free_text, operators). Honors from:/to:/cc:/bcc:/subject:/
     after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename:/rfc822msgid:/
     larger:/smaller:/size: — the rest is free text matched full-text."""
+    q = _gmail_size_words(q)
     q = _gmail_brace_leads(q)
     q, any_groups, not_any_groups = _gmail_braces(q)
     q = _GMAIL_QUOTED_OPERATOR.sub(r"\1\2", q)
@@ -1963,26 +2001,6 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                 if not stored.startswith("-"):
                     ops.setdefault(_GMAIL_NOTHING, []).append(value)
                 return " "
-            # A `larger:` or `smaller:` value with text after the size `_GMAIL_SIZE` reads at its
-            # front applies that size and searches the text as a word, when the text is `\w`
-            # characters and `,`; other text keeps the value whole. Measured against
-            # gmail.googleapis.com on 2026-12-02 and 2026-12-03: `larger:1Mx` answered the ids of
-            # `larger:1M x`, `larger:1G` those of `larger:1 G`, `larger:1b` those of `larger:1 b`,
-            # `larger:1,000` those of `larger:1 000`, `smaller:1Mx` those of `smaller:1M x`,
-            # `larger:-1Mx` those of `larger:-1M x`, `larger:1M회의` those of `larger:1M 회의` and
-            # `larger:1Mx"` those of `larger:1M x`, and `-larger:1Mx` those of `-larger:1M x`, where
-            # the `-` negates the operator and not the word. `-larger:1.5M` answered every message,
-            # the ids of `-larger:abc`, where `-larger:1 .5M` answered none. `-larger:1M_x` and
-            # `-larger:1M` with U+0661 after it answered none, as their spaced forms did, and
-            # `-larger:1M회의` the ids of `-larger:1M 회의`. Of text with other characters, only `.5M`
-            # was measured.
-            if key in ("larger", "smaller"):
-                plain = value.strip('"')
-                read = _GMAIL_SIZE.match(plain)
-                rest = plain[read.end() :] if read else ""
-                if rest and re.fullmatch(r"[\w,]+", rest):
-                    ops.setdefault(stored, []).append(plain[: read.end()])
-                    return f" {rest} "
             if key in _GMAIL_PLUS_ENDS and not value.startswith('"'):
                 value = value.lstrip("+")
                 if re.search(r"[^@]@", value):

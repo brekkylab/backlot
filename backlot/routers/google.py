@@ -1042,8 +1042,10 @@ _GMAIL_ADDRESS_KEYS = {"from", "to", "cc", "bcc"}
 # and `in:""`, a tab or two spaces after the colon, and `SUBJECT:`. `probe label:` answered as
 # `probe` does, and `threads.list` answered each of the three with every thread. An empty
 # `rfc822msgid:` is not one of them and stays in the free text: measured on 2026-12-02 on both
-# listings, it answered no message and its two negations every message.
-_GMAIL_DROPPED_WHEN_EMPTY = {"subject", "label", "in"}
+# listings, it answered no message and its two negations every message. On the same day `is:`,
+# `category:`, `-is:` and `-category:` answered every message and every thread, and `probe is:` and
+# `probe category:` what `probe` answers.
+_GMAIL_DROPPED_WHEN_EMPTY = {"subject", "label", "in", "is", "category"}
 # The operators whose value a `+` ends. Measured on a Workspace mailbox on 2026-10-15:
 # `cc:<local>+<word>`, `from:<local>+update` and `to:<local>+update` answered the ids of the
 # operator with `+<word>` sent as a search term of its own; `cc:<local>+`, `cc:<local>++` and
@@ -1886,6 +1888,10 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                 if key in _GMAIL_DROPPED_WHEN_EMPTY:
                     return " "
                 return m.group(0)
+            if key in ("is", "category"):
+                stored, label = _gmail_label_test(key, value, m.group(0).startswith("-"))
+                ops.setdefault(stored, []).append(label)
+                return " "
             # A value is no age when it starts with a `"` or has a `"` followed by anything but
             # quotes, and with a `-` in front it is left out; quotes that end an age are left out of
             # it. Measured on a Workspace mailbox on 2026-10-21 and 2026-10-22: `newer_than:"`,
@@ -1895,14 +1901,6 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             # message; `newer_than:30d"`, `newer_than:30d""` and `newer_than:30d"""` answered what
             # `newer_than:30d` answers, and `older_than:1d"`, `older_than:30d"` and
             # `older_than:30d"" "` what `older_than:1d` and `older_than:30d` answer.
-            if key in ("is", "category"):
-                read = _gmail_label_test(key, value)
-                if read is None:
-                    return m.group(0)
-                label, kept = read
-                negated = m.group(0).startswith("-") != (not kept)
-                ops.setdefault("-label" if negated else "label", []).append(label)
-                return " "
             if key in _GMAIL_AGE_NEGATION and (value[:1] == '"' or '"' in value.rstrip('"')):
                 if not m.group(0).startswith("-"):
                     ops.setdefault(_GMAIL_NOTHING, []).append(value)
@@ -2336,25 +2334,31 @@ def _gmail_subject_has(title: object, value: str) -> bool:
     return re.search(pattern, title.lower()) is not None
 
 
-# `is:` and `category:` read as label tests. Measured against gmail.googleapis.com on 2026-11-28
-# on a mailbox of 876 messages: `is:unread` answered the 196 messages `label:unread` answers,
-# `is:read` and `-is:unread` the other 680, `is:starred` the 3 of `label:starred`, `is:important`
-# the 587 of `label:important`, and `category:promotions` the 106 of `label:promotions`;
-# `category:updates` answered 350, and `category:social`, `category:primary` and
-# `category:forums` none on that mailbox. Any other `is:` value is left in the free text, as before.
-_GMAIL_IS_LABELS = {"unread": ("unread", True), "read": ("unread", False)} | {
-    name: (name, True) for name in ("starred", "important")
-}
-
-
-def _gmail_label_test(key: str, value: str) -> tuple[str, bool] | None:
-    """The label an `is:` or `category:` value tests, and whether a message carrying it is kept
-    (``False`` for `is:read`, which keeps the messages without `UNREAD`); ``None`` for a value
-    read as no label test."""
-    value = value.strip('"').lower()
-    if key == "is":
-        return _GMAIL_IS_LABELS.get(value)
-    return (f"category_{value}", True) if value.isalpha() else None
+# `is:` and `category:` read as label tests: `is:` as `in:`, with `is:read` as `-in:unread`, and
+# `category:` as `label:` with `category_` in front of its value, in any letter case and with the
+# quotes around the value left out. Measured against gmail.googleapis.com on 2026-11-28: `is:unread`
+# answered the 196 messages `label:unread` answers, `is:read` and `-is:unread` the other 680,
+# `is:starred` the 3 of `label:starred`, `is:important` the 587 of `label:important`, and
+# `category:promotions` the 106 of `label:promotions`; `category:updates` answered 350, and
+# `category:social`, `category:primary` and `category:forums` none there. On 2026-12-02, on a
+# mailbox of 908 messages, `messages.list` and `threads.list` answered `IS:UNREAD`, `is:"unread"`
+# and `-is:read` with the ids of `label:unread`, `IS:READ` and `is:"read"` with those of
+# `-label:unread`, `is:Sent` with those of `in:sent` and `-is:sent` with those of `-in:sent`;
+# `is:anywhere` answered 911 messages, 3 more than no `q`, and `-is:anywhere` none;
+# `category:promotions` the 110 messages carrying `CATEGORY_PROMOTIONS`, as many as
+# `CATEGORY:PROMOTIONS` and `category:"promotions"` answered, `category:updates` the 362 carrying
+# `CATEGORY_UPDATES` and `category:personal` the 337 carrying `CATEGORY_PERSONAL`; and `is:foo`,
+# `is:unread.`, `category:foo` and `category:promotions.` none, where each with a `-` in front
+# answered every message.
+def _gmail_label_test(key: str, value: str, negated: bool) -> tuple[str, str]:
+    """The `ops` key and the label an `is:` or `category:` value is read as, ``negated`` for a
+    `-` in front of the operator."""
+    value = value.strip('"')
+    if key == "category":
+        return ("-label" if negated else "label"), f"category_{value}"
+    if value.lower() == "read":
+        value, negated = "unread", not negated
+    return ("-in" if negated else "in"), value
 
 
 def _gmail_op_match(row, ops: dict) -> bool:

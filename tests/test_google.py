@@ -26393,14 +26393,16 @@ def test_a_file_shared_with_no_one_but_its_owner_is_not_shared(wc, wh):
     assert [p["role"] for p in perms] == ["owner"]
 
 
-#: Messages carrying the labels `is:` and `category:` test, read as Gmail answered them (the comment
-#: at `_GMAIL_IS_LABELS`).
+#: Messages carrying the labels `is:` and `category:` test, one of them holding words some of the
+#: rows spell so that a value searched as text is told from a label test, and the rows read as Gmail
+#: answered them (the comments at `_gmail_label_test` and `_GMAIL_DROPPED_WHEN_EMPTY`).
 _GMAIL_LABEL_TEST_RECORDS = [
     {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD", "IMPORTANT"]},
     {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT"]},
     {
         "doc_id": "lunch",
         "title": "Lunch on Friday",
+        "content": "Pizza is foo, category promotions, unread.",
         "label_ids": ["INBOX", "STARRED", "CATEGORY_PROMOTIONS"],
     },
 ]
@@ -26418,12 +26420,24 @@ _GMAIL_LABEL_TEST_ROWS = [
     ("-category:promotions", ["plan", "reply"]),
     ("category:primary", []),
     ("is:unread is:important", ["plan"]),
+    ("is:Sent", ["reply"]),
+    ("-is:sent", ["plan", "lunch"]),
+    ("is:anywhere", ["plan", "reply", "lunch"]),
+    ("-is:anywhere", []),
+    ("is:foo", []),
+    ("-is:foo", ["plan", "reply", "lunch"]),
+    ("is:unread.", []),
+    ("category:promotions.", []),
+    ("-category:promotions.", ["plan", "reply", "lunch"]),
+    ("is:", ["plan", "reply", "lunch"]),
+    ("-is:", ["plan", "reply", "lunch"]),
+    ("category:", ["plan", "reply", "lunch"]),
 ]
 
 
 def test_gmail_is_and_category_search_test_labels(tmp_path):
-    """`is:unread`, `is:read`, `is:starred`, `is:important` and `category:` read as the label tests
-    `_gmail_label_test` names, on both listings."""
+    """`is:` and `category:` read as the label tests `_gmail_label_test` names, and with no value
+    as no test at all, on both listings."""
     records = [
         {
             "source_type": "gmail",

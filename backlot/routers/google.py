@@ -4449,7 +4449,9 @@ def _drive_project_paths(entries: list[dict], paths, under: str, defaults: froze
 
 # Real Drive's key orders, measured 2026-10-27 with `fields=*` on 54 files of ten types, each
 # listed and then read by id: a listing's entries in one, a read by id in another, and a
-# listing's own top level in a third. A mask does not change them.
+# listing's own top level in a third. A mask does not change them. The members `_drive_file` sets
+# for a file of no Google-native type were placed again on 2026-12-03 with `fields=*`, on a PDF read
+# by id and on ten PDFs listed.
 _DRIVE_FILE_LIST_ORDER = (
     "kind",
     "fileExtension",
@@ -4462,6 +4464,7 @@ _DRIVE_FILE_LIST_ORDER = (
     "shared",
     "lastModifyingUser",
     "owners",
+    "headRevisionId",
     "webViewLink",
     "webContentLink",
     "size",
@@ -4477,10 +4480,13 @@ _DRIVE_FILE_LIST_ORDER = (
     "sharedWithMeTime",
     "quotaBytesUsed",
     "version",
+    "originalFilename",
     "ownedByMe",
     "fullFileExtension",
     "capabilities",
     "modifiedByMe",
+    "sha1Checksum",
+    "sha256Checksum",
 )
 _DRIVE_FILE_GET_ORDER = (
     "kind",
@@ -4507,11 +4513,15 @@ _DRIVE_FILE_GET_ORDER = (
     "shared",
     "ownedByMe",
     "capabilities",
+    "originalFilename",
     "fullFileExtension",
     "fileExtension",
     "md5Checksum",
+    "sha1Checksum",
+    "sha256Checksum",
     "size",
     "quotaBytesUsed",
+    "headRevisionId",
     "exportLinks",
 )
 _DRIVE_LIST_TOP_ORDER = ("files", "kind", "nextPageToken", "incompleteSearch")
@@ -6198,7 +6208,19 @@ def _drive_file(conn, row, shared: bool | None = None, me: str | None = None) ->
     if native is not None and not is_folder:
         f["exportLinks"] = _drive_export_links(row["id"], mime)
     if native is None:
-        f["md5Checksum"] = hashlib.md5(row["content"].encode()).hexdigest()
+        # Real Drive's `files.get` and `files.list` answered a PDF with `sha1Checksum` (40 hex
+        # characters), `sha256Checksum` (64), `headRevisionId` and `originalFilename` beside
+        # `md5Checksum`, and a Google Doc with none of them (2026-11-28). The three checksums of a
+        # PDF were those of the bytes `alt=media` served, and the `headRevisionId` of each of 91
+        # binary files was 51 characters of the base64url alphabet, starting `0B` and ending `PQ`
+        # (2026-12-03).
+        content = row["content"].encode()
+        f["md5Checksum"] = hashlib.md5(content).hexdigest()
+        f["sha1Checksum"] = hashlib.sha1(content).hexdigest()
+        f["sha256Checksum"] = hashlib.sha256(content).hexdigest()
+        digest = hashlib.sha512(row["id"].encode() + b"\0" + content).digest()
+        f["headRevisionId"] = "0B" + base64.urlsafe_b64encode(digest).decode()[:47] + "PQ"
+        f["originalFilename"] = row["title"]
         f["webContentLink"] = f"https://drive.google.com/uc?id={row['id']}&export=download"
         if ext:
             f["fileExtension"] = ext

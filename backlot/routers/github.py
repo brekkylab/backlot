@@ -15,7 +15,7 @@ import re
 import time
 import unicodedata
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import format_datetime
 from typing import Annotated, NamedTuple
 from urllib.parse import quote, unquote_plus
@@ -3763,7 +3763,14 @@ _SINCE_DESCRIPTION = (
 )
 
 
-def _since(value: str | None, *, comments: bool = False) -> datetime | None:
+def _today() -> date:
+    """The day the request is made, in the zone a `since` with no zone is read in."""
+    return datetime.now(ZoneInfo("America/Los_Angeles")).date()
+
+
+def _since(
+    value: str | None, *, comments: bool = False, today: date | None = None
+) -> datetime | None:
     """GitHub's listing cutoff: api.github.com issue measurements on 2026-11-28, supplemented
     for both listings on 2026-12-01.
 
@@ -3789,6 +3796,18 @@ def _since(value: str | None, *, comments: bool = False) -> datetime | None:
     nothing after it (`2026-11-16 24` kept what `2026-11-17T00:00:00` keeps); and `T24` alone or
     before `Z`, and a space and `24` before `Z`, are the date alone (`2026-11-16T24Z` kept what
     `2026-11-16T00:00:00` keeps). Real refused `T24:30:00Z`, `T24:01Z` and `T24:00:01Z`.
+
+    Measured on 2026-12-02 (#1696), an hour alone after `T`, or after a space before `Z`, is
+    the date alone (`2026-11-16T02`, `T02Z`, `T0000Z`, ` 02Z`, `T24-12` and `T24-0100` each
+    kept what `2026-11-16T00:00:00` keeps), where `fromisoformat` reads `T02` as 02:00,
+    `T0000Z` as 00:00 UTC and the hour-24 forms as the next midnight from Python 3.14 on, and
+    refuses them below. An offset with minutes after an hour alone is that time of day, the
+    hour before it and its sign dropped, in US Pacific time: `T02+09:00` kept what
+    `2026-11-16T09:00:00` keeps, `T02-12:00` what `T12:00:00` keeps and `T24+05:30` what
+    `T05:30:00` keeps. A week date before a time is that time on the day of the request,
+    whichever day the week date names: sent on 2026-12-02, `2026-W47-5T00:04:23Z` kept an
+    issue updated at `2026-12-02T00:04:23Z`. So the cutoff depends on the request's day for
+    that one form, read as :func:`_today` unless a test holds it.
     """
     if value is None or (comments and not value):
         return None
@@ -3804,7 +3823,15 @@ def _since(value: str | None, *, comments: bool = False) -> datetime | None:
             pass  # The original text still receives the listing's malformed-value refusal.
     carry = timedelta(0)
     if re.match(r"[0-9]{4}-?W", value):
-        value = "week date"  # real refuses one alone, where `fromisoformat` reads it as its day
+        # Real refuses a week date alone, where `fromisoformat` reads it as its day, and reads a
+        # week date before a time as that time on the day of the request, whichever day the week
+        # date names (#1696): sent on 2026-12-02, `2026-W47-5T00:04:23Z` kept an issue updated at
+        # `2026-12-02T00:04:23Z` and `2026-W40-2T00:54:10Z` kept no comment of 2026-09-29.
+        week_date = re.match(r"[0-9]{4}-?W[0-9]{2}-?[0-9]?", value)
+        if week_date.end() == len(value):
+            value = "week date"
+        else:
+            value = (today or _today()).isoformat() + value[week_date.end() :]
     value = re.sub(r"(?<=[0-9])z$", "Z", value)
     if re.search(r"(?<=[T ][0-9]{2}:[0-9]{2}):60(?=[.,]|[Z+-]|$)", value):
         value = re.sub(r"(?<=[T ][0-9]{2}:[0-9]{2}):60", ":59", value, count=1)
@@ -3814,6 +3841,23 @@ def _since(value: str | None, *, comments: bool = False) -> datetime | None:
     if re.search(hour_24, value):
         value = re.sub(hour_24, "00", value, count=1)
         carry += timedelta(days=1)
+    # An hour alone after `T`, or after a space before `Z`, is the date alone, hour 24 included
+    # (`2026-11-16T02`, `T02Z`, `T0000Z`, ` 02Z`, `T24-12`, `T24-0100`), where `fromisoformat`
+    # reads `T02` as 02:00, `T0000Z` as 00:00 UTC and the hour-24 forms as the next midnight from
+    # Python 3.14 on, and refuses them below. An offset with minutes after an hour alone is that
+    # time of day, the hour before it and its sign dropped (`T02+09:00` is 09:00, `T02-12:00` is
+    # 12:00, `T24-01:00` is 01:00, in US Pacific time as a value with no zone is), where
+    # `fromisoformat` reads it as an offset (#1696). After hour 24 an offset with no colon is the
+    # date alone (`T24-12`, `T24-0100`). A full time (`T02:00`, `T02:00:00`) has a colon after the
+    # hour and is not touched.
+    hour_alone = re.fullmatch(r"(.*?)[T ]([0-9]{2})(.*)", value)
+    if hour_alone and not hour_alone[3].startswith(":"):
+        day, hour, rest = hour_alone[1], hour_alone[2], hour_alone[3]
+        offset = re.fullmatch(r"[+-]([0-9]{2}):?([0-9]{2})", rest)
+        if offset and not (hour == "24" and ":" not in rest):
+            value = f"{day}T{offset[1]}:{offset[2]}"
+        elif rest in {"", "Z"} or re.fullmatch(r"[0-9]{2}Z|[+-][0-9]{2}(?::?[0-9]{2})?", rest):
+            value = day
     try:
         when = datetime.fromisoformat(value) + carry
     except ValueError:

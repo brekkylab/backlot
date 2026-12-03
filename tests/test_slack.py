@@ -1580,6 +1580,29 @@ def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_of
     assert got == expected
 
 
+def test_slack_users_list_serves_one_member_fewer_at_a_limit_equal_to_the_member_count(
+    client, admin_h
+):
+    """At a `limit` equal to the member count the first page serves one member fewer and a next
+    cursor whose page holds the last member; a `limit` one below or one above is served as asked."""
+    users = "/slack/api/users.list"
+
+    def page(**params):
+        j = client.get(users, headers=admin_h, params=params).json()
+        return [m["id"] for m in j["members"]], j["response_metadata"]["next_cursor"], j
+
+    every, _, _ = page(limit=1000)
+    total = len(every)
+    assert total > 2
+
+    ids, cursor, body = page(limit=total)
+    assert (ids, bool(cursor), body["offset"]) == (every[:-1], True, every[-1])
+    assert page(limit=total, cursor=cursor)[:2] == ([every[-1]], "")
+    assert page(limit=total - 1)[:2] == (every[: total - 1], page(limit=total - 1)[1])
+    assert page(limit=total - 1)[1] != ""
+    assert page(limit=total + 1)[:2] == (every, "")
+
+
 def test_slack_users_list_reads_the_cursor_before_a_negative_limit(client, admin_h):
     """The refusals `_limit` records for a negative `limit` beside a cursor on `users.list`."""
     users = "/slack/api/users.list"

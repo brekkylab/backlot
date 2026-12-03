@@ -1500,7 +1500,8 @@ _OUT_OF_RANGE_LIMITS = [
         for m in ("users.list", "conversations.history")
         for v in ("9223372036854775807", "9.2e18", "1e300")
     ),
-    # 2**64 is about 1.8447e19: a `limit` at or past it is no `limit`, on every method
+    # A `limit` a double holds as 2**64 or more is no `limit`, on every method, and the largest
+    # double below 2**64 is negative (the measurement on `_slack_number`)
     *(
         (m, v, _EVERY)
         for m in (
@@ -1509,8 +1510,10 @@ _OUT_OF_RANGE_LIMITS = [
             "users.list",
             "conversations.history",
         )
-        for v in ("1.85e19", "2e19", "3e19", "1e20", "18446744073709551616")
+        for v in ("1.85e19", "2e19", "3e19", "1e20", "18446744073709551615", "18446744073709551616")
     ),
+    ("conversations.history", "18446744073709549568", 1),
+    ("users.list", "18446744073709549568", _FATAL),
     *((m, "1", 1) for m in ("conversations.list", "conversations.members", "users.list")),
 ]
 
@@ -1520,7 +1523,7 @@ _OUT_OF_RANGE_LIMITS = [
 )
 def test_slack_negative_and_out_of_range_limits(paged_slack, method):
     """A negative `limit`, and one past a signed 64-bit integer, as slack.com/api answered each:
-    the rows of the measurement on `_limit`, with `limit=1` as the control."""
+    the rows of the measurements on `_limit` and `_slack_number`, with `limit=1` as the control."""
     client, admin_h = paged_slack
     channels = client.get("/slack/api/conversations.list", headers=admin_h).json()["channels"]
     general = next(ch["id"] for ch in channels if ch["name"] == "general")
@@ -1627,6 +1630,7 @@ _HISTORY_LIMITS = [
     (1000, "9223372036854775807", 100, True, _WARNED, ["warnings", "response_metadata"]),
     (1000, "9223372036854775808", 1, True, None, ["response_metadata"]),
     (1000, "1e300", 100, True, None, ["response_metadata"]),
+    (1000, "2e19", 100, True, None, ["response_metadata"]),
     (5000, "2000", 100, True, _WARNED, ["warnings", "response_metadata"]),
     (250, "300", 250, True, None, ["response_metadata"]),
 ]

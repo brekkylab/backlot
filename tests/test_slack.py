@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 import urllib.parse
 
 import pytest
@@ -542,6 +543,16 @@ def test_slack_conversations_list_honours_types(client, admin_h):
         "im": set(),
         "mpim": set(),
         "im,mpim": set(),
+        # A value of commas and ASCII white space alone selects nothing, and a type beside an
+        # empty piece or such a space is read, as `_slack_types` records.
+        "": set(),
+        " ": set(),
+        ",": set(),
+        "\x0c": set(),
+        "\t,\n": set(),
+        "public_channel,": _PUBLIC_CHANNELS,
+        " public_channel": _PUBLIC_CHANNELS,
+        "\x0bpublic_channel": _PUBLIC_CHANNELS,
     }
     got = {}
     for types in expected:
@@ -763,17 +774,15 @@ def test_slack_by_id_methods_refuse_a_channel_the_caller_cannot_see(
 
 def test_slack_conversations_list_rejects_an_unknown_type(client, admin_h):
     """Real Slack answers `invalid_types`; Backlot accepted anything, so a typo'd filter silently
-    returned the unfiltered list."""
-    j = client.get(
-        "/slack/api/conversations.list", headers=admin_h, params={"types": "bogus_type"}
-    ).json()
-    assert j == {"ok": False, "error": "invalid_types"}
-    mixed = client.get(
-        "/slack/api/conversations.list",
-        headers=admin_h,
-        params={"types": "public_channel,bogus_type"},
-    ).json()
-    assert mixed == {"ok": False, "error": "invalid_types"}
+    returned the unfiltered list. A piece carrying a no-break space or U+001C is not trimmed, so it
+    names no type, as `_slack_types` records."""
+    rows = ["bogus_type", "public_channel,bogus_type", "\xa0", "\x1c", "\xa0public_channel"]
+    got = {}
+    for types in rows:
+        got[types] = client.get(
+            "/slack/api/conversations.list", headers=admin_h, params={"types": types}
+        ).json()
+    assert got == {types: {"ok": False, "error": "invalid_types"} for types in rows}
 
 
 @pytest.mark.parametrize("path", ["conversations.list", "users.list"])
@@ -1179,6 +1188,12 @@ def test_slack_search_sort_dir_outside_the_enum_is_invalid_arguments(client, adm
     assert got == expected
 
 
+def _unstamped(answer: dict) -> dict:
+    """``answer`` without `cache_ts`, the epoch second `users.list` answers at, so two requests
+    for the same page compare equal when a second turns between them."""
+    return {k: v for k, v in answer.items() if k != "cache_ts"}
+
+
 _UNSET = "<the argument left out>"
 _LIMIT_METHODS = [
     "conversations.list",
@@ -1328,7 +1343,7 @@ def test_slack_numeric_arguments_are_read_as_real_reads_them(client, admin_h, se
                 url, headers={**admin_h, "Content-Type": _MULTIPART}, content=_parts(ps)
             )
         assert r.status_code == 200
-        return r.json()
+        return _unstamped(r.json())
 
     rows = [row[:3] for row in _numeric_cases() if row[3] == sent_as]
     got, expected, not_a_page = {}, {}, []
@@ -1465,19 +1480,19 @@ _OUT_OF_RANGE_LIMITS = [
     *(
         (m, v, _EVERY)
         for m in ("conversations.list", "conversations.members")
-        for v in ("-1", "-1.5", "-5", "-9223372036854775809", "-1e19", "1e19", "9.3e18")
+        for v in ("-1", "-1.5", "-5", "-9223372036854775809", "-1e19", "1e19", "9.3e18", "1.84e19")
         + _NEGATIVE_PAST_A_FLOAT
     ),
     *(
         ("conversations.history", v, 1)
-        for v in ("-1", "-1.5", "-2", "-9223372036854775808", "-1e19", "1e19", "9.3e18")
+        for v in ("-1", "-1.5", "-2", "-9223372036854775808", "-1e19", "1e19", "9.3e18", "1.84e19")
         + _NEGATIVE_PAST_A_FLOAT
     ),
     *(("users.list", v, 0) for v in ("-1", "-1.5")),
     *(
         ("users.list", v, _FATAL)
         for v in ("-2", "-5", "-9223372036854775808", "-9223372036854775809", "-1e19")
-        + ("9223372036854775808", "9.3e18", "1e19")
+        + ("9223372036854775808", "9.3e18", "1e19", "1.84e19")
         + _NEGATIVE_PAST_A_FLOAT
     ),
     *(
@@ -1485,6 +1500,20 @@ _OUT_OF_RANGE_LIMITS = [
         for m in ("users.list", "conversations.history")
         for v in ("9223372036854775807", "9.2e18", "1e300")
     ),
+    # A `limit` a double holds as 2**64 or more is no `limit`, on every method, and the largest
+    # double below 2**64 is negative (the measurement on `_slack_number`)
+    *(
+        (m, v, _EVERY)
+        for m in (
+            "conversations.list",
+            "conversations.members",
+            "users.list",
+            "conversations.history",
+        )
+        for v in ("1.85e19", "2e19", "3e19", "1e20", "18446744073709551615", "18446744073709551616")
+    ),
+    ("conversations.history", "18446744073709549568", 1),
+    ("users.list", "18446744073709549568", _FATAL),
     *((m, "1", 1) for m in ("conversations.list", "conversations.members", "users.list")),
 ]
 
@@ -1494,7 +1523,7 @@ _OUT_OF_RANGE_LIMITS = [
 )
 def test_slack_negative_and_out_of_range_limits(paged_slack, method):
     """A negative `limit`, and one past a signed 64-bit integer, as slack.com/api answered each:
-    the rows of the measurement on `_limit`, with `limit=1` as the control."""
+    the rows of the measurements on `_limit` and `_slack_number`, with `limit=1` as the control."""
     client, admin_h = paged_slack
     channels = client.get("/slack/api/conversations.list", headers=admin_h).json()["channels"]
     general = next(ch["id"] for ch in channels if ch["name"] == "general")
@@ -1505,12 +1534,13 @@ def test_slack_negative_and_out_of_range_limits(paged_slack, method):
     def get(**ps):
         r = client.get(f"/slack/api/{method}", headers=admin_h, params={**channel, **ps})
         assert r.status_code == 200
-        return r.json()
+        return _unstamped(r.json())
 
     every, one = get(), get(limit="1")
     assert one["ok"] is True and one != every
 
     def read_as(got):
+        got = {k: v for k, v in got.items() if k != "warnings"}  # `_HISTORY_LIMITS` pins it
         if got == {"ok": False, "error": "fatal_error"}:
             return _FATAL
         if got["ok"] is True and got == every:
@@ -1524,6 +1554,44 @@ def test_slack_negative_and_out_of_range_limits(paged_slack, method):
 
     rows = [(limit, want) for m, limit, want in _OUT_OF_RANGE_LIMITS if m == method]
     assert {limit: read_as(get(limit=limit)) for limit, _ in rows} == dict(rows)
+
+
+def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_offset(
+    client, admin_h
+):
+    """Every page answers `cache_ts`, the epoch second, and a page with a next page answers
+    `offset`, the id of the next page's first member, as `users_list` records: the `limit=3` pages
+    walked by `next_cursor`, then `limit=1000`, whose one page has no next, and `limit=-1`, whose
+    empty page names the first member."""
+    users = "/slack/api/users.list"
+    every = [
+        m["id"]
+        for m in client.get(users, headers=admin_h, params={"limit": 1000}).json()["members"]
+    ]
+    assert len(every) > 6  # three `limit=3` pages or more
+    keys = ["ok", "offset", "members", "cache_ts", "response_metadata"]
+    got, expected = {}, {}
+
+    def read(row, params):
+        before = int(time.time())
+        j = client.get(users, headers=admin_h, params=params).json()
+        after = int(time.time())
+        in_time = type(j.get("cache_ts")) is int and before <= j["cache_ts"] <= after
+        got[row] = (list(j), in_time, j.get("offset"))
+        return j["response_metadata"]["next_cursor"]
+
+    cursor = ""
+    for start in range(0, len(every), 3):
+        cursor = read(f"limit=3 from {start}", {"limit": 3, "cursor": cursor})
+        if start + 3 < len(every):
+            expected[f"limit=3 from {start}"] = (keys, True, every[start + 3])
+        else:
+            expected[f"limit=3 from {start}"] = ([k for k in keys if k != "offset"], True, None)
+    read("limit=1000", {"limit": 1000})
+    expected["limit=1000"] = ([k for k in keys if k != "offset"], True, None)
+    read("limit=-1", {"limit": -1})
+    expected["limit=-1"] = (keys, True, every[0])
+    assert got == expected
 
 
 def test_slack_users_list_reads_the_cursor_before_a_negative_limit(client, admin_h):
@@ -1547,17 +1615,24 @@ def test_slack_users_list_reads_the_cursor_before_a_negative_limit(client, admin
     assert got == {(c, limit): {"ok": False, "error": e} for c, limit, e in rows}
 
 
-# (max_page_size, limit, messages served, has_more): the measurement on `_limit` at the default
-# `max_page_size`, then a `max_page_size` above real's 1000 and one below it.
+# (max_page_size, limit, messages served, has_more, warnings, the members after
+# `channel_actions_count`): real's answers at the default `max_page_size`, as `_limit` and
+# `conversations_history` record them, then a `max_page_size` above real's 1000 and one below it.
+_WARNED = ["max_count_limit"]
 _HISTORY_LIMITS = [
-    (1000, "201", 201, True),
-    (1000, "1000", 330, False),
-    (1000, "1000.5", 330, False),
-    (1000, "1001", 100, True),
-    (1000, "2000", 100, True),
-    (1000, "9223372036854775807", 100, True),
-    (5000, "2000", 100, True),
-    (250, "300", 250, True),
+    (1000, "201", 201, True, None, ["response_metadata"]),
+    (1000, "999", 330, False, None, []),
+    (1000, "1000", 330, False, None, []),
+    (1000, "1000.5", 330, False, None, []),
+    (1000, "1001", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (1000, "1.001e3", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (1000, "2000", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (1000, "9223372036854775807", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (1000, "9223372036854775808", 1, True, None, ["response_metadata"]),
+    (1000, "1e300", 100, True, None, ["response_metadata"]),
+    (1000, "2e19", 100, True, None, ["response_metadata"]),
+    (5000, "2000", 100, True, _WARNED, ["warnings", "response_metadata"]),
+    (250, "300", 250, True, None, ["response_metadata"]),
 ]
 
 
@@ -1580,27 +1655,156 @@ def test_slack_conversations_history_large_limits(tmp_path, monkeypatch):
         channels = c.get("/slack/api/conversations.list", headers=h).json()["channels"]
         cid = next(ch["id"] for ch in channels if ch["name"] == "general")
         got = []
-        for ceiling, limit, _, _ in _HISTORY_LIMITS:
+        for ceiling, limit, *_ in _HISTORY_LIMITS:
             monkeypatch.setattr(slack.get_settings(), "max_page_size", ceiling)
             j = c.get(
                 "/slack/api/conversations.history",
                 headers=h,
                 params={"channel": cid, "limit": limit},
             ).json()
-            got.append((ceiling, limit, len(j["messages"]), j["has_more"]))
+            after = list(j)[list(j).index("channel_actions_count") + 1 :]
+            got.append(
+                (ceiling, limit, len(j["messages"]), j["has_more"], j.get("warnings"), after)
+            )
     assert got == _HISTORY_LIMITS
 
 
-def test_slack_search_all_answers_both_blocks_and_search_files_only_its_own(client, admin_h):
-    # slack-go's Search()/SearchContext() hits search.all; it must return both messages + files.
+def test_slack_search_all_answers_its_three_blocks_and_search_files_only_its_own(client, admin_h):
+    # slack-go's Search()/SearchContext() hits search.all; it must return messages, files and posts.
     j = client.post("/slack/api/search.all", headers=admin_h, data={"query": "the"}).json()
     assert j["ok"] is True
     assert "messages" in j and "files" in j
     assert j["files"]["total"] == 0 and j["files"]["matches"] == []
+    # `posts` is a third member, and holds no paging: search.all answers these five keys in this
+    # order and `"posts": {"total": 0, "matches": []}`, as `SlackSearchAll` and the measurement on
+    # `search_all` record.
+    assert list(j) == ["ok", "query", "messages", "files", "posts"]
+    assert j["posts"] == {"total": 0, "matches": []}
     # search.files must not carry `messages`: a client reading it off a file search gets a
     # KeyError from the real API (see SlackFileSearch's docstring in backlot/routers/slack.py).
     f = client.post("/slack/api/search.files", headers=admin_h, data={"query": "the"}).json()
     assert set(f) == {"ok", "query", "files"}
+
+
+def _paged(n, total, count, page, pages, first, last, *warnings):
+    """A search block's match count, `paging` and `pagination`."""
+    paging = {"count": count, "total": total, "page": page, "pages": pages}
+    pagination = {
+        "total_count": total,
+        "page": page,
+        "per_page": count,
+        "page_count": pages,
+        "first": first,
+        "last": last,
+    }
+    if warnings:
+        paging["warnings"] = pagination["warnings"] = list(warnings)
+    return n, paging, pagination
+
+
+_PAST, _LIMIT, _COUNT = "max_total_pages", "max_page_limit", "max_count_limit"
+_NONE = {"query": "zzqqxxnohit"}
+_TWO = {"query": "502", "count": "1"}
+#: The rule on `_search_block` over SAMPLE, where `502` matches two messages, `zzqqxxnohit` none,
+#: and no query a file.
+_SEARCH_PAGE_ROWS = [
+    ("search.messages", {**_TWO, "page": "2"}, {"messages": _paged(1, 2, 1, 2, 2, 2, 2)}),
+    ("search.messages", {**_TWO, "page": "3"}, {"messages": _paged(0, 2, 1, 3, 2, 3, 2, _PAST)}),
+    (
+        "search.messages",
+        {**_TWO, "page": "100"},
+        {"messages": _paged(0, 2, 1, 100, 2, 100, 99, _PAST)},
+    ),
+    ("search.messages", {**_TWO, "page": "101"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1, _LIMIT)}),
+    ("search.messages", {**_TWO, "page": "0"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "page": "-1"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "count": "0"}, {"messages": _paged(0, 2, 0, 1, 0, 1, 0)}),
+    ("search.messages", {**_TWO, "count": "-1"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "count": "-2"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "count": "100"}, {"messages": _paged(2, 2, 100, 1, 1, 1, 2)}),
+    (
+        "search.messages",
+        {**_TWO, "count": "101"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "1000"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "101", "page": "2"},
+        {"messages": _paged(0, 2, 20, 2, 1, 21, 20, _COUNT, _PAST)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "101", "page": "101"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT, _LIMIT)},
+    ),
+    ("search.files", {**_NONE, "count": "-1"}, {"files": _paged(0, 0, 1, 1, 0, 1, 0)}),
+    ("search.files", {**_NONE, "count": "101"}, {"files": _paged(0, 0, 20, 1, 0, 1, 0, _COUNT)}),
+    (
+        "search.all",
+        {**_TWO, "count": "101"},
+        {
+            "messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT),
+            "files": _paged(0, 0, 20, 1, 0, 1, 0, _COUNT),
+        },
+    ),
+    ("search.messages", {**_NONE, "page": "2"}, {"messages": _paged(0, 0, 20, 2, 0, 21, 20)}),
+    (
+        "search.messages",
+        {**_NONE, "page": "100"},
+        {"messages": _paged(0, 0, 20, 100, 0, 1981, 1980)},
+    ),
+    (
+        "search.messages",
+        {**_NONE, "page": "101"},
+        {"messages": _paged(0, 0, 20, 1, 0, 1, 0, _LIMIT)},
+    ),
+    ("search.files", {**_NONE, "page": "0"}, {"files": _paged(0, 0, 20, 1, 0, 1, 0)}),
+    ("search.files", {**_NONE, "page": "2"}, {"files": _paged(0, 0, 20, 2, 0, 21, 20)}),
+    ("search.files", {**_NONE, "page": "101"}, {"files": _paged(0, 0, 20, 1, 0, 1, 0, _LIMIT)}),
+    ("search.files", {**_TWO, "count": "0", "page": "2"}, {"files": _paged(0, 0, 0, 2, 0, 1, 0)}),
+    (
+        "search.all",
+        {**_NONE, "page": "2"},
+        {"messages": _paged(0, 0, 20, 2, 0, 21, 20), "files": _paged(0, 0, 20, 2, 0, 21, 20)},
+    ),
+    (
+        "search.all",
+        {**_NONE, "page": "101"},
+        {
+            "messages": _paged(0, 0, 20, 1, 0, 1, 0, _LIMIT),
+            "files": _paged(0, 0, 20, 1, 0, 1, 0, _LIMIT),
+        },
+    ),
+    (
+        "search.all",
+        {**_TWO, "page": "3"},
+        {"messages": _paged(0, 2, 1, 3, 2, 3, 2, _PAST), "files": _paged(0, 0, 1, 3, 0, 3, 2)},
+    ),
+    (
+        "search.all",
+        {**_TWO, "page": "101"},
+        {
+            "messages": _paged(1, 2, 1, 1, 2, 1, 1, _LIMIT),
+            "files": _paged(0, 0, 1, 1, 0, 1, 0, _LIMIT),
+        },
+    ),
+]
+
+
+def test_slack_search_warns_past_the_last_page_and_above_page_100(client, admin_h):
+    got, expected = {}, {}
+    for method, params, want in _SEARCH_PAGE_ROWS:
+        j = client.get(f"/slack/api/{method}", headers=admin_h, params=params).json()
+        row = f"{method}?{urllib.parse.urlencode(params)}"
+        got[row] = {k: (len(j[k]["matches"]), j[k]["paging"], j[k]["pagination"]) for k in want}
+        expected[row] = want
+    assert len(got) == len(_SEARCH_PAGE_ROWS)
+    assert got == expected
 
 
 def test_slack_replies_answer_a_reply_ts_with_that_reply(client, admin_h):
@@ -3853,7 +4057,9 @@ def test_slack_refuses_a_body_before_the_method_runs(
     r = client.post(url, headers=sent, params=params, content=body)
     assert r.content == JSONResponse({"ok": False, "error": error}).body
     got = client.request("GET", url, headers=sent, params=params, content=body)
-    assert got.json() == client.get(url, headers=headers, params=params).json()
+    assert _unstamped(got.json()) == _unstamped(
+        client.get(url, headers=headers, params=params).json()
+    )
     elsewhere = client.post("/slack/api/nonexistent-xyz", headers=sent, params=params, content=body)
     assert elsewhere.status_code == 404
 
@@ -4193,6 +4399,17 @@ def test_slack_answers_each_published_method_no_route_serves(client):
         "admin.analytics.members.metadata",
         "admin.analytics.slackbot.skills",
         "admin.analytics.slackbot.tools",
+        "apps.user.connection.bulkUpdate",
+        "apps.user.connection.requestAuth",
+        "slackbot.skillSets.create",
+        "slackbot.skillSets.delete",
+        "slackbot.skillSets.info",
+        "slackbot.skillSets.items.add",
+        "slackbot.skillSets.items.remove",
+        "slackbot.skillSets.library.add",
+        "slackbot.skillSets.library.remove",
+        "slackbot.skillSets.list",
+        "slackbot.skillSets.update",
     } <= set(published.missing_operations("slack"))
     for name in sorted(published.missing_operations("slack")):
         answers = _PUBLISHED_ANSWERS.get(name, ("not_authed", "invalid_auth"))
@@ -4501,7 +4718,8 @@ _LESS = ["[ERROR] must be less than 1000 [json-pointer:/limit]"]
 # Each row is what `conversations.replies` is sent beside `channel` and the parent's `ts`, a
 # value of None not being sent; the messages it serves by place in the thread, the parent 0, or
 # the error and its lines; and the place its next cursor names. An int `ts`, bound or cursor is the
-# place of a message, and a bytes cursor is sent in base64.
+# place of a message, a (before, place, after) `ts` is that message's ts between the two, and a
+# bytes cursor is sent in base64.
 _REPLIES_ROWS = [
     ({}, [0, 1, 2, 3, 4, 5], None),
     ({"limit": 1}, [0, 5], 4),
@@ -4538,6 +4756,23 @@ _REPLIES_ROWS = [
     ({"limit": 2, "cursor": b"next_ts:" + b"9" * 5000}, [0, 4, 5], 3),
     ({"limit": 2, "oldest": 1, "cursor": b"next_ts:-" + b"9" * 5000}, [0, 2, 3], 4),
     ({"limit": 2, "oldest": 1, "cursor": f"next_ts:{2**63}".encode()}, [0], None),
+    # a ts with other characters around it, read as `_slack_ts` reads a bound
+    *(
+        ({"ts": (before, 0, after)}, [0, 1, 2, 3, 4, 5], None)
+        for before, after in (
+            ("", " "),
+            ("", "\t"),
+            ("", "\n"),
+            ("", "\xa0"),
+            ("", "x"),
+            ("", ".9"),
+            (" ", ""),
+            ("x", ""),
+            ("0", ""),
+        )
+    ),
+    ({"ts": ("", 2, "x")}, [2], None),
+    ({"ts": ("", 0, "0")}, ("thread_not_found", None), None),
     # a reply's ts is that reply
     ({"ts": 2, "limit": 1}, [2], None),
     ({"ts": 2, "cursor": 4}, [2], None),
@@ -4591,6 +4826,8 @@ def test_slack_replies_page_a_thread(wclient, slack_thread):
     def at(k, v):
         if isinstance(v, bytes):
             return _b64(v)
+        if isinstance(v, tuple):
+            return v[0] + ts[v[1]] + v[2]
         if not isinstance(v, int) or k == "limit":
             return v
         return _next_ts_of(ts[v]) if k == "cursor" else ts[v]

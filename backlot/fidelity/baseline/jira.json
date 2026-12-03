@@ -4,7 +4,7 @@
     "https://developer.atlassian.com/cloud/jira/platform/swagger-v3.v3.json",
     "https://developer.atlassian.com/cloud/jira/platform/swagger.v3.json"
   ],
-  "measured": "2026-11-23",
+  "measured": "2026-12-02",
   "operations": [
     {
       "operation": "DELETE /rest/api/2/attachment/{}",
@@ -4323,10 +4323,6 @@
       "id": "searchProjects",
       "status": "implemented",
       "params": {
-        "action": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "expand": {
           "kind": "missing_param",
           "severity": "gap"
@@ -4334,6 +4330,11 @@
         "id": {
           "kind": "missing_param",
           "severity": "gap"
+        },
+        "nullsLast": {
+          "kind": "missing_param",
+          "severity": "gap",
+          "note": "Jira's description: \"EXPERIMENTAL. When true, projects without an issue update are sorted last when ordering by `lastIssueUpdatedTime`, in either direction. Ignored for other `orderBy` fields. Requires `expand=insight`, otherwise no project has issue update data to sort by.\" Backlot neither sorts by `lastIssueUpdatedTime` nor serves `expand=insight` (`orderBy` and `expand` are gaps on this operation), so there is no order for it to change. `jira_project_search` reads it for the 400 Jira gives a value that does not convert, with or without a credential (Jira Cloud, 2026-12-02), and for nothing else."
         },
         "orderBy": {
           "kind": "missing_param",
@@ -4344,10 +4345,6 @@
           "severity": "gap"
         },
         "propertyQuery": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "status": {
           "kind": "missing_param",
           "severity": "gap"
         }

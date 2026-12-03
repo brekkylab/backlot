@@ -214,7 +214,8 @@ def sorting_not_supported_fulltext() -> GoogleError:
 
 
 def not_found_file(file_id: str) -> GoogleError:
-    """Drive's not-found, which names the id so a batch caller can tell which request failed."""
+    """Drive's not-found, which names the id so a batch caller can tell which request failed.
+    files.list names none for a parent it cannot find: `File not found: .` (2026-11-28)."""
     return GoogleError(404, f"File not found: {file_id}.", reason="notFound", location="fileId")
 
 

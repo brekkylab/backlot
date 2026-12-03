@@ -8,6 +8,7 @@ offset and the vendor's token/header representation.
 from __future__ import annotations
 
 import base64
+import hashlib
 from typing import Annotated
 from urllib.parse import quote, quote_plus
 
@@ -17,8 +18,18 @@ from pydantic import BeforeValidator
 # --- opaque offset cursor (Slack next_cursor, Gmail/Drive pageToken, Jira token) ---
 
 
-def encode_cursor(offset: int) -> str:
-    return base64.urlsafe_b64encode(f"o:{offset}".encode()).decode()
+def _bind_digest(bind: str) -> str:
+    """The short digest a query-bound cursor carries: the first 16 hex characters of the
+    query's SHA-256, enough that two queries do not collide by accident and short enough
+    that the token stays one opaque string. A lone surrogate, which a JSON string can spell
+    as an escape, is encoded rather than refused."""
+    return hashlib.sha256(bind.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def encode_cursor(offset: int, *, bind: str | None = None) -> str:
+    """The offset as an opaque token, carrying the digest of ``bind`` when one is given."""
+    raw = f"o:{offset}" if bind is None else f"o:{offset}:{_bind_digest(bind)}"
+    return base64.urlsafe_b64encode(raw.encode()).decode()
 
 
 def decode_cursor(token: str | None) -> int:
@@ -29,10 +40,13 @@ def decode_cursor(token: str | None) -> int:
     return 0 if offset is None else offset
 
 
-def decode_cursor_or_none(token: str | None) -> int | None:
+def decode_cursor_or_none(token: str | None, *, bind: str | None = None) -> int | None:
     """Like ``decode_cursor``, but ``None`` for a token that does not decode. Slack answers
     ``invalid_cursor``; silently restarting at page 0 makes a client with a corrupted cursor loop
-    on the first page instead of failing."""
+    on the first page instead of failing.
+
+    With ``bind``, ``None`` too for a token :func:`encode_cursor` minted with another ``bind`` or
+    with none; without ``bind``, ``None`` for a token minted with one."""
     if not token:
         return 0
     try:
@@ -41,8 +55,13 @@ def decode_cursor_or_none(token: str | None) -> int | None:
         return None
     if not raw.startswith("o:"):
         return None
+    offset = raw[2:]
+    if bind is not None:
+        offset, colon, digest = offset.rpartition(":")
+        if not colon or digest != _bind_digest(bind):
+            return None
     try:
-        return max(0, int(raw[2:]))
+        return max(0, int(offset))
     except ValueError:
         return None
 
@@ -53,10 +72,13 @@ def next_cursor(offset: int, page_len: int, total: int) -> str:
     return encode_cursor(nxt) if nxt < total else ""
 
 
-def next_page_token(offset: int, page_len: int, total: int) -> str | None:
-    """Google/Jira-style token: omitted (None) when exhausted."""
+def next_page_token(
+    offset: int, page_len: int, total: int, *, bind: str | None = None
+) -> str | None:
+    """Google/Jira-style token: omitted (None) when exhausted. ``bind`` is passed through
+    to :func:`encode_cursor`, so a bound token is minted for the query that asked for it."""
     nxt = offset + page_len
-    return encode_cursor(nxt) if nxt < total else None
+    return encode_cursor(nxt, bind=bind) if nxt < total else None
 
 
 # --- GraphQL sources ------------------------------------------------------------

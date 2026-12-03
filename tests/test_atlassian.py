@@ -27,6 +27,7 @@ from backlot.routers import atlassian as routers_atlassian
 from tests._helpers import (
     bare_request,
     client_for,
+    corpus_client,
     crawl_confluence,
     crawl_jira,
     db_count,
@@ -122,6 +123,152 @@ def test_jira_processes_a_credential_it_cannot_resolve_as_anonymous(client, admi
 def test_jira_serves_its_field_metadata_to_an_anonymous_caller(client):
     """`field` answers 200 to a failed pair on the real sites: it is not behind the credential."""
     assert client.get("/atlassian/rest/api/3/field", headers=FAILED_PAIR).status_code == 200
+
+
+#: The 29 system fields a Jira Cloud site lists beside the first 15 entries of `_JIRA_FIELDS`, by
+#: id: the `name`, `navigable` and `searchable` real answered, and the `schema` without its `system`
+#: member (the id), or `None` where real's entry has no `schema`. The comment above them in
+#: `_JIRA_FIELDS` records the measurement.
+_MEASURED_OTHER_SYSTEM_FIELDS = {
+    "aggregateprogress": ("Σ Progress", True, False, {"type": "progress"}),
+    "aggregatetimeestimate": ("Σ Remaining Estimate", True, False, {"type": "number"}),
+    "aggregatetimeoriginalestimate": ("Σ Original Estimate", True, False, {"type": "number"}),
+    "aggregatetimespent": ("Σ Time Spent", True, False, {"type": "number"}),
+    "attachment": ("Attachment", False, True, {"type": "array", "items": "attachment"}),
+    "components": ("Components", True, True, {"type": "array", "items": "component"}),
+    "creator": ("Creator", True, True, {"type": "user"}),
+    "duedate": ("Due date", True, True, {"type": "date"}),
+    "environment": ("Environment", True, True, {"type": "string"}),
+    "fixVersions": ("Fix versions", True, True, {"type": "array", "items": "version"}),
+    "issuekey": ("Key", True, False, None),
+    "issuerestriction": ("Restrict to", False, True, {"type": "issuerestriction"}),
+    "lastViewed": ("Last Viewed", True, False, {"type": "datetime"}),
+    "progress": ("Progress", True, False, {"type": "progress"}),
+    "resolution": ("Resolution", True, True, {"type": "resolution"}),
+    "resolutiondate": ("Resolved", True, True, {"type": "datetime"}),
+    "security": ("Security Level", True, True, {"type": "securitylevel"}),
+    "statusCategory": ("Status category", True, True, {"type": "statusCategory"}),
+    "statuscategorychangedate": ("Status category changed", True, True, {"type": "datetime"}),
+    "thumbnail": ("Images", True, False, None),
+    "timeestimate": ("Remaining Estimate", True, False, {"type": "number"}),
+    "timeoriginalestimate": ("Original estimate", True, False, {"type": "number"}),
+    "timespent": ("Time Spent", True, False, {"type": "number"}),
+    "timetracking": ("Time tracking", False, True, {"type": "timetracking"}),
+    "versions": ("Affects versions", True, True, {"type": "array", "items": "version"}),
+    "votes": ("Votes", True, False, {"type": "votes"}),
+    "watches": ("Watchers", True, False, {"type": "watches"}),
+    "worklog": ("Log Work", False, True, {"type": "array", "items": "worklog"}),
+    "workratio": ("Work Ratio", True, True, {"type": "number"}),
+}
+
+
+#: The pair `_JIRA_FIELD_JQL` holds for each of the 44 system fields, by id, as real answered it.
+_MEASURED_FIELD_JQL = {
+    "summary": (True, ["summary"]),
+    "description": (True, ["description"]),
+    "status": (False, ["status"]),
+    "issuetype": (True, ["issuetype", "type", "worktype"]),
+    "priority": (True, ["priority"]),
+    "labels": (True, ["labels"]),
+    "assignee": (True, ["assignee"]),
+    "reporter": (True, ["reporter"]),
+    "created": (False, ["created", "createdDate"]),
+    "updated": (False, ["updated", "updatedDate"]),
+    "project": (False, ["project", "spaceJira"]),
+    "comment": (True, ["comment"]),
+    "issuelinks": (True, ["issueLink", "workItemLink"]),
+    "parent": (True, ["parent"]),
+    "subtasks": (False, ["subtasks"]),
+    "aggregateprogress": (False, []),
+    "aggregatetimeestimate": (False, []),
+    "aggregatetimeoriginalestimate": (False, []),
+    "aggregatetimespent": (False, []),
+    "attachment": (True, ["attachments"]),
+    "components": (True, ["component"]),
+    "creator": (False, ["creator"]),
+    "duedate": (True, ["due", "duedate"]),
+    "environment": (True, ["environment"]),
+    "fixVersions": (True, ["fixVersion"]),
+    "issuekey": (False, ["id", "issue", "issuekey", "key", "workItem", "workItemKey"]),
+    "issuerestriction": (True, []),
+    "lastViewed": (False, ["lastViewed"]),
+    "progress": (False, ["progress"]),
+    "resolution": (True, ["resolution"]),
+    "resolutiondate": (False, ["resolutiondate", "resolved"]),
+    "security": (True, ["level"]),
+    "statusCategory": (False, ["statusCategory"]),
+    "statuscategorychangedate": (False, ["statusCategoryChangedDate"]),
+    "thumbnail": (False, []),
+    "timeestimate": (False, ["remainingEstimate", "timeestimate"]),
+    "timeoriginalestimate": (False, ["originalEstimate", "timeoriginalestimate"]),
+    "timespent": (False, ["timespent"]),
+    "timetracking": (True, []),
+    "versions": (True, ["affectedVersion"]),
+    "votes": (False, ["votes"]),
+    "watches": (False, ["watchers"]),
+    "worklog": (True, []),
+    "workratio": (False, ["workratio"]),
+}
+
+#: The `parent` and `subtasks` entries real answered, member for member. The comment above
+#: `_JIRA_FIELD_JQL` records the measurement.
+_MEASURED_PARENT_AND_SUBTASKS = {
+    "parent": {
+        "id": "parent",
+        "key": "parent",
+        "name": "Parent",
+        "custom": False,
+        "orderable": True,
+        "navigable": True,
+        "searchable": True,
+        "clauseNames": ["parent"],
+    },
+    "subtasks": {
+        "id": "subtasks",
+        "key": "subtasks",
+        "name": "Sub-tasks",
+        "custom": False,
+        "orderable": False,
+        "navigable": True,
+        "searchable": False,
+        "clauseNames": ["subtasks"],
+        "schema": {"type": "array", "items": "issuelinks", "system": "subtasks"},
+    },
+}
+
+
+def test_jira_field_lists_the_measured_system_fields(client, admin_h):
+    """`field` lists 44 system fields under 44 distinct ids on `/2` and `/3`, each carrying its pair
+    of `_MEASURED_FIELD_JQL`, among them the entries of `_MEASURED_OTHER_SYSTEM_FIELDS` and
+    `_MEASURED_PARENT_AND_SUBTASKS`, member for member."""
+    expected = {
+        field_id: {
+            "id": field_id,
+            "key": field_id,
+            "name": name,
+            "custom": False,
+            "orderable": _MEASURED_FIELD_JQL[field_id][0],
+            "navigable": navigable,
+            "searchable": searchable,
+            "clauseNames": _MEASURED_FIELD_JQL[field_id][1],
+            **({} if schema is None else {"schema": {**schema, "system": field_id}}),
+        }
+        for field_id, (name, navigable, searchable, schema) in _MEASURED_OTHER_SYSTEM_FIELDS.items()
+    } | _MEASURED_PARENT_AND_SUBTASKS
+    rows = ["/atlassian/rest/api/3/field", "/atlassian/rest/api/2/field"]
+    answers = []
+    for path in rows:
+        fields = client.get(path, headers=admin_h).json()
+        system = [f for f in fields if not f["custom"]]
+        answers.append(
+            (
+                len(system),
+                len({f["id"] for f in system}),
+                {f["id"]: (f["orderable"], f["clauseNames"]) for f in system},
+                {f["id"]: f for f in system if f["id"] in expected},
+            )
+        )
+    assert answers == [(44, 44, _MEASURED_FIELD_JQL, expected)] * len(rows)
 
 
 @pytest.mark.parametrize("host", [None, "jira.example.test"])
@@ -412,6 +559,25 @@ def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
         assert listing.status_code == 200, listing.text
         projects = listing.json()["values"]
         assert len(projects) == 2
+        for project in projects:  # the members `jira_project_search` records, in real's order
+            assert list(project) == [
+                "expand",
+                "self",
+                "id",
+                "key",
+                "name",
+                "avatarUrls",
+                "projectTypeKey",
+                "simplified",
+                "style",
+                "isPrivate",
+                "properties",
+            ]
+            assert project["expand"] == (
+                "description,lead,issueTypes,url,projectKeys,permissions,insight"
+            )
+            assert project["properties"] == {}
+            assert project["self"] == f"http://testserver/rest/api/3/project/{project['id']}"
         one, other = projects[0], projects[1]
 
         def keys_of(params):
@@ -594,25 +760,153 @@ _CONVERSION_ROWS = [
     ([("maxResults", "0xZ")], "maxResults", "0xZ"),
     ([("categoryId", "0x8000000000000000")], "categoryId", "0x8000000000000000"),
     ([("categoryId", "#")], "categoryId", "#"),
+    ([("nullsLast", "abc")], "nullsLast", "abc"),
+    ([("nullsLast", "2")], "nullsLast", "2"),
+    ([("nullsLast", " abc ")], "nullsLast", " abc "),
+    ([("nullsLast", " ")], "nullsLast", " "),
+    ([("nullsLast", "\xa0true")], "nullsLast", "\xa0true"),
+    ([("nullsLast", "abc"), ("orderBy", "bogus")], "nullsLast", "abc"),
+    ([("nullsLast", "abc"), ("startAt", "x")], "startAt", "x"),
+    ([("nullsLast", "abc"), ("maxResults", "x")], "maxResults", "x"),
+    ([("maxResults", "x"), ("nullsLast", "abc")], "maxResults", "x"),
+    ([("nullsLast", "abc"), ("categoryId", "x")], "categoryId", "x"),
+    ([("categoryId", "x"), ("nullsLast", "abc")], "categoryId", "x"),
+    ([("nullsLast", "true")], None, None),
+    ([("nullsLast", "false")], None, None),
+    ([("nullsLast", "")], None, None),
+    ([("nullsLast", "TRUE")], None, None),
+    ([("nullsLast", "yes")], None, None),
+    ([("nullsLast", "on")], None, None),
+    ([("nullsLast", "no")], None, None),
+    ([("nullsLast", "0")], None, None),
+    ([("nullsLast", "\x01true")], None, None),
+    ([("nullsLast", "ye\u017f")], None, None),
+    ([("nullsLast", "true"), ("nullsLast", "abc")], None, None),
+    # `action` and `status` naming none of their values, alone and beside the other refusals
+    ([("status", "LIVE")], "status", "LIVE"),
+    ([("status", " bogus")], "status", " bogus"),
+    ([("status", "\xa0live")], "status", "\xa0live"),
+    ([("status", "live,bogus")], "status", "live,bogus"),
+    ([("status", "bogus,")], "status", "bogus,"),
+    ([("status", "live"), ("status", "bogus")], "status", None),
+    ([("status", "live,archived"), ("status", "live")], "status", None),
+    ([("status", ""), ("status", "bogus")], "status", None),
+    ([("action", "VIEW")], "action", "VIEW"),
+    ([("action", " bogus")], "action", " bogus"),
+    ([("action", "browse,view")], "action", "browse,view"),
+    ([("action", "bogus"), ("action", "browse")], "action", None),
+    ([("action", " "), ("action", "bogus")], "action", None),
+    ([("status", "bogus"), ("startAt", "x")], "startAt", "x"),
+    ([("categoryId", "x"), ("status", "bogus")], "categoryId", "x"),
+    ([("maxResults", "x"), ("action", "bogus")], "maxResults", "x"),
+    ([("status", "bogus"), ("action", "bogus")], "action", "bogus"),
+    ([("action", "bogus"), ("status", "bogus")], "action", "bogus"),
+    ([("status", "bogus"), ("orderBy", "bogus")], "status", "bogus"),
+    ([("action", "bogus"), ("orderBy", "bogus")], "action", "bogus"),
+    ([("status", "live,"), ("action", "bogus")], "action", "bogus"),
+    ([("status", "live,"), ("categoryId", "x")], "categoryId", "x"),
+    ([("nullsLast", "x"), ("action", "bogus")], "action", "bogus"),
+    ([("action", "bogus"), ("nullsLast", "x")], "action", "bogus"),
+    ([("nullsLast", "x"), ("status", "bogus")], "status", "bogus"),
+    ([("status", "bogus"), ("nullsLast", "x")], "status", "bogus"),
+    ([("status", "live,"), ("nullsLast", "x")], "nullsLast", "x"),
 ]
 
 
 def _conversion(client, admin_h, query, name, value):
-    """The measured integer refusal precedes orderBy validation in either URL order."""
+    """The measured 400 for a value that does not convert, ahead of any `orderBy` refusal, or the
+    listing where ``name`` is None; a ``value`` of None with a ``name`` stands for a Java array's
+    `toString`."""
     response = client.get("/atlassian/rest/api/3/project/search", params=query, headers=admin_h)
+    if name is None:
+        assert response.status_code == 200, response.text
+        listing = client.get("/atlassian/rest/api/3/project/search", headers=admin_h).json()
+        # the links carry the query as sent (`_project_search_link`), so they are left out
+        unlinked = ("self", "nextPage")
+        assert {k: v for k, v in response.json().items() if k not in unlinked} == {
+            k: v for k, v in listing.items() if k not in unlinked
+        }
+        return
     assert response.status_code == 400, response.text
     assert response.headers["content-type"] == "application/problem+json;charset=UTF-8"
-    assert response.json() == {
+    body = response.json()
+    detail = body.pop("detail")
+    if value is None:
+        assert re.fullmatch(
+            rf"Failed to convert '{name}' with value: '\[Ljava\.lang\.String;@[0-9a-f]+'", detail
+        ), detail
+    else:
+        assert detail == f"Failed to convert '{name}' with value: '{value}'"
+    assert body == {
         "type": "about:blank",
         "title": "Bad Request",
         "status": 400,
-        "detail": f"Failed to convert '{name}' with value: '{value}'",
         "instance": "/rest/api/3/project/search",
     }
 
 
-def test_jira_project_search_integer_conversion_precedes_order(client, admin_h):
+def test_jira_project_search_conversion_precedes_order(client, admin_h):
     assert _failures(_conversion, _CONVERSION_ROWS, client, admin_h) == {}
+
+
+def test_jira_project_search_reads_status_and_action(client, admin_h):
+    """The `total` `project/search` lists for each `status` and `action` that converts, and its
+    answer to a `status` member the trim leaves empty (`_jira_project_statuses`)."""
+    url = "/atlassian/rest/api/3/project/search"
+    every = client.get(url, headers=admin_h).json()["total"]
+    assert every > 0
+    failed = (500, "application/json;charset=UTF-8", {"status-code": 500, "stack-trace": ""})
+    order_refused = (
+        400,
+        "application/json;charset=UTF-8",
+        {
+            "errorMessages": [
+                "The field to order by should be one of [name, key, owner, category, issueCount, "
+                "lastIssueUpdatedTime, archivedDate, deletedDate]. Instead, it was: bogus."
+            ],
+            "errors": {},
+        },
+    )
+    rows = [
+        ([("status", "live")], every),
+        ([("status", "archived")], 0),
+        ([("status", "deleted")], 0),
+        ([("status", "archived,deleted")], 0),
+        ([("status", "live,archived")], every),
+        ([("status", "live, archived")], every),
+        ([("status", "\x01live")], every),
+        ([("status", "live\x1f")], every),
+        ([("status", "live"), ("status", " archived")], every),
+        ([("status", "")], every),
+        ([("action", "view")], every),
+        ([("action", "browse")], every),
+        ([("action", "create")], every),
+        ([("action", "\x01browse")], every),
+        ([("action", " ")], every),
+        ([("action", "")], every),
+        ([("action", "browse"), ("action", "bogus")], every),
+        ([("action", ""), ("action", "bogus")], every),
+        ([("status", "live,")], failed),
+        ([("status", ",live")], failed),
+        ([("status", " ")], failed),
+        ([("status", ",")], failed),
+        ([("status", ""), ("status", "live")], failed),
+        ([("status", "live"), ("status", " ")], failed),
+        ([("status", "live,"), ("orderBy", "name")], failed),
+        ([("status", "live,"), ("query", "zzqq")], failed),
+        ([("status", "live,"), ("startAt", "5")], failed),
+        ([("nullsLast", "true"), ("status", "live,")], failed),
+        ([("status", "live,"), ("orderBy", "bogus")], order_refused),
+        ([("status", " "), ("orderBy", "bogus")], order_refused),
+    ]
+    answers = []
+    for query, _ in rows:
+        r = client.get(url, params=query, headers=admin_h)
+        if r.status_code == 200:
+            answers.append(r.json()["total"])
+        else:
+            answers.append((r.status_code, r.headers["content-type"], r.json()))
+    assert answers == [want for _, want in rows]
 
 
 _ROLE_SEGMENTS = [
@@ -1193,9 +1487,10 @@ def test_jira_search_filtered_by_project(client, admin_h):
     # the synthesized one above -- the served spelling resolves...
     served_key = by_key["issues"][0]["key"]
     assert served_key.startswith(synth_key + "-")
-    assert (
-        client.get(f"/atlassian/rest/api/3/issue/{served_key}", headers=admin_h).status_code == 200
+    report = client.get(
+        f"/atlassian/rest/api/3/issue/{served_key}", headers=admin_h, params={"fields": "project"}
     )
+    assert report.status_code == 200, report.text
     # ...but the literal container NAME as an issue-key prefix does not, even though it resolves
     # perfectly well as a JQL project TOKEN just above: `_jira_container_for_key`'s three-way
     # tolerance (provided prefix / synthesized key / literal name) is a deliberate affordance for
@@ -1206,6 +1501,16 @@ def test_jira_search_filtered_by_project(client, admin_h):
     suffix = served_key.rsplit("-", 1)[1]
     aliased = client.get(f"/atlassian/rest/api/3/issue/payments-{suffix}", headers=admin_h)
     assert aliased.status_code == 404
+
+    # an issue's `fields.project`, from `issue/{key}` and from `search/jql` alike, lists `self`
+    # first and ends it in the project's `id`
+    project = report.json()["fields"]["project"]
+    assert project["self"] == f"http://testserver/rest/api/3/project/{project['id']}"
+    expected_fields = ["self", "id", "key", "name", "projectTypeKey", "simplified", "avatarUrls"]
+    assert list(project) == expected_fields
+    assert [list(issue["fields"]["project"].items()) for issue in by_key["issues"]] == [
+        list(project.items())
+    ] * len(by_key["issues"])
 
     # an unresolvable project is strict: zero results, not the unfiltered corpus
     bogus = client.get(
@@ -1222,6 +1527,256 @@ def test_jira_search_filtered_by_project(client, admin_h):
         "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project is not EMPTY"}
     ).json()
     assert {i["fields"]["summary"] for i in unfiltered["issues"]} == titles
+
+
+def test_jira_search_orders_the_match_set_before_paging(tmp_path):
+    """Each row appends a clause to 'project = PAY' and lists the keys in page order.
+    See store._jira_order_by for the measurements of statuses, aliases, and tie order.
+    """
+    corpus = [
+        {
+            "source_type": "jira",
+            "key": f"PAY-{number}",
+            "project": "pay",
+            "title": title,
+            "content": "Relevant payment work",
+            "author_email": "owner@example.com",
+            "assignee": "owner@example.com",
+            "status": status,
+            "created": f"2026-02-{created:02}T00:00:00Z",
+            "updated": f"2026-03-{updated:02}T00:00:00Z",
+        }
+        for number, title, status, created, updated in (
+            (1, "Payment 1", "To Do", 2, 3),
+            (2, "Payment 2", "To Do", 3, 1),
+            (10, "payment 10", "In Progress", 1, 2),
+        )
+    ]
+    rows = [
+        ("", [2, 1, 10]),
+        (" ORDER BY created", [2, 1, 10]),
+        (" order by created asc", [10, 1, 2]),
+        (' ORDER BY "updated" ASC', [2, 10, 1]),
+        (" ORDER BY key ASC", [1, 2, 10]),
+        (" ORDER BY key DESC", [10, 2, 1]),
+        (" ORDER BY issueKey ASC", [1, 2, 10]),
+        (" ORDER BY workItemKey DESC", [10, 2, 1]),
+        (" ORDER BY createdDate ASC", [10, 1, 2]),
+        (" ORDER BY updatedDate ASC", [2, 10, 1]),
+        (" ORDER BY status ASC, key DESC", [2, 1, 10]),
+        (" ORDER BY status ASC", [2, 1, 10]),
+        (" ORDER BY status DESC", [10, 2, 1]),
+        (" ORDER BY status", [10, 2, 1]),
+        (" ORDER BY summary ASC", [1, 10, 2]),
+        (" ORDER BY summary DESC", [2, 10, 1]),
+        (" ORDER BY summary", [1, 10, 2]),
+        (" ORDER BY nosuch", [2, 1, 10]),
+        (" AND summary ~ Payment ORDER BY key DESC", [10, 2, 1]),
+        (" AND assignee is not EMPTY ORDER BY key ASC", [1, 2, 10]),
+        (" AND key != PAY-1 ORDER BY key DESC", [10, 2]),
+        (" AND summary ~ Payment AND issuekey in (PAY-1, PAY-10) ORDER BY key DESC", [10, 1]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        answers = {}
+        for suffix, _ in rows:
+            params = {"jql": f"project = PAY{suffix}", "maxResults": 1}
+            pages = []
+            for _ in corpus:
+                response = client.get(
+                    "/atlassian/rest/api/3/search/jql", headers=headers, params=params
+                )
+                page = response.json()
+                pages.append(
+                    (response.status_code, [issue["key"] for issue in page.get("issues", [])])
+                )
+                if page.get("isLast") or "nextPageToken" not in page:
+                    break
+                params["nextPageToken"] = page["nextPageToken"]
+            answers[suffix] = (pages, page.get("isLast"))
+    expected = {
+        suffix: ([(200, [f"PAY-{number}"]) for number in keys], True) for suffix, keys in rows
+    }
+    assert answers == expected
+
+
+def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
+    what each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql` and
+    `_name_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served
+    keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
+    `{ann_key_zero}` the same key with a zero before its number, `{todo_id}` and `{task_id}` are the
+    ids of the status and the type ann's issue serves, and `{ann}` is ann's account id."""
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": doc_id,
+            "project": "pay",
+            "title": title,
+            "content": "c",
+            "author_email": assignee or "ann.lee@x.com",
+            "status": status,
+            "issuetype": issuetype,
+            **({"assignee": assignee} if assignee else {}),
+        }
+        for doc_id, title, assignee, status, issuetype in (
+            ("j1", "ann's", "ann.lee@x.com", "To Do", "Task"),
+            ("j2", "bo's", "bo.kim@x.com", "In Progress", "Bug"),
+            ("j3", "nobody's", None, "Done", "Task"),
+        )
+    ]
+    ann = synth.atlassian_account_id("ann.lee@x.com")
+    bo = synth.atlassian_account_id("bo.kim@x.com")
+    rows = [
+        (f"assignee = {ann}", ["ann's"]),
+        (f'assignee = "{ann}"', ["ann's"]),
+        (f"assignee = {ann.upper()}", []),
+        ('assignee = "ANN.LEE@x.com"', ["ann's"]),
+        ('assignee = "Ann Lee"', ["ann's"]),
+        ('assignee = "ann lee"', ["ann's"]),
+        ("assignee = nosuchuser", []),
+        (f"assignee in ({ann}, {bo})", ["ann's", "bo's"]),
+        ('assignee in ("Ann Lee", nosuchuser)', ["ann's"]),
+        (f"assignee != {ann}", ["bo's"]),
+        (f"assignee not in ({ann})", ["bo's"]),
+        ("assignee is EMPTY", ["nobody's"]),
+        ("assignee is not EMPTY", ["ann's", "bo's"]),
+        ("assignee = EMPTY", ["nobody's"]),
+        ("assignee = null", ["nobody's"]),
+        ("assignee in (EMPTY)", ["nobody's"]),
+        ('assignee = "EMPTY"', []),
+        ("assignee in (currentUser())", ["bo's"]),
+        ("assignee in (EMPTY, currentUser())", ["bo's", "nobody's"]),
+        ("(assignee is EMPTY OR assignee is not EMPTY)", ["ann's", "bo's", "nobody's"]),
+        (f"assignee = {ann} AND summary ~ ann", ["ann's"]),
+        ("assignee = currentUser()", ["bo's"]),
+        ("key = {ann_key}", ["ann's"]),
+        ("key = {ann_key_lower}", ["ann's"]),
+        ("issuekey = {ann_key}", ["ann's"]),
+        ('key = "{ann_key}"', ["ann's"]),
+        ("id = {ann_id}", ["ann's"]),
+        ('id = "{ann_id}"', ["ann's"]),
+        ("key = {ann_key_zero}", []),
+        ("id = 0{ann_id}", []),
+        ("key in ({ann_key}, {bo_key})", ["ann's", "bo's"]),
+        ("key in ({ann_key_lower}, {bo_key})", ["ann's", "bo's"]),
+        ("id in ({ann_id}, {bo_id})", ["ann's", "bo's"]),
+        ("issuekey in ({ann_key}, {bo_key})", ["ann's", "bo's"]),
+        ("key = PAY-99999", []),
+        ("key = NOPE-1", []),
+        ("key != {ann_key}", ["bo's", "nobody's"]),
+        ("key != {ann_key_lower}", ["bo's", "nobody's"]),
+        ("issuekey != {ann_key}", ["bo's", "nobody's"]),
+        ("id != {ann_id}", ["bo's", "nobody's"]),
+        ("key is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("key not in (NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("key not in ({ann_key})", ["bo's", "nobody's"]),
+        ("key in ({ann_key}, {bo_key}) AND key != {bo_key}", ["ann's"]),
+        ("key = {bo_key} AND assignee = {ann}", []),
+        ("(key = {ann_key} OR key != {ann_key})", ["ann's", "bo's", "nobody's"]),
+        ("key != {ann_key} ORDER BY key", ["bo's", "nobody's"]),
+        ("key = {ann_key} AND key = {bo_key}", []),
+        ("key = {ann_key} && key != {ann_key}", []),
+        ("(key = {ann_key} || key != {ann_key})", ["ann's", "bo's", "nobody's"]),
+        ("NOT (key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("!(key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ('summary ~ "key = NOPE-1"', []),
+        ('status = "To Do"', ["ann's"]),
+        ('status = "to do"', ["ann's"]),
+        ('status = "In Progress"', ["bo's"]),
+        ("status = Done", ["nobody's"]),
+        ('status in ("To Do", "In Progress")', ["ann's", "bo's"]),
+        ('status != "To Do"', ["bo's", "nobody's"]),
+        ('status = "No Such Status"', []),
+        ("issuetype = Task", ["ann's", "nobody's"]),
+        ("issuetype = Nope", []),
+        ('status = "To Do" AND issuetype = Task', ["ann's"]),
+        ("status = Done AND assignee is not EMPTY", []),
+        ('status not in ("No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ('status not in ("To Do")', ["bo's", "nobody's"]),
+        ("issuetype not in (Task)", ["bo's"]),
+        ("type = Task", ["ann's", "nobody's"]),
+        ("type != Task", ["bo's"]),
+        ('STATUS = "TO DO"', ["ann's"]),
+        ('issuetype = "Tas\u212a"', ["ann's", "nobody's"]),
+        ('status = "In Progre\u017fs"', []),
+        ('status = " To Do"', []),
+        ("status = {todo_id}", ["ann's"]),
+        ('status = "{todo_id}"', ["ann's"]),
+        ("issuetype = {task_id}", ["ann's", "nobody's"]),
+        ("status = EMPTY", []),
+        ("issuetype = null", []),
+        ("status is EMPTY", []),
+        ('status in ("To Do", EMPTY)', ["ann's"]),
+        ("status != EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("status is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("status in (EMPTY)", []),
+        ('status = "EMPTY"', []),
+        ("issuetype is EMPTY", []),
+        ("status != null", ["ann's", "bo's", "nobody's"]),
+        ("status not in (EMPTY)", ["ann's", "bo's", "nobody's"]),
+        ("status = 99999", []),
+        ("status != {todo_id}", ["bo's", "nobody's"]),
+        ("status not in ({todo_id})", ["bo's", "nobody's"]),
+        ('status in ({todo_id}, "In Progress")', ["ann's", "bo's"]),
+        ("type = {task_id}", ["ann's", "nobody's"]),
+        ("type in (Bug, Nope)", ["bo's"]),
+        ("type not in (Task)", ["bo's"]),
+        ('status not in ("To Do") AND type = Task', ["nobody's"]),
+        ("(status = Done OR status != Done)", ["ann's", "bo's", "nobody's"]),
+        ('NOT (status = "No Such Status")', ["ann's", "bo's", "nobody's"]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        tokens = {u["email"]: u["token"] for u in written["users"]}
+
+        def titles(clause, token, **params):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"jql": f"project = pay AND {clause}", "maxResults": 50, **params},
+            )
+            assert r.status_code == 200, r.text
+            return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
+
+        admin = written["admin_token"]
+        served = {
+            i["fields"]["summary"]: i
+            for i in titles("(assignee is EMPTY OR assignee is not EMPTY)", admin)[1]["issues"]
+        }
+        names = {
+            "ann": ann,
+            "ann_key": served["ann's"]["key"],
+            "ann_key_lower": served["ann's"]["key"].lower(),
+            "ann_key_zero": served["ann's"]["key"].replace("-", "-0"),
+            "ann_id": served["ann's"]["id"],
+            "bo_key": served["bo's"]["key"],
+            "bo_id": served["bo's"]["id"],
+            "todo_id": served["ann's"]["fields"]["status"]["id"],
+            "task_id": served["ann's"]["fields"]["issuetype"]["id"],
+        }
+        answers = {
+            clause: titles(
+                clause.format(**names),
+                tokens["bo.kim@x.com"] if "currentUser" in clause else admin,
+            )[0]
+            for clause, _ in rows
+        }
+        assert answers == {clause: want for clause, want in rows}
+
+        # the page is cut from what the clause keeps, so `isLast` and `nextPageToken` agree with it
+        first, page = titles("assignee is not EMPTY", admin, maxResults=1)
+        assert len(first) == 1 and page["isLast"] is False and page["nextPageToken"]
+        token = page["nextPageToken"]
+        second, page = titles("assignee is not EMPTY", admin, maxResults=1, nextPageToken=token)
+        assert sorted(first + second) == ["ann's", "bo's"] and page["isLast"] is True
+        key_clause = "key != {ann_key}".format(**names)
+        first, page = titles(key_clause, admin, maxResults=1)
+        assert len(first) == 1 and page["isLast"] is False and page["nextPageToken"]
+        token = page["nextPageToken"]
+        second, page = titles(key_clause, admin, maxResults=1, nextPageToken=token)
+        assert sorted(first + second) == ["bo's", "nobody's"] and page["isLast"] is True
 
 
 def _service(status, exception, message):
@@ -2394,14 +2949,25 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
             site="http://testserver",
         ),
         broken(f"{missing}/label?limit=0&x=%zz", 49),
-        # behind the conversion, the bound on `start`, the label prefix and the anonymous 403
+        # behind the conversion, the bound on `start`, the label prefix, `space`'s `status` and the
+        # anonymous 403
         ("/wiki/rest/api/space?limit=abc&x=%zz", "admin", *abc),
+        ("/wiki/rest/api/space?limit=abc&status=bogus&x=%zz", "admin", *abc),
         (f"{missing}/child/attachment?limit=abc&x=%zz", "admin", *abc),
         (f"{content}?start=100001&x=%zz", "admin", *_START),
         (
             f"{missing}/label?prefix=bogus&x=%zz",
             "admin",
             *_service(400, "api.BadRequestException", "Could not convert label prefixes :[bogus]"),
+        ),
+        (
+            "/wiki/rest/api/space?status=bogus&x=%zz",
+            "admin",
+            *_service(
+                400,
+                "api.BadRequestException",
+                "Could not fetch spaces with unrecognized status bogus",
+            ),
         ),
         (
             "/wiki/rest/api/space?x=%zz",
@@ -2482,8 +3048,8 @@ def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
         == "/rest/api/space?expand=description&prev=true&limit=1&start=0"
     )
 
-    # a negative or unconvertible value is refused the same way `content` refuses it — shared
-    # through `_confluence_page_params` — proved once here rather than the whole matrix again.
+    # a negative value is refused the same way `content` refuses it, through the shared
+    # `_refuse_negative_page_params`, proved once here rather than the whole matrix again.
     negative = client.get("/atlassian/wiki/rest/api/space?limit=-1", headers=admin_h)
     assert negative.status_code == 400
     assert (
@@ -2506,11 +3072,12 @@ _SPACE_KEYS = {
     "po_lower": synth.confluence_space_key("people-ops").lower(),
 }
 
-# What `space?spaceKey=` lists, as `_space_keys` and `confluence_spaces` record real reading it:
-# the query, whose token asks, the spaces listed, and whether the page answers a `next`. ava
-# reaches `handbook` alone.
+# What `space?spaceKey=`, `space?type=` and `space?status=` list, as `_space_keys` and
+# `confluence_spaces` record real reading them: the query, whose token asks, the spaces listed, or
+# the 400 and the status its refusal names, and whether the page answers a `next`. ava reaches
+# `handbook` alone, and both spaces are served as `global` and `current`.
 # fmt: off
-_SPACE_KEY_ROWS = [
+_SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "admin", ["people-ops"], False),
     ([("spaceKey", "{po_lower}")], "admin", ["people-ops"], False),
     ([("spaceKey", "NOSUCH")], "admin", [], False),
@@ -2530,12 +3097,36 @@ _SPACE_KEY_ROWS = [
     ([("spaceKey", "{po},{hb}"), ("limit", "1")], "admin", ["handbook"], True),
     ([("spaceKey", "{po}")], "ava", [], False),
     ([("spaceKey", "{po},{hb}"), ("limit", "1")], "ava", ["handbook"], False),
+    ([("type", "global")], "admin", ["handbook", "people-ops"], False),
+    ([("type", "GLOBAL")], "admin", ["handbook", "people-ops"], False),
+    ([("type", "")], "admin", ["handbook", "people-ops"], False),
+    ([("type", " global")], "admin", [], False),
+    ([("type", "personal")], "admin", [], False),
+    ([("type", "bogus")], "admin", [], False),
+    ([("type", "global"), ("type", "global")], "admin", [], False),
+    ([("type", ""), ("type", "global")], "admin", [], False),
+    ([("status", "current")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "CURRENT")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "archived")], "admin", [], False),
+    ([("status", "ARCHIVED")], "admin", [], False),
+    ([("status", "bogus")], "admin", (400, "bogus"), False),
+    ([("status", "BOGUS")], "admin", (400, "BOGUS"), False),
+    ([("status", " current")], "admin", (400, " current"), False),
+    ([("status", "arch\u0131ved")], "admin", (400, "arch\u0131ved"), False),
+    ([("status", "current,archived")], "admin", (400, "current,archived"), False),
+    ([("status", "current"), ("status", "current")], "admin", (400, "current,current"), False),
+    ([("status", ""), ("status", "archived")], "admin", (400, ",archived"), False),
+    ([("status", ""), ("status", "")], "admin", (400, ","), False),
+    ([("status", "bogus"), ("start", "-1")], "admin", (400, "bogus"), False),
+    ([("status", "current"), ("limit", "1")], "admin", ["handbook"], True),
+    ([("status", "current"), ("limit", "1")], "ava", ["handbook"], False),
 ]
 # fmt: on
 
 
-@pytest.mark.parametrize("params, caller, names, has_next", _SPACE_KEY_ROWS)
-def test_confluence_space_listing_lists_the_spaces_space_key_names(
+@pytest.mark.parametrize("params, caller, names, has_next", _SPACE_FILTER_ROWS)
+def test_confluence_space_listing_lists_the_spaces_space_key_type_and_status_name(
     client, admin_h, tokens, params, caller, names, has_next
 ):
     """Over the bundled corpus, for an admin and for ava, the scoped token the narrowing must not
@@ -2546,6 +3137,11 @@ def test_confluence_space_listing_lists_the_spaces_space_key_names(
     )
     sent = [(name, value.format(**_SPACE_KEYS)) for name, value in params]
     r = client.get("/atlassian/wiki/rest/api/space", params=sent, headers=headers)
+    if isinstance(names, tuple):
+        status, named = names
+        message = f"Could not fetch spaces with unrecognized status {named}"
+        assert (r.status_code, r.json()) == _service(status, "api.BadRequestException", message)
+        return
     assert r.status_code == 200, r.text
     body = r.json()
     assert [s["name"] for s in body["results"]] == names
@@ -2554,10 +3150,17 @@ def test_confluence_space_listing_lists_the_spaces_space_key_names(
 
 
 def test_confluence_space_listing_declares_the_parameters_it_reads(client):
-    """The served spec names `spaceKey` beside the page pair and `expand`, so a generated client
-    can find the narrowing."""
+    """The served spec names `spaceKey`, `type` and `status` beside the page pair and `expand`, so
+    a generated client can find the narrowings."""
     op = client.app.openapi()["paths"]["/atlassian/wiki/rest/api/space"]["get"]
-    assert {p["name"] for p in op["parameters"]} == {"expand", "spaceKey", "limit", "start"}
+    assert {p["name"] for p in op["parameters"]} == {
+        "expand",
+        "spaceKey",
+        "type",
+        "status",
+        "limit",
+        "start",
+    }
 
 
 def test_confluence_single_space_get(client, admin_h):
@@ -7432,7 +8035,7 @@ def test_jira_search_max_results_range_loses_to_a_bad_page_token_on_get(client, 
         params={"jql": "project = payments", "maxResults": -1, "nextPageToken": "not-a-token"},
     )
     assert r.status_code == 400, r.text
-    assert r.json()["errorMessages"] == ["The provided nextPageToken is invalid or has expired."]
+    assert r.json()["errorMessages"] == ["The provided next page token is invalid or expired."]
 
 
 def test_jira_search_max_results_range_wins_over_the_unbounded_jql_refusal_on_get(client, admin_h):
@@ -7996,7 +8599,7 @@ def test_jira_search_refuses_a_page_token_it_cannot_decode(client, admin_h, meth
         r = _search_post(client, admin_h, jql=jql, nextPageToken="BOGUS")
     assert r.status_code == 400, r.text
     assert r.json()["errors"] == {}
-    assert "nextPageToken" in r.json()["errorMessages"][0]
+    assert r.json()["errorMessages"] == ["The provided next page token is invalid or expired."]
 
 
 def test_jira_search_still_pages_on_a_token_it_issued(client, admin_h):
@@ -8012,6 +8615,56 @@ def test_jira_search_still_pages_on_a_token_it_issued(client, admin_h):
         ).json()["issues"][0]["key"]
         != first["issues"][0]["key"]
     )
+
+
+# Method, JQL, whether real refuses a token minted by `project = payments` for it.
+# The served rows carry another `maxResults` than the minting request, and one of them
+# arrives by POST: the binding is on the JQL alone, not on the page size or the method.
+# Without a token the last four JQLs draw another answer: a refusal, or no issues for the
+# project no one has.
+_PAGE_TOKEN_ROWS = [
+    ("get", "project is not EMPTY", True),
+    ("get", "project = payments ORDER BY created ASC", True),
+    ("get", "project  =  payments", True),
+    ("post", "project is not EMPTY", True),
+    ("get", "project = payments", False),
+    ("post", "project = payments", False),
+    ("get", "", True),
+    ("get", "ORDER BY created", True),
+    ("get", "project = = payments", True),
+    ("get", "project = ZZZNOPE999", True),
+]
+
+
+def _jql_page_token(client, admin_h, first, keys, method, jql, refused):
+    token = first["nextPageToken"]
+    if method == "get":
+        r = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            headers=admin_h,
+            params={"jql": jql, "maxResults": 3, "nextPageToken": token},
+        )
+    else:
+        r = _search_post(client, admin_h, jql=jql, maxResults=3, nextPageToken=token)
+    if refused:
+        assert r.status_code == 400, r.text
+        assert r.json() == {
+            "errorMessages": ["The provided next page token is invalid or expired."],
+            "errors": {},
+        }
+    else:
+        assert r.status_code == 200, r.text
+        assert [i["key"] for i in r.json()["issues"]] == keys[1:]
+
+
+def test_jira_search_binds_a_page_token_to_the_jql_that_minted_it(client, admin_h):
+    """A token from the first page of `project = payments` is served with that `jql` alone, at
+    the issues after the first; what real was measured to answer is at `jira_search`."""
+    url = "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments"
+    first = client.get(f"{url}&maxResults=1", headers=admin_h).json()
+    keys = [i["key"] for i in client.get(f"{url}&maxResults=4", headers=admin_h).json()["issues"]]
+    assert len(keys) == 3
+    assert _failures(_jql_page_token, _PAGE_TOKEN_ROWS, client, admin_h, first, keys) == {}
 
 
 # --- a wrong method: two products, two shapes (#233) ---------------------------------------
@@ -10871,8 +11524,33 @@ _UNENDED_PART = _FILE_PART.replace(b"Content-Type: text/plain\r\n\r\nhello\r\n",
 
 #: Rows for ``errors.atlassian.refuse_a_multipart_it_cannot_read``, each (method, path,
 #: `Authorization`, `Content-Type`, `Accept`, status, `content-type`) as real answered it with the
-#: body `x`, or with the body an eighth value names; ``"admin"`` is the admin's token.
+#: body `x`, or with the body an eighth value names; a ninth is the reason Spring gives a 415, and
+#: ``"admin"`` is the admin's token.
 _MULTIPART_IT_CANNOT_READ = [
+    # The comma-separated boundary measured in ``errors.atlassian._multipart_boundary``:
+    # the parser finds it, then Spring refuses the media type.
+    *(
+        (method, _UNNAMED_UPLOAD, caller, f"multipart/form-data,boundary={boundary}", "*/*")
+        + (415, "application/json", _FILE_PART)
+        + (
+            f'Invalid mime type "multipart/form-data,boundary={boundary}": '
+            f"Invalid token character ',' in token \"form-data,boundary={boundary}\"",
+        )
+        for method, caller, boundary in (
+            ("PUT", None, "x"),
+            ("POST", None, "x"),
+            ("PUT", "admin", "x"),
+            ("POST", "admin", "x"),
+            ("PUT", None, "y"),
+        )
+    ),
+    # and a comma inside the quotes around a boundary is part of it
+    *(
+        (method, _UNNAMED_UPLOAD, None, 'multipart/form-data; boundary="x,y"', "*/*", status)
+        + ("application/json", body.replace(b"--x", b"--x,y"))
+        for method in ("PUT", "POST")
+        for status, body in ((403, _FILE_PART), (500, _LF_PART))
+    ),
     *(
         (method, path, caller, ctype, None, 500, "application/json")
         for method, path in _ATTACHMENT_WRITES
@@ -10966,6 +11644,7 @@ def _multipart_it_cannot_read(
     status,
     media_type,
     body=b"x",
+    reason=None,
 ):
     headers = [("Content-Type", ctype)]
     if authorization is not None:
@@ -10977,6 +11656,12 @@ def _multipart_it_cannot_read(
     assert (r.status_code, r.headers.get("content-type")) == (status, media_type), r.text[:200]
     if status == 500:
         assert r.content == (_PARSER_500 if media_type else b"")
+    elif reason is not None:
+        assert r.json() == {
+            "errors": [
+                {"status": 415, "code": "UNSUPPORTED_MEDIA_TYPE", "title": _SPRING_415 + reason}
+            ]
+        }
 
 
 def test_confluence_fails_a_multipart_upload_it_cannot_read(client, admin_h):
@@ -13338,6 +14023,24 @@ _CQL_PARSE_ROWS = [
             ),
             ("created > startOfMonth(-1M)", _CQL_NOT_PARSED),
             ("created > startOfMonth(-1)", _CQL_NOT_PARSED),
+            ("type = startOfDay(1)", "Invalid relative date : 1"),
+            ("type = now(1)", "Invalid relative date : 1"),
+            ("type = endOfMonth(1)", "Invalid relative date : 1"),
+            ("label = startOfMonth(1)", "Invalid relative date : 1"),
+            ("created > now(1)", "Invalid relative date : 1"),
+            ("type = now(1.5)", "Invalid relative date : 1.5"),
+            ("created > startOfDay(1.5)", "Invalid relative date : 1.5"),
+            ("type = now(0)", "Invalid relative date : 0"),
+            ("type = now(.5)", "Invalid relative date : .5"),
+            ("type = now(1.0)", "Invalid relative date : 1.0"),
+            ("type = now(01.5)", "Invalid relative date : 01.5"),
+            ("type = now(1, 2)", _CQL_NOT_PARSED),
+            ("created > now(1) and id=abc", "Invalid relative date : 1"),
+            ("id=abc and created > now(1)", _CQL_CONTENT_ID),
+            (
+                "created > now(1) and type =",
+                "Expecting a value for operator '=' after field 'type'",
+            ),
             ('created > startOfMonth("1w", "2d")', _CQL_NOT_PARSED),
             (
                 'created > startOfMonth("now()")',

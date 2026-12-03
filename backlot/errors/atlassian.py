@@ -351,8 +351,10 @@ def _spring_number_failure(text: str) -> str:
 
 def integer_conversion_failure(path: str, name: str, values: list[str]) -> AtlassianError:
     """The 400 either product answers for a query parameter it cannot read as an ``int``, which
-    Jira also answers for one it cannot read as a boolean and for a path variable it cannot read as
-    a `long` (``backlot.routers.atlassian._role_id``).
+    Jira also answers for one it cannot read as a boolean, for a path variable it cannot read as a
+    `long` (``backlot.routers.atlassian._role_id``) and for a `project/search` `status` or `action`
+    naming none of its values (``backlot.routers.atlassian._jira_project_statuses`` and
+    ``_jira_project_action``).
 
     Measured on Jira Cloud and Confluence Cloud, 2026-09-14, on
     `GET /rest/api/3/issue/{key}/comment` and `GET /wiki/rest/api/space`. The two bodies share no
@@ -682,6 +684,15 @@ def cql_user_operator_not_supported() -> AtlassianError:
         400,
         "api.BadRequestException",
         "Operator is not supported for field 'user'. Supported operators are : =, !=, IN, NOT IN",
+    )
+
+
+def unrecognized_space_status(status: str) -> AtlassianError:
+    """The space listing's refusal of a `status` naming no space status, the value as the route
+    reads it. Which values it refuses, and the measurement, are
+    ``routers.atlassian.confluence_spaces``'s."""
+    return _service_refusal(
+        400, "api.BadRequestException", f"Could not fetch spaces with unrecognized status {status}"
     )
 
 
@@ -1403,9 +1414,16 @@ def refuse_a_confluence_media_type(headers, consumes: tuple[str, ...]) -> Atlass
 def _multipart_boundary(value: str) -> str:
     """The boundary the `Content-Type` ``value`` names: the last parameter named `boundary` in any
     case, its value trimmed of :data:`_JAVA_WHITESPACE` and of one pair of quotes around it, and
-    empty where there is none."""
+    empty where there is none. A comma outside double quotes separates parameters as a `;` does,
+    and one inside them is part of the value. Measured on Confluence Cloud at `POST` and
+    `PUT content/{id}/child/attachment`, where a body delimited by `--x` under
+    `multipart/form-data,boundary=x` was the media-type check's 415 rather than the parser's 500
+    (2026-11-28), and under `multipart/form-data; boundary="x,y"` a body delimited by `--x,y` was
+    the caller's 403 with no credential and the parser's 500 with its lines ended in LF alone
+    (2026-11-30)."""
     boundary = ""
-    for parameter in value.split(";")[1:]:
+    parameters = ";".join(_spring_members(value)).split(";")
+    for parameter in parameters[1:]:
         name, _, given = parameter.partition("=")
         if name.strip(_JAVA_WHITESPACE).lower() == "boundary":
             given = given.strip(_JAVA_WHITESPACE)
@@ -1567,13 +1585,12 @@ def refuse_a_multipart_write_with_no_boundary(
 ) -> AtlassianError | None:
     """Confluence's multipart failure (:func:`_multipart_failure`, ``v2`` choosing the v2 API's
     member) where the `Content-Type` starts `multipart/` in any case and names no boundary, or None.
-    The boundary is read as :func:`_multipart_boundary` reads it, with a `,` between parameters
-    taken as a `;`. ``tests/test_atlassian.py::_MULTIPART_NO_BOUNDARY`` holds the types and the
-    `Accept` values measured on Confluence Cloud on 2026-11-28 at `POST content` and
-    `POST /wiki/api/v2/pages`.
+    The boundary is read as :func:`_multipart_boundary` reads it.
+    ``tests/test_atlassian.py::_MULTIPART_NO_BOUNDARY`` holds the types and the `Accept` values
+    measured on Confluence Cloud on 2026-11-28 at `POST content` and `POST /wiki/api/v2/pages`.
     """
     value = (headers.get("content-type") or "").strip(" \t")
-    if value[:10].lower() != "multipart/" or _multipart_boundary(value.replace(",", ";")):
+    if value[:10].lower() != "multipart/" or _multipart_boundary(value):
         return None
     return _multipart_failure(headers.get("accept"), v2=v2)
 
@@ -2563,6 +2580,16 @@ def jql_stack_overflow() -> AtlassianError:
     )
 
 
+def project_search_empty_status() -> AtlassianError:
+    """Jira's 500 for a `project/search` `status` holding a member that is empty once trimmed
+    (``backlot.routers.atlassian._jira_project_statuses``), measured 2026-12-02: the status and an
+    empty stack trace with no `message`, on `application/json;charset=UTF-8`.
+    """
+    return AtlassianError(
+        500, {"status-code": 500, "stack-trace": ""}, media_type=JIRA_JSON_MEDIA_TYPE
+    )
+
+
 def properties_null_element(index: int) -> AtlassianError:
     """Jira's 500 for a `search/jql` body whose `properties` list holds a ``null``, measured
     2026-10-10: the message names the first null's index (`["a", null]` names index 1), on the
@@ -2621,17 +2648,18 @@ def max_results_out_of_range() -> AtlassianError:
 
 
 def bad_page_token() -> AtlassianError:
-    """Jira's 400 for a ``nextPageToken`` it cannot decode, measured 2026-09-16 on both methods —
-    the query string's token and the body's are refused alike.
+    """Jira's 400 for a ``nextPageToken`` it will not read: one it cannot decode, measured
+    2026-09-16 on both methods (the query string's token and the body's are refused alike), and
+    one minted by another `jql` (see ``routers.atlassian.jira_search``).
 
-    The sentence is Backlot's own, not a transcription: real localises this one to the account's
-    language, as it does the ``orderBy`` refusal (see ``routers.atlassian._jira_order_desc``,
-    measured against the same account). The envelope is reproduced, the wording is not.
+    Real localises the sentence to the account's language (2026-09-16), as it does the
+    ``orderBy`` refusal (see ``routers.atlassian._jira_order_desc``); this is the English one,
+    which Jira Cloud gave for `BOGUS` on both methods on 2026-12-01.
     """
     return AtlassianError(
         400,
         {
-            "errorMessages": ["The provided nextPageToken is invalid or has expired."],
+            "errorMessages": ["The provided next page token is invalid or expired."],
             "errors": {},
         },
     )

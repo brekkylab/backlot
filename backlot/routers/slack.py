@@ -1681,8 +1681,9 @@ async def conversations_history(request: Request):
     # Real adds a top-level `"warnings": ["max_count_limit"]` when `limit` reads as more than 1000,
     # ahead of `response_metadata` (slack.com/api, 2026-12-02, a channel of 330 messages): `1001`,
     # `1.001e3`, `2147483648`, `9223372036854775807` and `9.2e18` carry it, and `999`, `1000`,
-    # `1000.5`, `1e3`, `9223372036854775808`, `1e19`, `1e300` and `1e400` do not. The last four
-    # read as negative or as 0, so the bound is on the value as read.
+    # `1000.5`, `1e3`, `9223372036854775808`, `1e19`, `1e300` and `1e400` do not, nor do `2e19`,
+    # `3e19` and `1e20` on a channel of more than 100. The last seven read as negative or as 0, so
+    # the bound is on the value as read.
     sent = _param(request, "limit")
     if sent is not None and (_slack_number("limit", sent) or 0) > 1000:
         body["warnings"] = ["max_count_limit"]
@@ -3546,9 +3547,11 @@ def _slack_number(key: str, raw: str, *, decimal: bool | None = None) -> int | N
     refuses it. A decimal argument is its integer part (`1.5` is 1, `3.99999` is 3, `-1.5` is -1).
     One too large for a float is zero when it is positive (`1e400`), which `_limit` serves as no
     `limit`, as real served every item, and -2**63 when it is negative, which each method serves
-    as it serves `-2`. An integer part at or past 2**63 wraps around 2**64, so
-    `9223372036854775808` and `1e19` are negative and `1e300` is zero, and one below -2**63 stays
-    negative: the reading that every row of the measurement on `_limit` agrees with.
+    as it serves `-2`. A value at or past 2**63 is read as a double: below 2**64 its integer part
+    wraps around, so `9223372036854775808` and `1e19` are negative, and at or past 2**64 it is
+    zero, as `conversations.history` and `users.list` read them on 2026-12-02: the largest double
+    below 2**64 as negative, and `18446744073709551615`, which a double holds as 2**64, as no
+    `limit`. One below -2**63 stays negative.
 
     Which of the two rules a key takes is a property of the method, not of the name. `limit` is
     decimal on the paged read methods and an integer on `reactions.list`, where `1.5`, `2e0` and
@@ -3563,7 +3566,9 @@ def _slack_number(key: str, raw: str, *, decimal: bool | None = None) -> int | N
         if math.isinf(x):
             return 0 if x > 0 else -(2**63)
         n = int(x)
-        return (n + 2**63) % 2**64 - 2**63 if n >= 2**63 else n
+        if n >= 2**64:
+            return 0
+        return n - 2**64 if n >= 2**63 else n
     if not _SLACK_INTEGER.fullmatch(raw):
         return None
     return _within_64_bits(raw)

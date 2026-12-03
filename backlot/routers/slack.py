@@ -1913,7 +1913,18 @@ async def users_list(request: Request):
     if offset is None:
         return _err("invalid_cursor")
     emails = store.all_user_emails(conn)
-    page = emails[offset : offset + limit]
+    # A first page whose `limit`, as sent, equals the member count serves one member fewer, and a
+    # next cursor whose page holds the last one; a page after a cursor is served as asked. Measured
+    # on slack.com/api, a workspace of 27 members: on 2026-12-02 `limit=26` served 26 members,
+    # `limit=27` served 26 and `limit=28` all 27 with no next page; on 2026-12-03 the page after a
+    # cursor served the 26 left at `limit=26` and at `limit=27` after `limit=1`, and the 25 left at
+    # `limit=25` after `limit=2`; `limit=9` served 9, 9 and 9, the last with no next page, and no
+    # `limit` all 27. A roster of one is served whole: a page of no members here would carry a
+    # cursor back to itself.
+    sent = _param(request, "limit")
+    asked = None if sent is None else _slack_number("limit", sent)
+    page_size = limit - 1 if offset == 0 and asked == limit == len(emails) > 1 else limit
+    page = emails[offset : offset + page_size]
     members = [_user_obj(conn, e, caller) for e in page]
     cursor = next_cursor(offset, len(page), len(emails))
     # Real answers `offset` right after `ok` on a page with a next page, naming the next page's

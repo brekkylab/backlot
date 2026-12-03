@@ -2655,9 +2655,27 @@ def _object_subresource(request: Request, bucket: str, key: str, row, selector: 
 
 
 # One range real reads: `bytes=` exactly as spelt, then `first-last`, `first-` or `-suffix`, in
-# digits with no space and no second range.
+# ASCII digits with no space and no second range.
 _READABLE_RANGE = re.compile(r"bytes=([0-9]*)-([0-9]*)")
 _UNSATISFIABLE = "unsatisfiable"
+
+
+def _range_number(digits: str) -> int | None:
+    """One number of a `Range` as real reads it, a Java long, or None past 2**63 - 1, where real
+    reads no range and serves the whole object at 200. The leading zeros come off first, so a run
+    of them never reaches `int()`, which refuses a string of more than 4300 digits.
+
+    Measured against s3.us-east-1.amazonaws.com on 2026-12-03, on a 3358-byte object, GET and HEAD
+    alike: `bytes=0-9223372036854775807` and `bytes=-9223372036854775807` were the 206 of the whole
+    object and `bytes=9223372036854775807-` a 416, where `bytes=0-9223372036854775808`,
+    `bytes=9223372036854775808-`, `bytes=-9223372036854775808` and a number of 30 or 4301 nines in
+    each place were a 200; `bytes=0-` then 4301 zeros and a `3` was the 206 of `bytes=0-3`.
+    """
+    digits = digits.lstrip("0") or "0"
+    if len(digits) > 19:
+        return None
+    value = int(digits)
+    return value if value < 2**63 else None
 
 
 def _parse_range(header: str, total: int):
@@ -2679,14 +2697,18 @@ def _parse_range(header: str, total: int):
     if lo == "":
         if hi == "":
             return None
-        n = int(hi)
+        n = _range_number(hi)
+        if n is None:
+            return None
         if n == 0:
             return _UNSATISFIABLE
         if total == 0:
             return None
         return max(0, total - n), total - 1
-    start = int(lo)
-    end = int(hi) if hi else None
+    start = _range_number(lo)
+    end = _range_number(hi) if hi else None
+    if start is None or (hi and end is None):
+        return None
     if end is not None and start > end:
         return None
     if start >= total:

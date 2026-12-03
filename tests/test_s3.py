@@ -1185,7 +1185,12 @@ def test_s3_key_containing_a_question_mark_verifies(live_server):
 
 # A range real reads that starts past the object's last byte, or a suffix of no bytes, is its 416
 # (``backlot.routers.s3._parse_range``).
-_UNSATISFIABLE_RANGES = ["bytes=99999-100000", "bytes=42-", "bytes=-0"]
+_UNSATISFIABLE_RANGES = [
+    "bytes=99999-100000",
+    "bytes=42-",
+    "bytes=-0",
+    "bytes=9223372036854775807-",
+]
 
 
 def test_s3_unsatisfiable_range_is_416(live_server):
@@ -3087,6 +3092,14 @@ _OBJECT_ANSWER_ROWS = [
     ("", {"Range": "bytes= 0-3"}, 200, None, False),
     ("", {"Range": "bytes=0-3,5-7"}, 200, None, False),
     ("", {"Range": "bytes=0-5,2-7"}, 200, None, False),
+    # Each number read as a Java long (``backlot.routers.s3._range_number``).
+    ("", {"Range": "bytes=0-9223372036854775807"}, 206, _FULL_RANGE, False),
+    ("", {"Range": "bytes=-9223372036854775807"}, 206, _FULL_RANGE, False),
+    ("", {"Range": "bytes=0-" + "0" * 4301 + "9"}, 206, _FIRST_TEN, False),
+    ("", {"Range": "bytes=0-9223372036854775808"}, 200, None, False),
+    ("", {"Range": "bytes=9223372036854775808-"}, 200, None, False),
+    ("", {"Range": "bytes=-9223372036854775808"}, 200, None, False),
+    ("", {"Range": "bytes=0-" + "9" * 4301}, 200, None, False),
     ("", {"x-amz-checksum-mode": "ENABLED"}, 200, None, True),
     ("", {"x-amz-checksum-mode": "enabled"}, 200, None, True),
     ("versionId=null", {"x-amz-checksum-mode": "ENABLED"}, 200, None, True),

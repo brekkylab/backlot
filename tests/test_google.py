@@ -26512,8 +26512,8 @@ def test_a_file_shared_with_no_one_but_its_owner_is_not_shared(wc, wh):
 
 #: Messages carrying the labels `is:` and `category:` test, one of them holding words some of the
 #: rows spell so that a value searched as text is told from a label test, and the rows read as Gmail
-#: answered them (the comments at `_gmail_label_test`, `_GMAIL_DROPPED_WHEN_EMPTY` and
-#: `_GMAIL_SPACED`).
+#: answered them (the comments at `_gmail_label_test`, `_GMAIL_DROPPED_WHEN_EMPTY`, `_GMAIL_SPACED`,
+#: `_GMAIL_EMPTY_BEFORE` and `_parse_gmail_q`).
 _GMAIL_LABEL_TEST_RECORDS = [
     {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD", "IMPORTANT"]},
     {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT", "CATEGORY_PERSONAL"]},
@@ -26565,10 +26565,6 @@ _GMAIL_LABEL_TEST_ROWS = [
     ("is:", ["plan", "reply", "lunch"]),
     ("-is:", ["plan", "reply", "lunch"]),
     ("category:", ["plan", "reply", "lunch"]),
-    # As measured at `_GMAIL_SPACED`, `_GMAIL_EMPTY_BEFORE` and the punctuation drop in
-    # `_parse_gmail_q`: an empty `is:` or `category:` is dropped before the operator after it,
-    # a `-` in front of the word after a space negates the test, and a word of punctuation
-    # between the operator and the word is dropped.
     ("is: label:inbox", ["plan", "lunch"]),
     ("is:\tlabel:inbox", ["plan", "lunch"]),
     ("category: label:inbox", ["plan", "lunch"]),
@@ -26580,6 +26576,7 @@ _GMAIL_LABEL_TEST_ROWS = [
     ("is: -read", ["plan"]),
     ("category: -promotions", ["plan", "reply"]),
     ("is: . unread", ["plan"]),
+    ("category: . promotions", ["lunch"]),
     ("is:\tunread", ["plan"]),
     ('is:"" unread', ["plan"]),
     ("is: from:me", []),

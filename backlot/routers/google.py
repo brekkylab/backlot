@@ -840,12 +840,12 @@ async def gmail_label_get(user_id: str, label_id: str, request: Request):
 # `<word>` alone answers. On 2026-12-02, `is:` and `category:` after a space did too:
 # `is: unread` answered the ids of `label:unread`, `category: promotions` those of
 # `category:promotions`, and `is: unread probe` those of `label:unread probe`, measured against
-# gmail.googleapis.com on a mailbox holding 908 messages in 697 threads. On 2026-12-03, a tab
-# or a pair of quotes after `is:` or `category:` read as after `label:`: `is:<tab>unread`,
+# gmail.googleapis.com on a mailbox holding 908 messages in 697 threads. On 2026-12-03, a tab, two
+# spaces or a pair of quotes after `is:` or `category:` read as after `label:`: `is:<tab>unread`,
 # `is:"" unread`, `is:" " unread` and `is:  unread` answered the ids of `label:unread`, and
-# `category:<tab>promotions` and `category:"" promotions` those of `category:promotions`,
-# measured against gmail.googleapis.com on a mailbox holding 918 messages;
-# `is:<no-break space>unread` and `category:<no-break space>promotions` answered nothing.
+# `category:<tab>promotions` and `category:"" promotions` those of `category:promotions`, measured
+# against gmail.googleapis.com on a mailbox holding 918 messages; `is:<no-break space>unread` and
+# `category:<no-break space>promotions` answered nothing.
 _GMAIL_SPACED = (
     r"(?<=\bfrom:)|(?<=\bto:)|(?<=\bcc:)|(?<=\bbcc:)|(?<=\bsubject:)|(?<=\blabel:)|(?<=\bin:)"
     r"|(?<=\bis:)|(?<=\bcategory:)"

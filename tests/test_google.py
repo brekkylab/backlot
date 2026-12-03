@@ -26591,13 +26591,17 @@ _GMAIL_SIZE_ROWS = [
     ("-larger:1Mfriday", ["lunch"]),
     ("-larger:1Mrollout", []),
     ("larger:1.5M", []),
+    ("-larger:1.5M", ["plan", "lunch"]),
     ("larger:1,000", []),
+    ("-larger:1,000", []),
+    ("larger:-1Mrollout", ["plan"]),
+    ('larger:1Mrollout"', ["plan"]),
 ]
 
 
 def test_gmail_size_search_compares_the_size_estimate(tmp_path):
-    """Each row is how the comment on `_GMAIL_SIZE`, and the one in `_parse_gmail_q` on a quoted
-    value, read its query, over both listings."""
+    """Each row is how the comment on `_GMAIL_SIZE`, and the ones in `_parse_gmail_q` on a quoted
+    value and on text after the size, read its query, over both listings."""
     records = [
         {
             "source_type": "gmail",

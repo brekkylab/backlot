@@ -666,10 +666,10 @@ async def jira_project_search(request: Request):
         # every one classic, with this `expand` and an empty `properties` and with no `entityId` or
         # `uuid`, and the 53 with a category adding `projectCategory` after `avatarUrls`. A next-gen
         # project on another site carried `entityId` and `uuid` after `properties` the same day.
+        # Each of the 100 had a `self` ending in its `id`.
         values.append(
             {
                 "expand": "description,lead,issueTypes,url,projectKeys,permissions,insight",
-                # Jira Cloud project/search (2026-12-02) uses the project id in self.
                 "self": f"{_site(request)}/rest/api/3/project/{project_id}",
                 "id": project_id,
                 "key": key,

@@ -9519,9 +9519,10 @@ _JSON_404_CORE = (
     1,
     None,
 )
-#: A repository's automations, listed or one by id, to a token with no Copilot license: the agents
-#: backend's own `not found`, 75 bytes with the newline, where the router's 404 names itself
-#: `Not Found` and states its `status` (api.github.com, 2026-12-02).
+#: A repository's automations, listed or one by id or name, and an automation's revisions, to a
+#: token with no Copilot license: the agents backend's own `not found`, where the router's 404 names
+#: itself `Not Found` and states its `status`
+#: (``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS``).
 _AUTOMATION_NOT_FOUND_404 = (
     404,
     "application/json",
@@ -9540,13 +9541,13 @@ _405_DELETE_PUT = (405, None, b"", "core", 1, ("DELETE", "PUT"))
 _COPILOT_403 = (403, "application/json", _COPILOT, "core", 1, None)
 _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations", _AUTOMATION_NOT_FOUND_404),
-    ("GET", "/agents/repos/psf/requests/automations/available-tools", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/available-triggers", _JSON_404_CORE),
+    ("GET", "/agents/repos/psf/requests/automations/available-tools", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/available-triggers", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/2", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/abc", _AUTOMATION_NOT_FOUND_404),
-    ("GET", "/agents/repos/psf/requests/automations/1/revisions", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _JSON_404_CORE),
+    ("GET", "/agents/repos/psf/requests/automations/1/revisions", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/tasks", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/pulls/1/agent-merge", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/tasks", _JSON_404_CORE),
@@ -9596,6 +9597,7 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("POST", "/agents/repos/psf/requests/automations", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automations/1", _COPILOT_403),
     ("DELETE", "/agents/repos/psf/requests/automations/1", _COPILOT_403),
+    ("POST", "/agents/repos/psf/requests/automations/1/tasks", _COPILOT_403),
     ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
     ("DELETE", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
@@ -9608,16 +9610,22 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
 
 
 #: (method, path, the body) of the agents backend's own JSON answers to a token that resolves, each
-#: measured on api.github.com on 2026-12-02 with `content-type: application/json` and none of the
-#: charset the rest of the API carries: the 403 `copilot_plan_required` on a write under either
-#: family, an operation of the baseline or a path no operation names, and the 404 `not found` on a
-#: repository's automations.
+#: measured with `content-type: application/json` and none of the charset the rest of the API
+#: carries (``backlot.routers.github.answered_by_the_agents_backend``): the 403
+#: `copilot_plan_required` on a write under either family, an operation of the baseline or a path no
+#: operation names, and the 404 `not found` on a repository's automations.
 _AGENT_BACKEND_JSON = [
     ("POST", "/agents/repos/psf/requests/automations", _COPILOT),
     ("PATCH", "/agents/repos/psf/requests/automations/1", _COPILOT),
     ("DELETE", "/agents/repos/psf/requests/automations/1", _COPILOT),
+    ("POST", "/agents/repos/psf/requests/automations/1/tasks", _COPILOT),
+    ("POST", "/agents/tasks", _COPILOT),
+    ("PATCH", "/agents/tasks/1", _COPILOT),
+    ("DELETE", "/agents/tasks/1", _COPILOT),
     ("GET", "/agents/repos/psf/requests/automations", _AUTOMATION_NOT_FOUND_404[2]),
     ("GET", "/agents/repos/psf/requests/automations/1", _AUTOMATION_NOT_FOUND_404[2]),
+    ("GET", "/agents/repos/psf/requests/automations/available-tools", _AUTOMATION_NOT_FOUND_404[2]),
+    ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404[2]),
     ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT),
     ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
     ("DELETE", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
@@ -9635,10 +9643,10 @@ def test_github_the_agents_backend_json_carries_no_charset(
     gh_client, gh_admin_h, method, path, body
 ):
     """The agents backend's own JSON answers carry `application/json` with no charset, compared as
-    the whole string, as api.github.com sent them on 2026-12-02; the 401 the gateway gives the same
-    path with no credential carries the charset like every other 401
-    (:func:`backlot.errors.github.json_media_type`). The rows of `_AGENT_REPOS_AND_TASKS_ROWS` above
-    read the type before the `;`, so this one reads the whole header."""
+    the whole string, where the 401 the gateway gives the same path with no credential carries it
+    (:func:`backlot.routers.github.answered_by_the_agents_backend`). The rows of
+    `_AGENT_REPOS_AND_TASKS_ROWS` above read the type before the `;`, so this one reads the whole
+    header."""
     c, _ = gh_client
     url = f"/github{path}"
     for headers in (gh_admin_h, {**gh_admin_h, "X-GitHub-Api-Version": "1999-01-01"}):
@@ -9654,36 +9662,6 @@ def test_github_the_agents_backend_json_carries_no_charset(
     anonymous = c.request(method, url)
     assert anonymous.status_code == 401, path
     assert anonymous.headers["content-type"] == "application/json; charset=utf-8", path
-
-
-def test_github_an_agents_json_404_backlot_does_not_measure_keeps_the_charset(
-    gh_client, gh_admin_h, gh_org
-):
-    """The router's JSON 404 on the operations of a family that the baseline lists as missing and
-    the 2026-12-02 measurement did not send keeps the charset: the agents backend's bare
-    `application/json` is its own two answers' and not the family's
-    (:func:`backlot.routers.github.the_agents_backend_answers_json`). `available-tools` and
-    `available-triggers` match `GET …/automations/{}` one segment at a time, and are named here
-    because they are the two a reader would expect to follow `…/automations/1`."""
-    c, _ = gh_client
-    for method, path in [
-        ("GET", "/automations/available-tools"),
-        ("GET", "/automations/available-triggers"),
-        ("GET", "/automations/1/revisions"),
-        ("GET", "/automations/1/tasks"),
-        ("POST", "/automations/1/tasks"),
-        ("POST", "/tasks"),
-        ("PUT", "/pulls/1/agent-merge"),
-    ]:
-        r = c.request(
-            method,
-            f"/github/agents/repos/{gh_org}/codebase{path}",
-            headers=gh_admin_h,
-            content=b"{}" if method in ("POST", "PUT", "PATCH") else None,
-        )
-        assert r.status_code == 404, (method, path)
-        assert r.headers["content-type"] == "application/json; charset=utf-8", (method, path)
-        assert r.json()["message"] == "Not Found", (method, path)
 
 
 @pytest.mark.parametrize("headers", _COUNTED_TOKEN_SHAPED)
@@ -9822,6 +9800,7 @@ def test_github_code_search_answers_an_unparseable_caller_from_its_zero_window(
         ("Basic eDp5", "/github/repos/psf/gateway", "BASIC_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Basic eDp5", "/github/user/repos", "BASIC_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Basic eDp5", "/github/search/issues?q=x", "BASIC_RATE_LIMIT_EXCEEDED_DOCS"),
+        ("Basic eDp5", "/github/agents/repos/1/1/tasks/1", "BASIC_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Digest x", "/github/repos/psf/gateway", "TOKEN_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Digest x", "/github/search/issues?q=x", "TOKEN_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Foo bar", "/github/repos/psf/gateway", "TOKEN_RATE_LIMIT_EXCEEDED_DOCS"),
@@ -9838,7 +9817,8 @@ def test_github_an_unparseable_callers_spent_window_403_carries_the_tokens_sente
 ):
     """Once the window such values share is spent, its 403 is the anonymous caller's sentence and
     then the token's, with a `status` and the `documentation_url` of the value's kind, on `core`
-    and on `search` alike."""
+    and on `search` alike, and `application/json; charset=utf-8` on an agent family's path as on
+    the rest."""
     from backlot.routers import github as gh
 
     with corpus_client(tmp_path, []) as (c, _):
@@ -9857,6 +9837,7 @@ def test_github_an_unparseable_callers_spent_window_403_carries_the_tokens_sente
         r = c.get(path, headers={"Authorization": value})
         assert r.status_code == 403
         _assert_unparseable_refusal(r, anonymous, getattr(gh, docs))
+        assert r.headers["content-type"] == "application/json; charset=utf-8"
 
 
 def test_github_repository_id_leading_integer(gh_client, gh_admin_h):

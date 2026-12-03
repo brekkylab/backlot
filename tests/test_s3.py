@@ -2635,6 +2635,12 @@ _OBJECT_ORDER_ROWS = [
      "AWS authentication requires a valid Date or x-amz-date header"),
     ("sigv2-malformed", "part", {}, 400, "InvalidArgument",
      "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
+    ("v4-garbage-no-date", "part", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("v4-garbage", "part", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4-garbage-hash", "part", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
     ("sigv2-malformed", "", {}, 400, "InvalidArgument",
      "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
     ("present", "part&part=x", {}, 400, "InvalidArgument",
@@ -2779,8 +2785,10 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
     bad secret (`sigv2-tampered`), with an access key no token holds (`sigv2-unknown-key`), dated
     two hours back (`sigv2-skewed`) or with no date (`sigv2-no-date`), in the query over the string
     real signs (`sigv2-query`) or past its `Expires` (`sigv2-expired`), or with a header refused for
-    its shape (`bearer`, `no-space`, `sigv2-malformed` or `sigv2-malformed-no-date`), or dated
-    with a second space before an unknown key (`sigv2-two-spaces`)."""
+    its shape (`bearer`, `no-space`, `sigv2-malformed` or `sigv2-malformed-no-date`), or a V4 header
+    with no readable components (`v4-garbage`, with and without `x-amz-content-sha256` as
+    `v4-garbage-hash`, and `v4-garbage-no-date`), or dated with a second space before an unknown
+    key (`sigv2-two-spaces`)."""
     import time
     from email.utils import formatdate
     from urllib.parse import quote
@@ -2793,6 +2801,16 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
         "sigv2-no-date": {"Authorization": f"AWS {_UNKNOWN}:bad"},
         "sigv2-malformed-no-date": {"Authorization": "AWS garbage"},
         "sigv2-malformed": {"Authorization": "AWS garbage", "Date": formatdate(usegmt=True)},
+        "v4-garbage-no-date": {"Authorization": "AWS4-HMAC-SHA256 garbage"},
+        "v4-garbage": {
+            "Authorization": "AWS4-HMAC-SHA256 garbage",
+            "Date": formatdate(usegmt=True),
+        },
+        "v4-garbage-hash": {
+            "Authorization": "AWS4-HMAC-SHA256 garbage",
+            "Date": formatdate(usegmt=True),
+            "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
+        },
         "sigv2-two-spaces": {
             "Authorization": f"AWS  {_UNKNOWN}:bad",
             "Date": formatdate(usegmt=True),

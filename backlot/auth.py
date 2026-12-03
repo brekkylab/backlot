@@ -603,6 +603,9 @@ class SigV4Refusal:
 
 
 _HEADER_MALFORMED = "The authorization header is malformed; "
+_THREE_COMPONENTS = (
+    "the authorization header requires three components: Credential, SignedHeaders, and Signature."
+)
 _QUERY_CREDENTIAL = "Error parsing the X-Amz-Credential parameter; "
 _CREDENTIAL_FORMAT = (
     'the Credential is mal-formed; expecting "<YOUR-AKID>/YYYYMMDD/REGION/SERVICE/aws4_request".'
@@ -860,7 +863,9 @@ def resolve_sigv4(
     either (``_resolve_v2_header``, ``_resolve_v2_query``).
 
     ``date_first`` reads a header's date and the skew (``_header_date_refusal``) ahead of its space
-    and its scheme, and lets V2's body follow a second space.
+    and its scheme, and lets V2's body follow a second space. GetPart reads the date first and, in
+    ``_resolve_v4_header``, the header's three components ahead of its payload hash; every other
+    operation reads the payload hash first (measured 2026-09-29) and the components after the date.
 
     Returns ``(caller, None)`` on a valid signature, ``(ANONYMOUS, None)`` for a request carrying
     no credential at all, and ``(None, refusal)`` otherwise. Real S3 reads an unsigned request as
@@ -905,7 +910,9 @@ def resolve_sigv4(
             return _resolve_v2_header(request, hdrs, rest, argument, now, one_space=not date_first)
         if scheme.upper() not in (sigv4.ALGORITHM, sigv4a.ALGORITHM):
             return None, SigV4Refusal("InvalidArgument", "Unsupported Authorization Type", argument)
-        return _resolve_v4_header(request, hdrs, scheme, authz, now)
+        return _resolve_v4_header(
+            request, hdrs, scheme, authz, now, parts_before_payload=date_first
+        )
     if presigned:
         if v2_query:
             # Named without an `ArgumentValue`, there being no header to name (same date).
@@ -919,7 +926,13 @@ def resolve_sigv4(
 
 
 def _resolve_v4_header(
-    request: Request, hdrs: dict[str, str], algorithm: str, authz: str, now: datetime
+    request: Request,
+    hdrs: dict[str, str],
+    algorithm: str,
+    authz: str,
+    now: datetime,
+    *,
+    parts_before_payload: bool = False,
 ) -> tuple[Caller | None, SigV4Refusal | None]:
     """`Authorization: AWS4-HMAC-SHA256 …` or `AWS4-ECDSA-P256-SHA256 …`, refused as real refuses it
     (measured 2026-09-29).
@@ -933,8 +946,20 @@ def _resolve_v4_header(
     SigV4a, a missing `x-amz-region-set` and then one that does not name this server's region
     (``sigv4a.region_set_matches``); the access key; the signature. The date is signed as sent, and
     a date past the year 9999 is real's 500. The date and everything before it come ahead of every
-    fault in the header's body."""
+    fault in the header's body.
+
+    GetPart is the exception, and ``parts_before_payload`` selects it: real read the date first
+    there, then the header's three components, then the payload hash, so `AWS4-HMAC-SHA256
+    garbage` with a current date is `AuthorizationHeaderMalformed` whether or not
+    `x-amz-content-sha256` is sent, and with no date the date's 403 (measured 2026-12-02,
+    us-east-1, on a public object)."""
     asymmetric = algorithm.upper() == sigv4a.ALGORITHM
+    if parts_before_payload:
+        parsed = sigv4.parse_authorization(authz)
+        if not parsed:
+            return None, SigV4Refusal(
+                "AuthorizationHeaderMalformed", _HEADER_MALFORMED + _THREE_COMPONENTS
+            )
     payload_hash = hdrs.get("x-amz-content-sha256")
     if payload_hash is None:
         message = _MISSING_HEADER + "x-amz-content-sha256"
@@ -951,13 +976,12 @@ def _resolve_v4_header(
         return None, SigV4Refusal("AccessDenied", _NO_DATE)
     if sigv4.is_skewed(request_time, now):
         return None, _skewed(date_line, now)
-    parsed = sigv4.parse_authorization(authz)
-    if not parsed:
-        message = (
-            "the authorization header requires three components: Credential, SignedHeaders, "
-            "and Signature."
-        )
-        return None, SigV4Refusal("AuthorizationHeaderMalformed", _HEADER_MALFORMED + message)
+    if not parts_before_payload:
+        parsed = sigv4.parse_authorization(authz)
+        if not parsed:
+            return None, SigV4Refusal(
+                "AuthorizationHeaderMalformed", _HEADER_MALFORMED + _THREE_COMPONENTS
+            )
     credential = parsed["credential"]
     fault = _credential_fault(credential, asymmetric)
     if fault:

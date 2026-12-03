@@ -3965,6 +3965,183 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
             }, name
 
 
+def _page_tree():
+    """A page with two children, one of them private to its author and one with a child of its
+    own, and a page with none."""
+
+    def page(doc_id, title, parent=None, author="ava@acme.com", visibility="public"):
+        record = {
+            "source_type": "confluence",
+            "doc_id": doc_id,
+            "space": "eng",
+            "title": title,
+            "content": "body",
+            "author_email": author,
+            "visibility": visibility,
+            "created": "2026-10-01T09:00:00Z",
+        }
+        return record if parent is None else {**record, "parent": parent}
+
+    return [
+        page("p", "parent"),
+        page("c1", "child one", parent="p"),
+        page("c2", "child two", parent="p", author="bob@acme.com", visibility="private"),
+        page("g", "grandchild", parent="c1"),
+        page("lone", "no children"),
+    ]
+
+
+def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_path):
+    """`children.page` adds a `page` listing to `children` and `descendants.page` serves a
+    `descendants` member with one, each a page of `limit` 25 whatever `limit` the read sent, its
+    `size` the pages it holds, 0 under a page with no children, each result the row `child/page`
+    serves, and the member leaves `_expandable`. `children` and `descendants` alone are what they
+    were: `children` without a `page`, and `descendants` not served."""
+    settings = tiny_corpus(tmp_path, _page_tree())
+    pid, lone = served_id("confluence", "p"), served_id("confluence", "lone")
+    c1, g = served_id("confluence", "c1"), served_id("confluence", "g")
+    # Each row: (page, query, the members served after `title`, `children`'s and `descendants`'
+    # members, each `page`'s `limit` and `size`, the two names still under `_expandable`).
+    rows = (
+        (pid, {"expand": "children"}, ["children"], {"children": ["_expandable", "_links"]}, {}),
+        (pid, {"expand": "descendants"}, [], {}, {}),
+        (
+            pid,
+            {"expand": "children.page"},
+            ["children"],
+            {"children": ["page", "_expandable", "_links"]},
+            {"children": (25, 2)},
+        ),
+        (
+            pid,
+            {"expand": "children.page", "limit": "1"},
+            ["children"],
+            {"children": ["page", "_expandable", "_links"]},
+            {"children": (25, 2)},
+        ),
+        (
+            pid,
+            {"expand": "descendants.page"},
+            ["descendants"],
+            {"descendants": ["page", "_expandable", "_links"]},
+            {"descendants": (25, 3)},
+        ),
+        (
+            pid,
+            {"expand": "descendants.page,children.page"},
+            ["children", "descendants"],
+            {
+                "children": ["page", "_expandable", "_links"],
+                "descendants": ["page", "_expandable", "_links"],
+            },
+            {"children": (25, 2), "descendants": (25, 3)},
+        ),
+        (
+            lone,
+            {"expand": "children.page,descendants.page"},
+            ["children", "descendants"],
+            {
+                "children": ["page", "_expandable", "_links"],
+                "descendants": ["page", "_expandable", "_links"],
+            },
+            {"children": (25, 0), "descendants": (25, 0)},
+        ),
+    )
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        got = []
+        for cid, query, _served, _members, _pages in rows:
+            j = c.get(f"{api}/content/{cid}", headers=h, params=query).json()
+            named = ("children", "descendants")
+            got.append(
+                (
+                    list(j)[list(j).index("title") + 1 : list(j).index("_expandable")],
+                    {k: list(j[k]) for k in named if k in j},
+                    {
+                        k: (j[k]["page"]["limit"], j[k]["page"]["size"])
+                        for k in named
+                        if "page" in j.get(k, {})
+                    },
+                    sorted(k for k in named if k in j["_expandable"]),
+                )
+            )
+        assert got == [
+            (
+                served,
+                members,
+                pages,
+                sorted(k for k in ("children", "descendants") if k not in served),
+            )
+            for _cid, _query, served, members, pages in rows
+        ]
+
+        both = c.get(
+            f"{api}/content/{pid}", headers=h, params={"expand": "children.page,descendants.page"}
+        ).json()
+        listed = c.get(f"{api}/content/{pid}/child/page", headers=h).json()["results"]
+        below = c.get(f"{api}/content/{c1}/child/page", headers=h).json()["results"]
+        # The children are the rows `child/page` lists, and the descendants those, then the level
+        # below them.
+        assert both["children"]["page"]["results"] == listed
+        assert both["descendants"]["page"]["results"] == listed + below
+        assert [r["id"] for r in below] == [str(g)]
+        assert [list(both[k]["page"]) for k in ("children", "descendants")] == [
+            ["results", "start", "limit", "size", "_links"]
+        ] * 2
+        assert both["children"]["page"]["start"] == both["descendants"]["page"]["start"] == 0
+        assert both["children"]["page"]["_links"] == {
+            "self": f"http://testserver/wiki/rest/api/content/{pid}/child/page"
+        }
+        assert both["descendants"]["page"]["_links"] == {
+            "self": f"http://testserver/wiki/rest/api/content/{pid}/descendant/page"
+        }
+        assert both["descendants"]["_links"] == {
+            "self": f"http://testserver/wiki/rest/api/content/{pid}/descendant"
+        }
+        # A served `page` leaves the member's `_expandable`; the other seven child types stay.
+        seven = ["database", "folder", "attachment", "slide", "comment", "embed", "whiteboard"]
+        assert list(both["children"]["_expandable"].items()) == [
+            (kind, f"/rest/api/content/{pid}/child/{kind}") for kind in seven
+        ]
+        assert list(both["descendants"]["_expandable"].items()) == [
+            (kind, f"/rest/api/content/{pid}/descendant/{kind}") for kind in seven
+        ]
+
+
+@pytest.mark.parametrize(
+    "who, children, descendants",
+    [
+        ("admin", ["child one", "child two"], ["child one", "child two", "grandchild"]),
+        ("bob@acme.com", ["child one", "child two"], ["child one", "child two", "grandchild"]),
+        ("ava@acme.com", ["child one"], ["child one", "grandchild"]),
+    ],
+)
+def test_confluence_children_page_and_descendants_page_list_only_visible_pages(
+    tmp_path, who, children, descendants
+):
+    """The pages `children.page` and `descendants.page` list are the ones the caller may read: a
+    private child is listed for the admin token and its author, and not for another user."""
+    settings = tiny_corpus(tmp_path, _page_tree())
+    written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+    tokens = {u["email"]: u["token"] for u in written["users"]}
+    tokens["admin"] = written["admin_token"]
+    with client_for(settings, reload=True) as c:
+        j = c.get(
+            f"/atlassian/wiki/rest/api/content/{served_id('confluence', 'p')}",
+            headers={"Authorization": f"Bearer {tokens[who]}"},
+            params={"expand": "children.page,descendants.page"},
+        ).json()
+    titles = {
+        k: sorted(r["title"] for r in j[k]["page"]["results"]) for k in ("children", "descendants")
+    }
+    assert titles == {"children": children, "descendants": descendants}
+    assert [j[k]["page"]["size"] for k in ("children", "descendants")] == [
+        len(children),
+        len(descendants),
+    ]
+
+
 def test_confluence_body_representation_members_named_by_expand(tmp_path):
     """A term naming one of a body representation's three members serves that member in place
     of its `_expandable` name, on each of the four representations this server renders:

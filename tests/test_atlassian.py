@@ -536,20 +536,25 @@ def test_jira_project_search_refuses_an_order_by_naming_no_field(
 
 
 def test_jira_issue_and_search_expand_names_schema(tmp_path):
-    """GET issue and GET/POST search/jql support `expand=names` and `expand=schema`
-    (case-sensitive, see `_jira_expand_tokens`) and include `expand` on each issue."""
+    """GET issue and GET/POST search/jql serve `expand=names` and `expand=schema` as
+    `_jira_expand_tokens` reads them, and include `expand` on each issue."""
+    issue_record = {
+        "source_type": "jira",
+        "project": "scrum",
+        "content": "Body",
+        "author_email": "a@x.com",
+        "visibility": "public",
+    }
     settings = tiny_corpus(
         tmp_path,
         [
+            {**issue_record, "doc_id": "issue-scrum-1", "title": "First issue"},
             {
-                "source_type": "jira",
-                "doc_id": "issue-scrum-1",
-                "project": "scrum",
-                "title": "First issue",
-                "content": "Body",
-                "author_email": "a@x.com",
-                "visibility": "public",
-            }
+                **issue_record,
+                "doc_id": "issue-scrum-2",
+                "title": "Child issue",
+                "parent": "issue-scrum-1",
+            },
         ],
     )
     with client_for(settings, reload=True) as client:
@@ -577,6 +582,22 @@ def test_jira_issue_and_search_expand_names_schema(tmp_path):
         assert expanded["expand"] == expected_expand
         assert expanded["names"]["issuetype"] == "Issue Type"
         assert expanded["schema"]["issuetype"] == {"type": "issuetype", "system": "issuetype"}
+        assert list(expanded)[-3:] == ["names", "schema", "fields"]
+
+        for padded, names in ((" names", {}), ("\tnames", {}), ("names ", expanded["names"])):
+            resp = client.get(
+                f"/atlassian/rest/api/3/issue/{key}",
+                params={"expand": padded},
+                headers=admin_h,
+            ).json()
+            assert resp["names"] == names
+        spaced = client.get(
+            f"/atlassian/rest/api/3/issue/{key}",
+            params={"expand": "names, schema"},
+            headers=admin_h,
+        ).json()
+        assert spaced["names"] == expanded["names"]
+        assert spaced["schema"] == {}
 
         for ignored in ("NAMES", "bogus"):
             resp = client.get(
@@ -595,6 +616,21 @@ def test_jira_issue_and_search_expand_names_schema(tmp_path):
         assert page_names["names"]["summary"] == "Summary"
         assert "schema" not in page_names
         assert page_names["issues"][0]["expand"] == expected_expand
+
+        page_padded = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": "project = SCRUM", "maxResults": 1, "expand": " names"},
+            headers=admin_h,
+        ).json()
+        assert page_padded["names"] == page_names["names"]
+
+        empty = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": 'project = SCRUM AND summary ~ "zzqq"', "expand": "names,schema"},
+            headers=admin_h,
+        )
+        assert empty.status_code == 200
+        assert list(empty.json()) == ["issues", "isLast"]
 
         page_schema = client.get(
             "/atlassian/rest/api/3/search/jql",
@@ -618,6 +654,24 @@ def test_jira_issue_and_search_expand_names_schema(tmp_path):
             headers=admin_h,
         ).json()
         assert post_names["names"]["summary"] == "Summary"
+
+        child = next(
+            i["key"]
+            for i in client.get(
+                "/atlassian/rest/api/3/search/jql",
+                params={"jql": "project = SCRUM"},
+                headers=admin_h,
+            ).json()["issues"]
+            if i["fields"]["summary"] == "Child issue"
+        )
+        subtask = client.get(
+            f"/atlassian/rest/api/3/issue/{child}",
+            params={"expand": "names,schema"},
+            headers=admin_h,
+        )
+        assert subtask.status_code == 200
+        assert subtask.json()["names"]["parent"] == "Parent"
+        assert "parent" not in subtask.json()["schema"]
 
 
 def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):

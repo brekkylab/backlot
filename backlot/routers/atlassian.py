@@ -1351,17 +1351,15 @@ async def jira_search(request: Request):
         )
     issues = [_jira_issue(conn, request, r, fields_only=True) for r in rows]
     token = next_page_token(offset, len(rows), total, bind=jql)
-    page = {
-        "issues": issues,
-        "isLast": token is None,
-        **({"nextPageToken": token} if token else {}),
-    }
+    page = {"issues": issues, "isLast": token is None}
     expand_tokens = _jira_expand_tokens(search_expand)
-    field_keys = issues[0]["fields"] if issues else _JIRA_FIELD_BY_ID
-    if "names" in expand_tokens:
-        page["names"] = _jira_expand_names(field_keys)
-    if "schema" in expand_tokens:
-        page["schema"] = _jira_expand_schema(field_keys)
+    if issues:  # Jira Cloud serves neither map on a page with no issues (2026-12-03).
+        if "names" in expand_tokens:
+            page["names"] = _jira_expand_names(issues[0]["fields"])
+        if "schema" in expand_tokens:
+            page["schema"] = _jira_expand_schema(issues[0]["fields"])
+    if token:
+        page["nextPageToken"] = token
     return page
 
 
@@ -2976,6 +2974,8 @@ def _jira_comment(c, site: str = "") -> dict:
     }
 
 
+# The `expand` member Jira Cloud serves on an issue, from GET issue and search/jql alike
+# (2026-11-28 and 2026-12-03).
 _JIRA_ISSUE_EXPAND = (
     "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations"
 )
@@ -2983,13 +2983,14 @@ _JIRA_FIELD_BY_ID = {f["id"]: f for f in _JIRA_FIELDS}
 
 
 def _jira_expand_tokens(expand: str | None) -> set[str]:
-    """Parse Jira `expand` tokens case-sensitively (`names`, `schema`).
+    """The comma-separated parts of a Jira `expand` value, without the spaces and tabs around each.
 
-    Measured against Jira Cloud on 2026-11-28: `expand=names` and `expand=schema` add
-    the matching maps on `GET /rest/api/3/issue/{key}` and on `GET`/`POST /rest/api/3/search/jql`
-    pages, while `NAMES` and `bogus` add neither; issues carry the `expand` member string.
+    Jira Cloud reads them case-sensitively on `GET /rest/api/{2,3}/issue/{key}` and on
+    `GET`/`POST /rest/api/3/search/jql` (2026-11-28 and 2026-12-03): `names` and `schema` add the
+    matching map, and `NAMES` and `bogus` add neither. A part with a space or a tab around it still
+    adds its map, which on GET issue is empty when the space or tab comes first (`_jira_issue`).
     """
-    return {part.strip() for part in (expand or "").split(",") if part.strip()}
+    return {part.strip(" \t") for part in (expand or "").split(",")}
 
 
 def _jira_expand_names(field_keys) -> dict[str, str]:
@@ -2997,7 +2998,12 @@ def _jira_expand_names(field_keys) -> dict[str, str]:
 
 
 def _jira_expand_schema(field_keys) -> dict[str, dict]:
-    return {k: _JIRA_FIELD_BY_ID[k]["schema"] for k in field_keys if k in _JIRA_FIELD_BY_ID}
+    # `parent`, `issuekey` and `thumbnail` have no schema in Jira Cloud's field list (2026-12-03).
+    return {
+        k: _JIRA_FIELD_BY_ID[k]["schema"]
+        for k in field_keys
+        if "schema" in _JIRA_FIELD_BY_ID.get(k, {})
+    }
 
 
 def _issuetype(name: str, seed: str) -> dict:
@@ -3108,14 +3114,17 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
         "id": str(nid),
         "key": _issue_key(request, row),
         "self": f"{site}/rest/api/3/issue/{nid}",
-        "fields": fields,
     }
-    expand_tokens = _jira_expand_tokens(expand)
     if not fields_only:
+        # Jira Cloud put both maps before `fields`, and served `"names": {}` for ` names` and
+        # `\tnames` where `names ` got the full map (2026-12-03).
+        expand_tokens = _jira_expand_tokens(expand)
+        unpadded = {part.rstrip(" \t") for part in expand.split(",")}
         if "names" in expand_tokens:
-            issue["names"] = _jira_expand_names(fields)
+            issue["names"] = _jira_expand_names(fields) if "names" in unpadded else {}
         if "schema" in expand_tokens:
-            issue["schema"] = _jira_expand_schema(fields)
+            issue["schema"] = _jira_expand_schema(fields) if "schema" in unpadded else {}
+    issue["fields"] = fields
     if not fields_only and "changelog" in (expand or ""):
         hist = store.jcol(row, "changelog")
         issue["changelog"] = {

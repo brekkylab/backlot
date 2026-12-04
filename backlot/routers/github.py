@@ -4817,14 +4817,23 @@ async def _contents_response(
     _require_repo(conn, repo, ids)
     _require_ref(conn, owner, repo, ref, ids)
     ab = _api_base(request)
+    effective_ref = ref or _default_branch(conn, repo)
     path = path.strip("/")
     if path:
         row = store.get_repo_file(conn, repo, path, ids, ref=ref)
         if row is not None:
             return _raw_response(request, row["content"], unread=1.0) or _file_obj(
-                owner, repo, row, ab, ref
+                owner, repo, row, ab, effective_ref
             )
     rows = store.list_repo_files(conn, repo, ids)
+    if ref in store.github_file_refs(conn, repo, ids):
+        # each file here is listed as the snapshot `ref` names, the one its entry's `url` serves
+        rows = [
+            store.get_repo_file(conn, repo, r["path"], ids, ref=ref)
+            if _dirname(r["path"]) == path
+            else r
+            for r in rows
+        ]
     entries = _tree_from_paths(owner, repo, rows, ab)
     is_dir = path == "" or any(
         e["path"] == path or e["path"].startswith(path + "/") for e in entries
@@ -4832,7 +4841,7 @@ async def _contents_response(
     if not is_dir:
         raise HTTPException(status_code=404, detail="Not Found")
     children = [e for e in entries if _dirname(e["path"]) == path]
-    body = [_contents_child(owner, repo, e, ab) for e in children]
+    body = [_contents_child(owner, repo, e, ab, effective_ref) for e in children]
     # api.github.com, GET /repos/{owner}/{repo}/contents[/{path}], 2026-12-03: object and
     # object+json describe a directory with the ordinary array under `entries`, at root too. Raw
     # keeps the array; a heavier wildcard keeps it beside object, while object at q=0 or beside raw
@@ -4840,17 +4849,8 @@ async def _contents_response(
     # (`?ref=bug/5671`), and the default branch when it sent none or an empty one.
     if _github_media(request, "object") and not _wildcard_leads(request, unread=1.0):
         sha = _dir_sha(repo, path) if path else _repo_tree_sha(repo)
-        directory = _contents_child(owner, repo, {"path": path, "type": "tree", "sha": sha}, ab)
-        revision = quote(ref or _default_branch(conn, repo), safe="/")
-        url = f"{ab}/repos/{owner}/{repo}/contents/{path}?ref={revision}"
-        html = f"https://github.com/{owner}/{repo}/tree/{revision}/{path}"
-        directory.update(
-            url=url,
-            html_url=html,
-            _links={"self": url, "git": directory["git_url"], "html": html},
-            entries=body,
-        )
-        return directory
+        tree = {"path": path, "type": "tree", "sha": sha}
+        return {**_contents_child(owner, repo, tree, ab, effective_ref), "entries": body}
     return body
 
 
@@ -5281,7 +5281,7 @@ async def get_readme_for_a_directory(
     if row is None:
         raise HTTPException(status_code=404, detail="Not Found")
     return _raw_response(request, row["content"]) or _file_obj(
-        owner, repo, row, _api_base(request), ref
+        owner, repo, row, _api_base(request), ref or _default_branch(conn, repo)
     )
 
 
@@ -5301,7 +5301,9 @@ async def get_readme(owner: str, repo: str, request: Request, ref: str | None = 
     ab = _api_base(request)
     row = _readme_row(conn, repo, "", ids, ref)
     if row is not None:
-        return _raw_response(request, row["content"]) or _file_obj(owner, repo, row, ab, ref)
+        return _raw_response(request, row["content"]) or _file_obj(
+            owner, repo, row, ab, ref or _default_branch(conn, repo)
+        )
     raise HTTPException(status_code=404, detail="Not Found")
 
 
@@ -5628,19 +5630,22 @@ def _file_obj(owner: str, repo: str, row, api_base: str = "", ref: str | None = 
     """The Contents API's file-object shape (base64 body), used by both /contents/{path}
     and /readme — real GitHub serves both from the same underlying object.
 
-    `ref` is carried into every link, as real GitHub does. Without it a `?ref=`-selected response
-    holds one snapshot's bytes while `url`/`_links.self` fetch HEAD, so a client re-reading the file
-    it was just handed gets different content under the same `path`. It is the SELECTED ref rather
-    than the row's own, so a ref that named no snapshot (and fell back to HEAD) does not invent a
-    revision the corpus never stated.
+    Its `url`, `html_url` and `download_url`, and the `_links` that repeat them, name `ref` with its
+    `/` unencoded, and for a read that sent no ref, or an empty one, the callers pass the
+    repository's default branch, as real does. Measured on api.github.com on psf/requests: on
+    2026-12-03 `contents/.coveragerc` and `contents` with `?ref=bug/5671`, `?ref=v2.32.3` and no
+    ref, and on 2026-12-04 `readme` with the same three, `contents/docs` with `?ref=bug/5671` and no
+    ref, `contents/.coveragerc?ref=`, whose links name `main`, and `?ref=bug%2F5671` on
+    `contents/.coveragerc`, `contents` and `readme`, whose links name `bug/5671`; and on
+    python/cpython `readme/Doc`. It is the SELECTED ref rather than the row's own, so a ref that
+    named no snapshot (and fell back to HEAD) does not invent a revision the corpus never stated.
     """
     content = row["content"]
     path = row["path"]
     name = path.rsplit("/", 1)[-1]
     sha = _blob_sha(content)
-    q = f"?ref={quote(ref, safe='')}" if ref else ""
-    rev = quote(ref, safe="") if ref else "main"
-    url = f"{api_base}/repos/{owner}/{repo}/contents/{path}{q}"
+    rev = quote(ref or _DEFAULT_BRANCH, safe="/")
+    url = f"{api_base}/repos/{owner}/{repo}/contents/{path}?ref={rev}"
     git_url = f"{api_base}/repos/{owner}/{repo}/git/blobs/{sha}"
     html_url = f"https://github.com/{owner}/{repo}/blob/{rev}/{path}"
     download_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{rev}/{path}"
@@ -5661,18 +5666,25 @@ def _file_obj(owner: str, repo: str, row, api_base: str = "", ref: str | None = 
     }
 
 
-def _contents_child(owner: str, repo: str, entry: dict, api_base: str = "") -> dict:
-    """One element of a directory listing (real Contents API array shape)."""
+def _contents_child(
+    owner: str, repo: str, entry: dict, api_base: str = "", ref: str | None = None
+) -> dict:
+    """One element of a directory listing (real Contents API array shape).
+
+    Its links name `ref` as :func:`_file_obj` describes, a subdirectory's as well as a file's, and
+    the measurements are there.
+    """
     is_file = entry["type"] == "blob"
     name = entry["path"].rsplit("/", 1)[-1]
-    self_url = f"{api_base}/repos/{owner}/{repo}/contents/{entry['path']}"
+    rev = quote(ref or _DEFAULT_BRANCH, safe="/")
+    self_url = f"{api_base}/repos/{owner}/{repo}/contents/{entry['path']}?ref={rev}"
     git_url = (
         f"{api_base}/repos/{owner}/{repo}/git/blobs/{entry['sha']}"
         if is_file
         else f"{api_base}/repos/{owner}/{repo}/git/trees/{entry['sha']}"
     )
     html_url = (
-        f"https://github.com/{owner}/{repo}/{'blob' if is_file else 'tree'}/main/{entry['path']}"
+        f"https://github.com/{owner}/{repo}/{'blob' if is_file else 'tree'}/{rev}/{entry['path']}"
     )
     return {
         "name": name,
@@ -5683,7 +5695,7 @@ def _contents_child(owner: str, repo: str, entry: dict, api_base: str = "") -> d
         "html_url": html_url,
         "git_url": git_url,
         "download_url": (
-            f"https://raw.githubusercontent.com/{owner}/{repo}/main/{entry['path']}"
+            f"https://raw.githubusercontent.com/{owner}/{repo}/{rev}/{entry['path']}"
             if is_file
             else None
         ),

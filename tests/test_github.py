@@ -5354,15 +5354,115 @@ def test_github_a_ref_selected_file_carries_the_ref_in_its_own_links(gh_client, 
     assert again["sha"] == body["sha"]
     assert again["content"] == body["content"]
 
-    # HEAD's own response is unchanged -- no ref, no query string
+    # HEAD carries the repository's default branch as ?ref=main in url and _links.self
     head = c.get(url, headers=gh_admin_h).json()
-    assert "?" not in head["url"] and "?" not in head["_links"]["self"]
+    assert head["url"].endswith("/contents/svc/rate.py?ref=main")
+    assert head["_links"]["self"] == head["url"]
+    assert head["html_url"].endswith("/blob/main/svc/rate.py")
+    assert head["download_url"].endswith("/main/svc/rate.py")
+
+    # a directory read at the ref lists the snapshot its entry's links serve
+    svc = f"/github/repos/{gh_org}/history-repo/contents/svc"
+    listed = c.get(svc, headers=gh_admin_h, params={"ref": "pr-1"}).json()
+    entry = next(e for e in listed if e["name"] == "rate.py")
+    assert entry["url"] == body["url"]
+    assert (entry["sha"], entry["size"]) == (body["sha"], body["size"])
 
     # /readme serves the same underlying object, so it takes the ref too
     readme = f"/github/repos/{gh_org}/history-repo/readme"
     raw = {**gh_admin_h, "Accept": "application/vnd.github.raw"}
     assert "second" in c.get(readme, headers=raw).text  # HEAD
     assert "first" in c.get(readme, headers=raw, params={"ref": "pr-1"}).text
+
+
+def test_github_contents_links_keep_slash_and_name_ref_on_files_and_dirs(tmp_path):
+    """A file's links and a directory's entries name the ref read, or the default branch without
+    one: see `_file_obj` and `_contents_child`."""
+    records = [
+        {
+            "source_type": "github",
+            "subtype": "repo",
+            "repo": "slash-repo",
+            "default_branch": "main",
+            "branches": [{"name": "main"}, {"name": "release/2026-03"}],
+            "tags": ["v2.32.3"],
+        },
+        {
+            "source_type": "github",
+            "subtype": "file",
+            "doc_id": "file-readme",
+            "repo": "slash-repo",
+            "path": "README.md",
+            "content": "# hello\n",
+            "readers": ["ava@acme.com"],
+        },
+        {
+            "source_type": "github",
+            "subtype": "file",
+            "doc_id": "file-nested",
+            "repo": "slash-repo",
+            "path": "docs/guide.md",
+            "content": "guide\n",
+            "readers": ["ava@acme.com"],
+        },
+    ]
+    s = tiny_corpus(tmp_path, records)
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=h).json()["org"]
+        base = f"/github/repos/{org}/slash-repo/contents"
+
+        # File read without ref -> ?ref=main
+        f_default = c.get(f"{base}/README.md", headers=h).json()
+        assert f_default["url"].endswith("/contents/README.md?ref=main")
+        assert f_default["_links"]["self"] == f_default["url"]
+        assert f_default["html_url"] == f"https://github.com/{org}/slash-repo/blob/main/README.md"
+        assert f_default["_links"]["html"] == f_default["html_url"]
+        assert (
+            f_default["download_url"]
+            == f"https://raw.githubusercontent.com/{org}/slash-repo/main/README.md"
+        )
+
+        # File read with slash ref -> slash kept unencoded everywhere
+        f_slash = c.get(f"{base}/README.md", headers=h, params={"ref": "release/2026-03"}).json()
+        assert "%2F" not in f_slash["url"]
+        assert f_slash["url"].endswith("/contents/README.md?ref=release/2026-03")
+        assert f_slash["_links"]["self"] == f_slash["url"]
+        assert (
+            f_slash["html_url"]
+            == f"https://github.com/{org}/slash-repo/blob/release/2026-03/README.md"
+        )
+        assert f_slash["_links"]["html"] == f_slash["html_url"]
+        assert (
+            f_slash["download_url"]
+            == f"https://raw.githubusercontent.com/{org}/slash-repo/release/2026-03/README.md"
+        )
+
+        # Directory listing without ref and with slash ref / tag ref
+        for params, expected_ref in (
+            ({}, "main"),
+            ({"ref": "release/2026-03"}, "release/2026-03"),
+            ({"ref": "v2.32.3"}, "v2.32.3"),
+        ):
+            entries = {e["name"]: e for e in c.get(base, headers=h, params=params).json()}
+            readme = entries["README.md"]
+            assert readme["url"].endswith(f"/contents/README.md?ref={expected_ref}")
+            assert readme["_links"]["self"] == readme["url"]
+            assert (
+                readme["html_url"]
+                == f"https://github.com/{org}/slash-repo/blob/{expected_ref}/README.md"
+            )
+            assert (
+                readme["download_url"]
+                == f"https://raw.githubusercontent.com/{org}/slash-repo/{expected_ref}/README.md"
+            )
+            docs = entries["docs"]
+            assert docs["url"].endswith(f"/contents/docs?ref={expected_ref}")
+            assert docs["_links"]["self"] == docs["url"]
+            assert (
+                docs["html_url"] == f"https://github.com/{org}/slash-repo/tree/{expected_ref}/docs"
+            )
+            assert docs["download_url"] is None
 
 
 def test_github_every_snapshot_keeps_its_own_blob(gh_client, gh_admin_h, gh_org):

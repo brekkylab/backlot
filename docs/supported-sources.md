@@ -893,7 +893,7 @@ or a refusal, route by route as real answers it.
 | `POST search` | `filter` narrows to an object type and to the trash, which is empty here; `sort` is refused where real refuses it and otherwise not applied |
 | `pages/{id}` | |
 | `blocks/{id}` | |
-| `blocks/{id}/children` | |
+| `blocks/{id}/children` | Generated `heading_1` carries `is_toggleable: false`; `paragraph` carries `icon: null` |
 | `databases/{id}` | Version-aware: `data_sources` from `2025-09-03`, inline `properties` before it |
 | `POST databases/{id}/query` | Versions before `2025-09-03` only |
 | `data_sources/{id}` | `2025-09-03` and later only |

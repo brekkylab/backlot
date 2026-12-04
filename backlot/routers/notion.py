@@ -947,6 +947,15 @@ def _block_child(conn, page_row, block: dict) -> dict:
     created = page_row["created_ts"]
     updated = page_row["updated_ts"] or created
     kind = block["type"]
+    # api.notion.com GET /v1/blocks/{id}/children, Notion-Version 2025-09-03, 2026-11-28:
+    # heading_1 includes is_toggleable and paragraph includes icon. These generated headings
+    # are static and paragraphs carry no icon; the block reference describes those defaults:
+    # https://developers.notion.com/reference/block#headings and #paragraph.
+    value = block[kind]
+    if kind == "heading_1":
+        value = {"is_toggleable": False, **value}
+    elif kind == "paragraph":
+        value = {"icon": None, **value}
     return {
         "object": "block",
         "id": block["id"],
@@ -958,7 +967,7 @@ def _block_child(conn, page_row, block: dict) -> dict:
         "has_children": block["has_children"],
         "in_trash": block["in_trash"],
         "type": kind,
-        kind: block[kind],
+        kind: value,
         "archived": block["archived"],
     }
 

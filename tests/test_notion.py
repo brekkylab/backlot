@@ -825,6 +825,15 @@ def test_notion_page_retrieve_and_blocks(client, notion_h):
     ch = client.get(f"/notion/v1/blocks/{pid}/children", headers=notion_h).json()
     text = synth.notion_blocks_to_text(ch["results"])
     assert text == "# On-call\n\nCheck dashboards, roll back, page on-call."
+    payloads = [
+        ("heading_1", "On-call", {"is_toggleable": False}),
+        ("paragraph", "", {"icon": None}),
+        ("paragraph", "Check dashboards, roll back, page on-call.", {"icon": None}),
+    ]
+    assert [(block["type"], block[block["type"]]) for block in ch["results"]] == [
+        (kind, {"rich_text": synth.notion_rich_text(text), "color": "default", **extra})
+        for kind, text, extra in payloads
+    ]
 
 
 def test_notion_dashless_id_resolves(client, notion_h):

@@ -223,28 +223,30 @@ archive reads (2026-11-10, 2026-11-15 and 2026-11-16).
 **Every response carries the five `x-ratelimit-*` headers** real puts on every answer its API gives,
 the errors included: `limit` at real's numbers (60 an hour for a caller with no credential, 5000 for
 a token, 30 and 10 for `search` and `code_search`, 500 for `webhook_deliveries`, which a token's
-operations on a repository's or an organization's webhooks count against), `remaining` and `used`
-counted per credential and per resource, `reset` the second that window closes, `resource` the one
-the request counted against. `core` measures an hour and the other three a minute, as real's do. A
-window that runs out is refused, 403, with `used` pinned at `limit` across the five headers, ahead
-of the API version check, the 401 a route that needs a credential answers a caller without one, and
-routing alike, for a caller with no credential (measured against api.github.com 2026-09-17 and
-2026-09-22) and for a token (2026-09-23) alike; a bearer that does not resolve still gets its own
-401, window spent or not (2026-09-23), when a space follows its scheme: in a header a tab sets apart
-(see the paragraph above) it is counted in the window real shares among the `Authorization` values
-it cannot parse, and refused once that window is spent (2026-10-14); the two `Basic` shapes the
-paragraph above counts in that window get their own 401 once it is spent, as with it fresh, when a
-space follows the scheme (2026-10-26). The refused request is not itself counted, which is why
-`used` holds at `limit` rather than climbing past it. The body differs by caller: two members
-(`message`, `documentation_url`) with no `Authorization`, three (`status` besides) for a token, each
-with its own `documentation_url`, and three for an `Authorization` real cannot parse, the anonymous
-sentence followed by the token's, with the token's `documentation_url` but for a `Basic` value
-naming no token after a space, which names a third page (2026-10-26 and 2026-10-28). Such a value
-has a `code_search` window of its own at `limit: 0`, so code search answers a `Basic` value naming
-no token with that 403 at once (2026-10-26). `BACKLOT_GITHUB_ENFORCE_RATE_LIMITS` turns the refusal
-off (see [configuration](configuration.md#github)). `GET /rate_limit` reports the same windows, does
-not count, and is never refused — the one route a client reads its way out of a spent window with,
-but not out of `search` for a caller with no `Authorization`, which it reports unused whatever that
+operations on a repository's or an organization's webhooks count against, and 60 for
+`mission_control`, which a token's repository task creation and pull agent-merge writes count
+against), `remaining` and `used` counted per credential and per resource, `reset` the second that
+window closes, `resource` the one the request counted against. `core` measures an hour and the other
+four a minute, as real's do. A window that runs out is refused, 403, with `used` pinned at `limit`
+across the five headers, ahead of the API version check, the 401 a route that needs a credential
+answers a caller without one, and routing alike, for a caller with no credential (measured against
+api.github.com 2026-09-17 and 2026-09-22) and for a token (2026-09-23) alike; a bearer that does not
+resolve still gets its own 401, window spent or not (2026-09-23), when a space follows its scheme:
+in a header a tab sets apart (see the paragraph above) it is counted in the window real shares among
+the `Authorization` values it cannot parse, and refused once that window is spent (2026-10-14); the
+two `Basic` shapes the paragraph above counts in that window get their own 401 once it is spent, as
+with it fresh, when a space follows the scheme (2026-10-26). The refused request is not itself
+counted, which is why `used` holds at `limit` rather than climbing past it. The body differs by
+caller: two members (`message`, `documentation_url`) with no `Authorization`, three (`status`
+besides) for a token, each with its own `documentation_url`, and three for an `Authorization` real
+cannot parse, the anonymous sentence followed by the token's, with the token's `documentation_url`
+but for a `Basic` value naming no token after a space, which names a third page (2026-10-26 and
+2026-10-28). Such a value has a `code_search` window of its own at `limit: 0`, so code search
+answers a `Basic` value naming no token with that 403 at once (2026-10-26).
+`BACKLOT_GITHUB_ENFORCE_RATE_LIMITS` turns the refusal off (see
+[configuration](configuration.md#github)). `GET /rate_limit` reports the same windows, does not
+count, and is never refused — the one route a client reads its way out of a spent window with, but
+not out of `search` for a caller with no `Authorization`, which it reports unused whatever that
 address has searched, even after its searches have spent the window and been refused (2026-11-02);
 `/rate_limit/` asked with no `Authorization` header is a plain-text `404 Not Found` that carries
 none of the five and counts nowhere, spent window or not (2026-09-23). Four answers carry none of

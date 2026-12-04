@@ -3552,7 +3552,7 @@ _COUNTED_TOKEN_SHAPED = [
 
 
 #: (method, path, whether it is refused, the status a caller it does not refuse gets). The first
-#: fifty-four are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
+#: fifty-three are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
 #: `/orgs/{}` path `/organizations/{id}` is rewritten to, the fourteenth on a path whose
 #: slash-terminated spelling a route matches, and the thirty-seven after `security-advisories` on
 #: `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`, `rules/branches`,
@@ -3583,7 +3583,6 @@ _UNSERVED_ROWS = [
     ("GET", "/github/organizations/1/settings/billing/usage", True, 404),
     ("POST", "/github/repos/{org}/codebase/git/trees", True, 404),
     ("POST", "/github/repos/{org}/codebase/issues/1/artifacts", True, 404),
-    ("PUT", "/github/agents/repos/{org}/codebase/pulls/1/agent-merge", True, 404),
     (
         "POST",
         "/github/repos/{org}/codebase/security-advisories/GHSA-gc5v-m9x4-r6x2/comments",
@@ -3676,11 +3675,11 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     value that names no token, each carrying the version echo. A row not refused is the router's
     answer for any caller. Real was measured on each row but the last with a bad bearer, an unknown
     scheme and a bearer after a tab, with each header below on each refused row but the thirty-seven
-    after `security-advisories`, and with no header on the first eleven. On the three refused rows
+    after `security-advisories`, and with no header on the first eleven. On the two refused rows
     after `git/trees` and the two under `/agents/automations`, two of those headers have no answer
-    of real's: a bearer after a tab that resolves was not sent on the three writes, and
-    `Basic Zm9vOmJhcg==` on the three under `/agents` was answered 403 "API rate limit exceeded"
-    with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
+    of real's: a bearer after a tab that resolves was not sent on the two writes, and
+    `Basic Zm9vOmJhcg==` on the two under `/agents/automations` was answered 403 "API rate limit
+    exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
     `rules/branches` real answered `Digest x` with the public repository's 200 list of refs, 302 to
     the archive, 404 for the comparison or 200 `[]` of rules, and a bearer after a tab with 401 "Bad
     credentials"; here `Digest x` is 401 "Requires authentication", and a bearer after a tab on a
@@ -3691,7 +3690,7 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     is 401 "Requires authentication", and a bearer after a tab on a row of `_COUNTED_APART_ROWS` is
     asserted there.
 
-    On the three refused rows under `/agents` no version is read
+    On the two refused rows under `/agents` no version is read
     (`backlot.routers.github.honours_api_version`): their answers carry no echo, and a pinned
     unknown version is no 400 and keeps the five `x-ratelimit-*`.
     """
@@ -9600,11 +9599,13 @@ def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_c
 
 #: (method, a path under `/github/agents/repos` or `/github/agents/tasks`, and what a token that
 #: resolves gets, in the columns of `_AUTOMATIONS_ROWS`): the router's JSON 404 with the five
-#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation tags
-#: and on a repository's automations the answers ``backlot.routers.github._AGENT_TAG_OPERATIONS``
-#: and ``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS`` record; the agents backend's text
-#: `404 page not found` for a path no operation names or an operation spelt in another case; and
-#: for a `HEAD` the agents backend's 405 with the `Allow` lines of
+#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation tags,
+#: on a repository's automations and on its task creation and a pull's agent-merge writes the
+#: answers ``backlot.routers.github._AGENT_TAG_OPERATIONS``,
+#: ``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS`` and
+#: ``backlot.routers.github._AGENT_MISSION_CONTROL_OPERATIONS`` record; the agents backend's text
+#: `404 page not found` for a path no operation names or an operation spelt in another case; and for
+#: a `HEAD` the agents backend's 405 with the `Allow` lines of
 #: ``backlot.routers.github._AGENT_HEAD_ALLOW`` and the GET's answer with no body elsewhere.
 _JSON_404_CORE = (
     404,
@@ -9780,11 +9781,9 @@ def test_github_the_agents_backend_json_carries_no_charset(
     assert anonymous.headers["content-type"] == "application/json; charset=utf-8", path
 
 
-def test_github_mission_control_writes_and_automation_tasks_read(tmp_path):
-    """Measured on api.github.com (2026-12-03): `POST …/tasks`, `PUT …/pulls/1/agent-merge` and
-    `DELETE …/pulls/1/agent-merge` answer 403 `copilot_plan_required` (108 bytes, no charset) on
-    `mission_control` at `limit: 60` (`used` 1, 2, 3), and `GET …/automations/1/tasks` answers 404
-    `automation_not_found` (148 bytes, no charset) on `core`."""
+def test_github_the_mission_control_writes_share_a_window_of_a_minute(tmp_path):
+    """The three writes answer what ``backlot.routers.github.MISSION_CONTROL_RATE_LIMIT_WINDOW``
+    records of real."""
     with corpus_client(tmp_path, []) as (c, s):
         h = {"Authorization": f"Bearer {s.admin_token}"}
         base = "/github/agents/repos/psf/requests"
@@ -9796,17 +9795,10 @@ def test_github_mission_control_writes_and_automation_tasks_read(tmp_path):
         for expected_used, (method, url, body) in enumerate(writes, start=1):
             r = c.request(method, url, headers=h, content=body)
             assert r.status_code == 403
-            assert r.headers["content-type"] == "application/json"
-            assert r.content == _COPILOT and len(r.content) == 108
             assert r.headers["x-ratelimit-resource"] == "mission_control"
             assert r.headers["x-ratelimit-limit"] == "60"
             assert r.headers["x-ratelimit-used"] == str(expected_used)
-
-        tasks = c.get(f"{base}/automations/1/tasks", headers=h)
-        assert tasks.status_code == 404
-        assert tasks.headers["content-type"] == "application/json"
-        assert tasks.content == _AUTOMATION_TASKS_NOT_FOUND_404[2] and len(tasks.content) == 148
-        assert tasks.headers["x-ratelimit-resource"] == "core"
+            assert 0 < int(r.headers["x-ratelimit-reset"]) - time.time() <= 60
 
 
 @pytest.mark.parametrize("headers", _COUNTED_TOKEN_SHAPED)

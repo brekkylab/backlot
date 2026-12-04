@@ -4832,7 +4832,26 @@ async def _contents_response(
     if not is_dir:
         raise HTTPException(status_code=404, detail="Not Found")
     children = [e for e in entries if _dirname(e["path"]) == path]
-    return [_contents_child(owner, repo, e, ab) for e in children]
+    body = [_contents_child(owner, repo, e, ab) for e in children]
+    # api.github.com, GET /repos/{owner}/{repo}/contents[/{path}], 2026-12-03: object and
+    # object+json describe a directory with the ordinary array under `entries`, at root too. Raw
+    # keeps the array; a heavier wildcard keeps it beside object, while object at q=0 or beside raw
+    # still wraps it. The object's links name the ref the read sent, a slash kept as it is
+    # (`?ref=bug/5671`), and the default branch when it sent none or an empty one.
+    if _github_media(request, "object") and not _wildcard_leads(request, unread=1.0):
+        sha = _dir_sha(repo, path) if path else _repo_tree_sha(repo)
+        directory = _contents_child(owner, repo, {"path": path, "type": "tree", "sha": sha}, ab)
+        revision = quote(ref or _default_branch(conn, repo), safe="/")
+        url = f"{ab}/repos/{owner}/{repo}/contents/{path}?ref={revision}"
+        html = f"https://github.com/{owner}/{repo}/tree/{revision}/{path}"
+        directory.update(
+            url=url,
+            html_url=html,
+            _links={"self": url, "git": directory["git_url"], "html": html},
+            entries=body,
+        )
+        return directory
+    return body
 
 
 def _require_ref(conn, owner: str, repo: str, ref: str | None, ids) -> None:

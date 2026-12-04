@@ -606,8 +606,8 @@ type Cycle {
   team: Team!
 }
 
-"""A Linear document. Declared in full so a document selecting any of its fields validates; the
-corpus holds none, so `documents` never reaches one."""
+"""A Linear document. Declared with every vendor field except the `Document.*` gaps in
+`backlot/fidelity/baseline/linear.json`; the corpus holds none, so `documents` never reaches one."""
 type Document {
   id: ID!
   createdAt: DateTime!

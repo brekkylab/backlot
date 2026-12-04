@@ -2690,7 +2690,7 @@ def _jql_clause_starts(jql: str, fields):
             return None
         if text == "not" and opens_clause(i):
             return None
-        # A field is read in quotes too: `"status" = "In Progress"` (Jira Cloud, 2026-12-03).
+        # A field is read in quotes too, as `_jql_field` records.
         name = _jql_text(tokens[i][0]).lower() if tokens[i][2] else None
         if name in fields and opens_clause(i):
             starts.append((i, name))

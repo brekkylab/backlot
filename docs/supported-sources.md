@@ -158,7 +158,7 @@ Field names are snake_case, as Fireflies' own schema has them. Full introspectio
 | `repos/{o}/{r}/pulls/comments/{id}` | |
 | `repos/{o}/{r}/readme` | |
 | `repos/{o}/{r}/readme/{dir}` | That directory's README, and the repository's own for the empty directory a trailing slash sends |
-| `repos/{o}/{r}/contents[/{path}]` | |
+| `repos/{o}/{r}/contents[/{path}]` | A directory under `application/vnd.github.object` or `…object+json` is one object with `entries`; default JSON and raw media keep the directory array |
 | `repos/{o}/{r}/git/trees/{ref}` | |
 | `repos/{o}/{r}/git/blobs/{sha}` | |
 | `repos/{o}/{r}/git/ref/{ref}` | Takes the ref as a trailing path, so a branch named `release/2026-03` resolves. `heads/`, `tags/` and `pull/{n}/head` or `/merge` only, and not the fully-qualified `refs/heads/…` — real 404s that here |

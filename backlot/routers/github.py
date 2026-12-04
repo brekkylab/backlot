@@ -4841,7 +4841,7 @@ async def _contents_response(
     if not is_dir:
         raise HTTPException(status_code=404, detail="Not Found")
     children = [e for e in entries if _dirname(e["path"]) == path]
-    return [_contents_child(owner, repo, e, ab, effective_ref) for e in children]
+    return [_contents_child(owner, repo, e, ab) for e in children]
 
 
 def _require_ref(conn, owner: str, repo: str, ref: str | None, ids) -> None:

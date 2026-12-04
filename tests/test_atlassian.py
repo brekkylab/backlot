@@ -4391,6 +4391,8 @@ def test_jira_status_category_and_fields(tmp_path):
     d = _jira_issue(conn, bare_request(), _jira_row(conn, "D"))["fields"]
     assert d["reporter"]["emailAddress"] == "ava@acme.com"
     assert f["resolution"]["name"] == "Done" and f["resolutiondate"].startswith("2026-03-01")
+    assert f["statuscategorychangedate"] == f["resolutiondate"]
+    assert d["statuscategorychangedate"] == d["created"]
     assert f["duedate"] == "2026-04-01" and f["fixVersions"][0]["name"] == "1.2.0"
     # richer actor object
     assert "avatarUrls" in f["assignee"] and f["assignee"]["accountType"] == "atlassian"
@@ -5084,7 +5086,7 @@ def test_jira_get_issue_serves_the_progress_time_tracking_and_status_category_fi
     ):
         assert name in fields and fields[name] is None, name
     assert fields["statusCategory"] == fields["status"]["statusCategory"]
-    assert re.fullmatch(r"\d{4}-\d\d-\d\dT.+", fields["statuscategorychangedate"])
+    assert fields["statuscategorychangedate"] == fields["created"]
 
 
 def _bodies(d):

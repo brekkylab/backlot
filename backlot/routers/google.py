@@ -5167,9 +5167,12 @@ async def drive_files_list(request: Request):
     # files.list on 2026-11-28, an unknown id is 404 `File not found: .`, with no id in the
     # message, while an existing non-folder file is a readable parent with no children. A file or
     # folder the caller cannot read is answered as an unknown id; real was not measured with one,
-    # which takes another account's file. `appDataFolder`, spelt so, listed no files, and
-    # `APPDATAFOLDER` answered as an unknown id (Drive files.list, 2026-12-02), so only that
-    # spelling is left out of the lookup.
+    # which takes another account's file. `appDataFolder`, spelt so, listed no files — both
+    # `'appDataFolder' in parents` and `not 'appDataFolder' in parents` (alone or
+    # `and trashed = false`) answered 200 with empty `files`, no `nextPageToken` and
+    # `incompleteSearch: false`, while `not 'root' in parents` listed files — and `APPDATAFOLDER`
+    # answered as an unknown id (Drive files.list, 2026-12-02), so only that spelling is left out
+    # of the lookup and empties the listing below.
     roots = _drive_roots(me)
     for parent in (
         {t.value for t in _drive_q_terms(query) if t.field == "parents"} - roots - {"appDataFolder"}
@@ -5203,8 +5206,11 @@ async def drive_files_list(request: Request):
             _DRIVE_FILE_UNSERVED,
             _DRIVE_FILE_SUBFIELDS,
         )
+    app_data_parent = any(
+        t.field == "parents" and t.value == "appDataFolder" for t in _drive_q_terms(query)
+    )
     conjuncts = _drive_q_conjuncts(query)
-    hits = _drive_q_fulltext(conn, query, ids)
+    hits = {} if app_data_parent else _drive_q_fulltext(conn, query, ids)
     # A parent every match has to be under; one under an `or` scopes nothing.
     parent_ids = [t.value for t in conjuncts if t.field == "parents"]
     in_root = any(pid in roots for pid in parent_ids)
@@ -5215,13 +5221,13 @@ async def drive_files_list(request: Request):
     # match files — no folder stream to build.
     folders = (
         []
-        if scoped
+        if app_data_parent or scoped
         else _drive_folder_candidates(conn, ids, query, me, _drive_q_fulltext_ids(hits))
     )
 
     # The row stream as (count, fetch) so the SQL paths stay SQL-paginated: a crawl costs one page
     # of rows per request, not a full-corpus scan re-run for every page.
-    if in_root and scoped:
+    if app_data_parent or (in_root and scoped):
         total_rows, fetch = 0, lambda o, n: []  # a file is at the root or in a folder, not both
     elif in_root and (scope := _drive_q_plain_folder(query)):
         # The files at the root are the ones a write created there (`_DRIVE_ROOT_FOLDER`): every

@@ -11533,7 +11533,10 @@ def test_drive_q_spans_folders_and_files_and_resolves_parents(q_corpus):
         "' root' in parents": (404, missing),
         "'root ' in parents": (404, missing),
         "'appDataFolder' in parents": (200, set()),
+        "not 'appDataFolder' in parents": (200, set()),
+        "not 'appDataFolder' in parents and trashed = false": (200, set()),
         "'appDataFolder' in parents or 'nope' in parents": (404, missing),
+        "not 'appDataFolder' in parents or 'nope' in parents": (404, missing),
         "'APPDATAFOLDER' in parents": (404, missing),
         "'appdatafolder' in parents": (404, missing),
     }
@@ -11549,6 +11552,17 @@ def test_drive_q_spans_folders_and_files_and_resolves_parents(q_corpus):
                 response.status_code,
                 body["error"] if "error" in body else {row["name"] for row in body["files"]},
             )
+        paged = client.get(
+            "/drive/v3/files",
+            headers=h,
+            params={
+                "q": "not 'appDataFolder' in parents",
+                "fields": "nextPageToken,incompleteSearch,files(id)",
+                "pageSize": 1,
+            },
+        )
+        assert paged.status_code == 200
+        assert paged.json() == {"incompleteSearch": False, "files": []}
     assert answered == cases
 
 

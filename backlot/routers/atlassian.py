@@ -1228,6 +1228,8 @@ async def jira_search(request: Request):
         # A JSON null is the parameter unsent, not the string "None": real answers
         # `{"jql": null}` with the same unbounded-JQL refusal it gives `{}` (measured 2026-09-16).
         jql = "" if raw_jql is None else str(raw_jql)
+        raw_expand = body.get("expand")
+        search_expand = "" if raw_expand is None else str(raw_expand)
         max_results_sent = "maxResults" in body
         limit = _jira_search_max_results(body["maxResults"]) if max_results_sent else default_size
         if raw_properties is not None and None in raw_properties:
@@ -1240,6 +1242,7 @@ async def jira_search(request: Request):
         reconcile_count = len(raw_reconcile) if isinstance(raw_reconcile, list) else 0
     else:
         jql = _str_param(request, "jql") or ""
+        search_expand = _str_param(request, "expand", "") or ""
         max_results_sent = _jira_max_results_was_sent(request)
         limit = _int_param(request, "maxResults", default_size)
         # Each conversion is refused ahead of the page token, the range and the unbounded JQL:
@@ -1348,11 +1351,16 @@ async def jira_search(request: Request):
         )
     issues = [_jira_issue(conn, request, r, fields_only=True) for r in rows]
     token = next_page_token(offset, len(rows), total, bind=jql)
-    return {
-        "issues": issues,
-        "isLast": token is None,
-        **({"nextPageToken": token} if token else {}),
-    }
+    page = {"issues": issues, "isLast": token is None}
+    expand_tokens = _jira_expand_tokens(search_expand)
+    if issues:  # Jira Cloud serves neither map on a page with no issues (2026-12-03).
+        if "names" in expand_tokens:
+            page["names"] = _jira_expand_names(issues[0]["fields"])
+        if "schema" in expand_tokens:
+            page["schema"] = _jira_expand_schema(issues[0]["fields"])
+    if token:
+        page["nextPageToken"] = token
+    return page
 
 
 @router.get(
@@ -2966,6 +2974,38 @@ def _jira_comment(c, site: str = "") -> dict:
     }
 
 
+# The `expand` member Jira Cloud serves on an issue, from GET issue and search/jql alike
+# (2026-11-28 and 2026-12-03).
+_JIRA_ISSUE_EXPAND = (
+    "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations"
+)
+_JIRA_FIELD_BY_ID = {f["id"]: f for f in _JIRA_FIELDS}
+
+
+def _jira_expand_tokens(expand: str | None) -> set[str]:
+    """The comma-separated parts of a Jira `expand` value, without the spaces and tabs around each.
+
+    Jira Cloud reads them case-sensitively on `GET /rest/api/{2,3}/issue/{key}` and on
+    `GET`/`POST /rest/api/3/search/jql` (2026-11-28 and 2026-12-03): `names` and `schema` add the
+    matching map, and `NAMES` and `bogus` add neither. A part with a space or a tab around it still
+    adds its map, which on GET issue is empty when the space or tab comes first (`_jira_issue`).
+    """
+    return {part.strip(" \t") for part in (expand or "").split(",")}
+
+
+def _jira_expand_names(field_keys) -> dict[str, str]:
+    return {k: _JIRA_FIELD_BY_ID[k]["name"] for k in field_keys if k in _JIRA_FIELD_BY_ID}
+
+
+def _jira_expand_schema(field_keys) -> dict[str, dict]:
+    # `parent`, `issuekey` and `thumbnail` have no schema in Jira Cloud's field list (2026-12-03).
+    return {
+        k: _JIRA_FIELD_BY_ID[k]["schema"]
+        for k in field_keys
+        if "schema" in _JIRA_FIELD_BY_ID.get(k, {})
+    }
+
+
 def _issuetype(name: str, seed: str) -> dict:
     name = name or "Task"
     subtask = name.lower() in ("sub-task", "subtask")
@@ -3068,13 +3108,51 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
             prow = store.get_document(conn, "jira", row["parent_id"])
             if prow:
                 fields["parent"] = _jira_ref(request, prow, site)
+        # The system fields a Jira Cloud GET issue also served on a task with no time logged:
+        # `statusCategory` equal to `status.statusCategory`, the progress and time-tracking numbers
+        # empty, and `statuscategorychangedate` a datetime (measured 2026-11-28, and on 2026-12-03
+        # on each of 12 issues through API versions 2 and 3). On 2026-12-03
+        # `statuscategorychangedate` was under a second after `created` on an issue whose status
+        # never left its first category, and within a millisecond of the move on one moved to
+        # another category. The corpus records no category change, so the date is the
+        # resolution's, else the creation's.
+        fields.update(
+            {
+                "statusCategory": dict(fields["status"]["statusCategory"]),
+                "statuscategorychangedate": synth.jira_datetime(
+                    row["resolution_ts"] if row["resolution_ts"] else created
+                ),
+                "progress": {"progress": 0, "total": 0},
+                "aggregateprogress": {"progress": 0, "total": 0},
+                "timespent": None,
+                "timeestimate": None,
+                "timeoriginalestimate": None,
+                "aggregatetimespent": None,
+                "aggregatetimeestimate": None,
+                "aggregatetimeoriginalestimate": None,
+                "workratio": -1,
+                "worklog": {"startAt": 0, "maxResults": 20, "total": 0, "worklogs": []},
+                "environment": None,
+                "security": None,
+            }
+        )
     nid = row["numeric_id"]
     issue = {
+        "expand": _JIRA_ISSUE_EXPAND,
         "id": str(nid),
         "key": _issue_key(request, row),
         "self": f"{site}/rest/api/3/issue/{nid}",
-        "fields": fields,
     }
+    if not fields_only:
+        # Jira Cloud put both maps before `fields`, and served `"names": {}` for ` names` and
+        # `\tnames` where `names ` got the full map (2026-12-03).
+        expand_tokens = _jira_expand_tokens(expand)
+        unpadded = {part.rstrip(" \t") for part in expand.split(",")}
+        if "names" in expand_tokens:
+            issue["names"] = _jira_expand_names(fields) if "names" in unpadded else {}
+        if "schema" in expand_tokens:
+            issue["schema"] = _jira_expand_schema(fields) if "schema" in unpadded else {}
+    issue["fields"] = fields
     if not fields_only and "changelog" in (expand or ""):
         hist = store.jcol(row, "changelog")
         issue["changelog"] = {

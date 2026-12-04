@@ -146,6 +146,10 @@ def json_media_type(path: str, status_code: int) -> str:
     A wrong method on the path is Starlette's 405 here, the gateway's 404 on real, and both are
     the gateway's shape, charset included.
 
+    The agents backend's own answers go without the charset too, but its 403 has the path and the
+    status of the spent-window 403, which carries it, so they are told apart where they are made
+    (:func:`backlot.routers.github.answered_by_the_agents_backend`) rather than here.
+
     The parameter changes no byte of the body, JSON being UTF-8 by definition; what it changes is
     the header a client or a recorded fixture compares as a string. Imported lazily, as
     :func:`_routes` is, so the dependency between this package and the router stays one-way.

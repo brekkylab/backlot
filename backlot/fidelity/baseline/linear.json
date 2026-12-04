@@ -937,7 +937,7 @@
           "type": "[TeamPinnedResource!]!",
           "kind": "missing_field",
           "severity": "gap",
-          "note": "Linear's own description: \"References to team homes where the document is pinned.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. `documents` answers an empty page for every corpus, so no `Document` is reached either, and this schema declares no `TeamPinnedResource`."
+          "note": "Linear's own description: \"References to team homes where the document is pinned.\" No corpus states a pinned resource: a Linear record here is an issue with its team, its comments and the people on it. `documents` answers an empty page for every corpus, so no `Document` is reached either, and this schema declares no `TeamPinnedResource`."
         },
         "title": {
           "status": "implemented"

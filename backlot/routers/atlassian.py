@@ -4650,21 +4650,71 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     # Confluence Cloud on 2026-11-18.
     if "container" in wanted:
         page["container"] = space_obj
-    if "children" in wanted:
-        child_types = (
-            "database",
-            "folder",
-            "attachment",
-            "slide",
-            "comment",
-            "page",
-            "embed",
-            "whiteboard",
-        )
-        page["children"] = {
-            "_expandable": {t: f"/rest/api/content/{cid}/child/{t}" for t in child_types},
-            "_links": {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/child"},
+    child_types = (
+        "database",
+        "folder",
+        "attachment",
+        "slide",
+        "comment",
+        "page",
+        "embed",
+        "whiteboard",
+    )
+    # `descendants` names the same eight under `_expandable`, each with the link of its `descendant`
+    # listing, measured on Confluence Cloud on 2026-12-03. `children.page` and `descendants.page`
+    # add a `page` in place of that name: a listing of `limit` 25 whatever `limit` the read sent,
+    # its `size` the pages it holds and 0 under a page with no children, each result the row
+    # `child/page` serves for an `expand` of what the term names after `page.`
+    # (`children.page.history` expands each row's `history`), measured on 2026-11-28 and 2026-12-03.
+    # Under a page whose children have none, the descendants are the pages `child/page` lists.
+    # Confluence's REST reference has `descendant` return "child pages at all levels, rather than
+    # just the direct child pages"; this server lists the deeper ones after them, a level at a time,
+    # an order not measured, as no page on the site measured sits two levels below another.
+    pages_named: dict[str, list[str]] = {}
+    for term in (expand or "").split(","):
+        name, _, rest = term.partition(".")
+        sub, _, row_term = rest.partition(".")
+        if name in ("children", "descendants") and sub == "page":
+            pages_named.setdefault(name, []).append(row_term)
+    ids = auth.visible_ids(request, auth.atlassian_caller(request)) if pages_named else None
+
+    def page_listing(kids: list, route: str, row_expand: str) -> dict:
+        shown = kids[:25]
+        return {
+            "results": [_confluence_page(conn, request, k, row_expand) for k in shown],
+            "start": 0,
+            "limit": 25,
+            "size": len(shown),
+            "_links": {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/{route}"},
         }
+
+    def member(route: str, kids: list | None, name: str) -> dict:
+        row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
+        out = {} if kids is None else {"page": page_listing(kids, f"{route}/page", row_expand)}
+        types = child_types if kids is None else [t for t in child_types if t != "page"]
+        out["_expandable"] = {t: f"/rest/api/content/{cid}/{route}/{t}" for t in types}
+        out["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/{route}"}
+        return out
+
+    if "children" in wanted:
+        kids = None
+        if "children" in pages_named:
+            kids = store.children(conn, "confluence", cid, visible_ids=ids, limit=25)
+        page["children"] = member("child", kids, "children")
+    if "descendants" in wanted:
+        found = None
+        if "descendants" in pages_named:
+            found, seen, level = [], {str(cid)}, [cid]
+            while level and len(found) < 25:
+                below = []
+                for parent in level:
+                    for kid in store.children(conn, "confluence", parent, visible_ids=ids):
+                        if str(kid["id"]) not in seen:
+                            seen.add(str(kid["id"]))
+                            below.append(kid)
+                found.extend(below)
+                level = [kid["id"] for kid in below]
+        page["descendants"] = member("descendant", found, "descendants")
     page["_links"] = {
         "webui": webui,
         "tinyui": f"/x/{cid}",
@@ -4768,11 +4818,12 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
             "ancestors",
             "draftVersion",
         )
-        # The eight an `expand` serves, each of which leaves `_expandable` below.
+        # The nine an `expand` serves, each of which leaves `_expandable` below.
         served = wanted.keys() & {
             "space",
             "container",
             "children",
+            "descendants",
             "history",
             "version",
             "body",
@@ -4781,10 +4832,10 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
         }
         order = few if len(few) - len(served) <= 12 else many
         expandable = {name: links.get(name, "") for name in order}
-    # `space`, `container` and `children` were served above, before this dict existed, so they
-    # leave `_expandable` here.
-    for name in ("space", "container", "children"):
-        if name in wanted:
+    # `space`, `container`, `children` and `descendants` were served above, before this dict
+    # existed, so they leave `_expandable` here.
+    for name in ("space", "container", "children", "descendants"):
+        if name in page:
             expandable.pop(name)
     # A property that is served leaves `_expandable`: on the bare read real's `_expandable` lists
     # `body` and none of the three that read expanded, measured on 2026-10-23.
@@ -4936,6 +4987,7 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
             "version",
             "ancestors",
             "children",
+            "descendants",
             "container",
             "macroRenderedOutput",
             "body",

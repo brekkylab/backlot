@@ -9626,6 +9626,18 @@ _AUTOMATION_NOT_FOUND_404 = (
     1,
     None,
 )
+_AUTOMATION_TASKS_NOT_FOUND_404 = (
+    404,
+    "application/json",
+    (
+        b'{"documentation_url":"https://docs.github.com/rest",'
+        b'"error_code":"automation_not_found",'
+        b'"message":"Automation not found or you do not have access"}\n'
+    ),
+    "core",
+    1,
+    None,
+)
 _HEAD_405_GET_POST = (405, None, b"", "core", 1, ("GET", "POST"))
 _HEAD_405_GET_PATCH_DELETE = (405, None, b"", "core", 1, ("GET", "PATCH", "DELETE"))
 _HEAD_405_DELETE_GET_PATCH = (405, None, b"", "core", 1, ("DELETE", "GET", "PATCH"))
@@ -9634,6 +9646,7 @@ _HEAD_405_DELETE_GET_PUT = (405, None, b"", "core", 1, ("DELETE", "GET", "PUT"))
 _HEAD_405_GET_PATCH = (405, None, b"", "core", 1, ("GET", "PATCH"))
 _405_DELETE_PUT = (405, None, b"", "core", 1, ("DELETE", "PUT"))
 _COPILOT_403 = (403, "application/json", _COPILOT, "core", 1, None)
+_COPILOT_MISSION_CONTROL_403 = (403, "application/json", _COPILOT, "mission_control", 1, None)
 _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/available-tools", _AUTOMATION_NOT_FOUND_404),
@@ -9643,7 +9656,7 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations/abc", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/revisions", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404),
-    ("GET", "/agents/repos/psf/requests/automations/1/tasks", _JSON_404_CORE),
+    ("GET", "/agents/repos/psf/requests/automations/1/tasks", _AUTOMATION_TASKS_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/pulls/1/agent-merge", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/tasks", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/tasks/1", _JSON_404_CORE),
@@ -9701,6 +9714,9 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("POST", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
     ("PUT", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT_403),
+    ("POST", "/agents/repos/psf/requests/tasks", _COPILOT_MISSION_CONTROL_403),
+    ("PUT", "/agents/repos/psf/requests/pulls/1/agent-merge", _COPILOT_MISSION_CONTROL_403),
+    ("DELETE", "/agents/repos/psf/requests/pulls/1/agent-merge", _COPILOT_MISSION_CONTROL_403),
 ]
 
 
@@ -9721,6 +9737,11 @@ _AGENT_BACKEND_JSON = [
     ("GET", "/agents/repos/psf/requests/automations/1", _AUTOMATION_NOT_FOUND_404[2]),
     ("GET", "/agents/repos/psf/requests/automations/available-tools", _AUTOMATION_NOT_FOUND_404[2]),
     ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404[2]),
+    (
+        "GET",
+        "/agents/repos/psf/requests/automations/1/tasks",
+        _AUTOMATION_TASKS_NOT_FOUND_404[2],
+    ),
     ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT),
     ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
     ("DELETE", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
@@ -9757,6 +9778,35 @@ def test_github_the_agents_backend_json_carries_no_charset(
     anonymous = c.request(method, url)
     assert anonymous.status_code == 401, path
     assert anonymous.headers["content-type"] == "application/json; charset=utf-8", path
+
+
+def test_github_mission_control_writes_and_automation_tasks_read(tmp_path):
+    """Measured on api.github.com (2026-12-03): `POST …/tasks`, `PUT …/pulls/1/agent-merge` and
+    `DELETE …/pulls/1/agent-merge` answer 403 `copilot_plan_required` (108 bytes, no charset) on
+    `mission_control` at `limit: 60` (`used` 1, 2, 3), and `GET …/automations/1/tasks` answers 404
+    `automation_not_found` (148 bytes, no charset) on `core`."""
+    with corpus_client(tmp_path, []) as (c, s):
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        base = "/github/agents/repos/psf/requests"
+        writes = [
+            ("POST", f"{base}/tasks", b"{}"),
+            ("PUT", f"{base}/pulls/1/agent-merge", b"{}"),
+            ("DELETE", f"{base}/pulls/1/agent-merge", None),
+        ]
+        for expected_used, (method, url, body) in enumerate(writes, start=1):
+            r = c.request(method, url, headers=h, content=body)
+            assert r.status_code == 403
+            assert r.headers["content-type"] == "application/json"
+            assert r.content == _COPILOT and len(r.content) == 108
+            assert r.headers["x-ratelimit-resource"] == "mission_control"
+            assert r.headers["x-ratelimit-limit"] == "60"
+            assert r.headers["x-ratelimit-used"] == str(expected_used)
+
+        tasks = c.get(f"{base}/automations/1/tasks", headers=h)
+        assert tasks.status_code == 404
+        assert tasks.headers["content-type"] == "application/json"
+        assert tasks.content == _AUTOMATION_TASKS_NOT_FOUND_404[2] and len(tasks.content) == 148
+        assert tasks.headers["x-ratelimit-resource"] == "core"
 
 
 @pytest.mark.parametrize("headers", _COUNTED_TOKEN_SHAPED)

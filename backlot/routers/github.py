@@ -706,12 +706,9 @@ _AGENT_TAG_OPERATIONS = frozenset(
 #: of the list, of one automation (`1`, `0`, `abc`, `available-tools`, `available-triggers`), of its
 #: revisions and of one revision (`1`) were each 404
 #: `{"documentation_url":"https://docs.github.com/rest","message":"not found"}` and a newline, 75
-#: bytes, each under `content-type: application/json` with no charset, on `core` and counted. The
-#: baseline's other operations on an automation's tasks, a repository's tasks and a pull's agent
-#: merge keep the refusal of :func:`refuse_an_unserved_operation`: real answered
-#: `GET …/automations/1/tasks` with a 404 of its own, `automation_not_found`, and the writes on
-#: `…/tasks` and on `…/pulls/1/agent-merge` with the 403 above on `mission_control`
-#: (2026-12-03).
+#: bytes, each under `content-type: application/json` with no charset, on `core` and counted.
+#: `GET …/automations/1/tasks` answered 404 `automation_not_found`, 148 bytes, `application/json`
+#: with no charset, on `core` (2026-12-03).
 _AGENT_AUTOMATION_OPERATIONS = frozenset(
     {
         "GET /agents/repos/{}/{}/automations",
@@ -723,11 +720,24 @@ _AGENT_AUTOMATION_OPERATIONS = frozenset(
         "DELETE /agents/repos/{}/{}/automations/{}",
         "GET /agents/repos/{}/{}/automations/{}/revisions",
         "GET /agents/repos/{}/{}/automations/{}/revisions/{}",
+        "GET /agents/repos/{}/{}/automations/{}/tasks",
         "POST /agents/repos/{}/{}/automations/{}/tasks",
     }
 )
+#: Repository task creation and pull agent-merge writes: answered by
+#: :func:`refuse_a_credential_on_an_agent_path` with :data:`_COPILOT_PLAN_REQUIRED` (108 bytes,
+#: `application/json` with no charset) under `x-ratelimit-resource: mission_control` at `limit: 60`,
+#: measured against api.github.com on `/agents/repos/psf/requests` on 2026-12-03 (`used` 1, 2, 3).
+_AGENT_MISSION_CONTROL_OPERATIONS = frozenset(
+    {
+        "POST /agents/repos/{}/{}/tasks",
+        "PUT /agents/repos/{}/{}/pulls/{}/agent-merge",
+        "DELETE /agents/repos/{}/{}/pulls/{}/agent-merge",
+    }
+)
 #: The GitHub baseline's ``missing`` operations (``backlot.published``), read as `_ROUTED_AS` and
-#: `_NOT_ROUTED` say, less :data:`_AGENT_TAG_OPERATIONS` and :data:`_AGENT_AUTOMATION_OPERATIONS`.
+#: `_NOT_ROUTED` say, less :data:`_AGENT_TAG_OPERATIONS`, :data:`_AGENT_AUTOMATION_OPERATIONS` and
+#: :data:`_AGENT_MISSION_CONTROL_OPERATIONS`.
 #: One under `/organizations/{}` is matched at `/orgs/{}`, the path ``backlot.main``'s
 #: `resolve_github_id_paths` hands on for it; real answered each of the 13 under both with "Bad
 #: credentials" for `Bearer nope` (2026-10-14).
@@ -737,6 +747,7 @@ _PUBLISHED_NOT_SERVED = published.operations(
     if op not in _NOT_ROUTED
     and op not in _AGENT_TAG_OPERATIONS
     and op not in _AGENT_AUTOMATION_OPERATIONS
+    and op not in _AGENT_MISSION_CONTROL_OPERATIONS
 )
 #: The two operations api.github.com routes though its description does not publish them,
 #: matched one segment at a time: `GET /agents/automations/{available-tools,available-triggers,1}`
@@ -832,6 +843,17 @@ _AGENT_AUTOMATION_READS = published.operations(
 _AGENT_AUTOMATION_NOT_FOUND = (
     b'{"documentation_url":"https://docs.github.com/rest","message":"not found"}\n'
 )
+_AGENT_AUTOMATION_TASKS_READ = published.operations(
+    ("GET /agents/repos/{}/{}/automations/{}/tasks",)
+)
+#: Real's answer to `GET /agents/repos/{}/{}/automations/{}/tasks` for a token that resolves
+#: (148 bytes, `application/json` with no charset, measured 2026-12-03).
+_AGENT_AUTOMATION_TASKS_NOT_FOUND = (
+    b'{"documentation_url":"https://docs.github.com/rest",'
+    b'"error_code":"automation_not_found",'
+    b'"message":"Automation not found or you do not have access"}\n'
+)
+_MISSION_CONTROL_WRITES = published.operations(_AGENT_MISSION_CONTROL_OPERATIONS)
 
 
 def agent_head_allow(method: str, path: str) -> tuple[str, ...] | None:
@@ -1738,6 +1760,11 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
             return Response(
                 _AGENT_AUTOMATION_NOT_FOUND, status_code=404, media_type="application/json"
             )
+        if published.includes(_AGENT_AUTOMATION_TASKS_READ, "GET", path):
+            request.state.github_agents_backend = True
+            return Response(
+                _AGENT_AUTOMATION_TASKS_NOT_FOUND, status_code=404, media_type="application/json"
+            )
         return PlainTextResponse("404 page not found\n", status_code=404)
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
         request.state.github_agents_backend = True
@@ -1816,6 +1843,7 @@ RATE_LIMITS: dict[str, _ResourceLimit] = {
     "search": _ResourceLimit(10, 30, SEARCH_RATE_LIMIT_WINDOW),
     "code_search": _ResourceLimit(10, 10, SEARCH_RATE_LIMIT_WINDOW),
     "webhook_deliveries": _ResourceLimit(60, 500, WEBHOOK_RATE_LIMIT_WINDOW),
+    "mission_control": _ResourceLimit(60, 60, RATE_LIMIT_WINDOW),
 }
 
 
@@ -1851,7 +1879,12 @@ _WEBHOOK_PATH = re.compile(
 
 
 def rate_limit_resource(
-    path: str, status_code: int, unparseable: bool = False, *, authenticated: bool
+    path: str,
+    status_code: int,
+    unparseable: bool = False,
+    *,
+    authenticated: bool,
+    method: str = "GET",
 ) -> str:
     """The resource a request to ``path`` answered with ``status_code`` counts against.
 
@@ -1888,6 +1921,10 @@ def rate_limit_resource(
     """
     if authenticated and _WEBHOOK_PATH.fullmatch(path):
         return "webhook_deliveries"
+    if authenticated and published.includes(
+        _MISSION_CONTROL_WRITES, method, path.removeprefix("/github")
+    ):
+        return "mission_control"
     if path == CODE_SEARCH_PATH:
         return "core" if status_code == 401 and not unparseable else "code_search"
     if path.startswith(SEARCH_PREFIX):
@@ -2100,7 +2137,11 @@ def rate_limit_headers(request: Request, status_code: int, *, count: bool = True
     key, authenticated = rate_limit_caller(request)
     unparseable = key.startswith("unparseable:")
     resource = rate_limit_resource(
-        request.url.path, status_code, unparseable, authenticated=authenticated
+        request.url.path,
+        status_code,
+        unparseable,
+        authenticated=authenticated,
+        method=request.method,
     )
     counted, limit = rate_limit_window(resource, authenticated, unparseable)
     windows = _rate_limit_windows(request.app)
@@ -2239,6 +2280,7 @@ def rate_limit_refusal(request: Request) -> Response | None:
         401 if not authenticated else 200,
         unparseable,
         authenticated=authenticated,
+        method=request.method,
     )
     if resource == "code_search" and _a_header_without_a_credential(request):
         return None

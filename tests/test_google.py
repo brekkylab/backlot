@@ -26597,6 +26597,20 @@ _GMAIL_LABEL_TEST_ROWS = [
     ('is:"" unread', ["plan"]),
     ("is: from:me", []),
     ("is:-unread", []),
+    ("NOT is:unread", ["reply", "lunch"]),
+    ("NOT is: unread", ["reply", "lunch"]),
+    ("NOT is: -unread", ["plan"]),
+    ("NOT -is:unread", ["plan"]),
+    ("NOT NOT is:unread", ["plan"]),
+    ("NOT NOT is: -unread", ["reply", "lunch"]),
+    ("NOT is:read", ["plan"]),
+    ("NOT is: -read", ["reply", "lunch"]),
+    ("NOT category:promotions", ["plan", "reply"]),
+    ("NOT category: promotions", ["plan", "reply"]),
+    ("NOT category: -promotions", ["lunch"]),
+    ("NOT -category:promotions", ["lunch"]),
+    ("NOT is:", []),
+    ("NOT category:", []),
 ]
 
 

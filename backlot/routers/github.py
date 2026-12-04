@@ -4817,12 +4817,13 @@ async def _contents_response(
     _require_repo(conn, repo, ids)
     _require_ref(conn, owner, repo, ref, ids)
     ab = _api_base(request)
+    effective_ref = ref or _default_branch(conn, repo)
     path = path.strip("/")
     if path:
         row = store.get_repo_file(conn, repo, path, ids, ref=ref)
         if row is not None:
             return _raw_response(request, row["content"], unread=1.0) or _file_obj(
-                owner, repo, row, ab, ref
+                owner, repo, row, ab, effective_ref
             )
     rows = store.list_repo_files(conn, repo, ids)
     entries = _tree_from_paths(owner, repo, rows, ab)
@@ -4832,7 +4833,7 @@ async def _contents_response(
     if not is_dir:
         raise HTTPException(status_code=404, detail="Not Found")
     children = [e for e in entries if _dirname(e["path"]) == path]
-    return [_contents_child(owner, repo, e, ab) for e in children]
+    return [_contents_child(owner, repo, e, ab, effective_ref) for e in children]
 
 
 def _require_ref(conn, owner: str, repo: str, ref: str | None, ids) -> None:
@@ -5262,7 +5263,7 @@ async def get_readme_for_a_directory(
     if row is None:
         raise HTTPException(status_code=404, detail="Not Found")
     return _raw_response(request, row["content"]) or _file_obj(
-        owner, repo, row, _api_base(request), ref
+        owner, repo, row, _api_base(request), ref or _default_branch(conn, repo)
     )
 
 
@@ -5282,7 +5283,9 @@ async def get_readme(owner: str, repo: str, request: Request, ref: str | None = 
     ab = _api_base(request)
     row = _readme_row(conn, repo, "", ids, ref)
     if row is not None:
-        return _raw_response(request, row["content"]) or _file_obj(owner, repo, row, ab, ref)
+        return _raw_response(request, row["content"]) or _file_obj(
+            owner, repo, row, ab, ref or _default_branch(conn, repo)
+        )
     raise HTTPException(status_code=404, detail="Not Found")
 
 
@@ -5609,19 +5612,16 @@ def _file_obj(owner: str, repo: str, row, api_base: str = "", ref: str | None = 
     """The Contents API's file-object shape (base64 body), used by both /contents/{path}
     and /readme — real GitHub serves both from the same underlying object.
 
-    `ref` is carried into every link, as real GitHub does. Without it a `?ref=`-selected response
-    holds one snapshot's bytes while `url`/`_links.self` fetch HEAD, so a client re-reading the file
-    it was just handed gets different content under the same `path`. It is the SELECTED ref rather
-    than the row's own, so a ref that named no snapshot (and fell back to HEAD) does not invent a
-    revision the corpus never stated.
+    `ref` is carried into every link (defaulting to the repository's default branch), with `/`
+    kept unencoded, as measured on api.github.com on 2026-12-03 (`psf/requests` for
+    `contents/.coveragerc`, `?ref=bug/5671`, and `?ref=v2.32.3`).
     """
     content = row["content"]
     path = row["path"]
     name = path.rsplit("/", 1)[-1]
     sha = _blob_sha(content)
-    q = f"?ref={quote(ref, safe='')}" if ref else ""
-    rev = quote(ref, safe="") if ref else "main"
-    url = f"{api_base}/repos/{owner}/{repo}/contents/{path}{q}"
+    rev = quote(ref or _DEFAULT_BRANCH, safe="/")
+    url = f"{api_base}/repos/{owner}/{repo}/contents/{path}?ref={rev}"
     git_url = f"{api_base}/repos/{owner}/{repo}/git/blobs/{sha}"
     html_url = f"https://github.com/{owner}/{repo}/blob/{rev}/{path}"
     download_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{rev}/{path}"
@@ -5642,18 +5642,26 @@ def _file_obj(owner: str, repo: str, row, api_base: str = "", ref: str | None = 
     }
 
 
-def _contents_child(owner: str, repo: str, entry: dict, api_base: str = "") -> dict:
-    """One element of a directory listing (real Contents API array shape)."""
+def _contents_child(
+    owner: str, repo: str, entry: dict, api_base: str = "", ref: str | None = None
+) -> dict:
+    """One element of a directory listing (real Contents API array shape).
+
+    Carries the ref read (or the repository's default branch) into `url`, `html_url`,
+    `download_url`, and `_links` with `/` kept unencoded, as measured on api.github.com on
+    2026-12-03 (`psf/requests` `contents`, `contents?ref=bug/5671`, and `contents?ref=v2.32.3`).
+    """
     is_file = entry["type"] == "blob"
     name = entry["path"].rsplit("/", 1)[-1]
-    self_url = f"{api_base}/repos/{owner}/{repo}/contents/{entry['path']}"
+    rev = quote(ref or _DEFAULT_BRANCH, safe="/")
+    self_url = f"{api_base}/repos/{owner}/{repo}/contents/{entry['path']}?ref={rev}"
     git_url = (
         f"{api_base}/repos/{owner}/{repo}/git/blobs/{entry['sha']}"
         if is_file
         else f"{api_base}/repos/{owner}/{repo}/git/trees/{entry['sha']}"
     )
     html_url = (
-        f"https://github.com/{owner}/{repo}/{'blob' if is_file else 'tree'}/main/{entry['path']}"
+        f"https://github.com/{owner}/{repo}/{'blob' if is_file else 'tree'}/{rev}/{entry['path']}"
     )
     return {
         "name": name,
@@ -5664,7 +5672,7 @@ def _contents_child(owner: str, repo: str, entry: dict, api_base: str = "") -> d
         "html_url": html_url,
         "git_url": git_url,
         "download_url": (
-            f"https://raw.githubusercontent.com/{owner}/{repo}/main/{entry['path']}"
+            f"https://raw.githubusercontent.com/{owner}/{repo}/{rev}/{entry['path']}"
             if is_file
             else None
         ),

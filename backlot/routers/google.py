@@ -1885,9 +1885,7 @@ def _gmail_size_words(q: str) -> str:
             # A `-` right after the size is dropped, not read as a negation of the word.
             rest = rest[1:]
         elif (
-            not text
-            or text.startswith("-")
-            or (read.group(2) is None and re.match(r"\.[0-9]", text))
+            not text or text.startswith("-") or (read.group(2) is None and re.match(r"\.\d", text))
         ):
             # A decimal point and a digit after a size with no unit, as in `1.5M`, keep the value whole.
             return m.group(0)

@@ -4486,6 +4486,8 @@ def test_jira_status_category_and_fields(tmp_path):
     d = _jira_issue(conn, bare_request(), _jira_row(conn, "D"))["fields"]
     assert d["reporter"]["emailAddress"] == "ava@acme.com"
     assert f["resolution"]["name"] == "Done" and f["resolutiondate"].startswith("2026-03-01")
+    assert f["statuscategorychangedate"] == f["resolutiondate"]
+    assert d["statuscategorychangedate"] == d["created"]
     assert f["duedate"] == "2026-04-01" and f["fixVersions"][0]["name"] == "1.2.0"
     # richer actor object
     assert "avatarUrls" in f["assignee"] and f["assignee"]["accountType"] == "atlassian"
@@ -5149,6 +5151,37 @@ def _issue_get(client, admin_h, path, query, signed, named):
 def test_jira_get_issue_converts_its_boolean_parameters_ahead_of_the_lookup(paged):
     client, headers = paged
     assert _failures(_issue_get, _ISSUE_GET_ROWS, client, headers) == {}
+
+
+@pytest.mark.parametrize("version", ["2", "3"])
+def test_jira_get_issue_serves_the_progress_time_tracking_and_status_category_fields(
+    paged, version
+):
+    """The fields `_jira_issue` adds to a task with no time logged, as its comment records them."""
+    client, headers = paged
+    r = client.get(f"/atlassian/rest/api/{version}/issue/PAY-7", headers=headers)
+    assert r.status_code == 200, r.text
+    fields = r.json()["fields"]
+    empty = {"progress": 0, "total": 0}
+    assert {k: fields[k] for k in ("progress", "aggregateprogress", "workratio", "worklog")} == {
+        "progress": empty,
+        "aggregateprogress": empty,
+        "workratio": -1,
+        "worklog": {"startAt": 0, "maxResults": 20, "total": 0, "worklogs": []},
+    }
+    for name in (
+        "timespent",
+        "timeestimate",
+        "timeoriginalestimate",
+        "aggregatetimespent",
+        "aggregatetimeestimate",
+        "aggregatetimeoriginalestimate",
+        "environment",
+        "security",
+    ):
+        assert name in fields and fields[name] is None, name
+    assert fields["statusCategory"] == fields["status"]["statusCategory"]
+    assert fields["statuscategorychangedate"] == fields["created"]
 
 
 def _bodies(d):

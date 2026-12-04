@@ -3068,6 +3068,34 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
             prow = store.get_document(conn, "jira", row["parent_id"])
             if prow:
                 fields["parent"] = _jira_ref(request, prow, site)
+        # The system fields a Jira Cloud GET issue also served on a task with no time logged:
+        # `statusCategory` equal to `status.statusCategory`, the progress and time-tracking numbers
+        # empty, and `statuscategorychangedate` a datetime (measured 2026-11-28, and on 2026-12-03
+        # on each of 12 issues through API versions 2 and 3). On 2026-12-03
+        # `statuscategorychangedate` was under a second after `created` on an issue whose status
+        # never left its first category, and within a millisecond of the move on one moved to
+        # another category. The corpus records no category change, so the date is the
+        # resolution's, else the creation's.
+        fields.update(
+            {
+                "statusCategory": dict(fields["status"]["statusCategory"]),
+                "statuscategorychangedate": synth.jira_datetime(
+                    row["resolution_ts"] if row["resolution_ts"] else created
+                ),
+                "progress": {"progress": 0, "total": 0},
+                "aggregateprogress": {"progress": 0, "total": 0},
+                "timespent": None,
+                "timeestimate": None,
+                "timeoriginalestimate": None,
+                "aggregatetimespent": None,
+                "aggregatetimeestimate": None,
+                "aggregatetimeoriginalestimate": None,
+                "workratio": -1,
+                "worklog": {"startAt": 0, "maxResults": 20, "total": 0, "worklogs": []},
+                "environment": None,
+                "security": None,
+            }
+        )
     nid = row["numeric_id"]
     issue = {
         "id": str(nid),

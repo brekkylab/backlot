@@ -2683,7 +2683,8 @@ async def vendor_json_media_type(request: Request, call_next):
     """Put the vendor's own `content-type` on a JSON body, where one is measured.
 
     Real GitHub answers `application/json; charset=utf-8` on every JSON response but code search's
-    (see ``backlot.errors.github.json_media_type``), Jira `application/json;charset=UTF-8` on
+    (see ``backlot.errors.github.json_media_type``) and the agents backend's
+    (``github.answered_by_the_agents_backend``), Jira `application/json;charset=UTF-8` on
     every `application/json` body but its gateway's 403
     (``backlot.errors.atlassian.json_media_type``), and Notion `application/json; charset=utf-8` on
     every JSON answer (``backlot.errors.notion.json_media_type``); FastAPI's ``JSONResponse``
@@ -2699,11 +2700,14 @@ async def vendor_json_media_type(request: Request, call_next):
     The status goes along with the path because the answer can depend on it: code search's own 200
     and 422 carry no charset where the gateway's 401 on the same path does. An answer given in front
     of Jira is not Jira's, and keeps the type its layer gives (the edge's `;` 400,
-    ``errors.atlassian.front_door``).
+    ``errors.atlassian.front_door``), and so does one the GitHub agents backend gives, whose path
+    and status do not tell it.
     """
     response = await call_next(request)
-    if response.headers.get("content-type") == "application/json" and not request.scope.get(
-        "atlassian_front_door"
+    if (
+        response.headers.get("content-type") == "application/json"
+        and not request.scope.get("atlassian_front_door")
+        and not github.answered_by_the_agents_backend(request)
     ):
         media_type = errors.json_media_type(request.url.path, response.status_code)
         if media_type is not None:

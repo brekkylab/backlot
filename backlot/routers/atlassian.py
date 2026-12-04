@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import base64
 import binascii
+import calendar
 import hashlib
 import json
+import math
 import re
 import time
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from html.entities import codepoint2name
+from operator import eq, ge, gt, le, lt
 from pathlib import Path
 from urllib.parse import quote
 
@@ -1302,11 +1305,12 @@ async def jira_search(request: Request):
     assignee_match = _assignee_from_jql(jql, caller)
     key_match = _key_from_jql(jql)
     name_match = _name_from_jql(jql)
-    if assignee_match is not None or key_match is not None or name_match is not None:
-        # A clause `_assignee_from_jql`, `_key_from_jql` or `_name_from_jql` reads narrows the rows
-        # the project and the text term leave, so it is read over the whole match set and the page
-        # cut from what it keeps: a count taken before it would make `nextPageToken` promise rows
-        # the clause then drops.
+    date_match = _date_from_jql(jql)
+    if any(match is not None for match in (assignee_match, key_match, name_match, date_match)):
+        # A clause `_assignee_from_jql`, `_key_from_jql`, `_name_from_jql` or `_date_from_jql`
+        # reads narrows the rows the project and the text term leave, so it is read over the whole
+        # match set and the page cut from what it keeps: a count taken before it would make
+        # `nextPageToken` promise rows the clause then drops.
         if term:
             matched = store.search_documents(
                 conn, term, "jira", ids, limit=100_000, container=container, jira_order=order_by
@@ -1321,6 +1325,7 @@ async def jira_search(request: Request):
             if (assignee_match is None or assignee_match(r["assignee_email"]))
             and (key_match is None or key_match(r))
             and (name_match is None or name_match(r))
+            and (date_match is None or date_match(r))
         ]
         total = len(kept)
         rows = kept[offset : offset + limit]
@@ -2651,37 +2656,55 @@ def _key_from_jql(jql: str):
     return lambda row: all(named(row, by_id, values) != negate for by_id, values, negate in tests)
 
 
+def _jql_word(tokens, i: int) -> str | None:
+    """Token ``i`` in lower case when it is an unquoted word, else ``None``."""
+    if 0 <= i < len(tokens) and tokens[i][2] and tokens[i][0][0] not in "\"'":
+        return tokens[i][0].lower()
+    return None
+
+
+def _jql_clause_starts(jql: str, fields):
+    """The tokens of ``jql`` and, for each clause on a field named in ``fields``, the index of the
+    token naming it with that name in lower case, or ``None`` when ``jql`` joins its clauses with
+    `OR` or negates one with `NOT`."""
+    parser = _JqlParser(jql)
+    parser.parse()
+    tokens = parser.tokens
+
+    def opens_clause(i: int) -> bool:
+        return i == 0 or tokens[i - 1][0] in ("(", "&&", "&") or _jql_word(tokens, i - 1) == "and"
+
+    starts = []
+    for i in range(len(tokens)):
+        text = _jql_word(tokens, i)
+        if text == "or" or tokens[i][0] in ("||", "|", "!"):
+            return None
+        if text == "not" and opens_clause(i):
+            return None
+        if text in fields and opens_clause(i):
+            starts.append((i, text))
+    return tokens, starts
+
+
 def _jql_value_clauses(jql: str, fields):
     """The `=`, `!=`, `in`, `not in`, `is` and `is not` clauses ``jql`` puts on a field named in
     ``fields``, each as the field, its values and whether it is negated, or ``None`` when ``jql``
     joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted. An `is`
     clause is kept only when its value is `EMPTY` or `null`, and a clause whose value is a function
     call is left out."""
-    parser = _JqlParser(jql)
-    parser.parse()
-    tokens = parser.tokens
+    found = _jql_clause_starts(jql, fields)
+    if found is None:
+        return None
+    tokens, starts = found
 
     def word(i: int) -> str | None:
-        """Token ``i`` in lower case when it is an unquoted word, else ``None``."""
-        if 0 <= i < len(tokens) and tokens[i][2] and tokens[i][0][0] not in "\"'":
-            return tokens[i][0].lower()
-        return None
+        return _jql_word(tokens, i)
 
     def raw(i: int) -> str | None:
         return tokens[i][0] if 0 <= i < len(tokens) else None
 
-    def opens_clause(i: int) -> bool:
-        return i == 0 or raw(i - 1) in ("(", "&&", "&") or word(i - 1) == "and"
-
     clauses = []
-    for i in range(len(tokens)):
-        text = word(i)
-        if text == "or" or raw(i) in ("||", "|", "!"):
-            return None
-        if text == "not" and opens_clause(i):
-            return None
-        if text not in fields or not opens_clause(i):
-            continue
+    for i, text in starts:
         if raw(i + 1) in ("=", "!=") and i + 2 < len(tokens) and tokens[i + 2][2]:
             if raw(i + 3) == "(":  # a function call
                 continue
@@ -2753,6 +2776,98 @@ def _name_from_jql(jql: str):
         return served["name"].lower() in values or served["id"] in values
 
     return lambda row: all(named(served(row), values) != negate for served, values, negate in tests)
+
+
+#: The date each field's clause is compared with, by the names `field` lists for it in
+#: `clauseNames`: its place in what :func:`_jira_times` returns.
+_JQL_DATE_FIELDS = {"created": 0, "createddate": 0, "updated": 1, "updateddate": 1}
+_JQL_COMPARISONS = {
+    "=": eq,
+    "<": lt,
+    "<=": le,
+    ">": gt,
+    ">=": ge,
+}
+_JQL_DATE = re.compile(
+    r"([0-9]{4})([-/])([0-9]{1,2})\2([0-9]{1,2})(?: ([0-9]{1,2}):([0-9]{2})(?::[0-9]{2})?)?"
+)
+_JQL_RELATIVE_DATE = re.compile(
+    r"([+-]?)([0-9]{1,9}[wdhm](?: [0-9]{1,9}[wdhm])*)", flags=re.IGNORECASE | re.ASCII
+)
+_JQL_UNIT_SECONDS = {"w": 604800, "d": 86400, "h": 3600, "m": 60}
+
+
+def _jql_moment(value: str, now: float) -> float | None:
+    """The epoch second a date value names at ``now``: a date, its midnight when it has no time, in
+    UTC as the users served here are, or an offset from ``now`` of one or more terms, the sign
+    before the first covering them all. A day past the end of its month, up to 31, names the
+    month's last day, `24:00` the next midnight, and seconds are dropped. ``None`` for a number
+    with no unit, and NaN, which no comparison matches, for any other value.
+
+    Measured on Jira Cloud on 2026-12-03, on a project of twelve issues and a user at UTC+9, under
+    `>=`: `-1D`, `-24H` and `-60M` kept what `"-1d"`, `-24h` and `-60m` kept, `"-2w 4d"` two issues
+    created 17 days before beside those `-2w` kept, `"2026-11-16 11:02:20"` one created at 11:02:16
+    on 2026-11-16, `"2026-11-16 24:00"` none of that date's, and `"2026-1-5"`, `"2026-11-16 9:05"`
+    and `"2026-02-30"` what a date there keeps, where `-1y`, `"-2w4d"`, `"-2w -4d"`,
+    `"0000-01-01"`, `"2026-11-16T11:00"`, `"16/Nov/26"` and `"2026-11-16 25:00"` kept none, as
+    `-1y`, `"0000-01-01"`, `"2026-1-5"`, `"2026-02-30"`, `"2026-11-16 25:00"` and
+    `"2026-11-16 11:60"` did under `<`."""
+    if relative := _JQL_RELATIVE_DATE.fullmatch(value):
+        terms = relative[2].lower().split(" ")
+        offset = sum(int(term[:-1]) * _JQL_UNIT_SECONDS[term[-1]] for term in terms)
+        return now - offset if relative[1] == "-" else now + offset
+    if date := _JQL_DATE.fullmatch(value):
+        year, month, day, hour, minute = (int(part or 0) for part in date.group(1, 3, 4, 5, 6))
+        if not (1 <= month <= 12 and 1 <= day <= 31 and minute < 60 and hour * 60 + minute <= 1440):
+            return math.nan
+        try:
+            day = min(day, calendar.monthrange(year, month)[1])
+            midnight = datetime(year, month, day, tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return math.nan
+        return midnight + hour * 3600 + minute * 60
+    return None if re.fullmatch("[+-]?[0-9]+", value) else math.nan
+
+
+def _date_from_jql(jql: str):
+    """A test of a row for the `created` and `updated` clauses in ``jql``, or ``None`` when it
+    carries none, joins its clauses with `OR` or negates one with `NOT`.
+
+    Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, two created on
+    2026-11-16 and four on 2026-09-03: `created >= "2026-03-01"` kept all six and
+    `created < "2026-02-01"` none; `created >= "2026-11-01"` kept the two and
+    `created < "2026-11-01"` the four; `created > "2026-09-03" AND created < "2026-11-16"` kept
+    four, those of the first date; `updated >= "2026-10-01"` kept three and
+    `updated >= "2030-01-01"` none; `created >= -30d` kept the two and `created >= -1d` none; and
+    `created = "2026-11-16"`, `created >= nope` and `created >= "2026-13-45"` kept none, at 200.
+
+    Atlassian's "JQL fields" page says of both fields that "if a time-component is not specified,
+    midnight will be assumed", that results are relative to the user's time zone, and names the
+    formats "yyyy/MM/dd HH:mm", "yyyy-MM-dd HH:mm", "yyyy/MM/dd" and "yyyy-MM-dd" and the relative
+    units "w", "d", "h" and "m" (read 2026-12-03).
+
+    Left unread: `!=`, `in`, `is`, a function call and a number with no unit."""
+    found = _jql_clause_starts(jql, _JQL_DATE_FIELDS)
+    if found is None:
+        return None
+    tokens, starts = found
+    now = time.time()
+    tests = []
+    for i, field in starts:
+        clause = [text for text, _, _ in tokens[i + 1 : i + 4]]
+        if len(clause) < 2 or clause[0] not in _JQL_COMPARISONS or clause[2:] == ["("]:
+            continue
+        moment = _jql_moment(_jql_text(clause[1]), now) if tokens[i + 2][2] else None
+        if moment is not None:
+            tests.append((_JQL_DATE_FIELDS[field], _JQL_COMPARISONS[clause[0]], moment))
+    if not tests:
+        return None
+
+    def kept(row) -> bool:
+        times = _jira_times(row)
+        return all(compare(times[which], moment) for which, compare, moment in tests)
+
+    return kept
 
 
 # Jira Cloud has exactly three status categories; a status name maps to one of them.
@@ -2863,11 +2978,17 @@ def _issuetype(name: str, seed: str) -> dict:
     }
 
 
-def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool = False) -> dict:
-    site = _site(request)
+def _jira_times(row) -> tuple[int, int]:
+    """The epoch seconds an issue was created and last updated, as it is served."""
     # `is not None`: an issue dated 1970-01-01T00:00:00Z stores 0 and must serve it.
     created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(row["key"])
     updated = row["updated_ts"] if row["updated_ts"] is not None else created + 3600
+    return created, updated
+
+
+def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool = False) -> dict:
+    site = _site(request)
+    created, updated = _jira_times(row)
     pkey = _project_key(conn, row["project"])
     project_id = _jira_project_id(row["project"])
     reporter = _jira_actor(row["reporter_email"] or row["author_email"], site)

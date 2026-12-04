@@ -13,14 +13,17 @@ import json
 import re
 import string
 import time
+from datetime import date
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 import yaml
+from fastapi import HTTPException
 
 from backlot import store, synth
 from backlot.config import Settings
 from backlot.pagination import encode_cursor
+from backlot.routers.github import _since
 from tests._helpers import (
     build_corpus,
     client_for,
@@ -685,6 +688,15 @@ _SINCE_FILTER = {
     "since=2026-11-19%2024": {"Private bug"},
     "since=2026-11-20T24": {"Private bug"},
     "since=2026-11-20T24Z": {"Private bug"},
+    # an hour with no colon after it, and a week date before a time
+    "since=2026-11-19T17": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19T1700": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19%2017": {"Fix", "Private bug"},
+    "since=2026-11-19%201700": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T02Z": {"Private bug"},
+    "since=2026-11-20T24-0100": {"Private bug"},
+    "since=2026-W47-5T00:00:00Z": set(),
+    "since=2026-W47-5%2000:00:00Z": set(),
     "since=2026-11-20T00:00:01Z": {"Fix", "Private bug"},
     "since=2026-11-20T01:00:00Z": {"Fix", "Private bug"},
     "since=2026-11-19T16:00:00&labels=bug": {"Fix", "Private bug"},
@@ -747,7 +759,13 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
         (url, "since=2026-13-01"): on_issues,
         (url, "since="): on_empty,
         (url, "since=2026-W47-5"): on_issues,
+        (url, "since=2026-W4"): on_issues,
+        (url, "since=2026-W"): on_issues,
         (url, "since=2026W475"): on_issues,
+        (url, "since=2026-W47T03:00:00Z"): on_issues,
+        (url, "since=2026W475T03:00:00Z"): on_issues,
+        (url, "since=2026-W4T03:00:00Z"): on_issues,
+        (url, "since=2026-W47-5T03Z"): on_issues,
         (url, "since=2026-11-20T23:60:00Z"): on_issues,
         (url, "since=2026-11-20T24:30:00Z"): on_issues,
         (url, "since=2026-11-20T24:00:01Z"): on_issues,
@@ -774,6 +792,83 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
         response = c.get(f"{endpoint}?{query}", headers=admin)
         answered[endpoint, query] = (response.status_code, response.json())
     assert answered == expected
+
+
+#: Each `since` form with an hour and no colon after it, beside the plain value real kept the rows
+#: of, as the cutoff it becomes (the readings are in :func:`backlot.routers.github._since`).
+_HOUR_ALONE = {
+    # after `T`
+    "2026-11-16T02": "2026-11-16T00:00:00",
+    "2026-11-16T02Z": "2026-11-16T00:00:00",
+    "2026-11-16T0000Z": "2026-11-16T00:00:00",
+    "2026-11-16T0230": "2026-11-16T00:00:00",
+    "2026-11-16T0230Z": "2026-11-16T00:00:00",
+    "2026-11-16T023000Z": "2026-11-16T00:00:00",
+    "2026-11-16T1230": "2026-11-16T00:00:00",
+    "2026-11-16T2400": "2026-11-16T00:00:00",
+    "2026-11-16T240000Z": "2026-11-16T00:00:00",
+    "2026-11-16T02+0900": "2026-11-16T00:00:00",
+    "2026-11-16T02+09": "2026-11-16T00:00:00",
+    "2026-11-16T02-0900": "2026-11-16T00:00:00",
+    "2026-11-16T24-12": "2026-11-16T00:00:00",
+    "2026-11-16T24-0100": "2026-11-16T00:00:00",
+    "2026-11-16T24Z": "2026-11-16T00:00:00",
+    # after a space
+    "2026-11-16 02": "2026-11-16T02:00:00",
+    "2026-11-16 12": "2026-11-16T12:00:00",
+    "2026-11-16 02Z": "2026-11-16T00:00:00",
+    "2026-11-16 0230": "2026-11-16T00:00:00",
+    "2026-11-16 0230Z": "2026-11-16T00:00:00",
+    "2026-11-16 1230": "2026-11-16T00:00:00",
+    "2026-11-16 2400": "2026-11-16T00:00:00",
+    "2026-11-16 02+0900": "2026-11-16T00:00:00",
+    "2026-11-16 02+09": "2026-11-16T00:00:00",
+    "2026-11-16 02-0900": "2026-11-16T00:00:00",
+    # before an offset with a colon
+    "2026-11-16T02+09:00": "2026-11-16T09:00:00",
+    "2026-11-16 02+09:00": "2026-11-16T09:00:00",
+    "2026-11-16 02-09:00": "2026-11-16T09:00:00",
+    "2026-11-16T02-12:00": "2026-11-16T12:00:00",
+    "2026-11-16T24-01:00": "2026-11-16T01:00:00",
+    "2026-11-16T24+05:30": "2026-11-16T05:30:00",
+}
+
+
+def test_github_since_reads_an_hour_alone_and_an_offset_after_it_as_real_does():
+    """Each row on the issue listing, which compares whole seconds, and on comments, which compare
+    the fraction too."""
+    for value, plain in _HOUR_ALONE.items():
+        assert _since(value) == _since(plain), value
+        assert _since(value, comments=True) == _since(plain, comments=True), value
+
+
+#: Week dates before a time, each with the day it was sent on, and the value real kept the rows of
+#: on that day.
+_WEEK_DATE_BEFORE_TIME = {
+    ("2026-W47-5T00:04:23Z", date(2026, 12, 2)): "2026-12-02T00:04:23Z",
+    ("2026-W01-1T00:04:23Z", date(2026, 12, 2)): "2026-12-02T00:04:23Z",
+    ("2026-W40-2T00:54:10", date(2026, 12, 2)): "2026-12-02T00:54:10",
+    ("2026-W47-5T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W47-5 03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W47-8T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W47-0T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W53-1T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W54-1T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W00-1T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+}
+
+
+def test_github_since_reads_a_week_date_before_a_time_on_the_day_of_the_request():
+    """The week date's own day (`2026-W47-5` is 2026-11-20) is not read, the request's day is, and
+    the same value is read on another day when the request is made on another day. A week date
+    alone is refused."""
+    for (value, today), on_today in _WEEK_DATE_BEFORE_TIME.items():
+        assert _since(value, today=today) == _since(on_today), value
+        assert _since(value, comments=True, today=today) == _since(on_today, comments=True), value
+    assert _since("2026-W47-5T00:04:23Z", today=date(2026, 12, 3)) == _since("2026-12-03T00:04:23Z")
+    with pytest.raises(HTTPException) as refused:
+        _since("2026-W47-5", today=date(2026, 12, 2))
+    assert refused.value.status_code == 422
 
 
 #: Walks of one-row pages, each query with the titles it serves and the filter parameters its page
@@ -9506,7 +9601,8 @@ def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_c
 #: (method, a path under `/github/agents/repos` or `/github/agents/tasks`, and what a token that
 #: resolves gets, in the columns of `_AUTOMATIONS_ROWS`): the router's JSON 404 with the five
 #: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation tags
-#: the answers ``backlot.routers.github._AGENT_TAG_OPERATIONS`` records; the agents backend's text
+#: and on a repository's automations the answers ``backlot.routers.github._AGENT_TAG_OPERATIONS``
+#: and ``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS`` record; the agents backend's text
 #: `404 page not found` for a path no operation names or an operation spelt in another case; and
 #: for a `HEAD` the agents backend's 405 with the `Allow` lines of
 #: ``backlot.routers.github._AGENT_HEAD_ALLOW`` and the GET's answer with no body elsewhere.
@@ -9514,6 +9610,18 @@ _JSON_404_CORE = (
     404,
     "application/json",
     b'{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}',
+    "core",
+    1,
+    None,
+)
+#: A repository's automations, listed or one by id or name, and an automation's revisions, to a
+#: token with no Copilot license: the agents backend's own `not found`, where the router's 404 names
+#: itself `Not Found` and states its `status`
+#: (``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS``).
+_AUTOMATION_NOT_FOUND_404 = (
+    404,
+    "application/json",
+    b'{"documentation_url":"https://docs.github.com/rest","message":"not found"}\n',
     "core",
     1,
     None,
@@ -9527,13 +9635,14 @@ _HEAD_405_GET_PATCH = (405, None, b"", "core", 1, ("GET", "PATCH"))
 _405_DELETE_PUT = (405, None, b"", "core", 1, ("DELETE", "PUT"))
 _COPILOT_403 = (403, "application/json", _COPILOT, "core", 1, None)
 _AGENT_REPOS_AND_TASKS_ROWS = [
-    ("GET", "/agents/repos/psf/requests/automations", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/available-tools", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/available-triggers", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/1", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/2", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/1/revisions", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _JSON_404_CORE),
+    ("GET", "/agents/repos/psf/requests/automations", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/available-tools", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/available-triggers", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/1", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/2", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/abc", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/1/revisions", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/tasks", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/pulls/1/agent-merge", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/tasks", _JSON_404_CORE),
@@ -9580,6 +9689,10 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("HEAD", "/agents/tasks/1/nosuch", _HEAD_TEXT_404),
     ("HEAD", "/AGENTS/repos/psf/requests/tasks", _HEAD_TEXT_404),
     ("HEAD", "/agents/REPOS/psf/requests/tasks", _HEAD_TEXT_404),
+    ("POST", "/agents/repos/psf/requests/automations", _COPILOT_403),
+    ("PATCH", "/agents/repos/psf/requests/automations/1", _COPILOT_403),
+    ("DELETE", "/agents/repos/psf/requests/automations/1", _COPILOT_403),
+    ("POST", "/agents/repos/psf/requests/automations/1/tasks", _COPILOT_403),
     ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
     ("DELETE", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
@@ -9589,6 +9702,61 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("PUT", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT_403),
 ]
+
+
+#: (method, path, the body) of the agents backend's own JSON answers to a token that resolves, each
+#: measured with `content-type: application/json` and none of the charset the rest of the API
+#: carries (``backlot.routers.github.answered_by_the_agents_backend``): the 403
+#: `copilot_plan_required` on a write under either family, an operation of the baseline or a path no
+#: operation names, and the 404 `not found` on a repository's automations.
+_AGENT_BACKEND_JSON = [
+    ("POST", "/agents/repos/psf/requests/automations", _COPILOT),
+    ("PATCH", "/agents/repos/psf/requests/automations/1", _COPILOT),
+    ("DELETE", "/agents/repos/psf/requests/automations/1", _COPILOT),
+    ("POST", "/agents/repos/psf/requests/automations/1/tasks", _COPILOT),
+    ("POST", "/agents/tasks", _COPILOT),
+    ("PATCH", "/agents/tasks/1", _COPILOT),
+    ("DELETE", "/agents/tasks/1", _COPILOT),
+    ("GET", "/agents/repos/psf/requests/automations", _AUTOMATION_NOT_FOUND_404[2]),
+    ("GET", "/agents/repos/psf/requests/automations/1", _AUTOMATION_NOT_FOUND_404[2]),
+    ("GET", "/agents/repos/psf/requests/automations/available-tools", _AUTOMATION_NOT_FOUND_404[2]),
+    ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404[2]),
+    ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT),
+    ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
+    ("DELETE", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
+    ("PUT", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT),
+    ("DELETE", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT),
+    ("POST", "/agents/repos/psf/requests/automations/1/tags", _COPILOT),
+    ("PATCH", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT),
+    ("POST", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
+    ("PUT", "/agents/repos/psf/requests/automation-tags", _COPILOT),
+]
+
+
+@pytest.mark.parametrize("method, path, body", _AGENT_BACKEND_JSON)
+def test_github_the_agents_backend_json_carries_no_charset(
+    gh_client, gh_admin_h, method, path, body
+):
+    """The agents backend's own JSON answers carry `application/json` with no charset, compared as
+    the whole string, where the 401 the gateway gives the same path with no credential carries it
+    (:func:`backlot.routers.github.answered_by_the_agents_backend`). The rows of
+    `_AGENT_REPOS_AND_TASKS_ROWS` above read the type before the `;`, so this one reads the whole
+    header."""
+    c, _ = gh_client
+    url = f"/github{path}"
+    for headers in (gh_admin_h, {**gh_admin_h, "X-GitHub-Api-Version": "1999-01-01"}):
+        r = c.request(
+            method, url, headers=headers, content=b"{}" if method in ("POST", "PATCH") else None
+        )
+        assert (r.status_code, r.content) == (403 if body is _COPILOT else 404, body), (
+            path,
+            headers,
+        )
+        assert r.headers["content-type"] == "application/json", (path, headers)
+        assert r.headers["x-ratelimit-resource"] == "core", (path, headers)
+    anonymous = c.request(method, url)
+    assert anonymous.status_code == 401, path
+    assert anonymous.headers["content-type"] == "application/json; charset=utf-8", path
 
 
 @pytest.mark.parametrize("headers", _COUNTED_TOKEN_SHAPED)
@@ -9727,6 +9895,7 @@ def test_github_code_search_answers_an_unparseable_caller_from_its_zero_window(
         ("Basic eDp5", "/github/repos/psf/gateway", "BASIC_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Basic eDp5", "/github/user/repos", "BASIC_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Basic eDp5", "/github/search/issues?q=x", "BASIC_RATE_LIMIT_EXCEEDED_DOCS"),
+        ("Basic eDp5", "/github/agents/repos/1/1/tasks/1", "BASIC_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Digest x", "/github/repos/psf/gateway", "TOKEN_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Digest x", "/github/search/issues?q=x", "TOKEN_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Foo bar", "/github/repos/psf/gateway", "TOKEN_RATE_LIMIT_EXCEEDED_DOCS"),
@@ -9743,7 +9912,8 @@ def test_github_an_unparseable_callers_spent_window_403_carries_the_tokens_sente
 ):
     """Once the window such values share is spent, its 403 is the anonymous caller's sentence and
     then the token's, with a `status` and the `documentation_url` of the value's kind, on `core`
-    and on `search` alike."""
+    and on `search` alike, and `application/json; charset=utf-8` on an agent family's path as on
+    the rest."""
     from backlot.routers import github as gh
 
     with corpus_client(tmp_path, []) as (c, _):
@@ -9762,6 +9932,7 @@ def test_github_an_unparseable_callers_spent_window_403_carries_the_tokens_sente
         r = c.get(path, headers={"Authorization": value})
         assert r.status_code == 403
         _assert_unparseable_refusal(r, anonymous, getattr(gh, docs))
+        assert r.headers["content-type"] == "application/json; charset=utf-8"
 
 
 def test_github_repository_id_leading_integer(gh_client, gh_admin_h):

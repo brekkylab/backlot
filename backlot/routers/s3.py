@@ -2279,7 +2279,7 @@ async def object_get(request: Request, bucket: str, key: str):
     status, start, end = 200, 0, total - 1
     if rng:
         parsed = _parse_range(rng, total)
-        if parsed is None:
+        if parsed is _UNSATISFIABLE:
             # No `Content-Range` beside it, on a GET or a HEAD (measured 2026-09-29): real names
             # the size in the body alone.
             if head:
@@ -2290,9 +2290,10 @@ async def object_get(request: Request, bucket: str, key: str):
                 f"<RangeRequested>{escape(rng)}</RangeRequested>"
                 f"<ActualObjectSize>{total}</ActualObjectSize>",
             )
-        start, end = parsed
-        status = 206
-        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        if parsed is not None:
+            start, end = parsed
+            status = 206
+            headers["Content-Range"] = f"bytes {start}-{end}/{total}"
 
     if number is not None:
         # The one part is the whole object, sent as the 206 of its range (2026-09-29).
@@ -2653,25 +2654,66 @@ def _object_subresource(request: Request, bucket: str, key: str, row, selector: 
     )
 
 
+# One range real reads: `bytes=` exactly as spelt, then `first-last`, `first-` or `-suffix`, in
+# ASCII digits with no space and no second range.
+_READABLE_RANGE = re.compile(r"bytes=([0-9]*)-([0-9]*)")
+_UNSATISFIABLE = "unsatisfiable"
+
+
+def _range_number(digits: str) -> int | None:
+    """One number of a `Range` as real reads it, a Java long, or None past 2**63 - 1, where real
+    reads no range and serves the whole object at 200. The leading zeros come off first, so a run
+    of them never reaches `int()`, which refuses a string of more than 4300 digits.
+
+    Measured against s3.us-east-1.amazonaws.com on 2026-12-03, on a 3358-byte object, GET and HEAD
+    alike: `bytes=0-9223372036854775807` and `bytes=-9223372036854775807` were the 206 of the whole
+    object and `bytes=9223372036854775807-` a 416, where `bytes=0-9223372036854775808`,
+    `bytes=9223372036854775808-`, `bytes=-9223372036854775808` and a number of 30 or 4301 nines in
+    each place were a 200; `bytes=0-` then 4301 zeros and a `3` was the 206 of `bytes=0-3`.
+    """
+    digits = digits.lstrip("0") or "0"
+    if len(digits) > 19:
+        return None
+    value = int(digits)
+    return value if value < 2**63 else None
+
+
 def _parse_range(header: str, total: int):
-    """Parse a single-range ``bytes=…`` header -> (start, end) inclusive, or None if unsatisfiable."""
-    if not header.startswith("bytes="):
+    """A `Range` header -> (start, end) inclusive, ``_UNSATISFIABLE`` for a range real reads but
+    the object cannot hold (its 416), or None for one real does not read, which it answers with the
+    whole object at 200 and no `Content-Range`.
+
+    Measured against s3.us-east-1.amazonaws.com on 2026-11-28, path-style and signed. On a
+    3187-byte object real served the whole object at 200 for `bytes=a-b`, `bytes=5-3`, `0-3`,
+    `bytes=`, `bytes=-`, `bits=0-3`, `Bytes=0-3`, `bytes= 0-3`, `bytes=0-3,5-7` and
+    `bytes=0-5,2-7`, and a 416 for `bytes=3187-` and `bytes=-0`. On a 0-byte object it answered
+    `bytes=0-0`, `bytes=0-`, `bytes=-0`, `bytes=1-2` and `bytes=0-99` with a 416, and `bytes=-1`
+    and `bytes=-99` with a 200 holding no `Content-Range`, on a GET and a HEAD alike.
+    """
+    match = _READABLE_RANGE.fullmatch(header)
+    if match is None:
         return None
-    spec = header[len("bytes=") :].split(",")[0].strip()
-    lo, _, hi = spec.partition("-")
-    try:
-        if lo == "":  # suffix: bytes=-N (last N bytes)
-            n = int(hi)
-            if n <= 0:
-                return None
-            return max(0, total - n), total - 1
-        start = int(lo)
-        end = int(hi) if hi else total - 1
-    except ValueError:
+    lo, hi = match.groups()
+    if lo == "":
+        if hi == "":
+            return None
+        n = _range_number(hi)
+        if n is None:
+            return None
+        if n == 0:
+            return _UNSATISFIABLE
+        if total == 0:
+            return None
+        return max(0, total - n), total - 1
+    start = _range_number(lo)
+    end = _range_number(hi) if hi else None
+    if start is None or (hi and end is None):
         return None
-    if start >= total or start > end:
+    if end is not None and start > end:
         return None
-    return start, min(end, total - 1)
+    if start >= total:
+        return _UNSATISFIABLE
+    return start, total - 1 if end is None else min(end, total - 1)
 
 
 # --- methods this router does not serve -----------------------------------------------------

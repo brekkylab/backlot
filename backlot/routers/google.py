@@ -837,9 +837,18 @@ async def gmail_label_get(user_id: str, label_id: str, request: Request):
 # nothing or only spaces read as whitespace after each operator `_GMAIL_SPACED` names:
 # `label:"" probe`, `subject:" " probe`, `from:"" <word>` and `cc:""<word>` answered what
 # `label: probe`, `subject: probe`, `from: <word>` and `cc: <word>` answer, and `<word> to:""` what
-# `<word>` alone answers.
+# `<word>` alone answers. On 2026-12-02, `is:` and `category:` after a space did too:
+# `is: unread` answered the ids of `label:unread`, `category: promotions` those of
+# `category:promotions`, and `is: unread probe` those of `label:unread probe`, measured against
+# gmail.googleapis.com on a mailbox holding 908 messages in 697 threads. On 2026-12-03, a tab, two
+# spaces or a pair of quotes after `is:` or `category:` read as after `label:`: `is:<tab>unread`,
+# `is:"" unread`, `is:" " unread` and `is:  unread` answered the ids of `label:unread`, and
+# `category:<tab>promotions` and `category:"" promotions` those of `category:promotions`, measured
+# against gmail.googleapis.com on a mailbox holding 918 messages; `is:<no-break space>unread` and
+# `category:<no-break space>promotions` answered nothing.
 _GMAIL_SPACED = (
     r"(?<=\bfrom:)|(?<=\bto:)|(?<=\bcc:)|(?<=\bbcc:)|(?<=\bsubject:)|(?<=\blabel:)|(?<=\bin:)"
+    r"|(?<=\bis:)|(?<=\bcategory:)"
 )
 # In the whitespace `_GMAIL_SPACED` reads after an operator, a no-break space counts only after
 # `subject:`: measured on 2026-10-22, `subject:<no-break space>probe` answered the ids of
@@ -990,9 +999,19 @@ _GMAIL_QUOTED_OPERATOR = re.compile(
 #             `subject: from:me`, `label: label:""`, `in: label:"inbox"`, `from: label: inbox`,
 #             `subject: after:-` and `subject:<no-break space>label:inbox` answered nothing, and
 #             `_GMAIL_OP` reads the next word as the empty operator's value
+#
+# On 2026-12-03, on a mailbox of 918 messages, an empty `is:` or `category:` was dropped or kept as
+# an empty `label:` is, and `is:` and `category:` were among the operators an empty one is dropped
+# before: `is: label:inbox`, `is:"" label:inbox`, `is:<tab>label:inbox`, `category: label:inbox`,
+# `is: in:sent`, `is: has:attachment`, `is: after:2026/10/01`, `is: newer_than:30d`, `is: is:read`,
+# `is: category:promotions`, `category: is:unread`, `label: is:unread`, `subject: is:unread`,
+# `in: is:unread`, `subject:is:unread`, `from:is:unread` and `label: category:promotions` answered
+# the ids of the operator after the empty one, and `is: from:me`, `is: subject:probe`,
+# `is: label: inbox` and `is:label:inbox` nothing.
 _GMAIL_EMPTY_BEFORE = (
-    r'(?:(?:subject|from|to|cc|bcc):|(?:label|in):(?=[ \t"]))(?:[ \t]|"[ \t]*")*'
-    r'(?=(?:label|in|has|newer_than|older_than):[^\s"]|(?:after|before|newer|older): *[^\s"-])'
+    r'(?:(?:subject|from|to|cc|bcc):|(?:label|in|is|category):(?=[ \t"]))(?:[ \t]|"[ \t]*")*'
+    r"(?=(?:label|in|is|category|has|newer_than|older_than):[^\s\"]"
+    r'|(?:after|before|newer|older): *[^\s"-])'
 )
 # An operator does not start in the middle of a term: a no-break space glues the word before it
 # to what follows, so `(?<!\xa0)` keeps `probe<no-break space>from:me` one free-text term
@@ -1825,10 +1844,48 @@ def _gmail_long_runs(q: str) -> str:
 _GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.IGNORECASE)
 
 
+def _gmail_size_words(q: str) -> str:
+    """``q`` with a space after the size `_GMAIL_SIZE` reads at the front of a `larger:` or
+    `smaller:` value, or a `size:` one, when the rest of the value, past any `"`, `)` and `}` at its
+    end, is letters and digits of any script, `_` and `,`: the text is then a term of its own, a
+    word beside the operator and, in a `(…)` or `{…}` group, a term of the group. Other text keeps
+    the value whole, and so does an operator inside a quoted run, as `_parse_gmail_q` reads one.
+
+    Measured against gmail.googleapis.com on 2026-12-02 and 2026-12-03: `larger:1Mx` answered the
+    ids of `larger:1M x`, `larger:1G` those of `larger:1 G`, `larger:1b` those of `larger:1 b`,
+    `larger:1,000` those of `larger:1 000`, `smaller:1Mx` those of `smaller:1M x`, `size:1Mx` those
+    of `size:1M x`, `LARGER:1Mx` those of `LARGER:1M x`, `larger:-1Mx` those of `larger:-1M x`,
+    `larger:1M회의` those of `larger:1M 회의` and `larger:1Mx"` those of `larger:1M x`, and
+    `-larger:1Mx` those of `-larger:1M x`, where the `-` negates the operator and not the word.
+    `-larger:1.5M` answered every message, the ids of `-larger:abc`, where `-larger:1 .5M` answered
+    none. `-larger:1M_x` and `-larger:1M` with U+0661 after it answered none, as their spaced forms
+    did, and `-larger:1M회의` the ids of `-larger:1M 회의`. In a group, `{larger:1Mx}` answered the ids
+    of `{larger:1M x}`, those of `larger:1M` and of `x` together; `{-larger:1Mx}` those of
+    `{-larger:1M x}`; `(larger:1Mx)` those of `larger:1Mx`; and `-(larger:1Mx)` those of
+    `-(larger:1M x)`. Of text with other characters, only `.5M` was measured. The value of another
+    operator keeps its text: `-from:1Mx`, `-to:1Mx`, `-cc:1Mx`, `-bcc:1Mx` and `-label:1Mx` answered
+    every message, where their spaced forms answered the ids of `x`."""
+
+    def split(m):
+        if m.string.count('"', 0, m.start()) % 2 and '"' in m.string[m.end(1) + 1 :]:
+            return m.group(0)
+        key = m.group(1).lower()
+        read = _GMAIL_SIZE.match(m.group(2))
+        if _GMAIL_KEY_ALIASES.get(key, key) not in ("larger", "smaller") or read is None:
+            return m.group(0)
+        if not re.fullmatch(r"[\w,]+", m.group(2)[read.end() :].rstrip('")}')):
+            return m.group(0)
+        cut = m.start(2) + read.end() - m.start()
+        return f"{m.group(0)[:cut]} {m.group(0)[cut:]}"
+
+    return _GMAIL_OP.sub(split, q)
+
+
 def _parse_gmail_q(q: str) -> tuple[str, dict]:
     """Split a Gmail search `q` into (free_text, operators). Honors from:/to:/cc:/bcc:/subject:/
     after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename:/rfc822msgid:/
     larger:/smaller:/size: — the rest is free text matched full-text."""
+    q = _gmail_size_words(q)
     q = _gmail_brace_leads(q)
     q, any_groups, not_any_groups = _gmail_braces(q)
     q = _GMAIL_QUOTED_OPERATOR.sub(r"\1\2", q)
@@ -1844,6 +1901,8 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # answered every message and `label:"()" . the` nothing; `label:"()" inbox` and
     # `label:"" inbox` answered the ids of `label:inbox`, `label:"()" the` nothing, and
     # `subject:"()" the` the ids of `subject:the`, where `. the` answered the ids of `the`.
+    # Measured on 2026-12-03: `is: . unread` and `is: - unread` answered the ids of
+    # `label:unread`, and `category: . promotions` those of `category:promotions`.
     q = re.sub(
         r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject):)"[^"\w&\xa0]*"',
         r'\1""',
@@ -1854,7 +1913,7 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # A no-break space is no punctuation here: an `in:` value holding one matches nothing
     # (`_GMAIL_SPACED_NBSP`).
     q = re.sub(
-        r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject):(?:"")?)(?:[ \t]+[^\w&"() \t\n\r\f\v\xa0]+)+(?=[ \t\n\r\f\v]|\Z)',
+        r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject|is|category):(?:"")?)(?:[ \t]+[^\w&"() \t\n\r\f\v\xa0]+)+(?=[ \t\n\r\f\v]|\Z)',
         lambda m: m.group(0) if m.string.count('"', 0, m.start()) % 2 else m.group(1),
         q,
         flags=re.IGNORECASE,
@@ -1897,7 +1956,17 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                     return " "
                 return m.group(0)
             if key in ("is", "category"):
-                stored, label = _gmail_label_test(key, value, m.group(0).startswith("-"))
+                # A `-` in front of the value after whitespace or a pair of quotes negates the
+                # test, and one touching the colon stays in the value. Measured on 2026-12-03:
+                # `is: -unread`, `is:"" -unread`, `is: --unread` and `-is: -unread` answered the ids
+                # of `-label:unread`, `is: -read` those of `label:unread`, and
+                # `category: -promotions` and `-category: -promotions` those of
+                # `-category:promotions`, where `is:-unread` and `category:-promotions` answered
+                # nothing.
+                negated = m.group(0).startswith("-")
+                if value[:1] == "-" and m.start(2) > m.end(1) + 1:
+                    value, negated = value.lstrip("-"), True
+                stored, label = _gmail_label_test(key, value, negated)
                 ops.setdefault(stored, []).append(label)
                 return " "
             # A value is no age when it starts with a `"` or has a `"` followed by anything but
@@ -4411,7 +4480,9 @@ def _drive_project_paths(entries: list[dict], paths, under: str, defaults: froze
 
 # Real Drive's key orders, measured 2026-10-27 with `fields=*` on 54 files of ten types, each
 # listed and then read by id: a listing's entries in one, a read by id in another, and a
-# listing's own top level in a third. A mask does not change them.
+# listing's own top level in a third. A mask does not change them. The members `_drive_file` sets
+# for a file of no Google-native type were placed again on 2026-12-03 with `fields=*`, on a PDF read
+# by id and on ten PDFs listed.
 _DRIVE_FILE_LIST_ORDER = (
     "kind",
     "fileExtension",
@@ -4424,6 +4495,7 @@ _DRIVE_FILE_LIST_ORDER = (
     "shared",
     "lastModifyingUser",
     "owners",
+    "headRevisionId",
     "webViewLink",
     "webContentLink",
     "size",
@@ -4439,10 +4511,13 @@ _DRIVE_FILE_LIST_ORDER = (
     "sharedWithMeTime",
     "quotaBytesUsed",
     "version",
+    "originalFilename",
     "ownedByMe",
     "fullFileExtension",
     "capabilities",
     "modifiedByMe",
+    "sha1Checksum",
+    "sha256Checksum",
 )
 _DRIVE_FILE_GET_ORDER = (
     "kind",
@@ -4469,11 +4544,15 @@ _DRIVE_FILE_GET_ORDER = (
     "shared",
     "ownedByMe",
     "capabilities",
+    "originalFilename",
     "fullFileExtension",
     "fileExtension",
     "md5Checksum",
+    "sha1Checksum",
+    "sha256Checksum",
     "size",
     "quotaBytesUsed",
+    "headRevisionId",
     "exportLinks",
 )
 _DRIVE_LIST_TOP_ORDER = ("files", "kind", "nextPageToken", "incompleteSearch")
@@ -5037,6 +5116,7 @@ async def drive_files_list(request: Request):
     _drive_refuse_a_trailing_comma(request)
     # 400 on an unusable key, 403 on a key named twice
     order = _drive_order_specs(gerr.first_repeat(params, "orderBy"))
+    _drive_refuse_a_permissions_view(request)
     shared_items = _drive_true(request, "includeItemsFromAllDrives") or _drive_true(
         request, "includeTeamDriveItems"
     )
@@ -5244,6 +5324,7 @@ async def drive_files_get(file_id: str, request: Request):
     outer = _BATCH_OUTER.get()
     if not download and _drive_true(request, "acknowledgeAbuse") and (outer is None or outer.lone):
         raise gerr.abuse_acknowledgment_not_applicable()
+    _drive_refuse_a_permissions_view(request)
     ids = auth.visible_ids(request, caller)
     row = store.gdrive_by_id(conn, file_id, visible_ids=ids)
     if row is None:
@@ -5367,6 +5448,7 @@ async def drive_files_permissions(file_id: str, request: Request):
     _drive_page_size_in_range(sizes, 100)
     _refuse_an_undecodable_path(request)
     _drive_refuse_a_trailing_comma(request)
+    _drive_refuse_a_permissions_view(request)
     # Refused in real's order, measured by sending two bad values at once: the `pageToken`
     # refusals, a repeated `pageSize`'s 500, the domain-administrator refusal and the file lookup
     # below, and a token issued for another file after those, in `_drive_permission_page`. The
@@ -6157,7 +6239,19 @@ def _drive_file(conn, row, shared: bool | None = None, me: str | None = None) ->
     if native is not None and not is_folder:
         f["exportLinks"] = _drive_export_links(row["id"], mime)
     if native is None:
-        f["md5Checksum"] = hashlib.md5(row["content"].encode()).hexdigest()
+        # Real Drive's `files.get` and `files.list` answered a PDF with `sha1Checksum` (40 hex
+        # characters), `sha256Checksum` (64), `headRevisionId` and `originalFilename` beside
+        # `md5Checksum`, and a Google Doc with none of them (2026-11-28). The three checksums of a
+        # PDF were those of the bytes `alt=media` served, and the `headRevisionId` of each of 91
+        # binary files was 51 characters of the base64url alphabet, starting `0B` and ending `PQ`
+        # (2026-12-03).
+        content = row["content"].encode()
+        f["md5Checksum"] = hashlib.md5(content).hexdigest()
+        f["sha1Checksum"] = hashlib.sha1(content).hexdigest()
+        f["sha256Checksum"] = hashlib.sha256(content).hexdigest()
+        digest = hashlib.sha512(row["id"].encode() + b"\0" + content).digest()
+        f["headRevisionId"] = "0B" + base64.urlsafe_b64encode(digest).decode()[:47] + "PQ"
+        f["originalFilename"] = row["title"]
         f["webContentLink"] = f"https://drive.google.com/uc?id={row['id']}&export=download"
         if ext:
             f["fileExtension"] = ext
@@ -6365,6 +6459,25 @@ def _drive_typed(request: Request, *bools: str, page_size: bool = False) -> dict
     if page_size:
         readers["pageSize"] = _drive_int32
     return _typed_query(request, readers)
+
+
+def _drive_refuse_a_permissions_view(request: Request) -> None:
+    """The 400 for an `includePermissionsForView` other than `published`. Measured on `files.list`,
+    `files.get` and `permissions.list` with a Workspace member's token on 2026-11-28 and
+    2026-12-03: `published` was served, and `bogus`, an empty value and `Published` were each
+    refused with `Only a 'published' value is supported.`, reason `invalid`, at
+    `include_permissions_for_view`, as was ` published` on `files.list`. A `files.get` download
+    answered `published`, `bogus` and an empty value as a metadata read does. The first repeat is
+    read: on `files.list`, `published` then `bogus` was served, and the other order refused. Sent
+    beside another bad value on 2026-12-03, it came after the typed parameters, the `pageSize`
+    range, a `fields` ending in a comma, `orderBy` and the `acknowledgeAbuse` 403, and ahead of the
+    shared-drive 403, `q`, `pageToken`, an unknown name in `fields`, a repeated `pageSize`,
+    `useDomainAdminAccess` and a file that does not exist."""
+    view = gerr.first_repeat(request.query_params, "includePermissionsForView")
+    if view is not None and view != "published":
+        raise gerr.invalid_value(
+            "include_permissions_for_view", "Only a 'published' value is supported."
+        )
 
 
 def _drive_true(request: Request, name: str) -> bool:

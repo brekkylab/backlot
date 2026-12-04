@@ -1706,10 +1706,66 @@ def test_github_a_subtree_sha_resolves_to_that_subtree(
     assert {e["path"] for e in body["tree"]} == expected
 
 
-def test_github_contents_dir(gh_client, gh_admin_h, gh_org):
+def test_github_contents_directories(gh_client, gh_admin_h, gh_org):
+    """Object media wraps the ordinary entries and describes their directory (see
+    `_contents_response`); default JSON and raw media retain the array.
+    """
     c, _ = gh_client
-    body = c.get(f"/github/repos/{gh_org}/codebase/contents/src", headers=gh_admin_h).json()
-    assert {(e["name"], e["type"]) for e in body} == {("main.py", "file"), ("pkg", "dir")}
+    repo = f"/github/repos/{gh_org}/codebase"
+    tree = c.get(repo + "/git/trees/main", headers=gh_admin_h, params={"recursive": 1}).json()
+    shas = {entry["path"]: entry["sha"] for entry in tree["tree"]}
+    shas[""] = tree["sha"]
+    paths = {"src": {"main.py", "pkg"}, "src/pkg": {"utils.py"}, "": {"README.md", "src", "config"}}
+    media = {
+        "application/vnd.github+json": False,
+        "application/vnd.github.raw": False,
+        "application/vnd.github.object": True,
+        "application/vnd.github.object+json": True,
+        "application/vnd.github.object;q=0": True,
+        "application/vnd.github.raw, application/vnd.github.object": True,
+        "application/vnd.github.object, application/vnd.github.raw": True,
+        "*/*;q=1, application/vnd.github.object;q=0.5": False,
+    }
+    answered, expected = {}, {}
+    for path, names in paths.items():
+        endpoint = repo + "/contents" + ("/" + path if path else "")
+        entries = c.get(endpoint, headers=gh_admin_h).json()
+        assert {entry["name"] for entry in entries} == names
+        url = f"http://testserver{repo}/contents/{path}?ref=main"
+        html = f"https://github.com/{gh_org}/codebase/tree/main/{path}"
+        git = f"http://testserver{repo}/git/trees/{shas[path]}"
+        directory = {
+            "name": path.rsplit("/", 1)[-1],
+            "path": path,
+            "sha": shas[path],
+            "size": 0,
+            "url": url,
+            "html_url": html,
+            "git_url": git,
+            "download_url": None,
+            "type": "dir",
+            "_links": {"self": url, "git": git, "html": html},
+            "entries": entries,
+        }
+        for accept, wrapped in media.items():
+            response = c.get(endpoint, headers={**gh_admin_h, "Accept": accept})
+            answered[path, accept] = (response.status_code, response.json())
+            expected[path, accept] = (200, directory if wrapped else entries)
+    assert answered == expected
+    slashed = c.get(
+        f"/github/repos/{gh_org}/diffable/contents",
+        headers={**gh_admin_h, "Accept": "application/vnd.github.object"},
+        params={"ref": "chore/rename"},
+    ).json()
+    url = f"http://testserver/github/repos/{gh_org}/diffable/contents/?ref=chore/rename"
+    html = f"https://github.com/{gh_org}/diffable/tree/chore/rename/"
+    links = (
+        slashed["url"],
+        slashed["html_url"],
+        slashed["_links"]["self"],
+        slashed["_links"]["html"],
+    )
+    assert links == (url, html, url, html)
 
 
 def test_github_contents_file(gh_client, gh_admin_h, gh_org):
@@ -1721,11 +1777,14 @@ def test_github_contents_file(gh_client, gh_admin_h, gh_org):
     assert body["sha"] == hashlib.sha1(content.encode()).hexdigest()
     assert body["name"] == "main.py" and body["path"] == "src/main.py"
 
-
-def test_github_contents_root(gh_client, gh_admin_h, gh_org):
-    c, _ = gh_client
-    body = c.get(f"/github/repos/{gh_org}/codebase/contents", headers=gh_admin_h).json()
-    assert {e["name"] for e in body} == {"README.md", "src", "config"}
+    answered = {
+        accept: c.get(
+            f"/github/repos/{gh_org}/codebase/contents/src/main.py",
+            headers={**gh_admin_h, "Accept": accept},
+        ).json()
+        for accept in ("application/vnd.github.object", "application/vnd.github.object+json")
+    }
+    assert answered == {accept: body for accept in answered}
 
 
 def test_github_blob_by_sha(gh_client, gh_admin_h, gh_org):
@@ -5294,15 +5353,115 @@ def test_github_a_ref_selected_file_carries_the_ref_in_its_own_links(gh_client, 
     assert again["sha"] == body["sha"]
     assert again["content"] == body["content"]
 
-    # HEAD's own response is unchanged -- no ref, no query string
+    # HEAD carries the repository's default branch as ?ref=main in url and _links.self
     head = c.get(url, headers=gh_admin_h).json()
-    assert "?" not in head["url"] and "?" not in head["_links"]["self"]
+    assert head["url"].endswith("/contents/svc/rate.py?ref=main")
+    assert head["_links"]["self"] == head["url"]
+    assert head["html_url"].endswith("/blob/main/svc/rate.py")
+    assert head["download_url"].endswith("/main/svc/rate.py")
+
+    # a directory read at the ref lists the snapshot its entry's links serve
+    svc = f"/github/repos/{gh_org}/history-repo/contents/svc"
+    listed = c.get(svc, headers=gh_admin_h, params={"ref": "pr-1"}).json()
+    entry = next(e for e in listed if e["name"] == "rate.py")
+    assert entry["url"] == body["url"]
+    assert (entry["sha"], entry["size"]) == (body["sha"], body["size"])
 
     # /readme serves the same underlying object, so it takes the ref too
     readme = f"/github/repos/{gh_org}/history-repo/readme"
     raw = {**gh_admin_h, "Accept": "application/vnd.github.raw"}
     assert "second" in c.get(readme, headers=raw).text  # HEAD
     assert "first" in c.get(readme, headers=raw, params={"ref": "pr-1"}).text
+
+
+def test_github_contents_links_keep_slash_and_name_ref_on_files_and_dirs(tmp_path):
+    """A file's links and a directory's entries name the ref read, or the default branch without
+    one: see `_file_obj` and `_contents_child`."""
+    records = [
+        {
+            "source_type": "github",
+            "subtype": "repo",
+            "repo": "slash-repo",
+            "default_branch": "main",
+            "branches": [{"name": "main"}, {"name": "release/2026-03"}],
+            "tags": ["v2.32.3"],
+        },
+        {
+            "source_type": "github",
+            "subtype": "file",
+            "doc_id": "file-readme",
+            "repo": "slash-repo",
+            "path": "README.md",
+            "content": "# hello\n",
+            "readers": ["ava@acme.com"],
+        },
+        {
+            "source_type": "github",
+            "subtype": "file",
+            "doc_id": "file-nested",
+            "repo": "slash-repo",
+            "path": "docs/guide.md",
+            "content": "guide\n",
+            "readers": ["ava@acme.com"],
+        },
+    ]
+    s = tiny_corpus(tmp_path, records)
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=h).json()["org"]
+        base = f"/github/repos/{org}/slash-repo/contents"
+
+        # File read without ref -> ?ref=main
+        f_default = c.get(f"{base}/README.md", headers=h).json()
+        assert f_default["url"].endswith("/contents/README.md?ref=main")
+        assert f_default["_links"]["self"] == f_default["url"]
+        assert f_default["html_url"] == f"https://github.com/{org}/slash-repo/blob/main/README.md"
+        assert f_default["_links"]["html"] == f_default["html_url"]
+        assert (
+            f_default["download_url"]
+            == f"https://raw.githubusercontent.com/{org}/slash-repo/main/README.md"
+        )
+
+        # File read with slash ref -> slash kept unencoded everywhere
+        f_slash = c.get(f"{base}/README.md", headers=h, params={"ref": "release/2026-03"}).json()
+        assert "%2F" not in f_slash["url"]
+        assert f_slash["url"].endswith("/contents/README.md?ref=release/2026-03")
+        assert f_slash["_links"]["self"] == f_slash["url"]
+        assert (
+            f_slash["html_url"]
+            == f"https://github.com/{org}/slash-repo/blob/release/2026-03/README.md"
+        )
+        assert f_slash["_links"]["html"] == f_slash["html_url"]
+        assert (
+            f_slash["download_url"]
+            == f"https://raw.githubusercontent.com/{org}/slash-repo/release/2026-03/README.md"
+        )
+
+        # Directory listing without ref and with slash ref / tag ref
+        for params, expected_ref in (
+            ({}, "main"),
+            ({"ref": "release/2026-03"}, "release/2026-03"),
+            ({"ref": "v2.32.3"}, "v2.32.3"),
+        ):
+            entries = {e["name"]: e for e in c.get(base, headers=h, params=params).json()}
+            readme = entries["README.md"]
+            assert readme["url"].endswith(f"/contents/README.md?ref={expected_ref}")
+            assert readme["_links"]["self"] == readme["url"]
+            assert (
+                readme["html_url"]
+                == f"https://github.com/{org}/slash-repo/blob/{expected_ref}/README.md"
+            )
+            assert (
+                readme["download_url"]
+                == f"https://raw.githubusercontent.com/{org}/slash-repo/{expected_ref}/README.md"
+            )
+            docs = entries["docs"]
+            assert docs["url"].endswith(f"/contents/docs?ref={expected_ref}")
+            assert docs["_links"]["self"] == docs["url"]
+            assert (
+                docs["html_url"] == f"https://github.com/{org}/slash-repo/tree/{expected_ref}/docs"
+            )
+            assert docs["download_url"] is None
 
 
 def test_github_every_snapshot_keeps_its_own_blob(gh_client, gh_admin_h, gh_org):
@@ -5415,6 +5574,26 @@ def test_github_file_acl_scoped(gh_client, gh_admin_h, gh_org, gh_user_tokens):
     raw = {"Accept": "application/vnd.github.raw"}
     assert c.get(secret, headers={**member_h, **raw}).status_code == 200
     assert c.get(secret, headers={**nonmember_h, **raw}).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "caller,visible", [("admin", True), ("hana@acme.com", True), ("bob@acme.com", False)]
+)
+def test_github_object_contents_are_acl_scoped(
+    gh_client, gh_admin_h, gh_org, gh_user_tokens, caller, visible
+):
+    c, _ = gh_client
+    headers = (
+        gh_admin_h if caller == "admin" else {"Authorization": f"Bearer {gh_user_tokens[caller]}"}
+    )
+    headers = {**headers, "Accept": "application/vnd.github.object"}
+    repo = f"/github/repos/{gh_org}/codebase/contents"
+    root = c.get(repo, headers=headers).json()
+    assert ("config" in {entry["name"] for entry in root["entries"]}) is visible
+    directory = c.get(repo + "/config", headers=headers)
+    assert directory.status_code == (200 if visible else 404)
+    if visible:
+        assert [entry["name"] for entry in directory.json()["entries"]] == ["secret.yaml"]
 
 
 # --- media-type negotiation: Accept: application/vnd.github.raw ----------

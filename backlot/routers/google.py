@@ -1178,7 +1178,11 @@ _GMAIL_NEGATABLE = {"subject", "label", "in"}
 # `NOT -category:promotions`, `NOT category: -promotions` and `NOT -category: -promotions` those
 # of `category:promotions`, and `NOT is:` and `NOT category:` nothing; `threads.list` answered
 # `NOT is:unread`, `NOT is: -unread` and `NOT category:promotions` with the threads of
-# `-label:unread`, `label:unread` and `-category:promotions`.
+# `-label:unread`, `label:unread` and `-category:promotions`. Also on 2026-12-04, on 933 messages
+# in 713 threads, both listings answered `NOT is:"" unread` and `NOT category:"" promotions` as
+# they answered `-label:unread` and `-category:promotions`, and `NOT IS: -unread`, `NOT is:`
+# with a tab before `-unread` and `NOT CATEGORY: -promotions` as they answered `label:unread`,
+# `label:unread` and `category:promotions`.
 _GMAIL_NOT = re.compile(
     r"(?:^|(?<=[^\S\xa0]))((?:(?:-*)NOT[^\S\xa0]+(?:-+[^\S\xa0]+)*)+)(-*)"
     r'(?:((?i:is|category):(?:[ \t]|"[ \t]*")+)(-+)(?=[^\s-])'
@@ -1306,8 +1310,8 @@ def _gmail_not(m: re.Match) -> str:
     for `_gmail_not_words`: on 2026-10-25 `NOT in:` and `NOT from:` answered nothing,
     `NOT NOT from:` every message, and `NOT has:` and `NOT after:` what `-has` and `-after`
     answer, an empty `has:` or `after:` being the word it spells. In front of an `is:` or
-    `category:` whose value follows a space or `""` and starts with a `-`, the value's `-`s flip
-    it once in place of a `-` touching the operator, and the operator keeps its value without
+    `category:` whose value follows spaces, tabs or `""` and starts with a `-`, the value's `-`s
+    flip it once in place of a `-` touching the operator, and the operator keeps its value without
     them."""
     run = m.group(1)
     if m.group(3) is not None:

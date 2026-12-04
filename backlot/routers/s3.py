@@ -1047,8 +1047,11 @@ def _head_refusal(selected: list[str], served_on_get: frozenset[str]) -> Respons
     return _head(405, {"Allow": "GET"} if selected[0] in served_on_get else None)
 
 
-def _auth(request: Request):
+def _auth(request: Request, *, parts_before_payload: bool = False):
     """``(caller, visible_ids, None)``, or ``(None, None, refusal)`` for a credential real refuses.
+
+    ``parts_before_payload`` reads a V4 header's three components ahead of its payload hash
+    (``backlot.auth.resolve_sigv4``), as GetObject does.
 
     An unsigned request is the anonymous caller's, who can see nothing (``backlot.acl``), so every
     bucket is one it cannot see: `NoSuchBucket`, the answer a user gets for a bucket it holds no
@@ -1056,7 +1059,7 @@ def _auth(request: Request):
     (measured 2026-09-29); for one this corpus holds, real says `AccessDenied`, and saying
     `NoSuchBucket` instead keeps an anonymous caller from learning which names the corpus holds.
     """
-    caller, refusal = auth.resolve_sigv4(request)
+    caller, refusal = auth.resolve_sigv4(request, parts_before_payload=parts_before_payload)
     if refusal is not None:
         return None, None, _refused_credential(refusal, request.method == "HEAD")
     return caller, auth.visible_ids(request, caller), None
@@ -2114,7 +2117,13 @@ async def object_get(request: Request, bucket: str, key: str):
     `versioning`, `location`, `uploads`, `torrent`, and the conflict "acl, partNumber, uploadId"),
     and a valued one (`?part=x` is GetObject, `?part=x&uploadId=b&partNumber=1` the 405 naming
     `PART`), and so did a HEAD, each measured 2026-11-30. `?part=x&part=y` and `?part=x&part=x` were
-    GetObject and `?part=x&part=y&uploadId=b&partNumber=1` the 405 (2026-12-02)."""
+    GetObject and `?part=x&part=y&uploadId=b&partNumber=1` the 405 (2026-12-02).
+
+    A malformed V4 header is refused with the three-components 400 ahead of the payload hash
+    (``_auth``'s ``parts_before_payload``): real GetObject answered it that way in 42 of 48 sends,
+    the hash's 400 in the rest, each header beside a current date (2026-12-04), and every GetPart
+    answer had it too. A header of the right shape keeps the hash answers it has now.
+    """
     head = request.method == "HEAD"
     q = request.query_params
     selected = _key_selected(q)
@@ -2131,7 +2140,7 @@ async def object_get(request: Request, bucket: str, key: str):
     refused = _read_refusal(request, selected, _OBJECT_GET_REFUSALS, _OBJECT_GETS, first)
     if refused is not None:
         return refused
-    caller, visible, err = _auth(request)
+    caller, visible, err = _auth(request, parts_before_payload=True)
     if err:
         return err
     # An unsigned GET or HEAD of an object with an override is real's 400, naming no bucket or key,

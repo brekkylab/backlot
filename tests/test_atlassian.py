@@ -3732,6 +3732,24 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
                     "descendants",
                 ],
             ),
+            (
+                "body,metadata,descendants",
+                ["descendants", "body", "metadata"],
+                [
+                    "childTypes",
+                    "container",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "restrictions",
+                    "history",
+                    "ancestors",
+                    "version",
+                    "draftVersion",
+                    "space",
+                ],
+            ),
         ]
         reads = [
             c.get(f"{api}/content/{pid}", headers=h, params={"expand": expand}).json()
@@ -3992,11 +4010,8 @@ def _page_tree():
 
 
 def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_path):
-    """`children.page` adds a `page` listing to `children` and `descendants.page` serves a
-    `descendants` member with one, each a page of `limit` 25 whatever `limit` the read sent, its
-    `size` the pages it holds, 0 under a page with no children, each result the row `child/page`
-    serves, and the member leaves `_expandable`. `children` and `descendants` alone are what they
-    were: `children` without a `page`, and `descendants` not served."""
+    """`children` and `descendants` serve their member, and `children.page` and `descendants.page`
+    add a `page` listing to it, each result the row `child/page` serves (see `_confluence_page`)."""
     settings = tiny_corpus(tmp_path, _page_tree())
     pid, lone = served_id("confluence", "p"), served_id("confluence", "lone")
     c1, g = served_id("confluence", "c1"), served_id("confluence", "g")
@@ -4004,7 +4019,13 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
     # members, each `page`'s `limit` and `size`, the two names still under `_expandable`).
     rows = (
         (pid, {"expand": "children"}, ["children"], {"children": ["_expandable", "_links"]}, {}),
-        (pid, {"expand": "descendants"}, [], {}, {}),
+        (
+            pid,
+            {"expand": "descendants"},
+            ["descendants"],
+            {"descendants": ["_expandable", "_links"]},
+            {},
+        ),
         (
             pid,
             {"expand": "children.page"},
@@ -4107,6 +4128,26 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
         assert list(both["descendants"]["_expandable"].items()) == [
             (kind, f"/rest/api/content/{pid}/descendant/{kind}") for kind in seven
         ]
+        # What a term names after `page.` expands each result, as `child/page` expands its rows.
+        nested = c.get(
+            f"{api}/content/{pid}",
+            headers=h,
+            params={
+                "expand": "children.page.history,children.page.children.page,descendants.page.version"
+            },
+        ).json()
+        child_rows = c.get(
+            f"{api}/content/{pid}/child/page", headers=h, params={"expand": "history,children.page"}
+        ).json()["results"]
+        version_rows = [
+            row
+            for parent in (pid, c1)
+            for row in c.get(
+                f"{api}/content/{parent}/child/page", headers=h, params={"expand": "version"}
+            ).json()["results"]
+        ]
+        assert nested["children"]["page"]["results"] == child_rows
+        assert nested["descendants"]["page"]["results"] == version_rows
 
 
 @pytest.mark.parametrize(

@@ -2641,6 +2641,10 @@ _OBJECT_ORDER_ROWS = [
      "the authorization header requires three components"),
     ("v4-garbage-hash", "part", {}, 400, "AuthorizationHeaderMalformed",
      "the authorization header requires three components"),
+    ("v4-garbage-bad-hash", "part", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4a-garbage", "part", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
     ("sigv2-malformed", "", {}, 400, "InvalidArgument",
      "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
     ("present", "part&part=x", {}, 400, "InvalidArgument",
@@ -2785,10 +2789,11 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
     bad secret (`sigv2-tampered`), with an access key no token holds (`sigv2-unknown-key`), dated
     two hours back (`sigv2-skewed`) or with no date (`sigv2-no-date`), in the query over the string
     real signs (`sigv2-query`) or past its `Expires` (`sigv2-expired`), or with a header refused for
-    its shape (`bearer`, `no-space`, `sigv2-malformed` or `sigv2-malformed-no-date`), or a V4 header
-    with no readable components (`v4-garbage`, with and without `x-amz-content-sha256` as
-    `v4-garbage-hash`, and `v4-garbage-no-date`), or dated with a second space before an unknown
-    key (`sigv2-two-spaces`)."""
+    its shape (`bearer`, `no-space`, `sigv2-malformed` or `sigv2-malformed-no-date`), or dated
+    with a second space before an unknown key (`sigv2-two-spaces`). `AWS4-HMAC-SHA256 garbage` is
+    sent dated (`v4-garbage`), beside `x-amz-content-sha256: UNSIGNED-PAYLOAD` (`v4-garbage-hash`)
+    or `bogus` (`v4-garbage-bad-hash`), and with no date (`v4-garbage-no-date`), and
+    `AWS4-ECDSA-P256-SHA256 garbage` beside an `x-amz-date` (`v4a-garbage`)."""
     import time
     from email.utils import formatdate
     from urllib.parse import quote
@@ -2810,6 +2815,15 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
             "Authorization": "AWS4-HMAC-SHA256 garbage",
             "Date": formatdate(usegmt=True),
             "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
+        },
+        "v4-garbage-bad-hash": {
+            "Authorization": "AWS4-HMAC-SHA256 garbage",
+            "Date": formatdate(usegmt=True),
+            "x-amz-content-sha256": "bogus",
+        },
+        "v4a-garbage": {
+            "Authorization": "AWS4-ECDSA-P256-SHA256 garbage",
+            "x-amz-date": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
         },
         "sigv2-two-spaces": {
             "Authorization": f"AWS  {_UNKNOWN}:bad",

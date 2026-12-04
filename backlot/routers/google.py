@@ -1846,11 +1846,11 @@ _GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.I
 
 def _gmail_size_words(q: str) -> str:
     """``q`` with a space after the size `_GMAIL_SIZE` reads at the front of a `larger:` or
-    `smaller:` value, or a `size:` one, when text follows it, past any `"`, `)` and `}` at the end of the
-    value: the text is then a term of its own, a word beside the operator and, in a `(…)` or `{…}`
-    group, a term of the group. A `-` right before a letter or digit of that text is dropped, not
-    read as a negation. An operator inside a quoted run keeps the value whole, as `_parse_gmail_q`
-    reads one.
+    `smaller:` value, or a `size:` one, when text follows it, past any `"`, `)` and `}` at the end
+    of the value: the text is then a term of its own, a word beside the operator and, in a `(…)` or
+    `{…}` group, a term of the group. The `-`s at the front of that text are dropped, not read as
+    a negation. A `.` and a digit after a size with no unit, as in `1.5M`, keep the value whole, and
+    so does an operator inside a quoted run, as `_parse_gmail_q` reads one.
 
     Measured against gmail.googleapis.com on 2026-12-02 and 2026-12-03: `larger:1Mx` answered the
     ids of `larger:1M x`, `larger:1G` those of `larger:1 G`, `larger:1b` those of `larger:1 b`,
@@ -1863,14 +1863,17 @@ def _gmail_size_words(q: str) -> str:
     did, and `-larger:1M회의` the ids of `-larger:1M 회의`. In a group, `{larger:1Mx}` answered the ids
     of `{larger:1M x}`, those of `larger:1M` and of `x` together; `{-larger:1Mx}` those of
     `{-larger:1M x}`; `(larger:1Mx)` those of `larger:1Mx`; and `-(larger:1Mx)` those of
-    `-(larger:1M x)`. A `.` and a digit after a size with no unit, as in `1.5M`, keep the value
-    whole. On 2026-12-03, `larger:1M` with each of `x`, `.x`, `'x`, `/x`, `@x`, `:x`, `+x`, `#x`,
-    `;x`, `,x`, `?x`, `$x`, `%x`, `*x`, `~x`, `=x`, `<x`, `>x`, `\\x`, `^x`, `` `x ``, `[x`, `{x`,
-    `(x`, `!x`, `|x`, `&` and `.5` after the size answered the ids of the same text after a space,
-    and `-x` those of `larger:1M x`, not of `larger:1M -x`. Words that read as operators right
-    after the size, and `smaller:` or `size:` with punctuation, were not measured. The value of
-    another operator keeps its text: `-from:1Mx`, `-to:1Mx`, `-cc:1Mx`, `-bcc:1Mx` and `-label:1Mx` answered
-    every message, where their spaced forms answered the ids of `x`."""
+    `-(larger:1M x)`. On 2026-12-03, `larger:1M` with each of `x`, `.x`, `'x`, `/x`, `@x`, `:x`,
+    `+x`, `#x`, `;x`, `,x`, `?x`, `$x`, `%x`, `*x`, `~x`, `=x`, `<x`, `>x`, `\\x`, `^x`, `` `x ``,
+    `[x`, `{x`, `(x`, `!x`, `|x`, `_`, `&`, `.5`, `€`, `-`, `.` and `!` after the size answered the
+    ids of the same text after a space, and `-x` those of `larger:1M x`, not of `larger:1M -x`.
+    The value of another operator keeps its text: `-from:1Mx`, `-to:1Mx`, `-cc:1Mx`, `-bcc:1Mx`
+    and `-label:1Mx` answered every message, where their spaced forms answered the ids of `x`. On
+    2026-12-04, `larger:100K--the` answered the ids of `larger:100K the`, `smaller:100K.the` those
+    of `smaller:100K the`, and `larger:100Khas:attachment`, `larger:100Kfrom:me`,
+    `larger:100K-has:attachment`, `larger:100K-label:inbox` and `larger:100K-in:inbox` those of
+    the operator after a space. Not modelled: `larger:100K-from:me` and `larger:100K-subject:the`
+    answered nothing."""
 
     def split(m):
         if m.string.count('"', 0, m.start()) % 2 and '"' in m.string[m.end(1) + 1 :]:
@@ -1881,13 +1884,9 @@ def _gmail_size_words(q: str) -> str:
             return m.group(0)
         rest = m.group(2)[read.end() :]
         text = rest.rstrip('")}')
-        if text.startswith("-") and re.match(r"\w", text[1:]):
-            # A `-` right after the size is dropped, not read as a negation of the word.
-            rest = rest[1:]
-        elif (
-            not text or text.startswith("-") or (read.group(2) is None and re.match(r"\.\d", text))
-        ):
-            # A decimal point and a digit after a size with no unit, as in `1.5M`, keep the value whole.
+        if text.startswith("-"):
+            rest = rest.lstrip("-")
+        elif not text or (read.group(2) is None and re.match(r"\.\d", text)):
             return m.group(0)
         cut = m.start(2) + read.end() - m.start()
         return f"{m.group(0)[:cut]} {rest}"

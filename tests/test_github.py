@@ -5302,6 +5302,13 @@ def test_github_a_ref_selected_file_carries_the_ref_in_its_own_links(gh_client, 
     assert head["html_url"].endswith("/blob/main/svc/rate.py")
     assert head["download_url"].endswith("/main/svc/rate.py")
 
+    # a directory read at the ref lists the snapshot its entry's links serve
+    svc = f"/github/repos/{gh_org}/history-repo/contents/svc"
+    listed = c.get(svc, headers=gh_admin_h, params={"ref": "pr-1"}).json()
+    entry = next(e for e in listed if e["name"] == "rate.py")
+    assert entry["url"] == body["url"]
+    assert (entry["sha"], entry["size"]) == (body["sha"], body["size"])
+
     # /readme serves the same underlying object, so it takes the ref too
     readme = f"/github/repos/{gh_org}/history-repo/readme"
     raw = {**gh_admin_h, "Accept": "application/vnd.github.raw"}
@@ -5310,9 +5317,8 @@ def test_github_a_ref_selected_file_carries_the_ref_in_its_own_links(gh_client, 
 
 
 def test_github_contents_links_keep_slash_and_name_ref_on_files_and_dirs(tmp_path):
-    """Measured on api.github.com (2026-12-03): `/contents` links keep `/` unencoded in the ref,
-    carry `?ref=<default_branch>` when no ref is sent, and name the ref read on directory entries
-    (both files and subdirectories) as well as file reads."""
+    """A file's links and a directory's entries name the ref read, or the default branch without
+    one: see `_file_obj` and `_contents_child`."""
     records = [
         {
             "source_type": "github",

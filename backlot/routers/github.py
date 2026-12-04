@@ -4826,6 +4826,14 @@ async def _contents_response(
                 owner, repo, row, ab, effective_ref
             )
     rows = store.list_repo_files(conn, repo, ids)
+    if ref in store.github_file_refs(conn, repo, ids):
+        # each file here is listed as the snapshot `ref` names, the one its entry's `url` serves
+        rows = [
+            store.get_repo_file(conn, repo, r["path"], ids, ref=ref)
+            if _dirname(r["path"]) == path
+            else r
+            for r in rows
+        ]
     entries = _tree_from_paths(owner, repo, rows, ab)
     is_dir = path == "" or any(
         e["path"] == path or e["path"].startswith(path + "/") for e in entries
@@ -5612,9 +5620,15 @@ def _file_obj(owner: str, repo: str, row, api_base: str = "", ref: str | None = 
     """The Contents API's file-object shape (base64 body), used by both /contents/{path}
     and /readme — real GitHub serves both from the same underlying object.
 
-    `ref` is carried into every link (defaulting to the repository's default branch), with `/`
-    kept unencoded, as measured on api.github.com on 2026-12-03 (`psf/requests` for
-    `contents/.coveragerc`, `?ref=bug/5671`, and `?ref=v2.32.3`).
+    Its `url`, `html_url` and `download_url`, and the `_links` that repeat them, name `ref` with its
+    `/` unencoded, and for a read that sent no ref, or an empty one, the callers pass the
+    repository's default branch, as real does. Measured on api.github.com on psf/requests: on
+    2026-12-03 `contents/.coveragerc` and `contents` with `?ref=bug/5671`, `?ref=v2.32.3` and no
+    ref, and on 2026-12-04 `readme` with the same three, `contents/docs` with `?ref=bug/5671` and no
+    ref, `contents/.coveragerc?ref=`, whose links name `main`, and `?ref=bug%2F5671` on
+    `contents/.coveragerc`, `contents` and `readme`, whose links name `bug/5671`; and on
+    python/cpython `readme/Doc`. It is the SELECTED ref rather than the row's own, so a ref that
+    named no snapshot (and fell back to HEAD) does not invent a revision the corpus never stated.
     """
     content = row["content"]
     path = row["path"]
@@ -5647,9 +5661,8 @@ def _contents_child(
 ) -> dict:
     """One element of a directory listing (real Contents API array shape).
 
-    Carries the ref read (or the repository's default branch) into `url`, `html_url`,
-    `download_url`, and `_links` with `/` kept unencoded, as measured on api.github.com on
-    2026-12-03 (`psf/requests` `contents`, `contents?ref=bug/5671`, and `contents?ref=v2.32.3`).
+    Its links name `ref` as :func:`_file_obj` describes, a subdirectory's as well as a file's, and
+    the measurements are there.
     """
     is_file = entry["type"] == "blob"
     name = entry["path"].rsplit("/", 1)[-1]

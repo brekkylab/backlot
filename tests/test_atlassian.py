@@ -1865,6 +1865,21 @@ def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
         ('status not in ("To Do") AND type = Task', ["nobody's"]),
         ("(status = Done OR status != Done)", ["ann's", "bo's", "nobody's"]),
         ('NOT (status = "No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ('"status" = "To Do"', ["ann's"]),
+        ('"Status" = "In Progress"', ["bo's"]),
+        ("'status' = \"In Progress\"", ["bo's"]),
+        ('"status" != "To Do"', ["bo's", "nobody's"]),
+        ('"issuetype" = Bug', ["bo's"]),
+        ('"type" = Bug', ["bo's"]),
+        ('"key" = {ann_key}', ["ann's"]),
+        ('"issuekey" in ({ann_key}, {bo_key})', ["ann's", "bo's"]),
+        ('"summary" ~ nobody', ["nobody's"]),
+        ('"text" ~ nobody', ["nobody's"]),
+        ('"assignee" is EMPTY', ["nobody's"]),
+        ('"assignee" is not EMPTY', ["ann's", "bo's"]),
+        ('("status" = Done OR "status" != Done)', ["ann's", "bo's", "nobody's"]),
+        ('NOT ("status" = "No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ('labels = "status" AND "status" = Done', ["nobody's"]),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
@@ -1943,6 +1958,9 @@ def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
     every = ["november", "recent", "september"]
     rows = [
         ('created >= "2026-03-01"', every),
+        ('"created" >= "2026-11-01"', ["november", "recent"]),
+        ("'updated' < \"2026-11-01\"", ["september"]),
+        ('"UPDATED" >= "2026-11-18"', ["november", "recent"]),
         ('created < "2026-02-01"', []),
         ('created >= "2026-11-01"', ["november", "recent"]),
         ('created < "2026-11-01"', ["september"]),
@@ -2011,6 +2029,44 @@ def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
         assert len(first) == 1 and page["isLast"] is False
         second, page = search(clause, maxResults=1, nextPageToken=page["nextPageToken"])
         assert sorted(first + second) == ["november", "recent"] and page["isLast"] is True
+
+
+def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals(tmp_path):
+    """Each row is a whole `jql` and the summaries of the issues it keeps; real reads the field
+    name in quotes or in capitals as bare, as `_jql_field` records."""
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": title,
+            "project": project,
+            "title": title,
+            "content": "c",
+            "author_email": "ann.lee@x.com",
+        }
+        for project, title in (("pay", "in pay"), ("ops", "in ops"))
+    ]
+    rows = [
+        ("project = pay", ["in pay"]),
+        ('"project" = pay', ["in pay"]),
+        ("'project' = pay", ["in pay"]),
+        ('"PROJECT" = "pay"', ["in pay"]),
+        ("PROJECT = pay", ["in pay"]),
+        ('"project" = ops', ["in ops"]),
+        ('"project" = nosuch', []),
+        ('"project" = pay AND "summary" ~ ops', []),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        answers = {}
+        for jql, _ in rows:
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params={"jql": jql, "maxResults": 50},
+            )
+            assert r.status_code == 200, r.text
+            answers[jql] = sorted(i["fields"]["summary"] for i in r.json()["issues"])
+        assert answers == {jql: want for jql, want in rows}
 
 
 def _service(status, exception, message):

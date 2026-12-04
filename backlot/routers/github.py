@@ -15,7 +15,7 @@ import re
 import time
 import unicodedata
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import format_datetime
 from typing import Annotated, NamedTuple
 from urllib.parse import quote, unquote_plus
@@ -696,14 +696,47 @@ _AGENT_TAG_OPERATIONS = frozenset(
         "DELETE /agents/repos/{}/{}/automations/{}/tags/{}",
     }
 )
+#: A repository's automations, answered by :func:`refuse_a_credential_on_an_agent_path` rather
+#: than :func:`refuse_an_unserved_operation`, as :data:`_AGENT_TAG_OPERATIONS` are. Measured against
+#: api.github.com on `/agents/repos/psf/requests` on 2026-12-02 between 08:47 and 08:49 UTC and on
+#: 2026-12-03 between 12:36 and 12:37 UTC, each request on its own cache-busted URL, with
+#: `Accept: application/vnd.github+json` and a token that resolves to an account with no Copilot
+#: license: a `POST` of the list and of an automation's tasks (`1`), and a `PATCH` and a `DELETE` of
+#: one automation (`1`), were each the 403 of :data:`_COPILOT_PLAN_REQUIRED`, 108 bytes, and a `GET`
+#: of the list, of one automation (`1`, `0`, `abc`, `available-tools`, `available-triggers`), of its
+#: revisions and of one revision (`1`) were each 404
+#: `{"documentation_url":"https://docs.github.com/rest","message":"not found"}` and a newline, 75
+#: bytes, each under `content-type: application/json` with no charset, on `core` and counted. The
+#: baseline's other operations on an automation's tasks, a repository's tasks and a pull's agent
+#: merge keep the refusal of :func:`refuse_an_unserved_operation`: real answered
+#: `GET …/automations/1/tasks` with a 404 of its own, `automation_not_found`, and the writes on
+#: `…/tasks` and on `…/pulls/1/agent-merge` with the 403 above on `mission_control`
+#: (2026-12-03).
+_AGENT_AUTOMATION_OPERATIONS = frozenset(
+    {
+        "GET /agents/repos/{}/{}/automations",
+        "POST /agents/repos/{}/{}/automations",
+        "GET /agents/repos/{}/{}/automations/available-tools",
+        "GET /agents/repos/{}/{}/automations/available-triggers",
+        "GET /agents/repos/{}/{}/automations/{}",
+        "PATCH /agents/repos/{}/{}/automations/{}",
+        "DELETE /agents/repos/{}/{}/automations/{}",
+        "GET /agents/repos/{}/{}/automations/{}/revisions",
+        "GET /agents/repos/{}/{}/automations/{}/revisions/{}",
+        "POST /agents/repos/{}/{}/automations/{}/tasks",
+    }
+)
 #: The GitHub baseline's ``missing`` operations (``backlot.published``), read as `_ROUTED_AS` and
-#: `_NOT_ROUTED` say, less :data:`_AGENT_TAG_OPERATIONS`. One under `/organizations/{}` is matched
-#: at `/orgs/{}`, the path ``backlot.main``'s `resolve_github_id_paths` hands on for it; real
-#: answered each of the 13 under both with "Bad credentials" for `Bearer nope` (2026-10-14).
+#: `_NOT_ROUTED` say, less :data:`_AGENT_TAG_OPERATIONS` and :data:`_AGENT_AUTOMATION_OPERATIONS`.
+#: One under `/organizations/{}` is matched at `/orgs/{}`, the path ``backlot.main``'s
+#: `resolve_github_id_paths` hands on for it; real answered each of the 13 under both with "Bad
+#: credentials" for `Bearer nope` (2026-10-14).
 _PUBLISHED_NOT_SERVED = published.operations(
     _ROUTED_AS.get(op, op).replace(" /organizations/", " /orgs/", 1)
     for op in published.missing_operations("github")
-    if op not in _NOT_ROUTED and op not in _AGENT_TAG_OPERATIONS
+    if op not in _NOT_ROUTED
+    and op not in _AGENT_TAG_OPERATIONS
+    and op not in _AGENT_AUTOMATION_OPERATIONS
 )
 #: The two operations api.github.com routes though its description does not publish them,
 #: matched one segment at a time: `GET /agents/automations/{available-tools,available-triggers,1}`
@@ -782,6 +815,23 @@ _AGENT_TAG_READS = published.operations(
     ("GET /agents/repos/{}/{}/automation-tags", "GET /agents/repos/{}/{}/automation-tags/{}")
 )
 _AGENT_TAG_MEMBERSHIP = published.operations(("GET /agents/repos/{}/{}/automations/{}/tags/{}",))
+#: The `GET`s of :data:`_AGENT_AUTOMATION_OPERATIONS`, which
+#: :func:`refuse_a_credential_on_an_agent_path` answers for a token with the agents backend's own
+#: `not found` rather than its text 404; `…/automations/{}` takes `available-tools` and
+#: `available-triggers`, matched one segment at a time.
+_AGENT_AUTOMATION_READS = published.operations(
+    (
+        "GET /agents/repos/{}/{}/automations",
+        "GET /agents/repos/{}/{}/automations/{}",
+        "GET /agents/repos/{}/{}/automations/{}/revisions",
+        "GET /agents/repos/{}/{}/automations/{}/revisions/{}",
+    )
+)
+#: Real's answer to a `GET` of :data:`_AGENT_AUTOMATION_READS` for a token that resolves, as that
+#: data's note measures it.
+_AGENT_AUTOMATION_NOT_FOUND = (
+    b'{"documentation_url":"https://docs.github.com/rest","message":"not found"}\n'
+)
 
 
 def agent_head_allow(method: str, path: str) -> tuple[str, ...] | None:
@@ -1575,6 +1625,24 @@ def is_an_automations_operation(method: str, path: str) -> bool:
     return published.includes(_AUTOMATIONS_OPERATIONS, method, path.removeprefix("/github"))
 
 
+def answered_by_the_agents_backend(request: Request) -> bool:
+    """Whether this request was answered with one of the agents backend's own JSON bodies, the 403
+    of :data:`_COPILOT_PLAN_REQUIRED` or the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND`, which real
+    sends as `application/json` with no charset.
+
+    The answer is marked where it is made because its path and status do not tell it from answers
+    that carry the charset: real's spent-window 403 on `PATCH /agents/repos/1/1/automations/1`,
+    `GET /agents/repos/1/1/tasks/1` and `DELETE /agents/repos/1/1/pulls/1/agent-merge` was
+    `application/json; charset=utf-8` (measured against api.github.com on 2026-10-31 with
+    `Basic eDp5`), as the 401s the gateway gives the same paths are (2026-10-30). Measured with no
+    charset: the 403 on the writes of :data:`_AGENT_TAG_OPERATIONS` and on four paths under
+    `/agents/repos` no operation names (2026-12-02), on `POST /agents/tasks` and on `PATCH` and
+    `DELETE /agents/tasks/1` (2026-12-03), and each answer :data:`_AGENT_AUTOMATION_OPERATIONS`
+    records.
+    """
+    return getattr(request.state, "github_agents_backend", False)
+
+
 def under_an_agent_family(path: str) -> bool:
     """Whether the `/github` path is at or under `/agents/repos` or `/agents/tasks`, the two agent
     families real asks a credential on before anything else answers them, published or not: the
@@ -1594,8 +1662,9 @@ def under_an_agent_family(path: str) -> bool:
     :data:`_ROUTED_UNPUBLISHED`'s note).
 
     The paths an operation of the baseline publishes on a family keep their own refusal
-    (:func:`refuse_an_unserved_operation`), but those of :data:`_AGENT_TAG_OPERATIONS`;
-    ``backlot.main`` asks this and :func:`is_an_unserved_operation` together to draw that line.
+    (:func:`refuse_an_unserved_operation`), but those of :data:`_AGENT_TAG_OPERATIONS` and
+    :data:`_AGENT_AUTOMATION_OPERATIONS`; ``backlot.main`` asks this and
+    :func:`is_an_unserved_operation` together to draw that line.
     """
     if not path.startswith("/github/"):
         return False
@@ -1625,8 +1694,9 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
     (:func:`_validate_bad_credential`); a `Basic` value that names no token is :func:`_require`'s
     401, where real answered 403 "API rate limit exceeded" for the caller's address. A token that
     resolves is answered the text `404 page not found` on a `GET`, which a `HEAD` arrives here as,
-    but for the empty 404 on one of :data:`_AGENT_TAG_READS` and the 405 on a tag membership
-    (:data:`_AGENT_TAG_OPERATIONS`), and :data:`_COPILOT_PLAN_REQUIRED` on a `POST`, `PUT`, `PATCH`
+    but for the empty 404 on one of :data:`_AGENT_TAG_READS`, the 405 on a tag membership
+    (:data:`_AGENT_TAG_OPERATIONS`) and :data:`_AGENT_AUTOMATION_NOT_FOUND` on one of
+    :data:`_AGENT_AUTOMATION_READS`, and :data:`_COPILOT_PLAN_REQUIRED` on a `POST`, `PUT`, `PATCH`
     or `DELETE`; an `OPTIONS` goes on to the router, though real answered it a 204 with the
     `access-control-*` headers. No version is read on the way (:func:`honours_api_version`).
 
@@ -1639,6 +1709,9 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
     value, `Digest x` and `Bearer<TAB>nope` were that 401 with none of the five, and so was the
     `Basic` value's 403. The token's 404 and 403 carried the five (`x-ratelimit-resource: core`) and
     counted, which ``backlot.main._github_routes`` gives them, and "Bad credentials" carried none.
+    A repository's automations are measured on :data:`_AGENT_AUTOMATION_OPERATIONS`. The 403 and
+    the `not found` are the agents backend's own and go without the charset the 401s here carry, so
+    each is marked for :func:`answered_by_the_agents_backend`.
     """
     if "authorization" not in request.headers:
         counted = request.method not in _UNCOUNTED_METHODS and request.method != "OPTIONS"
@@ -1660,8 +1733,14 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
             for method in agent_head_allow("GET", request.scope["path"]) or ():
                 refusal.headers.append("allow", method)
             return refusal
+        if published.includes(_AGENT_AUTOMATION_READS, "GET", path):
+            request.state.github_agents_backend = True
+            return Response(
+                _AGENT_AUTOMATION_NOT_FOUND, status_code=404, media_type="application/json"
+            )
         return PlainTextResponse("404 page not found\n", status_code=404)
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        request.state.github_agents_backend = True
         return Response(_COPILOT_PLAN_REQUIRED, status_code=403, media_type="application/json")
     return None
 
@@ -3763,7 +3842,15 @@ _SINCE_DESCRIPTION = (
 )
 
 
-def _since(value: str | None, *, comments: bool = False) -> datetime | None:
+def _today() -> date:
+    """The day of the request in US Pacific time, the day a week date before a time is read on.
+    The week dates measured were sent while US Pacific time and UTC had the same date."""
+    return datetime.now(ZoneInfo("America/Los_Angeles")).date()
+
+
+def _since(
+    value: str | None, *, comments: bool = False, today: date | None = None
+) -> datetime | None:
     """GitHub's listing cutoff: api.github.com issue measurements on 2026-11-28, supplemented
     for both listings on 2026-12-01.
 
@@ -3789,6 +3876,27 @@ def _since(value: str | None, *, comments: bool = False) -> datetime | None:
     nothing after it (`2026-11-16 24` kept what `2026-11-17T00:00:00` keeps); and `T24` alone or
     before `Z`, and a space and `24` before `Z`, are the date alone (`2026-11-16T24Z` kept what
     `2026-11-16T00:00:00` keeps). Real refused `T24:30:00Z`, `T24:01Z` and `T24:00:01Z`.
+
+    Measured on 2026-12-02 and 2026-12-03, an hour with no colon after it is the date alone after
+    `T`, alone or with minutes, seconds, `Z` or an offset with no colon (`2026-11-16T02`, `T02Z`,
+    `T0000Z`, `T0230`, `T0230Z`, `T023000Z`, `T1230`, `T2400`, `T240000Z`, `T02+0900`, `T02+09`,
+    `T02-0900`, `T24-12` and `T24-0100` each kept what `2026-11-16T00:00:00` keeps). After a space
+    it is that hour (`2026-11-16 02` kept what `T02:00:00` keeps and ` 12` what `T12:00:00` keeps),
+    and the date alone with minutes, `Z` or an offset with no colon after it (` 02Z`, ` 0230`,
+    ` 0230Z`, ` 1230`, ` 2400`, ` 02+0900`, ` 02+09` and ` 02-0900`). An offset with a colon after
+    an hour with no colon is that time of day in US Pacific time, the hour before it and the
+    offset's sign dropped: `T02+09:00` and ` 02+09:00` kept what `T09:00:00` keeps, `T02-12:00`
+    what `T12:00:00` keeps, `T24+05:30` what `T05:30:00` keeps and ` 02-09:00` what `T09:00:00`
+    keeps.
+
+    A week date with its day before `T` or a space and a time with a colon is that time on the day
+    of the request, whichever day the week date names: sent on 2026-12-02, `2026-W47-5T00:04:23Z`
+    and `2026-W01-1T00:04:23Z` kept an issue updated at `2026-12-02T00:04:23Z`, and
+    `2026-W40-2T00:54:10Z` no comment of 2026-09-29; sent on 2026-12-03, `2026-W47-5T03:00:00Z`,
+    `2026-W47-5 03:00:00Z`, and `W47-8`, `W47-0`, `W53-1`, `W54-1` and `W00-1` before the same
+    time, kept what `2026-12-03T03:00:00Z` keeps. Real refused `2026-W4`, `2026-W`,
+    `2026-W47T03:00:00Z`, `2026W475T03:00:00Z`, `2026-W4T03:00:00Z` and `2026-W47-5T03Z`. The
+    day of the request is :func:`_today`'s unless a caller gives one.
     """
     if value is None or (comments and not value):
         return None
@@ -3804,7 +3912,14 @@ def _since(value: str | None, *, comments: bool = False) -> datetime | None:
             pass  # The original text still receives the listing's malformed-value refusal.
     carry = timedelta(0)
     if re.match(r"[0-9]{4}-?W", value):
-        value = "week date"  # real refuses one alone, where `fromisoformat` reads it as its day
+        # Real reads a week date with its day before a time with a colon on the day of the request
+        # and refused the other forms measured (the docstring), where `fromisoformat` reads a week
+        # date as its day.
+        week_date = re.match(r"[0-9]{4}-W[0-9]{2}-[0-9](?=[T ][0-9]{2}:)", value)
+        if week_date is None:
+            value = "week date"
+        else:
+            value = (today or _today()).isoformat() + value[week_date.end() :]
     value = re.sub(r"(?<=[0-9])z$", "Z", value)
     if re.search(r"(?<=[T ][0-9]{2}:[0-9]{2}):60(?=[.,]|[Z+-]|$)", value):
         value = re.sub(r"(?<=[T ][0-9]{2}:[0-9]{2}):60", ":59", value, count=1)
@@ -3814,6 +3929,17 @@ def _since(value: str | None, *, comments: bool = False) -> datetime | None:
     if re.search(hour_24, value):
         value = re.sub(hour_24, "00", value, count=1)
         carry += timedelta(days=1)
+    # An hour with no colon after it, read as the docstring gives.
+    hour_alone = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2})([T ])[0-9]{2}(?!:)(.*)", value)
+    if hour_alone:
+        day, separator, rest = hour_alone.groups()
+        offset = re.fullmatch(r"[+-]([0-9]{2}):([0-9]{2})", rest)
+        if offset:
+            value = f"{day}T{offset[1]}:{offset[2]}"
+        elif (rest or separator == "T") and re.fullmatch(
+            r"(?:[0-9]{2}){0,2}Z?|[+-][0-9]{2}(?:[0-9]{2})?", rest
+        ):
+            value = day
     try:
         when = datetime.fromisoformat(value) + carry
     except ValueError:
@@ -4707,14 +4833,15 @@ async def _contents_response(
         raise HTTPException(status_code=404, detail="Not Found")
     children = [e for e in entries if _dirname(e["path"]) == path]
     body = [_contents_child(owner, repo, e, ab) for e in children]
-    # api.github.com, GET /repos/{owner}/{repo}/contents[/{path}], 2026-12-03:
-    # object and object+json describe a directory with the ordinary array under `entries`,
-    # at root too. Raw keeps the array; a heavier wildcard keeps it beside object, while
-    # object at q=0 or beside raw still wraps it. Directory links name the default ref.
+    # api.github.com, GET /repos/{owner}/{repo}/contents[/{path}], 2026-12-03: object and
+    # object+json describe a directory with the ordinary array under `entries`, at root too. Raw
+    # keeps the array; a heavier wildcard keeps it beside object, while object at q=0 or beside raw
+    # still wraps it. The object's links name the ref the read sent, a slash kept as it is
+    # (`?ref=bug/5671`), and the default branch when it sent none or an empty one.
     if _github_media(request, "object") and not _wildcard_leads(request, unread=1.0):
         sha = _dir_sha(repo, path) if path else _repo_tree_sha(repo)
         directory = _contents_child(owner, repo, {"path": path, "type": "tree", "sha": sha}, ab)
-        revision = quote(ref or _default_branch(conn, repo), safe="")
+        revision = quote(ref or _default_branch(conn, repo), safe="/")
         url = f"{ab}/repos/{owner}/{repo}/contents/{path}?ref={revision}"
         html = f"https://github.com/{owner}/{repo}/tree/{revision}/{path}"
         directory.update(

@@ -26529,7 +26529,7 @@ def test_a_file_shared_with_no_one_but_its_owner_is_not_shared(wc, wh):
 #: Messages carrying the labels `is:` and `category:` test, one of them holding words some of the
 #: rows spell so that a value searched as text is told from a label test, and the rows read as Gmail
 #: answered them (the comments at `_gmail_label_test`, `_GMAIL_DROPPED_WHEN_EMPTY`, `_GMAIL_SPACED`,
-#: `_GMAIL_EMPTY_BEFORE` and `_parse_gmail_q`).
+#: `_GMAIL_EMPTY_BEFORE`, `_GMAIL_NOT` and `_parse_gmail_q`).
 _GMAIL_LABEL_TEST_RECORDS = [
     {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD", "IMPORTANT"]},
     {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT", "CATEGORY_PERSONAL"]},
@@ -26597,6 +26597,29 @@ _GMAIL_LABEL_TEST_ROWS = [
     ('is:"" unread', ["plan"]),
     ("is: from:me", []),
     ("is:-unread", []),
+    ("NOT is:unread", ["reply", "lunch"]),
+    ("NOT is: unread", ["reply", "lunch"]),
+    ("NOT is: -unread", ["plan"]),
+    ("NOT IS: -unread", ["plan"]),
+    ("NOT is:\t-unread", ["plan"]),
+    ("NOT -is: -unread", ["plan"]),
+    ('NOT is:"" -unread', ["plan"]),
+    ('NOT is:"" unread', ["reply", "lunch"]),
+    ("NOT is: --unread", ["plan"]),
+    ("NOT -is:unread", ["plan"]),
+    ("NOT NOT is:unread", ["plan"]),
+    ("NOT NOT is: -unread", ["reply", "lunch"]),
+    ("NOT is:read", ["plan"]),
+    ("NOT is: -read", ["reply", "lunch"]),
+    ("NOT category:promotions", ["plan", "reply"]),
+    ("NOT category: promotions", ["plan", "reply"]),
+    ('NOT category:"" promotions', ["plan", "reply"]),
+    ("NOT category: -promotions", ["lunch"]),
+    ("NOT CATEGORY: -promotions", ["lunch"]),
+    ("NOT -category:promotions", ["lunch"]),
+    ("NOT -category: -promotions", ["lunch"]),
+    ("NOT is:", []),
+    ("NOT category:", []),
 ]
 
 

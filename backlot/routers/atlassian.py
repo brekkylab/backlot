@@ -1228,6 +1228,8 @@ async def jira_search(request: Request):
         # A JSON null is the parameter unsent, not the string "None": real answers
         # `{"jql": null}` with the same unbounded-JQL refusal it gives `{}` (measured 2026-09-16).
         jql = "" if raw_jql is None else str(raw_jql)
+        raw_expand = body.get("expand")
+        search_expand = "" if raw_expand is None else str(raw_expand)
         max_results_sent = "maxResults" in body
         limit = _jira_search_max_results(body["maxResults"]) if max_results_sent else default_size
         if raw_properties is not None and None in raw_properties:
@@ -1240,6 +1242,7 @@ async def jira_search(request: Request):
         reconcile_count = len(raw_reconcile) if isinstance(raw_reconcile, list) else 0
     else:
         jql = _str_param(request, "jql") or ""
+        search_expand = _str_param(request, "expand", "") or ""
         max_results_sent = _jira_max_results_was_sent(request)
         limit = _int_param(request, "maxResults", default_size)
         # Each conversion is refused ahead of the page token, the range and the unbounded JQL:
@@ -1348,11 +1351,16 @@ async def jira_search(request: Request):
         )
     issues = [_jira_issue(conn, request, r, fields_only=True) for r in rows]
     token = next_page_token(offset, len(rows), total, bind=jql)
-    return {
-        "issues": issues,
-        "isLast": token is None,
-        **({"nextPageToken": token} if token else {}),
-    }
+    page = {"issues": issues, "isLast": token is None}
+    expand_tokens = _jira_expand_tokens(search_expand)
+    if issues:  # Jira Cloud serves neither map on a page with no issues (2026-12-03).
+        if "names" in expand_tokens:
+            page["names"] = _jira_expand_names(issues[0]["fields"])
+        if "schema" in expand_tokens:
+            page["schema"] = _jira_expand_schema(issues[0]["fields"])
+    if token:
+        page["nextPageToken"] = token
+    return page
 
 
 @router.get(
@@ -2977,6 +2985,38 @@ def _jira_comment(c, site: str = "") -> dict:
     }
 
 
+# The `expand` member Jira Cloud serves on an issue, from GET issue and search/jql alike
+# (2026-11-28 and 2026-12-03).
+_JIRA_ISSUE_EXPAND = (
+    "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations"
+)
+_JIRA_FIELD_BY_ID = {f["id"]: f for f in _JIRA_FIELDS}
+
+
+def _jira_expand_tokens(expand: str | None) -> set[str]:
+    """The comma-separated parts of a Jira `expand` value, without the spaces and tabs around each.
+
+    Jira Cloud reads them case-sensitively on `GET /rest/api/{2,3}/issue/{key}` and on
+    `GET`/`POST /rest/api/3/search/jql` (2026-11-28 and 2026-12-03): `names` and `schema` add the
+    matching map, and `NAMES` and `bogus` add neither. A part with a space or a tab around it still
+    adds its map, which on GET issue is empty when the space or tab comes first (`_jira_issue`).
+    """
+    return {part.strip(" \t") for part in (expand or "").split(",")}
+
+
+def _jira_expand_names(field_keys) -> dict[str, str]:
+    return {k: _JIRA_FIELD_BY_ID[k]["name"] for k in field_keys if k in _JIRA_FIELD_BY_ID}
+
+
+def _jira_expand_schema(field_keys) -> dict[str, dict]:
+    # `parent`, `issuekey` and `thumbnail` have no schema in Jira Cloud's field list (2026-12-03).
+    return {
+        k: _JIRA_FIELD_BY_ID[k]["schema"]
+        for k in field_keys
+        if "schema" in _JIRA_FIELD_BY_ID.get(k, {})
+    }
+
+
 def _issuetype(name: str, seed: str) -> dict:
     name = name or "Task"
     subtask = name.lower() in ("sub-task", "subtask")
@@ -3079,13 +3119,51 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
             prow = store.get_document(conn, "jira", row["parent_id"])
             if prow:
                 fields["parent"] = _jira_ref(request, prow, site)
+        # The system fields a Jira Cloud GET issue also served on a task with no time logged:
+        # `statusCategory` equal to `status.statusCategory`, the progress and time-tracking numbers
+        # empty, and `statuscategorychangedate` a datetime (measured 2026-11-28, and on 2026-12-03
+        # on each of 12 issues through API versions 2 and 3). On 2026-12-03
+        # `statuscategorychangedate` was under a second after `created` on an issue whose status
+        # never left its first category, and within a millisecond of the move on one moved to
+        # another category. The corpus records no category change, so the date is the
+        # resolution's, else the creation's.
+        fields.update(
+            {
+                "statusCategory": dict(fields["status"]["statusCategory"]),
+                "statuscategorychangedate": synth.jira_datetime(
+                    row["resolution_ts"] if row["resolution_ts"] else created
+                ),
+                "progress": {"progress": 0, "total": 0},
+                "aggregateprogress": {"progress": 0, "total": 0},
+                "timespent": None,
+                "timeestimate": None,
+                "timeoriginalestimate": None,
+                "aggregatetimespent": None,
+                "aggregatetimeestimate": None,
+                "aggregatetimeoriginalestimate": None,
+                "workratio": -1,
+                "worklog": {"startAt": 0, "maxResults": 20, "total": 0, "worklogs": []},
+                "environment": None,
+                "security": None,
+            }
+        )
     nid = row["numeric_id"]
     issue = {
+        "expand": _JIRA_ISSUE_EXPAND,
         "id": str(nid),
         "key": _issue_key(request, row),
         "self": f"{site}/rest/api/3/issue/{nid}",
-        "fields": fields,
     }
+    if not fields_only:
+        # Jira Cloud put both maps before `fields`, and served `"names": {}` for ` names` and
+        # `\tnames` where `names ` got the full map (2026-12-03).
+        expand_tokens = _jira_expand_tokens(expand)
+        unpadded = {part.rstrip(" \t") for part in expand.split(",")}
+        if "names" in expand_tokens:
+            issue["names"] = _jira_expand_names(fields) if "names" in unpadded else {}
+        if "schema" in expand_tokens:
+            issue["schema"] = _jira_expand_schema(fields) if "schema" in unpadded else {}
+    issue["fields"] = fields
     if not fields_only and "changelog" in (expand or ""):
         hist = store.jcol(row, "changelog")
         issue["changelog"] = {
@@ -4583,21 +4661,71 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     # Confluence Cloud on 2026-11-18.
     if "container" in wanted:
         page["container"] = space_obj
-    if "children" in wanted:
-        child_types = (
-            "database",
-            "folder",
-            "attachment",
-            "slide",
-            "comment",
-            "page",
-            "embed",
-            "whiteboard",
-        )
-        page["children"] = {
-            "_expandable": {t: f"/rest/api/content/{cid}/child/{t}" for t in child_types},
-            "_links": {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/child"},
+    child_types = (
+        "database",
+        "folder",
+        "attachment",
+        "slide",
+        "comment",
+        "page",
+        "embed",
+        "whiteboard",
+    )
+    # `descendants` names the same eight under `_expandable`, each with the link of its `descendant`
+    # listing, measured on Confluence Cloud on 2026-12-03. `children.page` and `descendants.page`
+    # add a `page` in place of that name: a listing of `limit` 25 whatever `limit` the read sent,
+    # its `size` the pages it holds and 0 under a page with no children, each result the row
+    # `child/page` serves for an `expand` of what the term names after `page.`
+    # (`children.page.history` expands each row's `history`), measured on 2026-11-28 and 2026-12-03.
+    # Under a page whose children have none, the descendants are the pages `child/page` lists.
+    # Confluence's REST reference has `descendant` return "child pages at all levels, rather than
+    # just the direct child pages"; this server lists the deeper ones after them, a level at a time,
+    # an order not measured, as no page on the site measured sits two levels below another.
+    pages_named: dict[str, list[str]] = {}
+    for term in (expand or "").split(","):
+        name, _, rest = term.partition(".")
+        sub, _, row_term = rest.partition(".")
+        if name in ("children", "descendants") and sub == "page":
+            pages_named.setdefault(name, []).append(row_term)
+    ids = auth.visible_ids(request, auth.atlassian_caller(request)) if pages_named else None
+
+    def page_listing(kids: list, route: str, row_expand: str) -> dict:
+        shown = kids[:25]
+        return {
+            "results": [_confluence_page(conn, request, k, row_expand) for k in shown],
+            "start": 0,
+            "limit": 25,
+            "size": len(shown),
+            "_links": {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/{route}"},
         }
+
+    def member(route: str, kids: list | None, name: str) -> dict:
+        row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
+        out = {} if kids is None else {"page": page_listing(kids, f"{route}/page", row_expand)}
+        types = child_types if kids is None else [t for t in child_types if t != "page"]
+        out["_expandable"] = {t: f"/rest/api/content/{cid}/{route}/{t}" for t in types}
+        out["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/{route}"}
+        return out
+
+    if "children" in wanted:
+        kids = None
+        if "children" in pages_named:
+            kids = store.children(conn, "confluence", cid, visible_ids=ids, limit=25)
+        page["children"] = member("child", kids, "children")
+    if "descendants" in wanted:
+        found = None
+        if "descendants" in pages_named:
+            found, seen, level = [], {str(cid)}, [cid]
+            while level and len(found) < 25:
+                below = []
+                for parent in level:
+                    for kid in store.children(conn, "confluence", parent, visible_ids=ids):
+                        if str(kid["id"]) not in seen:
+                            seen.add(str(kid["id"]))
+                            below.append(kid)
+                found.extend(below)
+                level = [kid["id"] for kid in below]
+        page["descendants"] = member("descendant", found, "descendants")
     page["_links"] = {
         "webui": webui,
         "tinyui": f"/x/{cid}",
@@ -4701,11 +4829,12 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
             "ancestors",
             "draftVersion",
         )
-        # The eight an `expand` serves, each of which leaves `_expandable` below.
+        # The nine an `expand` serves, each of which leaves `_expandable` below.
         served = wanted.keys() & {
             "space",
             "container",
             "children",
+            "descendants",
             "history",
             "version",
             "body",
@@ -4714,10 +4843,10 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
         }
         order = few if len(few) - len(served) <= 12 else many
         expandable = {name: links.get(name, "") for name in order}
-    # `space`, `container` and `children` were served above, before this dict existed, so they
-    # leave `_expandable` here.
-    for name in ("space", "container", "children"):
-        if name in wanted:
+    # `space`, `container`, `children` and `descendants` were served above, before this dict
+    # existed, so they leave `_expandable` here.
+    for name in ("space", "container", "children", "descendants"):
+        if name in page:
             expandable.pop(name)
     # A property that is served leaves `_expandable`: on the bare read real's `_expandable` lists
     # `body` and none of the three that read expanded, measured on 2026-10-23.
@@ -4869,6 +4998,7 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
             "version",
             "ancestors",
             "children",
+            "descendants",
             "container",
             "macroRenderedOutput",
             "body",

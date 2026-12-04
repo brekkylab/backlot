@@ -1367,6 +1367,66 @@ def _handle(email: str) -> str:
     return email.split("@")[0].replace(".", "")
 
 
+def _slackbot_obj(*, listed: bool = False) -> dict:
+    """Slack's built-in member, not a principal or an app bot.
+
+    Measured on slack.com/api on 2026-11-28 (`users.info?user=USLACKBOT`, `users.list`):
+    20 user keys and 23 profile keys, no email or `has_2fa`, `is_bot: false`; the list puts it
+    first and adds only `profile.fields: {}`. Lowercase `uslackbot` is `user_not_found`.
+    The timezone is the measured snapshot, like the ordinary roster's fixed offset; the avatar
+    revision is synthesized, while the public Slackbot images use Slack's static asset paths.
+    """
+    profile = {
+        "always_active": True,
+        "avatar_hash": "sv" + synth._digest(SLACKBOT_ID)[:10],
+        "display_name": "Slackbot",
+        "display_name_normalized": "Slackbot",
+        "real_name": "Slackbot",
+        "real_name_normalized": "Slackbot",
+        "first_name": "slackbot",
+        "last_name": "",
+        "phone": "",
+        "skype": "",
+        "title": "",
+        "status_emoji": "",
+        "status_text": "",
+        "status_text_canonical": "",
+        "status_emoji_display_info": [],
+        "status_expiration": 0,
+        "team": TEAM_ID,
+        **{
+            f"image_{size}": f"https://a.slack-edge.com/80588/img/slackbot_{size}.png"
+            for size in (24, 32, 48, 72, 512)
+        },
+        "image_192": (
+            "https://a.slack-edge.com/80588/marketing/img/avatars/slackbot/avatar-slackbot.png"
+        ),
+        **({"fields": {}} if listed else {}),
+    }
+    return {
+        "color": "757575",
+        "deleted": False,
+        "id": SLACKBOT_ID,
+        "is_admin": False,
+        "is_app_user": False,
+        "is_bot": False,
+        "is_email_confirmed": False,
+        "is_owner": False,
+        "is_primary_owner": False,
+        "is_restricted": False,
+        "is_ultra_restricted": False,
+        "name": "slackbot",
+        "profile": profile,
+        "real_name": "Slackbot",
+        "team_id": TEAM_ID,
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Standard Time",
+        "tz_offset": -28800,
+        "updated": 0,
+        "who_can_share_contact_card": "EVERYONE",
+    }
+
+
 def _user_obj(conn, email: str, caller: Caller) -> dict:
     u = store.get_user(conn, email)
     display = u["display_name"] if u else email.split("@")[0]
@@ -1887,16 +1947,16 @@ async def users_list(request: Request):
             return _err("fatal_error")
         if sent:
             return _err("internal_error")
-        emails = store.all_user_emails(conn)
+        emails = [None, *store.all_user_emails(conn)]
         cursor = next_cursor(0, 1, len(emails))
         return {  # what real answers here is recorded with the pages below
             "ok": True,
-            **({"offset": synth.slack_user_id(emails[0])} if cursor else {}),
+            **({"offset": SLACKBOT_ID} if cursor else {}),
             "members": [],
             "cache_ts": int(time.time()),
             "response_metadata": {"next_cursor": cursor},
         }
-    # The roster is the registered user principals — the employee directory plus internal mail/doc
+    # Slackbot precedes the registered user principals — the employee directory plus internal mail/doc
     # authors. Slack transcript speakers are NOT added, and that is a limitation of the upstream
     # dataset rather than a modelling choice, so it is stated plainly here and in the README.
     #
@@ -1912,7 +1972,7 @@ async def users_list(request: Request):
     offset = decode_cursor_or_none(_param(request, "cursor"))
     if offset is None:
         return _err("invalid_cursor")
-    emails = store.all_user_emails(conn)
+    emails = [None, *store.all_user_emails(conn)]
     # A first page whose `limit`, as sent, equals the member count serves one member fewer, and a
     # next cursor whose page holds the last one; a page after a cursor is served as asked. Measured
     # on slack.com/api, a workspace of 27 members: on 2026-12-02 `limit=26` served 26 members,
@@ -1925,7 +1985,9 @@ async def users_list(request: Request):
     asked = None if sent is None else _slack_number("limit", sent)
     page_size = limit - 1 if offset == 0 and asked == limit == len(emails) > 1 else limit
     page = emails[offset : offset + page_size]
-    members = [_user_obj(conn, e, caller) for e in page]
+    members = [
+        _slackbot_obj(listed=True) if e is None else _user_obj(conn, e, caller) for e in page
+    ]
     cursor = next_cursor(offset, len(page), len(emails))
     # Real answers `offset` right after `ok` on a page with a next page, naming the next page's
     # first member, and `cache_ts`, the second of the answer's `Date` header, after `members`
@@ -1956,6 +2018,8 @@ async def users_info(request: Request):
     if err is not None:
         return err
     uid = _param(request, "user")
+    if uid == SLACKBOT_ID:
+        return {"ok": True, "user": _slackbot_obj()}
     for e in store.all_user_emails(conn):
         if synth.slack_user_id(e) == uid:
             return {"ok": True, "user": _user_obj(conn, e, caller)}

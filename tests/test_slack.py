@@ -197,12 +197,89 @@ def test_slack_users_info_resolves_author(client, admin_h, ro_conn):
         0
     ]
     uid = synth.slack_user_id(email)
-    j = client.post("/slack/api/users.info", headers=admin_h, data={"user": uid}).json()
-    assert j["ok"] is True
-    assert j["user"]["id"] == uid and j["user"]["profile"]["email"] == email
-    # a bogus id still 404s (clause honored, cache doesn't invent users)
-    bad = client.post("/slack/api/users.info", headers=admin_h, data={"user": "UZZZZZZZZZZ"}).json()
-    assert bad == {"ok": False, "error": "user_not_found"}
+    # Slackbot's field set and values are the measurement `_slackbot_obj` records; the
+    # deployment prefix of its images and its avatar revision are not corpus metadata.
+    profile = {
+        **dict.fromkeys(
+            ("display_name", "display_name_normalized", "real_name", "real_name_normalized"),
+            "Slackbot",
+        ),
+        **dict.fromkeys(
+            (
+                "last_name",
+                "phone",
+                "skype",
+                "title",
+                "status_emoji",
+                "status_text",
+                "status_text_canonical",
+            ),
+            "",
+        ),
+        "always_active": True,
+        "avatar_hash": "<revision>",
+        "first_name": "slackbot",
+        "status_emoji_display_info": [],
+        "status_expiration": 0,
+        "team": slack.TEAM_ID,
+        **{f"image_{size}": f"<image_{size}>" for size in (24, 32, 48, 72, 192, 512)},
+    }
+    slackbot = {
+        **dict.fromkeys(
+            (
+                "deleted",
+                "is_admin",
+                "is_app_user",
+                "is_bot",
+                "is_email_confirmed",
+                "is_owner",
+                "is_primary_owner",
+                "is_restricted",
+                "is_ultra_restricted",
+            ),
+            False,
+        ),
+        "color": "757575",
+        "id": "USLACKBOT",
+        "name": "slackbot",
+        "profile": profile,
+        "real_name": "Slackbot",
+        "team_id": slack.TEAM_ID,
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Standard Time",
+        "tz_offset": -28800,
+        "updated": 0,
+        "who_can_share_contact_card": "EVERYONE",
+    }
+    rows = [
+        (uid, (uid, email)),
+        ("UZZZZZZZZZZ", {"ok": False, "error": "user_not_found"}),
+        ("USLACKBOT", {"ok": True, "user": slackbot}),
+        ("uslackbot", {"ok": False, "error": "user_not_found"}),
+    ]
+    got = {}
+    for user, _ in rows:
+        j = client.post("/slack/api/users.info", headers=admin_h, data={"user": user}).json()
+        if user == uid and j.get("ok"):
+            got[user] = (j["user"]["id"], j["user"]["profile"]["email"])
+            continue
+        if user == "USLACKBOT" and j.get("ok"):
+            p = j["user"]["profile"]
+            if re.fullmatch(r"sv.{10}", p.get("avatar_hash", "")):
+                p["avatar_hash"] = "<revision>"
+            for size in (24, 32, 48, 72, 192, 512):
+                path = (
+                    "marketing/img/avatars/slackbot/avatar-slackbot.png"
+                    if size == 192
+                    else f"img/slackbot_{size}.png"
+                )
+                if re.fullmatch(
+                    r"https://a\.slack-edge\.com/[^/]+/" + re.escape(path),
+                    p.get(f"image_{size}", ""),
+                ):
+                    p[f"image_{size}"] = f"<image_{size}>"
+        got[user] = j
+    assert got == dict(rows)
 
 
 # --- Slack fidelity ---------------------------------------------------------------------
@@ -1569,6 +1646,12 @@ def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_of
         for m in client.get(users, headers=admin_h, params={"limit": 1000}).json()["members"]
     ]
     assert len(every) > 6  # three `limit=3` pages or more
+    info = client.get("/slack/api/users.info", headers=admin_h, params={"user": "USLACKBOT"}).json()
+    first = client.get(users, headers=admin_h, params={"limit": 1}).json()["members"]
+    expected_first = (info.get("user") or {}) | {
+        "profile": {**(info.get("user") or {}).get("profile", {}), "fields": {}}
+    }
+    assert (every[0], first) == ("USLACKBOT", [expected_first])
     keys = ["ok", "offset", "members", "cache_ts", "response_metadata"]
     got, expected = {}, {}
 
@@ -1632,7 +1715,11 @@ def test_slack_users_list_serves_one_member_fewer_at_a_limit_equal_to_the_member
     with corpus_client(tmp_path, [one]) as (c, settings):
         h = {"Authorization": f"Bearer {settings.admin_token}"}
         got["a roster of one: 1, then 1"] = walk(c, h, {"limit": 1}, {"limit": 1})
-    expected["a roster of one: 1, then 1"] = [1]
+    expected["a roster of one: 1, then 1"] = [1, 1]
+    with corpus_client(tmp_path / "empty", []) as (c, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        got["Slackbot alone: 1, then 1"] = walk(c, h, {"limit": 1}, {"limit": 1})
+    expected["Slackbot alone: 1, then 1"] = [1]
     assert got == expected
 
 
@@ -2571,7 +2658,7 @@ def test_slack_one_person_has_one_handle_across_the_surface(tmp_path):
         member = next(
             m
             for m in client.post("/slack/api/users.list", headers=h).json()["members"]
-            if m["profile"]["email"] == "ava.chen@acme.com"
+            if m["profile"].get("email") == "ava.chen@acme.com"
         )
         (hit,) = client.post(
             "/slack/api/search.messages", headers=h, params={"query": "gateway"}
@@ -2791,7 +2878,7 @@ def test_slack_has_2fa_answers_an_admin_caller_or_the_callers_own_member_and_onl
 
         def listed(headers):
             members = client.get("/slack/api/users.list", headers=headers).json()["members"]
-            return {u["profile"]["email"]: u for u in members}
+            return {u["profile"]["email"]: u for u in members if "email" in u["profile"]}
 
         by_ava, by_admin = listed(ava_h), listed(admin_h)
         assert "has_2fa" in by_ava["ava@acme.com"] and "has_2fa" not in by_ava["bo@acme.com"]
@@ -2848,6 +2935,7 @@ def test_slack_deactivation_changes_every_slack_answer_about_a_member_and_nothin
         by_email = {
             u["profile"]["email"]: u
             for u in client.get("/slack/api/users.list", headers=admin_h).json()["members"]
+            if "email" in u["profile"]
         }
         assert by_email["ava@acme.com"]["deleted"] is True
         assert "is_forgotten" not in by_email["ava@acme.com"]

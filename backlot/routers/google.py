@@ -5167,12 +5167,9 @@ async def drive_files_list(request: Request):
     # files.list on 2026-11-28, an unknown id is 404 `File not found: .`, with no id in the
     # message, while an existing non-folder file is a readable parent with no children. A file or
     # folder the caller cannot read is answered as an unknown id; real was not measured with one,
-    # which takes another account's file. `appDataFolder`, spelt so, listed no files — both
-    # `'appDataFolder' in parents` and `not 'appDataFolder' in parents` (alone or
-    # `and trashed = false`) answered 200 with empty `files`, no `nextPageToken` and
-    # `incompleteSearch: false`, while `not 'root' in parents` listed files — and `APPDATAFOLDER`
-    # answered as an unknown id (Drive files.list, 2026-12-02), so only that spelling is left out
-    # of the lookup and empties the listing below.
+    # which takes another account's file. `appDataFolder`, spelt so, listed no files, and
+    # `APPDATAFOLDER` answered as an unknown id (Drive files.list, 2026-12-02), so only that
+    # spelling is left out of the lookup.
     roots = _drive_roots(me)
     for parent in (
         {t.value for t in _drive_q_terms(query) if t.field == "parents"} - roots - {"appDataFolder"}
@@ -5206,9 +5203,18 @@ async def drive_files_list(request: Request):
             _DRIVE_FILE_UNSERVED,
             _DRIVE_FILE_SUBFIELDS,
         )
-    app_data_parent = any(
-        t.field == "parents" and t.value == "appDataFolder" for t in _drive_q_terms(query)
-    )
+    # A query naming `appDataFolder` lists no files, under `not` or `or` too, unless it names a
+    # root parent as well. Real answered 200 with empty `files`, no `nextPageToken` and
+    # `incompleteSearch: false` to `not 'appDataFolder' in parents`, alone or with
+    # `and trashed = false` (2026-12-02), and to `'appDataFolder' in parents or trashed = false`,
+    # `trashed = false or not 'appDataFolder' in parents` and
+    # `name contains 'a' and not 'appDataFolder' in parents` (Drive files.list, 2026-12-05). Real
+    # answered 400 `Bad Request` on some sends and a listing on the others to
+    # `'appDataFolder' in parents or 'root' in parents`, to the same with the clauses swapped, and
+    # to `not 'appDataFolder' in parents` after `'root' in parents and` or before
+    # `or 'root' in parents`; the first listed what `'root' in parents` lists (2026-12-05).
+    parents = {t.value for t in _drive_q_terms(query) if t.field == "parents"}
+    app_data_parent = "appDataFolder" in parents and not parents & roots
     conjuncts = _drive_q_conjuncts(query)
     hits = {} if app_data_parent else _drive_q_fulltext(conn, query, ids)
     # A parent every match has to be under; one under an `or` scopes nothing.

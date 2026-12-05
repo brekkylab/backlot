@@ -2033,7 +2033,9 @@ def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
 
 def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals(tmp_path):
     """Each row is a whole `jql` and the summaries of the issues it keeps; real reads the field
-    name in quotes or in capitals as bare, as `_jql_field` records."""
+    name in quotes or in capitals as bare, as `_jql_field` records. What each operator and a
+    project's id keep is at `_project_from_jql`."""
+    pay_id, ops_id = synth.github_user_id("pay"), synth.github_user_id("ops")
     corpus = [
         {
             "source_type": "jira",
@@ -2054,6 +2056,27 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
         ('"project" = ops', ["in ops"]),
         ('"project" = nosuch', []),
         ('"project" = pay AND "summary" ~ ops', []),
+        ("project = PAY", ["in pay"]),
+        ("project = pay OR project = nosuch", ["in pay"]),
+        ("project in (pay)", ["in pay"]),
+        ('project IN ("PAY", nosuch)', ["in pay"]),
+        ("project in (nosuch)", []),
+        ("project in (pay, ops)", ["in ops", "in pay"]),
+        ("project in (pay, ops) AND summary ~ ops", ["in ops"]),
+        ("project != pay", ["in ops"]),
+        ("project != nosuch", ["in ops", "in pay"]),
+        ("project != pay AND project != ops", []),
+        ("project not in (pay)", ["in ops"]),
+        ("project NOT IN (nosuch)", ["in ops", "in pay"]),
+        ("project not in (pay, ops)", []),
+        (f"project = {pay_id}", ["in pay"]),
+        (f'project = "{pay_id}"', ["in pay"]),
+        (f"project in ({ops_id}, nosuch)", ["in ops"]),
+        (f"project != {pay_id}", ["in ops"]),
+        ("project = 99999", []),
+        ("project = pay AND (labels = a OR labels = b)", ["in pay"]),
+        ("project is not EMPTY", ["in ops", "in pay"]),
+        ('summary ~ "project != pay"', []),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]

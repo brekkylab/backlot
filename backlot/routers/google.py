@@ -4367,6 +4367,32 @@ def _drive_refuse_a_trailing_comma(request: Request) -> None:
         raise gerr.invalid_parameter("fields", f"Invalid field selection {mask}")
 
 
+# The values files.list takes for `spaces`, a comma-separated list, and for `corpora`, per the Drive
+# v3 reference. `appDataFolder` and `photos` are spaces the `drive` scope does not reach.
+_DRIVE_SPACES = frozenset({"drive", "appDataFolder", "photos"})
+_DRIVE_CORPORA = frozenset({"user", "domain", "drive", "allDrives"})
+
+
+def _drive_refuse_spaces_and_corpora(params) -> None:
+    """Refuse a `spaces` or `corpora` value files.list does not take, and a space other than
+    `drive`. Measured on files.list on 2026-11-28 with a token carrying the `drive` scope:
+    `spaces=bogus` was 400 `Invalid Value` at location `space`; `spaces=appDataFolder`,
+    `spaces=photos` and `spaces=drive,appDataFolder` were 403 `insufficientScopes` at `spaces`;
+    `corpora=bogus` was 400 `Invalid Value` with no location; `spaces=drive`, an empty `spaces`,
+    `corpora=user`, an empty `corpora` and `corpora=domain` were each a listing. Where these come
+    among the other refusals was not measured."""
+    spaces = gerr.first_repeat(params, "spaces")
+    if spaces:
+        names = spaces.split(",")
+        if not _DRIVE_SPACES.issuperset(names):
+            raise gerr.invalid_value("space")
+        if set(names) != {"drive"}:
+            raise gerr.insufficient_spaces_scopes()
+    corpora = gerr.first_repeat(params, "corpora")
+    if corpora and corpora not in _DRIVE_CORPORA:
+        raise gerr.GoogleError(400, "Invalid Value", reason="invalid")
+
+
 def _drive_mask(fields: str | None) -> list[tuple[str, ...]] | None:
     """A mask's paths; ``None`` for an absent one, and no paths (``[]``) for one of spaces and tabs
     alone, the blank mask `_drive_project_one` describes."""
@@ -5158,6 +5184,7 @@ async def drive_files_list(request: Request):
         _drive_true(request, "supportsAllDrives") or _drive_true(request, "supportsTeamDrives")
     ):
         raise gerr.supports_all_drives_required()
+    _drive_refuse_spaces_and_corpora(params)
     q = gerr.first_repeat(params, "q") or ""
     query = _drive_q_parse(q)  # 400 on a clause Backlot cannot evaluate; None when there is no q
     fulltext = any(t.field == "fullText" for t in _drive_q_terms(query))

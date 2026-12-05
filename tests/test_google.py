@@ -3276,6 +3276,41 @@ def test_drive_files_list_refuses_in_reals_order(client, admin_h):
     assert answered == {urlencode(query): tuple(answer) for query, *answer in _REFUSAL_ORDER}
 
 
+_SPACES_REFUSED = "The granted scopes do not give access to all of the requested spaces."
+
+# (params, code, reason, location, message), as `_drive_refuse_spaces_and_corpora` records real's
+# answers; a listing is (200, None, None, None).
+_SPACES_AND_CORPORA = [
+    ({"spaces": "bogus"}, 400, "invalid", "space", "Invalid Value"),
+    ({"spaces": "appDataFolder"}, 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ({"spaces": "photos"}, 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ({"spaces": "drive,appDataFolder"}, 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ({"corpora": "bogus"}, 400, "invalid", None, "Invalid Value"),
+    ({"spaces": "drive"}, 200, None, None, None),
+    ({"spaces": ""}, 200, None, None, None),
+    ({"corpora": "user"}, 200, None, None, None),
+    ({"corpora": ""}, 200, None, None, None),
+    ({"corpus": "user"}, 200, None, None, None),
+    ({"corpora": "domain"}, 200, None, None, None),
+]
+
+
+def test_drive_files_list_reads_spaces_and_corpora(client, admin_h):
+    """A `spaces` or `corpora` value files.list does not take is a 400, and a space the `drive`
+    scope does not reach is a 403, where a value it takes is a listing."""
+    answered = []
+    for params, *_ in _SPACES_AND_CORPORA:
+        r = client.get("/drive/v3/files", headers=admin_h, params={"pageSize": 1, **params})
+        if r.status_code == 200:
+            assert "files" in r.json()
+            answered.append((params, 200, None, None, None))
+            continue
+        e = _gerr(r)
+        err0 = e["errors"][0]
+        answered.append((params, e["code"], err0["reason"], err0.get("location"), e["message"]))
+    assert answered == _SPACES_AND_CORPORA
+
+
 _DRIVE_BOOL_ROUTES = [
     ("/drive/v3/files", "supportsAllDrives"),
     ("/drive/v3/files", "supportsTeamDrives"),

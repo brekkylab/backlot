@@ -223,6 +223,7 @@ _P_SPACE = {
         qp("spaceKey"),
         qp("type"),
         qp("status"),
+        qp("label"),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -3485,6 +3486,10 @@ async def confluence_spaces(request: Request):
     `archived` empties it. The refusal comes after a `limit` or `start` that does not convert, and
     ahead of a broken escape in the query and of a negative `limit` or `start`, each measured that
     day beside `status=bogus`.
+
+    `label` narrows the listing before `total` and pagination. Backlot serves no labelled spaces,
+    so any non-empty value leaves no results; an empty value does not narrow the listing. Labels on
+    Confluence pages do not make a space labelled.
     """
     conn = auth.conn(request)
     ids = auth.visible_ids(request, _confluence_caller(request))
@@ -3500,6 +3505,9 @@ async def confluence_spaces(request: Request):
     # store.list_containers orders by name; real's own order is none of name, key or id (measured
     # 2026-09-17).
     reachable = _reachable_spaces(conn, ids)
+    label = ",".join(request.query_params.getlist("label"))
+    if label:
+        reachable = []
     keys = _space_keys(request)
     if keys is not None:
         named = {_space_container_for_key(conn, key) for key in keys}

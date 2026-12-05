@@ -82,8 +82,10 @@ with serve_or_connect(CORPUS, url=args.url) as s:
         print(f"authenticating as {username} → responses are ACL-filtered to that user")
     jira = Jira(url=f"{s.base_url}/atlassian", username=username, password=password)
 
+    # With no `fields`, search/jql serves each issue as its id alone, without the key read below.
     issues = jira.get(
-        "rest/api/3/search/jql", params={"jql": "project is not EMPTY", "maxResults": 5}
+        "rest/api/3/search/jql",
+        params={"jql": "project is not EMPTY", "maxResults": 5, "fields": "summary"},
     )["issues"]
     if not issues:
         print("no issues visible to this identity")

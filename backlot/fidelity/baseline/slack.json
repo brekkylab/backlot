@@ -3,7 +3,7 @@
   "endpoints": [
     "https://docs.slack.dev/reference/methods.md"
   ],
-  "measured": "2026-12-02",
+  "measured": "2026-12-05",
   "operations": [
     {
       "operation": "admin.analytics.getFile",
@@ -1990,10 +1990,6 @@
       "id": "conversations.info",
       "status": "implemented",
       "params": {
-        "include_locale": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "token": {
           "kind": "missing_param",
           "severity": "gap",
@@ -2074,10 +2070,6 @@
           "severity": "gap"
         },
         "channel.latest": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "channel.locale": {
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -3696,10 +3688,6 @@
       "id": "users.info",
       "status": "implemented",
       "params": {
-        "include_locale": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "token": {
           "kind": "missing_param",
           "severity": "gap",
@@ -3756,10 +3744,6 @@
           "severity": "gap"
         },
         "user.is_workflow_bot": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.locale": {
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -3962,10 +3946,6 @@
       "id": "users.list",
       "status": "implemented",
       "params": {
-        "include_locale": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "team_id": {
           "kind": "missing_param",
           "severity": "gap"
@@ -4026,10 +4006,6 @@
           "severity": "gap"
         },
         "members[].is_workflow_bot": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].locale": {
           "kind": "missing_field",
           "severity": "gap"
         },

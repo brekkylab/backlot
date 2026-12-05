@@ -2189,7 +2189,9 @@ def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
 
 def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals(tmp_path):
     """Each row is a whole `jql` and the summaries of the issues it keeps; real reads the field
-    name in quotes or in capitals as bare, as `_jql_field` records."""
+    name in quotes or in capitals as bare, as `_jql_field` records. What each operator and a
+    project's id keep is at `_project_from_jql`."""
+    pay_id, ops_id = synth.github_user_id("pay"), synth.github_user_id("ops")
     corpus = [
         {
             "source_type": "jira",
@@ -2199,7 +2201,7 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
             "content": "c",
             "author_email": "ann.lee@x.com",
         }
-        for project, title in (("pay", "in pay"), ("ops", "in ops"))
+        for project, title in (("pay", "in pay"), ("ops", "in ops"), ("misc", "in misc"))
     ]
     rows = [
         ("project = pay", ["in pay"]),
@@ -2210,6 +2212,27 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
         ('"project" = ops', ["in ops"]),
         ('"project" = nosuch', []),
         ('"project" = pay AND "summary" ~ ops', []),
+        ("project = PAY", ["in pay"]),
+        ("project = pay OR project = nosuch", ["in pay"]),
+        ("project in (pay)", ["in pay"]),
+        ('project IN ("PAY", nosuch)', ["in pay"]),
+        ("project in (nosuch)", []),
+        ("project in (pay, ops)", ["in ops", "in pay"]),
+        ("project in (pay, ops) AND summary ~ ops", ["in ops"]),
+        ("project != pay", ["in misc", "in ops"]),
+        ("project != nosuch", ["in misc", "in ops", "in pay"]),
+        ("project != pay AND project != ops", ["in misc"]),
+        ("project not in (pay)", ["in misc", "in ops"]),
+        ("project NOT IN (nosuch)", ["in misc", "in ops", "in pay"]),
+        ("project not in (pay, ops)", ["in misc"]),
+        (f"project = {pay_id}", ["in pay"]),
+        (f'project = "{pay_id}"', ["in pay"]),
+        (f"project in ({ops_id}, nosuch)", ["in ops"]),
+        (f"project != {pay_id}", ["in misc", "in ops"]),
+        ("project = 99999", []),
+        ("project = pay AND (labels = a OR labels = b)", ["in pay"]),
+        ("project is not EMPTY", ["in misc", "in ops", "in pay"]),
+        ('summary ~ "project != pay"', []),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
@@ -2223,6 +2246,24 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
             assert r.status_code == 200, r.text
             answers[jql] = sorted(i["fields"]["summary"] for i in r.json()["issues"])
         assert answers == {jql: want for jql, want in rows}
+
+        # Two projects of the three are kept from the whole match set before the page is cut, so
+        # pages of one issue hold one each and the last carries no `nextPageToken`.
+        pages, token = [], None
+        for _ in range(3):
+            params = {"jql": "project in (pay, ops)", "maxResults": 1}
+            if token:
+                params["nextPageToken"] = token
+            page = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params=params,
+            ).json()
+            pages.append([i["fields"]["summary"] for i in page["issues"]])
+            token = page.get("nextPageToken")
+            if token is None:
+                break
+        assert sorted(pages) == [["in ops"], ["in pay"]] and token is None
 
 
 def _service(status, exception, message):
@@ -7653,6 +7694,11 @@ _JQL_ROWS = [
         for jql in ("order by key", "ORDER BY created DESC", "order\tby key", "  order by key")
     ],
     ("post", 2, {}, {"jql": "order by key", "maxResults": 1}, _UNBOUNDED_JQL),
+    # A number of 5000 digits is a value like any other (see `_jql_operand`).
+    *[
+        ("get", 3, {"jql": f"project = payments AND {clause} {'1' * 5000}"}, None, None)
+        for clause in ("created >=", "labels =")
+    ],
     *[
         row
         for jql, refused in (

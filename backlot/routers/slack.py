@@ -126,7 +126,8 @@ _P_CONVERSATIONS_LIST = _P_PAGED + [
     )
 ]
 _P_CHANNEL = [qp("channel", required=True)]
-_P_INFO = [qp("channel", required=True), qp("include_num_members", "boolean")]
+_P_LOCALE = qp("include_locale", "boolean")
+_P_INFO = [qp("channel", required=True), qp("include_num_members", "boolean"), _P_LOCALE]
 
 # The one workspace Backlot emulates. Every conversation is in it, shared with nobody, so the
 # sharing ids below are all this team or empty.
@@ -164,7 +165,7 @@ _P_HISTORY = [
     qp("inclusive", "boolean"),
 ]
 _P_REPLIES = [qp("channel", required=True), qp("ts", required=True)] + _P_HISTORY[1:]
-_P_USER = [qp("user", required=True)]
+_P_USER = [qp("user", required=True), _P_LOCALE]
 _P_SEARCH = [
     qp("query", required=True),
     qp("count", "integer"),
@@ -1429,6 +1430,20 @@ def _slackbot_obj(*, listed: bool = False) -> dict:
     }
 
 
+def _with_locale(request: Request, obj: dict) -> dict:
+    """A user or channel object, with its `locale` when `include_locale` asks for it.
+
+    Measured on slack.com/api on 2026-12-05 with `true`: `users.info` added it to a person and a
+    bot and `users.list` to each member neither deleted nor Slackbot, `users.info` gave a deleted
+    member none and Slackbot one, and `conversations.info` added it to a public channel. In
+    `users.info` on the token's own member, `1` added it too, and `false` and `0` did not. No
+    corpus states a locale, so each one served is ``en-US``.
+    """
+    if _flag(request, "include_locale") and not obj.get("deleted"):
+        obj["locale"] = "en-US"
+    return obj
+
+
 def _user_obj(conn, email: str, caller: Caller) -> dict:
     u = store.get_user(conn, email)
     display = u["display_name"] if u else email.split("@")[0]
@@ -1635,7 +1650,7 @@ async def conversations_info(request: Request):
         visible_ids=ids,
         caller=caller,
     )
-    return {"ok": True, "channel": ch}
+    return {"ok": True, "channel": _with_locale(request, ch)}
 
 
 @router.api_route(
@@ -1931,7 +1946,7 @@ async def conversations_members(request: Request):
     methods=["GET", "POST"],
     response_model=SlackUsersList,
     response_model_exclude_unset=True,
-    openapi_extra={"parameters": _P_PAGED},
+    openapi_extra={"parameters": _P_PAGED + [_P_LOCALE]},
 )
 async def users_list(request: Request):
     conn = auth.conn(request)
@@ -1989,7 +2004,10 @@ async def users_list(request: Request):
     page_size = limit - 1 if offset == 0 and asked == limit == len(emails) > 1 else limit
     page = emails[offset : offset + page_size]
     members = [
-        _slackbot_obj(listed=True) if e is None else _user_obj(conn, e, caller) for e in page
+        _slackbot_obj(listed=True)
+        if e is None
+        else _with_locale(request, _user_obj(conn, e, caller))
+        for e in page
     ]
     cursor = next_cursor(offset, len(page), len(emails))
     # Real answers `offset` right after `ok` on a page with a next page, naming the next page's
@@ -2022,16 +2040,15 @@ async def users_info(request: Request):
         return err
     uid = _param(request, "user")
     if uid == SLACKBOT_ID:
-        return {"ok": True, "user": _slackbot_obj()}
-    for e in store.all_user_emails(conn):
-        if synth.slack_user_id(e) == uid:
-            return {"ok": True, "user": _user_obj(conn, e, caller)}
+        return {"ok": True, "user": _with_locale(request, _slackbot_obj())}
     # Display-only Slack speakers/bots (deploybot@…, payments-bot slugged to paymentsbot@…) aren't
     # principals; resolve them from the message authors so their IDs don't come back user_not_found.
-    email = _slack_author_by_uid(request, conn, uid)
-    if email:
-        return {"ok": True, "user": _user_obj(conn, email, caller)}
-    return _err("user_not_found")
+    email = next(
+        (e for e in store.all_user_emails(conn) if synth.slack_user_id(e) == uid), None
+    ) or _slack_author_by_uid(request, conn, uid)
+    if not email:
+        return _err("user_not_found")
+    return {"ok": True, "user": _with_locale(request, _user_obj(conn, email, caller))}
 
 
 def _slack_author_by_uid(request: Request, conn, uid: str) -> str | None:

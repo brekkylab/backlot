@@ -1299,20 +1299,23 @@ async def jira_search(request: Request):
         # Real answers this after the page token, the range and the JQL, and before it looks up
         # the project (measured 2026-10-11).
         raise errors_atlassian.reconcile_issues_null()
-    container = _project_from_jql(conn, jql, request)
-    if container is _JIRA_PROJECT_UNRESOLVED:
-        # a project= clause was present but didn't match any project: strict 0 matches, not
-        # the unfiltered corpus.
+    projects = _project_from_jql(conn, jql, request)
+    if projects is not None and not projects:
+        # the project clauses keep no project: strict 0 matches, not the unfiltered corpus.
         return {"issues": [], "isLast": True}
+    # One project is scoped in the query; several are kept from the whole match set below.
+    container = next(iter(projects)) if projects and len(projects) == 1 else None
+    project_match = projects if projects and len(projects) > 1 else None
     term = _text_from_jql(jql)
     assignee_match = _assignee_from_jql(jql, caller)
     key_match = _key_from_jql(jql)
     name_match = _name_from_jql(jql)
     date_match = _date_from_jql(jql)
-    if any(match is not None for match in (assignee_match, key_match, name_match, date_match)):
-        # A clause `_assignee_from_jql`, `_key_from_jql`, `_name_from_jql` or `_date_from_jql`
-        # reads narrows the rows the project and the text term leave, so it is read over the whole
-        # match set and the page cut from what it keeps: a count taken before it would make
+    matches = (project_match, assignee_match, key_match, name_match, date_match)
+    if any(match is not None for match in matches):
+        # Several projects, or a clause `_assignee_from_jql`, `_key_from_jql`, `_name_from_jql`
+        # or `_date_from_jql` reads, narrows the rows the query leaves, so it is read over the
+        # whole match set and the page cut from what it keeps: a count taken before it would make
         # `nextPageToken` promise rows the clause then drops.
         if term:
             matched = store.search_documents(
@@ -1325,7 +1328,8 @@ async def jira_search(request: Request):
         kept = [
             r
             for r in matched
-            if (assignee_match is None or assignee_match(r["assignee_email"]))
+            if (project_match is None or r["project"] in project_match)
+            and (assignee_match is None or assignee_match(r["assignee_email"]))
             and (key_match is None or key_match(r))
             and (name_match is None or name_match(r))
             and (date_match is None or date_match(r))
@@ -1972,13 +1976,6 @@ async def jira_fields(request: Request):
     return _JIRA_FIELDS
 
 
-# sentinel: the JQL carried a `project = X` clause that didn't resolve to any known project.
-# Distinct from `None` (no project clause at all -> no filter), so callers never silently
-# collapse "unresolvable" into "unfiltered" (the fidelity gap found & fixed for Confluence's
-# space= handling applies identically to Jira's project= handling).
-_JIRA_PROJECT_UNRESOLVED = object()
-
-
 #: The characters JQL separates words with. A no-break space or U+2003 is part of the word beside
 #: it, and U+000B, U+000C and U+001C are characters real asks to have escaped (Jira Cloud,
 #: 2026-11-22).
@@ -2554,12 +2551,45 @@ def _jql_field(*names: str) -> str:
     return rf"""(?:\b(?:{group})|"(?:{group})"|'(?:{group})')"""
 
 
-def _project_from_jql(conn, jql: str, request: Request | None = None):
-    m = re.search(_jql_field("project") + r"\s*=\s*[\"']?([A-Za-z0-9_]+)", jql, re.IGNORECASE)
-    if not m:
+def _project_from_jql(conn, jql: str, request: Request | None = None) -> set[str] | None:
+    """The projects the `project` clauses in ``jql`` keep, or ``None`` when none is read. An empty
+    set keeps no issue.
+
+    Measured on Jira Cloud on 2026-11-28, on a site of one project (`SCRUM`, id 10000) of six
+    issues: `project = scrum`, `project = "SCRUM"`, `project = 10000`, `project in (SCRUM)`,
+    `project in (SCRUM, ZZNOPE)`, `project not in (ZZNOPE)` and
+    `project = SCRUM OR project = ZZNOPE` kept all six, and `project = ZZNOPE`, `project = 99999`,
+    `project in (ZZNOPE)`, `project != SCRUM` and `project not in (SCRUM)` none. On 2026-12-05,
+    on a site whose one project was `SCRUM`, id 10000, with 12 issues, `project = "10000"`,
+    `project in ("10000")` and the project's name bare, quoted and in lower case kept all 12, and
+    `!=` with its name none.
+
+    Read beyond those: a project that no value names is kept by `!=` and `not in`, and each clause
+    narrows the answer, as `AND` does. When ``jql`` joins its clauses with `OR` or negates one with
+    `NOT`, only its first `project =` is read. Left unread: `is` and a function call."""
+
+    def named(values: list[str]) -> set[str]:
+        found = set()
+        for value in values:
+            container = _jira_container_for_key(conn, value, request)
+            if container is None:
+                rows = store.list_containers(conn, "jira")
+                ids = {_jira_project_id(r["name"]): r["name"] for r in rows}
+                container = ids.get(value)
+            if container is not None:
+                found.add(container)
+        return found
+
+    clauses = _jql_value_clauses(jql, ("project",), with_is=False)
+    if clauses is None:
+        m = re.search(_jql_field("project") + r"\s*=\s*[\"']?([A-Za-z0-9_]+)", jql, re.IGNORECASE)
+        return named([m.group(1)]) if m else None
+    if not clauses:
         return None
-    container = _jira_container_for_key(conn, m.group(1), request)
-    return container if container is not None else _JIRA_PROJECT_UNRESOLVED
+    kept = {r["name"] for r in store.list_containers(conn, "jira")}
+    for _, values, negate in clauses:
+        kept = kept - named(values) if negate else kept & named(values)
+    return kept
 
 
 def _text_from_jql(jql: str) -> str | None:
@@ -2709,12 +2739,12 @@ def _jql_clause_starts(jql: str, fields):
     return tokens, starts
 
 
-def _jql_value_clauses(jql: str, fields):
+def _jql_value_clauses(jql: str, fields, with_is: bool = True):
     """The `=`, `!=`, `in`, `not in`, `is` and `is not` clauses ``jql`` puts on a field named in
     ``fields``, each as the field, its values and whether it is negated, or ``None`` when ``jql``
     joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted. An `is`
-    clause is kept only when its value is `EMPTY` or `null`, and a clause whose value is a function
-    call is left out."""
+    clause is kept only when its value is `EMPTY` or `null` and ``with_is`` is true, and a clause
+    whose value is a function call is left out."""
     found = _jql_clause_starts(jql, fields)
     if found is None:
         return None
@@ -2733,6 +2763,8 @@ def _jql_value_clauses(jql: str, fields):
                 continue
             values = [_jql_text(tokens[i + 2][0])]
             negate = raw(i + 1) == "!="
+        elif not with_is and word(i + 1) == "is":
+            continue
         elif word(i + 1) == "is" and word(i + 2) in ("empty", "null"):
             values, negate = [word(i + 2)], False
         elif (word(i + 1), word(i + 2)) == ("is", "not") and word(i + 3) in ("empty", "null"):

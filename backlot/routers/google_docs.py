@@ -33,6 +33,7 @@ from backlot.routers.google import (
     _BATCH_OUTER,
     _GOOGLE_FIELDS,
     _GOOGLE_RECORDED,
+    _GOOGLE_SPACE,
     _drive_owned_by,
     _drive_version,
     _editor_batch,
@@ -1341,7 +1342,7 @@ def _docs_update_document_style(doc: gdocs.Document, req: dict) -> tuple[dict, b
         size = read.get("page_size", {})
         named = [_docs_camel(p) for p in fields.split(",")]
         paths = {p.removeprefix("pageSize.") for p in named if p.startswith("pageSize.")}
-        whole = fields.strip(_DOCS_SPACE) == "*" or "pageSize" in named
+        whole = fields.strip(_GOOGLE_SPACE) == "*" or "pageSize" in named
         current = doc.document_style(tab)["pageSize"]
         made = dict(current)
         for key, refusal in (("height", "page height"), ("width", "page width")):
@@ -1485,11 +1486,11 @@ def _docs_update_named_style(doc: gdocs.Document, req: dict) -> tuple[dict, bool
     every = ("namedStyleType", "textStyle", "paragraphStyle")
     if _docs_fields(fields, _PJ_NAMED_STYLE, every, unallowed=_DOCS_NAMED_UNALLOWED) is None:
         raise gerr.internal_error()
-    star = fields.strip(_DOCS_SPACE) == "*"
+    star = fields.strip(_GOOGLE_SPACE) == "*"
     paths = (
         ["namedStyleType", "textStyle", "paragraphStyle"]
         if star
-        else [_docs_camel(p) for p in fields.split(",") if p.strip(_DOCS_SPACE)]
+        else [_docs_camel(p) for p in fields.split(",") if p.strip(_GOOGLE_SPACE)]
     )
     read = req.get("named_style", {})
     if "namedStyleType" not in paths or not read.get("named_style_type"):
@@ -1705,13 +1706,6 @@ def _docs_delete_tab(doc: gdocs.Document, req: dict) -> tuple[dict, bool]:
 _DOCS_TAB_FIELDS = ("tabId", "title", "parentTabId", "index", "nestingLevel", "iconEmoji")
 
 
-# What a `fields` name is trimmed of: measured 2026-11-03, every character Python counts as white
-# space but U+001C to U+001F, which were refused as part of the name.
-_DOCS_SPACE = "".join(
-    c for c in map(chr, range(0x3001)) if c.isspace() and c not in "\x1c\x1d\x1e\x1f"
-)
-
-
 def _docs_fields(
     fields: str,
     message: protojson.Message,
@@ -1751,7 +1745,7 @@ def _docs_fields(
         )
     paths = [
         [_docs_snake(n) for n in p.split(".") if n]
-        for p in (p.strip(_DOCS_SPACE) for p in parts)
+        for p in (p.strip(_GOOGLE_SPACE) for p in parts)
         if p
     ]
     if not all(paths):
@@ -1787,7 +1781,7 @@ def _docs_fields(
 
 def _docs_camel(path: str) -> str:
     """A `fields` path as the JSON names it spells, its empty parts dropped (`_docs_fields`)."""
-    parts = [_docs_snake(n) for n in path.strip(_DOCS_SPACE).split(".") if n]
+    parts = [_docs_snake(n) for n in path.strip(_GOOGLE_SPACE).split(".") if n]
     return ".".join(re.sub(r"_([a-z0-9])", lambda m: m[1].upper(), p) for p in parts)
 
 

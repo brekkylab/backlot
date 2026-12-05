@@ -62,6 +62,9 @@ def slack():
         lambda: f"{len(c.conversations_members(channel=inc)['members'])} member(s)"
     )
     check("Slack", "users.list")(lambda: f"{len(c.users_list()['members'])} user(s)")
+    check("Slack", "users.info Slackbot")(
+        lambda: c.users_info(user="USLACKBOT")["user"]["profile"]["display_name"]
+    )
     check("Slack", "search.messages")(
         lambda: (
             f"{len(m)} match(es)"

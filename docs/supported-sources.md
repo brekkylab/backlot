@@ -1046,6 +1046,11 @@ the overlay back and how to reset it. `chat.postMessage`, `chat.postEphemeral`, 
 `chat.delete`, `reactions.add` and `reactions.remove` accept a JSON body as well as a form, which
 is what their `consumes` declares and where `slack_sdk` puts three of them.
 
+`users.info` resolves the built-in `USLACKBOT`, and `users.list` includes it first, before the
+corpus roster. It counts toward page limits and cursors. Its timezone fields retain the measured
+Pacific Standard Time snapshot rather than following daylight saving time; its avatar revision is
+synthesized, and its images use Slack's public Slackbot assets. It has no email or `has_2fa`.
+
 A person the [roster](../backlot/schemas/README.md) marks `deactivated: true` is Slack's offboarded
 member: `users.list` and `users.info` answer them `deleted: true`, `conversations.members` and
 `num_members` drop them from every channel while their messages stay in channel history, and their

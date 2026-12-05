@@ -38,7 +38,7 @@ Ordered as the table above, by `source_type`.
 | Endpoint | Notes |
 |---|---|
 | `content` | `spaceKey`, `type` (`page` or `blogpost`), `title` (the whole title, ignoring ASCII case). An unknown `spaceKey`, one the caller cannot reach and a repeated one are real's 404, and each other `type` gets real's answer (`backlot.routers.atlassian._CONTENT_TYPES`) |
-| `content/{id}` | |
+| `content/{id}` | `status` and `version`: a `status` other than `current`, `any` or `draft` and a `version` above the page's current one are real's 404, and a `version` that is no integer its 400. A lower `version` serves the current page |
 | `content/{id}/child/attachment` | always the empty page: a record states no attachment |
 | `content/{id}/child/comment` | |
 | `content/{id}/child/page` | |

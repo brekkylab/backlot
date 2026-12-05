@@ -825,6 +825,13 @@ _SINGULAR = {
     "note": "notes",
     "email": "emails",
     "meeting": "meetings",
+    # Not a singular: the event-type name HubSpot reads as MEETING_EVENT, the type `meetings`
+    # names. Measured against api.hubapi.com on 2026-12-05, on batch/read only: `meeting_event`
+    # answered 207 with the OBJECT_NOT_FOUND error naming MEETING_EVENT, as `meetings`,
+    # `meeting` and `0-47` did, while `meeting_events` answered 400 `Unable to infer object type
+    # from: meeting_events`, so only the singular form maps. The other routes follow the shared
+    # registry, as every other spelling does.
+    "meeting_event": "meetings",
     "call": "calls",
     "task": "tasks",
     "feedback_submission": "feedback_submissions",

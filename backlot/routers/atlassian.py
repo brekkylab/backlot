@@ -2118,12 +2118,16 @@ def _jql_operand(text: str) -> str:
     """A value in `_JqlParser._refuse_history`'s sentence: `EMPTY` for an unquoted `empty` or
     `null`, an unquoted whole number that fits a Java `long` as that number (`05` is `5`, `-0` is
     `0`), and any other value as its text in double quotes, escapes read and none added (`'zzq'`
-    is `"zzq"`, `"zz\\"q"` is `"zz"q"`, `5.5` is `"5.5"`)."""
+    is `"zzq"`, `"zz\\"q"` is `"zz"q"`, `5.5` is `"5.5"`).
+
+    Every value of a query is read here, so a number of any length has to be read: on
+    `GET search/jql`, `created >= ` and `labels = ` followed by 5000 `1`s each answered `200` (Jira
+    Cloud, 2026-12-05)."""
     if text[0] not in "\"'":
         if text.lower() in ("empty", "null"):
             return "EMPTY"
-        if re.fullmatch("-?[0-9]+", text) and -(2**63) <= int(text) < 2**63:
-            return str(int(text))
+        if re.fullmatch("-?[0-9]+", text) and (number := _java_long(text)) is not None:
+            return str(number)
     return f'"{_jql_text(text)}"'
 
 

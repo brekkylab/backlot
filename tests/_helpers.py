@@ -776,6 +776,7 @@ def crawl_jira(client, headers):
         # `order by created` draws the same refusal (measured 2026-09-16). `project is not EMPTY`
         # is a 200 there and restricts nothing here either, since `_project_from_jql` filters on a
         # `project =`.
+        #
         # The crawl reads each issue's key, so it asks for a field: with no `fields` a search
         # issue is the id alone (see `_jira_issue`).
         p = {"maxResults": 6, "jql": "project is not EMPTY", "fields": "summary"}

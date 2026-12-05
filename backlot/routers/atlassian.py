@@ -3038,7 +3038,7 @@ def _jira_fields_tokens(value: str | None) -> list[str] | None:
     return tokens or None
 
 
-def _jira_apply_fields(fields: dict, tokens: list[str]) -> dict:
+def _jira_apply_fields(fields: dict, tokens: list[str], default: set[str] | None = None) -> dict:
     """The `fields` of an issue after Jira Cloud's `fields` parameter is applied.
 
     Jira Cloud, measured 2026-11-28 on `search/jql` and `issue/{key}`: a name keeps that
@@ -3047,6 +3047,13 @@ def _jira_apply_fields(fields: dict, tokens: list[str]) -> dict:
     case-sensitively, so `SUMMARY` keeps nothing, and `key` and `id` are not fields, so
     neither keeps anything. An empty result is the empty dict: the issue then carries no
     `fields` member at all, as `fields=nope` showed.
+
+    An exclusion on its own reads against the route's default, which the caller passes:
+    every field on `issue/{key}`, the navigable ones on `search/jql` (measured 2026-12-05
+    on two issues of one project, a task with a comment and a subtask: `-description`
+    served 51 fields on the issue read and 46 on the search, the search also leaving out
+    `attachment`, `comment`, `issuerestriction`, `timetracking` and `worklog`, the five
+    the field list marks not navigable).
     """
     keep: set[str] = set()
     drop: set[str] = set()
@@ -3060,9 +3067,9 @@ def _jira_apply_fields(fields: dict, tokens: list[str]) -> dict:
         else:
             keep.add(token)
     if not (keep & set(fields)) and drop:
-        # An exclusion on its own reads against every field: `-description` served 51 of
-        # the 52, not none of them.
-        keep.update(fields)
+        # An exclusion on its own reads against the route's default: every field when the
+        # caller passes none, the navigable ones on a search.
+        keep.update(default if default is not None else fields)
     return {k: fields[k] for k in fields if k in keep and k not in drop}
 
 
@@ -3184,7 +3191,9 @@ def _jira_issue(
         "watches": {"watchCount": 0, "isWatching": False},
         "timetracking": {},
     }
-    if not fields_only:
+    if not fields_only or fields_request is not None:
+        # A search builds these too once it is sent `fields`: on 2026-12-05 `*all` served the
+        # same fields on `search/jql` as on `issue/{key}`, and `fields=comment` the comment on both.
         cs = store.doc_comments(conn, "jira", row["key"])
         fields["comment"] = {
             "comments": [_jira_comment(c, site) for c in cs],
@@ -3229,8 +3238,12 @@ def _jira_issue(
         )
     if fields_request is not None:
         # The `fields` parameter narrows the members served, on `search/jql` and on
-        # `issue/{key}` alike (Jira Cloud, 2026-11-28; see `_jira_apply_fields`).
-        fields = _jira_apply_fields(fields, fields_request)
+        # `issue/{key}` alike (Jira Cloud, 2026-11-28; see `_jira_apply_fields`). A search
+        # reads an exclusion alone against the navigable fields, not every field (2026-12-05).
+        default = (
+            {k for k in fields if k not in _JIRA_FIELDS_NOT_NAVIGABLE} if fields_only else None
+        )
+        fields = _jira_apply_fields(fields, fields_request, default=default)
     nid = row["numeric_id"]
     if fields_only and fields_request is None:
         # A search issue with no `fields` is the id alone (Jira Cloud, 2026-11-28).

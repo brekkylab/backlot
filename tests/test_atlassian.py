@@ -697,9 +697,10 @@ def test_jira_issue_and_search_expand_names_schema(tmp_path):
 def test_jira_search_and_issue_read_fields_as_real_does(client, admin_h):
     """`search/jql` and `issue/{key}` read the `fields` parameter as Jira Cloud does (the
     measurement is recorded at `_jira_apply_fields`): a search with no `fields` serves the id
-    alone, a name serves that field only, `*all` every field, `*navigable` every field the field
-    list marks navigable, and `-name` drops a name; a name that matches nothing leaves the issue
-    with no `fields` member at all.
+    alone, a name serves that field only, `*all` every field — the same fields the issue read
+    serves — `*navigable` every field the field list marks navigable, and `-name` drops a
+    name, from the navigable fields on a search and from every field on the issue read; a
+    name that matches nothing leaves the issue with no `fields` member at all.
     """
     key = client.get(
         "/atlassian/rest/api/3/search/jql",
@@ -723,6 +724,9 @@ def test_jira_search_and_issue_read_fields_as_real_does(client, admin_h):
         assert r.status_code == 200, r.text
         return r.json()
 
+    # the issue without `fields` serves every field; the counts below are relative to that
+    full = issue({})["fields"]
+
     # a search with no `fields` serves the id alone, and an empty value is the same
     for params in ({}, {"fields": ""}):
         assert sorted(search(params)) == ["id"]
@@ -741,13 +745,31 @@ def test_jira_search_and_issue_read_fields_as_real_does(client, admin_h):
     for params in ({"fields": "nope"}, {"fields": "SUMMARY"}, {"fields": "key"}, {"fields": "id"}):
         found = search(params)
         assert sorted(found) == ["expand", "id", "key", "self"]
-    # `*all` serves every field the search issue carries, `*navigable` every one but the two
-    # the field list marks not navigable
-    assert len(search({"fields": "*all"})["fields"]) == 22
+    # `*all` serves every field the issue read serves, `*navigable` every one but the four
+    # the field list marks not navigable and this server carries
+    assert search({"fields": "*all"})["fields"] == full
     navigable = search({"fields": "*navigable"})["fields"]
-    assert len(navigable) == 20
-    assert "attachment" not in navigable and "timetracking" not in navigable
+    assert len(navigable) == len(full) - 4
+    assert not ({"attachment", "comment", "timetracking", "worklog"} & set(navigable))
     assert "summary" in navigable
+    # a search asked for a name serves that field alone, including the ones the issue read
+    # builds only once `fields` is sent (see `_jira_issue`)
+    for name in (
+        "comment",
+        "worklog",
+        "issuelinks",
+        "subtasks",
+        "statusCategory",
+        "progress",
+        "environment",
+    ):
+        assert sorted(search({"fields": name})["fields"]) == [name]
+    # an exclusion alone drops from the navigable fields on a search, not from every field,
+    # and an unmatched name alongside it keeps nothing (see `_jira_apply_fields`)
+    dropped = search({"fields": "-description"})["fields"]
+    assert len(dropped) == len(navigable) - 1 and "description" not in dropped
+    assert not ({"attachment", "comment", "timetracking", "worklog"} & set(dropped))
+    assert sorted(search({"fields": "nope,-description"})["fields"]) == sorted(dropped)
     # the page's `names` map covers the fields the page serves, which here are none
     names = client.get(
         search_url,
@@ -757,7 +779,6 @@ def test_jira_search_and_issue_read_fields_as_real_does(client, admin_h):
     assert names["names"] == {}
 
     # the issue without `fields` serves every field; the counts below are relative to that
-    full = issue({})["fields"]
     assert sorted(issue({})) == ["expand", "fields", "id", "key", "self"]
     assert issue({"fields": ""})["fields"] == full
     assert sorted(issue({"fields": "summary,status"})["fields"]) == ["status", "summary"]

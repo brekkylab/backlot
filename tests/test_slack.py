@@ -4865,8 +4865,8 @@ _LESS = ["[ERROR] must be less than 1000 [json-pointer:/limit]"]
 # Each row is what `conversations.replies` is sent beside `channel` and the parent's `ts`, a
 # value of None not being sent; the messages it serves by place in the thread, the parent 0, or
 # the error and its lines; and the place its next cursor names. An int `ts`, bound or cursor is the
-# place of a message, a (before, place, after) `ts` is that message's ts between the two, and a
-# bytes cursor is sent in base64.
+# place of a message, a (before, place, after) `ts` is that message's ts between the two, `after`
+# in bytes when it is not UTF-8, and a bytes cursor is sent in base64.
 _REPLIES_ROWS = [
     ({}, [0, 1, 2, 3, 4, 5], None),
     ({"limit": 1}, [0, 5], 4),
@@ -4920,6 +4920,8 @@ _REPLIES_ROWS = [
     ),
     ({"ts": ("", 2, "x")}, [2], None),
     ({"ts": ("", 0, "0")}, ("thread_not_found", None), None),
+    # a byte that is not UTF-8 after it
+    ({"ts": ("", 0, b"\xff")}, [0, 1, 2, 3, 4, 5], None),
     # a reply's ts is that reply
     ({"ts": 2, "limit": 1}, [2], None),
     ({"ts": 2, "cursor": 4}, [2], None),
@@ -4974,7 +4976,9 @@ def test_slack_replies_page_a_thread(wclient, slack_thread):
         if isinstance(v, bytes):
             return _b64(v)
         if isinstance(v, tuple):
-            return v[0] + ts[v[1]] + v[2]
+            before, place, after = v
+            value = before + ts[place]
+            return (value.encode() if isinstance(after, bytes) else value) + after
         if not isinstance(v, int) or k == "limit":
             return v
         return _next_ts_of(ts[v]) if k == "cursor" else ts[v]
@@ -4983,7 +4987,11 @@ def test_slack_replies_page_a_thread(wclient, slack_thread):
     for params, served, then in _REPLIES_ROWS:
         sent = {"channel": cid, "ts": ts[0], **{k: at(k, v) for k, v in params.items()}}
         sent = {k: v for k, v in sent.items() if v is not None}
-        body = wclient.post("/slack/api/conversations.replies", headers=h, data=sent).json()
+        body = wclient.post(
+            "/slack/api/conversations.replies",
+            headers={**h, "Content-Type": _FORM},
+            content=urllib.parse.urlencode(sent),
+        ).json()
         key = " ".join(f"{k}={_shown(v)}" for k, v in params.items()) or "nothing"
         lines = body.get("response_metadata", {}).get("messages")
         if isinstance(served, tuple):

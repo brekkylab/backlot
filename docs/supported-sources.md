@@ -895,7 +895,7 @@ or a refusal, route by route as real answers it.
 | `POST search` | `filter` narrows to an object type and to the trash, which is empty here; `sort` is refused where real refuses it and otherwise not applied |
 | `pages/{id}` | |
 | `blocks/{id}` | |
-| `blocks/{id}/children` | |
+| `blocks/{id}/children` | A heading is never toggleable (`is_toggleable: false`) and a paragraph has no icon (`icon: null`) |
 | `databases/{id}` | Version-aware: `data_sources` from `2025-09-03`, inline `properties` before it |
 | `POST databases/{id}/query` | Versions before `2025-09-03` only |
 | `data_sources/{id}` | `2025-09-03` and later only |
@@ -1045,6 +1045,11 @@ never written; [Writes, and where they go](write-overlay.md) covers what a read 
 the overlay back and how to reset it. `chat.postMessage`, `chat.postEphemeral`, `chat.update`,
 `chat.delete`, `reactions.add` and `reactions.remove` accept a JSON body as well as a form, which
 is what their `consumes` declares and where `slack_sdk` puts three of them.
+
+`users.info` resolves the built-in `USLACKBOT`, and `users.list` includes it first, before the
+corpus roster. It counts toward page limits and cursors. Its timezone fields retain the measured
+Pacific Standard Time snapshot rather than following daylight saving time; its avatar revision is
+synthesized, and its images use Slack's public Slackbot assets. It has no email or `has_2fa`.
 
 A person the [roster](../backlot/schemas/README.md) marks `deactivated: true` is Slack's offboarded
 member: `users.list` and `users.info` answer them `deleted: true`, `conversations.members` and

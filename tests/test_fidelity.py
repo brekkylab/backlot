@@ -2465,6 +2465,12 @@ def test_slack_is_measured_off_the_reference_with_each_page_read_once(monkeypatc
                 {},
                 {"channels": [{"id": "C1"}], "messages": [{"ts": "1", "reply_count": 1}]},
                 {"channels": [{"id": "C1"}], "members": [{"id": "U1"}], "messages": [{"ts": "1"}]},
+                {
+                    "channels": [{"id": "C1"}],
+                    "members": [{"id": "USLACKBOT"}],
+                    "messages": [{"ts": "1", "reply_count": 1}],
+                    "response_metadata": {"next_cursor": ""},
+                },
             )
         ),
     ],
@@ -2475,6 +2481,7 @@ def test_slack_is_measured_off_the_reference_with_each_page_read_once(monkeypatc
         "corpus-serves-nothing",
         "corpus-serves-no-person",
         "corpus-serves-no-thread",
+        "corpus-serves-only-slackbot",
     ],
 )
 def test_a_slack_contract_that_cannot_be_read_is_not_a_divergence(answer, read, monkeypatch):

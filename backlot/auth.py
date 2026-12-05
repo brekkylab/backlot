@@ -856,7 +856,7 @@ def _header_date_refusal(hdrs: dict[str, str], now: datetime) -> SigV4Refusal | 
 
 
 def resolve_sigv4(
-    request: Request, *, date_first: bool = False
+    request: Request, *, date_first: bool = False, parts_before_payload: bool = False
 ) -> tuple[Caller | None, SigV4Refusal | None]:
     """Verify an S3 request's credential: Signature Version 4 or SigV4a (``backlot.sigv4a``) in the
     header or the query (``_resolve_v4_header``, ``_resolve_v4_query``), or Signature Version 2 in
@@ -865,6 +865,8 @@ def resolve_sigv4(
     ``date_first`` reads a header's date and the skew (``_header_date_refusal``) ahead of its space
     and its scheme, lets V2's body follow a second space, and reads a V4 header's three components
     ahead of its payload hash (``_resolve_v4_header``'s ``parts_before_payload``).
+
+    ``parts_before_payload`` is ``_resolve_v4_header``'s, without the rest of ``date_first``.
 
     Returns ``(caller, None)`` on a valid signature, ``(ANONYMOUS, None)`` for a request carrying
     no credential at all, and ``(None, refusal)`` otherwise. Real S3 reads an unsigned request as
@@ -910,7 +912,12 @@ def resolve_sigv4(
         if scheme.upper() not in (sigv4.ALGORITHM, sigv4a.ALGORITHM):
             return None, SigV4Refusal("InvalidArgument", "Unsupported Authorization Type", argument)
         return _resolve_v4_header(
-            request, hdrs, scheme, authz, now, parts_before_payload=date_first
+            request,
+            hdrs,
+            scheme,
+            authz,
+            now,
+            parts_before_payload=date_first or parts_before_payload,
         )
     if presigned:
         if v2_query:
@@ -947,10 +954,13 @@ def _resolve_v4_header(
     a date past the year 9999 is real's 500. The date and everything before it come ahead of every
     fault in the header's body.
 
-    ``parts_before_payload`` reads the three components ahead of the payload hash, as GetPart does
-    (measured at ``backlot.routers.s3._get_part``)."""
+    ``parts_before_payload`` reads the date and then the three components ahead of the payload
+    hash, as GetPart does (measured at ``backlot.routers.s3._get_part``, which has read the date
+    already) and as GetObject does (measured at ``backlot.routers.s3.object_get``)."""
     asymmetric = algorithm.upper() == sigv4a.ALGORITHM
     parsed = sigv4.parse_authorization(authz)
+    if parts_before_payload and (refusal := _header_date_refusal(hdrs, now)) is not None:
+        return None, refusal
     if parts_before_payload and not parsed:
         return None, SigV4Refusal(
             "AuthorizationHeaderMalformed", _HEADER_MALFORMED + _THREE_COMPONENTS

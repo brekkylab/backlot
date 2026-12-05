@@ -2041,15 +2041,14 @@ async def users_info(request: Request):
     uid = _param(request, "user")
     if uid == SLACKBOT_ID:
         return {"ok": True, "user": _with_locale(request, _slackbot_obj())}
-    for e in store.all_user_emails(conn):
-        if synth.slack_user_id(e) == uid:
-            return {"ok": True, "user": _with_locale(request, _user_obj(conn, e, caller))}
     # Display-only Slack speakers/bots (deploybot@…, payments-bot slugged to paymentsbot@…) aren't
     # principals; resolve them from the message authors so their IDs don't come back user_not_found.
-    email = _slack_author_by_uid(request, conn, uid)
-    if email:
-        return {"ok": True, "user": _with_locale(request, _user_obj(conn, email, caller))}
-    return _err("user_not_found")
+    email = next(
+        (e for e in store.all_user_emails(conn) if synth.slack_user_id(e) == uid), None
+    ) or _slack_author_by_uid(request, conn, uid)
+    if not email:
+        return _err("user_not_found")
+    return {"ok": True, "user": _with_locale(request, _user_obj(conn, email, caller))}
 
 
 def _slack_author_by_uid(request: Request, conn, uid: str) -> str | None:

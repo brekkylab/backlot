@@ -5091,7 +5091,8 @@ def github_named_emails(conn, visible_ids: set[str] | None = None) -> list[str]:
     principals: an assignee is not registered as one."""
     clause, params = _acl_clause("github", visible_ids=visible_ids)
     rows = conn.execute(
-        f"WITH seen AS (SELECT * FROM {table('github')} WHERE 1=1{clause}) "
+        "WITH seen AS (SELECT repo, number, author_email, closed_by, merged_by, assignees, "
+        f"requested_reviewers, reviews FROM {table('github')} WHERE 1=1{clause}) "
         "SELECT author_email FROM seen "
         "UNION SELECT closed_by FROM seen UNION SELECT merged_by FROM seen "
         "UNION SELECT value FROM seen, json_each(COALESCE(assignees, '[]')) "
@@ -5101,7 +5102,8 @@ def github_named_emails(conn, visible_ids: set[str] | None = None) -> list[str]:
         "UNION SELECT c.author_email FROM github_comments c JOIN seen USING (repo, number)",
         params,
     )
-    return [r[0] for r in rows if r[0]]
+    # the corpus schema lets a review's author be a number
+    return [r[0] for r in rows if r[0] and isinstance(r[0], str)]
 
 
 def slack_is_deactivated(conn, email) -> bool:

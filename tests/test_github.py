@@ -570,7 +570,11 @@ def gh_labelled(tmp_path_factory):
             **(
                 {
                     "requested_reviewers": ["erin@acme.com"],
-                    "reviews": [{"author_email": "rita@acme.com", "state": "APPROVED"}],
+                    "reviews": [
+                        {"author_email": "rita@acme.com", "state": "APPROVED"},
+                        # the schema takes a number here, which is no one's login
+                        {"author_email": 7, "state": "COMMENTED"},
+                    ],
                 }
                 if title == "Fix"
                 else {}

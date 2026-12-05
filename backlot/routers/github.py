@@ -4117,13 +4117,13 @@ async def list_issues(
     # the login is among the assignees of, first or not, compared without case and with trailing
     # spaces dropped; `*` keeps those with any assignee and `none` those with none, both matched as
     # sent (`*%20` and `none%20` were the 422, as a leading space and a trailing tab were). A login
-    # with an account, a user's or an organization's, and nothing assigned was `[]`; a value naming
-    # no account (`users/{value}` was a 404), the empty one, `None` and `NONE` among them, was the
-    # 422. An `assignee` with no `=` filters nothing and its page links carry `assignee=`, which
-    # real answered with the 422 when its own `next` was followed. Of a repeated parameter the last
-    # is read. A `state` or `milestone` refused beside it is the only error, and its 422 comes ahead
-    # of a `since` that cannot be read. The accounts here are the org, the corpus's users and the
-    # logins on the GitHub rows the caller can see.
+    # with an account, a user's or an organization's, and nothing assigned was `[]`. Values whose
+    # `users/{value}` was a 404 were the 422, and so were the empty value and `NONE`. An `assignee`
+    # with no `=` filters nothing and its page links carry `assignee=`, which real answered with the
+    # 422 when its own `next` was followed. Of a repeated parameter the last is read. A `state` or
+    # `milestone` refused beside it is the only error, and its 422 comes ahead of a `since` that
+    # cannot be read. The accounts here are the org, the corpus's users and the logins on the GitHub
+    # rows the caller can see.
     if assignee is not None and not _written_bare(request, "assignee"):
         if assignee in {"none", "*"}:
             all_rows = [

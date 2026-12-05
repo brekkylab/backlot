@@ -778,7 +778,6 @@ def test_jira_search_and_issue_read_fields_as_real_does(client, admin_h):
     ).json()
     assert names["names"] == {}
 
-    # the issue without `fields` serves every field; the counts below are relative to that
     assert sorted(issue({})) == ["expand", "fields", "id", "key", "self"]
     assert issue({"fields": ""})["fields"] == full
     assert sorted(issue({"fields": "summary,status"})["fields"]) == ["status", "summary"]

@@ -2975,8 +2975,8 @@ def _status_category(status: str) -> dict:
 
 
 def _jira_status(status: str) -> dict:
-    # Real Jira's status carries a description; the corpus records none, so it is
-    # served empty, as `resolution` already is below.
+    # Jira Cloud's status carries a `description`, `""` on a `To Do` status (2026-12-05); the
+    # corpus records none, so it is served empty.
     return {
         "id": str(synth.github_user_id("status:" + status)),
         "name": status,
@@ -3273,10 +3273,7 @@ def _jira_issue(
         )
     if fields_request is not None:
         # The `fields` parameter narrows the members served, on `search/jql` and on
-        # `issue/{key}` alike (Jira Cloud, 2026-11-28; see `_jira_apply_fields`). A search
-        # reads an exclusion alone against the navigable fields, not every field (2026-12-05).
-        # The default each route reads exclusions against: `*navigable` for a search, `*all`
-        # for the issue.
+        # `issue/{key}` alike (Jira Cloud, 2026-11-28; see `_jira_apply_fields`).
         fields = _jira_apply_fields(fields, fields_request, "*navigable" if fields_only else "*all")
     nid = row["numeric_id"]
     if fields_only and fields_request is None:

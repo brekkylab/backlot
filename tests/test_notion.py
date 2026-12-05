@@ -826,12 +826,12 @@ def test_notion_page_retrieve_and_blocks(client, notion_h):
     text = synth.notion_blocks_to_text(ch["results"])
     assert text == "# On-call\n\nCheck dashboards, roll back, page on-call."
     payloads = [
-        ("heading_1", "On-call", {"is_toggleable": False}),
-        ("paragraph", "", {"icon": None}),
-        ("paragraph", "Check dashboards, roll back, page on-call.", {"icon": None}),
+        ("heading_1", "On-call", [("is_toggleable", False)]),
+        ("paragraph", "", [("icon", None)]),
+        ("paragraph", "Check dashboards, roll back, page on-call.", [("icon", None)]),
     ]
-    assert [(block["type"], block[block["type"]]) for block in ch["results"]] == [
-        (kind, {"rich_text": synth.notion_rich_text(text), "color": "default", **extra})
+    assert [(block["type"], list(block[block["type"]].items())) for block in ch["results"]] == [
+        (kind, [("rich_text", synth.notion_rich_text(text)), *extra, ("color", "default")])
         for kind, text, extra in payloads
     ]
 
@@ -2156,7 +2156,7 @@ def test_notion_database_and_data_source_shape(notion_conn):
 
 
 def test_notion_user_and_block_shape(notion_conn):
-    from backlot.routers.notion import _user_obj
+    from backlot.routers.notion import _block_child, _user_obj
 
     conn = notion_conn
     u = _user_obj(conn, "ava@acme.com")
@@ -2168,6 +2168,20 @@ def test_notion_user_and_block_shape(notion_conn):
     b = blocks[0]
     assert b["object"] == "block" and b["type"] == "heading_1"
     assert b["heading_1"]["rich_text"][0]["plain_text"] == "On-call"
+    page = store.get_document(conn, "notion", served_id("notion", "nf-page"))
+    served = [
+        _block_child(conn, page, x)
+        for x in synth.notion_blocks("nf-page", "## a\n### b\n- c\n1. d")
+    ]
+    assert [(x["type"], list(x[x["type"]].items())) for x in served] == [
+        (kind, [("rich_text", synth.notion_rich_text(text)), *extra, ("color", "default")])
+        for kind, text, extra in [
+            ("heading_2", "a", [("is_toggleable", False)]),
+            ("heading_3", "b", [("is_toggleable", False)]),
+            ("bulleted_list_item", "c", []),
+            ("numbered_list_item", "d", []),
+        ]
+    ]
 
 
 @pytest.mark.parametrize("version", ["2022-06-28", "2025-09-03"])

@@ -947,15 +947,17 @@ def _block_child(conn, page_row, block: dict) -> dict:
     created = page_row["created_ts"]
     updated = page_row["updated_ts"] or created
     kind = block["type"]
-    # api.notion.com GET /v1/blocks/{id}/children, Notion-Version 2025-09-03, 2026-11-28:
-    # heading_1 includes is_toggleable and paragraph includes icon. These generated headings
-    # are static and paragraphs carry no icon; the block reference describes those defaults:
-    # https://developers.notion.com/reference/block#headings and #paragraph.
+    # The typed object of a heading is `rich_text`, `is_toggleable` and `color`, of a paragraph
+    # `rich_text`, `icon` and `color`, in that order, and of a list item `rich_text` and `color`
+    # (api.notion.com, 2026-12-04, Notion-Version 2022-06-28, 2025-09-03 and 2026-03-11, on
+    # `heading_1`, `heading_2`, `heading_3`, `bulleted_list_item`, `numbered_list_item` and a
+    # paragraph with and without text). The corpus states no toggleable heading and no paragraph
+    # icon, so `is_toggleable` is `false` and `icon` is `null`.
     value = block[kind]
-    if kind == "heading_1":
-        value = {"is_toggleable": False, **value}
+    if kind in ("heading_1", "heading_2", "heading_3"):
+        value = {"rich_text": value["rich_text"], "is_toggleable": False, "color": value["color"]}
     elif kind == "paragraph":
-        value = {"icon": None, **value}
+        value = {"rich_text": value["rich_text"], "icon": None, "color": value["color"]}
     return {
         "object": "block",
         "id": block["id"],

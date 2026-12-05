@@ -2875,12 +2875,14 @@ _JQL_RELATIVE_DATE = re.compile(
 _JQL_UNIT_SECONDS = {"w": 604800, "d": 86400, "h": 3600, "m": 60}
 
 
-def _jql_moment(value: str, now: float) -> float | None:
+def _jql_moment(value: str, now: float, *, quoted: bool = False) -> float:
     """The epoch second a date value names at ``now``: a date, its midnight when it has no time, in
-    UTC as the users served here are, or an offset from ``now`` of one or more terms, the sign
-    before the first covering them all. A day past the end of its month, up to 31, names the
-    month's last day, `24:00` the next midnight, and seconds are dropped. ``None`` for a number
-    with no unit, and NaN, which no comparison matches, for any other value.
+    UTC as the users served here are, an offset from ``now`` of one or more terms, the sign before
+    the first covering them all, or an integer with no unit: unquoted, milliseconds since the epoch,
+    and NaN past Java's `long`; quoted, minutes from ``now``, and minus infinity, before every
+    moment, past 2**62 milliseconds either way. A day past the end of its month, up to 31, names the
+    month's last day, `24:00` the next midnight, and seconds are dropped. NaN, which no comparison
+    matches, for any other value.
 
     Measured on Jira Cloud on 2026-12-03, on a project of twelve issues and a user at UTC+9, under
     `>=`: `-1D`, `-24H` and `-60M` kept what `"-1d"`, `-24h` and `-60m` kept, `"-2w 4d"` two issues
@@ -2889,7 +2891,16 @@ def _jql_moment(value: str, now: float) -> float | None:
     and `"2026-02-30"` what a date there keeps, where `-1y`, `"-2w4d"`, `"-2w -4d"`,
     `"0000-01-01"`, `"2026-11-16T11:00"`, `"16/Nov/26"` and `"2026-11-16 25:00"` kept none, as
     `-1y`, `"0000-01-01"`, `"2026-1-5"`, `"2026-02-30"`, `"2026-11-16 25:00"` and
-    `"2026-11-16 11:60"` did under `<`."""
+    `"2026-11-16 11:60"` did under `<`. On the same site and date: unquoted `1790812800000`,
+    `01790812800000`, `1794794542095` (exact millisecond match), `1790812800`, `0` and `-2880`
+    compared as milliseconds since the epoch (`1790812800000.5` matched neither `>=` nor `<`),
+    while quoted `"-1440"`, `"-2880"`, `"-43200"`, `"1"` and `"1790812800000"` compared as minutes
+    from ``now``. On 2026-12-05, unquoted, `9223372036854775807` kept none under `>=` and every
+    issue under `<`, where `9223372036854775808` and 400 nines, with or without a minus, kept none
+    under either; quoted, `"76861433640456"` kept none under `>=`, where `"76861433640457"`, the
+    first count of minutes past 2**62 milliseconds, kept every issue, and `"9223372036854775807"`,
+    `"-153722850000000"` and 400 nines, with or without a minus, kept every issue under `>=` and
+    none under `<`."""
     if relative := _JQL_RELATIVE_DATE.fullmatch(value):
         terms = relative[2].lower().split(" ")
         offset = sum(int(term[:-1]) * _JQL_UNIT_SECONDS[term[-1]] for term in terms)
@@ -2904,7 +2915,13 @@ def _jql_moment(value: str, now: float) -> float | None:
         except ValueError:
             return math.nan
         return midnight + hour * 3600 + minute * 60
-    return None if re.fullmatch("[+-]?[0-9]+", value) else math.nan
+    if re.fullmatch("[+-]?[0-9]+" if quoted else "-?[0-9]+", value):
+        # Past 19 digits the value is out of both ranges below, so ``int`` never reads a long one.
+        number = int(value) if len(value.lstrip("+-0")) <= 19 else math.inf
+        if quoted:
+            return now + number * 60 if abs(number) * 60_000 <= 2**62 else -math.inf
+        return number / 1000 if -(2**63) <= number < 2**63 else math.nan
+    return math.nan
 
 
 def _date_from_jql(jql: str):
@@ -2924,7 +2941,7 @@ def _date_from_jql(jql: str):
     formats "yyyy/MM/dd HH:mm", "yyyy-MM-dd HH:mm", "yyyy/MM/dd" and "yyyy-MM-dd" and the relative
     units "w", "d", "h" and "m" (read 2026-12-03).
 
-    Left unread: `!=`, `in`, `is`, a function call and a number with no unit."""
+    Left unread: `!=`, `in`, `is` and a function call."""
     found = _jql_clause_starts(jql, _JQL_DATE_FIELDS)
     if found is None:
         return None
@@ -2935,7 +2952,8 @@ def _date_from_jql(jql: str):
         clause = [text for text, _, _ in tokens[i + 1 : i + 4]]
         if len(clause) < 2 or clause[0] not in _JQL_COMPARISONS or clause[2:] == ["("]:
             continue
-        moment = _jql_moment(_jql_text(clause[1]), now) if tokens[i + 2][2] else None
+        quoted = clause[1][0] in "\"'"
+        moment = _jql_moment(_jql_text(clause[1]), now, quoted=quoted) if tokens[i + 2][2] else None
         if moment is not None:
             tests.append((_JQL_DATE_FIELDS[field], _JQL_COMPARISONS[clause[0]], moment))
     if not tests:

@@ -765,11 +765,11 @@ def test_jira_search_and_issue_read_fields_as_real_does(client, admin_h):
     ):
         assert sorted(search({"fields": name})["fields"]) == [name]
     # an exclusion alone drops from the navigable fields on a search, not from every field,
-    # and an unmatched name alongside it keeps nothing (see `_jira_apply_fields`)
+    # and an exclusion beside a name that matches nothing leaves no `fields` member
     dropped = search({"fields": "-description"})["fields"]
     assert len(dropped) == len(navigable) - 1 and "description" not in dropped
     assert not ({"attachment", "comment", "timetracking", "worklog"} & set(dropped))
-    assert sorted(search({"fields": "nope,-description"})["fields"]) == sorted(dropped)
+    assert sorted(search({"fields": "nope,-description"})) == ["expand", "id", "key", "self"]
     # the page's `names` map covers the fields the page serves, which here are none
     names = client.get(
         search_url,
@@ -784,7 +784,12 @@ def test_jira_search_and_issue_read_fields_as_real_does(client, admin_h):
     assert sorted(issue({"fields": "summary,status"})["fields"]) == ["status", "summary"]
     for params in ({"fields": "summary, status"}, {"fields": ["summary", "status"]}):
         assert sorted(issue(params)["fields"]) == ["status", "summary"]
-    for params in ({"fields": "nope"}, {"fields": "SUMMARY"}, {"fields": "key"}):
+    for params in (
+        {"fields": "nope"},
+        {"fields": "SUMMARY"},
+        {"fields": "key"},
+        {"fields": "nope,-description"},
+    ):
         assert "fields" not in issue(params)
     assert issue({"fields": "*all"})["fields"] == full
     dropped = issue({"fields": "-description"})["fields"]

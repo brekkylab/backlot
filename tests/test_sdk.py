@@ -503,8 +503,8 @@ def jira():
     from atlassian import Jira
 
     j = Jira(url=f"{BASE}/atlassian", username="svc@x", password=ADMIN)
-    # search/jql with no fields serves id alone (see `_jira_apply_fields`), so
-    # ask for the field this check reads.
+    # search/jql with no fields serves id alone (see `_jira_issue`), so ask for the field this
+    # check reads.
     res = j.get(
         "rest/api/3/search/jql",
         params={"jql": "project is not EMPTY", "maxResults": 50, "fields": "summary"},

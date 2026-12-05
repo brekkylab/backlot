@@ -277,6 +277,17 @@ def domain_admin_privilege_required() -> GoogleError:
     )
 
 
+def insufficient_spaces_scopes() -> GoogleError:
+    """`files.list` asked for a space other than `drive`, from a token with the `drive` scope. No
+    `status`. The measurement is ``routers.google._drive_listed_spaces``'s."""
+    return GoogleError(
+        403,
+        "The granted scopes do not give access to all of the requested spaces.",
+        reason="insufficientScopes",
+        location="spaces",
+    )
+
+
 def abuse_acknowledgment_not_applicable() -> GoogleError:
     """`files.get` acknowledged abuse on a read that downloads nothing. Measured 2026-10-04."""
     return GoogleError(

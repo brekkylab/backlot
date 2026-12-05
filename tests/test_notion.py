@@ -832,8 +832,15 @@ def test_notion_page_retrieve_and_blocks(client, notion_h):
         (row_id, "?filter_properties=Status", ["Status"]),
         (row_id, "?filter_properties=%50riority", ["Priority"]),
         (row_id, "?filter_properties=Status&filter_properties=Status", ["Status"]),
-        (row_id, "?filter_properties=Status&filter_properties=title", ["title", "Status"]),
+        (row_id, "?filter_properties=Status&filter_properties=title", ["Status", "title"]),
+        (row_id, "?filter_properties=Status&filter_properties=Priority", ["Status", "Priority"]),
         (row_id, "?filter_properties=", []),
+        (row_id, "?filter_properties[]=", ""),
+        (row_id, "?filter_properties[0]=", ""),
+        (row_id, "?filter_properties=&filter_properties=", ""),
+        (row_id, "?filter_properties=title&filter_properties=", ""),
+        (row_id, "?filter_properties[]=&filter_properties[]=title", ""),
+        (row_id, "?filter_properties=&filter_properties=title", ""),
         (row_id, "?filter_properties=nope", "nope"),
         (row_id, "?filter_properties=TITLE", "TITLE"),
         (pid, "?filter_properties=title", ["title"]),
@@ -856,6 +863,8 @@ def test_notion_page_retrieve_and_blocks(client, notion_h):
             else (200, want)
         )
     assert answered == expected
+    op = client.get("/openapi.json").json()["paths"]["/notion/v1/pages/{page_id}"]["get"]
+    assert [p["name"] for p in op["parameters"] if p["in"] == "query"] == ["filter_properties"]
     assert body["object"] == "page" and body["id"] == pid
     assert body["properties"]["title"]["title"][0]["plain_text"] == "Notion On-call Runbook"
     assert body["icon"] == {"type": "emoji", "emoji": "📟"}
@@ -1710,11 +1719,16 @@ def test_notion_search_lists_the_databases_in_the_versions_shape(client, admin_h
 @pytest.mark.parametrize(
     "route, query, row_keys",
     [
-        ("query", "", {"title", "Status", "Priority"}),
-        ("query", "?filter_properties=Status", {"Status"}),
-        ("query", "?filter_properties=title", {"title"}),
-        ("query", "?filter_properties[]=Status&filter_properties[]=title", {"Status", "title"}),
-        ("query", "?filter_properties=", set()),
+        ("query", "", ["title", "Priority", "Status"]),
+        ("query", "?filter_properties=Status", ["Status"]),
+        ("query", "?filter_properties=title", ["title"]),
+        ("query", "?filter_properties[]=Status&filter_properties[]=title", ["Status", "title"]),
+        ("query", "?filter_properties=", []),
+        ("query", "?filter_properties=Name&filter_properties=Status", ["title", "Status"]),
+        ("query", "?filter_properties=title&filter_properties=Name", ["title"]),
+        ("database", "?filter_properties=Name&filter_properties=Status", ["title", "Status"]),
+        ("database", "?filter_properties=Status&filter_properties=title", ["Status", "title"]),
+        ("database", "?filter_properties=", []),
         ("search", "", {"title", "Status", "Priority"}),
         ("search", "?filter_properties=Status", {"Status"}),
         ("search", "?filter_properties=title", {"title"}),
@@ -1746,12 +1760,15 @@ def test_notion_filter_properties_keeps_only_the_named_row_properties(
     ``None`` is real's 400, answered ahead of the body's own error."""
     if route == "search":
         path, body = "search", {"query": "", "filter": {"property": "object", "value": "page"}}
+    elif route == "database":
+        path, body = f"databases/{synth.notion_id('nt-tasks-db')}/query", {}
     else:
         path, body = f"data_sources/{synth.notion_data_source_id('nt-tasks-db')}/query", {}
+    headers = {**notion_h, **({"Notion-Version": "2022-06-28"} if route == "database" else {})}
     r = client.post(
         f"/notion/v1/{path}{query}",
         json=body if row_keys is not None else {**body, "query": 5},
-        headers=notion_h,
+        headers=headers,
     )
     if row_keys is None:
         assert (r.status_code, r.json()["code"], r.json()["message"]) == (
@@ -1770,7 +1787,7 @@ def test_notion_filter_properties_keeps_only_the_named_row_properties(
         return
     results = r.json()["results"]
     row = next(r for r in results if r["id"] == synth.notion_id("nt-task-1"))
-    assert set(row["properties"]) == row_keys
+    assert (set if route == "search" else list)(row["properties"]) == row_keys
     if route == "search":
         # A row outside a database is the workspace page and keeps its title.
         outside = next(r for r in results if r["parent"]["type"] == "workspace")
@@ -2126,8 +2143,14 @@ def test_notion_query_routes_name_the_versions_they_serve(client):
 
 
 def test_notion_page_has_typed_response_schema(client):
-    op = client.get("/openapi.json").json()["paths"]["/notion/v1/pages/{page_id}"]["get"]
+    from backlot.openapi import build_mcp_spec
+
+    spec = client.get("/openapi.json").json()
+    op = spec["paths"]["/notion/v1/pages/{page_id}"]["get"]
     assert op["responses"]["200"]["content"]["application/json"]["schema"] != {}
+
+    page = build_mcp_spec(spec, "notion")["paths"]["/notion/v1/pages/{page_id}"]["get"]
+    assert [p["name"] for p in page["parameters"] if p["in"] == "query"] == ["filter_properties"]
 
 
 def test_notion_responses_unchanged_by_enrichment(client, notion_h):
@@ -4843,6 +4866,16 @@ _REQUEST_ROWS = [
         400,
         _INVALID + "bogus",
     ),
+    (
+        "query: an empty filter_properties beside a name",
+        "POST",
+        _Q,
+        "filter_properties=&filter_properties=title",
+        {},
+        _JSON,
+        400,
+        "The schema for the data source with the following ID is malformed: {ds}. The provided `filter_properties` contains an invalid attribute: .",
+    ),
     # 2022-06-28's database query reads the same body
     (
         "database query: page size 1.5",
@@ -4873,6 +4906,16 @@ _REQUEST_ROWS = [
         {**_JSON, "Notion-Version": "2022-06-28"},
         400,
         "The schema for the data source with the following ID is malformed: {ds}. The provided `filter_properties` contains an invalid attribute: x.",
+    ),
+    (
+        "database query: an empty filter_properties beside a name",
+        "POST",
+        "/databases/{db}/query",
+        "filter_properties=&filter_properties=title",
+        {},
+        {**_JSON, "Notion-Version": "2022-06-28"},
+        400,
+        "The schema for the data source with the following ID is malformed: {ds}. The provided `filter_properties` contains an invalid attribute: .",
     ),
 ]
 

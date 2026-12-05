@@ -172,8 +172,8 @@ _P_FILTER_PROPERTIES = qp(
     description=(
         "A property id or name; repeat the parameter, or spell it `filter_properties[]` or "
         "`filter_properties[0]`, to list several. A page inside a database comes back with only "
-        "the listed properties (none when the value is unknown or empty); a page outside a "
-        "database keeps its title whatever is listed."
+        "the listed properties (none for an empty value). Page retrieval refuses an unknown "
+        "name or id, while search leaves it out; a page outside a database keeps its title."
     ),
 )
 _P_COMMENTS = [qp("block_id", required=True), *_P_PAGINATE]
@@ -835,12 +835,14 @@ def _filter_properties_keep(request: Request) -> tuple[list[str] | None, bool]:
     return (names if first is not None else None), refused
 
 
-def _filter_properties(page: dict, keep: list[str] | None) -> dict:
+def _filter_properties(page: dict, keep: list[str] | None, *, schema: dict | None = None) -> dict:
     """Narrow ``properties`` to those whose id or name is in ``keep``; ``None`` leaves the page
-    as it is."""
+    as it is. A schema also resolves a property's declared name when it differs from its id."""
     if keep is None:
         return page
     wanted = set(keep)
+    if schema is not None:
+        wanted.update({p["id"] for p in schema.values() if p["name"] in wanted})
     page["properties"] = {
         k: v for k, v in page["properties"].items() if k in wanted or v["id"] in wanted
     }
@@ -980,7 +982,8 @@ async def get_page(page_id: str, request: Request):
     caller = auth.resolve_bearer(request)
     if (refusal := _refusal(request, caller)) is not None:
         return refusal
-    if (refusal := _get(request, req.PAGE_QUERY, reads_filter_properties=True)[1]) is not None:
+    query, refusal = _get(request, req.PAGE_QUERY, reads_filter_properties=True)
+    if refusal is not None:
         return refusal
     conn = auth.conn(request)
     # One ACL-scoped query, not a resolve followed by a get_document refetch of the same row:
@@ -989,7 +992,17 @@ async def get_page(page_id: str, request: Request):
     row = store.notion_by_id(conn, _norm(page_id), auth.visible_ids(request, caller))
     if row is None or row["subtype"] == "database":
         return _error(request, 404, "object_not_found", f"Could not find page with ID: {page_id}.")
-    return _answer(request, _page_obj(conn, row, _version(request)))
+    page = _page_obj(conn, row, _version(request))
+    # api.notion.com, GET /v1/pages/{id}, Notion-Version 2025-09-03, 2026-11-28: a data-source
+    # row keeps only the named ids or names, once and in property order; an empty value keeps
+    # none, and an unknown or wrong-case name is refused. A workspace page ignores the list.
+    keep = query.get("filter_properties")
+    if keep is not None and page["parent"]["type"] in ("database_id", "data_source_id"):
+        parent = store.get_document(conn, "notion", row["parent_id"])
+        if (refusal := _filter_properties_refusal(request, parent, keep)) is not None:
+            return refusal
+        page = _filter_properties(page, keep, schema=_schema_props(parent))
+    return _answer(request, page)
 
 
 @router.get("/blocks/{block_id}", response_model=NotionObject, openapi_extra=_params())
@@ -1150,6 +1163,22 @@ def _property_names(db) -> set[str]:
     return {name for k, v in _schema_props(db).items() for name in (k, v["id"], v["name"])}
 
 
+def _filter_properties_refusal(request: Request, db, keep: list[str] | None):
+    """A projection may name a property by id or name; an empty name selects none."""
+    names = _property_names(db)
+    for name in keep or []:
+        if name and name not in names:
+            return _error(
+                request,
+                400,
+                "validation_error",
+                "The schema for the data source with the following ID is malformed: "
+                f"{db['data_source_id']}. The provided `filter_properties` contains an invalid "
+                f"attribute: {name}.",
+            )
+    return None
+
+
 def _unknown_filter_property(flt, names: set[str]) -> str | None:
     """The first `property` a filter names that the data source does not have, depth first and
     `and` before `or` whichever is sent first; a compound's own `property` is read by nothing
@@ -1213,17 +1242,8 @@ async def _query_rows(request: Request, row_id: str, *, data_sources: bool):
     start, session, named = _row_start(ids, body.get("start_cursor"), _query_session(db))
     if start is None:
         return _cursor_refusal(request, named)
-    # An empty name is no property's, and refused by none: `filter_properties=` lists nothing.
-    for name in keep or []:
-        if name and name not in names:
-            return _error(
-                request,
-                400,
-                "validation_error",
-                "The schema for the data source with the following ID is malformed: "
-                f"{db['data_source_id']}. The provided `filter_properties` contains an invalid "
-                f"attribute: {name}.",
-            )
+    if (refusal := _filter_properties_refusal(request, db, keep)) is not None:
+        return refusal
     page, after = _paged(rows, ids, start, _size(body.get("page_size")))
     if after is not None and session is not None:
         after = f"s:{session}:{after}"

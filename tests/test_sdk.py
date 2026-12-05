@@ -500,7 +500,12 @@ def jira():
     from atlassian import Jira
 
     j = Jira(url=f"{BASE}/atlassian", username="svc@x", password=ADMIN)
-    res = j.get("rest/api/3/search/jql", params={"jql": "project is not EMPTY", "maxResults": 50})
+    # search/jql with no fields serves id alone (see `_jira_apply_fields`), so
+    # ask for the field this check reads.
+    res = j.get(
+        "rest/api/3/search/jql",
+        params={"jql": "project is not EMPTY", "maxResults": 50, "fields": "summary"},
+    )
     check("Jira", "search/jql")(lambda: f"{len(res['issues'])} issue(s)")
     tres = j.get("rest/api/3/search/jql", params={"jql": 'text ~ "latency"'})
     check("Jira", "search/jql text~")(

@@ -3504,6 +3504,54 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
     assert _failures(_malformed_escape, rows, client, admin_h) == {}
 
 
+def test_confluence_content_refuses_a_malformed_posting_day(client, admin_h):
+    """The rows down to the empty value are Confluence Cloud's answers, as
+    `_refuse_a_malformed_posting_day` records them; it answered `20260101` a 500. The rows under the
+    "not measured" comments were not measured."""
+
+    def nfe(part):
+        return _bare(400, f'java.lang.NumberFormatException: For input string: "{part}"')
+
+    def month(value):
+        return _bare(
+            400,
+            f"org.joda.time.IllegalFieldValueException: Value {value} for monthOfYear must be "
+            "in the range [1,12]",
+        )
+
+    rows = [
+        ("nope", *nfe("nope")),
+        ("2026-13-45", *month(13)),
+        ("2026-01-01T00:00", *nfe("01T00:00")),
+        (" 2026-01-01", *nfe(" 2026")),
+        ("2026-01-01", 200, None),
+        ("2026-1-1", 200, None),
+        ("2026-09-03", 200, None),
+        ("", 200, None),
+        ("20260101", 200, None),
+        # not measured: the ends of the month's range
+        ("2026-00-01", *month(0)),
+        ("2026-12-01", 200, None),
+        # not measured: too few parts, an empty part, a part past the third
+        ("2026-13", 200, None),
+        ("2026-13-", 200, None),
+        ("2026--01", 200, None),
+        ("2026-01-01-x", 200, None),
+    ]
+    got, want = {}, {}
+    for value, status, body in rows:
+        for extra in ({}, {"type": "blogpost"}):
+            r = client.get(
+                "/atlassian/wiki/rest/api/content",
+                params={"postingDay": value, **extra},
+                headers=admin_h,
+            )
+            key = (value, extra.get("type"))
+            got[key] = (r.status_code, r.json() if r.status_code != 200 else None)
+            want[key] = (status, body)
+    assert got == want
+
+
 def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
     """Measured against a live Confluence Cloud site on 2026-09-17: `space` reads `limit`/`start`
     and answers a page, with `_links.next`/`.prev` shaped like

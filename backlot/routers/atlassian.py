@@ -217,6 +217,7 @@ _P_CONTENT = {
         qp("spaceKey"),
         qp("type"),
         qp("title"),
+        qp("postingDay"),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -4228,6 +4229,7 @@ async def confluence_content_list(request: Request):
             raise errors_atlassian.unknown_content_type(content_type)
         total, rows = 0, []
     else:
+        _refuse_a_malformed_posting_day(_str_param(request, "postingDay", "") or "")
         subtype = content_type if _str_param(request, "type") else None
         total = store.count_documents(
             conn, "confluence", container, ids, title=title, subtype=subtype
@@ -7362,6 +7364,24 @@ def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) 
     refused = errors_atlassian.malformed_escape_pair(uri)
     if refused is not None:
         raise refused
+
+
+def _refuse_a_malformed_posting_day(value: str) -> None:
+    """`content`'s 400s for a `postingDay` it cannot read. The listing is not filtered by the day.
+
+    Measured on Confluence Cloud, 2026-11-28, with and without `type=blogpost`: `nope`,
+    `2026-01-01T00:00` and ` 2026-01-01` named the first `-`-separated part that is no integer
+    (`nope`, `01T00:00`, ` 2026`), `2026-13-45` named the month, and `2026-01-01`, `2026-1-1`,
+    `2026-09-03` and the empty string were 200. `20260101` was a 500, which is not copied. A value
+    of another shape, an empty part and a day out of range were not measured and are not refused.
+    """
+    parts = value.split("-")[:3]
+    numbers = [_parse_long(part) for part in parts]
+    for part, number in zip(parts, numbers):
+        if part and number is None:
+            raise errors_atlassian.posting_day_not_a_number(part)
+    if len(numbers) == 3 and None not in numbers and not 1 <= numbers[1] <= 12:
+        raise errors_atlassian.posting_day_month_out_of_range(numbers[1])
 
 
 def _refuse_negative_page_params(limit: int, start: int) -> None:

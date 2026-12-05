@@ -1433,10 +1433,11 @@ def _slackbot_obj(*, listed: bool = False) -> dict:
 def _with_locale(request: Request, obj: dict) -> dict:
     """A user or channel object, with its `locale` when `include_locale` asks for it.
 
-    Measured on slack.com/api on 2026-12-05: `users.info` and `users.list` added it to each person
-    and bot and to no deleted member, `conversations.info` added it to a public channel, and
-    Slackbot had it in `users.info` and not in `users.list`. `true` and `1` turned it on, `false`
-    and `0` did not. No corpus states a locale, so each one served is ``en-US``.
+    Measured on slack.com/api on 2026-12-05 with `true`: `users.info` added it to a person and a
+    bot and `users.list` to each member neither deleted nor Slackbot, `users.info` gave a deleted
+    member none and Slackbot one, and `conversations.info` added it to a public channel. In
+    `users.info` on the token's own member, `1` added it too, and `false` and `0` did not. No
+    corpus states a locale, so each one served is ``en-US``.
     """
     if _flag(request, "include_locale") and not obj.get("deleted"):
         obj["locale"] = "en-US"

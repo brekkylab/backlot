@@ -2965,6 +2965,33 @@ def test_slack_deactivation_changes_every_slack_answer_about_a_member_and_nothin
         }
         assert listed["board-comp"]["is_private"] is True
         assert listed["incidents"]["is_private"] is False
+
+        # `include_locale`: see `_with_locale`. Each row is the argument sent and the `locale`
+        # on the object answered.
+        incidents = listed["incidents"]["id"]
+        rows = [
+            ("users.info", {"user": bo_uid}, "true", "en-US"),
+            ("users.info", {"user": bo_uid}, "1", "en-US"),
+            ("users.info", {"user": bo_uid}, "false", None),
+            ("users.info", {"user": bo_uid}, "0", None),
+            ("users.info", {"user": bo_uid}, None, None),
+            ("users.info", {"user": ava_uid}, "true", None),
+            ("users.info", {"user": "USLACKBOT"}, "true", "en-US"),
+            ("conversations.info", {"channel": incidents}, "true", "en-US"),
+            ("conversations.info", {"channel": incidents}, None, None),
+        ]
+        got = []
+        for method, params, sent, _ in rows:
+            extra = {} if sent is None else {"include_locale": sent}
+            answer = client.get(f"/slack/api/{method}", headers=admin_h, params=params | extra)
+            obj = answer.json()["user" if method == "users.info" else "channel"]
+            got.append((method, params, sent, obj.get("locale")))
+        assert got == rows
+        members = client.get(
+            "/slack/api/users.list", headers=admin_h, params={"include_locale": "true"}
+        ).json()["members"]
+        assert {m["id"]: m["locale"] for m in members if "locale" in m} == {bo_uid: "en-US"}
+
         # The two kinds of channel derive membership from different facts — speakers for a public
         # one, grantees for a private one — so deactivation has to be excluded from both.
         for name in ("incidents", "board-comp"):

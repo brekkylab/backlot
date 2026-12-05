@@ -86,6 +86,11 @@ class SlackApiTest(_SlackOk):
 
 
 class SlackSearch(_SlackOk):
+    """`search.messages` answers `query` before `messages`, measured against slack.com/api on
+    2026-12-02. Declared in that order for the reason :class:`SlackSearchAll` gives.
+    """
+
+    query: str = ""
     messages: dict = {}
 
 
@@ -105,8 +110,10 @@ class SlackFileSearch(_SlackOk):
     Its own model rather than :class:`SlackSearch`, because a declared field with a default is
     SERVED whether or not the handler returns it: measured 2026-09-22, `search.files` answers
     `{files, ok, query}` against slack.com. `search.all` is the method that answers both blocks.
+    It answers `query` before `files` (slack.com/api, 2026-12-02).
     """
 
+    query: str = ""
     files: dict = {}
 
 

@@ -5227,13 +5227,13 @@ async def drive_files_list(request: Request):
     # match files — no folder stream to build.
     folders = (
         []
-        if app_data_parent or scoped
+        if scoped
         else _drive_folder_candidates(conn, ids, query, me, _drive_q_fulltext_ids(hits))
     )
 
     # The row stream as (count, fetch) so the SQL paths stay SQL-paginated: a crawl costs one page
     # of rows per request, not a full-corpus scan re-run for every page.
-    if app_data_parent or (in_root and scoped):
+    if in_root and scoped:
         total_rows, fetch = 0, lambda o, n: []  # a file is at the root or in a folder, not both
     elif in_root and (scope := _drive_q_plain_folder(query)):
         # The files at the root are the ones a write created there (`_DRIVE_ROOT_FOLDER`): every

@@ -171,7 +171,7 @@ class ConfluencePage(_ALoose):
 # separated per method after FastAPI has built the document, by
 # :func:`backlot.openapi.jira_search_placement`, because one ROUTE serves both methods.
 _X_JIRA_SEARCH = {
-    "parameters": [qp("jql"), qp("maxResults", "integer"), qp("nextPageToken")],
+    "parameters": [qp("jql"), qp("maxResults", "integer"), qp("nextPageToken"), qp("fields")],
     "requestBody": {
         # Real refuses a POST carrying no body: the missing `Content-Type` is its 415, and the
         # header with an empty body is `No content to map to Object due to end of input`.
@@ -184,6 +184,7 @@ _X_JIRA_SEARCH = {
                         "jql": {"type": "string"},
                         "maxResults": {"type": "integer"},
                         "nextPageToken": {"type": "string"},
+                        "fields": {"type": "array", "items": {"type": "string"}},
                     },
                 }
             }
@@ -191,6 +192,9 @@ _X_JIRA_SEARCH = {
     },
 }
 _P_EXPAND = {"parameters": [qp("expand")]}
+# `GET issue` honours `fields` too, but `_P_EXPAND` is shared with a Confluence route that does
+# not, so the issue routes declare the pair themselves.
+_P_ISSUE = {"parameters": [qp("expand"), qp("fields")]}
 # `expand` is NOT declared here. The endpoint takes one on real Jira, and `expand=renderedBody`
 # returns each comment's body as HTML, which Backlot does not produce — and `qp` exists only for
 # parameters Backlot honours, because advertising one it ignores makes a client ask for data that
@@ -1032,9 +1036,9 @@ async def jira_project_role(
 # The `SearchAndReconcileRequestBean` fields real's POST form accepts, measured 2026-09-18 against
 # Jira Cloud (`failFast` 2026-10-12): `fields`, `fieldsByKeys`, `failFast`, `expand`, `properties`
 # and `reconcileIssues` are all read without a refusal, alongside the three Backlot itself acts on.
-# Backlot implements none of the six, the same gap `_P_EXPAND`'s comment notes for the comment
-# read, but they must stay off the unknown-property refusal below or that refusal would catch a
-# client using them.
+# Backlot implements `fields` (it narrows the issues served, Jira Cloud 2026-11-28) and none of
+# the other five, the same gap `_P_EXPAND`'s comment notes for the comment read, but they must
+# stay off the unknown-property refusal below or that refusal would catch a client using them.
 _JIRA_SEARCH_BODY_KEYS = frozenset(
     {
         "jql",
@@ -1194,12 +1198,19 @@ async def jira_search(request: Request):
             not isinstance(raw_fields, list)
             or any(isinstance(field, (list, dict)) for field in raw_fields)
         ):
-            # `fields` is declared by the request bean even though Backlot does not otherwise use
-            # it. Real Jira still binds its value: a list of scalars is served (`["id"]`, `[1]`,
-            # `[null]`, `[true]`), while an object, a bare string, a nested list or a list holding
-            # an object is a body-wide invalid-payload refusal (measured 2026-10-06; the lists of
-            # scalars and the bare string 2026-10-09).
+            # `fields` is declared by the request bean and Backlot applies it: a list of scalars
+            # is served (`["id"]`, `[1]`, `[null]`, `[true]`), while an object, a bare string, a
+            # nested list or a list holding an object is a body-wide invalid-payload refusal
+            # (measured 2026-10-06; the lists of scalars and the bare string 2026-10-09).
             raise errors_atlassian.body_not_read(errors_atlassian.BODY_NOT_AN_OBJECT)
+        # A scalar is its own spelling as a field name (`[1]`, `[null]`, `[true]` were all
+        # served, and none of those spellings names a field), and an empty list is the
+        # parameter unsent.
+        search_fields = None
+        if raw_fields is not None:
+            search_fields = [
+                token for token in (str(field).strip(" \t") for field in raw_fields) if token
+            ] or None
         # The other five members Backlot does not act on still have their values bound by the bean
         # (measured 2026-10-10 and 2026-10-11, `failFast` 2026-10-13): `expand` takes a scalar,
         # `properties` a list of scalars, `reconcileIssues` a list of what
@@ -1243,6 +1254,7 @@ async def jira_search(request: Request):
     else:
         jql = _str_param(request, "jql") or ""
         search_expand = _str_param(request, "expand", "") or ""
+        search_fields = _jira_fields_tokens(_str_param(request, "fields"))
         max_results_sent = _jira_max_results_was_sent(request)
         limit = _int_param(request, "maxResults", default_size)
         # Each conversion is refused ahead of the page token, the range and the unbounded JQL:
@@ -1349,15 +1361,20 @@ async def jira_search(request: Request):
         rows = store.list_documents(
             conn, "jira", container, ids, limit=limit, offset=offset, jira_order=order_by
         )
-    issues = [_jira_issue(conn, request, r, fields_only=True) for r in rows]
+    issues = [
+        _jira_issue(conn, request, r, fields_only=True, fields_request=search_fields) for r in rows
+    ]
     token = next_page_token(offset, len(rows), total, bind=jql)
     page = {"issues": issues, "isLast": token is None}
     expand_tokens = _jira_expand_tokens(search_expand)
     if issues:  # Jira Cloud serves neither map on a page with no issues (2026-12-03).
+        # The maps cover the fields the page serves, which are none when no `fields` was sent
+        # (the issues are the id alone then) or when the names it named match nothing.
+        served_fields = issues[0].get("fields", {})
         if "names" in expand_tokens:
-            page["names"] = _jira_expand_names(issues[0]["fields"])
+            page["names"] = _jira_expand_names(served_fields)
         if "schema" in expand_tokens:
-            page["schema"] = _jira_expand_schema(issues[0]["fields"])
+            page["schema"] = _jira_expand_schema(served_fields)
     if token:
         page["nextPageToken"] = token
     return page
@@ -1366,9 +1383,9 @@ async def jira_search(request: Request):
 @router.get(
     "/rest/api/2/issue/{key}",  # atlassian-python-api uses v2 for issue fetch
     response_model=JiraIssue,
-    openapi_extra=_P_EXPAND,
+    openapi_extra=_P_ISSUE,
 )
-@router.get("/rest/api/3/issue/{key}", response_model=JiraIssue, openapi_extra=_P_EXPAND)
+@router.get("/rest/api/3/issue/{key}", response_model=JiraIssue, openapi_extra=_P_ISSUE)
 async def jira_get_issue(key: str, request: Request):
     # Jira Cloud GET issue validates the flags before looking up the issue, including with
     # no credential. Both API versions reject a lone empty value and use this priority
@@ -1377,7 +1394,13 @@ async def jira_get_issue(key: str, request: Request):
         _bool_param(request, name, empty_as_default=False)
     conn = auth.conn(request)
     row = _require_issue(request, conn, key)
-    return _jira_issue(conn, request, row, expand=_str_param(request, "expand", ""))
+    return _jira_issue(
+        conn,
+        request,
+        row,
+        expand=_str_param(request, "expand", ""),
+        fields_request=_jira_fields_tokens(_str_param(request, "fields")),
+    )
 
 
 @router.get(
@@ -2992,6 +3015,56 @@ _JIRA_ISSUE_EXPAND = (
 )
 _JIRA_FIELD_BY_ID = {f["id"]: f for f in _JIRA_FIELDS}
 
+#: The fields Jira Cloud's field list marks not navigable, which `*navigable` drops: the five
+#: `GET /rest/api/3/field` listed with `navigable: false` on 2026-11-28 (`attachment`, `comment`,
+#: `issuerestriction`, `timetracking`, `worklog`), the difference between the 52 fields `*all`
+#: served and the 47 `*navigable` served on the same site the same day.
+_JIRA_FIELDS_NOT_NAVIGABLE = {f["id"] for f in _JIRA_FIELDS if not f.get("navigable", True)}
+
+
+def _jira_fields_tokens(value: str | None) -> list[str] | None:
+    """The tokens of a Jira `fields` query value, or None when it was not sent.
+
+    Jira Cloud reads the value comma-separated, with a space or a tab around a name still
+    naming it (`fields=summary, status` served `status` and `summary`, 2026-11-28), and a
+    repeated parameter as one more comma-separated value (`fields=summary&fields=status`
+    served both, same day). An empty value is the parameter unsent: `fields=` served the
+    same 52 fields as no `fields` on `issue/{key}` the same day.
+    """
+    if not value:
+        return None
+    tokens = [part.strip(" \t") for part in value.split(",")]
+    tokens = [token for token in tokens if token]
+    return tokens or None
+
+
+def _jira_apply_fields(fields: dict, tokens: list[str]) -> dict:
+    """The `fields` of an issue after Jira Cloud's `fields` parameter is applied.
+
+    Jira Cloud, measured 2026-11-28 on `search/jql` and `issue/{key}`: a name keeps that
+    field only, `*all` keeps every field, `*navigable` keeps every field its field list
+    marks navigable, and `-name` drops a name from whatever the rest keeps. Names match
+    case-sensitively, so `SUMMARY` keeps nothing, and `key` and `id` are not fields, so
+    neither keeps anything. An empty result is the empty dict: the issue then carries no
+    `fields` member at all, as `fields=nope` showed.
+    """
+    keep: set[str] = set()
+    drop: set[str] = set()
+    for token in tokens:
+        if token == "*all":
+            keep.update(fields)
+        elif token == "*navigable":
+            keep.update(k for k in fields if k not in _JIRA_FIELDS_NOT_NAVIGABLE)
+        elif token.startswith("-"):
+            drop.add(token[1:])
+        else:
+            keep.add(token)
+    if not (keep & set(fields)) and drop:
+        # An exclusion on its own reads against every field: `-description` served 51 of
+        # the 52, not none of them.
+        keep.update(fields)
+    return {k: fields[k] for k in fields if k in keep and k not in drop}
+
 
 def _jira_expand_tokens(expand: str | None) -> set[str]:
     """The comma-separated parts of a Jira `expand` value, without the spaces and tabs around each.
@@ -3037,7 +3110,14 @@ def _jira_times(row) -> tuple[int, int]:
     return created, updated
 
 
-def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool = False) -> dict:
+def _jira_issue(
+    conn,
+    request: Request,
+    row,
+    expand: str = "",
+    fields_only: bool = False,
+    fields_request: list[str] | None = None,
+) -> dict:
     site = _site(request)
     created, updated = _jira_times(row)
     pkey = _project_key(conn, row["project"])
@@ -3147,7 +3227,14 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
                 "security": None,
             }
         )
+    if fields_request is not None:
+        # The `fields` parameter narrows the members served, on `search/jql` and on
+        # `issue/{key}` alike (Jira Cloud, 2026-11-28; see `_jira_apply_fields`).
+        fields = _jira_apply_fields(fields, fields_request)
     nid = row["numeric_id"]
+    if fields_only and fields_request is None:
+        # A search issue with no `fields` is the id alone (Jira Cloud, 2026-11-28).
+        return {"id": str(nid)}
     issue = {
         "expand": _JIRA_ISSUE_EXPAND,
         "id": str(nid),
@@ -3163,7 +3250,10 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
             issue["names"] = _jira_expand_names(fields) if "names" in unpadded else {}
         if "schema" in expand_tokens:
             issue["schema"] = _jira_expand_schema(fields) if "schema" in unpadded else {}
-    issue["fields"] = fields
+    if fields:
+        # An empty selection carries no `fields` member at all (Jira Cloud, 2026-11-28:
+        # `fields=nope` served the issue without one).
+        issue["fields"] = fields
     if not fields_only and "changelog" in (expand or ""):
         hist = store.jcol(row, "changelog")
         issue["changelog"] = {

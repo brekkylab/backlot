@@ -561,7 +561,7 @@ def test_jira_issue_and_search_expand_names_schema(tmp_path):
         admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
         key = client.get(
             "/atlassian/rest/api/3/search/jql",
-            params={"jql": "project = SCRUM", "maxResults": 1},
+            params={"jql": "project = SCRUM", "maxResults": 1, "fields": "summary"},
             headers=admin_h,
         ).json()["issues"][0]["key"]
 
@@ -610,7 +610,12 @@ def test_jira_issue_and_search_expand_names_schema(tmp_path):
 
         page_names = client.get(
             "/atlassian/rest/api/3/search/jql",
-            params={"jql": "project = SCRUM", "maxResults": 1, "expand": "names"},
+            params={
+                "jql": "project = SCRUM",
+                "maxResults": 1,
+                "expand": "names",
+                "fields": "summary",
+            },
             headers=admin_h,
         ).json()
         assert page_names["names"]["summary"] == "Summary"
@@ -619,7 +624,12 @@ def test_jira_issue_and_search_expand_names_schema(tmp_path):
 
         page_padded = client.get(
             "/atlassian/rest/api/3/search/jql",
-            params={"jql": "project = SCRUM", "maxResults": 1, "expand": " names"},
+            params={
+                "jql": "project = SCRUM",
+                "maxResults": 1,
+                "expand": " names",
+                "fields": "summary",
+            },
             headers=admin_h,
         ).json()
         assert page_padded["names"] == page_names["names"]
@@ -634,7 +644,12 @@ def test_jira_issue_and_search_expand_names_schema(tmp_path):
 
         page_schema = client.get(
             "/atlassian/rest/api/3/search/jql",
-            params={"jql": "project = SCRUM", "maxResults": 1, "expand": "schema"},
+            params={
+                "jql": "project = SCRUM",
+                "maxResults": 1,
+                "expand": "schema",
+                "fields": "summary",
+            },
             headers=admin_h,
         ).json()
         assert page_schema["schema"]["summary"] == {"type": "string", "system": "summary"}
@@ -650,7 +665,12 @@ def test_jira_issue_and_search_expand_names_schema(tmp_path):
 
         post_names = client.post(
             "/atlassian/rest/api/3/search/jql",
-            json={"jql": "project = SCRUM", "maxResults": 1, "expand": "names"},
+            json={
+                "jql": "project = SCRUM",
+                "maxResults": 1,
+                "expand": "names",
+                "fields": ["summary"],
+            },
             headers=admin_h,
         ).json()
         assert post_names["names"]["summary"] == "Summary"
@@ -659,7 +679,7 @@ def test_jira_issue_and_search_expand_names_schema(tmp_path):
             i["key"]
             for i in client.get(
                 "/atlassian/rest/api/3/search/jql",
-                params={"jql": "project = SCRUM"},
+                params={"jql": "project = SCRUM", "fields": "summary"},
                 headers=admin_h,
             ).json()["issues"]
             if i["fields"]["summary"] == "Child issue"
@@ -672,6 +692,102 @@ def test_jira_issue_and_search_expand_names_schema(tmp_path):
         assert subtask.status_code == 200
         assert subtask.json()["names"]["parent"] == "Parent"
         assert "parent" not in subtask.json()["schema"]
+
+
+def test_jira_search_and_issue_read_fields_as_real_does(client, admin_h):
+    """`search/jql` and `issue/{key}` read the `fields` parameter as Jira Cloud does (the
+    measurement is recorded at `_jira_apply_fields`): a search with no `fields` serves the id
+    alone, a name serves that field only, `*all` every field, `*navigable` every field the field
+    list marks navigable, and `-name` drops a name; a name that matches nothing leaves the issue
+    with no `fields` member at all.
+    """
+    key = client.get(
+        "/atlassian/rest/api/3/search/jql",
+        headers=admin_h,
+        params={"jql": "project = payments", "maxResults": 1, "fields": "summary"},
+    ).json()["issues"][0]["key"]
+    search_url = "/atlassian/rest/api/3/search/jql"
+    issue_url = f"/atlassian/rest/api/3/issue/{key}"
+
+    def search(params):
+        r = client.get(
+            search_url,
+            headers=admin_h,
+            params={"jql": "project = payments", "maxResults": 1, **params},
+        )
+        assert r.status_code == 200, r.text
+        return r.json()["issues"][0]
+
+    def issue(params):
+        r = client.get(issue_url, headers=admin_h, params=params)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    # a search with no `fields` serves the id alone, and an empty value is the same
+    for params in ({}, {"fields": ""}):
+        assert sorted(search(params)) == ["id"]
+    # a name serves that field only, with the issue's other members alongside
+    named = search({"fields": "summary"})
+    assert sorted(named) == ["expand", "fields", "id", "key", "self"]
+    assert list(named["fields"]) == ["summary"]
+    for params in (
+        {"fields": "summary,status"},
+        {"fields": "summary, status"},
+        {"fields": ["summary", "status"]},
+    ):
+        assert sorted(search(params)["fields"]) == ["status", "summary"]
+    # a name that matches nothing leaves no `fields` member: `nope`, a name in the wrong case,
+    # and `key`/`id`, which are members of the issue, not fields of it
+    for params in ({"fields": "nope"}, {"fields": "SUMMARY"}, {"fields": "key"}, {"fields": "id"}):
+        found = search(params)
+        assert sorted(found) == ["expand", "id", "key", "self"]
+    # `*all` serves every field the search issue carries, `*navigable` every one but the two
+    # the field list marks not navigable
+    assert len(search({"fields": "*all"})["fields"]) == 22
+    navigable = search({"fields": "*navigable"})["fields"]
+    assert len(navigable) == 20
+    assert "attachment" not in navigable and "timetracking" not in navigable
+    assert "summary" in navigable
+    # the page's `names` map covers the fields the page serves, which here are none
+    names = client.get(
+        search_url,
+        headers=admin_h,
+        params={"jql": "project = payments", "maxResults": 1, "expand": "names"},
+    ).json()
+    assert names["names"] == {}
+
+    # the issue without `fields` serves every field; the counts below are relative to that
+    full = issue({})["fields"]
+    assert sorted(issue({})) == ["expand", "fields", "id", "key", "self"]
+    assert issue({"fields": ""})["fields"] == full
+    assert sorted(issue({"fields": "summary,status"})["fields"]) == ["status", "summary"]
+    for params in ({"fields": "summary, status"}, {"fields": ["summary", "status"]}):
+        assert sorted(issue(params)["fields"]) == ["status", "summary"]
+    for params in ({"fields": "nope"}, {"fields": "SUMMARY"}, {"fields": "key"}):
+        assert "fields" not in issue(params)
+    assert issue({"fields": "*all"})["fields"] == full
+    dropped = issue({"fields": "-description"})["fields"]
+    assert len(dropped) == len(full) - 1 and "description" not in dropped
+    navigable = issue({"fields": "*navigable"})["fields"]
+    assert len(navigable) == len(full) - 4
+    assert not ({"attachment", "comment", "timetracking", "worklog"} & set(navigable))
+    kept = issue({"fields": "*all,-comment"})["fields"]
+    assert len(kept) == len(full) - 1 and "comment" not in kept
+
+    # the POST form reads `fields` from the body the same way, as a list of names
+    def search_post(fields):
+        r = client.post(
+            search_url,
+            headers=admin_h,
+            json={"jql": "project = payments", "maxResults": 1, "fields": fields},
+        )
+        assert r.status_code == 200, r.text
+        return r.json()["issues"][0]
+
+    assert sorted(search_post(["summary"])["fields"]) == ["summary"]
+    assert sorted(search_post(["summary", "status"])["fields"]) == ["status", "summary"]
+    assert sorted(search_post([])) == ["id"]
+    assert "fields" not in search_post([1])
 
 
 def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
@@ -1604,7 +1720,9 @@ def test_jira_search_filtered_by_project(client, admin_h):
 
     # literal project name (a legitimate JQL project= token) narrows to that project's issues
     by_name = client.get(
-        "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project = payments"}
+        "/atlassian/rest/api/3/search/jql",
+        headers=admin_h,
+        params={"jql": "project = payments", "fields": "summary,project"},
     ).json()
     titles = {i["fields"]["summary"] for i in by_name["issues"]}
     assert titles == {
@@ -1618,7 +1736,7 @@ def test_jira_search_filtered_by_project(client, admin_h):
     by_key = client.get(
         "/atlassian/rest/api/3/search/jql",
         headers=admin_h,
-        params={"jql": f"project = {synth_key}"},
+        params={"jql": f"project = {synth_key}", "fields": "summary,project"},
     ).json()
     assert {i["fields"]["summary"] for i in by_key["issues"]} == titles
 
@@ -1663,7 +1781,9 @@ def test_jira_search_filtered_by_project(client, admin_h):
     # and an `ORDER BY` alone, are both the unbounded refusal -- see
     # test_jira_search_reads_a_jql_as_real_does.
     unfiltered = client.get(
-        "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project is not EMPTY"}
+        "/atlassian/rest/api/3/search/jql",
+        headers=admin_h,
+        params={"jql": "project is not EMPTY", "fields": "summary,project"},
     ).json()
     assert {i["fields"]["summary"] for i in unfiltered["issues"]} == titles
 
@@ -1720,7 +1840,7 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
         headers = {"Authorization": f"Bearer {token}"}
         answers = {}
         for suffix, _ in rows:
-            params = {"jql": f"project = PAY{suffix}", "maxResults": 1}
+            params = {"jql": f"project = PAY{suffix}", "maxResults": 1, "fields": "summary"}
             pages = []
             for _ in corpus:
                 response = client.get(
@@ -1889,7 +2009,12 @@ def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
             r = client.get(
                 "/atlassian/rest/api/3/search/jql",
                 headers={"Authorization": f"Bearer {token}"},
-                params={"jql": f"project = pay AND {clause}", "maxResults": 50, **params},
+                params={
+                    "jql": f"project = pay AND {clause}",
+                    "maxResults": 50,
+                    "fields": "summary,status,issuetype",
+                    **params,
+                },
             )
             assert r.status_code == 200, r.text
             return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
@@ -2015,7 +2140,12 @@ def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
             r = client.get(
                 "/atlassian/rest/api/3/search/jql",
                 headers={"Authorization": f"Bearer {admin}"},
-                params={"jql": f"project = pay AND {clause}", "maxResults": 50, **params},
+                params={
+                    "jql": f"project = pay AND {clause}",
+                    "maxResults": 50,
+                    "fields": "summary",
+                    **params,
+                },
             )
             assert r.status_code == 200, r.text
             return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
@@ -2062,7 +2192,7 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
             r = client.get(
                 "/atlassian/rest/api/3/search/jql",
                 headers={"Authorization": f"Bearer {admin}"},
-                params={"jql": jql, "maxResults": 50},
+                params={"jql": jql, "maxResults": 50, "fields": "summary"},
             )
             assert r.status_code == 200, r.text
             answers[jql] = sorted(i["fields"]["summary"] for i in r.json()["issues"])
@@ -3588,7 +3718,9 @@ def test_atlassian_serverinfo_has_typed_response_schema(client):
 
 def test_atlassian_responses_unchanged_by_enrichment(client, admin_h):
     search = client.get(
-        "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project is not EMPTY"}
+        "/atlassian/rest/api/3/search/jql",
+        headers=admin_h,
+        params={"jql": "project is not EMPTY", "fields": "summary"},
     ).json()
     assert "issues" in search and "isLast" in search and search["issues"]
     key = search["issues"][0]["key"]
@@ -7411,20 +7543,32 @@ def test_jira_search_post_takes_its_parameters_from_the_body_and_get_from_the_qu
     client, admin_h
 ):
     """Measured 2026-09-15 across the four placements."""
-    page1 = _search_post(client, admin_h, jql="project = payments", maxResults=1)
+    page1 = _search_post(
+        client, admin_h, jql="project = payments", maxResults=1, fields=["summary"]
+    )
     assert page1.status_code == 200, page1.text
     token = page1.json()["nextPageToken"]
     first = page1.json()["issues"][0]["key"]
 
     # the body is read
     in_body = _search_post(
-        client, admin_h, jql="project = payments", maxResults=1, nextPageToken=token
+        client,
+        admin_h,
+        jql="project = payments",
+        maxResults=1,
+        nextPageToken=token,
+        fields=["summary"],
     )
     assert in_body.json()["issues"][0]["key"] != first
 
     # the query string is not, on this method
     in_query = _search_post(
-        client, admin_h, query=f"?nextPageToken={token}", jql="project = payments", maxResults=1
+        client,
+        admin_h,
+        query=f"?nextPageToken={token}",
+        jql="project = payments",
+        maxResults=1,
+        fields=["summary"],
     )
     assert in_query.json()["issues"][0]["key"] == first
 
@@ -7434,7 +7578,7 @@ def test_jira_search_post_takes_its_parameters_from_the_body_and_get_from_the_qu
 
     # while the GET form reads exactly the parameters the POST form ignores
     got = client.get(
-        f"/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1&nextPageToken={token}",
+        f"/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1&nextPageToken={token}&fields=summary",
         headers=admin_h,
     )
     assert got.status_code == 200, got.text
@@ -8830,6 +8974,7 @@ def test_jira_search_declares_each_placement_on_the_method_that_reads_it(client)
         "jql",
         "maxResults",
         "nextPageToken",
+        "fields",
     }
     assert "requestBody" not in paths["get"]
     assert "parameters" not in paths["post"] or paths["post"]["parameters"] == []
@@ -9115,12 +9260,13 @@ def test_jira_search_refuses_a_page_token_it_cannot_decode(client, admin_h, meth
 def test_jira_search_still_pages_on_a_token_it_issued(client, admin_h):
     """The refusal above must not catch the tokens Backlot hands out, on either method."""
     first = client.get(
-        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1", headers=admin_h
+        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1&fields=summary",
+        headers=admin_h,
     ).json()
     assert (
         client.get(
             f"/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1"
-            f"&nextPageToken={first['nextPageToken']}",
+            f"&nextPageToken={first['nextPageToken']}&fields=summary",
             headers=admin_h,
         ).json()["issues"][0]["key"]
         != first["issues"][0]["key"]
@@ -9152,10 +9298,12 @@ def _jql_page_token(client, admin_h, first, keys, method, jql, refused):
         r = client.get(
             "/atlassian/rest/api/3/search/jql",
             headers=admin_h,
-            params={"jql": jql, "maxResults": 3, "nextPageToken": token},
+            params={"jql": jql, "maxResults": 3, "nextPageToken": token, "fields": "summary"},
         )
     else:
-        r = _search_post(client, admin_h, jql=jql, maxResults=3, nextPageToken=token)
+        r = _search_post(
+            client, admin_h, jql=jql, maxResults=3, nextPageToken=token, fields=["summary"]
+        )
     if refused:
         assert r.status_code == 400, r.text
         assert r.json() == {
@@ -9170,7 +9318,7 @@ def _jql_page_token(client, admin_h, first, keys, method, jql, refused):
 def test_jira_search_binds_a_page_token_to_the_jql_that_minted_it(client, admin_h):
     """A token from the first page of `project = payments` is served with that `jql` alone, at
     the issues after the first; what real was measured to answer is at `jira_search`."""
-    url = "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments"
+    url = "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&fields=summary"
     first = client.get(f"{url}&maxResults=1", headers=admin_h).json()
     keys = [i["key"] for i in client.get(f"{url}&maxResults=4", headers=admin_h).json()["issues"]]
     assert len(keys) == 3
@@ -10925,7 +11073,8 @@ def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, toke
     writes an `int` by default.
     """
     issues = client.get(
-        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=50", headers=admin_h
+        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=50&fields=summary",
+        headers=admin_h,
     ).json()["issues"]
     assert issues
     for issue in issues:

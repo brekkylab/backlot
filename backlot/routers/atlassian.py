@@ -2120,9 +2120,9 @@ def _jql_operand(text: str) -> str:
     `0`), and any other value as its text in double quotes, escapes read and none added (`'zzq'`
     is `"zzq"`, `"zz\\"q"` is `"zz"q"`, `5.5` is `"5.5"`).
 
-    Every value of a query is read here, so a number of any length has to be: on `GET search/jql`,
-    `created >= ` and `labels = ` followed by 5000 `1`s each answered `200` (Jira Cloud,
-    2026-12-05). `_java_long` takes any number of digits, where `int` raises past 4300."""
+    Every value of a query is read here, so a number of any length has to be read: on
+    `GET search/jql`, `created >= ` and `labels = ` followed by 5000 `1`s each answered `200` (Jira
+    Cloud, 2026-12-05)."""
     if text[0] not in "\"'":
         if text.lower() in ("empty", "null"):
             return "EMPTY"

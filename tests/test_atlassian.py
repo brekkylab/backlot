@@ -7483,7 +7483,7 @@ _JQL_ROWS = [
         for jql in ("order by key", "ORDER BY created DESC", "order\tby key", "  order by key")
     ],
     ("post", 2, {}, {"jql": "order by key", "maxResults": 1}, _UNBOUNDED_JQL),
-    # a number past the digits Python's `int` reads is a value like any other (see `_jql_operand`)
+    # A number of 5000 digits is a value like any other (see `_jql_operand`).
     *[
         ("get", 3, {"jql": f"project = payments AND {clause} {'1' * 5000}"}, None, None)
         for clause in ("created >=", "labels =")

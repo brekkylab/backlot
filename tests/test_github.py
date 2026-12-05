@@ -564,8 +564,17 @@ def gh_labelled(tmp_path_factory):
             "assignees": {
                 "Bug": ["bob@acme.com"],
                 "Fix": ["bob@acme.com", "cleo@acme.com"],
-                "Private bug": ["hana@acme.com"],
+                "Private bug": ["hana@acme.com", "dana@acme.com"],
             }.get(title, []),
+            # logins the pull names only as a requested reviewer and as a reviewer
+            **(
+                {
+                    "requested_reviewers": ["erin@acme.com"],
+                    "reviews": [{"author_email": "rita@acme.com", "state": "APPROVED"}],
+                }
+                if title == "Fix"
+                else {}
+            ),
             "state": "open",
             "created": "2026-09-01T00:00:00Z",
             "updated": [
@@ -674,6 +683,11 @@ _ASSIGNEE_FILTER = {
     f"assignee={_CLEO}": {"Fix"},
     f"assignee={_HANA}": {"Private bug"},
     "assignee=acme": set(),
+    "assignee=erin": set(),
+    "assignee=rita": set(),
+    # trailing spaces are not part of a login
+    f"assignee={_BOB}%20%20": {"Bug", "Fix"},
+    f"assignee={_BOB}+": {"Bug", "Fix"},
     "assignee=*": _ASSIGNED,
     "assignee=none": {"Docs"},
     "assignee": _LABELLED,
@@ -796,6 +810,11 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
         (url, "assignee="): bad_assignee(""),
         (url, "assignee=None"): bad_assignee("None"),
         (url, "assignee=NONE"): bad_assignee("NONE"),
+        (url, f"assignee=%20{_BOB}"): bad_assignee(f" {_BOB}"),
+        (url, f"assignee={_BOB}%09"): bad_assignee(f"{_BOB}\t"),
+        (url, "assignee=%20"): bad_assignee(" "),
+        (url, "assignee=none%20"): bad_assignee("none "),
+        (url, "assignee=*%20"): bad_assignee("* "),
         (url, "assignee=none&assignee=zz-no-such-login"): bad_assignee("zz-no-such-login"),
         (url, "assignee=&since=nope"): bad_assignee(""),
         (url, "assignee=&state=bogus"): bad_state,
@@ -842,6 +861,12 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
         response = c.get(f"{endpoint}?{query}", headers=admin)
         answered[endpoint, query] = (response.status_code, response.json())
     assert answered == expected
+    # a login only a hidden row names is no account to a caller who cannot see that row
+    hidden_only = c.get(f"{url}?assignee=dana", headers=scoped)
+    assert (hidden_only.status_code, hidden_only.json()) == bad_assignee("dana")
+    assert [row["title"] for row in c.get(f"{url}?assignee=dana", headers=admin).json()] == [
+        "Private bug"
+    ]
 
 
 #: Each `since` form with an hour and no colon after it, beside the plain value real kept the rows

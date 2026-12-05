@@ -5085,13 +5085,21 @@ def all_user_emails(conn) -> list[str]:
     return [r[0] for r in conn.execute("SELECT id FROM principals WHERE type = 'user' ORDER BY id")]
 
 
-def github_named_emails(conn) -> list[str]:
-    """Every address a GitHub row names as its author or an assignee, or a comment as its author.
-    Not all are principals: an assignee is not registered as one."""
+def github_named_emails(conn, visible_ids: set[str] | None = None) -> list[str]:
+    """Every address the GitHub rows a caller can see name as a user: their authors, assignees,
+    requested reviewers, reviewers, closers and mergers, and their comments' authors. Not all are
+    principals: an assignee is not registered as one."""
+    clause, params = _acl_clause("github", visible_ids=visible_ids)
     rows = conn.execute(
-        "SELECT author_email FROM github_items "
-        "UNION SELECT author_email FROM github_comments "
-        "UNION SELECT value FROM github_items, json_each(COALESCE(assignees, '[]'))"
+        f"WITH seen AS (SELECT * FROM {table('github')} WHERE 1=1{clause}) "
+        "SELECT author_email FROM seen "
+        "UNION SELECT closed_by FROM seen UNION SELECT merged_by FROM seen "
+        "UNION SELECT value FROM seen, json_each(COALESCE(assignees, '[]')) "
+        "UNION SELECT value FROM seen, json_each(COALESCE(requested_reviewers, '[]')) "
+        "UNION SELECT json_extract(value, '$.author_email') "
+        "FROM seen, json_each(COALESCE(reviews, '[]')) "
+        "UNION SELECT c.author_email FROM github_comments c JOIN seen USING (repo, number)",
+        params,
     )
     return [r[0] for r in rows if r[0]]
 

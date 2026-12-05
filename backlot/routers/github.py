@@ -4114,32 +4114,35 @@ async def list_issues(
     elif milestone in {"none", "*"}:
         all_rows = [r for r in all_rows if bool(r["milestone"]) == (milestone == "*")]
     # Measured on psf/requests, api.github.com, 2026-11-28 and 2026-12-05: `assignee` keeps the rows
-    # the login is among the assignees of, first or not, compared without case; `*` keeps those with
-    # any assignee and `none` those with none, both matched as spelt. A login with an account, a
-    # user's or an organization's, and nothing assigned was `[]`; a value naming no account
-    # (`users/{value}` was a 404), the empty one, `None` and `NONE` among them, was the 422. An
-    # `assignee` with no `=` filters nothing and its page links carry `assignee=`, which real
-    # answered with the 422 when its own `next` was followed. Of a repeated parameter the last is
-    # read. A `state` or `milestone` refused beside it is the only error, and its 422 comes ahead of
-    # a `since` that cannot be read. The accounts here are the org, the corpus's users and the people
-    # its GitHub rows and comments name.
+    # the login is among the assignees of, first or not, compared without case and with trailing
+    # spaces dropped; `*` keeps those with any assignee and `none` those with none, both matched as
+    # sent (`*%20` and `none%20` were the 422, as a leading space and a trailing tab were). A login
+    # with an account, a user's or an organization's, and nothing assigned was `[]`; a value naming
+    # no account (`users/{value}` was a 404), the empty one, `None` and `NONE` among them, was the
+    # 422. An `assignee` with no `=` filters nothing and its page links carry `assignee=`, which
+    # real answered with the 422 when its own `next` was followed. Of a repeated parameter the last
+    # is read. A `state` or `milestone` refused beside it is the only error, and its 422 comes ahead
+    # of a `since` that cannot be read. The accounts here are the org, the corpus's users and the
+    # logins on the GitHub rows the caller can see.
     if assignee is not None and not _written_bare(request, "assignee"):
         if assignee in {"none", "*"}:
             all_rows = [
                 r for r in all_rows if bool(store.jcol(r, "assignees")) == (assignee == "*")
             ]
         else:
-            wanted_assignee = assignee.lower()
-            emails = (*store.all_user_emails(conn), *store.github_named_emails(conn))
-            accounts = {owner, *map(synth.github_login, emails)}
-            if wanted_assignee not in {login.lower() for login in accounts}:
-                raise _invalid_issue_filter("assignee", assignee)
-            all_rows = [
+            wanted_assignee = assignee.rstrip(" ").lower()
+            kept = [
                 r
                 for r in all_rows
                 if wanted_assignee
                 in {synth.github_login(a).lower() for a in store.jcol(r, "assignees")}
             ]
+            if not kept:
+                emails = (*store.all_user_emails(conn), *store.github_named_emails(conn, ids))
+                accounts = {owner, *map(synth.github_login, emails)}
+                if wanted_assignee not in {login.lower() for login in accounts}:
+                    raise _invalid_issue_filter("assignee", assignee)
+            all_rows = kept
     cutoff = _since(since)
     if cutoff is not None:
         all_rows = [r for r in all_rows if synth.utc_datetime(_updated_ts(r)) >= cutoff]

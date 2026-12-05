@@ -2769,10 +2769,18 @@ _LIMIT_QUERY_ROWS = [
     _lq("listing-100-with-history", _CONTACTS, "limit=100&propertiesWithHistory=email", _limit_refusal(_PAST_50_WITH_HISTORY, "100")),
     _lq("listing-101-with-history", _CONTACTS, "limit=101&propertiesWithHistory=email", _limit_refusal(_PAST_50_WITH_HISTORY, "101")),
     _lq("listing-0-with-history", _CONTACTS, "limit=0&propertiesWithHistory=email", _limit_refusal(_BELOW_ONE, "0")),
+    _lq("listing-51-with-empty-then-email-history", _CONTACTS, "limit=51&propertiesWithHistory=&propertiesWithHistory=email", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
+    _lq("listing-51-with-x01-history", _CONTACTS, "limit=51&propertiesWithHistory=%01", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
+    _lq("listing-51-with-next-line-history", _CONTACTS, "limit=51&propertiesWithHistory=%C2%85", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
+    _lq("listing-51-with-no-break-space-history", _CONTACTS, "limit=51&propertiesWithHistory=%C2%A0", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
     _lq("listing-50-with-history", _CONTACTS, "limit=50&propertiesWithHistory=email", ("", False)),
     _lq("listing-51-with-empty-history", _CONTACTS, "limit=51&propertiesWithHistory=", ("", False)),
+    _lq("listing-51-with-space-history", _CONTACTS, "limit=51&propertiesWithHistory=%20", ("", False)),
+    _lq("listing-51-with-commas-history", _CONTACTS, "limit=51&propertiesWithHistory=%2C%20%2C", ("", False)),
+    _lq("listing-51-with-ideographic-space-history", _CONTACTS, "limit=51&propertiesWithHistory=%E3%80%80", ("", False)),
     _lq("archived-meetings-0", _MEETINGS, "archived=true&limit=0", _limit_refusal(_BELOW_ONE, "0")),
     _lq("archived-meetings-abc", _MEETINGS, "archived=true&limit=abc", _UNPARSEABLE_LIMIT),
+    _lq("archived-meetings-51-with-history", _MEETINGS, "archived=true&limit=51&propertiesWithHistory=hs_meeting_title", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
     _lq("listing-plus-1", _COMPANIES, "limit=%2B1", ("limit=1", True)),
     _lq("listing-01", _COMPANIES, "limit=01", ("limit=1", True)),
     _lq("listing-fullwidth-1", _COMPANIES, "limit=%EF%BC%91", ("limit=1", True)),
@@ -2943,14 +2951,14 @@ def _id_objects(n: int) -> list[dict]:
 # What each batch/read is sent beside `inputs`, and the message that refuses it, or None where it
 # is read.
 _BATCH_CAP_ROWS = [
-    ("101-objects", [{"id": str(i)} for i in range(1, 102)], {}, _PAST_100_IDS),
+    ("101-objects", _id_objects(101), {}, _PAST_100_IDS),
     ("101-strings", [*_ONE_TO_100, "101"], {}, _PAST_100_IDS),
     ("an-integer-101", [*_ONE_TO_100, {"id": 101}], {}, _PAST_100_IDS),
     ("space-1", [*_ONE_TO_100, " 1"], {}, _PAST_100_IDS),
     ("zero-1", [*_ONE_TO_100, "01"], {}, _PAST_100_IDS),
     ("5.0", [*_ONE_TO_100, {"id": 5.0}], {}, _PAST_100_IDS),
     ("true", [*_ONE_TO_100, {"id": True}], {}, _PAST_100_IDS),
-    ("100-objects", [{"id": s} for s in _ONE_TO_100], {}, None),
+    ("100-objects", _id_objects(100), {}, None),
     ("one-id-101-times", [{"id": "1"}] * 101, {}, None),
     ("100-ids-twice", _ONE_TO_100 * 2, {}, None),
     ("an-integer-5-beside-5", [*_ONE_TO_100, {"id": 5}], {}, None),
@@ -2962,6 +2970,18 @@ _BATCH_CAP_ROWS = [
         _PAST_50_HISTORIES,
     ),
     ("50-with-history", _id_objects(50), {"propertiesWithHistory": ["email"]}, None),
+    (
+        "50-ids-in-51-inputs-with-history",
+        [*_id_objects(50), {"id": "1"}],
+        {"propertiesWithHistory": ["email"]},
+        None,
+    ),
+    (
+        "51-with-empty-name-history",
+        _id_objects(51),
+        {"propertiesWithHistory": [""]},
+        _PAST_50_HISTORIES,
+    ),
     ("51-with-empty-history", _id_objects(51), {"propertiesWithHistory": []}, None),
     ("51-without-history", _id_objects(51), {}, None),
 ]
@@ -2983,9 +3003,7 @@ def test_hubspot_batch_read_refuses_more_ids_than_it_takes(client, admin_h):
                 {"status": "error", "message": refusal, "category": "VALIDATION_ERROR"},
             )
             continue
-        if r.status_code == 207:
-            _batch_body(r)
-        body = r.json()
+        body = _batch_body(r) if r.status_code == 207 else r.json()
         contexts = [error["context"] for error in body.get("errors", [])]
         answered[name] = (r.status_code, body.get("numErrors"), contexts)
         ids = [str(item["id"]) if isinstance(item, dict) else item for item in inputs]

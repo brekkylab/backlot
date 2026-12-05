@@ -62,6 +62,9 @@ def slack():
         lambda: f"{len(c.conversations_members(channel=inc)['members'])} member(s)"
     )
     check("Slack", "users.list")(lambda: f"{len(c.users_list()['members'])} user(s)")
+    check("Slack", "users.info Slackbot")(
+        lambda: c.users_info(user="USLACKBOT")["user"]["profile"]["display_name"]
+    )
     check("Slack", "search.messages")(
         lambda: (
             f"{len(m)} match(es)"
@@ -566,6 +569,13 @@ def notion():
     check("Notion", "pages.retrieve")(lambda: c.pages.retrieve(pid)["object"])
     blocks = c.blocks.children.list(pid)["results"]
     check("Notion", "blocks.children.list")(lambda: f"{len(blocks)} block(s)" if blocks else 1 / 0)
+    typed = {block["type"]: block[block["type"]] for block in blocks}
+    check("Notion", "heading_1.is_toggleable")(
+        lambda: "static heading" if typed["heading_1"]["is_toggleable"] is False else 1 / 0
+    )
+    check("Notion", "paragraph.icon")(
+        lambda: "no icon" if typed["paragraph"]["icon"] is None else 1 / 0
+    )
     did = synth.notion_id("nt-tasks-db")
     db = c.databases.retrieve(did)
     check("Notion", "databases.retrieve")(lambda: db["object"])

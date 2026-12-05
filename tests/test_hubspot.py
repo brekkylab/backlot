@@ -2940,60 +2940,57 @@ def _id_objects(n: int) -> list[dict]:
     return [{"id": str(i)} for i in range(1, n + 1)]
 
 
-@pytest.mark.parametrize(
-    "inputs, history, want",
-    [
-        pytest.param([{"id": str(i)} for i in range(1, 102)], {}, _PAST_100_IDS, id="101-objects"),
-        pytest.param([*_ONE_TO_100, "101"], {}, _PAST_100_IDS, id="101-strings"),
-        pytest.param([*_ONE_TO_100, {"id": 101}], {}, _PAST_100_IDS, id="an-integer-101"),
-        pytest.param([*_ONE_TO_100, " 1"], {}, _PAST_100_IDS, id="space-1"),
-        pytest.param([*_ONE_TO_100, "01"], {}, _PAST_100_IDS, id="zero-1"),
-        pytest.param([*_ONE_TO_100, {"id": 5.0}], {}, _PAST_100_IDS, id="5.0"),
-        pytest.param([*_ONE_TO_100, {"id": True}], {}, _PAST_100_IDS, id="true"),
-        pytest.param([{"id": s} for s in _ONE_TO_100], {}, 207, id="100-objects"),
-        pytest.param([{"id": "1"}] * 101, {}, 207, id="one-id-101-times"),
-        pytest.param(_ONE_TO_100 * 2, {}, 207, id="100-ids-twice"),
-        pytest.param([*_ONE_TO_100, {"id": 5}], {}, 207, id="an-integer-5-beside-5"),
-        pytest.param(
-            _id_objects(51),
-            {"propertiesWithHistory": ["nosuch"]},
-            _PAST_50_HISTORIES,
-            id="51-with-history",
-        ),
-        pytest.param(
-            _id_objects(101),
-            {"propertiesWithHistory": ["email"]},
-            _PAST_50_HISTORIES,
-            id="101-with-history",
-        ),
-        pytest.param(
-            _id_objects(50), {"propertiesWithHistory": ["email"]}, 207, id="50-with-history"
-        ),
-        pytest.param(
-            _id_objects(51), {"propertiesWithHistory": []}, 207, id="51-with-empty-history"
-        ),
-        pytest.param(_id_objects(51), {}, 207, id="51-without-history"),
-    ],
-)
-def test_hubspot_batch_read_refuses_more_ids_than_it_takes(client, admin_h, inputs, history, want):
+# What each batch/read is sent beside `inputs`, and the message that refuses it, or None where it
+# is read.
+_BATCH_CAP_ROWS = [
+    ("101-objects", [{"id": str(i)} for i in range(1, 102)], {}, _PAST_100_IDS),
+    ("101-strings", [*_ONE_TO_100, "101"], {}, _PAST_100_IDS),
+    ("an-integer-101", [*_ONE_TO_100, {"id": 101}], {}, _PAST_100_IDS),
+    ("space-1", [*_ONE_TO_100, " 1"], {}, _PAST_100_IDS),
+    ("zero-1", [*_ONE_TO_100, "01"], {}, _PAST_100_IDS),
+    ("5.0", [*_ONE_TO_100, {"id": 5.0}], {}, _PAST_100_IDS),
+    ("true", [*_ONE_TO_100, {"id": True}], {}, _PAST_100_IDS),
+    ("100-objects", [{"id": s} for s in _ONE_TO_100], {}, None),
+    ("one-id-101-times", [{"id": "1"}] * 101, {}, None),
+    ("100-ids-twice", _ONE_TO_100 * 2, {}, None),
+    ("an-integer-5-beside-5", [*_ONE_TO_100, {"id": 5}], {}, None),
+    ("51-with-history", _id_objects(51), {"propertiesWithHistory": ["nosuch"]}, _PAST_50_HISTORIES),
+    (
+        "101-with-history",
+        _id_objects(101),
+        {"propertiesWithHistory": ["email"]},
+        _PAST_50_HISTORIES,
+    ),
+    ("50-with-history", _id_objects(50), {"propertiesWithHistory": ["email"]}, None),
+    ("51-with-empty-history", _id_objects(51), {"propertiesWithHistory": []}, None),
+    ("51-without-history", _id_objects(51), {}, None),
+]
+
+
+def test_hubspot_batch_read_refuses_more_ids_than_it_takes(client, admin_h):
     """Each row is how `_HUBSPOT_BATCH_MAX` counts its inputs, or `_HISTORY_MAX` caps them."""
-    r = client.post(
-        "/hubspot/crm/v3/objects/contacts/batch/read",
-        headers=admin_h,
-        json={"inputs": inputs, **history},
-    )
-    if want == 207:
-        assert r.status_code == 207, r.text
-        body = r.json()
-        assert body["numErrors"] == len(body["errors"]) == 1
-        ids = [str(item["id"]) if isinstance(item, dict) else item for item in inputs]
-        assert body["errors"][0]["context"] == {"ids": list(dict.fromkeys(ids))}
-        _batch_body(r)
-    else:
-        assert (r.status_code, _body(r)) == (
-            400,
-            {"status": "error", "message": want, "category": "VALIDATION_ERROR"},
+    answered, expected = {}, {}
+    for name, inputs, history, refusal in _BATCH_CAP_ROWS:
+        r = client.post(
+            "/hubspot/crm/v3/objects/contacts/batch/read",
+            headers=admin_h,
+            json={"inputs": inputs, **history},
         )
+        if refusal is not None:
+            answered[name] = (r.status_code, _body(r))
+            expected[name] = (
+                400,
+                {"status": "error", "message": refusal, "category": "VALIDATION_ERROR"},
+            )
+            continue
+        if r.status_code == 207:
+            _batch_body(r)
+        body = r.json()
+        contexts = [error["context"] for error in body.get("errors", [])]
+        answered[name] = (r.status_code, body.get("numErrors"), contexts)
+        ids = [str(item["id"]) if isinstance(item, dict) else item for item in inputs]
+        expected[name] = (207, 1, [{"ids": list(dict.fromkeys(ids))}])
+    assert answered == expected
 
 
 def test_hubspot_batch_read(client, admin_h):

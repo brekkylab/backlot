@@ -460,12 +460,10 @@ class Undecodable(str):
     """A form value whose bytes are not UTF-8. Real reads it as an argument that is there and names
     nothing: `channel=%FF` is `channel_not_found`, `limit=%FF` the number refusal and `token=%FF`
     `invalid_auth`, beside a valid bearer header too. So it is a U+FFFD to the methods, and
-    `api_test` echoes it as `null`, as real does. A search's `query` is the exception: real answers
-    `internal_error` for one on each search method, after the credential and the number and
-    `sort_dir` refusals.
-
-    `text` is the value with U+FFFD in place of the bytes that are not UTF-8 alone, for
-    `conversations.replies`, which reads the rest of a `ts`."""
+    `api_test` echoes it as `null`, as real does. Two arguments are the exceptions: real answers
+    `internal_error` for a search's `query`, on each search method, after the credential and the
+    number and `sort_dir` refusals, and `conversations_replies` reads its `ts` from `text`, the
+    value with U+FFFD in place of what is not UTF-8 and the rest kept."""
 
     text: str
 
@@ -1800,7 +1798,7 @@ async def conversations_replies(request: Request):
     # space, tab, LF, CR, NUL, NBSP, U+3000, `x` or `.9` after it, or a space, tab, NBSP, `x`, `+`
     # or `0` before it, served the thread, a reply's with a space or `x` after it served that
     # reply, and the root's with a seventh fraction digit, or its seconds alone, was
-    # `thread_not_found`. A form body's `ts=<root ts>%FF` served it too (2026-12-02).
+    # `thread_not_found`. In a form body, the root's ts with `%FF` after it served the thread too.
     sent = _param(request, "ts")
     ts = _slack_ts(sent.text if isinstance(sent, Undecodable) else sent)
     name = _channel_name(conn, _param(request, "channel") or "")

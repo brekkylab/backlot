@@ -4866,7 +4866,7 @@ _LESS = ["[ERROR] must be less than 1000 [json-pointer:/limit]"]
 # value of None not being sent; the messages it serves by place in the thread, the parent 0, or
 # the error and its lines; and the place its next cursor names. An int `ts`, bound or cursor is the
 # place of a message, a (before, place, after) `ts` is that message's ts between the two, `after`
-# in bytes for a byte no string holds, and a bytes cursor is sent in base64.
+# in bytes when it is not UTF-8, and a bytes cursor is sent in base64.
 _REPLIES_ROWS = [
     ({}, [0, 1, 2, 3, 4, 5], None),
     ({"limit": 1}, [0, 5], 4),

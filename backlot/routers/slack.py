@@ -462,10 +462,17 @@ class Undecodable(str):
     `invalid_auth`, beside a valid bearer header too. So it is a U+FFFD to the methods, and
     `api_test` echoes it as `null`, as real does. A search's `query` is the exception: real answers
     `internal_error` for one on each search method, after the credential and the number and
-    `sort_dir` refusals."""
+    `sort_dir` refusals.
 
-    def __new__(cls):
-        return super().__new__(cls, "\ufffd")
+    `text` is the value with U+FFFD in place of the bytes that are not UTF-8 alone, for
+    `conversations.replies`, which reads the rest of a `ts`."""
+
+    text: str
+
+    def __new__(cls, raw: bytes):
+        value = super().__new__(cls, "\ufffd")
+        value.text = raw.decode("utf-8", "replace")
+        return value
 
 
 def post_content_type(request: Request) -> str:
@@ -978,7 +985,7 @@ def _register(pairs: list[tuple[bytes, bytes | None]]) -> tuple[dict | None, str
         try:
             args[name] = raw_value.decode("utf-8")
         except UnicodeDecodeError:
-            args[name] = Undecodable()
+            args[name] = Undecodable(raw_value)
     if not registered:
         return None, None
     if any(not _ARG_NAME.fullmatch(name) for name in args):
@@ -1793,8 +1800,9 @@ async def conversations_replies(request: Request):
     # space, tab, LF, CR, NUL, NBSP, U+3000, `x` or `.9` after it, or a space, tab, NBSP, `x`, `+`
     # or `0` before it, served the thread, a reply's with a space or `x` after it served that
     # reply, and the root's with a seventh fraction digit, or its seconds alone, was
-    # `thread_not_found`.
-    ts = _slack_ts(_param(request, "ts"))
+    # `thread_not_found`. A form body's `ts=<root ts>%FF` served it too (2026-12-02).
+    sent = _param(request, "ts")
+    ts = _slack_ts(sent.text if isinstance(sent, Undecodable) else sent)
     name = _channel_name(conn, _param(request, "channel") or "")
     ids = auth.visible_ids(request, caller)
     # The channel is answered before the thread, and answered the same way its siblings answer it.

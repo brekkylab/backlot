@@ -2251,7 +2251,7 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
         # pages of one issue hold one each and the last carries no `nextPageToken`.
         pages, token = [], None
         for _ in range(3):
-            params = {"jql": "project in (pay, ops)", "maxResults": 1}
+            params = {"jql": "project in (pay, ops)", "maxResults": 1, "fields": "summary"}
             if token:
                 params["nextPageToken"] = token
             page = client.get(

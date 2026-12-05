@@ -594,8 +594,8 @@ carry none and count against neither. Nothing is refused past either count.
 
 | Endpoint | Notes |
 |---|---|
-| `search/jql` | `GET` or `POST`. JQL `project` `=`\|`!=`\|`in`\|`not in`, `text`\|`summary`\|`description` `~`, `created`\|`updated` `=`\|`<`\|`<=`\|`>`\|`>=` |
-| `issue/{key}` | |
+| `search/jql` | `GET` or `POST`. Without `fields`, each issue is its `id` alone. JQL `project` `=`\|`!=`\|`in`\|`not in`, `text`\|`summary`\|`description` `~`, `created`\|`updated` `=`\|`<`\|`<=`\|`>`\|`>=` |
+| `issue/{key}` | `fields` |
 | `issue/{key}/comment` | `startAt`, `maxResults` (max 100), `orderBy` `created`/`+created`/`-created` |
 | `field` | |
 | `issueLinkType[/{id}]` | Lists none, and finds none by id, for a caller with no credential that resolves |

@@ -2819,10 +2819,11 @@ _JQL_UNIT_SECONDS = {"w": 604800, "d": 86400, "h": 3600, "m": 60}
 def _jql_moment(value: str, now: float, *, quoted: bool = False) -> float:
     """The epoch second a date value names at ``now``: a date, its midnight when it has no time, in
     UTC as the users served here are, an offset from ``now`` of one or more terms, the sign before
-    the first covering them all, or an integer with no unit — milliseconds since the epoch when
-    unquoted, minutes from ``now`` when quoted. A day past the end of its month, up to 31, names
-    the month's last day, `24:00` the next midnight, and seconds are dropped. NaN, which no
-    comparison matches, for any other value.
+    the first covering them all, or an integer with no unit: unquoted, milliseconds since the epoch,
+    and NaN past Java's `long`; quoted, minutes from ``now``, and minus infinity, before every
+    moment, past 2**62 milliseconds either way. A day past the end of its month, up to 31, names the
+    month's last day, `24:00` the next midnight, and seconds are dropped. NaN, which no comparison
+    matches, for any other value.
 
     Measured on Jira Cloud on 2026-12-03, on a project of twelve issues and a user at UTC+9, under
     `>=`: `-1D`, `-24H` and `-60M` kept what `"-1d"`, `-24h` and `-60m` kept, `"-2w 4d"` two issues
@@ -2835,7 +2836,12 @@ def _jql_moment(value: str, now: float, *, quoted: bool = False) -> float:
     `01790812800000`, `1794794542095` (exact millisecond match), `1790812800`, `0` and `-2880`
     compared as milliseconds since the epoch (`1790812800000.5` matched neither `>=` nor `<`),
     while quoted `"-1440"`, `"-2880"`, `"-43200"`, `"1"` and `"1790812800000"` compared as minutes
-    from ``now``."""
+    from ``now``. On 2026-12-05, unquoted, `9223372036854775807` kept none under `>=` and every
+    issue under `<`, where `9223372036854775808` and 400 nines, with or without a minus, kept none
+    under either; quoted, `"76861433640456"` kept none under `>=`, where `"76861433640457"`, the
+    first count of minutes past 2**62 milliseconds, kept every issue, and `"9223372036854775807"`,
+    `"-153722850000000"` and 400 nines, with or without a minus, kept every issue under `>=` and
+    none under `<`."""
     if relative := _JQL_RELATIVE_DATE.fullmatch(value):
         terms = relative[2].lower().split(" ")
         offset = sum(int(term[:-1]) * _JQL_UNIT_SECONDS[term[-1]] for term in terms)
@@ -2850,10 +2856,12 @@ def _jql_moment(value: str, now: float, *, quoted: bool = False) -> float:
         except ValueError:
             return math.nan
         return midnight + hour * 3600 + minute * 60
-    if quoted and re.fullmatch("[+-]?[0-9]+", value):
-        return now + int(value) * 60
-    if not quoted and re.fullmatch("-?[0-9]+", value):
-        return int(value) / 1000
+    if re.fullmatch("[+-]?[0-9]+" if quoted else "-?[0-9]+", value):
+        # Past 19 digits the value is out of both ranges below, so ``int`` never reads a long one.
+        number = int(value) if len(value.lstrip("+-0")) <= 19 else math.inf
+        if quoted:
+            return now + number * 60 if abs(number) * 60_000 <= 2**62 else -math.inf
+        return number / 1000 if -(2**63) <= number < 2**63 else math.nan
     return math.nan
 
 

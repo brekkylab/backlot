@@ -3262,6 +3262,32 @@ _REFUSAL_ORDER = [
     ),
     ([("q", "fullText contains 'the'"), ("orderBy", "name"), ("fields", "")], 403, "orderBy"),
     ([("fields", ""), ("q", "fullText contains 'the'"), ("orderBy", "name")], 403, "orderBy"),
+    ([("pageSize", "1001"), ("spaces", "bogus")], 400, "page_size"),
+    ([("fields", "files(id),"), ("corpora", "bogus")], 400, "fields"),
+    ([("orderBy", "bogus"), ("corpora", "bogus")], 400, "orderBy"),
+    ([("orderBy", "name,name"), ("spaces", "bogus")], 403, "orderBy"),
+    ([("spaces", "bogus"), ("corpora", "bogus")], 400, None),
+    ([("corpora", "bogus"), ("spaces", "bogus")], 400, None),
+    ([("spaces", "appDataFolder"), ("corpora", "bogus")], 400, None),
+    ([("includePermissionsForView", "bogus"), ("spaces", "bogus")], 400, "space"),
+    ([("includePermissionsForView", "bogus"), ("corpora", "bogus")], 400, None),
+    (
+        [("includePermissionsForView", "bogus"), ("spaces", "appDataFolder")],
+        400,
+        "include_permissions_for_view",
+    ),
+    ([("includeItemsFromAllDrives", "true"), ("spaces", "bogus")], 400, "space"),
+    ([("includeItemsFromAllDrives", "true"), ("spaces", "appDataFolder")], 403, None),
+    ([("q", "nosuchfield = 1"), ("spaces", "bogus")], 400, "space"),
+    ([("q", "nosuchfield = 1"), ("spaces", "appDataFolder")], 400, "q"),
+    (
+        [("q", "fullText contains 'the'"), ("orderBy", "name"), ("spaces", "appDataFolder")],
+        403,
+        "orderBy",
+    ),
+    ([("q", "'nope' in parents"), ("spaces", "appDataFolder")], 403, "spaces"),
+    ([("pageToken", "BOGUS"), ("spaces", "appDataFolder")], 403, "spaces"),
+    ([("fields", "bogus"), ("spaces", "appDataFolder")], 403, "spaces"),
 ]
 
 
@@ -3274,6 +3300,91 @@ def test_drive_files_list_refuses_in_reals_order(client, admin_h):
         e = _gerr(client.get("/drive/v3/files", headers=admin_h, params=query))
         answered[urlencode(query)] = (e["code"], e["errors"][0].get("location"))
     assert answered == {urlencode(query): tuple(answer) for query, *answer in _REFUSAL_ORDER}
+
+
+_SPACES_REFUSED = "The granted scopes do not give access to all of the requested spaces."
+
+# (query, number of files listed), as `_drive_listed_spaces` records real's answers.
+_SPACES_LISTED = [
+    ([("spaces", "drive")], 1),
+    ([("spaces", "")], 1),
+    ([("spaces", "Drive")], 1),
+    ([("spaces", "DRIVE")], 1),
+    ([("spaces", " drive")], 1),
+    ([("spaces", "drive\u3000")], 1),
+    ([("spaces", "drive,")], 1),
+    ([("spaces", "drive,drive")], 1),
+    ([("spaces", "drive"), ("spaces", "bogus")], 1),
+    ([("spaces", ",")], 0),
+    ([("spaces", " ")], 0),
+    ([("spaces", ",,")], 0),
+]
+
+# `corpora` and `corpus` values files.list answered with a listing. Which files a corpus lists is
+# not compared.
+_CORPORA_TAKEN = [
+    [("corpora", "user")],
+    [("corpora", "domain")],
+    [("corpora", "")],
+    [("corpora", "\tuser")],
+    [("corpora", "user\xa0")],
+    [("corpora", "user"), ("corpora", "bogus")],
+    [("corpus", "user")],
+]
+
+# (query, code, reason, location, message), as `_drive_listed_spaces` records real's answers.
+_SPACES_AND_CORPORA = [
+    ([("spaces", "bogus")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "dRiVe")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "appdatafolder")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "drive\x1f")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "drive,bogus")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "appDataFolder,bogus")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "bogus"), ("spaces", "drive")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "appDataFolder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "photos")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "drive,appDataFolder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "drive, appDataFolder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "AppDataFolder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "APP_DATA_FOLDER")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "app_data_folder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "PHOTOS")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    (
+        [("spaces", "appDataFolder"), ("spaces", "drive")],
+        403,
+        "insufficientScopes",
+        "spaces",
+        _SPACES_REFUSED,
+    ),
+    ([("corpora", "bogus")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", "User")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", "user,domain")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", " ")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", "user\x00")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", "bogus"), ("corpora", "user")], 400, "invalid", None, "Invalid Value"),
+]
+
+
+def test_drive_files_list_reads_spaces_and_corpora(client, admin_h):
+    """A listing is compared by its number of files, so a `spaces` that names no space shows as
+    none where any other lists one."""
+    listed = {}
+    for query, _ in _SPACES_LISTED:
+        r = client.get("/drive/v3/files", headers=admin_h, params=[*query, ("pageSize", "1")])
+        assert r.status_code == 200, (query, r.text)
+        listed[urlencode(query)] = len(r.json()["files"])
+    assert listed == {urlencode(query): n for query, n in _SPACES_LISTED}
+    for query in _CORPORA_TAKEN:
+        r = client.get("/drive/v3/files", headers=admin_h, params=[*query, ("pageSize", "1")])
+        assert r.status_code == 200, (query, r.text)
+    refused = {}
+    for query, *_ in _SPACES_AND_CORPORA:
+        e = _gerr(
+            client.get("/drive/v3/files", headers=admin_h, params=[*query, ("pageSize", "1")])
+        )
+        err0 = e["errors"][0]
+        refused[urlencode(query)] = (e["code"], err0["reason"], err0.get("location"), e["message"])
+    assert refused == {urlencode(query): tuple(answer) for query, *answer in _SPACES_AND_CORPORA}
 
 
 _DRIVE_BOOL_ROUTES = [

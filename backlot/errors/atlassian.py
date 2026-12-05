@@ -349,7 +349,9 @@ def _spring_number_failure(text: str) -> str:
     return f'For input string: "{text[:index]}{digits}" under radix 16'
 
 
-def integer_conversion_failure(path: str, name: str, values: list[str]) -> AtlassianError:
+def integer_conversion_failure(
+    path: str, name: str, values: list[str], *, confluence_type: str = "int"
+) -> AtlassianError:
     """The 400 either product answers for a query parameter it cannot read as an ``int``, which
     Jira also answers for one it cannot read as a boolean, for a path variable it cannot read as a
     `long` (``backlot.routers.atlassian._role_id``) and for a `project/search` `status` or `action`
@@ -373,6 +375,10 @@ def integer_conversion_failure(path: str, name: str, values: list[str]) -> Atlas
     whitespace-only value names `""`. The cleaning is per value and the join comes after, which is
     the only order that matches all three of `?limit=%20abc%20&limit=2` naming `"abc,2"`,
     `?limit=abc&limit=%202%20` naming `"abc,2"` and `?limit=%20&limit=2` naming `",2"`.
+
+    ``confluence_type`` is the type Confluence's message says it could not reach: `int` for most
+    parameters, and `java.lang.Integer` for `content/{id}`'s `version`, measured on Confluence
+    Cloud with `version=abc` on 2026-11-28.
     """
     if is_confluence(path):
         shown = ",".join(strip_java_whitespace(v) for v in values)
@@ -384,7 +390,7 @@ def integer_conversion_failure(path: str, name: str, values: list[str]) -> Atlas
                 "message": (
                     "org.springframework.web.method.annotation."
                     "MethodArgumentTypeMismatchException: Failed to convert value of type "
-                    f"'{java_type}' to required type 'int'; nested exception is "
+                    f"'{java_type}' to required type '{confluence_type}'; nested exception is "
                     f"java.lang.NumberFormatException: {_spring_number_failure(shown)}"
                 ),
             },
@@ -768,7 +774,9 @@ _CONTENT_NOT_FOUND = {
 }
 
 
-def content_not_found(route: str, content_id: int, *, attachment: bool = False) -> AtlassianError:
+def content_not_found(
+    route: str, content_id: int, *, attachment: bool = False, status: str | None = None
+) -> AtlassianError:
     """Confluence's 404 for a content id naming no page, in the three members and the two `data`
     shapes :data:`_CONTENT_NOT_FOUND` records.
 
@@ -783,6 +791,11 @@ def content_not_found(route: str, content_id: int, *, attachment: bool = False) 
     `content/att229469` and `content/att229469/label` (229469 a page that serves) and
     `att999999999` on both are `NotFoundException: null` beside `authorized` false and `valid`
     true. The other four routes read the number alone and answer as for the bare id.
+
+    ``status`` is the `status` `content/{id}` refused a readable page under, which the sentence
+    then names: `No content found with id : 65851 and status [trashed]`, measured on Confluence
+    Cloud on 2026-11-28. That reading recorded the `message`; the `data` beside it is taken to be
+    the one an id naming nothing gets.
     """
     sentence_of, readable = _CONTENT_NOT_FOUND[route]
     if attachment:
@@ -793,6 +806,8 @@ def content_not_found(route: str, content_id: int, *, attachment: bool = False) 
         data = {"authorized": True, "valid": True, "errors": [], "successful": True}
     else:
         sentence = sentence_of(content_id)
+        if status is not None:
+            sentence = f"{sentence} and status [{status}]"
         data = {
             "authorized": False,
             "valid": False,

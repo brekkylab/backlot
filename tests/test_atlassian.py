@@ -5631,6 +5631,76 @@ def test_confluence_reads_the_content_id_after_the_credential(client, path):
     assert "caller cannot access Confluence" in r.json()["message"]
 
 
+def test_confluence_content_get_reads_status_and_version_as_real_does(tmp_path):
+    """`content/{id}` answers each `status` and `version` with real's status and body: on a page at
+    version 1, the values measured on one, and on a page at version 3, the versions around its
+    own."""
+    page = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "probe",
+        "content": "body",
+        "visibility": "public",
+    }
+    third = {**page, "doc_id": "t", "title": "probe at 3", "version_number": 3}
+    settings = tiny_corpus(tmp_path, [page, third])
+    pid, tid = served_id("confluence", "p"), served_id("confluence", "t")
+
+    def missing(cid, ending=""):
+        sentence = f"No content found with id : {cid}{ending}"
+        return 404, {
+            "statusCode": 404,
+            "data": {
+                "authorized": False,
+                "valid": False,
+                "errors": [{"message": {"translation": sentence, "args": []}}],
+                "successful": False,
+            },
+            "message": f"com.atlassian.confluence.api.service.exceptions.api.NotFoundException: {sentence}",
+        }
+
+    def unconverted(value):
+        return _bare(
+            400,
+            "org.springframework.web.method.annotation.MethodArgumentTypeMismatchException: "
+            "Failed to convert value of type 'java.lang.String' to required type "
+            "'java.lang.Integer'; nested exception is java.lang.NumberFormatException: "
+            f'For input string: "{value}"',
+        )
+
+    rows = [
+        (pid, "", 200),
+        (pid, "status=current", 200),
+        (pid, "status=any", 200),
+        (pid, "status=draft", 200),
+        (pid, "status=", 200),
+        (pid, "status=trashed", missing(pid, " and status [trashed]")),
+        (pid, "status=bogus", missing(pid, " and status [bogus]")),
+        (pid, "version=", 200),
+        (pid, "version=0", 200),
+        (pid, "version=1", 200),
+        (pid, "version=-1", 200),
+        (pid, "version=2", missing(pid)),
+        (pid, "version=3", missing(pid)),
+        (pid, "version=999", missing(pid)),
+        (pid, "version=abc", unconverted("abc")),
+        (tid, "version=2", 200),
+        (tid, "version=3", 200),
+        (tid, "version=4", missing(tid)),
+    ]
+    with client_for(settings, reload=True) as c:
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        answers = []
+        for cid, query, _ in rows:
+            r = c.get(f"/atlassian/wiki/rest/api/content/{cid}?{query}", headers=headers)
+            answers.append((cid, query, 200 if r.status_code == 200 else (r.status_code, r.json())))
+        paths = c.app.openapi()["paths"]
+    assert answers == rows
+    declared = paths["/atlassian/wiki/rest/api/content/{content_id}"]["get"]["parameters"]
+    assert {p["name"] for p in declared if p["in"] == "query"} == {"expand", "status", "version"}
+
+
 # --- Jira: a page of comments is a page -------------------------------------------------------
 #
 # Measured against Jira Cloud on an issue with no comments, which settles every one of these:

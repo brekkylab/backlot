@@ -195,6 +195,7 @@ _P_EXPAND = {"parameters": [qp("expand")]}
 # `GET issue` honours `fields` too, but `_P_EXPAND` is shared with a Confluence route that does
 # not, so the issue routes declare the pair themselves.
 _P_ISSUE = {"parameters": [qp("expand"), qp("fields")]}
+_P_CONTENT_GET = {"parameters": [qp("expand"), qp("status"), qp("version", "integer")]}
 # `expand` is NOT declared here. The endpoint takes one on real Jira, and `expand=renderedBody`
 # returns each comment's body as HTML, which Backlot does not produce — and `qp` exists only for
 # parameters Backlot honours, because advertising one it ignores makes a client ask for data that
@@ -4250,16 +4251,29 @@ async def confluence_content_list(request: Request):
 
 
 @router.get(
-    "/wiki/rest/api/content/{content_id}", response_model=ConfluencePage, openapi_extra=_P_EXPAND
+    "/wiki/rest/api/content/{content_id}",
+    response_model=ConfluencePage,
+    openapi_extra=_P_CONTENT_GET,
 )
 async def confluence_content_get(content_id: str, request: Request):
     conn = auth.conn(request)
     caller = _confluence_caller(request)
     content_id, attachment = _content_id(content_id)
+    version = _int_param(request, "version", None, confluence_type="java.lang.Integer")
     ids = auth.visible_ids(request, caller)
     row = store.confluence_by_id(conn, content_id, visible_ids=ids)
     if row is None or attachment:
         raise errors_atlassian.content_not_found("content", content_id, attachment=attachment)
+    # Measured on Confluence Cloud on 2026-11-28, on a page at version 1: `status=current` and
+    # `any` answered the page, `trashed` and `bogus` the 404 naming the status, `version=0`, `1`
+    # and `-1` the page, and `2` to `5` and `999` the 404. `draft` was a 404 on one page and a 200
+    # on a live doc, and is served. Every other non-empty `status` is taken to be refused as
+    # `bogus` is, and a `version` below the current one of a later page to be served.
+    status = _str_param(request, "status")
+    if status and status not in ("current", "any", "draft"):
+        raise errors_atlassian.content_not_found("content", content_id, status=status)
+    if version is not None and version > _confluence_version(row):
+        raise errors_atlassian.content_not_found("content", content_id)
     # With no `expand` sent, or an empty one, real expands `space`, `history` and `version` and
     # leaves the body unexpanded, measured on Confluence Cloud on 2026-10-23; a sent one expands
     # exactly what it names (:func:`_confluence_page`).
@@ -4747,6 +4761,13 @@ def _confluence_content_aris(content_id, kind: str) -> dict:
     return {"ari": f"{prefix}{kind}/{content_id}", "base64EncodedAri": encoded}
 
 
+def _confluence_version(row) -> int:
+    """A page's current version number: BYO override, else 2 if the page was updated after
+    creation, else 1."""
+    created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
+    return row["version_number"] or (2 if row["updated_ts"] and row["updated_ts"] != created else 1)
+
+
 def _confluence_page(conn, request: Request, row, expand: str, search: bool = False) -> dict:
     created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
     updated = row["updated_ts"] if row["updated_ts"] is not None else created
@@ -4754,8 +4775,7 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     key = synth.confluence_space_key(row["space"])
     author = row["author_email"]
     ctype = row["subtype"] or "page"  # page | blogpost
-    # version number: BYO override, else 2 if the page was updated after creation, else 1
-    vnum = row["version_number"] or (2 if row["updated_ts"] and row["updated_ts"] != created else 1)
+    vnum = _confluence_version(row)
     webui = f"/spaces/{key}/{ctype}s/{cid}"
     # The properties `expand` names, read up to the first dot: the part before it is the
     # property, and what follows names something inside that property — so `body.storage`
@@ -5208,8 +5228,13 @@ JAVA_LONG = (-(2**63), 2**63 - 1)
 
 
 def _int_param(
-    request: Request, name: str, default: int, *, width: tuple[int, int] = JAVA_INT
-) -> int:
+    request: Request,
+    name: str,
+    default: int | None,
+    *,
+    width: tuple[int, int] = JAVA_INT,
+    confluence_type: str = "int",
+) -> int | None:
     """One query parameter as an int, refused the way real refuses it.
 
     The FIRST value when the parameter repeats, not the last: `?startAt=3&startAt=5` is 3 on both
@@ -5235,7 +5260,9 @@ def _int_param(
         return default  # Jira alone reads a whitespace-only value as absent
     n = _java_long(raw, width)
     if n is None:
-        raise errors_atlassian.integer_conversion_failure(_echoed_path(request), name, values)
+        raise errors_atlassian.integer_conversion_failure(
+            _echoed_path(request), name, values, confluence_type=confluence_type
+        )
     return n
 
 

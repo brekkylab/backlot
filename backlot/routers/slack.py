@@ -1370,11 +1370,13 @@ def _handle(email: str) -> str:
 def _slackbot_obj(*, listed: bool = False) -> dict:
     """Slack's built-in member, not a principal or an app bot.
 
-    Measured on slack.com/api on 2026-11-28 (`users.info?user=USLACKBOT`, `users.list`):
-    20 user keys and 23 profile keys, no email or `has_2fa`, `is_bot: false`; the list puts it
-    first and adds only `profile.fields: {}`. Lowercase `uslackbot` is `user_not_found`.
-    The timezone is the measured snapshot, like the ordinary roster's fixed offset; the avatar
-    revision is synthesized, while the public Slackbot images use Slack's static asset paths.
+    Measured on slack.com/api on 2026-11-28 and 2026-12-04 (`users.info?user=USLACKBOT`,
+    `users.list`): 20 user keys and 23 profile keys, no email, `is_bot: false`; the list puts it
+    first and adds only `profile.fields: {}`. On 2026-11-28 lowercase `uslackbot` was
+    `user_not_found`. On 2026-12-04 the images were at `a.slack-edge.com/80588`, and the token was a
+    user's that is not an admin: `has_2fa` was on that user's member alone, not on Slackbot. The
+    timezone fields are the values read on both dates, Pacific Standard Time; the avatar revision is
+    synthesized.
     """
     profile = {
         "always_active": True,
@@ -1956,9 +1958,10 @@ async def users_list(request: Request):
             "cache_ts": int(time.time()),
             "response_metadata": {"next_cursor": cursor},
         }
-    # Slackbot precedes the registered user principals — the employee directory plus internal mail/doc
-    # authors. Slack transcript speakers are NOT added, and that is a limitation of the upstream
-    # dataset rather than a modelling choice, so it is stated plainly here and in the README.
+    # Slackbot precedes the registered user principals — the employee directory plus internal
+    # mail/doc authors. Slack transcript speakers are NOT added, and that is a limitation of the
+    # upstream dataset rather than a modelling choice, so it is stated plainly here and in the
+    # README.
     #
     # The speakers are NOT "mostly external": measured on a real corpus, of 74,138 distinct
     # speakers only 3,971 (5.4%) are principals and ALL 70,167 of the rest are on the org's own

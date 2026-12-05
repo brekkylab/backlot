@@ -197,8 +197,8 @@ def test_slack_users_info_resolves_author(client, admin_h, ro_conn):
         0
     ]
     uid = synth.slack_user_id(email)
-    # Slackbot's field set and values are the measurement `_slackbot_obj` records; the
-    # deployment prefix of its images and its avatar revision are not corpus metadata.
+    # Slackbot's members and values are the measurement `_slackbot_obj` records, its avatar
+    # revision aside, which is Backlot's own.
     profile = {
         **dict.fromkeys(
             ("display_name", "display_name_normalized", "real_name", "real_name_normalized"),
@@ -217,12 +217,18 @@ def test_slack_users_info_resolves_author(client, admin_h, ro_conn):
             "",
         ),
         "always_active": True,
-        "avatar_hash": "<revision>",
+        "avatar_hash": "sv034cca8ea2",
         "first_name": "slackbot",
         "status_emoji_display_info": [],
         "status_expiration": 0,
         "team": slack.TEAM_ID,
-        **{f"image_{size}": f"<image_{size}>" for size in (24, 32, 48, 72, 192, 512)},
+        **{
+            f"image_{size}": f"https://a.slack-edge.com/80588/img/slackbot_{size}.png"
+            for size in (24, 32, 48, 72, 512)
+        },
+        "image_192": (
+            "https://a.slack-edge.com/80588/marketing/img/avatars/slackbot/avatar-slackbot.png"
+        ),
     }
     slackbot = {
         **dict.fromkeys(
@@ -261,23 +267,7 @@ def test_slack_users_info_resolves_author(client, admin_h, ro_conn):
     for user, _ in rows:
         j = client.post("/slack/api/users.info", headers=admin_h, data={"user": user}).json()
         if user == uid and j.get("ok"):
-            got[user] = (j["user"]["id"], j["user"]["profile"]["email"])
-            continue
-        if user == "USLACKBOT" and j.get("ok"):
-            p = j["user"]["profile"]
-            if re.fullmatch(r"sv.{10}", p.get("avatar_hash", "")):
-                p["avatar_hash"] = "<revision>"
-            for size in (24, 32, 48, 72, 192, 512):
-                path = (
-                    "marketing/img/avatars/slackbot/avatar-slackbot.png"
-                    if size == 192
-                    else f"img/slackbot_{size}.png"
-                )
-                if re.fullmatch(
-                    r"https://a\.slack-edge\.com/[^/]+/" + re.escape(path),
-                    p.get(f"image_{size}", ""),
-                ):
-                    p[f"image_{size}"] = f"<image_{size}>"
+            j = (j["user"]["id"], j["user"]["profile"]["email"])
         got[user] = j
     assert got == dict(rows)
 

@@ -947,6 +947,17 @@ def _block_child(conn, page_row, block: dict) -> dict:
     created = page_row["created_ts"]
     updated = page_row["updated_ts"] or created
     kind = block["type"]
+    # The typed object of a heading is `rich_text`, `is_toggleable` and `color`, of a paragraph
+    # `rich_text`, `icon` and `color`, in that order, and of a list item `rich_text` and `color`
+    # (api.notion.com, 2026-12-04, Notion-Version 2022-06-28, 2025-09-03 and 2026-03-11, on
+    # `heading_1`, `heading_2`, `heading_3`, `bulleted_list_item`, `numbered_list_item` and a
+    # paragraph with and without text). The corpus states no toggleable heading and no paragraph
+    # icon, so `is_toggleable` is `false` and `icon` is `null`.
+    value = block[kind]
+    if kind in ("heading_1", "heading_2", "heading_3"):
+        value = {"rich_text": value["rich_text"], "is_toggleable": False, "color": value["color"]}
+    elif kind == "paragraph":
+        value = {"rich_text": value["rich_text"], "icon": None, "color": value["color"]}
     return {
         "object": "block",
         "id": block["id"],
@@ -958,7 +969,7 @@ def _block_child(conn, page_row, block: dict) -> dict:
         "has_children": block["has_children"],
         "in_trash": block["in_trash"],
         "type": kind,
-        kind: block[kind],
+        kind: value,
         "archived": block["archived"],
     }
 

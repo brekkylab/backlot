@@ -341,7 +341,7 @@ class _Caller:
 
 def _calls(call: _Caller) -> list[tuple[str, dict[str, Any]]]:
     """Every method Backlot serves, with its arguments, aimed at what the corpus holds: a method
-    once per channel, thread or person.
+    once per channel, thread or registered principal; built-in Slackbot is not a corpus user.
 
     Every one rather than one of each, because Backlot drops fields per object as Slack does: a
     channel with no thread answers no `reply_count`, and a person without a file no file fields.
@@ -355,7 +355,15 @@ def _calls(call: _Caller) -> list[tuple[str, dict[str, Any]]]:
     names something that is there when the list runs. The writes land in this throwaway server's
     overlay, so the corpus is unchanged and the reads above have already been taken."""
     channels = call("conversations.list", limit=200).get("channels") or []
-    people = call("users.list", limit=200).get("members") or []
+    # The field comparison measures corpus users. Slackbot has its own profile and must not
+    # make a field absent from every corpus user look implemented for those users.
+    first_page = call("users.list", limit=1)
+    roster_cursor = (first_page.get("response_metadata") or {}).get("next_cursor", "")
+    people = [
+        person
+        for person in call("users.list", limit=200, cursor=roster_cursor).get("members") or []
+        if person["id"] != "USLACKBOT"
+    ]
     threads = [
         (channel["id"], message["ts"])
         for channel in channels
@@ -370,6 +378,8 @@ def _calls(call: _Caller) -> list[tuple[str, dict[str, Any]]]:
             "the probe corpus served no channel, person or thread, so nothing can be compared"
         )
     room = channels[0]["id"]
+    # A workspace member need not belong to this room (Slackbot is listed first).
+    recipient = call("conversations.members", channel=room)["members"][0]
     edited = call("chat.postMessage", channel=room, text="a message to edit")["ts"]
     call("reactions.add", channel=room, timestamp=edited, name="eyes")
     doomed = call("chat.postMessage", channel=room, text="a message to delete")["ts"]
@@ -390,10 +400,10 @@ def _calls(call: _Caller) -> list[tuple[str, dict[str, Any]]]:
             for method in ("search.all", "search.files", "search.messages")
         ),
         *(("users.info", {"user": p["id"]}) for p in people),
-        ("users.list", {"limit": 200}),
+        ("users.list", {"limit": 200, "cursor": roster_cursor}),
         ("chat.postMessage", {"channel": room, "text": "posted by the probe"}),
         ("chat.postMessage", {"channel": room, "text": "a reply", "thread_ts": edited}),
-        ("chat.postEphemeral", {"channel": room, "user": people[0]["id"], "text": "seen once"}),
+        ("chat.postEphemeral", {"channel": room, "user": recipient, "text": "seen once"}),
         ("chat.update", {"channel": room, "ts": edited, "text": "edited by the probe"}),
         ("chat.getPermalink", {"channel": room, "message_ts": edited}),
         ("reactions.add", {"channel": room, "timestamp": edited, "name": "tada"}),

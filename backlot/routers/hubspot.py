@@ -2520,6 +2520,14 @@ async def search_objects(object_type: str, request: Request):
     "/crm/v3/objects/{object_type}/batch/read", response_model=HubspotPage, openapi_extra=_B_BATCH
 )
 async def batch_read(object_type: str, request: Request):
+    """A missing id's error names the type as real named it for each standard type it answered on
+    2026-12-05 (api.hubapi.com): its singular in upper case, `LINE_ITEM` and `POSTAL_MAIL` among
+    them, and `MEETING_EVENT` for meetings, the same under each singular, upper-case and
+    objectTypeId spelling asked. The types real answered with a 403 for want of a scope
+    (appointments, courses, listings and payments among them) take their singular by inference, and
+    a custom type its corpus spelling in upper case: the same token was refused the portal's
+    schemas."""
+    started = time.time()
     caller = _caller(request)
     if caller is None:
         return _unauthenticated()
@@ -2533,13 +2541,13 @@ async def batch_read(object_type: str, request: Request):
         return refused
     inputs = body.get("inputs") or []
     raw = await request.body()
-    if len({_batch_read_id(raw, i, item) for i, item in enumerate(inputs)}) > _HUBSPOT_BATCH_MAX:
+    ids = dict.fromkeys(_batch_read_id(raw, i, item) for i, item in enumerate(inputs))
+    if len(ids) > _HUBSPOT_BATCH_MAX:
         return _error(400, _HUBSPOT_BATCH_TOO_MANY)
     conn, visible = auth.conn(request), auth.visible_ids(request, caller)
     keep = _keep(body.get("properties"))
-    results, errors = [], []
-    for i, item in enumerate(inputs):
-        rid = _batch_read_id(raw, i, item)
+    results, missing = [], []
+    for rid in ids:
         # One ACL-scoped query, not a resolve followed by a get_document refetch of the same
         # row -- see get_object's comment for why the collapse is safe.
         row = store.hubspot_by_id(conn, rid, visible)
@@ -2548,26 +2556,37 @@ async def batch_read(object_type: str, request: Request):
             or row["object_type"] not in _aliases(object_type)
             or _hidden_archived(row, request)
         ):
-            errors.append(
-                {
-                    "status": "error",
-                    "category": "OBJECT_NOT_FOUND",
-                    "message": f"Could not get some {object_type}. Some of the ids provided "
-                    f"were not found.",
-                    "context": {"id": [rid]},
-                }
-            )
+            missing.append(rid)
             continue
         results.append(_record(row, keep))
-    # A partial batch is **207** with `numErrors` + `errors`, and `status` stays COMPLETE — its
-    # allowed values are PENDING/PROCESSING/CANCELED/COMPLETE, so inventing "PARTIAL" would make the
-    # official client deserialize into the no-errors model and drop the error detail on the floor.
-    out: dict = {"status": "COMPLETE", "results": results}
-    if not errors:
-        return out
-    out["numErrors"] = len(errors)
-    out["errors"] = errors
-    return JSONResponse(status_code=207, content=out)
+    # The keys in real's order, `startedAt` and `completedAt` in UTC with milliseconds and the first
+    # not after the second, as in every 200 and 207 batch/read answer api.hubapi.com gave on
+    # 2026-12-05.
+    out: dict = {
+        "completedAt": _crm_time(max(started, time.time())),
+        "status": "COMPLETE",
+        "startedAt": _crm_time(started),
+        "results": results,
+    }
+    if missing:
+        canonical = _canonical(object_type)
+        name = (
+            _PLURAL.get(canonical, canonical.removesuffix("s")) if canonical else object_type
+        ).upper()
+        if canonical == "meetings":
+            name = "MEETING_EVENT"
+        # Real's missing-id order varied between runs; retain first input occurrence here.
+        out["errors"] = [
+            {
+                "status": "error",
+                "category": "OBJECT_NOT_FOUND",
+                "message": f"Could not get some {name} objects, they may be deleted or not exist. "
+                "Check that ids are valid.",
+                "context": {"ids": missing},
+            }
+        ]
+        out["numErrors"] = 1
+    return JSONResponse(status_code=207 if missing else 200, content=out)
 
 
 @router.get(

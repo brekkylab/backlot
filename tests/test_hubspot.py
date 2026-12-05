@@ -7,7 +7,9 @@ or call the response builder directly.
 from __future__ import annotations
 
 import json
+import re
 import uuid
+from datetime import datetime
 
 import pytest
 
@@ -33,6 +35,21 @@ def _body(r):
     body = r.json()
     if isinstance(body, dict) and body.get("status") == "error":
         assert body.pop("correlationId") == r.headers["x-hubspot-correlation-id"]
+    return body
+
+
+def _batch_body(r):
+    """A batch/read answer's body less its timestamps, after checking its keys and timestamps are as
+    ``backlot.routers.hubspot.batch_read`` gives them."""
+    body = r.json()
+    keys = ["completedAt", "status", "startedAt", "results"]
+    if r.status_code == 207:
+        keys += ["errors", "numErrors"]
+    assert list(body) == keys
+    started, completed = body.pop("startedAt"), body.pop("completedAt")
+    for stamp in (started, completed):
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", stamp)
+    assert datetime.fromisoformat(started) <= datetime.fromisoformat(completed)
     return body
 
 
@@ -121,13 +138,18 @@ def test_hubspot_archived_parameter_reads_its_first_value_and_only_true_as_true(
                     batch.status_code,
                     [x["id"] for x in batch.json()["results"]]
                     if batch.status_code == 200
-                    else json.loads(batch.text.replace(rid, missing)),
+                    else json.loads(json.dumps(_batch_body(batch)).replace(rid, missing)),
                 )
             )
             wanted.append(
                 (200, rid, 200, [rid])
                 if served
-                else (404, (gone.headers["content-type"], gone.content), 207, gone_batch.json())
+                else (
+                    404,
+                    (gone.headers["content-type"], gone.content),
+                    207,
+                    _batch_body(gone_batch),
+                )
             )
         answered[repr(value)] = (
             r.status_code,
@@ -577,8 +599,10 @@ def test_hubspot_a_standard_type_answers_to_either_spelling(client, admin_h):
             plural = client.post(
                 f"/hubspot/crm/v3/objects/companies/{route}", headers=admin_h, json=body
             )
-            answered[asked].append((spelt.status_code, plural.status_code, spelt.json()))
-            expected[asked].append((200, 200, plural.json()))
+            spelt_body = _batch_body(spelt) if route == "batch/read" else spelt.json()
+            plural_body = _batch_body(plural) if route == "batch/read" else plural.json()
+            answered[asked].append((spelt.status_code, plural.status_code, spelt_body))
+            expected[asked].append((200, 200, plural_body))
     assert answered == expected
 
 
@@ -1600,7 +1624,10 @@ def test_hubspot_serves_a_trailing_slash_as_the_path_without_it(
         slashed = client.request(
             method, url + slashes, headers=admin_h, json=sent, follow_redirects=False
         )
-        assert (slashed.status_code, slashed.content) == (200, bare.content), slashes
+        if path.endswith("/batch/read"):
+            assert (slashed.status_code, _batch_body(slashed)) == (200, _batch_body(bare)), slashes
+        else:
+            assert (slashed.status_code, slashed.content) == (200, bare.content), slashes
 
 
 def test_hubspot_acl_hides_restricted_record(client, tokens_yaml, admin_h):
@@ -2815,23 +2842,71 @@ def test_hubspot_associations_page_past_the_first_page(client, admin_h):
 
 
 def test_hubspot_batch_read_partial_is_207(client, admin_h):
-    """A partial batch is 207 with `numErrors` + `errors`, and `status` stays COMPLETE — its allowed
-    values are PENDING/PROCESSING/CANCELED/COMPLETE, so a made-up "PARTIAL" makes the official
-    client deserialize into the no-errors model and drop the error detail."""
-    listed = client.get(
-        "/hubspot/crm/v3/objects/companies", headers=admin_h, params={"limit": 100}
-    ).json()["results"]
-    r = client.post(
-        "/hubspot/crm/v3/objects/companies/batch/read",
-        headers=admin_h,
-        json={"inputs": [{"id": listed[0]["id"]}, {"id": "111111111111"}]},
-    )
-    assert r.status_code == 207
-    j = r.json()
-    assert j["status"] == "COMPLETE"
-    assert len(j["results"]) == 1
-    assert j["numErrors"] == 1
-    assert j["errors"][0]["context"]["id"] == ["111111111111"]
+    """batch_read's envelope and the type its missing-id error names, measured and inferred as
+    ``backlot.routers.hubspot.batch_read`` says."""
+    company = client.get("/hubspot/crm/v3/objects/companies", headers=admin_h).json()["results"][0]
+    contact = client.get("/hubspot/crm/v3/objects/contacts", headers=admin_h).json()["results"][0]
+    cid, rid = company["id"], contact["id"]
+    rows = [
+        ("companies", "COMPANY", [cid, "111111111111"], [company], ["111111111111"]),
+        ("contacts", "CONTACT", [rid, "1"], [contact], ["1"]),
+        ("contacts", "CONTACT", ["1", "2"], [], ["1", "2"]),
+        ("contacts", "CONTACT", _ONE_TO_100, [], _ONE_TO_100),
+        ("contacts", "CONTACT", ["abc"], [], ["abc"]),
+        ("contacts", "CONTACT", ["2", "1", "2", "1"], [], ["2", "1"]),
+        ("contacts", "CONTACT", [rid, "2", rid, "1", "2"], [contact], ["2", "1"]),
+        ("deals", "DEAL", [rid, "1"], [], [rid, "1"]),
+    ]
+    rows += [
+        (spelling, name, ["1", "2", "1"], [], ["1", "2"])
+        for spelling, name in [
+            ("contact", "CONTACT"),
+            ("0-1", "CONTACT"),
+            ("COMPANY", "COMPANY"),
+            ("0-2", "COMPANY"),
+            ("deal", "DEAL"),
+            ("0-3", "DEAL"),
+            ("notes", "NOTE"),
+            ("line_items", "LINE_ITEM"),
+            ("taxes", "TAX"),
+            ("meetings", "MEETING_EVENT"),
+            ("meeting", "MEETING_EVENT"),
+            ("0-47", "MEETING_EVENT"),
+            ("appointments", "APPOINTMENT"),
+            ("courses", "COURSE"),
+            ("listings", "LISTING"),
+            ("payments", "PAYMENT"),
+            ("postal_mail", "POSTAL_MAIL"),
+        ]
+    ]
+    answered, expected = [], []
+    for object_type, name, ids, results, missing in rows:
+        r = client.post(
+            f"/hubspot/crm/v3/objects/{object_type}/batch/read",
+            headers=admin_h,
+            json={"inputs": [{"id": value} for value in ids]},
+        )
+        answered.append((r.status_code, _batch_body(r)))
+        expected.append(
+            (
+                207,
+                {
+                    "status": "COMPLETE",
+                    "results": results,
+                    "errors": [
+                        {
+                            "status": "error",
+                            "category": "OBJECT_NOT_FOUND",
+                            "message": f"Could not get some {name} objects, they may be deleted or "
+                            "not exist. Check that ids are valid.",
+                            "context": {"ids": missing},
+                        }
+                    ],
+                    "numErrors": 1,
+                },
+            )
+        )
+    assert answered == expected
 
 
 _ONE_TO_100 = [str(i) for i in range(1, 101)]
@@ -2866,6 +2941,12 @@ def test_hubspot_batch_read_refuses_more_than_100_ids(client, admin_h, inputs, s
             "Please reduce the number of items and try again",
             "category": "VALIDATION_ERROR",
         }
+    else:
+        body = r.json()
+        assert body["numErrors"] == len(body["errors"]) == 1
+        ids = [str(item["id"]) if isinstance(item, dict) else item for item in inputs]
+        assert body["errors"][0]["context"] == {"ids": list(dict.fromkeys(ids))}
+        _batch_body(r)
 
 
 def test_hubspot_batch_read(client, admin_h):
@@ -2873,12 +2954,79 @@ def test_hubspot_batch_read(client, admin_h):
         "/hubspot/crm/v3/objects/companies", headers=admin_h, params={"limit": 100}
     ).json()["results"]
     ids = [r["id"] for r in listed]
-    j = client.post(
-        "/hubspot/crm/v3/objects/companies/batch/read",
-        headers=admin_h,
-        json={"inputs": [{"id": i} for i in ids], "properties": ["name"]},
-    ).json()
-    assert {r["id"] for r in j["results"]} == set(ids)
+    projected = [r | {"properties": {"name": r["properties"]["name"]}} for r in listed]
+    rows = [
+        ([{"id": i} for i in ids], projected),
+        ([{"id": ids[0]}] * 101, projected[:1]),
+        ([ids[0], {"id": ids[0]}, ids[0]], projected[:1]),
+        ([], []),
+    ]
+    answered, expected = [], []
+    for inputs, results in rows:
+        r = client.post(
+            "/hubspot/crm/v3/objects/companies/batch/read",
+            headers=admin_h,
+            json={"inputs": inputs, "properties": ["name"]},
+        )
+        answered.append((r.status_code, _batch_body(r)))
+        expected.append((200, {"status": "COMPLETE", "results": results}))
+    assert answered == expected
+
+
+def test_hubspot_batch_read_custom_type_names(tmp_path):
+    """A custom type's missing-id error names its corpus spelling in upper case, as
+    ``backlot.routers.hubspot.batch_read`` infers it."""
+    from tests._helpers import client_for
+
+    rows = [("Widgets", "WIDGETS"), ("2-12345", "2-12345")]
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "hubspot",
+                "doc_id": name,
+                "object_type": name,
+                "title": name,
+                "content": "Custom object.",
+            }
+            for name, _ in rows
+        ],
+    )
+    answered, expected = [], []
+    with client_for(settings) as client:
+        for name, label in rows:
+            rid = served_id("hubspot", name)
+            r = client.post(
+                f"/hubspot/crm/v3/objects/{name}/batch/read",
+                headers={"Authorization": f"Bearer {settings.admin_token}"},
+                json={"inputs": [rid, "1", rid, "1"]},
+            )
+            body = _batch_body(r)
+            answered.append(
+                (
+                    r.status_code,
+                    [item["id"] for item in body["results"]],
+                    body["errors"],
+                    body["numErrors"],
+                )
+            )
+            expected.append(
+                (
+                    207,
+                    [rid],
+                    [
+                        {
+                            "status": "error",
+                            "category": "OBJECT_NOT_FOUND",
+                            "message": f"Could not get some {label} objects, they may be deleted or "
+                            "not exist. Check that ids are valid.",
+                            "context": {"ids": ["1"]},
+                        }
+                    ],
+                    1,
+                )
+            )
+    assert answered == expected
 
 
 def _br(id, raw, want, object_type="companies", authed=True):
@@ -2973,6 +3121,7 @@ _BATCH_BODY_ROWS = [
     _br("after-an-unknown-type", '{"inputs":"x"}', {"status": "error", "message": "Unable to infer object type from: nosuchtype"}, object_type="nosuchtype"),
     _br("after-the-credential", '{"inputs":"x"}', 401, authed=False),
     _br("null-inputs", '{"inputs":null}', 200),
+    _br("absent-inputs", '{}', 200),
     _br("null-properties", _ONE + '"properties":null}', 207),
     _br("number-in-properties", _ONE + '"properties":[5]}', 207),
     _br("boolean-in-properties", _ONE + '"properties":[true]}', 207),
@@ -2997,6 +3146,8 @@ def test_hubspot_batch_read_refuses_a_body_real_cannot_read(client, admin_h):
             answered[row.id], expected[row.id] = (r.status_code, _body(r)), (400, want)
         else:
             answered[row.id], expected[row.id] = r.status_code, want
+            if want in (200, 207):
+                _batch_body(r)
     assert answered == expected
 
 
@@ -3017,28 +3168,39 @@ _MISSING_ID_SPELLINGS = [
 
 
 def test_hubspot_batch_read_names_a_missing_id_as_the_body_spells_it(client, admin_h):
-    """An input naming no record is the 207's one error, its id a number or boolean as the body
-    spells it and a string as it decodes. Backlot names the member `context.id` where real's is
-    `context.ids`."""
-    answered = {}
-    for raw_id, _ in _MISSING_ID_SPELLINGS:
+    """batch_read's grouped context.ids with _batch_read_id's numeric and decoded spellings."""
+    rows = [([raw_id], [echoed]) for raw_id, echoed in _MISSING_ID_SPELLINGS]
+    rows += [
+        (
+            [raw_id for raw_id, _ in _MISSING_ID_SPELLINGS] * 2,
+            list(dict.fromkeys(echoed for _, echoed in _MISSING_ID_SPELLINGS)),
+        ),
+        (
+            ["1", '"1"', r'"\u0031"', '"01"', '" 1"', "1.0", "1e0", "1E0", "true", '"true"'],
+            ["1", "01", " 1", "1.0", "1e0", "1E0", "true"],
+        ),
+    ]
+    answered, expected = [], []
+    for raw_ids, echoed in rows:
         r = client.post(
             "/hubspot/crm/v3/objects/contacts/batch/read",
             headers={**admin_h, "Content-Type": "application/json"},
-            content=('{"inputs":[{"id":' + raw_id + "}]}").encode(),
+            content=(
+                '{"inputs":[' + ",".join('{"id":' + raw_id + "}" for raw_id in raw_ids) + "]}"
+            ).encode(),
         )
         j = r.json()
-        error = (j.get("errors") or [{}])[0]
-        answered[raw_id] = (
-            r.status_code,
-            (j.get("status"), j.get("results"), j.get("numErrors")),
-            error.get("category"),
-            error.get("context"),
+        errors = j.get("errors") or [{}]
+        answered.append(
+            (
+                r.status_code,
+                (j.get("status"), j.get("results"), j.get("numErrors"), len(errors)),
+                errors[0].get("category"),
+                errors[0].get("context"),
+            )
         )
-    assert answered == {
-        raw_id: (207, ("COMPLETE", [], 1), "OBJECT_NOT_FOUND", {"id": [echoed]})
-        for raw_id, echoed in _MISSING_ID_SPELLINGS
-    }
+        expected.append((207, ("COMPLETE", [], 1, 1), "OBJECT_NOT_FOUND", {"ids": echoed}))
+    assert answered == expected
 
 
 _FOUND_ID_SPELLINGS = [
@@ -3048,6 +3210,7 @@ _FOUND_ID_SPELLINGS = [
     ("escaped-string", "properties", "true"),
     ("escaped-string", "propertiesWithHistory", "5"),
     ("escaped-string", "propertiesWithHistory", "true"),
+    ("duplicates", None, None),
 ]
 
 
@@ -3063,6 +3226,8 @@ def test_hubspot_batch_read_finds_a_record_by_an_integer_or_an_escaped_id(client
             rid if spelling == "integer" else '"' + "".join(f"\\u{ord(c):04x}" for c in rid) + '"'
         )
         raw = '{"inputs":[{"id":' + raw_id + "}]"
+        if spelling == "duplicates":
+            raw = '{"inputs":["' + rid + '",{"id":' + rid + '},{"id":' + raw_id + "}]"
         if field is not None:
             raw += ',"' + field + '":[' + literal + "]"
         raw += "}"
@@ -3620,7 +3785,7 @@ def test_hubspot_batch_read_reads_a_bare_id_string_as_that_id(
     as_objects = [{"id": x} if isinstance(x, str) else x for x in bare]
     control = client.post(url, headers=headers, json={"inputs": as_objects})
     assert control.status_code == status
-    assert (r.status_code, r.json()) == (status, control.json())
+    assert (r.status_code, _batch_body(r)) == (status, _batch_body(control))
 
 
 # --- HubSpot ---------------------------------------------------------------------

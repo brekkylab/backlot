@@ -2045,7 +2045,7 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
             "content": "c",
             "author_email": "ann.lee@x.com",
         }
-        for project, title in (("pay", "in pay"), ("ops", "in ops"))
+        for project, title in (("pay", "in pay"), ("ops", "in ops"), ("misc", "in misc"))
     ]
     rows = [
         ("project = pay", ["in pay"]),
@@ -2063,19 +2063,19 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
         ("project in (nosuch)", []),
         ("project in (pay, ops)", ["in ops", "in pay"]),
         ("project in (pay, ops) AND summary ~ ops", ["in ops"]),
-        ("project != pay", ["in ops"]),
-        ("project != nosuch", ["in ops", "in pay"]),
-        ("project != pay AND project != ops", []),
-        ("project not in (pay)", ["in ops"]),
-        ("project NOT IN (nosuch)", ["in ops", "in pay"]),
-        ("project not in (pay, ops)", []),
+        ("project != pay", ["in misc", "in ops"]),
+        ("project != nosuch", ["in misc", "in ops", "in pay"]),
+        ("project != pay AND project != ops", ["in misc"]),
+        ("project not in (pay)", ["in misc", "in ops"]),
+        ("project NOT IN (nosuch)", ["in misc", "in ops", "in pay"]),
+        ("project not in (pay, ops)", ["in misc"]),
         (f"project = {pay_id}", ["in pay"]),
         (f'project = "{pay_id}"', ["in pay"]),
         (f"project in ({ops_id}, nosuch)", ["in ops"]),
-        (f"project != {pay_id}", ["in ops"]),
+        (f"project != {pay_id}", ["in misc", "in ops"]),
         ("project = 99999", []),
         ("project = pay AND (labels = a OR labels = b)", ["in pay"]),
-        ("project is not EMPTY", ["in ops", "in pay"]),
+        ("project is not EMPTY", ["in misc", "in ops", "in pay"]),
         ('summary ~ "project != pay"', []),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
@@ -2090,6 +2090,24 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
             assert r.status_code == 200, r.text
             answers[jql] = sorted(i["fields"]["summary"] for i in r.json()["issues"])
         assert answers == {jql: want for jql, want in rows}
+
+        # Two projects of the three are kept from the whole match set before the page is cut, so
+        # pages of one issue hold one each and the last carries no `nextPageToken`.
+        pages, token = [], None
+        for _ in range(3):
+            params = {"jql": "project in (pay, ops)", "maxResults": 1}
+            if token:
+                params["nextPageToken"] = token
+            page = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params=params,
+            ).json()
+            pages.append([i["fields"]["summary"] for i in page["issues"]])
+            token = page.get("nextPageToken")
+            if token is None:
+                break
+        assert sorted(pages) == [["in ops"], ["in pay"]] and token is None
 
 
 def _service(status, exception, message):

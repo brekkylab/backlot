@@ -2555,12 +2555,14 @@ def _project_from_jql(conn, jql: str, request: Request | None = None) -> set[str
     issues: `project = scrum`, `project = "SCRUM"`, `project = 10000`, `project in (SCRUM)`,
     `project in (SCRUM, ZZNOPE)`, `project not in (ZZNOPE)` and
     `project = SCRUM OR project = ZZNOPE` kept all six, and `project = ZZNOPE`, `project = 99999`,
-    `project in (ZZNOPE)`, `project != SCRUM` and `project not in (SCRUM)` none.
+    `project in (ZZNOPE)`, `project != SCRUM` and `project not in (SCRUM)` none. On 2026-12-05,
+    on a site whose one project was `SCRUM`, id 10000, with 12 issues, `project = "10000"`,
+    `project in ("10000")` and the project's name bare, quoted and in lower case kept all 12, and
+    `!=` with its name none.
 
-    Read beyond those: a value is a project's key, name or id, quoted or not; a project that no
-    value names is kept by `!=` and `not in`; and each clause narrows the answer, as `AND` does.
-    When ``jql`` joins its clauses with `OR` or negates one with `NOT`, only its first `project =`
-    is read. Left unread: `is` and a function call."""
+    Read beyond those: a project that no value names is kept by `!=` and `not in`, and each clause
+    narrows the answer, as `AND` does. When ``jql`` joins its clauses with `OR` or negates one with
+    `NOT`, only its first `project =` is read. Left unread: `is` and a function call."""
 
     def named(values: list[str]) -> set[str]:
         found = set()

@@ -2718,6 +2718,7 @@ def test_hubspot_a_record_serves_its_created_and_updated_to_the_millisecond(tmp_
 
 _COMPANIES = "/hubspot/crm/v3/objects/companies"
 _MEETINGS = "/hubspot/crm/v3/objects/meetings"
+_CONTACTS = "/hubspot/crm/v3/objects/contacts"
 _AVAS_COMPANIES = "/hubspot/crm/v4/objects/contacts/{ava}/associations/companies"
 _UNPARSEABLE_LIMIT = {
     "status": "error",
@@ -2764,12 +2765,12 @@ _LIMIT_QUERY_ROWS = [
     _lq("listing-no-break-space", _COMPANIES, "limit=%C2%A0", _UNPARSEABLE_LIMIT),
     _lq("listing-abc-then-2", _COMPANIES, "limit=abc&limit=2", _UNPARSEABLE_LIMIT),
     _lq("listing-0-then-2", _COMPANIES, "limit=0&limit=2", _limit_refusal(_BELOW_ONE, "0")),
-    _lq("listing-51-with-history", _COMPANIES, "limit=51&propertiesWithHistory=nosuch", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
-    _lq("listing-100-with-history", _COMPANIES, "limit=100&propertiesWithHistory=email", _limit_refusal(_PAST_50_WITH_HISTORY, "100")),
-    _lq("listing-101-with-history", _COMPANIES, "limit=101&propertiesWithHistory=email", _limit_refusal(_PAST_50_WITH_HISTORY, "101")),
-    _lq("listing-0-with-history", _COMPANIES, "limit=0&propertiesWithHistory=email", _limit_refusal(_BELOW_ONE, "0")),
-    _lq("listing-50-with-history", _COMPANIES, "limit=50&propertiesWithHistory=email", ("", False)),
-    _lq("listing-51-with-empty-history", _COMPANIES, "limit=51&propertiesWithHistory=", ("", False)),
+    _lq("listing-51-with-history", _CONTACTS, "limit=51&propertiesWithHistory=nosuch", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
+    _lq("listing-100-with-history", _CONTACTS, "limit=100&propertiesWithHistory=email", _limit_refusal(_PAST_50_WITH_HISTORY, "100")),
+    _lq("listing-101-with-history", _CONTACTS, "limit=101&propertiesWithHistory=email", _limit_refusal(_PAST_50_WITH_HISTORY, "101")),
+    _lq("listing-0-with-history", _CONTACTS, "limit=0&propertiesWithHistory=email", _limit_refusal(_BELOW_ONE, "0")),
+    _lq("listing-50-with-history", _CONTACTS, "limit=50&propertiesWithHistory=email", ("", False)),
+    _lq("listing-51-with-empty-history", _CONTACTS, "limit=51&propertiesWithHistory=", ("", False)),
     _lq("archived-meetings-0", _MEETINGS, "archived=true&limit=0", _limit_refusal(_BELOW_ONE, "0")),
     _lq("archived-meetings-abc", _MEETINGS, "archived=true&limit=abc", _UNPARSEABLE_LIMIT),
     _lq("listing-plus-1", _COMPANIES, "limit=%2B1", ("limit=1", True)),
@@ -2925,45 +2926,6 @@ def test_hubspot_batch_read_partial_is_207(client, admin_h):
 
 
 _ONE_TO_100 = [str(i) for i in range(1, 101)]
-
-
-@pytest.mark.parametrize(
-    "inputs, status",
-    [
-        pytest.param([{"id": str(i)} for i in range(1, 102)], 400, id="101-objects"),
-        pytest.param([*_ONE_TO_100, "101"], 400, id="101-strings"),
-        pytest.param([*_ONE_TO_100, {"id": 101}], 400, id="an-integer-101"),
-        pytest.param([*_ONE_TO_100, " 1"], 400, id="space-1"),
-        pytest.param([*_ONE_TO_100, "01"], 400, id="zero-1"),
-        pytest.param([*_ONE_TO_100, {"id": 5.0}], 400, id="5.0"),
-        pytest.param([*_ONE_TO_100, {"id": True}], 400, id="true"),
-        pytest.param([{"id": s} for s in _ONE_TO_100], 207, id="100-objects"),
-        pytest.param([{"id": "1"}] * 101, 207, id="one-id-101-times"),
-        pytest.param(_ONE_TO_100 * 2, 207, id="100-ids-twice"),
-        pytest.param([*_ONE_TO_100, {"id": 5}], 207, id="an-integer-5-beside-5"),
-    ],
-)
-def test_hubspot_batch_read_refuses_more_than_100_ids(client, admin_h, inputs, status):
-    """Each row is how `_HUBSPOT_BATCH_MAX` counts its inputs."""
-    r = client.post(
-        "/hubspot/crm/v3/objects/contacts/batch/read", headers=admin_h, json={"inputs": inputs}
-    )
-    assert r.status_code == status, r.text
-    if status == 400:
-        assert _body(r) == {
-            "status": "error",
-            "message": "The maximum number of inputs supported in a batch is 100. "
-            "Please reduce the number of items and try again",
-            "category": "VALIDATION_ERROR",
-        }
-    else:
-        body = r.json()
-        assert body["numErrors"] == len(body["errors"]) == 1
-        ids = [str(item["id"]) if isinstance(item, dict) else item for item in inputs]
-        assert body["errors"][0]["context"] == {"ids": list(dict.fromkeys(ids))}
-        _batch_body(r)
-
-
 _PAST_100_IDS = (
     "The maximum number of inputs supported in a batch is 100. "
     "Please reduce the number of items and try again"
@@ -2974,29 +2936,63 @@ _PAST_50_HISTORIES = (
 )
 
 
+def _id_objects(n: int) -> list[dict]:
+    return [{"id": str(i)} for i in range(1, n + 1)]
+
+
 @pytest.mark.parametrize(
-    "history, count, refusal",
+    "inputs, history, want",
     [
-        pytest.param(["nosuch"], 51, _PAST_50_HISTORIES, id="51"),
-        pytest.param(["email"], 101, _PAST_50_HISTORIES, id="101"),
-        pytest.param(["email"], 50, None, id="50"),
-        pytest.param([], 51, None, id="empty-list-51"),
-        pytest.param(None, 51, None, id="null-51"),
-        pytest.param([], 101, _PAST_100_IDS, id="empty-list-101"),
+        pytest.param([{"id": str(i)} for i in range(1, 102)], {}, _PAST_100_IDS, id="101-objects"),
+        pytest.param([*_ONE_TO_100, "101"], {}, _PAST_100_IDS, id="101-strings"),
+        pytest.param([*_ONE_TO_100, {"id": 101}], {}, _PAST_100_IDS, id="an-integer-101"),
+        pytest.param([*_ONE_TO_100, " 1"], {}, _PAST_100_IDS, id="space-1"),
+        pytest.param([*_ONE_TO_100, "01"], {}, _PAST_100_IDS, id="zero-1"),
+        pytest.param([*_ONE_TO_100, {"id": 5.0}], {}, _PAST_100_IDS, id="5.0"),
+        pytest.param([*_ONE_TO_100, {"id": True}], {}, _PAST_100_IDS, id="true"),
+        pytest.param([{"id": s} for s in _ONE_TO_100], {}, 207, id="100-objects"),
+        pytest.param([{"id": "1"}] * 101, {}, 207, id="one-id-101-times"),
+        pytest.param(_ONE_TO_100 * 2, {}, 207, id="100-ids-twice"),
+        pytest.param([*_ONE_TO_100, {"id": 5}], {}, 207, id="an-integer-5-beside-5"),
+        pytest.param(
+            _id_objects(51),
+            {"propertiesWithHistory": ["nosuch"]},
+            _PAST_50_HISTORIES,
+            id="51-with-history",
+        ),
+        pytest.param(
+            _id_objects(101),
+            {"propertiesWithHistory": ["email"]},
+            _PAST_50_HISTORIES,
+            id="101-with-history",
+        ),
+        pytest.param(
+            _id_objects(50), {"propertiesWithHistory": ["email"]}, 207, id="50-with-history"
+        ),
+        pytest.param(
+            _id_objects(51), {"propertiesWithHistory": []}, 207, id="51-with-empty-history"
+        ),
+        pytest.param(_id_objects(51), {}, 207, id="51-without-history"),
     ],
 )
-def test_hubspot_batch_read_takes_50_ids_with_property_history(
-    client, admin_h, history, count, refusal
-):
-    inputs = [{"id": str(i)} for i in range(1, count + 1)]
-    body = {"propertiesWithHistory": history, "inputs": inputs}
-    r = client.post("/hubspot/crm/v3/objects/contacts/batch/read", headers=admin_h, json=body)
-    if refusal is None:
+def test_hubspot_batch_read_refuses_more_ids_than_it_takes(client, admin_h, inputs, history, want):
+    """Each row is how `_HUBSPOT_BATCH_MAX` counts its inputs, or `_HISTORY_MAX` caps them."""
+    r = client.post(
+        "/hubspot/crm/v3/objects/contacts/batch/read",
+        headers=admin_h,
+        json={"inputs": inputs, **history},
+    )
+    if want == 207:
         assert r.status_code == 207, r.text
+        body = r.json()
+        assert body["numErrors"] == len(body["errors"]) == 1
+        ids = [str(item["id"]) if isinstance(item, dict) else item for item in inputs]
+        assert body["errors"][0]["context"] == {"ids": list(dict.fromkeys(ids))}
+        _batch_body(r)
     else:
         assert (r.status_code, _body(r)) == (
             400,
-            {"status": "error", "message": refusal, "category": "VALIDATION_ERROR"},
+            {"status": "error", "message": want, "category": "VALIDATION_ERROR"},
         )
 
 

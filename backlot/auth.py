@@ -866,8 +866,7 @@ def resolve_sigv4(
     and its scheme, lets V2's body follow a second space, and reads a V4 header's three components
     ahead of its payload hash (``_resolve_v4_header``'s ``parts_before_payload``).
 
-    ``parts_before_payload`` reads a V4 header's three components ahead of its payload hash
-    without moving the date, as GetObject does (measured 2026-12-04).
+    ``parts_before_payload`` is ``_resolve_v4_header``'s, without the rest of ``date_first``.
 
     Returns ``(caller, None)`` on a valid signature, ``(ANONYMOUS, None)`` for a request carrying
     no credential at all, and ``(None, refusal)`` otherwise. Real S3 reads an unsigned request as
@@ -955,11 +954,13 @@ def _resolve_v4_header(
     a date past the year 9999 is real's 500. The date and everything before it come ahead of every
     fault in the header's body.
 
-    ``parts_before_payload`` reads the three components ahead of the payload hash, as GetPart does
-    (measured at ``backlot.routers.s3._get_part``) and as GetObject does (measured 2026-12-04: real
-    answered the header's 400 in 42 of 48 sends, the hash's in the rest)."""
+    ``parts_before_payload`` reads the date and then the three components ahead of the payload
+    hash, as GetPart does (measured at ``backlot.routers.s3._get_part``, which has read the date
+    already) and as GetObject does (measured at ``backlot.routers.s3.object_get``)."""
     asymmetric = algorithm.upper() == sigv4a.ALGORITHM
     parsed = sigv4.parse_authorization(authz)
+    if parts_before_payload and (refusal := _header_date_refusal(hdrs, now)) is not None:
+        return None, refusal
     if parts_before_payload and not parsed:
         return None, SigV4Refusal(
             "AuthorizationHeaderMalformed", _HEADER_MALFORMED + _THREE_COMPONENTS

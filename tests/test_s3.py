@@ -2649,6 +2649,18 @@ _OBJECT_ORDER_ROWS = [
      "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
     ("v4-garbage", "", {}, 400, "AuthorizationHeaderMalformed",
      "the authorization header requires three components"),
+    ("v4-garbage-no-date", "", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("v4-garbage-hash-no-date", "", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("v4-no-date", "", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("v4-garbage", "acl", {}, 400, "InvalidRequest",
+     "Missing required header for this request: x-amz-content-sha256"),
+    ("v4-garbage-bad-hash", "tagging", {}, 400, "InvalidArgument",
+     "x-amz-content-sha256 must be UNSIGNED-PAYLOAD"),
+    ("v4-garbage-no-date", "versioning", {}, 400, "InvalidRequest",
+     "Missing required header for this request: x-amz-content-sha256"),
     ("v4-garbage-hash", "", {}, 400, "AuthorizationHeaderMalformed",
      "the authorization header requires three components"),
     ("v4-garbage-bad-hash", "", {}, 400, "AuthorizationHeaderMalformed",
@@ -2800,8 +2812,10 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
     its shape (`bearer`, `no-space`, `sigv2-malformed` or `sigv2-malformed-no-date`), or dated
     with a second space before an unknown key (`sigv2-two-spaces`). `AWS4-HMAC-SHA256 garbage` is
     sent dated (`v4-garbage`), beside `x-amz-content-sha256: UNSIGNED-PAYLOAD` (`v4-garbage-hash`)
-    or `bogus` (`v4-garbage-bad-hash`), and with no date (`v4-garbage-no-date`), and
-    `AWS4-ECDSA-P256-SHA256 garbage` beside an `x-amz-date` (`v4a-garbage`)."""
+    or `bogus` (`v4-garbage-bad-hash`), and with no date, alone (`v4-garbage-no-date`) or beside
+    `UNSIGNED-PAYLOAD` (`v4-garbage-hash-no-date`), and `AWS4-ECDSA-P256-SHA256 garbage` beside an
+    `x-amz-date` (`v4a-garbage`). A V4 header of the right shape, over an access key no token
+    holds, is sent with no date and no payload hash (`v4-no-date`)."""
     import time
     from email.utils import formatdate
     from urllib.parse import quote
@@ -2815,6 +2829,14 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
         "sigv2-malformed-no-date": {"Authorization": "AWS garbage"},
         "sigv2-malformed": {"Authorization": "AWS garbage", "Date": formatdate(usegmt=True)},
         "v4-garbage-no-date": {"Authorization": "AWS4-HMAC-SHA256 garbage"},
+        "v4-garbage-hash-no-date": {
+            "Authorization": "AWS4-HMAC-SHA256 garbage",
+            "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
+        },
+        "v4-no-date": {
+            "Authorization": f"AWS4-HMAC-SHA256 Credential={_UNKNOWN}/20261205/us-east-1/s3/"
+            f"aws4_request, SignedHeaders=host;x-amz-date, Signature={'0' * 64}"
+        },
         "v4-garbage": {
             "Authorization": "AWS4-HMAC-SHA256 garbage",
             "Date": formatdate(usegmt=True),
@@ -4326,6 +4348,11 @@ _HEAD_ROWS = [
     (f"{OBJECT_PATH}?annotation", "admin", {}, 405, None),
     (f"{OBJECT_PATH}?annotation=x", "admin", {}, 200, len(OBJECT_TEXT)),
     (f"{OBJECT_PATH}?annotation=x&acl", "admin", {}, 405, None),
+    # A malformed V4 header with no date, beside a payload hash and with none
+    # (``backlot.routers.s3.object_get``).
+    (OBJECT_PATH, None, {"Authorization": "AWS4-HMAC-SHA256 garbage",
+                         "x-amz-content-sha256": "UNSIGNED-PAYLOAD"}, 403, None),
+    (OBJECT_PATH, None, {"Authorization": "AWS4-HMAC-SHA256 garbage"}, 400, None),
 ]
 # fmt: on
 

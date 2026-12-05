@@ -1169,10 +1169,25 @@ _GMAIL_NEGATABLE = {"subject", "label", "in"}
 # `_gmail_not_words`): `NOT subject:"`, `NOT label:""` and `NOT -NOT label:` answered nothing, and
 # `NOT NOT subject:"`, `-NOT subject:` and `-NOT subject:"` every message. A no-break space is no
 # separator in the run: `NOT<no-break space>from:me` answered nothing, as one term no message holds.
+# On 2026-12-03, comparing `messages.list` id sets on a mailbox of 918 messages, `NOT is:unread`
+# and `NOT is: unread` answered the ids of `-label:unread`, `NOT category:promotions` and
+# `NOT category: promotions` those of `-category:promotions`, and `NOT is: -unread` those of
+# `label:unread`. On 2026-12-04, on 920 messages, `NOT -is:unread`, `NOT NOT is:unread`,
+# `NOT is:read`, `NOT -is: -unread`, `NOT is:"" -unread` and `NOT is: --unread` answered the ids
+# of `label:unread`, `NOT NOT is: -unread` and `NOT is: -read` those of `-label:unread`,
+# `NOT -category:promotions`, `NOT category: -promotions` and `NOT -category: -promotions` those
+# of `category:promotions`, and `NOT is:` and `NOT category:` nothing; `threads.list` answered
+# `NOT is:unread`, `NOT is: -unread` and `NOT category:promotions` with the threads of
+# `-label:unread`, `label:unread` and `-category:promotions`. Also on 2026-12-04, on 933 messages
+# in 713 threads, both listings answered `NOT is:"" unread` and `NOT category:"" promotions` as
+# they answered `-label:unread` and `-category:promotions`, and `NOT IS: -unread`, `NOT is:`
+# with a tab before `-unread` and `NOT CATEGORY: -promotions` as they answered `label:unread`,
+# `label:unread` and `category:promotions`.
 _GMAIL_NOT = re.compile(
     r"(?:^|(?<=[^\S\xa0]))((?:(?:-*)NOT[^\S\xa0]+(?:-+[^\S\xa0]+)*)+)(-*)"
-    r"(?=(?i:from|to|cc|bcc|subject|label|in|has|filename|rfc822msgid|after|before|newer|older"
-    r"|newer_than|older_than|larger|smaller|size):)"
+    r'(?:((?i:is|category):(?:[ \t]|"[ \t]*")+)(-+)(?=[^\s-])'
+    r"|(?=(?i:from|to|cc|bcc|subject|label|in|is|category|has|filename|rfc822msgid|after|before"
+    r"|newer|older|newer_than|older_than|larger|smaller|size):))"
 )
 _GMAIL_NOT_DASH = re.compile(r"-(?=NOT)")
 # A `NOT` in a run of them, with any `-` touching it.
@@ -1294,10 +1309,16 @@ def _gmail_not(m: re.Match) -> str:
     measurements at `_GMAIL_NOT`). In front of an operator with no value the run stays as it is,
     for `_gmail_not_words`: on 2026-10-25 `NOT in:` and `NOT from:` answered nothing,
     `NOT NOT from:` every message, and `NOT has:` and `NOT after:` what `-has` and `-after`
-    answer, an empty `has:` or `after:` being the word it spells."""
+    answer, an empty `has:` or `after:` being the word it spells. In front of an `is:` or
+    `category:` whose value follows spaces, tabs or `""` and starts with a `-`, the value's `-`s
+    flip it once in place of a `-` touching the operator, and the operator keeps its value without
+    them."""
+    run = m.group(1)
+    if m.group(3) is not None:
+        flips = run.count("NOT") + len(_GMAIL_NOT_DASH.findall(run)) + 1
+        return ("-" if flips % 2 else "") + m.group(3)
     if not _GMAIL_OP.match(m.string, m.end()).group(2):
         return m.group(0)
-    run = m.group(1)
     flips = run.count("NOT") + len(_GMAIL_NOT_DASH.findall(run)) + bool(m.group(2))
     return "-" if flips % 2 else ""
 
@@ -1846,10 +1867,11 @@ _GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.I
 
 def _gmail_size_words(q: str) -> str:
     """``q`` with a space after the size `_GMAIL_SIZE` reads at the front of a `larger:` or
-    `smaller:` value, or a `size:` one, when the rest of the value, past any `"`, `)` and `}` at its
-    end, is letters and digits of any script, `_` and `,`: the text is then a term of its own, a
-    word beside the operator and, in a `(…)` or `{…}` group, a term of the group. Other text keeps
-    the value whole, and so does an operator inside a quoted run, as `_parse_gmail_q` reads one.
+    `smaller:` value, or a `size:` one, when text follows it, past any `"`, `)` and `}` at the end
+    of the value: the text is then a term of its own, a word beside the operator and, in a `(…)` or
+    `{…}` group, a term of the group. The `-`s at the front of that text are dropped, not read as
+    a negation. A `.` and a digit after a size with no unit, as in `1.5M`, keep the value whole, and
+    so does an operator inside a quoted run, as `_parse_gmail_q` reads one.
 
     Measured against gmail.googleapis.com on 2026-12-02 and 2026-12-03: `larger:1Mx` answered the
     ids of `larger:1M x`, `larger:1G` those of `larger:1 G`, `larger:1b` those of `larger:1 b`,
@@ -1862,9 +1884,17 @@ def _gmail_size_words(q: str) -> str:
     did, and `-larger:1M회의` the ids of `-larger:1M 회의`. In a group, `{larger:1Mx}` answered the ids
     of `{larger:1M x}`, those of `larger:1M` and of `x` together; `{-larger:1Mx}` those of
     `{-larger:1M x}`; `(larger:1Mx)` those of `larger:1Mx`; and `-(larger:1Mx)` those of
-    `-(larger:1M x)`. Of text with other characters, only `.5M` was measured. The value of another
-    operator keeps its text: `-from:1Mx`, `-to:1Mx`, `-cc:1Mx`, `-bcc:1Mx` and `-label:1Mx` answered
-    every message, where their spaced forms answered the ids of `x`."""
+    `-(larger:1M x)`. On 2026-12-03, `larger:1M` with each of `x`, `.x`, `'x`, `/x`, `@x`, `:x`,
+    `+x`, `#x`, `;x`, `,x`, `?x`, `$x`, `%x`, `*x`, `~x`, `=x`, `<x`, `>x`, `\\x`, `^x`, `` `x ``,
+    `[x`, `{x`, `(x`, `!x`, `|x`, `_`, `&`, `.5`, `€`, `-`, `.` and `!` after the size answered the
+    ids of the same text after a space, and `-x` those of `larger:1M x`, not of `larger:1M -x`.
+    The value of another operator keeps its text: `-from:1Mx`, `-to:1Mx`, `-cc:1Mx`, `-bcc:1Mx`
+    and `-label:1Mx` answered every message, where their spaced forms answered the ids of `x`. On
+    2026-12-04, `larger:100K--the` answered the ids of `larger:100K the`, `smaller:100K.the` those
+    of `smaller:100K the`, and `larger:100Khas:attachment`, `larger:100Kfrom:me`,
+    `larger:100K-has:attachment`, `larger:100K-label:inbox` and `larger:100K-in:inbox` those of
+    the operator after a space. Not modelled: `larger:100K-from:me` and `larger:100K-subject:the`
+    answered nothing."""
 
     def split(m):
         if m.string.count('"', 0, m.start()) % 2 and '"' in m.string[m.end(1) + 1 :]:
@@ -1873,10 +1903,14 @@ def _gmail_size_words(q: str) -> str:
         read = _GMAIL_SIZE.match(m.group(2))
         if _GMAIL_KEY_ALIASES.get(key, key) not in ("larger", "smaller") or read is None:
             return m.group(0)
-        if not re.fullmatch(r"[\w,]+", m.group(2)[read.end() :].rstrip('")}')):
+        rest = m.group(2)[read.end() :]
+        text = rest.rstrip('")}')
+        if text.startswith("-"):
+            rest = rest.lstrip("-")
+        elif not text or (read.group(2) is None and re.match(r"\.\d", text)):
             return m.group(0)
         cut = m.start(2) + read.end() - m.start()
-        return f"{m.group(0)[:cut]} {m.group(0)[cut:]}"
+        return f"{m.group(0)[:cut]} {rest}"
 
     return _GMAIL_OP.sub(split, q)
 

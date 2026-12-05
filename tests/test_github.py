@@ -3611,7 +3611,7 @@ _COUNTED_TOKEN_SHAPED = [
 
 
 #: (method, path, whether it is refused, the status a caller it does not refuse gets). The first
-#: fifty-four are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
+#: fifty-three are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
 #: `/orgs/{}` path `/organizations/{id}` is rewritten to, the fourteenth on a path whose
 #: slash-terminated spelling a route matches, and the thirty-seven after `security-advisories` on
 #: `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`, `rules/branches`,
@@ -3642,7 +3642,6 @@ _UNSERVED_ROWS = [
     ("GET", "/github/organizations/1/settings/billing/usage", True, 404),
     ("POST", "/github/repos/{org}/codebase/git/trees", True, 404),
     ("POST", "/github/repos/{org}/codebase/issues/1/artifacts", True, 404),
-    ("PUT", "/github/agents/repos/{org}/codebase/pulls/1/agent-merge", True, 404),
     (
         "POST",
         "/github/repos/{org}/codebase/security-advisories/GHSA-gc5v-m9x4-r6x2/comments",
@@ -3735,11 +3734,11 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     value that names no token, each carrying the version echo. A row not refused is the router's
     answer for any caller. Real was measured on each row but the last with a bad bearer, an unknown
     scheme and a bearer after a tab, with each header below on each refused row but the thirty-seven
-    after `security-advisories`, and with no header on the first eleven. On the three refused rows
+    after `security-advisories`, and with no header on the first eleven. On the two refused rows
     after `git/trees` and the two under `/agents/automations`, two of those headers have no answer
-    of real's: a bearer after a tab that resolves was not sent on the three writes, and
-    `Basic Zm9vOmJhcg==` on the three under `/agents` was answered 403 "API rate limit exceeded"
-    with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
+    of real's: a bearer after a tab that resolves was not sent on the two writes, and
+    `Basic Zm9vOmJhcg==` on the two under `/agents/automations` was answered 403 "API rate limit
+    exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
     `rules/branches` real answered `Digest x` with the public repository's 200 list of refs, 302 to
     the archive, 404 for the comparison or 200 `[]` of rules, and a bearer after a tab with 401 "Bad
     credentials"; here `Digest x` is 401 "Requires authentication", and a bearer after a tab on a
@@ -3750,7 +3749,7 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     is 401 "Requires authentication", and a bearer after a tab on a row of `_COUNTED_APART_ROWS` is
     asserted there.
 
-    On the three refused rows under `/agents` no version is read
+    On the two refused rows under `/agents` no version is read
     (`backlot.routers.github.honours_api_version`): their answers carry no echo, and a pinned
     unknown version is no 400 and keeps the five `x-ratelimit-*`.
     """
@@ -5354,15 +5353,115 @@ def test_github_a_ref_selected_file_carries_the_ref_in_its_own_links(gh_client, 
     assert again["sha"] == body["sha"]
     assert again["content"] == body["content"]
 
-    # HEAD's own response is unchanged -- no ref, no query string
+    # HEAD carries the repository's default branch as ?ref=main in url and _links.self
     head = c.get(url, headers=gh_admin_h).json()
-    assert "?" not in head["url"] and "?" not in head["_links"]["self"]
+    assert head["url"].endswith("/contents/svc/rate.py?ref=main")
+    assert head["_links"]["self"] == head["url"]
+    assert head["html_url"].endswith("/blob/main/svc/rate.py")
+    assert head["download_url"].endswith("/main/svc/rate.py")
+
+    # a directory read at the ref lists the snapshot its entry's links serve
+    svc = f"/github/repos/{gh_org}/history-repo/contents/svc"
+    listed = c.get(svc, headers=gh_admin_h, params={"ref": "pr-1"}).json()
+    entry = next(e for e in listed if e["name"] == "rate.py")
+    assert entry["url"] == body["url"]
+    assert (entry["sha"], entry["size"]) == (body["sha"], body["size"])
 
     # /readme serves the same underlying object, so it takes the ref too
     readme = f"/github/repos/{gh_org}/history-repo/readme"
     raw = {**gh_admin_h, "Accept": "application/vnd.github.raw"}
     assert "second" in c.get(readme, headers=raw).text  # HEAD
     assert "first" in c.get(readme, headers=raw, params={"ref": "pr-1"}).text
+
+
+def test_github_contents_links_keep_slash_and_name_ref_on_files_and_dirs(tmp_path):
+    """A file's links and a directory's entries name the ref read, or the default branch without
+    one: see `_file_obj` and `_contents_child`."""
+    records = [
+        {
+            "source_type": "github",
+            "subtype": "repo",
+            "repo": "slash-repo",
+            "default_branch": "main",
+            "branches": [{"name": "main"}, {"name": "release/2026-03"}],
+            "tags": ["v2.32.3"],
+        },
+        {
+            "source_type": "github",
+            "subtype": "file",
+            "doc_id": "file-readme",
+            "repo": "slash-repo",
+            "path": "README.md",
+            "content": "# hello\n",
+            "readers": ["ava@acme.com"],
+        },
+        {
+            "source_type": "github",
+            "subtype": "file",
+            "doc_id": "file-nested",
+            "repo": "slash-repo",
+            "path": "docs/guide.md",
+            "content": "guide\n",
+            "readers": ["ava@acme.com"],
+        },
+    ]
+    s = tiny_corpus(tmp_path, records)
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=h).json()["org"]
+        base = f"/github/repos/{org}/slash-repo/contents"
+
+        # File read without ref -> ?ref=main
+        f_default = c.get(f"{base}/README.md", headers=h).json()
+        assert f_default["url"].endswith("/contents/README.md?ref=main")
+        assert f_default["_links"]["self"] == f_default["url"]
+        assert f_default["html_url"] == f"https://github.com/{org}/slash-repo/blob/main/README.md"
+        assert f_default["_links"]["html"] == f_default["html_url"]
+        assert (
+            f_default["download_url"]
+            == f"https://raw.githubusercontent.com/{org}/slash-repo/main/README.md"
+        )
+
+        # File read with slash ref -> slash kept unencoded everywhere
+        f_slash = c.get(f"{base}/README.md", headers=h, params={"ref": "release/2026-03"}).json()
+        assert "%2F" not in f_slash["url"]
+        assert f_slash["url"].endswith("/contents/README.md?ref=release/2026-03")
+        assert f_slash["_links"]["self"] == f_slash["url"]
+        assert (
+            f_slash["html_url"]
+            == f"https://github.com/{org}/slash-repo/blob/release/2026-03/README.md"
+        )
+        assert f_slash["_links"]["html"] == f_slash["html_url"]
+        assert (
+            f_slash["download_url"]
+            == f"https://raw.githubusercontent.com/{org}/slash-repo/release/2026-03/README.md"
+        )
+
+        # Directory listing without ref and with slash ref / tag ref
+        for params, expected_ref in (
+            ({}, "main"),
+            ({"ref": "release/2026-03"}, "release/2026-03"),
+            ({"ref": "v2.32.3"}, "v2.32.3"),
+        ):
+            entries = {e["name"]: e for e in c.get(base, headers=h, params=params).json()}
+            readme = entries["README.md"]
+            assert readme["url"].endswith(f"/contents/README.md?ref={expected_ref}")
+            assert readme["_links"]["self"] == readme["url"]
+            assert (
+                readme["html_url"]
+                == f"https://github.com/{org}/slash-repo/blob/{expected_ref}/README.md"
+            )
+            assert (
+                readme["download_url"]
+                == f"https://raw.githubusercontent.com/{org}/slash-repo/{expected_ref}/README.md"
+            )
+            docs = entries["docs"]
+            assert docs["url"].endswith(f"/contents/docs?ref={expected_ref}")
+            assert docs["_links"]["self"] == docs["url"]
+            assert (
+                docs["html_url"] == f"https://github.com/{org}/slash-repo/tree/{expected_ref}/docs"
+            )
+            assert docs["download_url"] is None
 
 
 def test_github_every_snapshot_keeps_its_own_blob(gh_client, gh_admin_h, gh_org):
@@ -9679,11 +9778,13 @@ def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_c
 
 #: (method, a path under `/github/agents/repos` or `/github/agents/tasks`, and what a token that
 #: resolves gets, in the columns of `_AUTOMATIONS_ROWS`): the router's JSON 404 with the five
-#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation tags
-#: and on a repository's automations the answers ``backlot.routers.github._AGENT_TAG_OPERATIONS``
-#: and ``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS`` record; the agents backend's text
-#: `404 page not found` for a path no operation names or an operation spelt in another case; and
-#: for a `HEAD` the agents backend's 405 with the `Allow` lines of
+#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation tags,
+#: on a repository's automations and on its task creation and a pull's agent-merge writes the
+#: answers ``backlot.routers.github._AGENT_TAG_OPERATIONS``,
+#: ``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS`` and
+#: ``backlot.routers.github._AGENT_MISSION_CONTROL_OPERATIONS`` record; the agents backend's text
+#: `404 page not found` for a path no operation names or an operation spelt in another case; and for
+#: a `HEAD` the agents backend's 405 with the `Allow` lines of
 #: ``backlot.routers.github._AGENT_HEAD_ALLOW`` and the GET's answer with no body elsewhere.
 _JSON_404_CORE = (
     404,
@@ -9705,6 +9806,18 @@ _AUTOMATION_NOT_FOUND_404 = (
     1,
     None,
 )
+_AUTOMATION_TASKS_NOT_FOUND_404 = (
+    404,
+    "application/json",
+    (
+        b'{"documentation_url":"https://docs.github.com/rest",'
+        b'"error_code":"automation_not_found",'
+        b'"message":"Automation not found or you do not have access"}\n'
+    ),
+    "core",
+    1,
+    None,
+)
 _HEAD_405_GET_POST = (405, None, b"", "core", 1, ("GET", "POST"))
 _HEAD_405_GET_PATCH_DELETE = (405, None, b"", "core", 1, ("GET", "PATCH", "DELETE"))
 _HEAD_405_DELETE_GET_PATCH = (405, None, b"", "core", 1, ("DELETE", "GET", "PATCH"))
@@ -9713,6 +9826,7 @@ _HEAD_405_DELETE_GET_PUT = (405, None, b"", "core", 1, ("DELETE", "GET", "PUT"))
 _HEAD_405_GET_PATCH = (405, None, b"", "core", 1, ("GET", "PATCH"))
 _405_DELETE_PUT = (405, None, b"", "core", 1, ("DELETE", "PUT"))
 _COPILOT_403 = (403, "application/json", _COPILOT, "core", 1, None)
+_COPILOT_MISSION_CONTROL_403 = (403, "application/json", _COPILOT, "mission_control", 1, None)
 _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/available-tools", _AUTOMATION_NOT_FOUND_404),
@@ -9722,7 +9836,7 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations/abc", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/revisions", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404),
-    ("GET", "/agents/repos/psf/requests/automations/1/tasks", _JSON_404_CORE),
+    ("GET", "/agents/repos/psf/requests/automations/1/tasks", _AUTOMATION_TASKS_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/pulls/1/agent-merge", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/tasks", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/tasks/1", _JSON_404_CORE),
@@ -9780,6 +9894,9 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("POST", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
     ("PUT", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT_403),
+    ("POST", "/agents/repos/psf/requests/tasks", _COPILOT_MISSION_CONTROL_403),
+    ("PUT", "/agents/repos/psf/requests/pulls/1/agent-merge", _COPILOT_MISSION_CONTROL_403),
+    ("DELETE", "/agents/repos/psf/requests/pulls/1/agent-merge", _COPILOT_MISSION_CONTROL_403),
 ]
 
 
@@ -9800,6 +9917,11 @@ _AGENT_BACKEND_JSON = [
     ("GET", "/agents/repos/psf/requests/automations/1", _AUTOMATION_NOT_FOUND_404[2]),
     ("GET", "/agents/repos/psf/requests/automations/available-tools", _AUTOMATION_NOT_FOUND_404[2]),
     ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404[2]),
+    (
+        "GET",
+        "/agents/repos/psf/requests/automations/1/tasks",
+        _AUTOMATION_TASKS_NOT_FOUND_404[2],
+    ),
     ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT),
     ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
     ("DELETE", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
@@ -9836,6 +9958,26 @@ def test_github_the_agents_backend_json_carries_no_charset(
     anonymous = c.request(method, url)
     assert anonymous.status_code == 401, path
     assert anonymous.headers["content-type"] == "application/json; charset=utf-8", path
+
+
+def test_github_the_mission_control_writes_share_a_window_of_a_minute(tmp_path):
+    """The three writes answer what ``backlot.routers.github.MISSION_CONTROL_RATE_LIMIT_WINDOW``
+    records of real."""
+    with corpus_client(tmp_path, []) as (c, s):
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        base = "/github/agents/repos/psf/requests"
+        writes = [
+            ("POST", f"{base}/tasks", b"{}"),
+            ("PUT", f"{base}/pulls/1/agent-merge", b"{}"),
+            ("DELETE", f"{base}/pulls/1/agent-merge", None),
+        ]
+        for expected_used, (method, url, body) in enumerate(writes, start=1):
+            r = c.request(method, url, headers=h, content=body)
+            assert r.status_code == 403
+            assert r.headers["x-ratelimit-resource"] == "mission_control"
+            assert r.headers["x-ratelimit-limit"] == "60"
+            assert r.headers["x-ratelimit-used"] == str(expected_used)
+            assert 0 < int(r.headers["x-ratelimit-reset"]) - time.time() <= 60
 
 
 @pytest.mark.parametrize("headers", _COUNTED_TOKEN_SHAPED)

@@ -706,12 +706,9 @@ _AGENT_TAG_OPERATIONS = frozenset(
 #: of the list, of one automation (`1`, `0`, `abc`, `available-tools`, `available-triggers`), of its
 #: revisions and of one revision (`1`) were each 404
 #: `{"documentation_url":"https://docs.github.com/rest","message":"not found"}` and a newline, 75
-#: bytes, each under `content-type: application/json` with no charset, on `core` and counted. The
-#: baseline's other operations on an automation's tasks, a repository's tasks and a pull's agent
-#: merge keep the refusal of :func:`refuse_an_unserved_operation`: real answered
-#: `GET …/automations/1/tasks` with a 404 of its own, `automation_not_found`, and the writes on
-#: `…/tasks` and on `…/pulls/1/agent-merge` with the 403 above on `mission_control`
-#: (2026-12-03).
+#: bytes, and a `GET` of an automation's tasks (`1`) was the 404 of
+#: :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND`, 148 bytes, each under `content-type: application/json`
+#: with no charset, on `core` and counted.
 _AGENT_AUTOMATION_OPERATIONS = frozenset(
     {
         "GET /agents/repos/{}/{}/automations",
@@ -723,20 +720,35 @@ _AGENT_AUTOMATION_OPERATIONS = frozenset(
         "DELETE /agents/repos/{}/{}/automations/{}",
         "GET /agents/repos/{}/{}/automations/{}/revisions",
         "GET /agents/repos/{}/{}/automations/{}/revisions/{}",
+        "GET /agents/repos/{}/{}/automations/{}/tasks",
         "POST /agents/repos/{}/{}/automations/{}/tasks",
     }
 )
+#: A repository's task creation and a pull's agent-merge writes, answered by
+#: :func:`refuse_a_credential_on_an_agent_path` with the 403 of :data:`_COPILOT_PLAN_REQUIRED` and
+#: counted on `mission_control` (:func:`rate_limit_resource`). Measured as
+#: :data:`_AGENT_AUTOMATION_OPERATIONS` are, at 12:37 UTC on 2026-12-03: each was that 403 under
+#: `content-type: application/json` with no charset, with `x-ratelimit-resource: mission_control`,
+#: `limit: 60` and `used` 1, 2, 3.
+_AGENT_MISSION_CONTROL_OPERATIONS = frozenset(
+    {
+        "POST /agents/repos/{}/{}/tasks",
+        "PUT /agents/repos/{}/{}/pulls/{}/agent-merge",
+        "DELETE /agents/repos/{}/{}/pulls/{}/agent-merge",
+    }
+)
 #: The GitHub baseline's ``missing`` operations (``backlot.published``), read as `_ROUTED_AS` and
-#: `_NOT_ROUTED` say, less :data:`_AGENT_TAG_OPERATIONS` and :data:`_AGENT_AUTOMATION_OPERATIONS`.
-#: One under `/organizations/{}` is matched at `/orgs/{}`, the path ``backlot.main``'s
-#: `resolve_github_id_paths` hands on for it; real answered each of the 13 under both with "Bad
-#: credentials" for `Bearer nope` (2026-10-14).
+#: `_NOT_ROUTED` say, less :data:`_AGENT_TAG_OPERATIONS`, :data:`_AGENT_AUTOMATION_OPERATIONS` and
+#: :data:`_AGENT_MISSION_CONTROL_OPERATIONS`. One under `/organizations/{}` is matched at
+#: `/orgs/{}`, the path ``backlot.main``'s `resolve_github_id_paths` hands on for it; real answered
+#: each of the 13 under both with "Bad credentials" for `Bearer nope` (2026-10-14).
 _PUBLISHED_NOT_SERVED = published.operations(
     _ROUTED_AS.get(op, op).replace(" /organizations/", " /orgs/", 1)
     for op in published.missing_operations("github")
     if op not in _NOT_ROUTED
     and op not in _AGENT_TAG_OPERATIONS
     and op not in _AGENT_AUTOMATION_OPERATIONS
+    and op not in _AGENT_MISSION_CONTROL_OPERATIONS
 )
 #: The two operations api.github.com routes though its description does not publish them,
 #: matched one segment at a time: `GET /agents/automations/{available-tools,available-triggers,1}`
@@ -832,6 +844,17 @@ _AGENT_AUTOMATION_READS = published.operations(
 _AGENT_AUTOMATION_NOT_FOUND = (
     b'{"documentation_url":"https://docs.github.com/rest","message":"not found"}\n'
 )
+_AGENT_AUTOMATION_TASKS_READ = published.operations(
+    ("GET /agents/repos/{}/{}/automations/{}/tasks",)
+)
+#: Real's answer to :data:`_AGENT_AUTOMATION_TASKS_READ` for a token that resolves, measured on
+#: :data:`_AGENT_AUTOMATION_OPERATIONS`.
+_AGENT_AUTOMATION_TASKS_NOT_FOUND = (
+    b'{"documentation_url":"https://docs.github.com/rest",'
+    b'"error_code":"automation_not_found",'
+    b'"message":"Automation not found or you do not have access"}\n'
+)
+_MISSION_CONTROL_WRITES = published.operations(_AGENT_MISSION_CONTROL_OPERATIONS)
 
 
 def agent_head_allow(method: str, path: str) -> tuple[str, ...] | None:
@@ -1627,8 +1650,9 @@ def is_an_automations_operation(method: str, path: str) -> bool:
 
 def answered_by_the_agents_backend(request: Request) -> bool:
     """Whether this request was answered with one of the agents backend's own JSON bodies, the 403
-    of :data:`_COPILOT_PLAN_REQUIRED` or the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND`, which real
-    sends as `application/json` with no charset.
+    of :data:`_COPILOT_PLAN_REQUIRED` or the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND` or
+    :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND`, which real sends as `application/json` with no
+    charset.
 
     The answer is marked where it is made because its path and status do not tell it from answers
     that carry the charset: real's spent-window 403 on `PATCH /agents/repos/1/1/automations/1`,
@@ -1637,8 +1661,8 @@ def answered_by_the_agents_backend(request: Request) -> bool:
     `Basic eDp5`), as the 401s the gateway gives the same paths are (2026-10-30). Measured with no
     charset: the 403 on the writes of :data:`_AGENT_TAG_OPERATIONS` and on four paths under
     `/agents/repos` no operation names (2026-12-02), on `POST /agents/tasks` and on `PATCH` and
-    `DELETE /agents/tasks/1` (2026-12-03), and each answer :data:`_AGENT_AUTOMATION_OPERATIONS`
-    records.
+    `DELETE /agents/tasks/1` (2026-12-03), and each answer :data:`_AGENT_AUTOMATION_OPERATIONS` and
+    :data:`_AGENT_MISSION_CONTROL_OPERATIONS` record.
     """
     return getattr(request.state, "github_agents_backend", False)
 
@@ -1695,10 +1719,12 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
     401, where real answered 403 "API rate limit exceeded" for the caller's address. A token that
     resolves is answered the text `404 page not found` on a `GET`, which a `HEAD` arrives here as,
     but for the empty 404 on one of :data:`_AGENT_TAG_READS`, the 405 on a tag membership
-    (:data:`_AGENT_TAG_OPERATIONS`) and :data:`_AGENT_AUTOMATION_NOT_FOUND` on one of
-    :data:`_AGENT_AUTOMATION_READS`, and :data:`_COPILOT_PLAN_REQUIRED` on a `POST`, `PUT`, `PATCH`
-    or `DELETE`; an `OPTIONS` goes on to the router, though real answered it a 204 with the
-    `access-control-*` headers. No version is read on the way (:func:`honours_api_version`).
+    (:data:`_AGENT_TAG_OPERATIONS`), :data:`_AGENT_AUTOMATION_NOT_FOUND` on one of
+    :data:`_AGENT_AUTOMATION_READS` and :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND` on an automation's
+    tasks (:data:`_AGENT_AUTOMATION_TASKS_READ`), and :data:`_COPILOT_PLAN_REQUIRED` on a `POST`,
+    `PUT`, `PATCH` or `DELETE`; an `OPTIONS` goes on to the router, though real answered it a 204
+    with the `access-control-*` headers. No version is read on the way
+    (:func:`honours_api_version`).
 
     Measured against api.github.com on 2026-10-30, each request on its own cache-busted URL, on
     `/agents/repos/{o}/{r}/nosuch`, `/agents/tasks/1/nosuch` and `/agents/repos/{o}/{r}` with each
@@ -1708,10 +1734,12 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
     `GET`, `POST`, `PUT` and `OPTIONS` on the second; `GET` on the third). On the first, an empty
     value, `Digest x` and `Bearer<TAB>nope` were that 401 with none of the five, and so was the
     `Basic` value's 403. The token's 404 and 403 carried the five (`x-ratelimit-resource: core`) and
-    counted, which ``backlot.main._github_routes`` gives them, and "Bad credentials" carried none.
-    A repository's automations are measured on :data:`_AGENT_AUTOMATION_OPERATIONS`. The 403 and
-    the `not found` are the agents backend's own and go without the charset the 401s here carry, so
-    each is marked for :func:`answered_by_the_agents_backend`.
+    counted, which ``backlot.main._github_routes`` gives them, and "Bad credentials" carried none. A
+    repository's automations are measured on :data:`_AGENT_AUTOMATION_OPERATIONS`, and the writes
+    that count on `mission_control` on :data:`_AGENT_MISSION_CONTROL_OPERATIONS`. The 403,
+    :data:`_AGENT_AUTOMATION_NOT_FOUND` and :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND` are the agents
+    backend's own and go without the charset the 401s here carry, so each is marked for
+    :func:`answered_by_the_agents_backend`.
     """
     if "authorization" not in request.headers:
         counted = request.method not in _UNCOUNTED_METHODS and request.method != "OPTIONS"
@@ -1737,6 +1765,11 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
             request.state.github_agents_backend = True
             return Response(
                 _AGENT_AUTOMATION_NOT_FOUND, status_code=404, media_type="application/json"
+            )
+        if published.includes(_AGENT_AUTOMATION_TASKS_READ, "GET", path):
+            request.state.github_agents_backend = True
+            return Response(
+                _AGENT_AUTOMATION_TASKS_NOT_FOUND, status_code=404, media_type="application/json"
             )
         return PlainTextResponse("404 page not found\n", status_code=404)
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
@@ -1801,6 +1834,13 @@ SEARCH_RATE_LIMIT_WINDOW = 60
 #: requests use that reset, and the first request past it opens another 60-second window
 #: (measured against api.github.com on webhook operations, 2026-11-23).
 WEBHOOK_RATE_LIMIT_WINDOW = 60
+#: A token's `mission_control` window runs a minute from its first request, and the first request
+#: past it opens another: a `POST …/tasks` and a `PUT …/pulls/1/agent-merge` on
+#: `/agents/repos/psf/requests` answered `used` 1 and 2 against a `reset` 59 seconds after their
+#: Date, and a `POST …/tasks` sent once that `reset` had passed answered `used: 1` against a `reset`
+#: 60 seconds after its own (measured against api.github.com on 2026-12-04, between 06:11 and 06:12
+#: UTC).
+MISSION_CONTROL_RATE_LIMIT_WINDOW = 60
 
 
 class _ResourceLimit(NamedTuple):
@@ -1816,6 +1856,7 @@ RATE_LIMITS: dict[str, _ResourceLimit] = {
     "search": _ResourceLimit(10, 30, SEARCH_RATE_LIMIT_WINDOW),
     "code_search": _ResourceLimit(10, 10, SEARCH_RATE_LIMIT_WINDOW),
     "webhook_deliveries": _ResourceLimit(60, 500, WEBHOOK_RATE_LIMIT_WINDOW),
+    "mission_control": _ResourceLimit(60, 60, MISSION_CONTROL_RATE_LIMIT_WINDOW),
 }
 
 
@@ -1851,16 +1892,22 @@ _WEBHOOK_PATH = re.compile(
 
 
 def rate_limit_resource(
-    path: str, status_code: int, unparseable: bool = False, *, authenticated: bool
+    path: str,
+    status_code: int,
+    unparseable: bool = False,
+    *,
+    authenticated: bool,
+    method: str,
 ) -> str:
     """The resource a request to ``path`` answered with ``status_code`` counts against.
 
     `code_search` for code search, `search` for the other search endpoints, `webhook_deliveries` for
-    an authenticated caller's webhook operations and `core` for everything else, including the
-    401 code search answers a caller with no credential: that refusal is the gateway's, not the
-    code search backend's, and counts against `core` (measured: `limit: 60`, `resource: core` on
-    it, where the same route authenticated answers `limit: 10`, `resource: code_search`), the same
-    split ``errors.github.json_media_type`` draws for the charset.
+    an authenticated caller's webhook operations, `mission_control` for an authenticated caller's
+    writes of :data:`_AGENT_MISSION_CONTROL_OPERATIONS` and `core` for everything else, including
+    the 401 code search answers a caller with no credential: that refusal is the gateway's, not the
+    code search backend's, and counts against `core` (measured: `limit: 60`, `resource: core` on it,
+    where the same route authenticated answers `limit: 10`, `resource: code_search`), the same split
+    ``errors.github.json_media_type`` draws for the charset.
 
     A search endpoint's name carries its resource past the route: `/search/{name}/{rest}` counts
     against `search` at `limit: 10` although no route serves it, where `/search/{name}/` with
@@ -1888,6 +1935,10 @@ def rate_limit_resource(
     """
     if authenticated and _WEBHOOK_PATH.fullmatch(path):
         return "webhook_deliveries"
+    if authenticated and published.includes(
+        _MISSION_CONTROL_WRITES, method, path.removeprefix("/github")
+    ):
+        return "mission_control"
     if path == CODE_SEARCH_PATH:
         return "core" if status_code == 401 and not unparseable else "code_search"
     if path.startswith(SEARCH_PREFIX):
@@ -2100,7 +2151,11 @@ def rate_limit_headers(request: Request, status_code: int, *, count: bool = True
     key, authenticated = rate_limit_caller(request)
     unparseable = key.startswith("unparseable:")
     resource = rate_limit_resource(
-        request.url.path, status_code, unparseable, authenticated=authenticated
+        request.url.path,
+        status_code,
+        unparseable,
+        authenticated=authenticated,
+        method=request.method,
     )
     counted, limit = rate_limit_window(resource, authenticated, unparseable)
     windows = _rate_limit_windows(request.app)
@@ -2239,6 +2294,7 @@ def rate_limit_refusal(request: Request) -> Response | None:
         401 if not authenticated else 200,
         unparseable,
         authenticated=authenticated,
+        method=request.method,
     )
     if resource == "code_search" and _a_header_without_a_credential(request):
         return None
@@ -4817,14 +4873,23 @@ async def _contents_response(
     _require_repo(conn, repo, ids)
     _require_ref(conn, owner, repo, ref, ids)
     ab = _api_base(request)
+    effective_ref = ref or _default_branch(conn, repo)
     path = path.strip("/")
     if path:
         row = store.get_repo_file(conn, repo, path, ids, ref=ref)
         if row is not None:
             return _raw_response(request, row["content"], unread=1.0) or _file_obj(
-                owner, repo, row, ab, ref
+                owner, repo, row, ab, effective_ref
             )
     rows = store.list_repo_files(conn, repo, ids)
+    if ref in store.github_file_refs(conn, repo, ids):
+        # each file here is listed as the snapshot `ref` names, the one its entry's `url` serves
+        rows = [
+            store.get_repo_file(conn, repo, r["path"], ids, ref=ref)
+            if _dirname(r["path"]) == path
+            else r
+            for r in rows
+        ]
     entries = _tree_from_paths(owner, repo, rows, ab)
     is_dir = path == "" or any(
         e["path"] == path or e["path"].startswith(path + "/") for e in entries
@@ -4832,7 +4897,7 @@ async def _contents_response(
     if not is_dir:
         raise HTTPException(status_code=404, detail="Not Found")
     children = [e for e in entries if _dirname(e["path"]) == path]
-    body = [_contents_child(owner, repo, e, ab) for e in children]
+    body = [_contents_child(owner, repo, e, ab, effective_ref) for e in children]
     # api.github.com, GET /repos/{owner}/{repo}/contents[/{path}], 2026-12-03: object and
     # object+json describe a directory with the ordinary array under `entries`, at root too. Raw
     # keeps the array; a heavier wildcard keeps it beside object, while object at q=0 or beside raw
@@ -4840,17 +4905,8 @@ async def _contents_response(
     # (`?ref=bug/5671`), and the default branch when it sent none or an empty one.
     if _github_media(request, "object") and not _wildcard_leads(request, unread=1.0):
         sha = _dir_sha(repo, path) if path else _repo_tree_sha(repo)
-        directory = _contents_child(owner, repo, {"path": path, "type": "tree", "sha": sha}, ab)
-        revision = quote(ref or _default_branch(conn, repo), safe="/")
-        url = f"{ab}/repos/{owner}/{repo}/contents/{path}?ref={revision}"
-        html = f"https://github.com/{owner}/{repo}/tree/{revision}/{path}"
-        directory.update(
-            url=url,
-            html_url=html,
-            _links={"self": url, "git": directory["git_url"], "html": html},
-            entries=body,
-        )
-        return directory
+        tree = {"path": path, "type": "tree", "sha": sha}
+        return {**_contents_child(owner, repo, tree, ab, effective_ref), "entries": body}
     return body
 
 
@@ -5281,7 +5337,7 @@ async def get_readme_for_a_directory(
     if row is None:
         raise HTTPException(status_code=404, detail="Not Found")
     return _raw_response(request, row["content"]) or _file_obj(
-        owner, repo, row, _api_base(request), ref
+        owner, repo, row, _api_base(request), ref or _default_branch(conn, repo)
     )
 
 
@@ -5301,7 +5357,9 @@ async def get_readme(owner: str, repo: str, request: Request, ref: str | None = 
     ab = _api_base(request)
     row = _readme_row(conn, repo, "", ids, ref)
     if row is not None:
-        return _raw_response(request, row["content"]) or _file_obj(owner, repo, row, ab, ref)
+        return _raw_response(request, row["content"]) or _file_obj(
+            owner, repo, row, ab, ref or _default_branch(conn, repo)
+        )
     raise HTTPException(status_code=404, detail="Not Found")
 
 
@@ -5628,19 +5686,22 @@ def _file_obj(owner: str, repo: str, row, api_base: str = "", ref: str | None = 
     """The Contents API's file-object shape (base64 body), used by both /contents/{path}
     and /readme — real GitHub serves both from the same underlying object.
 
-    `ref` is carried into every link, as real GitHub does. Without it a `?ref=`-selected response
-    holds one snapshot's bytes while `url`/`_links.self` fetch HEAD, so a client re-reading the file
-    it was just handed gets different content under the same `path`. It is the SELECTED ref rather
-    than the row's own, so a ref that named no snapshot (and fell back to HEAD) does not invent a
-    revision the corpus never stated.
+    Its `url`, `html_url` and `download_url`, and the `_links` that repeat them, name `ref` with its
+    `/` unencoded, and for a read that sent no ref, or an empty one, the callers pass the
+    repository's default branch, as real does. Measured on api.github.com on psf/requests: on
+    2026-12-03 `contents/.coveragerc` and `contents` with `?ref=bug/5671`, `?ref=v2.32.3` and no
+    ref, and on 2026-12-04 `readme` with the same three, `contents/docs` with `?ref=bug/5671` and no
+    ref, `contents/.coveragerc?ref=`, whose links name `main`, and `?ref=bug%2F5671` on
+    `contents/.coveragerc`, `contents` and `readme`, whose links name `bug/5671`; and on
+    python/cpython `readme/Doc`. It is the SELECTED ref rather than the row's own, so a ref that
+    named no snapshot (and fell back to HEAD) does not invent a revision the corpus never stated.
     """
     content = row["content"]
     path = row["path"]
     name = path.rsplit("/", 1)[-1]
     sha = _blob_sha(content)
-    q = f"?ref={quote(ref, safe='')}" if ref else ""
-    rev = quote(ref, safe="") if ref else "main"
-    url = f"{api_base}/repos/{owner}/{repo}/contents/{path}{q}"
+    rev = quote(ref or _DEFAULT_BRANCH, safe="/")
+    url = f"{api_base}/repos/{owner}/{repo}/contents/{path}?ref={rev}"
     git_url = f"{api_base}/repos/{owner}/{repo}/git/blobs/{sha}"
     html_url = f"https://github.com/{owner}/{repo}/blob/{rev}/{path}"
     download_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{rev}/{path}"
@@ -5661,18 +5722,25 @@ def _file_obj(owner: str, repo: str, row, api_base: str = "", ref: str | None = 
     }
 
 
-def _contents_child(owner: str, repo: str, entry: dict, api_base: str = "") -> dict:
-    """One element of a directory listing (real Contents API array shape)."""
+def _contents_child(
+    owner: str, repo: str, entry: dict, api_base: str = "", ref: str | None = None
+) -> dict:
+    """One element of a directory listing (real Contents API array shape).
+
+    Its links name `ref` as :func:`_file_obj` describes, a subdirectory's as well as a file's, and
+    the measurements are there.
+    """
     is_file = entry["type"] == "blob"
     name = entry["path"].rsplit("/", 1)[-1]
-    self_url = f"{api_base}/repos/{owner}/{repo}/contents/{entry['path']}"
+    rev = quote(ref or _DEFAULT_BRANCH, safe="/")
+    self_url = f"{api_base}/repos/{owner}/{repo}/contents/{entry['path']}?ref={rev}"
     git_url = (
         f"{api_base}/repos/{owner}/{repo}/git/blobs/{entry['sha']}"
         if is_file
         else f"{api_base}/repos/{owner}/{repo}/git/trees/{entry['sha']}"
     )
     html_url = (
-        f"https://github.com/{owner}/{repo}/{'blob' if is_file else 'tree'}/main/{entry['path']}"
+        f"https://github.com/{owner}/{repo}/{'blob' if is_file else 'tree'}/{rev}/{entry['path']}"
     )
     return {
         "name": name,
@@ -5683,7 +5751,7 @@ def _contents_child(owner: str, repo: str, entry: dict, api_base: str = "") -> d
         "html_url": html_url,
         "git_url": git_url,
         "download_url": (
-            f"https://raw.githubusercontent.com/{owner}/{repo}/main/{entry['path']}"
+            f"https://raw.githubusercontent.com/{owner}/{repo}/{rev}/{entry['path']}"
             if is_file
             else None
         ),

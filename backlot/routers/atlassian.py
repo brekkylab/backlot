@@ -2939,9 +2939,12 @@ def _status_category(status: str) -> dict:
 
 
 def _jira_status(status: str) -> dict:
+    # Real Jira's status carries a description; the corpus records none, so it is
+    # served empty, as `resolution` already is below.
     return {
         "id": str(synth.github_user_id("status:" + status)),
         "name": status,
+        "description": "",
         "statusCategory": _status_category(status),
     }
 
@@ -2985,7 +2988,11 @@ def _jira_ref(request: Request, row, site: str = "") -> dict:
         "self": f"{site}/rest/api/3/issue/{row['numeric_id']}" if site else None,
         "fields": {
             "summary": row["title"],
-            "status": {"name": status, "statusCategory": _status_category(status)},
+            "status": {
+                "name": status,
+                "description": "",
+                "statusCategory": _status_category(status),
+            },
             "priority": {"name": row["priority"] or "Medium"},
             "issuetype": {"name": row["issuetype"]},
         },

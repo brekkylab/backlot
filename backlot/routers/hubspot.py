@@ -825,13 +825,6 @@ _SINGULAR = {
     "note": "notes",
     "email": "emails",
     "meeting": "meetings",
-    # Not a singular: the event-type name HubSpot reads as MEETING_EVENT, the type `meetings`
-    # names. Measured against api.hubapi.com on 2026-12-05, on batch/read only: `meeting_event`
-    # answered 207 with the OBJECT_NOT_FOUND error naming MEETING_EVENT, as `meetings`,
-    # `meeting` and `0-47` did, while `meeting_events` answered 400 `Unable to infer object type
-    # from: meeting_events`, so only the singular form maps. The other routes follow the shared
-    # registry, as every other spelling does.
-    "meeting_event": "meetings",
     "call": "calls",
     "task": "tasks",
     "feedback_submission": "feedback_submissions",
@@ -927,6 +920,13 @@ _TYPE_ID = re.compile(r"\d+-\d+")
 _CANONICAL = {name: name for name in _STANDARD_OBJECT_TYPES}
 _CANONICAL.update(_SINGULAR)
 _CANONICAL.update(_TYPE_IDS)
+# `meeting_event`, the event-type name real's errors give `meetings`, is a spelling of that type
+# too. Measured against api.hubapi.com on 2026-12-05: `meeting_event` answered batch/read with the
+# 207 naming MEETING_EVENT, and the listing, `archived=true`, a record, search and the v4
+# associations read on either side as `meetings` did, while `meeting_events` answered 400
+# `Unable to infer object type from: meeting_events` on each. No write was sent it. It stays out
+# of `_SINGULAR`, which `_PLURAL` inverts.
+_CANONICAL["meeting_event"] = "meetings"
 
 
 # `_CANONICAL` keyed by each spelling in upper case, the form `_canonical` reads a segment in.

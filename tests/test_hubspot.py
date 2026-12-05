@@ -380,6 +380,10 @@ def test_hubspot_unknown_object_type_is_400(client, admin_h):
     r = client.get("/hubspot/crm/v3/objects/appointment", headers=admin_h)
     assert r.status_code == 400
     assert r.json()["message"] == "Unable to infer object type from: appointment"
+    # `meeting_events` names nothing, though `meeting_event` names `meetings` (`_CANONICAL`).
+    r = client.get("/hubspot/crm/v3/objects/meeting_events", headers=admin_h)
+    assert r.status_code == 400
+    assert r.json()["message"] == "Unable to infer object type from: meeting_events"
 
 
 @pytest.mark.parametrize(

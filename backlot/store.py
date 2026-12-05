@@ -5085,6 +5085,17 @@ def all_user_emails(conn) -> list[str]:
     return [r[0] for r in conn.execute("SELECT id FROM principals WHERE type = 'user' ORDER BY id")]
 
 
+def github_named_emails(conn) -> list[str]:
+    """Every address a GitHub row names as its author or an assignee, or a comment as its author.
+    Not all are principals: an assignee is not registered as one."""
+    rows = conn.execute(
+        "SELECT author_email FROM github_items "
+        "UNION SELECT author_email FROM github_comments "
+        "UNION SELECT value FROM github_items, json_each(COALESCE(assignees, '[]'))"
+    )
+    return [r[0] for r in rows if r[0]]
+
+
 def slack_is_deactivated(conn, email) -> bool:
     """Whether a roster entry named ``email`` with ``deactivated: true`` — see
     ``backlot.routers.slack._user_obj`` for the vendor shape this drives."""

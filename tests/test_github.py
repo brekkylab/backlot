@@ -560,6 +560,12 @@ def gh_labelled(tmp_path_factory):
             "subtype": kind,
             "visibility": visibility,
             "author_email": "hana@acme.com" if visibility == "private" else "bob@acme.com",
+            # cleo authors and comments on nothing: the corpus names that login as an assignee only
+            "assignees": {
+                "Bug": ["bob@acme.com"],
+                "Fix": ["bob@acme.com", "cleo@acme.com"],
+                "Private bug": ["hana@acme.com"],
+            }.get(title, []),
             "state": "open",
             "created": "2026-09-01T00:00:00Z",
             "updated": [
@@ -635,6 +641,8 @@ _LABEL_FILTER = {
 _BOB = synth.github_login("bob@acme.com")
 _HANA = synth.github_login("hana@acme.com")
 _BY_BOB = {"Bug", "Docs", "Fix"}
+_CLEO = synth.github_login("cleo@acme.com")
+_ASSIGNED = {"Bug", "Fix", "Private bug"}
 
 #: What api.github.com served `GET /repos/psf/requests/issues?state=all` for each `creator`,
 #: transposed to this corpus (the rule and its date are in
@@ -652,6 +660,25 @@ _CREATOR_FILTER = {
     f"creator={_BOB}&creator=": _LABELLED,
     # beside `labels`, the two filters are both applied
     f"creator={_BOB}&labels=documentation": {"Docs", "Fix"},
+}
+
+
+#: What api.github.com served the same listing for each `assignee`, transposed to this corpus
+#: (the rule and its dates are in :func:`backlot.routers.github.list_issues`): the rows a login is
+#: among the assignees of, compared without case; `[]` for an account, here the org, with none; the
+#: assigned rows for `*` and the others for `none`; nothing filtered without `=`; and of a repeated
+#: parameter the last one read.
+_ASSIGNEE_FILTER = {
+    f"assignee={_BOB}": {"Bug", "Fix"},
+    f"assignee={_BOB.upper()}": {"Bug", "Fix"},
+    f"assignee={_CLEO}": {"Fix"},
+    f"assignee={_HANA}": {"Private bug"},
+    "assignee=acme": set(),
+    "assignee=*": _ASSIGNED,
+    "assignee=none": {"Docs"},
+    "assignee": _LABELLED,
+    "assignee=zz-no-such-login&assignee=*": _ASSIGNED,
+    f"assignee={_BOB}&labels=documentation": {"Fix"},
 }
 
 
@@ -711,10 +738,10 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
     asked by the admin and by a token that cannot see the private issue, to which hana's login
     serves `[]`. The pull is served like the issues, and the source file never is. Then the answer
     each listing, the issues and an issue's comments, gives a `since` it cannot read, alone and
-    beside another refused value."""
+    beside another refused value, and the issues give an `assignee` that names no account."""
     c, url, admin, scoped = gh_labelled
     callers = {"admin": (admin, set()), "scoped": (scoped, {"Private bug"})}
-    filters = _LABEL_FILTER | _CREATOR_FILTER | _SINCE_FILTER
+    filters = _LABEL_FILTER | _CREATOR_FILTER | _ASSIGNEE_FILTER | _SINCE_FILTER
     answered = {}
     for who, (headers, _) in callers.items():
         for query in filters:
@@ -750,7 +777,30 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
             "status": "422",
         },
     )
+
+    def bad_assignee(value):
+        error = {"value": value, "resource": "Issue", "field": "assignee", "code": "invalid"}
+        return (422, {**bad_state[1], "errors": [error]})
+
+    bad_milestone = (
+        422,
+        {
+            **bad_state[1],
+            "errors": [
+                {"value": "abc", "resource": "Issue", "field": "milestone", "code": "invalid"}
+            ],
+        },
+    )
     expected = {
+        (url, "assignee=zz-no-such-login"): bad_assignee("zz-no-such-login"),
+        (url, "assignee="): bad_assignee(""),
+        (url, "assignee=None"): bad_assignee("None"),
+        (url, "assignee=NONE"): bad_assignee("NONE"),
+        (url, "assignee=none&assignee=zz-no-such-login"): bad_assignee("zz-no-such-login"),
+        (url, "assignee=&since=nope"): bad_assignee(""),
+        (url, "assignee=&state=bogus"): bad_state,
+        (url, "assignee=&milestone=abc"): bad_milestone,
+        (missing_repo, "assignee="): refused(404, "Not Found", issues_anchor),
         (url, "since=nope"): on_issues,
         (url, "since=1700000000"): on_issues,
         (url, "since=2026-02-32"): on_issues,
@@ -891,6 +941,8 @@ _FILTERED_WALKS = {
         {"Docs", "Fix"},
         [f"creator={_BOB}", "labels=documentation"],
     ),
+    f"assignee={_BOB.upper()}": ({"Bug", "Fix"}, [f"assignee={_BOB.upper()}"]),
+    "assignee=*": (_ASSIGNED, ["assignee=%2A"]),
 }
 
 
@@ -918,7 +970,7 @@ def test_github_the_issue_and_comment_listings_filter_before_they_page(gh_labell
                 sorted(
                     param
                     for param in nxt.partition("?")[2].split("&")
-                    if param.startswith(("labels=", "creator=", "since="))
+                    if param.startswith(("labels=", "creator=", "assignee=", "since="))
                 )
             )
             r = c.get(nxt, headers=admin)
@@ -927,6 +979,13 @@ def test_github_the_issue_and_comment_listings_filter_before_they_page(gh_labell
         query: ([200] * len(titles), sorted(titles), [sorted(params)] * (len(titles) - 1))
         for query, (titles, params) in _FILTERED_WALKS.items()
     }
+    # An `assignee` with no `=` is served, its links carry `assignee=`, and following one is the
+    # empty value's 422, as real's own `next` was.
+    first = c.get(f"{url}?assignee&per_page=1", headers=admin)
+    nxt = _link_rels(first.headers["Link"])["next"]
+    followed = c.get(nxt, headers=admin)
+    assert (first.status_code, "assignee=" in nxt.partition("?")[2].split("&")) == (200, True)
+    assert (followed.status_code, followed.json()["errors"][0]["value"]) == (422, "")
     issue = next(row for row in c.get(url, headers=admin).json() if row["title"] == "Bug")
     comments_url = f"{url}/{issue['number']}/comments"
     cases = {

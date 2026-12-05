@@ -705,7 +705,7 @@ def test_every_comparison_ships_a_baseline(tmp_path):
         if name == "linear":
             # Measured 2026-11-10: see each entry's note.
             hidden = {
-                "Document": ["contentState", "cycle", "summary"],
+                "Document": ["contentState", "summary"],
                 "ProjectStatus": ["inheritedFrom", "team", "teamId"],
             }
             for type_name, fields in hidden.items():

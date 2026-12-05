@@ -2403,7 +2403,10 @@ def _get_part(request: Request, bucket: str) -> Response:
     date with no date and `RequestTimeTooSkewed` dated 2020-01-01; `AWS garbage` got that 403 for an
     empty or unreadable date and, as `Bearer garbage` did, the 500 for one past the year 9999; and
     with a current date `AWS  garbage` got the 400 naming the header as sent and `AWS  <key>:sig`
-    ``_V4_ALGORITHM_ONLY``.
+    ``_V4_ALGORITHM_ONLY``. With a current date `AWS4-HMAC-SHA256 garbage` got the 400 naming the
+    header's three components with no `x-amz-content-sha256`, with `UNSIGNED-PAYLOAD` (2026-12-02)
+    and with `bogus` (2026-12-04), and `AWS4-ECDSA-P256-SHA256 garbage` got it with none
+    (2026-12-04), so the components are read ahead of the payload hash here (``date_first``).
 
     Its query is refused in this order: a repeated `part`, then a missing or repeated `uploadId`,
     then a missing or repeated `partNumber`, the missing one as above and the repeated one 400

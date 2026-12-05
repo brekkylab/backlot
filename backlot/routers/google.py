@@ -4367,30 +4367,48 @@ def _drive_refuse_a_trailing_comma(request: Request) -> None:
         raise gerr.invalid_parameter("fields", f"Invalid field selection {mask}")
 
 
-# The values files.list takes for `spaces`, a comma-separated list, and for `corpora`, per the Drive
-# v3 reference. `appDataFolder` and `photos` are spaces the `drive` scope does not reach.
-_DRIVE_SPACES = frozenset({"drive", "appDataFolder", "photos"})
+# What Google trims a value or a name in one of: every character Python counts as white space but
+# U+001C to U+001F, which were refused as part of it. Measured on a Docs `fields` name on
+# 2026-11-03; files.list trimmed the ten of them sent on 2026-12-05 and refused U+001C and U+001F.
+_GOOGLE_SPACE = "".join(
+    c for c in map(chr, range(0x3001)) if c.isspace() and c not in "\x1c\x1d\x1e\x1f"
+)
+
+# The `spaces` spellings files.list took on 2026-12-05, each to the space it names.
+_DRIVE_SPACES = {
+    **dict.fromkeys(("drive", "Drive", "DRIVE"), "drive"),
+    **dict.fromkeys(
+        ("appDataFolder", "AppDataFolder", "APP_DATA_FOLDER", "app_data_folder"), "appDataFolder"
+    ),
+    **dict.fromkeys(("photos", "Photos", "PHOTOS"), "photos"),
+}
+# The `corpora` values the Drive v3 reference lists; `User`, `DOMAIN` and `AllDrives` were refused
+# on 2026-12-05.
 _DRIVE_CORPORA = frozenset({"user", "domain", "drive", "allDrives"})
 
 
-def _drive_refuse_spaces_and_corpora(params) -> None:
-    """Refuse a `spaces` or `corpora` value files.list does not take, and a space other than
-    `drive`. Measured on files.list on 2026-11-28 with a token carrying the `drive` scope:
-    `spaces=bogus` was 400 `Invalid Value` at location `space`; `spaces=appDataFolder`,
-    `spaces=photos` and `spaces=drive,appDataFolder` were 403 `insufficientScopes` at `spaces`;
-    `corpora=bogus` was 400 `Invalid Value` with no location; `spaces=drive`, an empty `spaces`,
-    `corpora=user`, an empty `corpora` and `corpora=domain` were each a listing. Where these come
-    among the other refusals was not measured."""
-    spaces = gerr.first_repeat(params, "spaces")
-    if spaces:
-        names = spaces.split(",")
-        if not _DRIVE_SPACES.issuperset(names):
-            raise gerr.invalid_value("space")
-        if set(names) != {"drive"}:
-            raise gerr.insufficient_spaces_scopes()
+def _drive_listed_spaces(params) -> frozenset[str] | None:
+    """The spaces a files.list `spaces` names, ``None`` for an absent or empty one; a `spaces` or
+    `corpora` value files.list does not take is refused. Measured on files.list on 2026-11-28 and
+    2026-12-05 with a token carrying the `drive` scope, each value read off the first repeat:
+    `corpora` and each comma-separated item of `spaces` were read trimmed of `_GOOGLE_SPACE`, an
+    item left empty named nothing, and a `spaces` that named nothing listed no files. A `corpora`
+    outside `_DRIVE_CORPORA` was 400 `Invalid Value` with no location, ahead of a `spaces` item
+    outside `_DRIVE_SPACES`, which was 400 `Invalid Value` at location `space` beside `drive` or
+    `appDataFolder`, in either order. A space other than `drive` was the 403 of
+    `gerr.insufficient_spaces_scopes`, which `drive_files_list` raises later in its order."""
     corpora = gerr.first_repeat(params, "corpora")
-    if corpora and corpora not in _DRIVE_CORPORA:
+    if corpora and corpora.strip(_GOOGLE_SPACE) not in _DRIVE_CORPORA:
         raise gerr.GoogleError(400, "Invalid Value", reason="invalid")
+    spaces = gerr.first_repeat(params, "spaces")
+    if not spaces:
+        return None
+    try:
+        return frozenset(
+            _DRIVE_SPACES[name] for item in spaces.split(",") if (name := item.strip(_GOOGLE_SPACE))
+        )
+    except KeyError:
+        raise gerr.invalid_value("space") from None
 
 
 def _drive_mask(fields: str | None) -> list[tuple[str, ...]] | None:
@@ -5176,6 +5194,9 @@ async def drive_files_list(request: Request):
     _drive_refuse_a_trailing_comma(request)
     # 400 on an unusable key, 403 on a key named twice
     order = _drive_order_specs(gerr.first_repeat(params, "orderBy"))
+    # A `corpora` or `spaces` value it does not take comes next, ahead of a bad
+    # `includePermissionsForView` and the shared-drive 403 (Drive files.list, 2026-12-05).
+    spaces = _drive_listed_spaces(params)
     _drive_refuse_a_permissions_view(request)
     shared_items = _drive_true(request, "includeItemsFromAllDrives") or _drive_true(
         request, "includeTeamDriveItems"
@@ -5184,12 +5205,14 @@ async def drive_files_list(request: Request):
         _drive_true(request, "supportsAllDrives") or _drive_true(request, "supportsTeamDrives")
     ):
         raise gerr.supports_all_drives_required()
-    _drive_refuse_spaces_and_corpora(params)
     q = gerr.first_repeat(params, "q") or ""
     query = _drive_q_parse(q)  # 400 on a clause Backlot cannot evaluate; None when there is no q
     fulltext = any(t.field == "fullText" for t in _drive_q_terms(query))
     if order and fulltext:
         raise gerr.sorting_not_supported_fulltext()
+    # A space the `drive` scope does not reach is refused next (Drive files.list, 2026-12-05).
+    if spaces and spaces != {"drive"}:
+        raise gerr.insufficient_spaces_scopes()
     # Drive resolves every parent in a query, including one under `or` or `not`: measured on
     # files.list on 2026-11-28, an unknown id is 404 `File not found: .`, with no id in the
     # message, while an existing non-folder file is a readable parent with no children. A file or
@@ -5239,16 +5262,16 @@ async def drive_files_list(request: Request):
     scoped = [pid for pid in parent_ids if pid not in roots]
     container = next((n for pid in scoped if (n := _drive_folder_name_by_id(conn, pid))), None)
     # Backlot's folders all hang directly under the root, so a query scoped inside one can only
-    # match files — no folder stream to build.
+    # match files — no folder stream to build. A `spaces` that names no space lists nothing.
     folders = (
         []
-        if scoped
+        if scoped or spaces == frozenset()
         else _drive_folder_candidates(conn, ids, query, me, _drive_q_fulltext_ids(hits))
     )
 
     # The row stream as (count, fetch) so the SQL paths stay SQL-paginated: a crawl costs one page
     # of rows per request, not a full-corpus scan re-run for every page.
-    if in_root and scoped:
+    if spaces == frozenset() or (in_root and scoped):
         total_rows, fetch = 0, lambda o, n: []  # a file is at the root or in a folder, not both
     elif in_root and (scope := _drive_q_plain_folder(query)):
         # The files at the root are the ones a write created there (`_DRIVE_ROOT_FOLDER`): every

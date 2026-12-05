@@ -562,6 +562,18 @@ def notion():
     )
     pid = synth.notion_id("nt-runbook")
     check("Notion", "pages.retrieve")(lambda: c.pages.retrieve(pid)["object"])
+    check("Notion", "pages.retrieve filter_properties")(
+        lambda: (
+            "title only"
+            if list(
+                c.pages.retrieve(synth.notion_id("nt-task-1"), filter_properties=["title"])[
+                    "properties"
+                ]
+            )
+            == ["title"]
+            else 1 / 0
+        )
+    )
     blocks = c.blocks.children.list(pid)["results"]
     check("Notion", "blocks.children.list")(lambda: f"{len(blocks)} block(s)" if blocks else 1 / 0)
     typed = {block["type"]: block[block["type"]] for block in blocks}

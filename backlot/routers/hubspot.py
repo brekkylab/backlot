@@ -340,6 +340,21 @@ _HUBSPOT_BATCH_TOO_MANY = (
     "Please reduce the number of items and try again"
 )
 
+# A listing and a batch/read that ask for property histories take 50, not 100. Measured against
+# api.hubapi.com's contacts on 2026-11-28: `limit=51` with `propertiesWithHistory=nosuch`, and
+# `limit=100` and `limit=101` with `=email`, drew the listing's message below, where `limit=51`
+# with an empty `propertiesWithHistory=` was 200 and `limit=0` with `=email` the below-1 message.
+# A batch of 51 inputs with `["nosuch"]` and one of 101 with `["email"]` drew the batch's message,
+# where 50 with `["email"]`, and 51 with `[]` or without the member, were 207.
+_HISTORY_MAX = 50
+_HISTORY_LIMIT_TOO_HIGH = (
+    "You can only request at most 50 objects in one request for properties with history."
+)
+_HISTORY_BATCH_TOO_MANY = (
+    "The maximum number of inputs supported in a batch request for property histories is 50. "
+    "Please reduce the number of items and try again"
+)
+
 
 def _batch_read_id(raw: bytes, i: int, item) -> str:
     """The id `batch_read` looks ``inputs[i]`` up by. A string in `inputs` is answered as
@@ -583,13 +598,15 @@ def _limit_out_of_range(message: str, n: int, category: str = "VALIDATION_ERROR"
 
 
 def _listing_limit(request: Request) -> int | JSONResponse:
-    """The object listing's `limit` (`_query_limit`), or real's 400 for one below 1 or past
-    `_PAGE_MAX`."""
+    """The object listing's `limit` (`_query_limit`), or real's 400 for one below 1, past
+    `_HISTORY_MAX` beside a `propertiesWithHistory` that is not empty, or past `_PAGE_MAX`."""
     n = _query_limit(request, 10)
     if isinstance(n, JSONResponse):
         return n
     if n < 1:
         return _limit_out_of_range("Limit must be greater than or equal to 1.", n)
+    if n > _HISTORY_MAX and any(request.query_params.getlist("propertiesWithHistory")):
+        return _limit_out_of_range(_HISTORY_LIMIT_TOO_HIGH, n)
     if n > _PAGE_MAX:
         return _limit_out_of_range("You can only request at most 100 objects in one request.", n)
     return n
@@ -2549,6 +2566,8 @@ async def batch_read(object_type: str, request: Request):
     inputs = body.get("inputs") or []
     raw = await request.body()
     ids = dict.fromkeys(_batch_read_id(raw, i, item) for i, item in enumerate(inputs))
+    if body.get("propertiesWithHistory") and len(ids) > _HISTORY_MAX:
+        return _error(400, _HISTORY_BATCH_TOO_MANY)
     if len(ids) > _HUBSPOT_BATCH_MAX:
         return _error(400, _HUBSPOT_BATCH_TOO_MANY)
     conn, visible = auth.conn(request), auth.visible_ids(request, caller)

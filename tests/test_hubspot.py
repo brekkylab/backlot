@@ -2726,6 +2726,9 @@ _UNPARSEABLE_LIMIT = {
 _BELOW_ONE = "Limit must be greater than or equal to 1."
 _PAST_100 = "You can only request at most 100 objects in one request."
 _PAST_500 = "Limit must be between 0 and 500."
+_PAST_50_WITH_HISTORY = (
+    "You can only request at most 50 objects in one request for properties with history."
+)
 
 
 def _lq(id, path, query, want):
@@ -2761,6 +2764,12 @@ _LIMIT_QUERY_ROWS = [
     _lq("listing-no-break-space", _COMPANIES, "limit=%C2%A0", _UNPARSEABLE_LIMIT),
     _lq("listing-abc-then-2", _COMPANIES, "limit=abc&limit=2", _UNPARSEABLE_LIMIT),
     _lq("listing-0-then-2", _COMPANIES, "limit=0&limit=2", _limit_refusal(_BELOW_ONE, "0")),
+    _lq("listing-51-with-history", _COMPANIES, "limit=51&propertiesWithHistory=nosuch", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
+    _lq("listing-100-with-history", _COMPANIES, "limit=100&propertiesWithHistory=email", _limit_refusal(_PAST_50_WITH_HISTORY, "100")),
+    _lq("listing-101-with-history", _COMPANIES, "limit=101&propertiesWithHistory=email", _limit_refusal(_PAST_50_WITH_HISTORY, "101")),
+    _lq("listing-0-with-history", _COMPANIES, "limit=0&propertiesWithHistory=email", _limit_refusal(_BELOW_ONE, "0")),
+    _lq("listing-50-with-history", _COMPANIES, "limit=50&propertiesWithHistory=email", ("", False)),
+    _lq("listing-51-with-empty-history", _COMPANIES, "limit=51&propertiesWithHistory=", ("", False)),
     _lq("archived-meetings-0", _MEETINGS, "archived=true&limit=0", _limit_refusal(_BELOW_ONE, "0")),
     _lq("archived-meetings-abc", _MEETINGS, "archived=true&limit=abc", _UNPARSEABLE_LIMIT),
     _lq("listing-plus-1", _COMPANIES, "limit=%2B1", ("limit=1", True)),
@@ -2953,6 +2962,42 @@ def test_hubspot_batch_read_refuses_more_than_100_ids(client, admin_h, inputs, s
         ids = [str(item["id"]) if isinstance(item, dict) else item for item in inputs]
         assert body["errors"][0]["context"] == {"ids": list(dict.fromkeys(ids))}
         _batch_body(r)
+
+
+_PAST_100_IDS = (
+    "The maximum number of inputs supported in a batch is 100. "
+    "Please reduce the number of items and try again"
+)
+_PAST_50_HISTORIES = (
+    "The maximum number of inputs supported in a batch request for property histories is 50. "
+    "Please reduce the number of items and try again"
+)
+
+
+@pytest.mark.parametrize(
+    "history, count, refusal",
+    [
+        pytest.param(["nosuch"], 51, _PAST_50_HISTORIES, id="51"),
+        pytest.param(["email"], 101, _PAST_50_HISTORIES, id="101"),
+        pytest.param(["email"], 50, None, id="50"),
+        pytest.param([], 51, None, id="empty-list-51"),
+        pytest.param(None, 51, None, id="null-51"),
+        pytest.param([], 101, _PAST_100_IDS, id="empty-list-101"),
+    ],
+)
+def test_hubspot_batch_read_takes_50_ids_with_property_history(
+    client, admin_h, history, count, refusal
+):
+    inputs = [{"id": str(i)} for i in range(1, count + 1)]
+    body = {"propertiesWithHistory": history, "inputs": inputs}
+    r = client.post("/hubspot/crm/v3/objects/contacts/batch/read", headers=admin_h, json=body)
+    if refusal is None:
+        assert r.status_code == 207, r.text
+    else:
+        assert (r.status_code, _body(r)) == (
+            400,
+            {"status": "error", "message": refusal, "category": "VALIDATION_ERROR"},
+        )
 
 
 def test_hubspot_batch_read(client, admin_h):

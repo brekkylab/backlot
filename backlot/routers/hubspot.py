@@ -2520,7 +2520,13 @@ async def search_objects(object_type: str, request: Request):
     "/crm/v3/objects/{object_type}/batch/read", response_model=HubspotPage, openapi_extra=_B_BATCH
 )
 async def batch_read(object_type: str, request: Request):
-    """Only contacts/deals measured; other standard singulars and uppercased custom names inferred."""
+    """A missing id's error names the type as real named it for each standard type it answered on
+    2026-12-05 (api.hubapi.com): its singular in upper case, `LINE_ITEM` and `POSTAL_MAIL` among
+    them, and `MEETING_EVENT` for meetings, the same under each singular, upper-case and
+    objectTypeId spelling asked. The types real answered with a 403 for want of a scope
+    (appointments, courses, listings and payments among them) take their singular by inference, and
+    a custom type its corpus spelling in upper case: the same token was refused the portal's
+    schemas."""
     started = time.time()
     caller = _caller(request)
     if caller is None:
@@ -2553,7 +2559,9 @@ async def batch_read(object_type: str, request: Request):
             missing.append(rid)
             continue
         results.append(_record(row, keep))
-    # HubSpot POST /crm/v3/objects/{object_type}/batch/read, measured 2026-09-30.
+    # The keys in real's order, `startedAt` and `completedAt` in UTC with milliseconds and the first
+    # not after the second, as in every 200 and 207 batch/read answer api.hubapi.com gave on
+    # 2026-12-05.
     out: dict = {
         "completedAt": _crm_time(max(started, time.time())),
         "status": "COMPLETE",
@@ -2565,6 +2573,8 @@ async def batch_read(object_type: str, request: Request):
         name = (
             _PLURAL.get(canonical, canonical.removesuffix("s")) if canonical else object_type
         ).upper()
+        if canonical == "meetings":
+            name = "MEETING_EVENT"
         # Real's missing-id order varied between runs; retain first input occurrence here.
         out["errors"] = [
             {

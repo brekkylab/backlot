@@ -39,7 +39,8 @@ def _body(r):
 
 
 def _batch_body(r):
-    """HubSpot BatchResponseSimplePublicObject's date-time format is schema-based, not measured."""
+    """A batch/read answer's body less its timestamps, after checking its keys and timestamps are as
+    ``backlot.routers.hubspot.batch_read`` gives them."""
     body = r.json()
     keys = ["completedAt", "status", "startedAt", "results"]
     if r.status_code == 207:
@@ -2841,7 +2842,8 @@ def test_hubspot_associations_page_past_the_first_page(client, admin_h):
 
 
 def test_hubspot_batch_read_partial_is_207(client, admin_h):
-    """batch_read's measured contacts/deals envelope and inferred names for other standard types."""
+    """batch_read's envelope and the type its missing-id error names, measured and inferred as
+    ``backlot.routers.hubspot.batch_read`` says."""
     company = client.get("/hubspot/crm/v3/objects/companies", headers=admin_h).json()["results"][0]
     contact = client.get("/hubspot/crm/v3/objects/contacts", headers=admin_h).json()["results"][0]
     cid, rid = company["id"], contact["id"]
@@ -2867,6 +2869,9 @@ def test_hubspot_batch_read_partial_is_207(client, admin_h):
             ("notes", "NOTE"),
             ("line_items", "LINE_ITEM"),
             ("taxes", "TAX"),
+            ("meetings", "MEETING_EVENT"),
+            ("meeting", "MEETING_EVENT"),
+            ("0-47", "MEETING_EVENT"),
             ("appointments", "APPOINTMENT"),
             ("courses", "COURSE"),
             ("listings", "LISTING"),
@@ -2969,7 +2974,8 @@ def test_hubspot_batch_read(client, admin_h):
 
 
 def test_hubspot_batch_read_custom_type_names(tmp_path):
-    """Custom error names are unmeasured: uppercase the corpus spelling without singularizing."""
+    """A custom type's missing-id error names its corpus spelling in upper case, as
+    ``backlot.routers.hubspot.batch_read`` infers it."""
     from tests._helpers import client_for
 
     rows = [("Widgets", "WIDGETS"), ("2-12345", "2-12345")]

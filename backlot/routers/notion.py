@@ -176,6 +176,16 @@ _P_FILTER_PROPERTIES = qp(
         "database keeps its title whatever is listed."
     ),
 )
+_P_PAGE_FILTER_PROPERTIES = qp(
+    "filter_properties",
+    description=(
+        "A property id or name; repeat the parameter, or spell it `filter_properties[]` or "
+        "`filter_properties[0]`, to list several. A page inside a database comes back with only "
+        "the listed properties, in the order listed. An unknown name or id is refused, as is an "
+        "empty value except a lone unbracketed `filter_properties=`; a page outside a database "
+        "keeps its title whatever is listed."
+    ),
+)
 _P_COMMENTS = [qp("block_id", required=True), *_P_PAGINATE]
 
 
@@ -256,8 +266,9 @@ def _query_extra(serves: str, refuses: str) -> dict:
                 description=(
                     "A property id or name; repeat the parameter, or spell it "
                     "`filter_properties[]` or `filter_properties[0]`, to list several. Each row "
-                    "comes back with only the listed properties, and a name the data source does "
-                    "not have is refused."
+                    "comes back with only the listed properties, in the order listed. A name "
+                    "the data source does not have is refused, as is an empty value except a "
+                    "lone unbracketed `filter_properties=`."
                 ),
             ),
         ],
@@ -974,13 +985,18 @@ def _block_child(conn, page_row, block: dict) -> dict:
     }
 
 
-@router.get("/pages/{page_id}", response_model=NotionObject, openapi_extra=_params())
+@router.get(
+    "/pages/{page_id}",
+    response_model=NotionObject,
+    openapi_extra=_params(_P_PAGE_FILTER_PROPERTIES),
+)
 async def get_page(page_id: str, request: Request):
     page_id = _path_id(request, page_id)
     caller = auth.resolve_bearer(request)
     if (refusal := _refusal(request, caller)) is not None:
         return refusal
-    if (refusal := _get(request, req.PAGE_QUERY, reads_filter_properties=True)[1]) is not None:
+    query, refusal = _get(request, req.PAGE_QUERY, reads_filter_properties=True)
+    if refusal is not None:
         return refusal
     conn = auth.conn(request)
     # One ACL-scoped query, not a resolve followed by a get_document refetch of the same row:
@@ -989,7 +1005,16 @@ async def get_page(page_id: str, request: Request):
     row = store.notion_by_id(conn, _norm(page_id), auth.visible_ids(request, caller))
     if row is None or row["subtype"] == "database":
         return _error(request, 404, "object_not_found", f"Could not find page with ID: {page_id}.")
-    return _answer(request, _page_obj(conn, row, _version(request)))
+    page = _page_obj(conn, row, _version(request))
+    # A page outside a database keeps its title whatever `filter_properties` lists, `nope`
+    # included (api.notion.com, 2026-11-28 and 2026-12-05).
+    keep = query.get("filter_properties")
+    if keep is not None and page["parent"]["type"] in ("database_id", "data_source_id"):
+        parent = store.get_document(conn, "notion", row["parent_id"])
+        if (refusal := _filter_properties_refusal(request, parent, keep)) is not None:
+            return refusal
+        page = _named_properties(page, keep, parent)
+    return _answer(request, page)
 
 
 @router.get("/blocks/{block_id}", response_model=NotionObject, openapi_extra=_params())
@@ -1150,6 +1175,49 @@ def _property_names(db) -> set[str]:
     return {name for k, v in _schema_props(db).items() for name in (k, v["id"], v["name"])}
 
 
+def _named_properties(page: dict, keep: list[str] | None, db) -> dict:
+    """Narrow a row to the ids or names in ``keep``, once and in the order first named.
+
+    api.notion.com, 2026-12-05: `GET /v1/pages/{id}` under Notion-Version 2022-06-28,
+    2025-09-03 and 2026-03-11, and each query route under a version it serves, answered the title
+    and another property's id in request order, and a property named by both id and name once.
+    """
+    if keep is None:
+        return page
+    ids = {name: p["id"] for p in _schema_props(db).values() for name in (p["id"], p["name"])}
+    by_id = {v["id"]: k for k, v in page["properties"].items()}
+    named = {}
+    for name in keep:
+        key = by_id.get(ids.get(name))
+        if key is not None and key not in named:
+            named[key] = page["properties"][key]
+    page["properties"] = named
+    return page
+
+
+def _filter_properties_refusal(request: Request, db, keep: list[str] | None):
+    """Refuse the first name that is not a property id or name, with one empty-name exception.
+
+    api.notion.com on 2026-12-05: the page and both query routes served a lone unbracketed
+    `filter_properties=` as no properties and refused an empty value beside a name. The page
+    also refused bracketed, indexed and repeated empty values under Notion-Version 2025-09-03.
+    """
+    names = _property_names(db)
+    sent = [k for k, _ in request.query_params.multi_items() if _FILTER_PROPERTIES_KEY.fullmatch(k)]
+    lone = sent == ["filter_properties"]
+    for name in keep or []:
+        if name not in names and (name or not lone):
+            return _error(
+                request,
+                400,
+                "validation_error",
+                "The schema for the data source with the following ID is malformed: "
+                f"{db['data_source_id']}. The provided `filter_properties` contains an invalid "
+                f"attribute: {name}.",
+            )
+    return None
+
+
 def _unknown_filter_property(flt, names: set[str]) -> str | None:
     """The first `property` a filter names that the data source does not have, depth first and
     `and` before `or` whichever is sent first; a compound's own `property` is read by nothing
@@ -1213,22 +1281,13 @@ async def _query_rows(request: Request, row_id: str, *, data_sources: bool):
     start, session, named = _row_start(ids, body.get("start_cursor"), _query_session(db))
     if start is None:
         return _cursor_refusal(request, named)
-    # An empty name is no property's, and refused by none: `filter_properties=` lists nothing.
-    for name in keep or []:
-        if name and name not in names:
-            return _error(
-                request,
-                400,
-                "validation_error",
-                "The schema for the data source with the following ID is malformed: "
-                f"{db['data_source_id']}. The provided `filter_properties` contains an invalid "
-                f"attribute: {name}.",
-            )
+    if (refusal := _filter_properties_refusal(request, db, keep)) is not None:
+        return refusal
     page, after = _paged(rows, ids, start, _size(body.get("page_size")))
     if after is not None and session is not None:
         after = f"s:{session}:{after}"
     version = _version(request)
-    results = [_filter_properties(_page_obj(conn, r, version), keep) for r in page]
+    results = [_named_properties(_page_obj(conn, r, version), keep, db) for r in page]
     trailer = "page_or_data_source" if _data_sources_model(version) else "page_or_database"
     return _answer(request, _list_obj(results, after, trailer))
 

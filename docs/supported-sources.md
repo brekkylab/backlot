@@ -893,7 +893,7 @@ or a refusal, route by route as real answers it.
 | Endpoint | Notes |
 |---|---|
 | `POST search` | `filter` narrows to an object type and to the trash, which is empty here; `sort` is refused where real refuses it and otherwise not applied |
-| `pages/{id}` | |
+| `pages/{id}` | `filter_properties` selects a data-source row's properties by id or name, in the order listed; a lone `filter_properties=` selects none, any other empty name or an unknown one is refused, and a workspace page keeps its title |
 | `blocks/{id}` | |
 | `blocks/{id}/children` | A heading is never toggleable (`is_toggleable: false`) and a paragraph has no icon (`icon: null`) |
 | `databases/{id}` | Version-aware: `data_sources` from `2025-09-03`, inline `properties` before it |

@@ -15,6 +15,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import pytest
+import yaml
 
 from backlot import store, synth
 from backlot.express_http import weak_etag
@@ -816,9 +817,54 @@ def test_notion_cors_headers_preflight_and_vary_are_reals(client, notion_h):
 
 def test_notion_page_retrieve_and_blocks(client, notion_h):
     pid = synth.notion_id("nt-runbook")
-    r = client.get(f"/notion/v1/pages/{pid}", headers=notion_h)
-    assert r.status_code == 200
-    body = r.json()
+    row_id = synth.notion_id("nt-task-1")
+    invalid = (
+        "The schema for the data source with the following ID is malformed: "
+        f"{synth.notion_data_source_id('nt-tasks-db')}. The provided `filter_properties` "
+        "contains an invalid attribute: {}."
+    )
+    rows = [
+        (pid, "", ["title"]),
+        (row_id, "", ["title", "Priority", "Status"]),
+        (row_id, "?filter_properties=title", ["title"]),
+        (row_id, "?filter_properties=Name", ["title"]),
+        (row_id, "?filter_properties=title&filter_properties=Name", ["title"]),
+        (row_id, "?filter_properties=Status", ["Status"]),
+        (row_id, "?filter_properties=%50riority", ["Priority"]),
+        (row_id, "?filter_properties=Status&filter_properties=Status", ["Status"]),
+        (row_id, "?filter_properties=Status&filter_properties=title", ["Status", "title"]),
+        (row_id, "?filter_properties=Status&filter_properties=Priority", ["Status", "Priority"]),
+        (row_id, "?filter_properties=", []),
+        (row_id, "?filter_properties[]=", ""),
+        (row_id, "?filter_properties[0]=", ""),
+        (row_id, "?filter_properties=&filter_properties=", ""),
+        (row_id, "?filter_properties=title&filter_properties=", ""),
+        (row_id, "?filter_properties[]=&filter_properties[]=title", ""),
+        (row_id, "?filter_properties=&filter_properties=title", ""),
+        (row_id, "?filter_properties=nope", "nope"),
+        (row_id, "?filter_properties=TITLE", "TITLE"),
+        (pid, "?filter_properties=title", ["title"]),
+        (pid, "?filter_properties=", ["title"]),
+        (pid, "?filter_properties=nope", ["title"]),
+    ]
+    answered, expected = {}, {}
+    for target, query, want in rows:
+        r = client.get(f"/notion/v1/pages/{target}{query}", headers=notion_h)
+        page = r.json()
+        if (target, query) == (pid, ""):
+            body = page
+        answered[target, query] = (
+            r.status_code,
+            list(page["properties"]) if r.status_code == 200 else (page["code"], page["message"]),
+        )
+        expected[target, query] = (
+            (400, ("validation_error", invalid.format(want)))
+            if isinstance(want, str)
+            else (200, want)
+        )
+    assert answered == expected
+    op = client.get("/openapi.json").json()["paths"]["/notion/v1/pages/{page_id}"]["get"]
+    assert [p["name"] for p in op["parameters"] if p["in"] == "query"] == ["filter_properties"]
     assert body["object"] == "page" and body["id"] == pid
     assert body["properties"]["title"]["title"][0]["plain_text"] == "Notion On-call Runbook"
     assert body["icon"] == {"type": "emoji", "emoji": "📟"}
@@ -1673,11 +1719,16 @@ def test_notion_search_lists_the_databases_in_the_versions_shape(client, admin_h
 @pytest.mark.parametrize(
     "route, query, row_keys",
     [
-        ("query", "", {"title", "Status", "Priority"}),
-        ("query", "?filter_properties=Status", {"Status"}),
-        ("query", "?filter_properties=title", {"title"}),
-        ("query", "?filter_properties[]=Status&filter_properties[]=title", {"Status", "title"}),
-        ("query", "?filter_properties=", set()),
+        ("query", "", ["title", "Priority", "Status"]),
+        ("query", "?filter_properties=Status", ["Status"]),
+        ("query", "?filter_properties=title", ["title"]),
+        ("query", "?filter_properties[]=Status&filter_properties[]=title", ["Status", "title"]),
+        ("query", "?filter_properties=", []),
+        ("query", "?filter_properties=Name&filter_properties=Status", ["title", "Status"]),
+        ("query", "?filter_properties=title&filter_properties=Name", ["title"]),
+        ("database", "?filter_properties=Name&filter_properties=Status", ["title", "Status"]),
+        ("database", "?filter_properties=Status&filter_properties=title", ["Status", "title"]),
+        ("database", "?filter_properties=", []),
         ("search", "", {"title", "Status", "Priority"}),
         ("search", "?filter_properties=Status", {"Status"}),
         ("search", "?filter_properties=title", {"title"}),
@@ -1709,12 +1760,15 @@ def test_notion_filter_properties_keeps_only_the_named_row_properties(
     ``None`` is real's 400, answered ahead of the body's own error."""
     if route == "search":
         path, body = "search", {"query": "", "filter": {"property": "object", "value": "page"}}
+    elif route == "database":
+        path, body = f"databases/{synth.notion_id('nt-tasks-db')}/query", {}
     else:
         path, body = f"data_sources/{synth.notion_data_source_id('nt-tasks-db')}/query", {}
+    headers = {**notion_h, **({"Notion-Version": "2022-06-28"} if route == "database" else {})}
     r = client.post(
         f"/notion/v1/{path}{query}",
         json=body if row_keys is not None else {**body, "query": 5},
-        headers=notion_h,
+        headers=headers,
     )
     if row_keys is None:
         assert (r.status_code, r.json()["code"], r.json()["message"]) == (
@@ -1733,7 +1787,7 @@ def test_notion_filter_properties_keeps_only_the_named_row_properties(
         return
     results = r.json()["results"]
     row = next(r for r in results if r["id"] == synth.notion_id("nt-task-1"))
-    assert set(row["properties"]) == row_keys
+    assert (set if route == "search" else list)(row["properties"]) == row_keys
     if route == "search":
         # A row outside a database is the workspace page and keeps its title.
         outside = next(r for r in results if r["parent"]["type"] == "workspace")
@@ -1772,6 +1826,52 @@ def test_notion_acl_hides_group_doc_from_outsider(client, tokens_yaml):
         ).status_code
         == 200
     )
+
+
+@pytest.mark.parametrize("principal", ["admin", "ava@acme.com"])
+def test_notion_page_projection_keeps_private_rows_behind_their_acl(tmp_path, principal):
+    """Property validation follows the page's scoped lookup, so an unknown name cannot reveal
+    that a private row or its schema exists."""
+    records = [
+        {
+            "source_type": "notion",
+            "doc_id": "db",
+            "subtype": "database",
+            "title": "Tasks",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        },
+        {
+            "source_type": "notion",
+            "doc_id": "private-row",
+            "parent": "db",
+            "title": "Private",
+            "author_email": "hana@acme.com",
+            "visibility": "private",
+        },
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+    token = settings.admin_token if principal == "admin" else tok(tokens, principal)
+    headers = {"Authorization": f"Bearer {token}", "Notion-Version": DATA_SOURCES_VERSION}
+    page_id = synth.notion_id("private-row")
+    answered = {}
+    with client_for(settings) as c:
+        for name in ("title", "nope"):
+            r = c.get(
+                f"/notion/v1/pages/{page_id}", headers=headers, params={"filter_properties": name}
+            )
+            page = r.json()
+            answered[name] = (
+                r.status_code,
+                list(page["properties"]) if r.status_code == 200 else page["code"],
+            )
+    expected = (
+        {"title": (200, ["title"]), "nope": (400, "validation_error")}
+        if principal == "admin"
+        else {name: (404, "object_not_found") for name in ("title", "nope")}
+    )
+    assert answered == expected
 
 
 def test_notion_database_new_vs_legacy_shape(client, notion_h):
@@ -2043,8 +2143,14 @@ def test_notion_query_routes_name_the_versions_they_serve(client):
 
 
 def test_notion_page_has_typed_response_schema(client):
-    op = client.get("/openapi.json").json()["paths"]["/notion/v1/pages/{page_id}"]["get"]
+    from backlot.openapi import build_mcp_spec
+
+    spec = client.get("/openapi.json").json()
+    op = spec["paths"]["/notion/v1/pages/{page_id}"]["get"]
     assert op["responses"]["200"]["content"]["application/json"]["schema"] != {}
+
+    page = build_mcp_spec(spec, "notion")["paths"]["/notion/v1/pages/{page_id}"]["get"]
+    assert [p["name"] for p in page["parameters"] if p["in"] == "query"] == ["filter_properties"]
 
 
 def test_notion_responses_unchanged_by_enrichment(client, notion_h):
@@ -4760,6 +4866,16 @@ _REQUEST_ROWS = [
         400,
         _INVALID + "bogus",
     ),
+    (
+        "query: an empty filter_properties beside a name",
+        "POST",
+        _Q,
+        "filter_properties=&filter_properties=title",
+        {},
+        _JSON,
+        400,
+        "The schema for the data source with the following ID is malformed: {ds}. The provided `filter_properties` contains an invalid attribute: .",
+    ),
     # 2022-06-28's database query reads the same body
     (
         "database query: page size 1.5",
@@ -4790,6 +4906,16 @@ _REQUEST_ROWS = [
         {**_JSON, "Notion-Version": "2022-06-28"},
         400,
         "The schema for the data source with the following ID is malformed: {ds}. The provided `filter_properties` contains an invalid attribute: x.",
+    ),
+    (
+        "database query: an empty filter_properties beside a name",
+        "POST",
+        "/databases/{db}/query",
+        "filter_properties=&filter_properties=title",
+        {},
+        {**_JSON, "Notion-Version": "2022-06-28"},
+        400,
+        "The schema for the data source with the following ID is malformed: {ds}. The provided `filter_properties` contains an invalid attribute: .",
     ),
 ]
 

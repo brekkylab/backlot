@@ -3590,10 +3590,10 @@ _SPACE_KEYS = {
     "po_lower": synth.confluence_space_key("people-ops").lower(),
 }
 
-# What `space?spaceKey=`, `space?type=` and `space?status=` list, as `_space_keys` and
-# `confluence_spaces` record real reading them: the query, whose token asks, the spaces listed, or
-# the 400 and the status its refusal names, and whether the page answers a `next`. ava reaches
-# `handbook` alone, and both spaces are served as `global` and `current`.
+# What `space?spaceKey=`, `space?type=`, `space?status=` and `space?label=` list over the bundled
+# corpus: query, caller, expected names or refusal status, and whether the result has a `next`.
+# Backlot serves no labelled spaces; ava reaches `handbook` alone, and both spaces are `global` and
+# `current`.
 # fmt: off
 _SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "admin", ["people-ops"], False),
@@ -3618,6 +3618,9 @@ _SPACE_FILTER_ROWS = [
     ([("type", "global")], "admin", ["handbook", "people-ops"], False),
     ([("type", "GLOBAL")], "admin", ["handbook", "people-ops"], False),
     ([("type", "")], "admin", ["handbook", "people-ops"], False),
+    ([("label", "nope")], "admin", [], False),
+    ([("label", "teams,nope")], "admin", [], False),
+    ([("label", "")], "admin", ["handbook", "people-ops"], False),
     ([("type", " global")], "admin", [], False),
     ([("type", "personal")], "admin", [], False),
     ([("type", "bogus")], "admin", [], False),
@@ -3644,7 +3647,7 @@ _SPACE_FILTER_ROWS = [
 
 
 @pytest.mark.parametrize("params, caller, names, has_next", _SPACE_FILTER_ROWS)
-def test_confluence_space_listing_lists_the_spaces_space_key_type_and_status_name(
+def test_confluence_space_listing_lists_the_spaces_space_key_type_status_and_label(
     client, admin_h, tokens, params, caller, names, has_next
 ):
     """Over the bundled corpus, for an admin and for ava, the scoped token the narrowing must not
@@ -3676,6 +3679,7 @@ def test_confluence_space_listing_declares_the_parameters_it_reads(client):
         "spaceKey",
         "type",
         "status",
+        "label",
         "limit",
         "start",
     }

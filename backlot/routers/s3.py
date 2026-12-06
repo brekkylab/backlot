@@ -1622,7 +1622,8 @@ def _list_objects(
         else:
             at = value
     elif start_after:
-        after = start_after
+        # S3 skips the entire rolled-up group holding StartAfter (measured in #1766).
+        after, at, past_the_end = _resume_after(start_after, prefix, delimiter)
     elif marker:
         after, at, past_the_end = _resume_after(marker, prefix, delimiter)
     served = min(max_keys, _MAX_KEYS)

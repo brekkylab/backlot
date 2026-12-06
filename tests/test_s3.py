@@ -8007,3 +8007,19 @@ def test_a_condition_is_not_read_beside_an_objects_subresource(live_server, sele
         base_url, f"{OBJECT_PATH}?{selector}", settings.admin_token, extra_headers=condition
     )
     assert r.status_code == 200
+
+
+def test_s3_v2_start_after_inside_group_skips_the_whole_group(
+    big_bucket_client, big_bucket_settings
+):
+    """Issue #1766 measured this on S3 on 2026-12-06 with a bound inside a group."""
+    response = _s3_get(
+        big_bucket_client,
+        "/s3/straddle-bucket?list-type=2&prefix=grp/&delimiter=/&start-after=grp/big/f-0000.json",
+        big_bucket_settings.admin_token,
+    )
+    assert response.status_code == 200, response.text
+    root = ET.fromstring(response.text)
+    groups = [e.text for e in root.findall(f"{{{S3NS}}}CommonPrefixes/{{{S3NS}}}Prefix")]
+    assert groups == ["grp/small/"]
+    assert root.findtext(f"{{{S3NS}}}KeyCount") == "1"

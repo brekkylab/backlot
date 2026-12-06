@@ -5122,6 +5122,50 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
         assert nested["children"]["page"]["results"] == child_rows
         assert nested["descendants"]["page"]["results"] == version_rows
 
+        six = ["database", "folder", "slide", "page", "embed", "whiteboard"]
+        media = c.get(
+            f"{api}/content/{pid}",
+            headers=h,
+            params={
+                "expand": "children.attachment,children.comment,descendants.attachment,descendants.comment"
+            },
+        ).json()
+        for member_name, route in (("children", "child"), ("descendants", "descendant")):
+            assert list(media[member_name]) == [
+                "attachment",
+                "comment",
+                "_expandable",
+                "_links",
+            ]
+            assert list(media[member_name]["_expandable"].items()) == [
+                (kind, f"/rest/api/content/{pid}/{route}/{kind}") for kind in six
+            ]
+            for kind in ("attachment", "comment"):
+                assert media[member_name][kind] == {
+                    "results": [],
+                    "start": 0,
+                    "limit": 25,
+                    "size": 0,
+                    "_links": {
+                        "self": f"http://testserver/wiki/rest/api/content/{pid}/{route}/{kind}"
+                    },
+                }
+
+        for term, member_name, route, kind in (
+            ("children.attachment", "children", "child", "attachment"),
+            ("children.comment", "children", "child", "comment"),
+            ("descendants.attachment", "descendants", "descendant", "attachment"),
+            ("descendants.comment", "descendants", "descendant", "comment"),
+        ):
+            single = c.get(f"{api}/content/{pid}", headers=h, params={"expand": term}).json()
+            assert list(single[member_name]) == [kind, "_expandable", "_links"]
+            assert kind not in single[member_name]["_expandable"]
+            other = "comment" if kind == "attachment" else "attachment"
+            assert (
+                single[member_name]["_expandable"][other]
+                == f"/rest/api/content/{pid}/{route}/{other}"
+            )
+
 
 @pytest.mark.parametrize(
     "who, children, descendants",

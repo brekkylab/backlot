@@ -604,14 +604,11 @@ def _limit_out_of_range(message: str, n: int, category: str = "VALIDATION_ERROR"
     )
 
 
-def _listing_limit(request: Request) -> int | JSONResponse:
-    """The object listing's `limit` (`_query_limit`), or real's 400 for one below 1, past
-    `_HISTORY_MAX` beside a `propertiesWithHistory` that names a property, or past `_PAGE_MAX`. A
-    `propertiesWithHistory` names one when a comma-separated piece of any of its values keeps a
-    character through `strip_java_whitespace`."""
-    n = _query_limit(request, 10)
-    if isinstance(n, JSONResponse):
-        return n
+def _listing_limit(request: Request, n: int) -> int | JSONResponse:
+    """``n``, the object listing's `limit` as `_query_limit` reads it, or real's 400 for one below
+    1, past `_HISTORY_MAX` beside a `propertiesWithHistory` that names a property, or past
+    `_PAGE_MAX`. A `propertiesWithHistory` names one when a comma-separated piece of any of its
+    values keeps a character through `strip_java_whitespace`."""
     if n < 1:
         return _limit_out_of_range("Limit must be greater than or equal to 1.", n)
     names = (
@@ -944,8 +941,10 @@ _TYPE_IDS = {
     "0-421": "appointments",
 }
 # The shape of an objectTypeId, for telling "an id I do not know" apart from "not a type at all":
-# HubSpot answers those two with different messages.
-_TYPE_ID = re.compile(r"\d+-\d+")
+# HubSpot answers those two with different messages. Its digits are ASCII: `٠-٩٩` and `０-９９`
+# (Arabic-Indic and fullwidth) were `Unable to infer object type from` as a path segment and in
+# `associations` on 2026-12-06.
+_TYPE_ID = re.compile(r"([0-9]+)-([0-9]+)")
 
 # Every spelling of a standard object -> the one Backlot calls canonical (the API's plural).
 _CANONICAL = {name: name for name in _STANDARD_OBJECT_TYPES}
@@ -1020,6 +1019,52 @@ def _unknown_type(object_type: str) -> JSONResponse:
         else f"Unable to infer object type from: {object_type}"
     )
     return JSONResponse(status_code=400, content={"status": "error", "message": message})
+
+
+# The 25 code points of Unicode's White_Space property. An `associations` piece of only these was
+# `Given empty object or event type id` on 2026-12-06, each alone, where U+0000, U+0001, U+001C to
+# U+001F, U+007F, U+00AD, U+180E, U+200B, U+2060 and U+FEFF were each
+# `Unable to infer object type from` the piece.
+_WHITE_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000" + "".join(
+    map(chr, range(0x2000, 0x200B))
+)
+
+
+def _validate_associations(request: Request) -> JSONResponse | None:
+    """Real's 400 for an `associations` query parameter, or None. Each value is split at its commas
+    as Java's `String.split` splits it, which drops the empty pieces at its end, and the pieces are
+    read, the values taken in order, until one is refused with no `category`: an empty piece, or
+    one of :data:`_WHITE_SPACE` only, as `Given empty object or event type id`; one that names no
+    type and is a `_TYPE_ID` whose numbers are each a Java `int`, served if its first number is 0
+    and otherwise refused as `Invalid object or event type id: <piece>`; and any other piece that
+    names no type as `Unable to infer object type from: <piece>`, the piece as sent.
+
+    Measured against api.hubapi.com on 2026-11-28 and 2026-12-06, on a contact and on the contacts
+    and companies listings: `companies,`, `companies,,`, `,` and `0-99` were served; an empty value,
+    `,companies`, `companies,,deals`, `companies, ` and an empty value beside `companies` were
+    `Given empty`; `1-99`, `2-99`, `02-99` and `10-99` were `Invalid`; ` companies`,
+    `0-2147483648` and `2147483648-1` were `Unable to infer`. `0-0`, `0-100` and `0-500` were
+    served where `0-6`, `0-250`, `0-999` and `0-2147483647` were `Invalid`: these answers do not
+    settle which `0-<n>` real knows, and here each is served. The 400 comes after a path type real
+    cannot infer and before the record id is read (`abc`, `-1`, a missing one), and on a listing
+    after a `limit` the parse refuses and before `limit`'s range and `after` are read."""
+    for value in request.query_params.getlist("associations"):
+        pieces = value.split(",")
+        if len(pieces) > 1:
+            while pieces and not pieces[-1]:
+                pieces.pop()
+        for piece in pieces:
+            m = _TYPE_ID.fullmatch(piece)
+            ids = [_java_int(n) for n in m.groups()] if m else [None]
+            if not piece.strip(_WHITE_SPACE):
+                message = "Given empty object or event type id"
+            elif _resolve_type(request, piece) is not None or ids[0] == 0 and None not in ids:
+                continue
+            elif None in ids:
+                message = f"Unable to infer object type from: {piece}"
+            else:
+                message = f"Invalid object or event type id: {piece}"
+            return JSONResponse(status_code=400, content={"status": "error", "message": message})
 
 
 def _resolve_cursor(request: Request, after: str | None):
@@ -2398,7 +2443,12 @@ async def list_objects(object_type: str, request: Request):
     if spellings is None:
         return _unknown_type(object_type)
     qp = request.query_params
-    limit = _listing_limit(request)
+    limit = _query_limit(request, 10)
+    if isinstance(limit, JSONResponse):
+        return limit
+    if (err := _validate_associations(request)) is not None:
+        return err
+    limit = _listing_limit(request, limit)
     if isinstance(limit, JSONResponse):
         return limit
     after_doc, err = _resolve_cursor(request, qp.get("after"))
@@ -2436,6 +2486,8 @@ async def get_object(object_type: str, record_id: str, request: Request):
     # non-numeric and a negative one (2026-10-12).
     if _resolve_type(request, object_type) is None:
         return _unknown_type(object_type)
+    if (err := _validate_associations(request)) is not None:
+        return err
     record_id = _record_id(record_id)
     if isinstance(record_id, JSONResponse):
         return record_id

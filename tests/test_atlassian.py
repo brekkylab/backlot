@@ -2318,6 +2318,10 @@ def _no_type(name):
     return _service(501, _NOT_IMPLEMENTED, f"Cannot find custom content type : {name}")
 
 
+def _number_format(rest):
+    return f'java.lang.NumberFormatException: For input string: "{rest}"'
+
+
 def _bare(status, message):
     return status, {"statusCode": status, "message": message}
 
@@ -2343,6 +2347,10 @@ def _not_custom(name):
     return _bare(
         400, f"java.lang.IllegalArgumentException: Type is not a custom content type : {name}"
     )
+
+
+def _not_a_number(part):
+    return _bare(400, _number_format(part))
 
 
 # The rows `_CONTENT_TYPES` records, each a request real answered with the site's space key where
@@ -2418,6 +2426,23 @@ _CONTENT_SPACE_AND_TYPE = [
     ([("spaceKey", "NOPE"), ("type", "attachment")], _no_space("NOPE")),
     ([("spaceKey", "handbook"), ("type", "attachment")], _ATTACHMENT),
     ([("title", "{title}"), ("type", "attachment")], _ATTACHMENT),
+    ([("postingDay", "nope"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    ([("postingDay", "2026"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    ([("postingDay", "nope"), ("start", "100001")], _START),
+    ([("postingDay", "nope"), ("type", "page"), ("start", "100001")], _START),
+    ([("postingDay", "nope"), ("type", "bogus"), ("start", "100001")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "page")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "bogus")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "bogus"), ("title", "x")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("title", "x")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "comment")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "folder")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "whiteboard")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "attachment")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("limit", "-1")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("postingDay", "2026-01-01")], _not_a_number("nope,2026")),
+    ([("postingDay", "2026-01-01"), ("postingDay", "nope")], _not_a_number("01,nope")),
+    ([("postingDay", "2026-01-01"), ("postingDay", "2026-01-01")], _not_a_number("01,2026")),
 ]
 # fmt: on
 
@@ -3451,7 +3476,8 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
         broken(f"{missing}/child/comment?x=%zz", 49),
         broken(f"{missing}/child/attachment?x=%zz", 69, site="http://testserver"),
         broken(f"{missing}/label?x=%zz", 41),
-        # ahead of a negative or zero page, a page past Java's `int`, a type and a missing key or id
+        # ahead of a negative or zero page, a page past Java's `int`, a type, a `postingDay` that
+        # does not read and a missing key or id
         broken("/wiki/rest/api/space?limit=-1&x=%zz", 32),
         broken("/wiki/rest/api/space?spaceKey=NOSUCHZZ&x=%zz", 41),
         broken(f"{content}?start=-1&x=%zz", 34),
@@ -3459,6 +3485,8 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
         broken(f"{content}?type=nope&x=%zz", 35),
         broken(f"{content}?type=attachment&x=%zz", 41),
         broken(f"{content}?spaceKey=NOSUCHZZ&x=%zz", 43),
+        broken(f"{content}?postingDay=nope&x=%zz", 41),
+        broken(f"{content}?x=%zz&postingDay=nope", 25),
         broken(f"{missing}/child/page?limit=-1&x=%zz", 55),
         broken(f"{missing}/child/comment?limit=-1&x=%zz", 58),
         broken(
@@ -3502,6 +3530,86 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
         (f"/wiki/rest/api/space/{key}?x=%zz", "admin", 200, None),
     ]
     assert _failures(_malformed_escape, rows, client, admin_h) == {}
+
+
+def test_confluence_content_refuses_a_malformed_posting_day(client, admin_h):
+    """Confluence Cloud's answers, as `_refuse_a_malformed_posting_day` records them, but for the
+    rows under the last comment: real answered those a 500, which is not copied."""
+
+    def joda(message):
+        return _bare(400, f"org.joda.time.IllegalFieldValueException: {message}")
+
+    years = "must be in the range [-292275055,292278994]"
+    # fmt: off
+    rows = [
+        # the first of the first three parts that does not read as an `int`
+        ("nope", _not_a_number("nope")),
+        ("nope-13-45", _not_a_number("nope")),
+        ("2026-13-xx", _not_a_number("xx")),
+        ("2026-13-45x", _not_a_number("45x")),
+        ("2026-01-01T00:00", _not_a_number("01T00:00")),
+        (" 2026-01-01", _not_a_number(" 2026")),
+        ("2026-01-01 ", _not_a_number("01 ")),
+        ("2026--01", _not_a_number("")),
+        ("-2026-01-01", _not_a_number("")),
+        ("3000000000-01-01", _not_a_number("3000000000")),
+        ("99999999999999999999-01-01", _not_a_number("99999999999999999999")),
+        ("2026-2147483648-01", _not_a_number("2147483648")),
+        ("2026-01-2147483648", _not_a_number("2147483648")),
+        # a year, a month or a day out of range
+        ("300000000-13-45", joda(f"Value 300000000 for year {years}")),
+        ("300000000-01-01", joda(f"Value 300000000 for year {years}")),
+        ("2147483647-01-01", joda(f"Value 2147483647 for year {years}")),
+        ("292278995-01-01", joda(f"Value 292278995 for year {years}")),
+        ("2026-13-45", joda("Value 13 for monthOfYear must be in the range [1,12]")),
+        ("2026-00-01", joda("Value 0 for monthOfYear must be in the range [1,12]")),
+        ("2026-01-45", joda("Value 45 for dayOfMonth must be in the range [1,31]: year: 2026 month: 1")),
+        ("2026-01-00", joda("Value 0 for dayOfMonth must be in the range [1,31]: year: 2026 month: 1")),
+        ("2026-02-30", joda("Value 30 for dayOfMonth must be in the range [1,28]: year: 2026 month: 2")),
+        ("2025-02-29", joda("Value 29 for dayOfMonth must be in the range [1,28]: year: 2025 month: 2")),
+        ("1900-02-29", joda("Value 29 for dayOfMonth must be in the range [1,28]: year: 1900 month: 2")),
+        ("2026-04-31", joda("Value 31 for dayOfMonth must be in the range [1,30]: year: 2026 month: 4")),
+        # a day
+        ("", (200, None)),
+        ("2026-01-01", (200, None)),
+        ("2026-1-1", (200, None)),
+        ("2026-09-03", (200, None)),
+        ("2026-12-01", (200, None)),
+        ("2026-12-31", (200, None)),
+        ("2024-02-29", (200, None)),
+        ("2000-02-29", (200, None)),
+        ("0-02-29", (200, None)),
+        ("0-01-01", (200, None)),
+        ("+2026-01-01", (200, None)),
+        ("2026-+1-01", (200, None)),
+        ("\u0662\u0660\u0662\u0666-01-01", (200, None)),
+        ("2026-\u0660\u0661-01", (200, None)),
+        ("2026-01-01-x", (200, None)),
+        ("2026-01-01-", (200, None)),
+        # real's 500s
+        ("20260101", (200, None)),
+        ("2026", (200, None)),
+        ("2026-1", (200, None)),
+        ("2026-13", (200, None)),
+        ("2026-13-", (200, None)),
+        ("-", (200, None)),
+        ("--", (200, None)),
+        ("292278993-01-01", (200, None)),
+        ("292278994-01-01", (200, None)),
+    ]
+    # fmt: on
+    got, want = {}, {}
+    for value, answer in rows:
+        for extra in ({}, {"type": "blogpost"}):
+            r = client.get(
+                "/atlassian/wiki/rest/api/content",
+                params={"postingDay": value, **extra},
+                headers=admin_h,
+            )
+            key = (value, extra.get("type"))
+            got[key] = (r.status_code, r.json() if r.status_code != 200 else None)
+            want[key] = answer
+    assert got == want
 
 
 def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
@@ -5418,10 +5526,6 @@ _CANNOT_PARSE = (
     "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
     "Can't parse as a ContentId"
 )
-
-
-def _number_format(rest):
-    return f'java.lang.NumberFormatException: For input string: "{rest}"'
 
 
 @pytest.mark.parametrize(

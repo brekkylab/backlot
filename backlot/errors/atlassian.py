@@ -980,6 +980,35 @@ def search_next_out_of_range() -> AtlassianError:
     )
 
 
+def posting_day_not_a_number(part: str) -> AtlassianError:
+    """`content`'s 400 for a `postingDay` holding a part that does not read as a Java `int`: the
+    bare exception string. The measurement, and which part is named, are
+    ``backlot.routers.atlassian._refuse_a_malformed_posting_day``'s."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": f'java.lang.NumberFormatException: For input string: "{part}"',
+        },
+    )
+
+
+def posting_day_out_of_range(
+    field: str, value: int, low: int, high: int, explain: str = ""
+) -> AtlassianError:
+    """`content`'s 400 for a `postingDay` whose ``field`` (`year`, `monthOfYear` or `dayOfMonth`)
+    is outside ``low`` to ``high``, with ``explain`` after the range where real adds one. The
+    measurement is ``backlot.routers.atlassian._refuse_a_malformed_posting_day``'s."""
+    message = f"Value {value} for {field} must be in the range [{low},{high}]"
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": f"org.joda.time.IllegalFieldValueException: {message}{explain}",
+        },
+    )
+
+
 def negative_not_allowed(name: str) -> AtlassianError:
     """Confluence's refusal of a negative ``limit`` or ``start``, measured 2026-09-14 on `content`
     and `space` and 2026-09-23 on the three listings under `content/{id}`. Jira does NOT share

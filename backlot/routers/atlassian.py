@@ -218,6 +218,7 @@ _P_CONTENT = {
         qp("spaceKey"),
         qp("type"),
         qp("title"),
+        qp("postingDay"),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -4207,6 +4208,7 @@ async def confluence_content_list(request: Request):
     _refuse_a_malformed_escape(request)
     space_key = _str_param(request, "spaceKey")
     container = _content_space(conn, ids, space_key) if space_key else None
+    _refuse_a_malformed_posting_day(_str_param(request, "postingDay", "") or "")
     if answer == "unfetchable":
         raise errors_atlassian.content_finder_cannot_fetch(content_type)
     _refuse_negative_page_params(limit, start)
@@ -7286,12 +7288,14 @@ _CONTENT_START_BOUND = 100_000
 # `limit` or `start` below zero and a `start` past `_CONTENT_START_BOUND`, matched as sent (`Page`,
 # `Blogpost` and `COMMENT` are no type). After the conversion 400, a known type refuses a `start`
 # past the bound, where a type Confluence does not have never reads it; then a broken escape in the
-# query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is the 404; then
-# `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit` or `start`
-# is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s 400 and
-# `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone. A type
-# not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known space or
-# a title, whatever `start` is.
+# query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is the 404; then a
+# `postingDay` that does not read is `_refuse_a_malformed_posting_day`'s 400, beside `bogus` (with a
+# title too), `page`, `blogpost`, `comment`, `folder`, `whiteboard` and `attachment` (2026-12-05);
+# then `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit` or
+# `start` is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s
+# 400 and `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone.
+# A type not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known
+# space or a title, whatever `start` is.
 _CONTENT_TYPES = {
     "page": "listed",
     "blogpost": "listed",
@@ -7433,6 +7437,48 @@ def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) 
     refused = errors_atlassian.malformed_escape_pair(uri)
     if refused is not None:
         raise refused
+
+
+def _refuse_a_malformed_posting_day(value: str) -> None:
+    """`content`'s 400s for a `postingDay` it cannot read. The listing is not filtered by the day.
+
+    Measured on Confluence Cloud on 2026-11-28 and 2026-12-05, with and without `type=blogpost`.
+    The value is split at `-` as Java's `String.split` splits it, the empty parts at the end
+    dropped, and its first three parts are read in turn as Java's `Integer.parseInt` reads them:
+    the first that does not read is named (`nope`, ` 2026`, `01T00:00`, `01 `, an empty part,
+    `3000000000`), so `2026-13-xx` names `xx`. A fourth part is not read (`2026-01-01-x` was a
+    200), an empty value was a 200, and fewer than three parts (`2026`, `2026-13-`, `20260101`) was
+    a 500, which is not copied. The three numbers are then checked as Joda's `LocalDate` checks
+    them, the year, then the month, then the day: `300000000-13-45` named the year, `2026-13-45`
+    the month and `2026-02-30` the day, with the year and month after it. Years 292278993 and
+    292278994 were a 500, also not copied.
+    """
+    parts = value.split("-")
+    while parts and not parts[-1]:
+        parts.pop()
+    numbers = []
+    for part in parts[:3]:
+        number = _parse_long(part)
+        if number is None or number > JAVA_INT[1]:
+            raise errors_atlassian.posting_day_not_a_number(part)
+        numbers.append(number)
+    if len(numbers) < 3:
+        return
+    year, month, day = numbers
+    if year > _JODA_YEARS[1]:
+        raise errors_atlassian.posting_day_out_of_range("year", year, *_JODA_YEARS)
+    if not 1 <= month <= 12:
+        raise errors_atlassian.posting_day_out_of_range("monthOfYear", month, 1, 12)
+    days = (31, 29 if calendar.isleap(year) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    if not 1 <= day <= days[month - 1]:
+        raise errors_atlassian.posting_day_out_of_range(
+            "dayOfMonth", day, 1, days[month - 1], f": year: {year} month: {month}"
+        )
+
+
+# The years Joda's ISO chronology accepts in a date, as `content` names them refusing a
+# `postingDay` past the second. A split `postingDay` holds no year below zero.
+_JODA_YEARS = (-292275055, 292278994)
 
 
 def _refuse_negative_page_params(limit: int, start: int) -> None:

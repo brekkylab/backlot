@@ -5179,11 +5179,15 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     # Confluence's REST reference has `descendant` return "child pages at all levels, rather than
     # just the direct child pages"; this server lists the deeper ones after them, a level at a time,
     # an order not measured, as no page on the site measured sits two levels below another.
-    # `children.attachment`, `children.comment`, `descendants.attachment` and
-    # `descendants.comment` also add their named listing at limit 25 (with `_links.self` at
-    # `child/<type>` or `descendant/<type>`) and remove that name from `_expandable` (Confluence
-    # Cloud, 2026-12-03; corpus records store no attachments and rows with comments reuse
-    # `_confluence_comment`).
+    # `children.attachment`, `children.comment`, `descendants.attachment` and `descendants.comment`
+    # each add a listing of that type in place of its name, of `limit` 25, its `_links.self` the
+    # member's `child/<type>` or `descendant/<type>` listing. The comment listing holds the page's
+    # own comments under `descendants` too, each the row `child/comment` serves, and the attachment
+    # listing is empty, as `child/attachment` serves, a corpus record stating no attachment. On
+    # Confluence Cloud on 2026-12-06, `children` served `attachment`, `comment` and `page` in that
+    # order and `descendants` `comment` before `page`, whichever term came first, and a page with no
+    # comment of its own and a child with one listed no comment in either member, as
+    # `descendant/comment` did, while the child listed its comment in both.
     expanded_child_types: dict[str, set[str]] = {}
     pages_named: dict[str, list[str]] = {}
     for term in (expand or "").split(","):
@@ -5193,9 +5197,7 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
             expanded_child_types.setdefault(name, set()).add(sub)
             if sub == "page":
                 pages_named.setdefault(name, []).append(row_term)
-    ids = (
-        auth.visible_ids(request, auth.atlassian_caller(request)) if expanded_child_types else None
-    )
+    ids = auth.visible_ids(request, auth.atlassian_caller(request)) if pages_named else None
 
     def listing(results: list[dict], route: str) -> dict:
         return {
@@ -5212,18 +5214,10 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
         if "attachment" in named:
             out["attachment"] = listing([], f"{route}/attachment")
         if "comment" in named:
-            doc_ids = (
-                [cid] if (name == "children" or kids is None) else [cid, *(k["id"] for k in kids)]
+            comments = store.doc_comments(conn, "confluence", cid)[:25]
+            out["comment"] = listing(
+                [_confluence_comment(request, cid, c) for c in comments], f"{route}/comment"
             )
-            comments: list[dict] = []
-            for doc_id in doc_ids:
-                for c in store.doc_comments(conn, "confluence", doc_id):
-                    comments.append(_confluence_comment(request, doc_id, c))
-                    if len(comments) >= 25:
-                        break
-                if len(comments) >= 25:
-                    break
-            out["comment"] = listing(comments, f"{route}/comment")
         if "page" in named and kids is not None:
             row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
             out["page"] = listing(
@@ -5242,8 +5236,7 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
         page["children"] = member("child", kids, "children")
     if "descendants" in wanted:
         found = None
-        desc_named = expanded_child_types.get("descendants", ())
-        if "page" in desc_named or "comment" in desc_named:
+        if "page" in expanded_child_types.get("descendants", ()):
             found, seen, level = [], {str(cid)}, [cid]
             while level and len(found) < 25:
                 below = []

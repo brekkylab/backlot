@@ -4957,10 +4957,10 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
 
 
 def _page_tree():
-    """A page with two children, one of them private to its author and one with a child of its
-    own, and a page with none."""
+    """A page with a comment and two children, one of them private to its author and one with a
+    comment and a child of its own, and a page with none."""
 
-    def page(doc_id, title, parent=None, author="ava@acme.com", visibility="public"):
+    def page(doc_id, title, parent=None, author="ava@acme.com", visibility="public", comments=()):
         record = {
             "source_type": "confluence",
             "doc_id": doc_id,
@@ -4970,12 +4970,13 @@ def _page_tree():
             "author_email": author,
             "visibility": visibility,
             "created": "2026-10-01T09:00:00Z",
+            "comments": [{"content": text, "author_email": author} for text in comments],
         }
         return record if parent is None else {**record, "parent": parent}
 
     return [
-        page("p", "parent"),
-        page("c1", "child one", parent="p"),
+        page("p", "parent", comments=["on the parent"]),
+        page("c1", "child one", parent="p", comments=["on child one"]),
         page("c2", "child two", parent="p", author="bob@acme.com", visibility="private"),
         page("g", "grandchild", parent="c1"),
         page("lone", "no children"),
@@ -5122,7 +5123,17 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
         assert nested["children"]["page"]["results"] == child_rows
         assert nested["descendants"]["page"]["results"] == version_rows
 
-        six = ["database", "folder", "slide", "page", "embed", "whiteboard"]
+
+def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_path):
+    """`children.attachment`, `children.comment`, `descendants.attachment`, and
+    `descendants.comment` add their listing in place of their name under `_expandable`, with each
+    comment listing holding only the page's own comments."""
+    settings = tiny_corpus(tmp_path, _page_tree())
+    pid, c1 = served_id("confluence", "p"), served_id("confluence", "c1")
+    six = ["database", "folder", "slide", "page", "embed", "whiteboard"]
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
         media = c.get(
             f"{api}/content/{pid}",
             headers=h,
@@ -5130,6 +5141,12 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
                 "expand": "children.attachment,children.comment,descendants.attachment,descendants.comment"
             },
         ).json()
+        own, under_c1 = (
+            c.get(f"{api}/content/{doc}/child/comment", headers=h).json()["results"]
+            for doc in (pid, c1)
+        )
+        assert [len(own), len(under_c1)] == [1, 1]
+        # Each member's comment listing is the page's own comment: the one on `c1` is in neither.
         for member_name, route in (("children", "child"), ("descendants", "descendant")):
             assert list(media[member_name]) == [
                 "attachment",
@@ -5140,12 +5157,12 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
             assert list(media[member_name]["_expandable"].items()) == [
                 (kind, f"/rest/api/content/{pid}/{route}/{kind}") for kind in six
             ]
-            for kind in ("attachment", "comment"):
+            for kind, results, size in (("attachment", [], 0), ("comment", own, 1)):
                 assert media[member_name][kind] == {
-                    "results": [],
+                    "results": results,
                     "start": 0,
                     "limit": 25,
-                    "size": 0,
+                    "size": size,
                     "_links": {
                         "self": f"http://testserver/wiki/rest/api/content/{pid}/{route}/{kind}"
                     },

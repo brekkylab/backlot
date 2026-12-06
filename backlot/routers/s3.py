@@ -1422,9 +1422,8 @@ def _group_of(key: str, prefix: str, delimiter: str) -> str | None:
 
 def _resume_after(marker: str, prefix: str, delimiter: str) -> tuple[str | None, str | None, bool]:
     """The bound a V1 ``marker`` or V2 ``start-after`` resumes from, and ListObjectVersions'
-    ``key-marker``, as
-    ``(after, at, past_the_end)``: inside a group it resumes past the whole group, and anywhere
-    else past the key itself (see ``_list_objects``)."""
+    ``key-marker``, as ``(after, at, past_the_end)``: inside a group it resumes past the whole
+    group, and anywhere else past the key itself (see ``_list_objects``)."""
     group = _group_of(marker, prefix, delimiter)
     if group:
         at = store.key_successor(group)

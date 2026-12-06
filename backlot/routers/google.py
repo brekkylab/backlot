@@ -2431,22 +2431,27 @@ _GMAIL_SUBJECT_WORD_AFTER = (
 def _gmail_subject_has(title: object, value: str) -> bool:
     """Whether a subject holds the `subject:` ``value`` (already lowercased) without the value
     starting or stopping inside a word: a run of Latin letters and digits, which an `&` or `_`
-    between two of them continues, as does a `.` or `,` between two digits. A `-` or space
-    between two word characters reads as either, so `backlot-probe` and `backlot probe` answer
-    the same subjects. Measured against gmail.googleapis.com with `messages.list` and
-    `threads.list`. On 2026-11-28 between 06:53 and 06:55 UTC, over a mailbox of 876 messages,
-    `subject:probe` answered 18 messages, and `subject:prob` and `subject:probes` none. On
-    2026-12-02 between 04:30 and 04:49 UTC, `subject:robe` answered none as well and
-    `-subject:robe` every message, and each value measured that starts or stops inside a word
-    matched no subject at that word, whether at a digit next to a letter, at an `&` or `_`
-    between two letters or digits, or at a `.` or `,` between two digits. A value did match at
-    a `.` between two letters or between a digit and a letter, at a `:`, `/` or `-` between two
-    digits and at a `'` between two letters. On the same day, `subject:backlot-probe` and
-    `subject:"backlot probe"` each answered the messages of both spellings, as `subject:probe`
-    answered. Hangul is matched as a substring is here, though a value of one Hangul syllable
-    answered fewer messages than a substring match finds (the values of two syllables measured
-    answered as many), and a value running from Hangul into Latin letters answered none where
-    its Latin part answered one."""
+    between two of them continues, as does a `.` or `,` between two digits. A `-` or space between
+    two word characters of the value matches a run of any characters but letters, digits, `&` and
+    `_` in the subject, and between two digits also but `.` and `,`, so `backlot-probe` and
+    `backlot probe` also answer `backlot.probe`, and not `backlot_probe`. Measured against
+    gmail.googleapis.com with `messages.list` and `threads.list`. On 2026-11-28 between 06:53 and
+    06:55 UTC, over a mailbox of 876 messages, `subject:probe` answered 18 messages, and
+    `subject:prob` and `subject:probes` none. On 2026-12-02 between 04:30 and 04:49 UTC,
+    `subject:robe` answered none as well and `-subject:robe` every message, and each value measured
+    that starts or stops inside a word matched no subject at that word, whether at a digit next to a
+    letter, at an `&` or `_` between two letters or digits, or at a `.` or `,` between two digits. A
+    value did match at a `.` between two letters or between a digit and a letter, at a `:`, `/` or
+    `-` between two digits and at a `'` between two letters. On the same day,
+    `subject:backlot-probe` and `subject:"backlot probe"` each answered the messages of both
+    spellings, as `subject:probe` answered. Hangul is matched as a substring is here, though a value
+    of one Hangul syllable answered fewer messages than a substring match finds (the values of two
+    syllables measured answered as many), and a value running from Hangul into Latin letters
+    answered none where its Latin part answered one. On 2026-12-06 between 18:44 and 18:45 UTC, over
+    a mailbox of 935 messages, `messages.list` answered `subject:"a b"` and `subject:a-b` with the
+    message in each of the 22 cases measured where its subject holds two words `a` and `b` joined by
+    a space, a `-`, a `.`, a `:` or `,` with a space after it, or a `-`, `|` or en dash with a space
+    either side, and in none of the three where `_` joins them."""
     if not isinstance(title, str):
         return not value
     chars = []
@@ -2457,7 +2462,8 @@ def _gmail_subject_has(title: object, value: str) -> bool:
             and _GMAIL_SUBJECT_WORD_END.match(value[i - 1])
             and _GMAIL_SUBJECT_WORD_END.match(value[i + 1])
         ):
-            chars.append("[ -]")
+            digits = value[i - 1] in "0123456789" and value[i + 1] in "0123456789"
+            chars.append(r"[^\w&.,]+" if digits else r"[^\w&]+")
         else:
             chars.append(re.escape(ch))
     pattern = "".join(chars)

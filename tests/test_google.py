@@ -16429,28 +16429,24 @@ def test_gmail_empty_address_tokens_preserve_quoted_subjects(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
-#: A `subject:` value with a hyphen answers the subjects spelled with a space, and the other
-#: way round, as the docstring of `_gmail_subject_has` records: `subject:backlot-probe` and
-#: `subject:"backlot probe"` each answered the messages of both spellings, as `subject:probe`
-#: answered. The last two rows tell the equivalence apart from whole-value normalisation: the
-#: digit after the words still decides.
+#: Rows for how `_gmail_subject_has` reads a `-` or space between two words of a value.
+#: `underscore` holds `backlot_probe`, one word, and `number` holds `12.06`, one number, so a value
+#: that splits them finds neither.
 _GMAIL_SUBJECT_HYPHEN_SPACE_ROWS = [
-    ("subject:backlot-probe", ["hyphen", "space"]),
-    ('subject:"backlot probe"', ["hyphen", "space"]),
-    ("subject:probe", ["hyphen", "space"]),
-    ("subject:backlot", ["hyphen", "space"]),
-    ("-subject:backlot-probe", []),
-    ('-subject:"backlot probe"', []),
+    ("subject:backlot-probe", ["hyphen", "space", "dot", "spaced"]),
+    ('subject:"backlot probe"', ["hyphen", "space", "dot", "spaced"]),
+    ("subject:probe", ["hyphen", "space", "dot", "spaced"]),
+    ("subject:backlot", ["hyphen", "space", "dot", "spaced"]),
+    ("-subject:backlot-probe", ["underscore", "number"]),
+    ('-subject:"backlot probe"', ["underscore", "number"]),
     ('subject:"backlot-probe 1"', ["hyphen"]),
     ('subject:"probe 1"', ["hyphen"]),
     ('subject:"probe 2"', ["space"]),
+    ("subject:12-06", []),
 ]
 
 
 def test_gmail_subject_hyphen_and_space_answer_alike(tmp_path):
-    """Each row is how `_gmail_subject_has` reads its query, over both listings. `hyphen`
-    holds `backlot-probe 1` in its subject and `space` holds `backlot probe 2`, so the first
-    rows tell the two spellings apart from each other only by the digit at the end."""
     records = [
         {
             "source_type": "gmail",
@@ -16462,7 +16458,14 @@ def test_gmail_subject_hyphen_and_space_answer_alike(tmp_path):
             "readers": ["ava@acme.com"],
             "created": "2026-03-01T09:00:00Z",
         }
-        for doc_id, title in [("hyphen", "backlot-probe 1"), ("space", "backlot probe 2")]
+        for doc_id, title in [
+            ("hyphen", "backlot-probe 1"),
+            ("space", "backlot probe 2"),
+            ("dot", "backlot.probe 3"),
+            ("spaced", "backlot - probe 4"),
+            ("underscore", "backlot_probe 5"),
+            ("number", "release 12.06"),
+        ]
     ]
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")

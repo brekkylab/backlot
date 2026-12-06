@@ -2083,6 +2083,297 @@ def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
         assert sorted(first + second) == ["bo's", "nobody's"] and page["isLast"] is True
 
 
+def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypatch):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps in
+    the order of `ORDER BY summary`, as bo, with `{bo}` bo's account id; what each was measured to
+    keep is at `_assignee_history_from_jql`. `was bo's` and `never's` copy the two kinds of issue
+    the measurement's six come to: an assignee that became bo and went back to nobody, and no
+    assignee at all. The others are states the measurement did not have: `by id's` has that history
+    written as account ids with no names, `reassigned` has a move from ann to bo, `created bo's`
+    and `created ann's` were assigned when they were made and have no changelog, `ann then bo's`
+    went from nobody to ann to bo in two changes, `other id's` has ann's account id beside bo's
+    name, `unknown's` has an assignee named Unknown, `status only's` changes only its status (and
+    has an entry with no items), `wrapped's` keeps its changelog as an object with `histories` and
+    `junk's` as entries that are not changes, and `carol's` went from nobody to `{carol}`, Carol
+    Day, an account no other row of the corpus names."""
+
+    def history(*changes, field="assignee"):
+        return [
+            {
+                "id": str(n),
+                "created": f"2026-11-28T07:49:{30 + n}.222+0000",
+                "items": [{"field": field, **change}],
+            }
+            for n, change in enumerate(changes, 1)
+        ]
+
+    bo = synth.atlassian_account_id("bo.kim@x.com")
+    ann = synth.atlassian_account_id("ann.lee@x.com")
+    carol = synth.atlassian_account_id("carol.day@x.com")
+    no_one = {"from": None, "fromString": None}
+    issue = {
+        "source_type": "jira",
+        "project": "pay",
+        "content": "c",
+        "author_email": "bo.kim@x.com",
+        "issuetype": "Task",
+        "status": "To Do",
+        "created": "2026-11-28T07:40:00Z",
+    }
+    # title: its changelog, its assignee and its status
+    issues = {
+        "was bo's": (
+            history(
+                {**no_one, "toString": "Bo Kim"},
+                {"fromString": "Bo Kim", "to": None, "toString": None},
+            ),
+            None,
+            "To Do",
+        ),
+        "never's": (None, None, "To Do"),
+        "by id's": (history({**no_one, "to": bo}, {"from": bo, "to": None}), None, "To Do"),
+        "reassigned": (history({"from": ann, "to": bo}), "bo.kim@x.com", "To Do"),
+        "created bo's": (None, "bo.kim@x.com", "Done"),
+        "created ann's": (None, "ann.lee@x.com", "To Do"),
+        "ann then bo's": (
+            history(
+                {**no_one, "to": ann, "toString": "Ann Lee"},
+                {"from": ann, "fromString": "Ann Lee", "to": bo, "toString": "Bo Kim"},
+            ),
+            "bo.kim@x.com",
+            "To Do",
+        ),
+        "other id's": (
+            history({**no_one, "to": ann, "toString": "Bo Kim"}),
+            "ann.lee@x.com",
+            "To Do",
+        ),
+        "carol's": (history({**no_one, "to": carol, "toString": "Carol Day"}), None, "To Do"),
+        "unknown's": (history({**no_one, "toString": "Unknown"}), None, "To Do"),
+        "status only's": (
+            [
+                *history({"fromString": "To Do", "toString": "Done"}, field="status"),
+                {"id": "9", "created": "2026-11-28T07:50:00.000+0000"},
+            ],
+            None,
+            "To Do",
+        ),
+        "wrapped's": ({"histories": history({**no_one, "toString": "Bo Kim"})}, None, "To Do"),
+        "junk's": (
+            [
+                None,
+                {"items": None},
+                {"items": [None, "assignee"]},
+                *history({"fromString": 7, "toString": ["Bo Kim"]}),
+            ],
+            None,
+            "To Do",
+        ),
+    }
+    corpus = [
+        {
+            **issue,
+            "doc_id": f"j{n}",
+            "title": title,
+            "status": status,
+            **({"changelog": log} if log else {}),
+            **({"assignee": assignee} if assignee else {}),
+        }
+        for n, (title, (log, assignee, status)) in enumerate(issues.items(), 1)
+    ]
+
+    def order(*titles):
+        return sorted(titles, key=str.lower)
+
+    everyone = order(*issues)
+    was_bo = order(
+        "by id's", "ann then bo's", "created bo's", "reassigned", "was bo's", "wrapped's"
+    )
+    was_empty = order(
+        "by id's", "ann then bo's", "carol's", "other id's", "unknown's", "was bo's", "wrapped's"
+    )
+    never_bo = order(*set(everyone) - set(was_bo))
+    changed = order(
+        "by id's",
+        "ann then bo's",
+        "carol's",
+        "other id's",
+        "reassigned",
+        "unknown's",
+        "was bo's",
+        "wrapped's",
+    )
+    rows = [
+        # the clause as written: bo is assigned `created bo's`, `reassigned` and `ann then bo's`
+        ("assignee = currentUser()", order("ann then bo's", "created bo's", "reassigned")),
+        # the WAS family reads the changelog and the assignee an issue holds now
+        ("assignee was currentUser()", was_bo),
+        ("assignee was in (currentUser())", was_bo),
+        ("assignee was EMPTY", was_empty),
+        ("assignee was in (EMPTY)", was_empty),
+        ("assignee was not currentUser()", never_bo),
+        ("assignee was not in (currentUser())", never_bo),
+        ("assignee was not in (currentUser(), currentUser())", never_bo),
+        # each value of a list hits an issue the other does not, in either order
+        ("assignee was in (currentUser(), EMPTY)", order(*set(was_bo) | set(was_empty))),
+        ("assignee was in (EMPTY, currentUser())", order(*set(was_bo) | set(was_empty))),
+        ("assignee was in (currentUser(), currentUser())", was_bo),
+        # CHANGED reads the transitions alone, and from and to are the two sides of one change
+        ("assignee changed", changed),
+        ("assignee changed from currentUser()", ["by id's", "was bo's"]),
+        ("assignee changed to EMPTY", ["by id's", "was bo's"]),
+        ("assignee changed from EMPTY", was_empty),
+        (
+            "assignee changed to currentUser()",
+            order("by id's", "ann then bo's", "reassigned", "was bo's", "wrapped's"),
+        ),
+        ("assignee changed from EMPTY to currentUser()", ["by id's", "was bo's", "wrapped's"]),
+        # the keywords in any case, the field quoted, and tabs and newlines between the tokens
+        ("ASSIGNEE WAS currentUser ( )", was_bo),
+        ("assignee\tWAS\nIN\t(currentuser(),\nempty)", order(*set(was_bo) | set(was_empty))),
+        ('"assignee" changed', changed),
+        ("assignee changed ORDER BY summary DESC", changed[::-1]),
+        # each clause narrows the answer, with the other filters
+        ("assignee was currentUser() AND assignee was EMPTY", order(*set(was_bo) & set(was_empty))),
+        ("assignee = currentUser() AND assignee was EMPTY", ["ann then bo's"]),
+        ("status = Done AND assignee was currentUser()", ["created bo's"]),
+        ("status = Done AND assignee was not currentUser()", []),
+        ("(assignee was currentUser() AND status = Done)", ["created bo's"]),
+        # left unread, so every issue stays: an `OR` or a `NOT`, a time or an author
+        ("(assignee was currentUser() OR assignee was EMPTY)", everyone),
+        ("NOT assignee was currentUser()", everyone),
+        ("assignee was currentUser() by nosuchuser", everyone),
+        ("assignee was in (currentUser()) by nosuchuser", everyone),
+        ('assignee was currentUser() after "2026-11-29"', everyone),
+        ('assignee was currentUser() before "2026-11-27"', everyone),
+        ('assignee was currentUser() on "2026-11-27"', everyone),
+        ('assignee was currentUser() during ("2026-11-27", "2026-11-28")', everyone),
+        ("assignee changed by nosuchuser", everyone),
+        # a name nobody in the corpus has keeps no issue (measured: `was nosuchuser` and
+        # `changed from nosuchuser` answered none, with no warning), alone or as a whole list
+        ("assignee was nosuchuser", []),
+        ("assignee changed from nosuchuser", []),
+        ('assignee was "no such user"', []),
+        ("assignee was in (nosuchuser)", []),
+        ("assignee was in (nosuchuser, other)", []),
+        ("assignee changed to nosuchuser", []),
+        ("assignee changed from nosuchuser to other", []),
+        ("assignee changed from EMPTY to nosuchuser", []),
+        ('assignee was "EMPTY"', []),
+        ('assignee changed from "empty"', []),
+        # a name or an account id a user has is not measured, so it is left unread
+        ('assignee was "bo kim"', everyone),
+        ('assignee was "Ann Lee"', everyone),
+        ("assignee was {bo}", everyone),
+        ('assignee was "bo.kim@x.com"', everyone),
+        ('assignee was "BO.KIM@X.COM"', everyone),
+        ("assignee was in ({bo})", everyone),
+        ('assignee was in ("bo kim", "ann lee")', everyone),
+        ('assignee was in ("bo kim", nosuchuser)', everyone),
+        ("assignee changed to {bo}", everyone),
+        ('assignee changed to "Bo Kim"', everyone),
+        ('assignee changed from "ann lee"', everyone),
+        ("assignee changed from {bo} to nosuchuser", everyone),
+        # and so is one that only a change to an assignee has
+        ('assignee was "carol day"', everyone),
+        ("assignee was {carol}", everyone),
+        ("assignee changed to {carol}", everyone),
+        # a list that mixes names with other values, and a name under `was not`
+        ("assignee was in (currentUser(), nosuchuser)", everyone),
+        ("assignee was in (nosuchuser, EMPTY)", everyone),
+        ("assignee was not nosuchuser", everyone),
+        ("assignee was not in (nosuchuser)", everyone),
+        ("assignee was not in (currentUser(), nosuchuser)", everyone),
+        ('assignee was "currentUser"()', everyone),
+        ("assignee was nosuchuser by other", everyone),
+        # a function other than currentUser(), `null`, and `EMPTY` under `was not`
+        ("assignee was currentLogin()", everyone),
+        ("assignee was currentUser(x)", everyone),
+        ("assignee changed from currentLogin()", everyone),
+        ("assignee was null", everyone),
+        ("assignee changed to null", everyone),
+        ("assignee was not EMPTY", everyone),
+        ("assignee was not in (currentUser(), EMPTY)", everyone),
+        # a clause that is not read whole: both sides in the other order, a side twice, a `from`
+        # after `was`, and a value or a list that is a group
+        ("assignee changed to currentUser() from EMPTY", everyone),
+        ("assignee changed from EMPTY from currentUser()", everyone),
+        ("assignee changed to EMPTY to currentUser()", everyone),
+        ("assignee changed from EMPTY to currentUser() to EMPTY", everyone),
+        ("assignee was currentUser() from EMPTY", everyone),
+        ("assignee was currentUser() to EMPTY", everyone),
+        ("assignee was (currentUser())", everyone),
+        ("assignee was in ((currentUser()))", everyone),
+        ("assignee was in (EMPTY, (currentUser()))", everyone),
+        ("assignee changed from (currentUser())", everyone),
+        # a clause inside the values of another is no clause of the query
+        ('labels = "x OR assignee was currentUser()"', everyone),
+        ('labels = "x) AND assignee was currentUser()"', everyone),
+        ("labels = f(assignee was currentUser())", everyone),
+        ("labels = f(x, assignee changed to EMPTY)", everyone),
+        ("labels in (assignee, x) AND assignee was currentUser()", was_bo),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        tokens = {u["email"]: u["token"] for u in written["users"]}
+        warned = {}
+
+        def search(clause, token, **params):
+            order_by = "" if "ORDER BY" in clause else " ORDER BY summary"
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {token}"},
+                params={
+                    "jql": f"project = pay AND {clause}{order_by}",
+                    "fields": "summary",
+                    **params,
+                },
+            )
+            assert r.status_code == 200, r.text
+            warned[clause] = r.json().get("warningMessages")
+            return [i["fields"]["summary"] for i in r.json()["issues"]], r.json()
+
+        answers = {
+            clause: search(clause.format(bo=bo, carol=carol), tokens["bo.kim@x.com"])[0]
+            for clause, _ in rows
+        }
+        assert answers == {clause: want for clause, want in rows}
+        # Jira's unknown-user warning is not written for these
+        assert not any(warned.values())
+        # the admin token is no one's account, so `currentUser()` names nobody there
+        admin = written["admin_token"]
+        assert search("assignee was currentUser()", admin)[0] == []
+        assert search("assignee was not currentUser()", admin)[0] == everyone
+        # the page is cut from what the clause keeps: a hit after a candidate it drops comes in
+        # the page it is, and the last page is the last
+        pages, token = [], None
+        while True:
+            titles, page = search(
+                "assignee was currentUser()",
+                tokens["bo.kim@x.com"],
+                maxResults=4,
+                **({"nextPageToken": token} if token else {}),
+            )
+            pages.append((titles, page["isLast"]))
+            token = page.get("nextPageToken")
+            if page["isLast"]:
+                break
+        assert pages == [(was_bo[:4], False), (was_bo[4:], True)]
+        # the users the corpus has are read once, and only for a clause that names one
+        looked_up = []
+        known_users = routers_atlassian._jira_known_users
+        monkeypatch.setattr(
+            routers_atlassian,
+            "_jira_known_users",
+            lambda *a: looked_up.append(a) or known_users(*a),
+        )
+        for clause in ("status = Done", 'assignee = "bo.kim@x.com"', "assignee was currentUser()"):
+            search(clause, tokens["bo.kim@x.com"])
+        assert looked_up == []
+        search("assignee was nosuchuser AND assignee changed to other", tokens["bo.kim@x.com"])
+        assert len(looked_up) == 1
+
+
 def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
     what real was measured to keep is at `_date_from_jql` and `_jql_moment`. `recent` was created

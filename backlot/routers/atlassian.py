@@ -1331,15 +1331,16 @@ async def jira_search(request: Request):
     project_match = projects if projects and len(projects) > 1 else None
     term = _text_from_jql(jql)
     assignee_match = _assignee_from_jql(jql, caller)
+    history_match = _assignee_history_from_jql(jql, caller, lambda: _jira_known_users(conn, caller))
     key_match = _key_from_jql(jql)
     name_match = _name_from_jql(jql)
     date_match = _date_from_jql(jql)
-    matches = (project_match, assignee_match, key_match, name_match, date_match)
+    matches = (project_match, assignee_match, history_match, key_match, name_match, date_match)
     if any(match is not None for match in matches):
-        # Several projects, or a clause `_assignee_from_jql`, `_key_from_jql`, `_name_from_jql`
-        # or `_date_from_jql` reads, narrows the rows the query leaves, so it is read over the
-        # whole match set and the page cut from what it keeps: a count taken before it would make
-        # `nextPageToken` promise rows the clause then drops.
+        # Several projects, or a clause `_assignee_from_jql`, `_assignee_history_from_jql`,
+        # `_key_from_jql`, `_name_from_jql` or `_date_from_jql` reads, narrows the rows the query
+        # leaves, so it is read over the whole match set and the page cut from what it keeps: a
+        # count taken before it would make `nextPageToken` promise rows the clause then drops.
         if term:
             matched = store.search_documents(
                 conn, term, "jira", ids, limit=100_000, container=container, jira_order=order_by
@@ -1353,6 +1354,7 @@ async def jira_search(request: Request):
             for r in matched
             if (project_match is None or r["project"] in project_match)
             and (assignee_match is None or assignee_match(r["assignee_email"]))
+            and (history_match is None or history_match(r))
             and (key_match is None or key_match(r))
             and (name_match is None or name_match(r))
             and (date_match is None or date_match(r))
@@ -2694,6 +2696,232 @@ def _assignee_from_jql(jql: str, caller: Caller):
     if negate:
         return lambda email: bool(email) and not named(email)
     return lambda email: named(email) if email else empty
+
+
+#: The tokens that may follow a history clause that is read: the end of the query, the `)` that
+#: closes a group, `AND` and `ORDER BY`. A clause followed by anything else (a time, an author, a
+#: second `from`) is not consumed whole, so it is not read.
+_JQL_HISTORY_ENDS = ("", ")", "&&", "&", "and", "order")
+
+
+def _jql_clause_level(tokens) -> list[bool]:
+    """For each token, whether it stands where a clause can begin, not inside the parentheses of
+    a value list or a function call: a `(` opens a group at the start of the query or after `(`,
+    `AND`, `OR`, `NOT` or their symbols, and any other `(` opens a list or a call."""
+    level, stack = [], []
+    for i, (text, _, _) in enumerate(tokens):
+        if text == ")" and stack:
+            stack.pop()
+        level.append(all(stack))
+        if text == "(":
+            opens = i == 0 or tokens[i - 1][0] in ("(", "&&", "&", "||", "|", "!")
+            stack.append(opens or _jql_word(tokens, i - 1) in ("and", "or", "not"))
+    return level
+
+
+def _jira_assignee_changes(row):
+    """The two sides of each change to the assignee in ``row``'s `changelog`, each an account id
+    and a name, empty when the change names none."""
+    log = store.jcol(row, "changelog")
+    if isinstance(log, dict):
+        log = log.get("histories")
+    for entry in log if isinstance(log, list) else ():
+        items = entry.get("items") if isinstance(entry, dict) else None
+        for item in items if isinstance(items, list) else ():
+            if isinstance(item, dict) and item.get("field") == "assignee":
+                ends = [item.get(key) for key in ("from", "fromString", "to", "toString")]
+                if all(end is None or isinstance(end, str) for end in ends):
+                    old_id, old_name, new_id, new_name = (end or "" for end in ends)
+                    yield (old_id, old_name), (new_id, new_name)
+
+
+def _jira_known_users(conn, caller: Caller) -> set[str]:
+    """Every account id, display name (lower case) and email (lower case) the Jira corpus knows:
+    the people on its issues and comments and the caller, named as `assignee =` names them, and
+    the account id and name (lower case) of each side of a change to an issue's assignee."""
+    emails = {caller.email} if caller.email else set()
+    for sql in (
+        "SELECT assignee_email, reporter_email, author_email FROM jira_issues",
+        "SELECT author_email FROM jira_comments",
+    ):
+        for row in conn.execute(sql):
+            emails.update(e for e in row if isinstance(e, str) and e)
+    known = set()
+    for row in conn.execute("SELECT changelog FROM jira_issues"):
+        for change in _jira_assignee_changes(row):
+            known |= {part for ident, name in change for part in (ident, name.lower())} - {""}
+    for email in emails:
+        actor = _jira_actor(email)
+        known |= {actor["accountId"], actor["displayName"].lower(), email.lower()}
+    return known
+
+
+#: Words that follow or end a history clause, so are not read as a user's name.
+_JQL_NOT_A_NAME = ("by", "after", "before", "on", "during", "from", "to", "in", "not", "null")
+
+
+def _assignee_history_from_jql(
+    jql: str, caller: Caller, known: Callable[[], set[str]] | None = None
+):
+    """A test of a row for the `assignee` clauses in ``jql`` that read its history, or ``None``
+    when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+
+    Measured on Jira Cloud on 2026-11-30 with `GET /rest/api/3/search/jql`, on a site of one
+    project of six unassigned issues, one of which had its assignee set to the caller and cleared
+    again: `assignee was currentUser()`, `was in (currentUser())`, `changed`,
+    `changed from currentUser()`, `changed to EMPTY` and `changed from EMPTY to currentUser()` kept
+    that issue alone, and so did `was EMPTY`, leaving out the five that never had an assignee.
+    `was not currentUser()` and `was not in (currentUser())` kept the five others.
+
+    Documented, not measured: Atlassian says `WAS` finds issues that "currently have or previously
+    had the specified value"
+    (https://support.atlassian.com/jira-software-cloud/docs/jql-operators/#WAS),
+    `WAS IN` those that had "any of multiple specified values" and `WAS NOT IN` those that have
+    "never been one of multiple specified values", and `CHANGED` those with "a value that had
+    changed for the specified field" with `FROM` and `TO` as its optional sides.
+
+    So `was`, `was in`, `was not` and `was not in` read the values an issue's assignee has held:
+    both sides of each `assignee` item of its `changelog`, and a non-empty `assignee_email`, the
+    value it holds now, with or without a change for it. `was EMPTY` reads the changelog alone, as
+    the five never assigned were not kept. `changed`, `changed from X`, `changed to Y` and
+    `changed from X to Y` read the `assignee` items alone, and `from` and `to` are the two sides of
+    one item, not of two.
+
+    A value is `currentUser()` or `EMPTY`. A side of an item is the caller's by its account id
+    (`from` or `to`) when it has one; only a side with no id falls back to its display name
+    (`fromString` or `toString`, ignoring case), which is how the corpus names an assignee it has
+    no id for and is local to it. A side with neither is `EMPTY`. A list is read only when every
+    member is one of these, and `was in` keeps an issue that held any of them, `was not in` one
+    that held none. A `changelog` is a list or an object with a `histories` list; an entry or
+    `items` of another type, and an item with a value that is not a string, are skipped.
+
+    Read beyond those: each clause narrowing the answer, as `AND` does.
+
+    The same measurement, on 2026-11-30: `assignee was nosuchuser` and
+    `assignee changed from nosuchuser` answered no issues and no `warningMessages`. So a named
+    operand, a quoted or bare name or an account id, that matches none of the account ids and
+    lower-case names and emails ``known`` returns keeps no issue, as does a list of nothing but
+    such names. Under `was not` such a name keeps every issue, as an unread clause does. ``known``
+    is called once, at the first named operand, so a search with none does not scan the corpus.
+
+    Left unread, so the clause filters nothing: a name or an account id ``known`` returns (the
+    answer for one was not measured), a list that mixes names with other values, a clause that is
+    not consumed whole (a time or an author after it, `by`, `after`, `before`, `on`, `during`, a
+    second `from` or `to`, `to` ahead of `from`, `was X from Y`), a function other than
+    `currentUser()`, `null`, `EMPTY` under `was not`, `was (X)`, a list that is not closed, and a
+    clause inside a value list or a function call."""
+    found = _jql_clause_starts(jql, ("assignee",))
+    if found is None:
+        return None
+    tokens, starts = found
+    level = _jql_clause_level(tokens)
+    me_id = me_name = None
+    if caller.email:
+        actor = _jira_actor(caller.email)
+        me_id, me_name = actor["accountId"], actor["displayName"].lower()
+    users = None  # what ``known`` returns, read at the first named operand
+
+    def is_known(name: str) -> bool:
+        nonlocal users
+        if users is None:
+            users = known()
+        return name in users or name.lower() in users
+
+    def word(i: int) -> str | None:
+        return _jql_word(tokens, i)
+
+    def raw(i: int) -> str | None:
+        return tokens[i][0] if 0 <= i < len(tokens) else None
+
+    def mine(side) -> bool:
+        """Whether a side, an account id and a name, is the caller's."""
+        ident, name = side
+        if ident:
+            return me_id is not None and ident == me_id
+        return bool(name) and name.lower() == me_name
+
+    def unknown(side) -> bool:
+        """The test of a name no known user has: no side is it."""
+        return False
+
+    def value(i: int):
+        """A test of one side for the value at token ``i``, and the token after it, or ``None``
+        for a value that is not read."""
+        if word(i) == "currentuser" and raw(i + 1) == "(" and raw(i + 2) == ")":
+            return mine, i + 3
+        if word(i) == "empty" and raw(i + 1) != "(":
+            return (lambda side: side == ("", "")), i + 1
+        if known is not None and 0 <= i < len(tokens) and tokens[i][2] and raw(i + 1) != "(":
+            bare = word(i)
+            if bare is None or bare not in _JQL_NOT_A_NAME:
+                if not is_known(_jql_text(tokens[i][0])):
+                    return unknown, i + 1
+        return None
+
+    def values(i: int):
+        """The tests for the one value or the list of values from token ``i``, and the token
+        after them, or ``None`` when one is not read or the list is not closed."""
+        listed = word(i) == "in" and raw(i + 1) == "("
+        i += 2 if listed else 0
+        tests = []
+        while (one := value(i)) is not None:
+            tests.append(one[0])
+            i = one[1]
+            if listed and raw(i) == ",":
+                i += 1
+            elif listed and raw(i) != ")":
+                return None
+            elif unknown in tests and any(t is not unknown for t in tests):
+                return None  # names mixed with other values
+            else:
+                return tests, i + listed
+        return None
+
+    def held(row):
+        """Each value ``row``'s assignee has had: the sides of its changes and the one it holds."""
+        for change in _jira_assignee_changes(row):
+            yield from change
+        email = row["assignee_email"]
+        if isinstance(email, str) and email:
+            actor = _jira_actor(email)
+            yield actor["accountId"], actor["displayName"]
+
+    def clause(i: int):
+        kind, j = word(i + 1), i + 2
+        if kind == "was":
+            negate = word(j) == "not"
+            parsed = values(j + negate)
+            if parsed is None:
+                return None
+            tests, j = parsed
+            if negate and any(t(("", "")) for t in tests):  # `EMPTY` under `was not`
+                return None
+
+            def test(row) -> bool:
+                return any(t(side) for side in held(row) for t in tests) != negate
+
+        elif kind == "changed":
+            ends = {"from": None, "to": None}
+            for end in ends:
+                if word(j) == end:
+                    one = value(j + 1)
+                    if one is None:
+                        return None
+                    ends[end], j = one
+            old, new = ends["from"], ends["to"]
+
+            def test(row) -> bool:
+                return any(
+                    (old is None or old(a)) and (new is None or new(b))
+                    for a, b in _jira_assignee_changes(row)
+                )
+
+        else:
+            return None
+        return test if (raw(j) or "").lower() in _JQL_HISTORY_ENDS else None
+
+    tests = [test for i, _ in starts if level[i] and (test := clause(i)) is not None]
+    return (lambda row: all(test(row) for test in tests)) if tests else None
 
 
 #: What a value of each field is read as: a key of letters, digits and `_`, a `-` and a number, or

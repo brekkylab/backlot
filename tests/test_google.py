@@ -3190,6 +3190,14 @@ def test_a_google_route_declares_the_parameters_it_reads(client, route, method, 
     assert names <= {p["name"] for p in op["parameters"]}
 
 
+# A listing of a shared drive Backlot does not have, which real answers 404 at `driveId`.
+_UNKNOWN_SHARED_DRIVE = [
+    ("driveId", "x"),
+    ("corpora", "drive"),
+    ("includeItemsFromAllDrives", "true"),
+    ("supportsAllDrives", "true"),
+]
+
 _REFUSAL_ORDER = [
     ([("q", "'nope' in parents"), ("pageSize", "1001")], 400, "page_size"),
     ([("q", "'nope' in parents"), ("fields", "files(id),")], 400, "fields"),
@@ -3288,6 +3296,12 @@ _REFUSAL_ORDER = [
     ([("q", "'nope' in parents"), ("spaces", "appDataFolder")], 403, "spaces"),
     ([("pageToken", "BOGUS"), ("spaces", "appDataFolder")], 403, "spaces"),
     ([("fields", "bogus"), ("spaces", "appDataFolder")], 403, "spaces"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("orderBy", "nosuch")], 400, "orderBy"),
+    ([("corpora", "drive"), ("q", "nosuch")], 403, None),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "nosuch")], 400, "q"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "'nosuchparent' in parents")], 404, "driveId"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "fullText contains 'a'"), ("orderBy", "name")], 404, "driveId"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("pageToken", "bogus")], 404, "driveId"),
 ]
 
 
@@ -3401,6 +3415,26 @@ _CORPORA_AND_DRIVE_ID = [
     ),
     ({"corpora": "drive", **_SHARED_DRIVE_FLAGS}, 403, "teamDriveIdRequiresTeamDriveCorpora", None),
     ({"driveId": "x", **_SHARED_DRIVE_FLAGS}, 403, "teamDriveIdRequiresTeamDriveCorpora", None),
+    ({"teamDriveId": "x"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"teamDriveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS}, 404, "notFound", "driveId"),
+    (
+        {"driveId": "", "teamDriveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    (
+        {"driveId": "x", "teamDriveId": "y", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    (
+        {"corpora": "drive", "includeItemsFromAllDrives": "true"},
+        403,
+        "teamDriveIdRequiresTeamDriveCorpora",
+        None,
+    ),
 ]
 
 

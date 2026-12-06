@@ -5201,20 +5201,29 @@ async def drive_files_list(request: Request):
     shared_items = _drive_true(request, "includeItemsFromAllDrives") or _drive_true(
         request, "includeTeamDriveItems"
     )
-    if shared_items and not (
-        _drive_true(request, "supportsAllDrives") or _drive_true(request, "supportsTeamDrives")
-    ):
-        raise gerr.supports_all_drives_required()
+    # A shared drive is named by `driveId`, or by `teamDriveId` when `driveId` is empty, each read
+    # off the first repeat and untrimmed. Real refused a `driveId`, `corpora=drive` or
+    # `corpora=allDrives` without `includeItemsFromAllDrives`, then a `driveId` without
+    # `corpora=drive` or the reverse, then the 403 of `gerr.supports_all_drives_required`, and
+    # answered an unknown `driveId` 404 after a bad `q` and ahead of the `fullText` 403 and an
+    # unknown parent (Drive files.list, 2026-11-28 and 2026-12-06). `drive_shared_drives` lists no
+    # shared drive, so every `driveId` is unknown.
     corpora = (gerr.first_repeat(params, "corpora") or "").strip(_GOOGLE_SPACE)
-    drive_id = gerr.first_repeat(params, "driveId") or ""
+    drive_id = (
+        gerr.first_repeat(params, "driveId") or gerr.first_repeat(params, "teamDriveId") or ""
+    )
     if (drive_id or corpora in ("drive", "allDrives")) and not shared_items:
         raise gerr.include_items_from_all_drives_required()
     if bool(drive_id) != (corpora == "drive"):
         raise gerr.drive_id_requires_drive_corpora()
-    if drive_id:
-        raise gerr.not_found_shared_drive(drive_id)
+    if shared_items and not (
+        _drive_true(request, "supportsAllDrives") or _drive_true(request, "supportsTeamDrives")
+    ):
+        raise gerr.supports_all_drives_required()
     q = gerr.first_repeat(params, "q") or ""
     query = _drive_q_parse(q)  # 400 on a clause Backlot cannot evaluate; None when there is no q
+    if drive_id:
+        raise gerr.not_found_shared_drive(drive_id)
     fulltext = any(t.field == "fullText" for t in _drive_q_terms(query))
     if order and fulltext:
         raise gerr.sorting_not_supported_fulltext()

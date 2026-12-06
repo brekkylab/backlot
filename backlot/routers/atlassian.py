@@ -1335,7 +1335,16 @@ async def jira_search(request: Request):
     key_match = _key_from_jql(jql)
     name_match = _name_from_jql(jql)
     date_match = _date_from_jql(jql)
-    matches = (project_match, assignee_match, history_match, key_match, name_match, date_match)
+    label_match = _labels_from_jql(jql)
+    matches = (
+        project_match,
+        assignee_match,
+        history_match,
+        key_match,
+        name_match,
+        date_match,
+        label_match,
+    )
     if any(match is not None for match in matches):
         # Several projects, or a clause `_assignee_from_jql`, `_assignee_history_from_jql`,
         # `_key_from_jql`, `_name_from_jql` or `_date_from_jql` reads, narrows the rows the query
@@ -1358,6 +1367,7 @@ async def jira_search(request: Request):
             and (key_match is None or key_match(r))
             and (name_match is None or name_match(r))
             and (date_match is None or date_match(r))
+            and (label_match is None or label_match(r))
         ]
         total = len(kept)
         rows = kept[offset : offset + limit]
@@ -3001,7 +3011,7 @@ def _jql_clause_starts(jql: str, fields):
     return tokens, starts
 
 
-def _jql_value_clauses(jql: str, fields, with_is: bool = True):
+def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, distinguish_is=False):
     """The `=`, `!=`, `in`, `not in`, `is` and `is not` clauses ``jql`` puts on a field named in
     ``fields``, each as the field, its values and whether it is negated, or ``None`` when ``jql``
     joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted. An `is`
@@ -3045,8 +3055,36 @@ def _jql_value_clauses(jql: str, fields, with_is: bool = True):
                     values.append(_jql_text(tokens[j][0]))
                 j += 1
         if values:
-            clauses.append((text, values, negate))
+            # A literal label named "empty" differs from the absence of labels.
+            clauses.append(
+                (text, None if distinguish_is and word(i + 1) == "is" else values, negate)
+            )
     return clauses
+
+
+def _labels_from_jql(jql: str):
+    """Jira Cloud on 2026-11-28 (#1592) matched whole labels regardless of case.
+    A negative membership clause excluded issues with no labels as well.
+    """
+    clauses = _jql_value_clauses(jql, {"labels"}, distinguish_is=True)
+    if not clauses:
+        return None
+    tests = [
+        (None if values is None else {v.lower() for v in values}, negate)
+        for _, values, negate in clauses
+    ]
+
+    def matches(row):
+        labels = {label.lower() for label in store.jcol(row, "labels")}
+        for values, negate in tests:
+            if values is None:
+                if bool(labels) != negate:
+                    return False
+            elif not labels or labels.isdisjoint(values) != negate:
+                return False
+        return True
+
+    return matches
 
 
 #: The status or the issue type each field's clause is compared with: the one the issue serves.

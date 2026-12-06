@@ -1902,6 +1902,7 @@ def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
             "author_email": assignee or "ann.lee@x.com",
             "status": status,
             "issuetype": issuetype,
+            "labels": {"j1": ["v2", "security"], "j3": ["status"]}.get(doc_id, []),
             **({"assignee": assignee} if assignee else {}),
         }
         for doc_id, title, assignee, status, issuetype in (
@@ -2024,6 +2025,16 @@ def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
         ('"assignee" is not EMPTY', ["ann's", "bo's"]),
         ('("status" = Done OR "status" != Done)', ["ann's", "bo's", "nobody's"]),
         ('NOT ("status" = "No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ("labels = V2", ["ann's"]),
+        ('labels = "v2"', ["ann's"]),
+        ("labels = v", []),
+        ("labels in (v2, nosuch)", ["ann's"]),
+        ("labels != v2", ["nobody's"]),
+        ("labels not in (v2, status)", []),
+        ("labels is EMPTY", ["bo's"]),
+        ("labels is not EMPTY", ["ann's", "nobody's"]),
+        ("labels = v2 AND labels = security", ["ann's"]),
+        ("labels = v2 AND labels = status", []),
         ('labels = "status" AND "status" = Done', ["nobody's"]),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
@@ -2307,11 +2318,11 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         ("assignee was in (EMPTY, (currentUser()))", everyone),
         ("assignee changed from (currentUser())", everyone),
         # a clause inside the values of another is no clause of the query
-        ('labels = "x OR assignee was currentUser()"', everyone),
-        ('labels = "x) AND assignee was currentUser()"', everyone),
-        ("labels = f(assignee was currentUser())", everyone),
-        ("labels = f(x, assignee changed to EMPTY)", everyone),
-        ("labels in (assignee, x) AND assignee was currentUser()", was_bo),
+        ('component = "x OR assignee was currentUser()"', everyone),
+        ('component = "x) AND assignee was currentUser()"', everyone),
+        ("component = f(assignee was currentUser())", everyone),
+        ("component = f(x, assignee changed to EMPTY)", everyone),
+        ("component in (assignee, x) AND assignee was currentUser()", was_bo),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))

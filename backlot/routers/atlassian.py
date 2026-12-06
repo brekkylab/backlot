@@ -34,7 +34,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 from starlette.routing import Match
 
-from backlot import auth, store, synth
+from backlot import auth, gdocs, store, synth
 from backlot.acl import Caller
 from backlot.config import get_settings
 from backlot.errors import atlassian as errors_atlassian
@@ -195,6 +195,7 @@ _P_EXPAND = {"parameters": [qp("expand")]}
 # `GET issue` honours `fields` too, but `_P_EXPAND` is shared with a Confluence route that does
 # not, so the issue routes declare the pair themselves.
 _P_ISSUE = {"parameters": [qp("expand"), qp("fields")]}
+_P_CONTENT_GET = {"parameters": [qp("expand"), qp("status"), qp("version", "integer")]}
 # `expand` is NOT declared here. The endpoint takes one on real Jira, and `expand=renderedBody`
 # returns each comment's body as HTML, which Backlot does not produce — and `qp` exists only for
 # parameters Backlot honours, because advertising one it ignores makes a client ask for data that
@@ -217,6 +218,7 @@ _P_CONTENT = {
         qp("spaceKey"),
         qp("type"),
         qp("title"),
+        qp("postingDay"),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -4225,6 +4227,7 @@ async def confluence_content_list(request: Request):
     _refuse_a_malformed_escape(request)
     space_key = _str_param(request, "spaceKey")
     container = _content_space(conn, ids, space_key) if space_key else None
+    _refuse_a_malformed_posting_day(_str_param(request, "postingDay", "") or "")
     if answer == "unfetchable":
         raise errors_atlassian.content_finder_cannot_fetch(content_type)
     _refuse_negative_page_params(limit, start)
@@ -4269,16 +4272,46 @@ async def confluence_content_list(request: Request):
 
 
 @router.get(
-    "/wiki/rest/api/content/{content_id}", response_model=ConfluencePage, openapi_extra=_P_EXPAND
+    "/wiki/rest/api/content/{content_id}",
+    response_model=ConfluencePage,
+    openapi_extra=_P_CONTENT_GET,
 )
 async def confluence_content_get(content_id: str, request: Request):
     conn = auth.conn(request)
     caller = _confluence_caller(request)
     content_id, attachment = _content_id(content_id)
+    # `version` and `status` as Confluence Cloud answered them on pages at version 1, on 2026-11-28
+    # and 2026-12-05. A `version` below 1 is none: `0` and `-1` served the page and left `status`
+    # to decide. Without one, a `status` holding `historical` was a 400, even beside `current`.
+    # With one, a member other than `current`, `trashed`, `archived` and `historical` was a 400
+    # naming the first such member in the set's order, and otherwise the version alone decided:
+    # `2` to `5`, `999` and 2147483647 were the 404 an id naming nothing gets. Both 400s came
+    # ahead of the page lookup: an id naming no page got them too. After it, with no version, a
+    # `status` holding `current` (or `any`) served the page, `draft` alone was that same 404 on
+    # seven pages and a draft on the other two (Backlot serves no drafts), and any other set was
+    # the 404 naming it. No page past version 1 was measured, so a lower `version` of a later page
+    # serves the current one.
+    version = _int_param(request, "version", None, confluence_type="java.lang.Integer")
+    if version is not None and version < 1:
+        version = None
+    statuses = _content_statuses(request)
+    if version is None and "historical" in statuses:
+        raise errors_atlassian.historical_content_without_a_version()
+    fetched_by_version = ("current", "trashed", "archived", "historical")
+    unfetched = [s for s in statuses if version is not None and s not in fetched_by_version]
+    if unfetched:
+        raise errors_atlassian.status_beside_a_version(unfetched[0])
     ids = auth.visible_ids(request, caller)
     row = store.confluence_by_id(conn, content_id, visible_ids=ids)
     if row is None or attachment:
         raise errors_atlassian.content_not_found("content", content_id, attachment=attachment)
+    if version is not None and version > _confluence_version(row):
+        raise errors_atlassian.content_not_found("content", content_id)
+    if version is None and statuses and "current" not in statuses:
+        if statuses == ["draft"]:
+            raise errors_atlassian.content_not_found("content", content_id)
+        named = ", ".join(statuses)
+        raise errors_atlassian.content_not_found("content", content_id, status=named)
     # With no `expand` sent, or an empty one, real expands `space`, `history` and `version` and
     # leaves the body unexpanded, measured on Confluence Cloud on 2026-10-23; a sent one expands
     # exactly what it names (:func:`_confluence_page`).
@@ -4766,6 +4799,35 @@ def _confluence_content_aris(content_id, kind: str) -> dict:
     return {"ari": f"{prefix}{kind}/{content_id}", "base64EncodedAri": encoded}
 
 
+def _confluence_version(row) -> int:
+    """A page's current version number: BYO override, else 2 if the page was updated after
+    creation, else 1."""
+    created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
+    return row["version_number"] or (2 if row["updated_ts"] and row["updated_ts"] != created else 1)
+
+
+def _content_statuses(request: Request) -> list[str]:
+    """`content/{id}`'s `status` as the set real reads it into, in the order real names it.
+
+    A lone value is split at its commas and each member trimmed as Java's `String.trim` trims; the
+    values of a repeated `status` are taken whole and untrimmed. `any` stands for `current` and
+    `draft`, and the set iterates as a `java.util.HashSet` does (:func:`gdocs._java_hash_order`).
+    Measured on Confluence Cloud on 2026-12-05: a space or a tab before `current` served the page
+    and a no-break space did not. Real named `trashed,draft` as `[draft, trashed]`, `trashed,xyz`
+    as `[xyz, trashed]`, `zz,aa` as `[zz, aa]`, `bogus,bogus` as `[bogus]`, a `status` of
+    `bogus,current` beside one of `trashed` as `[bogus,current, trashed]`, and ` current` beside
+    `bogus` as `[bogus,  current]`. Beside a `version` it refused `any,xyz` as `draft` and
+    `any,bogus` as `bogus`. An empty member, as in `,`, `current,`, a lone space or `current`
+    beside an empty `status`, was a 500, and is left out here."""
+    values = request.query_params.getlist("status")
+    if len(values) == 1:
+        values = [v.strip(_JAVA_TRIMMED) for v in values[0].split(",")] if values[0] else []
+    members: list[str] = []
+    for value in values:
+        members += ["current", "draft"] if value == "any" else [value] if value else []
+    return gdocs._java_hash_order(dict.fromkeys(members))
+
+
 def _confluence_page(conn, request: Request, row, expand: str, search: bool = False) -> dict:
     created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
     updated = row["updated_ts"] if row["updated_ts"] is not None else created
@@ -4773,8 +4835,7 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     key = synth.confluence_space_key(row["space"])
     author = row["author_email"]
     ctype = row["subtype"] or "page"  # page | blogpost
-    # version number: BYO override, else 2 if the page was updated after creation, else 1
-    vnum = row["version_number"] or (2 if row["updated_ts"] and row["updated_ts"] != created else 1)
+    vnum = _confluence_version(row)
     webui = f"/spaces/{key}/{ctype}s/{cid}"
     # The properties `expand` names, read up to the first dot: the part before it is the
     # property, and what follows names something inside that property — so `body.storage`
@@ -5227,8 +5288,13 @@ JAVA_LONG = (-(2**63), 2**63 - 1)
 
 
 def _int_param(
-    request: Request, name: str, default: int, *, width: tuple[int, int] = JAVA_INT
-) -> int:
+    request: Request,
+    name: str,
+    default: int | None,
+    *,
+    width: tuple[int, int] = JAVA_INT,
+    confluence_type: str = "int",
+) -> int | None:
     """One query parameter as an int, refused the way real refuses it.
 
     The FIRST value when the parameter repeats, not the last: `?startAt=3&startAt=5` is 3 on both
@@ -5241,6 +5307,11 @@ def _int_param(
     empty or whitespace-only is the default on Jira (`?startAt=&startAt=5` and `?maxResults=%20`
     are 200 with it) and, on Confluence, the default only when the parameter does not repeat:
     `?limit=&limit=5` is a 400 naming `",5"`, the array with an empty element in front.
+
+    ``confluence_type`` names the type Confluence converts to. A lone whitespace-only value is a
+    400 naming `""` for an `int`, as `content?limit=%20` is, and the default for a
+    `java.lang.Integer`: `content/{id}?version=%20` served the page, measured on Confluence Cloud
+    on 2026-12-05.
     """
     values = request.query_params.getlist(name)
     if not values:
@@ -5250,11 +5321,13 @@ def _int_param(
         return default
     raw = values[0]
     cleaned = errors_atlassian.strip_java_whitespace(raw)
-    if cleaned == "" and not confluence:
-        return default  # Jira alone reads a whitespace-only value as absent
+    if cleaned == "" and (not confluence or (confluence_type != "int" and len(values) == 1)):
+        return default
     n = _java_long(raw, width)
     if n is None:
-        raise errors_atlassian.integer_conversion_failure(_echoed_path(request), name, values)
+        raise errors_atlassian.integer_conversion_failure(
+            _echoed_path(request), name, values, confluence_type=confluence_type
+        )
     return n
 
 
@@ -7234,12 +7307,14 @@ _CONTENT_START_BOUND = 100_000
 # `limit` or `start` below zero and a `start` past `_CONTENT_START_BOUND`, matched as sent (`Page`,
 # `Blogpost` and `COMMENT` are no type). After the conversion 400, a known type refuses a `start`
 # past the bound, where a type Confluence does not have never reads it; then a broken escape in the
-# query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is the 404; then
-# `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit` or `start`
-# is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s 400 and
-# `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone. A type
-# not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known space or
-# a title, whatever `start` is.
+# query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is the 404; then a
+# `postingDay` that does not read is `_refuse_a_malformed_posting_day`'s 400, beside `bogus` (with a
+# title too), `page`, `blogpost`, `comment`, `folder`, `whiteboard` and `attachment` (2026-12-05);
+# then `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit` or
+# `start` is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s
+# 400 and `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone.
+# A type not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known
+# space or a title, whatever `start` is.
 _CONTENT_TYPES = {
     "page": "listed",
     "blogpost": "listed",
@@ -7381,6 +7456,48 @@ def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) 
     refused = errors_atlassian.malformed_escape_pair(uri)
     if refused is not None:
         raise refused
+
+
+def _refuse_a_malformed_posting_day(value: str) -> None:
+    """`content`'s 400s for a `postingDay` it cannot read. The listing is not filtered by the day.
+
+    Measured on Confluence Cloud on 2026-11-28 and 2026-12-05, with and without `type=blogpost`.
+    The value is split at `-` as Java's `String.split` splits it, the empty parts at the end
+    dropped, and its first three parts are read in turn as Java's `Integer.parseInt` reads them:
+    the first that does not read is named (`nope`, ` 2026`, `01T00:00`, `01 `, an empty part,
+    `3000000000`), so `2026-13-xx` names `xx`. A fourth part is not read (`2026-01-01-x` was a
+    200), an empty value was a 200, and fewer than three parts (`2026`, `2026-13-`, `20260101`) was
+    a 500, which is not copied. The three numbers are then checked as Joda's `LocalDate` checks
+    them, the year, then the month, then the day: `300000000-13-45` named the year, `2026-13-45`
+    the month and `2026-02-30` the day, with the year and month after it. Years 292278993 and
+    292278994 were a 500, also not copied.
+    """
+    parts = value.split("-")
+    while parts and not parts[-1]:
+        parts.pop()
+    numbers = []
+    for part in parts[:3]:
+        number = _parse_long(part)
+        if number is None or number > JAVA_INT[1]:
+            raise errors_atlassian.posting_day_not_a_number(part)
+        numbers.append(number)
+    if len(numbers) < 3:
+        return
+    year, month, day = numbers
+    if year > _JODA_YEARS[1]:
+        raise errors_atlassian.posting_day_out_of_range("year", year, *_JODA_YEARS)
+    if not 1 <= month <= 12:
+        raise errors_atlassian.posting_day_out_of_range("monthOfYear", month, 1, 12)
+    days = (31, 29 if calendar.isleap(year) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    if not 1 <= day <= days[month - 1]:
+        raise errors_atlassian.posting_day_out_of_range(
+            "dayOfMonth", day, 1, days[month - 1], f": year: {year} month: {month}"
+        )
+
+
+# The years Joda's ISO chronology accepts in a date, as `content` names them refusing a
+# `postingDay` past the second. A split `postingDay` holds no year below zero.
+_JODA_YEARS = (-292275055, 292278994)
 
 
 def _refuse_negative_page_params(limit: int, start: int) -> None:

@@ -2318,6 +2318,10 @@ def _no_type(name):
     return _service(501, _NOT_IMPLEMENTED, f"Cannot find custom content type : {name}")
 
 
+def _number_format(rest):
+    return f'java.lang.NumberFormatException: For input string: "{rest}"'
+
+
 def _bare(status, message):
     return status, {"statusCode": status, "message": message}
 
@@ -2343,6 +2347,10 @@ def _not_custom(name):
     return _bare(
         400, f"java.lang.IllegalArgumentException: Type is not a custom content type : {name}"
     )
+
+
+def _not_a_number(part):
+    return _bare(400, _number_format(part))
 
 
 # The rows `_CONTENT_TYPES` records, each a request real answered with the site's space key where
@@ -2418,6 +2426,23 @@ _CONTENT_SPACE_AND_TYPE = [
     ([("spaceKey", "NOPE"), ("type", "attachment")], _no_space("NOPE")),
     ([("spaceKey", "handbook"), ("type", "attachment")], _ATTACHMENT),
     ([("title", "{title}"), ("type", "attachment")], _ATTACHMENT),
+    ([("postingDay", "nope"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    ([("postingDay", "2026"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    ([("postingDay", "nope"), ("start", "100001")], _START),
+    ([("postingDay", "nope"), ("type", "page"), ("start", "100001")], _START),
+    ([("postingDay", "nope"), ("type", "bogus"), ("start", "100001")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "page")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "bogus")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "bogus"), ("title", "x")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("title", "x")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "comment")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "folder")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "whiteboard")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "attachment")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("limit", "-1")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("postingDay", "2026-01-01")], _not_a_number("nope,2026")),
+    ([("postingDay", "2026-01-01"), ("postingDay", "nope")], _not_a_number("01,nope")),
+    ([("postingDay", "2026-01-01"), ("postingDay", "2026-01-01")], _not_a_number("01,2026")),
 ]
 # fmt: on
 
@@ -3451,7 +3476,8 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
         broken(f"{missing}/child/comment?x=%zz", 49),
         broken(f"{missing}/child/attachment?x=%zz", 69, site="http://testserver"),
         broken(f"{missing}/label?x=%zz", 41),
-        # ahead of a negative or zero page, a page past Java's `int`, a type and a missing key or id
+        # ahead of a negative or zero page, a page past Java's `int`, a type, a `postingDay` that
+        # does not read and a missing key or id
         broken("/wiki/rest/api/space?limit=-1&x=%zz", 32),
         broken("/wiki/rest/api/space?spaceKey=NOSUCHZZ&x=%zz", 41),
         broken(f"{content}?start=-1&x=%zz", 34),
@@ -3459,6 +3485,8 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
         broken(f"{content}?type=nope&x=%zz", 35),
         broken(f"{content}?type=attachment&x=%zz", 41),
         broken(f"{content}?spaceKey=NOSUCHZZ&x=%zz", 43),
+        broken(f"{content}?postingDay=nope&x=%zz", 41),
+        broken(f"{content}?x=%zz&postingDay=nope", 25),
         broken(f"{missing}/child/page?limit=-1&x=%zz", 55),
         broken(f"{missing}/child/comment?limit=-1&x=%zz", 58),
         broken(
@@ -3496,6 +3524,86 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
         (f"/wiki/rest/api/space/{key}?x=%zz", "admin", 200, None),
     ]
     assert _failures(_malformed_escape, rows, client, admin_h) == {}
+
+
+def test_confluence_content_refuses_a_malformed_posting_day(client, admin_h):
+    """Confluence Cloud's answers, as `_refuse_a_malformed_posting_day` records them, but for the
+    rows under the last comment: real answered those a 500, which is not copied."""
+
+    def joda(message):
+        return _bare(400, f"org.joda.time.IllegalFieldValueException: {message}")
+
+    years = "must be in the range [-292275055,292278994]"
+    # fmt: off
+    rows = [
+        # the first of the first three parts that does not read as an `int`
+        ("nope", _not_a_number("nope")),
+        ("nope-13-45", _not_a_number("nope")),
+        ("2026-13-xx", _not_a_number("xx")),
+        ("2026-13-45x", _not_a_number("45x")),
+        ("2026-01-01T00:00", _not_a_number("01T00:00")),
+        (" 2026-01-01", _not_a_number(" 2026")),
+        ("2026-01-01 ", _not_a_number("01 ")),
+        ("2026--01", _not_a_number("")),
+        ("-2026-01-01", _not_a_number("")),
+        ("3000000000-01-01", _not_a_number("3000000000")),
+        ("99999999999999999999-01-01", _not_a_number("99999999999999999999")),
+        ("2026-2147483648-01", _not_a_number("2147483648")),
+        ("2026-01-2147483648", _not_a_number("2147483648")),
+        # a year, a month or a day out of range
+        ("300000000-13-45", joda(f"Value 300000000 for year {years}")),
+        ("300000000-01-01", joda(f"Value 300000000 for year {years}")),
+        ("2147483647-01-01", joda(f"Value 2147483647 for year {years}")),
+        ("292278995-01-01", joda(f"Value 292278995 for year {years}")),
+        ("2026-13-45", joda("Value 13 for monthOfYear must be in the range [1,12]")),
+        ("2026-00-01", joda("Value 0 for monthOfYear must be in the range [1,12]")),
+        ("2026-01-45", joda("Value 45 for dayOfMonth must be in the range [1,31]: year: 2026 month: 1")),
+        ("2026-01-00", joda("Value 0 for dayOfMonth must be in the range [1,31]: year: 2026 month: 1")),
+        ("2026-02-30", joda("Value 30 for dayOfMonth must be in the range [1,28]: year: 2026 month: 2")),
+        ("2025-02-29", joda("Value 29 for dayOfMonth must be in the range [1,28]: year: 2025 month: 2")),
+        ("1900-02-29", joda("Value 29 for dayOfMonth must be in the range [1,28]: year: 1900 month: 2")),
+        ("2026-04-31", joda("Value 31 for dayOfMonth must be in the range [1,30]: year: 2026 month: 4")),
+        # a day
+        ("", (200, None)),
+        ("2026-01-01", (200, None)),
+        ("2026-1-1", (200, None)),
+        ("2026-09-03", (200, None)),
+        ("2026-12-01", (200, None)),
+        ("2026-12-31", (200, None)),
+        ("2024-02-29", (200, None)),
+        ("2000-02-29", (200, None)),
+        ("0-02-29", (200, None)),
+        ("0-01-01", (200, None)),
+        ("+2026-01-01", (200, None)),
+        ("2026-+1-01", (200, None)),
+        ("\u0662\u0660\u0662\u0666-01-01", (200, None)),
+        ("2026-\u0660\u0661-01", (200, None)),
+        ("2026-01-01-x", (200, None)),
+        ("2026-01-01-", (200, None)),
+        # real's 500s
+        ("20260101", (200, None)),
+        ("2026", (200, None)),
+        ("2026-1", (200, None)),
+        ("2026-13", (200, None)),
+        ("2026-13-", (200, None)),
+        ("-", (200, None)),
+        ("--", (200, None)),
+        ("292278993-01-01", (200, None)),
+        ("292278994-01-01", (200, None)),
+    ]
+    # fmt: on
+    got, want = {}, {}
+    for value, answer in rows:
+        for extra in ({}, {"type": "blogpost"}):
+            r = client.get(
+                "/atlassian/wiki/rest/api/content",
+                params={"postingDay": value, **extra},
+                headers=admin_h,
+            )
+            key = (value, extra.get("type"))
+            got[key] = (r.status_code, r.json() if r.status_code != 200 else None)
+            want[key] = answer
+    assert got == want
 
 
 def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
@@ -5449,10 +5557,6 @@ _CANNOT_PARSE = (
 )
 
 
-def _number_format(rest):
-    return f'java.lang.NumberFormatException: For input string: "{rest}"'
-
-
 @pytest.mark.parametrize(
     "sent, read",
     [
@@ -5658,6 +5762,186 @@ def test_confluence_reads_the_content_id_after_the_credential(client, path):
     r = client.get(f"/atlassian/wiki/rest/api/content/{path}")
     assert r.status_code == 403, r.text
     assert "caller cannot access Confluence" in r.json()["message"]
+
+
+def test_confluence_content_get_reads_status_and_version_as_real_does(tmp_path):
+    """`content/{id}` answers each `status` and `version` with real's status and body: the values
+    measured on pages at version 1, on an id naming no page and on one `ContentId` cannot read,
+    and on a page at version 3, which no reading had, the versions around its own."""
+    page = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "probe",
+        "content": "body",
+        "visibility": "public",
+    }
+    third = {**page, "doc_id": "t", "title": "probe at 3", "version_number": 3}
+    settings = tiny_corpus(tmp_path, [page, third])
+    pid, tid, none = served_id("confluence", "p"), served_id("confluence", "t"), 999999999
+
+    def missing(cid):
+        sentence = f"No content found with id : {cid}"
+        return 404, {
+            "statusCode": 404,
+            "data": {
+                "authorized": False,
+                "valid": False,
+                "errors": [{"message": {"translation": sentence, "args": []}}],
+                "successful": False,
+            },
+            "message": f"com.atlassian.confluence.api.service.exceptions.api.NotFoundException: {sentence}",
+        }
+
+    def refused(statuses):
+        sentence = f"No content found with id : {pid} and status [{statuses}]"
+        return _service(404, "api.NotFoundException", sentence)
+
+    def by_version(status):
+        message = (
+            "Only historical content can be fetched by version "
+            f"('status={status}' cannot be used with 'version' parameter)"
+        )
+        return _service(400, "api.BadRequestException", message)
+
+    historical = _service(
+        400,
+        "api.BadRequestException",
+        "Cannot fetch historical content without specifying a version",
+    )
+
+    def unconverted(value, given="java.lang.String"):
+        return _bare(
+            400,
+            "org.springframework.web.method.annotation.MethodArgumentTypeMismatchException: "
+            f"Failed to convert value of type '{given}' to required type "
+            "'java.lang.Integer'; nested exception is java.lang.NumberFormatException: "
+            f'For input string: "{value}"',
+        )
+
+    unparsed = _bare(400, f"{_CONTENT_ID_400_HEAD}[abc]; nested exception is {_CANNOT_PARSE}")
+
+    # fmt: off
+    rows = [
+        (pid, "", 200),
+        # `status` alone
+        (pid, "status=", 200),
+        (pid, "status=current", 200),
+        (pid, "status=any", 200),
+        (pid, "status=%20current", 200),
+        (pid, "status=%09current", 200),
+        (pid, "status=current,trashed", 200),
+        (pid, "status=trashed,current", 200),
+        (pid, "status=current&status=trashed", 200),
+        (pid, "status=trashed&status=current", 200),
+        (pid, "status=any,bogus", 200),
+        (pid, "status=draft,any", 200),
+        (pid, "status=draft", missing(pid)),
+        (pid, "status=draft,draft", missing(pid)),
+        (pid, "status=trashed", refused("trashed")),
+        (pid, "status=bogus", refused("bogus")),
+        (pid, "status=CURRENT", refused("CURRENT")),
+        (pid, "status=archived", refused("archived")),
+        (pid, "status=deleted", refused("deleted")),
+        (pid, "status=HISTORICAL", refused("HISTORICAL")),
+        (pid, "status=%C2%A0current", refused("\u00a0current")),
+        (pid, "status=%20bogus", refused("bogus")),
+        (pid, "status=%20bogus,%20trashed%20", refused("bogus, trashed")),
+        (pid, "status=bogus&status=trashed", refused("bogus, trashed")),
+        (pid, "status=trashed,draft", refused("draft, trashed")),
+        (pid, "status=draft,bogus", refused("bogus, draft")),
+        (pid, "status=trashed,xyz", refused("xyz, trashed")),
+        (pid, "status=CURRENT,bogus", refused("bogus, CURRENT")),
+        (pid, "status=zz,aa", refused("zz, aa")),
+        (pid, "status=aa,zz", refused("aa, zz")),
+        (pid, "status=bogus,bogus", refused("bogus")),
+        (pid, "status=bogus,current&status=trashed", refused("bogus,current, trashed")),
+        (pid, "status=%20current&status=bogus", refused("bogus,  current")),
+        (pid, "status=%20trashed&status=%20bogus", refused(" trashed,  bogus")),
+        (pid, "status=historical", historical),
+        (pid, "status=%20historical", historical),
+        (pid, "status=historical,current", historical),
+        (pid, "status=bogus,historical", historical),
+        (pid, "status=historical&status=current", historical),
+        # real answered these with a 500, a `NullPointerException` on the empty member
+        (pid, "status=,", 200),
+        (pid, "status=current,", 200),
+        (pid, "status=%20", 200),
+        (pid, "status=current&status=", 200),
+        (pid, "status=bogus,", refused("bogus")),
+        # `version` alone
+        (pid, "version=", 200),
+        (pid, "version=%20", 200),
+        (pid, "version=0", 200),
+        (pid, "version=1", 200),
+        (pid, "version=-1", 200),
+        (pid, "version=%2B1", 200),
+        (pid, "version=0x1", 200),
+        (pid, "version=%D9%A1", 200),
+        (pid, "version=1&version=2", 200),
+        (pid, "version=1&version=abc", 200),
+        (pid, "version=2", missing(pid)),
+        (pid, "version=3", missing(pid)),
+        (pid, "version=999", missing(pid)),
+        (pid, "version=2147483647", missing(pid)),
+        (pid, "version=2&version=1", missing(pid)),
+        (pid, "version=abc", unconverted("abc")),
+        (pid, "version=1.0", unconverted("1.0")),
+        (pid, "version=2147483648", unconverted("2147483648")),
+        (pid, "version=%C2%A0", unconverted("\u00a0")),
+        (pid, "version=abc&version=1", unconverted("abc,1", "java.lang.String[]")),
+        # both
+        (pid, "status=current&version=1", 200),
+        (pid, "status=trashed&version=1", 200),
+        (pid, "status=archived,trashed&version=1", 200),
+        (pid, "status=historical&version=1", 200),
+        (pid, "status=any&version=0", 200),
+        (pid, "status=current&version=2", missing(pid)),
+        (pid, "status=current,trashed&version=2", missing(pid)),
+        (pid, "status=historical&version=2", missing(pid)),
+        (pid, "status=draft&version=0", missing(pid)),
+        (pid, "status=trashed&version=0", refused("trashed")),
+        (pid, "status=bogus&version=", refused("bogus")),
+        (pid, "status=historical&version=0", historical),
+        (pid, "status=historical&version=", historical),
+        (pid, "status=historical&version=abc", unconverted("abc")),
+        (pid, "status=bogus&version=1", by_version("bogus")),
+        (pid, "status=bogus&version=999", by_version("bogus")),
+        (pid, "status=draft&version=1", by_version("draft")),
+        (pid, "status=any&version=1", by_version("draft")),
+        (pid, "status=CURRENT&version=1", by_version("CURRENT")),
+        (pid, "status=deleted&version=1", by_version("deleted")),
+        (pid, "status=current,bogus&version=1", by_version("bogus")),
+        (pid, "status=zz,aa&version=1", by_version("zz")),
+        (pid, "status=xyz,nope&version=1", by_version("nope")),
+        (pid, "status=any,xyz&version=1", by_version("draft")),
+        (pid, "status=any,bogus&version=1", by_version("bogus")),
+        (pid, "status=draft,current&version=1", by_version("draft")),
+        # an id naming no page
+        (none, "status=bogus", missing(none)),
+        (none, "status=historical&version=1", missing(none)),
+        (none, "status=historical", historical),
+        (none, "status=bogus&version=1", by_version("bogus")),
+        (none, "version=abc", unconverted("abc")),
+        # an id `ContentId` cannot read
+        ("abc", "version=abc", unparsed),
+        ("abc", "status=bogus", unparsed),
+        # a page at version 3
+        (tid, "version=2", 200),
+        (tid, "version=3", 200),
+        (tid, "version=4", missing(tid)),
+    ]
+    # fmt: on
+    with client_for(settings, reload=True) as c:
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        answers = []
+        for cid, query, _ in rows:
+            r = c.get(f"/atlassian/wiki/rest/api/content/{cid}?{query}", headers=headers)
+            answers.append((cid, query, 200 if r.status_code == 200 else (r.status_code, r.json())))
+        paths = c.app.openapi()["paths"]
+    assert answers == rows
+    declared = paths["/atlassian/wiki/rest/api/content/{content_id}"]["get"]["parameters"]
+    assert {p["name"] for p in declared if p["in"] == "query"} == {"expand", "status", "version"}
 
 
 # --- Jira: a page of comments is a page -------------------------------------------------------

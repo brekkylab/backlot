@@ -17,6 +17,7 @@ from backlot import store
 from tests._helpers import (
     CLOUDFLARE_BLOCK_HEADERS,
     cloudflare_blocked,
+    corpus_client,
     crawl_hubspot,
     db_count,
     outcome,
@@ -3953,6 +3954,210 @@ def test_hubspot_association_shape(hubspot_conn):
     back = store.hubspot_associations(conn, served_id("hubspot", "hf-co"), "contacts")
     assert [r["to_id"] for r in back] == [served_id("hubspot", "hf-ct")]
     assert back[0]["assoc_type_id"] != rows[0]["assoc_type_id"]
+
+
+def test_hubspot_reads_carry_the_associations_member_when_asked(client, admin_h):
+    """A record read and a listing read asked for `associations` carry the member the measurements
+    `_association_member` records: one key per asked type the record has a link of, `results`
+    holding `{id, type}` with the id a string and the type named `<from>_to_<to>`, a second
+    `_unlabeled` entry for the same link on the contact-company pair in both directions, and no
+    member at all on a record with no link to the asked types. The note's link answers one entry,
+    as contact-deal did, since the company-note pair was not measured."""
+    contacts = client.get(
+        "/hubspot/crm/v3/objects/contacts", headers=admin_h, params={"limit": 100}
+    ).json()["results"]
+    linked = next(
+        x
+        for x in contacts
+        if client.get(
+            f"/hubspot/crm/v4/objects/contacts/{x['id']}/associations/companies", headers=admin_h
+        ).json()["results"]
+    )
+    (company,) = client.get(
+        f"/hubspot/crm/v4/objects/contacts/{linked['id']}/associations/companies",
+        headers=admin_h,
+    ).json()["results"]
+    acme = str(company["toObjectId"])
+    (note,) = client.get(
+        f"/hubspot/crm/v4/objects/companies/{acme}/associations/notes", headers=admin_h
+    ).json()["results"]
+
+    # The record read, the reproduction's first request.
+    by_id = client.get(
+        f"/hubspot/crm/v3/objects/contacts/{linked['id']}",
+        headers=admin_h,
+        params={"associations": "companies"},
+    ).json()
+    assert by_id["associations"] == {
+        "companies": {
+            "results": [
+                {"id": acme, "type": "contact_to_company"},
+                {"id": acme, "type": "contact_to_company_unlabeled"},
+            ]
+        }
+    }
+
+    # The contacts listing carries the same member on the linked record; the corpus's one other
+    # unlinked contact would carry none, as real's unlinked records did.
+    listing = client.get(
+        "/hubspot/crm/v3/objects/contacts",
+        headers=admin_h,
+        params={"associations": "companies", "limit": 100},
+    ).json()["results"]
+    assert [r.get("associations") for r in listing] == [by_id["associations"]]
+
+    # The companies listing: Acme carries one key per asked type it links to — the reverse
+    # direction with its `_unlabeled` twin, and the note's link as one entry — while Borealis,
+    # linked to nothing, carries no member.
+    companies = client.get(
+        "/hubspot/crm/v3/objects/companies",
+        headers=admin_h,
+        params={"associations": "contacts,notes", "limit": 100},
+    ).json()["results"]
+    by_name = {r["properties"].get("name"): r for r in companies}
+    assert by_name["Acme Health"]["associations"] == {
+        "contacts": {
+            "results": [
+                {"id": linked["id"], "type": "company_to_contact"},
+                {"id": linked["id"], "type": "company_to_contact_unlabeled"},
+            ]
+        },
+        "notes": {"results": [{"id": str(note["toObjectId"]), "type": "company_to_note"}]},
+    }
+    assert "associations" not in by_name["Borealis Clinics"]
+
+
+def test_hubspot_associations_parameter_answers_under_the_canonical_key(client, admin_h):
+    """The member's key is the asked type's canonical name, by the measurements
+    `_asked_associations` records: `company`, `0-2` and `COMPANIES` each answered under the key
+    `companies` as `companies` does, a repeated parameter and a trailing comma (`companies,`) as
+    well, and a type the record has no link of adds no key. The keys of the member did not
+    follow the order asked; a client reads them by name, so the order is not asserted."""
+    contacts = client.get(
+        "/hubspot/crm/v3/objects/contacts", headers=admin_h, params={"limit": 100}
+    ).json()["results"]
+    (contact,) = contacts
+    # The member the plain spelling serves, read once; every other spelling answers it exactly.
+    plain = client.get(
+        f"/hubspot/crm/v3/objects/contacts/{contact['id']}",
+        headers=admin_h,
+        params={"associations": "companies"},
+    ).json()["associations"]
+    assert plain == {
+        "companies": {
+            "results": [
+                {"id": plain["companies"]["results"][0]["id"], "type": "contact_to_company"},
+                {
+                    "id": plain["companies"]["results"][0]["id"],
+                    "type": "contact_to_company_unlabeled",
+                },
+            ]
+        }
+    }
+    asked = plain["companies"]["results"][0]["id"]
+    for spelling in (
+        "company",
+        "0-2",
+        "COMPANIES",
+        "companies,",
+        "deals,companies",  # a type with no link adds no key
+    ):
+        body = client.get(
+            f"/hubspot/crm/v3/objects/contacts/{contact['id']}",
+            headers=admin_h,
+            params={"associations": spelling},
+        ).json()
+        assert body["associations"] == {
+            "companies": {
+                "results": [
+                    {"id": asked, "type": "contact_to_company"},
+                    {"id": asked, "type": "contact_to_company_unlabeled"},
+                ]
+            }
+        }, spelling
+    # A repeated parameter answers as one ask does.
+    body = client.get(
+        f"/hubspot/crm/v3/objects/contacts/{contact['id']}",
+        headers=admin_h,
+        params=[("associations", "companies"), ("associations", "companies")],
+    ).json()
+    assert body["associations"] == plain
+
+
+def test_hubspot_associations_member_serves_only_links_the_caller_may_follow(tmp_path):
+    """The member is target-side ACL-scoped, as the v4 associations read is: a link whose target
+    the caller cannot see is left out of the member rather than naming a record the same token's
+    own listing would refuse. Proved for an admin, who follows both links, and for the contact's
+    author, who cannot see the readers-only company: her member names exactly the targets her
+    v4 read serves, twins included once each."""
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "acl-co",
+            "object_type": "companies",
+            "title": "Visible Co",
+            "content": "Public company.",
+            "author_email": "rep@acme.com",
+            "visibility": "public",
+            "properties": {"name": "Visible Co"},
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "acl-secret",
+            "object_type": "companies",
+            "title": "Sealed Co",
+            "content": "Readers only.",
+            "author_email": "rep@acme.com",
+            "readers": ["bo@acme.com"],
+            "properties": {"name": "Sealed Co"},
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "acl-ct",
+            "object_type": "contacts",
+            "title": "Mia",
+            "content": "The contact itself is public.",
+            "author_email": "mia@acme.com",
+            "visibility": "public",
+            "properties": {"firstname": "Mia"},
+            "associations": [{"to": "acl-co"}, {"to": "acl-secret"}],
+        },
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        admin = {"Authorization": f"Bearer {settings.admin_token}"}
+        users = client.get("/_meta/users").json()["users"]
+        mia = {
+            "Authorization": f"Bearer {next(u['token'] for u in users if u['email'] == 'mia@acme.com')}"
+        }
+        (contact,) = client.get(
+            "/hubspot/crm/v3/objects/contacts", headers=admin, params={"limit": 100}
+        ).json()["results"]
+        rid = contact["id"]
+
+        both = client.get(
+            f"/hubspot/crm/v3/objects/contacts/{rid}",
+            headers=admin,
+            params={"associations": "companies"},
+        ).json()["associations"]
+        # Two targets, each with its `_unlabeled` twin, ordered by target id.
+        assert [e["id"] for e in both["companies"]["results"]] == sorted(
+            e["id"] for e in both["companies"]["results"]
+        )
+        assert len(both["companies"]["results"]) == 4
+
+        mine = client.get(
+            f"/hubspot/crm/v3/objects/contacts/{rid}",
+            headers=mia,
+            params={"associations": "companies"},
+        ).json()["associations"]
+        v4 = client.get(
+            f"/hubspot/crm/v4/objects/contacts/{rid}/associations/companies", headers=mia
+        ).json()["results"]
+        # Exactly the targets the same token's v4 read serves: the sealed company is out.
+        assert {e["id"] for e in mine["companies"]["results"]} == {str(r["toObjectId"]) for r in v4}
+        assert all(
+            e["id"] != served_id("hubspot", "acl-secret") for e in mine["companies"]["results"]
+        )
 
 
 def test_hubspot_route_reads_the_stored_served_id_under_a_collision(tmp_path, monkeypatch):

@@ -35,7 +35,9 @@ router = APIRouter(prefix="/slack/api", tags=["slack"])
 # --- OpenAPI enrichment --------------------------------------------------
 # Params are read query-or-form via _param/_int, so we document them with openapi_extra instead
 # of changing the handler signatures (which would break the form-body read path). Response models
-# use extra="allow" so the builders' full field set passes through unfiltered.
+# use extra="allow" so the builders' full field set passes through unfiltered. A model serves the
+# fields it declares first, in the order declared (`ok` on `_SlackOk`), then the rest in the order
+# the handler returns them.
 
 
 class _SlackOk(BaseModel):
@@ -87,8 +89,7 @@ class SlackApiTest(_SlackOk):
 
 class SlackSearch(_SlackOk):
     """`search.messages` answers `query` before `messages`, measured against slack.com/api on
-    2026-12-02. Declared in that order for the reason :class:`SlackSearchAll` gives.
-    """
+    2026-12-02."""
 
     query: str = ""
     messages: dict = {}
@@ -96,9 +97,7 @@ class SlackSearch(_SlackOk):
 
 class SlackSearchAll(_SlackOk):
     """`search.all` answers `query` before `messages`, measured against slack.com/api on
-    2026-12-01. A response model serves the fields it declares first, in the order declared
-    (`ok` on :class:`_SlackOk`), then the rest in the order :func:`search_all` returns them.
-    """
+    2026-12-01."""
 
     query: str = ""
     messages: dict = {}
@@ -109,8 +108,8 @@ class SlackFileSearch(_SlackOk):
 
     Its own model rather than :class:`SlackSearch`, because a declared field with a default is
     SERVED whether or not the handler returns it: measured 2026-09-22, `search.files` answers
-    `{files, ok, query}` against slack.com. `search.all` is the method that answers both blocks.
-    It answers `query` before `files` (slack.com/api, 2026-12-02).
+    `{files, ok, query}` against slack.com, and on 2026-12-02 it answered `query` before `files`.
+    `search.all` is the method that answers both blocks.
     """
 
     query: str = ""

@@ -1801,7 +1801,8 @@ def test_slack_search_all_answers_its_three_blocks_and_search_files_only_its_own
     assert j["posts"] == {"total": 0, "matches": []}
     # search.files must not carry `messages`: a client reading it off a file search gets a
     # KeyError from the real API (see SlackFileSearch's docstring in backlot/routers/slack.py).
-    # It and search.messages answer `query` before their block, as the two models record.
+    # search.files and search.messages answer `query` before their block, as `SlackFileSearch` and
+    # `SlackSearch` record.
     f = client.post("/slack/api/search.files", headers=admin_h, data={"query": "the"}).json()
     assert list(f) == ["ok", "query", "files"]
     m = client.post("/slack/api/search.messages", headers=admin_h, data={"query": "the"}).json()

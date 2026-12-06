@@ -539,16 +539,22 @@ def confluence():
     def orderby_refused():
         from requests import HTTPError
 
-        try:
-            cf.get("rest/api/content", params={"orderby": "bogus"})
-        except HTTPError as error:
-            assert error.response.status_code == 400
-            assert error.response.json()["message"] == (
+        rows = [("bogus", "field"), ("bogus DESC", "direction")]
+        got = {}
+        for value, _ in rows:
+            try:
+                cf.get("rest/api/content", params={"orderby": value})
+            except HTTPError as error:
+                got[value] = (error.response.status_code, error.response.json()["message"])
+        assert got == {
+            value: (
+                400,
                 "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
-                "Unsupported orderBy field: bogus"
+                f"Unsupported orderBy {part}: {value}",
             )
-            return "invalid orderby refused"
-        raise AssertionError("an unsupported orderby must be refused")
+            for value, part in rows
+        }
+        return "invalid orderby refused"
 
     check("Confluence", "content.list orderby refusal")(orderby_refused)
     handbook = next(p for p in res["results"] if "Handbook" in p["title"])

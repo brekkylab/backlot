@@ -222,9 +222,9 @@ _P_CONTENT = {
         qp(
             "orderby",
             description=(
-                "A supported field (`title` or `history.createdDate`), optionally followed by "
-                "`asc` or `desc`. Unsupported fields and directions are refused; accepted values "
-                "do not change the corpus listing's order."
+                "`title` or `history.createdDate`, optionally followed by a space and then `asc`, "
+                "`desc` or nothing; other values but an empty one are refused. The listing's order "
+                "does not follow it."
             ),
         ),
         qp("limit", "integer"),
@@ -237,6 +237,7 @@ _P_SPACE = {
         qp("spaceKey"),
         qp("type"),
         qp("status"),
+        qp("label"),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -3647,6 +3648,18 @@ async def confluence_spaces(request: Request):
     `archived` empties it. The refusal comes after a `limit` or `start` that does not convert, and
     ahead of a broken escape in the query and of a negative `limit` or `start`, each measured that
     day beside `status=bogus`.
+
+    `label` narrows the listing to the spaces that carry one of the labels it names. Measured on
+    2026-11-28 on a site of three spaces, one labelled `teams`: `label=nope` listed none, `teams`,
+    `teams,nope` and `nope,teams` listed that space, and an empty `label` listed all three. On
+    2026-12-05 Confluence Cloud read the value as a comma-separated list and refused it if a member,
+    trimmed as Java's `String.trim` trims, was empty or held an empty name after its first `:`
+    (:func:`errors_atlassian.blank_label_name`): `,`, `,teams`, `teams,`, a lone space or tab, `:`,
+    `global:` and `teams:` were the 400, and so were `label=&label=teams` and `label=nope&label=`,
+    whose comma-join holds an empty member. A no-break space or an em space alone, `:teams`,
+    `a:b:teams` and `global: teams` were 200. The refusal comes after `status`'s and ahead of a
+    broken escape in the query and of a negative `limit` or `start`, each measured beside
+    `label=,`. Backlot serves no labelled spaces, so any other non-empty value empties the listing.
     """
     conn = auth.conn(request)
     ids = auth.visible_ids(request, _confluence_caller(request))
@@ -3655,6 +3668,10 @@ async def confluence_spaces(request: Request):
     status = ",".join(request.query_params.getlist("status"))
     if status and status.lower() not in ("current", "archived"):
         raise errors_atlassian.unrecognized_space_status(status)
+    label = ",".join(request.query_params.getlist("label"))
+    for member in label.split(",") if label else ():
+        if not member.strip(_JAVA_TRIMMED).split(":", 1)[-1]:
+            raise errors_atlassian.blank_label_name()
     _refuse_a_malformed_escape(request)
     _refuse_negative_page_params(limit, start)
     limit = min(limit, 1000)
@@ -3662,6 +3679,8 @@ async def confluence_spaces(request: Request):
     # store.list_containers orders by name; real's own order is none of name, key or id (measured
     # 2026-09-17).
     reachable = _reachable_spaces(conn, ids)
+    if label:
+        reachable = []
     keys = _space_keys(request)
     if keys is not None:
         named = {_space_container_for_key(conn, key) for key in keys}
@@ -4199,21 +4218,23 @@ async def confluence_conversion_task(task_id: str, request: Request):
     )
 
 
-def _refuse_content_orderby(value: str | None) -> None:
-    """Confluence Cloud's `GET /wiki/rest/api/content` orderby refusals, measured 2026-11-28:
-    only `title` and `history.createdDate`, with an optional lower-case `asc` or `desc`, and an
-    empty value were served. The literal `id` has its own Java error, and a bad direction names
-    the whole value sent. This validates the argument; accepted values do not sort the listing.
+def _refuse_content_orderby(orderby: str) -> None:
+    """Confluence Cloud's refusals of an `orderby` on `GET /wiki/rest/api/content` it cannot read,
+    measured 2026-11-28 and 2026-12-06. The text after the first space is the direction, which
+    must be `asc` or `desc` when there is any, and the text before it is the field, which must be
+    `title`, `history.createdDate` or `id`. The direction is read first, each refusal names the
+    whole value, and an empty value is no `orderby`. Real answered these after a malformed escape
+    and `start`'s bound and ahead of the space lookup, `postingDay`, the type refusals and a
+    negative `limit`. After those, :func:`confluence_content_list` refuses a value this passes
+    beside a type Confluence does not have, and then `id`.
     """
-    if not value:
+    if not orderby:
         return
-    if value == "id":
-        raise errors_atlassian.unknown_content_orderby_id()
-    field, separator, direction = value.partition(" ")
-    if field not in ("title", "history.createdDate"):
-        raise errors_atlassian.unsupported_content_orderby(value, "field")
-    if separator and direction not in ("asc", "desc"):
-        raise errors_atlassian.unsupported_content_orderby(value, "direction")
+    field, _, direction = orderby.partition(" ")
+    if direction and direction not in ("asc", "desc"):
+        raise errors_atlassian.unsupported_content_orderby(orderby, "direction")
+    if field not in ("title", "history.createdDate", "id"):
+        raise errors_atlassian.unsupported_content_orderby(orderby, "field")
 
 
 @router.get("/wiki/rest/api/content", response_model=ConfluenceResults, openapi_extra=_P_CONTENT)
@@ -4231,6 +4252,8 @@ async def confluence_content_list(request: Request):
     if answer is not None and start > _CONTENT_START_BOUND:
         raise errors_atlassian.start_too_large()
     _refuse_a_malformed_escape(request)
+    orderby = _str_param(request, "orderby", "") or ""
+    _refuse_content_orderby(orderby)
     space_key = _str_param(request, "spaceKey")
     container = _content_space(conn, ids, space_key) if space_key else None
     _refuse_a_malformed_posting_day(_str_param(request, "postingDay", "") or "")
@@ -4253,7 +4276,11 @@ async def confluence_content_list(request: Request):
     # filter that matches nothing.
     if answer is None and container is None and title is None:
         raise errors_atlassian.unknown_content_type(content_type)
-    _refuse_content_orderby(_str_param(request, "orderby"))
+    # The `orderby` refusals that come last, as `_refuse_content_orderby` gives them.
+    if orderby and answer is None:
+        raise errors_atlassian.custom_content_orderby()
+    if orderby.partition(" ")[0] == "id":
+        raise errors_atlassian.unknown_content_orderby_id()
     if answer is None:
         total, rows = 0, []
     else:

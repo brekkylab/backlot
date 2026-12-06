@@ -702,6 +702,18 @@ def unrecognized_space_status(status: str) -> AtlassianError:
     )
 
 
+def blank_label_name() -> AtlassianError:
+    """The space listing's 400 for a `label` naming a blank label: the bare exception string.
+    Which values are blank, and the measurement, are ``routers.atlassian.confluence_spaces``'s."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: Label name cannot be blank",
+        },
+    )
+
+
 def no_space_with_key(space_key: str) -> AtlassianError:
     """`content`'s refusal of a space key naming no space, as sent: the key is not trimmed (`' '` is
     named as a space), and a repeated one is its comma-join, which no key holds. Where it comes
@@ -729,21 +741,35 @@ def space_not_found(space_key: str) -> AtlassianError:
 
 
 def unsupported_content_orderby(value: str, component: str) -> AtlassianError:
-    """The content listing's measured status/message, reusing the established service envelope.
-    The values are recorded by ``routers.atlassian._refuse_content_orderby``."""
+    """`content`'s refusal of an `orderby` whose field or direction, ``component``, it does not
+    take, naming the whole value (``routers.atlassian._refuse_content_orderby``)."""
     return _service_refusal(
         400, "api.BadRequestException", f"Unsupported orderBy {component}: {value}"
     )
 
 
 def unknown_content_orderby_id() -> AtlassianError:
-    """The measured `orderby=id` status/message, reusing the established bare Java-error
-    envelope (``negative_not_allowed``), rather than a separately measured body shape."""
+    """`content`'s refusal of an `orderby` whose field is `id`, alone or with a direction: Java's
+    bare exception, the field in upper case (``routers.atlassian.confluence_content_list``)."""
     return AtlassianError(
         400,
         {
             "statusCode": 400,
             "message": "java.lang.IllegalArgumentException: Unknown order by field: ID",
+        },
+    )
+
+
+def custom_content_orderby() -> AtlassianError:
+    """`content`'s refusal of an `orderby` it takes beside a type Confluence does not have, which
+    it reads as a custom content type: Java's bare exception
+    (``routers.atlassian.confluence_content_list``)."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: orderBy is not supported for custom "
+            "content",
         },
     )
 

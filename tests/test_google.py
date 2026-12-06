@@ -3387,6 +3387,40 @@ def test_drive_files_list_reads_spaces_and_corpora(client, admin_h):
     assert refused == {urlencode(query): tuple(answer) for query, *answer in _SPACES_AND_CORPORA}
 
 
+_SHARED_DRIVE_FLAGS = {"includeItemsFromAllDrives": "true", "supportsAllDrives": "true"}
+
+_CORPORA_AND_DRIVE_ID = [
+    ({"corpora": "allDrives"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"corpora": "drive"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"driveId": "x"}, 403, "includeTeamDriveItemsRequired", None),
+    (
+        {"driveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    ({"corpora": "drive", **_SHARED_DRIVE_FLAGS}, 403, "teamDriveIdRequiresTeamDriveCorpora", None),
+    ({"driveId": "x", **_SHARED_DRIVE_FLAGS}, 403, "teamDriveIdRequiresTeamDriveCorpora", None),
+]
+
+
+def test_drive_files_list_corpora_and_drive_id(client, admin_h):
+    for params, code, reason, location in _CORPORA_AND_DRIVE_ID:
+        e = _gerr(client.get("/drive/v3/files", headers=admin_h, params={"pageSize": 1, **params}))
+        err0 = e["errors"][0]
+        assert (e["code"], err0["reason"], err0.get("location")) == (code, reason, location)
+        if code == 404:
+            assert e["message"] == "Shared drive not found: x"
+
+    r = client.get(
+        "/drive/v3/files",
+        headers=admin_h,
+        params={"pageSize": 1, "corpora": "allDrives", **_SHARED_DRIVE_FLAGS},
+    )
+    assert r.status_code == 200
+    assert "files" in r.json()
+
+
 _DRIVE_BOOL_ROUTES = [
     ("/drive/v3/files", "supportsAllDrives"),
     ("/drive/v3/files", "supportsTeamDrives"),

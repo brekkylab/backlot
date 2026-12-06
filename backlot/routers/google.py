@@ -5205,6 +5205,14 @@ async def drive_files_list(request: Request):
         _drive_true(request, "supportsAllDrives") or _drive_true(request, "supportsTeamDrives")
     ):
         raise gerr.supports_all_drives_required()
+    corpora = (gerr.first_repeat(params, "corpora") or "").strip(_GOOGLE_SPACE)
+    drive_id = gerr.first_repeat(params, "driveId") or ""
+    if (drive_id or corpora in ("drive", "allDrives")) and not shared_items:
+        raise gerr.include_items_from_all_drives_required()
+    if bool(drive_id) != (corpora == "drive"):
+        raise gerr.drive_id_requires_drive_corpora()
+    if drive_id:
+        raise gerr.not_found_shared_drive(drive_id)
     q = gerr.first_repeat(params, "q") or ""
     query = _drive_q_parse(q)  # 400 on a clause Backlot cannot evaluate; None when there is no q
     fulltext = any(t.field == "fullText" for t in _drive_q_terms(query))

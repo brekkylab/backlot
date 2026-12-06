@@ -4536,7 +4536,8 @@ async def confluence_content_list(request: Request):
     _refuse_content_orderby(orderby)
     space_key = _str_param(request, "spaceKey")
     container = _content_space(conn, ids, space_key) if space_key else None
-    _refuse_a_malformed_posting_day(_str_param(request, "postingDay", "") or "")
+    posting_day = _str_param(request, "postingDay", "") or ""
+    _refuse_a_malformed_posting_day(posting_day)
     if answer == "unfetchable":
         raise errors_atlassian.content_finder_cannot_fetch(content_type)
     _refuse_negative_page_params(limit, start)
@@ -4578,6 +4579,39 @@ async def confluence_content_list(request: Request):
             title=title,
             subtype=subtype,
         )
+    if answer is not None and posting_day:
+        parts = posting_day.split("-")
+        if len(parts) >= 3 and all(_parse_long(part) is not None for part in parts[:3]):
+            wanted = tuple(_parse_long(part) for part in parts[:3])
+            # Confluence lists a day's pages by title before pagination (measured on Confluence
+            # Cloud on 2026-12-06). The day is read in UTC here. Code-point title order does not
+            # reproduce locale-specific collation.
+            matching = []
+            offset = 0
+            while True:
+                batch = store.list_documents(
+                    conn,
+                    "confluence",
+                    container,
+                    ids,
+                    limit=1000,
+                    offset=offset,
+                    title=title,
+                    subtype=subtype,
+                )
+                for row in batch:
+                    created = row["created_ts"]
+                    if created is None:
+                        created = synth.epoch(str(row["id"]))
+                    stamp = datetime.fromtimestamp(created, timezone.utc)
+                    if (stamp.year, stamp.month, stamp.day) == wanted:
+                        matching.append(row)
+                if len(batch) < 1000:
+                    break
+                offset += len(batch)
+            matching.sort(key=lambda row: row["title"])
+            total = len(matching)
+            rows = matching[start : start + limit]
     results = [_confluence_page(conn, request, r, expand) for r in rows]
     links = _confluence_envelope(
         request, "/rest/api/content", start=start, limit=limit, size=len(rows), total=total
@@ -7801,7 +7835,8 @@ def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) 
 
 
 def _refuse_a_malformed_posting_day(value: str) -> None:
-    """`content`'s 400s for a `postingDay` it cannot read. The listing is not filtered by the day.
+    """`content`'s 400s for a `postingDay` it cannot read. A value that passes with three numbers
+    filters pages by creation date.
 
     Measured on Confluence Cloud on 2026-11-28 and 2026-12-05, with and without `type=blogpost`.
     The value is split at `-` as Java's `String.split` splits it, the empty parts at the end

@@ -4670,6 +4670,36 @@ async def confluence_child_pages(content_id: str, request: Request):
     }
 
 
+def _confluence_comment(request: Request, content_id: str, comment) -> dict:
+    ts = (
+        comment["created_ts"]
+        if comment["created_ts"] is not None
+        else synth.epoch(str(comment["id"]))
+    )
+    author = comment["author_email"] or "unknown"
+    cid = synth.atlassian_comment_id(comment["id"])
+    return {
+        "id": cid,
+        "type": "comment",
+        **_confluence_content_aris(cid, "comment"),
+        "status": "current",
+        "title": f"Re: {content_id}",
+        "body": {
+            "storage": {"value": _storage(comment["body"]), "representation": "storage"},
+            "view": {"value": _view(comment["body"]), "representation": "view"},
+        },
+        "version": {
+            "number": 1,
+            "when": synth.rfc3339_millis(ts),
+            "by": _conf_user(author, _site(request)),
+            "minorEdit": False,
+            "message": "",
+        },
+        "extensions": {"location": "footer"},
+        "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
+    }
+
+
 @router.get("/wiki/rest/api/content/{content_id}/child/comment", openapi_extra=_P_CONTENT_CHILD)
 async def confluence_comments(content_id: str, request: Request):
     conn = auth.conn(request)
@@ -4682,33 +4712,7 @@ async def confluence_comments(content_id: str, request: Request):
         raise errors_atlassian.content_not_found("child/comment", content_id)
     _refuse_a_start_past_java_int(limit, start)
     comments = store.doc_comments(conn, "confluence", content_id)
-    results = []
-    for c in comments[start : start + limit]:
-        ts = c["created_ts"] if c["created_ts"] is not None else synth.epoch(str(c["id"]))
-        author = c["author_email"] or "unknown"
-        cid = synth.atlassian_comment_id(c["id"])
-        results.append(
-            {
-                "id": cid,
-                "type": "comment",
-                **_confluence_content_aris(cid, "comment"),
-                "status": "current",
-                "title": f"Re: {content_id}",
-                "body": {
-                    "storage": {"value": _storage(c["body"]), "representation": "storage"},
-                    "view": {"value": _view(c["body"]), "representation": "view"},
-                },
-                "version": {
-                    "number": 1,
-                    "when": synth.rfc3339_millis(ts),
-                    "by": _conf_user(author, _site(request)),
-                    "minorEdit": False,
-                    "message": "",
-                },
-                "extensions": {"location": "footer"},
-                "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
-            }
-        )
+    results = [_confluence_comment(request, content_id, c) for c in comments[start : start + limit]]
     return {
         "results": results,
         "start": start,
@@ -5227,40 +5231,64 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     # Confluence's REST reference has `descendant` return "child pages at all levels, rather than
     # just the direct child pages"; this server lists the deeper ones after them, a level at a time,
     # an order not measured, as no page on the site measured sits two levels below another.
+    # `children.attachment`, `children.comment`, `descendants.attachment` and `descendants.comment`
+    # each add a listing of that type in place of its name, of `limit` 25, its `_links.self` the
+    # member's `child/<type>` or `descendant/<type>` listing. The comment listing holds the page's
+    # own comments under `descendants` too, each the row `child/comment` serves, and the attachment
+    # listing is empty, as `child/attachment` serves, a corpus record stating no attachment. On
+    # Confluence Cloud on 2026-12-06, `children` served `attachment`, `comment` and `page` in that
+    # order and `descendants` `comment` before `page`, whichever term came first, and a page with no
+    # comment of its own and a child with one listed no comment in either member, as
+    # `descendant/comment` did, while the child listed its comment in both.
+    expanded_child_types: dict[str, set[str]] = {}
     pages_named: dict[str, list[str]] = {}
     for term in (expand or "").split(","):
         name, _, rest = term.partition(".")
         sub, _, row_term = rest.partition(".")
-        if name in ("children", "descendants") and sub == "page":
-            pages_named.setdefault(name, []).append(row_term)
+        if name in ("children", "descendants") and sub in ("page", "attachment", "comment"):
+            expanded_child_types.setdefault(name, set()).add(sub)
+            if sub == "page":
+                pages_named.setdefault(name, []).append(row_term)
     ids = auth.visible_ids(request, auth.atlassian_caller(request)) if pages_named else None
 
-    def page_listing(kids: list, route: str, row_expand: str) -> dict:
-        shown = kids[:25]
+    def listing(results: list[dict], route: str) -> dict:
         return {
-            "results": [_confluence_page(conn, request, k, row_expand) for k in shown],
+            "results": results,
             "start": 0,
             "limit": 25,
-            "size": len(shown),
+            "size": len(results),
             "_links": {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/{route}"},
         }
 
     def member(route: str, kids: list | None, name: str) -> dict:
-        row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
-        out = {} if kids is None else {"page": page_listing(kids, f"{route}/page", row_expand)}
-        types = child_types if kids is None else [t for t in child_types if t != "page"]
+        named = expanded_child_types.get(name, set())
+        out: dict = {}
+        if "attachment" in named:
+            out["attachment"] = listing([], f"{route}/attachment")
+        if "comment" in named:
+            comments = store.doc_comments(conn, "confluence", cid)[:25]
+            out["comment"] = listing(
+                [_confluence_comment(request, cid, c) for c in comments], f"{route}/comment"
+            )
+        if "page" in named and kids is not None:
+            row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
+            out["page"] = listing(
+                [_confluence_page(conn, request, k, row_expand) for k in kids[:25]],
+                f"{route}/page",
+            )
+        types = [t for t in child_types if t not in named]
         out["_expandable"] = {t: f"/rest/api/content/{cid}/{route}/{t}" for t in types}
         out["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/{route}"}
         return out
 
     if "children" in wanted:
         kids = None
-        if "children" in pages_named:
+        if "page" in expanded_child_types.get("children", ()):
             kids = store.children(conn, "confluence", cid, visible_ids=ids, limit=25)
         page["children"] = member("child", kids, "children")
     if "descendants" in wanted:
         found = None
-        if "descendants" in pages_named:
+        if "page" in expanded_child_types.get("descendants", ()):
             found, seen, level = [], {str(cid)}, [cid]
             while level and len(found) < 25:
                 below = []

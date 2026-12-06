@@ -1716,6 +1716,7 @@ def _not_looked_up(record, why):
 _OBJECT_TYPE_ROWS = [
     ("/crm/v3/objects/nosuch/{ava}", 400, _cannot_infer("nosuch")),
     ("/crm/v3/objects/tas\u212as", 400, _cannot_infer("tas\u212as")),
+    ("/crm/v3/objects/\u0660-\u0669\u0669", 400, _cannot_infer("\u0660-\u0669\u0669")),
     (_assoc("{ava}", to="company"), 200, _assoc("{ava}")),
     (_assoc("{ava}", to="0-2"), 200, _assoc("{ava}")),
     (_assoc("{ava}", to="COMPANIES", source="Contacts"), 200, _assoc("{ava}")),
@@ -1776,12 +1777,13 @@ _OBJECT_TYPE_ROWS = [
 
 
 def test_hubspot_object_types_resolve_as_real_resolves_them(client, admin_h, ava):
-    """Each row is one that `_canonical`, `_record_id`, `get_object` and `list_associations` record
-    as measured. Where `want` is a path, the row answers what that path does, here and on real: the
-    target under its plural, for another spelling of it; Ava's own associations, for a bad `after`,
-    since the cursor is refused before a missing or mismatched record is an empty page; and Ava
-    herself, or her associations, for her id with a leading zero. Where `want` is bytes, it is the
-    HTML page, under real's Latin-1 content type. A JSON answer's members come in real's order."""
+    """Each row is one that `_canonical`, `_TYPE_ID`, `_record_id`, `get_object` and
+    `list_associations` record as measured. Where `want` is a path, the row answers what that path
+    does, here and on real: the target under its plural, for another spelling of it; Ava's own
+    associations, for a bad `after`, since the cursor is refused before a missing or mismatched
+    record is an empty page; and Ava herself, or her associations, for her id with a leading zero.
+    Where `want` is bytes, it is the HTML page, under real's Latin-1 content type. A JSON answer's
+    members come in real's order."""
     answered, expected = {}, {}
     for path, status, want in _OBJECT_TYPE_ROWS:
         r = client.get("/hubspot" + path.format(ava=ava), headers=admin_h)
@@ -4040,13 +4042,13 @@ def test_hubspot_page_omits_paging_next_on_last_page(hubspot_conn):
 
 
 def test_hubspot_associations_param_validation(client, admin_h):
-    """`associations=` on object reads and listings refuses unknown types and empty values with
-    real's 400s, in real's order, while serving `0-99`, trailing commas, and own-type names."""
+    """Each row is a request and real's status and message for it, as `_validate_associations`
+    records them."""
     contact_id = client.get(
         "/hubspot/crm/v3/objects/contacts", headers=admin_h, params={"limit": 1}
     ).json()["results"][0]["id"]
     cases = [
-        # Issue #1558 repro cases (6)
+        # refused
         (
             f"/hubspot/crm/v3/objects/contacts/{contact_id}",
             {"associations": "nosuch"},
@@ -4083,7 +4085,67 @@ def test_hubspot_associations_param_validation(client, admin_h):
             400,
             "Unable to infer object type from: nosuch",
         ),
-        # Ordering cases
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": " "},
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "\u2003"},
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "\x1f"},
+            400,
+            "Unable to infer object type from: \x1f",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": ",companies"},
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "companies, "},
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            [("associations", ""), ("associations", "companies")],
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": " companies"},
+            400,
+            "Unable to infer object type from:  companies",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "2-99,nosuch"},
+            400,
+            "Invalid object or event type id: 2-99",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "\u0660-\u0669\u0669"},
+            400,
+            "Unable to infer object type from: \u0660-\u0669\u0669",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "0-2147483648"},
+            400,
+            "Unable to infer object type from: 0-2147483648",
+        ),
+        # against the route's other refusals
         (
             "/hubspot/crm/v3/objects/contacts/999999999",
             {"associations": "nosuch"},
@@ -4108,7 +4170,13 @@ def test_hubspot_associations_param_validation(client, admin_h):
             400,
             "Unable to infer object type from: nosuch",
         ),
-        # Regression cases (200)
+        (
+            "/hubspot/crm/v3/objects/contacts/abc",
+            {"associations": "nosuch"},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        # served
         (
             f"/hubspot/crm/v3/objects/contacts/{contact_id}",
             {"associations": "companies"},
@@ -4125,6 +4193,7 @@ def test_hubspot_associations_param_validation(client, admin_h):
             None,
         ),
         ("/hubspot/crm/v3/objects/contacts", {"associations": "companies,", "limit": 5}, 200, None),
+        (f"/hubspot/crm/v3/objects/contacts/{contact_id}", {"associations": ","}, 200, None),
         (f"/hubspot/crm/v3/objects/contacts/{contact_id}", {"associations": "contacts"}, 200, None),
         (f"/hubspot/crm/v3/objects/contacts/{contact_id}", {}, 200, None),
         ("/hubspot/crm/v3/objects/contacts", {"limit": 5}, 200, None),

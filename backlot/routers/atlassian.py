@@ -4062,6 +4062,14 @@ async def confluence_cql_search(request: Request):
     if not cqls or not cqls[0]:
         raise errors_atlassian.cql_required()
     cql = cqls[0]
+    context = request.query_params.get("cqlcontext", "")
+    if context:
+        try:
+            parsed_context = json.loads(context)
+        except json.JSONDecodeError:
+            raise errors_atlassian.cql_context_not_parsed(context) from None
+        if not isinstance(parsed_context, dict):
+            raise errors_atlassian.cql_context_not_parsed(context)
     m = re.search(r'(?:text|title)\s*~\s*"?([^"~]+)"?', cql) or re.search(r'~\s*"?([^"~]+)"?', cql)
     term = m.group(1).strip() if m else ""
 

@@ -3646,6 +3646,39 @@ def test_confluence_cql_search_refuses_a_request_with_no_first_cql(client, admin
     assert _failures(_no_first_cql, _NO_FIRST_CQL, client, admin_h) == {}
 
 
+def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
+    """The context refusals :func:`backlot.errors.atlassian.cql_context_not_parsed` records,
+    beside the objects and empty value that leave the search results unchanged."""
+    url = "/atlassian/wiki/rest/api/search"
+    params = {"cql": "type=page", "limit": 1}
+    baseline = client.get(url, headers=admin_h, params=params).json()
+    summary = (baseline["totalSize"], [row["content"]["id"] for row in baseline["results"]])
+    invalid = ("nope", '{"a":', "[]", "1", '""', "true", " ")
+    valid = ("{}", '{"a":1}', '{"spaceKey":1}', '{"spaceKey":"MFS"}', '{"spaceKey":"ZZNOPE"}', "")
+    actual = []
+    expected = []
+    for value in (*invalid, *valid):
+        r = client.get(url, headers=admin_h, params={**params, "cqlcontext": value})
+        body = r.json()
+        result = (
+            body.get("message")
+            if r.status_code != 200
+            else (body["totalSize"], [row["content"]["id"] for row in body["results"]])
+        )
+        actual.append((value, r.status_code, result))
+        expected.append(
+            (
+                value,
+                400,
+                "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
+                "Could not parse Search Context from cql context param " + value,
+            )
+            if value in invalid
+            else (value, 200, summary)
+        )
+    assert actual == expected
+
+
 def test_confluence_cql_search_reads_its_content_type_as_jaxrs_does(client, admin_h):
     """Pins the search's `Content-Type` refusal (``_refuse_the_search_media_type`` and
     ``_CONFLUENCE_JAXRS_GETS`` in ``backlot.routers.atlassian``), with no credential and with one,

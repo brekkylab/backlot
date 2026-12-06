@@ -16,7 +16,7 @@ import time
 import unicodedata
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
-from email.utils import format_datetime
+from email.utils import format_datetime, parsedate_to_datetime
 from typing import Annotated, NamedTuple
 from urllib.parse import quote, unquote_plus
 from zoneinfo import ZoneInfo
@@ -3009,6 +3009,82 @@ def _repo_timestamps(name: str) -> tuple[int, int, int]:
     one order."""
     ts = synth.epoch("repo:" + name)
     return ts, ts + 3600, ts + 7200
+
+
+#: The `vary` api.github.com sent on the repository, its issue and tag listings and a contents file,
+#: spelt as it sent it, with no space after `X-GitHub-OTP`. Measured against api.github.com on
+#: 2026-11-28 (UTC) on a public repository, with a token and no `Accept`; the 200 and the 304 alike
+#: carried it.
+VALIDATED_VARY = (
+    "Accept, Authorization, Cookie, X-GitHub-OTP,Accept-Encoding, Accept, X-Requested-With"
+)
+
+#: The headers of a 200 that its 304 leaves out: measured against api.github.com on 2026-11-28
+#: (UTC), the 304 of each route :func:`validators` serves had an empty body and no `content-type`
+#: and no `x-github-media-type`, and kept the `etag`, the `vary` and, where the 200 had one, the
+#: `last-modified`.
+NOT_MODIFIED_DROPS = (b"content-type", b"content-length", b"x-github-media-type")
+
+
+def validators(endpoint: Callable, path_params: dict, body: bytes) -> tuple[str, str | None] | None:
+    """The `etag` and the `last-modified` real puts on the 200 of ``endpoint``'s JSON ``body``, or
+    None for an answer it carries neither on.
+
+    Measured against api.github.com on 2026-11-28 (UTC), on a public repository: `repos/{owner}/{repo}`,
+    its issue listing, its tag listing and `contents/README.md` each had a strong `etag`, a quoted
+    64-hex value on the first three and a quoted 40-hex one on the file; the repository and the tag
+    listing had a `last-modified` that equalled the repository's `updated_at`, the file had one
+    too, and the issue listing had none. How real computes the 64-hex value is not known; here it is the
+    SHA-256 of the body, so the tag changes with the body, as a validator must. A file's 40-hex
+    value is read here as its blob `sha`, which real's does not say; neither does anything measured
+    say what real's file `last-modified` is, which is a commit's date there and no commit date here,
+    so it is the repository's `pushed_at`, the time of the one snapshot commit Backlot keeps. A
+    directory listing and a file in a media type other than JSON are not measured and are left
+    without.
+    """
+    if endpoint is get_contents:
+        try:
+            file = json.loads(body)
+        except ValueError:
+            return None
+        if not isinstance(file, dict) or file.get("type") != "file" or "sha" not in file:
+            return None
+        return f'"{file["sha"]}"', _http_date(_repo_timestamps(path_params["repo"])[2])
+    etag = f'"{hashlib.sha256(body).hexdigest()}"'
+    if endpoint is list_issues:
+        return etag, None
+    return etag, _http_date(_repo_timestamps(path_params["repo"])[1])
+
+
+def _http_date(ts: int) -> str:
+    return format_datetime(synth.utc_datetime(ts), usegmt=True)
+
+
+def is_not_modified(request: Request, etag: str, last_modified: str | None) -> bool:
+    """Whether a `GET` carrying ``etag`` and ``last_modified`` is answered with a 304: the
+    conditional request RFC 9110 (13.1.2, 13.1.3) describes, which api.github.com answered on
+    2026-11-28 (UTC) on the repository, its issue and tag listings and a contents file.
+
+    An `If-None-Match` of `*` or naming the answer's `etag`, weakly or not, matched on all four. A
+    value that named another tag (`"bogus"`) did not, and drew the 200. An `If-Modified-Since` at
+    or after the answer's `last-modified` matched where it had one (`Sat, 03 Oct 2099 00:00:00 GMT`
+    on the repository, a 304); one before it (1990), one that is no date (`garbage`) and any on the
+    issue listing, which has none, drew the 200. An `If-None-Match` that is sent is the only one
+    read, as RFC 9110 has it; real's answer to both together is not measured.
+    """
+    none_match = ",".join(request.headers.getlist("if-none-match")).strip(" \t")
+    if none_match:
+        if none_match == "*":
+            return True
+        sent = (tag.strip(" \t").removeprefix("W/") for tag in none_match.split(","))
+        return etag in sent
+    since = request.headers.get("if-modified-since")
+    if since is None or last_modified is None:
+        return False
+    try:
+        return parsedate_to_datetime(since) >= parsedate_to_datetime(last_modified)
+    except (TypeError, ValueError):
+        return False
 
 
 def _repo_sort_keys(owner: str) -> dict[str, Callable]:

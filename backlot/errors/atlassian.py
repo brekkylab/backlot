@@ -740,6 +740,40 @@ def space_not_found(space_key: str) -> AtlassianError:
     )
 
 
+def unsupported_content_orderby(value: str, component: str) -> AtlassianError:
+    """`content`'s refusal of an `orderby` whose field or direction, ``component``, it does not
+    take, naming the whole value (``routers.atlassian._refuse_content_orderby``)."""
+    return _service_refusal(
+        400, "api.BadRequestException", f"Unsupported orderBy {component}: {value}"
+    )
+
+
+def unknown_content_orderby_id() -> AtlassianError:
+    """`content`'s refusal of an `orderby` whose field is `id`, alone or with a direction: Java's
+    bare exception, the field in upper case (``routers.atlassian.confluence_content_list``)."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: Unknown order by field: ID",
+        },
+    )
+
+
+def custom_content_orderby() -> AtlassianError:
+    """`content`'s refusal of an `orderby` it takes beside a type Confluence does not have, which
+    it reads as a custom content type: Java's bare exception
+    (``routers.atlassian.confluence_content_list``)."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: orderBy is not supported for custom "
+            "content",
+        },
+    )
+
+
 def unknown_content_type(type_value: str) -> AtlassianError:
     """`content`'s refusal of a content type Confluence does not have, named as sent, when neither
     a space nor a title is given. The types it has, and the measurement, are

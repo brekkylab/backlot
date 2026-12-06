@@ -4665,8 +4665,8 @@ async def commit_statuses(
 
     Empty is the answer for a ref that EXISTS. One that names nothing is a 404, as on real, where
     `/statuses/main` answers `[]` and `/statuses/totally-made-up` 404s (measured on psf/requests) —
-    the same question :func:`_commit_ish` answers for `/commits` and `git/trees`. The ref is the
-    trailing path for the same reason it is there: `/statuses/bug/5671` resolves on real.
+    the same question :func:`_resolve_commit_ish` answers for `/commits` and `git/trees`. The ref is
+    the trailing path for the same reason it is there: `/statuses/bug/5671` resolves on real.
 
     The page parameters change no body while the listing is empty; they are here because real accepts
     them — `kubernetes/kubernetes` at `?per_page=1` answers one status with a `Link` (measured
@@ -4676,7 +4676,10 @@ async def commit_statuses(
     caller = _require(request)
     ids = auth.visible_ids(request, caller)
     _require_repo(conn, repo, ids)  # a repo this caller cannot see must not answer for its shas
-    if _ref_as_sent(sha) not in _commit_ish(conn, owner, repo, ids):
+    resolved, _ = _resolve_commit_ish(
+        conn, owner, repo, _ref_as_sent(sha), ids, allow_bare_tags=True
+    )
+    if resolved is None:
         raise HTTPException(status_code=404, detail="Not Found")
     page, per_page = _clamp(page, per_page)
     return _paged(request, 0, {}, [], page, per_page)
@@ -4804,8 +4807,10 @@ async def get_tree(
     root's entries under the child's name, so listing `src` yields `src/src` and `src/config` and a
     recursive walk descends until it runs out of stack.
 
-    Everything else `ref` may be is a commit-ish resolving to the ROOT tree — a branch name, or a
-    sha this server hands out as a commit (see :func:`_commit_ish`). A ref that is none of those is
+    Everything else `ref` may be is a commit-ish resolving to the ROOT tree: a branch or a tag, by
+    name or as `refs/heads/…`, `heads/…` or `refs/tags/…`, or a sha this server hands out as a
+    commit, in full or by a prefix of 5 or more characters (see :func:`_resolve_commit_ish`).
+    `tags/{tag}` answers real's 422, `Invalid object requested`, and a ref that is none of those is
     a 404, as on real, where both `totally-made-up` and a 40-hex sha naming no object answer 404
     (measured on psf/requests). This route used to answer the root for any of them, which made a
     name no branch listing held resolve to a tree.
@@ -4841,28 +4846,15 @@ async def get_tree(
     ab = _api_base(request)
     rows = store.list_repo_files(conn, repo, ids)
     entries = _tree_from_paths(owner, repo, rows, ab)
-    # GitHub returns the commit identity for a commit-ish but the tree identity for a
-    # tree SHA, including abbreviated tree SHAs (psf/requests, 2026-12-06, #1768).
-    trees = {_repo_tree_sha(repo): None}
-    trees.update({_dir_sha(repo, e["path"]): e["path"] for e in entries if e["type"] == "tree"})
-    tree_matches = [sha for sha in trees if len(ref) >= 7 and sha.startswith(ref.lower())]
-    tree_sha = tree_matches[0] if len(tree_matches) == 1 else None
-    subtree = trees[tree_sha] if tree_sha else None
-    commit_ref = ref.removeprefix("refs/heads/").removeprefix("refs/tags/")
-    commits = _commit_ish(conn, owner, repo, ids)
-    matches = [
-        sha
-        for sha in commits
-        if re.fullmatch(r"[0-9a-f]{40}", sha) and len(ref) >= 7 and sha.startswith(ref.lower())
-    ]
-    if tree_sha is None:
-        if commit_ref in commits:
-            tree_sha = (
-                commit_ref if re.fullmatch(r"[0-9a-f]{40}", commit_ref) else _repo_commit_sha(repo)
+    subtree = _subtree_path(repo, ref, entries)
+    if subtree is None and ref != _repo_tree_sha(repo):
+        resolved, is_bare_tag = _resolve_commit_ish(conn, owner, repo, ref, ids)
+        if is_bare_tag:
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid object requested. SHA must identify a commit or a tree.",
             )
-        elif len(matches) == 1:
-            tree_sha = matches[0]
-        else:
+        if resolved is None:
             raise HTTPException(status_code=404, detail="Not Found")
     if subtree is not None:
         prefix = subtree + "/"
@@ -4921,7 +4913,7 @@ async def _contents_response(
     caller = _require(request)
     ids = auth.visible_ids(request, caller)
     _require_repo(conn, repo, ids)
-    _require_ref(conn, owner, repo, ref, ids)
+    _require_ref(conn, owner, repo, ref, ids, allow_bare_tags=True)
     ab = _api_base(request)
     effective_ref = ref or _default_branch(conn, repo)
     path = path.strip("/")
@@ -4960,7 +4952,9 @@ async def _contents_response(
     return body
 
 
-def _require_ref(conn, owner: str, repo: str, ref: str | None, ids) -> None:
+def _require_ref(
+    conn, owner: str, repo: str, ref: str | None, ids, *, allow_bare_tags: bool
+) -> None:
     """404 unless `ref` names something on this repo, which real does for a ref it has no object
     for (`?ref=totally-made-up` on psf/requests).
 
@@ -4976,7 +4970,10 @@ def _require_ref(conn, owner: str, repo: str, ref: str | None, ids) -> None:
     matching on the message needs the real text, the reason :func:`_no_commit_for_sha` exists for
     `/commits`.
     """
-    if not ref or ref in _commit_ish(conn, owner, repo, ids):
+    if not ref:
+        return
+    resolved, _ = _resolve_commit_ish(conn, owner, repo, ref, ids, allow_bare_tags=allow_bare_tags)
+    if resolved is not None:
         return
     if ref not in store.github_file_refs(conn, repo, ids):
         exc = HTTPException(status_code=404, detail="Not Found")
@@ -5238,7 +5235,7 @@ async def get_branch(owner: str, repo: str, branch: str, request: Request):
     caller = _require(request)
     ids = auth.visible_ids(request, caller)
     _require_repo(conn, repo, ids)
-    branch = _ref_as_sent(branch)
+    branch = _ref_as_sent(branch).removeprefix("refs/heads/")
     found = next((b for b in _branch_rows(conn, owner, repo, ids) if b["name"] == branch), None)
     if found is None:
         raise HTTPException(status_code=404, detail="Branch not found")
@@ -5284,16 +5281,14 @@ async def get_commit(owner: str, repo: str, sha: str, request: Request):
     ids = auth.visible_ids(request, caller)
     _require_repo(conn, repo, ids)
     sha = _ref_as_sent(sha)
-    if sha not in _commit_ish(conn, owner, repo, ids):
+    resolved, _ = _resolve_commit_ish(conn, owner, repo, sha, ids)
+    if resolved is None:
         raise _no_commit_for_sha(sha)
-    # A NAME resolves to the commit it stands for rather than being echoed back as one: real
-    # answers `/commits/main` with the branch's own sha, the value `/branches/main` reports under
-    # `commit.sha` (both `dae7ef63…` on psf/requests), and carries it in `url` and `node_id` too.
-    # Every ref of this repo stands for the one snapshot commit (see :func:`get_tree`), so a
-    # branch and a tag resolve alike; a pull's head or base sha arrives already 40-hex and is its
-    # own answer.
-    if not re.fullmatch(r"[0-9a-f]{40}", sha):
-        sha = _repo_commit_sha(repo)
+    # A NAME, qualified ref or sha prefix resolves to the 40-hex commit sha it stands for rather
+    # than being echoed back as one: real answers `/commits/main` with the branch's own sha, the
+    # value `/branches/main` reports under `commit.sha` (both `dae7ef63…` on psf/requests), and
+    # carries it in `url` and `node_id` too.
+    sha = resolved
     # `sha` is a representation of the commit, beside the `diff` and `patch` a pull is served as:
     # the 40-hex sha alone, in the `Accept` spelling sent (measured 2026-11-29 on psf/requests, at
     # 2022-11-28, for `application/vnd.github.sha`, `…sha+json` and `…v3.sha` on a branch name, a
@@ -5378,7 +5373,7 @@ async def get_readme_for_a_directory(
     caller = _require(request)
     ids = auth.visible_ids(request, caller)
     _require_repo(conn, repo, ids)
-    _require_ref(conn, owner, repo, ref, ids)
+    _require_ref(conn, owner, repo, ref, ids, allow_bare_tags=False)
     sent = f"/{dir}"
     if len(sent) - len(sent.rstrip("/")) > 2:
         raise HTTPException(status_code=404, detail="Not Found")
@@ -5403,7 +5398,7 @@ async def get_readme(owner: str, repo: str, request: Request, ref: str | None = 
     caller = _require(request)
     ids = auth.visible_ids(request, caller)
     _require_repo(conn, repo, ids)
-    _require_ref(conn, owner, repo, ref, ids)
+    _require_ref(conn, owner, repo, ref, ids, allow_bare_tags=False)
     ab = _api_base(request)
     row = _readme_row(conn, repo, "", ids, ref)
     if row is not None:
@@ -5635,8 +5630,8 @@ def _commit_shas(repo: str, pulls) -> set[str]:
     are advertised in the pull object, in `/pulls/{n}/commits` and in the `commits_url` a client
     follows, so a `/commits/{sha}` that rejected them would 422 a link this same server printed.
 
-    Takes the pull rows rather than reading them, so :func:`_commit_ish` can derive both halves of
-    its answer from one scan.
+    Takes the pull rows rather than reading them, so :func:`_resolve_commit_ish` can derive both
+    halves of its answer from one scan.
     """
     shas = {_repo_commit_sha(repo)}
     for row in pulls:
@@ -5645,24 +5640,50 @@ def _commit_shas(repo: str, pulls) -> set[str]:
     return shas
 
 
-def _commit_ish(conn, owner: str, repo: str, ids) -> set[str]:
-    """What may stand in for a commit: a branch name, a TAG, or a commit sha — real GitHub's own
-    rule for the `{ref}` of `/commits`, `git/trees`, `/statuses` and `?ref=`.
+_HEX_SHA_PREFIX = re.compile(r"[0-9a-fA-F]{5,40}")
 
-    A tag counts wherever a branch does, measured on psf/requests with `v2.34.2`: all four answer
-    200 for it. A tag that resolved on `/tags` and `git/ref/tags/{name}` alone was a ref a client
-    is offered and cannot then read at — `GithubFileSystem.refs` lists it and `fs.ls("", sha=…)`
-    raises on it.
 
-    One read of the repo's pulls, shared by every half: the branch names and the commit shas come
-    from the same rows, and fetching them separately ran that ACL-joined scan twice on every route
-    that asks whether a ref exists. The tags are a primary-key lookup on the repo's own row, not
-    that scan.
+def _resolve_commit_ish(
+    conn, owner: str, repo: str, ref: str, ids, *, allow_bare_tags: bool = False
+) -> tuple[str | None, bool]:
+    """Resolve a commit-ish ``ref`` to a 40-hex commit sha, returning ``(sha, is_bare_tag)``.
+
+    What resolves (measured against api.github.com on ``psf/requests`` on 2026-11-28):
+
+    - Exact branch name, ``refs/heads/{branch}`` or ``heads/{branch}`` (case-sensitive).
+    - Exact tag name or ``refs/tags/{tag}``; ``tags/{tag}`` resolves on ``contents`` and
+      ``statuses`` (``allow_bare_tags=True``) and sets ``is_bare_tag=True`` otherwise, so
+      ``commits`` returns 422 and ``git/trees`` returns its invalid-object 422. ``readme`` and
+      ``readme/{dir}`` refuse it with their ``No commit found for the ref`` 404 (measured
+      2026-12-06, ``?ref=tags/v2.32.3``).
+    - Any 5..40 hex prefix (any case) matching a unique commit sha of this repo, resolved to its
+      40-hex lower-case sha; 4-hex prefixes are refused.
+
+    A tag counts wherever a branch does: `GithubFileSystem.refs` offers a client the tags beside
+    the branches, and `fs.ls("", sha=…)` reads at whichever of them it is given.
+
+    One read of the repo's pulls, shared by every half, so the branch names and commit shas
+    come from the same rows.
     """
     pulls = store.github_pull_refs(conn, repo, ids)
-    branches = _branch_rows(conn, owner, repo, ids, pulls=pulls)
-    names = {b["name"] for b in branches} | set(_repo_tags(conn, repo))
-    return names | _commit_shas(repo, pulls)
+    branches = {b["name"] for b in _branch_rows(conn, owner, repo, ids, pulls=pulls)}
+    tags = set(_repo_tags(conn, repo))
+    if ref in branches or ref in tags:
+        return _repo_commit_sha(repo), False
+    if ref.startswith("refs/heads/") and ref[11:] in branches:
+        return _repo_commit_sha(repo), False
+    if ref.startswith("heads/") and ref[6:] in branches:
+        return _repo_commit_sha(repo), False
+    if ref.startswith("refs/tags/") and ref[10:] in tags:
+        return _repo_commit_sha(repo), False
+    if ref.startswith("tags/") and ref[5:] in tags:
+        return (_repo_commit_sha(repo), False) if allow_bare_tags else (None, True)
+    if _HEX_SHA_PREFIX.fullmatch(ref):
+        low = ref.lower()
+        matches = [s for s in _commit_shas(repo, pulls) if s.startswith(low)]
+        if len(matches) == 1:
+            return matches[0], False
+    return None, False
 
 
 def _ref_as_sent(ref: str) -> str:

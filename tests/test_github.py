@@ -2436,6 +2436,83 @@ def test_github_a_name_the_branch_listing_omits_is_not_a_ref(gh_client, gh_admin
         assert commit.json()["message"] == f"No commit found for SHA: {ghost}"
 
 
+def test_github_ref_prefixes_and_sha_abbreviations_match_real(gh_client, gh_admin_h, gh_org):
+    """Ref prefixes (`refs/heads/`, `heads/`, `refs/tags/`, `tags/`), sha prefixes of 5+ chars
+    and upper-case shas resolve across routes as `backlot.routers.github._resolve_commit_ish`
+    records; 4-char sha prefixes and upper-case branch names are refused.
+    """
+    c, _ = gh_client
+    stated = f"/github/repos/{gh_org}/stated-repo"
+    sha = c.get(f"{stated}/commits/trunk", headers=gh_admin_h).json()["sha"]
+    table = {
+        "trunk": (200, 200, 200, 200, 200),
+        "release/2026-03": (200, 200, 200, 200, 200),
+        "refs/heads/trunk": (200, 200, 200, 200, 200),
+        "refs/heads/release/2026-03": (200, 200, 200, 200, 200),
+        "heads/trunk": (200, 200, 200, 200, 404),
+        "v1.0": (200, 200, 200, 200, 404),
+        "refs/tags/v1.0": (200, 200, 200, 200, 404),
+        "tags/v1.0": (422, 200, 422, 200, 404),
+        "tags/v9.9": (422, 404, 404, 404, 404),
+        sha: (200, 200, 200, 200, 404),
+        sha[:5]: (200, 200, 200, 200, 404),
+        sha[:7]: (200, 200, 200, 200, 404),
+        sha.upper(): (200, 200, 200, 200, 404),
+        sha[:7].upper(): (200, 200, 200, 200, 404),
+        sha[:4]: (422, 404, 404, 404, 404),
+        "TRUNK": (422, 404, 404, 404, 404),
+        "refs/heads/TRUNK": (422, 404, 404, 404, 404),
+    }
+    got = {}
+    for ref in table:
+        got[ref] = (
+            c.get(f"{stated}/commits/{ref}", headers=gh_admin_h).status_code,
+            c.get(
+                f"{stated}/contents/main.py", headers=gh_admin_h, params={"ref": ref}
+            ).status_code,
+            c.get(f"{stated}/git/trees/{ref}", headers=gh_admin_h).status_code,
+            c.get(f"{stated}/statuses/{ref}", headers=gh_admin_h).status_code,
+            c.get(f"{stated}/branches/{ref}", headers=gh_admin_h).status_code,
+        )
+    assert got == table
+
+    # `/branches/refs/heads/{branch}` resolves to the branch itself, and commit sha prefixes
+    # expand to the full 40-hex lower-case sha (for both repo and pull commits).
+    assert (
+        c.get(f"{stated}/branches/refs/heads/trunk", headers=gh_admin_h).json()["name"] == "trunk"
+    )
+    assert c.get(f"{stated}/commits/{sha[:7]}", headers=gh_admin_h).json()["sha"] == sha
+    assert c.get(f"{stated}/commits/{sha.upper()}", headers=gh_admin_h).json()["sha"] == sha
+    pull_sha = c.get(f"{stated}/pulls", headers=gh_admin_h).json()[0]["head"]["sha"]
+    assert c.get(f"{stated}/commits/{pull_sha[:7]}", headers=gh_admin_h).json()["sha"] == pull_sha
+
+    bad_tree = c.get(f"{stated}/git/trees/tags/v1.0", headers=gh_admin_h)
+    assert bad_tree.json()["message"] == (
+        "Invalid object requested. SHA must identify a commit or a tree."
+    )
+    bad_commit = c.get(f"{stated}/commits/tags/v1.0", headers=gh_admin_h)
+    assert bad_commit.json()["message"] == "No commit found for SHA: tags/v1.0"
+
+    # `/readme?ref=` shares `_require_ref` with `/contents`.
+    codebase = f"/github/repos/{gh_org}/codebase"
+    cb_sha = c.get(f"{codebase}/commits/main", headers=gh_admin_h).json()["sha"]
+    readme_table = {
+        "main": 200,
+        "refs/heads/main": 200,
+        "heads/main": 200,
+        cb_sha[:7]: 200,
+        cb_sha[:12].upper(): 200,
+        cb_sha[:4]: 404,
+        "refs/heads/MAIN": 404,
+        "MAIN": 404,
+    }
+    readme_got = {
+        ref: c.get(f"{codebase}/readme", headers=gh_admin_h, params={"ref": ref}).status_code
+        for ref in readme_table
+    }
+    assert readme_got == readme_table
+
+
 def test_github_git_ref_resolves_a_pulls_own_ref(gh_client, gh_admin_h, gh_org):
     """`refs/pull/{n}/head` and `…/merge` are refs real GitHub serves for a pull that exists, and
     404s for a number that does not — measured on pydantic/pydantic, where #13686 answers both and
@@ -2477,8 +2554,8 @@ def test_github_git_ref_resolves_a_pulls_own_ref(gh_client, gh_admin_h, gh_org):
 def test_github_a_ref_check_reads_the_repos_pulls_once(gh_client, gh_admin_h, gh_org):
     """The routes that ask whether a ref exists read the pulls behind that answer once.
 
-    `_commit_ish` is the branch names and the commit shas together, and both are derived from the
-    same rows — so fetching them separately ran the ACL-joined pull scan twice for every
+    `_resolve_commit_ish` checks the branch names and commit shas together, and both are derived
+    from the same rows — so fetching them separately ran the ACL-joined pull scan twice for every
     `/commits`, `git/trees`, `/statuses` and `?ref=` request. Counted rather than described,
     because nothing else in the suite fails when it doubles.
 
@@ -7512,27 +7589,25 @@ def test_github_commit_is_served_as_the_sha_representation_accept_names(
 def test_github_commit_sha_representation_names_the_commit_each_ref_stands_for(
     gh_client, gh_admin_h, gh_org
 ):
-    """A branch name and the full sha each answer with the one commit's sha, and under the media
-    type a ref naming no commit is still real's 422, as JSON.
-
-    An abbreviated sha is left out: api.github.com answers a prefix of 7 characters or more with
-    the full sha and a shorter one with the 422, where this route refuses every prefix under 40
-    characters whatever the `Accept` — a divergence in how a ref resolves, not in the media type."""
+    """A branch name, sha prefix of 5+ chars and full sha each answer with the 40-hex commit sha,
+    and under the media type a 4-char prefix or unknown ref is still real's 422, as JSON."""
     c, _ = gh_client
     repo = f"/github/repos/{gh_org}/gateway"
     accept = {**gh_admin_h, "Accept": "application/vnd.github.sha"}
     sha = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()["sha"]
     answers = {}
-    for ref in ("main", sha):
+    for ref in ("main", sha, sha[:7], sha.upper()):
         r = c.get(f"{repo}/commits/{ref}", headers=accept)
         answers[ref] = r.text
-    r = c.get(f"{repo}/commits/zz-no-such-ref", headers=accept)
-    assert answers == {"main": sha, sha: sha}
-    assert (r.status_code, r.headers["content-type"], r.json()["message"]) == (
-        422,
-        "application/json; charset=utf-8",
-        "No commit found for SHA: zz-no-such-ref",
-    )
+    assert answers == {"main": sha, sha: sha, sha[:7]: sha, sha.upper(): sha}
+    bad = {}
+    for ghost in ("zz-no-such-ref", sha[:4]):
+        r = c.get(f"{repo}/commits/{ghost}", headers=accept)
+        bad[ghost] = (r.status_code, r.headers["content-type"], r.json()["message"])
+    assert bad == {
+        ghost: (422, "application/json; charset=utf-8", f"No commit found for SHA: {ghost}")
+        for ghost in ("zz-no-such-ref", sha[:4])
+    }
 
 
 def test_github_pull_representation_content_type_echoes_accept(diff_pr):

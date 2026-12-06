@@ -3233,6 +3233,55 @@ def test_an_objects_own_answer_is_what_real_sends_for_its_object(live_server):
     assert answers == expected
 
 
+def test_a_range_beside_an_if_range_that_does_not_hold_is_the_whole_object(live_server):
+    """``backlot.routers.s3._if_range_holds``: an `If-Range` naming the object's ETag, quoted or
+    weak, or its `Last-Modified` date keeps the range's 206; another ETag, another date or the date
+    in ISO 8601 is the whole object at 200 with no `Content-Range`, on a GET and a HEAD alike
+    (measured 2026-11-28)."""
+    from email.utils import format_datetime, parsedate_to_datetime
+
+    base_url, settings = live_server
+    own = _signed(base_url, OBJECT_PATH, settings.admin_token, method="HEAD").headers
+    etag, modified = own["etag"], parsedate_to_datetime(own["last-modified"])
+    rows = {
+        etag: 206,
+        "W/" + etag: 206,
+        own["last-modified"]: 206,
+        '"deadbeef"': 200,
+        format_datetime(modified - timedelta(hours=1), usegmt=True): 200,
+        format_datetime(modified + timedelta(days=1), usegmt=True): 200,
+        modified.strftime("%Y-%m-%dT%H:%M:%SZ"): 200,
+    }
+    answers, expected = {}, {}
+    for value, status in rows.items():
+        for method in ("GET", "HEAD"):
+            r = _signed(
+                base_url,
+                OBJECT_PATH,
+                settings.admin_token,
+                method=method,
+                extra_headers={"Range": "bytes=0-3", "If-Range": value},
+            )
+            whole = status == 200
+            answers[method, value] = (
+                r.status_code,
+                r.headers.get("content-range"),
+                r.headers["content-length"],
+                r.content,
+            )
+            expected[method, value] = (
+                status,
+                None if whole else f"bytes 0-3/{len(OBJECT_TEXT)}",
+                str(len(OBJECT_TEXT) if whole else 4),
+                b"" if method == "HEAD" else OBJECT_TEXT if whole else OBJECT_TEXT[:4],
+            )
+    # Without a `Range`, an `If-Range` that does not hold changes nothing.
+    r = _signed(base_url, OBJECT_PATH, settings.admin_token, extra_headers={"If-Range": '"x"'})
+    answers["GET", "no Range"] = (r.status_code, r.content)
+    expected["GET", "no Range"] = (200, OBJECT_TEXT)
+    assert answers == expected
+
+
 # The response overrides `backlot.routers.s3._response_overrides` reads: the query, the request's
 # headers, and each header the answer sets. A header a row does not name is the object's own: its
 # type, and none of the other five.

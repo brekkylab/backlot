@@ -543,6 +543,20 @@ def _precondition(request, etag: str, last_modified: datetime):
     return None
 
 
+def _if_range_holds(request, etag: str, last_modified: datetime) -> bool:
+    """Whether a `Range` is read beside the request's `If-Range`, as real S3 read one (us-east-1,
+    2026-11-28, `Range: bytes=0-3` on a 3187-byte object, GET and HEAD): with no `If-Range`, or one
+    naming the object's quoted ETag, that ETag as `W/"<etag>"`, or its `Last-Modified` date, the
+    range is the 206; with another ETag, a date an hour before `Last-Modified`, a day after it, or
+    `Last-Modified` in ISO 8601, the whole object is the 200 with no `Content-Range`."""
+    sent = request.headers.get("if-range")
+    if sent is None:
+        return True
+    if sent in (etag, "W/" + etag):
+        return True
+    return _http_date(sent) == last_modified
+
+
 def _xml(
     body: str,
     status: int = 200,
@@ -2293,6 +2307,8 @@ async def object_get(request: Request, bucket: str, key: str):
     headers["Content-Type"] = ctype
 
     rng = request.headers.get("range")
+    if rng and not _if_range_holds(request, etag, _http_date(last_modified)):
+        rng = None
     status, start, end = 200, 0, total - 1
     if rng:
         parsed = _parse_range(rng, total)

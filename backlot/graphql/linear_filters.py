@@ -459,6 +459,9 @@ def _derived_in(conn, column: str, derive, spec: dict) -> tuple[str, list]:
     """Compile a comparator over a *derived* value (``state.type``, ``team.key``) by evaluating
     the derivation over the column's distinct values and emitting an ``IN`` over the names that
     match. Exact, because the derivation is a pure function of the column."""
+    # Linear POST /graphql, measured 2026-11-28: team.id eq accepts an upper-case UUID.
+    if derive is synth.linear_team_id and "eq" in spec:
+        spec = {**spec, "eq": str(spec["eq"]).lower()}
     names = _distinct(conn, column)
     # Reuse the comparator machinery by testing each derived value against it in Python.
     matched = [n for n in names if _matches(derive(n), spec)]

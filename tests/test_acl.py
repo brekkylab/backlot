@@ -347,6 +347,53 @@ def test_linear_every_by_id_predicate_is_scoped_not_just_the_dispatch(sample_set
             assert granted.get("errors") is None, f"{kind} wrongly denied to its reader: {granted}"
 
 
+@pytest.mark.parametrize("caller", ["admin", "hana@acme.com", "ava@acme.com"])
+def test_linear_upper_case_uuids_keep_the_same_acl(sample_settings, tokens, caller):
+    """Changing a UUID's case must not change which principal can read the entity or issue."""
+    from backlot import synth
+
+    with client_for(sample_settings) as client:
+        token = _ADMIN if caller == "admin" else tokens[caller]
+        admin = _gql(client, '{ issue(id: "BLA-1") { id team { id } state { id } } }', _ADMIN)
+        issue = admin["data"]["issue"]
+        missing = "ABCDEFAB-1234-4234-8234-ABCDEFABCDEF"
+        roots = [
+            ("issue", issue["id"]),
+            ("team", issue["team"]["id"]),
+            ("workflowState", issue["state"]["id"]),
+            ("user", synth.linear_user_id("vault.keeper@acme.com")),
+        ]
+        got, expected = [], []
+        for root, value in roots:
+            query = '{ %s(id: "%%s") { id } }' % root
+            absent = _gql(client, query % missing, token)
+            assert "Entity not found" in absent["errors"][0]["message"]
+            for spelling in (value, value.upper()):
+                body = _gql(client, query % spelling, token)
+                got.append(body)
+                expected.append(
+                    absent if caller == "ava@acme.com" else {"data": {root: {"id": value}}}
+                )
+        assert got == expected
+
+        filters = [
+            '{id: {eq: "%s"}}' % issue["id"].upper(),
+            '{id: {in: ["%s"]}}' % issue["id"].upper(),
+            '{team: {id: {eq: "%s"}}}' % issue["team"]["id"].upper(),
+            '{id: {eq: "%s"}}' % missing,
+            '{id: {in: ["%s"]}}' % missing,
+            '{team: {id: {eq: "%s"}}}' % missing,
+        ]
+        pages = [
+            _gql(client, "{ issues(filter: %s) { nodes { identifier } } }" % spec, token)
+            for spec in filters
+        ]
+        visible = [] if caller == "ava@acme.com" else [{"identifier": "BLA-1"}]
+        assert pages == [
+            {"data": {"issues": {"nodes": nodes}}} for nodes in [visible] * 3 + [[]] * 3
+        ]
+
+
 def test_linear_hidden_assignee_is_not_nameable_by_id(sample_settings, tokens):
     """The sharpest form: a person who appears ONLY as the assignee of a hidden issue is absent
     from the caller's `users` directory, so `user(id:)` must not name them either."""

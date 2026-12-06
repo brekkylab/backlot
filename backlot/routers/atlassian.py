@@ -4583,9 +4583,9 @@ async def confluence_content_list(request: Request):
         parts = posting_day.split("-")
         if len(parts) >= 3 and all(_parse_long(part) is not None for part in parts[:3]):
             wanted = tuple(_parse_long(part) for part in parts[:3])
-            # Confluence lists a day's pages by title before pagination (measured
-            # on Confluence Cloud on 2026-12-06). The day is read in UTC here.
-            # Code-point title order does not reproduce locale-specific collation.
+            # Confluence lists a day's pages by title before pagination (measured on Confluence
+            # Cloud on 2026-12-06). The day is read in UTC here. Code-point title order does not
+            # reproduce locale-specific collation.
             matching = []
             offset = 0
             while True:
@@ -7835,7 +7835,8 @@ def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) 
 
 
 def _refuse_a_malformed_posting_day(value: str) -> None:
-    """`content`'s 400s for a `postingDay` it cannot read. A valid three-part day filters pages by creation date.
+    """`content`'s 400s for a `postingDay` it cannot read. A value that passes with three numbers
+    filters pages by creation date.
 
     Measured on Confluence Cloud on 2026-11-28 and 2026-12-05, with and without `type=blogpost`.
     The value is split at `-` as Java's `String.split` splits it, the empty parts at the end

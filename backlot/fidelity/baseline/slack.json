@@ -3172,30 +3172,6 @@
         }
       },
       "fields": {
-        "messages.matches[].channel.is_ext_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "messages.matches[].channel.is_mpim": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "messages.matches[].channel.is_org_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "messages.matches[].channel.is_pending_ext_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "messages.matches[].channel.is_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "messages.matches[].channel.pending_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
         "messages.matches[].iid": {
           "kind": "missing_field",
           "severity": "gap"
@@ -3266,30 +3242,6 @@
         }
       },
       "fields": {
-        "messages.matches[].channel.is_ext_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "messages.matches[].channel.is_mpim": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "messages.matches[].channel.is_org_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "messages.matches[].channel.is_pending_ext_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "messages.matches[].channel.is_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "messages.matches[].channel.pending_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
         "messages.matches[].iid": {
           "kind": "missing_field",
           "severity": "gap"

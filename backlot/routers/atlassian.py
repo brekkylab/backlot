@@ -1335,12 +1335,19 @@ async def jira_search(request: Request):
     key_match = _key_from_jql(jql)
     name_match = _name_from_jql(jql)
     date_match = _date_from_jql(jql)
-    matches = (project_match, assignee_match, history_match, key_match, name_match, date_match)
+    label_match = _labels_from_jql(jql)
+    matches = (
+        project_match,
+        assignee_match,
+        history_match,
+        key_match,
+        name_match,
+        date_match,
+        label_match,
+    )
     if any(match is not None for match in matches):
-        # Several projects, or a clause `_assignee_from_jql`, `_assignee_history_from_jql`,
-        # `_key_from_jql`, `_name_from_jql` or `_date_from_jql` reads, narrows the rows the query
-        # leaves, so it is read over the whole match set and the page cut from what it keeps: a
-        # count taken before it would make `nextPageToken` promise rows the clause then drops.
+        # Several projects, or a clause read into one of `matches`, narrows the full match set
+        # before pagination so the cursor counts only issues the search keeps.
         if term:
             matched = store.search_documents(
                 conn, term, "jira", ids, limit=100_000, container=container, jira_order=order_by
@@ -1358,6 +1365,7 @@ async def jira_search(request: Request):
             and (key_match is None or key_match(r))
             and (name_match is None or name_match(r))
             and (date_match is None or date_match(r))
+            and (label_match is None or label_match(r))
         ]
         total = len(kept)
         rows = kept[offset : offset + limit]
@@ -3001,10 +3009,11 @@ def _jql_clause_starts(jql: str, fields):
     return tokens, starts
 
 
-def _jql_value_clauses(jql: str, fields, with_is: bool = True):
+def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, empty_as_none: bool = False):
     """The `=`, `!=`, `in`, `not in`, `is` and `is not` clauses ``jql`` puts on a field named in
     ``fields``, each as the field, its values and whether it is negated, or ``None`` when ``jql``
-    joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted. An `is`
+    joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted, or
+    ``None`` in place of an unquoted `EMPTY` or `null` when ``empty_as_none`` is true. An `is`
     clause is kept only when its value is `EMPTY` or `null` and ``with_is`` is true, and a clause
     whose value is a function call is left out."""
     found = _jql_clause_starts(jql, fields)
@@ -3018,19 +3027,24 @@ def _jql_value_clauses(jql: str, fields, with_is: bool = True):
     def raw(i: int) -> str | None:
         return tokens[i][0] if 0 <= i < len(tokens) else None
 
+    def value(i: int) -> str | None:
+        if empty_as_none and word(i) in ("empty", "null"):
+            return None
+        return _jql_text(tokens[i][0])
+
     clauses = []
     for i, text in starts:
         if raw(i + 1) in ("=", "!=") and i + 2 < len(tokens) and tokens[i + 2][2]:
             if raw(i + 3) == "(":  # a function call
                 continue
-            values = [_jql_text(tokens[i + 2][0])]
+            values = [value(i + 2)]
             negate = raw(i + 1) == "!="
         elif not with_is and word(i + 1) == "is":
             continue
         elif word(i + 1) == "is" and word(i + 2) in ("empty", "null"):
-            values, negate = [word(i + 2)], False
+            values, negate = [value(i + 2) if empty_as_none else word(i + 2)], False
         elif (word(i + 1), word(i + 2)) == ("is", "not") and word(i + 3) in ("empty", "null"):
-            values, negate = [word(i + 3)], True
+            values, negate = [value(i + 3) if empty_as_none else word(i + 3)], True
         else:
             negate = word(i + 1) == "not"
             j = i + 2 if negate else i + 1
@@ -3042,11 +3056,49 @@ def _jql_value_clauses(jql: str, fields, with_is: bool = True):
                     values = None
                     break
                 if tokens[j][2]:
-                    values.append(_jql_text(tokens[j][0]))
+                    values.append(value(j))
                 j += 1
         if values:
             clauses.append((text, values, negate))
     return clauses
+
+
+def _labels_from_jql(jql: str):
+    """A test of a row for the `labels` clauses in ``jql``, or ``None`` when it carries none, joins
+    its clauses with `OR` or negates one with `NOT`.
+
+    Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, one of which
+    carried two labels, L and M: `labels = L`, `labels = "L"` and L in upper case kept that issue,
+    and a prefix of L none; `labels in (L, nosuch)` kept that issue and `labels in (nosuch)` none.
+    `labels != L`, `labels not in (L)` and `labels not in (L, M)` kept none, leaving out the five
+    issues with no label too. `labels is EMPTY` kept those five, `labels is not EMPTY` the one and
+    `labels = L AND labels = M` the one. On 2026-12-06, on that project of twelve issues with no
+    label, `labels = EMPTY`, `= null`, `= NULL`, `in (EMPTY)` and `in (nosuch, EMPTY)` kept all
+    twelve, as `is EMPTY` did, and `= "EMPTY"`, `= "empty"`, `!= EMPTY` and `not in (EMPTY)` none,
+    as `is not EMPTY` did.
+
+    So a value is compared with each label, both in lower case, and an unquoted `EMPTY` or `null`
+    names an issue with no label. `=`, `in` and `is` keep an issue a value names, and `!=`,
+    `not in` and `is not` an issue that has a label and none of those named. Each clause narrows
+    the answer, as `AND` does. Left unread: `~`, a function call, and `is` with another value."""
+    clauses = _jql_value_clauses(jql, {"labels"}, empty_as_none=True)
+    if not clauses:
+        return None
+    tests = [
+        ({value.lower() for value in values if value is not None}, None in values, negate)
+        for _, values, negate in clauses
+    ]
+
+    def matches(row):
+        labels = {label.lower() for label in store.jcol(row, "labels")}
+        return all(
+            bool(labels) and labels.isdisjoint(named)
+            if negate
+            else not labels.isdisjoint(named) or (empty and not labels)
+            for named, empty, negate in tests
+        )
+
+    return matches
 
 
 #: The status or the issue type each field's clause is compared with: the one the issue serves.

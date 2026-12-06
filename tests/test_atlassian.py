@@ -1885,11 +1885,11 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
     assert answers == expected
 
 
-def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
-    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
-    what each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql` and
-    `_name_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served
-    keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
+def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
+    each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql`, `_name_from_jql`
+    and `_labels_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the
+    served keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
     `{ann_key_zero}` the same key with a zero before its number, `{todo_id}` and `{task_id}` are the
     ids of the status and the type ann's issue serves, and `{ann}` is ann's account id."""
     corpus = [
@@ -1902,6 +1902,7 @@ def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
             "author_email": assignee or "ann.lee@x.com",
             "status": status,
             "issuetype": issuetype,
+            "labels": {"j1": ["v2", "security"], "j3": ["status"]}.get(doc_id, []),
             **({"assignee": assignee} if assignee else {}),
         }
         for doc_id, title, assignee, status, issuetype in (
@@ -2024,6 +2025,23 @@ def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
         ('"assignee" is not EMPTY', ["ann's", "bo's"]),
         ('("status" = Done OR "status" != Done)', ["ann's", "bo's", "nobody's"]),
         ('NOT ("status" = "No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ("labels = V2", ["ann's"]),
+        ('labels = "v2"', ["ann's"]),
+        ("labels = v", []),
+        ("labels in (v2, nosuch)", ["ann's"]),
+        ("labels != v2", ["nobody's"]),
+        ("labels not in (v2, status)", []),
+        ("labels is EMPTY", ["bo's"]),
+        ("labels is not EMPTY", ["ann's", "nobody's"]),
+        ("labels = EMPTY", ["bo's"]),
+        ("labels = null", ["bo's"]),
+        ("labels = NULL", ["bo's"]),
+        ("labels in (EMPTY)", ["bo's"]),
+        ("labels in (nosuch, EMPTY)", ["bo's"]),
+        ('labels = "EMPTY"', []),
+        ("labels != EMPTY", ["ann's", "nobody's"]),
+        ("labels = v2 AND labels = security", ["ann's"]),
+        ("labels = v2 AND labels = status", []),
         ('labels = "status" AND "status" = Done', ["nobody's"]),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
@@ -2307,11 +2325,11 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         ("assignee was in (EMPTY, (currentUser()))", everyone),
         ("assignee changed from (currentUser())", everyone),
         # a clause inside the values of another is no clause of the query
-        ('labels = "x OR assignee was currentUser()"', everyone),
-        ('labels = "x) AND assignee was currentUser()"', everyone),
-        ("labels = f(assignee was currentUser())", everyone),
-        ("labels = f(x, assignee changed to EMPTY)", everyone),
-        ("labels in (assignee, x) AND assignee was currentUser()", was_bo),
+        ('component = "x OR assignee was currentUser()"', everyone),
+        ('component = "x) AND assignee was currentUser()"', everyone),
+        ("component = f(assignee was currentUser())", everyone),
+        ("component = f(x, assignee changed to EMPTY)", everyone),
+        ("component in (assignee, x) AND assignee was currentUser()", was_bo),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))

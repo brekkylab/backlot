@@ -40,6 +40,7 @@ from backlot import ascii_folding, auth, published, store, synth
 from backlot.acl import Caller
 from backlot.config import get_settings
 from backlot.errors.atlassian import _java_double as _parse_java_double
+from backlot.errors.atlassian import strip_java_whitespace
 from backlot.openapi import qp
 from backlot.routers import json_body
 
@@ -340,6 +341,27 @@ _HUBSPOT_BATCH_TOO_MANY = (
     "Please reduce the number of items and try again"
 )
 
+# A listing and a batch/read that ask for property histories take 50, not 100. Measured against
+# api.hubapi.com's contacts on 2026-11-28: `limit=51` with `propertiesWithHistory=nosuch`, and
+# `limit=100` and `limit=101` with `=email`, drew the listing's message below, where `limit=51`
+# with an empty `propertiesWithHistory=` was 200 and `limit=0` with `=email` the below-1 message.
+# A batch of 51 inputs with `["nosuch"]` and one of 101 with `["email"]` drew the batch's message,
+# where 50 with `["email"]`, and 51 with `[]` or without the member, were 207. On 2026-12-05,
+# `limit=51` was served beside a `propertiesWithHistory` of a space, a tab, `,`, `, ,`, U+001F or
+# U+3000, and refused beside one of U+0001, U+0085 or U+00A0 and beside an empty one repeated with
+# `email` before or after it. A named property drew the same 400 on companies, deals and `0-1`, and
+# on the `archived=true` listings of contacts and of meetings, the second ahead of
+# `_NO_ARCHIVED_PAGING`'s 400. A batch of 50 ids in 51 inputs with `["email"]` was 207, and 51
+# inputs with `[""]` drew the batch's message.
+_HISTORY_MAX = 50
+_HISTORY_LIMIT_TOO_HIGH = (
+    "You can only request at most 50 objects in one request for properties with history."
+)
+_HISTORY_BATCH_TOO_MANY = (
+    "The maximum number of inputs supported in a batch request for property histories is 50. "
+    "Please reduce the number of items and try again"
+)
+
 
 def _batch_read_id(raw: bytes, i: int, item) -> str:
     """The id `batch_read` looks ``inputs[i]`` up by. A string in `inputs` is answered as
@@ -583,13 +605,22 @@ def _limit_out_of_range(message: str, n: int, category: str = "VALIDATION_ERROR"
 
 
 def _listing_limit(request: Request) -> int | JSONResponse:
-    """The object listing's `limit` (`_query_limit`), or real's 400 for one below 1 or past
-    `_PAGE_MAX`."""
+    """The object listing's `limit` (`_query_limit`), or real's 400 for one below 1, past
+    `_HISTORY_MAX` beside a `propertiesWithHistory` that names a property, or past `_PAGE_MAX`. A
+    `propertiesWithHistory` names one when a comma-separated piece of any of its values keeps a
+    character through `strip_java_whitespace`."""
     n = _query_limit(request, 10)
     if isinstance(n, JSONResponse):
         return n
     if n < 1:
         return _limit_out_of_range("Limit must be greater than or equal to 1.", n)
+    names = (
+        strip_java_whitespace(name)
+        for value in request.query_params.getlist("propertiesWithHistory")
+        for name in value.split(",")
+    )
+    if n > _HISTORY_MAX and any(names):
+        return _limit_out_of_range(_HISTORY_LIMIT_TOO_HIGH, n)
     if n > _PAGE_MAX:
         return _limit_out_of_range("You can only request at most 100 objects in one request.", n)
     return n
@@ -2549,6 +2580,8 @@ async def batch_read(object_type: str, request: Request):
     inputs = body.get("inputs") or []
     raw = await request.body()
     ids = dict.fromkeys(_batch_read_id(raw, i, item) for i, item in enumerate(inputs))
+    if body.get("propertiesWithHistory") and len(ids) > _HISTORY_MAX:
+        return _error(400, _HISTORY_BATCH_TOO_MANY)
     if len(ids) > _HUBSPOT_BATCH_MAX:
         return _error(400, _HUBSPOT_BATCH_TOO_MANY)
     conn, visible = auth.conn(request), auth.visible_ids(request, caller)

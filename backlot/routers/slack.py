@@ -3211,11 +3211,17 @@ def _search_match(conn, row) -> dict:
     (`docs.slack.dev/reference/methods/search.messages`, read 2026-09-22). It goes through
     `_handle` for that reason: a hit and a user object name one person, and a client that reads
     the id off `user` and the handle off `username` must not get two spellings of them.
+
+    Measured against slack.com/api on 2026-11-28 (first 5 hits of `search.messages`): each match
+    carries `blocks`, `db_message` (empty dict) and `iid` (a UUID string), plus
+    `no_reactions: True` when the message has no reactions and omits `no_reactions` when it has
+    reactions.
     """
     ch = row["channel"]
     cid = synth.slack_channel_id(ch)
     text = row["content"]
     ts = row["ts"]
+    seed = f"{ch}:{ts}"
     m = {
         "type": "message",
         "team": TEAM_ID,
@@ -3229,7 +3235,15 @@ def _search_match(conn, row) -> dict:
         "ts": ts,
         "text": text,
         "permalink": f"https://{get_settings().org_name}.slack.com/archives/{cid}/p{ts.replace('.', '')}",
+        "db_message": {},
+        "iid": synth.slack_search_iid(seed),
     }
+    if row["subtype"] in (None, "thread_broadcast"):
+        blocks = synth.slack_blocks(text, seed)
+        if blocks:
+            m["blocks"] = blocks
+    if not _reactions(row):
+        m["no_reactions"] = True
     if row[
         "thread_ts"
     ]:  # a hit inside a thread carries its root ts so the client can fetch replies

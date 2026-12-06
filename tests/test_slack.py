@@ -11,6 +11,7 @@ import json
 import re
 import time
 import urllib.parse
+import uuid
 
 import pytest
 import yaml
@@ -1951,6 +1952,60 @@ def test_slack_replies_answer_a_reply_ts_with_that_reply(client, admin_h):
     assert set(rep) == {"ok", "messages", "has_more"}
     assert [m["ts"] for m in rep["messages"]] == [hit["ts"]]
     assert rep["messages"][0]["thread_ts"] == hit["thread_ts"]
+
+
+def test_slack_search_matches_carry_blocks_db_message_iid_and_no_reactions(tmp_path):
+    """`search.messages` and `search.all` matches include `blocks`, `db_message` and a UUID `iid`,
+    and set `no_reactions: True` only when the message has no reactions (see
+    `backlot.routers.slack._search_match`).
+    """
+    records = [
+        {
+            "source_type": "slack",
+            "doc_id": "s-plain",
+            "channel": "inc",
+            "content": "searchmatchtoken plain message",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": 1700000100,
+        },
+        {
+            "source_type": "slack",
+            "doc_id": "s-reacted",
+            "channel": "inc",
+            "content": "searchmatchtoken reacted message",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": 1700000200,
+            "reactions": [{"name": "thumbsup", "users": ["ava@acme.com"]}],
+        },
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        got = {}
+        for method in ("search.messages", "search.all"):
+            matches = client.get(
+                f"/slack/api/{method}", headers=h, params={"query": "searchmatchtoken"}
+            ).json()["messages"]["matches"]
+            by_text = {m["text"]: m for m in matches}
+            got[method] = {
+                label: (
+                    isinstance(hit.get("blocks"), list) and bool(hit["blocks"]),
+                    hit.get("db_message") == {},
+                    uuid.UUID(hit["iid"]).version == 4,
+                    "no_reactions" in hit,
+                    hit.get("no_reactions"),
+                )
+                for label, hit in (
+                    ("plain", by_text["searchmatchtoken plain message"]),
+                    ("reacted", by_text["searchmatchtoken reacted message"]),
+                )
+            }
+        want = {
+            "plain": (True, True, True, True, True),
+            "reacted": (True, True, True, False, None),
+        }
+        assert got == {"search.messages": want, "search.all": want}
 
 
 # --- Slack: enrichment did not change the responses ---------------------------------------

@@ -4037,3 +4037,101 @@ def test_hubspot_page_omits_paging_next_on_last_page(hubspot_conn):
     rows = store.list_hubspot_objects(conn, "companies", limit=3)  # 1 non-archived company
     assert "paging" not in _page(rows, 10, None)
     assert _page(rows, 1, None)["results"]  # a full page still yields rows
+
+
+def test_hubspot_associations_param_validation(client, admin_h):
+    """`associations=` on object reads and listings refuses unknown types and empty values with
+    real's 400s, in real's order, while serving `0-99`, trailing commas, and own-type names."""
+    contact_id = client.get(
+        "/hubspot/crm/v3/objects/contacts", headers=admin_h, params={"limit": 1}
+    ).json()["results"][0]["id"]
+    cases = [
+        # Issue #1558 repro cases (6)
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "nosuch"},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": ""},
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "companies,nosuch"},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        (
+            "/hubspot/crm/v3/objects/contacts",
+            {"associations": "nosuch", "limit": 5},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        (
+            "/hubspot/crm/v3/objects/contacts",
+            {"associations": "", "limit": 5},
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            "/hubspot/crm/v3/objects/companies",
+            {"associations": "nosuch", "limit": 5},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        # Ordering cases
+        (
+            "/hubspot/crm/v3/objects/contacts/999999999",
+            {"associations": "nosuch"},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        (
+            "/hubspot/crm/v3/objects/contacts",
+            {"associations": "nosuch", "limit": "abc"},
+            400,
+            "Unable to parse value for query parameter: limit",
+        ),
+        (
+            "/hubspot/crm/v3/objects/contacts",
+            {"associations": "nosuch", "limit": 500},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        (
+            "/hubspot/crm/v3/objects/contacts",
+            {"associations": "nosuch", "after": "bogus"},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        # Regression cases (200)
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "companies"},
+            200,
+            None,
+        ),
+        ("/hubspot/crm/v3/objects/contacts", {"associations": "companies", "limit": 5}, 200, None),
+        (f"/hubspot/crm/v3/objects/contacts/{contact_id}", {"associations": "0-99"}, 200, None),
+        ("/hubspot/crm/v3/objects/contacts", {"associations": "0-99", "limit": 5}, 200, None),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "companies,"},
+            200,
+            None,
+        ),
+        ("/hubspot/crm/v3/objects/contacts", {"associations": "companies,", "limit": 5}, 200, None),
+        (f"/hubspot/crm/v3/objects/contacts/{contact_id}", {"associations": "contacts"}, 200, None),
+        (f"/hubspot/crm/v3/objects/contacts/{contact_id}", {}, 200, None),
+        ("/hubspot/crm/v3/objects/contacts", {"limit": 5}, 200, None),
+    ]
+    got = []
+    for path, params, _, _ in cases:
+        r = client.get(path, headers=admin_h, params=params)
+        msg = r.json().get("message") if r.status_code == 400 else None
+        got.append((path, params, r.status_code, msg))
+    assert got == cases

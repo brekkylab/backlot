@@ -604,12 +604,13 @@ def _limit_out_of_range(message: str, n: int, category: str = "VALIDATION_ERROR"
     )
 
 
-def _listing_limit(request: Request) -> int | JSONResponse:
+def _listing_limit(request: Request, n: int | None = None) -> int | JSONResponse:
     """The object listing's `limit` (`_query_limit`), or real's 400 for one below 1, past
     `_HISTORY_MAX` beside a `propertiesWithHistory` that names a property, or past `_PAGE_MAX`. A
     `propertiesWithHistory` names one when a comma-separated piece of any of its values keeps a
     character through `strip_java_whitespace`."""
-    n = _query_limit(request, 10)
+    if n is None:
+        n = _query_limit(request, 10)
     if isinstance(n, JSONResponse):
         return n
     if n < 1:
@@ -1020,6 +1021,29 @@ def _unknown_type(object_type: str) -> JSONResponse:
         else f"Unable to infer object type from: {object_type}"
     )
     return JSONResponse(status_code=400, content={"status": "error", "message": message})
+
+
+def _validate_associations(request: Request) -> JSONResponse | None:
+    """Refuse an empty or unknown `associations` query parameter as real does (no `category`)."""
+    if "associations" not in request.query_params:
+        return None
+    values = request.query_params.getlist("associations")
+    if all(v == "" for v in values):
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "message": "Given empty object or event type id"},
+        )
+    for value in values:
+        for tok in value.split(","):
+            if tok and _resolve_type(request, tok) is None and not _TYPE_ID.fullmatch(tok):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "message": f"Unable to infer object type from: {tok}",
+                    },
+                )
+    return None
 
 
 def _resolve_cursor(request: Request, after: str | None):
@@ -2398,7 +2422,12 @@ async def list_objects(object_type: str, request: Request):
     if spellings is None:
         return _unknown_type(object_type)
     qp = request.query_params
-    limit = _listing_limit(request)
+    limit = _query_limit(request, 10)
+    if isinstance(limit, JSONResponse):
+        return limit
+    if (err := _validate_associations(request)) is not None:
+        return err
+    limit = _listing_limit(request, limit)
     if isinstance(limit, JSONResponse):
         return limit
     after_doc, err = _resolve_cursor(request, qp.get("after"))
@@ -2436,6 +2465,8 @@ async def get_object(object_type: str, record_id: str, request: Request):
     # non-numeric and a negative one (2026-10-12).
     if _resolve_type(request, object_type) is None:
         return _unknown_type(object_type)
+    if (err := _validate_associations(request)) is not None:
+        return err
     record_id = _record_id(record_id)
     if isinstance(record_id, JSONResponse):
         return record_id

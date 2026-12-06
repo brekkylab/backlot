@@ -13581,6 +13581,10 @@ _SPREADSHEET_MASKS = [
     ("a()", _BOOK_KEYS),
     ("spreadsheetId,sheets()", ["spreadsheetId"]),
     ("sheets(merges,conditionalFormats)", {"sheets": [{}]}),
+    ("sheets(drawings,embeddedImages)", {"sheets": [{}]}),
+    ("sheets.drawings.position.overlayPosition", {"sheets": [{}]}),
+    ("sheets.embeddedImages.embeddedImageId", {"sheets": [{}]}),
+    ("sheets.embeddedImages.position", {"sheets": [{}]}),
     ("sheets.properties.hidden", {"sheets": [{"properties": {}}]}),
     ("sheets.*.title", {"sheets": [{"properties": {"title": "Ragged"}}]}),
     # a narrower path wins over a wider one and over `*`
@@ -13713,6 +13717,13 @@ def test_fields_reaches_through_the_sheets_list(gc, gh, book):
         ("{book}", "sheets.properties.title,bogus2,sheets.bogus3", None, "bogus2"),
         ("{book}", "bogus.x", "bogus.x", "bogus.x"),
         ("{book}", "namedRanges.bogus", "namedRanges.bogus", "namedRanges.bogus"),
+        ("{book}", "sheets.drawings.bogus", "sheets.drawings.bogus", "sheets.drawings.bogus"),
+        (
+            "{book}",
+            "sheets.embeddedImages.bogus",
+            "sheets.embeddedImages.bogus",
+            "sheets.embeddedImages.bogus",
+        ),
         # a map's keys are not names
         ("{book}", "sheets.filterViews.criteria.foo", None, "sheets.filterViews.criteria.foo"),
         ("{book}", "sheets.*.bogus", "sheets.*.bogus", "sheets.*.bogus"),
@@ -18605,6 +18616,31 @@ _SHEETS_CREATE_REFUSALS = [
     (
         {"bogus": 1},
         "Invalid JSON payload received. Unknown name \"bogus\" at 'spreadsheet': Cannot find field.",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"drawings": [{"drawingId": 1}]}]},
+        "Invalid properties: Unsupported locale: xx_BOGUS",
+    ),
+    (
+        {
+            "properties": {"locale": "xx_BOGUS"},
+            "sheets": [{"embeddedImages": [{"embeddedImageId": 1}]}],
+        },
+        "Invalid properties: Unsupported locale: xx_BOGUS",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"drawings": [{"bogus": 1}]}]},
+        "Invalid JSON payload received. Unknown name \"bogus\" at 'spreadsheet.sheets[0].drawings[0]': "
+        "Cannot find field.",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"embeddedImages": [{"bogus": 1}]}]},
+        'Invalid JSON payload received. Unknown name "bogus" at '
+        "'spreadsheet.sheets[0].embedded_images[0]': Cannot find field.",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"drawings": [{"drawingId": "x"}]}]},
+        "Invalid value at 'spreadsheet.sheets[0].drawings[0].drawing_id' (TYPE_INT32), \"x\"",
     ),
     ({"properties": {"locale": "xx_YY"}}, "Invalid properties: Unsupported locale: xx_YY"),
     ({"properties": {"locale": "en_us"}}, "Invalid properties: Unsupported locale: en_us"),

@@ -3216,13 +3216,26 @@ def _search_match(conn, row) -> dict:
     cid = synth.slack_channel_id(ch)
     text = row["content"]
     ts = row["ts"]
+    # Measured against slack.com/api on 2026-11-28 (`search.messages`): public channel hits carry
+    # these 13 keys (`is_channel` true, every other `is_*` flag false, `pending_shared` `[]`, and
+    # no `user`). Backlot channels are single-workspace (`is_shared=False` / `is_ext_shared=False`).
     m = {
         "type": "message",
         "team": TEAM_ID,
         "channel": {
             "id": cid,
             "name": ch,
+            "is_channel": True,
+            "is_group": False,
+            "is_im": False,
+            "is_mpim": False,
             "is_private": not store.container_has_public(conn, "slack", ch),
+            "is_shared": False,
+            "is_org_shared": False,
+            "is_ext_shared": False,
+            "is_pending_ext_shared": False,
+            "is_archived": False,
+            "pending_shared": [],
         },
         "user": _uid(row["author_email"]),
         "username": _handle(row["author_email"]),

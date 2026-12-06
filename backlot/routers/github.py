@@ -4841,13 +4841,29 @@ async def get_tree(
     ab = _api_base(request)
     rows = store.list_repo_files(conn, repo, ids)
     entries = _tree_from_paths(owner, repo, rows, ab)
-    subtree = _subtree_path(repo, ref, entries)
-    if (
-        subtree is None
-        and ref != _repo_tree_sha(repo)
-        and ref not in _commit_ish(conn, owner, repo, ids)
-    ):
-        raise HTTPException(status_code=404, detail="Not Found")
+    # GitHub returns the commit identity for a commit-ish but the tree identity for a
+    # tree SHA, including abbreviated tree SHAs (psf/requests, 2026-12-06, #1768).
+    trees = {_repo_tree_sha(repo): None}
+    trees.update({_dir_sha(repo, e["path"]): e["path"] for e in entries if e["type"] == "tree"})
+    tree_matches = [sha for sha in trees if len(ref) >= 7 and sha.startswith(ref.lower())]
+    tree_sha = tree_matches[0] if len(tree_matches) == 1 else None
+    subtree = trees[tree_sha] if tree_sha else None
+    commit_ref = ref.removeprefix("refs/heads/").removeprefix("refs/tags/")
+    commits = _commit_ish(conn, owner, repo, ids)
+    matches = [
+        sha
+        for sha in commits
+        if re.fullmatch(r"[0-9a-f]{40}", sha) and len(ref) >= 7 and sha.startswith(ref.lower())
+    ]
+    if tree_sha is None:
+        if commit_ref in commits:
+            tree_sha = (
+                commit_ref if re.fullmatch(r"[0-9a-f]{40}", commit_ref) else _repo_commit_sha(repo)
+            )
+        elif len(matches) == 1:
+            tree_sha = matches[0]
+        else:
+            raise HTTPException(status_code=404, detail="Not Found")
     if subtree is not None:
         prefix = subtree + "/"
         entries = [
@@ -4856,7 +4872,6 @@ async def get_tree(
     if recursive is None or _written_bare(request, "recursive"):
         entries = [e for e in entries if "/" not in e["path"]]
     entries, truncated = _cap_tree(entries)
-    tree_sha = _repo_tree_sha(repo) if subtree is None else _dir_sha(repo, subtree)
     return {
         "sha": tree_sha,
         "url": f"{ab}/repos/{owner}/{repo}/git/trees/{tree_sha}",

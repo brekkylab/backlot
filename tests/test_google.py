@@ -3190,6 +3190,14 @@ def test_a_google_route_declares_the_parameters_it_reads(client, route, method, 
     assert names <= {p["name"] for p in op["parameters"]}
 
 
+# A listing of a shared drive Backlot does not have, which real answers 404 at `driveId`.
+_UNKNOWN_SHARED_DRIVE = [
+    ("driveId", "x"),
+    ("corpora", "drive"),
+    ("includeItemsFromAllDrives", "true"),
+    ("supportsAllDrives", "true"),
+]
+
 _REFUSAL_ORDER = [
     ([("q", "'nope' in parents"), ("pageSize", "1001")], 400, "page_size"),
     ([("q", "'nope' in parents"), ("fields", "files(id),")], 400, "fields"),
@@ -3288,6 +3296,12 @@ _REFUSAL_ORDER = [
     ([("q", "'nope' in parents"), ("spaces", "appDataFolder")], 403, "spaces"),
     ([("pageToken", "BOGUS"), ("spaces", "appDataFolder")], 403, "spaces"),
     ([("fields", "bogus"), ("spaces", "appDataFolder")], 403, "spaces"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("orderBy", "nosuch")], 400, "orderBy"),
+    ([("corpora", "drive"), ("q", "nosuch")], 403, None),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "nosuch")], 400, "q"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "'nosuchparent' in parents")], 404, "driveId"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "fullText contains 'a'"), ("orderBy", "name")], 404, "driveId"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("pageToken", "bogus")], 404, "driveId"),
 ]
 
 
@@ -3385,6 +3399,60 @@ def test_drive_files_list_reads_spaces_and_corpora(client, admin_h):
         err0 = e["errors"][0]
         refused[urlencode(query)] = (e["code"], err0["reason"], err0.get("location"), e["message"])
     assert refused == {urlencode(query): tuple(answer) for query, *answer in _SPACES_AND_CORPORA}
+
+
+_SHARED_DRIVE_FLAGS = {"includeItemsFromAllDrives": "true", "supportsAllDrives": "true"}
+
+_CORPORA_AND_DRIVE_ID = [
+    ({"corpora": "allDrives"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"corpora": "drive"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"driveId": "x"}, 403, "includeTeamDriveItemsRequired", None),
+    (
+        {"driveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    ({"corpora": "drive", **_SHARED_DRIVE_FLAGS}, 403, "teamDriveIdRequiresTeamDriveCorpora", None),
+    ({"driveId": "x", **_SHARED_DRIVE_FLAGS}, 403, "teamDriveIdRequiresTeamDriveCorpora", None),
+    ({"teamDriveId": "x"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"teamDriveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS}, 404, "notFound", "driveId"),
+    (
+        {"driveId": "", "teamDriveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    (
+        {"driveId": "x", "teamDriveId": "y", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    (
+        {"corpora": "drive", "includeItemsFromAllDrives": "true"},
+        403,
+        "teamDriveIdRequiresTeamDriveCorpora",
+        None,
+    ),
+]
+
+
+def test_drive_files_list_corpora_and_drive_id(client, admin_h):
+    for params, code, reason, location in _CORPORA_AND_DRIVE_ID:
+        e = _gerr(client.get("/drive/v3/files", headers=admin_h, params={"pageSize": 1, **params}))
+        err0 = e["errors"][0]
+        assert (e["code"], err0["reason"], err0.get("location")) == (code, reason, location)
+        if code == 404:
+            assert e["message"] == "Shared drive not found: x"
+
+    r = client.get(
+        "/drive/v3/files",
+        headers=admin_h,
+        params={"pageSize": 1, "corpora": "allDrives", **_SHARED_DRIVE_FLAGS},
+    )
+    assert r.status_code == 200
+    assert "files" in r.json()
 
 
 _DRIVE_BOOL_ROUTES = [

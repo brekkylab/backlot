@@ -3639,9 +3639,17 @@ async def confluence_spaces(request: Request):
     ahead of a broken escape in the query and of a negative `limit` or `start`, each measured that
     day beside `status=bogus`.
 
-    `label` narrows the listing before `total` and pagination. Backlot serves no labelled spaces,
-    so any non-empty value leaves no results; an empty value does not narrow the listing. Labels on
-    Confluence pages do not make a space labelled.
+    `label` narrows the listing to the spaces that carry one of the labels it names. Measured on
+    2026-11-28 on a site of three spaces, one labelled `teams`: `label=nope` listed none, `teams`,
+    `teams,nope` and `nope,teams` listed that space, and an empty `label` listed all three. On
+    2026-12-05 Confluence Cloud read the value as a comma-separated list and refused it if a member,
+    trimmed as Java's `String.trim` trims, was empty or held an empty name after its first `:`
+    (:func:`errors_atlassian.blank_label_name`): `,`, `,teams`, `teams,`, a lone space or tab, `:`,
+    `global:` and `teams:` were the 400, and so were `label=&label=teams` and `label=nope&label=`,
+    whose comma-join holds an empty member. A no-break space or an em space alone, `:teams`,
+    `a:b:teams` and `global: teams` were 200. The refusal comes after `status`'s and ahead of a
+    broken escape in the query and of a negative `limit` or `start`, each measured beside
+    `label=,`. Backlot serves no labelled spaces, so any other non-empty value empties the listing.
     """
     conn = auth.conn(request)
     ids = auth.visible_ids(request, _confluence_caller(request))
@@ -3650,6 +3658,10 @@ async def confluence_spaces(request: Request):
     status = ",".join(request.query_params.getlist("status"))
     if status and status.lower() not in ("current", "archived"):
         raise errors_atlassian.unrecognized_space_status(status)
+    label = ",".join(request.query_params.getlist("label"))
+    for member in label.split(",") if label else ():
+        if not member.strip(_JAVA_TRIMMED).split(":", 1)[-1]:
+            raise errors_atlassian.blank_label_name()
     _refuse_a_malformed_escape(request)
     _refuse_negative_page_params(limit, start)
     limit = min(limit, 1000)
@@ -3657,7 +3669,6 @@ async def confluence_spaces(request: Request):
     # store.list_containers orders by name; real's own order is none of name, key or id (measured
     # 2026-09-17).
     reachable = _reachable_spaces(conn, ids)
-    label = ",".join(request.query_params.getlist("label"))
     if label:
         reachable = []
     keys = _space_keys(request)

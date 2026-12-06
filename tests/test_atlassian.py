@@ -2353,6 +2353,16 @@ def _not_a_number(part):
     return _bare(400, _number_format(part))
 
 
+def _orderby(part, value):
+    return _service(400, "api.BadRequestException", f"Unsupported orderBy {part}: {value}")
+
+
+_ORDERBY_ID = _bare(400, "java.lang.IllegalArgumentException: Unknown order by field: ID")
+_ORDERBY_CUSTOM = _bare(
+    400, "java.lang.IllegalArgumentException: orderBy is not supported for custom content"
+)
+
+
 # The rows `_CONTENT_TYPES` records, each a request real answered with the site's space key where
 # this has `handbook` and a page's title where it has `{title}`. "listed" is the page listing,
 # "empty" a page with no results.
@@ -2443,6 +2453,105 @@ _CONTENT_SPACE_AND_TYPE = [
     ([("postingDay", "nope"), ("postingDay", "2026-01-01")], _not_a_number("nope,2026")),
     ([("postingDay", "2026-01-01"), ("postingDay", "nope")], _not_a_number("01,nope")),
     ([("postingDay", "2026-01-01"), ("postingDay", "2026-01-01")], _not_a_number("01,2026")),
+    # `orderby`, alone and repeated
+    *[
+        ([("orderby", value)], _orderby("field", value))
+        for value in (
+            "bogus", "created", "lastmodified", "modified", "version", "name", "type", "status",
+            "space", "creator", "history", "history.lastUpdated", "history.createddate",
+            "History.createdDate", "history.createdDate.x", "TITLE", "ID", "Id", "title:asc",
+            "-title", "title\tasc", "title,id", "id,title", "title,title", " ", "ID asc",
+            "TITLE asc", "bogus asc",
+        )
+    ],
+    *[
+        ([("orderby", value)], _orderby("direction", value))
+        for value in (
+            "title DESC", "title ASC", "history.createdDate DESC", "history.createdDate foo",
+            "bogus DESC", "id foo", "title asc desc", "title asc,history.createdDate", "title asc ",
+            "title  asc", " title", "  ",
+        )
+    ],
+    *[([("orderby", value)], _ORDERBY_ID) for value in ("id", "id asc", "id desc")],
+    *[
+        ([("orderby", value)], "listed")
+        for value in (
+            "title", "title asc", "title desc", "history.createdDate", "history.createdDate asc",
+            "history.createdDate desc", "title ", "",
+        )
+    ],
+    ([("orderby", "title"), ("orderby", "bogus")], _orderby("field", "title,bogus")),
+    ([("orderby", "bogus"), ("orderby", "title")], _orderby("field", "bogus,title")),
+    ([("orderby", "title"), ("orderby", "title")], _orderby("field", "title,title")),
+    ([("orderby", "id"), ("orderby", "title")], _orderby("field", "id,title")),
+    ([("orderby", "title"), ("orderby", "")], _orderby("field", "title,")),
+    ([("orderby", ""), ("orderby", "title")], _orderby("field", ",title")),
+    # `orderby` beside the listing's other refusals, in the order `_refuse_content_orderby` gives
+    ([("orderby", "bogus"), ("start", "100001")], _START),
+    ([("orderby", "title DESC"), ("start", "100001")], _START),
+    ([("orderby", "bogus"), ("type", "bogus"), ("start", "100001")], _orderby("field", "bogus")),
+    *[
+        ([("orderby", value), *query], _orderby(part, value))
+        for part, value in (("field", "bogus"), ("direction", "title DESC"))
+        for query in (
+            [("spaceKey", "NOPE")], [("postingDay", "nope")], [("type", "comment")],
+            [("limit", "-1")], [("type", "whiteboard")], [("type", "attachment")],
+            [("type", "bogus")], [("type", "bogus"), ("spaceKey", "handbook")],
+            [("type", "bogus"), ("title", "x")], [("spaceKey", "handbook")], [("title", "x")],
+            [("limit", "0")], [("expand", "bogus")],
+        )
+    ],
+    ([("orderby", "id"), ("start", "100001")], _START),
+    ([("orderby", "id"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    ([("orderby", "id"), ("postingDay", "nope")], _not_a_number("nope")),
+    ([("orderby", "id"), ("limit", "-1")], _NEGATIVE_LIMIT),
+    ([("orderby", "id"), ("type", "bogus"), ("start", "100001")], _no_type("bogus")),
+    *[
+        ([("orderby", value), *query], want)
+        for value in ("title", "title ", "id", "history.createdDate desc", "")
+        for query, want in (
+            ([("type", "whiteboard")], _not_custom("whiteboard")),
+            ([("type", "comment")], _COMMENTS),
+            ([("type", "attachment")], _ATTACHMENT),
+            ([("type", "bogus")], _no_type("bogus")),
+        )
+    ],
+    *[
+        ([("orderby", value), ("type", "bogus"), query], _ORDERBY_CUSTOM)
+        for value in ("title", "title ", "id", "history.createdDate desc")
+        for query in (("spaceKey", "handbook"), ("title", "x"))
+    ],
+    ([("orderby", "title"), ("type", "bogus"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    *[
+        ([("orderby", "title"), ("type", "bogus"), query, ("start", "100001")], _ORDERBY_CUSTOM)
+        for query in (("spaceKey", "handbook"), ("title", "x"))
+    ],
+    ([("orderby", ""), ("type", "bogus"), ("spaceKey", "handbook")], "empty"),
+    ([("orderby", ""), ("type", "bogus"), ("title", "x")], "empty"),
+    *[
+        ([("orderby", value), ("type", "blogpost")], "empty")
+        for value in ("title", "title ", "history.createdDate desc", "")
+    ],
+    *[
+        ([("orderby", "id"), *query], _ORDERBY_ID)
+        for query in (
+            [("type", "blogpost")], [("spaceKey", "handbook")], [("title", "x")], [("limit", "0")],
+            [("expand", "bogus")],
+        )
+    ],
+    *[
+        ([("orderby", value), ("type", "bogus"), ("spaceKey", "handbook"), query], want)
+        for value in ("title", "id")
+        for query, want in (
+            (("postingDay", "nope"), _not_a_number("nope")),
+            (("limit", "-1"), _NEGATIVE_LIMIT),
+        )
+    ],
+    ([("orderby", "title"), ("type", "whiteboard"), ("spaceKey", "handbook")], _not_custom("whiteboard")),
+    *[
+        ([("orderby", value), ("type", "attachment"), ("spaceKey", "handbook")], _ATTACHMENT)
+        for value in ("title", "id")
+    ],
 ]
 # fmt: on
 
@@ -3477,7 +3586,7 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
         broken(f"{missing}/child/attachment?x=%zz", 69, site="http://testserver"),
         broken(f"{missing}/label?x=%zz", 41),
         # ahead of a negative or zero page, a page past Java's `int`, a type, a `postingDay` that
-        # does not read and a missing key or id
+        # does not read, an `orderby` and a missing key or id
         broken("/wiki/rest/api/space?limit=-1&x=%zz", 32),
         broken("/wiki/rest/api/space?spaceKey=NOSUCHZZ&x=%zz", 41),
         broken(f"{content}?start=-1&x=%zz", 34),
@@ -3487,6 +3596,9 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
         broken(f"{content}?spaceKey=NOSUCHZZ&x=%zz", 43),
         broken(f"{content}?postingDay=nope&x=%zz", 41),
         broken(f"{content}?x=%zz&postingDay=nope", 25),
+        broken(f"{content}?orderby=bogus&x=%zz", 39),
+        broken(f"{content}?x=%zz&orderby=bogus", 25),
+        broken(f"{content}?orderby=id&x=%zz", 36),
         broken(f"{missing}/child/page?limit=-1&x=%zz", 55),
         broken(f"{missing}/child/comment?limit=-1&x=%zz", 58),
         broken(
@@ -3803,19 +3915,27 @@ def test_confluence_space_listing_lists_the_spaces_space_key_type_status_and_lab
     assert ("next" in body["_links"]) is has_next
 
 
-def test_confluence_space_listing_declares_the_parameters_it_reads(client):
-    """The served spec names `spaceKey`, `type`, `status` and `label` beside the page pair and
-    `expand`, so a generated client can find the narrowings."""
-    op = client.app.openapi()["paths"]["/atlassian/wiki/rest/api/space"]["get"]
-    assert {p["name"] for p in op["parameters"]} == {
-        "expand",
-        "spaceKey",
-        "type",
-        "status",
-        "label",
-        "limit",
-        "start",
-    }
+def test_confluence_listings_declare_the_parameters_they_read(client):
+    """The parameters each listing reads, in the served spec and in its generated MCP tools."""
+    from backlot.openapi import build_mcp_spec
+
+    full = client.app.openapi()
+    rows = [
+        (
+            "/atlassian/wiki/rest/api/space",
+            {"expand", "spaceKey", "type", "status", "label", "limit", "start"},
+        ),
+        (
+            "/atlassian/wiki/rest/api/content",
+            {"expand", "spaceKey", "type", "title", "postingDay", "limit", "start", "orderby"},
+        ),
+    ]
+    declared, expected = {}, {}
+    for scope, spec in (("OpenAPI", full), ("MCP", build_mcp_spec(full, "atlassian"))):
+        for path, want in rows:
+            declared[scope, path] = {p["name"] for p in spec["paths"][path]["get"]["parameters"]}
+            expected[scope, path] = want
+    assert declared == expected
 
 
 def test_confluence_single_space_get(client, admin_h):

@@ -219,6 +219,14 @@ _P_CONTENT = {
         qp("type"),
         qp("title"),
         qp("postingDay"),
+        qp(
+            "orderby",
+            description=(
+                "`title` or `history.createdDate`, optionally followed by a space and then `asc`, "
+                "`desc` or nothing; other values but an empty one are refused. The listing's order "
+                "does not follow it."
+            ),
+        ),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -4210,6 +4218,25 @@ async def confluence_conversion_task(task_id: str, request: Request):
     )
 
 
+def _refuse_content_orderby(orderby: str) -> None:
+    """Confluence Cloud's refusals of an `orderby` on `GET /wiki/rest/api/content` it cannot read,
+    measured 2026-11-28 and 2026-12-06. The text after the first space is the direction, which
+    must be `asc` or `desc` when there is any, and the text before it is the field, which must be
+    `title`, `history.createdDate` or `id`. The direction is read first, each refusal names the
+    whole value, and an empty value is no `orderby`. Real answered these after a malformed escape
+    and `start`'s bound and ahead of the space lookup, `postingDay`, the type refusals and a
+    negative `limit`. After those, :func:`confluence_content_list` refuses a value this passes
+    beside a type Confluence does not have, and then `id`.
+    """
+    if not orderby:
+        return
+    field, _, direction = orderby.partition(" ")
+    if direction and direction not in ("asc", "desc"):
+        raise errors_atlassian.unsupported_content_orderby(orderby, "direction")
+    if field not in ("title", "history.createdDate", "id"):
+        raise errors_atlassian.unsupported_content_orderby(orderby, "field")
+
+
 @router.get("/wiki/rest/api/content", response_model=ConfluenceResults, openapi_extra=_P_CONTENT)
 async def confluence_content_list(request: Request):
     conn = auth.conn(request)
@@ -4225,6 +4252,8 @@ async def confluence_content_list(request: Request):
     if answer is not None and start > _CONTENT_START_BOUND:
         raise errors_atlassian.start_too_large()
     _refuse_a_malformed_escape(request)
+    orderby = _str_param(request, "orderby", "") or ""
+    _refuse_content_orderby(orderby)
     space_key = _str_param(request, "spaceKey")
     container = _content_space(conn, ids, space_key) if space_key else None
     _refuse_a_malformed_posting_day(_str_param(request, "postingDay", "") or "")
@@ -4243,11 +4272,16 @@ async def confluence_content_list(request: Request):
     # space alone, and a repeated `title` in either order (`_str_param` joins it with a comma); an
     # empty `title` filters nothing.
     title = _str_param(request, "title") or None
+    # A type Confluence does not have: refused on its own, and beside a space or a title the
+    # filter that matches nothing.
+    if answer is None and container is None and title is None:
+        raise errors_atlassian.unknown_content_type(content_type)
+    # The `orderby` refusals that come last, as `_refuse_content_orderby` gives them.
+    if orderby and answer is None:
+        raise errors_atlassian.custom_content_orderby()
+    if orderby.partition(" ")[0] == "id":
+        raise errors_atlassian.unknown_content_orderby_id()
     if answer is None:
-        # A type Confluence does not have: refused on its own, and beside a space or a title the
-        # filter that matches nothing.
-        if container is None and title is None:
-            raise errors_atlassian.unknown_content_type(content_type)
         total, rows = 0, []
     else:
         subtype = content_type if _str_param(request, "type") else None

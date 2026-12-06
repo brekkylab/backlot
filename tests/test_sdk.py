@@ -535,6 +535,28 @@ def confluence():
     cf = Confluence(url=f"{BASE}/atlassian/wiki", username="svc@x", password=ADMIN)
     res = cf.get("rest/api/content", params={"limit": 50, "expand": "body.storage"})
     check("Confluence", "content.list")(lambda: f"{len(res['results'])} page(s)")
+
+    def orderby_refused():
+        from requests import HTTPError
+
+        rows = [("bogus", "field"), ("bogus DESC", "direction")]
+        got = {}
+        for value, _ in rows:
+            try:
+                cf.get("rest/api/content", params={"orderby": value})
+            except HTTPError as error:
+                got[value] = (error.response.status_code, error.response.json()["message"])
+        assert got == {
+            value: (
+                400,
+                "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
+                f"Unsupported orderBy {part}: {value}",
+            )
+            for value, part in rows
+        }
+        return "invalid orderby refused"
+
+    check("Confluence", "content.list orderby refusal")(orderby_refused)
     handbook = next(p for p in res["results"] if "Handbook" in p["title"])
     kids = cf.get(f"rest/api/content/{handbook['id']}/child/page")
     check("Confluence", "child/page")(lambda: f"children: {kids['size']}")

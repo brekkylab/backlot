@@ -1024,7 +1024,7 @@ def _resolve_one_issue_id(conn, value: str) -> str:
     schema lets an identifier's suffix be any text, so an identifier Backlot actually serves
     (`ENG-abc`) is found before the shape is judged, and only a value that names nothing is held to
     Linear's rule."""
-    row = store.linear_by_id(conn, value)
+    row = store.linear_by_id(conn, value.lower())
     if row is None:
         row = store.linear_issue_by_identifier(conn, value)
     if row is not None:
@@ -1286,7 +1286,9 @@ def resolve_issue(_root, info, id):
     ("Entity not found")."""
     ctx = _ctx(info)
     conn, visible = ctx["conn"], ctx["visible_ids"]
-    row = store.linear_by_id(conn, str(id), visible_ids=visible)
+    # Linear POST /graphql, measured 2026-11-28: upper-case UUIDs resolve at issue, team,
+    # user and workflowState, and in IssueFilter.id eq/in. Fold only the UUID lookup.
+    row = store.linear_by_id(conn, str(id).lower(), visible_ids=visible)
     if row is None:
         row = store.linear_issue_by_identifier(conn, str(id), visible_ids=visible)
     if row is None:
@@ -1316,7 +1318,7 @@ def resolve_team(_root, info, id):
     ctx = _ctx(info)
     conn = ctx["conn"]
     sid = str(id)
-    container = store.linear_team_by_served_id(conn, sid)
+    container = store.linear_team_by_served_id(conn, sid.lower())
     if container is None:
         container = store.linear_team_by_served_key(conn, sid)
     if container is None:
@@ -1503,7 +1505,7 @@ def _by_id(info, kind: str, id_value, entity: str, *, unstored=None):
 
 
 def resolve_user(_root, info, id) -> dict:
-    email, display = _by_id(info, "user", id, "User")
+    email, display = _by_id(info, "user", str(id).lower(), "User")
     return _user(email, display, info)
 
 
@@ -1518,7 +1520,7 @@ def _default_state(info, id_value) -> tuple[str, str] | None:
 
 def resolve_workflow_state(_root, info, id) -> dict:
     team, name = _by_id(
-        info, "state", id, "WorkflowState", unstored=lambda v: _default_state(info, v)
+        info, "state", str(id).lower(), "WorkflowState", unstored=lambda v: _default_state(info, v)
     )
     return _state(name, team, info)
 

@@ -10496,3 +10496,85 @@ def test_github_organization_id_canonicalization(gh_client, gh_admin_h):
         r = c.get(f"/github/organizations/{rest}", headers=gh_admin_h)
         answered[rest] = (r.status_code, r.json())
     assert answered == rows
+
+
+_VALIDATED_VARY = (
+    "Accept, Authorization, Cookie, X-GitHub-OTP,Accept-Encoding, Accept, X-Requested-With"
+)
+
+# The repository, its issue and tag listings and a contents file carry an `etag`, the `vary` above
+# and, on all but the issue listing, a `last-modified`, and a matching conditional request is an
+# empty 304 that keeps them and has no `content-type` and no `x-github-media-type`. The measurement
+# is the one `backlot.routers.github.validators` and `is_not_modified` record: an `If-None-Match`
+# of the answer's own `etag` or `*` drew the 304 on all four, an `If-Modified-Since` at or after
+# the `last-modified` drew it where there was one, and `"bogus"`, `garbage` and a date of 1990
+# drew the 200.
+_VALIDATED_ROUTES = [
+    pytest.param("", True, id="repository"),
+    pytest.param("/issues?per_page=2", False, id="issues"),
+    pytest.param("/tags?per_page=2", True, id="tags"),
+    pytest.param("/contents/README.md", True, id="contents file"),
+]
+
+
+@pytest.mark.parametrize("rest, has_last_modified", _VALIDATED_ROUTES)
+def test_github_a_matching_conditional_request_is_an_empty_304(
+    gh_client, gh_admin_h, gh_org, rest, has_last_modified
+):
+    c, _ = gh_client
+    url = f"/github/repos/{gh_org}/codebase{rest}"
+    answer = c.get(url, headers=gh_admin_h)
+    assert answer.status_code == 200
+    etag = answer.headers["etag"]
+    assert re.fullmatch(r'"[0-9a-f]{40}"|"[0-9a-f]{64}"', etag)
+    assert answer.headers["vary"] == _VALIDATED_VARY
+    assert ("last-modified" in answer.headers) is has_last_modified
+    assert c.get(url, headers=gh_admin_h).headers["etag"] == etag
+
+    matching = [
+        {"If-None-Match": etag},
+        {"If-None-Match": f"W/{etag}"},
+        {"If-None-Match": f'"bogus", {etag}'},
+        {"If-None-Match": "*"},
+    ]
+    if has_last_modified:
+        matching += [
+            {"If-Modified-Since": answer.headers["last-modified"]},
+            {"If-Modified-Since": "Sat, 03 Oct 2099 00:00:00 GMT"},
+        ]
+    for sent in matching:
+        r = c.get(url, headers={**gh_admin_h, **sent})
+        assert (r.status_code, r.content, sent) == (304, b"", sent)
+        assert "content-type" not in r.headers
+        assert "x-github-media-type" not in r.headers
+        assert r.headers["etag"] == etag
+        assert r.headers["vary"] == _VALIDATED_VARY
+        assert r.headers.get("last-modified") == answer.headers.get("last-modified")
+        assert "x-ratelimit-limit" in r.headers
+
+    unmatched = [
+        {"If-None-Match": '"bogus"'},
+        {"If-Modified-Since": "garbage"},
+        {"If-Modified-Since": "Mon, 01 Jan 1990 00:00:00 GMT"},
+    ]
+    if not has_last_modified:
+        unmatched.append({"If-Modified-Since": "Sat, 03 Oct 2099 00:00:00 GMT"})
+    for sent in unmatched:
+        r = c.get(url, headers={**gh_admin_h, **sent})
+        assert (r.status_code, sent) == (200, sent)
+        assert r.content == answer.content
+        assert r.headers["etag"] == etag
+
+
+def test_github_a_conditional_request_on_a_404_and_a_401_is_answered_as_without_it(
+    gh_client, gh_admin_h, gh_org
+):
+    """A 404 and an unauthenticated 401 carry no validators and are not turned into a 304."""
+    c, _ = gh_client
+    condition = {"If-None-Match": "*"}
+    missing = c.get(f"/github/repos/{gh_org}/no-such-repo", headers={**gh_admin_h, **condition})
+    assert missing.status_code == 404
+    assert "etag" not in missing.headers
+    anonymous = c.get(f"/github/repos/{gh_org}/codebase", headers=condition)
+    assert anonymous.status_code == 401
+    assert "etag" not in anonymous.headers

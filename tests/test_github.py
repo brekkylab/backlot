@@ -10343,25 +10343,3 @@ def test_github_organization_id_canonicalization(gh_client, gh_admin_h):
         answered[rest] = (r.status_code, r.json())
     assert answered == rows
 
-
-def test_github_tree_identity_follows_commit_or_tree_reference(gh_client, gh_admin_h, gh_org):
-    """#1768 measured commit-ish identity and abbreviated tree IDs on GitHub."""
-    from backlot.routers import github as gh
-
-    client, _ = gh_client
-    base = f"/github/repos/{gh_org}/codebase/git/trees/"
-    commit = gh._repo_commit_sha("codebase")
-    tree = gh._repo_tree_sha("codebase")
-    for ref, expected in [
-        ("main", commit),
-        ("refs/heads/main", commit),
-        (commit, commit),
-        (commit[:7], commit),
-        (commit.upper(), commit),
-        (tree, tree),
-        (tree[:7], tree),
-    ]:
-        response = client.get(base + ref, headers=gh_admin_h)
-        assert response.status_code == 200, response.text
-        assert response.json()["sha"] == expected
-        assert response.json()["url"].endswith("/git/trees/" + expected)

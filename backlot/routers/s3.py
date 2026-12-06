@@ -704,8 +704,13 @@ def path_refusal(method: str, raw_path: bytes) -> Response | None:
     """Real's 400 for a path it cannot read, or None: `InvalidURI`, naming the path as sent, where
     its escapes do not decode to UTF-8 (``backlot.utf8_escapes.decodes``); then `InvalidBucketName`,
     naming the bucket with its escapes decoded and a `+` as a space, where the bucket so decoded
-    holds a character outside :data:`_BUCKET_CHARACTERS`. A `HEAD` gets the status and no body
-    (:func:`_head`).
+    holds a character outside :data:`_BUCKET_CHARACTERS` or a nonempty name has fewer than 3
+    or more than 255 characters. A `HEAD` gets the status and no body (:func:`_head`).
+
+    Path-style S3 GETs on `s3.us-east-1.amazonaws.com` reached `NoSuchBucket` with names of 3,
+    63, 64 and 255 characters, and refused lengths 1, 2, 256 and 257 as `InvalidBucketName`
+    (measured 2026-11-28). PUT, POST and DELETE refused those invalid lengths too; HEAD
+    returned the status without a body. An empty segment still denotes the service root.
 
     Measured on 2026-10-30 (UTC) against `s3.us-east-1.amazonaws.com` with no credential, with a
     `GET` at a bucket that does not exist and in its key: in a bucket name, each printable ASCII
@@ -737,7 +742,7 @@ def path_refusal(method: str, raw_path: bytes) -> Response | None:
         # a target that starts with a `\` has no `/` ahead of its bucket, which is its first segment
         rooted = decoded.partition("/")[2] if decoded.startswith("/") else decoded
         bucket = rooted.partition("/")[0]
-        if _BUCKET_CHARACTERS.fullmatch(bucket):
+        if _BUCKET_CHARACTERS.fullmatch(bucket) and (not bucket or 3 <= len(bucket) <= 255):
             return None
         refusal = _error(
             "InvalidBucketName",

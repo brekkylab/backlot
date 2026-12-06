@@ -1047,6 +1047,33 @@ _NO_SUCH_BUCKET = ("NoSuchBucket", "The specified bucket does not exist")
 # fmt: off
 _PATH_REFUSAL_ROWS = [
     *[
+        (method, "/" + "a" * length + suffix, 400, _INVALID_BUCKET,
+         "<BucketName>" + "a" * length + "</BucketName>", True)
+        for length in (1, 2, 256, 257)
+        for method, suffix in (("GET", ""), ("PUT", ""), ("PUT", "/key"),
+                               ("POST", "?delete"), ("DELETE", ""), ("DELETE", "/key"))
+    ],
+    *[
+        ("HEAD", "/" + "a" * length, 400, None, None, True)
+        for length in (1, 256)
+    ],
+    *[
+        ("GET", "/" + "a" * length + "/key", 400, _INVALID_BUCKET,
+         "<BucketName>" + "a" * length + "</BucketName>", True)
+        for length in (1, 256)
+    ],
+    ("GET", "/a?list-type=2", 400, _INVALID_BUCKET, "<BucketName>a</BucketName>", True),
+    *[
+        ("GET", "/" + "a" * length, 400, _INVALID_BUCKET,
+         "<BucketName>" + "a" * length + "</BucketName>")
+        for length in (1, 256)
+    ],
+    *[
+        ("GET", "/" + "a" * length, 404, _NO_SUCH_BUCKET,
+         "<BucketName>" + "a" * length + "</BucketName>", True)
+        for length in (3, 63, 64, 255)
+    ],
+    *[
         ("GET", f"/no-such-bucket/nope{escape}x", 400, _INVALID_URI,
          f"<URI>/no-such-bucket/nope{escape}x</URI>")
         for escape in ("%80", "%e9", "%C3", "%C0%80", "%E2%82", "%ED%A0%80", "%F4%90%80%80")
@@ -1099,14 +1126,33 @@ _PATH_REFUSAL_ROWS = [
 
 
 def test_s3_a_path_real_cannot_read_is_refused_before_its_bucket(live_server):
-    """Its own table for the method and the path each row varies, with no credential."""
+    """The path refusals :func:`backlot.routers.s3.path_refusal` records. A trailing True
+    signs the length rows; the remaining rows are sent without a credential."""
     import httpx
 
-    base_url, _ = live_server
+    base_url, settings = live_server
     got, expected = {}, {}
-    for method, path, status, error, members in _PATH_REFUSAL_ROWS:
-        r = httpx.request(method, f"{base_url}/s3{path}")
-        key = f"{method} {path}"
+    for row in _PATH_REFUSAL_ROWS:
+        method, path, status, error, members, *credential = row
+        signed = bool(credential)
+        if signed:
+            body = b"<Delete/>" if method == "POST" else None
+            headers = (
+                {"Content-MD5": base64.b64encode(hashlib.md5(body).digest()).decode()}
+                if body
+                else None
+            )
+            r = _signed(
+                base_url,
+                f"/s3{path}",
+                settings.admin_token,
+                method=method,
+                extra_headers=headers,
+                body=body,
+            )
+        else:
+            r = httpx.request(method, f"{base_url}/s3{path}")
+        key = (method, path, signed)
         if error is None:
             framing = (r.headers.get("content-type"), r.headers.get("transfer-encoding"))
             got[key] = (r.status_code, r.content, "content-length" in r.headers, framing)

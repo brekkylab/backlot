@@ -4666,7 +4666,7 @@ async def confluence_content_get(content_id: str, request: Request):
     expand = _str_param(request, "expand", None)
     if not expand:
         expand = "space,history,version"
-    return _confluence_page(conn, request, row, expand)
+    return _confluence_page(conn, request, row, expand, single=True)
 
 
 @router.get(
@@ -5180,7 +5180,9 @@ def _content_statuses(request: Request) -> list[str]:
     return gdocs._java_hash_order(dict.fromkeys(members))
 
 
-def _confluence_page(conn, request: Request, row, expand: str, search: bool = False) -> dict:
+def _confluence_page(
+    conn, request: Request, row, expand: str, search: bool = False, single: bool = False
+) -> dict:
     created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
     updated = row["updated_ts"] if row["updated_ts"] is not None else created
     cid = row["id"]
@@ -5226,6 +5228,10 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
         "type": "global",
         "_links": {"webui": f"/spaces/{key}"},
     }
+    # A `history` is served as the single content read serves it, measured on a Confluence Cloud
+    # site's `/wiki/rest/api/content/{id}` on 2026-11-28, to that read and to a search row whose
+    # `expand` names something under `content.`, which real answers as a content read (2026-11-19).
+    read_like = single or (search and bool(wanted))
     page = {
         "id": str(cid),
         "type": ctype,
@@ -5334,12 +5340,29 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
                 found.extend(below)
                 level = [kid["id"] for kid in below]
         page["descendants"] = member("descendant", found, "descendants")
-    page["_links"] = {
+    site = _site(request)
+    links = {
         "webui": webui,
         "tinyui": f"/x/{cid}",
         "editui": f"/pages/resumedraft.action?draftId={cid}",
-        "self": f"{_site(request)}/wiki/rest/api/content/{cid}",
+        "self": f"{site}/wiki/rest/api/content/{cid}",
     }
+    # The read of one content adds four `_links` a listing row does not carry, measured on a
+    # Confluence Cloud site's `/wiki/rest/api/content/{id}` on 2026-11-28: the site's `base`, the
+    # `context` a path is relative to, the `collection` the read belongs to, and the v2 editor.
+    # The read alone: no search row's `_links` were recorded, so `read_like` does not govern them.
+    # Real's `base` and `edituiv2` were not recorded that day: `base` follows the space read, whose
+    # `base` is measured (2026-09-16), and `edituiv2` is this server's reading of the editor's path.
+    if single:
+        links.update(
+            {
+                "base": f"{site}/wiki",
+                "collection": "/rest/api/content",
+                "context": "/wiki",
+                "edituiv2": f"/edit-v2/{cid}",
+            }
+        )
+    page["_links"] = links
 
     # The representations this server renders for a `body` expansion, in the order they are served.
     def atlas_doc_format() -> str:
@@ -5460,16 +5483,27 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     # `body` and none of the three that read expanded, measured on 2026-10-23.
     if "history" in wanted:
         expandable.pop("history")
-        page["history"] = {
+        # `lastUpdated` is served only to an `expand` that names it (`history.lastUpdated`); a bare
+        # `expand=history` leaves it under `_expandable`, measured on a Confluence Cloud site's
+        # `/wiki/rest/api/content/{id}` on 2026-11-28. Only the names of `history`'s members were
+        # recorded that day: the value of `_links.self` is this server's own path to the history
+        # (the one `_expandable` names for an unexpanded `history`), and the value `_expandable`
+        # gives `lastUpdated` is empty, as real gives an empty string to a member it expands inline.
+        history = {
             "latest": True,
             "createdDate": synth.rfc3339_millis(created),
             "createdBy": _conf_user(author, _site(request)),
-            "lastUpdated": {
+        }
+        if "lastUpdated" in wanted["history"]:
+            history["lastUpdated"] = {
                 "when": synth.rfc3339_millis(updated),
                 "by": _conf_user(author, _site(request)),
                 "number": vnum,
-            },
-        }
+            }
+        if read_like:
+            history["_expandable"] = {} if "lastUpdated" in history else {"lastUpdated": ""}
+            history["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/history"}
+        page["history"] = history
     if "version" in wanted:
         expandable.pop("version")
         page["version"] = {

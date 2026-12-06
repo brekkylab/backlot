@@ -10423,6 +10423,55 @@ def test_confluence_space_reads_carry_the_identifiers_and_links_real_sends(clien
     assert single["_links"]["webui"] == f"/spaces/{key}"
 
 
+def test_confluence_content_read_carries_the_links_and_history_real_sends(client, admin_h):
+    """A content read's `_links` carry eight members, where a listing row's carry four, and its
+    `history` serves `lastUpdated` only to an `expand` that names it. Measured on a Confluence Cloud
+    site's `/wiki/rest/api/content/{id}`; `_confluence_page` records the date."""
+    cid = client.get("/atlassian/wiki/rest/api/content", headers=admin_h).json()["results"][0]["id"]
+
+    def read(**params):
+        return client.get(f"/atlassian/wiki/rest/api/content/{cid}", headers=admin_h, params=params)
+
+    key = read(expand="space").json()["space"]["key"]
+
+    links = read(expand="history.lastUpdated").json()["_links"]
+    assert sorted(links) == [
+        "base",
+        "collection",
+        "context",
+        "editui",
+        "edituiv2",
+        "self",
+        "tinyui",
+        "webui",
+    ]
+    assert links["collection"] == "/rest/api/content"
+    assert links["context"] == "/wiki"
+    assert links["base"].endswith("/wiki")
+    assert links["self"] == f"{links['base']}/rest/api/content/{cid}"
+    assert links["webui"] == f"/spaces/{key}/pages/{cid}"
+    assert links["tinyui"] == f"/x/{cid}"
+    assert links["editui"] == f"/pages/resumedraft.action?draftId={cid}"
+
+    bare = read(expand="history").json()["history"]
+    assert sorted(bare) == ["_expandable", "_links", "createdBy", "createdDate", "latest"]
+    assert "lastUpdated" not in bare, "a bare `expand=history` does not serve lastUpdated"
+    assert set(bare["_links"]) == {"self"}
+
+    named = read(expand="history.lastUpdated").json()["history"]
+    assert sorted(named) == [
+        "_expandable",
+        "_links",
+        "createdBy",
+        "createdDate",
+        "lastUpdated",
+        "latest",
+    ]
+    assert named["_links"] == bare["_links"]
+    assert "lastUpdated" not in named["_expandable"], "a member the expand names leaves _expandable"
+    assert sorted(named["lastUpdated"]) == ["by", "number", "when"]
+
+
 def test_confluence_expands_permissions_with_one_entry_per_grant(tmp_path):
     """Real's unit is the grant, not the space — see ``_space_permissions`` for the counts behind
     that. A user grant is a single-user subject; a group or an org grant carries no `subjects` key

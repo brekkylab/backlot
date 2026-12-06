@@ -4602,10 +4602,6 @@
       "id": "issues/list-for-repo",
       "status": "implemented",
       "params": {
-        "assignee": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "issue_field_values": {
           "kind": "missing_param",
           "severity": "gap"

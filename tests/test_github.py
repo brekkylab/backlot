@@ -574,6 +574,8 @@ def gh_labelled(tmp_path_factory):
                         {"author_email": "rita@acme.com", "state": "APPROVED"},
                         # the schema takes a number here, which is no one's login
                         {"author_email": 7, "state": "COMMENTED"},
+                        # a review with no author is served as `reviewer`
+                        {"state": "COMMENTED"},
                     ],
                 }
                 if title == "Fix"
@@ -678,9 +680,9 @@ _CREATOR_FILTER = {
 
 #: What api.github.com served the same listing for each `assignee`, transposed to this corpus
 #: (the rule and its dates are in :func:`backlot.routers.github.list_issues`): the rows a login is
-#: among the assignees of, compared without case; `[]` for an account, here the org, with none; the
-#: assigned rows for `*` and the others for `none`; nothing filtered without `=`; and of a repeated
-#: parameter the last one read.
+#: among the assignees of, compared without case; `[]` for an account with none, here the org and
+#: the pull's requested reviewer and reviewers; the assigned rows for `*` and the others for
+#: `none`; nothing filtered without `=`; and of a repeated parameter the last one read.
 _ASSIGNEE_FILTER = {
     f"assignee={_BOB}": {"Bug", "Fix"},
     f"assignee={_BOB.upper()}": {"Bug", "Fix"},
@@ -689,6 +691,7 @@ _ASSIGNEE_FILTER = {
     "assignee=acme": set(),
     "assignee=erin": set(),
     "assignee=rita": set(),
+    "assignee=reviewer": set(),
     # trailing spaces are not part of a login
     f"assignee={_BOB}%20%20": {"Bug", "Fix"},
     f"assignee={_BOB}+": {"Bug", "Fix"},

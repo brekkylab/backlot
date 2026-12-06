@@ -5087,8 +5087,9 @@ def all_user_emails(conn) -> list[str]:
 
 def github_named_emails(conn, visible_ids: set[str] | None = None) -> list[str]:
     """Every address the GitHub rows a caller can see name as a user: their authors, assignees,
-    requested reviewers, reviewers, closers and mergers, and their comments' authors. Not all are
-    principals: an assignee is not registered as one."""
+    requested reviewers, reviewers (``reviewer@x`` for a review with none, as
+    :func:`backlot.routers.github.pull_reviews` serves it), closers and mergers, and their
+    comments' authors. Not all are principals: an assignee is not registered as one."""
     clause, params = _acl_clause("github", visible_ids=visible_ids)
     rows = conn.execute(
         "WITH seen AS (SELECT repo, number, author_email, closed_by, merged_by, assignees, "
@@ -5097,7 +5098,7 @@ def github_named_emails(conn, visible_ids: set[str] | None = None) -> list[str]:
         "UNION SELECT closed_by FROM seen UNION SELECT merged_by FROM seen "
         "UNION SELECT value FROM seen, json_each(COALESCE(assignees, '[]')) "
         "UNION SELECT value FROM seen, json_each(COALESCE(requested_reviewers, '[]')) "
-        "UNION SELECT json_extract(value, '$.author_email') "
+        "UNION SELECT COALESCE(json_extract(value, '$.author_email'), 'reviewer@x') "
         "FROM seen, json_each(COALESCE(reviews, '[]')) "
         "UNION SELECT c.author_email FROM github_comments c JOIN seen USING (repo, number)",
         params,

@@ -1465,9 +1465,7 @@ def test_s3_large_bucket_pagination_round_trips(big_bucket_client, big_bucket_se
 
 def test_s3_large_bucket_delimiter_returns_common_prefixes(big_bucket_client, big_bucket_settings):
     pytest.importorskip("botocore")
-    # Under a single month (250 objects, well within one SQL page) every "day" folder rolls up
-    # into one CommonPrefixes entry, computed over that bounded page — see the comment on
-    # backlot.routers.s3._list_objects for why this only holds a page's worth of raw rows at once.
+    # Under a single month (250 objects) every "day" folder rolls up into one CommonPrefixes entry.
     r = _s3_get(
         big_bucket_client,
         "/s3/big-bucket?list-type=2&prefix=logs/2026/01/&delimiter=/&max-keys=1000",
@@ -1553,43 +1551,107 @@ def test_s3_an_objects_subresource_answers_only_a_caller_who_can_read_the_object
     assert hidden.status_code == 404 and f"<Code>{code}</Code>" in hidden.text
 
 
-def test_s3_delimiter_common_prefix_not_duplicated_across_pages(
-    big_bucket_client, big_bucket_settings
+_MONTHS = [f"logs/2026/{m:02d}/" for m in range(1, 13)]
+_DAYS = [f"logs/2026/01/{d:02d}/" for d in range(1, 26)]
+# A delimited listing walked to its end: the bucket, the caller (``None`` the admin), the query and
+# each page it should come back as, ``(KeyCount, entries as served)``.
+_DELIMITED_WALKS = [
+    (
+        "straddle-bucket",
+        None,
+        "list-type=2&prefix=grp/&delimiter=/&max-keys=100",
+        [("2", ["grp/big/", "grp/small/"])],
+    ),
+    (
+        "straddle-bucket",
+        None,
+        "list-type=2&prefix=grp/&delimiter=/&max-keys=1",
+        [("1", ["grp/big/"]), ("1", ["grp/small/"])],
+    ),
+    (
+        "straddle-bucket",
+        None,
+        "prefix=grp/&delimiter=/&max-keys=1",
+        [(None, ["grp/big/"]), (None, ["grp/small/"])],
+    ),
+    (
+        "straddle-bucket",
+        None,
+        "versions&prefix=grp/&delimiter=/&max-keys=1",
+        [(None, ["grp/big/"]), (None, ["grp/small/"])],
+    ),
+    (
+        "big-bucket",
+        None,
+        "list-type=2&prefix=logs/2026/&delimiter=/&max-keys=5",
+        [("5", _MONTHS[:5]), ("5", _MONTHS[5:10]), ("2", _MONTHS[10:])],
+    ),
+    (
+        "big-bucket",
+        None,
+        "prefix=logs/2026/&delimiter=/&max-keys=5",
+        [(None, _MONTHS[:5]), (None, _MONTHS[5:10]), (None, _MONTHS[10:])],
+    ),
+    (
+        "big-bucket",
+        "eng-bulk@acme.com",
+        "list-type=2&prefix=logs/2026/01/&delimiter=/&max-keys=10",
+        [("10", _DAYS[:10]), ("10", _DAYS[10:20]), ("5", _DAYS[20:])],
+    ),
+    # `a b.txt` and `a+b.txt` roll up under `a`, between keys that stand alone.
+    (
+        "encoded-bucket",
+        None,
+        "list-type=2&delimiter=a&max-keys=3",
+        [("3", ["100%.csv", "run books/x.txt", "a"]), ("2", ["zz.txt", "한글/x.txt"])],
+    ),
+    (
+        "encoded-bucket",
+        None,
+        "delimiter=a&max-keys=3",
+        [(None, ["100%.csv", "run books/x.txt", "a"]), (None, ["zz.txt", "한글/x.txt"])],
+    ),
+]
+
+
+def _walk(client, bucket, query, token) -> list[tuple[str | None, list[str]]]:
+    """Every page of a listing, following the cursor each one names, as ``(KeyCount, entries as
+    served)``."""
+    cursors = (
+        ("NextContinuationToken", "continuation-token"),
+        ("NextMarker", "marker"),
+        ("NextKeyMarker", "key-marker"),
+    )
+    pages, cursor = [], ""
+    while cursor is not None and len(pages) < 40:
+        r = _s3_get(client, f"/s3/{bucket}?{query}{cursor}", token)
+        assert r.status_code == 200, r.text
+        root = ET.fromstring(r.text)
+        entries = [
+            c.findtext(f"{{{S3NS}}}Key") or c.findtext(f"{{{S3NS}}}Prefix")
+            for c in root
+            if c.tag.endswith(("Contents", "Version", "CommonPrefixes"))
+        ]
+        pages.append((root.findtext(f"{{{S3NS}}}KeyCount"), entries))
+        sent = [(name, root.findtext(f"{{{S3NS}}}{element}")) for element, name in cursors]
+        cursor = next((f"&{name}={quote(value, safe='')}" for name, value in sent if value), None)
+    return pages
+
+
+def test_s3_a_delimited_walk_fills_every_page_but_the_last_and_lists_each_entry_once(
+    big_bucket_client, big_bucket_settings, big_bucket_tokens
 ):
-    """Fix 3 (correctness): "straddle-bucket" has one 150-object folder ("grp/big/") — bigger
-    than a max-keys=100 page — plus a small trailing folder ("grp/small/"). Before the fix, the
-    "grp/big/" CommonPrefixes group straddled the page cutoff and was emitted on BOTH the page
-    where it started and the page where it resumed. Traverse every page and assert each
-    CommonPrefixes/Content appears exactly once, with no gaps."""
+    """A group takes one slot of a page however many keys it holds, as ``backlot.routers.s3._page``
+    records real's listings doing, so only a walk's last page is short of ``max-keys``, and no
+    entry comes twice or is left out. "straddle-bucket" holds a 150-key folder and a 5-key one, and
+    "big-bucket" 250 keys under each month, 10 under each day, 5 of them the scoped caller's."""
     pytest.importorskip("botocore")
     admin = big_bucket_settings.admin_token
-    from urllib.parse import quote
-
-    seen_prefixes: list[str] = []
-    seen_keys: list[str] = []
-    url = "/s3/straddle-bucket?list-type=2&prefix=grp/&delimiter=/&max-keys=100"
-    pages = 0
-    while True:
-        pages += 1
-        assert pages <= 10, "too many pages — pagination isn't converging"
-        r = _s3_get(big_bucket_client, url, admin)
-        assert r.status_code == 200
-        root = ET.fromstring(r.text)
-        seen_prefixes += [
-            cp.findtext(f"{{{S3NS}}}Prefix") for cp in root.findall(f"{{{S3NS}}}CommonPrefixes")
-        ]
-        seen_keys += _s3_keys(root)
-        token = root.findtext(f"{{{S3NS}}}NextContinuationToken")
-        if root.findtext(f"{{{S3NS}}}IsTruncated") != "true":
-            assert token is None
-            break
-        assert token
-        url = f"/s3/straddle-bucket?list-type=2&prefix=grp/&delimiter=/&max-keys=100&continuation-token={quote(token)}"
-
-    # every CommonPrefixes appears EXACTLY once across all pages (no dup)...
-    assert seen_prefixes == ["grp/big/", "grp/small/"]
-    # ...and no plain Contents at all — both "folders" fully roll up under the delimiter (no gap)
-    assert seen_keys == []
+    walked = [
+        _walk(big_bucket_client, bucket, query, big_bucket_tokens[caller] if caller else admin)
+        for bucket, caller, query, _ in _DELIMITED_WALKS
+    ]
+    assert walked == [pages for *_, pages in _DELIMITED_WALKS]
 
 
 def test_s3_max_keys_zero_returns_empty_page_safely(big_bucket_client, big_bucket_settings):

@@ -792,22 +792,22 @@ def content_not_found(
     `att999999999` on both are `NotFoundException: null` beside `authorized` false and `valid`
     true. The other four routes read the number alone and answer as for the bare id.
 
-    ``status`` is the `status` `content/{id}` refused a readable page under, which the sentence
-    then names: `No content found with id : 65851 and status [trashed]`, measured on Confluence
-    Cloud on 2026-11-28. That reading recorded the `message`; the `data` beside it is taken to be
-    the one an id naming nothing gets.
+    ``status`` is the set of statuses `content/{id}` refused a readable page under, as
+    ``routers.atlassian._content_statuses`` names it. The sentence then names it, and the `data` is
+    the service layer's: `No content found with id : 327804 and status [bogus, trashed]` beside
+    `authorized` true, measured on Confluence Cloud on 2026-12-05.
     """
     sentence_of, readable = _CONTENT_NOT_FOUND[route]
     if attachment:
         sentence = "null"
         data = {"authorized": False, "valid": True, "errors": [], "successful": False}
-    elif readable:
-        sentence = sentence_of(content_id)
-        data = {"authorized": True, "valid": True, "errors": [], "successful": True}
-    else:
+    elif readable or status is not None:
         sentence = sentence_of(content_id)
         if status is not None:
             sentence = f"{sentence} and status [{status}]"
+        data = {"authorized": True, "valid": True, "errors": [], "successful": True}
+    else:
+        sentence = sentence_of(content_id)
         data = {
             "authorized": False,
             "valid": False,
@@ -823,6 +823,28 @@ def content_not_found(
                 f"com.atlassian.confluence.api.service.exceptions.api.NotFoundException: {sentence}"
             ),
         },
+    )
+
+
+def historical_content_without_a_version() -> AtlassianError:
+    """`content/{id}`'s refusal of a `status` holding `historical` with no `version` to fetch.
+    Where it comes among the route's refusals is ``routers.atlassian.confluence_content_get``'s."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        "Cannot fetch historical content without specifying a version",
+    )
+
+
+def status_beside_a_version(status: str) -> AtlassianError:
+    """`content/{id}`'s refusal of a `status` member it does not fetch by `version`, named as
+    ``routers.atlassian._content_statuses`` reads it. Which members, and the measurement, are
+    ``routers.atlassian.confluence_content_get``'s."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        "Only historical content can be fetched by version "
+        f"('status={status}' cannot be used with 'version' parameter)",
     )
 
 

@@ -5632,9 +5632,9 @@ def test_confluence_reads_the_content_id_after_the_credential(client, path):
 
 
 def test_confluence_content_get_reads_status_and_version_as_real_does(tmp_path):
-    """`content/{id}` answers each `status` and `version` with real's status and body: on a page at
-    version 1, the values measured on one, and on a page at version 3, the versions around its
-    own."""
+    """`content/{id}` answers each `status` and `version` with real's status and body: the values
+    measured on pages at version 1, on an id naming no page and on one `ContentId` cannot read,
+    and on a page at version 3, which no reading had, the versions around its own."""
     page = {
         "source_type": "confluence",
         "doc_id": "p",
@@ -5645,10 +5645,10 @@ def test_confluence_content_get_reads_status_and_version_as_real_does(tmp_path):
     }
     third = {**page, "doc_id": "t", "title": "probe at 3", "version_number": 3}
     settings = tiny_corpus(tmp_path, [page, third])
-    pid, tid = served_id("confluence", "p"), served_id("confluence", "t")
+    pid, tid, none = served_id("confluence", "p"), served_id("confluence", "t"), 999999999
 
-    def missing(cid, ending=""):
-        sentence = f"No content found with id : {cid}{ending}"
+    def missing(cid):
+        sentence = f"No content found with id : {cid}"
         return 404, {
             "statusCode": 404,
             "data": {
@@ -5660,35 +5660,145 @@ def test_confluence_content_get_reads_status_and_version_as_real_does(tmp_path):
             "message": f"com.atlassian.confluence.api.service.exceptions.api.NotFoundException: {sentence}",
         }
 
-    def unconverted(value):
+    def refused(statuses):
+        sentence = f"No content found with id : {pid} and status [{statuses}]"
+        return _service(404, "api.NotFoundException", sentence)
+
+    def by_version(status):
+        message = (
+            "Only historical content can be fetched by version "
+            f"('status={status}' cannot be used with 'version' parameter)"
+        )
+        return _service(400, "api.BadRequestException", message)
+
+    historical = _service(
+        400,
+        "api.BadRequestException",
+        "Cannot fetch historical content without specifying a version",
+    )
+
+    def unconverted(value, given="java.lang.String"):
         return _bare(
             400,
             "org.springframework.web.method.annotation.MethodArgumentTypeMismatchException: "
-            "Failed to convert value of type 'java.lang.String' to required type "
+            f"Failed to convert value of type '{given}' to required type "
             "'java.lang.Integer'; nested exception is java.lang.NumberFormatException: "
             f'For input string: "{value}"',
         )
 
+    unparsed = _bare(400, f"{_CONTENT_ID_400_HEAD}[abc]; nested exception is {_CANNOT_PARSE}")
+
+    # fmt: off
     rows = [
         (pid, "", 200),
+        # `status` alone
+        (pid, "status=", 200),
         (pid, "status=current", 200),
         (pid, "status=any", 200),
-        (pid, "status=draft", 200),
-        (pid, "status=", 200),
-        (pid, "status=trashed", missing(pid, " and status [trashed]")),
-        (pid, "status=bogus", missing(pid, " and status [bogus]")),
+        (pid, "status=%20current", 200),
+        (pid, "status=%09current", 200),
+        (pid, "status=current,trashed", 200),
+        (pid, "status=trashed,current", 200),
+        (pid, "status=current&status=trashed", 200),
+        (pid, "status=trashed&status=current", 200),
+        (pid, "status=any,bogus", 200),
+        (pid, "status=draft,any", 200),
+        (pid, "status=draft", missing(pid)),
+        (pid, "status=draft,draft", missing(pid)),
+        (pid, "status=trashed", refused("trashed")),
+        (pid, "status=bogus", refused("bogus")),
+        (pid, "status=CURRENT", refused("CURRENT")),
+        (pid, "status=archived", refused("archived")),
+        (pid, "status=deleted", refused("deleted")),
+        (pid, "status=HISTORICAL", refused("HISTORICAL")),
+        (pid, "status=%C2%A0current", refused("\u00a0current")),
+        (pid, "status=%20bogus", refused("bogus")),
+        (pid, "status=%20bogus,%20trashed%20", refused("bogus, trashed")),
+        (pid, "status=bogus&status=trashed", refused("bogus, trashed")),
+        (pid, "status=trashed,draft", refused("draft, trashed")),
+        (pid, "status=draft,bogus", refused("bogus, draft")),
+        (pid, "status=trashed,xyz", refused("xyz, trashed")),
+        (pid, "status=CURRENT,bogus", refused("bogus, CURRENT")),
+        (pid, "status=zz,aa", refused("zz, aa")),
+        (pid, "status=aa,zz", refused("aa, zz")),
+        (pid, "status=bogus,bogus", refused("bogus")),
+        (pid, "status=bogus,current&status=trashed", refused("bogus,current, trashed")),
+        (pid, "status=%20current&status=bogus", refused("bogus,  current")),
+        (pid, "status=%20trashed&status=%20bogus", refused(" trashed,  bogus")),
+        (pid, "status=historical", historical),
+        (pid, "status=%20historical", historical),
+        (pid, "status=historical,current", historical),
+        (pid, "status=bogus,historical", historical),
+        (pid, "status=historical&status=current", historical),
+        # real answered these with a 500, a `NullPointerException` on the empty member
+        (pid, "status=,", 200),
+        (pid, "status=current,", 200),
+        (pid, "status=%20", 200),
+        (pid, "status=current&status=", 200),
+        (pid, "status=bogus,", refused("bogus")),
+        # `version` alone
         (pid, "version=", 200),
+        (pid, "version=%20", 200),
         (pid, "version=0", 200),
         (pid, "version=1", 200),
         (pid, "version=-1", 200),
+        (pid, "version=%2B1", 200),
+        (pid, "version=0x1", 200),
+        (pid, "version=%D9%A1", 200),
+        (pid, "version=1&version=2", 200),
+        (pid, "version=1&version=abc", 200),
         (pid, "version=2", missing(pid)),
         (pid, "version=3", missing(pid)),
         (pid, "version=999", missing(pid)),
+        (pid, "version=2147483647", missing(pid)),
+        (pid, "version=2&version=1", missing(pid)),
         (pid, "version=abc", unconverted("abc")),
+        (pid, "version=1.0", unconverted("1.0")),
+        (pid, "version=2147483648", unconverted("2147483648")),
+        (pid, "version=%C2%A0", unconverted("\u00a0")),
+        (pid, "version=abc&version=1", unconverted("abc,1", "java.lang.String[]")),
+        # both
+        (pid, "status=current&version=1", 200),
+        (pid, "status=trashed&version=1", 200),
+        (pid, "status=archived,trashed&version=1", 200),
+        (pid, "status=historical&version=1", 200),
+        (pid, "status=any&version=0", 200),
+        (pid, "status=current&version=2", missing(pid)),
+        (pid, "status=current,trashed&version=2", missing(pid)),
+        (pid, "status=historical&version=2", missing(pid)),
+        (pid, "status=draft&version=0", missing(pid)),
+        (pid, "status=trashed&version=0", refused("trashed")),
+        (pid, "status=bogus&version=", refused("bogus")),
+        (pid, "status=historical&version=0", historical),
+        (pid, "status=historical&version=", historical),
+        (pid, "status=historical&version=abc", unconverted("abc")),
+        (pid, "status=bogus&version=1", by_version("bogus")),
+        (pid, "status=bogus&version=999", by_version("bogus")),
+        (pid, "status=draft&version=1", by_version("draft")),
+        (pid, "status=any&version=1", by_version("draft")),
+        (pid, "status=CURRENT&version=1", by_version("CURRENT")),
+        (pid, "status=deleted&version=1", by_version("deleted")),
+        (pid, "status=current,bogus&version=1", by_version("bogus")),
+        (pid, "status=zz,aa&version=1", by_version("zz")),
+        (pid, "status=xyz,nope&version=1", by_version("nope")),
+        (pid, "status=any,xyz&version=1", by_version("draft")),
+        (pid, "status=any,bogus&version=1", by_version("bogus")),
+        (pid, "status=draft,current&version=1", by_version("draft")),
+        # an id naming no page
+        (none, "status=bogus", missing(none)),
+        (none, "status=historical&version=1", missing(none)),
+        (none, "status=historical", historical),
+        (none, "status=bogus&version=1", by_version("bogus")),
+        (none, "version=abc", unconverted("abc")),
+        # an id `ContentId` cannot read
+        ("abc", "version=abc", unparsed),
+        ("abc", "status=bogus", unparsed),
+        # a page at version 3
         (tid, "version=2", 200),
         (tid, "version=3", 200),
         (tid, "version=4", missing(tid)),
     ]
+    # fmt: on
     with client_for(settings, reload=True) as c:
         headers = {"Authorization": f"Bearer {settings.admin_token}"}
         answers = []

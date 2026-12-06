@@ -4815,6 +4815,12 @@ async def get_tree(
     (measured on psf/requests). This route used to answer the root for any of them, which made a
     name no branch listing held resolve to a tree.
 
+    A tree sha, the root's or a subtree's, resolves in full or by a prefix of 5 or more characters,
+    as a commit sha does, and `sha` and `url` name what `ref` resolved to: that tree, or the commit a
+    commit-ish resolves to. Measured on psf/requests on 2026-12-06, where 4 of 11 five-character
+    prefixes of tree and commit shas answered 404 though no other object of its branches, tags and
+    pull heads starts with them.
+
     A subtree sha resolves PER CALLER, because the entries it is matched against are already
     `visible_ids`-scoped: a token that can see nothing inside a folder does not find that folder's
     sha, and gets a 404 where a wider token gets the folder. No content crosses the ACL.
@@ -4846,16 +4852,23 @@ async def get_tree(
     ab = _api_base(request)
     rows = store.list_repo_files(conn, repo, ids)
     entries = _tree_from_paths(owner, repo, rows, ab)
-    subtree = _subtree_path(repo, ref, entries)
-    if subtree is None and ref != _repo_tree_sha(repo):
-        resolved, is_bare_tag = _resolve_commit_ish(conn, owner, repo, ref, ids)
+    # The trees `ref` may name, each with its directory, None for the root. `_dir_sha` is a pure
+    # function of (repo, path), so these are exactly the shas a listing hands out.
+    trees = {_repo_tree_sha(repo): None}
+    trees.update({_dir_sha(repo, e["path"]): e["path"] for e in entries if e["type"] == "tree"})
+    named = [t for t in trees if _HEX_SHA_PREFIX.fullmatch(ref) and t.startswith(ref.lower())]
+    if len(named) == 1:
+        sha = named[0]
+    else:
+        sha, is_bare_tag = _resolve_commit_ish(conn, owner, repo, ref, ids)
         if is_bare_tag:
             raise HTTPException(
                 status_code=422,
                 detail="Invalid object requested. SHA must identify a commit or a tree.",
             )
-        if resolved is None:
+        if sha is None:
             raise HTTPException(status_code=404, detail="Not Found")
+    subtree = trees.get(sha)
     if subtree is not None:
         prefix = subtree + "/"
         entries = [
@@ -4864,26 +4877,12 @@ async def get_tree(
     if recursive is None or _written_bare(request, "recursive"):
         entries = [e for e in entries if "/" not in e["path"]]
     entries, truncated = _cap_tree(entries)
-    tree_sha = _repo_tree_sha(repo) if subtree is None else _dir_sha(repo, subtree)
     return {
-        "sha": tree_sha,
-        "url": f"{ab}/repos/{owner}/{repo}/git/trees/{tree_sha}",
+        "sha": sha,
+        "url": f"{ab}/repos/{owner}/{repo}/git/trees/{sha}",
         "tree": entries,
         "truncated": truncated,
     }
-
-
-def _subtree_path(repo: str, ref: str, entries: list[dict]) -> str | None:
-    """The directory `ref` names, if `ref` is one of this repo's subtree shas — else None.
-
-    Reversed off the directory entries already built rather than stored: `_dir_sha` is a pure
-    function of (repo, path), so the shas handed out in a listing are exactly the ones recomputed
-    here. A repo with no directories can only ever answer None, which is the root.
-    """
-    for entry in entries:
-        if entry["type"] == "tree" and _dir_sha(repo, entry["path"]) == ref:
-            return entry["path"]
-    return None
 
 
 def _cap_tree(entries: list[dict]) -> tuple[list[dict], bool]:

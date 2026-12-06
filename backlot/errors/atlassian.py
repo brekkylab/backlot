@@ -944,8 +944,8 @@ def search_next_out_of_range() -> AtlassianError:
 
 
 def posting_day_not_a_number(part: str) -> AtlassianError:
-    """`content`'s 400 for a `postingDay` holding a part that is no integer: the bare exception
-    string. The measurement, and which part is named, are
+    """`content`'s 400 for a `postingDay` holding a part that does not read as a Java `int`: the
+    bare exception string. The measurement, and which part is named, are
     ``backlot.routers.atlassian._refuse_a_malformed_posting_day``'s."""
     return AtlassianError(
         400,
@@ -956,17 +956,18 @@ def posting_day_not_a_number(part: str) -> AtlassianError:
     )
 
 
-def posting_day_month_out_of_range(month: int) -> AtlassianError:
-    """`content`'s 400 for a `postingDay` month outside 1 to 12, measured as
-    :func:`posting_day_not_a_number` records."""
+def posting_day_out_of_range(
+    field: str, value: int, low: int, high: int, explain: str = ""
+) -> AtlassianError:
+    """`content`'s 400 for a `postingDay` whose ``field`` (`year`, `monthOfYear` or `dayOfMonth`)
+    is outside ``low`` to ``high``, with ``explain`` after the range where real adds one. The
+    measurement is ``backlot.routers.atlassian._refuse_a_malformed_posting_day``'s."""
+    message = f"Value {value} for {field} must be in the range [{low},{high}]"
     return AtlassianError(
         400,
         {
             "statusCode": 400,
-            "message": (
-                f"org.joda.time.IllegalFieldValueException: Value {month} for monthOfYear must be "
-                "in the range [1,12]"
-            ),
+            "message": f"org.joda.time.IllegalFieldValueException: {message}{explain}",
         },
     )
 

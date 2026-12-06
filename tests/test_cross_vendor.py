@@ -131,6 +131,7 @@ _ADVERTISED_PARAMS = [
     ("/notion/v1/users", {"start_cursor", "page_size"}),
     ("/atlassian/rest/api/3/search/jql", {"jql", "maxResults", "nextPageToken"}),
     ("/atlassian/wiki/rest/api/search", {"cql"}),
+    ("/atlassian/wiki/rest/api/content", {"spaceKey", "type", "title", "postingDay"}),
 ]
 
 

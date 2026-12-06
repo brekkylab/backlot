@@ -268,11 +268,6 @@ def slack_client_msg_id(seed: str) -> str:
     return _uuid_from("slack-cmid:" + seed)
 
 
-def slack_search_iid(seed: str) -> str:
-    """A deterministic v4 UUID for a ``search.messages`` hit's ``iid``."""
-    return _uuid_from("slack-search-iid:" + seed)
-
-
 def slack_user_id(email: str) -> str:
     h = _digest("user:" + email)
     return "U" + h[:10].upper()

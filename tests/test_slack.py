@@ -1257,9 +1257,15 @@ def test_slack_search_sort_dir_outside_the_enum_is_invalid_arguments(client, adm
 
 
 def _unstamped(answer: dict) -> dict:
-    """``answer`` without `cache_ts`, the epoch second `users.list` answers at, so two requests
-    for the same page compare equal when a second turns between them."""
-    return {k: v for k, v in answer.items() if k != "cache_ts"}
+    """``answer`` without `cache_ts`, the epoch second `users.list` answers at, and without each
+    search match's `iid`, minted for each answer, so two requests for the same page compare
+    equal."""
+    out = {k: v for k, v in answer.items() if k != "cache_ts"}
+    messages = out.get("messages")
+    if isinstance(messages, dict) and "matches" in messages:
+        matches = [{k: v for k, v in m.items() if k != "iid"} for m in messages["matches"]]
+        out["messages"] = {**messages, "matches": matches}
+    return out
 
 
 _UNSET = "<the argument left out>"
@@ -1955,10 +1961,6 @@ def test_slack_replies_answer_a_reply_ts_with_that_reply(client, admin_h):
 
 
 def test_slack_search_matches_carry_blocks_db_message_iid_and_no_reactions(tmp_path):
-    """`search.messages` and `search.all` matches include `blocks`, `db_message` and a UUID `iid`,
-    and set `no_reactions: True` only when the message has no reactions (see
-    `backlot.routers.slack._search_match`).
-    """
     records = [
         {
             "source_type": "slack",
@@ -1982,30 +1984,36 @@ def test_slack_search_matches_carry_blocks_db_message_iid_and_no_reactions(tmp_p
     ]
     with corpus_client(tmp_path, records) as (client, settings):
         h = {"Authorization": f"Bearer {settings.admin_token}"}
-        got = {}
+        history = client.get(
+            "/slack/api/conversations.history",
+            headers=h,
+            params={"channel": synth.slack_channel_id("inc")},
+        ).json()["messages"]
+        blocks = {m["text"]: m["blocks"] for m in history}
+        got, iids = {}, []
         for method in ("search.messages", "search.all"):
-            matches = client.get(
-                f"/slack/api/{method}", headers=h, params={"query": "searchmatchtoken"}
-            ).json()["messages"]["matches"]
-            by_text = {m["text"]: m for m in matches}
-            got[method] = {
-                label: (
-                    isinstance(hit.get("blocks"), list) and bool(hit["blocks"]),
-                    hit.get("db_message") == {},
-                    uuid.UUID(hit["iid"]).version == 4,
-                    "no_reactions" in hit,
-                    hit.get("no_reactions"),
-                )
-                for label, hit in (
-                    ("plain", by_text["searchmatchtoken plain message"]),
-                    ("reacted", by_text["searchmatchtoken reacted message"]),
-                )
-            }
-        want = {
-            "plain": (True, True, True, True, True),
-            "reacted": (True, True, True, False, None),
+            for run in (1, 2):
+                matches = client.get(
+                    f"/slack/api/{method}", headers=h, params={"query": "searchmatchtoken"}
+                ).json()["messages"]["matches"]
+                for hit in matches:
+                    iids.append(hit["iid"])
+                    got[method, run, hit["text"]] = (
+                        hit["blocks"],
+                        hit["db_message"],
+                        hit.get("no_reactions", "absent"),
+                    )
+        assert got == {
+            (method, run, text): (blocks[text], {}, no_reactions)
+            for method in ("search.messages", "search.all")
+            for run in (1, 2)
+            for text, no_reactions in (
+                ("searchmatchtoken plain message", True),
+                ("searchmatchtoken reacted message", "absent"),
+            )
         }
-        assert got == {"search.messages": want, "search.all": want}
+        assert len(set(iids)) == len(iids) == 8
+        assert {uuid.UUID(iid).version for iid in iids} == {4}
 
 
 # --- Slack: enrichment did not change the responses ---------------------------------------

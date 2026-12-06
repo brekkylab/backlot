@@ -18708,3 +18708,34 @@ def test_confluence_reads_conversion_tasks_that_do_not_exist(client, admin_h):
         )
     assert len(answered) == len(rows)
     assert answered == dict(rows)
+
+
+def test_confluence_posting_day_filters_before_pagination(client, admin_h):
+    """Issue #1753 measured that postingDay selects creation dates, including pages."""
+    path = "/atlassian/wiki/rest/api/content"
+    baseline = client.get(path, headers=admin_h, params={"limit": 1000, "expand": "history"})
+    assert baseline.status_code == 200
+    pages = baseline.json()["results"]
+    assert pages
+    day = pages[0]["history"]["createdDate"][:10]
+    expected = {p["id"] for p in pages if p["history"]["createdDate"][:10] == day}
+    filtered = client.get(
+        path, headers=admin_h, params={"postingDay": day, "expand": "history", "limit": 1000}
+    )
+    assert filtered.status_code == 200
+    assert {p["id"] for p in filtered.json()["results"]} == expected
+    seen = set()
+    for start in range(len(expected) + 1):
+        page = client.get(
+            path,
+            headers=admin_h,
+            params={"postingDay": day, "limit": 1, "start": start, "expand": "history"},
+        )
+        assert page.status_code == 200
+        entries = page.json()["results"]
+        assert len(entries) == (1 if start < len(expected) else 0)
+        seen.update(entry["id"] for entry in entries)
+    assert seen == expected
+    absent = client.get(path, headers=admin_h, params={"postingDay": "2001-01-01"})
+    assert absent.status_code == 200
+    assert absent.json()["results"] == []

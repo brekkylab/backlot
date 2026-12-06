@@ -50,6 +50,12 @@ Ordered as the table above, by `source_type`.
 | `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `status` (any case; every space is `current`, so `archived` lists nothing, an empty `status` narrows nothing, and any other value or a repeated `status` is a 400), `expand=description,permissions` |
 | `space/{key}` | `expand=description,permissions` |
 
+On `content`, `orderby` takes `title` or `history.createdDate`, optionally followed by a space and
+then `asc`, `desc` or nothing. Any other value but an empty one gets real's refusal, and so does a
+value it takes beside a `type` Confluence does not have
+(`backlot.routers.atlassian._refuse_content_orderby`). The listing keeps its order whatever the
+value.
+
 `expand=permissions` carries the space's permission roster on either read, one entry per ACL grant
 — a user grant naming that user, a group or org grant naming none — for `read`/`space`, the only
 operation an ACL states.

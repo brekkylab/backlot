@@ -1346,10 +1346,8 @@ async def jira_search(request: Request):
         label_match,
     )
     if any(match is not None for match in matches):
-        # Several projects, or a clause `_assignee_from_jql`, `_assignee_history_from_jql`,
-        # `_key_from_jql`, `_name_from_jql` or `_date_from_jql` reads, narrows the rows the query
-        # leaves, so it is read over the whole match set and the page cut from what it keeps: a
-        # count taken before it would make `nextPageToken` promise rows the clause then drops.
+        # Several projects, or a clause read into one of `matches`, narrows the full match set
+        # before pagination so the cursor counts only issues the search keeps.
         if term:
             matched = store.search_documents(
                 conn, term, "jira", ids, limit=100_000, container=container, jira_order=order_by
@@ -3011,10 +3009,11 @@ def _jql_clause_starts(jql: str, fields):
     return tokens, starts
 
 
-def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, distinguish_is=False):
+def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, empty_as_none: bool = False):
     """The `=`, `!=`, `in`, `not in`, `is` and `is not` clauses ``jql`` puts on a field named in
     ``fields``, each as the field, its values and whether it is negated, or ``None`` when ``jql``
-    joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted. An `is`
+    joins its clauses with `OR` or negates one with `NOT`. A value is its text, or ``None`` for unquoted
+    `EMPTY` or `null` when ``empty_as_none`` is true. An `is`
     clause is kept only when its value is `EMPTY` or `null` and ``with_is`` is true, and a clause
     whose value is a function call is left out."""
     found = _jql_clause_starts(jql, fields)
@@ -3028,19 +3027,24 @@ def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, distinguish_is
     def raw(i: int) -> str | None:
         return tokens[i][0] if 0 <= i < len(tokens) else None
 
+    def value(i: int) -> str | None:
+        if empty_as_none and word(i) in ("empty", "null"):
+            return None
+        return _jql_text(tokens[i][0])
+
     clauses = []
     for i, text in starts:
         if raw(i + 1) in ("=", "!=") and i + 2 < len(tokens) and tokens[i + 2][2]:
             if raw(i + 3) == "(":  # a function call
                 continue
-            values = [_jql_text(tokens[i + 2][0])]
+            values = [value(i + 2)]
             negate = raw(i + 1) == "!="
         elif not with_is and word(i + 1) == "is":
             continue
         elif word(i + 1) == "is" and word(i + 2) in ("empty", "null"):
-            values, negate = [word(i + 2)], False
+            values, negate = [value(i + 2) if empty_as_none else word(i + 2)], False
         elif (word(i + 1), word(i + 2)) == ("is", "not") and word(i + 3) in ("empty", "null"):
-            values, negate = [word(i + 3)], True
+            values, negate = [value(i + 3) if empty_as_none else word(i + 3)], True
         else:
             negate = word(i + 1) == "not"
             j = i + 2 if negate else i + 1
@@ -3052,37 +3056,37 @@ def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, distinguish_is
                     values = None
                     break
                 if tokens[j][2]:
-                    values.append(_jql_text(tokens[j][0]))
+                    values.append(value(j))
                 j += 1
         if values:
-            # A literal label named "empty" differs from the absence of labels.
-            clauses.append(
-                (text, None if distinguish_is and word(i + 1) == "is" else values, negate)
-            )
+            clauses.append((text, values, negate))
     return clauses
 
 
 def _labels_from_jql(jql: str):
-    """Jira Cloud on 2026-11-28 (#1592) matched whole labels regardless of case.
-    A negative membership clause excluded issues with no labels as well.
+    """Return a row predicate for supported label clauses.
+
+    Jira Cloud matched whole labels case-insensitively on 2026-11-28, and negative membership
+    excluded issues with no labels. On 2026-12-06, in a project with twelve unlabeled issues,
+    `= EMPTY`, `= null`, `= NULL`, `in (EMPTY)`, and `in (nosuch, EMPTY)` kept all twelve.
+    Quoted `"EMPTY"` was a literal label and kept none.
     """
-    clauses = _jql_value_clauses(jql, {"labels"}, distinguish_is=True)
+    clauses = _jql_value_clauses(jql, {"labels"}, empty_as_none=True)
     if not clauses:
         return None
     tests = [
-        (None if values is None else {v.lower() for v in values}, negate)
+        ({value.lower() for value in values if value is not None}, None in values, negate)
         for _, values, negate in clauses
     ]
 
     def matches(row):
         labels = {label.lower() for label in store.jcol(row, "labels")}
-        for values, negate in tests:
-            if values is None:
-                if bool(labels) != negate:
-                    return False
-            elif not labels or labels.isdisjoint(values) != negate:
-                return False
-        return True
+        return all(
+            bool(labels) and labels.isdisjoint(named)
+            if negate
+            else not labels.isdisjoint(named) or (empty and not labels)
+            for named, empty, negate in tests
+        )
 
     return matches
 

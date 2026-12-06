@@ -219,6 +219,14 @@ _P_CONTENT = {
         qp("type"),
         qp("title"),
         qp("postingDay"),
+        qp(
+            "orderby",
+            description=(
+                "A supported field (`title` or `history.createdDate`), optionally followed by "
+                "`asc` or `desc`. Unsupported fields and directions are refused; accepted values "
+                "do not change the corpus listing's order."
+            ),
+        ),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -4191,6 +4199,23 @@ async def confluence_conversion_task(task_id: str, request: Request):
     )
 
 
+def _refuse_content_orderby(value: str | None) -> None:
+    """Confluence Cloud's `GET /wiki/rest/api/content` orderby refusals, measured 2026-11-28:
+    only `title` and `history.createdDate`, with an optional lower-case `asc` or `desc`, and an
+    empty value were served. The literal `id` has its own Java error, and a bad direction names
+    the whole value sent. This validates the argument; accepted values do not sort the listing.
+    """
+    if not value:
+        return
+    if value == "id":
+        raise errors_atlassian.unknown_content_orderby_id()
+    field, separator, direction = value.partition(" ")
+    if field not in ("title", "history.createdDate"):
+        raise errors_atlassian.unsupported_content_orderby(value, "field")
+    if separator and direction not in ("asc", "desc"):
+        raise errors_atlassian.unsupported_content_orderby(value, "direction")
+
+
 @router.get("/wiki/rest/api/content", response_model=ConfluenceResults, openapi_extra=_P_CONTENT)
 async def confluence_content_list(request: Request):
     conn = auth.conn(request)
@@ -4224,11 +4249,12 @@ async def confluence_content_list(request: Request):
     # space alone, and a repeated `title` in either order (`_str_param` joins it with a comma); an
     # empty `title` filters nothing.
     title = _str_param(request, "title") or None
+    # A type Confluence does not have: refused on its own, and beside a space or a title the
+    # filter that matches nothing.
+    if answer is None and container is None and title is None:
+        raise errors_atlassian.unknown_content_type(content_type)
+    _refuse_content_orderby(_str_param(request, "orderby"))
     if answer is None:
-        # A type Confluence does not have: refused on its own, and beside a space or a title the
-        # filter that matches nothing.
-        if container is None and title is None:
-            raise errors_atlassian.unknown_content_type(content_type)
         total, rows = 0, []
     else:
         subtype = content_type if _str_param(request, "type") else None

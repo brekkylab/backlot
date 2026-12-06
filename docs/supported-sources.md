@@ -50,6 +50,10 @@ Ordered as the table above, by `source_type`.
 | `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `status` (any case; every space is `current`, so `archived` lists nothing, an empty `status` narrows nothing, and any other value or a repeated `status` is a 400), `expand=description,permissions` |
 | `space/{key}` | `expand=description,permissions` |
 
+On `content`, `orderby` refuses unsupported fields and directions. `title` and
+`history.createdDate`, optionally followed by lower-case `asc` or `desc`, and an empty value are
+accepted; they leave the corpus listing's order unchanged.
+
 `expand=permissions` carries the space's permission roster on either read, one entry per ACL grant
 — a user grant naming that user, a group or org grant naming none — for `read`/`space`, the only
 operation an ACL states.

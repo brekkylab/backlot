@@ -728,6 +728,26 @@ def space_not_found(space_key: str) -> AtlassianError:
     )
 
 
+def unsupported_content_orderby(value: str, component: str) -> AtlassianError:
+    """The content listing's measured status/message, reusing the established service envelope.
+    The values are recorded by ``routers.atlassian._refuse_content_orderby``."""
+    return _service_refusal(
+        400, "api.BadRequestException", f"Unsupported orderBy {component}: {value}"
+    )
+
+
+def unknown_content_orderby_id() -> AtlassianError:
+    """The measured `orderby=id` status/message, reusing the established bare Java-error
+    envelope (``negative_not_allowed``), rather than a separately measured body shape."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: Unknown order by field: ID",
+        },
+    )
+
+
 def unknown_content_type(type_value: str) -> AtlassianError:
     """`content`'s refusal of a content type Confluence does not have, named as sent, when neither
     a space nor a title is given. The types it has, and the measurement, are

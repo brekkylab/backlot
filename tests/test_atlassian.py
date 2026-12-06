@@ -2443,13 +2443,29 @@ _CONTENT_SPACE_AND_TYPE = [
     ([("postingDay", "nope"), ("postingDay", "2026-01-01")], _not_a_number("nope,2026")),
     ([("postingDay", "2026-01-01"), ("postingDay", "nope")], _not_a_number("01,nope")),
     ([("postingDay", "2026-01-01"), ("postingDay", "2026-01-01")], _not_a_number("01,2026")),
+    # The orderby refusals `_refuse_content_orderby` records, with accepted
+    # controls. Only status/message were provided for these refusals; their other body members
+    # and the sort order of accepted values are outside these rows.
+    *[
+        ([("orderby", value)], (400, f"{_SERVICE}.api.BadRequestException: Unsupported orderBy field: {value}"))
+        for value in ("bogus", "created", "lastmodified", "modified", "version", "name", "type", "status", "space", "creator", "history.lastUpdated", "TITLE", "title,id")
+    ],
+    ([("orderby", "id")], (400, "java.lang.IllegalArgumentException: Unknown order by field: ID")),
+    *[
+        ([("orderby", value)], (400, f"{_SERVICE}.api.BadRequestException: Unsupported orderBy direction: {value}"))
+        for value in ("title DESC", "history.createdDate foo")
+    ],
+    *[
+        ([("orderby", value)], "listed")
+        for value in ("title", "title asc", "title desc", "history.createdDate", "history.createdDate asc", "history.createdDate desc", "")
+    ],
 ]
 # fmt: on
 
 
 def _space_and_type(client, admin_h, query, want):
-    """The rows `_CONTENT_SPACE_AND_TYPE` records, one request each, compared with real's status
-    and body; a listing row checks the page listing's own fields instead."""
+    """The rows `_CONTENT_SPACE_AND_TYPE` records, compared with each row's recorded body or
+    message; a listing row checks the page listing's own fields instead."""
     query = [(k, v.format(title="Engineering Handbook")) for k, v in query]
     r = client.get("/atlassian/wiki/rest/api/content", headers=admin_h, params=query)
     if want == "listed":
@@ -2459,7 +2475,8 @@ def _space_and_type(client, admin_h, query, want):
         assert r.status_code == 200, r.text
         assert (r.json()["results"], r.json()["size"]) == ([], 0)
     else:
-        assert (r.status_code, r.json()) == want
+        body = r.json()
+        assert (r.status_code, body.get("message") if isinstance(want[1], str) else body) == want
 
 
 def test_confluence_content_answers_a_space_key_and_a_type_as_real_does(client, admin_h):
@@ -3775,18 +3792,27 @@ def test_confluence_space_listing_lists_the_spaces_space_key_type_and_status_nam
     assert ("next" in body["_links"]) is has_next
 
 
-def test_confluence_space_listing_declares_the_parameters_it_reads(client):
-    """The served spec names `spaceKey`, `type` and `status` beside the page pair and `expand`, so
-    a generated client can find the narrowings."""
-    op = client.app.openapi()["paths"]["/atlassian/wiki/rest/api/space"]["get"]
-    assert {p["name"] for p in op["parameters"]} == {
-        "expand",
-        "spaceKey",
-        "type",
-        "status",
-        "limit",
-        "start",
-    }
+def test_confluence_listings_declare_the_parameters_they_read(client):
+    """The declared selectors and paging arguments reach the generated MCP tools too."""
+    from backlot.openapi import build_mcp_spec
+
+    full = client.app.openapi()
+    rows = [
+        (
+            "/atlassian/wiki/rest/api/space",
+            {"expand", "spaceKey", "type", "status", "limit", "start"},
+        ),
+        (
+            "/atlassian/wiki/rest/api/content",
+            {"expand", "spaceKey", "type", "title", "postingDay", "limit", "start", "orderby"},
+        ),
+    ]
+    declared, expected = {}, {}
+    for scope, spec in (("OpenAPI", full), ("MCP", build_mcp_spec(full, "atlassian"))):
+        for path, want in rows:
+            declared[scope, path] = {p["name"] for p in spec["paths"][path]["get"]["parameters"]}
+            expected[scope, path] = want
+    assert declared == expected
 
 
 def test_confluence_single_space_get(client, admin_h):

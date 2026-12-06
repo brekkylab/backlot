@@ -702,6 +702,18 @@ def unrecognized_space_status(status: str) -> AtlassianError:
     )
 
 
+def blank_label_name() -> AtlassianError:
+    """The space listing's 400 for a `label` naming a blank label: the bare exception string.
+    Which values are blank, and the measurement, are ``routers.atlassian.confluence_spaces``'s."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: Label name cannot be blank",
+        },
+    )
+
+
 def no_space_with_key(space_key: str) -> AtlassianError:
     """`content`'s refusal of a space key naming no space, as sent: the key is not trimmed (`' '` is
     named as a space), and a repeated one is its comma-join, which no key holds. Where it comes

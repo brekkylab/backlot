@@ -3495,8 +3495,8 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
             site="http://testserver",
         ),
         broken(f"{missing}/label?limit=0&x=%zz", 49),
-        # behind the conversion, the bound on `start`, the label prefix, `space`'s `status` and the
-        # anonymous 403
+        # behind the conversion, the bound on `start`, the label prefix, `space`'s `status` and
+        # blank `label`, and the anonymous 403
         ("/wiki/rest/api/space?limit=abc&x=%zz", "admin", *abc),
         ("/wiki/rest/api/space?limit=abc&status=bogus&x=%zz", "admin", *abc),
         (f"{missing}/child/attachment?limit=abc&x=%zz", "admin", *abc),
@@ -3506,15 +3506,9 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
             "admin",
             *_service(400, "api.BadRequestException", "Could not convert label prefixes :[bogus]"),
         ),
-        (
-            "/wiki/rest/api/space?status=bogus&x=%zz",
-            "admin",
-            *_service(
-                400,
-                "api.BadRequestException",
-                "Could not fetch spaces with unrecognized status bogus",
-            ),
-        ),
+        ("/wiki/rest/api/space?status=bogus&x=%zz", "admin", *_unrecognized_status("bogus")),
+        ("/wiki/rest/api/space?label=,&x=%zz", "admin", *_BLANK_LABEL),
+        ("/wiki/rest/api/space?x=%zz&label=,", "admin", *_BLANK_LABEL),
         (
             "/wiki/rest/api/space?x=%zz",
             None,
@@ -3698,10 +3692,18 @@ _SPACE_KEYS = {
     "po_lower": synth.confluence_space_key("people-ops").lower(),
 }
 
-# What `space?spaceKey=`, `space?type=` and `space?status=` list, as `_space_keys` and
-# `confluence_spaces` record real reading them: the query, whose token asks, the spaces listed, or
-# the 400 and the status its refusal names, and whether the page answers a `next`. ava reaches
-# `handbook` alone, and both spaces are served as `global` and `current`.
+
+def _unrecognized_status(value):
+    message = f"Could not fetch spaces with unrecognized status {value}"
+    return _service(400, "api.BadRequestException", message)
+
+
+_BLANK_LABEL = _bare(400, "java.lang.IllegalArgumentException: Label name cannot be blank")
+
+# What `space?spaceKey=`, `space?type=`, `space?status=` and `space?label=` list over the bundled
+# corpus: query, caller, expected names or refusal, and whether the result has a `next`. Backlot
+# serves no labelled spaces; ava reaches `handbook` alone, and both spaces are `global` and
+# `current`.
 # fmt: off
 _SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "admin", ["people-ops"], False),
@@ -3726,6 +3728,34 @@ _SPACE_FILTER_ROWS = [
     ([("type", "global")], "admin", ["handbook", "people-ops"], False),
     ([("type", "GLOBAL")], "admin", ["handbook", "people-ops"], False),
     ([("type", "")], "admin", ["handbook", "people-ops"], False),
+    ([("label", "nope")], "admin", [], False),
+    ([("label", "teams,nope")], "admin", [], False),
+    ([("label", "")], "admin", ["handbook", "people-ops"], False),
+    ([("label", "\u00a0")], "admin", [], False),
+    ([("label", "\u2003")], "admin", [], False),
+    ([("label", ":teams")], "admin", [], False),
+    ([("label", "a:b:teams")], "admin", [], False),
+    ([("label", "global: teams")], "admin", [], False),
+    ([("label", ",")], "admin", _BLANK_LABEL, False),
+    ([("label", ",,")], "admin", _BLANK_LABEL, False),
+    ([("label", ",teams")], "admin", _BLANK_LABEL, False),
+    ([("label", "teams,")], "admin", _BLANK_LABEL, False),
+    ([("label", " ")], "admin", _BLANK_LABEL, False),
+    ([("label", "\t")], "admin", _BLANK_LABEL, False),
+    ([("label", ":")], "admin", _BLANK_LABEL, False),
+    ([("label", "global:")], "admin", _BLANK_LABEL, False),
+    ([("label", "team:")], "admin", _BLANK_LABEL, False),
+    ([("label", "teams:")], "admin", _BLANK_LABEL, False),
+    ([("label", ""), ("label", "")], "admin", _BLANK_LABEL, False),
+    ([("label", ""), ("label", "teams")], "admin", _BLANK_LABEL, False),
+    ([("label", "nope"), ("label", "")], "admin", _BLANK_LABEL, False),
+    ([("label", ","), ("status", "bogus")], "admin", _unrecognized_status("bogus"), False),
+    ([("label", "nope"), ("status", "bogus")], "admin", _unrecognized_status("bogus"), False),
+    ([("label", ","), ("limit", "-1")], "admin", _BLANK_LABEL, False),
+    ([("label", ","), ("start", "-1")], "admin", _BLANK_LABEL, False),
+    ([("label", ","), ("spaceKey", "NOPE")], "admin", _BLANK_LABEL, False),
+    ([("label", ","), ("type", "bogus")], "admin", _BLANK_LABEL, False),
+    ([("label", "nope"), ("limit", "-1")], "admin", _NEGATIVE_LIMIT, False),
     ([("type", " global")], "admin", [], False),
     ([("type", "personal")], "admin", [], False),
     ([("type", "bogus")], "admin", [], False),
@@ -3736,15 +3766,15 @@ _SPACE_FILTER_ROWS = [
     ([("status", "")], "admin", ["handbook", "people-ops"], False),
     ([("status", "archived")], "admin", [], False),
     ([("status", "ARCHIVED")], "admin", [], False),
-    ([("status", "bogus")], "admin", (400, "bogus"), False),
-    ([("status", "BOGUS")], "admin", (400, "BOGUS"), False),
-    ([("status", " current")], "admin", (400, " current"), False),
-    ([("status", "arch\u0131ved")], "admin", (400, "arch\u0131ved"), False),
-    ([("status", "current,archived")], "admin", (400, "current,archived"), False),
-    ([("status", "current"), ("status", "current")], "admin", (400, "current,current"), False),
-    ([("status", ""), ("status", "archived")], "admin", (400, ",archived"), False),
-    ([("status", ""), ("status", "")], "admin", (400, ","), False),
-    ([("status", "bogus"), ("start", "-1")], "admin", (400, "bogus"), False),
+    ([("status", "bogus")], "admin", _unrecognized_status("bogus"), False),
+    ([("status", "BOGUS")], "admin", _unrecognized_status("BOGUS"), False),
+    ([("status", " current")], "admin", _unrecognized_status(" current"), False),
+    ([("status", "arch\u0131ved")], "admin", _unrecognized_status("arch\u0131ved"), False),
+    ([("status", "current,archived")], "admin", _unrecognized_status("current,archived"), False),
+    ([("status", "current"), ("status", "current")], "admin", _unrecognized_status("current,current"), False),
+    ([("status", ""), ("status", "archived")], "admin", _unrecognized_status(",archived"), False),
+    ([("status", ""), ("status", "")], "admin", _unrecognized_status(","), False),
+    ([("status", "bogus"), ("start", "-1")], "admin", _unrecognized_status("bogus"), False),
     ([("status", "current"), ("limit", "1")], "admin", ["handbook"], True),
     ([("status", "current"), ("limit", "1")], "ava", ["handbook"], False),
 ]
@@ -3752,7 +3782,7 @@ _SPACE_FILTER_ROWS = [
 
 
 @pytest.mark.parametrize("params, caller, names, has_next", _SPACE_FILTER_ROWS)
-def test_confluence_space_listing_lists_the_spaces_space_key_type_and_status_name(
+def test_confluence_space_listing_lists_the_spaces_space_key_type_status_and_label(
     client, admin_h, tokens, params, caller, names, has_next
 ):
     """Over the bundled corpus, for an admin and for ava, the scoped token the narrowing must not
@@ -3764,9 +3794,7 @@ def test_confluence_space_listing_lists_the_spaces_space_key_type_and_status_nam
     sent = [(name, value.format(**_SPACE_KEYS)) for name, value in params]
     r = client.get("/atlassian/wiki/rest/api/space", params=sent, headers=headers)
     if isinstance(names, tuple):
-        status, named = names
-        message = f"Could not fetch spaces with unrecognized status {named}"
-        assert (r.status_code, r.json()) == _service(status, "api.BadRequestException", message)
+        assert (r.status_code, r.json()) == names
         return
     assert r.status_code == 200, r.text
     body = r.json()
@@ -3776,14 +3804,15 @@ def test_confluence_space_listing_lists_the_spaces_space_key_type_and_status_nam
 
 
 def test_confluence_space_listing_declares_the_parameters_it_reads(client):
-    """The served spec names `spaceKey`, `type` and `status` beside the page pair and `expand`, so
-    a generated client can find the narrowings."""
+    """The served spec names `spaceKey`, `type`, `status` and `label` beside the page pair and
+    `expand`, so a generated client can find the narrowings."""
     op = client.app.openapi()["paths"]["/atlassian/wiki/rest/api/space"]["get"]
     assert {p["name"] for p in op["parameters"]} == {
         "expand",
         "spaceKey",
         "type",
         "status",
+        "label",
         "limit",
         "start",
     }

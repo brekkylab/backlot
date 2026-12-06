@@ -4665,8 +4665,8 @@ async def commit_statuses(
 
     Empty is the answer for a ref that EXISTS. One that names nothing is a 404, as on real, where
     `/statuses/main` answers `[]` and `/statuses/totally-made-up` 404s (measured on psf/requests) —
-    the same question :func:`_resolve_commit_ish` answers for `/commits` and `git/trees`. The ref is the
-    trailing path for the same reason it is there: `/statuses/bug/5671` resolves on real.
+    the same question :func:`_resolve_commit_ish` answers for `/commits` and `git/trees`. The ref is
+    the trailing path for the same reason it is there: `/statuses/bug/5671` resolves on real.
 
     The page parameters change no body while the listing is empty; they are here because real accepts
     them — `kubernetes/kubernetes` at `?per_page=1` answers one status with a `Link` (measured
@@ -4807,8 +4807,10 @@ async def get_tree(
     root's entries under the child's name, so listing `src` yields `src/src` and `src/config` and a
     recursive walk descends until it runs out of stack.
 
-    Everything else `ref` may be is a commit-ish resolving to the ROOT tree — a branch name, or a
-    sha this server hands out as a commit (see :func:`_resolve_commit_ish`). A ref that is none of those is
+    Everything else `ref` may be is a commit-ish resolving to the ROOT tree: a branch or a tag, by
+    name or as `refs/heads/…`, `heads/…` or `refs/tags/…`, or a sha this server hands out as a
+    commit, in full or by a prefix of 5 or more characters (see :func:`_resolve_commit_ish`).
+    `tags/{tag}` answers real's 422, `Invalid object requested`, and a ref that is none of those is
     a 404, as on real, where both `totally-made-up` and a 40-hex sha naming no object answer 404
     (measured on psf/requests). This route used to answer the root for any of them, which made a
     name no branch listing held resolve to a tree.
@@ -4912,7 +4914,7 @@ async def _contents_response(
     caller = _require(request)
     ids = auth.visible_ids(request, caller)
     _require_repo(conn, repo, ids)
-    _require_ref(conn, owner, repo, ref, ids)
+    _require_ref(conn, owner, repo, ref, ids, allow_bare_tags=True)
     ab = _api_base(request)
     effective_ref = ref or _default_branch(conn, repo)
     path = path.strip("/")
@@ -4951,7 +4953,9 @@ async def _contents_response(
     return body
 
 
-def _require_ref(conn, owner: str, repo: str, ref: str | None, ids) -> None:
+def _require_ref(
+    conn, owner: str, repo: str, ref: str | None, ids, *, allow_bare_tags: bool
+) -> None:
     """404 unless `ref` names something on this repo, which real does for a ref it has no object
     for (`?ref=totally-made-up` on psf/requests).
 
@@ -4969,7 +4973,7 @@ def _require_ref(conn, owner: str, repo: str, ref: str | None, ids) -> None:
     """
     if not ref:
         return
-    resolved, _ = _resolve_commit_ish(conn, owner, repo, ref, ids, allow_bare_tags=True)
+    resolved, _ = _resolve_commit_ish(conn, owner, repo, ref, ids, allow_bare_tags=allow_bare_tags)
     if resolved is not None:
         return
     if ref not in store.github_file_refs(conn, repo, ids):
@@ -5370,7 +5374,7 @@ async def get_readme_for_a_directory(
     caller = _require(request)
     ids = auth.visible_ids(request, caller)
     _require_repo(conn, repo, ids)
-    _require_ref(conn, owner, repo, ref, ids)
+    _require_ref(conn, owner, repo, ref, ids, allow_bare_tags=False)
     sent = f"/{dir}"
     if len(sent) - len(sent.rstrip("/")) > 2:
         raise HTTPException(status_code=404, detail="Not Found")
@@ -5395,7 +5399,7 @@ async def get_readme(owner: str, repo: str, request: Request, ref: str | None = 
     caller = _require(request)
     ids = auth.visible_ids(request, caller)
     _require_repo(conn, repo, ids)
-    _require_ref(conn, owner, repo, ref, ids)
+    _require_ref(conn, owner, repo, ref, ids, allow_bare_tags=False)
     ab = _api_base(request)
     row = _readme_row(conn, repo, "", ids, ref)
     if row is not None:
@@ -5648,11 +5652,16 @@ def _resolve_commit_ish(
     What resolves (measured against api.github.com on ``psf/requests`` on 2026-11-28):
 
     - Exact branch name, ``refs/heads/{branch}`` or ``heads/{branch}`` (case-sensitive).
-    - Exact tag name or ``refs/tags/{tag}``; ``tags/{tag}`` resolves on ``contents``, ``readme``
-      and ``statuses`` (``allow_bare_tags=True``) and sets ``is_bare_tag=True`` otherwise so
-      ``commits`` returns 422 and ``git/trees`` returns its invalid-object 422.
+    - Exact tag name or ``refs/tags/{tag}``; ``tags/{tag}`` resolves on ``contents`` and
+      ``statuses`` (``allow_bare_tags=True``) and sets ``is_bare_tag=True`` otherwise, so
+      ``commits`` returns 422 and ``git/trees`` returns its invalid-object 422. ``readme`` and
+      ``readme/{dir}`` refuse it with their ``No commit found for the ref`` 404 (measured
+      2026-12-06, ``?ref=tags/v2.32.3``).
     - Any 5..40 hex prefix (any case) matching a unique commit sha of this repo, resolved to its
       40-hex lower-case sha; 4-hex prefixes are refused.
+
+    A tag counts wherever a branch does: `GithubFileSystem.refs` offers a client the tags beside
+    the branches, and `fs.ls("", sha=…)` reads at whichever of them it is given.
 
     One read of the repo's pulls, shared by every half, so the branch names and commit shas
     come from the same rows.

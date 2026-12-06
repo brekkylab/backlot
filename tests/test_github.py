@@ -2513,6 +2513,53 @@ def test_github_ref_prefixes_and_sha_abbreviations_match_real(gh_client, gh_admi
     assert readme_got == readme_table
 
 
+def test_github_readme_refuses_a_tags_ref_that_contents_resolves(tmp_path):
+    """`contents` resolves `tags/{tag}`, while `readme` and `readme/{dir}` refuse it with real's
+    `No commit found for the ref` 404 (see `backlot.routers.github._resolve_commit_ish`).
+    """
+    records = [
+        {
+            "source_type": "github",
+            "subtype": "repo",
+            "repo": "tagged-repo",
+            "default_branch": "main",
+            "branches": [{"name": "main"}],
+            "tags": ["v1.0"],
+        },
+        *(
+            {
+                "source_type": "github",
+                "subtype": "file",
+                "doc_id": f"file-{i}",
+                "repo": "tagged-repo",
+                "path": path,
+                "content": "# hello\n",
+                "readers": ["ava@acme.com"],
+            }
+            for i, path in enumerate(("README.md", "docs/README.md"))
+        ),
+    ]
+    s = tiny_corpus(tmp_path, records)
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=h).json()["org"]
+        base = f"/github/repos/{org}/tagged-repo"
+        got = {}
+        for ref in ("refs/tags/v1.0", "tags/v1.0"):
+            got[ref] = [
+                (r.status_code, r.json().get("message"))
+                for r in (
+                    c.get(f"{base}/{path}", headers=h, params={"ref": ref})
+                    for path in ("contents/README.md", "readme", "readme/docs")
+                )
+            ]
+        missing = (404, "No commit found for the ref tags/v1.0")
+        assert got == {
+            "refs/tags/v1.0": [(200, None)] * 3,
+            "tags/v1.0": [(200, None), missing, missing],
+        }
+
+
 def test_github_git_ref_resolves_a_pulls_own_ref(gh_client, gh_admin_h, gh_org):
     """`refs/pull/{n}/head` and `…/merge` are refs real GitHub serves for a pull that exists, and
     404s for a number that does not — measured on pydantic/pydantic, where #13686 answers both and

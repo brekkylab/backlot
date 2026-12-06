@@ -3012,8 +3012,8 @@ def _jql_clause_starts(jql: str, fields):
 def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, empty_as_none: bool = False):
     """The `=`, `!=`, `in`, `not in`, `is` and `is not` clauses ``jql`` puts on a field named in
     ``fields``, each as the field, its values and whether it is negated, or ``None`` when ``jql``
-    joins its clauses with `OR` or negates one with `NOT`. A value is its text, or ``None`` for unquoted
-    `EMPTY` or `null` when ``empty_as_none`` is true. An `is`
+    joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted, or
+    ``None`` in place of an unquoted `EMPTY` or `null` when ``empty_as_none`` is true. An `is`
     clause is kept only when its value is `EMPTY` or `null` and ``with_is`` is true, and a clause
     whose value is a function call is left out."""
     found = _jql_clause_starts(jql, fields)
@@ -3064,13 +3064,23 @@ def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, empty_as_none:
 
 
 def _labels_from_jql(jql: str):
-    """Return a row predicate for supported label clauses.
+    """A test of a row for the `labels` clauses in ``jql``, or ``None`` when it carries none, joins
+    its clauses with `OR` or negates one with `NOT`.
 
-    Jira Cloud matched whole labels case-insensitively on 2026-11-28, and negative membership
-    excluded issues with no labels. On 2026-12-06, in a project with twelve unlabeled issues,
-    `= EMPTY`, `= null`, `= NULL`, `in (EMPTY)`, and `in (nosuch, EMPTY)` kept all twelve.
-    Quoted `"EMPTY"` was a literal label and kept none.
-    """
+    Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, one of which
+    carried two labels, L and M: `labels = L`, `labels = "L"` and L in upper case kept that issue,
+    and a prefix of L none; `labels in (L, nosuch)` kept that issue and `labels in (nosuch)` none.
+    `labels != L`, `labels not in (L)` and `labels not in (L, M)` kept none, leaving out the five
+    issues with no label too. `labels is EMPTY` kept those five, `labels is not EMPTY` the one and
+    `labels = L AND labels = M` the one. On 2026-12-06, on that project of twelve issues with no
+    label, `labels = EMPTY`, `= null`, `= NULL`, `in (EMPTY)` and `in (nosuch, EMPTY)` kept all
+    twelve, as `is EMPTY` did, and `= "EMPTY"`, `= "empty"`, `!= EMPTY` and `not in (EMPTY)` none,
+    as `is not EMPTY` did.
+
+    So a value is compared with each label, both in lower case, and an unquoted `EMPTY` or `null`
+    names an issue with no label. `=`, `in` and `is` keep an issue a value names, and `!=`,
+    `not in` and `is not` an issue that has a label and none of those named. Each clause narrows
+    the answer, as `AND` does. Left unread: `~`, a function call, and `is` with another value."""
     clauses = _jql_value_clauses(jql, {"labels"}, empty_as_none=True)
     if not clauses:
         return None

@@ -1885,11 +1885,11 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
     assert answers == expected
 
 
-def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
-    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
-    what each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql` and
-    `_name_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served
-    keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
+def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
+    each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql`, `_name_from_jql`
+    and `_labels_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the
+    served keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
     `{ann_key_zero}` the same key with a zero before its number, `{todo_id}` and `{task_id}` are the
     ids of the status and the type ann's issue serves, and `{ann}` is ann's account id."""
     corpus = [

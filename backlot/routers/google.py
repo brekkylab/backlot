@@ -1252,6 +1252,10 @@ _GMAIL_NOT_WORD = "-w"
 # (:func:`_gmail_braces`). No operator can be named these either.
 _GMAIL_ANY = "{}"
 _GMAIL_NOT_ANY = "-{}"
+# A `{…}` group that answers nothing, stored in place of its inner text: a group whose last term
+# is an `rfc822msgid:` value with the `}` right after it (:func:`_gmail_brace_dead`). It never
+# passes through `_parse_gmail_q` as query text — only :func:`_gmail_brace_ids` reads it.
+_GMAIL_DEAD_GROUP = "\x00rfc822msgid-glued"
 _GMAIL_DASHED_WORD = re.compile(r'-+(?:"([^"]*)"|([^ ]+))\Z')
 # A free-text term: a quoted stretch, spaces and all, with what touches it, or a run of other
 # characters between spaces.
@@ -1394,6 +1398,19 @@ def _gmail_group_items(text: str) -> list:
                 and _GMAIL_ADDRESS_WORD.search("".join(pieces[i + 1 : j - 1]))
             ):
                 run += re.sub(r"\s+", "", "".join(pieces[i:j]))
+                i = j
+                continue
+            # Brackets glued to `rfc822msgid:` around one word are no group: they drop and what
+            # they hold is the operator's value. Measured against gmail.googleapis.com on
+            # 2026-12-02: `rfc822msgid:(A)` answered the message A names, as `rfc822msgid:A`
+            # does, on both listings.
+            if (
+                depth == 0
+                and re.fullmatch(r"-*rfc822msgid:", run, re.IGNORECASE)
+                and _GMAIL_ADDRESS_WORD.search("".join(pieces[i + 1 : j - 1]))
+                and not any(p.isspace() or p in "()" for p in pieces[i + 1 : j - 1])
+            ):
+                run += "".join(pieces[i + 1 : j - 1])
                 i = j
                 continue
             negated = bool(run) and not run.strip("-")
@@ -1646,6 +1663,21 @@ def _gmail_brace_leads(q: str) -> str:
     return out
 
 
+def _gmail_brace_dead(inner: str) -> bool:
+    """Whether a `{…}` group matches nothing: it holds two or more top-level terms and its last
+    one is an `rfc822msgid:` value with the `}` right after it. Measured against
+    gmail.googleapis.com on 2026-12-02: `{rfc822msgid:A rfc822msgid:B}`,
+    `{rfc822msgid:B rfc822msgid:A}`, `{subject:zzzq rfc822msgid:A}` and a group of a `subject:`
+    term matching A's message followed by `rfc822msgid:B` each answered no message on both
+    listings, where `{rfc822msgid:A rfc822msgid:B }` with a space before the `}` answered both
+    messages, `{rfc822msgid:B}` alone B's message, and `{rfc822msgid:A subject:zzzq}` A's."""
+    if not inner or inner[-1].isspace():
+        return False
+    if re.search(r"(?:^|[\s(])rfc822msgid:[^\"\s()]+$", inner, re.IGNORECASE) is None:
+        return False
+    return len(_gmail_group_items(inner)) >= 2
+
+
 def _gmail_braces(q: str) -> tuple[str, list[str], list[str]]:
     """``q`` with each `{…}` group outside a `-(…)` taken out, and the inner texts of the plain and
     the negated groups. A `{…}` group is an `OR` of its top-level terms, and a run of `-` touching
@@ -1717,7 +1749,10 @@ def _gmail_braces(q: str) -> tuple[str, list[str], list[str]]:
             continue
         if negated:
             del out[d:]
-        (not_groups if negated else any_groups).append(q[i + 1 : j - 1])
+        inner = q[i + 1 : j - 1]
+        if _gmail_brace_dead(inner):
+            inner = _GMAIL_DEAD_GROUP
+        (not_groups if negated else any_groups).append(inner)
         out.append(" ")
         i = j
     return "".join(out), any_groups, not_groups
@@ -2710,6 +2745,11 @@ def _gmail_brace_ids(conn, mailbox, ids, inner: str, caller_email: str | None) -
     pending = [(inner, False)]
     while pending:
         text, nested = pending.pop()
+        if text == _GMAIL_DEAD_GROUP:
+            # A group that answers nothing still counts as a term read, so the union is an
+            # empty set rather than None (which would lift the restriction entirely).
+            out = out or set()
+            continue
         read = False
         for item in _gmail_group_items(text):
             if isinstance(item, str):
@@ -2886,8 +2926,16 @@ async def gmail_messages_list(user_id: str, request: Request):
     limit, offset = _gmail_page(request, "messages", sizes)
     q = request.query_params.get("q", "") or ""
     if q.strip():  # search: filter the ACL-visible set by the query, then paginate
+        searched = _gmail_long_runs(q)
+        # An `rfc822msgid:` with an empty quoted value is a 500 on this listing, where
+        # `threads.list` answers the same `q` with 200 and no threads. Measured against
+        # gmail.googleapis.com on 2026-12-02: `rfc822msgid:""` answered `messages.list` with
+        # 500, `{"status": "INTERNAL"}` and reason `backendError`, alone and after another term,
+        # and `threads.list` with 200 and no threads.
+        if "" in _parse_gmail_q(searched)[1].get("rfc822msgid", []):
+            raise gerr.internal_error()
         matched = _gmail_query(
-            conn, mailbox, ids, _gmail_long_runs(q), caller.email or _service_email(request)
+            conn, mailbox, ids, searched, caller.email or _service_email(request)
         )
         total = len(matched)
         rows = matched[offset : offset + limit]

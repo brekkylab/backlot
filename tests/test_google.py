@@ -27091,6 +27091,20 @@ _GMAIL_RFC822MSGID_ROWS = [
     ("-rfc822msgid:plan-2026-02-01@acme.com", ["lunch", "bare"]),
     ("NOT rfc822msgid:<plan-2026-02-01@acme.com>", ["lunch", "bare"]),
     ("rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:plan-2026-02-01@acme.com", []),
+    # a Message-ID in parentheses reads as the value, as the comment at `_gmail_group_items`
+    # reads it
+    ("rfc822msgid:(plan-2026-02-01@acme.com)", ["plan"]),
+    # a `{…}` group whose last term is an `rfc822msgid:` value with the `}` right after it
+    # answers no message, as `_gmail_brace_dead` reads it
+    ("{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com}", []),
+    ("{rfc822msgid:lunch-2026-02-02@acme.com rfc822msgid:plan-2026-02-01@acme.com}", []),
+    ("{subject:zzzq rfc822msgid:plan-2026-02-01@acme.com}", []),
+    (
+        "{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com }",
+        ["plan", "lunch"],
+    ),
+    ("{rfc822msgid:lunch-2026-02-02@acme.com}", ["lunch"]),
+    ("{rfc822msgid:plan-2026-02-01@acme.com subject:zzzq}", ["plan"]),
 ]
 
 
@@ -27113,3 +27127,52 @@ def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_RFC822MSGID_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+def test_gmail_rfc822msgid_empty_quoted_value_is_a_500_on_messages_list(tmp_path):
+    """An `rfc822msgid:` with an empty quoted value is a 500 on `messages.list` and a 200 with
+    no threads on `threads.list`, as the check in `gmail_messages_list` reads it."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-02-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_RFC822MSGID_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    expected = {
+        "error": {
+            "code": 500,
+            "message": "Internal error encountered.",
+            "errors": [
+                {
+                    "message": "Internal error encountered.",
+                    "domain": "global",
+                    "reason": "backendError",
+                }
+            ],
+            "status": "INTERNAL",
+        }
+    }
+    with client_for(settings, reload=True) as c:
+        for query in ('rfc822msgid:""', 'probe rfc822msgid:""'):
+            r = c.get(
+                "/gmail/v1/users/me/messages",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"q": query},
+            )
+            assert r.status_code == 500, query
+            assert r.json() == expected, query
+            r = c.get(
+                "/gmail/v1/users/me/threads",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"q": query},
+            )
+            assert r.status_code == 200, query
+            assert r.json().get("threads", []) == [], query

@@ -1971,17 +1971,21 @@ _THREAD_SEARCH_ROWS = [
 def test_slack_search_match_names_its_thread_in_the_permalink_not_in_thread_ts(client, admin_h):
     # `_search_match` records the measurement.
     hits = {}
-    for query, text, where in _THREAD_SEARCH_ROWS:
-        matches = client.post(
-            "/slack/api/search.messages", headers=admin_h, data={"query": query}
-        ).json()["messages"]["matches"]
-        hits[where] = next(m for m in matches if m["text"].startswith(text))
-    root = hits["root"]["ts"]
-    got = {w: ("thread_ts" in h, h["permalink"].partition("?")[2]) for w, h in hits.items()}
+    for method in ("search.messages", "search.all"):
+        for query, text, where in _THREAD_SEARCH_ROWS:
+            matches = client.post(
+                f"/slack/api/{method}", headers=admin_h, data={"query": query}
+            ).json()["messages"]["matches"]
+            hits[method, where] = next(m for m in matches if m["text"].startswith(text))
+    root = hits["search.messages", "root"]["ts"]
+    got = {k: ("thread_ts" in h, h["permalink"].partition("?")[2]) for k, h in hits.items()}
     assert got == {
-        "root": (False, f"thread_ts={root}"),
-        "reply": (False, f"thread_ts={root}"),
-        "alone": (False, ""),
+        ("search.messages", "root"): (False, f"thread_ts={root}"),
+        ("search.messages", "reply"): (False, f"thread_ts={root}"),
+        ("search.messages", "alone"): (False, ""),
+        ("search.all", "root"): (False, f"thread_ts={root}"),
+        ("search.all", "reply"): (False, f"thread_ts={root}"),
+        ("search.all", "alone"): (False, ""),
     }
 
 

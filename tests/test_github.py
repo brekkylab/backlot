@@ -122,10 +122,11 @@ def test_github_a_contents_path_ending_in_a_slash_redirects(gh_client, gh_org, g
             # the row is what went on the wire, not a spelling the client normalised first
             r.request.url.raw_path.decode().endswith(f"/codebase/{path}"),
             r.status_code,
+            r.headers.get("x-github-media-type"),
             r.headers["location"].split("/github/", 1)[1],
         )
     assert answered == {
-        path: (True, 302, f"repositories/{rid}/{target}")
+        path: (True, 302, None, f"repositories/{rid}/{target}")
         for path, target in _CONTENTS_REDIRECT_ROWS
     }
 
@@ -5963,10 +5964,20 @@ def test_github_a_container_only_repo_reaches_the_admin_and_no_scoped_caller(tmp
         for listing in ("/github/user/repos", f"/github/orgs/{org}/repos"):
             assert names(admin, listing) == ["docs-site", "pipeline"], listing
             assert names(ava, listing) == ["docs-site"], listing
-        assert c.get(f"/github/repos/{org}/pipeline", headers=admin).status_code == 200
-        assert c.get(f"/github/repos/{org}/pipeline", headers=ava).status_code == 404
+        got = {}
+        for who, headers, repo, status in (
+            ("admin", admin, "pipeline", 200),
+            ("ava", ava, "pipeline", 404),
+            ("ava", ava, "docs-site", 200),
+        ):
+            response = c.get(f"/github/repos/{org}/{repo}", headers=headers)
+            got[who, repo] = response.status_code, response.headers.get("x-github-media-type")
+        assert got == {
+            ("admin", "pipeline"): (200, "github.v3; format=json"),
+            ("ava", "pipeline"): (404, "github.v3; format=json"),
+            ("ava", "docs-site"): (200, "github.v3; format=json"),
+        }
         assert c.get(f"/github/repos/{org}/pipeline/issues", headers=admin).json() == []
-        assert c.get(f"/github/repos/{org}/docs-site", headers=ava).status_code == 200
         # the `repo:` qualifier on an issue search resolves the repo by the same rule: the admin
         # searches the empty repo and gets nothing, a scoped caller gets the 422 a repo they cannot
         # see shares with one that does not exist, so the record's existence is not confirmed
@@ -6456,6 +6467,189 @@ def test_github_json_carries_the_charset_real_sends_except_on_code_search(
         200,
         "application/json;charset=UTF-8",
     )
+
+
+def test_github_media_type_header_names_the_representation_accept_selects(
+    gh_client, gh_admin_h, gh_org
+):
+    # the requests whose answers `media_type_header` and `put_a_request_id_on_github_answers`
+    # (``backlot.main``) record, and `/health`, outside `/github`
+    c, _ = gh_client
+    from backlot import synth
+
+    default = "github.v3; format=json"
+    issue = f"/github/repos/{gh_org}/gateway/issues/{synth.github_number('gh-pr-1')}"
+    media = {
+        None: default,
+        "*/*": default,
+        "*/*;q=0": default,
+        "application/vnd.github+json": default,
+        "application/vnd.github.v3+json": default,
+        "application/json": "github.v3",
+        "application/json;q=0": "github.v3",
+        "application/*": "github.v3",
+        "text/*": "github.v3",
+        "Application/JSON": "github.v3",
+        "APPLICATION/*": "github.v3",
+        "TEXT/*": "github.v3",
+        "application/vnd.github": "github.v3",
+        "application/vnd.github.v3": "github.v3",
+        "application/vnd.github.v4+json": "github.v4; format=json",
+        "application/vnd.github.v2+json": "github.v3; param=v2; format=json",
+        "application/vnd.github.v5+json": "github.v3; param=v5; format=json",
+        "application/vnd.github.V3+json": "github.v3; param=V3; format=json",
+        **{
+            f"application/vnd.github.{name}": f"github.v3; param={name}"
+            for name in ("raw", "sha", "html", "diff", "nope")
+        },
+        **{
+            f"application/vnd.github.{name}+json": f"github.v3; param={name}; format=json"
+            for name in ("full", "text", "html", "object", "squirrel-girl-preview")
+        },
+        "application/vnd.github.v3.raw": "github.v3; param=raw",
+        "application/vnd.github.v3.raw+json": "github.v3; param=raw; format=json",
+        "application/vnd.github.v4.raw": "github.v4; param=raw",
+        # several members, read in the order `_ordered_accept` gives them
+        "application/json, application/json": "github.v3",
+        "application/json, text/html": "github.v3",
+        "text/html, application/json": "unknown, github.v3",
+        "application/xml, application/json": "unknown, github.v3",
+        "text/html, application/xml, application/json": "unknown, github.v3",
+        "application/xml, text/html, application/json": "unknown, github.v3",
+        "text/html;q=0.5, application/json": "github.v3",
+        "text/html, */*": "unknown, github.v3",
+        "*/*, text/html": "unknown, github.v3",
+        "*/*, application/json": "github.v3",
+        "application/json, */*": "github.v3",
+        "text/*, application/json": "github.v3",
+        "application/json, application/*": "github.v3",
+        "application/vnd.github+json, */*": default,
+        "*/*, application/vnd.github+json": default,
+        "application/json, application/vnd.github.v3+json": "github.v3",
+        "application/json, application/vnd.github.v4+json": "github.v3",
+        "application/*, application/vnd.github.v4+json": "github.v4; format=json",
+        "application/vnd.github.raw, application/json": "github.v3; param=raw",
+        "application/vnd.github.raw;q=0.5, application/json": "github.v3; param=raw",
+        "application/json;q=0.5, application/vnd.github.raw": "github.v3; param=raw",
+        "application/vnd.github.raw, text/html": "github.v3; param=raw",
+        "application/vnd.github.raw, application/xml": "github.v3; param=raw",
+        "text/html, application/vnd.github.raw": "unknown, github.v3; param=raw",
+        "application/json, text/html, application/vnd.github.raw": "github.v3; param=raw",
+        "text/html, application/json, application/vnd.github.raw": "unknown, github.v3; param=raw",
+        "text/html, application/xml, application/vnd.github.raw, application/json": (
+            "unknown, github.v3; param=raw"
+        ),
+        "*/*, application/vnd.github.raw": "github.v3; param=raw",
+        "application/vnd.github.raw, application/vnd.github.diff": "github.v3; param=raw.diff",
+        "application/vnd.github.diff, application/vnd.github.raw": "github.v3; param=diff.raw",
+        "application/vnd.github.diff;q=0.5, application/vnd.github.raw": (
+            "github.v3; param=raw.diff"
+        ),
+        "application/vnd.github.v3+json, application/vnd.github.raw": (
+            "github.v3; param=raw; format=json"
+        ),
+        "application/vnd.github.v4+json, application/vnd.github.raw": (
+            "github.v4; param=raw; format=json"
+        ),
+        "application/vnd.github.raw, application/vnd.github.v4+json": "github.v3; param=raw",
+    }
+    rows = [("GET", issue, accept, gh_admin_h, 200, want) for accept, want in media.items()]
+    rows += [
+        ("GET", f"/github/repos/{gh_org}/codebase{rest}", None, gh_admin_h, 200, default)
+        for rest in ("", "/issues?per_page=1", "/tags?per_page=1", "/contents/README.md")
+    ]
+    rows += [
+        (
+            "GET",
+            f"/github/repos/{gh_org}/codebase/readme",
+            "application/vnd.github.raw",
+            gh_admin_h,
+            200,
+            "github.v3; param=raw",
+        ),
+        ("GET", "/github/search/issues?q=is:open", None, gh_admin_h, 200, default),
+        ("GET", "/github/search/issues", None, gh_admin_h, 422, default),
+        ("GET", "/github/rate_limit", None, gh_admin_h, 200, default),
+        ("GET", f"/github/repos/{gh_org}/ghost-zz-9876", None, gh_admin_h, 404, default),
+        (
+            "GET",
+            f"/github/repos/{gh_org}/codebase",
+            None,
+            {**gh_admin_h, "X-GitHub-Api-Version": "2099-01-01"},
+            400,
+            default,
+        ),
+        *[
+            (
+                "GET",
+                f"/github/repos/{gh_org}/codebase",
+                accept,
+                {"Authorization": "Bearer nope"},
+                401,
+                default,
+            )
+            for accept in ("application/xml", "text/html")
+        ],
+        ("GET", "/github/search/code?q=extension:md", None, gh_admin_h, 200, None),
+        ("GET", "/github/search/code?q=extension:md", "application/xml", gh_admin_h, 200, None),
+        ("GET", f"/github/repos/{gh_org}/codebase%zz", None, {}, 400, default),
+        # the answers marked `github_no_media_type` (``backlot.main``)
+        ("GET", f"/github/repos/{gh_org}/codebase?q=%zz", None, gh_admin_h, 400, None),
+        ("GET", f"/github/repos/{gh_org}/codebase?q=%zz", None, {}, 400, None),
+        ("GET", "/github/rate_limit/x", None, {}, 404, None),
+        ("HEAD", "/github/rate_limit", None, {}, 404, None),
+        ("POST", "/github/rate_limit", None, {}, 404, None),
+        # OPTIONS has no representation header, and real's 204 is not this server's 405
+        ("OPTIONS", f"/github/repos/{gh_org}/codebase", None, gh_admin_h, 405, None),
+        ("GET", "/health", None, {}, 200, None),
+    ]
+    got, expected = {}, {}
+    for i, (method, path, accept, headers, status, want) in enumerate(rows):
+        request = c.build_request(
+            method, path, headers={**headers, **({"Accept": accept} if accept else {})}
+        )
+        if accept is None:
+            request.headers.pop("accept", None)
+        response = c.send(request)
+        got[i] = response.status_code, response.headers.get("x-github-media-type")
+        expected[i] = status, want
+    assert got == expected, (
+        f"{sum(got[i] != expected[i] for i in got)} of {len(rows)} HTTP rows differ"
+    )
+    # A 204 and a 304 carry none either, sent through the middleware itself so that the rows do not
+    # depend on which routes answer with them.
+    import asyncio
+
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from backlot.main import put_a_request_id_on_github_answers
+
+    repo = f"/github/repos/{gh_org}/codebase"
+
+    async def headers_for(status):
+        async def answer(_):
+            return Response(status_code=status)
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": repo,
+                "raw_path": repo.encode(),
+                "scheme": "http",
+                "server": ("testserver", 80),
+                "headers": [],
+                "query_string": b"",
+            }
+        )
+        response = await put_a_request_id_on_github_answers(request, answer)
+        return response.status_code, response.headers.get("x-github-media-type")
+
+    assert {status: asyncio.run(headers_for(status)) for status in (204, 304)} == {
+        204: (204, None),
+        304: (304, None),
+    }
 
 
 def test_github_unsupported_api_version_is_refused_ahead_of_a_missing_credential_and_the_owner(
@@ -9585,6 +9779,8 @@ def test_github_rate_limit_refuses_an_anonymous_caller_too_and_the_switch_turns_
         }
         refused = c.get("/github/user/repos")
         assert refused.status_code == 403
+        # `github.media_type_header` leaves a spent window's 403 out, and its docstring says why
+        assert "x-github-media-type" not in refused.headers
         assert refused.json() == {
             "message": (
                 "API rate limit exceeded for testclient. (But here's the good news: "
@@ -9606,6 +9802,7 @@ def test_github_rate_limit_refuses_an_anonymous_caller_too_and_the_switch_turns_
             "/github/user/repos", headers={"X-GitHub-Api-Version": "1999-01-01"}
         )
         assert bad_version_spent.status_code == 403
+        assert "x-github-media-type" not in bad_version_spent.headers
         assert _ratelimit(bad_version_spent) == _ratelimit(second)  # still pinned, not counted
         control = c.get(
             "/github/search/issues",
@@ -10200,6 +10397,7 @@ def test_github_the_agents_backend_json_carries_no_charset(
             headers,
         )
         assert r.headers["content-type"] == "application/json", (path, headers)
+        assert "x-github-media-type" not in r.headers, (path, headers)
         assert r.headers["x-ratelimit-resource"] == "core", (path, headers)
     anonymous = c.request(method, url)
     assert anonymous.status_code == 401, path

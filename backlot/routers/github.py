@@ -2511,6 +2511,61 @@ def _accept_members(request: Request) -> list[re.Match]:
     return [m for m in members if m[1]]
 
 
+def media_type_header(request: Request, status_code: int) -> str | None:
+    """The `x-github-media-type` api.github.com sent on 2026-11-28 and 2026-12-07 on repository,
+    issue, tag, file, readme, issue-search and rate-limit reads, a missing repository, a bad
+    bearer, an unsupported API version and an issue search with no `q`, read off its answers: the
+    vendor does not say how it builds one.
+
+    `Accept`'s members count in the order :func:`_ordered_accept` gives them. The first that is
+    `application/json`, `application/*`, `text/*` or `*/*`, in any case (`Application/JSON`,
+    `APPLICATION/*` and `TEXT/*` did), or `application/vnd.github[.<version>][.<param>][+json]`,
+    as spelt, names the version, `v3` where it names none, and with `+json` the format, and the
+    param of each member of the second form joins in, in that order, with a `.`. Members of
+    neither form ahead of that first one put one `unknown, ` before the value, and ones after it
+    are left out; with no member of either form the value is `unknown`. An `Accept` that is
+    missing, empty or only `*/*` gives `github.v3; format=json`, and a 401 gives it whatever the
+    `Accept`, as it did under `application/xml` and `text/html`.
+
+    A 304, OPTIONS, the 302 of a contents path that ends in `/` and code search's 200, with no
+    `Accept` and under `application/xml`, carried none. The 403s of collaborators and an
+    organization's teams carried the default, but the one 403 a core read gets here is a spent
+    window's, left out since spending one takes the 60 requests an hour an address gets with no
+    token; it keeps none, as do code search's other answers and the other statuses this server
+    answers.
+    """
+    if (
+        request.method == "OPTIONS"
+        or request.url.path == CODE_SEARCH_PATH
+        or status_code not in (200, 400, 401, 404, 422)
+    ):
+        return None
+    default = "github.v3; format=json"
+    members = [media.strip(" \t") for media, _ in _ordered_accept(request)]
+    if status_code == 401 or all(media == "*/*" for media in members):
+        return default
+    plain = ("application/json", "application/*", "text/*", "*/*")
+    unknown, version, json_format, params = False, None, False, []
+    for media in members:
+        m = re.fullmatch(r"application/vnd\.github(?:\.(v3|v4))?(?:\.([^+]+))?(\+json)?", media)
+        if m is None and media.lower() not in plain:
+            unknown = unknown or version is None
+            continue
+        if version is None:
+            version = (m[1] if m else None) or "v3"
+            json_format = bool(m and m[3])
+        if m and m[2]:
+            params.append(m[2])
+    if version is None:
+        return "unknown"
+    value = f"github.{version}"
+    if params:
+        value += f"; param={'.'.join(params)}"
+    if json_format:
+        value += "; format=json"
+    return f"unknown, {value}" if unknown else value
+
+
 def _wildcard_leads(request: Request, unread: float | None = None) -> bool:
     """Whether `*/*` comes first in the order :func:`_ordered_accept` gives `Accept`'s members,
     which serves a pull, a file's contents, a readme or a blob as its JSON in place of the diff,

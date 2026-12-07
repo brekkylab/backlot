@@ -2399,6 +2399,9 @@ async def refuse_a_broken_escape_in_a_github_query(request: Request, call_next):
         or (route.path == github.RATE_LIMIT_PATH and "authorization" not in request.headers)
     ):
         return await call_next(request)
+    # api.github.com, 2026-12-07: this empty query-escape 400 carries no x-github-media-type,
+    # with a token or without one.
+    request.state.github_no_media_type = True
     return Response(
         b"", status_code=400, headers={"Vary": "Accept-Encoding, Accept, X-Requested-With"}
     )
@@ -2494,7 +2497,10 @@ async def answer_a_github_rate_limit_front_404(request: Request, call_next):
     `x-ratelimit-*`. Registered inside :func:`answer_a_github_request_target_past_its_bound`,
     which lets such a request through, and inside :func:`put_a_request_id_on_github_answers`, so
     the answer carries its request id, and outside :func:`report_github_rate_limit`, so it is not
-    counted."""
+    counted. That front's 404 to a `GET` of `/rate_limit/x` and to a `HEAD` and a `POST` of
+    `/rate_limit` carried no `x-github-media-type` (api.github.com, 2026-12-07), so the request is
+    marked ``request.state.github_no_media_type``."""
+    request.state.github_no_media_type = True
     return PlainTextResponse("404 Not Found", status_code=404)
 
 
@@ -2506,6 +2512,10 @@ async def put_a_request_id_on_github_answers(request: Request, call_next):
     (:func:`answer_a_github_request_target_past_its_bound`) are outside it and carry none, as on
     real (api.github.com, 2026-10-23 and 2026-10-29).
 
+    It also puts ``github.media_type_header``'s `x-github-media-type` on an answer to a path real
+    routes (:func:`_github_routes`), except on the agents backend's answers. It puts none on an
+    answer whose request is marked ``request.state.github_no_media_type``.
+
     Registered after the other `/github` middlewares but
     :func:`answer_a_github_request_target_past_its_bound`, so it wraps them and the refusals they
     answer early carry it too. Made before the route runs (``backlot.routers.github.request_id`` has
@@ -2515,6 +2525,14 @@ async def put_a_request_id_on_github_answers(request: Request, call_next):
     request.state.github_request_id = rid
     response = await call_next(request)
     response.headers.setdefault(github.REQUEST_ID_HEADER, rid)
+    if (
+        _github_routes(request.scope)
+        and not getattr(request.state, "github_no_media_type", False)
+        and not github.answered_by_the_agents_backend(request)
+    ):
+        representation = github.media_type_header(request, response.status_code)
+        if representation is not None:
+            response.headers["x-github-media-type"] = representation
     return response
 
 

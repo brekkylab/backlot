@@ -592,6 +592,72 @@ async def put_a_correlation_id_on_hubspot_answers(request: Request, call_next):
     return response
 
 
+def _github_validated_route(scope: Scope) -> tuple[Callable, dict] | None:
+    """The route and path parameters of a `GET` that ``github.validators`` serves an `etag` for, or
+    None: the repository, its issue and tag listings and a contents file."""
+    if scope["method"] != "GET":
+        return None
+    for route in github.router.routes:
+        match, child = route.matches(scope)
+        if match is Match.FULL:
+            if route.endpoint in (
+                github.get_repo,
+                github.list_issues,
+                github.list_tags,
+                github.get_contents,
+            ):
+                return route.endpoint, child["path_params"]
+            return None
+    return None
+
+
+@_middleware(lambda scope: _github_validated_route(scope) is not None)
+async def report_github_validators(request: Request, call_next):
+    """Put an `etag`, a `vary` and, where real has one, a `last-modified` on the 200 of the
+    repository, its issue and tag listings and a contents file (``github.validators``), and answer
+    a request ``github.is_not_modified`` finds matched with a 304 that carries those and the
+    answer's other headers but its body and those ``github.NOT_MODIFIED_DROPS`` names.
+
+    Registered before ``echo_github_api_version`` and ``report_github_rate_limit``, which makes it
+    the inner of them: the 304 carries their headers as the 200 does. A status other than 200 and
+    an answer that is not a JSON body go by untouched.
+    """
+    response = await call_next(request)
+    if response.status_code != 200 or not response.headers.get("content-type", "").startswith(
+        "application/json"
+    ):
+        return response
+    endpoint, path_params = _github_validated_route(request.scope)
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    found = github.validators(endpoint, path_params, body)
+    if found is None:
+        return _rebuilt(response, body)
+    etag, last_modified = found
+    if github.is_not_modified(request, endpoint, etag, last_modified):
+        tagged = Response(status_code=304)
+        tagged.raw_headers = [
+            (name, value)
+            for name, value in response.raw_headers
+            if name not in github.NOT_MODIFIED_DROPS
+        ]
+    else:
+        tagged = _rebuilt(response, body)
+    tagged.headers["etag"] = etag
+    tagged.headers["vary"] = (
+        github.CONTENTS_VARY if endpoint is github.get_contents else github.VALIDATED_VARY
+    )
+    if last_modified is not None:
+        tagged.headers["last-modified"] = last_modified
+    return tagged
+
+
+def _rebuilt(response: Response, body: bytes) -> Response:
+    """``response`` with its body, read out of the stream, as a ``Response`` of its own."""
+    rebuilt = Response(body, status_code=response.status_code)
+    rebuilt.raw_headers = response.raw_headers
+    return rebuilt
+
+
 @_middleware(lambda scope: _url_path(scope).startswith("/github"))
 async def echo_github_api_version(request: Request, call_next):
     """Report which API version served the response, on the `/github` answers real echoes one for,
@@ -682,10 +748,9 @@ async def refuse_a_nul_in_a_name_a_github_route_reads(request: Request, call_nex
 
 @_middleware(lambda scope: errors.s3.owns(_url_path(scope)))
 async def refuse_an_s3_path_real_cannot_read(request: Request, call_next):
-    """Answer an `/s3` path whose escapes do not decode, or whose bucket holds a character no bucket
-    name holds, as real does (``s3.path_refusal``), ahead of the route and the credential.
-    Registered before ``answer_s3_with_request_ids``, which makes it the inner of the two, so the
-    refusal carries the request's ids."""
+    """Answer an `/s3` path real cannot read as real does (``s3.path_refusal``), ahead of the route
+    and the credential. Registered before ``answer_s3_with_request_ids``, which makes it the inner
+    of the two, so the refusal carries the request's ids."""
     refusal = s3.path_refusal(request.method, request.scope["raw_path"])
     return refusal if refusal is not None else await call_next(request)
 
@@ -713,8 +778,8 @@ async def answer_s3_with_request_ids(request: Request, call_next):
 async def report_github_rate_limit(request: Request, call_next):
     """Refuse a `/github` request whose window is already spent, real's 403 (see
     ``backlot.routers.github.rate_limit_refusal``), and otherwise put the five `x-ratelimit-*`
-    headers on the answer real carries them on, 200 and error alike, counting each against the
-    caller's window for the resource (``backlot.routers.github.rate_limit_headers``).
+    headers on the answer real carries them on, 200, 304 and error alike, counting each but a 304
+    against the caller's window for the resource (``backlot.routers.github.rate_limit_headers``).
 
     Middleware for the reason the version echo is: the headers ride on answers no route handler
     builds, the exception handlers' 401s and 404s and the raw and diff media types' own responses

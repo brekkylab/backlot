@@ -16,7 +16,7 @@ import time
 import unicodedata
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
-from email.utils import format_datetime
+from email.utils import format_datetime, parsedate_to_datetime
 from typing import Annotated, NamedTuple
 from urllib.parse import quote, unquote_plus
 from zoneinfo import ZoneInfo
@@ -2146,7 +2146,10 @@ def rate_limit_headers(request: Request, status_code: int, *, count: bool = True
     `used: 0`, each carrying the five with `resource: core`, and the description's own note says
     the route does not count. ``count`` False reports the same way, which is how
     ``DELETE /installation/token`` carries the five while leaving `used` where it was
-    (:func:`refused_an_unserved_operation_reported`). `/rate_limit/` never reaches this — see
+    (:func:`refused_an_unserved_operation_reported`). A 304 reports without counting as well: on
+    2026-12-07 (UTC) three conditional `GET`s and a conditional `HEAD` that each drew a 304 left
+    `used` where the `GET` before them had put it, on each route :func:`validators` serves, and the
+    `GET` after them counted one. `/rate_limit/` never reaches this — see
     ``backlot.main.refuse_a_trailing_slash_on_github``."""
     key, authenticated = rate_limit_caller(request)
     unparseable = key.startswith("unparseable:")
@@ -2159,7 +2162,11 @@ def rate_limit_headers(request: Request, status_code: int, *, count: bool = True
     )
     counted, limit = rate_limit_window(resource, authenticated, unparseable)
     windows = _rate_limit_windows(request.app)
-    read = windows.count if count and request.url.path != RATE_LIMIT_PATH else windows.status
+    read = (
+        windows.count
+        if count and status_code != 304 and request.url.path != RATE_LIMIT_PATH
+        else windows.status
+    )
     window = read(key, counted, limit)
     return {
         "x-ratelimit-limit": str(window["limit"]),
@@ -2505,46 +2512,58 @@ def _accept_members(request: Request) -> list[re.Match]:
 
 
 def media_type_header(request: Request, status_code: int) -> str | None:
-    """The representation header api.github.com sent on 2026-11-28 on repository, issue,
-    tag, file, readme, issue-search and rate-limit reads, a missing repository and a bad bearer.
+    """The `x-github-media-type` api.github.com sent on 2026-11-28 and 2026-12-07 on repository,
+    issue, tag, file, readme, issue-search and rate-limit reads, a missing repository, a bad
+    bearer, an unsupported API version and an issue search with no `q`, read off its answers: the
+    vendor does not say how it builds one.
 
-    The issue's Accept matrix kept application/json at q=0, named v4 as the version and v2 as
-    a parameter, and joined an unsupported type and application/json as `unknown, github.v3`.
-    A bad credential answered the default JSON representation even under XML and HTML.
-    A 304 and OPTIONS carried none. Code search's XML 200 also carried none; its other
-    representations and statuses, and other unmeasured statuses, keep their existing absence.
+    `Accept`'s members count in the order :func:`_ordered_accept` gives them. The first that is
+    `application/json`, `application/*`, `text/*` or `*/*`, in any case (`Application/JSON`,
+    `APPLICATION/*` and `TEXT/*` did), or `application/vnd.github[.<version>][.<param>][+json]`,
+    as spelt, names the version, `v3` where it names none, and with `+json` the format, and the
+    param of each member of the second form joins in, in that order, with a `.`. Members of
+    neither form ahead of that first one put one `unknown, ` before the value, and ones after it
+    are left out; with no member of either form the value is `unknown`. An `Accept` that is
+    missing, empty or only `*/*` gives `github.v3; format=json`, and a 401 gives it whatever the
+    `Accept`, as it did under `application/xml` and `text/html`.
+
+    A 304, OPTIONS, the 302 of a contents path that ends in `/` and code search's 200, with no
+    `Accept` and under `application/xml`, carried none. The 403s of collaborators and an
+    organization's teams carried the default, but the one 403 a core read gets here is a spent
+    window's, left out since spending one takes the 60 requests an hour an address gets with no
+    token; it keeps none, as do code search's other answers and the other statuses this server
+    answers.
     """
     if (
         request.method == "OPTIONS"
         or request.url.path == CODE_SEARCH_PATH
-        or status_code not in (200, 401, 404)
+        or status_code not in (200, 400, 401, 404, 422)
     ):
         return None
     default = "github.v3; format=json"
-    if status_code == 401:
+    members = [media.strip(" \t") for media, _ in _ordered_accept(request)]
+    if status_code == 401 or all(media == "*/*" for media in members):
         return default
-    members = _accept_members(request)
-    if not members:
-        return default
-    values = []
-    for member in members:
-        media = member[1]
-        if media == "*/*":
-            values.append(default)
-        elif media in ("application/json", "application/*", "text/*"):
-            values.append("github.v3")
-        elif m := re.fullmatch(
-            r"application/vnd\.github(?:\.(v3|v4))?(?:\.([^+]+))?(\+json)?", media
-        ):
-            value = f"github.{m[1] or 'v3'}"
-            if m[2]:
-                value += f"; param={m[2]}"
-            if m[3]:
-                value += "; format=json"
-            values.append(value)
-        else:
-            values.append("unknown")
-    return ", ".join(values)
+    plain = ("application/json", "application/*", "text/*", "*/*")
+    unknown, version, json_format, params = False, None, False, []
+    for media in members:
+        m = re.fullmatch(r"application/vnd\.github(?:\.(v3|v4))?(?:\.([^+]+))?(\+json)?", media)
+        if m is None and media.lower() not in plain:
+            unknown = unknown or version is None
+            continue
+        if version is None:
+            version = (m[1] if m else None) or "v3"
+            json_format = bool(m and m[3])
+        if m and m[2]:
+            params.append(m[2])
+    if version is None:
+        return "unknown"
+    value = f"github.{version}"
+    if params:
+        value += f"; param={'.'.join(params)}"
+    if json_format:
+        value += "; format=json"
+    return f"unknown, {value}" if unknown else value
 
 
 def _wildcard_leads(request: Request, unread: float | None = None) -> bool:
@@ -3052,6 +3071,98 @@ def _repo_timestamps(name: str) -> tuple[int, int, int]:
     one order."""
     ts = synth.epoch("repo:" + name)
     return ts, ts + 3600, ts + 7200
+
+
+#: The `vary` api.github.com sent on the repository and its issue and tag listings, spelt as it
+#: sent it, with no space after `X-GitHub-OTP`. Measured against api.github.com on 2026-12-07 (UTC)
+#: on public repositories, as on the repository on 2026-11-28, with a token and no `Accept`; the
+#: 200 and the 304 alike carried it.
+VALIDATED_VARY = (
+    "Accept, Authorization, Cookie, X-GitHub-OTP,Accept-Encoding, Accept, X-Requested-With"
+)
+
+#: The `vary` api.github.com sent on a contents file, with a space after `X-GitHub-OTP`, measured
+#: as :data:`VALIDATED_VARY` was on 2026-12-07: the 200 and the 304 of `README.md` of
+#: `psf/requests` carried it, and so did the 200 of each of 20 files under its `src/requests`.
+CONTENTS_VARY = (
+    "Accept, Authorization, Cookie, X-GitHub-OTP, Accept-Encoding, Accept, X-Requested-With"
+)
+
+#: The headers of a 200 that its 304 leaves out: measured against api.github.com on 2026-11-28
+#: (UTC), the 304 of each route :func:`validators` serves had an empty body and no `content-type`
+#: and no `x-github-media-type`, and kept the `etag`, the `vary` and, where the 200 had one, the
+#: `last-modified`. On 2026-12-07 none of those 304s had a `content-length`, and the 304 of the
+#: issue and tag listings had no `link` where their 200 had one.
+NOT_MODIFIED_DROPS = (b"content-type", b"content-length", b"link", b"x-github-media-type")
+
+
+def validators(endpoint: Callable, path_params: dict, body: bytes) -> tuple[str, str | None] | None:
+    """The `etag` and the `last-modified` real puts on the 200 of ``endpoint``'s JSON ``body``, or
+    None for an answer it carries neither on.
+
+    Measured against api.github.com on 2026-11-28 (UTC), on a public repository:
+    `repos/{owner}/{repo}`, its issue listing, its tag listing and `contents/README.md` each had a
+    strong `etag`, a quoted 64-hex value on the first three and a quoted 40-hex one on the file; the
+    repository and the tag listing had a `last-modified` that equalled the repository's
+    `updated_at`, the file had one too, and the issue listing had none. How real computes the 64-hex
+    value is not known; here it is the SHA-256 of the body, so the tag changes with the body, as a
+    validator must. A file's 40-hex value is its blob `sha`, as real's was on each of 20 files under
+    `src/requests` of `psf/requests` on 2026-12-07 (UTC). Nothing measured says what real's file
+    `last-modified` is, which is a commit's date there and no commit date here, so it is the
+    repository's `pushed_at`, the time of the one snapshot commit Backlot keeps. A directory listing
+    is left without, though real's `contents` of `psf/requests` had a quoted 40-hex `etag` and a
+    `last-modified` on 2026-12-07 (UTC), and so is a file in a media type other than JSON, which is
+    not measured.
+    """
+    if endpoint is get_contents:
+        try:
+            file = json.loads(body)
+        except ValueError:
+            return None
+        if not isinstance(file, dict) or file.get("type") != "file" or "sha" not in file:
+            return None
+        return f'"{file["sha"]}"', _http_date(_repo_timestamps(path_params["repo"])[2])
+    etag = f'"{hashlib.sha256(body).hexdigest()}"'
+    if endpoint is list_issues:
+        return etag, None
+    return etag, _http_date(_repo_timestamps(path_params["repo"])[1])
+
+
+def _http_date(ts: int) -> str:
+    return format_datetime(synth.utc_datetime(ts), usegmt=True)
+
+
+def is_not_modified(
+    request: Request, endpoint: Callable, etag: str, last_modified: str | None
+) -> bool:
+    """Whether a `GET` to ``endpoint`` carrying ``etag`` and ``last_modified`` is answered with a
+    304: the conditional request RFC 9110 (13.1.2, 13.1.3) describes, which api.github.com answered
+    on 2026-11-28 (UTC) on the repository, its issue and tag listings and a contents file.
+
+    An `If-None-Match` of `*` or naming the answer's `etag`, weakly or not, matched on all four. A
+    value that named another tag (`"bogus"`) did not, and drew the 200. An `If-Modified-Since` at
+    or after the answer's `last-modified` matched where it had one (`Sat, 03 Oct 2099 00:00:00 GMT`
+    on the repository, a 304); one before it (1990), one that is no date (`garbage`) and any on the
+    issue listing, which has none, drew the 200. An `If-None-Match` that is sent is the only one
+    read, as RFC 9110 has it and as real answered on 2026-12-07 (UTC): `"bogus"` sent with an
+    `If-Modified-Since` of 2099 drew the 200 on all four. An empty one sent with that date drew the
+    200 on the repository and the tag listing, and the 304 on `README.md`, `src/requests/api.py` and
+    `src/requests/models.py` of `psf/requests`, so it is read as sent on the repository and its
+    listings and as absent on a contents file.
+    """
+    none_match = ",".join(request.headers.getlist("if-none-match")).strip(" \t")
+    if none_match or ("if-none-match" in request.headers and endpoint is not get_contents):
+        if none_match == "*":
+            return True
+        sent = (tag.strip(" \t").removeprefix("W/") for tag in none_match.split(","))
+        return etag in sent
+    since = request.headers.get("if-modified-since")
+    if since is None or last_modified is None:
+        return False
+    try:
+        return parsedate_to_datetime(since) >= parsedate_to_datetime(last_modified)
+    except (TypeError, ValueError):
+        return False
 
 
 def _repo_sort_keys(owner: str) -> dict[str, Callable]:

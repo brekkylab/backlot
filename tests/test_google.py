@@ -27079,14 +27079,6 @@ _GMAIL_RFC822MSGID_RECORDS = [
 ]
 
 
-# Not rows here: with the suggestions, 5 of the 22 brace queries still differ from real (the
-# measurements at `_gmail_brace_glued`). Three whose `OR` is outside a closed group, since the
-# braces are gone and a top-level `OR` is not read here: `{rfc822msgid:A OR rfc822msgid:B}`
-# answers no message where real answers both, `{subject:zzzq OR rfc822msgid:A}` no message
-# where real answers A's, and `-{rfc822msgid:A OR rfc822msgid:B}` every message where real
-# answers every message but A's and B's. Two with a bracket outside any group:
-# `rfc822msgid:(A` and `rfc822msgid:B}` answer no message where real answers A's and B's
-# message.
 _GMAIL_FAILED_PRECONDITION = {
     "error": {
         "code": 400,
@@ -27121,8 +27113,7 @@ _GMAIL_RFC822MSGID_ROWS = [
     # a Message-ID in parentheses reads as the value, as the comment at `_gmail_group_items`
     # reads it
     ("rfc822msgid:(plan-2026-02-01@acme.com)", ["plan"]),
-    # a `}` right after an `rfc822msgid:` value ends that value, not the group, so the `{…}`
-    # reads as a `(…)` and its terms AND, as `_gmail_brace_glued` reads it
+    # braces around `rfc822msgid:` values, as `_gmail_brace_glued` reads them
     ("{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com}", []),
     ("{rfc822msgid:lunch-2026-02-02@acme.com rfc822msgid:plan-2026-02-01@acme.com}", []),
     ("{subject:zzzq rfc822msgid:plan-2026-02-01@acme.com}", []),
@@ -27134,6 +27125,25 @@ _GMAIL_RFC822MSGID_ROWS = [
     ),
     ("{rfc822msgid:lunch-2026-02-02@acme.com}", ["lunch"]),
     ("{rfc822msgid:plan-2026-02-01@acme.com subject:zzzq}", ["plan"]),
+    ('{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:"lunch-2026-02-02@acme.com"}', []),
+    ("{-rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com}", ["lunch"]),
+    (
+        "-{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["plan", "lunch", "bare"],
+    ),
+    (
+        "-{rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["lunch", "bare"],
+    ),
+    (
+        "{rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["plan", "lunch"],
+    ),
+    (
+        "-{rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["bare"],
+    ),
+    ("{subject:zzzq OR rfc822msgid:plan-2026-02-01@acme.com}", ["plan"]),
     # a group holding `rfc822msgid:""` keeps its braces, so the empty value reads as a member
     # of the union that matches nothing
     ('-{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
@@ -27145,13 +27155,6 @@ _GMAIL_RFC822MSGID_ROWS = [
     ('probe rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
     # a lone quote is no refusal: 200 and no message on both listings
     ('rfc822msgid:"', []),
-    # an `OR` with a real value is refused on `messages.list` and answered with no thread on
-    # `threads.list`, where real answers the real value's message on both listings, since a
-    # top-level `OR` is not read here
-    (
-        'rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com',
-        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
-    ),
 ]
 
 

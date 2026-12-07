@@ -2208,8 +2208,29 @@ def _matches(row, body: dict) -> bool:
     """``filterGroups`` are OR-ed; the ``filters`` inside one group are AND-ed. A free-text
     ``query`` additionally has to hit the record's text."""
     q = (body.get("query") or "").strip().lower()
-    if q and q not in f"{row['title']} {row['content']}".lower():
-        return False
+    if q:
+        fields = {
+            "contacts": ("firstname", "lastname", "email"),
+            "companies": ("name", "domain"),
+        }.get(_canonical(row["object_type"]))
+        if fields is None:
+            if q not in f"{row['title']} {row['content']}".lower():
+                return False
+        else:
+            # HubSpot contacts/companies, 2026-11-28: preceding query words
+            # match whole words, the last a prefix; email @ and . split words.
+            props = _props(row)
+            words = {
+                word
+                for field in fields
+                for word in re.split(r"[\s@.]+", str(props.get(field) or "").lower())
+                if word
+            }
+            query = [word for word in re.split(r"[\s@.]+", q) if word]
+            if not query or not all(word in words for word in query[:-1]):
+                return False
+            if not any(word.startswith(query[-1]) for word in words):
+                return False
     groups = body.get("filterGroups") or []
     if not groups:
         return True

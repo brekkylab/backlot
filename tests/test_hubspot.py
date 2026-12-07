@@ -4508,3 +4508,83 @@ def test_hubspot_associations_param_validation(client, admin_h):
         msg = r.json().get("message") if r.status_code == 400 else None
         got.append((path, params, r.status_code, msg))
     assert got == cases
+
+
+def test_hubspot_query_matches_searchable_words_and_last_prefix(tmp_path):
+    """Contact/company query rows follow the measurement recorded in `_matches`."""
+    from tests._helpers import client_for
+
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "iris",
+            "object_type": "contacts",
+            "title": "Iris Bramble",
+            "content": "Unsearchable prose",
+            "properties": {
+                "firstname": "Iris",
+                "lastname": "Bramble",
+                "email": "iris.bramble@northwind.example",
+                "lifecyclestage": "lead",
+            },
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "other",
+            "object_type": "contacts",
+            "title": "Other Person",
+            "properties": {"firstname": "Other", "lastname": "Person"},
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "northwind",
+            "object_type": "companies",
+            "title": "Northwind Analytics",
+            "properties": {"name": "Northwind Analytics", "domain": "northwind.example"},
+        },
+    ]
+    corpus = tiny_corpus(tmp_path, records)
+    rows = [
+        ("contacts", "Iri", 1),
+        ("contacts", "IRI", 1),
+        ("contacts", "ris", 0),
+        ("contacts", "Iris Bra", 1),
+        ("contacts", "Bramble Iri", 1),
+        ("contacts", "Iri Bra", 0),
+        ("contacts", "Iris  Bra", 1),
+        ("contacts", "Iris Person", 0),
+        ("contacts", "Iris zzqq", 0),
+        ("contacts", "Iris,Bramble", 0),
+        ("contacts", "Iris-Bramble", 0),
+        ("contacts", "iris.bramble@northwind.example", 1),
+        ("contacts", "IRIS.BRAMBLE@NORTHWIND.EXAMPLE", 1),
+        ("contacts", "iris.bramble@", 1),
+        ("contacts", "iris.bramble@nor", 1),
+        ("contacts", "iri@nor", 0),
+        ("contacts", "northwind.example", 1),
+        ("contacts", "example", 1),
+        ("contacts", "lead", 0),
+        ("contacts", "Unsearchable", 0),
+        ("companies", "North", 1),
+        ("companies", "wind", 0),
+        ("companies", "Northwind Ana", 1),
+        ("companies", "Analytics Nor", 1),
+        ("companies", "Northwind zzqq", 0),
+        ("companies", "example", 1),
+        ("companies", "exam", 1),
+    ]
+    actual, expected = [], []
+    with client_for(corpus, reload=True) as client:
+        headers = {"Authorization": f"Bearer {corpus.admin_token}"}
+        for object_type, query, total in rows:
+            response = client.post(
+                f"/hubspot/crm/v3/objects/{object_type}/search",
+                headers=headers,
+                json={"query": query},
+            )
+            body = response.json()
+            actual.append(
+                (object_type, query, response.status_code, body["total"], len(body["results"]))
+            )
+            expected.append((object_type, query, 200, total, total))
+    assert actual == expected

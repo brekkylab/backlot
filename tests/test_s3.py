@@ -3234,10 +3234,7 @@ def test_an_objects_own_answer_is_what_real_sends_for_its_object(live_server):
 
 
 def test_a_range_beside_an_if_range_that_does_not_hold_is_the_whole_object(live_server):
-    """``backlot.routers.s3._if_range_holds``: an `If-Range` naming the object's ETag, quoted or
-    weak, or its `Last-Modified` date keeps the range's 206; another ETag, another date or the date
-    in ISO 8601 is the whole object at 200 with no `Content-Range`, on a GET and a HEAD alike
-    (measured 2026-11-28)."""
+    """The `If-Range` values ``backlot.routers.s3._if_range_holds`` reads, on a GET and a HEAD."""
     from email.utils import format_datetime, parsedate_to_datetime
 
     base_url, settings = live_server
@@ -3246,10 +3243,17 @@ def test_a_range_beside_an_if_range_that_does_not_hold_is_the_whole_object(live_
     rows = {
         etag: 206,
         "W/" + etag: 206,
+        f'"x", {etag}': 206,
+        etag + "x": 206,
+        '"*"': 206,
         own["last-modified"]: 206,
+        format_datetime(modified + timedelta(days=1), usegmt=True): 206,
+        etag.strip('"'): 200,
+        "w/" + etag: 200,
+        "*": 200,
         '"deadbeef"': 200,
         format_datetime(modified - timedelta(hours=1), usegmt=True): 200,
-        format_datetime(modified + timedelta(days=1), usegmt=True): 200,
+        format_datetime(datetime.now(timezone.utc) + timedelta(days=1), usegmt=True): 200,
         modified.strftime("%Y-%m-%dT%H:%M:%SZ"): 200,
     }
     answers, expected = {}, {}
@@ -3275,6 +3279,20 @@ def test_a_range_beside_an_if_range_that_does_not_hold_is_the_whole_object(live_
                 str(len(OBJECT_TEXT) if whole else 4),
                 b"" if method == "HEAD" else OBJECT_TEXT if whole else OBJECT_TEXT[:4],
             )
+    # ``_signed`` sends one line per header name; these rows send two `If-Range` lines.
+    import httpx
+
+    url, signed = _sign_get(
+        base_url, OBJECT_PATH, settings.admin_token, extra_headers={"Range": "bytes=0-3"}
+    )
+    for lines, status in (
+        (['"x"', etag], 206),
+        ([own["last-modified"], '"x"'], 206),
+        (['"x"', own["last-modified"]], 200),
+    ):
+        r = httpx.get(url, headers=[*signed.items(), *(("If-Range", line) for line in lines)])
+        answers["GET", *lines] = r.status_code
+        expected["GET", *lines] = status
     # Without a `Range`, an `If-Range` that does not hold changes nothing.
     r = _signed(base_url, OBJECT_PATH, settings.admin_token, extra_headers={"If-Range": '"x"'})
     answers["GET", "no Range"] = (r.status_code, r.content)

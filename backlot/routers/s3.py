@@ -545,16 +545,20 @@ def _precondition(request, etag: str, last_modified: datetime):
 
 def _if_range_holds(request, etag: str, last_modified: datetime) -> bool:
     """Whether a `Range` is read beside the request's `If-Range`, as real S3 read one (us-east-1,
-    2026-11-28, `Range: bytes=0-3` on a 3187-byte object, GET and HEAD): with no `If-Range`, or one
-    naming the object's quoted ETag, that ETag as `W/"<etag>"`, or its `Last-Modified` date, the
-    range is the 206; with another ETag, a date an hour before `Last-Modified`, a day after it, or
-    `Last-Modified` in ISO 8601, the whole object is the 200 with no `Content-Range`."""
-    sent = request.headers.get("if-range")
-    if sent is None:
+    `Range: bytes=0-3`, GET and HEAD alike, 2026-11-28 and 2026-12-07): with no `If-Range`, with
+    one whose first line starts with `"` or `W/` and whose lines ``_etag_matches`` matches to the
+    unquoted ETag ``etag``, or with one whose first line is a date ``_http_date`` reads that is
+    neither before ``last_modified`` nor after now. So `"x", "<etag>"`, `"<etag>"x` and a date a
+    second after `Last-Modified` keep the range, where the bare ETag, `w/"<etag>"`, `*`, a date in
+    the future and `Last-Modified` in ISO 8601 give the whole object at 200 with no
+    `Content-Range`."""
+    sent = request.headers.getlist("if-range")
+    if not sent:
         return True
-    if sent in (etag, "W/" + etag):
-        return True
-    return _http_date(sent) == last_modified
+    if sent[0].startswith(('"', "W/")):
+        return _etag_matches(sent, etag)
+    d = _http_date(sent[0])
+    return d is not None and last_modified <= d <= datetime.now(timezone.utc)
 
 
 def _xml(
@@ -2307,7 +2311,7 @@ async def object_get(request: Request, bucket: str, key: str):
     headers["Content-Type"] = ctype
 
     rng = request.headers.get("range")
-    if rng and not _if_range_holds(request, etag, _http_date(last_modified)):
+    if rng and not _if_range_holds(request, etag.strip('"'), _http_date(last_modified)):
         rng = None
     status, start, end = 200, 0, total - 1
     if rng:

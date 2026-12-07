@@ -7028,8 +7028,8 @@ def test_a_reply_names_its_threads_root_in_parent_user_id(wclient, tokens, admin
 
 
 def test_slack_search_messages_channel_carries_measured_members(tmp_path):
-    """`search.messages` and `search.all` serve the 13 measured `channel` members rather than only
-    `id`, `name` and `is_private`."""
+    """`search.messages` and `search.all` serve a hit's `channel` with the 13 members
+    `_search_match` records."""
     from backlot.acl import Acl
 
     records = [

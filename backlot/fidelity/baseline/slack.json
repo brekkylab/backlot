@@ -3,7 +3,7 @@
   "endpoints": [
     "https://docs.slack.dev/reference/methods.md"
   ],
-  "measured": "2026-12-05",
+  "measured": "2026-12-07",
   "operations": [
     {
       "operation": "admin.analytics.getFile",
@@ -3172,6 +3172,30 @@
         }
       },
       "fields": {
+        "messages.matches[].channel.is_archived": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
+        },
+        "messages.matches[].channel.is_channel": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
+        },
+        "messages.matches[].channel.is_group": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
+        },
+        "messages.matches[].channel.is_im": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
+        },
         "messages.matches[].iid": {
           "kind": "missing_field",
           "severity": "gap"
@@ -3242,6 +3266,30 @@
         }
       },
       "fields": {
+        "messages.matches[].channel.is_archived": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
+        },
+        "messages.matches[].channel.is_channel": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
+        },
+        "messages.matches[].channel.is_group": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
+        },
+        "messages.matches[].channel.is_im": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
+        },
         "messages.matches[].iid": {
           "kind": "missing_field",
           "severity": "gap"

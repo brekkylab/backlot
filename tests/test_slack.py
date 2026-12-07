@@ -1947,7 +1947,6 @@ def test_slack_replies_answer_a_reply_ts_with_that_reply(client, admin_h):
     matches = sr["messages"]["matches"]
     assert matches, "expected a slack search hit for the reply text"
     hit = next(m for m in matches if "Rolled back" in m["text"])
-    assert "thread_ts" in hit, "a threaded search hit must carry its root thread_ts"
     rep = client.post(
         "/slack/api/conversations.replies",
         headers=admin_h,
@@ -1957,7 +1956,37 @@ def test_slack_replies_answer_a_reply_ts_with_that_reply(client, admin_h):
     # No `latest` or `oldest` beside them, which `conversations.history` echoes.
     assert set(rep) == {"ok", "messages", "has_more"}
     assert [m["ts"] for m in rep["messages"]] == [hit["ts"]]
-    assert rep["messages"][0]["thread_ts"] == hit["thread_ts"]
+    assert hit["permalink"].endswith(f"?thread_ts={rep['messages'][0]['thread_ts']}")
+
+
+# A search hit on a thread root, on a reply and on a standalone message: the query, the start of
+# the hit's text, and where the message sits.
+_THREAD_SEARCH_ROWS = [
+    ("gateway", "Anyone else seeing 502s", "root"),
+    ("Rolled back", "Rolled back; 502s", "reply"),
+    ("deploy freeze", "Reminder: production deploy", "alone"),
+]
+
+
+def test_slack_search_match_names_its_thread_in_the_permalink_not_in_thread_ts(client, admin_h):
+    # `_search_match` records the measurement.
+    hits = {}
+    for method in ("search.messages", "search.all"):
+        for query, text, where in _THREAD_SEARCH_ROWS:
+            matches = client.post(
+                f"/slack/api/{method}", headers=admin_h, data={"query": query}
+            ).json()["messages"]["matches"]
+            hits[method, where] = next(m for m in matches if m["text"].startswith(text))
+    root = hits["search.messages", "root"]["ts"]
+    got = {k: ("thread_ts" in h, h["permalink"].partition("?")[2]) for k, h in hits.items()}
+    assert got == {
+        ("search.messages", "root"): (False, f"thread_ts={root}"),
+        ("search.messages", "reply"): (False, f"thread_ts={root}"),
+        ("search.messages", "alone"): (False, ""),
+        ("search.all", "root"): (False, f"thread_ts={root}"),
+        ("search.all", "reply"): (False, f"thread_ts={root}"),
+        ("search.all", "alone"): (False, ""),
+    }
 
 
 def test_slack_search_matches_carry_blocks_db_message_iid_and_no_reactions(tmp_path):
@@ -2496,9 +2525,9 @@ def test_thread_ts_and_latest_reply_follow_a_replys_own_clock(tmp_path):
 
 
 def test_every_in_thread_message_serves_the_roots_ts(tmp_path):
-    """Both endpoints that serve in-thread rows — the thread itself and a page of search hits
-    inside one — report the root's ts as `thread_ts`, so the value a client is handed is the one
-    it fetches the thread with."""
+    """Both endpoints that serve in-thread rows, the thread itself and a page of search hits
+    inside one, report the root's ts: as `thread_ts` on the thread and in a search hit's
+    permalink, so the value a client is handed is the one it fetches the thread with."""
     records = [
         {
             "source_type": "slack",
@@ -2531,7 +2560,7 @@ def test_every_in_thread_message_serves_the_roots_ts(tmp_path):
             "/slack/api/search.messages", headers=h, params={"query": "reply", "count": 100}
         ).json()["messages"]["matches"]
         assert len(found) >= 30
-        assert {m["thread_ts"] for m in found} == {root_ts}
+        assert {m["permalink"].partition("?thread_ts=")[2] for m in found} == {root_ts}
 
 
 def test_thread_rooted_at_epoch_zero_stays_coherent(tmp_path):

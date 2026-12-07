@@ -5963,10 +5963,20 @@ def test_github_a_container_only_repo_reaches_the_admin_and_no_scoped_caller(tmp
         for listing in ("/github/user/repos", f"/github/orgs/{org}/repos"):
             assert names(admin, listing) == ["docs-site", "pipeline"], listing
             assert names(ava, listing) == ["docs-site"], listing
-        assert c.get(f"/github/repos/{org}/pipeline", headers=admin).status_code == 200
-        assert c.get(f"/github/repos/{org}/pipeline", headers=ava).status_code == 404
+        got = {}
+        for who, headers, repo, status in (
+            ("admin", admin, "pipeline", 200),
+            ("ava", ava, "pipeline", 404),
+            ("ava", ava, "docs-site", 200),
+        ):
+            response = c.get(f"/github/repos/{org}/{repo}", headers=headers)
+            got[who, repo] = response.status_code, response.headers.get("x-github-media-type")
+        assert got == {
+            ("admin", "pipeline"): (200, "github.v3; format=json"),
+            ("ava", "pipeline"): (404, "github.v3; format=json"),
+            ("ava", "docs-site"): (200, "github.v3; format=json"),
+        }
         assert c.get(f"/github/repos/{org}/pipeline/issues", headers=admin).json() == []
-        assert c.get(f"/github/repos/{org}/docs-site", headers=ava).status_code == 200
         # the `repo:` qualifier on an issue search resolves the repo by the same rule: the admin
         # searches the empty repo and gets nothing, a scoped caller gets the 422 a repo they cannot
         # see shares with one that does not exist, so the record's existence is not confirmed
@@ -6456,6 +6466,77 @@ def test_github_json_carries_the_charset_real_sends_except_on_code_search(
         200,
         "application/json;charset=UTF-8",
     )
+    # `media_type_header` records the measured core API representation header, its Accept
+    # spellings on one issue and the credential refusal's priority.
+    default = "github.v3; format=json"
+    issue = f"/github/repos/{gh_org}/gateway/issues/{pr}"
+    media = {
+        None: default,
+        "*/*": default,
+        "application/vnd.github+json": default,
+        "application/vnd.github.v3+json": default,
+        "application/json": "github.v3",
+        "application/json;q=0": "github.v3",
+        "application/*": "github.v3",
+        "text/*": "github.v3",
+        "application/vnd.github.v4+json": "github.v4; format=json",
+        "application/vnd.github.v2+json": "github.v3; param=v2; format=json",
+        **{
+            f"application/vnd.github.{name}": f"github.v3; param={name}"
+            for name in ("raw", "sha", "html", "diff", "nope")
+        },
+        **{
+            f"application/vnd.github.{name}+json": f"github.v3; param={name}; format=json"
+            for name in ("full", "text", "html", "object")
+        },
+        "application/vnd.github.v3.raw": "github.v3; param=raw",
+        "text/html, application/json": "unknown, github.v3",
+        "application/xml, application/json": "unknown, github.v3",
+    }
+    rows = [("GET", issue, accept, gh_admin_h, 200, want) for accept, want in media.items()]
+    rows += [
+        ("GET", f"/github/repos/{gh_org}/codebase{rest}", None, gh_admin_h, 200, default)
+        for rest in ("", "/issues?per_page=1", "/tags?per_page=1", "/contents/README.md")
+    ]
+    rows += [
+        (
+            "GET",
+            f"/github/repos/{gh_org}/codebase/readme",
+            "application/vnd.github.raw",
+            gh_admin_h,
+            200,
+            "github.v3; param=raw",
+        ),
+        ("GET", "/github/search/issues?q=is:open", None, gh_admin_h, 200, default),
+        ("GET", "/github/rate_limit", None, gh_admin_h, 200, default),
+        ("GET", f"/github/repos/{gh_org}/ghost-zz-9876", None, gh_admin_h, 404, default),
+        *[
+            (
+                "GET",
+                f"/github/repos/{gh_org}/codebase",
+                accept,
+                {"Authorization": "Bearer nope"},
+                401,
+                default,
+            )
+            for accept in ("application/xml", "text/html")
+        ],
+        ("GET", "/github/search/code?q=extension:md", "application/xml", gh_admin_h, 200, None),
+        # OPTIONS has no representation header; its existing 405 is outside this change.
+        ("OPTIONS", f"/github/repos/{gh_org}/codebase", None, gh_admin_h, 405, None),
+        ("GET", "/health", None, {}, 200, None),
+    ]
+    got, expected = {}, {}
+    for i, (method, path, accept, headers, status, want) in enumerate(rows):
+        request = c.build_request(
+            method, path, headers={**headers, **({"Accept": accept} if accept else {})}
+        )
+        if accept is None:
+            request.headers.pop("accept", None)
+        response = c.send(request)
+        got[i] = response.status_code, response.headers.get("x-github-media-type")
+        expected[i] = status, want
+    assert got == expected
 
 
 def test_github_unsupported_api_version_is_refused_ahead_of_a_missing_credential_and_the_owner(
@@ -6949,6 +7030,37 @@ def test_github_every_answer_carries_a_request_id(gh_client, gh_admin_h, gh_org,
     assert first.rsplit(":", 1)[0] == again.rsplit(":", 1)[0]
     assert c.get("/health").headers.get("x-github-request-id") is None
     assert len(c.get("/health").headers.get_list("date")) == 1
+    # Exercise the response middleware with a conditional 304 (and a bodyless 204),
+    # independently of which routes currently implement conditional responses.
+    import asyncio
+
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from backlot.main import put_a_request_id_on_github_answers
+
+    async def headers_for(status):
+        async def answer(_):
+            return Response(status_code=status)
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": repo,
+                "raw_path": repo.encode(),
+                "scheme": "http",
+                "server": ("testserver", 80),
+                "headers": [],
+                "query_string": b"",
+            }
+        )
+        response = await put_a_request_id_on_github_answers(request, answer)
+        return response.status_code, response.headers.get("x-github-media-type")
+
+    assert {status: asyncio.run(headers_for(status)) for status in (204, 304, 400, 403, 422)} == {
+        status: (status, None) for status in (204, 304, 400, 403, 422)
+    }
     # Starlette's 500 for an exception no handler takes carries one `Date` too. No `with`: a second
     # lifespan on the app would overwrite the state gh_client started.
     from tests._helpers import TestClient

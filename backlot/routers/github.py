@@ -2504,6 +2504,49 @@ def _accept_members(request: Request) -> list[re.Match]:
     return [m for m in members if m[1]]
 
 
+def media_type_header(request: Request, status_code: int) -> str | None:
+    """The representation header api.github.com sent on 2026-11-28 on repository, issue,
+    tag, file, readme, issue-search and rate-limit reads, a missing repository and a bad bearer.
+
+    The issue's Accept matrix kept application/json at q=0, named v4 as the version and v2 as
+    a parameter, and joined an unsupported type and application/json as `unknown, github.v3`.
+    A bad credential answered the default JSON representation even under XML and HTML.
+    A 304 and OPTIONS carried none. Code search's XML 200 also carried none; its other
+    representations and statuses, and other unmeasured statuses, keep their existing absence.
+    """
+    if (
+        request.method == "OPTIONS"
+        or request.url.path == CODE_SEARCH_PATH
+        or status_code not in (200, 401, 404)
+    ):
+        return None
+    default = "github.v3; format=json"
+    if status_code == 401:
+        return default
+    members = _accept_members(request)
+    if not members:
+        return default
+    values = []
+    for member in members:
+        media = member[1]
+        if media == "*/*":
+            values.append(default)
+        elif media in ("application/json", "application/*", "text/*"):
+            values.append("github.v3")
+        elif m := re.fullmatch(
+            r"application/vnd\.github(?:\.(v3|v4))?(?:\.([^+]+))?(\+json)?", media
+        ):
+            value = f"github.{m[1] or 'v3'}"
+            if m[2]:
+                value += f"; param={m[2]}"
+            if m[3]:
+                value += "; format=json"
+            values.append(value)
+        else:
+            values.append("unknown")
+    return ", ".join(values)
+
+
 def _wildcard_leads(request: Request, unread: float | None = None) -> bool:
     """Whether `*/*` comes first in the order :func:`_ordered_accept` gives `Accept`'s members,
     which serves a pull, a file's contents, a readme or a blob as its JSON in place of the diff,

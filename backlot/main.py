@@ -2450,6 +2450,10 @@ async def put_a_request_id_on_github_answers(request: Request, call_next):
     request.state.github_request_id = rid
     response = await call_next(request)
     response.headers.setdefault(github.REQUEST_ID_HEADER, rid)
+    if _github_routes(request.scope) and not github.answered_by_the_agents_backend(request):
+        representation = github.media_type_header(request, response.status_code)
+        if representation is not None:
+            response.headers["x-github-media-type"] = representation
     return response
 
 

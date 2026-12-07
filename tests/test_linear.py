@@ -141,7 +141,7 @@ def test_linear_issue_by_uuid_and_by_identifier(client, admin_h, ro_conn):
     by_key = gql(client, '{ issue(id: "ENG-101") { id identifier title } }', admin_h)
     issue = by_key.json()["data"]["issue"]
     assert issue["identifier"] == "ENG-101"
-    # The UUID case measurement is recorded beside linear_resolvers.resolve_issue.
+    # `linear_filters.as_served_id` records what an upper-case id answered.
     got = []
     for value in (issue["id"], issue["id"].upper()):
         got.append(gql(client, "{ issue(id: %s) { identifier } }" % lit(value), admin_h).json())
@@ -3755,6 +3755,8 @@ def test_issue_filter_by_id_resolves_both_key_spaces_and_a_bogus_id_matches_noth
         ('{id: {eq: "eng-1"}}', ["ENG-1"]),
         ('{id: {in: ["%s", "ENG-2", "ZZZ-9"]}}' % uuid, ["ENG-1", "ENG-2"]),
         ('{id: {in: ["%s"]}}' % uuid.upper(), ["ENG-1"]),
+        ('{id: {neq: "%s"}}' % uuid.upper(), ["DES-1", "ENG-2"]),
+        ('{id: {nin: ["%s"]}}' % uuid.upper(), ["DES-1", "ENG-2"]),
         ('{id: {eq: "ABCDEFAB-1234-4234-8234-ABCDEFABCDEF"}}', []),
         ('{id: {in: ["ABCDEFAB-1234-4234-8234-ABCDEFABCDEF"]}}', []),
     ]
@@ -3944,9 +3946,23 @@ def test_derived_team_key_is_not_the_team_name(fclient):
         ('{team: {key: {eq: "engineering"}}}', []),
         ('{team: {id: {eq: "%s"}}}' % team_id, ["ENG-1", "ENG-2"]),
         ('{team: {id: {eq: "%s"}}}' % team_id.upper(), ["ENG-1", "ENG-2"]),
+        ('{team: {id: {in: ["%s"]}}}' % team_id.upper(), ["ENG-1", "ENG-2"]),
+        ('{team: {id: {neq: "%s"}}}' % team_id.upper(), ["DES-1"]),
+        ('{team: {id: {nin: ["%s"]}}}' % team_id.upper(), ["DES-1"]),
         ('{team: {id: {eq: "ABCDEFAB-1234-4234-8234-ABCDEFABCDEF"}}}', []),
         ('{team: {name: {eq: "ENGINEERING"}}}', []),
         ('{team: {key: {eq: "eng"}}}', []),
+        # These null and empty operands retain their existing answers.
+        ("{team: {id: {eq: null}}}", []),
+        ("{team: {id: {neq: null}}}", ALL),
+        ("{team: {id: {in: null}}}", []),
+        ("{team: {id: {nin: null}}}", ALL),
+        ("{team: {id: {}}}", ALL),
+        ("{team: {id: null}}", ALL),
+        ('{team: {id: {eq: ""}}}', []),
+        ('{team: {id: {neq: ""}}}', ALL),
+        ("{team: {id: {in: []}}}", []),
+        ("{team: {id: {nin: []}}}", ALL),
     ]
     assert [ids(fclient, query) for query, _ in cases] == [want for _, want in cases]
 

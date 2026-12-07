@@ -1335,12 +1335,19 @@ async def jira_search(request: Request):
     key_match = _key_from_jql(jql)
     name_match = _name_from_jql(jql)
     date_match = _date_from_jql(jql)
-    matches = (project_match, assignee_match, history_match, key_match, name_match, date_match)
+    label_match = _labels_from_jql(jql)
+    matches = (
+        project_match,
+        assignee_match,
+        history_match,
+        key_match,
+        name_match,
+        date_match,
+        label_match,
+    )
     if any(match is not None for match in matches):
-        # Several projects, or a clause `_assignee_from_jql`, `_assignee_history_from_jql`,
-        # `_key_from_jql`, `_name_from_jql` or `_date_from_jql` reads, narrows the rows the query
-        # leaves, so it is read over the whole match set and the page cut from what it keeps: a
-        # count taken before it would make `nextPageToken` promise rows the clause then drops.
+        # Several projects, or a clause read into one of `matches`, narrows the full match set
+        # before pagination so the cursor counts only issues the search keeps.
         if term:
             matched = store.search_documents(
                 conn, term, "jira", ids, limit=100_000, container=container, jira_order=order_by
@@ -1358,6 +1365,7 @@ async def jira_search(request: Request):
             and (key_match is None or key_match(r))
             and (name_match is None or name_match(r))
             and (date_match is None or date_match(r))
+            and (label_match is None or label_match(r))
         ]
         total = len(kept)
         rows = kept[offset : offset + limit]
@@ -3001,10 +3009,11 @@ def _jql_clause_starts(jql: str, fields):
     return tokens, starts
 
 
-def _jql_value_clauses(jql: str, fields, with_is: bool = True):
+def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, empty_as_none: bool = False):
     """The `=`, `!=`, `in`, `not in`, `is` and `is not` clauses ``jql`` puts on a field named in
     ``fields``, each as the field, its values and whether it is negated, or ``None`` when ``jql``
-    joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted. An `is`
+    joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted, or
+    ``None`` in place of an unquoted `EMPTY` or `null` when ``empty_as_none`` is true. An `is`
     clause is kept only when its value is `EMPTY` or `null` and ``with_is`` is true, and a clause
     whose value is a function call is left out."""
     found = _jql_clause_starts(jql, fields)
@@ -3018,19 +3027,24 @@ def _jql_value_clauses(jql: str, fields, with_is: bool = True):
     def raw(i: int) -> str | None:
         return tokens[i][0] if 0 <= i < len(tokens) else None
 
+    def value(i: int) -> str | None:
+        if empty_as_none and word(i) in ("empty", "null"):
+            return None
+        return _jql_text(tokens[i][0])
+
     clauses = []
     for i, text in starts:
         if raw(i + 1) in ("=", "!=") and i + 2 < len(tokens) and tokens[i + 2][2]:
             if raw(i + 3) == "(":  # a function call
                 continue
-            values = [_jql_text(tokens[i + 2][0])]
+            values = [value(i + 2)]
             negate = raw(i + 1) == "!="
         elif not with_is and word(i + 1) == "is":
             continue
         elif word(i + 1) == "is" and word(i + 2) in ("empty", "null"):
-            values, negate = [word(i + 2)], False
+            values, negate = [value(i + 2) if empty_as_none else word(i + 2)], False
         elif (word(i + 1), word(i + 2)) == ("is", "not") and word(i + 3) in ("empty", "null"):
-            values, negate = [word(i + 3)], True
+            values, negate = [value(i + 3) if empty_as_none else word(i + 3)], True
         else:
             negate = word(i + 1) == "not"
             j = i + 2 if negate else i + 1
@@ -3042,11 +3056,49 @@ def _jql_value_clauses(jql: str, fields, with_is: bool = True):
                     values = None
                     break
                 if tokens[j][2]:
-                    values.append(_jql_text(tokens[j][0]))
+                    values.append(value(j))
                 j += 1
         if values:
             clauses.append((text, values, negate))
     return clauses
+
+
+def _labels_from_jql(jql: str):
+    """A test of a row for the `labels` clauses in ``jql``, or ``None`` when it carries none, joins
+    its clauses with `OR` or negates one with `NOT`.
+
+    Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, one of which
+    carried two labels, L and M: `labels = L`, `labels = "L"` and L in upper case kept that issue,
+    and a prefix of L none; `labels in (L, nosuch)` kept that issue and `labels in (nosuch)` none.
+    `labels != L`, `labels not in (L)` and `labels not in (L, M)` kept none, leaving out the five
+    issues with no label too. `labels is EMPTY` kept those five, `labels is not EMPTY` the one and
+    `labels = L AND labels = M` the one. On 2026-12-06, on that project of twelve issues with no
+    label, `labels = EMPTY`, `= null`, `= NULL`, `in (EMPTY)` and `in (nosuch, EMPTY)` kept all
+    twelve, as `is EMPTY` did, and `= "EMPTY"`, `= "empty"`, `!= EMPTY` and `not in (EMPTY)` none,
+    as `is not EMPTY` did.
+
+    So a value is compared with each label, both in lower case, and an unquoted `EMPTY` or `null`
+    names an issue with no label. `=`, `in` and `is` keep an issue a value names, and `!=`,
+    `not in` and `is not` an issue that has a label and none of those named. Each clause narrows
+    the answer, as `AND` does. Left unread: `~`, a function call, and `is` with another value."""
+    clauses = _jql_value_clauses(jql, {"labels"}, empty_as_none=True)
+    if not clauses:
+        return None
+    tests = [
+        ({value.lower() for value in values if value is not None}, None in values, negate)
+        for _, values, negate in clauses
+    ]
+
+    def matches(row):
+        labels = {label.lower() for label in store.jcol(row, "labels")}
+        return all(
+            bool(labels) and labels.isdisjoint(named)
+            if negate
+            else not labels.isdisjoint(named) or (empty and not labels)
+            for named, empty, negate in tests
+        )
+
+    return matches
 
 
 #: The status or the issue type each field's clause is compared with: the one the issue serves.
@@ -4484,7 +4536,8 @@ async def confluence_content_list(request: Request):
     _refuse_content_orderby(orderby)
     space_key = _str_param(request, "spaceKey")
     container = _content_space(conn, ids, space_key) if space_key else None
-    _refuse_a_malformed_posting_day(_str_param(request, "postingDay", "") or "")
+    posting_day = _str_param(request, "postingDay", "") or ""
+    _refuse_a_malformed_posting_day(posting_day)
     if answer == "unfetchable":
         raise errors_atlassian.content_finder_cannot_fetch(content_type)
     _refuse_negative_page_params(limit, start)
@@ -4526,6 +4579,39 @@ async def confluence_content_list(request: Request):
             title=title,
             subtype=subtype,
         )
+    if answer is not None and posting_day:
+        parts = posting_day.split("-")
+        if len(parts) >= 3 and all(_parse_long(part) is not None for part in parts[:3]):
+            wanted = tuple(_parse_long(part) for part in parts[:3])
+            # Confluence lists a day's pages by title before pagination (measured on Confluence
+            # Cloud on 2026-12-06). The day is read in UTC here. Code-point title order does not
+            # reproduce locale-specific collation.
+            matching = []
+            offset = 0
+            while True:
+                batch = store.list_documents(
+                    conn,
+                    "confluence",
+                    container,
+                    ids,
+                    limit=1000,
+                    offset=offset,
+                    title=title,
+                    subtype=subtype,
+                )
+                for row in batch:
+                    created = row["created_ts"]
+                    if created is None:
+                        created = synth.epoch(str(row["id"]))
+                    stamp = datetime.fromtimestamp(created, timezone.utc)
+                    if (stamp.year, stamp.month, stamp.day) == wanted:
+                        matching.append(row)
+                if len(batch) < 1000:
+                    break
+                offset += len(batch)
+            matching.sort(key=lambda row: row["title"])
+            total = len(matching)
+            rows = matching[start : start + limit]
     results = [_confluence_page(conn, request, r, expand) for r in rows]
     links = _confluence_envelope(
         request, "/rest/api/content", start=start, limit=limit, size=len(rows), total=total
@@ -4618,6 +4704,36 @@ async def confluence_child_pages(content_id: str, request: Request):
     }
 
 
+def _confluence_comment(request: Request, content_id: str, comment) -> dict:
+    ts = (
+        comment["created_ts"]
+        if comment["created_ts"] is not None
+        else synth.epoch(str(comment["id"]))
+    )
+    author = comment["author_email"] or "unknown"
+    cid = synth.atlassian_comment_id(comment["id"])
+    return {
+        "id": cid,
+        "type": "comment",
+        **_confluence_content_aris(cid, "comment"),
+        "status": "current",
+        "title": f"Re: {content_id}",
+        "body": {
+            "storage": {"value": _storage(comment["body"]), "representation": "storage"},
+            "view": {"value": _view(comment["body"]), "representation": "view"},
+        },
+        "version": {
+            "number": 1,
+            "when": synth.rfc3339_millis(ts),
+            "by": _conf_user(author, _site(request)),
+            "minorEdit": False,
+            "message": "",
+        },
+        "extensions": {"location": "footer"},
+        "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
+    }
+
+
 @router.get("/wiki/rest/api/content/{content_id}/child/comment", openapi_extra=_P_CONTENT_CHILD)
 async def confluence_comments(content_id: str, request: Request):
     conn = auth.conn(request)
@@ -4630,33 +4746,7 @@ async def confluence_comments(content_id: str, request: Request):
         raise errors_atlassian.content_not_found("child/comment", content_id)
     _refuse_a_start_past_java_int(limit, start)
     comments = store.doc_comments(conn, "confluence", content_id)
-    results = []
-    for c in comments[start : start + limit]:
-        ts = c["created_ts"] if c["created_ts"] is not None else synth.epoch(str(c["id"]))
-        author = c["author_email"] or "unknown"
-        cid = synth.atlassian_comment_id(c["id"])
-        results.append(
-            {
-                "id": cid,
-                "type": "comment",
-                **_confluence_content_aris(cid, "comment"),
-                "status": "current",
-                "title": f"Re: {content_id}",
-                "body": {
-                    "storage": {"value": _storage(c["body"]), "representation": "storage"},
-                    "view": {"value": _view(c["body"]), "representation": "view"},
-                },
-                "version": {
-                    "number": 1,
-                    "when": synth.rfc3339_millis(ts),
-                    "by": _conf_user(author, _site(request)),
-                    "minorEdit": False,
-                    "message": "",
-                },
-                "extensions": {"location": "footer"},
-                "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
-            }
-        )
+    results = [_confluence_comment(request, content_id, c) for c in comments[start : start + limit]]
     return {
         "results": results,
         "start": start,
@@ -5175,40 +5265,64 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     # Confluence's REST reference has `descendant` return "child pages at all levels, rather than
     # just the direct child pages"; this server lists the deeper ones after them, a level at a time,
     # an order not measured, as no page on the site measured sits two levels below another.
+    # `children.attachment`, `children.comment`, `descendants.attachment` and `descendants.comment`
+    # each add a listing of that type in place of its name, of `limit` 25, its `_links.self` the
+    # member's `child/<type>` or `descendant/<type>` listing. The comment listing holds the page's
+    # own comments under `descendants` too, each the row `child/comment` serves, and the attachment
+    # listing is empty, as `child/attachment` serves, a corpus record stating no attachment. On
+    # Confluence Cloud on 2026-12-06, `children` served `attachment`, `comment` and `page` in that
+    # order and `descendants` `comment` before `page`, whichever term came first, and a page with no
+    # comment of its own and a child with one listed no comment in either member, as
+    # `descendant/comment` did, while the child listed its comment in both.
+    expanded_child_types: dict[str, set[str]] = {}
     pages_named: dict[str, list[str]] = {}
     for term in (expand or "").split(","):
         name, _, rest = term.partition(".")
         sub, _, row_term = rest.partition(".")
-        if name in ("children", "descendants") and sub == "page":
-            pages_named.setdefault(name, []).append(row_term)
+        if name in ("children", "descendants") and sub in ("page", "attachment", "comment"):
+            expanded_child_types.setdefault(name, set()).add(sub)
+            if sub == "page":
+                pages_named.setdefault(name, []).append(row_term)
     ids = auth.visible_ids(request, auth.atlassian_caller(request)) if pages_named else None
 
-    def page_listing(kids: list, route: str, row_expand: str) -> dict:
-        shown = kids[:25]
+    def listing(results: list[dict], route: str) -> dict:
         return {
-            "results": [_confluence_page(conn, request, k, row_expand) for k in shown],
+            "results": results,
             "start": 0,
             "limit": 25,
-            "size": len(shown),
+            "size": len(results),
             "_links": {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/{route}"},
         }
 
     def member(route: str, kids: list | None, name: str) -> dict:
-        row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
-        out = {} if kids is None else {"page": page_listing(kids, f"{route}/page", row_expand)}
-        types = child_types if kids is None else [t for t in child_types if t != "page"]
+        named = expanded_child_types.get(name, set())
+        out: dict = {}
+        if "attachment" in named:
+            out["attachment"] = listing([], f"{route}/attachment")
+        if "comment" in named:
+            comments = store.doc_comments(conn, "confluence", cid)[:25]
+            out["comment"] = listing(
+                [_confluence_comment(request, cid, c) for c in comments], f"{route}/comment"
+            )
+        if "page" in named and kids is not None:
+            row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
+            out["page"] = listing(
+                [_confluence_page(conn, request, k, row_expand) for k in kids[:25]],
+                f"{route}/page",
+            )
+        types = [t for t in child_types if t not in named]
         out["_expandable"] = {t: f"/rest/api/content/{cid}/{route}/{t}" for t in types}
         out["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/{route}"}
         return out
 
     if "children" in wanted:
         kids = None
-        if "children" in pages_named:
+        if "page" in expanded_child_types.get("children", ()):
             kids = store.children(conn, "confluence", cid, visible_ids=ids, limit=25)
         page["children"] = member("child", kids, "children")
     if "descendants" in wanted:
         found = None
-        if "descendants" in pages_named:
+        if "page" in expanded_child_types.get("descendants", ()):
             found, seen, level = [], {str(cid)}, [cid]
             while level and len(found) < 25:
                 below = []
@@ -7721,7 +7835,8 @@ def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) 
 
 
 def _refuse_a_malformed_posting_day(value: str) -> None:
-    """`content`'s 400s for a `postingDay` it cannot read. The listing is not filtered by the day.
+    """`content`'s 400s for a `postingDay` it cannot read. A value that passes with three numbers
+    filters pages by creation date.
 
     Measured on Confluence Cloud on 2026-11-28 and 2026-12-05, with and without `type=blogpost`.
     The value is split at `-` as Java's `String.split` splits it, the empty parts at the end

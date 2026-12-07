@@ -1885,11 +1885,11 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
     assert answers == expected
 
 
-def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
-    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
-    what each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql` and
-    `_name_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served
-    keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
+def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
+    each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql`, `_name_from_jql`
+    and `_labels_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the
+    served keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
     `{ann_key_zero}` the same key with a zero before its number, `{todo_id}` and `{task_id}` are the
     ids of the status and the type ann's issue serves, and `{ann}` is ann's account id."""
     corpus = [
@@ -1902,6 +1902,7 @@ def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
             "author_email": assignee or "ann.lee@x.com",
             "status": status,
             "issuetype": issuetype,
+            "labels": {"j1": ["v2", "security"], "j3": ["status"]}.get(doc_id, []),
             **({"assignee": assignee} if assignee else {}),
         }
         for doc_id, title, assignee, status, issuetype in (
@@ -2024,6 +2025,23 @@ def test_jira_search_filters_on_assignee_key_status_and_type_clauses(tmp_path):
         ('"assignee" is not EMPTY', ["ann's", "bo's"]),
         ('("status" = Done OR "status" != Done)', ["ann's", "bo's", "nobody's"]),
         ('NOT ("status" = "No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ("labels = V2", ["ann's"]),
+        ('labels = "v2"', ["ann's"]),
+        ("labels = v", []),
+        ("labels in (v2, nosuch)", ["ann's"]),
+        ("labels != v2", ["nobody's"]),
+        ("labels not in (v2, status)", []),
+        ("labels is EMPTY", ["bo's"]),
+        ("labels is not EMPTY", ["ann's", "nobody's"]),
+        ("labels = EMPTY", ["bo's"]),
+        ("labels = null", ["bo's"]),
+        ("labels = NULL", ["bo's"]),
+        ("labels in (EMPTY)", ["bo's"]),
+        ("labels in (nosuch, EMPTY)", ["bo's"]),
+        ('labels = "EMPTY"', []),
+        ("labels != EMPTY", ["ann's", "nobody's"]),
+        ("labels = v2 AND labels = security", ["ann's"]),
+        ("labels = v2 AND labels = status", []),
         ('labels = "status" AND "status" = Done', ["nobody's"]),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
@@ -2307,11 +2325,11 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         ("assignee was in (EMPTY, (currentUser()))", everyone),
         ("assignee changed from (currentUser())", everyone),
         # a clause inside the values of another is no clause of the query
-        ('labels = "x OR assignee was currentUser()"', everyone),
-        ('labels = "x) AND assignee was currentUser()"', everyone),
-        ("labels = f(assignee was currentUser())", everyone),
-        ("labels = f(x, assignee changed to EMPTY)", everyone),
-        ("labels in (assignee, x) AND assignee was currentUser()", was_bo),
+        ('component = "x OR assignee was currentUser()"', everyone),
+        ('component = "x) AND assignee was currentUser()"', everyone),
+        ("component = f(assignee was currentUser())", everyone),
+        ("component = f(x, assignee changed to EMPTY)", everyone),
+        ("component in (assignee, x) AND assignee was currentUser()", was_bo),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
@@ -4009,6 +4027,47 @@ def test_confluence_content_refuses_a_malformed_posting_day(client, admin_h):
     assert got == want
 
 
+def test_confluence_content_lists_the_pages_created_on_a_posting_day_by_title(tmp_path):
+    corpus = [
+        {
+            "source_type": "confluence",
+            "doc_id": doc_id,
+            "space": "Ops",
+            "title": title,
+            "content": "Body.",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": created,
+        }
+        for doc_id, title, created in (
+            ("a", "Runbook", "2026-09-03T05:42:10Z"),
+            ("b", "Agenda", "2026-09-03T05:42:46Z"),
+            ("c", "Minutes", "2026-09-03T05:42:37Z"),
+            ("d", "Backlog", "2026-09-04T05:42:10Z"),
+        )
+    ]
+    rows = [
+        ({"postingDay": "2026-09-03"}, ["Agenda", "Minutes", "Runbook"], set()),
+        ({"postingDay": "2026-09-03", "limit": 2}, ["Agenda", "Minutes"], {"next"}),
+        ({"postingDay": "2026-09-03", "limit": 2, "start": 2}, ["Runbook"], {"prev"}),
+        ({"postingDay": "2026-09-04"}, ["Backlog"], set()),
+        ({"postingDay": "2026-09-05"}, [], set()),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        got = {}
+        for params, _, _ in rows:
+            body = client.get(
+                "/atlassian/wiki/rest/api/content", headers=headers, params=params
+            ).json()
+            got[tuple(params.items())] = (
+                [page["title"] for page in body["results"]],
+                {"next", "prev"} & set(body["_links"]),
+            )
+    assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
+
+
 def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
     """Measured against a live Confluence Cloud site on 2026-09-17: `space` reads `limit`/`start`
     and answers a page, with `_links.next`/`.prev` shaped like
@@ -4957,10 +5016,10 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
 
 
 def _page_tree():
-    """A page with two children, one of them private to its author and one with a child of its
-    own, and a page with none."""
+    """A page with a comment and two children, one of them private to its author and one with a
+    comment and a child of its own, and a page with none."""
 
-    def page(doc_id, title, parent=None, author="ava@acme.com", visibility="public"):
+    def page(doc_id, title, parent=None, author="ava@acme.com", visibility="public", comments=()):
         record = {
             "source_type": "confluence",
             "doc_id": doc_id,
@@ -4970,12 +5029,13 @@ def _page_tree():
             "author_email": author,
             "visibility": visibility,
             "created": "2026-10-01T09:00:00Z",
+            "comments": [{"content": text, "author_email": author} for text in comments],
         }
         return record if parent is None else {**record, "parent": parent}
 
     return [
-        page("p", "parent"),
-        page("c1", "child one", parent="p"),
+        page("p", "parent", comments=["on the parent"]),
+        page("c1", "child one", parent="p", comments=["on child one"]),
         page("c2", "child two", parent="p", author="bob@acme.com", visibility="private"),
         page("g", "grandchild", parent="c1"),
         page("lone", "no children"),
@@ -5121,6 +5181,66 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
         ]
         assert nested["children"]["page"]["results"] == child_rows
         assert nested["descendants"]["page"]["results"] == version_rows
+
+
+def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_path):
+    """`children.attachment`, `children.comment`, `descendants.attachment`, and
+    `descendants.comment` add their listing in place of their name under `_expandable`, with each
+    comment listing holding only the page's own comments."""
+    settings = tiny_corpus(tmp_path, _page_tree())
+    pid, c1 = served_id("confluence", "p"), served_id("confluence", "c1")
+    six = ["database", "folder", "slide", "page", "embed", "whiteboard"]
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        media = c.get(
+            f"{api}/content/{pid}",
+            headers=h,
+            params={
+                "expand": "children.attachment,children.comment,descendants.attachment,descendants.comment"
+            },
+        ).json()
+        own, under_c1 = (
+            c.get(f"{api}/content/{doc}/child/comment", headers=h).json()["results"]
+            for doc in (pid, c1)
+        )
+        assert [len(own), len(under_c1)] == [1, 1]
+        # Each member's comment listing is the page's own comment: the one on `c1` is in neither.
+        for member_name, route in (("children", "child"), ("descendants", "descendant")):
+            assert list(media[member_name]) == [
+                "attachment",
+                "comment",
+                "_expandable",
+                "_links",
+            ]
+            assert list(media[member_name]["_expandable"].items()) == [
+                (kind, f"/rest/api/content/{pid}/{route}/{kind}") for kind in six
+            ]
+            for kind, results, size in (("attachment", [], 0), ("comment", own, 1)):
+                assert media[member_name][kind] == {
+                    "results": results,
+                    "start": 0,
+                    "limit": 25,
+                    "size": size,
+                    "_links": {
+                        "self": f"http://testserver/wiki/rest/api/content/{pid}/{route}/{kind}"
+                    },
+                }
+
+        for term, member_name, route, kind in (
+            ("children.attachment", "children", "child", "attachment"),
+            ("children.comment", "children", "child", "comment"),
+            ("descendants.attachment", "descendants", "descendant", "attachment"),
+            ("descendants.comment", "descendants", "descendant", "comment"),
+        ):
+            single = c.get(f"{api}/content/{pid}", headers=h, params={"expand": term}).json()
+            assert list(single[member_name]) == [kind, "_expandable", "_links"]
+            assert kind not in single[member_name]["_expandable"]
+            other = "comment" if kind == "attachment" else "attachment"
+            assert (
+                single[member_name]["_expandable"][other]
+                == f"/rest/api/content/{pid}/{route}/{other}"
+            )
 
 
 @pytest.mark.parametrize(

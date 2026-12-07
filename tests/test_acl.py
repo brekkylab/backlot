@@ -376,22 +376,30 @@ def test_linear_upper_case_uuids_keep_the_same_acl(sample_settings, tokens, call
                 )
         assert got == expected
 
-        filters = [
-            '{id: {eq: "%s"}}' % issue["id"].upper(),
-            '{id: {in: ["%s"]}}' % issue["id"].upper(),
-            '{team: {id: {eq: "%s"}}}' % issue["team"]["id"].upper(),
-            '{id: {eq: "%s"}}' % missing,
-            '{id: {in: ["%s"]}}' % missing,
-            '{team: {id: {eq: "%s"}}}' % missing,
-        ]
-        pages = [
-            _gql(client, "{ issues(filter: %s) { nodes { identifier } } }" % spec, token)
-            for spec in filters
-        ]
-        visible = [] if caller == "ava@acme.com" else [{"identifier": "BLA-1"}]
-        assert pages == [
-            {"data": {"issues": {"nodes": nodes}}} for nodes in [visible] * 3 + [[]] * 3
-        ]
+        visible = ["DES-77", "ENG-101", "ENG-102"]
+        if caller != "ava@acme.com":
+            visible += ["BLA-1", "ENG-103"]
+        got, expected = [], []
+        for field, value in (("id", issue["id"]), ("team", issue["team"]["id"])):
+            for spelling in (value, value.upper(), missing):
+                target = ["BLA-1"] if spelling != missing and caller != "ava@acme.com" else []
+                for op in ("eq", "in", "neq", "nin"):
+                    operand = json.dumps([spelling] if op in ("in", "nin") else spelling)
+                    comparator = "{%s: %s}" % (op, operand)
+                    spec = (
+                        "{id: %s}" % comparator
+                        if field == "id"
+                        else "{team: {id: %s}}" % comparator
+                    )
+                    body = _gql(
+                        client, "{ issues(filter: %s) { nodes { identifier } } }" % spec, token
+                    )
+                    assert "errors" not in body, body
+                    got.append(sorted(n["identifier"] for n in body["data"]["issues"]["nodes"]))
+                    expected.append(
+                        sorted(set(visible) - set(target)) if op in ("neq", "nin") else target
+                    )
+        assert got == expected
 
 
 def test_linear_hidden_assignee_is_not_nameable_by_id(sample_settings, tokens):

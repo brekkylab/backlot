@@ -266,6 +266,32 @@ def supports_all_drives_required() -> GoogleError:
     )
 
 
+def include_items_from_all_drives_required() -> GoogleError:
+    return GoogleError(
+        403,
+        "The includeItemsFromAllDrives parameter must be set to true when driveId is specified "
+        "or corpora contains drive or allDrives.",
+        reason="includeTeamDriveItemsRequired",
+    )
+
+
+def drive_id_requires_drive_corpora() -> GoogleError:
+    return GoogleError(
+        403,
+        "The driveId parameter must be specified if and only if corpora is set to drive.",
+        reason="teamDriveIdRequiresTeamDriveCorpora",
+    )
+
+
+def not_found_shared_drive(drive_id: str) -> GoogleError:
+    return GoogleError(
+        404,
+        f"Shared drive not found: {drive_id}",
+        reason="notFound",
+        location="driveId",
+    )
+
+
 def domain_admin_privilege_required() -> GoogleError:
     """`drives.list` asked for a domain administrator's access, from a Workspace member who is not
     one. No `location` and no `status`, measured 2026-10-06."""

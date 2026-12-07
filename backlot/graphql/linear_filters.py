@@ -229,6 +229,23 @@ def argument_validation_error() -> GraphQLError:
     return GraphQLError("Argument Validation Error", extensions={"code": "INVALID_INPUT"})
 
 
+def as_served_id(value: str) -> str:
+    """``value``, an id as a client sent it, in lower case, the case ``synth._uuid_from`` writes
+    every Linear id Backlot serves in.
+
+    Measured against Linear POST /graphql on 2026-11-28: `issue`, `team` and `workflowState`
+    given an id upper-cased answered with the entity, as did `user` given the viewer's id
+    upper-cased; `issues` filtered on `id: {eq}` or `id: {in}` with an issue's id upper-cased
+    answered with that issue, and on `team: {id: {eq}}` with the team's id upper-cased with an
+    issue of the team. On 2026-12-06, in a workspace of one team and 8 issues,
+    `team: {id: {in: [<UPPER>]}}` kept every issue and `team: {id: {neq: <UPPER>}}` and
+    `{nin: [<UPPER>]}` none, as `neq` with the id as served did, and `id: {neq: <UPPER>}` and
+    `{nin: [<UPPER>]}` kept every issue but the one it names. A lookup by identifier or by team
+    key is handed the value as sent.
+    """
+    return value.lower()
+
+
 def _refuse_malformed_uuids(spec: dict | None) -> None:
     """`EntityIdentifierIDComparator` (``project.id``): any string is looked up -- `"PROJ-1"`,
     `"not-a-uuid"` and an unknown UUID each answered an empty page -- EXCEPT something shaped like a
@@ -459,9 +476,13 @@ def _derived_in(conn, column: str, derive, spec: dict) -> tuple[str, list]:
     """Compile a comparator over a *derived* value (``state.type``, ``team.key``) by evaluating
     the derivation over the column's distinct values and emitting an ``IN`` over the names that
     match. Exact, because the derivation is a pure function of the column."""
-    # Linear POST /graphql, measured 2026-11-28: team.id eq accepts an upper-case UUID.
-    if derive is synth.linear_team_id and "eq" in spec:
-        spec = {**spec, "eq": str(spec["eq"]).lower()}
+    if derive is synth.linear_team_id:  # an id in either case names its team, see `as_served_id`
+        spec = {
+            op: [as_served_id(v) for v in raw]
+            if isinstance(raw, list)
+            else raw and as_served_id(raw)
+            for op, raw in spec.items()
+        }
     names = _distinct(conn, column)
     # Reuse the comparator machinery by testing each derived value against it in Python.
     matched = [n for n in names if _matches(derive(n), spec)]

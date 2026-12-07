@@ -3190,6 +3190,14 @@ def test_a_google_route_declares_the_parameters_it_reads(client, route, method, 
     assert names <= {p["name"] for p in op["parameters"]}
 
 
+# A listing of a shared drive Backlot does not have, which real answers 404 at `driveId`.
+_UNKNOWN_SHARED_DRIVE = [
+    ("driveId", "x"),
+    ("corpora", "drive"),
+    ("includeItemsFromAllDrives", "true"),
+    ("supportsAllDrives", "true"),
+]
+
 _REFUSAL_ORDER = [
     ([("q", "'nope' in parents"), ("pageSize", "1001")], 400, "page_size"),
     ([("q", "'nope' in parents"), ("fields", "files(id),")], 400, "fields"),
@@ -3288,6 +3296,12 @@ _REFUSAL_ORDER = [
     ([("q", "'nope' in parents"), ("spaces", "appDataFolder")], 403, "spaces"),
     ([("pageToken", "BOGUS"), ("spaces", "appDataFolder")], 403, "spaces"),
     ([("fields", "bogus"), ("spaces", "appDataFolder")], 403, "spaces"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("orderBy", "nosuch")], 400, "orderBy"),
+    ([("corpora", "drive"), ("q", "nosuch")], 403, None),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "nosuch")], 400, "q"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "'nosuchparent' in parents")], 404, "driveId"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "fullText contains 'a'"), ("orderBy", "name")], 404, "driveId"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("pageToken", "bogus")], 404, "driveId"),
 ]
 
 
@@ -3385,6 +3399,60 @@ def test_drive_files_list_reads_spaces_and_corpora(client, admin_h):
         err0 = e["errors"][0]
         refused[urlencode(query)] = (e["code"], err0["reason"], err0.get("location"), e["message"])
     assert refused == {urlencode(query): tuple(answer) for query, *answer in _SPACES_AND_CORPORA}
+
+
+_SHARED_DRIVE_FLAGS = {"includeItemsFromAllDrives": "true", "supportsAllDrives": "true"}
+
+_CORPORA_AND_DRIVE_ID = [
+    ({"corpora": "allDrives"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"corpora": "drive"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"driveId": "x"}, 403, "includeTeamDriveItemsRequired", None),
+    (
+        {"driveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    ({"corpora": "drive", **_SHARED_DRIVE_FLAGS}, 403, "teamDriveIdRequiresTeamDriveCorpora", None),
+    ({"driveId": "x", **_SHARED_DRIVE_FLAGS}, 403, "teamDriveIdRequiresTeamDriveCorpora", None),
+    ({"teamDriveId": "x"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"teamDriveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS}, 404, "notFound", "driveId"),
+    (
+        {"driveId": "", "teamDriveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    (
+        {"driveId": "x", "teamDriveId": "y", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    (
+        {"corpora": "drive", "includeItemsFromAllDrives": "true"},
+        403,
+        "teamDriveIdRequiresTeamDriveCorpora",
+        None,
+    ),
+]
+
+
+def test_drive_files_list_corpora_and_drive_id(client, admin_h):
+    for params, code, reason, location in _CORPORA_AND_DRIVE_ID:
+        e = _gerr(client.get("/drive/v3/files", headers=admin_h, params={"pageSize": 1, **params}))
+        err0 = e["errors"][0]
+        assert (e["code"], err0["reason"], err0.get("location")) == (code, reason, location)
+        if code == 404:
+            assert e["message"] == "Shared drive not found: x"
+
+    r = client.get(
+        "/drive/v3/files",
+        headers=admin_h,
+        params={"pageSize": 1, "corpora": "allDrives", **_SHARED_DRIVE_FLAGS},
+    )
+    assert r.status_code == 200
+    assert "files" in r.json()
 
 
 _DRIVE_BOOL_ROUTES = [
@@ -13513,6 +13581,10 @@ _SPREADSHEET_MASKS = [
     ("a()", _BOOK_KEYS),
     ("spreadsheetId,sheets()", ["spreadsheetId"]),
     ("sheets(merges,conditionalFormats)", {"sheets": [{}]}),
+    ("sheets(drawings,embeddedImages)", {"sheets": [{}]}),
+    ("sheets.drawings.position.overlayPosition", {"sheets": [{}]}),
+    ("sheets.embeddedImages.embeddedImageId", {"sheets": [{}]}),
+    ("sheets.embeddedImages.position", {"sheets": [{}]}),
     ("sheets.properties.hidden", {"sheets": [{"properties": {}}]}),
     ("sheets.*.title", {"sheets": [{"properties": {"title": "Ragged"}}]}),
     # a narrower path wins over a wider one and over `*`
@@ -13645,6 +13717,13 @@ def test_fields_reaches_through_the_sheets_list(gc, gh, book):
         ("{book}", "sheets.properties.title,bogus2,sheets.bogus3", None, "bogus2"),
         ("{book}", "bogus.x", "bogus.x", "bogus.x"),
         ("{book}", "namedRanges.bogus", "namedRanges.bogus", "namedRanges.bogus"),
+        ("{book}", "sheets.drawings.bogus", "sheets.drawings.bogus", "sheets.drawings.bogus"),
+        (
+            "{book}",
+            "sheets.embeddedImages.bogus",
+            "sheets.embeddedImages.bogus",
+            "sheets.embeddedImages.bogus",
+        ),
         # a map's keys are not names
         ("{book}", "sheets.filterViews.criteria.foo", None, "sheets.filterViews.criteria.foo"),
         ("{book}", "sheets.*.bogus", "sheets.*.bogus", "sheets.*.bogus"),
@@ -18537,6 +18616,31 @@ _SHEETS_CREATE_REFUSALS = [
     (
         {"bogus": 1},
         "Invalid JSON payload received. Unknown name \"bogus\" at 'spreadsheet': Cannot find field.",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"drawings": [{"drawingId": 1}]}]},
+        "Invalid properties: Unsupported locale: xx_BOGUS",
+    ),
+    (
+        {
+            "properties": {"locale": "xx_BOGUS"},
+            "sheets": [{"embeddedImages": [{"embeddedImageId": 1}]}],
+        },
+        "Invalid properties: Unsupported locale: xx_BOGUS",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"drawings": [{"bogus": 1}]}]},
+        "Invalid JSON payload received. Unknown name \"bogus\" at 'spreadsheet.sheets[0].drawings[0]': "
+        "Cannot find field.",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"embeddedImages": [{"bogus": 1}]}]},
+        'Invalid JSON payload received. Unknown name "bogus" at '
+        "'spreadsheet.sheets[0].embedded_images[0]': Cannot find field.",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"drawings": [{"drawingId": "x"}]}]},
+        "Invalid value at 'spreadsheet.sheets[0].drawings[0].drawing_id' (TYPE_INT32), \"x\"",
     ),
     ({"properties": {"locale": "xx_YY"}}, "Invalid properties: Unsupported locale: xx_YY"),
     ({"properties": {"locale": "en_us"}}, "Invalid properties: Unsupported locale: en_us"),

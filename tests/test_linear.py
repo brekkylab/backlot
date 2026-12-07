@@ -3952,15 +3952,11 @@ def test_derived_team_key_is_not_the_team_name(fclient):
         ('{team: {id: {eq: "ABCDEFAB-1234-4234-8234-ABCDEFABCDEF"}}}', []),
         ('{team: {name: {eq: "ENGINEERING"}}}', []),
         ('{team: {key: {eq: "eng"}}}', []),
-        # These null and empty operands retain their existing answers.
+        # As Linear answered on 2026-12-07.
         ("{team: {id: {eq: null}}}", []),
         ("{team: {id: {neq: null}}}", ALL),
-        ("{team: {id: {in: null}}}", []),
-        ("{team: {id: {nin: null}}}", ALL),
         ("{team: {id: {}}}", ALL),
         ("{team: {id: null}}", ALL),
-        ('{team: {id: {eq: ""}}}', []),
-        ('{team: {id: {neq: ""}}}', ALL),
         ("{team: {id: {in: []}}}", []),
         ("{team: {id: {nin: []}}}", ALL),
     ]

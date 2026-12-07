@@ -16432,6 +16432,50 @@ def test_gmail_empty_address_tokens_preserve_quoted_subjects(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+#: Rows for how `_gmail_subject_has` reads a `-` or space between two words of a value.
+#: `underscore` holds `backlot_probe`, one word, and `number` holds `12.06`, one number, so a value
+#: that splits them finds neither.
+_GMAIL_SUBJECT_HYPHEN_SPACE_ROWS = [
+    ("subject:backlot-probe", ["hyphen", "space", "dot", "spaced"]),
+    ('subject:"backlot probe"', ["hyphen", "space", "dot", "spaced"]),
+    ("subject:probe", ["hyphen", "space", "dot", "spaced"]),
+    ("subject:backlot", ["hyphen", "space", "dot", "spaced"]),
+    ("-subject:backlot-probe", ["underscore", "number"]),
+    ('-subject:"backlot probe"', ["underscore", "number"]),
+    ('subject:"backlot-probe 1"', ["hyphen"]),
+    ('subject:"probe 1"', ["hyphen"]),
+    ('subject:"probe 2"', ["space"]),
+    ("subject:12-06", []),
+]
+
+
+def test_gmail_subject_hyphen_and_space_answer_alike(tmp_path):
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": "probe",
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for doc_id, title in [
+            ("hyphen", "backlot-probe 1"),
+            ("space", "backlot probe 2"),
+            ("dot", "backlot.probe 3"),
+            ("spaced", "backlot - probe 4"),
+            ("underscore", "backlot_probe 5"),
+            ("number", "release 12.06"),
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_SUBJECT_HYPHEN_SPACE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 _GMAIL_HYPHENATED_ROWS = [
     ("from:no-reply", {"joined", "hyphen"}),
     ("from:noreply", {"joined"}),

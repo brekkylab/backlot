@@ -16,6 +16,7 @@ import math
 import re
 import time
 import urllib.parse
+import uuid
 from collections.abc import Callable
 
 from fastapi import APIRouter, Request
@@ -3211,29 +3212,64 @@ def _search_match(conn, row) -> dict:
     (`docs.slack.dev/reference/methods/search.messages`, read 2026-09-22). It goes through
     `_handle` for that reason: a hit and a user object name one person, and a client that reads
     the id off `user` and the handle off `username` must not get two spellings of them.
+
+    Measured against slack.com on 2026-11-28 and 2026-12-06: a match carries the message's
+    `blocks` as `conversations.history` serves them, an empty `db_message`, `no_reactions` `true`
+    when the message has no reactions and no such member when it has some, and an `iid`, a
+    version 4 UUID that differed for one message between two requests of the same query and
+    between `search.messages` and `search.all`, so it is minted for each match served.
     """
     ch = row["channel"]
     cid = synth.slack_channel_id(ch)
     text = row["content"]
     ts = row["ts"]
+    seed = f"{ch}:{ts}"
+    # Measured against slack.com/api on 2026-12-06: `search.messages` and `search.all` hits in a
+    # channel no other workspace shares, public or private, carry these 13 keys, with `is_channel`
+    # true, `is_private` telling the two apart, `is_archived` true only in an archived channel,
+    # every other `is_*` flag false and `pending_shared` `[]`. Backlot channels are
+    # single-workspace and nothing archives one, so each key but `id`, `name` and `is_private` is a
+    # constant.
     m = {
         "type": "message",
         "team": TEAM_ID,
         "channel": {
             "id": cid,
             "name": ch,
+            "is_channel": True,
+            "is_group": False,
+            "is_im": False,
+            "is_mpim": False,
             "is_private": not store.container_has_public(conn, "slack", ch),
+            "is_shared": False,
+            "is_org_shared": False,
+            "is_ext_shared": False,
+            "is_pending_ext_shared": False,
+            "is_archived": False,
+            "pending_shared": [],
         },
         "user": _uid(row["author_email"]),
         "username": _handle(row["author_email"]),
         "ts": ts,
         "text": text,
         "permalink": f"https://{get_settings().org_name}.slack.com/archives/{cid}/p{ts.replace('.', '')}",
+        "db_message": {},
+        "iid": str(uuid.uuid4()),
     }
-    if row[
-        "thread_ts"
-    ]:  # a hit inside a thread carries its root ts so the client can fetch replies
-        m["thread_ts"] = row["thread_ts"]
+    if row["subtype"] in (None, "thread_broadcast"):
+        blocks = synth.slack_blocks(text, seed)
+        if blocks:
+            m["blocks"] = blocks
+    if not _reactions(row):
+        m["no_reactions"] = True
+    # A hit carries no `thread_ts`, and one inside a thread ends its permalink in
+    # `?thread_ts=<root ts>`, with no `cid`. Measured against slack.com/api `search.messages` on
+    # 2026-12-06 on 78 matches: none of the 31 thread roots, 36 replies and 11 standalone messages
+    # carried `thread_ts`, the roots' and replies' permalinks ended in `?thread_ts=` and the
+    # thread's ts (a root's own), and the standalone ones had no query. `search.all` answered the
+    # same way on 2026-12-07, on 79 matches: 31 roots, 36 replies and 12 standalone messages.
+    if row["thread_ts"]:
+        m["permalink"] += f"?thread_ts={row['thread_ts']}"
     return m
 
 

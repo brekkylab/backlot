@@ -1040,12 +1040,60 @@ _INVALID_URI = ("InvalidURI", "Couldn't parse the specified URI.")
 _INVALID_BUCKET = ("InvalidBucketName", "The specified bucket is not valid.")
 _NO_SUCH_BUCKET = ("NoSuchBucket", "The specified bucket does not exist")
 
-# Real's answer to a path it cannot read (``backlot.routers.s3.path_refusal``), each row sent with
-# no credential, and beside them buckets it reads on to their 404: code, message and the members
-# between the message and `<RequestId>`. A `HEAD` row's `None` is the status with no body, framed
-# as ``backlot.routers.s3._head`` frames it.
+# The `Content-Type`, `Transfer-Encoding` and `Content-Length` of an answer with no body:
+# ``backlot.routers.s3._head``'s, and those of the 400 real answers a bucket of `..` with.
+_HEAD_FRAMING = ("application/xml", "chunked", None)
+_EMPTY_FRAMING = (None, None, "0")
+
+# Real's answer to a path it cannot read (``backlot.routers.s3.path_refusal``), and beside them
+# buckets it reads on to their 404: code, message and the members between the message and
+# `<RequestId>`. A row with no code is the status with no body, and has its framing in place of
+# the members. A row that ends in `True` is signed, and the others are sent with no credential.
 # fmt: off
 _PATH_REFUSAL_ROWS = [
+    *[
+        (method, "/" + "a" * length + suffix, 400, _INVALID_BUCKET,
+         "<BucketName>" + "a" * length + "</BucketName>", True)
+        for length in (1, 2, 256, 257)
+        for method, suffix in (("GET", ""), ("PUT", ""), ("PUT", "/key"),
+                               ("POST", "?delete"), ("DELETE", ""), ("DELETE", "/key"))
+    ],
+    *[
+        ("HEAD", "/" + "a" * length, 400, None, _HEAD_FRAMING, True)
+        for length in (1, 256)
+    ],
+    *[
+        ("GET", "/" + "a" * length + "/key", 400, _INVALID_BUCKET,
+         "<BucketName>" + "a" * length + "</BucketName>", True)
+        for length in (1, 256)
+    ],
+    ("GET", "/a?list-type=2", 400, _INVALID_BUCKET, "<BucketName>a</BucketName>", True),
+    *[
+        ("GET", "/" + "a" * length, 400, _INVALID_BUCKET,
+         "<BucketName>" + "a" * length + "</BucketName>")
+        for length in (1, 256)
+    ],
+    ("GET", "/%61%61", 400, _INVALID_BUCKET, "<BucketName>aa</BucketName>"),
+    *[
+        (method, "/%61b", 400, _INVALID_BUCKET, "<BucketName>ab</BucketName>")
+        for method in ("PATCH", "OPTIONS")
+    ],
+    *[
+        ("GET", "/" + "a" * length, 404, _NO_SUCH_BUCKET,
+         "<BucketName>" + "a" * length + "</BucketName>", True)
+        for length in (3, 63, 64, 255)
+    ],
+    ("GET", "/%62q856de4" + "a" * 247, 404, _NO_SUCH_BUCKET,
+     "<BucketName>bq856de4" + "a" * 247 + "</BucketName>"),
+    *[
+        (method, "/%2E%2E" + suffix, 400, None, _EMPTY_FRAMING)
+        for method, suffix in (("GET", ""), ("HEAD", ""), ("PUT", ""), ("POST", "?delete"),
+                               ("DELETE", ""), ("PATCH", ""), ("OPTIONS", ""), ("GET", "/k"),
+                               ("GET", "/k%80"))
+    ],
+    ("GET", "/.%2E", 400, None, _EMPTY_FRAMING),
+    ("GET", "/%2E", 400, _INVALID_BUCKET, "<BucketName>.</BucketName>"),
+    ("GET", "/...", 404, _NO_SUCH_BUCKET, "<BucketName>...</BucketName>"),
     *[
         ("GET", f"/no-such-bucket/nope{escape}x", 400, _INVALID_URI,
          f"<URI>/no-such-bucket/nope{escape}x</URI>")
@@ -1056,13 +1104,14 @@ _PATH_REFUSAL_ROWS = [
     ("GET", "/no-such-bucketnope%80x", 400, _INVALID_URI, "<URI>/no-such-bucketnope%80x</URI>"),
     # A bucket refused and a key that does not decode: the key's refusal.
     ("GET", "/nope%C3%A9x/k%80", 400, _INVALID_URI, "<URI>/nope%C3%A9x/k%80</URI>"),
+    ("GET", "/a/k%80", 400, _INVALID_URI, "<URI>/a/k%80</URI>"),
     ("GET", "/nope%C3%A9%80x", 400, _INVALID_URI, "<URI>/nope%C3%A9%80x</URI>"),
     *[
         (method, "/no-such-bucket/nope%80x", 400, _INVALID_URI,
          "<URI>/no-such-bucket/nope%80x</URI>")
         for method in ("PUT", "DELETE", "POST", "PATCH", "OPTIONS")
     ],
-    ("HEAD", "/no-such-bucket/nope%80x", 400, None, None),
+    ("HEAD", "/no-such-bucket/nope%80x", 400, None, _HEAD_FRAMING),
     ("GET", "/nope%21x", 400, _INVALID_BUCKET, "<BucketName>nope!x</BucketName>"),
     ("GET", "/nope!x/k", 400, _INVALID_BUCKET, "<BucketName>nope!x</BucketName>"),
     ("GET", "/nope%2Bx", 400, _INVALID_BUCKET, "<BucketName>nope+x</BucketName>"),
@@ -1078,8 +1127,8 @@ _PATH_REFUSAL_ROWS = [
         (method, "/nope%21x", 400, _INVALID_BUCKET, "<BucketName>nope!x</BucketName>")
         for method in ("PUT", "DELETE", "POST", "PATCH", "OPTIONS")
     ],
-    ("HEAD", "/nope%21x", 400, None, None),
-    ("HEAD", "/nope%C3%A9x", 400, None, None),
+    ("HEAD", "/nope%21x", 400, None, _HEAD_FRAMING),
+    ("HEAD", "/nope%C3%A9x", 400, None, _HEAD_FRAMING),
     ("GET", "/nope%2Dx", 404, _NO_SUCH_BUCKET, "<BucketName>nope-x</BucketName>"),
     ("GET", "/nope%2Ex", 404, _NO_SUCH_BUCKET, "<BucketName>nope.x</BucketName>"),
     ("GET", "/nope%30x", 404, _NO_SUCH_BUCKET, "<BucketName>nope0x</BucketName>"),
@@ -1099,18 +1148,39 @@ _PATH_REFUSAL_ROWS = [
 
 
 def test_s3_a_path_real_cannot_read_is_refused_before_its_bucket(live_server):
-    """Its own table for the method and the path each row varies, with no credential."""
+    """Its own table for the method, the path and the credential each row varies."""
     import httpx
 
-    base_url, _ = live_server
+    base_url, settings = live_server
     got, expected = {}, {}
-    for method, path, status, error, members in _PATH_REFUSAL_ROWS:
-        r = httpx.request(method, f"{base_url}/s3{path}")
-        key = f"{method} {path}"
+    for row in _PATH_REFUSAL_ROWS:
+        method, path, status, error, members, *credential = row
+        signed = bool(credential)
+        if signed:
+            body = b"<Delete/>" if method == "POST" else None
+            headers = (
+                {"Content-MD5": base64.b64encode(hashlib.md5(body).digest()).decode()}
+                if body
+                else None
+            )
+            r = _signed(
+                base_url,
+                f"/s3{path}",
+                settings.admin_token,
+                method=method,
+                extra_headers=headers,
+                body=body,
+            )
+        else:
+            r = httpx.request(method, f"{base_url}/s3{path}")
+        key = (method, path, signed)
         if error is None:
-            framing = (r.headers.get("content-type"), r.headers.get("transfer-encoding"))
-            got[key] = (r.status_code, r.content, "content-length" in r.headers, framing)
-            expected[key] = (status, b"", False, ("application/xml", "chunked"))
+            framing = tuple(
+                r.headers.get(name)
+                for name in ("content-type", "transfer-encoding", "content-length")
+            )
+            got[key] = (r.status_code, r.content, framing)
+            expected[key] = (status, b"", members)
             continue
         named = re.search(r"<Code>([^<]+)</Code><Message>([^<]*)</Message>(.*)<RequestId>", r.text)
         got[key] = (r.status_code, named and (named[1], named[2]), named and named[3])
@@ -3230,6 +3300,73 @@ def test_an_objects_own_answer_is_what_real_sends_for_its_object(live_server):
                 "FULL_OBJECT" if checksum else None,
             )
     assert len(answers) == 2 * len(_OBJECT_ANSWER_ROWS)
+    assert answers == expected
+
+
+def test_a_range_beside_an_if_range_that_does_not_hold_is_the_whole_object(live_server):
+    """The `If-Range` values ``backlot.routers.s3._if_range_holds`` reads, on a GET and a HEAD."""
+    from email.utils import format_datetime, parsedate_to_datetime
+
+    base_url, settings = live_server
+    own = _signed(base_url, OBJECT_PATH, settings.admin_token, method="HEAD").headers
+    etag, modified = own["etag"], parsedate_to_datetime(own["last-modified"])
+    rows = {
+        etag: 206,
+        "W/" + etag: 206,
+        f'"x", {etag}': 206,
+        etag + "x": 206,
+        '"*"': 206,
+        own["last-modified"]: 206,
+        format_datetime(modified + timedelta(days=1), usegmt=True): 206,
+        etag.strip('"'): 200,
+        "w/" + etag: 200,
+        "*": 200,
+        '"deadbeef"': 200,
+        format_datetime(modified - timedelta(hours=1), usegmt=True): 200,
+        format_datetime(datetime.now(timezone.utc) + timedelta(days=1), usegmt=True): 200,
+        modified.strftime("%Y-%m-%dT%H:%M:%SZ"): 200,
+    }
+    answers, expected = {}, {}
+    for value, status in rows.items():
+        for method in ("GET", "HEAD"):
+            r = _signed(
+                base_url,
+                OBJECT_PATH,
+                settings.admin_token,
+                method=method,
+                extra_headers={"Range": "bytes=0-3", "If-Range": value},
+            )
+            whole = status == 200
+            answers[method, value] = (
+                r.status_code,
+                r.headers.get("content-range"),
+                r.headers["content-length"],
+                r.content,
+            )
+            expected[method, value] = (
+                status,
+                None if whole else f"bytes 0-3/{len(OBJECT_TEXT)}",
+                str(len(OBJECT_TEXT) if whole else 4),
+                b"" if method == "HEAD" else OBJECT_TEXT if whole else OBJECT_TEXT[:4],
+            )
+    # ``_signed`` sends one line per header name; these rows send two `If-Range` lines.
+    import httpx
+
+    url, signed = _sign_get(
+        base_url, OBJECT_PATH, settings.admin_token, extra_headers={"Range": "bytes=0-3"}
+    )
+    for lines, status in (
+        (['"x"', etag], 206),
+        ([own["last-modified"], '"x"'], 206),
+        (['"x"', own["last-modified"]], 200),
+    ):
+        r = httpx.get(url, headers=[*signed.items(), *(("If-Range", line) for line in lines)])
+        answers["GET", *lines] = r.status_code
+        expected["GET", *lines] = status
+    # Without a `Range`, an `If-Range` that does not hold changes nothing.
+    r = _signed(base_url, OBJECT_PATH, settings.admin_token, extra_headers={"If-Range": '"x"'})
+    answers["GET", "no Range"] = (r.status_code, r.content)
+    expected["GET", "no Range"] = (200, OBJECT_TEXT)
     assert answers == expected
 
 

@@ -3646,6 +3646,96 @@ def test_confluence_cql_search_refuses_a_request_with_no_first_cql(client, admin
     assert _failures(_no_first_cql, _NO_FIRST_CQL, client, admin_h) == {}
 
 
+def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
+    """A row's `cqlcontext` is refused with :func:`backlot.errors.atlassian.cql_context_not_parsed`,
+    naming the first value sent, or served the results of the search without one; the last three
+    rows place the refusal among the route's other 400s."""
+    url = "/atlassian/wiki/rest/api/search"
+    page = [("cql", "type=page"), ("limit", "1")]
+    baseline = client.get(url, headers=admin_h, params=page).json()
+    served = (baseline["totalSize"], [row["content"]["id"] for row in baseline["results"]])
+    exception = "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
+    refused = exception + "Could not parse Search Context from cql context param "
+    invalid = (
+        "nope",
+        '{"a":',
+        "[]",
+        "1",
+        '""',
+        "true",
+        " ",
+        '{"a":NaN}',
+        '{"a":Infinity}',
+        "{'a':1}",
+        '{"a":' + "1" * 1001 + "}",
+        '{"a":' + "1" * 4301 + "}",
+        '{"a":1.' + "1" * 999 + "e1}",
+        '{"a":' + "[" * 1000 + "]" * 1000 + "}",
+        '{"spaceKey":{}}',
+        '{"spaceKey":["x"]}',
+        '{"contentId":"abc"}',
+        '{"contentId":" 1"}',
+        '{"contentId":"9223372036854775808"}',
+        '{"contentId":9223372036854775808}',
+        '{"contentId":1.0}',
+        '{"contentId":true}',
+        '{"contentStatuses":"current"}',
+        '{"contentStatuses":[1]}',
+        # real answers these two with a null-pointer 500
+        "null",
+        '{"contentStatuses":[null]}',
+    )
+    valid = (
+        "{}",
+        '{"a":1}',
+        '{"spaceKey":1}',
+        '{"spaceKey":"MFS"}',
+        '{"spaceKey":"ZZNOPE"}',
+        "",
+        " {} ",
+        '{"a":1} x',
+        '{"a":1}{"b":2}',
+        '{"a":-' + "1" * 1000 + "}",
+        '{"a":1.' + "1" * 998 + "e1}",
+        '{"a":' + "[" * 500 + "]" * 500 + "}",
+        '{"spaceKey":null}',
+        '{"spaceKey":true}',
+        '{"contentId":"+1"}',
+        '{"contentId":"\u0665"}',
+        '{"contentId":"0123"}',
+        '{"contentId":-9223372036854775808}',
+        '{"contentId":null}',
+        '{"contentStatuses":["current"]}',
+        '{"contentStatuses":[]}',
+        '{"contentStatuses":null}',
+    )
+    rows = [
+        *(([*page, ("cqlcontext", value)], 400, refused + value) for value in invalid),
+        *(([*page, ("cqlcontext", value)], 200, served) for value in valid),
+        ([*page, ("cqlcontext", ""), ("cqlcontext", "nope")], 200, served),
+        ([*page, ("cqlcontext", "nope"), ("cqlcontext", "{}")], 400, refused + "nope"),
+        (
+            [("limit", "1"), ("cqlcontext", "nope")],
+            400,
+            exception + "cql query parameter is required",
+        ),
+        ([("cql", "type=page"), ("limit", "-1"), ("cqlcontext", "nope")], 400, refused + "nope"),
+        ([("cql", "type=page and"), ("limit", "1"), ("cqlcontext", "nope")], 400, refused + "nope"),
+    ]
+    got = []
+    for query, _, _ in rows:
+        r = client.get(url, headers=admin_h, params=query)
+        body = r.json()
+        answer = (
+            body.get("message")
+            if r.status_code != 200
+            else (body["totalSize"], [row["content"]["id"] for row in body["results"]])
+        )
+        got.append((query, r.status_code, answer))
+    assert got == rows
+    assert not routers_atlassian._cql_context_binds('{"a":' + "[" * 10**6 + "]" * 10**6 + "}")
+
+
 def test_confluence_cql_search_reads_its_content_type_as_jaxrs_does(client, admin_h):
     """Pins the search's `Content-Type` refusal (``_refuse_the_search_media_type`` and
     ``_CONFLUENCE_JAXRS_GETS`` in ``backlot.routers.atlassian``), with no credential and with one,
@@ -10421,6 +10511,98 @@ def test_confluence_space_reads_carry_the_identifiers_and_links_real_sends(clien
     assert sorted(single["_links"]) == ["base", "collection", "context", "self", "webui"]
     assert single["_links"]["collection"] == "/rest/api/space"
     assert single["_links"]["webui"] == f"/spaces/{key}"
+
+
+def test_confluence_content_read_carries_the_links_and_history_real_sends(client, admin_h):
+    """A content read's `_links`, and the `history` a read, a listing row and a search row serve,
+    carry the members real sends in real's order; `_confluence_page` records the measurement."""
+    cid = client.get("/atlassian/wiki/rest/api/content", headers=admin_h).json()["results"][0]["id"]
+
+    def read(**params):
+        return client.get(f"/atlassian/wiki/rest/api/content/{cid}", headers=admin_h, params=params)
+
+    key = read(expand="space").json()["space"]["key"]
+
+    links = read(expand="history.lastUpdated").json()["_links"]
+    assert list(links) == [
+        "editui",
+        "webui",
+        "edituiv2",
+        "context",
+        "self",
+        "tinyui",
+        "collection",
+        "base",
+    ]
+    assert [
+        links[name] for name in ("editui", "edituiv2", "context", "self", "collection", "base")
+    ] == [
+        f"/pages/resumedraft.action?draftId={cid}",
+        f"/spaces/{key}/pages/edit-v2/{cid}",
+        "/wiki",
+        f"http://testserver/wiki/rest/api/content/{cid}",
+        "/rest/api/content",
+        "http://testserver/wiki",
+    ]
+
+    listed = client.get(
+        "/atlassian/wiki/rest/api/content", headers=admin_h, params={"expand": "history"}
+    ).json()["results"][0]
+    found = client.get(
+        "/atlassian/wiki/rest/api/search",
+        headers=admin_h,
+        params={"cql": f"id={cid}", "expand": "content.history"},
+    ).json()["results"][0]["content"]
+    assert listed["id"] == found["id"] == cid
+    got = [
+        (list(history), list(history["_expandable"].items()), history["_links"])
+        for history in (
+            read(expand="history").json()["history"],
+            listed["history"],
+            found["history"],
+            read(expand="history.bogus").json()["history"],
+            read(expand="history.lastUpdated").json()["history"],
+            read(expand="history.previousVersion").json()["history"],
+        )
+    ]
+    six = [
+        ("lastUpdated", ""),
+        ("previousVersion", ""),
+        ("lastOwnedBy", ""),
+        ("contributors", ""),
+        ("nextVersion", ""),
+        ("ownedBy", ""),
+    ]
+    members = ["latest", "createdBy", "createdDate", "_expandable", "_links"]
+    to_history = {"self": f"http://testserver/wiki/rest/api/content/{cid}/history"}
+    assert got == [
+        (members, six, to_history),
+        (members, six, to_history),
+        (members, six, to_history),
+        (members, six, to_history),
+        (
+            ["lastUpdated", *members],
+            [
+                ("previousVersion", ""),
+                ("lastOwnedBy", ""),
+                ("contributors", ""),
+                ("nextVersion", ""),
+                ("ownedBy", ""),
+            ],
+            to_history,
+        ),
+        (
+            members,
+            [
+                ("lastUpdated", ""),
+                ("lastOwnedBy", ""),
+                ("contributors", ""),
+                ("nextVersion", ""),
+                ("ownedBy", ""),
+            ],
+            to_history,
+        ),
+    ]
 
 
 def test_confluence_expands_permissions_with_one_entry_per_grant(tmp_path):

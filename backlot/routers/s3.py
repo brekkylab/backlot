@@ -543,6 +543,24 @@ def _precondition(request, etag: str, last_modified: datetime):
     return None
 
 
+def _if_range_holds(request, etag: str, last_modified: datetime) -> bool:
+    """Whether a `Range` is read beside the request's `If-Range`, as real S3 read one (us-east-1,
+    `Range: bytes=0-3`, GET and HEAD alike, 2026-11-28 and 2026-12-07): with no `If-Range`, with
+    one whose first line starts with `"` or `W/` and whose lines ``_etag_matches`` matches to the
+    unquoted ETag ``etag``, or with one whose first line is a date ``_http_date`` reads that is
+    neither before ``last_modified`` nor after now. So `"x", "<etag>"`, `"<etag>"x` and a date a
+    second after `Last-Modified` keep the range, where the bare ETag, `w/"<etag>"`, `*`, a date in
+    the future and `Last-Modified` in ISO 8601 give the whole object at 200 with no
+    `Content-Range`."""
+    sent = request.headers.getlist("if-range")
+    if not sent:
+        return True
+    if sent[0].startswith(('"', "W/")):
+        return _etag_matches(sent, etag)
+    d = _http_date(sent[0])
+    return d is not None and last_modified <= d <= datetime.now(timezone.utc)
+
+
 def _xml(
     body: str,
     status: int = 200,
@@ -701,11 +719,19 @@ _BUCKET_CHARACTERS = re.compile(r"[-.0-9A-Z_a-z]*")
 
 
 def path_refusal(method: str, raw_path: bytes) -> Response | None:
-    """Real's 400 for a path it cannot read, or None: `InvalidURI`, naming the path as sent, where
-    its escapes do not decode to UTF-8 (``backlot.utf8_escapes.decodes``); then `InvalidBucketName`,
+    """Real's 400 for a path it cannot read, or None: an empty 400 with no `Content-Type` where the
+    bucket, its escapes decoded, is `..`; then `InvalidURI`, naming the path as sent, where its
+    escapes do not decode to UTF-8 (``backlot.utf8_escapes.decodes``); then `InvalidBucketName`,
     naming the bucket with its escapes decoded and a `+` as a space, where the bucket so decoded
-    holds a character outside :data:`_BUCKET_CHARACTERS`. A `HEAD` gets the status and no body
-    (:func:`_head`).
+    holds a character outside :data:`_BUCKET_CHARACTERS` or a nonempty name has fewer than 3 or
+    more than 255 characters. A `HEAD` refused with either of the last two gets the status and no
+    body (:func:`_head`).
+
+    Measured on 2026-11-28 (UTC) against `s3.us-east-1.amazonaws.com`, signed, with names of 1, 2,
+    3, 63, 64, 255, 256 and 257 characters, and on 2026-12-07 with no credential, where the length
+    counted was the decoded one, and a bucket sent as `..`, `%2E%2E`, `%2e%2e` or `.%2E` was the
+    empty 400 on a `GET`, `HEAD`, `PUT`, `POST`, `DELETE`, `PATCH` and `OPTIONS` and ahead of a
+    key's `%80`.
 
     Measured on 2026-10-30 (UTC) against `s3.us-east-1.amazonaws.com` with no credential, with a
     `GET` at a bucket that does not exist and in its key: in a bucket name, each printable ASCII
@@ -726,19 +752,21 @@ def path_refusal(method: str, raw_path: bytes) -> Response | None:
     `InvalidURI` naming the path as sent. On 2026-11-09 a `GET` of `\\no%2Fpe` named `\\no` and
     one of `\\nope#x` named `\\nope#x`. Each closed the connection."""
     path = raw_path.removeprefix(b"/s3")
+    decoded = urllib.parse.unquote_plus(path.decode("latin-1"))
+    # a target that starts with a `\` has no `/` ahead of its bucket, which is its first segment
+    rooted = decoded.partition("/")[2] if decoded.startswith("/") else decoded
+    bucket = rooted.partition("/")[0]
+    if bucket == "..":
+        return Response(status_code=400)
     if not utf8_escapes.decodes(path):
         refusal = _error(
             "InvalidURI",
             "Couldn't parse the specified URI.",
             f"<URI>{_xml_text(path.decode('latin-1'))}</URI>",
         )
+    elif _BUCKET_CHARACTERS.fullmatch(bucket) and (not bucket or 3 <= len(bucket) <= 255):
+        return None
     else:
-        decoded = urllib.parse.unquote_plus(path.decode("latin-1"))
-        # a target that starts with a `\` has no `/` ahead of its bucket, which is its first segment
-        rooted = decoded.partition("/")[2] if decoded.startswith("/") else decoded
-        bucket = rooted.partition("/")[0]
-        if _BUCKET_CHARACTERS.fullmatch(bucket):
-            return None
         refusal = _error(
             "InvalidBucketName",
             "The specified bucket is not valid.",
@@ -2293,6 +2321,8 @@ async def object_get(request: Request, bucket: str, key: str):
     headers["Content-Type"] = ctype
 
     rng = request.headers.get("range")
+    if rng and not _if_range_holds(request, etag.strip('"'), _http_date(last_modified)):
+        rng = None
     status, start, end = 200, 0, total - 1
     if rng:
         parsed = _parse_range(rng, total)

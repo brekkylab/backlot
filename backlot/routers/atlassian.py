@@ -207,6 +207,7 @@ _P_JIRA_COMMENTS = {
 _P_CQL = {
     "parameters": [
         qp("cql", required=True),
+        qp("cqlcontext"),
         qp("cursor"),
         qp("limit", "integer"),
         qp("start", "integer"),
@@ -4025,6 +4026,55 @@ async def confluence_space_get(key: str, request: Request):
     return _space(request, conn, container, _str_param(request, "expand", "") or "", listed=False)
 
 
+def _cql_context_binds(value: str) -> bool:
+    """Whether real reads ``value``, a `cqlcontext`, as a search context.
+
+    Measured on Confluence Cloud on 2026-12-07. Real reads the first JSON value and ignores what
+    follows it, so `{"a":1} x` and `{"a":1}{"b":2}` are read. It refuses `NaN` and `Infinity`, a
+    number of more than 1000 digits as :func:`_jira_json_number` counts them, and nesting deeper
+    than 1000 levels; a value nested deep enough to exhaust Python's reader first is refused too.
+    The value is an object. A `spaceKey` that is an array or an object is refused, a `contentId`
+    is an integer or a string :func:`_parse_long` reads, within a `long` either way, and
+    `contentStatuses` is an array of strings; each of the three may be null. Seven other names
+    given an object were not read. Real answers a JSON null as the value, or among
+    `contentStatuses`, with a null-pointer 500, which this server refuses."""
+    oversized: list[_JiraOversizedNumber] = []
+    try:
+        context, _end = json.JSONDecoder(
+            parse_constant=_refuse_a_json_constant,
+            parse_int=_jira_json_number(int, oversized),
+            parse_float=_jira_json_number(float, oversized),
+        ).raw_decode(value.lstrip(" \t\n\r"))
+    except (ValueError, RecursionError):
+        return False
+    if oversized or not isinstance(context, dict):
+        return False
+    level, depth = [context], 0
+    while level and depth <= 1000:
+        depth += 1
+        level = [
+            inner
+            for outer in level
+            for inner in (outer.values() if isinstance(outer, dict) else outer)
+            if isinstance(inner, (dict, list))
+        ]
+    content_id = context.get("contentId")
+    statuses = context.get("contentStatuses")
+    return (
+        depth <= 1000
+        and not isinstance(context.get("spaceKey"), (list, dict))
+        and (
+            content_id is None
+            or (isinstance(content_id, str) and _parse_long(content_id) is not None)
+            or (type(content_id) is int and -(2**63) <= content_id < 2**63)
+        )
+        and (
+            statuses is None
+            or (isinstance(statuses, list) and all(isinstance(each, str) for each in statuses))
+        )
+    )
+
+
 @router.get("/wiki/rest/api/search", response_model=ConfluenceResults, openapi_extra=_P_CQL)
 async def confluence_cql_search(request: Request):
     """CQL search used by Confluence clients (e.g. mcp-atlassian). Real reads a query as a
@@ -4062,6 +4112,10 @@ async def confluence_cql_search(request: Request):
     if not cqls or not cqls[0]:
         raise errors_atlassian.cql_required()
     cql = cqls[0]
+    # the first value, before the negative check (Confluence Cloud, 2026-12-07)
+    context = (request.query_params.getlist("cqlcontext") or [""])[0]
+    if context and not _cql_context_binds(context):
+        raise errors_atlassian.cql_context_not_parsed(context)
     m = re.search(r'(?:text|title)\s*~\s*"?([^"~]+)"?', cql) or re.search(r'~\s*"?([^"~]+)"?', cql)
     term = m.group(1).strip() if m else ""
 
@@ -4666,7 +4720,7 @@ async def confluence_content_get(content_id: str, request: Request):
     expand = _str_param(request, "expand", None)
     if not expand:
         expand = "space,history,version"
-    return _confluence_page(conn, request, row, expand)
+    return _confluence_page(conn, request, row, expand, single=True)
 
 
 @router.get(
@@ -5180,7 +5234,9 @@ def _content_statuses(request: Request) -> list[str]:
     return gdocs._java_hash_order(dict.fromkeys(members))
 
 
-def _confluence_page(conn, request: Request, row, expand: str, search: bool = False) -> dict:
+def _confluence_page(
+    conn, request: Request, row, expand: str, search: bool = False, single: bool = False
+) -> dict:
     created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
     updated = row["updated_ts"] if row["updated_ts"] is not None else created
     cid = row["id"]
@@ -5334,12 +5390,29 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
                 found.extend(below)
                 level = [kid["id"] for kid in below]
         page["descendants"] = member("descendant", found, "descendants")
-    page["_links"] = {
+    site = _site(request)
+    links = {
         "webui": webui,
         "tinyui": f"/x/{cid}",
         "editui": f"/pages/resumedraft.action?draftId={cid}",
-        "self": f"{_site(request)}/wiki/rest/api/content/{cid}",
+        "self": f"{site}/wiki/rest/api/content/{cid}",
     }
+    # The read of one content carries eight `_links` in this order, measured on a Confluence Cloud
+    # site's `/wiki/rest/api/content/{id}` on 2026-12-07 over seven pages, each of which gave
+    # `editui`, `edituiv2`, `context`, `self`, `collection` and `base` in the form served here. The
+    # site held no blog post: a blog post's `edituiv2` is this server's reading.
+    if single:
+        links = {
+            "editui": links["editui"],
+            "webui": webui,
+            "edituiv2": f"/spaces/{key}/{ctype}s/edit-v2/{cid}",
+            "context": "/wiki",
+            "self": links["self"],
+            "tinyui": links["tinyui"],
+            "collection": "/rest/api/content",
+            "base": f"{site}/wiki",
+        }
+    page["_links"] = links
 
     # The representations this server renders for a `body` expansion, in the order they are served.
     def atlas_doc_format() -> str:
@@ -5460,16 +5533,38 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     # `body` and none of the three that read expanded, measured on 2026-10-23.
     if "history" in wanted:
         expandable.pop("history")
-        page["history"] = {
-            "latest": True,
-            "createdDate": synth.rfc3339_millis(created),
-            "createdBy": _conf_user(author, _site(request)),
-            "lastUpdated": {
+        # A `history` serves `lastUpdated` first and only to an `expand` that names it
+        # (`history.lastUpdated`), then `latest`, `createdBy` and `createdDate`, an `_expandable`
+        # naming the six members below, each empty, less each one `expand` names under `history.`,
+        # and a `_links.self` to the history. Measured on Confluence Cloud on 2026-12-07 on the
+        # content read, a listing row, a child listing's row, a `children.page` row and a search
+        # row's `content`, each at version 1; a name real does not know (`history.bogus`) takes
+        # none away. Real serves `contributors` and `ownedBy` to an `expand` that names them, and
+        # this server does not.
+        history = {}
+        if "lastUpdated" in wanted["history"]:
+            history["lastUpdated"] = {
                 "when": synth.rfc3339_millis(updated),
                 "by": _conf_user(author, _site(request)),
                 "number": vnum,
-            },
+            }
+        history["latest"] = True
+        history["createdBy"] = _conf_user(author, _site(request))
+        history["createdDate"] = synth.rfc3339_millis(created)
+        history["_expandable"] = {
+            name: ""
+            for name in (
+                "lastUpdated",
+                "previousVersion",
+                "lastOwnedBy",
+                "contributors",
+                "nextVersion",
+                "ownedBy",
+            )
+            if name not in wanted["history"]
         }
+        history["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/history"}
+        page["history"] = history
     if "version" in wanted:
         expandable.pop("version")
         page["version"] = {
@@ -7635,7 +7730,7 @@ _NO_JSON = object()
 
 def _refuse_a_json_constant(name: str):
     """Refuses the three constants Python's JSON reads and real's does not
-    (:func:`_cql_search_after`)."""
+    (:func:`_cql_search_after`, :func:`_cql_context_binds`)."""
     raise ValueError(name)
 
 

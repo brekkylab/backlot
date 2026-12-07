@@ -141,8 +141,11 @@ def test_linear_issue_by_uuid_and_by_identifier(client, admin_h, ro_conn):
     by_key = gql(client, '{ issue(id: "ENG-101") { id identifier title } }', admin_h)
     issue = by_key.json()["data"]["issue"]
     assert issue["identifier"] == "ENG-101"
-    by_uuid = gql(client, "{ issue(id: %s) { identifier } }" % lit(issue["id"]), admin_h)
-    assert by_uuid.json()["data"]["issue"]["identifier"] == "ENG-101"
+    # `linear_filters.as_served_id` records what an upper-case id answered.
+    got = []
+    for value in (issue["id"], issue["id"].upper()):
+        got.append(gql(client, "{ issue(id: %s) { identifier } }" % lit(value), admin_h).json())
+    assert got == [{"data": {"issue": {"identifier": "ENG-101"}}}] * 2
 
 
 def test_linear_issue_by_identifier_is_case_insensitive(client, admin_h):
@@ -192,18 +195,10 @@ def test_linear_comment_url_is_the_issue_url_with_the_ids_first_eight(client, ad
 def test_linear_team_resolves_by_key_and_uuid(client, admin_h, ro_conn):
     key = gql(client, '{ team(id: "ENG") { id key name } }', admin_h).json()["data"]["team"]
     assert (key["key"], key["name"]) == ("ENG", "engineering")
-    assert (
-        gql(client, "{ team(id: %s) { key } }" % lit(key["id"]), admin_h).json()["data"]["team"][
-            "key"
-        ]
-        == "ENG"
-    )
-    # The container's own raw name is a third, Backlot-only affordance on top of the two real
-    # spellings above (key, uuid) -- costs nothing, so it stays alongside them.
-    assert (
-        gql(client, '{ team(id: "engineering") { key } }', admin_h).json()["data"]["team"]["key"]
-        == "ENG"
-    )
+    got = []
+    for value in (key["id"], key["id"].upper(), "engineering"):
+        got.append(gql(client, "{ team(id: %s) { key } }" % lit(value), admin_h).json())
+    assert got == [{"data": {"team": {"key": "ENG"}}}] * 3
 
 
 def test_linear_team_issue_count_excludes_archived_issues(tmp_path):
@@ -346,7 +341,11 @@ def test_linear_team_lists_its_states_labels_projects_and_cycles(client, admin_h
     assert [s["id"] for s in nodes] == sorted((s["id"] for s in nodes), reverse=True)
     for state in nodes:
         q = "{ workflowState(id: %s) { id name type color position createdAt } }"
-        assert gql(client, q % lit(state["id"]), admin_h).json()["data"]["workflowState"] == state
+        got = [
+            gql(client, q % lit(value), admin_h).json()
+            for value in (state["id"], state["id"].upper())
+        ]
+        assert got == [{"data": {"workflowState": state}}] * 2
     assert {s["name"] for s in des["started"]["nodes"]} == {"In Progress", "In Review"}
     triage = {s["name"]: s["position"] for s in lists("BLA", admin_h)["states"]["nodes"]}
     assert triage["Triage"] == -0.5
@@ -788,17 +787,23 @@ def test_linear_by_id_relation_roots_answer(client, admin_h):
         "cycle { id } labels { nodes { id } } } }",
         admin_h,
     ).json()["data"]["issue"]
-    assert gql(
-        client,
-        "{ workflowState(id: %s) { name team { key } } }" % lit(issue["state"]["id"]),
-        admin_h,
-    ).json()["data"]["workflowState"] == {"name": "In Progress", "team": {"key": "ENG"}}
-    assert (
-        gql(client, "{ user(id: %s) { email } }" % lit(issue["assignee"]["id"]), admin_h).json()[
-            "data"
-        ]["user"]["email"]
-        == "bob@acme.com"
-    )
+    cases = [
+        (
+            "workflowState",
+            issue["state"]["id"],
+            "name team { key }",
+            {"name": "In Progress", "team": {"key": "ENG"}},
+        ),
+        ("user", issue["assignee"]["id"], "email", {"email": "bob@acme.com"}),
+    ]
+    got, expected = [], []
+    for root, value, fields, entity in cases:
+        for spelling in (value, value.upper()):
+            got.append(
+                gql(client, "{ %s(id: %s) { %s } }" % (root, lit(spelling), fields), admin_h).json()
+            )
+            expected.append({"data": {root: entity}})
+    assert got == expected
     assert (
         gql(client, "{ project(id: %s) { name } }" % lit(issue["project"]["id"]), admin_h).json()[
             "data"
@@ -3742,11 +3747,20 @@ def test_issue_filter_by_id_resolves_both_key_spaces_and_a_bogus_id_matches_noth
         json={"query": '{ issue(id: "ENG-1") { id } }'},
         headers={"Authorization": fclient.__dict__["_admin"]},
     ).json()["data"]["issue"]["id"]
-    assert ids(fclient, '{id: {eq: "ENG-1"}}') == ["ENG-1"]  # identifier form
-    assert ids(fclient, '{id: {eq: "%s"}}' % uuid) == ["ENG-1"]  # served UUID form
-    assert ids(fclient, '{id: {eq: "ZZZ-404"}}') == []  # sentinel: matches nothing
-    assert ids(fclient, '{id: {eq: "eng-1"}}') == ["ENG-1"]  # case-insensitive, as Linear's is
-    assert ids(fclient, '{id: {in: ["%s", "ENG-2", "ZZZ-9"]}}' % uuid) == ["ENG-1", "ENG-2"]
+    cases = [
+        ('{id: {eq: "ENG-1"}}', ["ENG-1"]),
+        ('{id: {eq: "%s"}}' % uuid, ["ENG-1"]),
+        ('{id: {eq: "%s"}}' % uuid.upper(), ["ENG-1"]),
+        ('{id: {eq: "ZZZ-404"}}', []),
+        ('{id: {eq: "eng-1"}}', ["ENG-1"]),
+        ('{id: {in: ["%s", "ENG-2", "ZZZ-9"]}}' % uuid, ["ENG-1", "ENG-2"]),
+        ('{id: {in: ["%s"]}}' % uuid.upper(), ["ENG-1"]),
+        ('{id: {neq: "%s"}}' % uuid.upper(), ["DES-1", "ENG-2"]),
+        ('{id: {nin: ["%s"]}}' % uuid.upper(), ["DES-1", "ENG-2"]),
+        ('{id: {eq: "ABCDEFAB-1234-4234-8234-ABCDEFABCDEF"}}', []),
+        ('{id: {in: ["ABCDEFAB-1234-4234-8234-ABCDEFABCDEF"]}}', []),
+    ]
+    assert [ids(fclient, query) for query, _ in cases] == [want for _, want in cases]
 
 
 # --- string comparators --------------------------------------------------------------
@@ -3925,9 +3939,28 @@ def test_derived_state_type_expands_to_the_matching_names(fclient):
 
 
 def test_derived_team_key_is_not_the_team_name(fclient):
-    assert ids(fclient, '{team: {key: {eq: "ENG"}}}') == ["ENG-1", "ENG-2"]
-    assert ids(fclient, '{team: {name: {eq: "engineering"}}}') == ["ENG-1", "ENG-2"]
-    assert ids(fclient, '{team: {key: {eq: "engineering"}}}') == []  # key != name
+    team_id = synth.linear_team_id("engineering")
+    cases = [
+        ('{team: {key: {eq: "ENG"}}}', ["ENG-1", "ENG-2"]),
+        ('{team: {name: {eq: "engineering"}}}', ["ENG-1", "ENG-2"]),
+        ('{team: {key: {eq: "engineering"}}}', []),
+        ('{team: {id: {eq: "%s"}}}' % team_id, ["ENG-1", "ENG-2"]),
+        ('{team: {id: {eq: "%s"}}}' % team_id.upper(), ["ENG-1", "ENG-2"]),
+        ('{team: {id: {in: ["%s"]}}}' % team_id.upper(), ["ENG-1", "ENG-2"]),
+        ('{team: {id: {neq: "%s"}}}' % team_id.upper(), ["DES-1"]),
+        ('{team: {id: {nin: ["%s"]}}}' % team_id.upper(), ["DES-1"]),
+        ('{team: {id: {eq: "ABCDEFAB-1234-4234-8234-ABCDEFABCDEF"}}}', []),
+        ('{team: {name: {eq: "ENGINEERING"}}}', []),
+        ('{team: {key: {eq: "eng"}}}', []),
+        # As Linear answered on 2026-12-07.
+        ("{team: {id: {eq: null}}}", []),
+        ("{team: {id: {neq: null}}}", ALL),
+        ("{team: {id: {}}}", ALL),
+        ("{team: {id: null}}", ALL),
+        ("{team: {id: {in: []}}}", []),
+        ("{team: {id: {nin: []}}}", ALL),
+    ]
+    assert [ids(fclient, query) for query, _ in cases] == [want for _, want in cases]
 
 
 def test_negated_derived_filter_keeps_null_column_rows(fclient):

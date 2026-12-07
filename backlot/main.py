@@ -748,10 +748,9 @@ async def refuse_a_nul_in_a_name_a_github_route_reads(request: Request, call_nex
 
 @_middleware(lambda scope: errors.s3.owns(_url_path(scope)))
 async def refuse_an_s3_path_real_cannot_read(request: Request, call_next):
-    """Answer an `/s3` path whose escapes do not decode, or whose bucket holds a character no bucket
-    name holds, as real does (``s3.path_refusal``), ahead of the route and the credential.
-    Registered before ``answer_s3_with_request_ids``, which makes it the inner of the two, so the
-    refusal carries the request's ids."""
+    """Answer an `/s3` path real cannot read as real does (``s3.path_refusal``), ahead of the route
+    and the credential. Registered before ``answer_s3_with_request_ids``, which makes it the inner
+    of the two, so the refusal carries the request's ids."""
     refusal = s3.path_refusal(request.method, request.scope["raw_path"])
     return refusal if refusal is not None else await call_next(request)
 

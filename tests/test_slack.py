@@ -11,6 +11,7 @@ import json
 import re
 import time
 import urllib.parse
+import uuid
 
 import pytest
 import yaml
@@ -1256,9 +1257,15 @@ def test_slack_search_sort_dir_outside_the_enum_is_invalid_arguments(client, adm
 
 
 def _unstamped(answer: dict) -> dict:
-    """``answer`` without `cache_ts`, the epoch second `users.list` answers at, so two requests
-    for the same page compare equal when a second turns between them."""
-    return {k: v for k, v in answer.items() if k != "cache_ts"}
+    """``answer`` without `cache_ts`, the epoch second `users.list` answers at, and without each
+    search match's `iid`, minted for each answer, so two requests for the same page compare
+    equal."""
+    out = {k: v for k, v in answer.items() if k != "cache_ts"}
+    messages = out.get("messages")
+    if isinstance(messages, dict) and "matches" in messages:
+        matches = [{k: v for k, v in m.items() if k != "iid"} for m in messages["matches"]]
+        out["messages"] = {**messages, "matches": matches}
+    return out
 
 
 _UNSET = "<the argument left out>"
@@ -1951,6 +1958,62 @@ def test_slack_replies_answer_a_reply_ts_with_that_reply(client, admin_h):
     assert set(rep) == {"ok", "messages", "has_more"}
     assert [m["ts"] for m in rep["messages"]] == [hit["ts"]]
     assert rep["messages"][0]["thread_ts"] == hit["thread_ts"]
+
+
+def test_slack_search_matches_carry_blocks_db_message_iid_and_no_reactions(tmp_path):
+    records = [
+        {
+            "source_type": "slack",
+            "doc_id": "s-plain",
+            "channel": "inc",
+            "content": "searchmatchtoken plain message",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": 1700000100,
+        },
+        {
+            "source_type": "slack",
+            "doc_id": "s-reacted",
+            "channel": "inc",
+            "content": "searchmatchtoken reacted message",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": 1700000200,
+            "reactions": [{"name": "thumbsup", "users": ["ava@acme.com"]}],
+        },
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        history = client.get(
+            "/slack/api/conversations.history",
+            headers=h,
+            params={"channel": synth.slack_channel_id("inc")},
+        ).json()["messages"]
+        blocks = {m["text"]: m["blocks"] for m in history}
+        got, iids = {}, []
+        for method in ("search.messages", "search.all"):
+            for run in (1, 2):
+                matches = client.get(
+                    f"/slack/api/{method}", headers=h, params={"query": "searchmatchtoken"}
+                ).json()["messages"]["matches"]
+                for hit in matches:
+                    iids.append(hit["iid"])
+                    got[method, run, hit["text"]] = (
+                        hit["blocks"],
+                        hit["db_message"],
+                        hit.get("no_reactions", "absent"),
+                    )
+        assert got == {
+            (method, run, text): (blocks[text], {}, no_reactions)
+            for method in ("search.messages", "search.all")
+            for run in (1, 2)
+            for text, no_reactions in (
+                ("searchmatchtoken plain message", True),
+                ("searchmatchtoken reacted message", "absent"),
+            )
+        }
+        assert len(set(iids)) == len(iids) == 8
+        assert {uuid.UUID(iid).version for iid in iids} == {4}
 
 
 # --- Slack: enrichment did not change the responses ---------------------------------------

@@ -3172,6 +3172,12 @@
         }
       },
       "fields": {
+        "messages.matches[].blocks": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: a match carried `blocks` when `conversations.history` or `conversations.replies` served the message with them, the same blocks on the ten compared, and none for a `bot_add` or a `channel_purpose` message, which those serve with none. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
         "messages.matches[].channel.is_archived": {
           "kind": "extra_field",
           "severity": "breaking",
@@ -3196,13 +3202,21 @@
           "detail": "Backlot serves it; the vendor's reference documents no such field",
           "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].iid": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].db_message": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: each of the 80 matches found for two words carried `db_message`, an empty object. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
         "messages.matches[].next": {
           "kind": "missing_field",
           "severity": "gap"
+        },
+        "messages.matches[].no_reactions": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: a match carried `no_reactions` `true` when `conversations.history` served the message with no reactions and no `no_reactions` member when it served some, on the ten compared. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
         "messages.matches[].previous": {
           "kind": "missing_field",
@@ -3266,6 +3280,12 @@
         }
       },
       "fields": {
+        "messages.matches[].blocks": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: a match carried `blocks` when `conversations.history` or `conversations.replies` served the message with them, the same blocks on the ten compared, and none for a `bot_add` or a `channel_purpose` message, which those serve with none. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
         "messages.matches[].channel.is_archived": {
           "kind": "extra_field",
           "severity": "breaking",
@@ -3290,9 +3310,17 @@
           "detail": "Backlot serves it; the vendor's reference documents no such field",
           "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].iid": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].db_message": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: each of the 80 matches found for two words carried `db_message`, an empty object. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
+        "messages.matches[].no_reactions": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: a match carried `no_reactions` `true` when `conversations.history` served the message with no reactions and no `no_reactions` member when it served some, on the ten compared. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         }
       }
     },

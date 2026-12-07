@@ -10496,3 +10496,101 @@ def test_github_organization_id_canonicalization(gh_client, gh_admin_h):
         r = c.get(f"/github/organizations/{rest}", headers=gh_admin_h)
         answered[rest] = (r.status_code, r.json())
     assert answered == rows
+
+
+_VALIDATED_VARY = (
+    "Accept, Authorization, Cookie, X-GitHub-OTP,Accept-Encoding, Accept, X-Requested-With"
+)
+_CONTENTS_VARY = (
+    "Accept, Authorization, Cookie, X-GitHub-OTP, Accept-Encoding, Accept, X-Requested-With"
+)
+
+# The repository, its issue and tag listings and a contents file carry an `etag`, their `vary`
+# and, on all but the issue listing, a `last-modified`, and a matching conditional request, `GET`
+# or `HEAD`, is an empty 304 that keeps them, has none of the headers
+# `backlot.routers.github.NOT_MODIFIED_DROPS` names and leaves `x-ratelimit-used` where it was.
+# The measurement is the one `backlot.routers.github.validators`, `is_not_modified` and
+# `rate_limit_headers` record: an `If-None-Match` of the answer's own `etag` or `*` drew the 304
+# on all four, an `If-Modified-Since` at or after the `last-modified` drew it where there was one,
+# and `"bogus"`, `garbage` and a date of 1990 drew the 200; the last column is what an empty
+# `If-None-Match` beside a date of 2099 drew. The two listings are of repositories with a second
+# page, so their 200 carries a `link`.
+_VALIDATED_ROUTES = [
+    pytest.param("codebase", True, _VALIDATED_VARY, 200, id="repository"),
+    pytest.param("diffable/issues?per_page=1", False, _VALIDATED_VARY, 200, id="issues"),
+    pytest.param("stated-repo/tags?per_page=1", True, _VALIDATED_VARY, 200, id="tags"),
+    pytest.param("codebase/contents/README.md", True, _CONTENTS_VARY, 304, id="contents file"),
+]
+
+
+@pytest.mark.parametrize("rest, has_last_modified, vary, empty_none_match", _VALIDATED_ROUTES)
+def test_github_a_matching_conditional_request_is_an_empty_304(
+    gh_client, gh_admin_h, gh_org, rest, has_last_modified, vary, empty_none_match
+):
+    c, _ = gh_client
+    url = f"/github/repos/{gh_org}/{rest}"
+    answer = c.get(url, headers=gh_admin_h)
+    assert answer.status_code == 200
+    etag = answer.headers["etag"]
+    assert re.fullmatch(r'"[0-9a-f]{40}"|"[0-9a-f]{64}"', etag)
+    assert answer.headers["vary"] == vary
+    assert ("last-modified" in answer.headers) is has_last_modified
+    again = c.get(url, headers=gh_admin_h)
+    assert again.headers["etag"] == etag
+    used = again.headers["x-ratelimit-used"]
+
+    matching = [
+        {"If-None-Match": etag},
+        {"If-None-Match": f"W/{etag}"},
+        {"If-None-Match": f'"bogus", {etag}'},
+        {"If-None-Match": "*"},
+    ]
+    if has_last_modified:
+        matching += [
+            {"If-Modified-Since": answer.headers["last-modified"]},
+            {"If-Modified-Since": "Sat, 03 Oct 2099 00:00:00 GMT"},
+        ]
+    for sent in matching:
+        r = c.get(url, headers={**gh_admin_h, **sent})
+        assert (r.status_code, r.content, sent) == (304, b"", sent)
+        assert [
+            name
+            for name in ("content-length", "content-type", "link", "x-github-media-type")
+            if name in r.headers
+        ] == []
+        assert r.headers["etag"] == etag
+        assert r.headers["vary"] == vary
+        assert r.headers.get("last-modified") == answer.headers.get("last-modified")
+        assert r.headers["x-ratelimit-used"] == used
+    head = c.head(url, headers={**gh_admin_h, "If-None-Match": etag})
+    assert (head.status_code, head.content, head.headers["x-ratelimit-used"]) == (304, b"", used)
+
+    unmatched = [
+        {"If-None-Match": '"bogus"'},
+        {"If-Modified-Since": "garbage"},
+        {"If-Modified-Since": "Mon, 01 Jan 1990 00:00:00 GMT"},
+    ]
+    if not has_last_modified:
+        unmatched.append({"If-Modified-Since": "Sat, 03 Oct 2099 00:00:00 GMT"})
+    for sent in unmatched:
+        r = c.get(url, headers={**gh_admin_h, **sent})
+        assert (r.status_code, sent) == (200, sent)
+        assert r.content == answer.content
+        assert r.headers["etag"] == etag
+
+    late = {"If-None-Match": "", "If-Modified-Since": "Sat, 03 Oct 2099 00:00:00 GMT"}
+    assert c.get(url, headers={**gh_admin_h, **late}).status_code == empty_none_match
+
+
+def test_github_a_conditional_request_on_a_404_and_a_401_is_answered_as_without_it(
+    gh_client, gh_admin_h, gh_org
+):
+    """A 404 and an unauthenticated 401 carry no validators and are not turned into a 304."""
+    c, _ = gh_client
+    condition = {"If-None-Match": "*"}
+    missing = c.get(f"/github/repos/{gh_org}/no-such-repo", headers={**gh_admin_h, **condition})
+    assert missing.status_code == 404
+    assert "etag" not in missing.headers
+    anonymous = c.get(f"/github/repos/{gh_org}/codebase", headers=condition)
+    assert anonymous.status_code == 401
+    assert "etag" not in anonymous.headers

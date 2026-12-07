@@ -3262,10 +3262,14 @@ def _search_match(conn, row) -> dict:
             m["blocks"] = blocks
     if not _reactions(row):
         m["no_reactions"] = True
-    if row[
-        "thread_ts"
-    ]:  # a hit inside a thread carries its root ts so the client can fetch replies
-        m["thread_ts"] = row["thread_ts"]
+    # A hit carries no `thread_ts`, and one inside a thread ends its permalink in
+    # `?thread_ts=<root ts>`, with no `cid`. Measured against slack.com/api `search.messages` on
+    # 2026-12-06 on 78 matches: none of the 31 thread roots, 36 replies and 11 standalone messages
+    # carried `thread_ts`, the roots' and replies' permalinks ended in `?thread_ts=` and the
+    # thread's ts (a root's own), and the standalone ones had no query. `search.all` answered the
+    # same way on 2026-12-07, on 79 matches: 31 roots, 36 replies and 12 standalone messages.
+    if row["thread_ts"]:
+        m["permalink"] += f"?thread_ts={row['thread_ts']}"
     return m
 
 

@@ -15325,7 +15325,7 @@ def test_gmail_size_estimate_matches_raw_bytes_in_every_format(tmp_path, title, 
 
 def _gmail_searched(settings, token, records, rows):
     """Each row's query sent on both listings, as ``{(listing, query): (status, the doc_ids it
-    listed)}``."""
+    listed, or the error body it answered)}``."""
     doc_id = {served_id("gmail", r["doc_id"]): r["doc_id"] for r in records}
     answered = {}
     with client_for(settings, reload=True) as c:
@@ -15339,19 +15339,22 @@ def _gmail_searched(settings, token, records, rows):
                 listed = {doc_id[m["id"]] for m in r.json().get(listing, [])}
                 answered[listing, query] = (
                     r.status_code,
-                    listed if r.status_code == 200 else r.text,
+                    listed if r.status_code == 200 else r.json(),
                 )
     return answered
 
 
 def _gmail_listed(rows):
     """What `_gmail_searched` should answer for ``rows``: a 200 and each row's doc_ids on both
-    listings."""
-    return {
-        (listing, query): (200, set(expected))
-        for listing in ("messages", "threads")
-        for query, expected in rows
-    }
+    listings, or, for a row whose expected answer is a ``{"messages": ..., "threads": ...}``
+    mapping, each listing's own answer: a list of doc_ids for a 200, or a ``(status, body)``
+    pair for an error."""
+    answered = {}
+    for listing in ("messages", "threads"):
+        for query, expected in rows:
+            want = expected[listing] if isinstance(expected, dict) else expected
+            answered[listing, query] = want if isinstance(want, tuple) else (200, set(want))
+    return answered
 
 
 _GMAIL_CC_BCC_ROWS = [
@@ -27118,6 +27121,22 @@ _GMAIL_RFC822MSGID_RECORDS = [
     {"doc_id": "lunch", "title": "Lunch on Friday", "message_id": "<lunch-2026-02-02@acme.com>"},
     {"doc_id": "bare", "title": "No Message-ID of its own"},
 ]
+
+
+_GMAIL_FAILED_PRECONDITION = {
+    "error": {
+        "code": 400,
+        "message": "Precondition check failed.",
+        "errors": [
+            {
+                "message": "Precondition check failed.",
+                "domain": "global",
+                "reason": "failedPrecondition",
+            }
+        ],
+        "status": "FAILED_PRECONDITION",
+    }
+}
 _GMAIL_RFC822MSGID_ROWS = [
     ("rfc822msgid:<plan-2026-02-01@acme.com>", ["plan"]),
     ("rfc822msgid:plan-2026-02-01@acme.com", ["plan"]),
@@ -27135,12 +27154,59 @@ _GMAIL_RFC822MSGID_ROWS = [
     ("-rfc822msgid:plan-2026-02-01@acme.com", ["lunch", "bare"]),
     ("NOT rfc822msgid:<plan-2026-02-01@acme.com>", ["lunch", "bare"]),
     ("rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:plan-2026-02-01@acme.com", []),
+    # a Message-ID in parentheses reads as the value, as the comment at `_gmail_group_items`
+    # reads it
+    ("rfc822msgid:(plan-2026-02-01@acme.com)", ["plan"]),
+    # braces around `rfc822msgid:` values, as `_gmail_brace_glued` reads them
+    ("{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com}", []),
+    ("{rfc822msgid:lunch-2026-02-02@acme.com rfc822msgid:plan-2026-02-01@acme.com}", []),
+    ("{subject:zzzq rfc822msgid:plan-2026-02-01@acme.com}", []),
+    ("{rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:lunch-2026-02-02@acme.com}", ["plan"]),
+    ("{subject:rollout rfc822msgid:lunch-2026-02-02@acme.com}", []),
+    (
+        "{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com }",
+        ["plan", "lunch"],
+    ),
+    ("{rfc822msgid:lunch-2026-02-02@acme.com}", ["lunch"]),
+    ("{rfc822msgid:plan-2026-02-01@acme.com subject:zzzq}", ["plan"]),
+    ('{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:"lunch-2026-02-02@acme.com"}', []),
+    ("{-rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com}", ["lunch"]),
+    (
+        "-{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["plan", "lunch", "bare"],
+    ),
+    (
+        "-{rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["lunch", "bare"],
+    ),
+    (
+        "{rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["plan", "lunch"],
+    ),
+    (
+        "-{rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["bare"],
+    ),
+    ("{subject:zzzq OR rfc822msgid:plan-2026-02-01@acme.com}", ["plan"]),
+    # a group holding `rfc822msgid:""` keeps its braces, so the empty value reads as a member
+    # of the union that matches nothing
+    ('-{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
+    # an `rfc822msgid:` with an empty quoted value is refused with 400 on `messages.list` and
+    # answered with 200 and no threads on `threads.list`, as `_gmail_msgid_empty` reads it
+    ('rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('-rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('NOT rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('probe rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    # a lone quote is no refusal: 200 and no message on both listings
+    ('rfc822msgid:"', []),
 ]
 
 
 def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
-    """The rule `_gmail_msgid_value` records, on both listings: the message whose `Message-ID` the
-    value names, and with `-` or `NOT` in front every other message."""
+    """The rules `_gmail_msgid_value`, `_gmail_brace_glued` and `_gmail_msgid_empty` record, on
+    both listings: the message whose `Message-ID` the value names, and with `-` or `NOT` in
+    front every other message; a `}` glued to a value ends the value, and an empty quoted value
+    is a 400 on `messages.list` and no thread on `threads.list`."""
     records = [
         {
             "source_type": "gmail",

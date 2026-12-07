@@ -529,7 +529,8 @@ def invalid_max_results() -> GoogleError:
 
 
 def failed_precondition(message: str) -> GoogleError:
-    """The editor APIs' "right shape, wrong state" 400 — an Office file read as a native doc."""
+    """The editor APIs' "right shape, wrong state" 400 — an Office file read as a native doc — and
+    Gmail's ``Precondition check failed.`` (``routers.google.gmail_messages_list``)."""
     return GoogleError(400, message, reason="failedPrecondition", status="FAILED_PRECONDITION")
 
 

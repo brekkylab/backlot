@@ -15325,7 +15325,7 @@ def test_gmail_size_estimate_matches_raw_bytes_in_every_format(tmp_path, title, 
 
 def _gmail_searched(settings, token, records, rows):
     """Each row's query sent on both listings, as ``{(listing, query): (status, the doc_ids it
-    listed)}``."""
+    listed, or the error body it answered)}``."""
     doc_id = {served_id("gmail", r["doc_id"]): r["doc_id"] for r in records}
     answered = {}
     with client_for(settings, reload=True) as c:
@@ -15339,19 +15339,22 @@ def _gmail_searched(settings, token, records, rows):
                 listed = {doc_id[m["id"]] for m in r.json().get(listing, [])}
                 answered[listing, query] = (
                     r.status_code,
-                    listed if r.status_code == 200 else r.text,
+                    listed if r.status_code == 200 else r.json(),
                 )
     return answered
 
 
 def _gmail_listed(rows):
     """What `_gmail_searched` should answer for ``rows``: a 200 and each row's doc_ids on both
-    listings."""
-    return {
-        (listing, query): (200, set(expected))
-        for listing in ("messages", "threads")
-        for query, expected in rows
-    }
+    listings, or, for a row whose expected answer is a ``{"messages": ..., "threads": ...}``
+    mapping, each listing's own answer: a list of doc_ids for a 200, or a ``(status, body)``
+    pair for an error."""
+    answered = {}
+    for listing in ("messages", "threads"):
+        for query, expected in rows:
+            want = expected[listing] if isinstance(expected, dict) else expected
+            answered[listing, query] = want if isinstance(want, tuple) else (200, set(want))
+    return answered
 
 
 _GMAIL_CC_BCC_ROWS = [
@@ -27074,6 +27077,30 @@ _GMAIL_RFC822MSGID_RECORDS = [
     {"doc_id": "lunch", "title": "Lunch on Friday", "message_id": "<lunch-2026-02-02@acme.com>"},
     {"doc_id": "bare", "title": "No Message-ID of its own"},
 ]
+
+
+# Not rows here: with the suggestions, 5 of the 22 brace queries still differ from real (the
+# measurements at `_gmail_brace_glued`). Three whose `OR` is outside a closed group, since the
+# braces are gone and a top-level `OR` is not read here: `{rfc822msgid:A OR rfc822msgid:B}`
+# answers no message where real answers both, `{subject:zzzq OR rfc822msgid:A}` no message
+# where real answers A's, and `-{rfc822msgid:A OR rfc822msgid:B}` every message where real
+# answers every message but A's and B's. Two with a bracket outside any group:
+# `rfc822msgid:(A` and `rfc822msgid:B}` answer no message where real answers A's and B's
+# message.
+_GMAIL_FAILED_PRECONDITION = {
+    "error": {
+        "code": 400,
+        "message": "Precondition check failed.",
+        "errors": [
+            {
+                "message": "Precondition check failed.",
+                "domain": "global",
+                "reason": "failedPrecondition",
+            }
+        ],
+        "status": "FAILED_PRECONDITION",
+    }
+}
 _GMAIL_RFC822MSGID_ROWS = [
     ("rfc822msgid:<plan-2026-02-01@acme.com>", ["plan"]),
     ("rfc822msgid:plan-2026-02-01@acme.com", ["plan"]),
@@ -27094,23 +27121,45 @@ _GMAIL_RFC822MSGID_ROWS = [
     # a Message-ID in parentheses reads as the value, as the comment at `_gmail_group_items`
     # reads it
     ("rfc822msgid:(plan-2026-02-01@acme.com)", ["plan"]),
-    # a `{…}` group whose last term is an `rfc822msgid:` value with the `}` right after it
-    # answers no message, as `_gmail_brace_dead` reads it
+    # a `}` right after an `rfc822msgid:` value ends that value, not the group, so the `{…}`
+    # reads as a `(…)` and its terms AND, as `_gmail_brace_glued` reads it
     ("{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com}", []),
     ("{rfc822msgid:lunch-2026-02-02@acme.com rfc822msgid:plan-2026-02-01@acme.com}", []),
     ("{subject:zzzq rfc822msgid:plan-2026-02-01@acme.com}", []),
+    ("{rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:lunch-2026-02-02@acme.com}", ["plan"]),
+    ("{subject:rollout rfc822msgid:lunch-2026-02-02@acme.com}", []),
     (
         "{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com }",
         ["plan", "lunch"],
     ),
     ("{rfc822msgid:lunch-2026-02-02@acme.com}", ["lunch"]),
     ("{rfc822msgid:plan-2026-02-01@acme.com subject:zzzq}", ["plan"]),
+    # a group holding `rfc822msgid:""` keeps its braces, so the empty value reads as a member
+    # of the union that matches nothing
+    ('-{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
+    # an `rfc822msgid:` with an empty quoted value is refused with 400 on `messages.list` and
+    # answered with 200 and no threads on `threads.list`, as `_gmail_msgid_empty` reads it
+    ('rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('-rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('NOT rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('probe rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    # a lone quote is no refusal: 200 and no message on both listings
+    ('rfc822msgid:"', []),
+    # an `OR` with a real value is refused on `messages.list` and answered with no thread on
+    # `threads.list`, where real answers the real value's message on both listings, since a
+    # top-level `OR` is not read here
+    (
+        'rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
 ]
 
 
 def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
-    """The rule `_gmail_msgid_value` records, on both listings: the message whose `Message-ID` the
-    value names, and with `-` or `NOT` in front every other message."""
+    """The rules `_gmail_msgid_value`, `_gmail_brace_glued` and `_gmail_msgid_empty` record, on
+    both listings: the message whose `Message-ID` the value names, and with `-` or `NOT` in
+    front every other message; a `}` glued to a value ends the value, and an empty quoted value
+    is a 400 on `messages.list` and no thread on `threads.list`."""
     records = [
         {
             "source_type": "gmail",
@@ -27127,52 +27176,3 @@ def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_RFC822MSGID_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
-
-
-def test_gmail_rfc822msgid_empty_quoted_value_is_a_500_on_messages_list(tmp_path):
-    """An `rfc822msgid:` with an empty quoted value is a 500 on `messages.list` and a 200 with
-    no threads on `threads.list`, as the check in `gmail_messages_list` reads it."""
-    records = [
-        {
-            "source_type": "gmail",
-            "mailbox": "ava",
-            "content": "body",
-            "author_email": "bob@acme.com",
-            "readers": ["ava@acme.com"],
-            "created": "2026-02-01T09:00:00Z",
-            **r,
-        }
-        for r in _GMAIL_RFC822MSGID_RECORDS
-    ]
-    settings = tiny_corpus(tmp_path, records)
-    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
-    expected = {
-        "error": {
-            "code": 500,
-            "message": "Internal error encountered.",
-            "errors": [
-                {
-                    "message": "Internal error encountered.",
-                    "domain": "global",
-                    "reason": "backendError",
-                }
-            ],
-            "status": "INTERNAL",
-        }
-    }
-    with client_for(settings, reload=True) as c:
-        for query in ('rfc822msgid:""', 'probe rfc822msgid:""'):
-            r = c.get(
-                "/gmail/v1/users/me/messages",
-                headers={"Authorization": f"Bearer {token}"},
-                params={"q": query},
-            )
-            assert r.status_code == 500, query
-            assert r.json() == expected, query
-            r = c.get(
-                "/gmail/v1/users/me/threads",
-                headers={"Authorization": f"Bearer {token}"},
-                params={"q": query},
-            )
-            assert r.status_code == 200, query
-            assert r.json().get("threads", []) == [], query

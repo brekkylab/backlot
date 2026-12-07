@@ -3962,7 +3962,7 @@ def test_hubspot_reads_carry_the_associations_member_when_asked(client, admin_h)
     holding `{id, type}` with the id a string and the type named `<from>_to_<to>`, a second
     `_unlabeled` entry for the same link on the contact-company pair in both directions, and no
     member at all on a record with no link to the asked types. The note's link answers one entry,
-    as contact-deal did, since the company-note pair was not measured."""
+    as contact-deal did, as `_ASSOCIATION_TWIN_PAIRS` records."""
     contacts = client.get(
         "/hubspot/crm/v3/objects/contacts", headers=admin_h, params={"limit": 100}
     ).json()["results"]
@@ -4139,11 +4139,18 @@ def test_hubspot_associations_member_serves_only_links_the_caller_may_follow(tmp
             headers=admin,
             params={"associations": "companies"},
         ).json()["associations"]
-        # Two targets, each with its `_unlabeled` twin, ordered by target id.
-        assert [e["id"] for e in both["companies"]["results"]] == sorted(
-            e["id"] for e in both["companies"]["results"]
-        )
-        assert len(both["companies"]["results"]) == 4
+        # Both targets by target id, then their `_unlabeled` twins in the same order.
+        first, second = sorted(served_id("hubspot", d) for d in ("acl-co", "acl-secret"))
+        assert both == {
+            "companies": {
+                "results": [
+                    {"id": first, "type": "contact_to_company"},
+                    {"id": second, "type": "contact_to_company"},
+                    {"id": first, "type": "contact_to_company_unlabeled"},
+                    {"id": second, "type": "contact_to_company_unlabeled"},
+                ]
+            }
+        }
 
         mine = client.get(
             f"/hubspot/crm/v3/objects/contacts/{rid}",
@@ -4158,6 +4165,98 @@ def test_hubspot_associations_member_serves_only_links_the_caller_may_follow(tmp
         assert all(
             e["id"] != served_id("hubspot", "acl-secret") for e in mine["companies"]["results"]
         )
+
+
+def test_hubspot_associations_member_names_tickets_and_meetings_as_real_does(tmp_path):
+    """The shared corpus holds no ticket and no meeting, so this one links a company to two
+    contacts, a ticket and a meeting, and reads the member from the company, the ticket, the meeting
+    and a contact."""
+
+    def record(doc_id, object_type, *targets):
+        return {
+            "source_type": "hubspot",
+            "doc_id": doc_id,
+            "object_type": object_type,
+            "title": doc_id,
+            "content": doc_id,
+            "author_email": "rep@acme.com",
+            "visibility": "public",
+            "properties": {},
+            "associations": [{"to": t} for t in targets],
+        }
+
+    records = [
+        record("nm-co", "companies"),
+        record("nm-c1", "contacts", "nm-co"),
+        record("nm-c2", "contacts", "nm-co"),
+        record("nm-t", "tickets", "nm-co"),
+        record("nm-m", "meetings", "nm-c1", "nm-co"),
+    ]
+    co, c1, t, m = (served_id("hubspot", d) for d in ("nm-co", "nm-c1", "nm-t", "nm-m"))
+    low, high = sorted(served_id("hubspot", d) for d in ("nm-c1", "nm-c2"))
+    rows = [
+        (
+            "companies",
+            co,
+            "contacts,tickets,meetings",
+            {
+                "contacts": {
+                    "results": [
+                        {"id": low, "type": "company_to_contact"},
+                        {"id": high, "type": "company_to_contact"},
+                        {"id": low, "type": "company_to_contact_unlabeled"},
+                        {"id": high, "type": "company_to_contact_unlabeled"},
+                    ]
+                },
+                "tickets": {
+                    "results": [
+                        {"id": t, "type": "company_to_ticket"},
+                        {"id": t, "type": "company_to_ticket_unlabeled"},
+                    ]
+                },
+                "meetings": {"results": [{"id": m, "type": "company_to_meeting_event"}]},
+            },
+        ),
+        (
+            "tickets",
+            t,
+            "companies",
+            {
+                "companies": {
+                    "results": [
+                        {"id": co, "type": "ticket_to_company"},
+                        {"id": co, "type": "ticket_to_company_unlabeled"},
+                    ]
+                }
+            },
+        ),
+        (
+            "meetings",
+            m,
+            "contacts,companies",
+            {
+                "contacts": {"results": [{"id": c1, "type": "meeting_event_to_contact"}]},
+                "companies": {"results": [{"id": co, "type": "meeting_event_to_company"}]},
+            },
+        ),
+        (
+            "contacts",
+            c1,
+            "meetings",
+            {"meetings": {"results": [{"id": m, "type": "contact_to_meeting_event"}]}},
+        ),
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        admin = {"Authorization": f"Bearer {settings.admin_token}"}
+        got = [
+            client.get(
+                f"/hubspot/crm/v3/objects/{object_type}/{rid}",
+                headers=admin,
+                params={"associations": asked},
+            ).json()["associations"]
+            for object_type, rid, asked, _ in rows
+        ]
+    assert got == [want for *_, want in rows]
 
 
 def test_hubspot_route_reads_the_stored_served_id_under_a_collision(tmp_path, monkeypatch):

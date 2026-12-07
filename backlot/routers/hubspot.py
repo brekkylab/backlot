@@ -799,16 +799,28 @@ def _keep(raw) -> list[str] | None:
 # same measurement as the member itself (api.hubapi.com, 2026-11-28): the contact-company link
 # answered `contact_to_company` AND `contact_to_company_unlabeled` in both directions, and the
 # company-deal link `company_to_deal` and `deal_to_company` with their `_unlabeled` twins, while
-# contact-deal in both directions answered one entry and no twin. Other pairs were not measured
-# and are served as contact-deal is.
+# contact-deal in both directions answered one entry and no twin. On 2026-12-07 the company-ticket
+# link answered `company_to_ticket` and `ticket_to_company` with their twins, while contact-ticket
+# and each note, task, call, email and meeting link read answered one entry. Other pairs were not
+# measured and are served as contact-deal is.
 _ASSOCIATION_TWIN_PAIRS = frozenset(
     {
         ("contacts", "companies"),
         ("companies", "contacts"),
         ("companies", "deals"),
         ("deals", "companies"),
+        ("companies", "tickets"),
+        ("tickets", "companies"),
     }
 )
+
+
+def _association_side(object_type: str) -> str:
+    """The name ``object_type`` takes on its side of an association type: `meeting_event` for
+    meetings, as real answered `contact_to_meeting_event` and `meeting_event_to_contact`
+    (api.hubapi.com, 2026-12-07), else its singular in :data:`_PLURAL`, or itself where that has
+    none."""
+    return "meeting_event" if object_type == "meetings" else _PLURAL.get(object_type, object_type)
 
 
 def _asked_associations(request: Request) -> list[str]:
@@ -835,17 +847,20 @@ def _association_member(request: Request, row, asked: list[str], visible) -> dic
     """The `associations` member a record read carries when the caller asked for types the record
     links to, or None. Measured against api.hubapi.com on 2026-11-28, on a portal of five
     contacts, five companies and three deals: one key per asked type the record has a link of,
-    `results` holding `{id, type}` with the id a string and the type named `<from>_to_<to>`, a
-    second `_unlabeled` entry for the same link on the pairs in :data:`_ASSOCIATION_TWIN_PAIRS`,
-    and no member at all on a record with no link to the asked types (2 of the 5 companies).
+    `results` holding `{id, type}` with the id a string and the type named `<from>_to_<to>` from
+    :func:`_association_side`, a second `_unlabeled` entry for the same link on the pairs in
+    :data:`_ASSOCIATION_TWIN_PAIRS`, and no member at all on a record with no link to the asked
+    types (2 of the 5 companies).
 
     A link whose target the caller cannot see is not served: the same target-side ACL the v4
     associations read applies, so a scoped token's record carries only the links it may follow.
-    The entries of a type are ordered by target id, the store's own order; the order inside
-    `results` was not measured."""
+    Inside `results` the entries named `<from>_to_<to>` come first and the `_unlabeled` ones after
+    them, each run ordered by target id, the store's own order: real answered so on 2026-12-07 for
+    each of the three lists that held two targets and their twins (two companies' contacts and one
+    company's deals)."""
     conn = auth.conn(request)
     from_type = _canonical(row["object_type"]) or row["object_type"]
-    singular_from = _PLURAL.get(from_type, from_type)
+    side_from = _association_side(from_type)
     member: dict = {}
     for to_type in asked:
         links: list = []
@@ -867,14 +882,14 @@ def _association_member(request: Request, row, asked: list[str], visible) -> dic
             after = page[-1]["to_id"]
         if not links:
             continue
-        results = []
+        labeled, unlabeled = [], []
         for r in links:
             to = _canonical(r["to_type"]) or r["to_type"]
-            name = f"{singular_from}_to_{_PLURAL.get(to, to)}"
-            results.append({"id": r["to_id"], "type": name})
+            name = f"{side_from}_to_{_association_side(to)}"
+            labeled.append({"id": r["to_id"], "type": name})
             if (from_type, to) in _ASSOCIATION_TWIN_PAIRS:
-                results.append({"id": r["to_id"], "type": f"{name}_unlabeled"})
-        member[to_type] = {"results": results}
+                unlabeled.append({"id": r["to_id"], "type": f"{name}_unlabeled"})
+        member[to_type] = {"results": labeled + unlabeled}
     return member or None
 
 

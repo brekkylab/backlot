@@ -1047,8 +1047,10 @@ def _head_refusal(selected: list[str], served_on_get: frozenset[str]) -> Respons
     return _head(405, {"Allow": "GET"} if selected[0] in served_on_get else None)
 
 
-def _auth(request: Request):
+def _auth(request: Request, *, parts_before_payload: bool = False):
     """``(caller, visible_ids, None)``, or ``(None, None, refusal)`` for a credential real refuses.
+
+    ``parts_before_payload`` is ``backlot.auth.resolve_sigv4``'s.
 
     An unsigned request is the anonymous caller's, who can see nothing (``backlot.acl``), so every
     bucket is one it cannot see: `NoSuchBucket`, the answer a user gets for a bucket it holds no
@@ -1056,7 +1058,7 @@ def _auth(request: Request):
     (measured 2026-09-29); for one this corpus holds, real says `AccessDenied`, and saying
     `NoSuchBucket` instead keeps an anonymous caller from learning which names the corpus holds.
     """
-    caller, refusal = auth.resolve_sigv4(request)
+    caller, refusal = auth.resolve_sigv4(request, parts_before_payload=parts_before_payload)
     if refusal is not None:
         return None, None, _refused_credential(refusal, request.method == "HEAD")
     return caller, auth.visible_ids(request, caller), None
@@ -1419,9 +1421,9 @@ def _group_of(key: str, prefix: str, delimiter: str) -> str | None:
 
 
 def _resume_after(marker: str, prefix: str, delimiter: str) -> tuple[str | None, str | None, bool]:
-    """The bound a V1 ``marker`` resumes from, and ListObjectVersions' ``key-marker``, as
-    ``(after, at, past_the_end)``: inside a group it resumes past the whole group, and anywhere
-    else past the key itself (see ``_list_objects``)."""
+    """The bound a V1 ``marker`` or V2 ``start-after`` resumes from, and ListObjectVersions'
+    ``key-marker``, as ``(after, at, past_the_end)``: inside a group it resumes past the whole
+    group, and anywhere else past the key itself (see ``_list_objects``)."""
     group = _group_of(marker, prefix, delimiter)
     if group:
         at = store.key_successor(group)
@@ -1620,7 +1622,8 @@ def _list_objects(
         else:
             at = value
     elif start_after:
-        after = start_after
+        # S3 skips the whole delimiter group holding StartAfter (measured 2026-12-06).
+        after, at, past_the_end = _resume_after(start_after, prefix, delimiter)
     elif marker:
         after, at, past_the_end = _resume_after(marker, prefix, delimiter)
     served = min(max_keys, _MAX_KEYS)
@@ -2114,7 +2117,21 @@ async def object_get(request: Request, bucket: str, key: str):
     `versioning`, `location`, `uploads`, `torrent`, and the conflict "acl, partNumber, uploadId"),
     and a valued one (`?part=x` is GetObject, `?part=x&uploadId=b&partNumber=1` the 405 naming
     `PART`), and so did a HEAD, each measured 2026-11-30. `?part=x&part=y` and `?part=x&part=x` were
-    GetObject and `?part=x&part=y&uploadId=b&partNumber=1` the 405 (2026-12-02)."""
+    GetObject and `?part=x&part=y&uploadId=b&partNumber=1` the 405 (2026-12-02).
+
+    GetObject, a GET with no selector, reads with ``_auth``'s ``parts_before_payload``. Beside a
+    current date, real GetObject answered a malformed header with the three-components 400 in 42 of
+    48 sends and with the hash's 400 in the rest (2026-12-04). With no date, it answered a malformed
+    header beside 64 hex digits or `UNSIGNED-PAYLOAD` with the date's 403 in every send, as it did
+    one beside 64 hex digits with an unreadable date or one two hours back; with no date and no hash
+    or `bogus`, with the date's 403 in 17 of 24 sends and the hash's 400 in the rest; and a header
+    of the right shape with no date and no hash with the date's 403 in 10 of 16 (2026-12-05). A GET
+    with `?acl`, `?tagging`, `?torrent`, `?versioning` or `?location` and a HEAD read the payload
+    hash first, so neither takes ``parts_before_payload``: the GET answered a malformed header with
+    the hash's 400 ahead of the header's and the date's in every send, and the HEAD answered 403 to
+    a malformed header beside 64 hex digits or `UNSIGNED-PAYLOAD` with no date and 400 to one with
+    no hash and no date, malformed or of the right shape (eight sends each, 2026-12-05).
+    """
     head = request.method == "HEAD"
     q = request.query_params
     selected = _key_selected(q)
@@ -2131,7 +2148,7 @@ async def object_get(request: Request, bucket: str, key: str):
     refused = _read_refusal(request, selected, _OBJECT_GET_REFUSALS, _OBJECT_GETS, first)
     if refused is not None:
         return refused
-    caller, visible, err = _auth(request)
+    caller, visible, err = _auth(request, parts_before_payload=not head and not selected)
     if err:
         return err
     # An unsigned GET or HEAD of an object with an override is real's 400, naming no bucket or key,
@@ -2403,7 +2420,10 @@ def _get_part(request: Request, bucket: str) -> Response:
     date with no date and `RequestTimeTooSkewed` dated 2020-01-01; `AWS garbage` got that 403 for an
     empty or unreadable date and, as `Bearer garbage` did, the 500 for one past the year 9999; and
     with a current date `AWS  garbage` got the 400 naming the header as sent and `AWS  <key>:sig`
-    ``_V4_ALGORITHM_ONLY``.
+    ``_V4_ALGORITHM_ONLY``. With a current date `AWS4-HMAC-SHA256 garbage` got the 400 naming the
+    header's three components with no `x-amz-content-sha256`, with `UNSIGNED-PAYLOAD` (2026-12-02)
+    and with `bogus` (2026-12-04), and `AWS4-ECDSA-P256-SHA256 garbage` got it with none
+    (2026-12-04), so the components are read ahead of the payload hash here (``date_first``).
 
     Its query is refused in this order: a repeated `part`, then a missing or repeated `uploadId`,
     then a missing or repeated `partNumber`, the missing one as above and the repeated one 400

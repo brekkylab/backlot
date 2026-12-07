@@ -16,6 +16,7 @@ import math
 import re
 import time
 import urllib.parse
+import uuid
 from collections.abc import Callable
 
 from fastapi import APIRouter, Request
@@ -35,7 +36,9 @@ router = APIRouter(prefix="/slack/api", tags=["slack"])
 # --- OpenAPI enrichment --------------------------------------------------
 # Params are read query-or-form via _param/_int, so we document them with openapi_extra instead
 # of changing the handler signatures (which would break the form-body read path). Response models
-# use extra="allow" so the builders' full field set passes through unfiltered.
+# use extra="allow" so the builders' full field set passes through unfiltered. A model serves the
+# fields it declares first, in the order declared (`ok` on `_SlackOk`), then the rest in the order
+# the handler returns them.
 
 
 class _SlackOk(BaseModel):
@@ -86,14 +89,16 @@ class SlackApiTest(_SlackOk):
 
 
 class SlackSearch(_SlackOk):
+    """`search.messages` answers `query` before `messages`, measured against slack.com/api on
+    2026-12-02."""
+
+    query: str = ""
     messages: dict = {}
 
 
 class SlackSearchAll(_SlackOk):
     """`search.all` answers `query` before `messages`, measured against slack.com/api on
-    2026-12-01. A response model serves the fields it declares first, in the order declared
-    (`ok` on :class:`_SlackOk`), then the rest in the order :func:`search_all` returns them.
-    """
+    2026-12-01."""
 
     query: str = ""
     messages: dict = {}
@@ -104,9 +109,11 @@ class SlackFileSearch(_SlackOk):
 
     Its own model rather than :class:`SlackSearch`, because a declared field with a default is
     SERVED whether or not the handler returns it: measured 2026-09-22, `search.files` answers
-    `{files, ok, query}` against slack.com. `search.all` is the method that answers both blocks.
+    `{files, ok, query}` against slack.com, and on 2026-12-02 it answered `query` before `files`.
+    `search.all` is the method that answers both blocks.
     """
 
+    query: str = ""
     files: dict = {}
 
 
@@ -126,7 +133,8 @@ _P_CONVERSATIONS_LIST = _P_PAGED + [
     )
 ]
 _P_CHANNEL = [qp("channel", required=True)]
-_P_INFO = [qp("channel", required=True), qp("include_num_members", "boolean")]
+_P_LOCALE = qp("include_locale", "boolean")
+_P_INFO = [qp("channel", required=True), qp("include_num_members", "boolean"), _P_LOCALE]
 
 # The one workspace Backlot emulates. Every conversation is in it, shared with nobody, so the
 # sharing ids below are all this team or empty.
@@ -164,7 +172,7 @@ _P_HISTORY = [
     qp("inclusive", "boolean"),
 ]
 _P_REPLIES = [qp("channel", required=True), qp("ts", required=True)] + _P_HISTORY[1:]
-_P_USER = [qp("user", required=True)]
+_P_USER = [qp("user", required=True), _P_LOCALE]
 _P_SEARCH = [
     qp("query", required=True),
     qp("count", "integer"),
@@ -459,12 +467,17 @@ class Undecodable(str):
     """A form value whose bytes are not UTF-8. Real reads it as an argument that is there and names
     nothing: `channel=%FF` is `channel_not_found`, `limit=%FF` the number refusal and `token=%FF`
     `invalid_auth`, beside a valid bearer header too. So it is a U+FFFD to the methods, and
-    `api_test` echoes it as `null`, as real does. A search's `query` is the exception: real answers
-    `internal_error` for one on each search method, after the credential and the number and
-    `sort_dir` refusals."""
+    `api_test` echoes it as `null`, as real does. Two arguments are the exceptions: real answers
+    `internal_error` for a search's `query`, on each search method, after the credential and the
+    number and `sort_dir` refusals, and `conversations_replies` reads its `ts` from `text`, the
+    value with U+FFFD in place of what is not UTF-8 and the rest kept."""
 
-    def __new__(cls):
-        return super().__new__(cls, "\ufffd")
+    text: str
+
+    def __new__(cls, raw: bytes):
+        value = super().__new__(cls, "\ufffd")
+        value.text = raw.decode("utf-8", "replace")
+        return value
 
 
 def post_content_type(request: Request) -> str:
@@ -977,7 +990,7 @@ def _register(pairs: list[tuple[bytes, bytes | None]]) -> tuple[dict | None, str
         try:
             args[name] = raw_value.decode("utf-8")
         except UnicodeDecodeError:
-            args[name] = Undecodable()
+            args[name] = Undecodable(raw_value)
     if not registered:
         return None, None
     if any(not _ARG_NAME.fullmatch(name) for name in args):
@@ -1367,6 +1380,82 @@ def _handle(email: str) -> str:
     return email.split("@")[0].replace(".", "")
 
 
+def _slackbot_obj(*, listed: bool = False) -> dict:
+    """Slack's built-in member, not a principal or an app bot.
+
+    Measured on slack.com/api on 2026-11-28 and 2026-12-04 (`users.info?user=USLACKBOT`,
+    `users.list`): 20 user keys and 23 profile keys, no email, `is_bot: false`; the list puts it
+    first and adds only `profile.fields: {}`. On 2026-11-28 lowercase `uslackbot` was
+    `user_not_found`. On 2026-12-04 the images were at `a.slack-edge.com/80588`, and the token was a
+    user's that is not an admin: `has_2fa` was on that user's member alone, not on Slackbot. The
+    timezone fields are the values read on both dates, Pacific Standard Time; the avatar revision is
+    synthesized.
+    """
+    profile = {
+        "always_active": True,
+        "avatar_hash": "sv" + synth._digest(SLACKBOT_ID)[:10],
+        "display_name": "Slackbot",
+        "display_name_normalized": "Slackbot",
+        "real_name": "Slackbot",
+        "real_name_normalized": "Slackbot",
+        "first_name": "slackbot",
+        "last_name": "",
+        "phone": "",
+        "skype": "",
+        "title": "",
+        "status_emoji": "",
+        "status_text": "",
+        "status_text_canonical": "",
+        "status_emoji_display_info": [],
+        "status_expiration": 0,
+        "team": TEAM_ID,
+        **{
+            f"image_{size}": f"https://a.slack-edge.com/80588/img/slackbot_{size}.png"
+            for size in (24, 32, 48, 72, 512)
+        },
+        "image_192": (
+            "https://a.slack-edge.com/80588/marketing/img/avatars/slackbot/avatar-slackbot.png"
+        ),
+        **({"fields": {}} if listed else {}),
+    }
+    return {
+        "color": "757575",
+        "deleted": False,
+        "id": SLACKBOT_ID,
+        "is_admin": False,
+        "is_app_user": False,
+        "is_bot": False,
+        "is_email_confirmed": False,
+        "is_owner": False,
+        "is_primary_owner": False,
+        "is_restricted": False,
+        "is_ultra_restricted": False,
+        "name": "slackbot",
+        "profile": profile,
+        "real_name": "Slackbot",
+        "team_id": TEAM_ID,
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Standard Time",
+        "tz_offset": -28800,
+        "updated": 0,
+        "who_can_share_contact_card": "EVERYONE",
+    }
+
+
+def _with_locale(request: Request, obj: dict) -> dict:
+    """A user or channel object, with its `locale` when `include_locale` asks for it.
+
+    Measured on slack.com/api on 2026-12-05 with `true`: `users.info` added it to a person and a
+    bot and `users.list` to each member neither deleted nor Slackbot, `users.info` gave a deleted
+    member none and Slackbot one, and `conversations.info` added it to a public channel. In
+    `users.info` on the token's own member, `1` added it too, and `false` and `0` did not. No
+    corpus states a locale, so each one served is ``en-US``.
+    """
+    if _flag(request, "include_locale") and not obj.get("deleted"):
+        obj["locale"] = "en-US"
+    return obj
+
+
 def _user_obj(conn, email: str, caller: Caller) -> dict:
     u = store.get_user(conn, email)
     display = u["display_name"] if u else email.split("@")[0]
@@ -1573,7 +1662,7 @@ async def conversations_info(request: Request):
         visible_ids=ids,
         caller=caller,
     )
-    return {"ok": True, "channel": ch}
+    return {"ok": True, "channel": _with_locale(request, ch)}
 
 
 @router.api_route(
@@ -1716,8 +1805,9 @@ async def conversations_replies(request: Request):
     # space, tab, LF, CR, NUL, NBSP, U+3000, `x` or `.9` after it, or a space, tab, NBSP, `x`, `+`
     # or `0` before it, served the thread, a reply's with a space or `x` after it served that
     # reply, and the root's with a seventh fraction digit, or its seconds alone, was
-    # `thread_not_found`.
-    ts = _slack_ts(_param(request, "ts"))
+    # `thread_not_found`. In a form body, the root's ts with `%FF` after it served the thread too.
+    sent = _param(request, "ts")
+    ts = _slack_ts(sent.text if isinstance(sent, Undecodable) else sent)
     name = _channel_name(conn, _param(request, "channel") or "")
     ids = auth.visible_ids(request, caller)
     # The channel is answered before the thread, and answered the same way its siblings answer it.
@@ -1869,7 +1959,7 @@ async def conversations_members(request: Request):
     methods=["GET", "POST"],
     response_model=SlackUsersList,
     response_model_exclude_unset=True,
-    openapi_extra={"parameters": _P_PAGED},
+    openapi_extra={"parameters": _P_PAGED + [_P_LOCALE]},
 )
 async def users_list(request: Request):
     conn = auth.conn(request)
@@ -1887,18 +1977,19 @@ async def users_list(request: Request):
             return _err("fatal_error")
         if sent:
             return _err("internal_error")
-        emails = store.all_user_emails(conn)
+        emails = [None, *store.all_user_emails(conn)]
         cursor = next_cursor(0, 1, len(emails))
         return {  # what real answers here is recorded with the pages below
             "ok": True,
-            **({"offset": synth.slack_user_id(emails[0])} if cursor else {}),
+            **({"offset": SLACKBOT_ID} if cursor else {}),
             "members": [],
             "cache_ts": int(time.time()),
             "response_metadata": {"next_cursor": cursor},
         }
-    # The roster is the registered user principals — the employee directory plus internal mail/doc
-    # authors. Slack transcript speakers are NOT added, and that is a limitation of the upstream
-    # dataset rather than a modelling choice, so it is stated plainly here and in the README.
+    # Slackbot precedes the registered user principals — the employee directory plus internal
+    # mail/doc authors. Slack transcript speakers are NOT added, and that is a limitation of the
+    # upstream dataset rather than a modelling choice, so it is stated plainly here and in the
+    # README.
     #
     # The speakers are NOT "mostly external": measured on a real corpus, of 74,138 distinct
     # speakers only 3,971 (5.4%) are principals and ALL 70,167 of the rest are on the org's own
@@ -1912,7 +2003,7 @@ async def users_list(request: Request):
     offset = decode_cursor_or_none(_param(request, "cursor"))
     if offset is None:
         return _err("invalid_cursor")
-    emails = store.all_user_emails(conn)
+    emails = [None, *store.all_user_emails(conn)]
     # A first page whose `limit`, as sent, equals the member count serves one member fewer, and a
     # next cursor whose page holds the last one; a page after a cursor is served as asked. Measured
     # on slack.com/api, a workspace of 27 members: on 2026-12-02 `limit=26` served 26 members,
@@ -1925,7 +2016,12 @@ async def users_list(request: Request):
     asked = None if sent is None else _slack_number("limit", sent)
     page_size = limit - 1 if offset == 0 and asked == limit == len(emails) > 1 else limit
     page = emails[offset : offset + page_size]
-    members = [_user_obj(conn, e, caller) for e in page]
+    members = [
+        _slackbot_obj(listed=True)
+        if e is None
+        else _with_locale(request, _user_obj(conn, e, caller))
+        for e in page
+    ]
     cursor = next_cursor(offset, len(page), len(emails))
     # Real answers `offset` right after `ok` on a page with a next page, naming the next page's
     # first member, and `cache_ts`, the second of the answer's `Date` header, after `members`
@@ -1956,15 +2052,16 @@ async def users_info(request: Request):
     if err is not None:
         return err
     uid = _param(request, "user")
-    for e in store.all_user_emails(conn):
-        if synth.slack_user_id(e) == uid:
-            return {"ok": True, "user": _user_obj(conn, e, caller)}
+    if uid == SLACKBOT_ID:
+        return {"ok": True, "user": _with_locale(request, _slackbot_obj())}
     # Display-only Slack speakers/bots (deploybot@…, payments-bot slugged to paymentsbot@…) aren't
     # principals; resolve them from the message authors so their IDs don't come back user_not_found.
-    email = _slack_author_by_uid(request, conn, uid)
-    if email:
-        return {"ok": True, "user": _user_obj(conn, email, caller)}
-    return _err("user_not_found")
+    email = next(
+        (e for e in store.all_user_emails(conn) if synth.slack_user_id(e) == uid), None
+    ) or _slack_author_by_uid(request, conn, uid)
+    if not email:
+        return _err("user_not_found")
+    return {"ok": True, "user": _with_locale(request, _user_obj(conn, email, caller))}
 
 
 def _slack_author_by_uid(request: Request, conn, uid: str) -> str | None:
@@ -3115,25 +3212,56 @@ def _search_match(conn, row) -> dict:
     (`docs.slack.dev/reference/methods/search.messages`, read 2026-09-22). It goes through
     `_handle` for that reason: a hit and a user object name one person, and a client that reads
     the id off `user` and the handle off `username` must not get two spellings of them.
+
+    Measured against slack.com on 2026-11-28 and 2026-12-06: a match carries the message's
+    `blocks` as `conversations.history` serves them, an empty `db_message`, `no_reactions` `true`
+    when the message has no reactions and no such member when it has some, and an `iid`, a
+    version 4 UUID that differed for one message between two requests of the same query and
+    between `search.messages` and `search.all`, so it is minted for each match served.
     """
     ch = row["channel"]
     cid = synth.slack_channel_id(ch)
     text = row["content"]
     ts = row["ts"]
+    seed = f"{ch}:{ts}"
+    # Measured against slack.com/api on 2026-12-06: `search.messages` and `search.all` hits in a
+    # channel no other workspace shares, public or private, carry these 13 keys, with `is_channel`
+    # true, `is_private` telling the two apart, `is_archived` true only in an archived channel,
+    # every other `is_*` flag false and `pending_shared` `[]`. Backlot channels are
+    # single-workspace and nothing archives one, so each key but `id`, `name` and `is_private` is a
+    # constant.
     m = {
         "type": "message",
         "team": TEAM_ID,
         "channel": {
             "id": cid,
             "name": ch,
+            "is_channel": True,
+            "is_group": False,
+            "is_im": False,
+            "is_mpim": False,
             "is_private": not store.container_has_public(conn, "slack", ch),
+            "is_shared": False,
+            "is_org_shared": False,
+            "is_ext_shared": False,
+            "is_pending_ext_shared": False,
+            "is_archived": False,
+            "pending_shared": [],
         },
         "user": _uid(row["author_email"]),
         "username": _handle(row["author_email"]),
         "ts": ts,
         "text": text,
         "permalink": f"https://{get_settings().org_name}.slack.com/archives/{cid}/p{ts.replace('.', '')}",
+        "db_message": {},
+        "iid": str(uuid.uuid4()),
     }
+    if row["subtype"] in (None, "thread_broadcast"):
+        blocks = synth.slack_blocks(text, seed)
+        if blocks:
+            m["blocks"] = blocks
+    if not _reactions(row):
+        m["no_reactions"] = True
     if row[
         "thread_ts"
     ]:  # a hit inside a thread carries its root ts so the client can fetch replies

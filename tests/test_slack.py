@@ -11,6 +11,7 @@ import json
 import re
 import time
 import urllib.parse
+import uuid
 
 import pytest
 import yaml
@@ -197,12 +198,79 @@ def test_slack_users_info_resolves_author(client, admin_h, ro_conn):
         0
     ]
     uid = synth.slack_user_id(email)
-    j = client.post("/slack/api/users.info", headers=admin_h, data={"user": uid}).json()
-    assert j["ok"] is True
-    assert j["user"]["id"] == uid and j["user"]["profile"]["email"] == email
-    # a bogus id still 404s (clause honored, cache doesn't invent users)
-    bad = client.post("/slack/api/users.info", headers=admin_h, data={"user": "UZZZZZZZZZZ"}).json()
-    assert bad == {"ok": False, "error": "user_not_found"}
+    # Slackbot's members and values are the measurement `_slackbot_obj` records, its avatar
+    # revision aside, which is Backlot's own.
+    profile = {
+        **dict.fromkeys(
+            ("display_name", "display_name_normalized", "real_name", "real_name_normalized"),
+            "Slackbot",
+        ),
+        **dict.fromkeys(
+            (
+                "last_name",
+                "phone",
+                "skype",
+                "title",
+                "status_emoji",
+                "status_text",
+                "status_text_canonical",
+            ),
+            "",
+        ),
+        "always_active": True,
+        "avatar_hash": "sv034cca8ea2",
+        "first_name": "slackbot",
+        "status_emoji_display_info": [],
+        "status_expiration": 0,
+        "team": slack.TEAM_ID,
+        **{
+            f"image_{size}": f"https://a.slack-edge.com/80588/img/slackbot_{size}.png"
+            for size in (24, 32, 48, 72, 512)
+        },
+        "image_192": (
+            "https://a.slack-edge.com/80588/marketing/img/avatars/slackbot/avatar-slackbot.png"
+        ),
+    }
+    slackbot = {
+        **dict.fromkeys(
+            (
+                "deleted",
+                "is_admin",
+                "is_app_user",
+                "is_bot",
+                "is_email_confirmed",
+                "is_owner",
+                "is_primary_owner",
+                "is_restricted",
+                "is_ultra_restricted",
+            ),
+            False,
+        ),
+        "color": "757575",
+        "id": "USLACKBOT",
+        "name": "slackbot",
+        "profile": profile,
+        "real_name": "Slackbot",
+        "team_id": slack.TEAM_ID,
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Standard Time",
+        "tz_offset": -28800,
+        "updated": 0,
+        "who_can_share_contact_card": "EVERYONE",
+    }
+    rows = [
+        (uid, (uid, email)),
+        ("UZZZZZZZZZZ", {"ok": False, "error": "user_not_found"}),
+        ("USLACKBOT", {"ok": True, "user": slackbot}),
+        ("uslackbot", {"ok": False, "error": "user_not_found"}),
+    ]
+    got = {}
+    for user, _ in rows:
+        j = client.post("/slack/api/users.info", headers=admin_h, data={"user": user}).json()
+        if user == uid and j.get("ok"):
+            j = (j["user"]["id"], j["user"]["profile"]["email"])
+        got[user] = j
+    assert got == dict(rows)
 
 
 # --- Slack fidelity ---------------------------------------------------------------------
@@ -1189,9 +1257,15 @@ def test_slack_search_sort_dir_outside_the_enum_is_invalid_arguments(client, adm
 
 
 def _unstamped(answer: dict) -> dict:
-    """``answer`` without `cache_ts`, the epoch second `users.list` answers at, so two requests
-    for the same page compare equal when a second turns between them."""
-    return {k: v for k, v in answer.items() if k != "cache_ts"}
+    """``answer`` without `cache_ts`, the epoch second `users.list` answers at, and without each
+    search match's `iid`, minted for each answer, so two requests for the same page compare
+    equal."""
+    out = {k: v for k, v in answer.items() if k != "cache_ts"}
+    messages = out.get("messages")
+    if isinstance(messages, dict) and "matches" in messages:
+        matches = [{k: v for k, v in m.items() if k != "iid"} for m in messages["matches"]]
+        out["messages"] = {**messages, "matches": matches}
+    return out
 
 
 _UNSET = "<the argument left out>"
@@ -1569,6 +1643,12 @@ def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_of
         for m in client.get(users, headers=admin_h, params={"limit": 1000}).json()["members"]
     ]
     assert len(every) > 6  # three `limit=3` pages or more
+    info = client.get("/slack/api/users.info", headers=admin_h, params={"user": "USLACKBOT"}).json()
+    first = client.get(users, headers=admin_h, params={"limit": 1}).json()["members"]
+    expected_first = (info.get("user") or {}) | {
+        "profile": {**(info.get("user") or {}).get("profile", {}), "fields": {}}
+    }
+    assert (every[0], first) == ("USLACKBOT", [expected_first])
     keys = ["ok", "offset", "members", "cache_ts", "response_metadata"]
     got, expected = {}, {}
 
@@ -1632,7 +1712,11 @@ def test_slack_users_list_serves_one_member_fewer_at_a_limit_equal_to_the_member
     with corpus_client(tmp_path, [one]) as (c, settings):
         h = {"Authorization": f"Bearer {settings.admin_token}"}
         got["a roster of one: 1, then 1"] = walk(c, h, {"limit": 1}, {"limit": 1})
-    expected["a roster of one: 1, then 1"] = [1]
+    expected["a roster of one: 1, then 1"] = [1, 1]
+    with corpus_client(tmp_path / "empty", []) as (c, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        got["Slackbot alone: 1, then 1"] = walk(c, h, {"limit": 1}, {"limit": 1})
+    expected["Slackbot alone: 1, then 1"] = [1]
     assert got == expected
 
 
@@ -1724,8 +1808,12 @@ def test_slack_search_all_answers_its_three_blocks_and_search_files_only_its_own
     assert j["posts"] == {"total": 0, "matches": []}
     # search.files must not carry `messages`: a client reading it off a file search gets a
     # KeyError from the real API (see SlackFileSearch's docstring in backlot/routers/slack.py).
+    # search.files and search.messages answer `query` before their block, as `SlackFileSearch` and
+    # `SlackSearch` record.
     f = client.post("/slack/api/search.files", headers=admin_h, data={"query": "the"}).json()
-    assert set(f) == {"ok", "query", "files"}
+    assert list(f) == ["ok", "query", "files"]
+    m = client.post("/slack/api/search.messages", headers=admin_h, data={"query": "the"}).json()
+    assert list(m) == ["ok", "query", "messages"]
 
 
 def _paged(n, total, count, page, pages, first, last, *warnings):
@@ -1870,6 +1958,62 @@ def test_slack_replies_answer_a_reply_ts_with_that_reply(client, admin_h):
     assert set(rep) == {"ok", "messages", "has_more"}
     assert [m["ts"] for m in rep["messages"]] == [hit["ts"]]
     assert rep["messages"][0]["thread_ts"] == hit["thread_ts"]
+
+
+def test_slack_search_matches_carry_blocks_db_message_iid_and_no_reactions(tmp_path):
+    records = [
+        {
+            "source_type": "slack",
+            "doc_id": "s-plain",
+            "channel": "inc",
+            "content": "searchmatchtoken plain message",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": 1700000100,
+        },
+        {
+            "source_type": "slack",
+            "doc_id": "s-reacted",
+            "channel": "inc",
+            "content": "searchmatchtoken reacted message",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": 1700000200,
+            "reactions": [{"name": "thumbsup", "users": ["ava@acme.com"]}],
+        },
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        history = client.get(
+            "/slack/api/conversations.history",
+            headers=h,
+            params={"channel": synth.slack_channel_id("inc")},
+        ).json()["messages"]
+        blocks = {m["text"]: m["blocks"] for m in history}
+        got, iids = {}, []
+        for method in ("search.messages", "search.all"):
+            for run in (1, 2):
+                matches = client.get(
+                    f"/slack/api/{method}", headers=h, params={"query": "searchmatchtoken"}
+                ).json()["messages"]["matches"]
+                for hit in matches:
+                    iids.append(hit["iid"])
+                    got[method, run, hit["text"]] = (
+                        hit["blocks"],
+                        hit["db_message"],
+                        hit.get("no_reactions", "absent"),
+                    )
+        assert got == {
+            (method, run, text): (blocks[text], {}, no_reactions)
+            for method in ("search.messages", "search.all")
+            for run in (1, 2)
+            for text, no_reactions in (
+                ("searchmatchtoken plain message", True),
+                ("searchmatchtoken reacted message", "absent"),
+            )
+        }
+        assert len(set(iids)) == len(iids) == 8
+        assert {uuid.UUID(iid).version for iid in iids} == {4}
 
 
 # --- Slack: enrichment did not change the responses ---------------------------------------
@@ -2571,7 +2715,7 @@ def test_slack_one_person_has_one_handle_across_the_surface(tmp_path):
         member = next(
             m
             for m in client.post("/slack/api/users.list", headers=h).json()["members"]
-            if m["profile"]["email"] == "ava.chen@acme.com"
+            if m["profile"].get("email") == "ava.chen@acme.com"
         )
         (hit,) = client.post(
             "/slack/api/search.messages", headers=h, params={"query": "gateway"}
@@ -2791,7 +2935,7 @@ def test_slack_has_2fa_answers_an_admin_caller_or_the_callers_own_member_and_onl
 
         def listed(headers):
             members = client.get("/slack/api/users.list", headers=headers).json()["members"]
-            return {u["profile"]["email"]: u for u in members}
+            return {u["profile"]["email"]: u for u in members if "email" in u["profile"]}
 
         by_ava, by_admin = listed(ava_h), listed(admin_h)
         assert "has_2fa" in by_ava["ava@acme.com"] and "has_2fa" not in by_ava["bo@acme.com"]
@@ -2848,6 +2992,7 @@ def test_slack_deactivation_changes_every_slack_answer_about_a_member_and_nothin
         by_email = {
             u["profile"]["email"]: u
             for u in client.get("/slack/api/users.list", headers=admin_h).json()["members"]
+            if "email" in u["profile"]
         }
         assert by_email["ava@acme.com"]["deleted"] is True
         assert "is_forgotten" not in by_email["ava@acme.com"]
@@ -2887,6 +3032,33 @@ def test_slack_deactivation_changes_every_slack_answer_about_a_member_and_nothin
         }
         assert listed["board-comp"]["is_private"] is True
         assert listed["incidents"]["is_private"] is False
+
+        # `include_locale`: see `_with_locale`. Each row is the argument sent and the `locale`
+        # on the object answered.
+        incidents = listed["incidents"]["id"]
+        rows = [
+            ("users.info", {"user": bo_uid}, "true", "en-US"),
+            ("users.info", {"user": bo_uid}, "1", "en-US"),
+            ("users.info", {"user": bo_uid}, "false", None),
+            ("users.info", {"user": bo_uid}, "0", None),
+            ("users.info", {"user": bo_uid}, None, None),
+            ("users.info", {"user": ava_uid}, "true", None),
+            ("users.info", {"user": "USLACKBOT"}, "true", "en-US"),
+            ("conversations.info", {"channel": incidents}, "true", "en-US"),
+            ("conversations.info", {"channel": incidents}, None, None),
+        ]
+        got = []
+        for method, params, sent, _ in rows:
+            extra = {} if sent is None else {"include_locale": sent}
+            answer = client.get(f"/slack/api/{method}", headers=admin_h, params=params | extra)
+            obj = answer.json()["user" if method == "users.info" else "channel"]
+            got.append((method, params, sent, obj.get("locale")))
+        assert got == rows
+        members = client.get(
+            "/slack/api/users.list", headers=admin_h, params={"include_locale": "true"}
+        ).json()["members"]
+        assert {m["id"]: m["locale"] for m in members if "locale" in m} == {bo_uid: "en-US"}
+
         # The two kinds of channel derive membership from different facts — speakers for a public
         # one, grantees for a private one — so deactivation has to be excluded from both.
         for name in ("incidents", "board-comp"):
@@ -4760,8 +4932,8 @@ _LESS = ["[ERROR] must be less than 1000 [json-pointer:/limit]"]
 # Each row is what `conversations.replies` is sent beside `channel` and the parent's `ts`, a
 # value of None not being sent; the messages it serves by place in the thread, the parent 0, or
 # the error and its lines; and the place its next cursor names. An int `ts`, bound or cursor is the
-# place of a message, a (before, place, after) `ts` is that message's ts between the two, and a
-# bytes cursor is sent in base64.
+# place of a message, a (before, place, after) `ts` is that message's ts between the two, `after`
+# in bytes when it is not UTF-8, and a bytes cursor is sent in base64.
 _REPLIES_ROWS = [
     ({}, [0, 1, 2, 3, 4, 5], None),
     ({"limit": 1}, [0, 5], 4),
@@ -4815,6 +4987,8 @@ _REPLIES_ROWS = [
     ),
     ({"ts": ("", 2, "x")}, [2], None),
     ({"ts": ("", 0, "0")}, ("thread_not_found", None), None),
+    # a byte that is not UTF-8 after it
+    ({"ts": ("", 0, b"\xff")}, [0, 1, 2, 3, 4, 5], None),
     # a reply's ts is that reply
     ({"ts": 2, "limit": 1}, [2], None),
     ({"ts": 2, "cursor": 4}, [2], None),
@@ -4869,7 +5043,9 @@ def test_slack_replies_page_a_thread(wclient, slack_thread):
         if isinstance(v, bytes):
             return _b64(v)
         if isinstance(v, tuple):
-            return v[0] + ts[v[1]] + v[2]
+            before, place, after = v
+            value = before + ts[place]
+            return (value.encode() if isinstance(after, bytes) else value) + after
         if not isinstance(v, int) or k == "limit":
             return v
         return _next_ts_of(ts[v]) if k == "cursor" else ts[v]
@@ -4878,7 +5054,11 @@ def test_slack_replies_page_a_thread(wclient, slack_thread):
     for params, served, then in _REPLIES_ROWS:
         sent = {"channel": cid, "ts": ts[0], **{k: at(k, v) for k, v in params.items()}}
         sent = {k: v for k, v in sent.items() if v is not None}
-        body = wclient.post("/slack/api/conversations.replies", headers=h, data=sent).json()
+        body = wclient.post(
+            "/slack/api/conversations.replies",
+            headers={**h, "Content-Type": _FORM},
+            content=urllib.parse.urlencode(sent),
+        ).json()
         key = " ".join(f"{k}={_shown(v)}" for k, v in params.items()) or "nothing"
         lines = body.get("response_metadata", {}).get("messages")
         if isinstance(served, tuple):
@@ -6908,3 +7088,51 @@ def test_a_reply_names_its_threads_root_in_parent_user_id(wclient, tokens, admin
             ([m.get("parent_user_id") for m in answers], {m.get("parent_user_id") for m in listed})
         )
     assert got == [([uid] * 4, {uid}) for _, uid in rows]
+
+
+def test_slack_search_messages_channel_carries_measured_members(tmp_path):
+    """`search.messages` and `search.all` serve a hit's `channel` with the 13 members
+    `_search_match` records."""
+    from backlot.acl import Acl
+
+    records = [
+        {
+            "source_type": "slack",
+            "channel": "general",
+            "content": "canary public hit",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        },
+        {
+            "source_type": "slack",
+            "channel": "board-comp",
+            "content": "canary private hit",
+            "author_email": "ava@acme.com",
+            "readers": ["user:ava@acme.com"],
+        },
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        token = Acl.load(settings.tokens_path, settings.admin_token, settings.org_name)
+        ava = {"Authorization": f"Bearer {token.email_to_token()['ava@acme.com']}"}
+        for method in ("search.messages", "search.all"):
+            matches = client.get(
+                f"/slack/api/{method}", params={"query": "canary"}, headers=ava
+            ).json()["messages"]["matches"]
+            by_name = {m["channel"]["name"]: m["channel"] for m in matches}
+            assert set(by_name) == {"general", "board-comp"}
+            for name, is_private in (("general", False), ("board-comp", True)):
+                assert by_name[name] == {
+                    "id": synth.slack_channel_id(name),
+                    "name": name,
+                    "is_channel": True,
+                    "is_group": False,
+                    "is_im": False,
+                    "is_mpim": False,
+                    "is_private": is_private,
+                    "is_shared": False,
+                    "is_org_shared": False,
+                    "is_ext_shared": False,
+                    "is_pending_ext_shared": False,
+                    "is_archived": False,
+                    "pending_shared": [],
+                }

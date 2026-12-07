@@ -2635,8 +2635,38 @@ _OBJECT_ORDER_ROWS = [
      "AWS authentication requires a valid Date or x-amz-date header"),
     ("sigv2-malformed", "part", {}, 400, "InvalidArgument",
      "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
+    ("v4-garbage-no-date", "part", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("v4-garbage", "part", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4-garbage-hash", "part", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4-garbage-bad-hash", "part", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4a-garbage", "part", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
     ("sigv2-malformed", "", {}, 400, "InvalidArgument",
      "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
+    ("v4-garbage", "", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4-garbage-no-date", "", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("v4-garbage-hash-no-date", "", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("v4-no-date", "", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("v4-garbage", "acl", {}, 400, "InvalidRequest",
+     "Missing required header for this request: x-amz-content-sha256"),
+    ("v4-garbage-bad-hash", "tagging", {}, 400, "InvalidArgument",
+     "x-amz-content-sha256 must be UNSIGNED-PAYLOAD"),
+    ("v4-garbage-no-date", "versioning", {}, 400, "InvalidRequest",
+     "Missing required header for this request: x-amz-content-sha256"),
+    ("v4-garbage-hash", "", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4-garbage-bad-hash", "", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4a-garbage", "", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
     ("present", "part&part=x", {}, 400, "InvalidArgument",
      "Only one value may be specified.</Message>" + _argued("part", "x")),
     ("present", "part=x&part", {}, 400, "InvalidArgument",
@@ -2780,7 +2810,12 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
     two hours back (`sigv2-skewed`) or with no date (`sigv2-no-date`), in the query over the string
     real signs (`sigv2-query`) or past its `Expires` (`sigv2-expired`), or with a header refused for
     its shape (`bearer`, `no-space`, `sigv2-malformed` or `sigv2-malformed-no-date`), or dated
-    with a second space before an unknown key (`sigv2-two-spaces`)."""
+    with a second space before an unknown key (`sigv2-two-spaces`). `AWS4-HMAC-SHA256 garbage` is
+    sent dated (`v4-garbage`), beside `x-amz-content-sha256: UNSIGNED-PAYLOAD` (`v4-garbage-hash`)
+    or `bogus` (`v4-garbage-bad-hash`), and with no date, alone (`v4-garbage-no-date`) or beside
+    `UNSIGNED-PAYLOAD` (`v4-garbage-hash-no-date`), and `AWS4-ECDSA-P256-SHA256 garbage` beside an
+    `x-amz-date` (`v4a-garbage`). A V4 header of the right shape, over an access key no token
+    holds, is sent with no date and no payload hash (`v4-no-date`)."""
     import time
     from email.utils import formatdate
     from urllib.parse import quote
@@ -2793,6 +2828,33 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
         "sigv2-no-date": {"Authorization": f"AWS {_UNKNOWN}:bad"},
         "sigv2-malformed-no-date": {"Authorization": "AWS garbage"},
         "sigv2-malformed": {"Authorization": "AWS garbage", "Date": formatdate(usegmt=True)},
+        "v4-garbage-no-date": {"Authorization": "AWS4-HMAC-SHA256 garbage"},
+        "v4-garbage-hash-no-date": {
+            "Authorization": "AWS4-HMAC-SHA256 garbage",
+            "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
+        },
+        "v4-no-date": {
+            "Authorization": f"AWS4-HMAC-SHA256 Credential={_UNKNOWN}/20261205/us-east-1/s3/"
+            f"aws4_request, SignedHeaders=host;x-amz-date, Signature={'0' * 64}"
+        },
+        "v4-garbage": {
+            "Authorization": "AWS4-HMAC-SHA256 garbage",
+            "Date": formatdate(usegmt=True),
+        },
+        "v4-garbage-hash": {
+            "Authorization": "AWS4-HMAC-SHA256 garbage",
+            "Date": formatdate(usegmt=True),
+            "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
+        },
+        "v4-garbage-bad-hash": {
+            "Authorization": "AWS4-HMAC-SHA256 garbage",
+            "Date": formatdate(usegmt=True),
+            "x-amz-content-sha256": "bogus",
+        },
+        "v4a-garbage": {
+            "Authorization": "AWS4-ECDSA-P256-SHA256 garbage",
+            "x-amz-date": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
+        },
         "sigv2-two-spaces": {
             "Authorization": f"AWS  {_UNKNOWN}:bad",
             "Date": formatdate(usegmt=True),
@@ -4286,6 +4348,11 @@ _HEAD_ROWS = [
     (f"{OBJECT_PATH}?annotation", "admin", {}, 405, None),
     (f"{OBJECT_PATH}?annotation=x", "admin", {}, 200, len(OBJECT_TEXT)),
     (f"{OBJECT_PATH}?annotation=x&acl", "admin", {}, 405, None),
+    # A malformed V4 header with no date, beside a payload hash and with none
+    # (``backlot.routers.s3.object_get``).
+    (OBJECT_PATH, None, {"Authorization": "AWS4-HMAC-SHA256 garbage",
+                         "x-amz-content-sha256": "UNSIGNED-PAYLOAD"}, 403, None),
+    (OBJECT_PATH, None, {"Authorization": "AWS4-HMAC-SHA256 garbage"}, 400, None),
 ]
 # fmt: on
 
@@ -7940,3 +8007,20 @@ def test_a_condition_is_not_read_beside_an_objects_subresource(live_server, sele
         base_url, f"{OBJECT_PATH}?{selector}", settings.admin_token, extra_headers=condition
     )
     assert r.status_code == 200
+
+
+@pytest.mark.parametrize("bound", ["grp/big/f-0000.json", "grp/big/"])
+def test_s3_v2_start_after_inside_group_skips_the_whole_group(
+    big_bucket_client, big_bucket_settings, bound
+):
+    response = _s3_get(
+        big_bucket_client,
+        f"/s3/straddle-bucket?list-type=2&prefix=grp/&delimiter=/&start-after={quote(bound)}",
+        big_bucket_settings.admin_token,
+    )
+    assert response.status_code == 200, response.text
+    root = ET.fromstring(response.text)
+    groups = [e.text for e in root.findall(f"{{{S3NS}}}CommonPrefixes/{{{S3NS}}}Prefix")]
+    assert groups == ["grp/small/"]
+    assert _entries(root) == ["grp/small/"]
+    assert root.findtext(f"{{{S3NS}}}KeyCount") == "1"

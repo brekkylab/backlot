@@ -40,6 +40,7 @@ from backlot import ascii_folding, auth, published, store, synth
 from backlot.acl import Caller
 from backlot.config import get_settings
 from backlot.errors.atlassian import _java_double as _parse_java_double
+from backlot.errors.atlassian import strip_java_whitespace
 from backlot.openapi import qp
 from backlot.routers import json_body
 
@@ -340,6 +341,27 @@ _HUBSPOT_BATCH_TOO_MANY = (
     "Please reduce the number of items and try again"
 )
 
+# A listing and a batch/read that ask for property histories take 50, not 100. Measured against
+# api.hubapi.com's contacts on 2026-11-28: `limit=51` with `propertiesWithHistory=nosuch`, and
+# `limit=100` and `limit=101` with `=email`, drew the listing's message below, where `limit=51`
+# with an empty `propertiesWithHistory=` was 200 and `limit=0` with `=email` the below-1 message.
+# A batch of 51 inputs with `["nosuch"]` and one of 101 with `["email"]` drew the batch's message,
+# where 50 with `["email"]`, and 51 with `[]` or without the member, were 207. On 2026-12-05,
+# `limit=51` was served beside a `propertiesWithHistory` of a space, a tab, `,`, `, ,`, U+001F or
+# U+3000, and refused beside one of U+0001, U+0085 or U+00A0 and beside an empty one repeated with
+# `email` before or after it. A named property drew the same 400 on companies, deals and `0-1`, and
+# on the `archived=true` listings of contacts and of meetings, the second ahead of
+# `_NO_ARCHIVED_PAGING`'s 400. A batch of 50 ids in 51 inputs with `["email"]` was 207, and 51
+# inputs with `[""]` drew the batch's message.
+_HISTORY_MAX = 50
+_HISTORY_LIMIT_TOO_HIGH = (
+    "You can only request at most 50 objects in one request for properties with history."
+)
+_HISTORY_BATCH_TOO_MANY = (
+    "The maximum number of inputs supported in a batch request for property histories is 50. "
+    "Please reduce the number of items and try again"
+)
+
 
 def _batch_read_id(raw: bytes, i: int, item) -> str:
     """The id `batch_read` looks ``inputs[i]`` up by. A string in `inputs` is answered as
@@ -582,14 +604,20 @@ def _limit_out_of_range(message: str, n: int, category: str = "VALIDATION_ERROR"
     )
 
 
-def _listing_limit(request: Request) -> int | JSONResponse:
-    """The object listing's `limit` (`_query_limit`), or real's 400 for one below 1 or past
-    `_PAGE_MAX`."""
-    n = _query_limit(request, 10)
-    if isinstance(n, JSONResponse):
-        return n
+def _listing_limit(request: Request, n: int) -> int | JSONResponse:
+    """``n``, the object listing's `limit` as `_query_limit` reads it, or real's 400 for one below
+    1, past `_HISTORY_MAX` beside a `propertiesWithHistory` that names a property, or past
+    `_PAGE_MAX`. A `propertiesWithHistory` names one when a comma-separated piece of any of its
+    values keeps a character through `strip_java_whitespace`."""
     if n < 1:
         return _limit_out_of_range("Limit must be greater than or equal to 1.", n)
+    names = (
+        strip_java_whitespace(name)
+        for value in request.query_params.getlist("propertiesWithHistory")
+        for name in value.split(",")
+    )
+    if n > _HISTORY_MAX and any(names):
+        return _limit_out_of_range(_HISTORY_LIMIT_TOO_HIGH, n)
     if n > _PAGE_MAX:
         return _limit_out_of_range("You can only request at most 100 objects in one request.", n)
     return n
@@ -913,13 +941,22 @@ _TYPE_IDS = {
     "0-421": "appointments",
 }
 # The shape of an objectTypeId, for telling "an id I do not know" apart from "not a type at all":
-# HubSpot answers those two with different messages.
-_TYPE_ID = re.compile(r"\d+-\d+")
+# HubSpot answers those two with different messages. Its digits are ASCII: `٠-٩٩` and `０-９９`
+# (Arabic-Indic and fullwidth) were `Unable to infer object type from` as a path segment and in
+# `associations` on 2026-12-06.
+_TYPE_ID = re.compile(r"([0-9]+)-([0-9]+)")
 
 # Every spelling of a standard object -> the one Backlot calls canonical (the API's plural).
 _CANONICAL = {name: name for name in _STANDARD_OBJECT_TYPES}
 _CANONICAL.update(_SINGULAR)
 _CANONICAL.update(_TYPE_IDS)
+# `meeting_event`, the event-type name real's errors give `meetings`, is a spelling of that type
+# too. Measured against api.hubapi.com on 2026-12-05: `meeting_event` answered batch/read with the
+# 207 naming MEETING_EVENT, and the listing, `archived=true`, a record, search and the v4
+# associations read on either side as `meetings` did, while `meeting_events` answered 400
+# `Unable to infer object type from: meeting_events` on each. No write was sent it. It stays out
+# of `_SINGULAR`, which `_PLURAL` inverts.
+_CANONICAL["meeting_event"] = "meetings"
 
 
 # `_CANONICAL` keyed by each spelling in upper case, the form `_canonical` reads a segment in.
@@ -982,6 +1019,52 @@ def _unknown_type(object_type: str) -> JSONResponse:
         else f"Unable to infer object type from: {object_type}"
     )
     return JSONResponse(status_code=400, content={"status": "error", "message": message})
+
+
+# The 25 code points of Unicode's White_Space property. An `associations` piece of only these was
+# `Given empty object or event type id` on 2026-12-06, each alone, where U+0000, U+0001, U+001C to
+# U+001F, U+007F, U+00AD, U+180E, U+200B, U+2060 and U+FEFF were each
+# `Unable to infer object type from` the piece.
+_WHITE_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000" + "".join(
+    map(chr, range(0x2000, 0x200B))
+)
+
+
+def _validate_associations(request: Request) -> JSONResponse | None:
+    """Real's 400 for an `associations` query parameter, or None. Each value is split at its commas
+    as Java's `String.split` splits it, which drops the empty pieces at its end, and the pieces are
+    read, the values taken in order, until one is refused with no `category`: an empty piece, or
+    one of :data:`_WHITE_SPACE` only, as `Given empty object or event type id`; one that names no
+    type and is a `_TYPE_ID` whose numbers are each a Java `int`, served if its first number is 0
+    and otherwise refused as `Invalid object or event type id: <piece>`; and any other piece that
+    names no type as `Unable to infer object type from: <piece>`, the piece as sent.
+
+    Measured against api.hubapi.com on 2026-11-28 and 2026-12-06, on a contact and on the contacts
+    and companies listings: `companies,`, `companies,,`, `,` and `0-99` were served; an empty value,
+    `,companies`, `companies,,deals`, `companies, ` and an empty value beside `companies` were
+    `Given empty`; `1-99`, `2-99`, `02-99` and `10-99` were `Invalid`; ` companies`,
+    `0-2147483648` and `2147483648-1` were `Unable to infer`. `0-0`, `0-100` and `0-500` were
+    served where `0-6`, `0-250`, `0-999` and `0-2147483647` were `Invalid`: these answers do not
+    settle which `0-<n>` real knows, and here each is served. The 400 comes after a path type real
+    cannot infer and before the record id is read (`abc`, `-1`, a missing one), and on a listing
+    after a `limit` the parse refuses and before `limit`'s range and `after` are read."""
+    for value in request.query_params.getlist("associations"):
+        pieces = value.split(",")
+        if len(pieces) > 1:
+            while pieces and not pieces[-1]:
+                pieces.pop()
+        for piece in pieces:
+            m = _TYPE_ID.fullmatch(piece)
+            ids = [_java_int(n) for n in m.groups()] if m else [None]
+            if not piece.strip(_WHITE_SPACE):
+                message = "Given empty object or event type id"
+            elif _resolve_type(request, piece) is not None or ids[0] == 0 and None not in ids:
+                continue
+            elif None in ids:
+                message = f"Unable to infer object type from: {piece}"
+            else:
+                message = f"Invalid object or event type id: {piece}"
+            return JSONResponse(status_code=400, content={"status": "error", "message": message})
 
 
 def _resolve_cursor(request: Request, after: str | None):
@@ -2360,7 +2443,12 @@ async def list_objects(object_type: str, request: Request):
     if spellings is None:
         return _unknown_type(object_type)
     qp = request.query_params
-    limit = _listing_limit(request)
+    limit = _query_limit(request, 10)
+    if isinstance(limit, JSONResponse):
+        return limit
+    if (err := _validate_associations(request)) is not None:
+        return err
+    limit = _listing_limit(request, limit)
     if isinstance(limit, JSONResponse):
         return limit
     after_doc, err = _resolve_cursor(request, qp.get("after"))
@@ -2398,6 +2486,8 @@ async def get_object(object_type: str, record_id: str, request: Request):
     # non-numeric and a negative one (2026-10-12).
     if _resolve_type(request, object_type) is None:
         return _unknown_type(object_type)
+    if (err := _validate_associations(request)) is not None:
+        return err
     record_id = _record_id(record_id)
     if isinstance(record_id, JSONResponse):
         return record_id
@@ -2520,6 +2610,14 @@ async def search_objects(object_type: str, request: Request):
     "/crm/v3/objects/{object_type}/batch/read", response_model=HubspotPage, openapi_extra=_B_BATCH
 )
 async def batch_read(object_type: str, request: Request):
+    """A missing id's error names the type as real named it for each standard type it answered on
+    2026-12-05 (api.hubapi.com): its singular in upper case, `LINE_ITEM` and `POSTAL_MAIL` among
+    them, and `MEETING_EVENT` for meetings, the same under each singular, upper-case and
+    objectTypeId spelling asked. The types real answered with a 403 for want of a scope
+    (appointments, courses, listings and payments among them) take their singular by inference, and
+    a custom type its corpus spelling in upper case: the same token was refused the portal's
+    schemas."""
+    started = time.time()
     caller = _caller(request)
     if caller is None:
         return _unauthenticated()
@@ -2533,13 +2631,15 @@ async def batch_read(object_type: str, request: Request):
         return refused
     inputs = body.get("inputs") or []
     raw = await request.body()
-    if len({_batch_read_id(raw, i, item) for i, item in enumerate(inputs)}) > _HUBSPOT_BATCH_MAX:
+    ids = dict.fromkeys(_batch_read_id(raw, i, item) for i, item in enumerate(inputs))
+    if body.get("propertiesWithHistory") and len(ids) > _HISTORY_MAX:
+        return _error(400, _HISTORY_BATCH_TOO_MANY)
+    if len(ids) > _HUBSPOT_BATCH_MAX:
         return _error(400, _HUBSPOT_BATCH_TOO_MANY)
     conn, visible = auth.conn(request), auth.visible_ids(request, caller)
     keep = _keep(body.get("properties"))
-    results, errors = [], []
-    for i, item in enumerate(inputs):
-        rid = _batch_read_id(raw, i, item)
+    results, missing = [], []
+    for rid in ids:
         # One ACL-scoped query, not a resolve followed by a get_document refetch of the same
         # row -- see get_object's comment for why the collapse is safe.
         row = store.hubspot_by_id(conn, rid, visible)
@@ -2548,26 +2648,37 @@ async def batch_read(object_type: str, request: Request):
             or row["object_type"] not in _aliases(object_type)
             or _hidden_archived(row, request)
         ):
-            errors.append(
-                {
-                    "status": "error",
-                    "category": "OBJECT_NOT_FOUND",
-                    "message": f"Could not get some {object_type}. Some of the ids provided "
-                    f"were not found.",
-                    "context": {"id": [rid]},
-                }
-            )
+            missing.append(rid)
             continue
         results.append(_record(row, keep))
-    # A partial batch is **207** with `numErrors` + `errors`, and `status` stays COMPLETE — its
-    # allowed values are PENDING/PROCESSING/CANCELED/COMPLETE, so inventing "PARTIAL" would make the
-    # official client deserialize into the no-errors model and drop the error detail on the floor.
-    out: dict = {"status": "COMPLETE", "results": results}
-    if not errors:
-        return out
-    out["numErrors"] = len(errors)
-    out["errors"] = errors
-    return JSONResponse(status_code=207, content=out)
+    # The keys in real's order, `startedAt` and `completedAt` in UTC with milliseconds and the first
+    # not after the second, as in every 200 and 207 batch/read answer api.hubapi.com gave on
+    # 2026-12-05.
+    out: dict = {
+        "completedAt": _crm_time(max(started, time.time())),
+        "status": "COMPLETE",
+        "startedAt": _crm_time(started),
+        "results": results,
+    }
+    if missing:
+        canonical = _canonical(object_type)
+        name = (
+            _PLURAL.get(canonical, canonical.removesuffix("s")) if canonical else object_type
+        ).upper()
+        if canonical == "meetings":
+            name = "MEETING_EVENT"
+        # Real's missing-id order varied between runs; retain first input occurrence here.
+        out["errors"] = [
+            {
+                "status": "error",
+                "category": "OBJECT_NOT_FOUND",
+                "message": f"Could not get some {name} objects, they may be deleted or not exist. "
+                "Check that ids are valid.",
+                "context": {"ids": missing},
+            }
+        ]
+        out["numErrors"] = 1
+    return JSONResponse(status_code=207 if missing else 200, content=out)
 
 
 @router.get(

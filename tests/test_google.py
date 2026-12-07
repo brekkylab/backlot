@@ -3190,6 +3190,14 @@ def test_a_google_route_declares_the_parameters_it_reads(client, route, method, 
     assert names <= {p["name"] for p in op["parameters"]}
 
 
+# A listing of a shared drive Backlot does not have, which real answers 404 at `driveId`.
+_UNKNOWN_SHARED_DRIVE = [
+    ("driveId", "x"),
+    ("corpora", "drive"),
+    ("includeItemsFromAllDrives", "true"),
+    ("supportsAllDrives", "true"),
+]
+
 _REFUSAL_ORDER = [
     ([("q", "'nope' in parents"), ("pageSize", "1001")], 400, "page_size"),
     ([("q", "'nope' in parents"), ("fields", "files(id),")], 400, "fields"),
@@ -3262,6 +3270,38 @@ _REFUSAL_ORDER = [
     ),
     ([("q", "fullText contains 'the'"), ("orderBy", "name"), ("fields", "")], 403, "orderBy"),
     ([("fields", ""), ("q", "fullText contains 'the'"), ("orderBy", "name")], 403, "orderBy"),
+    ([("pageSize", "1001"), ("spaces", "bogus")], 400, "page_size"),
+    ([("fields", "files(id),"), ("corpora", "bogus")], 400, "fields"),
+    ([("orderBy", "bogus"), ("corpora", "bogus")], 400, "orderBy"),
+    ([("orderBy", "name,name"), ("spaces", "bogus")], 403, "orderBy"),
+    ([("spaces", "bogus"), ("corpora", "bogus")], 400, None),
+    ([("corpora", "bogus"), ("spaces", "bogus")], 400, None),
+    ([("spaces", "appDataFolder"), ("corpora", "bogus")], 400, None),
+    ([("includePermissionsForView", "bogus"), ("spaces", "bogus")], 400, "space"),
+    ([("includePermissionsForView", "bogus"), ("corpora", "bogus")], 400, None),
+    (
+        [("includePermissionsForView", "bogus"), ("spaces", "appDataFolder")],
+        400,
+        "include_permissions_for_view",
+    ),
+    ([("includeItemsFromAllDrives", "true"), ("spaces", "bogus")], 400, "space"),
+    ([("includeItemsFromAllDrives", "true"), ("spaces", "appDataFolder")], 403, None),
+    ([("q", "nosuchfield = 1"), ("spaces", "bogus")], 400, "space"),
+    ([("q", "nosuchfield = 1"), ("spaces", "appDataFolder")], 400, "q"),
+    (
+        [("q", "fullText contains 'the'"), ("orderBy", "name"), ("spaces", "appDataFolder")],
+        403,
+        "orderBy",
+    ),
+    ([("q", "'nope' in parents"), ("spaces", "appDataFolder")], 403, "spaces"),
+    ([("pageToken", "BOGUS"), ("spaces", "appDataFolder")], 403, "spaces"),
+    ([("fields", "bogus"), ("spaces", "appDataFolder")], 403, "spaces"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("orderBy", "nosuch")], 400, "orderBy"),
+    ([("corpora", "drive"), ("q", "nosuch")], 403, None),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "nosuch")], 400, "q"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "'nosuchparent' in parents")], 404, "driveId"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "fullText contains 'a'"), ("orderBy", "name")], 404, "driveId"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("pageToken", "bogus")], 404, "driveId"),
 ]
 
 
@@ -3274,6 +3314,145 @@ def test_drive_files_list_refuses_in_reals_order(client, admin_h):
         e = _gerr(client.get("/drive/v3/files", headers=admin_h, params=query))
         answered[urlencode(query)] = (e["code"], e["errors"][0].get("location"))
     assert answered == {urlencode(query): tuple(answer) for query, *answer in _REFUSAL_ORDER}
+
+
+_SPACES_REFUSED = "The granted scopes do not give access to all of the requested spaces."
+
+# (query, number of files listed), as `_drive_listed_spaces` records real's answers.
+_SPACES_LISTED = [
+    ([("spaces", "drive")], 1),
+    ([("spaces", "")], 1),
+    ([("spaces", "Drive")], 1),
+    ([("spaces", "DRIVE")], 1),
+    ([("spaces", " drive")], 1),
+    ([("spaces", "drive\u3000")], 1),
+    ([("spaces", "drive,")], 1),
+    ([("spaces", "drive,drive")], 1),
+    ([("spaces", "drive"), ("spaces", "bogus")], 1),
+    ([("spaces", ",")], 0),
+    ([("spaces", " ")], 0),
+    ([("spaces", ",,")], 0),
+]
+
+# `corpora` and `corpus` values files.list answered with a listing. Which files a corpus lists is
+# not compared.
+_CORPORA_TAKEN = [
+    [("corpora", "user")],
+    [("corpora", "domain")],
+    [("corpora", "")],
+    [("corpora", "\tuser")],
+    [("corpora", "user\xa0")],
+    [("corpora", "user"), ("corpora", "bogus")],
+    [("corpus", "user")],
+]
+
+# (query, code, reason, location, message), as `_drive_listed_spaces` records real's answers.
+_SPACES_AND_CORPORA = [
+    ([("spaces", "bogus")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "dRiVe")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "appdatafolder")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "drive\x1f")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "drive,bogus")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "appDataFolder,bogus")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "bogus"), ("spaces", "drive")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "appDataFolder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "photos")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "drive,appDataFolder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "drive, appDataFolder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "AppDataFolder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "APP_DATA_FOLDER")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "app_data_folder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "PHOTOS")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    (
+        [("spaces", "appDataFolder"), ("spaces", "drive")],
+        403,
+        "insufficientScopes",
+        "spaces",
+        _SPACES_REFUSED,
+    ),
+    ([("corpora", "bogus")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", "User")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", "user,domain")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", " ")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", "user\x00")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", "bogus"), ("corpora", "user")], 400, "invalid", None, "Invalid Value"),
+]
+
+
+def test_drive_files_list_reads_spaces_and_corpora(client, admin_h):
+    """A listing is compared by its number of files, so a `spaces` that names no space shows as
+    none where any other lists one."""
+    listed = {}
+    for query, _ in _SPACES_LISTED:
+        r = client.get("/drive/v3/files", headers=admin_h, params=[*query, ("pageSize", "1")])
+        assert r.status_code == 200, (query, r.text)
+        listed[urlencode(query)] = len(r.json()["files"])
+    assert listed == {urlencode(query): n for query, n in _SPACES_LISTED}
+    for query in _CORPORA_TAKEN:
+        r = client.get("/drive/v3/files", headers=admin_h, params=[*query, ("pageSize", "1")])
+        assert r.status_code == 200, (query, r.text)
+    refused = {}
+    for query, *_ in _SPACES_AND_CORPORA:
+        e = _gerr(
+            client.get("/drive/v3/files", headers=admin_h, params=[*query, ("pageSize", "1")])
+        )
+        err0 = e["errors"][0]
+        refused[urlencode(query)] = (e["code"], err0["reason"], err0.get("location"), e["message"])
+    assert refused == {urlencode(query): tuple(answer) for query, *answer in _SPACES_AND_CORPORA}
+
+
+_SHARED_DRIVE_FLAGS = {"includeItemsFromAllDrives": "true", "supportsAllDrives": "true"}
+
+_CORPORA_AND_DRIVE_ID = [
+    ({"corpora": "allDrives"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"corpora": "drive"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"driveId": "x"}, 403, "includeTeamDriveItemsRequired", None),
+    (
+        {"driveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    ({"corpora": "drive", **_SHARED_DRIVE_FLAGS}, 403, "teamDriveIdRequiresTeamDriveCorpora", None),
+    ({"driveId": "x", **_SHARED_DRIVE_FLAGS}, 403, "teamDriveIdRequiresTeamDriveCorpora", None),
+    ({"teamDriveId": "x"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"teamDriveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS}, 404, "notFound", "driveId"),
+    (
+        {"driveId": "", "teamDriveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    (
+        {"driveId": "x", "teamDriveId": "y", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    (
+        {"corpora": "drive", "includeItemsFromAllDrives": "true"},
+        403,
+        "teamDriveIdRequiresTeamDriveCorpora",
+        None,
+    ),
+]
+
+
+def test_drive_files_list_corpora_and_drive_id(client, admin_h):
+    for params, code, reason, location in _CORPORA_AND_DRIVE_ID:
+        e = _gerr(client.get("/drive/v3/files", headers=admin_h, params={"pageSize": 1, **params}))
+        err0 = e["errors"][0]
+        assert (e["code"], err0["reason"], err0.get("location")) == (code, reason, location)
+        if code == 404:
+            assert e["message"] == "Shared drive not found: x"
+
+    r = client.get(
+        "/drive/v3/files",
+        headers=admin_h,
+        params={"pageSize": 1, "corpora": "allDrives", **_SHARED_DRIVE_FLAGS},
+    )
+    assert r.status_code == 200
+    assert "files" in r.json()
 
 
 _DRIVE_BOOL_ROUTES = [
@@ -11533,7 +11712,16 @@ def test_drive_q_spans_folders_and_files_and_resolves_parents(q_corpus):
         "' root' in parents": (404, missing),
         "'root ' in parents": (404, missing),
         "'appDataFolder' in parents": (200, set()),
+        "not 'appDataFolder' in parents": (200, set()),
+        "not 'appDataFolder' in parents and trashed = false": (200, set()),
+        "not 'appDataFolder' in parents or trashed = false": (200, set()),
+        "trashed = false or not 'appDataFolder' in parents": (200, set()),
+        "'appDataFolder' in parents or trashed = false": (200, set()),
+        "name contains 'a' and not 'appDataFolder' in parents": (200, set()),
+        "'appDataFolder' in parents or 'root' in parents": (200, {"mk", "fin"}),
+        "'appDataFolder' in parents and 'root' in parents": (200, set()),
         "'appDataFolder' in parents or 'nope' in parents": (404, missing),
+        "not 'appDataFolder' in parents or 'nope' in parents": (404, missing),
         "'APPDATAFOLDER' in parents": (404, missing),
         "'appdatafolder' in parents": (404, missing),
     }
@@ -11549,6 +11737,17 @@ def test_drive_q_spans_folders_and_files_and_resolves_parents(q_corpus):
                 response.status_code,
                 body["error"] if "error" in body else {row["name"] for row in body["files"]},
             )
+        paged = client.get(
+            "/drive/v3/files",
+            headers=h,
+            params={
+                "q": "not 'appDataFolder' in parents",
+                "fields": "nextPageToken,incompleteSearch,files(id)",
+                "pageSize": 1,
+            },
+        )
+        assert paged.status_code == 200
+        assert paged.json() == {"incompleteSearch": False, "files": []}
     assert answered == cases
 
 
@@ -13382,6 +13581,10 @@ _SPREADSHEET_MASKS = [
     ("a()", _BOOK_KEYS),
     ("spreadsheetId,sheets()", ["spreadsheetId"]),
     ("sheets(merges,conditionalFormats)", {"sheets": [{}]}),
+    ("sheets(drawings,embeddedImages)", {"sheets": [{}]}),
+    ("sheets.drawings.position.overlayPosition", {"sheets": [{}]}),
+    ("sheets.embeddedImages.embeddedImageId", {"sheets": [{}]}),
+    ("sheets.embeddedImages.position", {"sheets": [{}]}),
     ("sheets.properties.hidden", {"sheets": [{"properties": {}}]}),
     ("sheets.*.title", {"sheets": [{"properties": {"title": "Ragged"}}]}),
     # a narrower path wins over a wider one and over `*`
@@ -13514,6 +13717,13 @@ def test_fields_reaches_through_the_sheets_list(gc, gh, book):
         ("{book}", "sheets.properties.title,bogus2,sheets.bogus3", None, "bogus2"),
         ("{book}", "bogus.x", "bogus.x", "bogus.x"),
         ("{book}", "namedRanges.bogus", "namedRanges.bogus", "namedRanges.bogus"),
+        ("{book}", "sheets.drawings.bogus", "sheets.drawings.bogus", "sheets.drawings.bogus"),
+        (
+            "{book}",
+            "sheets.embeddedImages.bogus",
+            "sheets.embeddedImages.bogus",
+            "sheets.embeddedImages.bogus",
+        ),
         # a map's keys are not names
         ("{book}", "sheets.filterViews.criteria.foo", None, "sheets.filterViews.criteria.foo"),
         ("{book}", "sheets.*.bogus", "sheets.*.bogus", "sheets.*.bogus"),
@@ -16219,6 +16429,50 @@ def test_gmail_empty_address_tokens_preserve_quoted_subjects(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+#: Rows for how `_gmail_subject_has` reads a `-` or space between two words of a value.
+#: `underscore` holds `backlot_probe`, one word, and `number` holds `12.06`, one number, so a value
+#: that splits them finds neither.
+_GMAIL_SUBJECT_HYPHEN_SPACE_ROWS = [
+    ("subject:backlot-probe", ["hyphen", "space", "dot", "spaced"]),
+    ('subject:"backlot probe"', ["hyphen", "space", "dot", "spaced"]),
+    ("subject:probe", ["hyphen", "space", "dot", "spaced"]),
+    ("subject:backlot", ["hyphen", "space", "dot", "spaced"]),
+    ("-subject:backlot-probe", ["underscore", "number"]),
+    ('-subject:"backlot probe"', ["underscore", "number"]),
+    ('subject:"backlot-probe 1"', ["hyphen"]),
+    ('subject:"probe 1"', ["hyphen"]),
+    ('subject:"probe 2"', ["space"]),
+    ("subject:12-06", []),
+]
+
+
+def test_gmail_subject_hyphen_and_space_answer_alike(tmp_path):
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": "probe",
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for doc_id, title in [
+            ("hyphen", "backlot-probe 1"),
+            ("space", "backlot probe 2"),
+            ("dot", "backlot.probe 3"),
+            ("spaced", "backlot - probe 4"),
+            ("underscore", "backlot_probe 5"),
+            ("number", "release 12.06"),
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_SUBJECT_HYPHEN_SPACE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 _GMAIL_HYPHENATED_ROWS = [
     ("from:no-reply", {"joined", "hyphen"}),
     ("from:noreply", {"joined"}),
@@ -18406,6 +18660,31 @@ _SHEETS_CREATE_REFUSALS = [
     (
         {"bogus": 1},
         "Invalid JSON payload received. Unknown name \"bogus\" at 'spreadsheet': Cannot find field.",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"drawings": [{"drawingId": 1}]}]},
+        "Invalid properties: Unsupported locale: xx_BOGUS",
+    ),
+    (
+        {
+            "properties": {"locale": "xx_BOGUS"},
+            "sheets": [{"embeddedImages": [{"embeddedImageId": 1}]}],
+        },
+        "Invalid properties: Unsupported locale: xx_BOGUS",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"drawings": [{"bogus": 1}]}]},
+        "Invalid JSON payload received. Unknown name \"bogus\" at 'spreadsheet.sheets[0].drawings[0]': "
+        "Cannot find field.",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"embeddedImages": [{"bogus": 1}]}]},
+        'Invalid JSON payload received. Unknown name "bogus" at '
+        "'spreadsheet.sheets[0].embedded_images[0]': Cannot find field.",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"drawings": [{"drawingId": "x"}]}]},
+        "Invalid value at 'spreadsheet.sheets[0].drawings[0].drawing_id' (TYPE_INT32), \"x\"",
     ),
     ({"properties": {"locale": "xx_YY"}}, "Invalid properties: Unsupported locale: xx_YY"),
     ({"properties": {"locale": "en_us"}}, "Invalid properties: Unsupported locale: en_us"),
@@ -26529,7 +26808,7 @@ def test_a_file_shared_with_no_one_but_its_owner_is_not_shared(wc, wh):
 #: Messages carrying the labels `is:` and `category:` test, one of them holding words some of the
 #: rows spell so that a value searched as text is told from a label test, and the rows read as Gmail
 #: answered them (the comments at `_gmail_label_test`, `_GMAIL_DROPPED_WHEN_EMPTY`, `_GMAIL_SPACED`,
-#: `_GMAIL_EMPTY_BEFORE` and `_parse_gmail_q`).
+#: `_GMAIL_EMPTY_BEFORE`, `_GMAIL_NOT` and `_parse_gmail_q`).
 _GMAIL_LABEL_TEST_RECORDS = [
     {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD", "IMPORTANT"]},
     {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT", "CATEGORY_PERSONAL"]},
@@ -26597,6 +26876,29 @@ _GMAIL_LABEL_TEST_ROWS = [
     ('is:"" unread', ["plan"]),
     ("is: from:me", []),
     ("is:-unread", []),
+    ("NOT is:unread", ["reply", "lunch"]),
+    ("NOT is: unread", ["reply", "lunch"]),
+    ("NOT is: -unread", ["plan"]),
+    ("NOT IS: -unread", ["plan"]),
+    ("NOT is:\t-unread", ["plan"]),
+    ("NOT -is: -unread", ["plan"]),
+    ('NOT is:"" -unread', ["plan"]),
+    ('NOT is:"" unread', ["reply", "lunch"]),
+    ("NOT is: --unread", ["plan"]),
+    ("NOT -is:unread", ["plan"]),
+    ("NOT NOT is:unread", ["plan"]),
+    ("NOT NOT is: -unread", ["reply", "lunch"]),
+    ("NOT is:read", ["plan"]),
+    ("NOT is: -read", ["reply", "lunch"]),
+    ("NOT category:promotions", ["plan", "reply"]),
+    ("NOT category: promotions", ["plan", "reply"]),
+    ('NOT category:"" promotions', ["plan", "reply"]),
+    ("NOT category: -promotions", ["lunch"]),
+    ("NOT CATEGORY: -promotions", ["lunch"]),
+    ("NOT -category:promotions", ["lunch"]),
+    ("NOT -category: -promotions", ["lunch"]),
+    ("NOT is:", []),
+    ("NOT category:", []),
 ]
 
 
@@ -26755,6 +27057,20 @@ _GMAIL_SIZE_ROWS = [
     ("larger:1Mfriday", []),
     ("-larger:1Mfriday", ["lunch"]),
     ("-larger:1Mrollout", []),
+    ("larger:1M/rollout", ["plan"]),
+    ("larger:1M@rollout", ["plan"]),
+    ("larger:1M'rollout", ["plan"]),
+    ("larger:1M:rollout", ["plan"]),
+    ("larger:1M=rollout", ["plan"]),
+    ("larger:1M/friday", []),
+    ("-larger:1M/friday", ["lunch"]),
+    ("larger:1M-rollout", ["plan"]),
+    ("larger:1M-friday", []),
+    ("larger:1M-", ["plan"]),
+    ("-larger:1M-", ["lunch"]),
+    ("larger:1M--rollout", ["plan"]),
+    ("larger:100has:attachment", ["plan"]),
+    ("larger:100-has:attachment", ["plan"]),
     ("larger:1.5M", []),
     ("-larger:1.5M", ["plan", "lunch"]),
     ("larger:1,000", []),

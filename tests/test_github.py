@@ -560,6 +560,27 @@ def gh_labelled(tmp_path_factory):
             "subtype": kind,
             "visibility": visibility,
             "author_email": "hana@acme.com" if visibility == "private" else "bob@acme.com",
+            # cleo authors and comments on nothing: the corpus names that login as an assignee only
+            "assignees": {
+                "Bug": ["bob@acme.com"],
+                "Fix": ["bob@acme.com", "cleo@acme.com"],
+                "Private bug": ["hana@acme.com", "dana@acme.com"],
+            }.get(title, []),
+            # logins the pull names only as a requested reviewer and as a reviewer
+            **(
+                {
+                    "requested_reviewers": ["erin@acme.com"],
+                    "reviews": [
+                        {"author_email": "rita@acme.com", "state": "APPROVED"},
+                        # the schema takes a number here, which is no one's login
+                        {"author_email": 7, "state": "COMMENTED"},
+                        # a review with no author is served as `reviewer`
+                        {"state": "COMMENTED"},
+                    ],
+                }
+                if title == "Fix"
+                else {}
+            ),
             "state": "open",
             "created": "2026-09-01T00:00:00Z",
             "updated": [
@@ -635,6 +656,8 @@ _LABEL_FILTER = {
 _BOB = synth.github_login("bob@acme.com")
 _HANA = synth.github_login("hana@acme.com")
 _BY_BOB = {"Bug", "Docs", "Fix"}
+_CLEO = synth.github_login("cleo@acme.com")
+_ASSIGNED = {"Bug", "Fix", "Private bug"}
 
 #: What api.github.com served `GET /repos/psf/requests/issues?state=all` for each `creator`,
 #: transposed to this corpus (the rule and its date are in
@@ -652,6 +675,31 @@ _CREATOR_FILTER = {
     f"creator={_BOB}&creator=": _LABELLED,
     # beside `labels`, the two filters are both applied
     f"creator={_BOB}&labels=documentation": {"Docs", "Fix"},
+}
+
+
+#: What api.github.com served the same listing for each `assignee`, transposed to this corpus
+#: (the rule and its dates are in :func:`backlot.routers.github.list_issues`): the rows a login is
+#: among the assignees of, compared without case; `[]` for an account with none, here the org and
+#: the pull's requested reviewer and reviewers; the assigned rows for `*` and the others for
+#: `none`; nothing filtered without `=`; and of a repeated parameter the last one read.
+_ASSIGNEE_FILTER = {
+    f"assignee={_BOB}": {"Bug", "Fix"},
+    f"assignee={_BOB.upper()}": {"Bug", "Fix"},
+    f"assignee={_CLEO}": {"Fix"},
+    f"assignee={_HANA}": {"Private bug"},
+    "assignee=acme": set(),
+    "assignee=erin": set(),
+    "assignee=rita": set(),
+    "assignee=reviewer": set(),
+    # trailing spaces are not part of a login
+    f"assignee={_BOB}%20%20": {"Bug", "Fix"},
+    f"assignee={_BOB}+": {"Bug", "Fix"},
+    "assignee=*": _ASSIGNED,
+    "assignee=none": {"Docs"},
+    "assignee": _LABELLED,
+    "assignee=zz-no-such-login&assignee=*": _ASSIGNED,
+    f"assignee={_BOB}&labels=documentation": {"Fix"},
 }
 
 
@@ -711,10 +759,10 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
     asked by the admin and by a token that cannot see the private issue, to which hana's login
     serves `[]`. The pull is served like the issues, and the source file never is. Then the answer
     each listing, the issues and an issue's comments, gives a `since` it cannot read, alone and
-    beside another refused value."""
+    beside another refused value, and the issues give an `assignee` that names no account."""
     c, url, admin, scoped = gh_labelled
     callers = {"admin": (admin, set()), "scoped": (scoped, {"Private bug"})}
-    filters = _LABEL_FILTER | _CREATOR_FILTER | _SINCE_FILTER
+    filters = _LABEL_FILTER | _CREATOR_FILTER | _ASSIGNEE_FILTER | _SINCE_FILTER
     answered = {}
     for who, (headers, _) in callers.items():
         for query in filters:
@@ -750,7 +798,35 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
             "status": "422",
         },
     )
+
+    def bad_assignee(value):
+        error = {"value": value, "resource": "Issue", "field": "assignee", "code": "invalid"}
+        return (422, {**bad_state[1], "errors": [error]})
+
+    bad_milestone = (
+        422,
+        {
+            **bad_state[1],
+            "errors": [
+                {"value": "abc", "resource": "Issue", "field": "milestone", "code": "invalid"}
+            ],
+        },
+    )
     expected = {
+        (url, "assignee=zz-no-such-login"): bad_assignee("zz-no-such-login"),
+        (url, "assignee="): bad_assignee(""),
+        (url, "assignee=None"): bad_assignee("None"),
+        (url, "assignee=NONE"): bad_assignee("NONE"),
+        (url, f"assignee=%20{_BOB}"): bad_assignee(f" {_BOB}"),
+        (url, f"assignee={_BOB}%09"): bad_assignee(f"{_BOB}\t"),
+        (url, "assignee=%20"): bad_assignee(" "),
+        (url, "assignee=none%20"): bad_assignee("none "),
+        (url, "assignee=*%20"): bad_assignee("* "),
+        (url, "assignee=none&assignee=zz-no-such-login"): bad_assignee("zz-no-such-login"),
+        (url, "assignee=&since=nope"): bad_assignee(""),
+        (url, "assignee=&state=bogus"): bad_state,
+        (url, "assignee=&milestone=abc"): bad_milestone,
+        (missing_repo, "assignee="): refused(404, "Not Found", issues_anchor),
         (url, "since=nope"): on_issues,
         (url, "since=1700000000"): on_issues,
         (url, "since=2026-02-32"): on_issues,
@@ -792,6 +868,12 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
         response = c.get(f"{endpoint}?{query}", headers=admin)
         answered[endpoint, query] = (response.status_code, response.json())
     assert answered == expected
+    # a login only a hidden row names is no account to a caller who cannot see that row
+    hidden_only = c.get(f"{url}?assignee=dana", headers=scoped)
+    assert (hidden_only.status_code, hidden_only.json()) == bad_assignee("dana")
+    assert [row["title"] for row in c.get(f"{url}?assignee=dana", headers=admin).json()] == [
+        "Private bug"
+    ]
 
 
 #: Each `since` form with an hour and no colon after it, beside the plain value real kept the rows
@@ -891,6 +973,8 @@ _FILTERED_WALKS = {
         {"Docs", "Fix"},
         [f"creator={_BOB}", "labels=documentation"],
     ),
+    f"assignee={_BOB.upper()}": ({"Bug", "Fix"}, [f"assignee={_BOB.upper()}"]),
+    "assignee=*": (_ASSIGNED, ["assignee=%2A"]),
 }
 
 
@@ -918,7 +1002,7 @@ def test_github_the_issue_and_comment_listings_filter_before_they_page(gh_labell
                 sorted(
                     param
                     for param in nxt.partition("?")[2].split("&")
-                    if param.startswith(("labels=", "creator=", "since="))
+                    if param.startswith(("labels=", "creator=", "assignee=", "since="))
                 )
             )
             r = c.get(nxt, headers=admin)
@@ -927,6 +1011,13 @@ def test_github_the_issue_and_comment_listings_filter_before_they_page(gh_labell
         query: ([200] * len(titles), sorted(titles), [sorted(params)] * (len(titles) - 1))
         for query, (titles, params) in _FILTERED_WALKS.items()
     }
+    # An `assignee` with no `=` is served, its links carry `assignee=`, and following one is the
+    # empty value's 422, as real's own `next` was.
+    first = c.get(f"{url}?assignee&per_page=1", headers=admin)
+    nxt = _link_rels(first.headers["Link"])["next"]
+    followed = c.get(nxt, headers=admin)
+    assert (first.status_code, "assignee=" in nxt.partition("?")[2].split("&")) == (200, True)
+    assert (followed.status_code, followed.json()["errors"][0]["value"]) == (422, "")
     issue = next(row for row in c.get(url, headers=admin).json() if row["title"] == "Bug")
     comments_url = f"{url}/{issue['number']}/comments"
     cases = {
@@ -1706,10 +1797,99 @@ def test_github_a_subtree_sha_resolves_to_that_subtree(
     assert {e["path"] for e in body["tree"]} == expected
 
 
-def test_github_contents_dir(gh_client, gh_admin_h, gh_org):
+def test_github_tree_names_the_commit_or_the_tree_its_ref_resolves_to(
+    gh_client, gh_admin_h, gh_org
+):
     c, _ = gh_client
-    body = c.get(f"/github/repos/{gh_org}/codebase/contents/src", headers=gh_admin_h).json()
-    assert {(e["name"], e["type"]) for e in body} == {("main.py", "file"), ("pkg", "dir")}
+    repo = f"/github/repos/{gh_org}/codebase"
+    commit = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()
+    sha, tree = commit["sha"], commit["commit"]["tree"]["sha"]
+    root = c.get(f"{repo}/git/trees/{tree}", headers=gh_admin_h).json()
+    src = next(e["sha"] for e in root["tree"] if e["path"] == "src")
+    rows = {
+        "main": sha,
+        "refs/heads/main": sha,
+        sha: sha,
+        sha[:6]: sha,
+        sha.upper(): sha,
+        tree: tree,
+        tree[:6]: tree,
+        tree[:7].upper(): tree,
+        src[:5]: src,
+        src.upper(): src,
+    }
+    got = {}
+    for ref in rows:
+        body = c.get(f"{repo}/git/trees/{ref}", headers=gh_admin_h).json()
+        got[ref] = (body.get("sha"), body.get("url"))
+    assert got == {ref: (s, f"http://testserver{repo}/git/trees/{s}") for ref, s in rows.items()}
+    too_short = c.get(f"{repo}/git/trees/{tree[:4]}", headers=gh_admin_h)
+    assert too_short.status_code == 404, (
+        "a tree prefix under 5 characters is refused, as a commit's is"
+    )
+
+
+def test_github_contents_directories(gh_client, gh_admin_h, gh_org):
+    """Object media wraps the ordinary entries and describes their directory (see
+    `_contents_response`); default JSON and raw media retain the array.
+    """
+    c, _ = gh_client
+    repo = f"/github/repos/{gh_org}/codebase"
+    tree = c.get(repo + "/git/trees/main", headers=gh_admin_h, params={"recursive": 1}).json()
+    shas = {entry["path"]: entry["sha"] for entry in tree["tree"]}
+    branch = c.get(f"/github/repos/{gh_org}/codebase/branches/main", headers=gh_admin_h).json()
+    shas[""] = branch["commit"]["commit"]["tree"]["sha"]
+    paths = {"src": {"main.py", "pkg"}, "src/pkg": {"utils.py"}, "": {"README.md", "src", "config"}}
+    media = {
+        "application/vnd.github+json": False,
+        "application/vnd.github.raw": False,
+        "application/vnd.github.object": True,
+        "application/vnd.github.object+json": True,
+        "application/vnd.github.object;q=0": True,
+        "application/vnd.github.raw, application/vnd.github.object": True,
+        "application/vnd.github.object, application/vnd.github.raw": True,
+        "*/*;q=1, application/vnd.github.object;q=0.5": False,
+    }
+    answered, expected = {}, {}
+    for path, names in paths.items():
+        endpoint = repo + "/contents" + ("/" + path if path else "")
+        entries = c.get(endpoint, headers=gh_admin_h).json()
+        assert {entry["name"] for entry in entries} == names
+        url = f"http://testserver{repo}/contents/{path}?ref=main"
+        html = f"https://github.com/{gh_org}/codebase/tree/main/{path}"
+        git = f"http://testserver{repo}/git/trees/{shas[path]}"
+        directory = {
+            "name": path.rsplit("/", 1)[-1],
+            "path": path,
+            "sha": shas[path],
+            "size": 0,
+            "url": url,
+            "html_url": html,
+            "git_url": git,
+            "download_url": None,
+            "type": "dir",
+            "_links": {"self": url, "git": git, "html": html},
+            "entries": entries,
+        }
+        for accept, wrapped in media.items():
+            response = c.get(endpoint, headers={**gh_admin_h, "Accept": accept})
+            answered[path, accept] = (response.status_code, response.json())
+            expected[path, accept] = (200, directory if wrapped else entries)
+    assert answered == expected
+    slashed = c.get(
+        f"/github/repos/{gh_org}/diffable/contents",
+        headers={**gh_admin_h, "Accept": "application/vnd.github.object"},
+        params={"ref": "chore/rename"},
+    ).json()
+    url = f"http://testserver/github/repos/{gh_org}/diffable/contents/?ref=chore/rename"
+    html = f"https://github.com/{gh_org}/diffable/tree/chore/rename/"
+    links = (
+        slashed["url"],
+        slashed["html_url"],
+        slashed["_links"]["self"],
+        slashed["_links"]["html"],
+    )
+    assert links == (url, html, url, html)
 
 
 def test_github_contents_file(gh_client, gh_admin_h, gh_org):
@@ -1721,11 +1901,14 @@ def test_github_contents_file(gh_client, gh_admin_h, gh_org):
     assert body["sha"] == hashlib.sha1(content.encode()).hexdigest()
     assert body["name"] == "main.py" and body["path"] == "src/main.py"
 
-
-def test_github_contents_root(gh_client, gh_admin_h, gh_org):
-    c, _ = gh_client
-    body = c.get(f"/github/repos/{gh_org}/codebase/contents", headers=gh_admin_h).json()
-    assert {e["name"] for e in body} == {"README.md", "src", "config"}
+    answered = {
+        accept: c.get(
+            f"/github/repos/{gh_org}/codebase/contents/src/main.py",
+            headers={**gh_admin_h, "Accept": accept},
+        ).json()
+        for accept in ("application/vnd.github.object", "application/vnd.github.object+json")
+    }
+    assert answered == {accept: body for accept in answered}
 
 
 def test_github_blob_by_sha(gh_client, gh_admin_h, gh_org):
@@ -2286,6 +2469,130 @@ def test_github_a_name_the_branch_listing_omits_is_not_a_ref(gh_client, gh_admin
         assert commit.json()["message"] == f"No commit found for SHA: {ghost}"
 
 
+def test_github_ref_prefixes_and_sha_abbreviations_match_real(gh_client, gh_admin_h, gh_org):
+    """Ref prefixes (`refs/heads/`, `heads/`, `refs/tags/`, `tags/`), sha prefixes of 5+ chars
+    and upper-case shas resolve across routes as `backlot.routers.github._resolve_commit_ish`
+    records; 4-char sha prefixes and upper-case branch names are refused.
+    """
+    c, _ = gh_client
+    stated = f"/github/repos/{gh_org}/stated-repo"
+    sha = c.get(f"{stated}/commits/trunk", headers=gh_admin_h).json()["sha"]
+    table = {
+        "trunk": (200, 200, 200, 200, 200),
+        "release/2026-03": (200, 200, 200, 200, 200),
+        "refs/heads/trunk": (200, 200, 200, 200, 200),
+        "refs/heads/release/2026-03": (200, 200, 200, 200, 200),
+        "heads/trunk": (200, 200, 200, 200, 404),
+        "v1.0": (200, 200, 200, 200, 404),
+        "refs/tags/v1.0": (200, 200, 200, 200, 404),
+        "tags/v1.0": (422, 200, 422, 200, 404),
+        "tags/v9.9": (422, 404, 404, 404, 404),
+        sha: (200, 200, 200, 200, 404),
+        sha[:5]: (200, 200, 200, 200, 404),
+        sha[:7]: (200, 200, 200, 200, 404),
+        sha.upper(): (200, 200, 200, 200, 404),
+        sha[:7].upper(): (200, 200, 200, 200, 404),
+        sha[:4]: (422, 404, 404, 404, 404),
+        "TRUNK": (422, 404, 404, 404, 404),
+        "refs/heads/TRUNK": (422, 404, 404, 404, 404),
+    }
+    got = {}
+    for ref in table:
+        got[ref] = (
+            c.get(f"{stated}/commits/{ref}", headers=gh_admin_h).status_code,
+            c.get(
+                f"{stated}/contents/main.py", headers=gh_admin_h, params={"ref": ref}
+            ).status_code,
+            c.get(f"{stated}/git/trees/{ref}", headers=gh_admin_h).status_code,
+            c.get(f"{stated}/statuses/{ref}", headers=gh_admin_h).status_code,
+            c.get(f"{stated}/branches/{ref}", headers=gh_admin_h).status_code,
+        )
+    assert got == table
+
+    # `/branches/refs/heads/{branch}` resolves to the branch itself, and commit sha prefixes
+    # expand to the full 40-hex lower-case sha (for both repo and pull commits).
+    assert (
+        c.get(f"{stated}/branches/refs/heads/trunk", headers=gh_admin_h).json()["name"] == "trunk"
+    )
+    assert c.get(f"{stated}/commits/{sha[:7]}", headers=gh_admin_h).json()["sha"] == sha
+    assert c.get(f"{stated}/commits/{sha.upper()}", headers=gh_admin_h).json()["sha"] == sha
+    pull_sha = c.get(f"{stated}/pulls", headers=gh_admin_h).json()[0]["head"]["sha"]
+    assert c.get(f"{stated}/commits/{pull_sha[:7]}", headers=gh_admin_h).json()["sha"] == pull_sha
+
+    bad_tree = c.get(f"{stated}/git/trees/tags/v1.0", headers=gh_admin_h)
+    assert bad_tree.json()["message"] == (
+        "Invalid object requested. SHA must identify a commit or a tree."
+    )
+    bad_commit = c.get(f"{stated}/commits/tags/v1.0", headers=gh_admin_h)
+    assert bad_commit.json()["message"] == "No commit found for SHA: tags/v1.0"
+
+    # `/readme?ref=` shares `_require_ref` with `/contents`.
+    codebase = f"/github/repos/{gh_org}/codebase"
+    cb_sha = c.get(f"{codebase}/commits/main", headers=gh_admin_h).json()["sha"]
+    readme_table = {
+        "main": 200,
+        "refs/heads/main": 200,
+        "heads/main": 200,
+        cb_sha[:7]: 200,
+        cb_sha[:12].upper(): 200,
+        cb_sha[:4]: 404,
+        "refs/heads/MAIN": 404,
+        "MAIN": 404,
+    }
+    readme_got = {
+        ref: c.get(f"{codebase}/readme", headers=gh_admin_h, params={"ref": ref}).status_code
+        for ref in readme_table
+    }
+    assert readme_got == readme_table
+
+
+def test_github_readme_refuses_a_tags_ref_that_contents_resolves(tmp_path):
+    """`contents` resolves `tags/{tag}`, while `readme` and `readme/{dir}` refuse it with real's
+    `No commit found for the ref` 404 (see `backlot.routers.github._resolve_commit_ish`).
+    """
+    records = [
+        {
+            "source_type": "github",
+            "subtype": "repo",
+            "repo": "tagged-repo",
+            "default_branch": "main",
+            "branches": [{"name": "main"}],
+            "tags": ["v1.0"],
+        },
+        *(
+            {
+                "source_type": "github",
+                "subtype": "file",
+                "doc_id": f"file-{i}",
+                "repo": "tagged-repo",
+                "path": path,
+                "content": "# hello\n",
+                "readers": ["ava@acme.com"],
+            }
+            for i, path in enumerate(("README.md", "docs/README.md"))
+        ),
+    ]
+    s = tiny_corpus(tmp_path, records)
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=h).json()["org"]
+        base = f"/github/repos/{org}/tagged-repo"
+        got = {}
+        for ref in ("refs/tags/v1.0", "tags/v1.0"):
+            got[ref] = [
+                (r.status_code, r.json().get("message"))
+                for r in (
+                    c.get(f"{base}/{path}", headers=h, params={"ref": ref})
+                    for path in ("contents/README.md", "readme", "readme/docs")
+                )
+            ]
+        missing = (404, "No commit found for the ref tags/v1.0")
+        assert got == {
+            "refs/tags/v1.0": [(200, None)] * 3,
+            "tags/v1.0": [(200, None), missing, missing],
+        }
+
+
 def test_github_git_ref_resolves_a_pulls_own_ref(gh_client, gh_admin_h, gh_org):
     """`refs/pull/{n}/head` and `…/merge` are refs real GitHub serves for a pull that exists, and
     404s for a number that does not — measured on pydantic/pydantic, where #13686 answers both and
@@ -2327,8 +2634,8 @@ def test_github_git_ref_resolves_a_pulls_own_ref(gh_client, gh_admin_h, gh_org):
 def test_github_a_ref_check_reads_the_repos_pulls_once(gh_client, gh_admin_h, gh_org):
     """The routes that ask whether a ref exists read the pulls behind that answer once.
 
-    `_commit_ish` is the branch names and the commit shas together, and both are derived from the
-    same rows — so fetching them separately ran the ACL-joined pull scan twice for every
+    `_resolve_commit_ish` checks the branch names and commit shas together, and both are derived
+    from the same rows — so fetching them separately ran the ACL-joined pull scan twice for every
     `/commits`, `git/trees`, `/statuses` and `?ref=` request. Counted rather than described,
     because nothing else in the suite fails when it doubles.
 
@@ -3552,7 +3859,7 @@ _COUNTED_TOKEN_SHAPED = [
 
 
 #: (method, path, whether it is refused, the status a caller it does not refuse gets). The first
-#: fifty-four are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
+#: fifty-three are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
 #: `/orgs/{}` path `/organizations/{id}` is rewritten to, the fourteenth on a path whose
 #: slash-terminated spelling a route matches, and the thirty-seven after `security-advisories` on
 #: `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`, `rules/branches`,
@@ -3583,7 +3890,6 @@ _UNSERVED_ROWS = [
     ("GET", "/github/organizations/1/settings/billing/usage", True, 404),
     ("POST", "/github/repos/{org}/codebase/git/trees", True, 404),
     ("POST", "/github/repos/{org}/codebase/issues/1/artifacts", True, 404),
-    ("PUT", "/github/agents/repos/{org}/codebase/pulls/1/agent-merge", True, 404),
     (
         "POST",
         "/github/repos/{org}/codebase/security-advisories/GHSA-gc5v-m9x4-r6x2/comments",
@@ -3676,11 +3982,11 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     value that names no token, each carrying the version echo. A row not refused is the router's
     answer for any caller. Real was measured on each row but the last with a bad bearer, an unknown
     scheme and a bearer after a tab, with each header below on each refused row but the thirty-seven
-    after `security-advisories`, and with no header on the first eleven. On the three refused rows
+    after `security-advisories`, and with no header on the first eleven. On the two refused rows
     after `git/trees` and the two under `/agents/automations`, two of those headers have no answer
-    of real's: a bearer after a tab that resolves was not sent on the three writes, and
-    `Basic Zm9vOmJhcg==` on the three under `/agents` was answered 403 "API rate limit exceeded"
-    with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
+    of real's: a bearer after a tab that resolves was not sent on the two writes, and
+    `Basic Zm9vOmJhcg==` on the two under `/agents/automations` was answered 403 "API rate limit
+    exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
     `rules/branches` real answered `Digest x` with the public repository's 200 list of refs, 302 to
     the archive, 404 for the comparison or 200 `[]` of rules, and a bearer after a tab with 401 "Bad
     credentials"; here `Digest x` is 401 "Requires authentication", and a bearer after a tab on a
@@ -3691,7 +3997,7 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     is 401 "Requires authentication", and a bearer after a tab on a row of `_COUNTED_APART_ROWS` is
     asserted there.
 
-    On the three refused rows under `/agents` no version is read
+    On the two refused rows under `/agents` no version is read
     (`backlot.routers.github.honours_api_version`): their answers carry no echo, and a pinned
     unknown version is no 400 and keeps the five `x-ratelimit-*`.
     """
@@ -5295,15 +5601,115 @@ def test_github_a_ref_selected_file_carries_the_ref_in_its_own_links(gh_client, 
     assert again["sha"] == body["sha"]
     assert again["content"] == body["content"]
 
-    # HEAD's own response is unchanged -- no ref, no query string
+    # HEAD carries the repository's default branch as ?ref=main in url and _links.self
     head = c.get(url, headers=gh_admin_h).json()
-    assert "?" not in head["url"] and "?" not in head["_links"]["self"]
+    assert head["url"].endswith("/contents/svc/rate.py?ref=main")
+    assert head["_links"]["self"] == head["url"]
+    assert head["html_url"].endswith("/blob/main/svc/rate.py")
+    assert head["download_url"].endswith("/main/svc/rate.py")
+
+    # a directory read at the ref lists the snapshot its entry's links serve
+    svc = f"/github/repos/{gh_org}/history-repo/contents/svc"
+    listed = c.get(svc, headers=gh_admin_h, params={"ref": "pr-1"}).json()
+    entry = next(e for e in listed if e["name"] == "rate.py")
+    assert entry["url"] == body["url"]
+    assert (entry["sha"], entry["size"]) == (body["sha"], body["size"])
 
     # /readme serves the same underlying object, so it takes the ref too
     readme = f"/github/repos/{gh_org}/history-repo/readme"
     raw = {**gh_admin_h, "Accept": "application/vnd.github.raw"}
     assert "second" in c.get(readme, headers=raw).text  # HEAD
     assert "first" in c.get(readme, headers=raw, params={"ref": "pr-1"}).text
+
+
+def test_github_contents_links_keep_slash_and_name_ref_on_files_and_dirs(tmp_path):
+    """A file's links and a directory's entries name the ref read, or the default branch without
+    one: see `_file_obj` and `_contents_child`."""
+    records = [
+        {
+            "source_type": "github",
+            "subtype": "repo",
+            "repo": "slash-repo",
+            "default_branch": "main",
+            "branches": [{"name": "main"}, {"name": "release/2026-03"}],
+            "tags": ["v2.32.3"],
+        },
+        {
+            "source_type": "github",
+            "subtype": "file",
+            "doc_id": "file-readme",
+            "repo": "slash-repo",
+            "path": "README.md",
+            "content": "# hello\n",
+            "readers": ["ava@acme.com"],
+        },
+        {
+            "source_type": "github",
+            "subtype": "file",
+            "doc_id": "file-nested",
+            "repo": "slash-repo",
+            "path": "docs/guide.md",
+            "content": "guide\n",
+            "readers": ["ava@acme.com"],
+        },
+    ]
+    s = tiny_corpus(tmp_path, records)
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=h).json()["org"]
+        base = f"/github/repos/{org}/slash-repo/contents"
+
+        # File read without ref -> ?ref=main
+        f_default = c.get(f"{base}/README.md", headers=h).json()
+        assert f_default["url"].endswith("/contents/README.md?ref=main")
+        assert f_default["_links"]["self"] == f_default["url"]
+        assert f_default["html_url"] == f"https://github.com/{org}/slash-repo/blob/main/README.md"
+        assert f_default["_links"]["html"] == f_default["html_url"]
+        assert (
+            f_default["download_url"]
+            == f"https://raw.githubusercontent.com/{org}/slash-repo/main/README.md"
+        )
+
+        # File read with slash ref -> slash kept unencoded everywhere
+        f_slash = c.get(f"{base}/README.md", headers=h, params={"ref": "release/2026-03"}).json()
+        assert "%2F" not in f_slash["url"]
+        assert f_slash["url"].endswith("/contents/README.md?ref=release/2026-03")
+        assert f_slash["_links"]["self"] == f_slash["url"]
+        assert (
+            f_slash["html_url"]
+            == f"https://github.com/{org}/slash-repo/blob/release/2026-03/README.md"
+        )
+        assert f_slash["_links"]["html"] == f_slash["html_url"]
+        assert (
+            f_slash["download_url"]
+            == f"https://raw.githubusercontent.com/{org}/slash-repo/release/2026-03/README.md"
+        )
+
+        # Directory listing without ref and with slash ref / tag ref
+        for params, expected_ref in (
+            ({}, "main"),
+            ({"ref": "release/2026-03"}, "release/2026-03"),
+            ({"ref": "v2.32.3"}, "v2.32.3"),
+        ):
+            entries = {e["name"]: e for e in c.get(base, headers=h, params=params).json()}
+            readme = entries["README.md"]
+            assert readme["url"].endswith(f"/contents/README.md?ref={expected_ref}")
+            assert readme["_links"]["self"] == readme["url"]
+            assert (
+                readme["html_url"]
+                == f"https://github.com/{org}/slash-repo/blob/{expected_ref}/README.md"
+            )
+            assert (
+                readme["download_url"]
+                == f"https://raw.githubusercontent.com/{org}/slash-repo/{expected_ref}/README.md"
+            )
+            docs = entries["docs"]
+            assert docs["url"].endswith(f"/contents/docs?ref={expected_ref}")
+            assert docs["_links"]["self"] == docs["url"]
+            assert (
+                docs["html_url"] == f"https://github.com/{org}/slash-repo/tree/{expected_ref}/docs"
+            )
+            assert docs["download_url"] is None
 
 
 def test_github_every_snapshot_keeps_its_own_blob(gh_client, gh_admin_h, gh_org):
@@ -5416,6 +5822,26 @@ def test_github_file_acl_scoped(gh_client, gh_admin_h, gh_org, gh_user_tokens):
     raw = {"Accept": "application/vnd.github.raw"}
     assert c.get(secret, headers={**member_h, **raw}).status_code == 200
     assert c.get(secret, headers={**nonmember_h, **raw}).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "caller,visible", [("admin", True), ("hana@acme.com", True), ("bob@acme.com", False)]
+)
+def test_github_object_contents_are_acl_scoped(
+    gh_client, gh_admin_h, gh_org, gh_user_tokens, caller, visible
+):
+    c, _ = gh_client
+    headers = (
+        gh_admin_h if caller == "admin" else {"Authorization": f"Bearer {gh_user_tokens[caller]}"}
+    )
+    headers = {**headers, "Accept": "application/vnd.github.object"}
+    repo = f"/github/repos/{gh_org}/codebase/contents"
+    root = c.get(repo, headers=headers).json()
+    assert ("config" in {entry["name"] for entry in root["entries"]}) is visible
+    directory = c.get(repo + "/config", headers=headers)
+    assert directory.status_code == (200 if visible else 404)
+    if visible:
+        assert [entry["name"] for entry in directory.json()["entries"]] == ["secret.yaml"]
 
 
 # --- media-type negotiation: Accept: application/vnd.github.raw ----------
@@ -7243,27 +7669,25 @@ def test_github_commit_is_served_as_the_sha_representation_accept_names(
 def test_github_commit_sha_representation_names_the_commit_each_ref_stands_for(
     gh_client, gh_admin_h, gh_org
 ):
-    """A branch name and the full sha each answer with the one commit's sha, and under the media
-    type a ref naming no commit is still real's 422, as JSON.
-
-    An abbreviated sha is left out: api.github.com answers a prefix of 7 characters or more with
-    the full sha and a shorter one with the 422, where this route refuses every prefix under 40
-    characters whatever the `Accept` — a divergence in how a ref resolves, not in the media type."""
+    """A branch name, sha prefix of 5+ chars and full sha each answer with the 40-hex commit sha,
+    and under the media type a 4-char prefix or unknown ref is still real's 422, as JSON."""
     c, _ = gh_client
     repo = f"/github/repos/{gh_org}/gateway"
     accept = {**gh_admin_h, "Accept": "application/vnd.github.sha"}
     sha = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()["sha"]
     answers = {}
-    for ref in ("main", sha):
+    for ref in ("main", sha, sha[:7], sha.upper()):
         r = c.get(f"{repo}/commits/{ref}", headers=accept)
         answers[ref] = r.text
-    r = c.get(f"{repo}/commits/zz-no-such-ref", headers=accept)
-    assert answers == {"main": sha, sha: sha}
-    assert (r.status_code, r.headers["content-type"], r.json()["message"]) == (
-        422,
-        "application/json; charset=utf-8",
-        "No commit found for SHA: zz-no-such-ref",
-    )
+    assert answers == {"main": sha, sha: sha, sha[:7]: sha, sha.upper(): sha}
+    bad = {}
+    for ghost in ("zz-no-such-ref", sha[:4]):
+        r = c.get(f"{repo}/commits/{ghost}", headers=accept)
+        bad[ghost] = (r.status_code, r.headers["content-type"], r.json()["message"])
+    assert bad == {
+        ghost: (422, "application/json; charset=utf-8", f"No commit found for SHA: {ghost}")
+        for ghost in ("zz-no-such-ref", sha[:4])
+    }
 
 
 def test_github_pull_representation_content_type_echoes_accept(diff_pr):
@@ -9600,11 +10024,13 @@ def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_c
 
 #: (method, a path under `/github/agents/repos` or `/github/agents/tasks`, and what a token that
 #: resolves gets, in the columns of `_AUTOMATIONS_ROWS`): the router's JSON 404 with the five
-#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation tags
-#: and on a repository's automations the answers ``backlot.routers.github._AGENT_TAG_OPERATIONS``
-#: and ``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS`` record; the agents backend's text
-#: `404 page not found` for a path no operation names or an operation spelt in another case; and
-#: for a `HEAD` the agents backend's 405 with the `Allow` lines of
+#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation tags,
+#: on a repository's automations and on its task creation and a pull's agent-merge writes the
+#: answers ``backlot.routers.github._AGENT_TAG_OPERATIONS``,
+#: ``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS`` and
+#: ``backlot.routers.github._AGENT_MISSION_CONTROL_OPERATIONS`` record; the agents backend's text
+#: `404 page not found` for a path no operation names or an operation spelt in another case; and for
+#: a `HEAD` the agents backend's 405 with the `Allow` lines of
 #: ``backlot.routers.github._AGENT_HEAD_ALLOW`` and the GET's answer with no body elsewhere.
 _JSON_404_CORE = (
     404,
@@ -9626,6 +10052,18 @@ _AUTOMATION_NOT_FOUND_404 = (
     1,
     None,
 )
+_AUTOMATION_TASKS_NOT_FOUND_404 = (
+    404,
+    "application/json",
+    (
+        b'{"documentation_url":"https://docs.github.com/rest",'
+        b'"error_code":"automation_not_found",'
+        b'"message":"Automation not found or you do not have access"}\n'
+    ),
+    "core",
+    1,
+    None,
+)
 _HEAD_405_GET_POST = (405, None, b"", "core", 1, ("GET", "POST"))
 _HEAD_405_GET_PATCH_DELETE = (405, None, b"", "core", 1, ("GET", "PATCH", "DELETE"))
 _HEAD_405_DELETE_GET_PATCH = (405, None, b"", "core", 1, ("DELETE", "GET", "PATCH"))
@@ -9634,6 +10072,7 @@ _HEAD_405_DELETE_GET_PUT = (405, None, b"", "core", 1, ("DELETE", "GET", "PUT"))
 _HEAD_405_GET_PATCH = (405, None, b"", "core", 1, ("GET", "PATCH"))
 _405_DELETE_PUT = (405, None, b"", "core", 1, ("DELETE", "PUT"))
 _COPILOT_403 = (403, "application/json", _COPILOT, "core", 1, None)
+_COPILOT_MISSION_CONTROL_403 = (403, "application/json", _COPILOT, "mission_control", 1, None)
 _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/available-tools", _AUTOMATION_NOT_FOUND_404),
@@ -9643,7 +10082,7 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations/abc", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/revisions", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404),
-    ("GET", "/agents/repos/psf/requests/automations/1/tasks", _JSON_404_CORE),
+    ("GET", "/agents/repos/psf/requests/automations/1/tasks", _AUTOMATION_TASKS_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/pulls/1/agent-merge", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/tasks", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/tasks/1", _JSON_404_CORE),
@@ -9701,6 +10140,9 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("POST", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
     ("PUT", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT_403),
+    ("POST", "/agents/repos/psf/requests/tasks", _COPILOT_MISSION_CONTROL_403),
+    ("PUT", "/agents/repos/psf/requests/pulls/1/agent-merge", _COPILOT_MISSION_CONTROL_403),
+    ("DELETE", "/agents/repos/psf/requests/pulls/1/agent-merge", _COPILOT_MISSION_CONTROL_403),
 ]
 
 
@@ -9721,6 +10163,11 @@ _AGENT_BACKEND_JSON = [
     ("GET", "/agents/repos/psf/requests/automations/1", _AUTOMATION_NOT_FOUND_404[2]),
     ("GET", "/agents/repos/psf/requests/automations/available-tools", _AUTOMATION_NOT_FOUND_404[2]),
     ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404[2]),
+    (
+        "GET",
+        "/agents/repos/psf/requests/automations/1/tasks",
+        _AUTOMATION_TASKS_NOT_FOUND_404[2],
+    ),
     ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT),
     ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
     ("DELETE", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
@@ -9757,6 +10204,26 @@ def test_github_the_agents_backend_json_carries_no_charset(
     anonymous = c.request(method, url)
     assert anonymous.status_code == 401, path
     assert anonymous.headers["content-type"] == "application/json; charset=utf-8", path
+
+
+def test_github_the_mission_control_writes_share_a_window_of_a_minute(tmp_path):
+    """The three writes answer what ``backlot.routers.github.MISSION_CONTROL_RATE_LIMIT_WINDOW``
+    records of real."""
+    with corpus_client(tmp_path, []) as (c, s):
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        base = "/github/agents/repos/psf/requests"
+        writes = [
+            ("POST", f"{base}/tasks", b"{}"),
+            ("PUT", f"{base}/pulls/1/agent-merge", b"{}"),
+            ("DELETE", f"{base}/pulls/1/agent-merge", None),
+        ]
+        for expected_used, (method, url, body) in enumerate(writes, start=1):
+            r = c.request(method, url, headers=h, content=body)
+            assert r.status_code == 403
+            assert r.headers["x-ratelimit-resource"] == "mission_control"
+            assert r.headers["x-ratelimit-limit"] == "60"
+            assert r.headers["x-ratelimit-used"] == str(expected_used)
+            assert 0 < int(r.headers["x-ratelimit-reset"]) - time.time() <= 60
 
 
 @pytest.mark.parametrize("headers", _COUNTED_TOKEN_SHAPED)

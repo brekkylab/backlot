@@ -1421,9 +1421,9 @@ def _group_of(key: str, prefix: str, delimiter: str) -> str | None:
 
 
 def _resume_after(marker: str, prefix: str, delimiter: str) -> tuple[str | None, str | None, bool]:
-    """The bound a V1 ``marker`` resumes from, and ListObjectVersions' ``key-marker``, as
-    ``(after, at, past_the_end)``: inside a group it resumes past the whole group, and anywhere
-    else past the key itself (see ``_list_objects``)."""
+    """The bound a V1 ``marker`` or V2 ``start-after`` resumes from, and ListObjectVersions'
+    ``key-marker``, as ``(after, at, past_the_end)``: inside a group it resumes past the whole
+    group, and anywhere else past the key itself (see ``_list_objects``)."""
     group = _group_of(marker, prefix, delimiter)
     if group:
         at = store.key_successor(group)
@@ -1622,7 +1622,8 @@ def _list_objects(
         else:
             at = value
     elif start_after:
-        after = start_after
+        # S3 skips the whole delimiter group holding StartAfter (measured 2026-12-06).
+        after, at, past_the_end = _resume_after(start_after, prefix, delimiter)
     elif marker:
         after, at, past_the_end = _resume_after(marker, prefix, delimiter)
     served = min(max_keys, _MAX_KEYS)

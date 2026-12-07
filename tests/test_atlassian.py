@@ -4027,6 +4027,47 @@ def test_confluence_content_refuses_a_malformed_posting_day(client, admin_h):
     assert got == want
 
 
+def test_confluence_content_lists_the_pages_created_on_a_posting_day_by_title(tmp_path):
+    corpus = [
+        {
+            "source_type": "confluence",
+            "doc_id": doc_id,
+            "space": "Ops",
+            "title": title,
+            "content": "Body.",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": created,
+        }
+        for doc_id, title, created in (
+            ("a", "Runbook", "2026-09-03T05:42:10Z"),
+            ("b", "Agenda", "2026-09-03T05:42:46Z"),
+            ("c", "Minutes", "2026-09-03T05:42:37Z"),
+            ("d", "Backlog", "2026-09-04T05:42:10Z"),
+        )
+    ]
+    rows = [
+        ({"postingDay": "2026-09-03"}, ["Agenda", "Minutes", "Runbook"], set()),
+        ({"postingDay": "2026-09-03", "limit": 2}, ["Agenda", "Minutes"], {"next"}),
+        ({"postingDay": "2026-09-03", "limit": 2, "start": 2}, ["Runbook"], {"prev"}),
+        ({"postingDay": "2026-09-04"}, ["Backlog"], set()),
+        ({"postingDay": "2026-09-05"}, [], set()),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        got = {}
+        for params, _, _ in rows:
+            body = client.get(
+                "/atlassian/wiki/rest/api/content", headers=headers, params=params
+            ).json()
+            got[tuple(params.items())] = (
+                [page["title"] for page in body["results"]],
+                {"next", "prev"} & set(body["_links"]),
+            )
+    assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
+
+
 def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
     """Measured against a live Confluence Cloud site on 2026-09-17: `space` reads `limit`/`start`
     and answers a page, with `_links.next`/`.prev` shaped like

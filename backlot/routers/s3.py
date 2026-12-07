@@ -543,6 +543,24 @@ def _precondition(request, etag: str, last_modified: datetime):
     return None
 
 
+def _if_range_holds(request, etag: str, last_modified: datetime) -> bool:
+    """Whether a `Range` is read beside the request's `If-Range`, as real S3 read one (us-east-1,
+    `Range: bytes=0-3`, GET and HEAD alike, 2026-11-28 and 2026-12-07): with no `If-Range`, with
+    one whose first line starts with `"` or `W/` and whose lines ``_etag_matches`` matches to the
+    unquoted ETag ``etag``, or with one whose first line is a date ``_http_date`` reads that is
+    neither before ``last_modified`` nor after now. So `"x", "<etag>"`, `"<etag>"x` and a date a
+    second after `Last-Modified` keep the range, where the bare ETag, `w/"<etag>"`, `*`, a date in
+    the future and `Last-Modified` in ISO 8601 give the whole object at 200 with no
+    `Content-Range`."""
+    sent = request.headers.getlist("if-range")
+    if not sent:
+        return True
+    if sent[0].startswith(('"', "W/")):
+        return _etag_matches(sent, etag)
+    d = _http_date(sent[0])
+    return d is not None and last_modified <= d <= datetime.now(timezone.utc)
+
+
 def _xml(
     body: str,
     status: int = 200,
@@ -2303,6 +2321,8 @@ async def object_get(request: Request, bucket: str, key: str):
     headers["Content-Type"] = ctype
 
     rng = request.headers.get("range")
+    if rng and not _if_range_holds(request, etag.strip('"'), _http_date(last_modified)):
+        rng = None
     status, start, end = 200, 0, total - 1
     if rng:
         parsed = _parse_range(rng, total)

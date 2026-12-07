@@ -2146,7 +2146,10 @@ def rate_limit_headers(request: Request, status_code: int, *, count: bool = True
     `used: 0`, each carrying the five with `resource: core`, and the description's own note says
     the route does not count. ``count`` False reports the same way, which is how
     ``DELETE /installation/token`` carries the five while leaving `used` where it was
-    (:func:`refused_an_unserved_operation_reported`). `/rate_limit/` never reaches this — see
+    (:func:`refused_an_unserved_operation_reported`). A 304 reports without counting as well: on
+    2026-12-07 (UTC) three conditional `GET`s and a conditional `HEAD` that each drew a 304 left
+    `used` where the `GET` before them had put it, on each route :func:`validators` serves, and the
+    `GET` after them counted one. `/rate_limit/` never reaches this — see
     ``backlot.main.refuse_a_trailing_slash_on_github``."""
     key, authenticated = rate_limit_caller(request)
     unparseable = key.startswith("unparseable:")
@@ -2159,7 +2162,11 @@ def rate_limit_headers(request: Request, status_code: int, *, count: bool = True
     )
     counted, limit = rate_limit_window(resource, authenticated, unparseable)
     windows = _rate_limit_windows(request.app)
-    read = windows.count if count and request.url.path != RATE_LIMIT_PATH else windows.status
+    read = (
+        windows.count
+        if count and status_code != 304 and request.url.path != RATE_LIMIT_PATH
+        else windows.status
+    )
     window = read(key, counted, limit)
     return {
         "x-ratelimit-limit": str(window["limit"]),
@@ -3011,36 +3018,46 @@ def _repo_timestamps(name: str) -> tuple[int, int, int]:
     return ts, ts + 3600, ts + 7200
 
 
-#: The `vary` api.github.com sent on the repository, its issue and tag listings and a contents file,
-#: spelt as it sent it, with no space after `X-GitHub-OTP`. Measured against api.github.com on
-#: 2026-11-28 (UTC) on a public repository, with a token and no `Accept`; the 200 and the 304 alike
-#: carried it.
+#: The `vary` api.github.com sent on the repository and its issue and tag listings, spelt as it
+#: sent it, with no space after `X-GitHub-OTP`. Measured against api.github.com on 2026-12-07 (UTC)
+#: on public repositories, as on the repository on 2026-11-28, with a token and no `Accept`; the
+#: 200 and the 304 alike carried it.
 VALIDATED_VARY = (
     "Accept, Authorization, Cookie, X-GitHub-OTP,Accept-Encoding, Accept, X-Requested-With"
+)
+
+#: The `vary` api.github.com sent on a contents file, with a space after `X-GitHub-OTP`, measured
+#: as :data:`VALIDATED_VARY` was on 2026-12-07: the 200 and the 304 of `README.md` of
+#: `psf/requests` carried it, and so did the 200 of each of 20 files under its `src/requests`.
+CONTENTS_VARY = (
+    "Accept, Authorization, Cookie, X-GitHub-OTP, Accept-Encoding, Accept, X-Requested-With"
 )
 
 #: The headers of a 200 that its 304 leaves out: measured against api.github.com on 2026-11-28
 #: (UTC), the 304 of each route :func:`validators` serves had an empty body and no `content-type`
 #: and no `x-github-media-type`, and kept the `etag`, the `vary` and, where the 200 had one, the
-#: `last-modified`.
-NOT_MODIFIED_DROPS = (b"content-type", b"content-length", b"x-github-media-type")
+#: `last-modified`. On 2026-12-07 none of those 304s had a `content-length`, and the 304 of the
+#: issue and tag listings had no `link` where their 200 had one.
+NOT_MODIFIED_DROPS = (b"content-type", b"content-length", b"link", b"x-github-media-type")
 
 
 def validators(endpoint: Callable, path_params: dict, body: bytes) -> tuple[str, str | None] | None:
     """The `etag` and the `last-modified` real puts on the 200 of ``endpoint``'s JSON ``body``, or
     None for an answer it carries neither on.
 
-    Measured against api.github.com on 2026-11-28 (UTC), on a public repository: `repos/{owner}/{repo}`,
-    its issue listing, its tag listing and `contents/README.md` each had a strong `etag`, a quoted
-    64-hex value on the first three and a quoted 40-hex one on the file; the repository and the tag
-    listing had a `last-modified` that equalled the repository's `updated_at`, the file had one
-    too, and the issue listing had none. How real computes the 64-hex value is not known; here it is the
-    SHA-256 of the body, so the tag changes with the body, as a validator must. A file's 40-hex
-    value is read here as its blob `sha`, which real's does not say; neither does anything measured
-    say what real's file `last-modified` is, which is a commit's date there and no commit date here,
-    so it is the repository's `pushed_at`, the time of the one snapshot commit Backlot keeps. A
-    directory listing and a file in a media type other than JSON are not measured and are left
-    without.
+    Measured against api.github.com on 2026-11-28 (UTC), on a public repository:
+    `repos/{owner}/{repo}`, its issue listing, its tag listing and `contents/README.md` each had a
+    strong `etag`, a quoted 64-hex value on the first three and a quoted 40-hex one on the file; the
+    repository and the tag listing had a `last-modified` that equalled the repository's
+    `updated_at`, the file had one too, and the issue listing had none. How real computes the 64-hex
+    value is not known; here it is the SHA-256 of the body, so the tag changes with the body, as a
+    validator must. A file's 40-hex value is its blob `sha`, as real's was on each of 20 files under
+    `src/requests` of `psf/requests` on 2026-12-07 (UTC). Nothing measured says what real's file
+    `last-modified` is, which is a commit's date there and no commit date here, so it is the
+    repository's `pushed_at`, the time of the one snapshot commit Backlot keeps. A directory listing
+    is left without, though real's `contents` of `psf/requests` had a quoted 40-hex `etag` and a
+    `last-modified` on 2026-12-07 (UTC), and so is a file in a media type other than JSON, which is
+    not measured.
     """
     if endpoint is get_contents:
         try:
@@ -3060,20 +3077,26 @@ def _http_date(ts: int) -> str:
     return format_datetime(synth.utc_datetime(ts), usegmt=True)
 
 
-def is_not_modified(request: Request, etag: str, last_modified: str | None) -> bool:
-    """Whether a `GET` carrying ``etag`` and ``last_modified`` is answered with a 304: the
-    conditional request RFC 9110 (13.1.2, 13.1.3) describes, which api.github.com answered on
-    2026-11-28 (UTC) on the repository, its issue and tag listings and a contents file.
+def is_not_modified(
+    request: Request, endpoint: Callable, etag: str, last_modified: str | None
+) -> bool:
+    """Whether a `GET` to ``endpoint`` carrying ``etag`` and ``last_modified`` is answered with a
+    304: the conditional request RFC 9110 (13.1.2, 13.1.3) describes, which api.github.com answered
+    on 2026-11-28 (UTC) on the repository, its issue and tag listings and a contents file.
 
     An `If-None-Match` of `*` or naming the answer's `etag`, weakly or not, matched on all four. A
     value that named another tag (`"bogus"`) did not, and drew the 200. An `If-Modified-Since` at
     or after the answer's `last-modified` matched where it had one (`Sat, 03 Oct 2099 00:00:00 GMT`
     on the repository, a 304); one before it (1990), one that is no date (`garbage`) and any on the
     issue listing, which has none, drew the 200. An `If-None-Match` that is sent is the only one
-    read, as RFC 9110 has it; real's answer to both together is not measured.
+    read, as RFC 9110 has it and as real answered on 2026-12-07 (UTC): `"bogus"` sent with an
+    `If-Modified-Since` of 2099 drew the 200 on all four. An empty one sent with that date drew the
+    200 on the repository and the tag listing, and the 304 on `README.md`, `src/requests/api.py` and
+    `src/requests/models.py` of `psf/requests`, so it is read as sent on the repository and its
+    listings and as absent on a contents file.
     """
     none_match = ",".join(request.headers.getlist("if-none-match")).strip(" \t")
-    if none_match:
+    if none_match or ("if-none-match" in request.headers and endpoint is not get_contents):
         if none_match == "*":
             return True
         sent = (tag.strip(" \t").removeprefix("W/") for tag in none_match.split(","))

@@ -616,8 +616,7 @@ async def report_github_validators(request: Request, call_next):
     """Put an `etag`, a `vary` and, where real has one, a `last-modified` on the 200 of the
     repository, its issue and tag listings and a contents file (``github.validators``), and answer
     a request ``github.is_not_modified`` finds matched with a 304 that carries those and the
-    answer's other headers but its body, `content-type`, `content-length` and `x-github-media-type`,
-    as api.github.com answered on 2026-11-28 (UTC).
+    answer's other headers but its body and those ``github.NOT_MODIFIED_DROPS`` names.
 
     Registered before ``echo_github_api_version`` and ``report_github_rate_limit``, which makes it
     the inner of them: the 304 carries their headers as the 200 does. A status other than 200 and
@@ -634,7 +633,7 @@ async def report_github_validators(request: Request, call_next):
     if found is None:
         return _rebuilt(response, body)
     etag, last_modified = found
-    if github.is_not_modified(request, etag, last_modified):
+    if github.is_not_modified(request, endpoint, etag, last_modified):
         tagged = Response(status_code=304)
         tagged.raw_headers = [
             (name, value)
@@ -644,7 +643,9 @@ async def report_github_validators(request: Request, call_next):
     else:
         tagged = _rebuilt(response, body)
     tagged.headers["etag"] = etag
-    tagged.headers["vary"] = github.VALIDATED_VARY
+    tagged.headers["vary"] = (
+        github.CONTENTS_VARY if endpoint is github.get_contents else github.VALIDATED_VARY
+    )
     if last_modified is not None:
         tagged.headers["last-modified"] = last_modified
     return tagged
@@ -778,8 +779,8 @@ async def answer_s3_with_request_ids(request: Request, call_next):
 async def report_github_rate_limit(request: Request, call_next):
     """Refuse a `/github` request whose window is already spent, real's 403 (see
     ``backlot.routers.github.rate_limit_refusal``), and otherwise put the five `x-ratelimit-*`
-    headers on the answer real carries them on, 200 and error alike, counting each against the
-    caller's window for the resource (``backlot.routers.github.rate_limit_headers``).
+    headers on the answer real carries them on, 200, 304 and error alike, counting each but a 304
+    against the caller's window for the resource (``backlot.routers.github.rate_limit_headers``).
 
     Middleware for the reason the version echo is: the headers ride on answers no route handler
     builds, the exception handlers' 401s and 404s and the raw and diff media types' own responses

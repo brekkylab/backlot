@@ -1454,9 +1454,10 @@ def _page(
     a bucket of 10 keys and 18 common prefixes at its root with 222 more keys under those prefixes:
     ``delimiter=/&max-keys=2`` walked 14 pages of exactly 2 entries on each, V2's ``KeyCount`` 2 on
     every one, and ``max-keys=3`` answered one key and two common prefixes with ``KeyCount`` 3.
-    ListObjectVersions is unmeasured, and pages the same way on the reference's word: "All of the
-    keys rolled up into a common prefix count as a single return when calculating the number of
-    returns".
+    ListObjectVersions pages the same way. On 2026-12-06, on a bucket whose root holds three keys
+    and the common prefixes ``dir/`` of three keys and ``f/`` of two,
+    ``versions&delimiter=/&max-keys=3`` answered the keys ``a.txt`` and ``e.txt`` and the common
+    prefix ``dir/``.
     """
     # Each query pushes the prefix, the keyset bound (`key > after` / `key >= at`) and the ACL down
     # to idx_s3_key(bucket, key) and asks for the slots still open plus one row, the entry that

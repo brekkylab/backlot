@@ -1594,6 +1594,12 @@ _DELIMITED_WALKS = [
     ),
     (
         "big-bucket",
+        None,
+        "versions&prefix=logs/2026/&delimiter=/&max-keys=5",
+        [(None, _MONTHS[:5]), (None, _MONTHS[5:10]), (None, _MONTHS[10:])],
+    ),
+    (
+        "big-bucket",
         "eng-bulk@acme.com",
         "list-type=2&prefix=logs/2026/01/&delimiter=/&max-keys=10",
         [("10", _DAYS[:10]), ("10", _DAYS[10:20]), ("5", _DAYS[20:])],

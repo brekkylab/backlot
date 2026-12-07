@@ -4720,7 +4720,7 @@ async def confluence_content_get(content_id: str, request: Request):
     expand = _str_param(request, "expand", None)
     if not expand:
         expand = "space,history,version"
-    return _confluence_page(conn, request, row, expand)
+    return _confluence_page(conn, request, row, expand, single=True)
 
 
 @router.get(
@@ -5234,7 +5234,9 @@ def _content_statuses(request: Request) -> list[str]:
     return gdocs._java_hash_order(dict.fromkeys(members))
 
 
-def _confluence_page(conn, request: Request, row, expand: str, search: bool = False) -> dict:
+def _confluence_page(
+    conn, request: Request, row, expand: str, search: bool = False, single: bool = False
+) -> dict:
     created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
     updated = row["updated_ts"] if row["updated_ts"] is not None else created
     cid = row["id"]
@@ -5388,12 +5390,29 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
                 found.extend(below)
                 level = [kid["id"] for kid in below]
         page["descendants"] = member("descendant", found, "descendants")
-    page["_links"] = {
+    site = _site(request)
+    links = {
         "webui": webui,
         "tinyui": f"/x/{cid}",
         "editui": f"/pages/resumedraft.action?draftId={cid}",
-        "self": f"{_site(request)}/wiki/rest/api/content/{cid}",
+        "self": f"{site}/wiki/rest/api/content/{cid}",
     }
+    # The read of one content carries eight `_links` in this order, measured on a Confluence Cloud
+    # site's `/wiki/rest/api/content/{id}` on 2026-12-07 over seven pages, each of which gave
+    # `editui`, `edituiv2`, `context`, `self`, `collection` and `base` in the form served here. The
+    # site held no blog post: a blog post's `edituiv2` is this server's reading.
+    if single:
+        links = {
+            "editui": links["editui"],
+            "webui": webui,
+            "edituiv2": f"/spaces/{key}/{ctype}s/edit-v2/{cid}",
+            "context": "/wiki",
+            "self": links["self"],
+            "tinyui": links["tinyui"],
+            "collection": "/rest/api/content",
+            "base": f"{site}/wiki",
+        }
+    page["_links"] = links
 
     # The representations this server renders for a `body` expansion, in the order they are served.
     def atlas_doc_format() -> str:
@@ -5514,16 +5533,38 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     # `body` and none of the three that read expanded, measured on 2026-10-23.
     if "history" in wanted:
         expandable.pop("history")
-        page["history"] = {
-            "latest": True,
-            "createdDate": synth.rfc3339_millis(created),
-            "createdBy": _conf_user(author, _site(request)),
-            "lastUpdated": {
+        # A `history` serves `lastUpdated` first and only to an `expand` that names it
+        # (`history.lastUpdated`), then `latest`, `createdBy` and `createdDate`, an `_expandable`
+        # naming the six members below, each empty, less each one `expand` names under `history.`,
+        # and a `_links.self` to the history. Measured on Confluence Cloud on 2026-12-07 on the
+        # content read, a listing row, a child listing's row, a `children.page` row and a search
+        # row's `content`, each at version 1; a name real does not know (`history.bogus`) takes
+        # none away. Real serves `contributors` and `ownedBy` to an `expand` that names them, and
+        # this server does not.
+        history = {}
+        if "lastUpdated" in wanted["history"]:
+            history["lastUpdated"] = {
                 "when": synth.rfc3339_millis(updated),
                 "by": _conf_user(author, _site(request)),
                 "number": vnum,
-            },
+            }
+        history["latest"] = True
+        history["createdBy"] = _conf_user(author, _site(request))
+        history["createdDate"] = synth.rfc3339_millis(created)
+        history["_expandable"] = {
+            name: ""
+            for name in (
+                "lastUpdated",
+                "previousVersion",
+                "lastOwnedBy",
+                "contributors",
+                "nextVersion",
+                "ownedBy",
+            )
+            if name not in wanted["history"]
         }
+        history["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/history"}
+        page["history"] = history
     if "version" in wanted:
         expandable.pop("version")
         page["version"] = {

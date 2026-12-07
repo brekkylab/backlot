@@ -1797,6 +1797,38 @@ def test_github_a_subtree_sha_resolves_to_that_subtree(
     assert {e["path"] for e in body["tree"]} == expected
 
 
+def test_github_tree_names_the_commit_or_the_tree_its_ref_resolves_to(
+    gh_client, gh_admin_h, gh_org
+):
+    c, _ = gh_client
+    repo = f"/github/repos/{gh_org}/codebase"
+    commit = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()
+    sha, tree = commit["sha"], commit["commit"]["tree"]["sha"]
+    root = c.get(f"{repo}/git/trees/{tree}", headers=gh_admin_h).json()
+    src = next(e["sha"] for e in root["tree"] if e["path"] == "src")
+    rows = {
+        "main": sha,
+        "refs/heads/main": sha,
+        sha: sha,
+        sha[:6]: sha,
+        sha.upper(): sha,
+        tree: tree,
+        tree[:6]: tree,
+        tree[:7].upper(): tree,
+        src[:5]: src,
+        src.upper(): src,
+    }
+    got = {}
+    for ref in rows:
+        body = c.get(f"{repo}/git/trees/{ref}", headers=gh_admin_h).json()
+        got[ref] = (body.get("sha"), body.get("url"))
+    assert got == {ref: (s, f"http://testserver{repo}/git/trees/{s}") for ref, s in rows.items()}
+    too_short = c.get(f"{repo}/git/trees/{tree[:4]}", headers=gh_admin_h)
+    assert too_short.status_code == 404, (
+        "a tree prefix under 5 characters is refused, as a commit's is"
+    )
+
+
 def test_github_contents_directories(gh_client, gh_admin_h, gh_org):
     """Object media wraps the ordinary entries and describes their directory (see
     `_contents_response`); default JSON and raw media retain the array.
@@ -1805,7 +1837,8 @@ def test_github_contents_directories(gh_client, gh_admin_h, gh_org):
     repo = f"/github/repos/{gh_org}/codebase"
     tree = c.get(repo + "/git/trees/main", headers=gh_admin_h, params={"recursive": 1}).json()
     shas = {entry["path"]: entry["sha"] for entry in tree["tree"]}
-    shas[""] = tree["sha"]
+    branch = c.get(f"/github/repos/{gh_org}/codebase/branches/main", headers=gh_admin_h).json()
+    shas[""] = branch["commit"]["commit"]["tree"]["sha"]
     paths = {"src": {"main.py", "pkg"}, "src/pkg": {"utils.py"}, "": {"README.md", "src", "config"}}
     media = {
         "application/vnd.github+json": False,

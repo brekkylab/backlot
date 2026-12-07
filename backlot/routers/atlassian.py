@@ -207,6 +207,7 @@ _P_JIRA_COMMENTS = {
 _P_CQL = {
     "parameters": [
         qp("cql", required=True),
+        qp("cqlcontext"),
         qp("cursor"),
         qp("limit", "integer"),
         qp("start", "integer"),
@@ -4025,6 +4026,55 @@ async def confluence_space_get(key: str, request: Request):
     return _space(request, conn, container, _str_param(request, "expand", "") or "", listed=False)
 
 
+def _cql_context_binds(value: str) -> bool:
+    """Whether real reads ``value``, a `cqlcontext`, as a search context.
+
+    Measured on Confluence Cloud on 2026-12-07. Real reads the first JSON value and ignores what
+    follows it, so `{"a":1} x` and `{"a":1}{"b":2}` are read. It refuses `NaN` and `Infinity`, a
+    number of more than 1000 digits as :func:`_jira_json_number` counts them, and nesting deeper
+    than 1000 levels; a value nested deep enough to exhaust Python's reader first is refused too.
+    The value is an object. A `spaceKey` that is an array or an object is refused, a `contentId`
+    is an integer or a string :func:`_parse_long` reads, within a `long` either way, and
+    `contentStatuses` is an array of strings; each of the three may be null. Seven other names
+    given an object were not read. Real answers a JSON null as the value, or among
+    `contentStatuses`, with a null-pointer 500, which this server refuses."""
+    oversized: list[_JiraOversizedNumber] = []
+    try:
+        context, _end = json.JSONDecoder(
+            parse_constant=_refuse_a_json_constant,
+            parse_int=_jira_json_number(int, oversized),
+            parse_float=_jira_json_number(float, oversized),
+        ).raw_decode(value.lstrip(" \t\n\r"))
+    except (ValueError, RecursionError):
+        return False
+    if oversized or not isinstance(context, dict):
+        return False
+    level, depth = [context], 0
+    while level and depth <= 1000:
+        depth += 1
+        level = [
+            inner
+            for outer in level
+            for inner in (outer.values() if isinstance(outer, dict) else outer)
+            if isinstance(inner, (dict, list))
+        ]
+    content_id = context.get("contentId")
+    statuses = context.get("contentStatuses")
+    return (
+        depth <= 1000
+        and not isinstance(context.get("spaceKey"), (list, dict))
+        and (
+            content_id is None
+            or (isinstance(content_id, str) and _parse_long(content_id) is not None)
+            or (type(content_id) is int and -(2**63) <= content_id < 2**63)
+        )
+        and (
+            statuses is None
+            or (isinstance(statuses, list) and all(isinstance(each, str) for each in statuses))
+        )
+    )
+
+
 @router.get("/wiki/rest/api/search", response_model=ConfluenceResults, openapi_extra=_P_CQL)
 async def confluence_cql_search(request: Request):
     """CQL search used by Confluence clients (e.g. mcp-atlassian). Real reads a query as a
@@ -4062,14 +4112,10 @@ async def confluence_cql_search(request: Request):
     if not cqls or not cqls[0]:
         raise errors_atlassian.cql_required()
     cql = cqls[0]
-    context = request.query_params.get("cqlcontext", "")
-    if context:
-        try:
-            parsed_context = json.loads(context)
-        except json.JSONDecodeError:
-            raise errors_atlassian.cql_context_not_parsed(context) from None
-        if not isinstance(parsed_context, dict):
-            raise errors_atlassian.cql_context_not_parsed(context)
+    # the first value, before the negative check (Confluence Cloud, 2026-12-07)
+    context = (request.query_params.getlist("cqlcontext") or [""])[0]
+    if context and not _cql_context_binds(context):
+        raise errors_atlassian.cql_context_not_parsed(context)
     m = re.search(r'(?:text|title)\s*~\s*"?([^"~]+)"?', cql) or re.search(r'~\s*"?([^"~]+)"?', cql)
     term = m.group(1).strip() if m else ""
 
@@ -7643,7 +7689,7 @@ _NO_JSON = object()
 
 def _refuse_a_json_constant(name: str):
     """Refuses the three constants Python's JSON reads and real's does not
-    (:func:`_cql_search_after`)."""
+    (:func:`_cql_search_after`, :func:`_cql_context_binds`)."""
     raise ValueError(name)
 
 

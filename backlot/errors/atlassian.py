@@ -472,9 +472,9 @@ def _service_refusal(status: int, exception: str, message: str) -> AtlassianErro
 
 
 def cql_context_not_parsed(value: str) -> AtlassianError:
-    """Confluence Cloud `/wiki/rest/api/search` refuses malformed or non-object `cqlcontext`
-    with this message naming the value as sent (measured 2026-11-28). JSON null is refused
-    here too, rather than copying the vendor's null-pointer 500."""
+    """Confluence Cloud `/wiki/rest/api/search` refuses a `cqlcontext` it does not read as a
+    search context (`_cql_context_binds` in `backlot.routers.atlassian`) with this message,
+    naming the value as sent (measured 2026-11-28)."""
     return _service_refusal(
         400,
         "api.BadRequestException",

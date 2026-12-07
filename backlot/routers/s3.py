@@ -701,11 +701,19 @@ _BUCKET_CHARACTERS = re.compile(r"[-.0-9A-Z_a-z]*")
 
 
 def path_refusal(method: str, raw_path: bytes) -> Response | None:
-    """Real's 400 for a path it cannot read, or None: `InvalidURI`, naming the path as sent, where
-    its escapes do not decode to UTF-8 (``backlot.utf8_escapes.decodes``); then `InvalidBucketName`,
+    """Real's 400 for a path it cannot read, or None: an empty 400 with no `Content-Type` where the
+    bucket, its escapes decoded, is `..`; then `InvalidURI`, naming the path as sent, where its
+    escapes do not decode to UTF-8 (``backlot.utf8_escapes.decodes``); then `InvalidBucketName`,
     naming the bucket with its escapes decoded and a `+` as a space, where the bucket so decoded
-    holds a character outside :data:`_BUCKET_CHARACTERS`. A `HEAD` gets the status and no body
-    (:func:`_head`).
+    holds a character outside :data:`_BUCKET_CHARACTERS` or a nonempty name has fewer than 3 or
+    more than 255 characters. A `HEAD` refused with either of the last two gets the status and no
+    body (:func:`_head`).
+
+    Measured on 2026-11-28 (UTC) against `s3.us-east-1.amazonaws.com`, signed, with names of 1, 2,
+    3, 63, 64, 255, 256 and 257 characters, and on 2026-12-07 with no credential, where the length
+    counted was the decoded one, and a bucket sent as `..`, `%2E%2E`, `%2e%2e` or `.%2E` was the
+    empty 400 on a `GET`, `HEAD`, `PUT`, `POST`, `DELETE`, `PATCH` and `OPTIONS` and ahead of a
+    key's `%80`.
 
     Measured on 2026-10-30 (UTC) against `s3.us-east-1.amazonaws.com` with no credential, with a
     `GET` at a bucket that does not exist and in its key: in a bucket name, each printable ASCII
@@ -726,19 +734,21 @@ def path_refusal(method: str, raw_path: bytes) -> Response | None:
     `InvalidURI` naming the path as sent. On 2026-11-09 a `GET` of `\\no%2Fpe` named `\\no` and
     one of `\\nope#x` named `\\nope#x`. Each closed the connection."""
     path = raw_path.removeprefix(b"/s3")
+    decoded = urllib.parse.unquote_plus(path.decode("latin-1"))
+    # a target that starts with a `\` has no `/` ahead of its bucket, which is its first segment
+    rooted = decoded.partition("/")[2] if decoded.startswith("/") else decoded
+    bucket = rooted.partition("/")[0]
+    if bucket == "..":
+        return Response(status_code=400)
     if not utf8_escapes.decodes(path):
         refusal = _error(
             "InvalidURI",
             "Couldn't parse the specified URI.",
             f"<URI>{_xml_text(path.decode('latin-1'))}</URI>",
         )
+    elif _BUCKET_CHARACTERS.fullmatch(bucket) and (not bucket or 3 <= len(bucket) <= 255):
+        return None
     else:
-        decoded = urllib.parse.unquote_plus(path.decode("latin-1"))
-        # a target that starts with a `\` has no `/` ahead of its bucket, which is its first segment
-        rooted = decoded.partition("/")[2] if decoded.startswith("/") else decoded
-        bucket = rooted.partition("/")[0]
-        if _BUCKET_CHARACTERS.fullmatch(bucket):
-            return None
         refusal = _error(
             "InvalidBucketName",
             "The specified bucket is not valid.",

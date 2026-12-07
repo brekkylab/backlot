@@ -3128,6 +3128,42 @@ def test_confluence_cql_search_filtered_by_space(client, admin_h):
     assert bogus["results"] == [] and bogus["totalSize"] == 0
 
 
+def test_confluence_cql_search_result_carries_the_members_real_serves(client, admin_h):
+    """Pins the five members a search row carries beside `content`, `entityType`, `excerpt`,
+    `lastModified`, `title` and `url`, the page's `archivedResultCount`, and a row's
+    `content._links` without `editui`; `confluence_cql_search` and `_confluence_page` record the
+    measurement."""
+    body = client.get(
+        "/atlassian/wiki/rest/api/search",
+        headers=admin_h,
+        params={"cql": "type=page", "limit": 1},
+    ).json()
+    assert body["archivedResultCount"] == 0
+    (row,) = body["results"]
+    assert sorted(row) == [
+        "breadcrumbs",
+        "content",
+        "entityType",
+        "excerpt",
+        "friendlyLastModified",
+        "iconCssClass",
+        "lastModified",
+        "resultGlobalContainer",
+        "score",
+        "title",
+        "url",
+    ]
+    assert row["breadcrumbs"] == []
+    assert row["score"] == 0.0
+    assert row["iconCssClass"] == "aui-icon content-type-page"
+    assert row["friendlyLastModified"] == datetime.fromisoformat(
+        row["lastModified"].replace("Z", "+00:00")
+    ).strftime("%b %d, %Y")
+    assert row["resultGlobalContainer"]["title"]
+    assert row["resultGlobalContainer"]["displayUrl"] == row["url"].rsplit("/", 2)[0]
+    assert sorted(row["content"]["_links"]) == ["self", "tinyui", "webui"]
+
+
 def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
     """Pins what :func:`backlot.routers.atlassian.confluence_cql_search` answers an `id`, `ancestor`
     or `parent` clause, alone and beside `type`, `space`, a `~` term and each other, each of those

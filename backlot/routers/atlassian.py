@@ -4444,6 +4444,8 @@ async def confluence_cql_search(request: Request):
     results = []
     for r in rows:
         page = _confluence_page(conn, request, r, content_expand, search=True)
+        last_modified = _confluence_ts(r["updated_ts"], r["created_ts"], r["id"])
+        key = synth.confluence_space_key(r["space"])
         results.append(
             {
                 "content": page,
@@ -4451,9 +4453,20 @@ async def confluence_cql_search(request: Request):
                 "excerpt": r["content"][:200],
                 "url": page["_links"]["webui"],
                 "entityType": "content",
-                "lastModified": synth.rfc3339_millis(
-                    _confluence_ts(r["updated_ts"], r["created_ts"], r["id"])
-                ),
+                "lastModified": synth.rfc3339_millis(last_modified),
+                # A search row's five further members, measured on Confluence Cloud on 2026-11-28:
+                # `breadcrumbs` was empty on every row, `score` 0.0, and a page row's
+                # `resultGlobalContainer` named its space and that space's display URL.
+                "breadcrumbs": [],
+                "friendlyLastModified": datetime.fromtimestamp(
+                    last_modified, timezone.utc
+                ).strftime("%b %d, %Y"),
+                "iconCssClass": f"aui-icon content-type-{r['subtype'] or 'page'}",
+                "resultGlobalContainer": {
+                    "title": r["space"],
+                    "displayUrl": f"/spaces/{key}",
+                },
+                "score": 0.0,
             }
         )
     links = _confluence_envelope(
@@ -4475,6 +4488,7 @@ async def confluence_cql_search(request: Request):
                 "limit": limit,
                 "size": len(results),
                 "totalSize": total,
+                "archivedResultCount": 0,
                 "cqlQuery": _cql_written_back(tokens, _cql_space_key_spelling(conn, ids)),
                 "searchDuration": 5,
                 "_links": links,
@@ -5412,6 +5426,10 @@ def _confluence_page(
             "collection": "/rest/api/content",
             "base": f"{site}/wiki",
         }
+    # A search row's `content._links` carries `self`, `tinyui` and `webui`, with no `editui`,
+    # measured on Confluence Cloud on 2026-11-28.
+    if search:
+        links.pop("editui")
     page["_links"] = links
 
     # The representations this server renders for a `body` expansion, in the order they are served.

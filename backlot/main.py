@@ -2513,8 +2513,8 @@ async def put_a_request_id_on_github_answers(request: Request, call_next):
     real (api.github.com, 2026-10-23 and 2026-10-29).
 
     It also puts ``github.media_type_header``'s `x-github-media-type` on an answer to a path real
-    routes (:func:`_github_routes`), except on the agents backend's answers and on requests marked
-    ``request.state.github_no_media_type`` by the front end.
+    routes (:func:`_github_routes`), except on the agents backend's answers. It puts none on an
+    answer whose request is marked ``request.state.github_no_media_type``.
 
     Registered after the other `/github` middlewares but
     :func:`answer_a_github_request_target_past_its_bound`, so it wraps them and the refusals they

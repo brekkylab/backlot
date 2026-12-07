@@ -9779,7 +9779,7 @@ def test_github_rate_limit_refuses_an_anonymous_caller_too_and_the_switch_turns_
         }
         refused = c.get("/github/user/repos")
         assert refused.status_code == 403
-        # This spent-window representation was not measured and retains its absent header.
+        # `github.media_type_header` leaves a spent window's 403 out, and its docstring says why
         assert "x-github-media-type" not in refused.headers
         assert refused.json() == {
             "message": (

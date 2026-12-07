@@ -3216,13 +3216,29 @@ def _search_match(conn, row) -> dict:
     cid = synth.slack_channel_id(ch)
     text = row["content"]
     ts = row["ts"]
+    # Measured against slack.com/api on 2026-12-06: `search.messages` and `search.all` hits in a
+    # channel no other workspace shares, public or private, carry these 13 keys, with `is_channel`
+    # true, `is_private` telling the two apart, `is_archived` true only in an archived channel,
+    # every other `is_*` flag false and `pending_shared` `[]`. Backlot channels are
+    # single-workspace and nothing archives one, so each key but `id`, `name` and `is_private` is a
+    # constant.
     m = {
         "type": "message",
         "team": TEAM_ID,
         "channel": {
             "id": cid,
             "name": ch,
+            "is_channel": True,
+            "is_group": False,
+            "is_im": False,
+            "is_mpim": False,
             "is_private": not store.container_has_public(conn, "slack", ch),
+            "is_shared": False,
+            "is_org_shared": False,
+            "is_ext_shared": False,
+            "is_pending_ext_shared": False,
+            "is_archived": False,
+            "pending_shared": [],
         },
         "user": _uid(row["author_email"]),
         "username": _handle(row["author_email"]),

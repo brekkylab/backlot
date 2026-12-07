@@ -7025,3 +7025,51 @@ def test_a_reply_names_its_threads_root_in_parent_user_id(wclient, tokens, admin
             ([m.get("parent_user_id") for m in answers], {m.get("parent_user_id") for m in listed})
         )
     assert got == [([uid] * 4, {uid}) for _, uid in rows]
+
+
+def test_slack_search_messages_channel_carries_measured_members(tmp_path):
+    """`search.messages` and `search.all` serve a hit's `channel` with the 13 members
+    `_search_match` records."""
+    from backlot.acl import Acl
+
+    records = [
+        {
+            "source_type": "slack",
+            "channel": "general",
+            "content": "canary public hit",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        },
+        {
+            "source_type": "slack",
+            "channel": "board-comp",
+            "content": "canary private hit",
+            "author_email": "ava@acme.com",
+            "readers": ["user:ava@acme.com"],
+        },
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        token = Acl.load(settings.tokens_path, settings.admin_token, settings.org_name)
+        ava = {"Authorization": f"Bearer {token.email_to_token()['ava@acme.com']}"}
+        for method in ("search.messages", "search.all"):
+            matches = client.get(
+                f"/slack/api/{method}", params={"query": "canary"}, headers=ava
+            ).json()["messages"]["matches"]
+            by_name = {m["channel"]["name"]: m["channel"] for m in matches}
+            assert set(by_name) == {"general", "board-comp"}
+            for name, is_private in (("general", False), ("board-comp", True)):
+                assert by_name[name] == {
+                    "id": synth.slack_channel_id(name),
+                    "name": name,
+                    "is_channel": True,
+                    "is_group": False,
+                    "is_im": False,
+                    "is_mpim": False,
+                    "is_private": is_private,
+                    "is_shared": False,
+                    "is_org_shared": False,
+                    "is_ext_shared": False,
+                    "is_pending_ext_shared": False,
+                    "is_archived": False,
+                    "pending_shared": [],
+                }

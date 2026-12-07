@@ -10424,9 +10424,8 @@ def test_confluence_space_reads_carry_the_identifiers_and_links_real_sends(clien
 
 
 def test_confluence_content_read_carries_the_links_and_history_real_sends(client, admin_h):
-    """A content read's `_links` carry eight members, where a listing row's carry four, and its
-    `history` serves `lastUpdated` only to an `expand` that names it. Measured on a Confluence Cloud
-    site's `/wiki/rest/api/content/{id}`; `_confluence_page` records the date."""
+    """A content read's `_links`, and the `history` a read, a listing row and a search row serve,
+    carry the members real sends in real's order; `_confluence_page` records the measurement."""
     cid = client.get("/atlassian/wiki/rest/api/content", headers=admin_h).json()["results"][0]["id"]
 
     def read(**params):
@@ -10435,41 +10434,85 @@ def test_confluence_content_read_carries_the_links_and_history_real_sends(client
     key = read(expand="space").json()["space"]["key"]
 
     links = read(expand="history.lastUpdated").json()["_links"]
-    assert sorted(links) == [
-        "base",
-        "collection",
-        "context",
+    assert list(links) == [
         "editui",
+        "webui",
         "edituiv2",
+        "context",
         "self",
         "tinyui",
-        "webui",
+        "collection",
+        "base",
     ]
-    assert links["collection"] == "/rest/api/content"
-    assert links["context"] == "/wiki"
-    assert links["base"].endswith("/wiki")
-    assert links["self"] == f"{links['base']}/rest/api/content/{cid}"
-    assert links["webui"] == f"/spaces/{key}/pages/{cid}"
-    assert links["tinyui"] == f"/x/{cid}"
-    assert links["editui"] == f"/pages/resumedraft.action?draftId={cid}"
-
-    bare = read(expand="history").json()["history"]
-    assert sorted(bare) == ["_expandable", "_links", "createdBy", "createdDate", "latest"]
-    assert "lastUpdated" not in bare, "a bare `expand=history` does not serve lastUpdated"
-    assert set(bare["_links"]) == {"self"}
-
-    named = read(expand="history.lastUpdated").json()["history"]
-    assert sorted(named) == [
-        "_expandable",
-        "_links",
-        "createdBy",
-        "createdDate",
-        "lastUpdated",
-        "latest",
+    assert [
+        links[name] for name in ("editui", "edituiv2", "context", "self", "collection", "base")
+    ] == [
+        f"/pages/resumedraft.action?draftId={cid}",
+        f"/spaces/{key}/pages/edit-v2/{cid}",
+        "/wiki",
+        f"http://testserver/wiki/rest/api/content/{cid}",
+        "/rest/api/content",
+        "http://testserver/wiki",
     ]
-    assert named["_links"] == bare["_links"]
-    assert "lastUpdated" not in named["_expandable"], "a member the expand names leaves _expandable"
-    assert sorted(named["lastUpdated"]) == ["by", "number", "when"]
+
+    listed = client.get(
+        "/atlassian/wiki/rest/api/content", headers=admin_h, params={"expand": "history"}
+    ).json()["results"][0]
+    found = client.get(
+        "/atlassian/wiki/rest/api/search",
+        headers=admin_h,
+        params={"cql": f"id={cid}", "expand": "content.history"},
+    ).json()["results"][0]["content"]
+    assert listed["id"] == found["id"] == cid
+    got = [
+        (list(history), list(history["_expandable"].items()), history["_links"])
+        for history in (
+            read(expand="history").json()["history"],
+            listed["history"],
+            found["history"],
+            read(expand="history.bogus").json()["history"],
+            read(expand="history.lastUpdated").json()["history"],
+            read(expand="history.previousVersion").json()["history"],
+        )
+    ]
+    six = [
+        ("lastUpdated", ""),
+        ("previousVersion", ""),
+        ("lastOwnedBy", ""),
+        ("contributors", ""),
+        ("nextVersion", ""),
+        ("ownedBy", ""),
+    ]
+    members = ["latest", "createdBy", "createdDate", "_expandable", "_links"]
+    to_history = {"self": f"http://testserver/wiki/rest/api/content/{cid}/history"}
+    assert got == [
+        (members, six, to_history),
+        (members, six, to_history),
+        (members, six, to_history),
+        (members, six, to_history),
+        (
+            ["lastUpdated", *members],
+            [
+                ("previousVersion", ""),
+                ("lastOwnedBy", ""),
+                ("contributors", ""),
+                ("nextVersion", ""),
+                ("ownedBy", ""),
+            ],
+            to_history,
+        ),
+        (
+            members,
+            [
+                ("lastUpdated", ""),
+                ("lastOwnedBy", ""),
+                ("contributors", ""),
+                ("nextVersion", ""),
+                ("ownedBy", ""),
+            ],
+            to_history,
+        ),
+    ]
 
 
 def test_confluence_expands_permissions_with_one_entry_per_grant(tmp_path):

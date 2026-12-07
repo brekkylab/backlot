@@ -5228,10 +5228,6 @@ def _confluence_page(
         "type": "global",
         "_links": {"webui": f"/spaces/{key}"},
     }
-    # A `history` is served as the single content read serves it, measured on a Confluence Cloud
-    # site's `/wiki/rest/api/content/{id}` on 2026-11-28, to that read and to a search row whose
-    # `expand` names something under `content.`, which real answers as a content read (2026-11-19).
-    read_like = single or (search and bool(wanted))
     page = {
         "id": str(cid),
         "type": ctype,
@@ -5347,21 +5343,21 @@ def _confluence_page(
         "editui": f"/pages/resumedraft.action?draftId={cid}",
         "self": f"{site}/wiki/rest/api/content/{cid}",
     }
-    # The read of one content adds four `_links` a listing row does not carry, measured on a
-    # Confluence Cloud site's `/wiki/rest/api/content/{id}` on 2026-11-28: the site's `base`, the
-    # `context` a path is relative to, the `collection` the read belongs to, and the v2 editor.
-    # The read alone: no search row's `_links` were recorded, so `read_like` does not govern them.
-    # Real's `base` and `edituiv2` were not recorded that day: `base` follows the space read, whose
-    # `base` is measured (2026-09-16), and `edituiv2` is this server's reading of the editor's path.
+    # The read of one content carries eight `_links` in this order, measured on a Confluence Cloud
+    # site's `/wiki/rest/api/content/{id}` on 2026-12-07 over seven pages, each of which gave
+    # `editui`, `edituiv2`, `context`, `self`, `collection` and `base` in the form served here. The
+    # site held no blog post: a blog post's `edituiv2` is this server's reading.
     if single:
-        links.update(
-            {
-                "base": f"{site}/wiki",
-                "collection": "/rest/api/content",
-                "context": "/wiki",
-                "edituiv2": f"/edit-v2/{cid}",
-            }
-        )
+        links = {
+            "editui": links["editui"],
+            "webui": webui,
+            "edituiv2": f"/spaces/{key}/{ctype}s/edit-v2/{cid}",
+            "context": "/wiki",
+            "self": links["self"],
+            "tinyui": links["tinyui"],
+            "collection": "/rest/api/content",
+            "base": f"{site}/wiki",
+        }
     page["_links"] = links
 
     # The representations this server renders for a `body` expansion, in the order they are served.
@@ -5483,26 +5479,37 @@ def _confluence_page(
     # `body` and none of the three that read expanded, measured on 2026-10-23.
     if "history" in wanted:
         expandable.pop("history")
-        # `lastUpdated` is served only to an `expand` that names it (`history.lastUpdated`); a bare
-        # `expand=history` leaves it under `_expandable`, measured on a Confluence Cloud site's
-        # `/wiki/rest/api/content/{id}` on 2026-11-28. Only the names of `history`'s members were
-        # recorded that day: the value of `_links.self` is this server's own path to the history
-        # (the one `_expandable` names for an unexpanded `history`), and the value `_expandable`
-        # gives `lastUpdated` is empty, as real gives an empty string to a member it expands inline.
-        history = {
-            "latest": True,
-            "createdDate": synth.rfc3339_millis(created),
-            "createdBy": _conf_user(author, _site(request)),
-        }
+        # A `history` serves `lastUpdated` first and only to an `expand` that names it
+        # (`history.lastUpdated`), then `latest`, `createdBy` and `createdDate`, an `_expandable`
+        # naming the six members below, each empty, less each one `expand` names under `history.`,
+        # and a `_links.self` to the history. Measured on Confluence Cloud on 2026-12-07 on the
+        # content read, a listing row, a child listing's row, a `children.page` row and a search
+        # row's `content`, each at version 1; a name real does not know (`history.bogus`) takes
+        # none away. Real serves `contributors` and `ownedBy` to an `expand` that names them, and
+        # this server does not.
+        history = {}
         if "lastUpdated" in wanted["history"]:
             history["lastUpdated"] = {
                 "when": synth.rfc3339_millis(updated),
                 "by": _conf_user(author, _site(request)),
                 "number": vnum,
             }
-        if read_like:
-            history["_expandable"] = {} if "lastUpdated" in history else {"lastUpdated": ""}
-            history["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/history"}
+        history["latest"] = True
+        history["createdBy"] = _conf_user(author, _site(request))
+        history["createdDate"] = synth.rfc3339_millis(created)
+        history["_expandable"] = {
+            name: ""
+            for name in (
+                "lastUpdated",
+                "previousVersion",
+                "lastOwnedBy",
+                "contributors",
+                "nextVersion",
+                "ownedBy",
+            )
+            if name not in wanted["history"]
+        }
+        history["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/history"}
         page["history"] = history
     if "version" in wanted:
         expandable.pop("version")

@@ -16,6 +16,7 @@ import math
 import re
 import time
 import urllib.parse
+import uuid
 from collections.abc import Callable
 
 from fastapi import APIRouter, Request
@@ -3211,11 +3212,18 @@ def _search_match(conn, row) -> dict:
     (`docs.slack.dev/reference/methods/search.messages`, read 2026-09-22). It goes through
     `_handle` for that reason: a hit and a user object name one person, and a client that reads
     the id off `user` and the handle off `username` must not get two spellings of them.
+
+    Measured against slack.com on 2026-11-28 and 2026-12-06: a match carries the message's
+    `blocks` as `conversations.history` serves them, an empty `db_message`, `no_reactions` `true`
+    when the message has no reactions and no such member when it has some, and an `iid`, a
+    version 4 UUID that differed for one message between two requests of the same query and
+    between `search.messages` and `search.all`, so it is minted for each match served.
     """
     ch = row["channel"]
     cid = synth.slack_channel_id(ch)
     text = row["content"]
     ts = row["ts"]
+    seed = f"{ch}:{ts}"
     # Measured against slack.com/api on 2026-12-06: `search.messages` and `search.all` hits in a
     # channel no other workspace shares, public or private, carry these 13 keys, with `is_channel`
     # true, `is_private` telling the two apart, `is_archived` true only in an archived channel,
@@ -3245,7 +3253,15 @@ def _search_match(conn, row) -> dict:
         "ts": ts,
         "text": text,
         "permalink": f"https://{get_settings().org_name}.slack.com/archives/{cid}/p{ts.replace('.', '')}",
+        "db_message": {},
+        "iid": str(uuid.uuid4()),
     }
+    if row["subtype"] in (None, "thread_broadcast"):
+        blocks = synth.slack_blocks(text, seed)
+        if blocks:
+            m["blocks"] = blocks
+    if not _reactions(row):
+        m["no_reactions"] = True
     if row[
         "thread_ts"
     ]:  # a hit inside a thread carries its root ts so the client can fetch replies

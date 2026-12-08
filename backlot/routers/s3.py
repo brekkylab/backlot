@@ -1124,10 +1124,10 @@ def _encode_key_token(key: str) -> str:
 
 def _encode_group_token(group_successor: str) -> str:
     """A cursor that resumes past a WHOLE rolled-up CommonPrefixes group at once, rather than
-    past just the last raw key seen — used when the last entry on a page is a CommonPrefix whose
-    raw keys aren't all fetched yet (see ``_list_objects``). ``group_successor`` is already
-    ``store.key_successor(group)``; resumes INCLUSIVE of it (``key >= group_successor``), since
-    that's the smallest key that could possibly fall outside the group."""
+    past just the last raw key seen — used when a truncated page ends on a CommonPrefix (see
+    ``_page``). ``group_successor`` is already ``store.key_successor(group)``; resumes INCLUSIVE
+    of it (``key >= group_successor``), since that's the smallest key that could possibly fall
+    outside the group."""
     return base64.urlsafe_b64encode(("g:" + group_successor).encode()).decode()
 
 
@@ -1471,85 +1471,74 @@ def _page(
     at: str | None,
     past_the_end: bool,
     served: int,
-) -> tuple[list, dict, list[tuple[str, str]], bool, str | None]:
-    """One page of rows from the bound ``after``/``at``, rolled up by ``delimiter``, as ``(rows,
-    by_key, entries, is_truncated, group_successor)``: ``entries`` in key order, ``kind`` ``obj``
-    or ``cp``, and ``group_successor`` set when the page ends on a group whose keys run on past it
-    (both listings and ListObjectVersions page this way)."""
-    # The one SQL query: prefix + keyset (`key > after` / `key >= at`) + ACL all pushed down,
-    # walking idx_s3_key(bucket, key) directly in sorted order. Ask for one extra row so IsTruncated
-    # is a plain length check (and so we can tell, below, whether a trailing rolled-up group extends
-    # past this page) — no separate COUNT(*) query. `served` is what this page may hold: the echo is
-    # uncapped but what comes back is not. served=0 is its own case — `rows` is empty after
-    # trimming, IsTruncated is false the way real answers it, and nothing below reads the overflow
-    # row.
-    rows = (
-        []
-        if past_the_end
-        else store.list_s3_objects(
+) -> tuple[dict, list[tuple[str, str]], bool, str | None]:
+    """One page of entries from the bound ``after``/``at``, rolled up by ``delimiter``, as
+    ``(by_key, entries, is_truncated, group_successor)``: ``entries`` in key order, ``kind`` ``obj``
+    or ``cp``, and ``group_successor`` the bound past the group a truncated page ends on (both
+    listings and ListObjectVersions page this way).
+
+    A group takes one of the page's ``served`` slots however many keys it holds, so every page but
+    the last is full. Measured against Amazon S3's ListObjectsV2 and ListObjects on 2026-11-28, on
+    a bucket of 10 keys and 18 common prefixes at its root with 222 more keys under those prefixes:
+    ``delimiter=/&max-keys=2`` walked 14 pages of exactly 2 entries on each, V2's ``KeyCount`` 2 on
+    every one, and ``max-keys=3`` answered one key and two common prefixes with ``KeyCount`` 3.
+    ListObjectVersions pages the same way. On 2026-12-06, on a bucket whose root holds three keys
+    and the common prefixes ``dir/`` of three keys and ``f/`` of two,
+    ``versions&delimiter=/&max-keys=3`` answered the keys ``a.txt`` and ``e.txt`` and the common
+    prefix ``dir/``.
+    """
+    # Each query pushes the prefix, the keyset bound (`key > after` / `key >= at`) and the ACL down
+    # to idx_s3_key(bucket, key) and asks for the slots still open plus one row, the entry that
+    # says IsTruncated. Rows arrive key-ascending, so a first-seen rollup leaves `entries` in key
+    # order: what KeyCount counts and what the cursors are cut from (the caller writes the body in
+    # real's document order, which is not this one). A range scan cannot step over a group, so a
+    # batch that ends inside one is followed by a query from `key_successor(group)`: a group's keys
+    # share a prefix and are contiguous, and one index seek passes them all. A page with no group
+    # is one query, and served=0 none: a page of nothing whose IsTruncated is false.
+    by_key: dict = {}
+    entries: list[tuple[str, str]] = []
+    is_truncated = False
+    group = None  # the group the last row read rolls up into
+    while served > 0 and not past_the_end:
+        want = served + 1 - len(entries)
+        rows = store.list_s3_objects(
             conn,
             bucket,
             prefix=prefix,
             start_after=after,
             start_at=at,
             visible_ids=visible,
-            limit=served + 1,
+            limit=want,
         )
-    )
-    is_truncated = served > 0 and len(rows) > served
-    overflow_row = rows[served] if is_truncated else None  # first not-yet-returned raw row
-    rows = rows[:served]
-    by_key = {r["key"]: r for r in rows}
-
-    # Split into (CommonPrefixes, Contents) using the delimiter, S3-style. `rows` is already
-    # key-ascending (straight off idx_s3_key), so a first-seen dedup below puts `entries` in key
-    # order for free — no second sort. Key order is what KeyCount counts and what both cursors are
-    # cut from; the caller writes the body in real's document order, which is not this one.
-    #
-    # Bounded rollup: CommonPrefixes are computed only over THIS page (<= served+1 raw rows),
-    # never the whole bucket/prefix. Real S3 can afford to enumerate every CommonPrefixes for a
-    # huge delimited listing in one response because it skips whole key ranges internally without
-    # reading every key under them; a plain SQL range scan can't do that skip, so a "folder" (a
-    # rolled-up CommonPrefixes group) can hold more raw keys than fit in one page.
-    entries: list[tuple[str, str]] = []
-    seen_prefix: set[str] = set()
-    for r in rows:
-        k = r["key"]
-        group = _group_of(k, prefix, delimiter)
-        if group is not None:
-            if group not in seen_prefix:
-                seen_prefix.add(group)
+        for r in rows:
+            k = r["key"]
+            if group is not None and k.startswith(group):
+                continue
+            if len(entries) == served:
+                is_truncated = True
+                break
+            group = _group_of(k, prefix, delimiter)
+            if group is None:
+                by_key[k] = r
+                entries.append(("obj", k))
+            else:
                 entries.append(("cp", group))
+        if is_truncated or len(rows) < want:
+            break
+        if group is None:
+            after, at = rows[-1]["key"], None
             continue
-        entries.append(("obj", k))
-
-    # NextContinuationToken: normally the last *raw* key fetched (exclusive keyset bound), same
-    # as before. But if the LAST entry on this page is a CommonPrefixes group and that group's raw
-    # keys extend past this page (the one overflow row we fetched is still inside it — keys
-    # sharing a prefix are always lexicographically contiguous, so if the very next raw key isn't
-    # in the group, nothing further out is either), resuming at "key > last raw key" would walk
-    # straight back into the SAME group and re-emit its already-returned CommonPrefixes on the
-    # next page. Instead resume at "key >= key_successor(group)" — past the group's entire key
-    # range in one bounded index seek, never re-scanning its rows — so each CommonPrefixes is
-    # emitted at most once across all pages, and plain keys still use the last-key cursor.
-    # V1 and ListObjectVersions need no such split: their cursor IS the last entry, group or key,
-    # and a marker naming a group is read back as that same bound (``_resume_after``).
+        after, at = None, store.key_successor(group)
+        if at is None:
+            # That group's key range runs to the end of what a key can spell (see
+            # ``store.key_successor``), so every row still unread rolls up into the entry this
+            # page already carries: the page is complete, not truncated with no cursor to leave by.
+            break
     last_kind, last_val = entries[-1] if entries else (None, None)
-    group_runs_on = (
-        is_truncated
-        and last_kind == "cp"
-        and overflow_row is not None
-        and overflow_row["key"].startswith(last_val)
-    )
-    group_successor = store.key_successor(last_val) if group_runs_on else None
-    if group_runs_on and group_successor is None:
-        # That group's key range runs to the end of what a key can spell (see
-        # ``store.key_successor``), so every row still unfetched rolls up into the CommonPrefixes
-        # entry this page already carries: the page holds every entry there is, and saying
-        # truncated would leave a client a page it cannot page out of — there is no cursor to give
-        # it and nothing left to fetch with one.
-        is_truncated = False
-    return rows, by_key, entries, is_truncated, group_successor
+    # Past the whole group, so a V2 token never walks back into it and emits it again. V1 and
+    # ListObjectVersions name the entry itself, which ``_resume_after`` reads as this same bound.
+    group_successor = store.key_successor(last_val) if is_truncated and last_kind == "cp" else None
+    return by_key, entries, is_truncated, group_successor
 
 
 def _list_objects(
@@ -1655,16 +1644,16 @@ def _list_objects(
     elif marker:
         after, at, past_the_end = _resume_after(marker, prefix, delimiter)
     served = min(max_keys, _MAX_KEYS)
-    rows, by_key, entries, is_truncated, group_successor = _page(
+    by_key, entries, is_truncated, group_successor = _page(
         conn, bucket, visible, prefix, delimiter, after, at, past_the_end, served
     )
     last_val = entries[-1][1] if entries else None
     next_token = None
-    if is_truncated and rows and v2:
+    if is_truncated and v2:
         next_token = (
             _encode_group_token(group_successor)
             if group_successor is not None
-            else _encode_key_token(rows[-1]["key"])
+            else _encode_key_token(last_val)
         )
     next_marker = last_val if (is_truncated and entries and not v2 and delimiter) else None
 
@@ -1917,7 +1906,7 @@ def _list_object_versions(request: Request, conn, bucket: str, visible, max_keys
         after, at, past_the_end = _resume_after(key_marker, prefix, delimiter or "")
     else:
         after, at, past_the_end = None, None, False
-    _, by_key, entries, is_truncated, _ = _page(
+    by_key, entries, is_truncated, _ = _page(
         conn,
         bucket,
         visible,

@@ -1649,10 +1649,11 @@ def is_an_automations_operation(method: str, path: str) -> bool:
 
 
 def answered_by_the_agents_backend(request: Request) -> bool:
-    """Whether this request was answered with one of the agents backend's own JSON bodies, the 403
-    of :data:`_COPILOT_PLAN_REQUIRED` or the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND` or
+    """Whether this request was answered with one of the agents backend's own bodies: the 403 of
+    :data:`_COPILOT_PLAN_REQUIRED` or the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND` or
     :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND`, which real sends as `application/json` with no
-    charset.
+    charset, or the text `404 page not found`, which real sends with no `x-github-media-type`
+    (measured against api.github.com on 2026-12-08, issue #1810).
 
     The answer is marked where it is made because its path and status do not tell it from answers
     that carry the charset: real's spent-window 403 on `PATCH /agents/repos/1/1/automations/1`,
@@ -1739,7 +1740,8 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
     that count on `mission_control` on :data:`_AGENT_MISSION_CONTROL_OPERATIONS`. The 403,
     :data:`_AGENT_AUTOMATION_NOT_FOUND` and :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND` are the agents
     backend's own and go without the charset the 401s here carry, so each is marked for
-    :func:`answered_by_the_agents_backend`.
+    :func:`answered_by_the_agents_backend`, as the text 404 is, which real sent with no
+    `x-github-media-type`.
     """
     if "authorization" not in request.headers:
         counted = request.method not in _UNCOUNTED_METHODS and request.method != "OPTIONS"
@@ -1771,6 +1773,7 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
             return Response(
                 _AGENT_AUTOMATION_TASKS_NOT_FOUND, status_code=404, media_type="application/json"
             )
+        request.state.github_agents_backend = True
         return PlainTextResponse("404 page not found\n", status_code=404)
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
         request.state.github_agents_backend = True

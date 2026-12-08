@@ -8,6 +8,7 @@ or call the response builder directly.
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import re
@@ -4708,13 +4709,14 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
     )
     statuses = []
     for path, headers, params in rows:
-        get = c.get(path, headers=headers, params=params)
+        with c.stream("GET", path, headers=headers, params=params) as get:
+            wire = b"".join(get.iter_raw())
         head = c.head(path, headers=headers, params=params)
         assert head.status_code == get.status_code, (path, params)
         assert head.content == b"", (path, params)
         assert head.headers["content-length"] == get.headers["content-length"], (path, params)
-        assert head.headers["content-length"] == str(len(get.content)), (path, params)
-        for name in ("content-type", "link", "x-github-api-version-selected"):
+        assert head.headers["content-length"] == str(len(wire)), (path, params)
+        for name in ("content-type", "content-encoding", "link", "x-github-api-version-selected"):
             assert head.headers.get(name) == get.headers.get(name), (path, params, name)
         statuses.append(head.status_code)
     assert statuses == [200, 200, 200, 200, 404, 401, 422, 200, 400, 400]
@@ -4756,7 +4758,8 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
     # No `with`: a second lifespan on the app would overwrite the state gh_client started.
     assert TestClient(recording).head(codebase, headers=gh_admin_h).status_code == 200
     start = next(m for m in sent if m["type"] == "http.response.start")
-    body = c.get(codebase, headers=gh_admin_h).content
+    with c.stream("GET", codebase, headers=gh_admin_h) as get:
+        body = b"".join(get.iter_raw())
     assert dict(start["headers"])[b"content-length"] == str(len(body)).encode()
     assert sum(len(m.get("body", b"")) for m in sent if m["type"] == "http.response.body") == 0
     # a vendor whose `HEAD` is not measured is refused as before
@@ -10783,6 +10786,7 @@ def test_github_a_matching_conditional_request_is_an_empty_304(
     gh_client, gh_admin_h, gh_org, rest, has_last_modified, vary, empty_none_match
 ):
     c, _ = gh_client
+    gh_admin_h = {**gh_admin_h, "Accept-Encoding": "identity"}
     url = f"/github/repos/{gh_org}/{rest}"
     answer = c.get(url, headers=gh_admin_h)
     assert answer.status_code == 200
@@ -10836,16 +10840,78 @@ def test_github_a_matching_conditional_request_is_an_empty_304(
     late = {"If-None-Match": "", "If-Modified-Since": "Sat, 03 Oct 2099 00:00:00 GMT"}
     assert c.get(url, headers={**gh_admin_h, **late}).status_code == empty_none_match
 
+    # The gzip measurement in backlot.main.report_github_validators: the same
+    # validator weakly; a weak conditional request gets the strong tag on its 304.
+    answered, expected = {}, {}
+    for encoding, accepts_gzip in [
+        ("gzip", True),
+        ("GZip", True),
+        ("br, gzip;q=0.5", True),
+        ("gzip;q=0", False),
+        ("gzip;q=0.000", False),
+        ("notgzip", False),
+        ("identity", False),
+        ("", False),
+        ("*;q=0.5", True),
+        ("gzip;q=0, *;q=1", False),
+    ]:
+        headers = {**gh_admin_h, "Accept-Encoding": encoding}
+        compressed = accepts_gzip and "contents/" not in rest
+        with c.stream("GET", url, headers=headers) as r:
+            wire = b"".join(r.iter_raw())
+            decoded = gzip.decompress(wire) if r.headers.get("content-encoding") == "gzip" else wire
+            answered[encoding] = (
+                r.status_code,
+                r.headers.get("content-encoding"),
+                r.headers["etag"],
+                int(r.headers["content-length"]) == len(wire),
+                decoded == answer.content,
+                r.headers["vary"],
+                r.headers.get("last-modified"),
+                r.headers.get("link"),
+            )
+            expected[encoding] = (
+                200,
+                "gzip" if compressed else None,
+                f"W/{etag}" if compressed else etag,
+                True,
+                True,
+                vary,
+                answer.headers.get("last-modified"),
+                answer.headers.get("link"),
+            )
+        cached = c.get(url, headers={**headers, "If-None-Match": f"W/{etag}"})
+        answered[(encoding, "cached")] = (
+            cached.status_code,
+            cached.content,
+            cached.headers["etag"],
+            cached.headers.get("content-encoding"),
+            cached.headers.get("content-length"),
+        )
+        expected[(encoding, "cached")] = (304, b"", etag, None, None)
+    assert answered == expected
+
 
 def test_github_a_conditional_request_on_a_404_and_a_401_is_answered_as_without_it(
     gh_client, gh_admin_h, gh_org
 ):
     """A 404 and an unauthenticated 401 carry no validators and are not turned into a 304."""
     c, _ = gh_client
-    condition = {"If-None-Match": "*"}
-    missing = c.get(f"/github/repos/{gh_org}/no-such-repo", headers={**gh_admin_h, **condition})
-    assert missing.status_code == 404
-    assert "etag" not in missing.headers
-    anonymous = c.get(f"/github/repos/{gh_org}/codebase", headers=condition)
-    assert anonymous.status_code == 401
-    assert "etag" not in anonymous.headers
+    answered, expected = {}, {}
+    for rest, headers, status in [
+        ("no-such-repo", gh_admin_h, 404),
+        ("codebase", {}, 401),
+    ]:
+        for condition in ({}, {"If-None-Match": "*"}):
+            r = c.get(
+                f"/github/repos/{gh_org}/{rest}",
+                headers={**headers, "Accept-Encoding": "gzip", **condition},
+            )
+            key = (rest, bool(condition))
+            answered[key] = (
+                r.status_code,
+                r.headers.get("etag"),
+                r.headers.get("content-encoding"),
+            )
+            expected[key] = (status, None, None)
+    assert answered == expected

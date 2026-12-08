@@ -3101,6 +3101,26 @@ CONTENTS_VARY = (
 NOT_MODIFIED_DROPS = (b"content-type", b"content-length", b"link", b"x-github-media-type")
 
 
+def accepts_gzip(request: Request) -> bool:
+    """Read coding tokens and weights per RFC 9110 sections 12.4.2 and 12.5.3.
+
+    Only explicit gzip and its wildcard fallback are considered; an explicit
+    zero weight excludes gzip even beside a wildcard. GitHub's measurement
+    covers `Accept-Encoding: gzip`, not its handling of every weight syntax.
+    """
+    weights = {}
+    for value in request.headers.getlist("accept-encoding"):
+        for member in value.split(","):
+            match = re.fullmatch(
+                r"\s*([^;\s]+)\s*(?:;\s*q=(0(?:[.][0-9]{0,3})?|1(?:[.]0{0,3})?)\s*)?",
+                member,
+                re.IGNORECASE,
+            )
+            if match:
+                weights[match[1].lower()] = float(match[2] or "1")
+    return weights.get("gzip", weights.get("*", 0)) > 0
+
+
 def validators(endpoint: Callable, path_params: dict, body: bytes) -> tuple[str, str | None] | None:
     """The `etag` and the `last-modified` real puts on the 200 of ``endpoint``'s JSON ``body``, or
     None for an answer it carries neither on.

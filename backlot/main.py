@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import email.utils
+import gzip
 import json
 import logging
 import re
@@ -641,7 +642,15 @@ async def report_github_validators(request: Request, call_next):
             if name not in github.NOT_MODIFIED_DROPS
         ]
     else:
-        tagged = _rebuilt(response, body)
+        # GitHub GET /repos/{owner}/{repo}, /issues and /tags, 2026-12-07:
+        # gzip carries the identity validator weakly; the matching 304 above
+        # keeps the strong validator. Contents files remain identity encoded.
+        compressed = endpoint is not github.get_contents and github.accepts_gzip(request)
+        tagged = _rebuilt(response, gzip.compress(body, mtime=0) if compressed else body)
+        if compressed:
+            tagged.headers["content-encoding"] = "gzip"
+            tagged.headers["content-length"] = str(len(tagged.body))
+            etag = f"W/{etag}"
     tagged.headers["etag"] = etag
     tagged.headers["vary"] = (
         github.CONTENTS_VARY if endpoint is github.get_contents else github.VALIDATED_VARY

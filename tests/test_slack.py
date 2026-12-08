@@ -109,6 +109,29 @@ _TOKEN = "<the token>"
         ("get", "foo=1", "bearer {admin}", None, {"foo": "1"}),
         ("get", "foo=1", "Basic Zm9vOmJhcg==", None, {"foo": "1"}),
         ("get", "token=&foo=1", None, None, {"token": "", "foo": "1"}),
+        # a query string's names, read as a body's are (``slack.read_query_string`` dates the
+        # measurement); `{{` sends a literal `{` through the `.format` in `_send` below, so the
+        # query sent is `a{=b`
+        ("get", "a.b=c", None, None, {"a_b": "c"}),
+        ("get", "a+b=c", None, None, {"a_b": "c"}),
+        ("get", "a[=c", None, None, {"a_": "c"}),
+        ("get", "a[b]=c", None, None, "invalid_array_arg"),
+        ("get", "a{{=b", None, None, "invalid_arg_name"),
+        ("get", "1=c&d=e", None, None, {"d": "e"}),
+        ("get", "a=%FF", None, None, {"a": None}),
+        ("get", "a", None, None, {"a": ""}),
+        ("get", "=x", None, None, {}),
+        ("get", "[a]=c", None, None, {}),
+        ("get", "a[]=c", None, None, "invalid_array_arg"),
+        ("get", "a]=c", None, None, "invalid_arg_name"),
+        ("get", "%C3%BC=c", None, None, "invalid_arg_name"),
+        ("get", "a" * 300 + "=c", None, None, "invalid_arg_name"),
+        ("get", "error=%FF", None, None, (None, {"error": None})),
+        # the query's names beside a body, on a POST
+        ("post", "a{{=b", None, "z=1", "invalid_arg_name"),
+        ("post", "a[b]=c", None, "z=1", "invalid_array_arg"),
+        ("post", "a.b=c", None, "z=1", {"a_b": "c", "z": "1"}),
+        ("post", "a=%FF", None, "z=1", {"a": None, "z": "1"}),
         # a credential, echoed as `token` where the body put it and last from the header
         ("get", "foo=1", "Bearer {admin}", None, {"foo": "1", "token": _TOKEN}),
         ("post", "foo=1", None, "token={admin}", {"foo": "1", "token": _TOKEN}),
@@ -1151,6 +1174,9 @@ _SORT_DIR_ROWS = [
     ([("query", "the"), ("sort_dir", " asc")], "enum"),
     ([("query", "the"), ("sort_dir", "asc")], "ok"),
     ([("query", "the"), ("sort_dir", "desc")], "ok"),
+    # a dotted name in the query is the underscored one the method asks for: `bogus`
+    # is refused only when the lookup finds it, not when it falls back to the default
+    ([("query", "the"), ("sort.dir", "bogus")], "enum"),
     ([("query", "the"), ("sort_dir", "")], {"search.messages": "ok"}),
     ([("query", "the"), ("sort_dir", "asc"), ("sort_dir", "bogus")], "enum"),
     ([("query", "the"), ("sort_dir", "bogus"), ("sort_dir", "asc")], "ok"),

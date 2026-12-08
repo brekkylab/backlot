@@ -5923,25 +5923,18 @@ def test_an_issue_id_of_neither_shape_is_an_argument_validation_error(fclient):
     assert (
         r.json()["errors"][0]["message"] == "Argument Validation Error"
     )  # one bad value fails the list
-    # A null list operand is a condition every row passes: `in: null` served every issue on
-    # api.linear.app, where Backlot refused it, because `str(None)` reached the resolver and
-    # matched neither a UUID nor an identifier (`linear_resolvers._resolve_issue_ids` records the
-    # measurement). `nin` reads the same rule as any string or list operator's null
-    # (`_Comparator.render`).
+    # A null list operand is a condition every row passes (`linear_resolvers._resolve_issue_ids`
+    # records the measurements).
     assert ids(fclient, "{id: {in: null}}") == ALL
     assert ids(fclient, "{id: {nin: null}}") == ALL
 
 
 def test_a_team_id_that_is_not_a_uuid_is_refused_before_the_lookup(fclient):
-    """`TeamFilter.id` validates its operands as UUIDs before the lookup: `team: {id: {eq:
-    "not-a-uuid"}}`, `{eq: ""}`, `{neq: ""}` and `{in: [""]}` each answer `Argument Validation Error`
-    with code INVALID_INPUT and the `validationErrors` tree down team, id and the operator, whose
-    leaf carries the `isUuid` constraint, where an id no team has answers an empty page. The tree's
-    own members and the envelope around it are `_team_id_validation_error`'s record; the UUID
-    shape's variant nibble is the one the id comparators share (`UUID_SHAPE`). `in: null` and
-    `nin: null` answer Linear's `Internal server error`, where `eq: null` and `neq: null` stay
-    conditions like any comparator's null operand (`_Comparator.render`)."""
-    nil = "00000000-0000-0000-0000-000000000000"  # a UUID shape whose variant the validator refuses
+    """`TeamFilter.id` refuses an operand `TEAM_UUID` does not take before the lookup, with the
+    refusal `_team_id_validation_error` records, and a null `in` or `nin` with Linear's
+    `Internal server error`, where an id no team has is an empty page and `eq: null` and
+    `neq: null` stay conditions (`_Comparator.render`)."""
+    nil = "00000000-0000-0000-0000-000000000000"  # the validator takes it
     unknown = "AAAABBBB-CCCC-4DDD-8EEE-FFFF00001111"  # well-shaped; no team has it
     got, expected = {}, {}
     for op, raw, message in (
@@ -5949,7 +5942,8 @@ def test_a_team_id_that_is_not_a_uuid_is_refused_before_the_lookup(fclient):
         ("eq", "", "eq must be a UUID"),
         ("neq", "", "neq must be a UUID"),
         ("in", [""], "each value in in must be a UUID"),
-        ("eq", nil, "eq must be a UUID"),
+        ("eq", "aaaabbbb-cccc-0ddd-8eee-ffff00001111", "eq must be a UUID"),  # version 0
+        ("eq", "aaaabbbb-cccc-4ddd-ceee-ffff00001111", "eq must be a UUID"),  # variant c
     ):
         literal = f"{{team: {{id: {{{op}: {json.dumps(raw)}}}}}}}"
         comparator = {op: raw}
@@ -5986,12 +5980,9 @@ def test_a_team_id_that_is_not_a_uuid_is_refused_before_the_lookup(fclient):
                 ],
                 "type": "invalid input",
                 "userError": True,
-                "userPresentableMessage": f"{message}.",
             },
         }
-    # The same gate under `and` / `or`: `_sub_filter` follows them down to the same lookup, so a
-    # value refused at the top level is refused one level down too (the project-side precedent,
-    # `_refuse_malformed_project_ids`).
+    # The same gate under `and` / `or`.
     for literal in (
         '{team: {and: [{id: {eq: "not-a-uuid"}}]}}',
         '{team: {or: [{name: {eq: "design"}}, {id: {in: ["not-a-uuid"]}}]}}',
@@ -6016,6 +6007,7 @@ def test_a_team_id_that_is_not_a_uuid_is_refused_before_the_lookup(fclient):
     assert (
         ids(fclient, '{team: {id: {eq: "%s"}}}' % unknown.lower()) == []
     )  # an id in either case names no team either
+    assert ids(fclient, '{team: {id: {eq: "%s"}}}' % nil) == []  # the nil UUID: a page
 
 
 def test_source_type_comparator_evaluates_every_operator(fclient):

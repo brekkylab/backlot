@@ -222,6 +222,18 @@ UUID_SHAPE = re.compile(
 )
 _UUID_LIKE = re.compile(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 
+# A team id as `searchIssues`' `teamId` and `TeamFilter.id` take it: a UUID of version 1-8 and
+# variant 8-b, the nil UUID and the all-`f` one, in either case. Measured 2026-10-22 on `teamId`,
+# where version 0 or 9, variant c, no dashes and a trailing space were refused, and on 2026-12-07
+# and 2026-12-08 on `team: {id: {eq: …}}`, where version 0 or 9, variant 1 or c, no dashes, braces,
+# a letter past `f`, a last group of 11 digits, `"not-a-uuid"` and `""` were refused. The issue id's
+# comparator refuses the nil UUID (`UUID_SHAPE`), so the two shapes differ.
+TEAM_UUID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+    r"|0{8}-0{4}-0{4}-0{4}-0{12}|f{8}-f{4}-f{4}-f{4}-f{12}",
+    re.IGNORECASE,
+)
+
 
 def argument_validation_error() -> GraphQLError:
     """The error Linear's id comparators answer for a value they refuse: a 200 whose `errors` carry
@@ -267,22 +279,13 @@ def _refuse_malformed_project_ids(spec: dict | None) -> None:
 
 # The operators of `TeamFilter.id` that take an id. `TeamFilter.id` is Linear's `@IsUUID`
 # validation where `ProjectFilter.id` is a plain lookup: measured against api.linear.app on
-# 2026-12-07, `team: {id: {eq: "not-a-uuid"}}` and `{eq: ""}` answered `Argument Validation Error`,
-# as did `{neq: ""}` and `{in: [""]}`, where an id no team has answers an empty page. The message is
-# class-validator's own, the library Linear's ids validate through: `{op} must be a UUID` on `eq` /
-# `neq`, `each value in {op} must be a UUID` on a list.
-_TEAM_ID_OPS = frozenset({"eq", "neq", "in", "nin"})
-
-
 def _team_id_validation_error(op: str, raw) -> GraphQLError:
-    """The refusal itself: `Argument Validation Error` (code `INVALID_INPUT`) carrying the
-    `validationErrors` tree class-validator writes for a bad `TeamFilter.id` operand, nested down
-    `team`, `id`, then the operator, whose leaf holds the `isUuid` constraint. The tree's members --
-    `target` the sent objects around the operand, `value` the operand's own level, `property` and
-    `children` down the path -- and the `type` / `userError` / `userPresentableMessage` beside it
-    are the ones api.linear.app answered for a bad `assignee.id` operand on 2026-09-30, the same
-    validator on another relation: the first constraint's text with a full stop is the presentable
-    message there."""
+    """The refusal itself, as api.linear.app answered `team: {id: {eq: "not-a-uuid"}}`, `{eq: ""}`,
+    `{neq: ""}` and `{in: [""]}` on 2026-12-07: `Argument Validation Error` with code
+    `INVALID_INPUT` and a `validationErrors` tree nested down `team`, `id`, then the operator, whose
+    leaf holds the `isUuid` constraint, `{op} must be a UUID` or, on a list,
+    `each value in {op} must be a UUID`. Beside the tree are `type` and `userError`, and no
+    `userPresentableMessage`."""
     comparator = {op: raw}
     message = (
         f"each value in {op} must be a UUID" if op in ("in", "nin") else f"{op} must be a UUID"
@@ -316,27 +319,22 @@ def _team_id_validation_error(op: str, raw) -> GraphQLError:
             ],
             "type": "invalid input",
             "userError": True,
-            "userPresentableMessage": f"{message}.",
         },
     )
 
 
 def _refuse_non_uuid_team_ids(spec: dict | None) -> None:
-    """The `@IsUUID` gate over every ``id`` a ``TeamFilter`` reaches, the nested ones included
+    """The `isUuid` gate over every ``id`` a ``TeamFilter`` reaches, the nested ones included
     (``_through_and_or``, as ``_refuse_malformed_project_ids`` reads a ``ProjectFilter``). A value
-    that is not a UUID is refused with :func:`_team_id_validation_error` -- the variant nibble is
-    the check, the same :data:`UUID_SHAPE` the id comparators read (measured 2026-09-03), so a
-    well-shaped unknown stays an empty page. ``eq: null`` and ``neq: null`` are conditions like any
-    comparator's null operand (measured 2026-09-03; see ``_Comparator.render``), but ``in: null``
-    and ``nin: null`` are api.linear.app's `Internal server error` (measured 2026-12-07), not a
-    condition at all."""
+    :data:`TEAM_UUID` does not take is refused with :func:`_team_id_validation_error`, so an id of
+    that shape no team has stays an empty page. ``eq: null`` and ``neq: null`` are conditions like
+    any comparator's null operand (``_Comparator.render``), but ``in: null`` and ``nin: null`` are
+    api.linear.app's `Internal server error` (measured 2026-12-07), not a condition at all."""
     for sub in _through_and_or(spec):
         id_spec = sub.get("id") if isinstance(sub, dict) else None
         if not isinstance(id_spec, dict):
             continue
         for op, raw in id_spec.items():
-            if op not in _TEAM_ID_OPS:
-                continue
             if raw is None:
                 if op in ("in", "nin"):
                     raise GraphQLError(
@@ -349,7 +347,7 @@ def _refuse_non_uuid_team_ids(spec: dict | None) -> None:
                     )
                 continue
             values = raw if isinstance(raw, list) else [raw]
-            if any(v is None or not UUID_SHAPE.match(str(v)) for v in values):
+            if any(v is None or not TEAM_UUID.fullmatch(str(v)) for v in values):
                 raise _team_id_validation_error(op, raw)
 
 

@@ -1045,10 +1045,18 @@ def _resolve_issue_ids(info, flt):
     out = {}
     for k, v in flt.items():
         if k == "id" and isinstance(v, dict):
+            # A null list operand on the id comparator is a condition every row passes, as on any
+            # string or list operator (measured against api.linear.app 2026-09-03, see
+            # `_Comparator.render`); measured against api.linear.app on 2026-12-07, `in: null` did
+            # so there too -- and Backlot refused it, because `str(None)` reached
+            # `_resolve_one_issue_id` and matched neither a UUID nor an identifier. It passes
+            # through untouched for the comparator to render; every other operand resolves to an id.
             out[k] = {
                 op: (
                     [_resolve_one_issue_id(conn, str(x)) for x in val]
                     if isinstance(val, list)
+                    else None
+                    if val is None and op in ("in", "nin")
                     else _resolve_one_issue_id(conn, str(val))
                 )
                 for op, val in v.items()

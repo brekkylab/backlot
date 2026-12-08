@@ -265,6 +265,94 @@ def _refuse_malformed_project_ids(spec: dict | None) -> None:
         _refuse_malformed_uuids(sub.get("id"))
 
 
+# The operators of `TeamFilter.id` that take an id. `TeamFilter.id` is Linear's `@IsUUID`
+# validation where `ProjectFilter.id` is a plain lookup: measured against api.linear.app on
+# 2026-12-07, `team: {id: {eq: "not-a-uuid"}}` and `{eq: ""}` answered `Argument Validation Error`,
+# as did `{neq: ""}` and `{in: [""]}`, where an id no team has answers an empty page. The message is
+# class-validator's own, the library Linear's ids validate through: `{op} must be a UUID` on `eq` /
+# `neq`, `each value in {op} must be a UUID` on a list.
+_TEAM_ID_OPS = frozenset({"eq", "neq", "in", "nin"})
+
+
+def _team_id_validation_error(op: str, raw) -> GraphQLError:
+    """The refusal itself: `Argument Validation Error` (code `INVALID_INPUT`) carrying the
+    `validationErrors` tree class-validator writes for a bad `TeamFilter.id` operand, nested down
+    `team`, `id`, then the operator, whose leaf holds the `isUuid` constraint. The tree's members --
+    `target` the sent objects around the operand, `value` the operand's own level, `property` and
+    `children` down the path -- and the `type` / `userError` / `userPresentableMessage` beside it
+    are the ones api.linear.app answered for a bad `assignee.id` operand on 2026-09-30, the same
+    validator on another relation: the first constraint's text with a full stop is the presentable
+    message there."""
+    comparator = {op: raw}
+    message = (
+        f"each value in {op} must be a UUID" if op in ("in", "nin") else f"{op} must be a UUID"
+    )
+    return GraphQLError(
+        "Argument Validation Error",
+        extensions={
+            "code": "INVALID_INPUT",
+            "validationErrors": [
+                {
+                    "target": {"team": {"id": comparator}},
+                    "value": {"id": comparator},
+                    "property": "team",
+                    "children": [
+                        {
+                            "target": {"id": comparator},
+                            "value": comparator,
+                            "property": "id",
+                            "children": [
+                                {
+                                    "target": comparator,
+                                    "value": raw,
+                                    "property": op,
+                                    "children": [],
+                                    "constraints": {"isUuid": message},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+            "type": "invalid input",
+            "userError": True,
+            "userPresentableMessage": f"{message}.",
+        },
+    )
+
+
+def _refuse_non_uuid_team_ids(spec: dict | None) -> None:
+    """The `@IsUUID` gate over every ``id`` a ``TeamFilter`` reaches, the nested ones included
+    (``_through_and_or``, as ``_refuse_malformed_project_ids`` reads a ``ProjectFilter``). A value
+    that is not a UUID is refused with :func:`_team_id_validation_error` -- the variant nibble is
+    the check, the same :data:`UUID_SHAPE` the id comparators read (measured 2026-09-03), so a
+    well-shaped unknown stays an empty page. ``eq: null`` and ``neq: null`` are conditions like any
+    comparator's null operand (measured 2026-09-03; see ``_Comparator.render``), but ``in: null``
+    and ``nin: null`` are api.linear.app's `Internal server error` (measured 2026-12-07), not a
+    condition at all."""
+    for sub in _through_and_or(spec):
+        id_spec = sub.get("id") if isinstance(sub, dict) else None
+        if not isinstance(id_spec, dict):
+            continue
+        for op, raw in id_spec.items():
+            if op not in _TEAM_ID_OPS:
+                continue
+            if raw is None:
+                if op in ("in", "nin"):
+                    raise GraphQLError(
+                        "Internal server error",
+                        extensions={
+                            "code": "INTERNAL_SERVER_ERROR",
+                            "type": "internal error",
+                            "userError": False,
+                        },
+                    )
+                continue
+            values = raw if isinstance(raw, list) else [raw]
+            if any(v is None or not UUID_SHAPE.match(str(v)) for v in values):
+                raise _team_id_validation_error(op, raw)
+
+
 def _through_and_or(spec):
     """``spec`` and every filter object nested under its ``and`` / ``or``, depth first."""
     if not isinstance(spec, dict):
@@ -956,6 +1044,7 @@ def _issue_parts(conn, flt: dict, team_keys: dict | None) -> tuple[str, list, bo
                 )
             )
         elif key == "team":
+            _refuse_non_uuid_team_ids(spec)
             add(
                 *_sub_filter(
                     conn,

@@ -3,14 +3,30 @@
   "endpoints": [
     "https://raw.githubusercontent.com/github/rest-api-description/main/descriptions/api.github.com/api.github.com.json"
   ],
-  "measured": "2026-11-30",
+  "measured": "2026-12-02",
   "operations": [
+    {
+      "operation": "DELETE /agents/repos/{}/{}/automation-tags/{}",
+      "id": "agent-automations/delete-repo-automation-tag",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
+    },
     {
       "operation": "DELETE /agents/repos/{}/{}/automations/{}",
       "id": "agent-automations/delete-repo-automation",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "DELETE /agents/repos/{}/{}/automations/{}/tags/{}",
+      "id": "agent-automations/detach-automation-tag",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
     },
     {
       "operation": "DELETE /agents/repos/{}/{}/pulls/{}/agent-merge",
@@ -1394,6 +1410,22 @@
       "kind": "missing_operation",
       "severity": "gap",
       "note": "No corpus record states a Copilot agent automation, so this family of ten routes (the caller's automations, and per repository the list and create, one by id with its edit and delete, its tasks and a run of it, and the tools and triggers available to the repository's automations) 404 rather than answer a list or an automation the corpus cannot vouch for, and four of the ten are writes besides. Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-10-28. Measured against api.github.com the same day: with no credential all ten answer 401 `Requires authentication`, where `GET /agents/nosuchthing` answers 404 `Not Found`; with a token, `GET /agents/automations` answered 200 `[]`, the repository's list, one by id and the available tools and triggers 404 `not found`, and the tasks of an automation that does not exist 404 with `error_code` `automation_not_found`, the same with no `X-GitHub-Api-Version` and with `2026-03-10`."
+    },
+    {
+      "operation": "GET /agents/repos/{}/{}/automation-tags",
+      "id": "agent-automations/list-repo-automation-tags",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
+    },
+    {
+      "operation": "GET /agents/repos/{}/{}/automation-tags/{}",
+      "id": "agent-automations/get-repo-automation-tag",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
     },
     {
       "operation": "GET /agents/repos/{}/{}/automations",
@@ -4570,23 +4602,11 @@
       "id": "issues/list-for-repo",
       "status": "implemented",
       "params": {
-        "assignee": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "issue_field_values": {
           "kind": "missing_param",
           "severity": "gap"
         },
         "mentioned": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "milestone": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "since": {
           "kind": "missing_param",
           "severity": "gap"
         },
@@ -4659,13 +4679,7 @@
     {
       "operation": "GET /repos/{}/{}/issues/{}/comments",
       "id": "issues/list-comments",
-      "status": "implemented",
-      "params": {
-        "since": {
-          "kind": "missing_param",
-          "severity": "gap"
-        }
-      }
+      "status": "implemented"
     },
     {
       "operation": "GET /repos/{}/{}/issues/{}/dependencies/blocked_by",
@@ -6129,6 +6143,14 @@
       "severity": "gap"
     },
     {
+      "operation": "PATCH /agents/repos/{}/{}/automation-tags/{}",
+      "id": "agent-automations/update-repo-automation-tag",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
+    },
+    {
       "operation": "PATCH /agents/repos/{}/{}/automations/{}",
       "id": "agent-automations/edit-repo-automation",
       "status": "missing",
@@ -6685,6 +6707,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "POST /agents/repos/{}/{}/automation-tags",
+      "id": "agent-automations/create-repo-automation-tag",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
     },
     {
       "operation": "POST /agents/repos/{}/{}/automations",
@@ -8089,6 +8119,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "PUT /agents/repos/{}/{}/automations/{}/tags/{}",
+      "id": "agent-automations/attach-automation-tag",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
     },
     {
       "operation": "PUT /agents/repos/{}/{}/pulls/{}/agent-merge",

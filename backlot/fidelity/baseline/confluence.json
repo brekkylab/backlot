@@ -461,10 +461,6 @@
           "kind": "missing_param",
           "severity": "gap"
         },
-        "cqlcontext": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "excerpt": {
           "kind": "missing_param",
           "severity": "gap"

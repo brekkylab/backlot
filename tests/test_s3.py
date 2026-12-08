@@ -1040,12 +1040,60 @@ _INVALID_URI = ("InvalidURI", "Couldn't parse the specified URI.")
 _INVALID_BUCKET = ("InvalidBucketName", "The specified bucket is not valid.")
 _NO_SUCH_BUCKET = ("NoSuchBucket", "The specified bucket does not exist")
 
-# Real's answer to a path it cannot read (``backlot.routers.s3.path_refusal``), each row sent with
-# no credential, and beside them buckets it reads on to their 404: code, message and the members
-# between the message and `<RequestId>`. A `HEAD` row's `None` is the status with no body, framed
-# as ``backlot.routers.s3._head`` frames it.
+# The `Content-Type`, `Transfer-Encoding` and `Content-Length` of an answer with no body:
+# ``backlot.routers.s3._head``'s, and those of the 400 real answers a bucket of `..` with.
+_HEAD_FRAMING = ("application/xml", "chunked", None)
+_EMPTY_FRAMING = (None, None, "0")
+
+# Real's answer to a path it cannot read (``backlot.routers.s3.path_refusal``), and beside them
+# buckets it reads on to their 404: code, message and the members between the message and
+# `<RequestId>`. A row with no code is the status with no body, and has its framing in place of
+# the members. A row that ends in `True` is signed, and the others are sent with no credential.
 # fmt: off
 _PATH_REFUSAL_ROWS = [
+    *[
+        (method, "/" + "a" * length + suffix, 400, _INVALID_BUCKET,
+         "<BucketName>" + "a" * length + "</BucketName>", True)
+        for length in (1, 2, 256, 257)
+        for method, suffix in (("GET", ""), ("PUT", ""), ("PUT", "/key"),
+                               ("POST", "?delete"), ("DELETE", ""), ("DELETE", "/key"))
+    ],
+    *[
+        ("HEAD", "/" + "a" * length, 400, None, _HEAD_FRAMING, True)
+        for length in (1, 256)
+    ],
+    *[
+        ("GET", "/" + "a" * length + "/key", 400, _INVALID_BUCKET,
+         "<BucketName>" + "a" * length + "</BucketName>", True)
+        for length in (1, 256)
+    ],
+    ("GET", "/a?list-type=2", 400, _INVALID_BUCKET, "<BucketName>a</BucketName>", True),
+    *[
+        ("GET", "/" + "a" * length, 400, _INVALID_BUCKET,
+         "<BucketName>" + "a" * length + "</BucketName>")
+        for length in (1, 256)
+    ],
+    ("GET", "/%61%61", 400, _INVALID_BUCKET, "<BucketName>aa</BucketName>"),
+    *[
+        (method, "/%61b", 400, _INVALID_BUCKET, "<BucketName>ab</BucketName>")
+        for method in ("PATCH", "OPTIONS")
+    ],
+    *[
+        ("GET", "/" + "a" * length, 404, _NO_SUCH_BUCKET,
+         "<BucketName>" + "a" * length + "</BucketName>", True)
+        for length in (3, 63, 64, 255)
+    ],
+    ("GET", "/%62q856de4" + "a" * 247, 404, _NO_SUCH_BUCKET,
+     "<BucketName>bq856de4" + "a" * 247 + "</BucketName>"),
+    *[
+        (method, "/%2E%2E" + suffix, 400, None, _EMPTY_FRAMING)
+        for method, suffix in (("GET", ""), ("HEAD", ""), ("PUT", ""), ("POST", "?delete"),
+                               ("DELETE", ""), ("PATCH", ""), ("OPTIONS", ""), ("GET", "/k"),
+                               ("GET", "/k%80"))
+    ],
+    ("GET", "/.%2E", 400, None, _EMPTY_FRAMING),
+    ("GET", "/%2E", 400, _INVALID_BUCKET, "<BucketName>.</BucketName>"),
+    ("GET", "/...", 404, _NO_SUCH_BUCKET, "<BucketName>...</BucketName>"),
     *[
         ("GET", f"/no-such-bucket/nope{escape}x", 400, _INVALID_URI,
          f"<URI>/no-such-bucket/nope{escape}x</URI>")
@@ -1056,13 +1104,14 @@ _PATH_REFUSAL_ROWS = [
     ("GET", "/no-such-bucketnope%80x", 400, _INVALID_URI, "<URI>/no-such-bucketnope%80x</URI>"),
     # A bucket refused and a key that does not decode: the key's refusal.
     ("GET", "/nope%C3%A9x/k%80", 400, _INVALID_URI, "<URI>/nope%C3%A9x/k%80</URI>"),
+    ("GET", "/a/k%80", 400, _INVALID_URI, "<URI>/a/k%80</URI>"),
     ("GET", "/nope%C3%A9%80x", 400, _INVALID_URI, "<URI>/nope%C3%A9%80x</URI>"),
     *[
         (method, "/no-such-bucket/nope%80x", 400, _INVALID_URI,
          "<URI>/no-such-bucket/nope%80x</URI>")
         for method in ("PUT", "DELETE", "POST", "PATCH", "OPTIONS")
     ],
-    ("HEAD", "/no-such-bucket/nope%80x", 400, None, None),
+    ("HEAD", "/no-such-bucket/nope%80x", 400, None, _HEAD_FRAMING),
     ("GET", "/nope%21x", 400, _INVALID_BUCKET, "<BucketName>nope!x</BucketName>"),
     ("GET", "/nope!x/k", 400, _INVALID_BUCKET, "<BucketName>nope!x</BucketName>"),
     ("GET", "/nope%2Bx", 400, _INVALID_BUCKET, "<BucketName>nope+x</BucketName>"),
@@ -1078,8 +1127,8 @@ _PATH_REFUSAL_ROWS = [
         (method, "/nope%21x", 400, _INVALID_BUCKET, "<BucketName>nope!x</BucketName>")
         for method in ("PUT", "DELETE", "POST", "PATCH", "OPTIONS")
     ],
-    ("HEAD", "/nope%21x", 400, None, None),
-    ("HEAD", "/nope%C3%A9x", 400, None, None),
+    ("HEAD", "/nope%21x", 400, None, _HEAD_FRAMING),
+    ("HEAD", "/nope%C3%A9x", 400, None, _HEAD_FRAMING),
     ("GET", "/nope%2Dx", 404, _NO_SUCH_BUCKET, "<BucketName>nope-x</BucketName>"),
     ("GET", "/nope%2Ex", 404, _NO_SUCH_BUCKET, "<BucketName>nope.x</BucketName>"),
     ("GET", "/nope%30x", 404, _NO_SUCH_BUCKET, "<BucketName>nope0x</BucketName>"),
@@ -1099,18 +1148,39 @@ _PATH_REFUSAL_ROWS = [
 
 
 def test_s3_a_path_real_cannot_read_is_refused_before_its_bucket(live_server):
-    """Its own table for the method and the path each row varies, with no credential."""
+    """Its own table for the method, the path and the credential each row varies."""
     import httpx
 
-    base_url, _ = live_server
+    base_url, settings = live_server
     got, expected = {}, {}
-    for method, path, status, error, members in _PATH_REFUSAL_ROWS:
-        r = httpx.request(method, f"{base_url}/s3{path}")
-        key = f"{method} {path}"
+    for row in _PATH_REFUSAL_ROWS:
+        method, path, status, error, members, *credential = row
+        signed = bool(credential)
+        if signed:
+            body = b"<Delete/>" if method == "POST" else None
+            headers = (
+                {"Content-MD5": base64.b64encode(hashlib.md5(body).digest()).decode()}
+                if body
+                else None
+            )
+            r = _signed(
+                base_url,
+                f"/s3{path}",
+                settings.admin_token,
+                method=method,
+                extra_headers=headers,
+                body=body,
+            )
+        else:
+            r = httpx.request(method, f"{base_url}/s3{path}")
+        key = (method, path, signed)
         if error is None:
-            framing = (r.headers.get("content-type"), r.headers.get("transfer-encoding"))
-            got[key] = (r.status_code, r.content, "content-length" in r.headers, framing)
-            expected[key] = (status, b"", False, ("application/xml", "chunked"))
+            framing = tuple(
+                r.headers.get(name)
+                for name in ("content-type", "transfer-encoding", "content-length")
+            )
+            got[key] = (r.status_code, r.content, framing)
+            expected[key] = (status, b"", members)
             continue
         named = re.search(r"<Code>([^<]+)</Code><Message>([^<]*)</Message>(.*)<RequestId>", r.text)
         got[key] = (r.status_code, named and (named[1], named[2]), named and named[3])
@@ -1183,28 +1253,73 @@ def test_s3_key_containing_a_question_mark_verifies(live_server):
     assert e.value.code == 404 and b"NoSuchKey" in e.value.read()
 
 
+# A range real reads that starts past the object's last byte, or a suffix of no bytes, is its 416
+# (``backlot.routers.s3._parse_range``).
+_UNSATISFIABLE_RANGES = [
+    "bytes=99999-100000",
+    "bytes=42-",
+    "bytes=-0",
+    "bytes=9223372036854775807-",
+]
+
+
 def test_s3_unsatisfiable_range_is_416(live_server):
     import urllib.request
 
     base_url, settings = live_server
-    url, headers = _sign_get(
-        base_url,
-        "/s3/eng-artifacts/runbooks/oncall.md",
-        settings.admin_token,
-        extra_headers={"Range": "bytes=99999-100000"},
-    )
-    with pytest.raises(urllib.error.HTTPError) as e:
-        urllib.request.urlopen(urllib.request.Request(url, headers=headers))
-    body = e.value.read()
     total = len("Check dashboards, roll back, page on-call.")
-    assert e.value.code == 416 and b"<Code>InvalidRange</Code>" in body
-    # The range as sent and the object's size, which is what real names this refusal with.
-    members = f"<RangeRequested>bytes=99999-100000</RangeRequested><ActualObjectSize>{total}"
-    assert f"</Message>{members}</ActualObjectSize><RequestId>".encode() in body
-    # The size is named in the body alone, with no `Content-Range`
-    # (``backlot.routers.s3.object_get``).
-    assert e.value.headers.get("Content-Range") is None
-    assert e.value.headers.get("Content-Type") == "application/xml"
+    answers, expected = {}, {}
+    for spec in _UNSATISFIABLE_RANGES:
+        url, headers = _sign_get(
+            base_url,
+            "/s3/eng-artifacts/runbooks/oncall.md",
+            settings.admin_token,
+            extra_headers={"Range": spec},
+        )
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(urllib.request.Request(url, headers=headers))
+        body = e.value.read()
+        # The range as sent and the object's size, which is what real names this refusal with.
+        members = f"<RangeRequested>{spec}</RangeRequested><ActualObjectSize>{total}"
+        answers[spec] = (
+            e.value.code,
+            b"<Code>InvalidRange</Code>" in body,
+            f"</Message>{members}</ActualObjectSize><RequestId>".encode() in body,
+            # The size is named in the body alone, with no `Content-Range`
+            # (``backlot.routers.s3.object_get``).
+            e.value.headers.get("Content-Range"),
+            e.value.headers.get("Content-Type"),
+        )
+        expected[spec] = (416, True, True, None, "application/xml")
+    assert answers == expected
+
+
+# What ``backlot.routers.s3._parse_range`` reads a `Range` as on a 0-byte object, which the bundled
+# corpus cannot hold (the importer refuses empty content): real's 416 for a range starting at or
+# past byte 0 and for a suffix of no bytes, and the whole, empty, object at 200 for a longer suffix
+# and for a range it does not read, as the measurement in its docstring records.
+_EMPTY_OBJECT_RANGES = [
+    ("bytes=0-0", "unsatisfiable"),
+    ("bytes=0-", "unsatisfiable"),
+    ("bytes=-0", "unsatisfiable"),
+    ("bytes=1-2", "unsatisfiable"),
+    ("bytes=0-99", "unsatisfiable"),
+    ("bytes=-1", None),
+    ("bytes=-99", None),
+    ("bytes=a-b", None),
+    ("bytes=0-0,1-1", None),
+    ("bytes = 0-0", None),
+    ("bytes=5-3", None),
+    ("0-0", None),
+    ("bytes=", None),
+]
+
+
+def test_a_range_on_an_empty_object_is_read_as_real_reads_it():
+    from backlot.routers import s3 as s3_router
+
+    answers = {spec: s3_router._parse_range(spec, 0) for spec, _ in _EMPTY_OBJECT_RANGES}
+    assert answers == dict(_EMPTY_OBJECT_RANGES)
 
 
 # ---------------------------------------------------- S3 large-bucket perf (SQL-pushed listing)
@@ -1420,9 +1535,7 @@ def test_s3_large_bucket_pagination_round_trips(big_bucket_client, big_bucket_se
 
 def test_s3_large_bucket_delimiter_returns_common_prefixes(big_bucket_client, big_bucket_settings):
     pytest.importorskip("botocore")
-    # Under a single month (250 objects, well within one SQL page) every "day" folder rolls up
-    # into one CommonPrefixes entry, computed over that bounded page — see the comment on
-    # backlot.routers.s3._list_objects for why this only holds a page's worth of raw rows at once.
+    # Under a single month (250 objects) every "day" folder rolls up into one CommonPrefixes entry.
     r = _s3_get(
         big_bucket_client,
         "/s3/big-bucket?list-type=2&prefix=logs/2026/01/&delimiter=/&max-keys=1000",
@@ -1508,43 +1621,113 @@ def test_s3_an_objects_subresource_answers_only_a_caller_who_can_read_the_object
     assert hidden.status_code == 404 and f"<Code>{code}</Code>" in hidden.text
 
 
-def test_s3_delimiter_common_prefix_not_duplicated_across_pages(
-    big_bucket_client, big_bucket_settings
+_MONTHS = [f"logs/2026/{m:02d}/" for m in range(1, 13)]
+_DAYS = [f"logs/2026/01/{d:02d}/" for d in range(1, 26)]
+# A delimited listing walked to its end: the bucket, the caller (``None`` the admin), the query and
+# each page it should come back as, ``(KeyCount, entries as served)``.
+_DELIMITED_WALKS = [
+    (
+        "straddle-bucket",
+        None,
+        "list-type=2&prefix=grp/&delimiter=/&max-keys=100",
+        [("2", ["grp/big/", "grp/small/"])],
+    ),
+    (
+        "straddle-bucket",
+        None,
+        "list-type=2&prefix=grp/&delimiter=/&max-keys=1",
+        [("1", ["grp/big/"]), ("1", ["grp/small/"])],
+    ),
+    (
+        "straddle-bucket",
+        None,
+        "prefix=grp/&delimiter=/&max-keys=1",
+        [(None, ["grp/big/"]), (None, ["grp/small/"])],
+    ),
+    (
+        "straddle-bucket",
+        None,
+        "versions&prefix=grp/&delimiter=/&max-keys=1",
+        [(None, ["grp/big/"]), (None, ["grp/small/"])],
+    ),
+    (
+        "big-bucket",
+        None,
+        "list-type=2&prefix=logs/2026/&delimiter=/&max-keys=5",
+        [("5", _MONTHS[:5]), ("5", _MONTHS[5:10]), ("2", _MONTHS[10:])],
+    ),
+    (
+        "big-bucket",
+        None,
+        "prefix=logs/2026/&delimiter=/&max-keys=5",
+        [(None, _MONTHS[:5]), (None, _MONTHS[5:10]), (None, _MONTHS[10:])],
+    ),
+    (
+        "big-bucket",
+        None,
+        "versions&prefix=logs/2026/&delimiter=/&max-keys=5",
+        [(None, _MONTHS[:5]), (None, _MONTHS[5:10]), (None, _MONTHS[10:])],
+    ),
+    (
+        "big-bucket",
+        "eng-bulk@acme.com",
+        "list-type=2&prefix=logs/2026/01/&delimiter=/&max-keys=10",
+        [("10", _DAYS[:10]), ("10", _DAYS[10:20]), ("5", _DAYS[20:])],
+    ),
+    # `a b.txt` and `a+b.txt` roll up under `a`, between keys that stand alone.
+    (
+        "encoded-bucket",
+        None,
+        "list-type=2&delimiter=a&max-keys=3",
+        [("3", ["100%.csv", "run books/x.txt", "a"]), ("2", ["zz.txt", "한글/x.txt"])],
+    ),
+    (
+        "encoded-bucket",
+        None,
+        "delimiter=a&max-keys=3",
+        [(None, ["100%.csv", "run books/x.txt", "a"]), (None, ["zz.txt", "한글/x.txt"])],
+    ),
+]
+
+
+def _walk(client, bucket, query, token) -> list[tuple[str | None, list[str]]]:
+    """Every page of a listing, following the cursor each one names, as ``(KeyCount, entries as
+    served)``."""
+    cursors = (
+        ("NextContinuationToken", "continuation-token"),
+        ("NextMarker", "marker"),
+        ("NextKeyMarker", "key-marker"),
+    )
+    pages, cursor = [], ""
+    while cursor is not None and len(pages) < 40:
+        r = _s3_get(client, f"/s3/{bucket}?{query}{cursor}", token)
+        assert r.status_code == 200, r.text
+        root = ET.fromstring(r.text)
+        entries = [
+            c.findtext(f"{{{S3NS}}}Key") or c.findtext(f"{{{S3NS}}}Prefix")
+            for c in root
+            if c.tag.endswith(("Contents", "Version", "CommonPrefixes"))
+        ]
+        pages.append((root.findtext(f"{{{S3NS}}}KeyCount"), entries))
+        sent = [(name, root.findtext(f"{{{S3NS}}}{element}")) for element, name in cursors]
+        cursor = next((f"&{name}={quote(value, safe='')}" for name, value in sent if value), None)
+    return pages
+
+
+def test_s3_a_delimited_walk_fills_every_page_but_the_last_and_lists_each_entry_once(
+    big_bucket_client, big_bucket_settings, big_bucket_tokens
 ):
-    """Fix 3 (correctness): "straddle-bucket" has one 150-object folder ("grp/big/") — bigger
-    than a max-keys=100 page — plus a small trailing folder ("grp/small/"). Before the fix, the
-    "grp/big/" CommonPrefixes group straddled the page cutoff and was emitted on BOTH the page
-    where it started and the page where it resumed. Traverse every page and assert each
-    CommonPrefixes/Content appears exactly once, with no gaps."""
+    """A group takes one slot of a page however many keys it holds, as ``backlot.routers.s3._page``
+    records real's listings doing, so only a walk's last page is short of ``max-keys``, and no
+    entry comes twice or is left out. "straddle-bucket" holds a 150-key folder and a 5-key one, and
+    "big-bucket" 250 keys under each month, 10 under each day, 5 of them the scoped caller's."""
     pytest.importorskip("botocore")
     admin = big_bucket_settings.admin_token
-    from urllib.parse import quote
-
-    seen_prefixes: list[str] = []
-    seen_keys: list[str] = []
-    url = "/s3/straddle-bucket?list-type=2&prefix=grp/&delimiter=/&max-keys=100"
-    pages = 0
-    while True:
-        pages += 1
-        assert pages <= 10, "too many pages — pagination isn't converging"
-        r = _s3_get(big_bucket_client, url, admin)
-        assert r.status_code == 200
-        root = ET.fromstring(r.text)
-        seen_prefixes += [
-            cp.findtext(f"{{{S3NS}}}Prefix") for cp in root.findall(f"{{{S3NS}}}CommonPrefixes")
-        ]
-        seen_keys += _s3_keys(root)
-        token = root.findtext(f"{{{S3NS}}}NextContinuationToken")
-        if root.findtext(f"{{{S3NS}}}IsTruncated") != "true":
-            assert token is None
-            break
-        assert token
-        url = f"/s3/straddle-bucket?list-type=2&prefix=grp/&delimiter=/&max-keys=100&continuation-token={quote(token)}"
-
-    # every CommonPrefixes appears EXACTLY once across all pages (no dup)...
-    assert seen_prefixes == ["grp/big/", "grp/small/"]
-    # ...and no plain Contents at all — both "folders" fully roll up under the delimiter (no gap)
-    assert seen_keys == []
+    walked = [
+        _walk(big_bucket_client, bucket, query, big_bucket_tokens[caller] if caller else admin)
+        for bucket, caller, query, _ in _DELIMITED_WALKS
+    ]
+    assert walked == [pages for *_, pages in _DELIMITED_WALKS]
 
 
 def test_s3_max_keys_zero_returns_empty_page_safely(big_bucket_client, big_bucket_settings):
@@ -2582,6 +2765,69 @@ _OBJECT_ORDER_ROWS = [
     ("unsigned-absent", "annotation=x", {}, *_BUCKET_ABSENT),
     ("sigv2-tampered", "acl", {}, *_SIGNATURE_MISMATCH),
     # GetPart, its refusals in the order ``backlot.routers.s3._get_part`` gives them.
+    ("present", "part&part=x%26%3Cy", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("part", "x&amp;&lt;y")),
+    ("present", "part&uploadId=b&partNumber=1&partNumber=2%26%3C3", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("partNumber", "2&amp;&lt;3")),
+    ("sigv2-malformed-no-date", "part", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("sigv2-malformed", "part", {}, 400, "InvalidArgument",
+     "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
+    ("v4-garbage-no-date", "part", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("v4-garbage", "part", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4-garbage-hash", "part", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4-garbage-bad-hash", "part", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4a-garbage", "part", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("sigv2-malformed", "", {}, 400, "InvalidArgument",
+     "AWS authorization header is invalid.  Expected AwsAccessKeyId:signature"),
+    ("v4-garbage", "", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4-garbage-no-date", "", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("v4-garbage-hash-no-date", "", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("v4-no-date", "", {}, 403, "AccessDenied",
+     "AWS authentication requires a valid Date or x-amz-date header"),
+    ("v4-garbage", "acl", {}, 400, "InvalidRequest",
+     "Missing required header for this request: x-amz-content-sha256"),
+    ("v4-garbage-bad-hash", "tagging", {}, 400, "InvalidArgument",
+     "x-amz-content-sha256 must be UNSIGNED-PAYLOAD"),
+    ("v4-garbage-no-date", "versioning", {}, 400, "InvalidRequest",
+     "Missing required header for this request: x-amz-content-sha256"),
+    ("v4-garbage-hash", "", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4-garbage-bad-hash", "", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("v4a-garbage", "", {}, 400, "AuthorizationHeaderMalformed",
+     "the authorization header requires three components"),
+    ("present", "part&part=x", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("part", "x")),
+    ("present", "part=x&part", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("part", "")),
+    ("present", "part&uploadId=b&partNumber=1&partNumber=2", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("partNumber", "2")),
+    ("present", "part=x&part=y&part", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("part", "y")),
+    ("present", "part=x&part&part=y", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("part", "")),
+    ("present", "part&part=x&uploadId=b&partNumber=1&partNumber=2", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("part", "x")),
+    ("present", "part&uploadId=a&uploadId=b%26%3Cc", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("uploadId", "b&amp;&lt;c")),
+    ("present", "part&uploadId=a&uploadId=b", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("uploadId", "b")),
+    ("present", "part&uploadId&uploadId=b&partNumber=1", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("uploadId", "b")),
+    ("present", "part&uploadId=a&uploadId=b&partNumber=1&partNumber=2", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("uploadId", "b")),
+    ("present", "part&partNumber=1&partNumber=2&uploadId=a&uploadId=b", {}, 400, "InvalidArgument",
+     "Only one value may be specified.</Message>" + _argued("uploadId", "b")),
+    ("present", "part&partNumber=1&partNumber=2", {}, *_PART_NO_UPLOAD_ID),
     ("present", "part", {}, *_PART_NO_UPLOAD_ID),
     ("missing", "part", {}, *_PART_NO_UPLOAD_ID),
     ("present", "part&partNumber=abc", {}, *_PART_NO_UPLOAD_ID),
@@ -2666,6 +2912,8 @@ _OBJECT_ORDER_ROWS = [
      405, "MethodNotAllowed", "<Method>GET</Method><ResourceType>TORRENT</ResourceType>"),
     ("present", "part=x&uploadId=b&partNumber=1", {},
      405, "MethodNotAllowed", "<Method>GET</Method><ResourceType>PART</ResourceType>"),
+    ("present", "part=x&part=y&uploadId=b&partNumber=1", {},
+     405, "MethodNotAllowed", "<Method>GET</Method><ResourceType>PART</ResourceType>"),
     # Unsigned, the bucket an anonymous caller does not see; Signature Version 2 as
     # ``backlot.routers.s3._get_part`` refuses it, at the object and, in the rows ending `-absent`,
     # where no bucket has the name; and a valued `part` beside a V2 credential, GetObject's.
@@ -2682,6 +2930,9 @@ _OBJECT_ORDER_ROWS = [
     ("sigv2-absent", "part&uploadId=b&partNumber=1", {}, *_BUCKET_ABSENT),
     ("sigv2-tampered-absent", "part", {}, *_PART_V4_ONLY),
     ("sigv2-no-date", "part", {}, 403, "AccessDenied", "requires a valid Date or x-amz-date"),
+    ("bearer", "part", {}, 403, "AccessDenied", "requires a valid Date or x-amz-date"),
+    ("no-space", "part", {}, 403, "AccessDenied", "requires a valid Date or x-amz-date"),
+    ("sigv2-two-spaces", "part", {}, *_PART_V4_ONLY),
     ("sigv2-expired", "part&uploadId=b&partNumber=1", {}, 403, "AccessDenied", "Request has expired"),
     ("sigv2-no-date-absent", "part", {}, 403, "AccessDenied", "requires a valid Date or x-amz-date"),
     ("sigv2-tampered", "part=x", {}, *_SIGNATURE_MISMATCH),
@@ -2696,7 +2947,13 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
     bad secret (`sigv2-tampered`), with an access key no token holds (`sigv2-unknown-key`), dated
     two hours back (`sigv2-skewed`) or with no date (`sigv2-no-date`), in the query over the string
     real signs (`sigv2-query`) or past its `Expires` (`sigv2-expired`), or with a header refused for
-    its shape (`bearer`, `no-space`)."""
+    its shape (`bearer`, `no-space`, `sigv2-malformed` or `sigv2-malformed-no-date`), or dated
+    with a second space before an unknown key (`sigv2-two-spaces`). `AWS4-HMAC-SHA256 garbage` is
+    sent dated (`v4-garbage`), beside `x-amz-content-sha256: UNSIGNED-PAYLOAD` (`v4-garbage-hash`)
+    or `bogus` (`v4-garbage-bad-hash`), and with no date, alone (`v4-garbage-no-date`) or beside
+    `UNSIGNED-PAYLOAD` (`v4-garbage-hash-no-date`), and `AWS4-ECDSA-P256-SHA256 garbage` beside an
+    `x-amz-date` (`v4a-garbage`). A V4 header of the right shape, over an access key no token
+    holds, is sent with no date and no payload hash (`v4-no-date`)."""
     import time
     from email.utils import formatdate
     from urllib.parse import quote
@@ -2707,6 +2964,39 @@ def _unsigned_or_v2(base_url, path, token, where, *, method="GET"):
         "bearer": {"Authorization": "Bearer x"},
         "no-space": {"Authorization": "AWS"},
         "sigv2-no-date": {"Authorization": f"AWS {_UNKNOWN}:bad"},
+        "sigv2-malformed-no-date": {"Authorization": "AWS garbage"},
+        "sigv2-malformed": {"Authorization": "AWS garbage", "Date": formatdate(usegmt=True)},
+        "v4-garbage-no-date": {"Authorization": "AWS4-HMAC-SHA256 garbage"},
+        "v4-garbage-hash-no-date": {
+            "Authorization": "AWS4-HMAC-SHA256 garbage",
+            "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
+        },
+        "v4-no-date": {
+            "Authorization": f"AWS4-HMAC-SHA256 Credential={_UNKNOWN}/20261205/us-east-1/s3/"
+            f"aws4_request, SignedHeaders=host;x-amz-date, Signature={'0' * 64}"
+        },
+        "v4-garbage": {
+            "Authorization": "AWS4-HMAC-SHA256 garbage",
+            "Date": formatdate(usegmt=True),
+        },
+        "v4-garbage-hash": {
+            "Authorization": "AWS4-HMAC-SHA256 garbage",
+            "Date": formatdate(usegmt=True),
+            "x-amz-content-sha256": "UNSIGNED-PAYLOAD",
+        },
+        "v4-garbage-bad-hash": {
+            "Authorization": "AWS4-HMAC-SHA256 garbage",
+            "Date": formatdate(usegmt=True),
+            "x-amz-content-sha256": "bogus",
+        },
+        "v4a-garbage": {
+            "Authorization": "AWS4-ECDSA-P256-SHA256 garbage",
+            "x-amz-date": time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()),
+        },
+        "sigv2-two-spaces": {
+            "Authorization": f"AWS  {_UNKNOWN}:bad",
+            "Date": formatdate(usegmt=True),
+        },
     }
     if where in fixed:
         return url, fixed[where]
@@ -2985,6 +3275,31 @@ _OBJECT_ANSWER_ROWS = [
     ("partNumber=01", {}, 206, _FULL_RANGE, False),
     ("partNumber=1&versionId=null", {}, 206, _FULL_RANGE, False),
     ("", {"Range": "bytes=0-9"}, 206, _FIRST_TEN, False),
+    ("", {"Range": "bytes=0-99999"}, 206, _FULL_RANGE, False),
+    ("", {"Range": "bytes=-99999"}, 206, _FULL_RANGE, False),
+    ("", {"Range": "bytes=-10"}, 206, f"bytes 32-41/{len(OBJECT_TEXT)}", False),
+    ("", {"Range": "bytes=41-"}, 206, f"bytes 41-41/{len(OBJECT_TEXT)}", False),
+    # A `Range` real does not read is answered with the whole object at 200 and no
+    # `Content-Range`: not a 416, and not the 206 of its first range
+    # (``backlot.routers.s3._parse_range``).
+    ("", {"Range": "bytes=a-b"}, 200, None, False),
+    ("", {"Range": "bytes=5-3"}, 200, None, False),
+    ("", {"Range": "0-3"}, 200, None, False),
+    ("", {"Range": "bytes="}, 200, None, False),
+    ("", {"Range": "bytes=-"}, 200, None, False),
+    ("", {"Range": "bits=0-3"}, 200, None, False),
+    ("", {"Range": "Bytes=0-3"}, 200, None, False),
+    ("", {"Range": "bytes= 0-3"}, 200, None, False),
+    ("", {"Range": "bytes=0-3,5-7"}, 200, None, False),
+    ("", {"Range": "bytes=0-5,2-7"}, 200, None, False),
+    # Each number read as a Java long (``backlot.routers.s3._range_number``).
+    ("", {"Range": "bytes=0-9223372036854775807"}, 206, _FULL_RANGE, False),
+    ("", {"Range": "bytes=-9223372036854775807"}, 206, _FULL_RANGE, False),
+    ("", {"Range": "bytes=0-" + "0" * 4301 + "9"}, 206, _FIRST_TEN, False),
+    ("", {"Range": "bytes=0-9223372036854775808"}, 200, None, False),
+    ("", {"Range": "bytes=9223372036854775808-"}, 200, None, False),
+    ("", {"Range": "bytes=-9223372036854775808"}, 200, None, False),
+    ("", {"Range": "bytes=0-" + "9" * 4301}, 200, None, False),
     ("", {"x-amz-checksum-mode": "ENABLED"}, 200, None, True),
     ("", {"x-amz-checksum-mode": "enabled"}, 200, None, True),
     ("versionId=null", {"x-amz-checksum-mode": "ENABLED"}, 200, None, True),
@@ -3003,9 +3318,11 @@ _OBJECT_ANSWER_ROWS = [
     ("annotation=x&versionId=null", {}, 200, None, False),
     ("annotation=x&partNumber=1", {}, 206, _FULL_RANGE, False),
     # A key's `default-storage-class`, a bucket selector real ignores there, and a `part` with a
-    # value or spelt `Part`, which is not GetPart's.
+    # value, once or twice, or spelt `Part`, which is not GetPart's.
     ("default-storage-class", {}, 200, None, False),
     ("part=x", {}, 200, None, False),
+    ("part=x&part=y", {}, 200, None, False),
+    ("part=x&part=x", {}, 200, None, False),
     ("Part", {}, 200, None, False),
 ]
 
@@ -3051,6 +3368,73 @@ def test_an_objects_own_answer_is_what_real_sends_for_its_object(live_server):
                 "FULL_OBJECT" if checksum else None,
             )
     assert len(answers) == 2 * len(_OBJECT_ANSWER_ROWS)
+    assert answers == expected
+
+
+def test_a_range_beside_an_if_range_that_does_not_hold_is_the_whole_object(live_server):
+    """The `If-Range` values ``backlot.routers.s3._if_range_holds`` reads, on a GET and a HEAD."""
+    from email.utils import format_datetime, parsedate_to_datetime
+
+    base_url, settings = live_server
+    own = _signed(base_url, OBJECT_PATH, settings.admin_token, method="HEAD").headers
+    etag, modified = own["etag"], parsedate_to_datetime(own["last-modified"])
+    rows = {
+        etag: 206,
+        "W/" + etag: 206,
+        f'"x", {etag}': 206,
+        etag + "x": 206,
+        '"*"': 206,
+        own["last-modified"]: 206,
+        format_datetime(modified + timedelta(days=1), usegmt=True): 206,
+        etag.strip('"'): 200,
+        "w/" + etag: 200,
+        "*": 200,
+        '"deadbeef"': 200,
+        format_datetime(modified - timedelta(hours=1), usegmt=True): 200,
+        format_datetime(datetime.now(timezone.utc) + timedelta(days=1), usegmt=True): 200,
+        modified.strftime("%Y-%m-%dT%H:%M:%SZ"): 200,
+    }
+    answers, expected = {}, {}
+    for value, status in rows.items():
+        for method in ("GET", "HEAD"):
+            r = _signed(
+                base_url,
+                OBJECT_PATH,
+                settings.admin_token,
+                method=method,
+                extra_headers={"Range": "bytes=0-3", "If-Range": value},
+            )
+            whole = status == 200
+            answers[method, value] = (
+                r.status_code,
+                r.headers.get("content-range"),
+                r.headers["content-length"],
+                r.content,
+            )
+            expected[method, value] = (
+                status,
+                None if whole else f"bytes 0-3/{len(OBJECT_TEXT)}",
+                str(len(OBJECT_TEXT) if whole else 4),
+                b"" if method == "HEAD" else OBJECT_TEXT if whole else OBJECT_TEXT[:4],
+            )
+    # ``_signed`` sends one line per header name; these rows send two `If-Range` lines.
+    import httpx
+
+    url, signed = _sign_get(
+        base_url, OBJECT_PATH, settings.admin_token, extra_headers={"Range": "bytes=0-3"}
+    )
+    for lines, status in (
+        (['"x"', etag], 206),
+        ([own["last-modified"], '"x"'], 206),
+        (['"x"', own["last-modified"]], 200),
+    ):
+        r = httpx.get(url, headers=[*signed.items(), *(("If-Range", line) for line in lines)])
+        answers["GET", *lines] = r.status_code
+        expected["GET", *lines] = status
+    # Without a `Range`, an `If-Range` that does not hold changes nothing.
+    r = _signed(base_url, OBJECT_PATH, settings.admin_token, extra_headers={"If-Range": '"x"'})
+    answers["GET", "no Range"] = (r.status_code, r.content)
+    expected["GET", "no Range"] = (200, OBJECT_TEXT)
     assert answers == expected
 
 
@@ -4169,6 +4553,11 @@ _HEAD_ROWS = [
     (f"{OBJECT_PATH}?annotation", "admin", {}, 405, None),
     (f"{OBJECT_PATH}?annotation=x", "admin", {}, 200, len(OBJECT_TEXT)),
     (f"{OBJECT_PATH}?annotation=x&acl", "admin", {}, 405, None),
+    # A malformed V4 header with no date, beside a payload hash and with none
+    # (``backlot.routers.s3.object_get``).
+    (OBJECT_PATH, None, {"Authorization": "AWS4-HMAC-SHA256 garbage",
+                         "x-amz-content-sha256": "UNSIGNED-PAYLOAD"}, 403, None),
+    (OBJECT_PATH, None, {"Authorization": "AWS4-HMAC-SHA256 garbage"}, 400, None),
 ]
 # fmt: on
 
@@ -7823,3 +8212,20 @@ def test_a_condition_is_not_read_beside_an_objects_subresource(live_server, sele
         base_url, f"{OBJECT_PATH}?{selector}", settings.admin_token, extra_headers=condition
     )
     assert r.status_code == 200
+
+
+@pytest.mark.parametrize("bound", ["grp/big/f-0000.json", "grp/big/"])
+def test_s3_v2_start_after_inside_group_skips_the_whole_group(
+    big_bucket_client, big_bucket_settings, bound
+):
+    response = _s3_get(
+        big_bucket_client,
+        f"/s3/straddle-bucket?list-type=2&prefix=grp/&delimiter=/&start-after={quote(bound)}",
+        big_bucket_settings.admin_token,
+    )
+    assert response.status_code == 200, response.text
+    root = ET.fromstring(response.text)
+    groups = [e.text for e in root.findall(f"{{{S3NS}}}CommonPrefixes/{{{S3NS}}}Prefix")]
+    assert groups == ["grp/small/"]
+    assert _entries(root) == ["grp/small/"]
+    assert root.findtext(f"{{{S3NS}}}KeyCount") == "1"

@@ -27203,6 +27203,15 @@ _GMAIL_RFC822MSGID_ROWS = [
     ('-{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
     ('-{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:""}', ["lunch", "bare"]),
     ('-{rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
+    # an empty quoted value beside a top-level `OR` is answered, not refused, as
+    # `_gmail_msgid_refused` reads it
+    ('rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com', ["plan"]),
+    ('rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:""', ["plan"]),
+    ('rfc822msgid:"" OR -rfc822msgid:plan-2026-02-01@acme.com', ["lunch", "bare"]),
+    ('-rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:""', ["lunch", "bare"]),
+    # a negated parenthesis group holding an empty value answers every message but the ones its
+    # other terms name, as `_gmail_drop_empty_msgid` reads it
+    ('-(rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com)', ["lunch", "bare"]),
     # an `rfc822msgid:` with an empty quoted value is refused with 400 on `messages.list` and
     # answered with 200 and no threads on `threads.list`, as `_gmail_msgid_empty` reads it
     ('rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
@@ -27251,8 +27260,21 @@ _GMAIL_RFC822MSGID_ROWS = [
         '-{rfc822msgid:"" rfc822msgid:""}',
         {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
     ),
+    # a `}` ending a bare `rfc822msgid:` value is refused, and so is a negated group of one
+    # negated empty value, as `_gmail_group_msgid_empty` reads them
+    (
+        "{rfc822msgid:}",
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        "{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:}",
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    ('-{-rfc822msgid:""}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
     # a lone quote is no refusal: 200 and no message on both listings
     ('rfc822msgid:"', []),
+    # a bare empty value with a space before the `}` is no refusal either
+    ("{rfc822msgid: }", []),
 ]
 
 

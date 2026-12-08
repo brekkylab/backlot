@@ -374,6 +374,13 @@ def github():
     gh = Github(auth=Auth.Token(ADMIN), base_url=f"{BASE}/github")
     repo = gh.get_repo("acme/gateway")  # the SAMPLE corpus is @acme.com; owner is echoed by Backlot
     check("GitHub", "get_repo")(lambda: repo.full_name)
+    check("GitHub", "x-github-media-type")(
+        lambda: (
+            repo.raw_headers["x-github-media-type"]
+            if repo.raw_headers["x-github-media-type"] == "github.v3; format=json"
+            else 1 / 0
+        )
+    )
     issues = list(repo.get_issues(state="all"))
     check("GitHub", "get_issues (issues+PRs)")(lambda: f"{len(issues)} item(s)")
     check("GitHub", "PR marker on /issues")(

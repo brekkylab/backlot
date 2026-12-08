@@ -1396,6 +1396,19 @@ def _gmail_group_items(text: str) -> list:
                 run += re.sub(r"\s+", "", "".join(pieces[i:j]))
                 i = j
                 continue
+            # Brackets glued to `rfc822msgid:` around one word are no group: they drop and what
+            # they hold is the operator's value. Measured against gmail.googleapis.com on
+            # 2026-12-02: `rfc822msgid:(A)` answered the message A names, as `rfc822msgid:A`
+            # does, on both listings.
+            if (
+                depth == 0
+                and re.fullmatch(r"-*rfc822msgid:", run, re.IGNORECASE)
+                and _GMAIL_ADDRESS_WORD.search("".join(pieces[i + 1 : j - 1]))
+                and not any(p.isspace() or p in "()" for p in pieces[i + 1 : j - 1])
+            ):
+                run += "".join(pieces[i + 1 : j - 1])
+                i = j
+                continue
             negated = bool(run) and not run.strip("-")
             if run and not negated:
                 items.append(run)
@@ -1646,6 +1659,27 @@ def _gmail_brace_leads(q: str) -> str:
     return out
 
 
+def _gmail_brace_glued(q: str, start: int, end: int) -> bool:
+    """Whether the `}` at ``q[end]`` ends the `rfc822msgid:` value right before it instead of
+    closing the `{` at ``q[start]``. Such a `}` is left out of the value, and the `{` it leaves open
+    is read as a `(` (:func:`_gmail_braces`). A group with a capital `OR` among its terms keeps its
+    `}`, since a `(…)` here does not read the `OR` and the group answers what real's `(…)` does when
+    every term is joined by one. So does a group with `rfc822msgid:""` in it: that empty value
+    matches no message here, so the `(…)` would match none. Measured against gmail.googleapis.com on
+    2026-12-07 on both listings: `rfc822msgid:B}` answered B's message, and
+    `{rfc822msgid:A rfc822msgid:B}`, `{rfc822msgid:A OR rfc822msgid:B}` and
+    `{rfc822msgid:A -rfc822msgid:B}` what each answered with no `}`: no message, both messages and
+    A's. `{rfc822msgid:A rfc822msgid:"B"}` answered no message and `{rfc822msgid:A rfc822msgid:(B)}`
+    both, and with a space before the `}`, `{rfc822msgid:A rfc822msgid:"B" }` answered both and
+    `{rfc822msgid:A -rfc822msgid:B }` every message but B's, and `-{rfc822msgid:"" rfc822msgid:A}`
+    every message but A's."""
+    inner = q[start + 1 : end]
+    if "OR" in _gmail_group_items(inner) or re.search(r'rfc822msgid:""', inner, re.I | re.A):
+        return False
+    glued = re.compile(r"(?:^|[ \t\n\r\f\v({])-*rfc822msgid:[^ \t\n\r\f\v()]+\Z", re.I | re.A)
+    return glued.search(q, 0, end) is not None
+
+
 def _gmail_braces(q: str) -> tuple[str, list[str], list[str]]:
     """``q`` with each `{…}` group outside a `-(…)` taken out, and the inner texts of the plain and
     the negated groups. A `{…}` group is an `OR` of its top-level terms, and a run of `-` touching
@@ -1671,6 +1705,8 @@ def _gmail_braces(q: str) -> tuple[str, list[str], list[str]]:
             continue
         if q[i] == "{":
             opened.append(i)
+        elif q[i] == "}" and opened and _gmail_brace_glued(q, opened[-1], i):
+            chars[i] = " "
         elif q[i] == "}" and opened:
             opened.pop()
         i += 1
@@ -2379,6 +2415,18 @@ def _gmail_msgid_value(value: str) -> str:
     return value.removeprefix("<").removesuffix(">").lower()
 
 
+def _gmail_msgid_empty(q: str) -> bool:
+    """Whether ``q`` holds `rfc822msgid:""`, with or without a `-` or a `NOT` in front, which
+    `messages.list` refuses and `threads.list` answers with no thread. Measured against
+    gmail.googleapis.com on 2026-12-07: of the 73 `messages.list` requests real refused for `""`
+    in an `rfc822msgid:` value, 62 answered 400 `FAILED_PRECONDITION` and 11 500 `INTERNAL`, and
+    `rfc822msgid:"`, a lone quote, answered 200 and no message on both listings."""
+    ops = _parse_gmail_q(q)[1]
+    return re.search(r'rfc822msgid:""', q, re.I | re.A) is not None and "" in (
+        ops.get("rfc822msgid", []) + ops.get("-rfc822msgid", [])
+    )
+
+
 _GMAIL_FILENAME_WORD = re.compile(r"\w+")
 
 
@@ -2431,7 +2479,10 @@ _GMAIL_SUBJECT_WORD_AFTER = (
 def _gmail_subject_has(title: object, value: str) -> bool:
     """Whether a subject holds the `subject:` ``value`` (already lowercased) without the value
     starting or stopping inside a word: a run of Latin letters and digits, which an `&` or `_`
-    between two of them continues, as does a `.` or `,` between two digits. Measured against
+    between two of them continues, as does a `.` or `,` between two digits. A `-` or space between
+    two word characters of the value matches a run of any characters but letters, digits, `&` and
+    `_` in the subject, and between two digits also but `.` and `,`, so `backlot-probe` and
+    `backlot probe` also answer `backlot.probe`, and not `backlot_probe`. Measured against
     gmail.googleapis.com with `messages.list` and `threads.list`. On 2026-11-28 between 06:53 and
     06:55 UTC, over a mailbox of 876 messages, `subject:probe` answered 18 messages, and
     `subject:prob` and `subject:probes` none. On 2026-12-02 between 04:30 and 04:49 UTC,
@@ -2439,13 +2490,31 @@ def _gmail_subject_has(title: object, value: str) -> bool:
     that starts or stops inside a word matched no subject at that word, whether at a digit next to a
     letter, at an `&` or `_` between two letters or digits, or at a `.` or `,` between two digits. A
     value did match at a `.` between two letters or between a digit and a letter, at a `:`, `/` or
-    `-` between two digits and at a `'` between two letters. Hangul is matched as a substring is
-    here, though a value of one Hangul syllable answered fewer messages than a substring match finds
-    (the values of two syllables measured answered as many), and a value running from Hangul into
-    Latin letters answered none where its Latin part answered one."""
+    `-` between two digits and at a `'` between two letters. On the same day,
+    `subject:backlot-probe` and `subject:"backlot probe"` each answered the messages of both
+    spellings, as `subject:probe` answered. Hangul is matched as a substring is here, though a value
+    of one Hangul syllable answered fewer messages than a substring match finds (the values of two
+    syllables measured answered as many), and a value running from Hangul into Latin letters
+    answered none where its Latin part answered one. On 2026-12-06 between 18:44 and 18:45 UTC, over
+    a mailbox of 935 messages, `messages.list` answered `subject:"a b"` and `subject:a-b` with the
+    message in each of the 22 cases measured where its subject holds two words `a` and `b` joined by
+    a space, a `-`, a `.`, a `:` or `,` with a space after it, or a `-`, `|` or en dash with a space
+    either side, and in none of the three where `_` joins them."""
     if not isinstance(title, str):
         return not value
-    pattern = re.escape(value)
+    chars = []
+    for i, ch in enumerate(value):
+        if (
+            ch in "- "
+            and 0 < i < len(value) - 1
+            and _GMAIL_SUBJECT_WORD_END.match(value[i - 1])
+            and _GMAIL_SUBJECT_WORD_END.match(value[i + 1])
+        ):
+            digits = value[i - 1] in "0123456789" and value[i + 1] in "0123456789"
+            chars.append(r"[^\w&.,]+" if digits else r"[^\w&]+")
+        else:
+            chars.append(re.escape(ch))
+    pattern = "".join(chars)
     if _GMAIL_SUBJECT_WORD_END.match(value):
         pattern = _GMAIL_SUBJECT_WORD_BEFORE + pattern
     if _GMAIL_SUBJECT_WORD_END.match(value[-1:]):
@@ -2886,8 +2955,11 @@ async def gmail_messages_list(user_id: str, request: Request):
     limit, offset = _gmail_page(request, "messages", sizes)
     q = request.query_params.get("q", "") or ""
     if q.strip():  # search: filter the ACL-visible set by the query, then paginate
+        searched = _gmail_long_runs(q)
+        if _gmail_msgid_empty(searched):
+            raise gerr.failed_precondition("Precondition check failed.")
         matched = _gmail_query(
-            conn, mailbox, ids, _gmail_long_runs(q), caller.email or _service_email(request)
+            conn, mailbox, ids, searched, caller.email or _service_email(request)
         )
         total = len(matched)
         rows = matched[offset : offset + limit]
@@ -2998,9 +3070,12 @@ async def gmail_threads_list(user_id: str, request: Request):
     if q.strip():
         # A search returns the THREADS its matches are in: Gmail lists a thread whose match is in a
         # reply, and lists it once even when several of its messages match.
-        matched = _by_thread(
-            _gmail_query(
-                conn, mailbox, ids, _gmail_long_runs(q), caller.email or _service_email(request)
+        searched = _gmail_long_runs(q)
+        matched = (
+            []
+            if _gmail_msgid_empty(searched)
+            else _by_thread(
+                _gmail_query(conn, mailbox, ids, searched, caller.email or _service_email(request))
             )
         )
         total = len(matched)

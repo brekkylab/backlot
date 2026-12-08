@@ -207,6 +207,7 @@ _P_JIRA_COMMENTS = {
 _P_CQL = {
     "parameters": [
         qp("cql", required=True),
+        qp("cqlcontext"),
         qp("cursor"),
         qp("limit", "integer"),
         qp("start", "integer"),
@@ -4025,6 +4026,55 @@ async def confluence_space_get(key: str, request: Request):
     return _space(request, conn, container, _str_param(request, "expand", "") or "", listed=False)
 
 
+def _cql_context_binds(value: str) -> bool:
+    """Whether real reads ``value``, a `cqlcontext`, as a search context.
+
+    Measured on Confluence Cloud on 2026-12-07. Real reads the first JSON value and ignores what
+    follows it, so `{"a":1} x` and `{"a":1}{"b":2}` are read. It refuses `NaN` and `Infinity`, a
+    number of more than 1000 digits as :func:`_jira_json_number` counts them, and nesting deeper
+    than 1000 levels; a value nested deep enough to exhaust Python's reader first is refused too.
+    The value is an object. A `spaceKey` that is an array or an object is refused, a `contentId`
+    is an integer or a string :func:`_parse_long` reads, within a `long` either way, and
+    `contentStatuses` is an array of strings; each of the three may be null. Seven other names
+    given an object were not read. Real answers a JSON null as the value, or among
+    `contentStatuses`, with a null-pointer 500, which this server refuses."""
+    oversized: list[_JiraOversizedNumber] = []
+    try:
+        context, _end = json.JSONDecoder(
+            parse_constant=_refuse_a_json_constant,
+            parse_int=_jira_json_number(int, oversized),
+            parse_float=_jira_json_number(float, oversized),
+        ).raw_decode(value.lstrip(" \t\n\r"))
+    except (ValueError, RecursionError):
+        return False
+    if oversized or not isinstance(context, dict):
+        return False
+    level, depth = [context], 0
+    while level and depth <= 1000:
+        depth += 1
+        level = [
+            inner
+            for outer in level
+            for inner in (outer.values() if isinstance(outer, dict) else outer)
+            if isinstance(inner, (dict, list))
+        ]
+    content_id = context.get("contentId")
+    statuses = context.get("contentStatuses")
+    return (
+        depth <= 1000
+        and not isinstance(context.get("spaceKey"), (list, dict))
+        and (
+            content_id is None
+            or (isinstance(content_id, str) and _parse_long(content_id) is not None)
+            or (type(content_id) is int and -(2**63) <= content_id < 2**63)
+        )
+        and (
+            statuses is None
+            or (isinstance(statuses, list) and all(isinstance(each, str) for each in statuses))
+        )
+    )
+
+
 @router.get("/wiki/rest/api/search", response_model=ConfluenceResults, openapi_extra=_P_CQL)
 async def confluence_cql_search(request: Request):
     """CQL search used by Confluence clients (e.g. mcp-atlassian). Real reads a query as a
@@ -4062,6 +4112,10 @@ async def confluence_cql_search(request: Request):
     if not cqls or not cqls[0]:
         raise errors_atlassian.cql_required()
     cql = cqls[0]
+    # the first value, before the negative check (Confluence Cloud, 2026-12-07)
+    context = (request.query_params.getlist("cqlcontext") or [""])[0]
+    if context and not _cql_context_binds(context):
+        raise errors_atlassian.cql_context_not_parsed(context)
     m = re.search(r'(?:text|title)\s*~\s*"?([^"~]+)"?', cql) or re.search(r'~\s*"?([^"~]+)"?', cql)
     term = m.group(1).strip() if m else ""
 
@@ -4536,7 +4590,8 @@ async def confluence_content_list(request: Request):
     _refuse_content_orderby(orderby)
     space_key = _str_param(request, "spaceKey")
     container = _content_space(conn, ids, space_key) if space_key else None
-    _refuse_a_malformed_posting_day(_str_param(request, "postingDay", "") or "")
+    posting_day = _str_param(request, "postingDay", "") or ""
+    _refuse_a_malformed_posting_day(posting_day)
     if answer == "unfetchable":
         raise errors_atlassian.content_finder_cannot_fetch(content_type)
     _refuse_negative_page_params(limit, start)
@@ -4578,6 +4633,39 @@ async def confluence_content_list(request: Request):
             title=title,
             subtype=subtype,
         )
+    if answer is not None and posting_day:
+        parts = posting_day.split("-")
+        if len(parts) >= 3 and all(_parse_long(part) is not None for part in parts[:3]):
+            wanted = tuple(_parse_long(part) for part in parts[:3])
+            # Confluence lists a day's pages by title before pagination (measured on Confluence
+            # Cloud on 2026-12-06). The day is read in UTC here. Code-point title order does not
+            # reproduce locale-specific collation.
+            matching = []
+            offset = 0
+            while True:
+                batch = store.list_documents(
+                    conn,
+                    "confluence",
+                    container,
+                    ids,
+                    limit=1000,
+                    offset=offset,
+                    title=title,
+                    subtype=subtype,
+                )
+                for row in batch:
+                    created = row["created_ts"]
+                    if created is None:
+                        created = synth.epoch(str(row["id"]))
+                    stamp = datetime.fromtimestamp(created, timezone.utc)
+                    if (stamp.year, stamp.month, stamp.day) == wanted:
+                        matching.append(row)
+                if len(batch) < 1000:
+                    break
+                offset += len(batch)
+            matching.sort(key=lambda row: row["title"])
+            total = len(matching)
+            rows = matching[start : start + limit]
     results = [_confluence_page(conn, request, r, expand) for r in rows]
     links = _confluence_envelope(
         request, "/rest/api/content", start=start, limit=limit, size=len(rows), total=total
@@ -4632,7 +4720,7 @@ async def confluence_content_get(content_id: str, request: Request):
     expand = _str_param(request, "expand", None)
     if not expand:
         expand = "space,history,version"
-    return _confluence_page(conn, request, row, expand)
+    return _confluence_page(conn, request, row, expand, single=True)
 
 
 @router.get(
@@ -4670,6 +4758,36 @@ async def confluence_child_pages(content_id: str, request: Request):
     }
 
 
+def _confluence_comment(request: Request, content_id: str, comment) -> dict:
+    ts = (
+        comment["created_ts"]
+        if comment["created_ts"] is not None
+        else synth.epoch(str(comment["id"]))
+    )
+    author = comment["author_email"] or "unknown"
+    cid = synth.atlassian_comment_id(comment["id"])
+    return {
+        "id": cid,
+        "type": "comment",
+        **_confluence_content_aris(cid, "comment"),
+        "status": "current",
+        "title": f"Re: {content_id}",
+        "body": {
+            "storage": {"value": _storage(comment["body"]), "representation": "storage"},
+            "view": {"value": _view(comment["body"]), "representation": "view"},
+        },
+        "version": {
+            "number": 1,
+            "when": synth.rfc3339_millis(ts),
+            "by": _conf_user(author, _site(request)),
+            "minorEdit": False,
+            "message": "",
+        },
+        "extensions": {"location": "footer"},
+        "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
+    }
+
+
 @router.get("/wiki/rest/api/content/{content_id}/child/comment", openapi_extra=_P_CONTENT_CHILD)
 async def confluence_comments(content_id: str, request: Request):
     conn = auth.conn(request)
@@ -4682,33 +4800,7 @@ async def confluence_comments(content_id: str, request: Request):
         raise errors_atlassian.content_not_found("child/comment", content_id)
     _refuse_a_start_past_java_int(limit, start)
     comments = store.doc_comments(conn, "confluence", content_id)
-    results = []
-    for c in comments[start : start + limit]:
-        ts = c["created_ts"] if c["created_ts"] is not None else synth.epoch(str(c["id"]))
-        author = c["author_email"] or "unknown"
-        cid = synth.atlassian_comment_id(c["id"])
-        results.append(
-            {
-                "id": cid,
-                "type": "comment",
-                **_confluence_content_aris(cid, "comment"),
-                "status": "current",
-                "title": f"Re: {content_id}",
-                "body": {
-                    "storage": {"value": _storage(c["body"]), "representation": "storage"},
-                    "view": {"value": _view(c["body"]), "representation": "view"},
-                },
-                "version": {
-                    "number": 1,
-                    "when": synth.rfc3339_millis(ts),
-                    "by": _conf_user(author, _site(request)),
-                    "minorEdit": False,
-                    "message": "",
-                },
-                "extensions": {"location": "footer"},
-                "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
-            }
-        )
+    results = [_confluence_comment(request, content_id, c) for c in comments[start : start + limit]]
     return {
         "results": results,
         "start": start,
@@ -5142,7 +5234,9 @@ def _content_statuses(request: Request) -> list[str]:
     return gdocs._java_hash_order(dict.fromkeys(members))
 
 
-def _confluence_page(conn, request: Request, row, expand: str, search: bool = False) -> dict:
+def _confluence_page(
+    conn, request: Request, row, expand: str, search: bool = False, single: bool = False
+) -> dict:
     created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
     updated = row["updated_ts"] if row["updated_ts"] is not None else created
     cid = row["id"]
@@ -5227,40 +5321,64 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     # Confluence's REST reference has `descendant` return "child pages at all levels, rather than
     # just the direct child pages"; this server lists the deeper ones after them, a level at a time,
     # an order not measured, as no page on the site measured sits two levels below another.
+    # `children.attachment`, `children.comment`, `descendants.attachment` and `descendants.comment`
+    # each add a listing of that type in place of its name, of `limit` 25, its `_links.self` the
+    # member's `child/<type>` or `descendant/<type>` listing. The comment listing holds the page's
+    # own comments under `descendants` too, each the row `child/comment` serves, and the attachment
+    # listing is empty, as `child/attachment` serves, a corpus record stating no attachment. On
+    # Confluence Cloud on 2026-12-06, `children` served `attachment`, `comment` and `page` in that
+    # order and `descendants` `comment` before `page`, whichever term came first, and a page with no
+    # comment of its own and a child with one listed no comment in either member, as
+    # `descendant/comment` did, while the child listed its comment in both.
+    expanded_child_types: dict[str, set[str]] = {}
     pages_named: dict[str, list[str]] = {}
     for term in (expand or "").split(","):
         name, _, rest = term.partition(".")
         sub, _, row_term = rest.partition(".")
-        if name in ("children", "descendants") and sub == "page":
-            pages_named.setdefault(name, []).append(row_term)
+        if name in ("children", "descendants") and sub in ("page", "attachment", "comment"):
+            expanded_child_types.setdefault(name, set()).add(sub)
+            if sub == "page":
+                pages_named.setdefault(name, []).append(row_term)
     ids = auth.visible_ids(request, auth.atlassian_caller(request)) if pages_named else None
 
-    def page_listing(kids: list, route: str, row_expand: str) -> dict:
-        shown = kids[:25]
+    def listing(results: list[dict], route: str) -> dict:
         return {
-            "results": [_confluence_page(conn, request, k, row_expand) for k in shown],
+            "results": results,
             "start": 0,
             "limit": 25,
-            "size": len(shown),
+            "size": len(results),
             "_links": {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/{route}"},
         }
 
     def member(route: str, kids: list | None, name: str) -> dict:
-        row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
-        out = {} if kids is None else {"page": page_listing(kids, f"{route}/page", row_expand)}
-        types = child_types if kids is None else [t for t in child_types if t != "page"]
+        named = expanded_child_types.get(name, set())
+        out: dict = {}
+        if "attachment" in named:
+            out["attachment"] = listing([], f"{route}/attachment")
+        if "comment" in named:
+            comments = store.doc_comments(conn, "confluence", cid)[:25]
+            out["comment"] = listing(
+                [_confluence_comment(request, cid, c) for c in comments], f"{route}/comment"
+            )
+        if "page" in named and kids is not None:
+            row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
+            out["page"] = listing(
+                [_confluence_page(conn, request, k, row_expand) for k in kids[:25]],
+                f"{route}/page",
+            )
+        types = [t for t in child_types if t not in named]
         out["_expandable"] = {t: f"/rest/api/content/{cid}/{route}/{t}" for t in types}
         out["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/{route}"}
         return out
 
     if "children" in wanted:
         kids = None
-        if "children" in pages_named:
+        if "page" in expanded_child_types.get("children", ()):
             kids = store.children(conn, "confluence", cid, visible_ids=ids, limit=25)
         page["children"] = member("child", kids, "children")
     if "descendants" in wanted:
         found = None
-        if "descendants" in pages_named:
+        if "page" in expanded_child_types.get("descendants", ()):
             found, seen, level = [], {str(cid)}, [cid]
             while level and len(found) < 25:
                 below = []
@@ -5272,12 +5390,29 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
                 found.extend(below)
                 level = [kid["id"] for kid in below]
         page["descendants"] = member("descendant", found, "descendants")
-    page["_links"] = {
+    site = _site(request)
+    links = {
         "webui": webui,
         "tinyui": f"/x/{cid}",
         "editui": f"/pages/resumedraft.action?draftId={cid}",
-        "self": f"{_site(request)}/wiki/rest/api/content/{cid}",
+        "self": f"{site}/wiki/rest/api/content/{cid}",
     }
+    # The read of one content carries eight `_links` in this order, measured on a Confluence Cloud
+    # site's `/wiki/rest/api/content/{id}` on 2026-12-07 over seven pages, each of which gave
+    # `editui`, `edituiv2`, `context`, `self`, `collection` and `base` in the form served here. The
+    # site held no blog post: a blog post's `edituiv2` is this server's reading.
+    if single:
+        links = {
+            "editui": links["editui"],
+            "webui": webui,
+            "edituiv2": f"/spaces/{key}/{ctype}s/edit-v2/{cid}",
+            "context": "/wiki",
+            "self": links["self"],
+            "tinyui": links["tinyui"],
+            "collection": "/rest/api/content",
+            "base": f"{site}/wiki",
+        }
+    page["_links"] = links
 
     # The representations this server renders for a `body` expansion, in the order they are served.
     def atlas_doc_format() -> str:
@@ -5398,16 +5533,38 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     # `body` and none of the three that read expanded, measured on 2026-10-23.
     if "history" in wanted:
         expandable.pop("history")
-        page["history"] = {
-            "latest": True,
-            "createdDate": synth.rfc3339_millis(created),
-            "createdBy": _conf_user(author, _site(request)),
-            "lastUpdated": {
+        # A `history` serves `lastUpdated` first and only to an `expand` that names it
+        # (`history.lastUpdated`), then `latest`, `createdBy` and `createdDate`, an `_expandable`
+        # naming the six members below, each empty, less each one `expand` names under `history.`,
+        # and a `_links.self` to the history. Measured on Confluence Cloud on 2026-12-07 on the
+        # content read, a listing row, a child listing's row, a `children.page` row and a search
+        # row's `content`, each at version 1; a name real does not know (`history.bogus`) takes
+        # none away. Real serves `contributors` and `ownedBy` to an `expand` that names them, and
+        # this server does not.
+        history = {}
+        if "lastUpdated" in wanted["history"]:
+            history["lastUpdated"] = {
                 "when": synth.rfc3339_millis(updated),
                 "by": _conf_user(author, _site(request)),
                 "number": vnum,
-            },
+            }
+        history["latest"] = True
+        history["createdBy"] = _conf_user(author, _site(request))
+        history["createdDate"] = synth.rfc3339_millis(created)
+        history["_expandable"] = {
+            name: ""
+            for name in (
+                "lastUpdated",
+                "previousVersion",
+                "lastOwnedBy",
+                "contributors",
+                "nextVersion",
+                "ownedBy",
+            )
+            if name not in wanted["history"]
         }
+        history["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/history"}
+        page["history"] = history
     if "version" in wanted:
         expandable.pop("version")
         page["version"] = {
@@ -7573,7 +7730,7 @@ _NO_JSON = object()
 
 def _refuse_a_json_constant(name: str):
     """Refuses the three constants Python's JSON reads and real's does not
-    (:func:`_cql_search_after`)."""
+    (:func:`_cql_search_after`, :func:`_cql_context_binds`)."""
     raise ValueError(name)
 
 
@@ -7773,7 +7930,8 @@ def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) 
 
 
 def _refuse_a_malformed_posting_day(value: str) -> None:
-    """`content`'s 400s for a `postingDay` it cannot read. The listing is not filtered by the day.
+    """`content`'s 400s for a `postingDay` it cannot read. A value that passes with three numbers
+    filters pages by creation date.
 
     Measured on Confluence Cloud on 2026-11-28 and 2026-12-05, with and without `type=blogpost`.
     The value is split at `-` as Java's `String.split` splits it, the empty parts at the end

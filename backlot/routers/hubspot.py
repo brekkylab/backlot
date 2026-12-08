@@ -84,12 +84,19 @@ class HubspotPage(_HLoose):
     results: list[dict] = []
 
 
-# Only parameters Backlot actually honours are advertised: `propertiesWithHistory` and inline
-# `associations` expansion are not implemented, and declaring them would have clients ask for data
-# that silently never arrives (worse for `propertiesWithHistory`, which also makes the official
-# client drop its page size to 50).
-_P_LIST = [qp("limit", "integer"), qp("after"), qp("properties"), qp("archived", "boolean")]
-_P_READ = [qp("properties"), qp("archived", "boolean")]
+# Only parameters Backlot actually honours are advertised: `propertiesWithHistory` is not
+# implemented, and declaring it would have clients ask for data that silently never arrives
+# (worse there, it also makes the official client drop its page size to 50). The `associations`
+# expansion a read or a listing honours is advertised on those routes only — search and
+# batch/read still do not read it.
+_P_LIST = [
+    qp("limit", "integer"),
+    qp("after"),
+    qp("properties"),
+    qp("archived", "boolean"),
+    qp("associations"),
+]
+_P_READ = [qp("properties"), qp("archived", "boolean"), qp("associations")]
 _P_ASSOC = [qp("limit", "integer"), qp("after")]
 
 _FILTER_SCHEMA = {
@@ -734,9 +741,10 @@ def _crm_time(second: int | float) -> str:
     return clock.removesuffix("+00:00") + f".{millis:03d}Z"
 
 
-def _record(row, keep: list[str] | None = None) -> dict:
+def _record(row, keep: list[str] | None = None, associations: dict | None = None) -> dict:
     """One CRM record in HubSpot's object shape. ``keep`` mirrors the ``properties`` query param:
-    a projection, not a different record."""
+    a projection, not a different record. ``associations`` is the member a read carries when the
+    caller asked for links the record has (see :func:`_association_member`)."""
     props = _props(row)
     if keep:
         props = {k: v for k, v in props.items() if k in keep}
@@ -753,17 +761,22 @@ def _record(row, keep: list[str] | None = None) -> dict:
         ),
         "archived": bool(row["archived"]),
     }
+    if associations is not None:
+        out["associations"] = associations
     return out
 
 
-def _page(rows, limit: int, keep: list[str] | None) -> dict:
+def _page(rows, limit: int, keep: list[str] | None, associations=None) -> dict:
     """A paged listing. ``rows`` is limit+1 rows when a further page exists — the extra row is the
     only evidence needed, and it is dropped from the response. ``paging.next`` is emitted ONLY
     when it exists: the official client's fetch_all treats its absence as "done", so a server that
-    always emits it makes a real client loop forever."""
+    always emits it makes a real client loop forever. ``associations``, when given, maps a row to
+    the member its read carries (see :func:`_association_member`)."""
     has_more = len(rows) > limit
     rows = rows[:limit]
-    out: dict = {"results": [_record(r, keep) for r in rows]}
+    out: dict = {
+        "results": [_record(r, keep, associations(r) if associations else None) for r in rows]
+    }
     # This router's cursor is the last row's id, so a page of `limit` 0 has no `paging`. Real's
     # search answered `{"limit": 0}` with `paging.next.after` "0" and `{"limit": 0, "after": "2"}`
     # with "2" (2026-11-13), an offset.
@@ -780,6 +793,104 @@ def _keep(raw) -> list[str] | None:
     if isinstance(raw, list):
         return [str(p) for p in raw]
     return [p for p in str(raw).split(",") if p]
+
+
+# The pairs real answers with a second, `_unlabeled`-suffixed entry for the same link, from the
+# same measurement as the member itself (api.hubapi.com, 2026-11-28): the contact-company link
+# answered `contact_to_company` AND `contact_to_company_unlabeled` in both directions, and the
+# company-deal link `company_to_deal` and `deal_to_company` with their `_unlabeled` twins, while
+# contact-deal in both directions answered one entry and no twin. On 2026-12-07 the company-ticket
+# link answered `company_to_ticket` and `ticket_to_company` with their twins, while contact-ticket
+# and each note, task, call, email and meeting link read answered one entry. Other pairs were not
+# measured and are served as contact-deal is.
+_ASSOCIATION_TWIN_PAIRS = frozenset(
+    {
+        ("contacts", "companies"),
+        ("companies", "contacts"),
+        ("companies", "deals"),
+        ("deals", "companies"),
+        ("companies", "tickets"),
+        ("tickets", "companies"),
+    }
+)
+
+
+def _association_side(object_type: str) -> str:
+    """The name ``object_type`` takes on its side of an association type: `meeting_event` for
+    meetings, as real answered `contact_to_meeting_event` and `meeting_event_to_contact`
+    (api.hubapi.com, 2026-12-07), else its singular in :data:`_PLURAL`, or itself where that has
+    none."""
+    return "meeting_event" if object_type == "meetings" else _PLURAL.get(object_type, object_type)
+
+
+def _asked_associations(request: Request) -> list[str]:
+    """The canonical object types the `associations` parameter asks for, in order of first
+    appearance. Measured against api.hubapi.com on 2026-11-28: `company`, `0-2` and `COMPANIES`
+    each answered under the key `companies`, and a repeated parameter and a trailing comma
+    (`companies,`) as `companies` does; the keys of the member did not follow the order asked, so
+    the order here is Backlot's own. A piece that names no type — an `0-<n>` outside
+    :data:`_TYPE_IDS` — adds no key, as only the key `companies` was measured to answer."""
+    out: list[str] = []
+    for value in request.query_params.getlist("associations"):
+        pieces = value.split(",")
+        if len(pieces) > 1:
+            while pieces and not pieces[-1]:
+                pieces.pop()
+        for piece in pieces:
+            canonical = _canonical(piece)
+            if canonical is not None and canonical not in out:
+                out.append(canonical)
+    return out
+
+
+def _association_member(request: Request, row, asked: list[str], visible) -> dict | None:
+    """The `associations` member a record read carries when the caller asked for types the record
+    links to, or None. Measured against api.hubapi.com on 2026-11-28, on a portal of five
+    contacts, five companies and three deals: one key per asked type the record has a link of,
+    `results` holding `{id, type}` with the id a string and the type named `<from>_to_<to>` from
+    :func:`_association_side`, a second `_unlabeled` entry for the same link on the pairs in
+    :data:`_ASSOCIATION_TWIN_PAIRS`, and no member at all on a record with no link to the asked
+    types (2 of the 5 companies).
+
+    A link whose target the caller cannot see is not served: the same target-side ACL the v4
+    associations read applies, so a scoped token's record carries only the links it may follow.
+    Inside `results` the entries named `<from>_to_<to>` come first and the `_unlabeled` ones after
+    them, each run ordered by target id, the store's own order: real answered so on 2026-12-07 for
+    each of the three lists that held two targets and their twins (two companies' contacts and one
+    company's deals)."""
+    conn = auth.conn(request)
+    from_type = _canonical(row["object_type"]) or row["object_type"]
+    side_from = _association_side(from_type)
+    member: dict = {}
+    for to_type in asked:
+        links: list = []
+        after = None
+        # Page at 500 like the v4 read: every link is reached, and a page short of the limit is
+        # the only evidence there are no more.
+        while True:
+            page = store.hubspot_associations(
+                conn,
+                row["id"],
+                _aliases(to_type),
+                after_to_id=after,
+                visible_ids=visible,
+                limit=500,
+            )
+            links += page
+            if len(page) < 500:
+                break
+            after = page[-1]["to_id"]
+        if not links:
+            continue
+        labeled, unlabeled = [], []
+        for r in links:
+            to = _canonical(r["to_type"]) or r["to_type"]
+            name = f"{side_from}_to_{_association_side(to)}"
+            labeled.append({"id": r["to_id"], "type": name})
+            if (from_type, to) in _ASSOCIATION_TWIN_PAIRS:
+                unlabeled.append({"id": r["to_id"], "type": f"{name}_unlabeled"})
+        member[to_type] = {"results": labeled + unlabeled}
+    return member or None
 
 
 # HubSpot's standard CRM objects exist in every portal whether or not any records do, so an empty
@@ -2461,15 +2572,22 @@ async def list_objects(object_type: str, request: Request):
             400,
             f"Paging through deleted objects is not yet supported for object type {type_label}",
         )
+    visible = auth.visible_ids(request, caller)
     rows = store.list_hubspot_objects(
         auth.conn(request),
         spellings,
         after_id=after_doc,
-        visible_ids=auth.visible_ids(request, caller),
+        visible_ids=visible,
         limit=limit + 1,
         archived=archived,
     )
-    return _page(rows, limit, _keep(qp.get("properties")))
+    asked = _asked_associations(request)
+    return _page(
+        rows,
+        limit,
+        _keep(qp.get("properties")),
+        (lambda row: _association_member(request, row, asked, visible)) if asked else None,
+    )
 
 
 @router.get(
@@ -2491,17 +2609,24 @@ async def get_object(object_type: str, record_id: str, request: Request):
     record_id = _record_id(record_id)
     if isinstance(record_id, JSONResponse):
         return record_id
+    visible = auth.visible_ids(request, caller)
     # One ACL-scoped query, not a resolve followed by a get_document refetch of the same row:
     # `id` is the PRIMARY KEY, so the ACL clause can only narrow "found" to "not found", never
     # redirect to a different row (see store.hubspot_by_id).
-    row = store.hubspot_by_id(auth.conn(request), record_id, auth.visible_ids(request, caller))
+    row = store.hubspot_by_id(auth.conn(request), record_id, visible)
     if (
         row is None
         or row["object_type"] not in _aliases(object_type)
         or _hidden_archived(row, request)
     ):
         return _missing_record()
-    return _record(row, _keep(request.query_params.get("properties")))
+    out = _record(row, _keep(request.query_params.get("properties")))
+    asked = _asked_associations(request)
+    if asked:
+        member = _association_member(request, row, asked, visible)
+        if member is not None:
+            out["associations"] = member
+    return out
 
 
 @router.post(

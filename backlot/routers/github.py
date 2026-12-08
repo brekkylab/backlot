@@ -2511,6 +2511,11 @@ def _accept_members(request: Request) -> list[re.Match]:
     return [m for m in members if m[1]]
 
 
+#: The default Accept representation, also reported for unrouted 404s in the api.github.com
+#: measurements cited by `put_a_request_id_on_github_answers` (backlot.main).
+DEFAULT_MEDIA_TYPE = "github.v3; format=json"
+
+
 def media_type_header(request: Request, status_code: int) -> str | None:
     """The `x-github-media-type` api.github.com sent on 2026-11-28 and 2026-12-07 on repository,
     issue, tag, file, readme, issue-search and rate-limit reads, a missing repository, a bad
@@ -2524,7 +2529,7 @@ def media_type_header(request: Request, status_code: int) -> str | None:
     param of each member of the second form joins in, in that order, with a `.`. Members of
     neither form ahead of that first one put one `unknown, ` before the value, and ones after it
     are left out; with no member of either form the value is `unknown`. An `Accept` that is
-    missing, empty or only `*/*` gives `github.v3; format=json`, and a 401 gives it whatever the
+    missing, empty or only `*/*` gives :data:`DEFAULT_MEDIA_TYPE`, and a 401 gives it whatever the
     `Accept`, as it did under `application/xml` and `text/html`.
 
     A 304, OPTIONS, the 302 of a contents path that ends in `/` and code search's 200, with no
@@ -2540,7 +2545,7 @@ def media_type_header(request: Request, status_code: int) -> str | None:
         or status_code not in (200, 400, 401, 404, 422)
     ):
         return None
-    default = "github.v3; format=json"
+    default = DEFAULT_MEDIA_TYPE
     members = [media.strip(" \t") for media, _ in _ordered_accept(request)]
     if status_code == 401 or all(media == "*/*" for media in members):
         return default

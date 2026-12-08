@@ -3101,6 +3101,68 @@ def test_confluence_dates_an_epoch_zero_page_on_both_routes(tmp_path):
         assert page["history"]["createdDate"].startswith("1970-01-01T00:00:00")
 
 
+def test_confluence_cql_search_excerpt_reaches_360_characters(tmp_path):
+    """Pins that :func:`backlot.routers.atlassian.confluence_cql_search` does not cut a page's
+    `excerpt` at 200 characters and caps longer pages at the 360 characters measured on real
+    Confluence Cloud."""
+    body_56 = "s" * 56
+    body_253 = "a" * 253
+    body_360 = "b" * 360
+    body_500 = "c" * 500
+    s = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "confluence",
+                "doc_id": "cf-56",
+                "space": "handbook",
+                "title": "Short page",
+                "content": body_56,
+                "author_email": "a@x.com",
+                "visibility": "public",
+            },
+            {
+                "source_type": "confluence",
+                "doc_id": "cf-253",
+                "space": "handbook",
+                "title": "Mid-length page",
+                "content": body_253,
+                "author_email": "a@x.com",
+                "visibility": "public",
+            },
+            {
+                "source_type": "confluence",
+                "doc_id": "cf-360",
+                "space": "handbook",
+                "title": "Exact-limit page",
+                "content": body_360,
+                "author_email": "a@x.com",
+                "visibility": "public",
+            },
+            {
+                "source_type": "confluence",
+                "doc_id": "cf-500",
+                "space": "handbook",
+                "title": "Long page",
+                "content": body_500,
+                "author_email": "a@x.com",
+                "visibility": "public",
+            },
+        ],
+    )
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        res = c.get(
+            "/atlassian/wiki/rest/api/search", headers=h, params={"cql": "type=page", "limit": 50}
+        )
+        assert res.status_code == 200
+        by_title = {r["title"]: r["excerpt"] for r in res.json()["results"]}
+        assert by_title["Short page"] == body_56
+        assert by_title["Mid-length page"] == body_253
+        assert by_title["Exact-limit page"] == body_360
+        assert by_title["Long page"] == body_500[:360]
+
+
 def test_confluence_cql_search_filtered_by_space(client, admin_h):
     # "software" appears only in cf-handbook's body (SAMPLE), so this term narrows to one hit
     # when the space clause matches, and correctly to zero when it points elsewhere/unresolvable

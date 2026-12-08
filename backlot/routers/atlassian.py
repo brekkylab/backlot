@@ -4442,13 +4442,15 @@ async def confluence_cql_search(request: Request):
         if term.startswith("content.")
     )
     results = []
+    # Real Confluence Cloud returned excerpts up to 360 characters (ending mid-word on the
+    # longest page, with 252- and 334-character excerpts on shorter pages), measured 2026-12-08.
     for r in rows:
         page = _confluence_page(conn, request, r, content_expand, search=True)
         results.append(
             {
                 "content": page,
                 "title": r["title"],
-                "excerpt": r["content"][:200],
+                "excerpt": r["content"][:360],
                 "url": page["_links"]["webui"],
                 "entityType": "content",
                 "lastModified": synth.rfc3339_millis(

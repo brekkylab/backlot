@@ -27188,15 +27188,25 @@ _GMAIL_RFC822MSGID_ROWS = [
         ["bare"],
     ),
     ("{subject:zzzq OR rfc822msgid:plan-2026-02-01@acme.com}", ["plan"]),
-    # a group holding `rfc822msgid:""` keeps its braces, so the empty value reads as a member
-    # of the union that matches nothing
+    # In a negated group, the empty value matches nothing and the other value is excluded.
     ('-{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
+    ('-{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:""}', ["lunch", "bare"]),
+    ('-{rfc822msgid:""}', ["plan", "lunch", "bare"]),
     # an `rfc822msgid:` with an empty quoted value is refused with 400 on `messages.list` and
     # answered with 200 and no threads on `threads.list`, as `_gmail_msgid_empty` reads it
     ('rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
     ('-rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
     ('NOT rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
     ('probe rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    (
+        '{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:""}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    ('{rfc822msgid:""}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
     # a lone quote is no refusal: 200 and no message on both listings
     ('rfc822msgid:"', []),
 ]

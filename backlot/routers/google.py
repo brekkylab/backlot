@@ -2420,11 +2420,19 @@ def _gmail_msgid_empty(q: str) -> bool:
     `messages.list` refuses and `threads.list` answers with no thread. Measured against
     gmail.googleapis.com on 2026-12-07: of the 73 `messages.list` requests real refused for `""`
     in an `rfc822msgid:` value, 62 answered 400 `FAILED_PRECONDITION` and 11 500 `INTERNAL`, and
-    `rfc822msgid:"`, a lone quote, answered 200 and no message on both listings."""
-    ops = _parse_gmail_q(q)[1]
-    return re.search(r'rfc822msgid:""', q, re.I | re.A) is not None and "" in (
-        ops.get("rfc822msgid", []) + ops.get("-rfc822msgid", [])
-    )
+    `rfc822msgid:"`, a lone quote, answered 200 and no message on both listings. On the same
+    date, `{rfc822msgid:"" rfc822msgid:A}`, with the terms in either order, and
+    `{rfc822msgid:""}` answered 400 on `messages.list` and no thread on `threads.list`;
+    `-{rfc822msgid:"" rfc822msgid:A}` answered every message but A's."""
+    if re.search(r'rfc822msgid:""', q, re.I | re.A) is None:
+        return False
+    pending = [q]
+    while pending:
+        ops = _parse_gmail_q(pending.pop())[1]
+        if "" in (ops.get("rfc822msgid", []) + ops.get("-rfc822msgid", [])):
+            return True
+        pending.extend(ops.get(_GMAIL_ANY, []))
+    return False
 
 
 _GMAIL_FILENAME_WORD = re.compile(r"\w+")

@@ -4140,6 +4140,31 @@ def test_confluence_content_lists_the_pages_created_on_a_posting_day_by_title(tm
         ({"postingDay": "2026-09-03"}, ["Agenda", "Minutes", "Runbook"], set()),
         ({"postingDay": "2026-09-03", "limit": 2}, ["Agenda", "Minutes"], {"next"}),
         ({"postingDay": "2026-09-03", "limit": 2, "start": 2}, ["Runbook"], {"prev"}),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate"},
+            ["Runbook", "Minutes", "Agenda"],
+            set(),
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate desc"},
+            ["Agenda", "Minutes", "Runbook"],
+            set(),
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "title desc"},
+            ["Runbook", "Minutes", "Agenda"],
+            set(),
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate", "limit": 2},
+            ["Runbook", "Minutes"],
+            {"next"},
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate", "limit": 2, "start": 2},
+            ["Agenda"],
+            {"prev"},
+        ),
         ({"postingDay": "2026-09-04"}, ["Backlog"], set()),
         ({"postingDay": "2026-09-05"}, [], set()),
     ]
@@ -4155,6 +4180,59 @@ def test_confluence_content_lists_the_pages_created_on_a_posting_day_by_title(tm
                 [page["title"] for page in body["results"]],
                 {"next", "prev"} & set(body["_links"]),
             )
+    assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
+
+
+def test_confluence_content_list_orders_by_orderby(client, admin_h):
+    """`orderby` sorts the listing before pagination: `title` by title and `history.createdDate`
+    by creation time, ascending unless the value ends with ` desc`, each `desc` the reverse of
+    its ascending order. The title order pinned here is code-point order, which does not
+    reproduce locale-specific collation (see
+    :func:`backlot.routers.atlassian._sort_content_rows`)."""
+    rows = [
+        (
+            {"orderby": "title"},
+            ["Compensation Bands 2026", "Engineering Handbook", "On-call Runbook"],
+            set(),
+        ),
+        (
+            {"orderby": "title desc"},
+            ["On-call Runbook", "Engineering Handbook", "Compensation Bands 2026"],
+            set(),
+        ),
+        (
+            {"orderby": "history.createdDate"},
+            ["Engineering Handbook", "On-call Runbook", "Compensation Bands 2026"],
+            set(),
+        ),
+        (
+            {"orderby": "history.createdDate desc"},
+            ["Compensation Bands 2026", "On-call Runbook", "Engineering Handbook"],
+            set(),
+        ),
+        (
+            {"orderby": "history.createdDate", "limit": 2},
+            ["Engineering Handbook", "On-call Runbook"],
+            {"next"},
+        ),
+        (
+            {"orderby": "history.createdDate", "limit": 2, "start": 2},
+            ["Compensation Bands 2026"],
+            {"prev"},
+        ),
+        (
+            {"orderby": "title desc", "limit": 2, "start": 2},
+            ["Compensation Bands 2026"],
+            {"prev"},
+        ),
+    ]
+    got = {}
+    for params, _, _ in rows:
+        body = client.get("/atlassian/wiki/rest/api/content", headers=admin_h, params=params).json()
+        got[tuple(params.items())] = (
+            [page["title"] for page in body["results"]],
+            {"next", "prev"} & set(body["_links"]),
+        )
     assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
 
 

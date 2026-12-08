@@ -1257,101 +1257,52 @@ def test_slack_search_sort_dir_outside_the_enum_is_invalid_arguments(client, adm
 
 
 def test_slack_search_marks_the_query_terms_when_highlight_is_sent(client, admin_h):
-    r"""`highlight` marks the query's terms in every hit's `text` between U+E000 and U+E001:
-    `highlight=1`, `=true` and `=abc` each marked, compared without case -- every span between the
-    markers was the query term, an upper-case query wrapped the term as the message wrote it, and a
-    query of two plain words wrapped both -- while `highlight=0` and an empty value left the text
-    as stored, as an absent parameter does (`slack._highlight_param` and `slack._marked_text`
-    record the measurements). `search.all` marks the same way: its spec says all search methods
-    support the parameter (`slack._HL_START`'s comment quotes it), and its `messages` block is
-    search.messages' own. The markers are `text`'s alone: a match's `blocks` are
-    `conversations.history`'s shape, their own measurement (`_search_match` records it), so they
-    are built from the text as stored. How real wraps a quoted phrase, an `AND` query and the
-    other operators is not measured; the terms marked here are the tokens the search itself
-    matched, the same `\w+` split of the parsed query (`store._fts_match`), which marks exactly
-    what a hit was found by."""
-    start, end = "\ue000", "\ue001"
-    span = re.compile(re.escape(start) + "(.*?)" + re.escape(end), re.S)
+    """`highlight` wraps what the search matched in each hit's `text` between U+E000 and U+E001,
+    a word found by its stem included, on search.messages and on search.all's `messages`, and
+    leaves `blocks` as stored (`slack._highlight_param`, `slack._marked_texts` and the call in
+    `slack._messages_block` record the measurements)."""
+    s, e = "\ue000", "\ue001"
 
-    def matches(method, params):
-        j = client.get(f"/slack/api/{method}", headers=admin_h, params=params).json()
+    def matches(method, query, **params):
+        j = client.get(
+            f"/slack/api/{method}",
+            headers=admin_h,
+            params={"query": query, "count": 100, **params},
+        ).json()
         return j["messages"]["matches"]
 
-    plain = matches("search.messages", {"query": "the", "count": 100})
-    plain_texts = {m["text"] for m in plain}
-    got, expected = {}, {}
+    def texts(method, query, **params):
+        return [m["text"] for m in matches(method, query, **params)]
 
-    # The marking values, and the two that leave the text as stored.
-    for value in ("1", "true", "abc", "0", ""):
-        texts = {
-            m["text"]
-            for m in matches("search.messages", {"query": "the", "count": 100, "highlight": value})
-        }
-        row = f"highlight={value!r}"
-        got[row] = (
-            any(start in t for t in texts),
-            {t.replace(start, "").replace(end, "") for t in texts} == plain_texts,
-            all(s.lower() == "the" for t in texts for s in span.findall(t)),
-        )
-        marked = value not in ("0", "")
-        expected[row] = (
-            marked,
-            True,
-            True,  # no span that is not the term, compared without case; an unmarked text has none
-        )
-    # An absent parameter is the plain side.
-    got["absent"] = {m["text"] for m in plain} == plain_texts and all(
-        start not in t and end not in t for t in plain_texts
-    )
-    expected["absent"] = True
-    # An upper-case query wraps the term as the message wrote it.
-    upper = {
-        m["text"]
-        for m in matches("search.messages", {"query": "THE", "count": 100, "highlight": "1"})
+    seeing = "Anyone else seeing 502s from the gateway?"
+    marked = [f"Anyone else seeing 502s from {s}the{e} gateway?"]
+    freeze = "Reminder: production deploy freeze starts Friday."
+    got = {
+        f"highlight={value!r}": texts("search.messages", "the", highlight=value)
+        for value in ("1", "true", "abc", "0", "")
     }
-    got["upper-case query"] = (
-        {t.replace(start, "").replace(end, "") for t in upper} == plain_texts,
-        all(s.lower() == "the" for t in upper for s in span.findall(t)),
-    )
-    expected["upper-case query"] = (True, True)
-    # Two plain words wrap both words.
-    two = {
-        m["text"]
-        for m in matches("search.messages", {"query": "the mocks", "count": 100, "highlight": "1"})
+    got["absent"] = texts("search.messages", "the")
+    got["upper-case query"] = texts("search.messages", "THE", highlight="1")
+    got["two words"] = texts("search.messages", "deploy freeze", highlight="1")
+    got["a stem"] = texts("search.messages", "start", highlight="1")
+    got["search.all"] = texts("search.all", "the", highlight="1")
+    got["blocks"] = [m.get("blocks") for m in matches("search.messages", "the", highlight="1")]
+    plain_blocks = [m.get("blocks") for m in matches("search.messages", "the")]
+    expected = {
+        "highlight='1'": marked,
+        "highlight='true'": marked,
+        "highlight='abc'": marked,
+        "highlight='0'": [seeing],
+        "highlight=''": [seeing],
+        "absent": [seeing],
+        "upper-case query": marked,
+        "two words": [freeze.replace("deploy freeze", f"{s}deploy{e} {s}freeze{e}")],
+        "a stem": [freeze.replace("starts", f"{s}starts{e}")],
+        "search.all": marked,
+        "blocks": plain_blocks,
     }
-    stripped = {t.replace(start, "").replace(end, "") for t in two}
-    plain_two = {
-        m["text"] for m in matches("search.messages", {"query": "the mocks", "count": 100})
-    }
-    got["two words"] = (
-        stripped == plain_two,
-        all(s.lower() in ("the", "mocks") for t in two for s in span.findall(t)),
-        all(span.search(t) for t in two),
-    )
-    expected["two words"] = (True, True, True)
-    # The markers are text's alone: a match's blocks carry none, and are the same blocks the
-    # plain answer serves for the same message.
-    marked = matches("search.messages", {"query": "the", "count": 100, "highlight": "1"})
-    plain_blocks = {m["ts"]: m.get("blocks", []) for m in plain}
-    got["blocks stay as stored"] = all(
-        start not in json.dumps(m.get("blocks", []), ensure_ascii=False)
-        and end not in json.dumps(m.get("blocks", []), ensure_ascii=False)
-        and plain_blocks[m["ts"]] == m.get("blocks", [])
-        for m in marked
-    )
-    expected["blocks stay as stored"] = True
-    # search.all's messages block marks the same way; its matches carry no thread_ts and end a
-    # thread's permalink in the thread's ts (`_search_match` records the measurement), so the ts
-    # pairs them here too.
-    all_texts = {
-        m["text"] for m in matches("search.all", {"query": "the", "count": 100, "highlight": "1"})
-    }
-    got["search.all"] = (
-        {t.replace(start, "").replace(end, "") for t in all_texts} == plain_texts,
-        all(s.lower() == "the" for t in all_texts for s in span.findall(t)),
-    )
-    expected["search.all"] = (True, True)
     assert got == expected
+    assert seeing in json.dumps(plain_blocks)  # the blocks carry the text as stored
 
 
 def _unstamped(answer: dict) -> dict:

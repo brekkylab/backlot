@@ -2257,41 +2257,44 @@ def _highlight_param(request: Request) -> bool:
     return _param(request, "highlight") not in (None, "", "0")
 
 
-def _highlight_tokens(terms: str) -> list[str]:
-    r"""The terms `_marked_text` wraps, de-duplicated in order: the tokens of the parsed query, the
-    same `\w+` split the search itself matches on (`store._fts_match`), so a match's text is marked
-    exactly where the search looked -- a token the FTS index does not hold is never wrapped. The
-    `in:#channel` operator never reaches here (`_parse_slack_query` strips it), and an operator
-    Backlot does not read stays a token, the way it stays one in the search."""
-    seen: set[str] = set()
-    out = []
-    for token in re.findall(r"\w+", (terms or "").lower()):
-        if token not in seen:
-            seen.add(token)
-            out.append(token)
-    return out
+def _marked_texts(conn, texts: list[str], terms: str, phrase: bool) -> list[str]:
+    """`texts` with what the search matched in each wrapped in Slack's markers. The match is the
+    search's own, `store._fts_match` over the parsed query, run through an FTS5 table with the
+    index's tokenizer, so a word the search found by its stem is the word marked: on 2026-12-08 a
+    one-word query on slack.com/api wrapped that word's plural in the hits whose text held it. A
+    text the match does not reach, and every text of a corpus searched without FTS5, is returned
+    as stored.
 
-
-def _marked_text(text: str, tokens: list[str]) -> str:
-    """`text` with each token's whole-word occurrences wrapped in Slack's markers, compared
-    without case: the span between the markers is the term as the message wrote it (measured
-    against slack.com/api on 2026-11-28: an upper-case query wrapped the term in the hits, and
-    every span between a U+E000 and the next U+E001 was the query term). A token inside a longer
-    word is not wrapped -- the search's FTS token does not match there either."""
-    for token in tokens:
-        text = re.sub(
-            rf"(?<!\w)({re.escape(token)})(?!\w)",
-            lambda m, t=token: f"{_HL_START}{m.group(1)}{_HL_END}",
-            text,
-            flags=re.IGNORECASE,
+    The table is written under `overlay.LOCK`, for the reason `store._fts_query_terms` gives for
+    its own."""
+    match = store._fts_match(terms, phrase=phrase)
+    if not match or not store._has_fts(conn, "slack"):
+        return texts
+    with overlay.LOCK:
+        conn.execute("DROP TABLE IF EXISTS temp.slack_highlight")
+        conn.execute(
+            "CREATE VIRTUAL TABLE temp.slack_highlight USING fts5(t, tokenize='porter unicode61')"
         )
-    return text
+        conn.executemany(
+            "INSERT INTO temp.slack_highlight(rowid, t) VALUES (?, ?)",
+            list(enumerate(texts, 1)),
+        )
+        marked = dict(
+            conn.execute(
+                "SELECT rowid, highlight(slack_highlight, 0, ?, ?) FROM temp.slack_highlight "
+                "WHERE slack_highlight MATCH ?",
+                (_HL_START, _HL_END, match),
+            )
+        )
+        conn.execute("DROP TABLE temp.slack_highlight")
+    return [marked.get(i, text) for i, text in enumerate(texts, 1)]
 
 
 def _messages_block(request: Request, *, empty_sort_dir_ok: bool, highlight: bool = False):
     """Shared message-search core for search.messages and search.all. Returns (query, block,
     counts) or (error_dict, None, None). `empty_sort_dir_ok` is search.messages' half of the rule on
-    `_SORT_DIRS`; `highlight` marks the query's terms in each match's text, the rules below."""
+    `_SORT_DIRS`; `highlight` marks what the search matched in each match's text
+    (`_marked_texts`)."""
     conn = auth.conn(request)
     caller, err = _caller_or_error(request)
     if err is not None:
@@ -2308,7 +2311,6 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool, highlight: boo
     if not query.strip(_QUERY_BLANKS):
         return _err("no_query"), None, None
     terms, container, phrase = _parse_slack_query(query)
-    marks = _highlight_tokens(terms) if highlight else None
     ids = auth.visible_ids(request, caller)  # results are scoped to the caller's ACL
     count = counts["count"]
     total = store.count_search(conn, terms, "slack", ids, container=container, phrase=phrase)
@@ -2332,7 +2334,14 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool, highlight: boo
             phrase=phrase,
             order_by=order_by,
         )
-        return [_search_match(conn, r, marks) for r in rows]
+        matches = [_search_match(conn, r) for r in rows]
+        if highlight:
+            # `text` alone: on 2026-12-08 slack.com/api marked the text of ten hits and none of
+            # their `blocks`.
+            texts = _marked_texts(conn, [m["text"] for m in matches], terms, phrase)
+            for m, text in zip(matches, texts):
+                m["text"] = text
+        return matches
 
     return query, _search_block(total, count, counts["page"], matches_on), counts
 
@@ -3335,7 +3344,7 @@ async def reactions_list(request: Request):
 # --- helpers --------------------------------------------------------------------
 
 
-def _search_match(conn, row, tokens=None) -> dict:
+def _search_match(conn, row) -> dict:
     """A search.messages `matches[]` entry for a slack row.
 
     `username` is the author's handle, the same string `users.list` gives that person as `name` —
@@ -3350,11 +3359,6 @@ def _search_match(conn, row, tokens=None) -> dict:
     when the message has no reactions and no such member when it has some, and an `iid`, a
     version 4 UUID that differed for one message between two requests of the same query and
     between `search.messages` and `search.all`, so it is minted for each match served.
-
-    `tokens`, the query's terms under `highlight`, wrap each term's whole-word occurrences in
-    `text` between U+E000 and U+E001 (measured against slack.com/api on 2026-11-28). `blocks` is
-    built from the text as stored either way: the `conversations.history` shape above is its own
-    measurement, and marking it would change what a client reads there.
     """
     ch = row["channel"]
     cid = synth.slack_channel_id(ch)
@@ -3388,7 +3392,7 @@ def _search_match(conn, row, tokens=None) -> dict:
         "user": _uid(row["author_email"]),
         "username": _handle(row["author_email"]),
         "ts": ts,
-        "text": _marked_text(text, tokens) if tokens else text,
+        "text": text,
         "permalink": f"https://{get_settings().org_name}.slack.com/archives/{cid}/p{ts.replace('.', '')}",
         "db_message": {},
         "iid": str(uuid.uuid4()),

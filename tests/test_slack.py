@@ -4327,6 +4327,45 @@ _LIST_RETIRED = {
         "messages": [_RETIRED_MESSAGE.format("conversations.list or users.conversations")]
     },
 }
+#: The scopes a Backlot token holds: the union of the scopes the methods Backlot serves accept,
+#: as `slack._PROVIDED_SCOPES` computes them. Pinned literally here, so a change to what Backlot
+#: serves fails these tests until the expectation is re-derived.
+_PROVIDED = (
+    "channels:history,channels:read,chat:write,groups:history,groups:read,im:history,im:read,"
+    "mpim:history,mpim:read,reactions:read,reactions:write,search:read,users:read"
+)
+#: The methods measured as real refusing for scope to a token that resolves, with the scope
+#: each needs, as `slack._MISSING_SCOPE` holds them.
+_MISSING_SCOPE = {
+    "admin.conversations.search": "admin.conversations:read",
+    "admin.users.list": "admin.users:read",
+    "bookmarks.list": "bookmarks:read",
+    "dnd.info": "dnd:read",
+    "emoji.list": "emoji:read",
+    "files.info": "files:read",
+    "files.list": "files:read",
+    "files.remote.list": "remote_files:read",
+    "pins.list": "pins:read",
+    "reminders.list": "reminders:read",
+    "stars.list": "stars:read",
+    "team.info": "team:read",
+    "team.profile.get": "users.profile:read",
+    "usergroups.list": "usergroups:read",
+    "usergroups.users.list": "usergroups:read",
+    "users.profile.get": "users.profile:read",
+}
+
+
+def _missing_scope_answer(name):
+    """Real's answer to `name` for a token that resolves, from :data:`_MISSING_SCOPE`."""
+    return {
+        "ok": False,
+        "error": "missing_scope",
+        "needed": _MISSING_SCOPE[name],
+        "provided": _PROVIDED,
+    }
+
+
 _ROUTED_ROWS = (("PUT", "api.test"), ("PATCH", "conversations.list"), ("DELETE", "auth.test"))
 _RETIRED = (
     "apps.permissions.info",
@@ -4477,10 +4516,11 @@ _NO_ROUTE_ROWS = [
     ("GET", "/oauth.access", "admin", None, None, "invalid_code"),
     ("GET", "\\nonexistent.method", None, None, None, ("unknown_method", "nonexistent.method")),
     ("POST", "/nonexistent.method", None, _FORM, b"{}", "invalid_form_data"),
-    # left to the router: a token that resolves, a method of `slack._ANSWERED_BY_ARGUMENTS`, a
-    # path ending in `/`, the dot segments, a name after a `/` or `\\` sent escaped, and a
-    # method outside `slack.UNSERVED_METHODS`, its body unread
-    ("GET", "emoji.list", "admin", None, None, _LEFT),
+    # a token that resolves on a method the measurement above covers is answered `missing_scope`,
+    # and on one it did not measure is left to the router, as are a method of
+    # `slack._ANSWERED_BY_ARGUMENTS`, a path ending in `/`, the dot segments, a name after a `/`
+    # or `\\` sent escaped, and a method outside `slack.UNSERVED_METHODS`, its body unread
+    ("GET", "emoji.list", "admin", None, None, _missing_scope_answer("emoji.list")),
     ("GET", "files.getUploadURLExternal", "admin", None, None, _LEFT),
     ("POST", "blocks.validate", None, _FORM, b"", _LEFT),
     *((verb, "blocks.validate", None, None, None, _LEFT) for verb in ("PUT", "PATCH", "DELETE")),
@@ -4614,28 +4654,39 @@ def test_slack_a_method_amid_what_real_reads_past_is_the_method(
     assert got == expected
 
 
-# The two answers here where they are not `not_authed` and `invalid_auth`: real's, or `_LEFT` for
-# those `slack._ANSWERED_BY_ARGUMENTS` leaves to the router.
+# The three answers here where they are not `not_authed`, `invalid_auth` and the router's 404:
+# real's, or `_LEFT` for those `slack._ANSWERED_BY_ARGUMENTS` leaves to the router, the third
+# being the answer to a token that resolves. A method `_MISSING_SCOPE` holds is answered
+# `missing_scope` for one that resolves.
 _PUBLISHED_ANSWERS = {
-    "oauth.access": ("invalid_code", "invalid_code"),
+    "oauth.access": ("invalid_code", "invalid_code", "invalid_code"),
     **{
-        name: ("invalid_code", "invalid_auth")
+        name: ("invalid_code", "invalid_auth", "invalid_code")
         for name in ("oauth.v2.access", "oauth.v2.user.access", "openid.connect.token")
     },
     "blocks.validate": {
-        "GET": ("unsupported_http_method", "unsupported_http_method"),
-        "POST": (_LEFT, "invalid_auth"),
+        "GET": (
+            "unsupported_http_method",
+            "unsupported_http_method",
+            "unsupported_http_method",
+        ),
+        "POST": (_LEFT, "invalid_auth", _LEFT),
     },
-    "oauth.v2.exchange": (_LEFT, _LEFT),
-    "tooling.tokens.rotate": (_LEFT, "invalid_auth"),
+    "oauth.v2.exchange": (_LEFT, _LEFT, _LEFT),
+    "tooling.tokens.rotate": (_LEFT, "invalid_auth", _LEFT),
 }
 
 
-def test_slack_answers_each_published_method_no_route_serves(client):
+def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
     """Each method the baseline lists as published and not served, answered as real answered it but
     those ``slack._ANSWERED_BY_ARGUMENTS`` leaves to the router (``slack._PUBLISHED_NOT_SERVED``
-    dates the measurements): with no credential and a bogus one, for a `GET` and a `POST`."""
-    credentials = (("none", {}), ("bogus", {"Authorization": "Bearer xoxb-not-a-real-token"}))
+    dates the measurements): with no credential, a bogus one and one that resolves, for a `GET`
+    and a `POST`."""
+    credentials = (
+        ("none", {}),
+        ("bogus", {"Authorization": "Bearer xoxb-not-a-real-token"}),
+        ("admin", admin_h),
+    )
     got, expected = {}, {}
     assert {
         "admin.analytics.members.activity",
@@ -4654,8 +4705,19 @@ def test_slack_answers_each_published_method_no_route_serves(client):
         "slackbot.skillSets.list",
         "slackbot.skillSets.update",
     } <= set(published.missing_operations("slack"))
+    # `_PROVIDED` is the union over `slack._SERVED_SCOPES`, which names each method a route serves
+    assert {r.path.removeprefix("/slack/api/") for r in slack.router.routes} == set(
+        slack._SERVED_SCOPES
+    )
     for name in sorted(published.missing_operations("slack")):
-        answers = _PUBLISHED_ANSWERS.get(name, ("not_authed", "invalid_auth"))
+        answers = _PUBLISHED_ANSWERS.get(
+            name,
+            (
+                "not_authed",
+                "invalid_auth",
+                _missing_scope_answer(name) if name in _MISSING_SCOPE else _LEFT,
+            ),
+        )
         for verb in ("GET", "POST"):
             errors = answers[verb] if isinstance(answers, dict) else answers
             for (credential, headers), error in zip(credentials, errors):
@@ -4664,11 +4726,12 @@ def test_slack_answers_each_published_method_no_route_serves(client):
                 r = client.request(verb, f"/slack/api/{name}", headers=headers, content=b"")
                 key = (name, verb, credential)
                 got[key] = (r.status_code, r.content)
-                expected[key] = (
-                    (404, b'{"detail":"Not Found"}')
-                    if error == _LEFT
-                    else (200, JSONResponse({"ok": False, "error": error}).body)
-                )
+                if error == _LEFT:
+                    expected[key] = (404, b'{"detail":"Not Found"}')
+                elif isinstance(error, dict):
+                    expected[key] = (200, JSONResponse(error).body)
+                else:
+                    expected[key] = (200, JSONResponse({"ok": False, "error": error}).body)
     assert got == expected
 
 

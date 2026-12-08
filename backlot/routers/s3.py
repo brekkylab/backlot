@@ -725,10 +725,9 @@ def path_refusal(method: str, raw_path: bytes) -> Response | None:
     naming the bucket with its escapes decoded and a `+` as a space, where the bucket so decoded
     holds a character outside :data:`_BUCKET_CHARACTERS` or a nonempty name has fewer than 3 or
     more than 255 characters. A `HEAD` refused with either of the last two gets the status and no
-    body (:func:`_head`). Each of these 400s closes the connection: measured on 2026-12-07 (UTC)
-    against `s3.us-east-1.amazonaws.com` with no credential, each of 49 such 400s carried
-    `Connection: close`, and none of 11 `NoSuchBucket` 404s did. A path sent with raw bytes past
-    0x7F is the exception (``backlot.main.refuse_an_s3_path_real_cannot_read``).
+    body (:func:`_head`). Each of these 400s closes the connection and a `NoSuchBucket` 404 keeps
+    it, measured on 2026-12-07 and 2026-12-08 (UTC) against `s3.us-east-1.amazonaws.com` on signed
+    requests and on unsigned ones, some with raw bytes past 0x7F in the target.
 
     Measured on 2026-11-28 (UTC) against `s3.us-east-1.amazonaws.com`, signed, with names of 1, 2,
     3, 63, 64, 255, 256 and 257 characters, and on 2026-12-07 with no credential, where the length

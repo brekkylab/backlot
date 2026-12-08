@@ -4571,6 +4571,56 @@ def _refuse_content_orderby(orderby: str) -> None:
         raise errors_atlassian.unsupported_content_orderby(orderby, "field")
 
 
+def _all_content_rows(conn, container, ids, title, subtype):
+    """Every row `confluence_content_list` serves, in id order, in 1000-row batches: the listing
+    a sort or a day filter needs whole before it pages."""
+    rows = []
+    offset = 0
+    while True:
+        batch = store.list_documents(
+            conn,
+            "confluence",
+            container,
+            ids,
+            limit=1000,
+            offset=offset,
+            title=title,
+            subtype=subtype,
+        )
+        rows.extend(batch)
+        if len(batch) < 1000:
+            break
+        offset += len(batch)
+    return rows
+
+
+def _sort_content_rows(rows, orderby):
+    """Sort content rows as `orderby` asks: `title` by title, `history.createdDate` by creation
+    time, ascending unless the value ends with ` desc`. A row with no creation time takes the
+    synthesized one the `postingDay` filter uses. Rows with equal keys keep the id order they
+    arrived in, and `desc` reverses the whole ascending order, equal keys included: Confluence
+    Cloud listed two pages with one title in one order under `title` and in the opposite order
+    under `title desc` (2026-12-08, `limit=50`), but in one order under both beside a `title`
+    filter naming that title, which this does not reproduce. Title order here is code-point
+    order, which does not reproduce locale-specific collation; no `orderby` beside a `postingDay`
+    keeps the title order that filter measured."""
+    field, _, direction = orderby.partition(" ")
+    if field == "history.createdDate":
+
+        def created(row):
+            created = row["created_ts"]
+            if created is None:
+                created = synth.epoch(str(row["id"]))
+            return created
+
+        rows.sort(key=created)
+    else:
+        rows.sort(key=lambda row: row["title"])
+    if direction == "desc":
+        rows.reverse()
+    return rows
+
+
 @router.get("/wiki/rest/api/content", response_model=ConfluenceResults, openapi_extra=_P_CONTENT)
 async def confluence_content_list(request: Request):
     conn = auth.conn(request)
@@ -4623,47 +4673,41 @@ async def confluence_content_list(request: Request):
         total = store.count_documents(
             conn, "confluence", container, ids, title=title, subtype=subtype
         )
-        rows = store.list_documents(
-            conn,
-            "confluence",
-            container,
-            ids,
-            limit=limit,
-            offset=start,
-            title=title,
-            subtype=subtype,
-        )
+        # An `orderby` sorts the whole listing before pagination (measured on Confluence Cloud
+        # on 2026-12-06), so the page is a slice of the sorted rows, not of the id order
+        # `list_documents` serves. A `postingDay` below re-sorts its own day's rows.
+        if orderby and not posting_day:
+            rows = _sort_content_rows(
+                _all_content_rows(conn, container, ids, title, subtype), orderby
+            )[start : start + limit]
+        else:
+            rows = store.list_documents(
+                conn,
+                "confluence",
+                container,
+                ids,
+                limit=limit,
+                offset=start,
+                title=title,
+                subtype=subtype,
+            )
     if answer is not None and posting_day:
         parts = posting_day.split("-")
         if len(parts) >= 3 and all(_parse_long(part) is not None for part in parts[:3]):
             wanted = tuple(_parse_long(part) for part in parts[:3])
-            # Confluence lists a day's pages by title before pagination (measured on Confluence
-            # Cloud on 2026-12-06). The day is read in UTC here. Code-point title order does not
-            # reproduce locale-specific collation.
+            # A day's pages are listed before pagination (measured on Confluence Cloud on
+            # 2026-12-06): by title, unless an `orderby` names `history.createdDate`. The day is
+            # read in UTC here. Code-point title order does not reproduce locale-specific
+            # collation.
             matching = []
-            offset = 0
-            while True:
-                batch = store.list_documents(
-                    conn,
-                    "confluence",
-                    container,
-                    ids,
-                    limit=1000,
-                    offset=offset,
-                    title=title,
-                    subtype=subtype,
-                )
-                for row in batch:
-                    created = row["created_ts"]
-                    if created is None:
-                        created = synth.epoch(str(row["id"]))
-                    stamp = datetime.fromtimestamp(created, timezone.utc)
-                    if (stamp.year, stamp.month, stamp.day) == wanted:
-                        matching.append(row)
-                if len(batch) < 1000:
-                    break
-                offset += len(batch)
-            matching.sort(key=lambda row: row["title"])
+            for row in _all_content_rows(conn, container, ids, title, subtype):
+                created = row["created_ts"]
+                if created is None:
+                    created = synth.epoch(str(row["id"]))
+                stamp = datetime.fromtimestamp(created, timezone.utc)
+                if (stamp.year, stamp.month, stamp.day) == wanted:
+                    matching.append(row)
+            _sort_content_rows(matching, orderby)
             total = len(matching)
             rows = matching[start : start + limit]
     results = [_confluence_page(conn, request, r, expand) for r in rows]

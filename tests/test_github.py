@@ -6476,7 +6476,6 @@ def test_github_media_type_header_names_the_representation_accept_selects(
     # (``backlot.main``) record, and `/health`, outside `/github`
     c, _ = gh_client
     from backlot import synth
-
     from backlot.routers import github
 
     # Exercise representation selection without spending an anonymous caller's 60-request window.

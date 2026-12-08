@@ -4597,11 +4597,13 @@ def _all_content_rows(conn, container, ids, title, subtype):
 def _sort_content_rows(rows, orderby):
     """Sort content rows as `orderby` asks: `title` by title, `history.createdDate` by creation
     time, ascending unless the value ends with ` desc`. A row with no creation time takes the
-    synthesized one the `postingDay` filter uses. Ties keep the id order the rows arrived in,
-    and `desc` is the reverse of the ascending order (both measured on Confluence Cloud on
-    2026-12-06). Title order here is code-point order, which does not reproduce
-    locale-specific collation; no `orderby` beside a `postingDay` keeps the title order that
-    filter measured."""
+    synthesized one the `postingDay` filter uses. Rows with equal keys keep the id order they
+    arrived in, and `desc` reverses the whole ascending order, equal keys included: Confluence
+    Cloud listed two pages with one title in one order under `title` and in the opposite order
+    under `title desc` (2026-12-08, `limit=50`), but in one order under both beside a `title`
+    filter naming that title, which this does not reproduce. Title order here is code-point
+    order, which does not reproduce locale-specific collation; no `orderby` beside a `postingDay`
+    keeps the title order that filter measured."""
     field, _, direction = orderby.partition(" ")
     if field == "history.createdDate":
 
@@ -4611,9 +4613,11 @@ def _sort_content_rows(rows, orderby):
                 created = synth.epoch(str(row["id"]))
             return created
 
-        rows.sort(key=created, reverse=direction == "desc")
+        rows.sort(key=created)
     else:
-        rows.sort(key=lambda row: row["title"], reverse=direction == "desc")
+        rows.sort(key=lambda row: row["title"])
+    if direction == "desc":
+        rows.reverse()
     return rows
 
 

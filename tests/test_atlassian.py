@@ -4236,6 +4236,60 @@ def test_confluence_content_list_orders_by_orderby(client, admin_h):
     assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
 
 
+def test_confluence_content_list_reverses_equal_titles_under_desc_and_pages_the_sorted_listing(
+    tmp_path,
+):
+    """A listing sorted by `orderby` pages as slices of one order, and `title desc` reverses pages
+    that share a title (see :func:`backlot.routers.atlassian._sort_content_rows`)."""
+    corpus = [
+        {
+            "source_type": "confluence",
+            "doc_id": doc_id,
+            "space": space,
+            "title": title,
+            "content": "Body.",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": created,
+        }
+        for doc_id, space, title, created in (
+            ("a", "One", "Overview", "2026-09-03T05:42:10Z"),
+            ("b", "Two", "Overview", "2026-09-15T06:11:52Z"),
+            ("c", "One", "Notes", "2026-09-03T05:42:20Z"),
+            ("d", "Two", "Notes", "2026-09-03T05:42:30Z"),
+            ("e", "One", "Zeta", "2026-09-03T05:42:40Z"),
+        )
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        def listing(**params):
+            body = client.get(
+                "/atlassian/wiki/rest/api/content",
+                headers=headers,
+                params={"expand": "space", "limit": 50, **params},
+            ).json()
+            return [(page["title"], page["space"]["key"]) for page in body["results"]]
+
+        by_id = listing()
+        ascending = listing(orderby="title")
+        descending = listing(orderby="title desc")
+        windows = {
+            (orderby, start): listing(orderby=orderby, limit=2, start=start)
+            for orderby in ("title", "title desc")
+            for start in range(len(by_id))
+        }
+    assert len({title for title, _ in ascending}) < len(ascending)
+    assert ascending == sorted(by_id, key=lambda row: row[0])
+    assert descending == ascending[::-1]
+    assert windows == {
+        (orderby, start): full[start : start + 2]
+        for orderby, full in (("title", ascending), ("title desc", descending))
+        for start in range(len(by_id))
+    }
+
+
 def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
     """Measured against a live Confluence Cloud site on 2026-09-17: `space` reads `limit`/`start`
     and answers a page, with `_links.next`/`.prev` shaped like

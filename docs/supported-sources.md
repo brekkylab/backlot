@@ -53,8 +53,9 @@ Ordered as the table above, by `source_type`.
 On `content`, `orderby` takes `title` or `history.createdDate`, optionally followed by a space and
 then `asc`, `desc` or nothing. Any other value but an empty one gets real's refusal, and so does a
 value it takes beside a `type` Confluence does not have
-(`backlot.routers.atlassian._refuse_content_orderby`). The listing keeps its order whatever the
-value.
+(`backlot.routers.atlassian._refuse_content_orderby`). The listing is sorted by that field before it
+is paged, ascending unless the value ends with `desc`, with `title` in code-point order, and the
+day's pages under a `postingDay` follow the same value.
 
 `expand=permissions` carries the space's permission roster on either read, one entry per ACL grant
 — a user grant naming that user, a group or org grant naming none — for `read`/`space`, the only

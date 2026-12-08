@@ -179,6 +179,15 @@ _P_SEARCH = [
     qp("page", "integer"),
     qp("sort"),
     qp("sort_dir"),
+    qp(
+        "highlight",
+        "boolean",
+        description=(
+            "Marks the query's terms in each message match's text between U+E000 and U+E001."
+            " Any value but 0 and the empty string marks; those two, and an absent parameter,"
+            " leave the text as stored."
+        ),
+    ),
 ]
 _P_SEARCH_FILES = [qp("query", required=True), qp("count", "integer")]
 
@@ -2234,10 +2243,55 @@ def _search_block(
     return block
 
 
-def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
+# Slack's highlight markers, the private-use pair its docs name for marking the query's terms
+# in search results ("All search methods support the `highlight` parameter", docs.slack.dev
+# reference for search.messages, read 2026-12-08): U+E000 starts a marked span, U+E001 ends it.
+_HL_START, _HL_END = "\ue000", "\ue001"
+
+
+def _highlight_param(request: Request) -> bool:
+    """Whether `highlight` marks the query's terms. Measured against slack.com/api on 2026-11-28:
+    `highlight=1`, `=true` and `=abc` each wrapped the term, while `=0` and an empty value left the
+    text as stored -- so the switch is the value itself, not whether it names a truthy word, and
+    an absent parameter is the plain side."""
+    return _param(request, "highlight") not in (None, "", "0")
+
+
+def _highlight_tokens(terms: str) -> list[str]:
+    r"""The terms `_marked_text` wraps, de-duplicated in order: the tokens of the parsed query, the
+    same `\w+` split the search itself matches on (`store._fts_match`), so a match's text is marked
+    exactly where the search looked -- a token the FTS index does not hold is never wrapped. The
+    `in:#channel` operator never reaches here (`_parse_slack_query` strips it), and an operator
+    Backlot does not read stays a token, the way it stays one in the search."""
+    seen: set[str] = set()
+    out = []
+    for token in re.findall(r"\w+", (terms or "").lower()):
+        if token not in seen:
+            seen.add(token)
+            out.append(token)
+    return out
+
+
+def _marked_text(text: str, tokens: list[str]) -> str:
+    """`text` with each token's whole-word occurrences wrapped in Slack's markers, compared
+    without case: the span between the markers is the term as the message wrote it (measured
+    against slack.com/api on 2026-11-28: an upper-case query wrapped the term in the hits, and
+    every span between a U+E000 and the next U+E001 was the query term). A token inside a longer
+    word is not wrapped -- the search's FTS token does not match there either."""
+    for token in tokens:
+        text = re.sub(
+            rf"(?<!\w)({re.escape(token)})(?!\w)",
+            lambda m, t=token: f"{_HL_START}{m.group(1)}{_HL_END}",
+            text,
+            flags=re.IGNORECASE,
+        )
+    return text
+
+
+def _messages_block(request: Request, *, empty_sort_dir_ok: bool, highlight: bool = False):
     """Shared message-search core for search.messages and search.all. Returns (query, block,
     counts) or (error_dict, None, None). `empty_sort_dir_ok` is search.messages' half of the rule on
-    `_SORT_DIRS`."""
+    `_SORT_DIRS`; `highlight` marks the query's terms in each match's text, the rules below."""
     conn = auth.conn(request)
     caller, err = _caller_or_error(request)
     if err is not None:
@@ -2254,6 +2308,7 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
     if not query.strip(_QUERY_BLANKS):
         return _err("no_query"), None, None
     terms, container, phrase = _parse_slack_query(query)
+    marks = _highlight_tokens(terms) if highlight else None
     ids = auth.visible_ids(request, caller)  # results are scoped to the caller's ACL
     count = counts["count"]
     total = store.count_search(conn, terms, "slack", ids, container=container, phrase=phrase)
@@ -2277,7 +2332,7 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
             phrase=phrase,
             order_by=order_by,
         )
-        return [_search_match(conn, r) for r in rows]
+        return [_search_match(conn, r, marks) for r in rows]
 
     return query, _search_block(total, count, counts["page"], matches_on), counts
 
@@ -2289,7 +2344,9 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
     openapi_extra={"parameters": _P_SEARCH},
 )
 async def search_messages(request: Request):
-    query, block, _ = _messages_block(request, empty_sort_dir_ok=True)
+    query, block, _ = _messages_block(
+        request, empty_sort_dir_ok=True, highlight=_highlight_param(request)
+    )
     if block is None:
         return query  # error dict
     return {"ok": True, "query": query, "messages": block}
@@ -2339,7 +2396,9 @@ async def search_all(request: Request):
     that same value at `count=0`, `count=-1`, `count=101`, `page=0`, `page=2`, `page=1000`,
     `cursor=*`, `highlight=true` and `sort=timestamp`, and on the two queries whose ``messages``
     and ``files`` had matches, 38 and 20 on one and 7 and 4 on the other."""
-    query, block, counts = _messages_block(request, empty_sort_dir_ok=False)
+    query, block, counts = _messages_block(
+        request, empty_sort_dir_ok=False, highlight=_highlight_param(request)
+    )
     if block is None:
         return query  # error dict
     files = _search_block(0, counts["count"], counts["page"], lambda offset, count: [])
@@ -3276,7 +3335,7 @@ async def reactions_list(request: Request):
 # --- helpers --------------------------------------------------------------------
 
 
-def _search_match(conn, row) -> dict:
+def _search_match(conn, row, tokens=None) -> dict:
     """A search.messages `matches[]` entry for a slack row.
 
     `username` is the author's handle, the same string `users.list` gives that person as `name` —
@@ -3291,6 +3350,11 @@ def _search_match(conn, row) -> dict:
     when the message has no reactions and no such member when it has some, and an `iid`, a
     version 4 UUID that differed for one message between two requests of the same query and
     between `search.messages` and `search.all`, so it is minted for each match served.
+
+    `tokens`, the query's terms under `highlight`, wrap each term's whole-word occurrences in
+    `text` between U+E000 and U+E001 (measured against slack.com/api on 2026-11-28). `blocks` is
+    built from the text as stored either way: the `conversations.history` shape above is its own
+    measurement, and marking it would change what a client reads there.
     """
     ch = row["channel"]
     cid = synth.slack_channel_id(ch)
@@ -3324,7 +3388,7 @@ def _search_match(conn, row) -> dict:
         "user": _uid(row["author_email"]),
         "username": _handle(row["author_email"]),
         "ts": ts,
-        "text": text,
+        "text": _marked_text(text, tokens) if tokens else text,
         "permalink": f"https://{get_settings().org_name}.slack.com/archives/{cid}/p{ts.replace('.', '')}",
         "db_message": {},
         "iid": str(uuid.uuid4()),

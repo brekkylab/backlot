@@ -277,8 +277,6 @@ def _refuse_malformed_project_ids(spec: dict | None) -> None:
         _refuse_malformed_uuids(sub.get("id"))
 
 
-# The operators of `TeamFilter.id` that take an id. `TeamFilter.id` is Linear's `@IsUUID`
-# validation where `ProjectFilter.id` is a plain lookup: measured against api.linear.app on
 def _team_id_validation_error(op: str, raw) -> GraphQLError:
     """The refusal itself, as api.linear.app answered `team: {id: {eq: "not-a-uuid"}}`, `{eq: ""}`,
     `{neq: ""}` and `{in: [""]}` on 2026-12-07: `Argument Validation Error` with code

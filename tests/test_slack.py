@@ -1256,6 +1256,55 @@ def test_slack_search_sort_dir_outside_the_enum_is_invalid_arguments(client, adm
     assert got == expected
 
 
+def test_slack_search_marks_the_query_terms_when_highlight_is_sent(client, admin_h):
+    """`highlight` wraps what the search matched in each hit's `text` between U+E000 and U+E001,
+    a word found by its stem included, on search.messages and on search.all's `messages`, and
+    leaves `blocks` as stored (`slack._highlight_param`, `slack._marked_texts` and the call in
+    `slack._messages_block` record the measurements)."""
+    s, e = "\ue000", "\ue001"
+
+    def matches(method, query, **params):
+        j = client.get(
+            f"/slack/api/{method}",
+            headers=admin_h,
+            params={"query": query, "count": 100, **params},
+        ).json()
+        return j["messages"]["matches"]
+
+    def texts(method, query, **params):
+        return [m["text"] for m in matches(method, query, **params)]
+
+    seeing = "Anyone else seeing 502s from the gateway?"
+    marked = [f"Anyone else seeing 502s from {s}the{e} gateway?"]
+    freeze = "Reminder: production deploy freeze starts Friday."
+    got = {
+        f"highlight={value!r}": texts("search.messages", "the", highlight=value)
+        for value in ("1", "true", "abc", "0", "")
+    }
+    got["absent"] = texts("search.messages", "the")
+    got["upper-case query"] = texts("search.messages", "THE", highlight="1")
+    got["two words"] = texts("search.messages", "deploy freeze", highlight="1")
+    got["a stem"] = texts("search.messages", "start", highlight="1")
+    got["search.all"] = texts("search.all", "the", highlight="1")
+    got["blocks"] = [m.get("blocks") for m in matches("search.messages", "the", highlight="1")]
+    plain_blocks = [m.get("blocks") for m in matches("search.messages", "the")]
+    expected = {
+        "highlight='1'": marked,
+        "highlight='true'": marked,
+        "highlight='abc'": marked,
+        "highlight='0'": [seeing],
+        "highlight=''": [seeing],
+        "absent": [seeing],
+        "upper-case query": marked,
+        "two words": [freeze.replace("deploy freeze", f"{s}deploy{e} {s}freeze{e}")],
+        "a stem": [freeze.replace("starts", f"{s}starts{e}")],
+        "search.all": marked,
+        "blocks": plain_blocks,
+    }
+    assert got == expected
+    assert seeing in json.dumps(plain_blocks)  # the blocks carry the text as stored
+
+
 def _unstamped(answer: dict) -> dict:
     """``answer`` without `cache_ts`, the epoch second `users.list` answers at, and without each
     search match's `iid`, minted for each answer, so two requests for the same page compare

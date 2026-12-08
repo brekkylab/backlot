@@ -3157,10 +3157,6 @@
       "id": "search.all",
       "status": "implemented",
       "params": {
-        "highlight": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "team_id": {
           "kind": "missing_param",
           "severity": "gap"
@@ -3262,10 +3258,6 @@
       "status": "implemented",
       "params": {
         "cursor": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "highlight": {
           "kind": "missing_param",
           "severity": "gap"
         },

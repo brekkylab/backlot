@@ -27188,10 +27188,21 @@ _GMAIL_RFC822MSGID_ROWS = [
         ["bare"],
     ),
     ("{subject:zzzq OR rfc822msgid:plan-2026-02-01@acme.com}", ["plan"]),
-    # In a negated group, the empty value matches nothing and the other value is excluded.
+    # a `{…}` group holding an empty quoted value, as `_gmail_group_msgid_empty` reads it
+    ('{ rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com }', ["plan"]),
+    ('{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com }', ["plan"]),
+    ('{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:"" }', ["plan"]),
+    ('{rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com}', ["plan"]),
+    ('{rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:""}', ["plan"]),
+    ('{rfc822msgid:"" OR -rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
+    (
+        '{rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com OR '
+        "rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["plan", "lunch"],
+    ),
     ('-{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
     ('-{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:""}', ["lunch", "bare"]),
-    ('-{rfc822msgid:""}', ["plan", "lunch", "bare"]),
+    ('-{rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
     # an `rfc822msgid:` with an empty quoted value is refused with 400 on `messages.list` and
     # answered with 200 and no threads on `threads.list`, as `_gmail_msgid_empty` reads it
     ('rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
@@ -27207,16 +27218,50 @@ _GMAIL_RFC822MSGID_ROWS = [
         {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
     ),
     ('{rfc822msgid:""}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('{ rfc822msgid:"" }', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    (
+        '{rfc822msgid:"" subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{rfc822msgid:"" OR subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com OR '
+        "rfc822msgid:lunch-2026-02-02@acme.com}",
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{(rfc822msgid:"") rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com} '
+        "rfc822msgid:lunch-2026-02-02@acme.com}",
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    ('-{rfc822msgid:""}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('-{ rfc822msgid:"" }', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    (
+        '-{rfc822msgid:"" subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-{rfc822msgid:"" rfc822msgid:""}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
     # a lone quote is no refusal: 200 and no message on both listings
     ('rfc822msgid:"', []),
 ]
 
 
 def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
-    """The rules `_gmail_msgid_value`, `_gmail_brace_glued` and `_gmail_msgid_empty` record, on
-    both listings: the message whose `Message-ID` the value names, and with `-` or `NOT` in
-    front every other message; a `}` glued to a value ends the value, and an empty quoted value
-    is a 400 on `messages.list` and no thread on `threads.list`."""
+    """The rules `_gmail_msgid_value`, `_gmail_brace_glued`, `_gmail_msgid_empty` and
+    `_gmail_group_msgid_empty` record, on both listings: the message whose `Message-ID` the value
+    names, and with `-` or `NOT` in front every other message; a `}` glued to a value ends the
+    value, and an empty quoted value is a 400 on `messages.list` and no thread on `threads.list`
+    as `_gmail_msgid_empty` and `_gmail_group_msgid_empty` read it."""
     records = [
         {
             "source_type": "gmail",

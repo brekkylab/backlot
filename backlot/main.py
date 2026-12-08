@@ -2515,7 +2515,7 @@ async def put_a_request_id_on_github_answers(request: Request, call_next):
     It also puts an `x-github-media-type` on `/github` answers, except on the agents backend's
     answers and those whose request is marked ``request.state.github_no_media_type``. A 404 for
     a path :func:`_github_routes` does not name gets ``github.DEFAULT_MEDIA_TYPE``, independent
-    of `Accept`. The review of PR 1806 reports api.github.com measurements on 2026-12-08:
+    of `Accept`. Measurements reported for api.github.com on 2026-12-08:
     `/nosuchroute`, its nested spelling, a repository's `/nosuch` and its trailing slash kept
     `github.v3; format=json` across the Accept values sent, credentials and methods, including
     OPTIONS. A routed missing issue or repository followed `Accept`. Any other answer keeps

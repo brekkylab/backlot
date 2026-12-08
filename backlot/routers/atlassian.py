@@ -4666,7 +4666,16 @@ async def confluence_content_list(request: Request):
         raise errors_atlassian.custom_content_orderby()
     if orderby.partition(" ")[0] == "id":
         raise errors_atlassian.unknown_content_orderby_id()
-    if answer is None:
+    # Backlot holds current content only. Measured on Confluence Cloud on 2026-12-08: `status`
+    # of `current`, an empty one, `current,trashed` and `trashed,current` listed the pages, and
+    # `trashed`, `archived`, `draft`, `historical`, `bogus` and `CURRENT` none; beside a
+    # `spaceKey`, `trashed` was refused and the others listed none. A list without `current` that
+    # holds `trashed` was not sent beside a `spaceKey`; it is refused here as `trashed` is.
+    statuses = (_str_param(request, "status", "") or "").split(",")
+    current = statuses == [""] or "current" in statuses
+    if not current and space_key and "trashed" in statuses:
+        raise errors_atlassian.trashed_content_in_space()
+    if answer is None or not current:
         total, rows = 0, []
     else:
         subtype = content_type if _str_param(request, "type") else None
@@ -4691,7 +4700,7 @@ async def confluence_content_list(request: Request):
                 title=title,
                 subtype=subtype,
             )
-    if answer is not None and posting_day:
+    if answer is not None and current and posting_day:
         parts = posting_day.split("-")
         if len(parts) >= 3 and all(_parse_long(part) is not None for part in parts[:3]):
             wanted = tuple(_parse_long(part) for part in parts[:3])
@@ -4712,7 +4721,15 @@ async def confluence_content_list(request: Request):
             rows = matching[start : start + limit]
     results = [_confluence_page(conn, request, r, expand) for r in rows]
     links = _confluence_envelope(
-        request, "/rest/api/content", start=start, limit=limit, size=len(rows), total=total
+        request,
+        "/rest/api/content",
+        start=start,
+        limit=limit,
+        size=len(rows),
+        total=total,
+        link_head=("spaceKey",),
+        marked=("postingDay",),
+        trail_first=("orderby", "type"),
     )
     return {"results": results, "start": start, "limit": limit, "size": len(rows), "_links": links}
 
@@ -7868,9 +7885,11 @@ def _confluence_carried(
     first: tuple[str, ...] = ("expand",),
     own: tuple[str, ...] = (),
     head: tuple[str, ...] = (),
-) -> tuple[str, str, str]:
+    marked: tuple[str, ...] = (),
+    trail_first: tuple[str, ...] = (),
+) -> tuple[str, str, str, str]:
     """The request's other parameters, split into what leads everything else in a page link, what
-    leads `limit`/`start` and what trails `start`.
+    leads `limit`/`start`, what follows a link's marker and what trails `start`.
 
     Measured 2026-09-17 and 2026-09-22: `expand` leads `limit`/`start`, and on `prev` it leads the
     marker as well. Where a name real does not read lands is a Java map's iteration order rather
@@ -7884,6 +7903,15 @@ def _confluence_carried(
 
     ``own`` names what the route writes into its links itself, so it is not carried as well.
 
+    ``marked`` names what rides after a link's marker and the names in ``first``, ahead of
+    `limit`, on `next` and `prev` alike, and ``trail_first`` what leads the parameters after
+    `start`, in that order whichever order they were sent in. Both are `content`'s, measured on
+    2026-12-08: its `next` carried `spaceKey`, `next=true`, `expand`, `postingDay`, `limit`,
+    `start`, `orderby`, `type`, and its `prev` `spaceKey`, `expand`, `prev=true`, `postingDay`,
+    `limit`, `start`, `orderby`, `type`, with `orderby`, `type` and `spaceKey` sent in other
+    orders too. `status` and `title`, each sent without the other two, came after `start`; where
+    they land beside `orderby` and `type` was not measured, so they trail those two here.
+
     Each parameter is carried as the request spelt it, name and value, from the raw query string.
     Measured on `content` and `space` on 2026-10-15: a bare or escaped comma, a lower-case `%2c`,
     `+`, `%7E`, `~`, `;` and an escaped name (`%65xpand`) came back as sent, a name sent without
@@ -7892,15 +7920,25 @@ def _confluence_carried(
     `%65xpand` and `sp%61ceKey`, read as `expand` and `spaceKey`, land where other names do
     (measured 2026-10-16).
     """
-    front, lead, trail = [], [], []
+    front, lead, after_marker, trail = [], [], [], []
     for part in request.scope["query_string"].decode("latin-1").split("&"):
         name, _, value = part.partition("=")
         if not name or name in ("limit", "start", "next", "prev", *own):
             continue
-        (front if name in head else lead if name in first else trail).append(f"{name}={value}")
+        if name in head:
+            front.append(f"{name}={value}")
+        elif name in first:
+            lead.append(f"{name}={value}")
+        elif name in marked:
+            after_marker.append(f"{name}={value}")
+        else:
+            trail.append(f"{name}={value}")
+    order = {name: i for i, name in enumerate(trail_first)}
+    trail.sort(key=lambda part: order.get(part.partition("=")[0], len(order)))
     return (
         "&".join(front) + "&" if front else "",
         "&".join(lead) + "&" if lead else "",
+        "&".join(after_marker) + "&" if after_marker else "",
         "&".join(trail),
     )
 
@@ -7917,6 +7955,9 @@ def _confluence_envelope(
     sent_cursor: str | None = None,
     reached: int | None = None,
     head: tuple[str, ...] = (),
+    link_head: tuple[str, ...] = (),
+    marked: tuple[str, ...] = (),
+    trail_first: tuple[str, ...] = (),
 ) -> dict:
     """`_links` as every paged Confluence listing answers it: `base`, `context` and `self` on every
     page, plus `next`/`prev` from :func:`backlot.pagination.confluence_page_links`.
@@ -7934,10 +7975,11 @@ def _confluence_envelope(
     so `self` holds no cursor and `next` the new one alone, and `prev` is where it goes back out.
 
     ``head`` is passed to :func:`_confluence_carried`, which says where those parameters ride.
+    ``link_head``, ``marked`` and ``trail_first`` go to it for `next` and `prev` only: `content`
+    measured them on those links, and its `self` keeps the order it had.
     """
-    front, lead, trail = _confluence_carried(
-        request, own=() if sent_cursor is None else ("cursor",), head=head
-    )
+    own = () if sent_cursor is None else ("cursor",)
+    front, lead, _, trail = _confluence_carried(request, own=own, head=head)
     query = "&".join(p for p in (front.rstrip("&"), lead.rstrip("&"), trail) if p)
     links = {
         "base": f"{_site(request)}/wiki",
@@ -7945,9 +7987,23 @@ def _confluence_envelope(
         "self": f"{_site(request)}/wiki{route}" + (f"?{query}" if query else ""),
     }
     sent = quote(sent_cursor, safe="") if sent_cursor else None
+    front, lead, after_marker, trail = _confluence_carried(
+        request, own=own, head=head + link_head, marked=marked, trail_first=trail_first
+    )
     links.update(
         confluence_page_links(
-            route, start, limit, size, total, lead, trail, cursor, sent, reached, head=front
+            route,
+            start,
+            limit,
+            size,
+            total,
+            lead,
+            trail,
+            cursor,
+            sent,
+            reached,
+            head=front,
+            marked=after_marker,
         )
     )
     return links

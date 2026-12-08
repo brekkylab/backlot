@@ -4236,6 +4236,53 @@ def test_confluence_content_list_orders_by_orderby(client, admin_h):
     assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
 
 
+@pytest.mark.parametrize(
+    "status, in_space, answer",
+    [
+        ("current", False, "listed"),
+        ("", False, "listed"),
+        ("current,trashed", False, "listed"),
+        ("trashed,current", False, "listed"),
+        ("trashed", False, "none"),
+        ("archived", False, "none"),
+        ("draft", False, "none"),
+        ("historical", False, "none"),
+        ("bogus", False, "none"),
+        ("CURRENT", False, "none"),
+        ("current", True, "listed"),
+        ("archived", True, "none"),
+        ("draft", True, "none"),
+        ("historical", True, "none"),
+        ("bogus", True, "none"),
+        ("trashed", True, "refused"),
+    ],
+)
+def test_confluence_content_list_reads_status(client, admin_h, status, in_space, answer):
+    """`status` as Confluence Cloud answered it on 2026-12-08: `current`, an empty value and a
+    list holding `current` list the content, any other value none, and `trashed` beside a
+    `spaceKey` is a 403 (``backlot.routers.atlassian.confluence_content_list``)."""
+    api = "/atlassian/wiki/rest/api/content"
+    params = {"spaceKey": _SPACE_KEYS["po"]} if in_space else {}
+    every = client.get(api, headers=admin_h, params=params).json()["size"]
+    assert every > 0
+    r = client.get(api, headers=admin_h, params=params | {"status": status})
+    if answer == "refused":
+        assert r.status_code == 403
+        assert r.json() == {
+            "statusCode": 403,
+            "data": {"authorized": True, "valid": True, "errors": [], "successful": True},
+            "message": "com.atlassian.confluence.api.service.exceptions.api.PermissionException: "
+            "User not permitted to read trashed or deleted content.",
+        }
+        return
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["size"] == (every if answer == "listed" else 0)
+    assert len(body["results"]) == body["size"]
+    if answer == "none":
+        assert "next" not in body["_links"]
+
+
 def test_confluence_content_list_reverses_equal_titles_under_desc_and_pages_the_sorted_listing(
     tmp_path,
 ):
@@ -7977,6 +8024,32 @@ _CARRIED_ROWS = [
         "next",
         "/rest/api/content?next=true&limit=1&start=1&bogus=a=b",
         "/content?bogus=a=b",
+    ),
+    (
+        "/content?type=page&expand=history&spaceKey={po}&limit=0",
+        "next",
+        "/rest/api/content?spaceKey={po}&next=true&expand=history&limit=0&start=0&type=page",
+        "/content?expand=history&type=page&spaceKey={po}",
+    ),
+    (
+        "/content?orderby=title&postingDay=2026-01-01&type=page&expand=history&spaceKey={po}"
+        "&limit=1&start=1",
+        "prev",
+        "/rest/api/content?spaceKey={po}&expand=history&prev=true&postingDay=2026-01-01&limit=1"
+        "&start=0&orderby=title&type=page",
+        "/content?expand=history&orderby=title&postingDay=2026-01-01&type=page&spaceKey={po}",
+    ),
+    (
+        "/content?type=page&orderby=title&limit=0",
+        "next",
+        "/rest/api/content?next=true&limit=0&start=0&orderby=title&type=page",
+        "/content?type=page&orderby=title",
+    ),
+    (
+        "/content?status=current&limit=0",
+        "next",
+        "/rest/api/content?next=true&limit=0&start=0&status=current",
+        "/content?status=current",
     ),
 ]
 

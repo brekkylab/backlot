@@ -504,8 +504,9 @@ def _http_date(value: str) -> datetime | None:
     """A condition's date as real S3 read an `If-Modified-Since` and an `If-Unmodified-Since`
     (us-east-1, 2026-10-13), or ``None`` where it read none and left the condition out: as
     ``sigv2.parse_date`` reads a `Date`, except that the ISO 8601 basic form an `x-amz-date` takes
-    is no date here, and neither is a year past 9999, which a `Date` is a 500 for. S3 GetObject
-    reads trailing spaces on all three date conditions, but not tabs (2026-12-07)."""
+    is no date here, and neither is a year past 9999, which a `Date` is a 500 for. A date followed
+    by spaces is read as the date, and one followed by a tab is none, on `If-Modified-Since`,
+    `If-Unmodified-Since` and `If-Range`, GET and HEAD alike (us-east-1, 2026-12-08)."""
     if value[:1].isdigit():
         return None
     try:

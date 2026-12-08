@@ -4026,8 +4026,8 @@ async def confluence_space_get(key: str, request: Request):
     return _space(request, conn, container, _str_param(request, "expand", "") or "", listed=False)
 
 
-def _cql_context_binds(value: str) -> bool:
-    """Whether real reads ``value``, a `cqlcontext`, as a search context.
+def _cql_context(value: str) -> dict | None:
+    """The search context real reads from ``value``, or None when it refuses it.
 
     Measured on Confluence Cloud on 2026-12-07. Real reads the first JSON value and ignores what
     follows it, so `{"a":1} x` and `{"a":1}{"b":2}` are read. It refuses `NaN` and `Infinity`, a
@@ -4046,9 +4046,9 @@ def _cql_context_binds(value: str) -> bool:
             parse_float=_jira_json_number(float, oversized),
         ).raw_decode(value.lstrip(" \t\n\r"))
     except (ValueError, RecursionError):
-        return False
+        return None
     if oversized or not isinstance(context, dict):
-        return False
+        return None
     level, depth = [context], 0
     while level and depth <= 1000:
         depth += 1
@@ -4060,7 +4060,7 @@ def _cql_context_binds(value: str) -> bool:
         ]
     content_id = context.get("contentId")
     statuses = context.get("contentStatuses")
-    return (
+    valid = (
         depth <= 1000
         and not isinstance(context.get("spaceKey"), (list, dict))
         and (
@@ -4073,6 +4073,7 @@ def _cql_context_binds(value: str) -> bool:
             or (isinstance(statuses, list) and all(isinstance(each, str) for each in statuses))
         )
     )
+    return context if valid else None
 
 
 @router.get("/wiki/rest/api/search", response_model=ConfluenceResults, openapi_extra=_P_CQL)
@@ -4114,7 +4115,8 @@ async def confluence_cql_search(request: Request):
     cql = cqls[0]
     # the first value, before the negative check (Confluence Cloud, 2026-12-07)
     context = (request.query_params.getlist("cqlcontext") or [""])[0]
-    if context and not _cql_context_binds(context):
+    parsed_context = _cql_context(context) if context else {}
+    if parsed_context is None:
         raise errors_atlassian.cql_context_not_parsed(context)
     m = re.search(r'(?:text|title)\s*~\s*"?([^"~]+)"?', cql) or re.search(r'~\s*"?([^"~]+)"?', cql)
     term = m.group(1).strip() if m else ""
@@ -4422,6 +4424,14 @@ async def confluence_cql_search(request: Request):
         everything = _clause_rows()
         parents.update({str(r["id"]): r["parent_id"] for r in everything})
         matched = [r for r in everything if _match(r)]
+
+    # Confluence Cloud GET /wiki/rest/api/search, 2026-12-07: only draft/archived
+    # contentStatuses returned no results on a site with current pages; serving draft or archived
+    # content was not measured. Unknown statuses, even beside draft, kept current pages.
+    # The corpus holds only current content.
+    statuses = parsed_context.get("contentStatuses")
+    if statuses and all(status in ("draft", "archived") for status in statuses):
+        matched = []
 
     # An empty `cursor` is none, and of a repeated one the first is read, measured 2026-10-04.
     sent_cursor = (request.query_params.getlist("cursor") or [None])[0]
@@ -7774,7 +7784,7 @@ _NO_JSON = object()
 
 def _refuse_a_json_constant(name: str):
     """Refuses the three constants Python's JSON reads and real's does not
-    (:func:`_cql_search_after`, :func:`_cql_context_binds`)."""
+    (:func:`_cql_search_after`, :func:`_cql_context`)."""
     raise ValueError(name)
 
 

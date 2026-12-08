@@ -3648,7 +3648,7 @@ def test_confluence_cql_search_refuses_a_request_with_no_first_cql(client, admin
 
 def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
     """A row's `cqlcontext` is refused with :func:`backlot.errors.atlassian.cql_context_not_parsed`,
-    naming the first value sent, or served the results of the search without one; the last three
+    naming the first value sent, or served the matching results; the last three
     rows place the refusal among the route's other 400s."""
     url = "/atlassian/wiki/rest/api/search"
     page = [("cql", "type=page"), ("limit", "1")]
@@ -3706,10 +3706,23 @@ def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
         '{"contentId":-9223372036854775808}',
         '{"contentId":null}',
         '{"contentStatuses":["current"]}',
+        '{"contentStatuses":["Current"]}',
+        '{"contentStatuses":["CURRENT"]}',
+        '{"contentStatuses":["trashed"]}',
+        '{"contentStatuses":["nope"]}',
+        '{"contentStatuses":["current","draft"]}',
+        '{"contentStatuses":["nope","draft"]}',
         '{"contentStatuses":[]}',
         '{"contentStatuses":null}',
     )
+    # The status cases measured in confluence_cql_search, beside the parsing cases above.
+    empty = (
+        '{"contentStatuses":["draft"]}',
+        '{"contentStatuses":["archived"]}',
+        '{"contentStatuses":["draft","archived"]}',
+    )
     rows = [
+        *(([*page, ("cqlcontext", value)], 200, (0, [])) for value in empty),
         *(([*page, ("cqlcontext", value)], 400, refused + value) for value in invalid),
         *(([*page, ("cqlcontext", value)], 200, served) for value in valid),
         ([*page, ("cqlcontext", ""), ("cqlcontext", "nope")], 200, served),
@@ -3733,7 +3746,7 @@ def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
         )
         got.append((query, r.status_code, answer))
     assert got == rows
-    assert not routers_atlassian._cql_context_binds('{"a":' + "[" * 10**6 + "]" * 10**6 + "}")
+    assert not routers_atlassian._cql_context('{"a":' + "[" * 10**6 + "]" * 10**6 + "}")
 
 
 def test_confluence_cql_search_reads_its_content_type_as_jaxrs_does(client, admin_h):

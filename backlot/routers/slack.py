@@ -1057,12 +1057,13 @@ _ANSWERED_BY_ARGUMENTS = {
 #: each as a `GET` with no argument, to the user token of an app created on 2026-09-17 and, for
 #: `emoji.list`, `files.list`, `pins.list` and `team.info`, to its bot token too, and on
 #: 2026-10-20 for `emoji.list`, `files.list` and `admin.users.list`: each answered `200` with
-#: `missing_scope`, `needed` the scope below and `provided` the token's scopes as `auth.test`
-#: gives them. Each `needed` below is also the scope the method's own page on docs.slack.dev
-#: lists for a user token, read 2026-12-01. The four served methods the bot token was refused
-#: for (`conversations.list`, `conversations.info`, `users.list`, `users.info`) are not here: a
-#: token that resolves is served them here whatever scopes it holds. A method not in this table
-#: keeps the router's 404 for a token that resolves, until it is measured the same way.
+#: `missing_scope`, `needed` the scope below and `provided` the token's scopes as the
+#: `x-oauth-scopes` header of its `auth.test` answer gives them. Each `needed` below is also the
+#: scope the method's own page on docs.slack.dev lists for a user token, read 2026-12-01. The four
+#: served methods the bot token was refused for (`conversations.list`, `conversations.info`,
+#: `users.list`, `users.info`) are not here: a token that resolves is served them here whatever
+#: scopes it holds. A method not in this table keeps the router's 404 for a token that resolves,
+#: until it is measured the same way.
 _MISSING_SCOPE: dict[str, str] = {
     "admin.conversations.search": "admin.conversations:read",
     "admin.users.list": "admin.users:read",
@@ -1085,10 +1086,12 @@ _MISSING_SCOPE: dict[str, str] = {
 #: lists them for a user token, read 2026-12-01. The three search methods list `search:read` for
 #: a user token and none for a bot token; `api.test`, `auth.test` and `chat.getPermalink` list
 #: none for either. A Backlot token holds no scopes of its own, so what :func:`unserved_answer`
-#: reports as `provided` is the union of these, in sorted order: a token that can call every
-#: method Backlot serves holds every scope those methods accept.
+#: reports as `provided` is the union of these, in sorted order.
 _SERVED_SCOPES: dict[str, tuple[str, ...]] = {
+    "api.test": (),
+    "auth.test": (),
     "chat.delete": ("chat:write",),
+    "chat.getPermalink": (),
     "chat.postEphemeral": ("chat:write",),
     "chat.postMessage": ("chat:write",),
     "chat.update": ("chat:write",),

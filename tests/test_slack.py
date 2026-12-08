@@ -4345,6 +4345,10 @@ def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
         "admin.analytics.slackbot.skills",
         "admin.analytics.slackbot.tools",
     } <= set(published.missing_operations("slack"))
+    # `_PROVIDED` is the union over `slack._SERVED_SCOPES`, which names each method a route serves
+    assert {r.path.removeprefix("/slack/api/") for r in slack.router.routes} == set(
+        slack._SERVED_SCOPES
+    )
     for name in sorted(published.missing_operations("slack")):
         answers = _PUBLISHED_ANSWERS.get(
             name,

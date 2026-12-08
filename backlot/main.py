@@ -750,8 +750,14 @@ async def refuse_a_nul_in_a_name_a_github_route_reads(request: Request, call_nex
 async def refuse_an_s3_path_real_cannot_read(request: Request, call_next):
     """Answer an `/s3` path real cannot read as real does (``s3.path_refusal``), ahead of the route
     and the credential. Registered before ``answer_s3_with_request_ids``, which makes it the inner
-    of the two, so the refusal carries the request's ids."""
+    of the two, so the refusal carries the request's ids.
+
+    A path sent with raw bytes past 0x7F, which ``request_target._s3`` reads as `?`, keeps its
+    connection."""
     refusal = s3.path_refusal(request.method, request.scope["raw_path"])
+    sent = request.scope.get(request_target.SENT, b"")
+    if refusal is not None and not sent.partition(b"?")[0].isascii():
+        del refusal.headers["connection"]
     return refusal if refusal is not None else await call_next(request)
 
 

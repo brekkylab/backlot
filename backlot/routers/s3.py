@@ -725,7 +725,10 @@ def path_refusal(method: str, raw_path: bytes) -> Response | None:
     naming the bucket with its escapes decoded and a `+` as a space, where the bucket so decoded
     holds a character outside :data:`_BUCKET_CHARACTERS` or a nonempty name has fewer than 3 or
     more than 255 characters. A `HEAD` refused with either of the last two gets the status and no
-    body (:func:`_head`).
+    body (:func:`_head`). Each of these 400s closes the connection: measured on 2026-12-07 (UTC)
+    against `s3.us-east-1.amazonaws.com` with no credential, each of 49 such 400s carried
+    `Connection: close`, and none of 11 `NoSuchBucket` 404s did. A path sent with raw bytes past
+    0x7F is the exception (``backlot.main.refuse_an_s3_path_real_cannot_read``).
 
     Measured on 2026-11-28 (UTC) against `s3.us-east-1.amazonaws.com`, signed, with names of 1, 2,
     3, 63, 64, 255, 256 and 257 characters, and on 2026-12-07 with no credential, where the length
@@ -756,8 +759,9 @@ def path_refusal(method: str, raw_path: bytes) -> Response | None:
     # a target that starts with a `\` has no `/` ahead of its bucket, which is its first segment
     rooted = decoded.partition("/")[2] if decoded.startswith("/") else decoded
     bucket = rooted.partition("/")[0]
+    close = {"Connection": "close"}
     if bucket == "..":
-        return Response(status_code=400)
+        return Response(status_code=400, headers=close)
     if not utf8_escapes.decodes(path):
         refusal = _error(
             "InvalidURI",
@@ -772,7 +776,10 @@ def path_refusal(method: str, raw_path: bytes) -> Response | None:
             "The specified bucket is not valid.",
             f"<BucketName>{_xml_text(bucket)}</BucketName>",
         )
-    return _head(400) if method == "HEAD" else refusal
+    if method == "HEAD":
+        return _head(400, close)
+    refusal.headers.update(close)
+    return refusal
 
 
 def _no_such_key(key: str) -> Response:

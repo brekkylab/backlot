@@ -6558,6 +6558,20 @@ def test_github_media_type_header_names_the_representation_accept_selects(
         ("GET", f"/github/repos/{gh_org}/codebase{rest}", None, gh_admin_h, 200, default)
         for rest in ("", "/issues?per_page=1", "/tags?per_page=1", "/contents/README.md")
     ]
+    # The unmatched JSON 404s measured in `put_a_request_id_on_github_answers`
+    # (backlot.main). HEAD checks locally that suppressing the body preserves the header;
+    # the extra credential rows keep this independent of credential resolution.
+    unmatched = (
+        "/github/nosuchroute",
+        f"/github/repos/{gh_org}/codebase/nosuch",
+        f"/github/repos/{gh_org}/codebase/",
+    )
+    rows += [
+        (method, path, None, headers, 404, default)
+        for path in unmatched
+        for method in ("GET", "HEAD")
+        for headers in (gh_admin_h, {"Authorization": "Bearer nope"}, {})
+    ]
     rows += [
         (
             "GET",
@@ -6602,6 +6616,15 @@ def test_github_media_type_header_names_the_representation_accept_selects(
         # OPTIONS has no representation header, and real's 204 is not this server's 405
         ("OPTIONS", f"/github/repos/{gh_org}/codebase", None, gh_admin_h, 405, None),
         ("GET", "/health", None, {}, 200, None),
+        # Local namespace controls: a similar prefix and other sources are outside GitHub.
+        ("GET", "/githubish", None, {}, 404, None),
+        ("GET", "/githubish/path", None, {}, 404, None),
+        ("GET", "/githubish/nosuchroute", None, {}, 404, None),
+        ("GET", "/github", None, {}, 404, default),
+        ("GET", "/github/search/code/nosuch", None, {}, 404, default),
+        ("GET", "/github-other/nosuchroute", None, {}, 404, None),
+        ("GET", "/slack/api/nosuchroute", None, {}, 200, None),
+        ("GET", "/notion/nosuchroute", None, {}, 400, None),
     ]
     got, expected = {}, {}
     for i, (method, path, accept, headers, status, want) in enumerate(rows):
@@ -6611,6 +6634,15 @@ def test_github_media_type_header_names_the_representation_accept_selects(
         if accept is None:
             request.headers.pop("accept", None)
         response = c.send(request)
+        if path == "/github/rate_limit/x":
+            assert response.text == "404 Not Found"
+            assert response.headers["content-type"] == "text/plain; charset=utf-8"
+        if path in unmatched:
+            assert (
+                response.content == b""
+                if method == "HEAD"
+                else response.json()["message"] == "Not Found"
+            )
         got[i] = response.status_code, response.headers.get("x-github-media-type")
         expected[i] = status, want
     assert got == expected, (

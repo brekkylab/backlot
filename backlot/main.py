@@ -2512,9 +2512,11 @@ async def put_a_request_id_on_github_answers(request: Request, call_next):
     (:func:`answer_a_github_request_target_past_its_bound`) are outside it and carry none, as on
     real (api.github.com, 2026-10-23 and 2026-10-29).
 
-    It also puts ``github.media_type_header``'s `x-github-media-type` on an answer to a path real
-    routes (:func:`_github_routes`), except on the agents backend's answers. It puts none on an
-    answer whose request is marked ``request.state.github_no_media_type``.
+    It also puts ``github.media_type_header``'s `x-github-media-type` on `/github` answers,
+    except on the agents backend's answers and those whose request is marked
+    ``request.state.github_no_media_type``. The JSON 404 for `/nosuchroute`, a repository's
+    `/nosuch` and its trailing-slash spelling carried `github.v3; format=json` too, including
+    `/nosuchroute` with a bearer that did not resolve (api.github.com, 2026-12-07).
 
     Registered after the other `/github` middlewares but
     :func:`answer_a_github_request_target_past_its_bound`, so it wraps them and the refusals they
@@ -2526,7 +2528,7 @@ async def put_a_request_id_on_github_answers(request: Request, call_next):
     response = await call_next(request)
     response.headers.setdefault(github.REQUEST_ID_HEADER, rid)
     if (
-        _github_routes(request.scope)
+        (request.url.path == "/github" or request.url.path.startswith("/github/"))
         and not getattr(request.state, "github_no_media_type", False)
         and not github.answered_by_the_agents_backend(request)
     ):

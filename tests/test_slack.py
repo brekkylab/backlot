@@ -4399,6 +4399,9 @@ _MISSING_SCOPE = {
     "stars.list": "stars:read",
     "team.info": "team:read",
     "team.profile.get": "users.profile:read",
+    "todos.create": "todos:write",
+    "todos.list": "todos:read",
+    "todos.update": "todos:write",
     "usergroups.list": "usergroups:read",
     "usergroups.users.list": "usergroups:read",
     "users.profile.get": "users.profile:read",
@@ -4753,6 +4756,9 @@ def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
         "slackbot.skillSets.library.remove",
         "slackbot.skillSets.list",
         "slackbot.skillSets.update",
+        "todos.create",
+        "todos.list",
+        "todos.update",
     } <= set(published.missing_operations("slack"))
     # `_PROVIDED` is the union over `slack._SERVED_SCOPES`, which names each method a route serves
     assert {r.path.removeprefix("/slack/api/") for r in slack.router.routes} == set(

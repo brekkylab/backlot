@@ -3,7 +3,7 @@
   "endpoints": [
     "https://docs.slack.dev/reference/methods.md"
   ],
-  "measured": "2026-12-07",
+  "measured": "2026-12-08",
   "operations": [
     {
       "operation": "admin.analytics.getFile",
@@ -3611,6 +3611,30 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "todos.create",
+      "id": "todos.create",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-08 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `todos:write` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `todos.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `todos:write` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "todos.list",
+      "id": "todos.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-08 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `todos:read` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `todos.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `todos:read` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "todos.update",
+      "id": "todos.update",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-08 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `todos:write` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `todos.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `todos:write` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
     },
     {
       "operation": "tooling.tokens.rotate",

@@ -3102,23 +3102,25 @@ NOT_MODIFIED_DROPS = (b"content-type", b"content-length", b"link", b"x-github-me
 
 
 def accepts_gzip(request: Request) -> bool:
-    """Read coding tokens and weights per RFC 9110 sections 12.4.2 and 12.5.3.
-
-    Only explicit gzip and its wildcard fallback are considered; an explicit
-    zero weight excludes gzip even beside a wildcard. GitHub's measurement
-    covers `Accept-Encoding: gzip`, not its handling of every weight syntax.
+    """Whether real gzips a 200 for ``request``'s `Accept-Encoding`, which the first member whose
+    coding is `gzip`, in any case, decides: gzip with no parameter or with a `q` of 0.001 to 1 in
+    at most three decimals, and no gzip with a `q` of 0, a `q` it cannot read or any parameter but
+    `q`. Another coding is not read, `*` and `x-gzip` among them, and two `Accept-Encoding` lines
+    are read as one list in their order. Measured against api.github.com on 2026-12-09 (UTC) with
+    `GET` and a token that resolves, each spelling on its own cache-busted URL, on
+    `/repos/psf/requests` and, for `*`, on its issue and tag listings too.
     """
-    weights = {}
     for value in request.headers.getlist("accept-encoding"):
         for member in value.split(","):
-            match = re.fullmatch(
-                r"\s*([^;\s]+)\s*(?:;\s*q=(0(?:[.][0-9]{0,3})?|1(?:[.]0{0,3})?)\s*)?",
-                member,
-                re.IGNORECASE,
-            )
-            if match:
-                weights[match[1].lower()] = float(match[2] or "1")
-    return weights.get("gzip", weights.get("*", 0)) > 0
+            coding, _, parameters = member.partition(";")
+            if coding.strip(" \t").lower() == "gzip":
+                weight = re.fullmatch(
+                    r"[ \t]*(?:q=(0(?:[.][0-9]{0,3})?|1(?:[.]0{0,3})?)[ \t]*)?",
+                    parameters,
+                    re.IGNORECASE,
+                )
+                return weight is not None and float(weight[1] or "1") > 0
+    return False
 
 
 def validators(endpoint: Callable, path_params: dict, body: bytes) -> tuple[str, str | None] | None:

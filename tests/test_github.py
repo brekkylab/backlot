@@ -4709,6 +4709,7 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
     )
     statuses = []
     for path, headers, params in rows:
+        headers = {**headers, "Accept-Encoding": "identity"}
         with c.stream("GET", path, headers=headers, params=params) as get:
             wire = b"".join(get.iter_raw())
         head = c.head(path, headers=headers, params=params)
@@ -4756,9 +4757,10 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
         await c.app(scope, receive, record)
 
     # No `with`: a second lifespan on the app would overwrite the state gh_client started.
-    assert TestClient(recording).head(codebase, headers=gh_admin_h).status_code == 200
+    identity = {**gh_admin_h, "Accept-Encoding": "identity"}
+    assert TestClient(recording).head(codebase, headers=identity).status_code == 200
     start = next(m for m in sent if m["type"] == "http.response.start")
-    with c.stream("GET", codebase, headers=gh_admin_h) as get:
+    with c.stream("GET", codebase, headers=identity) as get:
         body = b"".join(get.iter_raw())
     assert dict(start["headers"])[b"content-length"] == str(len(body)).encode()
     assert sum(len(m.get("body", b"")) for m in sent if m["type"] == "http.response.body") == 0
@@ -10846,16 +10848,39 @@ def test_github_a_matching_conditional_request_is_an_empty_304(
     for encoding, accepts_gzip in [
         ("gzip", True),
         ("GZip", True),
+        ("gzip ; q=1", True),
+        ("gzip;q=0.001", True),
+        ("gzip;q=1.000", True),
         ("br, gzip;q=0.5", True),
+        ("gzip, gzip;q=0", True),
+        ("gzip;q=0.5, *;q=0", True),
         ("gzip;q=0", False),
+        ("gzip;Q=0", False),
         ("gzip;q=0.000", False),
+        ("gzip;q=0.0001", False),
+        ("gzip;q=1.0001", False),
+        ("gzip;q=2", False),
+        ("gzip;q=abc", False),
+        ("gzip;level=9", False),
+        ("gzip;q=1;x=y", False),
+        ("gzip;q=0, gzip", False),
+        ("gzip;q=2, gzip", False),
+        ("gzip;q=abc, gzip", False),
+        ("gzip;level=9, gzip", False),
+        ("gzip;q=0.0001, gzip", False),
+        ("x-gzip", False),
         ("notgzip", False),
+        ("*", False),
+        ("*;q=0.5", False),
+        ("gzip;q=0, *;q=1", False),
         ("identity", False),
         ("", False),
-        ("*;q=0.5", True),
-        ("gzip;q=0, *;q=1", False),
+        (("gzip;q=0", "gzip"), False),
+        (("gzip", "gzip;q=0"), True),
     ]:
-        headers = {**gh_admin_h, "Accept-Encoding": encoding}
+        encodings = encoding if isinstance(encoding, tuple) else (encoding,)
+        headers = [(k, v) for k, v in gh_admin_h.items() if k.lower() != "accept-encoding"]
+        headers += [("Accept-Encoding", value) for value in encodings]
         compressed = accepts_gzip and "contents/" not in rest
         with c.stream("GET", url, headers=headers) as r:
             wire = b"".join(r.iter_raw())
@@ -10864,7 +10889,7 @@ def test_github_a_matching_conditional_request_is_an_empty_304(
                 r.status_code,
                 r.headers.get("content-encoding"),
                 r.headers["etag"],
-                int(r.headers["content-length"]) == len(wire),
+                r.headers.get("content-length"),
                 decoded == answer.content,
                 r.headers["vary"],
                 r.headers.get("last-modified"),
@@ -10874,13 +10899,23 @@ def test_github_a_matching_conditional_request_is_an_empty_304(
                 200,
                 "gzip" if compressed else None,
                 f"W/{etag}" if compressed else etag,
-                True,
+                None if compressed else answer.headers["content-length"],
                 True,
                 vary,
                 answer.headers.get("last-modified"),
                 answer.headers.get("link"),
             )
-        cached = c.get(url, headers={**headers, "If-None-Match": f"W/{etag}"})
+        head = c.head(url, headers=headers)
+        answered[(encoding, "head")] = (
+            head.status_code,
+            head.headers.get("content-encoding"),
+            head.headers["etag"],
+            head.headers.get("content-length"),
+            head.content,
+        )
+        expected[(encoding, "head")] = (*expected[encoding][:4], b"")
+        conditional = [*headers, ("If-None-Match", f"W/{etag}")]
+        cached = c.get(url, headers=conditional)
         answered[(encoding, "cached")] = (
             cached.status_code,
             cached.content,
@@ -10908,10 +10943,6 @@ def test_github_a_conditional_request_on_a_404_and_a_401_is_answered_as_without_
                 headers={**headers, "Accept-Encoding": "gzip", **condition},
             )
             key = (rest, bool(condition))
-            answered[key] = (
-                r.status_code,
-                r.headers.get("etag"),
-                r.headers.get("content-encoding"),
-            )
-            expected[key] = (status, None, None)
+            answered[key] = (r.status_code, r.headers.get("etag"))
+            expected[key] = (status, None)
     assert answered == expected

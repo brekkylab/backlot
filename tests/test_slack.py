@@ -12,14 +12,13 @@ import re
 import time
 import urllib.parse
 import uuid
-from pathlib import Path
 
 import pytest
 import yaml
 from fastapi.responses import JSONResponse
 
 from backlot import published, store, synth
-from backlot.fidelity.baselines import Baseline
+from backlot.fidelity import Baseline, baseline_path
 from backlot.routers import slack
 from tests._helpers import (
     client_for,
@@ -4837,28 +4836,28 @@ def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
 #: token: "`missing_scope` naming `SCOPE` to a user token ..." and "`missing_scope` with
 #: `needed` `SCOPE` to a user token ...".
 _MISSING_SCOPE_NOTE = re.compile(
-    r"missing_scope`?\s+(?:naming\s+`(?P<naming>[a-z0-9_.:-]+)`"
-    r"|with\s+`needed`\s+`(?P<needed>[a-z0-9_.:-]+)`)"
+    r"`missing_scope` (?:naming|with `needed`) `(?P<scope>[a-z0-9_.:-]+)` to a user token"
 )
 
 
 def test_a_baseline_note_recording_missing_scope_is_in_the_missing_scope_table():
     """Every method whose baseline note records a `missing_scope` measured to a user token,
     naming the scope it needs, is in `slack._MISSING_SCOPE` with that scope, so a measured
-    refusal cannot sit in the baseline while the router still answers the method 404."""
-    baseline = Baseline.load(
-        Path(__file__).resolve().parents[1] / "backlot/fidelity/baseline/slack.json"
-    )
-    noted = {}
-    for finding in baseline.acknowledged.values():
-        if "user token" not in finding.note:
+    refusal cannot sit in the baseline while the router still answers the method 404. A note
+    that names `missing_scope` and a user token in a phrasing `_MISSING_SCOPE_NOTE` does not read
+    fails the test."""
+    noted, unread = {}, []
+    for finding in Baseline.load(baseline_path("slack")).acknowledged.values():
+        if "missing_scope" not in finding.note or "user token" not in finding.note:
             continue
         match = _MISSING_SCOPE_NOTE.search(finding.note)
         if match is None:
-            continue
-        noted[finding.path] = match.group("naming") or match.group("needed")
+            unread.append(finding.path)
+        else:
+            noted[finding.path] = match["scope"]
+    assert unread == []
     assert noted, "no baseline note records a user-token missing_scope"
-    assert {name: slack._MISSING_SCOPE[name] for name in noted} == noted
+    assert {name: slack._MISSING_SCOPE.get(name) for name in noted} == noted
 
 
 # --- writes -----------------------------------------------------------------------------------

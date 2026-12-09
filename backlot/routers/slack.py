@@ -1094,13 +1094,12 @@ _ANSWERED_BY_ARGUMENTS = {
 #: 2026-10-20 for `emoji.list`, `files.list` and `admin.users.list`: each answered `200` with
 #: `missing_scope`, `needed` the scope below and `provided` the token's scopes as the
 #: `x-oauth-scopes` header of its `auth.test` answer gives them. On 2026-12-08 the three `todos`
-#: methods answered that user token the same, each as a `GET` and as a `POST` with no argument.
-#: On 2026-12-08 the 26 `admin.*` and `slackbot.*` methods below answered that user token the
-#: same, each as a `GET` and as a form `POST` with no argument. Each `needed` below is also the
-#: scope the method's own page on docs.slack.dev lists for a user token, read 2026-12-01, and
-#: for the three `todos` methods read 2026-12-08, and for the 26 `admin.*` and `slackbot.*`
-#: methods read 2026-12-09. The four
-#: served methods the bot token was refused for (`conversations.list`, `conversations.info`,
+#: methods answered that user token the same, each as a `GET` and as a `POST` with no argument, and
+#: so did the `slackbot.*` methods below and the `admin.*` ones but `admin.conversations.search` and
+#: `admin.users.list`, each as a `GET` and as a form `POST` with no argument. Each `needed` below is
+#: also the scope the method's own page on docs.slack.dev lists for a user token, read 2026-12-09
+#: for those 26 methods, 2026-12-08 for the three `todos` methods and 2026-12-01 for the rest. The
+#: four served methods the bot token was refused for (`conversations.list`, `conversations.info`,
 #: `users.list`, `users.info`) are not here: a token that resolves is served them here whatever
 #: scopes it holds. A method not in this table keeps the router's 404 for a token that resolves,
 #: until it is measured the same way.

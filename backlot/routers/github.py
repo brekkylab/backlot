@@ -1575,6 +1575,7 @@ async def refuse_a_credential_on_a_github_route_spelt_in_another_case(
                 await refuse_an_unserved_operation(request)
             finally:
                 request.scope["path"] = path
+            request.state.github_agents_backend = True
             return PlainTextResponse("404 page not found\n", status_code=404)
         return None
     if not _served_without_a_credential_spelt_in_another_case(
@@ -1653,7 +1654,10 @@ def answered_by_the_agents_backend(request: Request) -> bool:
     :data:`_COPILOT_PLAN_REQUIRED` or the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND` or
     :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND`, which real sends as `application/json` with no
     charset, or the text `404 page not found`, which real sends with no `x-github-media-type`
-    (measured against api.github.com on 2026-12-08, issue #1810).
+    (measured against api.github.com with a token that resolves: on 2026-12-08, a `GET` of three
+    agent family paths no operation names and a `HEAD` of the first; on 2026-12-09, a `GET` of
+    `/AGENTS/automations`, `/agents/AUTOMATIONS` and `/agents/automations/1/TASKS` and a `HEAD` of
+    the first).
 
     The answer is marked where it is made because its path and status do not tell it from answers
     that carry the charset: real's spent-window 403 on `PATCH /agents/repos/1/1/automations/1`,

@@ -5611,12 +5611,21 @@ def _confluence_page(
         page["history"] = history
     if "version" in wanted:
         expandable.pop("version")
+        # Real's `version` also carries `contentTypeModified` (false), `friendlyWhen` (the date of
+        # `when` as `Mon DD, YYYY`), an `_expandable` naming `collaborators` and `content` and a
+        # `_links.self`, measured on Confluence Cloud on 2026-11-28 with `expand=version` on 9
+        # pages, each last edited at least two months before. `confRev`, `ncsStepVersion` and
+        # `ncsStepVersionSource` are not served.
         page["version"] = {
             "number": vnum,
             "when": synth.rfc3339_millis(updated),
+            "friendlyWhen": synth.utc_datetime(updated).strftime("%b %d, %Y"),
             "by": _conf_user(author, _site(request)),
             "minorEdit": bool(row["minor_edit"]),
             "message": row["version_message"] or "",
+            "contentTypeModified": False,
+            "_expandable": {"collaborators": "", "content": f"/rest/api/content/{cid}"},
+            "_links": {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/version/{vnum}"},
         }
     if "body" in wanted:
         expandable.pop("body")

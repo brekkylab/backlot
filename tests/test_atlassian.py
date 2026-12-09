@@ -6074,6 +6074,15 @@ def test_confluence_body_and_version(tmp_path):
     # version reflects the update + BYO message/minorEdit; history carries creation
     assert page["version"]["number"] == 2 and page["version"]["message"] == "edited"
     assert page["version"]["minorEdit"] is True
+    # and the four members real serves beside them
+    cid = page["id"]
+    assert page["version"]["friendlyWhen"] == "Feb 01, 2026"
+    assert page["version"]["contentTypeModified"] is False
+    assert page["version"]["_expandable"] == {
+        "collaborators": "",
+        "content": f"/rest/api/content/{cid}",
+    }
+    assert page["version"]["_links"]["self"].endswith(f"/wiki/rest/api/content/{cid}/version/2")
     assert page["history"]["createdDate"].startswith("2026-01-01")
     # labels reachable via expand=metadata.labels on the content object
     assert page["metadata"]["labels"]["results"][0]["name"] == "eng"

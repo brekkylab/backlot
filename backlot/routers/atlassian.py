@@ -5611,11 +5611,16 @@ def _confluence_page(
         page["history"] = history
     if "version" in wanted:
         expandable.pop("version")
-        # Real's `version` also carries `contentTypeModified` (false), `friendlyWhen` (the date of
-        # `when` as `Mon DD, YYYY`), an `_expandable` naming `collaborators` and `content` and a
-        # `_links.self`, measured on Confluence Cloud on 2026-11-28 with `expand=version` on 9
-        # pages, each last edited at least two months before. `confRev`, `ncsStepVersion` and
-        # `ncsStepVersionSource` are not served.
+        # Beside `number`, `when`, `by`, `minorEdit` and `message`, real's `version` carries
+        # `friendlyWhen`, the date of `when` as `Mon DD, YYYY`, `contentTypeModified` as `false`, an
+        # `_expandable` of `collaborators` as `""` and `content` as `/rest/api/content/{id}`, and a
+        # `_links.self` of `{site}/wiki/rest/api/content/{id}/version/{number}`. Measured on
+        # Confluence Cloud on the content read on 2026-10-31, 2026-11-28 and 2026-12-07, on a
+        # listing's rows on 2026-10-31, and on a search's rows (`expand=content.version`) on
+        # 2026-12-08, over 9 pages. Each page's `when` fell on 2026-09-03 or 2026-09-15 between
+        # 05:42 and 06:12 UTC, so the form `friendlyWhen` takes for a `when` closer to the reading
+        # than six weeks, and the timezone whose date it gives, were not settled. `confRev`,
+        # `ncsStepVersion` and `ncsStepVersionSource` are not served.
         page["version"] = {
             "number": vnum,
             "when": synth.rfc3339_millis(updated),

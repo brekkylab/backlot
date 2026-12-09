@@ -1399,14 +1399,19 @@ def _gmail_group_items(text: str) -> list:
             # Brackets glued to `rfc822msgid:` around one word are no group: they drop and what
             # they hold is the operator's value. Measured against gmail.googleapis.com on
             # 2026-12-02: `rfc822msgid:(A)` answered the message A names, as `rfc822msgid:A`
-            # does, on both listings.
+            # does, on both listings. An unclosed bracket drops the same way: measured on
+            # 2026-12-07, `rfc822msgid:(A` answered A's message on both listings, as
+            # `rfc822msgid:A` does. And `""` in the brackets is the empty value `rfc822msgid:""`
+            # names: measured on 2026-12-07, `rfc822msgid:("")` was refused with 400
+            # `FAILED_PRECONDITION` on `messages.list` and answered 200 with no thread on
+            # `threads.list`.
+            inner = pieces[i + 1 : j - 1 if depth == 0 else j]
             if (
-                depth == 0
-                and re.fullmatch(r"-*rfc822msgid:", run, re.IGNORECASE)
-                and _GMAIL_ADDRESS_WORD.search("".join(pieces[i + 1 : j - 1]))
-                and not any(p.isspace() or p in "()" for p in pieces[i + 1 : j - 1])
+                re.fullmatch(r"-*rfc822msgid:", run, re.IGNORECASE)
+                and (_GMAIL_ADDRESS_WORD.search("".join(inner)) or "".join(inner) == '""')
+                and not any(p.isspace() or p in "()" for p in inner)
             ):
-                run += "".join(pieces[i + 1 : j - 1])
+                run += "".join(inner)
                 i = j
                 continue
             negated = bool(run) and not run.strip("-")
@@ -1677,7 +1682,9 @@ def _gmail_brace_glued(q: str, start: int, end: int) -> bool:
     A's. `{rfc822msgid:A rfc822msgid:"B"}` answered no message and `{rfc822msgid:A rfc822msgid:(B)}`
     both, and with a space before the `}`, `{rfc822msgid:A rfc822msgid:"B" }` answered both and
     `{rfc822msgid:A -rfc822msgid:B }` every message but B's, and `-{rfc822msgid:"" rfc822msgid:A}`
-    every message but A's."""
+    every message but A's. A `}` with no `{` in front of it ends the value the same way, when the
+    value holds no quote: `rfc822msgid:B}` answered B's message on 2026-12-07, and a quoted value
+    with a `}` after it is unmeasured, so its `}` stays."""
     inner = q[start + 1 : end]
     if "OR" in _gmail_group_items(inner) or re.search(r'rfc822msgid:""', inner, re.I | re.A):
         return False
@@ -1698,8 +1705,9 @@ def _gmail_braces(q: str) -> tuple[str, list[str], list[str]]:
     `-(label:inbox {probe from:me})` what `-(label:inbox (probe OR from:me))` answers, so a `-(…)`
     keeps its braces for the search of its own that reads it (:func:`_gmail_flatten`). A `subject:`
     in front of a group, and quotes around one, are read before this
-    (:func:`_gmail_brace_leads`)."""
-    if "{" not in q:
+    (:func:`_gmail_brace_leads`). A `}` with no `{` open ends an `rfc822msgid:` value holding no
+    quote, as `_gmail_brace_glued` measures it."""
+    if "{" not in q and "}" not in q:
         return q, [], []
     chars, opened, i, n = list(q), [], 0, len(q)
     while i < n:
@@ -1713,6 +1721,10 @@ def _gmail_braces(q: str) -> tuple[str, list[str], list[str]]:
             chars[i] = " "
         elif q[i] == "}" and opened:
             opened.pop()
+        elif q[i] == "}" and not opened:
+            glued = _GMAIL_MSGID_BEFORE_BRACE.search(q, 0, i)
+            if glued is not None and '"' not in glued.group(0):
+                chars[i] = " "
         i += 1
     for k in opened:
         chars[k] = "("
@@ -2420,13 +2432,15 @@ def _gmail_msgid_value(value: str) -> str:
 
 
 def _gmail_msgid_empty(q: str) -> bool:
-    """Whether ``q`` holds `rfc822msgid:""` at its top level, outside any `{…}` group in it, with
-    or without a `-` or a `NOT` in front, which `messages.list` refuses and `threads.list`
-    answers with no thread. Measured against gmail.googleapis.com on 2026-12-07: of the 73
-    `messages.list` requests real refused for `""` in an `rfc822msgid:` value, 62 answered 400
-    `FAILED_PRECONDITION` and 11 500 `INTERNAL`, and `rfc822msgid:"`, a lone quote, answered 200
-    and no message on both listings."""
-    if re.search(r'rfc822msgid:""', q, re.I | re.A) is None:
+    """Whether ``q`` holds `rfc822msgid:""`, or the same empty value in brackets
+    (`rfc822msgid:("")`), at its top level, outside any `{…}` group in it, with or without a `-`
+    or a `NOT` in front, which `messages.list` refuses and `threads.list` answers with no thread.
+    Measured against gmail.googleapis.com on 2026-12-07: of the 73 `messages.list` requests real
+    refused for `""` in an `rfc822msgid:` value, 62 answered 400 `FAILED_PRECONDITION` and 11 500
+    `INTERNAL`, and `rfc822msgid:"`, a lone quote, answered 200 and no message on both listings;
+    `rfc822msgid:("")` answered 400 `FAILED_PRECONDITION` on `messages.list` and 200 with no
+    thread on `threads.list`, 4 times of 4."""
+    if re.search(r'rfc822msgid:\(?""\)?', q, re.I | re.A) is None:
         return False
     ops = _parse_gmail_q(q)[1]
     return "" in (ops.get("rfc822msgid", []) + ops.get("-rfc822msgid", []))

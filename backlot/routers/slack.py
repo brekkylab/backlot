@@ -1095,14 +1095,27 @@ _ANSWERED_BY_ARGUMENTS = {
 #: `missing_scope`, `needed` the scope below and `provided` the token's scopes as the
 #: `x-oauth-scopes` header of its `auth.test` answer gives them. On 2026-12-08 the three `todos`
 #: methods answered that user token the same, each as a `GET` and as a `POST` with no argument.
-#: Each `needed` below is also the scope the method's own page on docs.slack.dev lists for a user
-#: token, read 2026-12-01, and for the three `todos` methods read 2026-12-08. The four
+#: On 2026-12-08 the 26 `admin.*` and `slackbot.*` methods below answered that user token the
+#: same, each as a `GET` and as a form `POST` with no argument. Each `needed` below is also the
+#: scope the method's own page on docs.slack.dev lists for a user token, read 2026-12-01, and
+#: for the three `todos` methods read 2026-12-08, and for the 26 `admin.*` and `slackbot.*`
+#: methods read 2026-12-09. The four
 #: served methods the bot token was refused for (`conversations.list`, `conversations.info`,
 #: `users.list`, `users.info`) are not here: a token that resolves is served them here whatever
 #: scopes it holds. A method not in this table keeps the router's 404 for a token that resolves,
 #: until it is measured the same way.
 _MISSING_SCOPE: dict[str, str] = {
+    "admin.analytics.members.activity": "admin.analytics:read",
+    "admin.analytics.members.metadata": "admin.analytics:read",
+    "admin.conversations.kick": "admin.conversations:write",
     "admin.conversations.search": "admin.conversations:read",
+    "admin.slackbot.skills.list": "admin.skills:read",
+    "admin.slackbot.skills.publish": "admin.skills:write",
+    "admin.slackbot.skills.setAutoEnabled": "admin.skills:write",
+    "admin.slackbot.skills.unpublish": "admin.skills:write",
+    "admin.users.access.pause": "admin.users:write",
+    "admin.users.access.resume": "admin.users:write",
+    "admin.users.deactivate": "admin.users:write",
     "admin.users.list": "admin.users:read",
     "bookmarks.list": "bookmarks:read",
     "dnd.info": "dnd:read",
@@ -1112,6 +1125,22 @@ _MISSING_SCOPE: dict[str, str] = {
     "files.remote.list": "remote_files:read",
     "pins.list": "pins:read",
     "reminders.list": "reminders:read",
+    "slackbot.skillSets.create": "skills:write",
+    "slackbot.skillSets.delete": "skills:write",
+    "slackbot.skillSets.info": "skills:read",
+    "slackbot.skillSets.items.add": "skills:write",
+    "slackbot.skillSets.items.remove": "skills:write",
+    "slackbot.skillSets.library.add": "skills:write",
+    "slackbot.skillSets.library.remove": "skills:write",
+    "slackbot.skillSets.list": "skills:read",
+    "slackbot.skillSets.update": "skills:write",
+    "slackbot.skills.create": "skills:write",
+    "slackbot.skills.delete": "skills:write",
+    "slackbot.skills.info": "skills:read",
+    "slackbot.skills.library.add": "skills:write",
+    "slackbot.skills.library.remove": "skills:write",
+    "slackbot.skills.list": "skills:read",
+    "slackbot.skills.update": "skills:write",
     "stars.list": "stars:read",
     "team.info": "team:read",
     "team.profile.get": "users.profile:read",

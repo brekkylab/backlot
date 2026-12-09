@@ -12,12 +12,14 @@ import re
 import time
 import urllib.parse
 import uuid
+from pathlib import Path
 
 import pytest
 import yaml
 from fastapi.responses import JSONResponse
 
 from backlot import published, store, synth
+from backlot.fidelity.baselines import Baseline
 from backlot.routers import slack
 from tests._helpers import (
     client_for,
@@ -4386,7 +4388,17 @@ _PROVIDED = (
 #: The methods measured as real refusing for scope to a token that resolves, with the scope
 #: each needs, as `slack._MISSING_SCOPE` holds them.
 _MISSING_SCOPE = {
+    "admin.analytics.members.activity": "admin.analytics:read",
+    "admin.analytics.members.metadata": "admin.analytics:read",
+    "admin.conversations.kick": "admin.conversations:write",
     "admin.conversations.search": "admin.conversations:read",
+    "admin.slackbot.skills.list": "admin.skills:read",
+    "admin.slackbot.skills.publish": "admin.skills:write",
+    "admin.slackbot.skills.setAutoEnabled": "admin.skills:write",
+    "admin.slackbot.skills.unpublish": "admin.skills:write",
+    "admin.users.access.pause": "admin.users:write",
+    "admin.users.access.resume": "admin.users:write",
+    "admin.users.deactivate": "admin.users:write",
     "admin.users.list": "admin.users:read",
     "bookmarks.list": "bookmarks:read",
     "dnd.info": "dnd:read",
@@ -4396,6 +4408,22 @@ _MISSING_SCOPE = {
     "files.remote.list": "remote_files:read",
     "pins.list": "pins:read",
     "reminders.list": "reminders:read",
+    "slackbot.skillSets.create": "skills:write",
+    "slackbot.skillSets.delete": "skills:write",
+    "slackbot.skillSets.info": "skills:read",
+    "slackbot.skillSets.items.add": "skills:write",
+    "slackbot.skillSets.items.remove": "skills:write",
+    "slackbot.skillSets.library.add": "skills:write",
+    "slackbot.skillSets.library.remove": "skills:write",
+    "slackbot.skillSets.list": "skills:read",
+    "slackbot.skillSets.update": "skills:write",
+    "slackbot.skills.create": "skills:write",
+    "slackbot.skills.delete": "skills:write",
+    "slackbot.skills.info": "skills:read",
+    "slackbot.skills.library.add": "skills:write",
+    "slackbot.skills.library.remove": "skills:write",
+    "slackbot.skills.list": "skills:read",
+    "slackbot.skills.update": "skills:write",
     "stars.list": "stars:read",
     "team.info": "team:read",
     "team.profile.get": "users.profile:read",
@@ -4745,6 +4773,14 @@ def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
         "admin.analytics.members.metadata",
         "admin.analytics.slackbot.skills",
         "admin.analytics.slackbot.tools",
+        "admin.conversations.kick",
+        "admin.slackbot.skills.list",
+        "admin.slackbot.skills.publish",
+        "admin.slackbot.skills.setAutoEnabled",
+        "admin.slackbot.skills.unpublish",
+        "admin.users.access.pause",
+        "admin.users.access.resume",
+        "admin.users.deactivate",
         "apps.user.connection.bulkUpdate",
         "apps.user.connection.requestAuth",
         "slackbot.skillSets.create",
@@ -4756,6 +4792,13 @@ def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
         "slackbot.skillSets.library.remove",
         "slackbot.skillSets.list",
         "slackbot.skillSets.update",
+        "slackbot.skills.create",
+        "slackbot.skills.delete",
+        "slackbot.skills.info",
+        "slackbot.skills.library.add",
+        "slackbot.skills.library.remove",
+        "slackbot.skills.list",
+        "slackbot.skills.update",
         "todos.create",
         "todos.list",
         "todos.update",
@@ -4788,6 +4831,34 @@ def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
                 else:
                     expected[key] = (200, JSONResponse({"ok": False, "error": error}).body)
     assert got == expected
+
+
+#: The two phrasings a baseline note uses when it records a `missing_scope` measured to a user
+#: token: "`missing_scope` naming `SCOPE` to a user token ..." and "`missing_scope` with
+#: `needed` `SCOPE` to a user token ...".
+_MISSING_SCOPE_NOTE = re.compile(
+    r"missing_scope`?\s+(?:naming\s+`(?P<naming>[a-z0-9_.:-]+)`"
+    r"|with\s+`needed`\s+`(?P<needed>[a-z0-9_.:-]+)`)"
+)
+
+
+def test_a_baseline_note_recording_missing_scope_is_in_the_missing_scope_table():
+    """Every method whose baseline note records a `missing_scope` measured to a user token,
+    naming the scope it needs, is in `slack._MISSING_SCOPE` with that scope, so a measured
+    refusal cannot sit in the baseline while the router still answers the method 404."""
+    baseline = Baseline.load(
+        Path(__file__).resolve().parents[1] / "backlot/fidelity/baseline/slack.json"
+    )
+    noted = {}
+    for finding in baseline.acknowledged.values():
+        if "user token" not in finding.note:
+            continue
+        match = _MISSING_SCOPE_NOTE.search(finding.note)
+        if match is None:
+            continue
+        noted[finding.path] = match.group("naming") or match.group("needed")
+    assert noted, "no baseline note records a user-token missing_scope"
+    assert {name: slack._MISSING_SCOPE[name] for name in noted} == noted
 
 
 # --- writes -----------------------------------------------------------------------------------

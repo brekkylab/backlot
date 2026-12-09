@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import email.utils
+import gzip
 import json
 import logging
 import re
@@ -641,7 +642,17 @@ async def report_github_validators(request: Request, call_next):
             if name not in github.NOT_MODIFIED_DROPS
         ]
     else:
-        tagged = _rebuilt(response, body)
+        # Real gzips the 200 of the repository and its issue and tag listings under an
+        # `Accept-Encoding` that takes gzip (`github.accepts_gzip`), sends it with no
+        # `content-length` and puts its `etag` behind `W/`, where the 304 above keeps it strong;
+        # a contents file it does not gzip (api.github.com, 2026-12-07 and 2026-12-09).
+        compressed = endpoint is not github.get_contents and github.accepts_gzip(request)
+        tagged = _rebuilt(response, gzip.compress(body, mtime=0) if compressed else body)
+        if compressed:
+            tagged.headers["content-encoding"] = "gzip"
+            del tagged.headers["content-length"]
+            request.state.github_gzipped = True
+            etag = f"W/{etag}"
     tagged.headers["etag"] = etag
     tagged.headers["vary"] = (
         github.CONTENTS_VARY if endpoint is github.get_contents else github.VALIDATED_VARY
@@ -1877,10 +1888,10 @@ async def answer_head_as_the_get_without_its_body(request: Request, call_next):
     `content-length` a client reads a `HEAD` for is the GET body's length and computing the body is
     the only way to have that number; a `HEAD` costs what its GET costs, here as on real.
 
-    What the vendors do NOT share is the `content-length`: GitHub and HubSpot declare the length
-    of the body the `GET` would have carried (HubSpot's `HEAD` on `search` declared the 229 of its
-    `GET`'s 405 page, measured 2026-10-19), and Atlassian's, Google's and Notion's answers split,
-    so that header is asked for rather than assumed, through ``errors.head_content_length``. The
+    What the vendors do NOT share is the `content-length`: HubSpot declares the length of the
+    body the `GET` would have carried (its `HEAD` on `search` declared the 229 of its `GET`'s 405
+    page, measured 2026-10-19), and Atlassian's, GitHub's, Google's and Notion's answers split, so
+    that header is asked for rather than assumed, through ``errors.head_content_length``. The
     request is marked ``answering_head`` on its state for ``errors.google.jsonp_callback`` and
     ``routers.github._validate_api_version``, which read it.
 

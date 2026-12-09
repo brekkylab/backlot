@@ -1071,6 +1071,7 @@ _EMPTY_FRAMING = (None, None, "0")
 # buckets it reads on to their 404: code, message and the members between the message and
 # `<RequestId>`. A row with no code is the status with no body, and has its framing in place of
 # the members. A row that ends in `True` is signed, and the others are sent with no credential.
+# A 400 closes the connection and a 404 sends no `Connection` header.
 # fmt: off
 _PATH_REFUSAL_ROWS = [
     *[
@@ -1196,17 +1197,23 @@ def test_s3_a_path_real_cannot_read_is_refused_before_its_bucket(live_server):
         else:
             r = httpx.request(method, f"{base_url}/s3{path}")
         key = (method, path, signed)
+        connection = (r.headers.get("connection"), "close" if status == 400 else None)
         if error is None:
             framing = tuple(
                 r.headers.get(name)
                 for name in ("content-type", "transfer-encoding", "content-length")
             )
-            got[key] = (r.status_code, r.content, framing)
-            expected[key] = (status, b"", members)
+            got[key] = (r.status_code, r.content, framing, connection[0])
+            expected[key] = (status, b"", members, connection[1])
             continue
         named = re.search(r"<Code>([^<]+)</Code><Message>([^<]*)</Message>(.*)<RequestId>", r.text)
-        got[key] = (r.status_code, named and (named[1], named[2]), named and named[3])
-        expected[key] = (status, error, members)
+        got[key] = (
+            r.status_code,
+            named and (named[1], named[2]),
+            named and named[3],
+            connection[0],
+        )
+        expected[key] = (status, error, members, connection[1])
     assert len(got) == len(_PATH_REFUSAL_ROWS)
     assert got == expected
 

@@ -4425,12 +4425,13 @@ async def confluence_cql_search(request: Request):
         parents.update({str(r["id"]): r["parent_id"] for r in everything})
         matched = [r for r in everything if _match(r)]
 
-    # Confluence Cloud GET /wiki/rest/api/search, 2026-12-07: only draft/archived
-    # contentStatuses returned no results on a site with current pages; serving draft or archived
-    # content was not measured. Unknown statuses, even beside draft, kept current pages.
-    # The corpus holds only current content.
+    # The corpus holds current content only, so a nonempty contentStatuses containing only
+    # draft/archived, in any case, lists nothing. Confluence Cloud GET /wiki/rest/api/search
+    # listed 9 pages without a context, and none for draft, archived or both (2026-12-07), or for
+    # ["DRAFT"], ["Draft"], ["ARCHIVED"], ["draft","draft"] or ["archived","draft"] (2026-12-09).
+    # Current/unknown statuses beside draft, an empty list and null kept current pages.
     statuses = parsed_context.get("contentStatuses")
-    if statuses and all(status in ("draft", "archived") for status in statuses):
+    if statuses and all(status.lower() in ("draft", "archived") for status in statuses):
         matched = []
 
     # An empty `cursor` is none, and of a repeated one the first is read, measured 2026-10-04.

@@ -3720,6 +3720,11 @@ def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
         '{"contentStatuses":["draft"]}',
         '{"contentStatuses":["archived"]}',
         '{"contentStatuses":["draft","archived"]}',
+        '{"contentStatuses":["DRAFT"]}',
+        '{"contentStatuses":["Draft"]}',
+        '{"contentStatuses":["ARCHIVED"]}',
+        '{"contentStatuses":["draft","draft"]}',
+        '{"contentStatuses":["archived","draft"]}',
     )
     rows = [
         *(([*page, ("cqlcontext", value)], 200, (0, [])) for value in empty),
@@ -3746,7 +3751,7 @@ def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
         )
         got.append((query, r.status_code, answer))
     assert got == rows
-    assert not routers_atlassian._cql_context('{"a":' + "[" * 10**6 + "]" * 10**6 + "}")
+    assert routers_atlassian._cql_context('{"a":' + "[" * 10**6 + "]" * 10**6 + "}") is None
 
 
 def test_confluence_cql_search_reads_its_content_type_as_jaxrs_does(client, admin_h):

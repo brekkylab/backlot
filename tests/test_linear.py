@@ -5923,6 +5923,91 @@ def test_an_issue_id_of_neither_shape_is_an_argument_validation_error(fclient):
     assert (
         r.json()["errors"][0]["message"] == "Argument Validation Error"
     )  # one bad value fails the list
+    # A null list operand is a condition every row passes (`linear_resolvers._resolve_issue_ids`
+    # records the measurements).
+    assert ids(fclient, "{id: {in: null}}") == ALL
+    assert ids(fclient, "{id: {nin: null}}") == ALL
+
+
+def test_a_team_id_that_is_not_a_uuid_is_refused_before_the_lookup(fclient):
+    """`TeamFilter.id` refuses an operand `TEAM_UUID` does not take before the lookup, with the
+    refusal `_team_id_validation_error` records, and a null `in` or `nin` with Linear's
+    `Internal server error`, where an id no team has is an empty page and `eq: null` and
+    `neq: null` stay conditions (`_Comparator.render`)."""
+    nil = "00000000-0000-0000-0000-000000000000"  # the validator takes it
+    unknown = "AAAABBBB-CCCC-4DDD-8EEE-FFFF00001111"  # well-shaped; no team has it
+    got, expected = {}, {}
+    for op, raw, message in (
+        ("eq", "not-a-uuid", "eq must be a UUID"),
+        ("eq", "", "eq must be a UUID"),
+        ("neq", "", "neq must be a UUID"),
+        ("in", [""], "each value in in must be a UUID"),
+        ("eq", "aaaabbbb-cccc-0ddd-8eee-ffff00001111", "eq must be a UUID"),  # version 0
+        ("eq", "aaaabbbb-cccc-4ddd-ceee-ffff00001111", "eq must be a UUID"),  # variant c
+    ):
+        literal = f"{{team: {{id: {{{op}: {json.dumps(raw)}}}}}}}"
+        comparator = {op: raw}
+        err = post(
+            fclient, "{ issues(first: 50, filter: %s) { nodes { identifier } } }" % literal
+        ).json()["errors"][0]
+        got[literal] = {"message": err["message"], "extensions": err["extensions"]}
+        expected[literal] = {
+            "message": "Argument Validation Error",
+            "extensions": {
+                "code": "INVALID_INPUT",
+                "validationErrors": [
+                    {
+                        "target": {"team": {"id": comparator}},
+                        "value": {"id": comparator},
+                        "property": "team",
+                        "children": [
+                            {
+                                "target": {"id": comparator},
+                                "value": comparator,
+                                "property": "id",
+                                "children": [
+                                    {
+                                        "target": comparator,
+                                        "value": raw,
+                                        "property": op,
+                                        "children": [],
+                                        "constraints": {"isUuid": message},
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+                "type": "invalid input",
+                "userError": True,
+            },
+        }
+    # The same gate under `and` / `or`.
+    for literal in (
+        '{team: {and: [{id: {eq: "not-a-uuid"}}]}}',
+        '{team: {or: [{name: {eq: "design"}}, {id: {in: ["not-a-uuid"]}}]}}',
+    ):
+        r = post(fclient, "{ issues(first: 50, filter: %s) { nodes { identifier } } }" % literal)
+        got[literal] = r.json()["errors"][0]["message"]
+        expected[literal] = "Argument Validation Error"
+    # A null list answers Linear's own internal error; the scalar nulls stay conditions.
+    for literal in ("{team: {id: {in: null}}}", "{team: {id: {nin: null}}}"):
+        err = post(
+            fclient, "{ issues(first: 50, filter: %s) { nodes { identifier } } }" % literal
+        ).json()["errors"][0]
+        got[literal] = (err["message"], err["extensions"])
+        expected[literal] = (
+            "Internal server error",
+            {"code": "INTERNAL_SERVER_ERROR", "type": "internal error", "userError": False},
+        )
+    assert got == expected
+    assert ids(fclient, "{team: {id: {eq: null}}}") == []  # a null comparison matches nothing
+    assert ids(fclient, "{team: {id: {neq: null}}}") == ALL  # a negative with null
+    assert ids(fclient, '{team: {id: {eq: "%s"}}}' % unknown) == []  # a well-shaped miss: a page
+    assert (
+        ids(fclient, '{team: {id: {eq: "%s"}}}' % unknown.lower()) == []
+    )  # an id in either case names no team either
+    assert ids(fclient, '{team: {id: {eq: "%s"}}}' % nil) == []  # the nil UUID: a page
 
 
 def test_source_type_comparator_evaluates_every_operator(fclient):

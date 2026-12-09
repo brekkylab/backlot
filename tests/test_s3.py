@@ -100,6 +100,28 @@ def _signed(base_url, path, token, method="GET", extra_headers=None, body=None):
     return httpx.request(method, url, headers=headers, content=body)
 
 
+def _raw_response(method, url, headers):
+    """Send header values as written, including whitespace HTTPX refuses to send."""
+    from http.client import HTTPConnection
+    from urllib.parse import urlsplit
+
+    import httpx
+
+    parts = urlsplit(url)
+    connection = HTTPConnection(parts.hostname, parts.port, timeout=10)
+    try:
+        connection.putrequest(method, parts.path + (f"?{parts.query}" if parts.query else ""))
+        for name, value in headers:
+            connection.putheader(name, value)
+        connection.endheaders()
+        response = connection.getresponse()
+        return httpx.Response(
+            response.status, headers=response.getheaders(), content=response.read()
+        )
+    finally:
+        connection.close()
+
+
 # A payload hash naming a trailing checksum (``backlot.routers.s3._TRAILERS``).
 _TRAILER = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
 _TRAILER_SENT = {"x-amz-content-sha256": _TRAILER}
@@ -3392,6 +3414,9 @@ def test_a_range_beside_an_if_range_that_does_not_hold_is_the_whole_object(live_
         etag + "x": 206,
         '"*"': 206,
         own["last-modified"]: 206,
+        # The date whitespace `backlot.routers.s3._http_date` reads on GET and HEAD.
+        own["last-modified"] + "  ": 206,
+        own["last-modified"] + "\t": 200,
         format_datetime(modified + timedelta(days=1), usegmt=True): 206,
         etag.strip('"'): 200,
         "w/" + etag: 200,
@@ -3404,13 +3429,14 @@ def test_a_range_beside_an_if_range_that_does_not_hold_is_the_whole_object(live_
     answers, expected = {}, {}
     for value, status in rows.items():
         for method in ("GET", "HEAD"):
-            r = _signed(
+            url, signed = _sign_get(
                 base_url,
                 OBJECT_PATH,
                 settings.admin_token,
                 method=method,
                 extra_headers={"Range": "bytes=0-3", "If-Range": value},
             )
+            r = _raw_response(method, url, signed.items())
             whole = status == 200
             answers[method, value] = (
                 r.status_code,
@@ -8065,6 +8091,9 @@ _CONDITION_ROWS = [
     ([(_IM, "")], "", 412, _IM),
     # A date (`backlot.routers.s3._http_date`), and an `If-Modified-Since` only up to now.
     ([(_IMS, "{lm:%a, %d %b %Y %H:%M:%S GMT}")], "", 304, None),
+    # The trailing spaces and tab `backlot.routers.s3._http_date` distinguishes.
+    ([(_IMS, "{lm:%a, %d %b %Y %H:%M:%S GMT}  ")], "", 304, None),
+    ([(_IMS, "{lm:%a, %d %b %Y %H:%M:%S GMT}\t")], "", 200, None),
     ([(_IMS, "{lm:%A, %d-%b-%y %H:%M:%S GMT}")], "", 304, None),
     ([(_IMS, "{lm:%a %b} {lm.day:2} {lm:%H:%M:%S %Y}")], "", 304, None),
     ([(_IMS, "{lm:%a, %d %b %Y %H:%M:%S} GMT+00:00")], "", 304, None),
@@ -8083,6 +8112,8 @@ _CONDITION_ROWS = [
     ([(_IMS, "garbage"), (_IMS, "{lm:%a, %d %b %Y %H:%M:%S GMT}")], "", 200, None),
     ([(_IMS, "")], "", 200, None),
     ([(_IUS, "{before:%a, %d %b %Y %H:%M:%S GMT}")], "", 412, _IUS),
+    ([(_IUS, "{before:%a, %d %b %Y %H:%M:%S GMT}  ")], "", 412, _IUS),
+    ([(_IUS, "{before:%a, %d %b %Y %H:%M:%S GMT}\t")], "", 200, None),
     ([(_IUS, "Thu, 32 {prev:%b %Y} 00:00:00 GMT")], "", 412, _IUS),
     ([(_IUS, "Thu, 01 Jan 1970 00:00:00 GMT")], "", 412, _IUS),
     ([(_IUS, "{lm:%a, %d %b %Y %H:%M:%S GMT}")], "", 200, None),
@@ -8133,8 +8164,6 @@ _CONDITION_ROWS = [
 
 def _answers_its_conditions(base_url, token, values, sent, query, status, condition):
     """One row of ``_CONDITION_ROWS`` on a GET and a HEAD, ``values`` filling in its placeholders."""
-    import httpx
-
     etag, lm = values["etag"], values["last_modified"]
     sent = [(name, value.format(**values)) for name, value in sent]
     names = [name for name, _ in sent]
@@ -8149,7 +8178,7 @@ def _answers_its_conditions(base_url, token, values, sent, query, status, condit
     }
     for method in ("GET", "HEAD"):
         url, signed = _sign_get(base_url, path, token, method=method, extra_headers=signed_headers)
-        r = httpx.request(method, url, headers=[*signed.items(), *repeated])
+        r = _raw_response(method, url, [*signed.items(), *repeated])
         assert r.status_code == status, (method, r.text)
         if status == 304:
             assert r.content == b"", method

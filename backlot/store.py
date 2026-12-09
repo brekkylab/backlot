@@ -3847,6 +3847,66 @@ def _without(row: sqlite3.Row, *drop: str) -> sqlite3.Row:
     return {k: row[k] for k in row.keys() if k not in drop}
 
 
+def _title_word_prefix_tokens(query: str) -> list[str]:
+    """The query's words, lowercased. Empty when it holds no word characters."""
+    return re.findall(r"\w+", (query or "").lower())
+
+
+def _title_has_word_prefixes(title: str, tokens: list[str]) -> bool:
+    """Whether every token is a prefix of some word of ``title``.
+
+    Measured against api.notion.com ``POST /v1/search`` on 2026-11-28: body-only words returned no
+    results; capitalised Latin title-word prefixes, a two-letter Korean title-word prefix, and
+    whole Latin words in lower and upper case matched the title; tested non-prefix fragments did
+    not match. Matching every ``\\w+`` token as a case-insensitive prefix of some title word is
+    backlot's rule covering those measured cases.
+
+    The comparison is on the title text. The porter index stems that text (``Running`` is stored
+    as ``run``), so a prefix query there is a different match, and this one is the same whether
+    the index was built. An overlay row is read through :func:`merged_source`, which carries the
+    title a write left.
+    """
+    if not tokens:
+        return False
+    words = re.findall(r"\w+", (title or "").lower())
+    return all(any(word.startswith(token) for word in words) for token in tokens)
+
+
+def _search_by_title_prefix(
+    conn, query, source_type, visible_ids, *, limit, offset, container
+) -> list:
+    """Documents whose title :func:`_title_has_word_prefixes` accepts, in the source's own order.
+
+    ``limit < 0`` is SQLite's unlimited ``LIMIT``, which a cursor asks for when it reads the whole
+    result. Rows stay shaped like the document table: :func:`merged_source` adds ``_written`` once
+    an overlay holds a row, and that column is not part of the table.
+    """
+    if source_type in TITLELESS:
+        return []
+    tokens = _title_word_prefix_tokens(query)
+    if not tokens:
+        return []
+    src = merged_source(conn, source_type)
+    tbl = table(source_type)
+    params: list = []
+    cont = ""
+    if container is not None:
+        cont = f" AND {tbl}.{grouping_col(source_type)} = ?"
+        params.append(container)
+    clause, cparams = _acl_clause(source_type, visible_ids=visible_ids)
+    rows = conn.execute(
+        f"SELECT * FROM {src} WHERE 1=1{cont}{clause} ORDER BY {_order_by(source_type)}",
+        [*params, *cparams],
+    ).fetchall()
+    matched = [r for r in rows if _title_has_word_prefixes(r["title"], tokens)]
+    # A negative offset is 0, matching SQLite's OFFSET.
+    offset = max(0, offset)
+    page = matched[offset:] if limit < 0 else matched[offset : offset + limit]
+    if page and "_written" in page[0].keys():
+        return [_without(r, "_written") for r in page]
+    return page
+
+
 def search_documents(
     conn,
     query,
@@ -3858,16 +3918,29 @@ def search_documents(
     phrase=False,
     order_by=None,
     jira_order=None,
+    title_prefix=False,
 ) -> list:
     """Keyword search over title + content within one source (FTS5-ranked; LIKE fallback), optionally
     scoped to one grouping unit. ``phrase=True`` matches the tokens adjacently and ranks a literal
-    substring hit above a coincidental one. ``order_by``: ``None`` = relevance (bm25, Slack's
+    substring hit above a coincidental one. ``title_prefix=True`` matches each query word as a
+    prefix of a title word and ignores the body (Notion's ``POST /v1/search``; see
+    :func:`_search_by_title_prefix`). ``order_by``: ``None`` = relevance (bm25, Slack's
     ``sort=score``), ``"recency"``/``"recency_asc"`` = the doc's own timestamp
     (``sort=timestamp``).
 
     Rows come back from the FTS path as plain mappings rather than ``sqlite3.Row``: the query
     carries an internal rank column that :func:`_without` strips, and a ``Row`` cannot be rebuilt
     outside the driver. Every caller reads them by column name, which both support."""
+    if title_prefix:
+        return _search_by_title_prefix(
+            conn,
+            query,
+            source_type,
+            visible_ids,
+            limit=limit,
+            offset=offset,
+            container=container,
+        )
     tbl = table(source_type)
     cont_sql, cont_p = "", []
     if container is not None:
@@ -3957,12 +4030,32 @@ def search_documents(
 
 
 def count_search(
-    conn, query, source_type, visible_ids=None, cap=1000, container=None, phrase=False
+    conn,
+    query,
+    source_type,
+    visible_ids=None,
+    cap=1000,
+    container=None,
+    phrase=False,
+    title_prefix=False,
 ) -> int:
     """Count matches for a search (ACL-filtered), bounded by ``cap`` so a very common term
     doesn't scan the whole corpus — mirrors real search APIs capping the reported total.
-    ``phrase`` must match the corresponding ``search_documents`` call so the reported total is
-    consistent with the rows returned (an AND-count would overstate a phrase search)."""
+    ``phrase`` and ``title_prefix`` must match the corresponding ``search_documents`` call so the
+    reported total is consistent with the rows returned (an AND-count would overstate a phrase
+    search)."""
+    if title_prefix:
+        return len(
+            _search_by_title_prefix(
+                conn,
+                query,
+                source_type,
+                visible_ids,
+                limit=cap,
+                offset=0,
+                container=container,
+            )
+        )
     tbl = table(source_type)
     cont_sql, cont_p = "", []
     if container is not None:

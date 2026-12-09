@@ -155,7 +155,7 @@ _TARGETS = [
     ("/msgraph/v1.0/", b"nope\x09y\x01x", "graph badly formed"),
     ("/msgraph/v1.0/", b"nope\x80x?b=\x01x", "graph invalid url"),
     ("/github", b"?b=\x80x", "github"),
-    ("/s3/", b"no-such-bucket\xc3\xa9x/nope", "?"),
+    ("/s3/", b"no-such-bucket\xc3\xa9x/nope", "? closed"),
     ("/s3/", b"no-such-bucket\xc3\xa9\x01x/nope", "? closed"),
     ("/s3/", b"no-such-bucket\x01\xc3\xa9x/nope", "? closed"),
     ("/s3/", b"no-such-bucket\x01\x80x/nope", "? closed"),

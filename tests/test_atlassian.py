@@ -3129,39 +3129,52 @@ def test_confluence_cql_search_filtered_by_space(client, admin_h):
 
 
 def test_confluence_cql_search_result_carries_the_members_real_serves(client, admin_h):
-    """Pins the five members a search row carries beside `content`, `entityType`, `excerpt`,
-    `lastModified`, `title` and `url`, the page's `archivedResultCount`, and a row's
-    `content._links` without `editui`; `confluence_cql_search` and `_confluence_page` record the
-    measurement."""
-    body = client.get(
-        "/atlassian/wiki/rest/api/search",
-        headers=admin_h,
-        params={"cql": "type=page", "limit": 1},
-    ).json()
+    """Pins a page row's members in the order real wrote them, the page's `archivedResultCount`
+    after `searchDuration`, and the row's `content._links` with and without an `expand` under
+    `content.`; `confluence_cql_search` and `_confluence_page` record the measurement."""
+    search = "/atlassian/wiki/rest/api/search"
+    body = client.get(search, headers=admin_h, params={"cql": "type=page", "limit": 1}).json()
+    assert list(body) == [
+        "results",
+        "start",
+        "limit",
+        "size",
+        "totalSize",
+        "cqlQuery",
+        "searchDuration",
+        "archivedResultCount",
+        "_links",
+    ]
     assert body["archivedResultCount"] == 0
     (row,) = body["results"]
-    assert sorted(row) == [
-        "breadcrumbs",
+    assert list(row) == [
         "content",
-        "entityType",
+        "title",
         "excerpt",
-        "friendlyLastModified",
+        "url",
+        "resultGlobalContainer",
+        "breadcrumbs",
+        "entityType",
         "iconCssClass",
         "lastModified",
-        "resultGlobalContainer",
+        "friendlyLastModified",
         "score",
-        "title",
-        "url",
     ]
     assert row["breadcrumbs"] == []
     assert row["score"] == 0.0
     assert row["iconCssClass"] == "aui-icon content-type-page"
-    assert row["friendlyLastModified"] == datetime.fromisoformat(
-        row["lastModified"].replace("Z", "+00:00")
-    ).strftime("%b %d, %Y")
-    assert row["resultGlobalContainer"]["title"]
-    assert row["resultGlobalContainer"]["displayUrl"] == row["url"].rsplit("/", 2)[0]
-    assert sorted(row["content"]["_links"]) == ["self", "tinyui", "webui"]
+    assert (row["lastModified"], row["friendlyLastModified"]) == (
+        "2025-06-01T09:00:00.000Z",
+        "Jun 01, 2025",
+    )
+    key = row["content"]["_expandable"]["space"].rsplit("/", 1)[1]
+    assert row["resultGlobalContainer"] == {"title": "handbook", "displayUrl": f"/spaces/{key}"}
+    assert list(row["content"]["_links"]) == ["webui", "self", "tinyui"]
+    for expand in ("content.space", "content.unknown"):
+        (expanded,) = client.get(
+            search, headers=admin_h, params={"cql": "type=page", "limit": 1, "expand": expand}
+        ).json()["results"]
+        assert "editui" in expanded["content"]["_links"], expand
 
 
 def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):

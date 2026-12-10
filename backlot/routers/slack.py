@@ -1126,8 +1126,8 @@ _ANSWERED_BY_ARGUMENTS = {
 #: for those 26 methods, 2026-12-08 for the three `todos` methods and 2026-12-01 for the rest. The
 #: four served methods the bot token was refused for (`conversations.list`, `conversations.info`,
 #: `users.list`, `users.info`) are not here: a token that resolves is served them here whatever
-#: scopes it holds. A method not in this table keeps the router's 404 for a token that resolves,
-#: until it is measured the same way.
+#: scopes it holds. A method neither this table nor :data:`_NOT_AN_ENTERPRISE` holds keeps the
+#: router's 404 for a token that resolves, until it is measured the same way.
 _MISSING_SCOPE: dict[str, str] = {
     "admin.analytics.members.activity": "admin.analytics:read",
     "admin.analytics.members.metadata": "admin.analytics:read",
@@ -1175,6 +1175,21 @@ _MISSING_SCOPE: dict[str, str] = {
     "usergroups.users.list": "usergroups:read",
     "users.profile.get": "users.profile:read",
 }
+#: Methods no route here serves that real answers `not_an_enterprise` to a token that resolves but
+#: belongs to no Enterprise organization, as every Backlot token does (its `auth.test` answers
+#: `is_enterprise_install: false` and names no `enterprise_id`). Measured against slack.com/api on
+#: 2026-12-10, each as a `GET` and as a `POST` with no argument, to such a user token; with no
+#: token and a bogus one each answered `not_authed` and `invalid_auth`, and
+#: `slackbot.feedback.nosuchthing` and `admin.analytics.nosuchthing` answered `unknown_method`
+#: with all three.
+_NOT_AN_ENTERPRISE = frozenset(
+    {
+        "admin.analytics.slackbot.skills",
+        "admin.analytics.slackbot.tools",
+        "slackbot.feedback.list",
+        "slackbot.traces.list",
+    }
+)
 #: The scopes each method Backlot serves accepts, as the method's own page on docs.slack.dev
 #: lists them for a user token, read 2026-12-01. The three search methods list `search:read` for
 #: a user token and none for a bot token; `api.test`, `auth.test` and `chat.getPermalink` list
@@ -1310,11 +1325,11 @@ def unserved_answer(request: Request) -> Response | None:
     the method would read, or the answer :data:`_OTHER_ANSWERS` holds for it; `unknown_method` with
     the name for one it has none by, whatever the credential; and its 404 page for a path that names
     no method. A credential that resolves, on a method :data:`_OTHER_ANSWERS` does not hold, is
-    answered `missing_scope` where :data:`_MISSING_SCOPE` holds the scope it needs and left to the
-    router otherwise, and so is a method of :data:`_ANSWERED_BY_ARGUMENTS` but for the answers its
-    comment gives here, and so are an empty name, the names `.` and `..`, a path ending in `/`, and
-    a name after an escaped run, which ``backlot.main.merge_slashes_before_a_slack_method_name``
-    does not merge."""
+    answered `not_an_enterprise` where :data:`_NOT_AN_ENTERPRISE` holds it, `missing_scope` where
+    :data:`_MISSING_SCOPE` holds the scope it needs, and left to the router otherwise, and so is a
+    method of :data:`_ANSWERED_BY_ARGUMENTS` but for the answers its comment gives here, and so are
+    an empty name, the names `.` and `..`, a path ending in `/`, and a name after an escaped run,
+    which ``backlot.main.merge_slashes_before_a_slack_method_name`` does not merge."""
     path = request.scope["path"]
     rest = path.removeprefix("/slack/api/")
     if rest in ("", ".", "..") or path.endswith("/"):
@@ -1336,6 +1351,8 @@ def unserved_answer(request: Request) -> Response | None:
     refusal = _caller_or_error(request)[1]
     if other is None:
         if refusal is None:
+            if name in _NOT_AN_ENTERPRISE:
+                return _err("not_an_enterprise")
             needed = _MISSING_SCOPE.get(name)
             if needed is not None:
                 return JSONResponse(

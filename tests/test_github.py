@@ -3861,19 +3861,19 @@ _COUNTED_TOKEN_SHAPED = [
 
 
 #: (method, path, whether it is refused, the status a caller it does not refuse gets). The first
-#: fifty-three are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
+#: fifty-five are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
 #: `/orgs/{}` path `/organizations/{id}` is rewritten to, the fourteenth on a path whose
-#: slash-terminated spelling a route matches, and the thirty-seven after `security-advisories` on
-#: `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`, `rules/branches`,
-#: `branches/rename`, `commits/comments` and the writes to `branches/{}/protection` and its
-#: sub-resources, whose parameter takes one or more segments; the next two are in
-#: `_ROUTED_UNPUBLISHED`; the next four are baseline rows that `_ROUTED_AS` and `_NOT_ROUTED` keep
-#: out of it, and the five after them a second segment where the operation's parameter takes one;
-#: the two after them are no operation, though a parsed URL ends the first at its decoded `#` and a
-#: `missing_param` row of the baseline spells the second's path; the next is a method GitHub does
-#: not publish on a path whose `PATCH` it does, which real answered a bad bearer with its 404; the
-#: two after it are paths under `/agents/automations/{}` that real answered 404 for every
-#: credential; the six after them are paths outside the two agent families
+#: slash-terminated spelling a route matches, and the thirty-seven after the two custom-pattern dry
+#: runs on `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`,
+#: `rules/branches`, `branches/rename`, `commits/comments` and the writes to
+#: `branches/{}/protection` and its sub-resources, whose parameter takes one or more segments; the
+#: next two are in `_ROUTED_UNPUBLISHED`; the next four are baseline rows that `_ROUTED_AS` and
+#: `_NOT_ROUTED` keep out of it, and the five after them a second segment where the operation's
+#: parameter takes one; the two after them are no operation, though a parsed URL ends the first at
+#: its decoded `#` and a `missing_param` row of the baseline spells the second's path; the next is a
+#: method GitHub does not publish on a path whose `PATCH` it does, which real answered a bad bearer
+#: with its 404; the two after it are paths under `/agents/automations/{}` that real answered 404
+#: for every credential; the six after them are paths outside the two agent families
 #: (`backlot.routers.github.under_an_agent_family`), which real answered 404 for every credential
 #: too; and the last two are no GitHub request at all.
 _UNSERVED_ROWS = [
@@ -3898,6 +3898,8 @@ _UNSERVED_ROWS = [
         True,
         404,
     ),
+    ("POST", "/github/repos/{org}/codebase/secret-scanning/custom-patterns/dry-runs", True, 404),
+    ("GET", "/github/orgs/{org}/secret-scanning/custom-patterns/dry-runs/1", True, 404),
     ("PUT", "/github/repos/{org}/codebase/contents/a", True, 405),
     ("PUT", "/github/repos/{org}/codebase/contents/a/b", True, 405),
     ("DELETE", "/github/repos/{org}/codebase/git/refs/x", True, 404),
@@ -3982,11 +3984,16 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     header that carries no credential, then for a token that does not resolve, then the version's
     400, counted, ahead of the router's answer to the admin token and of the refusal of a `Basic`
     value that names no token, each carrying the version echo. A row not refused is the router's
-    answer for any caller. Real was measured on each row but the last with a bad bearer, an unknown
-    scheme and a bearer after a tab, with each header below on each refused row but the thirty-seven
-    after `security-advisories`, and with no header on the first eleven. On the two refused rows
-    after `git/trees` and the two under `/agents/automations`, two of those headers have no answer
-    of real's: a bearer after a tab that resolves was not sent on the two writes, and
+    answer for any caller. Real was measured on each row but the last and the two custom-pattern dry
+    runs with a bad bearer, an unknown scheme and a bearer after a tab, with each header below on
+    each refused row before the dry runs, and with no header on the first eleven. The two dry runs
+    were measured with no header, unpinned and pinned to `1999-01-01`, `Bearer nope`, `Digest x`,
+    and `Basic Zm9vOmJhcg==`, unpinned and pinned (their baseline note). Real answered the unpinned
+    `Basic` value there with the feature 404 a token gets, `Feature not available…`, where this test
+    asserts the 401 every baseline gap gives, and a token's 404 there carries that message too,
+    where the admin token here gets the router's 404. On the two refused rows between `git/trees`
+    and the dry runs and the two under `/agents/automations`, two of those headers have no answer of
+    real's: a bearer after a tab that resolves was not sent on the two writes, and
     `Basic Zm9vOmJhcg==` on the two under `/agents/automations` was answered 403 "API rate limit
     exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
     `rules/branches` real answered `Digest x` with the public repository's 200 list of refs, 302 to
@@ -7410,17 +7417,16 @@ def test_github_pull_files_lists_the_changed_files(diff_pr):
     assert c.get(f"/github/repos/{org}/diffable/pulls/{num}/files", headers=h).json() == files
 
 
-@pytest.mark.parametrize("which", ["synthesized", "declared"])
+@pytest.mark.parametrize("which", ["synthesized", "declared", "commit"])
 def test_github_pull_diff_reverse_applies_with_real_git(
     gh_client, gh_admin_h, gh_org, tmp_path, which
 ):
     """The claim a synthesized diff has to earn: real `git apply` accepts it.
 
-    The snapshot Backlot serves IS the pull's head, so `git apply --reverse` must be able to walk
-    it back to the base. Nothing weaker proves it — a hunk header off by one line, or context that
-    doesn't match the file, still looks like a diff and still passes a shape assertion. Run for both
-    changeset kinds: declaring the files changes WHICH files are in the diff, not whether the hunks
-    are real.
+    The snapshot Backlot serves IS the pull's head (and the repository's snapshot commit), so
+    `git apply --reverse` must be able to walk it back to the base. Nothing weaker proves it — a
+    hunk header off by one line, or context that doesn't match the file, still looks like a diff
+    and still passes a shape assertion. Run for both pull changeset kinds and the snapshot commit.
     """
     import shutil
     import subprocess
@@ -7430,9 +7436,13 @@ def test_github_pull_diff_reverse_applies_with_real_git(
     if shutil.which("git") is None:  # pragma: no cover - git is present everywhere this runs
         pytest.skip("git not available")
     c, _ = gh_client
-    num = synth.github_number("gh-diff-pr" if which == "synthesized" else "gh-diff-pr-declared")
+    if which == "commit":
+        path = f"/github/repos/{gh_org}/diffable/commits/main"
+    else:
+        num = synth.github_number("gh-diff-pr" if which == "synthesized" else "gh-diff-pr-declared")
+        path = f"/github/repos/{gh_org}/diffable/pulls/{num}"
     diff = c.get(
-        f"/github/repos/{gh_org}/diffable/pulls/{num}",
+        path,
         headers={**gh_admin_h, "Accept": "application/vnd.github.diff"},
     ).text
     assert diff, "the changeset must not be empty for this repo"
@@ -7454,8 +7464,8 @@ def test_github_pull_diff_reverse_applies_with_real_git(
         ).text
         dest = wt / e["path"]
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(raw, encoding="utf-8")
-    (wt / "pr.diff").write_text(diff, encoding="utf-8")
+        dest.write_text(raw, encoding="utf-8", newline="\n")
+    (wt / "pr.diff").write_text(diff, encoding="utf-8", newline="\n")
     r = subprocess.run(
         ["git", "apply", "--reverse", "--check", "-v", "pr.diff"],
         cwd=wt,
@@ -7846,103 +7856,314 @@ _PULL_CONTENT_TYPE = [
 ]
 
 
-#: The `Content-Type` a commit is served with under each `Accept`, in the measurement `get_commit`
-#: records (`psf/requests` `commits/{sha}`): the `sha` representation (`_github_media`), in each
-#: spelling the real API honours, echoes the members in the order `_representation_content_type`
-#: gives, and `application/json; charset=utf-8` is the commit's JSON. The rows that also name a
-#: `diff` or a `patch` are Backlot's answer rather than real's (see `get_commit`).
+#: The `(Content-Type, representation)` a commit is served with under each `Accept`, in the
+#: measurements `get_commit` records (`psf/requests` `commits/{ref}`): `diff`, `patch` and `sha`
+#: echo the members in the order `_representation_content_type` gives, and
+#: `application/json; charset=utf-8` is the commit's JSON.
 _COMMIT_SERVED_AS = {
-    "application/vnd.github.sha": "application/vnd.github.sha; charset=utf-8",
-    "application/vnd.github.sha+json": "application/vnd.github.sha+json; charset=utf-8",
-    "application/vnd.github.v3.sha": "application/vnd.github.v3.sha; charset=utf-8",
-    "application/vnd.github.v3.sha+json": "application/vnd.github.v3.sha+json; charset=utf-8",
-    "application/vnd.GitHub.sha": "application/vnd.GitHub.sha; charset=utf-8",
-    "application/vnd.github.V3.sha": "application/vnd.github.V3.sha; charset=utf-8",
-    "application/vnd.github.sha;q=0": "application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha": ("application/vnd.github.sha; charset=utf-8", "sha"),
+    "application/vnd.github.sha+json": ("application/vnd.github.sha+json; charset=utf-8", "sha"),
+    "application/vnd.github.v3.sha": ("application/vnd.github.v3.sha; charset=utf-8", "sha"),
+    "application/vnd.github.v3.sha+json": (
+        "application/vnd.github.v3.sha+json; charset=utf-8",
+        "sha",
+    ),
+    "application/vnd.GitHub.sha": ("application/vnd.GitHub.sha; charset=utf-8", "sha"),
+    "application/vnd.github.V3.sha": ("application/vnd.github.V3.sha; charset=utf-8", "sha"),
+    "application/vnd.github.sha;q=0": ("application/vnd.github.sha; charset=utf-8", "sha"),
     "application/vnd.github.sha x;q=0, application/json": (
-        "application/vnd.github.sha,application/json; charset=utf-8"
+        "application/vnd.github.sha,application/json; charset=utf-8",
+        "sha",
     ),
     "application/vnd.github.sha; q=0, application/json": (
-        "application/json,application/vnd.github.sha; charset=utf-8"
+        "application/json,application/vnd.github.sha; charset=utf-8",
+        "sha",
     ),
-    "application/vnd.github.sha;q=1;q=0": "application/vnd.github.sha; charset=utf-8",
-    'application/vnd.github.sha;q="0"': "application/vnd.github.sha; charset=utf-8",
-    "application/vnd.github.sha;q=00": "application/vnd.github.sha; charset=utf-8",
-    "application/vnd.github.sha;charset=utf-8;q=0": "application/vnd.github.sha; charset=utf-8",
-    "application/vnd.github.sha;q=0;charset=utf-8": "application/vnd.github.sha; charset=utf-8",
-    "text/html, application/vnd.github.sha": "text/html,application/vnd.github.sha; charset=utf-8",
-    "application/vnd.github.sha, text/html": "application/vnd.github.sha,text/html; charset=utf-8",
+    "application/vnd.github.sha;q=1;q=0": ("application/vnd.github.sha; charset=utf-8", "sha"),
+    'application/vnd.github.sha;q="0"': ("application/vnd.github.sha; charset=utf-8", "sha"),
+    "application/vnd.github.sha;q=00": ("application/vnd.github.sha; charset=utf-8", "sha"),
+    "application/vnd.github.sha;charset=utf-8;q=0": (
+        "application/vnd.github.sha; charset=utf-8",
+        "sha",
+    ),
+    "application/vnd.github.sha;q=0;charset=utf-8": (
+        "application/vnd.github.sha; charset=utf-8",
+        "sha",
+    ),
+    "text/html, application/vnd.github.sha": (
+        "text/html,application/vnd.github.sha; charset=utf-8",
+        "sha",
+    ),
+    "application/vnd.github.sha, text/html": (
+        "application/vnd.github.sha,text/html; charset=utf-8",
+        "sha",
+    ),
     "application/vnd.github.sha, application/vnd.github.raw": (
-        "application/vnd.github.sha,application/vnd.github.raw; charset=utf-8"
+        "application/vnd.github.sha,application/vnd.github.raw; charset=utf-8",
+        "sha",
     ),
     "application/vnd.github.sha, application/json;q=0.9": (
-        "application/vnd.github.sha,application/json; charset=utf-8"
+        "application/vnd.github.sha,application/json; charset=utf-8",
+        "sha",
     ),
-    "*/*, application/vnd.github.sha": "application/vnd.github.sha,*/*; charset=utf-8",
-    "Application/vnd.github.SHA": "application/json; charset=utf-8",
-    "*/*": "application/json; charset=utf-8",
-    "*/*;q=0.9, application/vnd.github.sha;q=0.5": "application/json; charset=utf-8",
-    "application/vnd.github.sha;q=0, */*": "application/json; charset=utf-8",
-    "application/vnd.github.sha, application/vnd.github.diff": "application/json; charset=utf-8",
-    "application/vnd.github.diff, application/vnd.github.sha": "application/json; charset=utf-8",
-    "application/vnd.github.sha, application/vnd.github.patch": "application/json; charset=utf-8",
+    "*/*, application/vnd.github.sha": ("application/vnd.github.sha,*/*; charset=utf-8", "sha"),
+    "application/vnd.github.diff": ("application/vnd.github.diff; charset=utf-8", "diff"),
+    "application/vnd.github.v3.diff": ("application/vnd.github.v3.diff; charset=utf-8", "diff"),
+    "application/vnd.github.diff+json": ("application/vnd.github.diff+json; charset=utf-8", "diff"),
+    "application/vnd.github.v3.diff+json": (
+        "application/vnd.github.v3.diff+json; charset=utf-8",
+        "diff",
+    ),
+    "Application/vnd.github.diff": ("Application/vnd.github.diff; charset=utf-8", "diff"),
+    "application/vnd.github.patch": ("application/vnd.github.patch; charset=utf-8", "patch"),
+    "application/vnd.github.v3.patch": ("application/vnd.github.v3.patch; charset=utf-8", "patch"),
+    "application/vnd.github.patch+json": (
+        "application/vnd.github.patch+json; charset=utf-8",
+        "patch",
+    ),
+    "application/vnd.github.v3.patch+json": (
+        "application/vnd.github.v3.patch+json; charset=utf-8",
+        "patch",
+    ),
+    "application/vnd.github.patch;q=0": ("application/vnd.github.patch; charset=utf-8", "patch"),
+    "application/vnd.github.diff, application/vnd.github.patch": (
+        "application/vnd.github.diff,application/vnd.github.patch; charset=utf-8",
+        "diff",
+    ),
+    "application/vnd.github.patch, application/vnd.github.diff": (
+        "application/vnd.github.patch,application/vnd.github.diff; charset=utf-8",
+        "diff",
+    ),
+    "application/vnd.github.sha, application/vnd.github.diff": (
+        "application/vnd.github.sha,application/vnd.github.diff; charset=utf-8",
+        "diff",
+    ),
+    "application/vnd.github.diff, application/vnd.github.sha": (
+        "application/vnd.github.diff,application/vnd.github.sha; charset=utf-8",
+        "diff",
+    ),
+    "application/vnd.github.sha, application/vnd.github.patch": (
+        "application/vnd.github.sha,application/vnd.github.patch; charset=utf-8",
+        "patch",
+    ),
     "application/vnd.github.diff;q=0, application/vnd.github.sha": (
-        "application/json; charset=utf-8"
+        "application/vnd.github.sha,application/vnd.github.diff; charset=utf-8",
+        "diff",
     ),
     "application/vnd.github.sha;q=0, application/vnd.github.diff;q=0": (
-        "application/json; charset=utf-8"
+        "application/vnd.github.sha,application/vnd.github.diff; charset=utf-8",
+        "diff",
     ),
+    "application/vnd.github.diff;q=0": ("application/vnd.github.diff; charset=utf-8", "diff"),
+    "application/vnd.github.diff;q=0, application/json": (
+        "application/json,application/vnd.github.diff; charset=utf-8",
+        "diff",
+    ),
+    "application/vnd.github.patch, application/vnd.github.sha": (
+        "application/vnd.github.patch,application/vnd.github.sha; charset=utf-8",
+        "patch",
+    ),
+    "application/vnd.github.diff;q=0, */*": ("application/json; charset=utf-8", "json"),
+    "application/vnd.github.PATCH": ("application/json; charset=utf-8", "json"),
+    "application/vnd.github.raw": ("application/json; charset=utf-8", "json"),
+    "Application/vnd.github.SHA": ("application/json; charset=utf-8", "json"),
+    "Application/vnd.github.DIFF": ("application/json; charset=utf-8", "json"),
+    "*/*": ("application/json; charset=utf-8", "json"),
+    "*/*;q=0.9, application/vnd.github.sha;q=0.5": ("application/json; charset=utf-8", "json"),
+    "*/*;q=0.9, application/vnd.github.diff;q=0.5": ("application/json; charset=utf-8", "json"),
+    "*/*;q=0.9, application/vnd.github.patch;q=0.5": ("application/json; charset=utf-8", "json"),
+    "application/vnd.github.sha;q=0, */*": ("application/json; charset=utf-8", "json"),
 }
 
 
-def test_github_commit_is_served_as_the_sha_representation_accept_names(
-    gh_client, gh_admin_h, gh_org
-):
-    """Under the `sha` media type `commits/{ref}` is the commit's 40-hex sha and nothing else, with
-    the sha in quotes as its `etag`, and otherwise the commit's JSON."""
+def test_github_commit_is_served_as_the_representation_accept_names(gh_client, gh_admin_h, gh_org):
+    """`commits/main` under each `Accept` of `_COMMIT_SERVED_AS`, with the `etag` and
+    `x-github-media-type` each representation carries; a patch ends with `---` and the diff."""
     c, _ = gh_client
-    repo = f"/github/repos/{gh_org}/gateway"
+    repo = f"/github/repos/{gh_org}/codebase"
     commit = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()
     sha = commit["sha"]
-    answers, etags = {}, {}
+    diff = c.get(
+        f"{repo}/commits/main", headers={**gh_admin_h, "Accept": "application/vnd.github.diff"}
+    ).text
+    answers, etags, media_types = {}, {}, {}
     for accept in _COMMIT_SERVED_AS:
         headers = {
             **{k: v.encode() for k, v in gh_admin_h.items()},
             "Accept": accept.encode("latin-1"),
         }
         r = _sent_raw(c, f"{repo}/commits/main", headers)
+        lines = r.text.splitlines()
         if r.content == sha.encode():
-            body, etags[accept] = "sha", r.headers.get("etag")
+            body = "sha"
+        elif r.text.startswith("diff --git a/") and "\nindex " in r.text:
+            body = "diff"
+        elif (
+            len(lines) >= 4
+            and lines[0] == f"From {sha} Mon Sep 17 00:00:00 2001"
+            and lines[1].startswith("From: ")
+            and lines[2].startswith("Date: ")
+            and lines[3].startswith("Subject: [PATCH] ")
+            and r.text.endswith(f"\n---\n{diff}")
+        ):
+            body = "patch"
         else:
-            body = "json" if r.text.startswith("{") and r.json() == commit else r.text[:20]
+            body = "json" if r.text.startswith("{") and r.json() == commit else r.text[:30]
         answers[accept] = (r.status_code, r.headers["content-type"], body)
-    json_type = "application/json; charset=utf-8"
-    want = {a: (200, t, "json" if t == json_type else "sha") for a, t in _COMMIT_SERVED_AS.items()}
-    assert answers == want
-    assert etags == {a: f'"{sha}"' for a, (_, _, body) in want.items() if body == "sha"}
+        if body in ("sha", "diff", "patch"):
+            etags[accept] = r.headers.get("etag")
+        media_types[accept] = r.headers.get("x-github-media-type")
+    assert answers == {a: (200, ct, kind) for a, (ct, kind) in _COMMIT_SERVED_AS.items()}
+    assert {a: etags[a] for a, (_, k) in _COMMIT_SERVED_AS.items() if k == "sha"} == {
+        a: f'"{sha}"' for a, (_, k) in _COMMIT_SERVED_AS.items() if k == "sha"
+    }
+    diff_patch_etags = {
+        a: etags[a] for a, (_, k) in _COMMIT_SERVED_AS.items() if k in ("diff", "patch")
+    }
+    assert all(e and re.fullmatch(r'"[0-9a-f]{64}"', e) for e in diff_patch_etags.values())
+    spellings = (
+        "application/vnd.github.diff",
+        "application/vnd.github.diff;q=0",
+        "application/vnd.github.v3.diff",
+        "application/vnd.github.diff+json",
+        "application/vnd.github.patch",
+        "application/vnd.github.patch+json",
+    )
+    assert len({etags[a] for a in spellings}) == len(spellings)
+    assert {a: media_types[a] for a in spellings} == {
+        "application/vnd.github.diff": "github.v3; param=diff",
+        "application/vnd.github.diff;q=0": "github.v3; param=diff",
+        "application/vnd.github.v3.diff": "github.v3; param=diff",
+        "application/vnd.github.diff+json": "github.v3; param=diff; format=json",
+        "application/vnd.github.patch": "github.v3; param=patch",
+        "application/vnd.github.patch+json": "github.v3; param=patch; format=json",
+    }
 
 
-def test_github_commit_sha_representation_names_the_commit_each_ref_stands_for(
-    gh_client, gh_admin_h, gh_org
+def test_github_commit_representations_name_the_commit_each_ref_stands_for(
+    gh_client, gh_admin_h, gh_org, diff_pr
 ):
-    """A branch name, sha prefix of 5+ chars and full sha each answer with the 40-hex commit sha,
-    and under the media type a 4-char prefix or unknown ref is still real's 422, as JSON."""
-    c, _ = gh_client
-    repo = f"/github/repos/{gh_org}/gateway"
-    accept = {**gh_admin_h, "Accept": "application/vnd.github.sha"}
+    """A branch name, a sha prefix of 5+ characters and the full sha in either case each answer
+    every representation with the snapshot commit's, a pull's base sha with the snapshot's under its
+    own sha, and the pull's head sha with the pull's own; a 4-char prefix or unknown ref is still
+    real's 422, as JSON."""
+    c, _, _, pr_num = diff_pr
+    repo = f"/github/repos/{gh_org}/diffable"
     sha = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()["sha"]
+    pr = c.get(f"{repo}/pulls/{pr_num}", headers=gh_admin_h).json()
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    media = {kind: f"application/vnd.github.{kind}" for kind in ("sha", "diff", "patch")}
+
+    def served(path, kind):
+        return c.get(f"{repo}/{path}", headers={**gh_admin_h, "Accept": media[kind]}).text
+
+    diff, patch = served("commits/main", "diff"), served("commits/main", "patch")
+    want = {
+        **{
+            ref: {"sha": sha, "diff": diff, "patch": patch}
+            for ref in ("main", sha, sha[:7], sha.upper())
+        },
+        base: {"sha": base, "diff": diff, "patch": patch.replace(sha, base, 1)},
+        head: {
+            "sha": head,
+            "diff": served(f"pulls/{pr_num}", "diff"),
+            "patch": served(f"pulls/{pr_num}", "patch"),
+        },
+    }
     answers = {}
-    for ref in ("main", sha, sha[:7], sha.upper()):
-        r = c.get(f"{repo}/commits/{ref}", headers=accept)
-        answers[ref] = r.text
-    assert answers == {"main": sha, sha: sha, sha[:7]: sha, sha.upper(): sha}
+    for ref in want:
+        for kind in media:
+            r = c.get(f"{repo}/commits/{ref}", headers={**gh_admin_h, "Accept": media[kind]})
+            answers[ref, kind] = (r.status_code, r.headers["content-type"], r.text)
+    assert answers == {
+        (ref, kind): (200, f"{media[kind]}; charset=utf-8", body)
+        for ref, bodies in want.items()
+        for kind, body in bodies.items()
+    }
     bad = {}
-    for ghost in ("zz-no-such-ref", sha[:4]):
-        r = c.get(f"{repo}/commits/{ghost}", headers=accept)
-        bad[ghost] = (r.status_code, r.headers["content-type"], r.json()["message"])
+    for media in (
+        "application/vnd.github.sha",
+        "application/vnd.github.diff",
+        "application/vnd.github.patch",
+    ):
+        for ghost in ("zz-no-such-ref", sha[:4]):
+            r = c.get(f"{repo}/commits/{ghost}", headers={**gh_admin_h, "Accept": media})
+            bad[media, ghost] = (r.status_code, r.headers["content-type"], r.json()["message"])
     assert bad == {
-        ghost: (422, "application/json; charset=utf-8", f"No commit found for SHA: {ghost}")
+        (media, ghost): (
+            422,
+            "application/json; charset=utf-8",
+            f"No commit found for SHA: {ghost}",
+        )
+        for media in (
+            "application/vnd.github.sha",
+            "application/vnd.github.diff",
+            "application/vnd.github.patch",
+        )
         for ghost in ("zz-no-such-ref", sha[:4])
+    }
+
+
+@pytest.mark.parametrize(("who", "secret"), [("admin", True), ("outsider@x.com", False)])
+def test_github_commit_diff_and_patch_are_acl_scoped(tmp_path, who, secret):
+    """A commit's diff and patch carry the private file to the admin and not to the outsider."""
+    s = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "github",
+                "doc_id": "gh-commit-pub",
+                "repo": "scoped",
+                "subtype": "file",
+                "path": "README.md",
+                "content": "# public readme\n",
+                "author_email": "owner@x.com",
+                "visibility": "public",
+            },
+            {
+                "source_type": "github",
+                "doc_id": "gh-commit-priv",
+                "repo": "scoped",
+                "subtype": "file",
+                "path": "secret.txt",
+                "content": "top-secret-token\n",
+                "author_email": "owner@x.com",
+                "visibility": "private",
+            },
+            {
+                "source_type": "github",
+                "doc_id": "gh-commit-outsider",
+                "repo": "scoped",
+                "title": "public issue",
+                "content": "visible to outsider",
+                "author_email": "outsider@x.com",
+                "visibility": "public",
+                "number": 1,
+            },
+        ],
+    )
+    users = yaml.safe_load(s.tokens_path.read_text(encoding="utf-8"))["users"]
+    token = (
+        s.admin_token if who == "admin" else next(u["token"] for u in users if u["email"] == who)
+    )
+    seen = {}
+    with client_for(s, reload=True) as c:
+        admin = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=admin).json()["org"]
+        for media in ("application/vnd.github.diff", "application/vnd.github.patch"):
+            r = c.get(
+                f"/github/repos/{org}/scoped/commits/main",
+                headers={"Authorization": f"Bearer {token}", "Accept": media},
+            )
+            seen[media] = (
+                r.status_code,
+                "+# public readme\n" in r.text,
+                "secret.txt" in r.text,
+                "+top-secret-token\n" in r.text,
+            )
+    assert seen == {
+        "application/vnd.github.diff": (200, True, secret, secret),
+        "application/vnd.github.patch": (200, True, secret, secret),
     }
 
 

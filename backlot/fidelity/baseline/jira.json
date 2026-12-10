@@ -4,7 +4,7 @@
     "https://developer.atlassian.com/cloud/jira/platform/swagger-v3.v3.json",
     "https://developer.atlassian.com/cloud/jira/platform/swagger.v3.json"
   ],
-  "measured": "2026-12-05",
+  "measured": "2026-12-10",
   "operations": [
     {
       "operation": "DELETE /rest/api/2/attachment/{}",
@@ -6109,6 +6109,14 @@
       "kind": "missing_operation",
       "severity": "gap",
       "note": "Read off Atlassian's own v3 document on 2026-10-13: `startUniform`, marked `x-experimental`, whose description opens \"Starts the same agent on between 1 and 50 issues, with an optional prompt shared by every invocation.\" and goes on \"Session-start outcomes are returned inline; the agent's work continues asynchronously.\" It writes, and Backlot's data flows one way (a corpus enters through `backlot import`, never through a served route), so there is nothing here for a served route to answer. Measured against a live Jira Cloud site on 2026-10-13 as a non-administrator holding the global bulk change permission: an empty object, which names no agent and no issue, draws 400 \"Invalid request content.\", where a path the same site does not serve draws 404 \"No endpoint POST /rest/api/3/agents/bulk/invoke/uniform/nosuchthing.\" to the same body. The v2 document does not publish it, and `POST /rest/api/2/agents/bulk/invoke/uniform` draws the same 400."
+    },
+    {
+      "operation": "POST /rest/api/3/agents/sessions/search",
+      "id": "searchAgentSessions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Read off Atlassian's own v3 document on 2026-12-10: `searchAgentSessions`, marked `x-experimental`, whose description opens \"Lists public summaries of the supported agent sessions on between 1 and 20 work items.\" and says \"Summaries contain no conversation content.\" No corpus holds an agent session, so a served route would answer with data no measured 200 could check. Measured against a live Jira Cloud site on 2026-12-10 as a non-administrator who can browse the work item: a `POST` naming that work item, an empty object and an empty `workItems` each draw an empty 404 typed `text/html;charset=UTF-8`, and a `GET` draws 405 \"Method 'GET' is not supported.\", so the route exists where the feature is not enabled. With no credential on the same date, a `POST` of an empty object typed `application/json` draws the 401 \"Client must be authenticated to access this resource.\", the same body typed `text/plain` draws 415 \"Content-Type 'text/plain' is not supported.\", and a `GET` draws the same 405. The v2 document does not publish it, and `POST /rest/api/2/agents/sessions/search` draws 404 \"No endpoint POST /rest/api/2/agents/sessions/search.\" on 2026-12-10."
     },
     {
       "operation": "POST /rest/api/3/app/field/context/configuration/list",

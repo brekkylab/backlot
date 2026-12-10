@@ -218,6 +218,8 @@ _PUBLISHED_NOT_SERVED_ROWS = [
     ("POST", f"/notion/v1/ai/skills/{_ID}/upload"),
     ("POST", "/notion/v1/meeting_notes"),
     ("PATCH", f"/notion/v1/meeting_notes/{_ID}"),
+    ("GET", f"/notion/v1/custom_block_definitions/{_ID}"),
+    ("PATCH", f"/notion/v1/custom_block_definitions/{_ID}"),
 ]
 
 

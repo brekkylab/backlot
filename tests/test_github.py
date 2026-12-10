@@ -3987,9 +3987,11 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     answer for any caller. Real was measured on each row but the last and the two custom-pattern dry
     runs with a bad bearer, an unknown scheme and a bearer after a tab, with each header below on
     each refused row before the dry runs, and with no header on the first eleven. The two dry runs
-    were measured with no header and with `Bearer nope` only (their baseline note); a token's 404
-    there carries real's `Feature not available…` message, where the admin token here gets the
-    router's 404. On the two refused rows between `git/trees` and the dry runs and the two under
+    were measured with no header, unpinned and pinned to `1999-01-01`, `Bearer nope`, `Digest x`,
+    and `Basic Zm9vOmJhcg==`, unpinned and pinned (their baseline note). Real answered the
+    unpinned `Basic` value there with the feature 404 a token gets, `Feature not available…`, where
+    this test asserts the 401 every baseline gap gives, and a token's 404 there carries that message
+    too, where the admin token here gets the router's 404. On the two refused rows between `git/trees` and the dry runs and the two under
     `/agents/automations`, two of those headers have no answer of real's: a bearer after a tab that
     resolves was not sent on the two writes, and `Basic Zm9vOmJhcg==` on the two under
     `/agents/automations` was answered 403 "API rate limit exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and

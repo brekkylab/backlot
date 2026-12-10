@@ -511,7 +511,7 @@ def _s3_bucket_not_valid(scope: Scope, sent_path: bytes) -> Response | None:
     """S3's 400 for a target whose first byte is a `\\` (:func:`printable_answer`):
     ``routers.s3.path_refusal``'s `InvalidBucketName`, or its `InvalidURI` where the escapes do not
     decode to UTF-8, carrying the request ids ``backlot.main.answer_s3_with_request_ids`` gives each
-    answer under `/s3/` and the connection closed after it."""
+    answer under `/s3/`."""
     ids = s3.request_ids(scope["method"], scope["path"], scope["query_string"].decode("latin-1"))
     token = s3.REQUEST_IDS.set(ids)
     try:
@@ -519,9 +519,7 @@ def _s3_bucket_not_valid(scope: Scope, sent_path: bytes) -> Response | None:
     finally:
         s3.REQUEST_IDS.reset(token)
     if refusal is not None:
-        refusal.headers.update(
-            {"Connection": "close", "x-amz-request-id": ids[0], "x-amz-id-2": ids[1]}
-        )
+        refusal.headers.update({"x-amz-request-id": ids[0], "x-amz-id-2": ids[1]})
     return refusal
 
 

@@ -8,6 +8,7 @@ or call the response builder directly.
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import re
@@ -4708,13 +4709,15 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
     )
     statuses = []
     for path, headers, params in rows:
-        get = c.get(path, headers=headers, params=params)
+        headers = {**headers, "Accept-Encoding": "identity"}
+        with c.stream("GET", path, headers=headers, params=params) as get:
+            wire = b"".join(get.iter_raw())
         head = c.head(path, headers=headers, params=params)
         assert head.status_code == get.status_code, (path, params)
         assert head.content == b"", (path, params)
         assert head.headers["content-length"] == get.headers["content-length"], (path, params)
-        assert head.headers["content-length"] == str(len(get.content)), (path, params)
-        for name in ("content-type", "link", "x-github-api-version-selected"):
+        assert head.headers["content-length"] == str(len(wire)), (path, params)
+        for name in ("content-type", "content-encoding", "link", "x-github-api-version-selected"):
             assert head.headers.get(name) == get.headers.get(name), (path, params, name)
         statuses.append(head.status_code)
     assert statuses == [200, 200, 200, 200, 404, 401, 422, 200, 400, 400]
@@ -4754,9 +4757,11 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
         await c.app(scope, receive, record)
 
     # No `with`: a second lifespan on the app would overwrite the state gh_client started.
-    assert TestClient(recording).head(codebase, headers=gh_admin_h).status_code == 200
+    identity = {**gh_admin_h, "Accept-Encoding": "identity"}
+    assert TestClient(recording).head(codebase, headers=identity).status_code == 200
     start = next(m for m in sent if m["type"] == "http.response.start")
-    body = c.get(codebase, headers=gh_admin_h).content
+    with c.stream("GET", codebase, headers=identity) as get:
+        body = b"".join(get.iter_raw())
     assert dict(start["headers"])[b"content-length"] == str(len(body)).encode()
     assert sum(len(m.get("body", b"")) for m in sent if m["type"] == "http.response.body") == 0
     # a vendor whose `HEAD` is not measured is refused as before
@@ -6470,13 +6475,16 @@ def test_github_json_carries_the_charset_real_sends_except_on_code_search(
 
 
 def test_github_media_type_header_names_the_representation_accept_selects(
-    gh_client, gh_admin_h, gh_org
+    gh_client, gh_admin_h, gh_org, monkeypatch
 ):
     # the requests whose answers `media_type_header` and `put_a_request_id_on_github_answers`
     # (``backlot.main``) record, and `/health`, outside `/github`
     c, _ = gh_client
     from backlot import synth
+    from backlot.routers import github
 
+    # Exercise representation selection without spending an anonymous caller's 60-request window.
+    monkeypatch.setattr(github.get_settings(), "github_enforce_rate_limits", False)
     default = "github.v3; format=json"
     issue = f"/github/repos/{gh_org}/gateway/issues/{synth.github_number('gh-pr-1')}"
     media = {
@@ -6558,7 +6566,42 @@ def test_github_media_type_header_names_the_representation_accept_selects(
         ("GET", f"/github/repos/{gh_org}/codebase{rest}", None, gh_admin_h, 200, default)
         for rest in ("", "/issues?per_page=1", "/tags?per_page=1", "/contents/README.md")
     ]
+    # The unmatched JSON 404s measured in `put_a_request_id_on_github_answers` (backlot.main).
+    # The broader Accept, credential and method cross-product checks the local rule; it does not
+    # attribute every combination to a vendor measurement.
+    unmatched = (
+        "/github/nosuchroute",
+        "/github/nosuchroute/a/b",
+        f"/github/repos/{gh_org}/codebase/nosuch",
+        f"/github/repos/{gh_org}/codebase/nosuch/",
+        f"/github/repos/{gh_org}/codebase/",
+    )
     rows += [
+        (method, path, accept, headers, 404, default)
+        for path in unmatched
+        for method in ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS")
+        for accept in (None, "application/vnd.github.raw")
+        for headers in (gh_admin_h, {"Authorization": "Bearer nope"}, {})
+    ]
+    rows += [
+        ("GET", path, accept, headers, 404, default)
+        for path in unmatched
+        for accept in (*media, "application/xml", "text/html", "bogus/type", "")
+        for headers in (gh_admin_h, {"Authorization": "Bearer nope"}, {})
+    ]
+    rows += [
+        ("GET", "/github/rate_limit/y", "application/vnd.github.raw", gh_admin_h, 404, default),
+        *[
+            ("GET", path, accept, gh_admin_h, 404, want)
+            for path in (
+                f"/github/repos/{gh_org}/codebase/issues/99999999",
+                f"/github/repos/{gh_org}/ghost-zz-9876",
+            )
+            for accept, want in (
+                ("application/vnd.github.raw", "github.v3; param=raw"),
+                ("application/json", "github.v3"),
+            )
+        ],
         (
             "GET",
             f"/github/repos/{gh_org}/codebase/readme",
@@ -6602,15 +6645,34 @@ def test_github_media_type_header_names_the_representation_accept_selects(
         # OPTIONS has no representation header, and real's 204 is not this server's 405
         ("OPTIONS", f"/github/repos/{gh_org}/codebase", None, gh_admin_h, 405, None),
         ("GET", "/health", None, {}, 200, None),
+        # Local namespace controls: a similar prefix and other sources are outside GitHub.
+        ("GET", "/githubish", None, {}, 404, None),
+        ("GET", "/githubish/path", None, {}, 404, None),
+        ("GET", "/githubish/nosuchroute", None, {}, 404, None),
+        ("GET", "/github", None, {}, 404, default),
+        ("GET", "/github/search/code/nosuch", None, {}, 404, default),
+        ("GET", "/github-other/nosuchroute", None, {}, 404, None),
+        ("GET", "/slack/api/nosuchroute", None, {}, 200, None),
+        ("GET", "/notion/nosuchroute", None, {}, 400, None),
     ]
     got, expected = {}, {}
     for i, (method, path, accept, headers, status, want) in enumerate(rows):
         request = c.build_request(
-            method, path, headers={**headers, **({"Accept": accept} if accept else {})}
+            method, path, headers={**headers, **({"Accept": accept} if accept is not None else {})}
         )
         if accept is None:
             request.headers.pop("accept", None)
         response = c.send(request)
+        if path == "/github/rate_limit/x":
+            assert response.text == "404 Not Found"
+            assert response.headers["content-type"] == "text/plain; charset=utf-8"
+        if path in unmatched:
+            assert response.headers.get("x-github-request-id")
+            assert (
+                response.content == b""
+                if method == "HEAD"
+                else response.json()["message"] == "Not Found"
+            ), (method, path, accept, response.status_code, response.text)
         got[i] = response.status_code, response.headers.get("x-github-media-type")
         expected[i] = status, want
     assert got == expected, (
@@ -10726,6 +10788,7 @@ def test_github_a_matching_conditional_request_is_an_empty_304(
     gh_client, gh_admin_h, gh_org, rest, has_last_modified, vary, empty_none_match
 ):
     c, _ = gh_client
+    gh_admin_h = {**gh_admin_h, "Accept-Encoding": "identity"}
     url = f"/github/repos/{gh_org}/{rest}"
     answer = c.get(url, headers=gh_admin_h)
     assert answer.status_code == 200
@@ -10779,16 +10842,107 @@ def test_github_a_matching_conditional_request_is_an_empty_304(
     late = {"If-None-Match": "", "If-Modified-Since": "Sat, 03 Oct 2099 00:00:00 GMT"}
     assert c.get(url, headers={**gh_admin_h, **late}).status_code == empty_none_match
 
+    # The gzip measurement in backlot.main.report_github_validators: the same
+    # validator weakly; a weak conditional request gets the strong tag on its 304.
+    answered, expected = {}, {}
+    for encoding, accepts_gzip in [
+        ("gzip", True),
+        ("GZip", True),
+        ("gzip ; q=1", True),
+        ("gzip;q=0.001", True),
+        ("gzip;q=1.000", True),
+        ("br, gzip;q=0.5", True),
+        ("gzip, gzip;q=0", True),
+        ("gzip;q=0.5, *;q=0", True),
+        ("gzip;q=0", False),
+        ("gzip;Q=0", False),
+        ("gzip;q=0.000", False),
+        ("gzip;q=0.0001", False),
+        ("gzip;q=1.0001", False),
+        ("gzip;q=2", False),
+        ("gzip;q=abc", False),
+        ("gzip;level=9", False),
+        ("gzip;q=1;x=y", False),
+        ("gzip;q=0, gzip", False),
+        ("gzip;q=2, gzip", False),
+        ("gzip;q=abc, gzip", False),
+        ("gzip;level=9, gzip", False),
+        ("gzip;q=0.0001, gzip", False),
+        ("x-gzip", False),
+        ("notgzip", False),
+        ("*", False),
+        ("*;q=0.5", False),
+        ("gzip;q=0, *;q=1", False),
+        ("identity", False),
+        ("", False),
+        (("gzip;q=0", "gzip"), False),
+        (("gzip", "gzip;q=0"), True),
+    ]:
+        encodings = encoding if isinstance(encoding, tuple) else (encoding,)
+        headers = [(k, v) for k, v in gh_admin_h.items() if k.lower() != "accept-encoding"]
+        headers += [("Accept-Encoding", value) for value in encodings]
+        compressed = accepts_gzip and "contents/" not in rest
+        with c.stream("GET", url, headers=headers) as r:
+            wire = b"".join(r.iter_raw())
+            decoded = gzip.decompress(wire) if r.headers.get("content-encoding") == "gzip" else wire
+            answered[encoding] = (
+                r.status_code,
+                r.headers.get("content-encoding"),
+                r.headers["etag"],
+                r.headers.get("content-length"),
+                decoded == answer.content,
+                r.headers["vary"],
+                r.headers.get("last-modified"),
+                r.headers.get("link"),
+            )
+            expected[encoding] = (
+                200,
+                "gzip" if compressed else None,
+                f"W/{etag}" if compressed else etag,
+                None if compressed else answer.headers["content-length"],
+                True,
+                vary,
+                answer.headers.get("last-modified"),
+                answer.headers.get("link"),
+            )
+        head = c.head(url, headers=headers)
+        answered[(encoding, "head")] = (
+            head.status_code,
+            head.headers.get("content-encoding"),
+            head.headers["etag"],
+            head.headers.get("content-length"),
+            head.content,
+        )
+        expected[(encoding, "head")] = (*expected[encoding][:4], b"")
+        conditional = [*headers, ("If-None-Match", f"W/{etag}")]
+        cached = c.get(url, headers=conditional)
+        answered[(encoding, "cached")] = (
+            cached.status_code,
+            cached.content,
+            cached.headers["etag"],
+            cached.headers.get("content-encoding"),
+            cached.headers.get("content-length"),
+        )
+        expected[(encoding, "cached")] = (304, b"", etag, None, None)
+    assert answered == expected
+
 
 def test_github_a_conditional_request_on_a_404_and_a_401_is_answered_as_without_it(
     gh_client, gh_admin_h, gh_org
 ):
     """A 404 and an unauthenticated 401 carry no validators and are not turned into a 304."""
     c, _ = gh_client
-    condition = {"If-None-Match": "*"}
-    missing = c.get(f"/github/repos/{gh_org}/no-such-repo", headers={**gh_admin_h, **condition})
-    assert missing.status_code == 404
-    assert "etag" not in missing.headers
-    anonymous = c.get(f"/github/repos/{gh_org}/codebase", headers=condition)
-    assert anonymous.status_code == 401
-    assert "etag" not in anonymous.headers
+    answered, expected = {}, {}
+    for rest, headers, status in [
+        ("no-such-repo", gh_admin_h, 404),
+        ("codebase", {}, 401),
+    ]:
+        for condition in ({}, {"If-None-Match": "*"}):
+            r = c.get(
+                f"/github/repos/{gh_org}/{rest}",
+                headers={**headers, "Accept-Encoding": "gzip", **condition},
+            )
+            key = (rest, bool(condition))
+            answered[key] = (r.status_code, r.headers.get("etag"))
+            expected[key] = (status, None)
+    assert answered == expected

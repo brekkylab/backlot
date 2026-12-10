@@ -1659,6 +1659,11 @@ def _gmail_brace_leads(q: str) -> str:
     return out
 
 
+_GMAIL_MSGID_BEFORE_BRACE = re.compile(
+    r"(?:^|[ \t\n\r\f\v({])-*rfc822msgid:[^ \t\n\r\f\v()]+\Z", re.I | re.A
+)
+
+
 def _gmail_brace_glued(q: str, start: int, end: int) -> bool:
     """Whether the `}` at ``q[end]`` ends the `rfc822msgid:` value right before it instead of
     closing the `{` at ``q[start]``. Such a `}` is left out of the value, and the `{` it leaves open
@@ -1676,8 +1681,7 @@ def _gmail_brace_glued(q: str, start: int, end: int) -> bool:
     inner = q[start + 1 : end]
     if "OR" in _gmail_group_items(inner) or re.search(r'rfc822msgid:""', inner, re.I | re.A):
         return False
-    glued = re.compile(r"(?:^|[ \t\n\r\f\v({])-*rfc822msgid:[^ \t\n\r\f\v()]+\Z", re.I | re.A)
-    return glued.search(q, 0, end) is not None
+    return _GMAIL_MSGID_BEFORE_BRACE.search(q, 0, end) is not None
 
 
 def _gmail_braces(q: str) -> tuple[str, list[str], list[str]]:
@@ -2416,15 +2420,51 @@ def _gmail_msgid_value(value: str) -> str:
 
 
 def _gmail_msgid_empty(q: str) -> bool:
-    """Whether ``q`` holds `rfc822msgid:""`, with or without a `-` or a `NOT` in front, which
-    `messages.list` refuses and `threads.list` answers with no thread. Measured against
-    gmail.googleapis.com on 2026-12-07: of the 73 `messages.list` requests real refused for `""`
-    in an `rfc822msgid:` value, 62 answered 400 `FAILED_PRECONDITION` and 11 500 `INTERNAL`, and
-    `rfc822msgid:"`, a lone quote, answered 200 and no message on both listings."""
+    """Whether ``q`` holds `rfc822msgid:""` at its top level, outside any `{…}` group in it, with
+    or without a `-` or a `NOT` in front, which `messages.list` refuses and `threads.list`
+    answers with no thread. Measured against gmail.googleapis.com on 2026-12-07: of the 73
+    `messages.list` requests real refused for `""` in an `rfc822msgid:` value, 62 answered 400
+    `FAILED_PRECONDITION` and 11 500 `INTERNAL`, and `rfc822msgid:"`, a lone quote, answered 200
+    and no message on both listings."""
+    if re.search(r'rfc822msgid:""', q, re.I | re.A) is None:
+        return False
     ops = _parse_gmail_q(q)[1]
-    return re.search(r'rfc822msgid:""', q, re.I | re.A) is not None and "" in (
-        ops.get("rfc822msgid", []) + ops.get("-rfc822msgid", [])
-    )
+    return "" in (ops.get("rfc822msgid", []) + ops.get("-rfc822msgid", []))
+
+
+def _gmail_group_msgid_empty(conn, mailbox, ids, q: str, caller_email: str | None) -> bool:
+    """Whether a `{…}` group in ``q`` holds `rfc822msgid:""` and is one `messages.list` refuses and
+    `threads.list` answers with no thread. A plain group is refused when its `}` touches a last
+    `rfc822msgid:` value and an empty value has a term beside it that no `OR` joins (a `}` so
+    placed is read as ending a `(…)`, `_gmail_brace_glued`), or when its terms answer no message;
+    a negated group when its terms answer none. Measured against gmail.googleapis.com on
+    2026-12-08, 3 requests of 3 on `messages.list` and 2 of 2 on `threads.list` for each query:
+    `{rfc822msgid:"" rfc822msgid:A}`, `{rfc822msgid:""}`, `{rfc822msgid:"" subject:zzzqxv}`,
+    `{rfc822msgid:"" OR subject:zzzqxv}` and `-{rfc822msgid:""}` were refused with a 400 or a
+    500 and listed no thread; `{ rfc822msgid:"" rfc822msgid:A }` and
+    `{rfc822msgid:"" OR rfc822msgid:A}` answered A's message and thread, and
+    `{rfc822msgid:"" OR -rfc822msgid:A}` and `-{rfc822msgid:"" rfc822msgid:A}` every message and
+    thread but A's."""
+    pending = [q]
+    while pending:
+        ops = _parse_gmail_q(pending.pop())[1]
+        groups = [(g, False) for g in ops.get(_GMAIL_ANY, [])]
+        groups += [(g, True) for g in ops.get(_GMAIL_NOT_ANY, [])]
+        for inner, negated in groups:
+            if _gmail_msgid_empty(inner):
+                items = _gmail_group_items(inner)
+                beside = any(
+                    _gmail_msgid_empty(item if isinstance(item, str) else item[1])
+                    and any(
+                        near != "OR" for near in items[max(i - 1, 0) : i] + items[i + 1 : i + 2]
+                    )
+                    for i, item in enumerate(items)
+                )
+                glued = not negated and beside and _GMAIL_MSGID_BEFORE_BRACE.search(inner)
+                if glued or not _gmail_brace_ids(conn, mailbox, ids, inner, caller_email):
+                    return True
+            pending.append(inner)
+    return False
 
 
 _GMAIL_FILENAME_WORD = re.compile(r"\w+")
@@ -2956,11 +2996,12 @@ async def gmail_messages_list(user_id: str, request: Request):
     q = request.query_params.get("q", "") or ""
     if q.strip():  # search: filter the ACL-visible set by the query, then paginate
         searched = _gmail_long_runs(q)
-        if _gmail_msgid_empty(searched):
+        reader = caller.email or _service_email(request)
+        if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(
+            conn, mailbox, ids, searched, reader
+        ):
             raise gerr.failed_precondition("Precondition check failed.")
-        matched = _gmail_query(
-            conn, mailbox, ids, searched, caller.email or _service_email(request)
-        )
+        matched = _gmail_query(conn, mailbox, ids, searched, reader)
         total = len(matched)
         rows = matched[offset : offset + limit]
     else:
@@ -3071,12 +3112,12 @@ async def gmail_threads_list(user_id: str, request: Request):
         # A search returns the THREADS its matches are in: Gmail lists a thread whose match is in a
         # reply, and lists it once even when several of its messages match.
         searched = _gmail_long_runs(q)
+        reader = caller.email or _service_email(request)
         matched = (
             []
             if _gmail_msgid_empty(searched)
-            else _by_thread(
-                _gmail_query(conn, mailbox, ids, searched, caller.email or _service_email(request))
-            )
+            or _gmail_group_msgid_empty(conn, mailbox, ids, searched, reader)
+            else _by_thread(_gmail_query(conn, mailbox, ids, searched, reader))
         )
         total = len(matched)
         rows = matched[offset : offset + limit]

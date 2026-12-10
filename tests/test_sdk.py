@@ -62,6 +62,9 @@ def slack():
         lambda: f"{len(c.conversations_members(channel=inc)['members'])} member(s)"
     )
     check("Slack", "users.list")(lambda: f"{len(c.users_list()['members'])} user(s)")
+    check("Slack", "users.info Slackbot")(
+        lambda: c.users_info(user="USLACKBOT")["user"]["profile"]["display_name"]
+    )
     check("Slack", "search.messages")(
         lambda: (
             f"{len(m)} match(es)"
@@ -371,6 +374,13 @@ def github():
     gh = Github(auth=Auth.Token(ADMIN), base_url=f"{BASE}/github")
     repo = gh.get_repo("acme/gateway")  # the SAMPLE corpus is @acme.com; owner is echoed by Backlot
     check("GitHub", "get_repo")(lambda: repo.full_name)
+    check("GitHub", "x-github-media-type")(
+        lambda: (
+            repo.raw_headers["x-github-media-type"]
+            if repo.raw_headers["x-github-media-type"] == "github.v3; format=json"
+            else 1 / 0
+        )
+    )
     issues = list(repo.get_issues(state="all"))
     check("GitHub", "get_issues (issues+PRs)")(lambda: f"{len(issues)} item(s)")
     check("GitHub", "PR marker on /issues")(
@@ -500,7 +510,12 @@ def jira():
     from atlassian import Jira
 
     j = Jira(url=f"{BASE}/atlassian", username="svc@x", password=ADMIN)
-    res = j.get("rest/api/3/search/jql", params={"jql": "project is not EMPTY", "maxResults": 50})
+    # search/jql with no fields serves id alone (see `_jira_issue`), so ask for the field this
+    # check reads.
+    res = j.get(
+        "rest/api/3/search/jql",
+        params={"jql": "project is not EMPTY", "maxResults": 50, "fields": "summary"},
+    )
     check("Jira", "search/jql")(lambda: f"{len(res['issues'])} issue(s)")
     tres = j.get("rest/api/3/search/jql", params={"jql": 'text ~ "latency"'})
     check("Jira", "search/jql text~")(
@@ -527,6 +542,28 @@ def confluence():
     cf = Confluence(url=f"{BASE}/atlassian/wiki", username="svc@x", password=ADMIN)
     res = cf.get("rest/api/content", params={"limit": 50, "expand": "body.storage"})
     check("Confluence", "content.list")(lambda: f"{len(res['results'])} page(s)")
+
+    def orderby_refused():
+        from requests import HTTPError
+
+        rows = [("bogus", "field"), ("bogus DESC", "direction")]
+        got = {}
+        for value, _ in rows:
+            try:
+                cf.get("rest/api/content", params={"orderby": value})
+            except HTTPError as error:
+                got[value] = (error.response.status_code, error.response.json()["message"])
+        assert got == {
+            value: (
+                400,
+                "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
+                f"Unsupported orderBy {part}: {value}",
+            )
+            for value, part in rows
+        }
+        return "invalid orderby refused"
+
+    check("Confluence", "content.list orderby refusal")(orderby_refused)
     handbook = next(p for p in res["results"] if "Handbook" in p["title"])
     kids = cf.get(f"rest/api/content/{handbook['id']}/child/page")
     check("Confluence", "child/page")(lambda: f"children: {kids['size']}")
@@ -559,8 +596,27 @@ def notion():
     )
     pid = synth.notion_id("nt-runbook")
     check("Notion", "pages.retrieve")(lambda: c.pages.retrieve(pid)["object"])
+    check("Notion", "pages.retrieve filter_properties")(
+        lambda: (
+            "title only"
+            if list(
+                c.pages.retrieve(synth.notion_id("nt-task-1"), filter_properties=["title"])[
+                    "properties"
+                ]
+            )
+            == ["title"]
+            else 1 / 0
+        )
+    )
     blocks = c.blocks.children.list(pid)["results"]
     check("Notion", "blocks.children.list")(lambda: f"{len(blocks)} block(s)" if blocks else 1 / 0)
+    typed = {block["type"]: block[block["type"]] for block in blocks}
+    check("Notion", "heading_1.is_toggleable")(
+        lambda: "static heading" if typed["heading_1"]["is_toggleable"] is False else 1 / 0
+    )
+    check("Notion", "paragraph.icon")(
+        lambda: "no icon" if typed["paragraph"]["icon"] is None else 1 / 0
+    )
     did = synth.notion_id("nt-tasks-db")
     db = c.databases.retrieve(did)
     check("Notion", "databases.retrieve")(lambda: db["object"])

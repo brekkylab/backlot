@@ -313,6 +313,15 @@ def validation_body(path: str, errors) -> tuple[int, dict]:
     }
 
 
+def head_content_length(request: Request, status_code: int) -> bool:
+    """Whether a `HEAD` declares the length of the body its `GET` would have carried: it does, but
+    for a 200 that ``backlot.main.report_github_validators`` gzipped, whose `HEAD` declares none
+    as its `GET` declares none (api.github.com, 2026-12-09 (UTC), a `HEAD` with
+    `Accept-Encoding: gzip` of `/repos/psf/requests` and of its issue and tag listings).
+    """
+    return not getattr(request.state, "github_gzipped", False)
+
+
 def head_method_not_allowed(request: Request, response: Response) -> Response | None:
     """The 405 for a `HEAD` on an `/agents/automations` operation, or on an `/agents/repos` or
     `/agents/tasks` one, or ``None`` where the `HEAD` stays the GET's answer.

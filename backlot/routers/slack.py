@@ -1150,10 +1150,10 @@ _MISSING_SCOPE: dict[str, str] = {
 #: Methods no route here serves that real answers `not_an_enterprise` to a token that resolves but
 #: belongs to no Enterprise organization, as every Backlot token does (its `auth.test` answers
 #: `is_enterprise_install: false` and names no `enterprise_id`). Measured against slack.com/api on
-#: 2026-12-10, each as a `GET` and as a `POST` with no argument, to a user token whose `auth.test`
-#: names no `enterprise_id`; with no token and a bogus one each answered `not_authed` and
-#: `invalid_auth`, and `slackbot.feedback.nosuchthing` and `admin.analytics.nosuchthing` answered
-#: `unknown_method` with all three.
+#: 2026-12-10, each as a `GET` and as a `POST` with no argument, to such a user token; with no
+#: token and a bogus one each answered `not_authed` and `invalid_auth`, and
+#: `slackbot.feedback.nosuchthing` and `admin.analytics.nosuchthing` answered `unknown_method`
+#: with all three.
 _NOT_AN_ENTERPRISE = frozenset(
     {
         "admin.analytics.slackbot.skills",
@@ -1298,10 +1298,10 @@ def unserved_answer(request: Request) -> Response | None:
     the name for one it has none by, whatever the credential; and its 404 page for a path that names
     no method. A credential that resolves, on a method :data:`_OTHER_ANSWERS` does not hold, is
     answered `not_an_enterprise` where :data:`_NOT_AN_ENTERPRISE` holds it, `missing_scope` where
-    :data:`_MISSING_SCOPE` holds the scope it needs, and left to the router otherwise, and so is a method of :data:`_ANSWERED_BY_ARGUMENTS` but for the answers its
-    comment gives here, and so are an empty name, the names `.` and `..`, a path ending in `/`, and
-    a name after an escaped run, which ``backlot.main.merge_slashes_before_a_slack_method_name``
-    does not merge."""
+    :data:`_MISSING_SCOPE` holds the scope it needs, and left to the router otherwise, and so is a
+    method of :data:`_ANSWERED_BY_ARGUMENTS` but for the answers its comment gives here, and so are
+    an empty name, the names `.` and `..`, a path ending in `/`, and a name after an escaped run,
+    which ``backlot.main.merge_slashes_before_a_slack_method_name`` does not merge."""
     path = request.scope["path"]
     rest = path.removeprefix("/slack/api/")
     if rest in ("", ".", "..") or path.endswith("/"):

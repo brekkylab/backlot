@@ -3128,6 +3128,55 @@ def test_confluence_cql_search_filtered_by_space(client, admin_h):
     assert bogus["results"] == [] and bogus["totalSize"] == 0
 
 
+def test_confluence_cql_search_result_carries_the_members_real_serves(client, admin_h):
+    """Pins a page row's members in the order real wrote them, the page's `archivedResultCount`
+    after `searchDuration`, and the row's `content._links` with and without an `expand` under
+    `content.`; `confluence_cql_search` and `_confluence_page` record the measurement."""
+    search = "/atlassian/wiki/rest/api/search"
+    body = client.get(search, headers=admin_h, params={"cql": "type=page", "limit": 1}).json()
+    assert list(body) == [
+        "results",
+        "start",
+        "limit",
+        "size",
+        "totalSize",
+        "cqlQuery",
+        "searchDuration",
+        "archivedResultCount",
+        "_links",
+    ]
+    assert body["archivedResultCount"] == 0
+    (row,) = body["results"]
+    assert list(row) == [
+        "content",
+        "title",
+        "excerpt",
+        "url",
+        "resultGlobalContainer",
+        "breadcrumbs",
+        "entityType",
+        "iconCssClass",
+        "lastModified",
+        "friendlyLastModified",
+        "score",
+    ]
+    assert row["breadcrumbs"] == []
+    assert row["score"] == 0.0
+    assert row["iconCssClass"] == "aui-icon content-type-page"
+    assert (row["lastModified"], row["friendlyLastModified"]) == (
+        "2025-06-01T09:00:00.000Z",
+        "Jun 01, 2025",
+    )
+    key = row["content"]["_expandable"]["space"].rsplit("/", 1)[1]
+    assert row["resultGlobalContainer"] == {"title": "handbook", "displayUrl": f"/spaces/{key}"}
+    assert list(row["content"]["_links"]) == ["webui", "self", "tinyui"]
+    for expand in ("content.space", "content.unknown"):
+        (expanded,) = client.get(
+            search, headers=admin_h, params={"cql": "type=page", "limit": 1, "expand": expand}
+        ).json()["results"]
+        assert "editui" in expanded["content"]["_links"], expand
+
+
 def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
     """Pins what :func:`backlot.routers.atlassian.confluence_cql_search` answers an `id`, `ancestor`
     or `parent` clause, alone and beside `type`, `space`, a `~` term and each other, each of those
@@ -3648,7 +3697,7 @@ def test_confluence_cql_search_refuses_a_request_with_no_first_cql(client, admin
 
 def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
     """A row's `cqlcontext` is refused with :func:`backlot.errors.atlassian.cql_context_not_parsed`,
-    naming the first value sent, or served the results of the search without one; the last three
+    naming the first value sent, or served the matching results; the last three
     rows place the refusal among the route's other 400s."""
     url = "/atlassian/wiki/rest/api/search"
     page = [("cql", "type=page"), ("limit", "1")]
@@ -3706,10 +3755,28 @@ def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
         '{"contentId":-9223372036854775808}',
         '{"contentId":null}',
         '{"contentStatuses":["current"]}',
+        '{"contentStatuses":["Current"]}',
+        '{"contentStatuses":["CURRENT"]}',
+        '{"contentStatuses":["trashed"]}',
+        '{"contentStatuses":["nope"]}',
+        '{"contentStatuses":["current","draft"]}',
+        '{"contentStatuses":["nope","draft"]}',
         '{"contentStatuses":[]}',
         '{"contentStatuses":null}',
     )
+    # The status cases measured in confluence_cql_search, beside the parsing cases above.
+    empty = (
+        '{"contentStatuses":["draft"]}',
+        '{"contentStatuses":["archived"]}',
+        '{"contentStatuses":["draft","archived"]}',
+        '{"contentStatuses":["DRAFT"]}',
+        '{"contentStatuses":["Draft"]}',
+        '{"contentStatuses":["ARCHIVED"]}',
+        '{"contentStatuses":["draft","draft"]}',
+        '{"contentStatuses":["archived","draft"]}',
+    )
     rows = [
+        *(([*page, ("cqlcontext", value)], 200, (0, [])) for value in empty),
         *(([*page, ("cqlcontext", value)], 400, refused + value) for value in invalid),
         *(([*page, ("cqlcontext", value)], 200, served) for value in valid),
         ([*page, ("cqlcontext", ""), ("cqlcontext", "nope")], 200, served),
@@ -3733,7 +3800,7 @@ def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
         )
         got.append((query, r.status_code, answer))
     assert got == rows
-    assert not routers_atlassian._cql_context_binds('{"a":' + "[" * 10**6 + "]" * 10**6 + "}")
+    assert routers_atlassian._cql_context('{"a":' + "[" * 10**6 + "]" * 10**6 + "}") is None
 
 
 def test_confluence_cql_search_reads_its_content_type_as_jaxrs_does(client, admin_h):
@@ -6112,72 +6179,127 @@ def private_page(tmp_path_factory):
     )
 
 
-@pytest.mark.parametrize(
-    "query, members",
-    [
-        ("", f"read{{operation {_BOTH_LISTS}}} update{{operation {_BOTH_LISTS}}} _links"),
-        ("expand=", f"read{{operation {_BOTH_LISTS}}} update{{operation {_BOTH_LISTS}}} _links"),
-        ("expand=read", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
-        ("expand=update", f"update{{operation {_NO_LISTS}}} _expandable{{read}} _links"),
-        (
-            "expand=update,read",
-            f"read{{operation {_NO_LISTS}}} update{{operation {_NO_LISTS}}} _links",
-        ),
-        (
-            "expand=update&expand=read",
-            f"read{{operation {_NO_LISTS}}} update{{operation {_NO_LISTS}}} _links",
-        ),
-        ("expand=&expand=read", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
-        ("expand=,read,,", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
-        ("expand=read.bogus", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
-        (
-            "expand=read..restrictions",
-            f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links",
-        ),
-        (
-            "expand=read.restrictions.user",
-            "read{operation restrictions{user _expandable{group}} _expandable{content} _links}"
-            " _expandable{update} _links",
-        ),
-        (
-            "expand=read.restrictions.user.bogus",
-            "read{operation restrictions{user _expandable{group}} _expandable{content} _links}"
-            " _expandable{update} _links",
-        ),
-        (
-            "expand=update.restrictions.group",
-            "update{operation restrictions{group _expandable{user}} _expandable{content} _links}"
-            " _expandable{read} _links",
-        ),
-        (
-            "expand=read.restrictions",
-            "read{operation restrictions{_expandable{user group}} _expandable{content} _links}"
-            " _expandable{update} _links",
-        ),
-        (
-            "expand=read.restrictions.USER",
-            "read{operation restrictions{_expandable{user group}} _expandable{content} _links}"
-            " _expandable{update} _links",
-        ),
-        (
-            "expand=read.restrictions.group,read.restrictions.user",
-            f"read{{operation {_BOTH_LISTS}}} _expandable{{update}} _links",
-        ),
-        (
-            "expand=read.restrictions.user,update",
-            "read{operation restrictions{user _expandable{group}} _expandable{content} _links}"
-            f" update{{operation {_NO_LISTS}}} _links",
-        ),
-        ("expand=bogus", "_expandable{read update} _links"),
-        ("expand=READ", "_expandable{read update} _links"),
-        ("expand=%20read", "_expandable{read update} _links"),
-        ("expand=.read", "_expandable{read update} _links"),
-        ("expand=%20", "_expandable{read update} _links"),
-    ],
-)
-def test_confluence_restrictions_answer_what_expand_names_in_real_shape(
-    private_page, query, members
-):
+_RESTRICTION_EXPAND_ROWS = [
+    ("", f"read{{operation {_BOTH_LISTS}}} update{{operation {_BOTH_LISTS}}} _links"),
+    ("expand=", f"read{{operation {_BOTH_LISTS}}} update{{operation {_BOTH_LISTS}}} _links"),
+    (
+        "expand=read.content",
+        "read{content operation _expandable{restrictions} _links} _expandable{update} _links",
+    ),
+    (
+        "expand=read.content,update",
+        "read{content operation _expandable{restrictions} _links}"
+        f" update{{operation {_NO_LISTS}}} _links",
+    ),
+    (
+        "expand=update.content",
+        "update{content operation _expandable{restrictions} _links} _expandable{read} _links",
+    ),
+    (
+        "expand=read.content,update.content",
+        "read{content operation _expandable{restrictions} _links}"
+        " update{content operation _expandable{restrictions} _links} _links",
+    ),
+    (
+        "expand=update.content,read",
+        f"read{{operation {_NO_LISTS}}}"
+        " update{content operation _expandable{restrictions} _links} _links",
+    ),
+    (
+        "expand=read.content,read.restrictions.user",
+        "read{content operation restrictions{user _expandable{group}} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.restrictions.user,read.content",
+        "read{content operation restrictions{user _expandable{group}} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.content,read.restrictions",
+        "read{content operation restrictions{_expandable{user group}} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.content.bogus",
+        "read{content operation _expandable{restrictions} _links} _expandable{update} _links",
+    ),
+    (
+        "expand=read.content.",
+        "read{content operation _expandable{restrictions} _links} _expandable{update} _links",
+    ),
+    (
+        "expand=read.content,",
+        "read{content operation _expandable{restrictions} _links} _expandable{update} _links",
+    ),
+    ("expand=read.Content", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
+    (
+        "expand=read.restrictions.content",
+        "read{operation restrictions{_expandable{user group}} _expandable{content} _links}"
+        " _expandable{update} _links",
+    ),
+    ("expand=content", "_expandable{read update} _links"),
+    ("expand=READ.content", "_expandable{read update} _links"),
+    ("expand=read", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
+    ("expand=update", f"update{{operation {_NO_LISTS}}} _expandable{{read}} _links"),
+    (
+        "expand=update,read",
+        f"read{{operation {_NO_LISTS}}} update{{operation {_NO_LISTS}}} _links",
+    ),
+    (
+        "expand=update&expand=read",
+        f"read{{operation {_NO_LISTS}}} update{{operation {_NO_LISTS}}} _links",
+    ),
+    ("expand=&expand=read", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
+    ("expand=,read,,", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
+    ("expand=read.bogus", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
+    (
+        "expand=read..restrictions",
+        f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links",
+    ),
+    (
+        "expand=read.restrictions.user",
+        "read{operation restrictions{user _expandable{group}} _expandable{content} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.restrictions.user.bogus",
+        "read{operation restrictions{user _expandable{group}} _expandable{content} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=update.restrictions.group",
+        "update{operation restrictions{group _expandable{user}} _expandable{content} _links}"
+        " _expandable{read} _links",
+    ),
+    (
+        "expand=read.restrictions",
+        "read{operation restrictions{_expandable{user group}} _expandable{content} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.restrictions.USER",
+        "read{operation restrictions{_expandable{user group}} _expandable{content} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.restrictions.group,read.restrictions.user",
+        f"read{{operation {_BOTH_LISTS}}} _expandable{{update}} _links",
+    ),
+    (
+        "expand=read.restrictions.user,update",
+        "read{operation restrictions{user _expandable{group}} _expandable{content} _links}"
+        f" update{{operation {_NO_LISTS}}} _links",
+    ),
+    ("expand=bogus", "_expandable{read update} _links"),
+    ("expand=READ", "_expandable{read update} _links"),
+    ("expand=%20read", "_expandable{read update} _links"),
+    ("expand=.read", "_expandable{read update} _links"),
+    ("expand=%20", "_expandable{read update} _links"),
+]
+
+
+def test_confluence_restrictions_answer_what_expand_names_in_real_shape(private_page):
     """Each row is real's answer to the same query, member names and order, as measured where
     `_restriction_expansions` and the comment in `confluence_restrictions` say. Every operation
     served links to itself, and the answer ends with real's links."""
@@ -6201,20 +6323,63 @@ def test_confluence_restrictions_answer_what_expand_names_in_real_shape(
         "scheme": "http",
         "server": ("m", 80),
         "path": "/",
-        "query_string": query.encode(),
+        "query_string": b"",
         "app": app,
         "headers": [(b"authorization", f"Bearer {s.admin_token}".encode())],
     }
-    request = Request(scope)
-    result = asyncio.run(confluence_restrictions(str(cid), request))
-    assert _members(result) == members
-    path = f"{_site(request)}/wiki/rest/api/content/{cid}/restriction/byOperation"
-    assert result["_links"] == {"self": path, "base": f"{_site(request)}/wiki", "context": "/wiki"}
-    for op in ("read", "update"):
-        if op in result:
-            assert result[op]["_links"] == {"self": f"{path}/{op}"}
-            if "user" in result[op].get("restrictions", {}):
-                assert result[op]["restrictions"]["user"]["results"]  # the private doc's author
+    actual, expected = [], []
+    for query, members in _RESTRICTION_EXPAND_ROWS:
+        scope["query_string"] = query.encode()
+        request = Request(scope)
+        result = asyncio.run(confluence_restrictions(str(cid), request))
+        path = f"{_site(request)}/wiki/rest/api/content/{cid}/restriction/byOperation"
+        assert result["_links"] == {
+            "self": path,
+            "base": f"{_site(request)}/wiki",
+            "context": "/wiki",
+        }
+        for op in ("read", "update"):
+            if op in result:
+                assert result[op]["_links"] == {"self": f"{path}/{op}"}
+                if "user" in result[op].get("restrictions", {}):
+                    assert result[op]["restrictions"]["user"]["results"]
+                if "content" in result[op]:
+                    content = result[op]["content"]
+                    assert list(content) == [
+                        "id",
+                        "type",
+                        "ari",
+                        "base64EncodedAri",
+                        "status",
+                        "title",
+                        "macroRenderedOutput",
+                        "extensions",
+                        "_expandable",
+                        "_links",
+                    ]
+                    assert content["id"] == str(cid)
+                    assert content["title"] == "P"
+                    assert list(content["_expandable"]) == [
+                        "container",
+                        "metadata",
+                        "restrictions",
+                        "history",
+                        "body",
+                        "version",
+                        "descendants",
+                        "space",
+                        "childTypes",
+                        "schedulePublishInfo",
+                        "operations",
+                        "schedulePublishDate",
+                        "children",
+                        "ancestors",
+                        "draftVersion",
+                    ]
+                    result[op]["content"] = None  # the row names the page without descending
+        actual.append((query, _members(result)))
+        expected.append((query, members))
+    assert actual == expected
 
 
 _HANDBOOK = served_id("confluence", "cf-handbook")

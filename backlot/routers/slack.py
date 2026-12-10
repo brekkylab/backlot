@@ -179,6 +179,15 @@ _P_SEARCH = [
     qp("page", "integer"),
     qp("sort"),
     qp("sort_dir"),
+    qp(
+        "highlight",
+        "boolean",
+        description=(
+            "Marks the query's terms in each message match's text between U+E000 and U+E001."
+            " Any value but 0 and the empty string marks; those two, and an absent parameter,"
+            " leave the text as stored."
+        ),
+    ),
 ]
 _P_SEARCH_FILES = [qp("query", required=True), qp("count", "integer")]
 
@@ -1084,8 +1093,10 @@ _ANSWERED_BY_ARGUMENTS = {
 #: `emoji.list`, `files.list`, `pins.list` and `team.info`, to its bot token too, and on
 #: 2026-10-20 for `emoji.list`, `files.list` and `admin.users.list`: each answered `200` with
 #: `missing_scope`, `needed` the scope below and `provided` the token's scopes as the
-#: `x-oauth-scopes` header of its `auth.test` answer gives them. Each `needed` below is also the
-#: scope the method's own page on docs.slack.dev lists for a user token, read 2026-12-01. The four
+#: `x-oauth-scopes` header of its `auth.test` answer gives them. On 2026-12-08 the three `todos`
+#: methods answered that user token the same, each as a `GET` and as a `POST` with no argument.
+#: Each `needed` below is also the scope the method's own page on docs.slack.dev lists for a user
+#: token, read 2026-12-01, and for the three `todos` methods read 2026-12-08. The four
 #: served methods the bot token was refused for (`conversations.list`, `conversations.info`,
 #: `users.list`, `users.info`) are not here: a token that resolves is served them here whatever
 #: scopes it holds. A method not in this table keeps the router's 404 for a token that resolves,
@@ -1104,6 +1115,9 @@ _MISSING_SCOPE: dict[str, str] = {
     "stars.list": "stars:read",
     "team.info": "team:read",
     "team.profile.get": "users.profile:read",
+    "todos.create": "todos:write",
+    "todos.list": "todos:read",
+    "todos.update": "todos:write",
     "usergroups.list": "usergroups:read",
     "usergroups.users.list": "usergroups:read",
     "users.profile.get": "users.profile:read",
@@ -2234,10 +2248,58 @@ def _search_block(
     return block
 
 
-def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
+# Slack's highlight markers, the private-use pair its docs name for marking the query's terms
+# in search results ("All search methods support the `highlight` parameter", docs.slack.dev
+# reference for search.messages, read 2026-12-08): U+E000 starts a marked span, U+E001 ends it.
+_HL_START, _HL_END = "\ue000", "\ue001"
+
+
+def _highlight_param(request: Request) -> bool:
+    """Whether `highlight` marks the query's terms. Measured against slack.com/api on 2026-11-28:
+    `highlight=1`, `=true` and `=abc` each wrapped the term, while `=0` and an empty value left the
+    text as stored -- so the switch is the value itself, not whether it names a truthy word, and
+    an absent parameter is the plain side."""
+    return _param(request, "highlight") not in (None, "", "0")
+
+
+def _marked_texts(conn, texts: list[str], terms: str, phrase: bool) -> list[str]:
+    """`texts` with what the search matched in each wrapped in Slack's markers. The match is the
+    search's own, `store._fts_match` over the parsed query, run through an FTS5 table with the
+    index's tokenizer, so a word the search found by its stem is the word marked: on 2026-12-08 a
+    one-word query on slack.com/api wrapped that word's plural in the hits whose text held it. A
+    text the match does not reach, and every text of a corpus searched without FTS5, is returned
+    as stored.
+
+    The table is written under `overlay.LOCK`, for the reason `store._fts_query_terms` gives for
+    its own."""
+    match = store._fts_match(terms, phrase=phrase)
+    if not match or not store._has_fts(conn, "slack"):
+        return texts
+    with overlay.LOCK:
+        conn.execute("DROP TABLE IF EXISTS temp.slack_highlight")
+        conn.execute(
+            "CREATE VIRTUAL TABLE temp.slack_highlight USING fts5(t, tokenize='porter unicode61')"
+        )
+        conn.executemany(
+            "INSERT INTO temp.slack_highlight(rowid, t) VALUES (?, ?)",
+            list(enumerate(texts, 1)),
+        )
+        marked = dict(
+            conn.execute(
+                "SELECT rowid, highlight(slack_highlight, 0, ?, ?) FROM temp.slack_highlight "
+                "WHERE slack_highlight MATCH ?",
+                (_HL_START, _HL_END, match),
+            )
+        )
+        conn.execute("DROP TABLE temp.slack_highlight")
+    return [marked.get(i, text) for i, text in enumerate(texts, 1)]
+
+
+def _messages_block(request: Request, *, empty_sort_dir_ok: bool, highlight: bool = False):
     """Shared message-search core for search.messages and search.all. Returns (query, block,
     counts) or (error_dict, None, None). `empty_sort_dir_ok` is search.messages' half of the rule on
-    `_SORT_DIRS`."""
+    `_SORT_DIRS`; `highlight` marks what the search matched in each match's text
+    (`_marked_texts`)."""
     conn = auth.conn(request)
     caller, err = _caller_or_error(request)
     if err is not None:
@@ -2277,7 +2339,14 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
             phrase=phrase,
             order_by=order_by,
         )
-        return [_search_match(conn, r) for r in rows]
+        matches = [_search_match(conn, r) for r in rows]
+        if highlight:
+            # `text` alone: on 2026-12-08 slack.com/api marked the text of ten hits and none of
+            # their `blocks`.
+            texts = _marked_texts(conn, [m["text"] for m in matches], terms, phrase)
+            for m, text in zip(matches, texts):
+                m["text"] = text
+        return matches
 
     return query, _search_block(total, count, counts["page"], matches_on), counts
 
@@ -2289,7 +2358,9 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
     openapi_extra={"parameters": _P_SEARCH},
 )
 async def search_messages(request: Request):
-    query, block, _ = _messages_block(request, empty_sort_dir_ok=True)
+    query, block, _ = _messages_block(
+        request, empty_sort_dir_ok=True, highlight=_highlight_param(request)
+    )
     if block is None:
         return query  # error dict
     return {"ok": True, "query": query, "messages": block}
@@ -2339,7 +2410,9 @@ async def search_all(request: Request):
     that same value at `count=0`, `count=-1`, `count=101`, `page=0`, `page=2`, `page=1000`,
     `cursor=*`, `highlight=true` and `sort=timestamp`, and on the two queries whose ``messages``
     and ``files`` had matches, 38 and 20 on one and 7 and 4 on the other."""
-    query, block, counts = _messages_block(request, empty_sort_dir_ok=False)
+    query, block, counts = _messages_block(
+        request, empty_sort_dir_ok=False, highlight=_highlight_param(request)
+    )
     if block is None:
         return query  # error dict
     files = _search_block(0, counts["count"], counts["page"], lambda offset, count: [])

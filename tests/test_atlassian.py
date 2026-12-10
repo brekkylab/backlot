@@ -3102,9 +3102,6 @@ def test_confluence_dates_an_epoch_zero_page_on_both_routes(tmp_path):
 
 
 def test_confluence_cql_search_excerpt_reaches_360_characters(tmp_path):
-    """Pins that :func:`backlot.routers.atlassian.confluence_cql_search` does not cut a page's
-    `excerpt` at 200 characters and caps longer pages at the 360 characters measured on real
-    Confluence Cloud."""
     body_56 = "s" * 56
     body_253 = "a" * 253
     body_360 = "b" * 360

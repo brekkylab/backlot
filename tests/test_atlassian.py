@@ -11729,6 +11729,7 @@ _AVATAR = "/atlassian/rest/api/3/issuetype/999/avatar2"
 _PREFERENCES = "/atlassian/rest/api/3/mypreferences"
 _JSON_OR_TEXT = "application/json, text/plain"
 _AGENTS = "/atlassian/rest/api/3/agents/bulk/invoke/batch"
+_SESSIONS = "/atlassian/rest/api/3/agents/sessions/search"
 _POLICIES = "/atlassian/rest/api/3/policies/project/NOPE/policies"
 _JSON = "application/json"
 
@@ -11784,6 +11785,11 @@ _JSON = "application/json"
             )
         ),
         ("POST", _AGENTS.replace("/3/", "/2/"), "admin", _JSON, "{}", 404, None, None),
+        # the agent session search, which lets an absent body past and has no v2 spelling
+        ("POST", _SESSIONS, "none", None, None, 401, None, None),
+        ("POST", _SESSIONS, "none", _JSON, "{}", 401, None, None),
+        ("POST", _SESSIONS, "none", "text/plain", "x", 415, "text/plain", _JSON),
+        ("POST", _SESSIONS.replace("/3/", "/2/"), "none", _JSON, "{}", 404, None, None),
         *(
             ("POST", f"{api}/bulk/issues/nosuchthing", "none", _JSON, "{}", 404, None, None)
             for api in ("/atlassian/rest/api/2", "/atlassian/rest/api/3")

@@ -2863,8 +2863,12 @@ def _jira_v2_spellings() -> dict[str, str]:
     two agent invocations their 400, while `POST bulk/issues/nosuchthing` was the 404 of a path
     neither document publishes. The baseline lists what each document publishes, so these spellings
     are read here rather than written there.
+
+    `agents/sessions/search` has none: on 2026-12-10, with no credential and with a
+    non-administrator's, every `POST` to `/rest/api/2/agents/sessions/search` drew 404 "No endpoint
+    POST /rest/api/2/agents/sessions/search.", where the `/rest/api/3` path drew the 401.
     """
-    listed = {e["operation"] for e in _JIRA_BASELINE}
+    listed = {e["operation"] for e in _JIRA_BASELINE} | {"POST /rest/api/2/agents/sessions/search"}
     spellings = {}
     for e in _JIRA_BASELINE:
         method, path = e["operation"].split(" ", 1)

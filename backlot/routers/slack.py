@@ -473,13 +473,15 @@ _INT_NAME = re.compile(r"0|-?[1-9][0-9]*")
 
 
 class Undecodable(str):
-    """A form value whose bytes are not UTF-8. Real reads it as an argument that is there and names
-    nothing: `channel=%FF` is `channel_not_found`, `limit=%FF` the number refusal and `token=%FF`
-    `invalid_auth`, beside a valid bearer header too. So it is a U+FFFD to the methods, and
-    `api_test` echoes it as `null`, as real does. Two arguments are the exceptions: real answers
-    `internal_error` for a search's `query`, on each search method, after the credential and the
-    number and `sort_dir` refusals, and `conversations_replies` reads its `ts` from `text`, the
-    value with U+FFFD in place of what is not UTF-8 and the rest kept."""
+    """A form or query-string value whose bytes are not UTF-8. Real reads a form's as an argument
+    that is there and names nothing: `channel=%FF` is `channel_not_found`, `limit=%FF` the number
+    refusal and `token=%FF` `invalid_auth`, beside a valid bearer header too. So it is a U+FFFD to
+    the methods, and `api_test` echoes it as `null`, as real does. Two arguments are the exceptions:
+    real answers `internal_error` for a search's `query` in a form, on each search method, after the
+    credential and the number and `sort_dir` refusals, and `conversations_replies` reads its `ts`
+    from `text`, the value with U+FFFD in place of what is not UTF-8 and the rest kept. A search's
+    `query` in the query string is served (slack.com/api, 2026-12-09, `query=%FF` on each search
+    method)."""
 
     text: str
 
@@ -611,6 +613,18 @@ def read_body(
     return args, error
 
 
+def read_query_string(query: bytes) -> tuple[dict[str, str], str | None]:
+    """The arguments a query string carries, as real reads them, and the error real refuses them
+    with instead of running the method, or None. The names are read as a body's names are read
+    (:func:`_register`): `.` and a space are `_`, a `[` with no `]` after it is `_`, and an integer
+    name is no argument. Its pieces are read by :func:`_query_pairs`, and a query that names
+    nothing is no argument rather than a refusal.
+
+    Measured against slack.com/api on 2026-10-20, one `GET /api/api.test` per row."""
+    args, error = _register(_query_pairs(query))
+    return args or {}, error
+
+
 def _form_pairs(body: bytes) -> list[tuple[bytes, bytes]]:
     """The decoded (name, value) of each `&`-separated piece of a form body that holds a `=`: a
     piece without one is dropped (`a=b&c` reads `a` alone, and `a` alone is `invalid_form_data`).
@@ -620,6 +634,17 @@ def _form_pairs(body: bytes) -> list[tuple[bytes, bytes]]:
         name, eq, value = piece.partition(b"=")
         if eq:
             pairs.append((_unquote(name), _unquote(value)))
+    return pairs
+
+
+def _query_pairs(query: bytes) -> list[tuple[bytes, bytes]]:
+    """The decoded (name, value) of each `&`-separated piece of a query string: a piece without
+    `=` is an argument with an empty value (`?a` echoes `"a": ""`), where a form body drops it
+    (:func:`_form_pairs`). `+` is a space and `%XX` a byte, and any other `%` is kept as sent."""
+    pairs = []
+    for piece in query.split(b"&"):
+        name, eq, value = piece.partition(b"=")
+        pairs.append((_unquote(name), _unquote(value) if eq else b""))
     return pairs
 
 
@@ -1656,13 +1681,16 @@ async def api_test(request: Request):
     is served. The query's arguments come first in `args`, then the body's, and the token read is
     `token`: in the place of the body's `token` field, an empty one included, and last when it came
     in the bearer header alone. A non-empty `error` answers `ok: false` with that error, `null` for
-    a body's that is not UTF-8, and `args` beside it. Measured against slack.com/api on 2026-10-13
-    and 2026-10-20."""
+    one that is not UTF-8, and `args` beside it. Measured against slack.com/api on 2026-10-13 and
+    2026-10-20."""
+    query, _ = registered_query(request)
     if _credential_sent(request):
         _, refusal = _caller_or_error(request)
         if refusal is not None:
             return refusal
-    args: dict[str, str | None] = dict(request.query_params)
+    args: dict[str, str | None] = {
+        k: None if isinstance(v, Undecodable) else v for k, v in query.items()
+    }
     form = getattr(request.state, "_form", None)
     if form:
         args.update({k: None if isinstance(v, Undecodable) else v for k, v in form.items()})
@@ -2338,7 +2366,8 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool, highlight: boo
     if err is not None:
         return err, None, None
     query = _param(request, "query") or ""
-    if isinstance(query, Undecodable):
+    form = getattr(request.state, "_form", None) or {}
+    if isinstance(form.get("query"), Undecodable):
         return _err("internal_error"), None, None
     # Absent is `invalid_arguments` above, and blank is `no_query` (`_QUERY_BLANKS`).
     if not query.strip(_QUERY_BLANKS):
@@ -2414,7 +2443,8 @@ async def search_files(request: Request):
     if err is not None:
         return err
     query = _param(request, "query") or ""
-    if isinstance(query, Undecodable):
+    form = getattr(request.state, "_form", None) or {}
+    if isinstance(form.get("query"), Undecodable):
         return _err("internal_error")
     if not query.strip(_QUERY_BLANKS):
         return _err("no_query")
@@ -3830,15 +3860,27 @@ def _channel_name(conn, channel_id: str) -> str | None:
     return None
 
 
+def registered_query(request: Request) -> tuple[dict[str, str], str | None]:
+    """A request's query string as real reads it (:func:`read_query_string`), parsed once per
+    request."""
+    cached = getattr(request.state, "_query", None)
+    if cached is None:
+        cached = read_query_string(request.scope.get("query_string", b""))
+        request.state._query = cached
+    return cached
+
+
 def _param(request: Request, key: str) -> str | None:
     """An argument's value: the body's (``read_post_body``), else the query string's. Real reads the
     body's when both send one (slack.com/api, 2026-10-20): on `api.test`, on `limit` on
     `conversations.list`, `users.list` and `conversations.history`, on `count` on `search.messages`
-    and on `types` on `conversations.list`."""
+    and on `types` on `conversations.list`. The query string's names are read as real reads them
+    (:func:`registered_query`), so `a.b` in the query is the `a_b` a method asks for."""
     form = getattr(request.state, "_form", None)
     if form and key in form:
         return form[key]
-    return request.query_params.get(key)
+    query, _ = registered_query(request)
+    return query.get(key)
 
 
 # How real reads the numbers a paged method takes, measured against slack.com/api from 2026-10-10

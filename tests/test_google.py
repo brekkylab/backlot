@@ -16243,6 +16243,23 @@ _GMAIL_BRACE_ROWS = [
     ('{Rollout {"()"}}', ["plan", "deck", "lunch"]),
     ("-{Rollout {}}", []),
     ("-{{}}", []),
+    # a top-level `OR`, as `_gmail_or_groups` reads it
+    ('from:me OR NOT subject:"', ["lunch"]),
+    ("probe OR NOT from:me", ["plan", "deck", "lunch"]),
+    ("probe from:me OR to:me", ["plan", "lunch"]),
+    ("from:me OR to:me probe", ["plan", "lunch"]),
+    ("probe -from:me OR to:me", ["plan"]),
+    ("label:inbox probe OR from:me", ["plan"]),
+    ("from:me OR to:me OR label:inbox probe", ["plan", "lunch"]),
+    ('"()" OR probe', ["plan", "lunch"]),
+    ("from:me OR OR to:me", ["plan", "deck", "lunch"]),
+    ("from:me OR", ["lunch"]),
+    ("OR from:me", ["lunch"]),
+    ("OR", ["plan", "deck", "lunch"]),
+    # an `OR` inside a `-(…)` group, as `_gmail_query` reads it through `_gmail_or_groups`
+    ("-(from:me OR to:me)", []),
+    ("-(probe from:me OR to:me)", ["deck"]),
+    ("-(from:me OR)", ["plan", "deck"]),
     # On 2026-11-21 (three times each) real answered `the` and `the probe` inside 500 braces as
     # `{the}` and `{the probe}`, inside 950 parentheses as `the` and `the probe`, `the` inside 400
     # `({` pairs as `the`, and `-` before 500 braces or 950 parentheses around `the` as `-the`.
@@ -16257,8 +16274,8 @@ _GMAIL_BRACE_ROWS = [
 
 
 def test_gmail_brace_groups_and_quoted_punctuation_values(tmp_path):
-    """Each row is how the comments on `_gmail_braces` and `_gmail_brace_ids`, at
-    `_GMAIL_GROUP_PIECE` and in `_parse_gmail_q` read its query, over both listings. `plan` and
+    """Each row is how the comments on `_gmail_or_groups`, `_gmail_braces` and `_gmail_brace_ids`,
+    at `_GMAIL_GROUP_PIECE` and in `_parse_gmail_q` read its query, over both listings. `plan` and
     `deck` are from bob to the caller in the inbox, `lunch` from the caller to bob in sent;
     `Rollout` is in `plan`'s title alone, `Q4` in `deck`'s, and `probe` in `plan`'s body and
     `lunch`'s title."""
@@ -27203,6 +27220,18 @@ _GMAIL_RFC822MSGID_ROWS = [
     ('-{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
     ('-{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:""}', ["lunch", "bare"]),
     ('-{rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
+    # an empty quoted value beside a top-level `OR`, as `_gmail_or_groups` reads it
+    ('rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com', ["plan"]),
+    ('rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:""', ["plan"]),
+    ('rfc822msgid:"" OR -rfc822msgid:plan-2026-02-01@acme.com', ["lunch", "bare"]),
+    ('-rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:""', ["lunch", "bare"]),
+    (
+        'rfc822msgid:"" OR subject:zzzq',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    # a negated parenthesis group holding an empty value answers every message but the ones its
+    # other terms name, as `_gmail_drop_empty_msgid` reads it
+    ('-(rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com)', ["lunch", "bare"]),
     # an `rfc822msgid:` with an empty quoted value is refused with 400 on `messages.list` and
     # answered with 200 and no threads on `threads.list`, as `_gmail_msgid_empty` reads it
     ('rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
@@ -27251,17 +27280,51 @@ _GMAIL_RFC822MSGID_ROWS = [
         '-{rfc822msgid:"" rfc822msgid:""}',
         {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
     ),
+    # a `}` ending a bare `rfc822msgid:` value is refused, as `_gmail_group_msgid_empty` reads it
+    (
+        "{rfc822msgid:}",
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        "{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:}",
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    # a negated empty value inside a group, as `_gmail_msgid_empty` reads it
+    ('-{-rfc822msgid:""}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    (
+        '-{-rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{ -rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com }',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-{-rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-(-rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com)',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-{NOT rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
     # a lone quote is no refusal: 200 and no message on both listings
     ('rfc822msgid:"', []),
+    # a bare empty value with a space before the `}` is no refusal either
+    ("{rfc822msgid: }", []),
 ]
 
 
 def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
-    """The rules `_gmail_msgid_value`, `_gmail_brace_glued`, `_gmail_msgid_empty` and
-    `_gmail_group_msgid_empty` record, on both listings: the message whose `Message-ID` the value
-    names, and with `-` or `NOT` in front every other message; a `}` glued to a value ends the
-    value, and an empty quoted value is a 400 on `messages.list` and no thread on `threads.list`
-    as `_gmail_msgid_empty` and `_gmail_group_msgid_empty` read it."""
+    """The rules `_gmail_msgid_value`, `_gmail_brace_glued`, `_gmail_msgid_empty`,
+    `_gmail_group_msgid_empty`, `_gmail_or_groups` and `_gmail_drop_empty_msgid` record, on both
+    listings: the message whose `Message-ID` the value names, and with `-` or `NOT` in front every
+    other message; a `}` glued to a value ends the value, and an empty quoted value is a 400 on
+    `messages.list` and no thread on `threads.list` as `_gmail_msgid_empty` and
+    `_gmail_group_msgid_empty` read it."""
     records = [
         {
             "source_type": "gmail",

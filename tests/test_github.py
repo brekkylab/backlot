@@ -1206,7 +1206,7 @@ def test_github_state_is_reals_enum_refused_on_issues_and_absorbed_on_pulls(tmp_
         open_rows = c.get(f"{base}/pulls", headers=h, params={"state": "open"}).json()
         assert [r["title"] for r in open_rows] == ["PR open"]
         assert len(c.get(f"{base}/pulls", headers=h, params={"state": "all"}).json()) == 2
-        for value in ("bogus", "OPEN", ""):
+        for value in ("bogus", "OPEN", "", "\x0bbogus"):
             issues = c.get(f"{base}/issues", headers=h, params={"state": value})
             assert issues.status_code == 422, value
             assert issues.headers["content-type"] == "application/json; charset=utf-8"
@@ -1218,6 +1218,10 @@ def test_github_state_is_reals_enum_refused_on_issues_and_absorbed_on_pulls(tmp_
                 "documentation_url": "https://docs.github.com/v3/issues/#list-issues",
                 "status": "422",
             }, value
+            if "\x0b" in value:
+                # the row holding a control character, whose `\\u` escape real writes upper-case
+                assert rb'"value":"\u000Bbogus"' in issues.content, value
+                assert rb"\u000b" not in issues.content, value
             absorbed = c.get(f"{base}/pulls", headers=h, params={"state": value})
             assert absorbed.status_code == 200, value
             assert absorbed.json() == open_rows, value

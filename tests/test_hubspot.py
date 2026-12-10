@@ -3229,6 +3229,11 @@ _MISSING_ID_SPELLINGS = [
     ('"missing-id"', "missing-id"),
     (r'"missing\u002did"', "missing-id"),
     (r'"missing\"\\id"', 'missing"\\id'),
+    # control characters, a literal backslash-u and a backslash beside a control character: the
+    # 207's bytes carry each genuine escape in upper-case hex and leave the rest as written
+    (r'"\u000bmissing"', "\x0bmissing"),
+    (r'"\\u000bmissing"', "\\u000bmissing"),
+    (r'"\\\u000bmissing"', "\\\x0bmissing"),
 ]
 
 
@@ -3265,6 +3270,16 @@ def test_hubspot_batch_read_names_a_missing_id_as_the_body_spells_it(client, adm
             )
         )
         expected.append((207, ("COMPLETE", [], 1, 1), "OBJECT_NOT_FOUND", {"ids": echoed}))
+        # the rows naming a control character, a literal backslash-u or a backslash beside one:
+        # a genuine escape takes upper-case hex, the rest keep the spelling written for them
+        for decoded, written, never in (
+            ("\x0bmissing", b'"\\u000Bmissing"', b'"\\u000bmissing"'),
+            ("\\u000bmissing", b'"\\\\u000bmissing"', b'"\\\\u000Bmissing"'),
+            ("\\\x0bmissing", b'"\\\\\\u000Bmissing"', b'"\\\\\\u000bmissing"'),
+        ):
+            if decoded in echoed:
+                assert written in r.content, decoded
+                assert never not in r.content, decoded
     assert answered == expected
 
 

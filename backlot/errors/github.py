@@ -110,6 +110,12 @@ def owns(path: str) -> bool:
     return path.startswith(PREFIX)
 
 
+#: This envelope writes a control character's `\\u` escape in upper-case hex, as
+#: `backlot.errors.atlassian.uppercase_control_escapes` does; the dispatch in
+#: `backlot.errors.refusal_response` reads the opt-in.
+uppercase_control_hex = True
+
+
 #: What real's JSON responses declare, 200 and error alike, on every GitHub route measured but one.
 JSON_MEDIA_TYPE = "application/json; charset=utf-8"
 

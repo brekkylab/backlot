@@ -241,9 +241,10 @@ async def _http_exception_handler(request: Request, exc: StarletteHTTPException)
     # RFC 7807 on `application/problem+json`, where its other 400s are plain JSON. The exception
     # carries it, because the path and status this is reached by are the same for both and
     # `errors.json_media_type` sees only those two. `None` leaves `JSONResponse`'s own type alone.
-    return JSONResponse(
-        status_code=exc.status_code,
-        content=body,
+    return errors.refusal_response(
+        request.scope["path"],
+        exc.status_code,
+        body,
         headers=headers,
         media_type=getattr(exc, "media_type", None),
     )
@@ -255,7 +256,7 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
     if answer is None:
         return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
     status_code, body = answer
-    return JSONResponse(status_code=status_code, content=body)
+    return errors.refusal_response(request.url.path, status_code, body)
 
 
 class _Layer:

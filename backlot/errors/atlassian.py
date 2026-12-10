@@ -152,6 +152,11 @@ def owns(path: str) -> bool:
     return path == PREFIX or path.startswith(f"{PREFIX}/")
 
 
+#: This envelope writes a control character's `\\u` escape in upper-case hex, as
+#: :func:`uppercase_control_escapes` does; `backlot.errors.refusal_response` reads the opt-in.
+uppercase_control_hex = True
+
+
 #: The one segment under the site that is Jira's REST API. Everything that is neither this nor
 #: :data:`WIKI` is the product's own web surface, which answers the HTML page rather than either
 #: API's 404: measured 2026-09-22, `/foo`, `/ex/jira/x`, `/restx/api/3/serverInfo` and `/browse/…`
@@ -2352,6 +2357,31 @@ def escape_past_bmp(written: str) -> str:
     return _PAST_BMP.sub(escapes, written)
 
 
+#: A `\\u00XX` escape, or any other escape: alternatives in one pass, so each escape is consumed
+#: whole and what follows it is read afresh.
+_CONTROL_ESCAPE = re.compile(r"\\(?:u00([0-9a-fA-F]{2})|.)", re.DOTALL)
+
+
+def uppercase_control_escapes(written: str) -> str:
+    """JSON text with each genuine `\\u00XX` escape's hex in upper case, as the writers Atlassian,
+    GitHub and HubSpot answer with write a control character on the paths measured for it:
+    `\\u000B`, where `json.dumps` writes `\\u000b`. Callers apply it only on those paths, so
+    every other answer keeps `json.dumps`' spelling.
+
+    Escapes are consumed one at a time, so only an escape the JSON text itself holds is
+    upper-cased: a literal `\\u000b` in a string, which the text writes as `\\\\u000b`, keeps its
+    lower-case hex, and a backslash beside a control character, written `\\\\\\u000b`, keeps
+    the escaped backslash and upper-cases the control character's escape. A two-character
+    escape (`\\n`, `\\t`) is not a `\\u` escape and is left alone, as is a raw DEL, which
+    `json.dumps` does not escape."""
+
+    def upper(match: re.Match[str]) -> str:
+        hex_digits = match.group(1)
+        return match.group() if hex_digits is None else f"\\u00{hex_digits.upper()}"
+
+    return _CONTROL_ESCAPE.sub(upper, written)
+
+
 def rendered(request, status_code: int, body, headers=None) -> Response | None:
     """The response for a refusal whose bytes are not its JSON, or None for the ``JSONResponse``
     around ``body`` every other one gets (``backlot.errors.rendered`` asks).
@@ -2361,7 +2391,10 @@ def rendered(request, status_code: int, body, headers=None) -> Response | None:
     Jira cannot read (:func:`accepts`): `foo` on a 405, the search's 415, the no-endpoint 404 and
     the 406, measured 2026-10-13, which are the ones such a header reaches. Confluence's `errors`
     list, on its 405, 406 and 415, is :func:`confluence_refusal`'s, and its other refusals are
-    written by :func:`_confluence_json`, whose escapes past U+FFFF are real's own.
+    written by :func:`_confluence_json` over :func:`uppercase_control_escapes`, whose escapes
+    past U+FFFF are real's own. The upper-casing is this refusal path's alone:
+    `_confluence_json` itself keeps `json.dumps`' spelling, as the CQL search's 200, which
+    writes through it directly, does.
     """
     if isinstance(body, bytes):
         return Response(body, status_code=status_code, headers=headers)
@@ -2372,7 +2405,7 @@ def rendered(request, status_code: int, body, headers=None) -> Response | None:
             encoded = json.dumps(body, separators=(",", ":")).encode()
             return confluence_refusal(status_code, encoded, accept, headers)
         return Response(
-            _confluence_json(body),
+            uppercase_control_escapes(_confluence_json(body).decode()),
             status_code=status_code,
             headers=headers,
             media_type="application/json",

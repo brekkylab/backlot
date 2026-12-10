@@ -23,8 +23,10 @@ from backlot import pagination, store, synth
 from backlot.graphql import node_utf8
 from backlot.graphql.linear_filters import (
     SCALARS,
+    TEAM_UUID,
     UUID_SHAPE,
     argument_validation_error,
+    as_served_id,
     compile_comment_filter,
     compile_issue_filter,
 )
@@ -1024,7 +1026,7 @@ def _resolve_one_issue_id(conn, value: str) -> str:
     schema lets an identifier's suffix be any text, so an identifier Backlot actually serves
     (`ENG-abc`) is found before the shape is judged, and only a value that names nothing is held to
     Linear's rule."""
-    row = store.linear_by_id(conn, value)
+    row = store.linear_by_id(conn, as_served_id(value))
     if row is None:
         row = store.linear_issue_by_identifier(conn, value)
     if row is not None:
@@ -1044,10 +1046,16 @@ def _resolve_issue_ids(info, flt):
     out = {}
     for k, v in flt.items():
         if k == "id" and isinstance(v, dict):
+            # A null list operand on the id comparator is a condition every row passes, as on any
+            # string or list operator (see `_Comparator.render`): on api.linear.app, `in: null`
+            # served every issue on 2026-12-07 and `nin: null` on 2026-12-08. It passes through
+            # for the comparator to render; every other operand resolves to an id.
             out[k] = {
                 op: (
                     [_resolve_one_issue_id(conn, str(x)) for x in val]
                     if isinstance(val, list)
+                    else None
+                    if val is None and op in ("in", "nin")
                     else _resolve_one_issue_id(conn, str(val))
                 )
                 for op, val in v.items()
@@ -1154,14 +1162,8 @@ def _search_arguments(
     """The compiled filter of ``searchIssues``, or the refusal of its arguments."""
     if not term:
         raise argument_validation_error()
-    if teamId is not None:
-        # Measured 2026-10-22: a UUID of version 1-8 and variant 8-b, the nil UUID and the all-`f`
-        # one were looked up, in either case; version 0 or 9, variant c, no dashes and a trailing
-        # space were refused.
-        versioned = r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
-        nil_or_max = r"0{8}-0{4}-0{4}-0{4}-0{12}|f{8}-f{4}-f{4}-f{4}-f{12}"
-        if not re.fullmatch(f"{versioned}|{nil_or_max}", teamId, re.IGNORECASE):
-            raise argument_validation_error()
+    if teamId is not None and not TEAM_UUID.fullmatch(teamId):
+        raise argument_validation_error()
     _slice(first, after, last, before)
     return compile_issue_filter(
         _ctx(info)["conn"], _resolve_issue_ids(info, filter), _team_keys(info)
@@ -1286,7 +1288,7 @@ def resolve_issue(_root, info, id):
     ("Entity not found")."""
     ctx = _ctx(info)
     conn, visible = ctx["conn"], ctx["visible_ids"]
-    row = store.linear_by_id(conn, str(id), visible_ids=visible)
+    row = store.linear_by_id(conn, as_served_id(str(id)), visible_ids=visible)
     if row is None:
         row = store.linear_issue_by_identifier(conn, str(id), visible_ids=visible)
     if row is None:
@@ -1316,7 +1318,7 @@ def resolve_team(_root, info, id):
     ctx = _ctx(info)
     conn = ctx["conn"]
     sid = str(id)
-    container = store.linear_team_by_served_id(conn, sid)
+    container = store.linear_team_by_served_id(conn, as_served_id(sid))
     if container is None:
         container = store.linear_team_by_served_key(conn, sid)
     if container is None:
@@ -1503,7 +1505,7 @@ def _by_id(info, kind: str, id_value, entity: str, *, unstored=None):
 
 
 def resolve_user(_root, info, id) -> dict:
-    email, display = _by_id(info, "user", id, "User")
+    email, display = _by_id(info, "user", as_served_id(str(id)), "User")
     return _user(email, display, info)
 
 
@@ -1518,7 +1520,11 @@ def _default_state(info, id_value) -> tuple[str, str] | None:
 
 def resolve_workflow_state(_root, info, id) -> dict:
     team, name = _by_id(
-        info, "state", id, "WorkflowState", unstored=lambda v: _default_state(info, v)
+        info,
+        "state",
+        as_served_id(str(id)),
+        "WorkflowState",
+        unstored=lambda v: _default_state(info, v),
     )
     return _state(name, team, info)
 

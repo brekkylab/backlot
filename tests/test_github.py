@@ -10265,7 +10265,8 @@ _AUTOMATIONS_ROWS = [
 
 
 def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_client, gh_admin_h):
-    """Each answer carries no version echo, with an unknown version pinned or not."""
+    """Each answer carries no version echo, with an unknown version pinned or not, and the text 404
+    carries no `x-github-media-type` either."""
     c, _ = gh_client
     pinned = {**gh_admin_h, "X-GitHub-Api-Version": "1999-01-01"}
     answered, expected = {}, {}
@@ -10274,6 +10275,8 @@ def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_c
             r = c.request(method, f"/github{path}", headers=headers)
             again = c.request(method, f"/github{path}", headers=headers)
             content_type = r.headers.get("content-type")
+            if answer in (_TEXT_404, _HEAD_TEXT_404):
+                assert "x-github-media-type" not in r.headers, (method, path)
             answered[(method, path, headers is pinned)] = (
                 r.status_code,
                 content_type.split(";")[0] if content_type else None,

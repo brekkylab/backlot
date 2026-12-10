@@ -4508,3 +4508,191 @@ def test_hubspot_associations_param_validation(client, admin_h):
         msg = r.json().get("message") if r.status_code == 400 else None
         got.append((path, params, r.status_code, msg))
     assert got == cases
+
+
+def test_hubspot_query_matches_searchable_words_and_last_prefix(tmp_path):
+    """Contact and company queries read as `_query_hits` records them; other types keep the
+    substring test of the title and content."""
+    from tests._helpers import client_for
+
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "iris",
+            "object_type": "contacts",
+            "title": "Iris Bramble",
+            "content": "Unsearchable prose",
+            "properties": {
+                "firstname": "Iris",
+                "lastname": "Bramble",
+                "email": "iris.bramble@northwind.example",
+                "lifecyclestage": "lead",
+                "city": "Oslo",
+            },
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "other",
+            "object_type": "contacts",
+            "title": "Other Person",
+            "properties": {"firstname": "Other", "lastname": "Person"},
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "mae",
+            "object_type": "contacts",
+            "title": "Mae Lowe",
+            "properties": {
+                "firstname": "Mae",
+                "lastname": "Lowe (Sample Contact)",
+                "email": "ml@sample.example",
+            },
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "pro",
+            "object_type": "deals",
+            "title": "Pro plan",
+            "content": "Renewal",
+            "properties": {"dealname": "Pro plan"},
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "northwind",
+            "object_type": "companies",
+            "title": "Northwind Analytics",
+            "properties": {"name": "Northwind Analytics", "domain": "northwind.example"},
+        },
+    ]
+    corpus = tiny_corpus(tmp_path, records)
+    rows = [
+        ("contacts", "Iri", 1),
+        ("contacts", "IRI", 1),
+        ("contacts", "ris", 0),
+        ("contacts", "Iris Bra", 1),
+        ("contacts", "Bramble Iri", 1),
+        ("contacts", "Iri Bra", 0),
+        ("contacts", "Iris  Bra", 1),
+        ("contacts", "Iris Person", 0),
+        ("contacts", "Iris zzqq", 0),
+        ("contacts", "iris.bramble@northwind.example", 1),
+        ("contacts", "IRIS.BRAMBLE@NORTHWIND.EXAMPLE", 1),
+        ("contacts", "iris.bramble@", 1),
+        ("contacts", "iris.bramble@nor", 1),
+        ("contacts", "iri@nor", 0),
+        ("contacts", "iris.nor", 1),
+        ("contacts", "northwind.iris", 1),
+        ("contacts", "northwind example", 1),
+        ("contacts", "northwind.example", 1),
+        ("contacts", "example", 2),
+        ("contacts", "lead", 0),
+        ("contacts", "Oslo", 0),
+        ("contacts", "Unsearchable", 0),
+        # The words of one chunk share a property.
+        ("contacts", "Mae-Lowe", 0),
+        ("contacts", "Mae,Lowe", 0),
+        ("contacts", "Mae Lowe", 1),
+        ("contacts", "Lowe-Sample", 1),
+        ("contacts", "Contact-Lowe", 1),
+        ("contacts", "Lowe-Sam", 1),
+        ("contacts", "Low-Sample", 0),
+        ("contacts", "Mae Lowe-Sample", 1),
+        ("contacts", "Sample Contact-Mae", 0),
+        ("contacts", "Sample", 1),
+        ("contacts", "Sample Contact", 1),
+        ("contacts", "(Sample Contact)", 1),
+        # Characters that are not words: stripped from the ends, cutting inside a chunk.
+        ("contacts", "Iris!", 1),
+        ("contacts", "(Iris", 1),
+        ("contacts", "Iri*", 1),
+        ("contacts", "Iris_", 1),
+        ("contacts", "Iris ♥", 1),
+        ("contacts", "Iris²", 1),
+        ("contacts", "Iris①", 1),
+        ("contacts", "Iris ().", 1),
+        ("contacts", "(Iris) Bra", 1),
+        ("contacts", "Iris.", 1),
+        ("contacts", ".", 0),
+        ("contacts", "@", 0),
+        ("contacts", "\x1f", 0),
+        # Letters and numerals of other scripts are words.
+        ("contacts", "Irisй", 0),
+        ("contacts", "Irisあ", 0),
+        ("contacts", "Iris١", 0),
+        ("contacts", "Irisⅰ", 0),
+        # Folding: accents, fullwidth forms, letters Lucene folds, a mark that stays.
+        ("contacts", "ÍRIS", 1),
+        ("contacts", "ıris", 1),
+        ("contacts", "İris", 1),
+        ("contacts", "ＩＲＩＳ", 1),
+        ("contacts", "I\u0301ris", 1),
+        ("contacts", "Iris\u0301", 1),
+        ("contacts", "\u0301Iris", 1),
+        ("contacts", "Ir\u0332is", 0),
+        ("contacts", "Brämble", 1),
+        ("contacts", "Ƀramble", 1),
+        ("contacts", "Iris Brämble", 1),
+        # Characters that cut a chunk, and characters that make a query blank without cutting one.
+        ("contacts", "Mae\tLow", 1),
+        ("contacts", "Mae\nLow", 1),
+        ("contacts", "Mae\r\nLow", 1),
+        ("contacts", "Mae\xa0Low", 1),
+        ("contacts", "Mae\u2000Low", 1),
+        ("contacts", "Mae\u2003Low", 1),
+        ("contacts", "Mae\u200aLow", 1),
+        ("contacts", "Mae\u202fLow", 1),
+        ("contacts", "Mae\u205fLow", 1),
+        ("contacts", "Mae\u3000Low", 1),
+        ("contacts", "Mae\x0bLow", 0),
+        ("contacts", "Mae\x0cLow", 0),
+        ("contacts", "Mae\x85Low", 0),
+        ("contacts", "Mae\u1680Low", 0),
+        ("contacts", "Mae\u2028Low", 0),
+        ("contacts", "Mae\u200bLow", 0),
+        ("contacts", "\x0bMae", 1),
+        ("contacts", "\x85Mae", 1),
+        ("contacts", "\u2028Mae", 1),
+        ("contacts", "", 3),
+        ("contacts", "\t", 3),
+        ("contacts", "\x0b", 3),
+        ("contacts", "\x0c", 3),
+        ("contacts", "\x85", 3),
+        ("contacts", "\xa0", 3),
+        ("contacts", "\u1680", 3),
+        ("contacts", "\u2003", 3),
+        ("contacts", "\u2028", 3),
+        ("contacts", "\u2029", 3),
+        ("contacts", "\u3000", 3),
+        ("contacts", " \t \u3000", 3),
+        ("companies", "North", 1),
+        ("companies", "wind", 0),
+        ("companies", "Northwind Ana", 1),
+        ("companies", "Analytics Nor", 1),
+        ("companies", "Northwind zzqq", 0),
+        ("companies", "Northwind-Analytics", 1),
+        ("companies", "Analytics-Northwind", 1),
+        ("companies", "Northwind-Analyt", 1),
+        ("companies", "Northwin-Analytics", 0),
+        ("companies", "Analytics-Example", 0),
+        ("companies", "Northwind.Example", 1),
+        ("companies", "Nørthwind", 1),
+        ("companies", "example", 1),
+        ("companies", "exam", 1),
+        ("deals", "o pl", 1),
+        ("deals", "Pro  plan", 0),
+    ]
+    actual, expected = [], []
+    with client_for(corpus, reload=True) as client:
+        headers = {"Authorization": f"Bearer {corpus.admin_token}"}
+        for object_type, query, total in rows:
+            response = client.post(
+                f"/hubspot/crm/v3/objects/{object_type}/search",
+                headers=headers,
+                json={"query": query},
+            )
+            body = response.json()
+            actual.append(
+                (object_type, query, response.status_code, body["total"], len(body["results"]))
+            )
+            expected.append((object_type, query, 200, total, total))
+    assert actual == expected

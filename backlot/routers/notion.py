@@ -1357,7 +1357,13 @@ async def search(request: Request):
     def read(window: int) -> tuple[list, bool]:
         """The results among the first ``window`` documents, and whether there were that many."""
         if text:
-            rows = store.search_documents(conn, text, "notion", visible, limit=window, offset=0)
+            # Every document, kept when each word of the query begins a word of its title
+            # (`store._title_has_word_prefixes`). No index reads titles that way, so the window
+            # is all of them.
+            window = -1
+            words = store._title_word_prefix_tokens(text)
+            rows = store.list_documents(conn, "notion", visible_ids=visible, limit=-1, offset=0)
+            rows = [r for r in rows if store._title_has_word_prefixes(r["title"], words)]
         else:
             rows = store.list_documents(conn, "notion", visible_ids=visible, limit=window, offset=0)
         picked = [

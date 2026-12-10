@@ -642,6 +642,8 @@ type Document {
   personalUser: User
   generalAccess: DocumentShareRole
   workspaceAccess: DocumentShareRole
+  isWorkspaceLevel: Boolean!
+  teamPinnedResources: [TeamPinnedResource!]!
 }
 
 """Linear's `DocumentShareRole`, its full member list as introspected on 2026-11-25."""
@@ -1143,6 +1145,58 @@ type Team {
   projects(after: String, before: String, first: Int, includeArchived: Boolean, last: Int, orderBy: PaginationOrderBy, includeSubTeams: Boolean = false): ProjectConnection!
   # No `filter`: `CycleFilter` is not declared here.
   cycles(after: String, before: String, first: Int, includeArchived: Boolean, last: Int, orderBy: PaginationOrderBy): CycleConnection!
+  """Always empty: no corpus states a pinned resource."""
+  pinnedResources: [TeamPinnedResource!]!
+  """Always empty: no corpus states a resource section."""
+  resourceSections: [TeamResourceSection!]!
+}
+
+"""Linear's `TeamPinnedResource`, with every field its introspection listed on 2026-12-10. No corpus
+states one, so `Team.pinnedResources` and `Document.teamPinnedResources` never reach it."""
+type TeamPinnedResource {
+  id: ID!
+  createdAt: DateTime!
+  updatedAt: DateTime!
+  archivedAt: DateTime
+  team: Team!
+  section: TeamResourceSection
+  document: Document
+  entityExternalLink: EntityExternalLink
+  sortOrder: Float!
+  showAsCard: Boolean!
+  cardSortOrder: Float
+  creator: User
+  updatedBy: User
+}
+
+"""Linear's `EntityExternalLink`, with every field its introspection listed on 2026-12-10. Only a
+`TeamPinnedResource` reaches it here, and no corpus states one of those."""
+type EntityExternalLink {
+  id: ID!
+  createdAt: DateTime!
+  updatedAt: DateTime!
+  archivedAt: DateTime
+  url: String!
+  label: String!
+  sortOrder: Float!
+  creator: User
+  initiative: Initiative
+  project: Project
+}
+
+"""Linear's `TeamResourceSection`, with every field its introspection listed on 2026-12-10. No
+corpus states one, so `Team.resourceSections` never reaches it."""
+type TeamResourceSection {
+  id: ID!
+  createdAt: DateTime!
+  updatedAt: DateTime!
+  archivedAt: DateTime
+  team: Team!
+  title: String!
+  sortOrder: Float!
+  isDefault: Boolean!
+  creator: User
+  updatedBy: User
 }
 
 # A team's members are the people in its ACL group, each with a membership in it.

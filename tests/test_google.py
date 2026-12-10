@@ -27161,10 +27161,30 @@ _GMAIL_RFC822MSGID_ROWS = [
     # in front of it ends the value, as `_gmail_group_items` and `_gmail_braces` read them
     ("rfc822msgid:(plan-2026-02-01@acme.com", ["plan"]),
     ("rfc822msgid:plan-2026-02-01@acme.com}", ["plan"]),
+    # the same readings with a `-` or a `NOT` in front, and with the stray `}` doubled,
+    # after a quoted value, or after angle brackets, as `_gmail_group_items` reads them
+    ("-rfc822msgid:(plan-2026-02-01@acme.com", ["lunch", "bare"]),
+    ("NOT rfc822msgid:(plan-2026-02-01@acme.com", ["lunch", "bare"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com}}", ["plan"]),
+    ('rfc822msgid:"plan-2026-02-01@acme.com"}', ["plan"]),
+    ("rfc822msgid:<plan-2026-02-01@acme.com>}", ["plan"]),
+    ("(rfc822msgid:plan-2026-02-01@acme.com})", ["plan"]),
+    # a `}` after the value ends it, so what follows it is a second term
+    ("rfc822msgid:plan-2026-02-01@acme.com}lunch-2026-02-02@acme.com", []),
+    (
+        "rfc822msgid:plan-2026-02-01@acme.com} rfc822msgid:lunch-2026-02-02@acme.com",
+        [],
+    ),
     # braces around `rfc822msgid:` values, as `_gmail_brace_glued` reads them
     ("{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com}", []),
     ("{rfc822msgid:lunch-2026-02-02@acme.com rfc822msgid:plan-2026-02-01@acme.com}", []),
     ("{subject:zzzq rfc822msgid:plan-2026-02-01@acme.com}", []),
+    # an unclosed parenthesis after `rfc822msgid:` inside a group drops the same way
+    (
+        "{subject:zzzq rfc822msgid:(plan-2026-02-01@acme.com}",
+        ["plan"],
+    ),
+    ("(rfc822msgid:(plan-2026-02-01@acme.com", ["plan"]),
     ("{rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:lunch-2026-02-02@acme.com}", ["plan"]),
     ("{subject:rollout rfc822msgid:lunch-2026-02-02@acme.com}", []),
     (
@@ -27211,6 +27231,9 @@ _GMAIL_RFC822MSGID_ROWS = [
     # answered with 200 and no threads on `threads.list`, as `_gmail_msgid_empty` reads it
     ('rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
     ('rfc822msgid:("")', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('-rfc822msgid:("")', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('NOT rfc822msgid:("")', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('-rfc822msgid:("" ', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
     ('-rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
     ('NOT rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
     ('probe rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
@@ -27223,6 +27246,24 @@ _GMAIL_RFC822MSGID_ROWS = [
         {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
     ),
     ('{rfc822msgid:""}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('-{rfc822msgid:("")}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    (
+        '{rfc822msgid:("") subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{rfc822msgid:("" }',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '(rfc822msgid:("") subject:zzzq)',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        'subject:zzzq OR rfc822msgid:("")',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    ('{rfc822msgid:("")}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
     ('{ rfc822msgid:"" }', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
     (
         '{rfc822msgid:"" subject:zzzq}',

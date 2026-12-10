@@ -3861,10 +3861,10 @@ _COUNTED_TOKEN_SHAPED = [
 
 
 #: (method, path, whether it is refused, the status a caller it does not refuse gets). The first
-#: fifty-three are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
+#: fifty-five are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
 #: `/orgs/{}` path `/organizations/{id}` is rewritten to, the fourteenth on a path whose
-#: slash-terminated spelling a route matches, and the thirty-seven after `security-advisories` on
-#: `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`, `rules/branches`,
+#: slash-terminated spelling a route matches, and the thirty-seven after the two custom-pattern dry
+#: runs on `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`, `rules/branches`,
 #: `branches/rename`, `commits/comments` and the writes to `branches/{}/protection` and its
 #: sub-resources, whose parameter takes one or more segments; the next two are in
 #: `_ROUTED_UNPUBLISHED`; the next four are baseline rows that `_ROUTED_AS` and `_NOT_ROUTED` keep
@@ -3898,6 +3898,8 @@ _UNSERVED_ROWS = [
         True,
         404,
     ),
+    ("POST", "/github/repos/{org}/codebase/secret-scanning/custom-patterns/dry-runs", True, 404),
+    ("GET", "/github/orgs/{org}/secret-scanning/custom-patterns/dry-runs/1", True, 404),
     ("PUT", "/github/repos/{org}/codebase/contents/a", True, 405),
     ("PUT", "/github/repos/{org}/codebase/contents/a/b", True, 405),
     ("DELETE", "/github/repos/{org}/codebase/git/refs/x", True, 404),
@@ -3982,13 +3984,16 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     header that carries no credential, then for a token that does not resolve, then the version's
     400, counted, ahead of the router's answer to the admin token and of the refusal of a `Basic`
     value that names no token, each carrying the version echo. A row not refused is the router's
-    answer for any caller. Real was measured on each row but the last with a bad bearer, an unknown
-    scheme and a bearer after a tab, with each header below on each refused row but the thirty-seven
-    after `security-advisories`, and with no header on the first eleven. On the two refused rows
-    after `git/trees` and the two under `/agents/automations`, two of those headers have no answer
-    of real's: a bearer after a tab that resolves was not sent on the two writes, and
-    `Basic Zm9vOmJhcg==` on the two under `/agents/automations` was answered 403 "API rate limit
-    exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
+    answer for any caller. Real was measured on each row but the last and the two custom-pattern dry
+    runs with a bad bearer, an unknown scheme and a bearer after a tab, with each header below on
+    each refused row before the dry runs, and with no header on the first eleven. The two dry runs
+    were measured against api.github.com on 2026-12-10 with no header, 401 "Requires
+    authentication", and with `Bearer nope`, 401 "Bad credentials"; a token got 404 `Feature not
+    available in this repository.` or `… organization.`, where the admin token here gets the
+    router's 404. On the two refused rows between `git/trees` and the dry runs and the two under
+    `/agents/automations`, two of those headers have no answer of real's: a bearer after a tab that
+    resolves was not sent on the two writes, and `Basic Zm9vOmJhcg==` on the two under
+    `/agents/automations` was answered 403 "API rate limit exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
     `rules/branches` real answered `Digest x` with the public repository's 200 list of refs, 302 to
     the archive, 404 for the comparison or 200 `[]` of rules, and a bearer after a tab with 401 "Bad
     credentials"; here `Digest x` is 401 "Requires authentication", and a bearer after a tab on a

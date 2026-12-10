@@ -4685,7 +4685,7 @@ async def get_pull(owner: str, repo: str, number: _PullPathNumber, request: Requ
     # A diff named beside a patch is served, at any weight of either (measured 2026-10-26).
     if wants_patch and not wants_diff:
         return Response(
-            content=_pr_mbox(row, obj, diff).encode(),
+            content=_pr_mbox(row, obj, files, diff).encode(),
             headers={"Content-Type": _representation_content_type(request)},
         )
     return Response(
@@ -6632,23 +6632,92 @@ def _pr_diff(files: list[dict], base_sha: str) -> str:
     return "".join(out)
 
 
+def _diffstat(files: list[dict]) -> str:
+    """The `git format-patch` diffstat of the files :func:`_pr_diff` writes, with the blank line
+    that ends it: the per-file lines at a width of 72, the totals and a `create mode` line per added
+    file. On 2026-12-10 the patches real served for pull 7619 of psf/requests and for commits
+    07a33bd3 and 43dff62c of spring-projects/spring-boot carried the same bytes `git format-patch`
+    writes for them, truncated paths and scaled bars included.
+
+    Mirrors `show_stats` and `print_stat_summary` in git's diff.c for text files, which are all
+    Backlot diffs: no binary, renamed or removed file reaches here."""
+    shown = [f for f in files if f.get("patch")]
+    if not shown:
+        return ""
+    width = 72
+    max_change = max(f["additions"] + f["deletions"] for f in shown)
+    number_width = len(str(max_change))
+    name_width = max(len(f["filename"]) for f in shown)
+    graph_width = max_change
+    if name_width + number_width + 6 + graph_width > width:
+        if graph_width > width * 3 // 8 - number_width - 6:
+            graph_width = max(width * 3 // 8 - number_width - 6, 6)
+        if name_width > width - number_width - 6 - graph_width:
+            name_width = width - number_width - 6 - graph_width
+        else:
+            graph_width = width - number_width - 6 - name_width
+
+    def scale(n: int) -> int:
+        return 1 + n * (graph_width - 1) // max_change if n else 0
+
+    out = []
+    for f in shown:
+        name, prefix, room = f["filename"], "", name_width
+        if len(name) > name_width:
+            prefix, room = "...", max(name_width - 3, 0)
+            name = name[len(name) - room :]
+            if "/" in name:
+                name = name[name.index("/") :]
+        added, deleted = f["additions"], f["deletions"]
+        plus, minus = added, deleted
+        if graph_width <= max_change:
+            total = max(scale(added + deleted), 2 if added and deleted else 0)
+            if added < deleted:
+                plus = scale(added)
+                minus = total - plus
+            else:
+                minus = scale(deleted)
+                plus = total - minus
+        out.append(
+            f" {prefix}{name:<{room}} | {added + deleted:>{number_width}} {'+' * plus}{'-' * minus}\n"
+        )
+    ins = sum(f["additions"] for f in shown)
+    dels = sum(f["deletions"] for f in shown)
+    summary = f" {len(shown)} file{'' if len(shown) == 1 else 's'} changed"
+    if ins or not dels:
+        summary += f", {ins} insertion{'' if ins == 1 else 's'}(+)"
+    if dels or not ins:
+        summary += f", {dels} deletion{'' if dels == 1 else 's'}(-)"
+    out.append(summary + "\n")
+    out.extend(f" create mode 100644 {f['filename']}\n" for f in shown if f["status"] == "added")
+    return "".join(out) + "\n"
+
+
 def _format_mbox(
-    sha: str, login: str, email_addr: str, ts: int, subject: str, body: str, diff: str
+    sha: str,
+    login: str,
+    email_addr: str,
+    ts: int,
+    subject: str,
+    body: str,
+    files: list[dict],
+    diff: str,
 ) -> str:
-    """One commit or pull as a `git am`-able mail patch (`Accept: application/vnd.github.patch`),
-    ending at the diff's last line: the patches real served on 2026-12-10 for the head commit of
-    psf/requests and for its pull 7619 carried no `-- ` signature after it."""
+    """One commit or pull as a `git am`-able mail patch (`Accept: application/vnd.github.patch`):
+    the diffstat between `---` and the diff, and nothing after the diff's last line. The patches
+    real served on 2026-12-10 for the head commit of psf/requests and for its pull 7619 carried
+    a diffstat there and no `-- ` signature after the diff."""
     body_block = f"{body}\n" if body else ""
     return (
         f"From {sha} Mon Sep 17 00:00:00 2001\n"
         f"From: {login} <{email_addr}>\n"
         f"Date: {format_datetime(synth.utc_datetime(ts), usegmt=True)}\n"
         f"Subject: [PATCH] {subject}\n\n"
-        f"{body_block}---\n{diff}"
+        f"{body_block}---\n{_diffstat(files)}{diff}"
     )
 
 
-def _pr_mbox(row, obj: dict, diff: str) -> str:
+def _pr_mbox(row, obj: dict, files: list[dict], diff: str) -> str:
     """The pull as a mail patch (`Accept: application/vnd.github.patch`). Real GitHub's `patch`
     media type is a `git am`-able mbox, NOT the same bytes as `diff` — a client that pipes one to
     the wrong tool has to be able to tell them apart here too."""
@@ -6662,6 +6731,7 @@ def _pr_mbox(row, obj: dict, diff: str) -> str:
         ts,
         obj["title"],
         (row["content"] or "").rstrip("\n"),
+        files,
         diff,
     )
 
@@ -6693,7 +6763,7 @@ def _commit_diff_response(
         files = _pr_files(conn, owner, repo, pr_row, ab, ids)
         obj = _pr_obj(conn, owner, repo, pr_row, ab, ids=ids, files=files)
         diff = _pr_diff(files, obj["base"]["sha"])
-        text = _pr_mbox(pr_row, obj, diff) if as_patch else diff
+        text = _pr_mbox(pr_row, obj, files, diff) if as_patch else diff
     else:
         files = [
             _changed_file(f"commit:{repo}", owner, repo, row, "added", sha, ab)
@@ -6703,7 +6773,7 @@ def _commit_diff_response(
         email_addr = f"{owner}@users.noreply.github.com"
         ts = _repo_timestamps(repo)[2]
         text = (
-            _format_mbox(sha, owner, email_addr, ts, f"Snapshot of {repo}", "", diff)
+            _format_mbox(sha, owner, email_addr, ts, f"Snapshot of {repo}", "", files, diff)
             if as_patch
             else diff
         )

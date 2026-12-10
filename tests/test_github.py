@@ -3987,9 +3987,8 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     answer for any caller. Real was measured on each row but the last and the two custom-pattern dry
     runs with a bad bearer, an unknown scheme and a bearer after a tab, with each header below on
     each refused row before the dry runs, and with no header on the first eleven. The two dry runs
-    were measured against api.github.com on 2026-12-10 with no header, 401 "Requires
-    authentication", and with `Bearer nope`, 401 "Bad credentials"; a token got 404 `Feature not
-    available in this repository.` or `… organization.`, where the admin token here gets the
+    were measured with no header and with `Bearer nope` only (their baseline note); a token's 404
+    there carries real's `Feature not available…` message, where the admin token here gets the
     router's 404. On the two refused rows between `git/trees` and the dry runs and the two under
     `/agents/automations`, two of those headers have no answer of real's: a bearer after a tab that
     resolves was not sent on the two writes, and `Basic Zm9vOmJhcg==` on the two under

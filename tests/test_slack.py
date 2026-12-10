@@ -111,6 +111,29 @@ _TOKEN = "<the token>"
         ("get", "foo=1", "bearer {admin}", None, {"foo": "1"}),
         ("get", "foo=1", "Basic Zm9vOmJhcg==", None, {"foo": "1"}),
         ("get", "token=&foo=1", None, None, {"token": "", "foo": "1"}),
+        # a query string's names, read as a body's are (``slack.read_query_string`` dates the
+        # measurement); `{{` sends a literal `{` through the `.format` in `_send`, so the
+        # query sent is `a{=b`
+        ("get", "a.b=c", None, None, {"a_b": "c"}),
+        ("get", "a+b=c", None, None, {"a_b": "c"}),
+        ("get", "a[=c", None, None, {"a_": "c"}),
+        ("get", "a[b]=c", None, None, "invalid_array_arg"),
+        ("get", "a{{=b", None, None, "invalid_arg_name"),
+        ("get", "1=c&d=e", None, None, {"d": "e"}),
+        ("get", "a=%FF", None, None, {"a": None}),
+        ("get", "a", None, None, {"a": ""}),
+        ("get", "=x", None, None, {}),
+        ("get", "[a]=c", None, None, {}),
+        ("get", "a[]=c", None, None, "invalid_array_arg"),
+        ("get", "a]=c", None, None, "invalid_arg_name"),
+        ("get", "%C3%BC=c", None, None, "invalid_arg_name"),
+        ("get", "a" * 300 + "=c", None, None, "invalid_arg_name"),
+        ("get", "error=%FF", None, None, (None, {"error": None})),
+        # the query's names beside a body, on a POST
+        ("post", "a{{=b", None, "z=1", "invalid_arg_name"),
+        ("post", "a[b]=c", None, "z=1", "invalid_array_arg"),
+        ("post", "a.b=c", None, "z=1", {"a_b": "c", "z": "1"}),
+        ("post", "a=%FF", None, "z=1", {"a": None, "z": "1"}),
         # a credential, echoed as `token` where the body put it and last from the header
         ("get", "foo=1", "Bearer {admin}", None, {"foo": "1", "token": _TOKEN}),
         ("post", "foo=1", None, "token={admin}", {"foo": "1", "token": _TOKEN}),
@@ -1220,6 +1243,9 @@ _SORT_DIR_ROWS = [
     ([("query", "the"), ("sort_dir", " asc")], "enum"),
     ([("query", "the"), ("sort_dir", "asc")], "ok"),
     ([("query", "the"), ("sort_dir", "desc")], "ok"),
+    # a dotted name in the query is the underscored one the method asks for: `bogus`
+    # is refused only when the lookup finds it, not when it falls back to the default
+    ([("query", "the"), ("sort.dir", "bogus")], "enum"),
     ([("query", "the"), ("sort_dir", "")], {"search.messages": "ok"}),
     ([("query", "the"), ("sort_dir", "asc"), ("sort_dir", "bogus")], "enum"),
     ([("query", "the"), ("sort_dir", "bogus"), ("sort_dir", "asc")], "ok"),
@@ -4354,6 +4380,75 @@ def test_slack_refuses_a_body_before_the_method_runs(
     )
     elsewhere = client.post("/slack/api/nonexistent-xyz", headers=sent, params=params, content=body)
     assert elsewhere.status_code == 404
+
+
+_LIST = "conversations.list"
+_NO_METHOD = "no.such.method"
+_UTF8_FORM = f"{_FORM}; charset=utf-8"
+_BAD_NAME = "invalid_arg_name"
+_ARRAY_ARG = "invalid_array_arg"
+
+#: A query string beside a credential, an argument and a body, as slack.com/api answered each:
+#: (verb, method, credential, query, `Content-Type`, body, real's error or None for `ok: true`,
+#: real's `warning`). ``backlot.main.parse_slack_form`` dates the rows on names and arrays, and
+#: ``slack.Undecodable`` the rows on a search. `no.such.method` is a method no route serves.
+_QUERY_ROWS = [
+    ("GET", "api.test", "admin", "a{1=b", None, None, _BAD_NAME, None),
+    ("GET", "api.test", "bogus", "a{2=b", None, None, _BAD_NAME, None),
+    ("GET", "api.test", "bogus", "a[b3]=c", None, None, _ARRAY_ARG, None),
+    ("GET", "api.test", "bogus", "a.b4=c", None, None, "invalid_auth", None),
+    ("GET", _LIST, None, "a{5=b", None, None, _BAD_NAME, None),
+    ("GET", _LIST, "bogus", "a{6=b", None, None, _BAD_NAME, None),
+    ("GET", _LIST, "admin", "a{7=b", None, None, _BAD_NAME, None),
+    ("GET", _LIST, "admin", "limit=1&a[b8]=c", None, None, _ARRAY_ARG, None),
+    ("GET", _LIST, "admin", "limit=1&a.b9=c", None, None, None, None),
+    ("GET", _LIST, "admin", "limit=abc&a{10=b", None, None, _BAD_NAME, None),
+    ("GET", _LIST, "admin", "limit=1&a[b21]=c&a{=d", None, None, _BAD_NAME, None),
+    ("GET", _LIST, None, "token=xoxp-0-0-0-bogus&a{14=b", None, None, _BAD_NAME, None),
+    ("GET", "auth.test", "admin", "a{12=b", None, None, _BAD_NAME, None),
+    ("GET", "auth.test", None, "a{13=b", None, None, _BAD_NAME, None),
+    ("GET", _NO_METHOD, None, "a{16=b", None, None, _BAD_NAME, None),
+    ("GET", _NO_METHOD, "admin", "a{19=b", None, None, _BAD_NAME, None),
+    ("POST", _LIST, "admin", "a{11=b", _FORM, b"z=1", _BAD_NAME, None),
+    ("POST", "api.test", None, "a{17=b", _FORM, b"c[d]=1", _BAD_NAME, None),
+    ("POST", "api.test", None, "a[b18]=c", _FORM, b"d{=1", _BAD_NAME, None),
+    ("POST", "api.test", None, "a[b20]=c", _FORM, b"z=1", _ARRAY_ARG, None),
+    ("POST", "api.test", None, "a{22=b", None, b"z=1", _BAD_NAME, None),
+    ("POST", "api.test", None, "a{23=b", "text/html", b"z", _BAD_NAME, None),
+    ("POST", "api.test", None, "a{24=b", _FORM, b"z", _BAD_NAME, None),
+    ("PUT", "api.test", None, "a{25=b", _FORM, b"z=1", _BAD_NAME, None),
+    ("POST", "api.test", None, "a{26=b", "text/plain; charset=bogus", b"z", _BAD_NAME, None),
+    ("POST", "api.test", None, "a26=b", None, b"z=1", "missing_post_type", None),
+    ("POST", "api.test", None, "a27=b", "text/html", b"z", "invalid_post_type", None),
+    ("POST", "api.test", None, "a[b28]=c", None, b"z=1", _ARRAY_ARG, None),
+    ("POST", "api.test", None, "a[b29]=c", "text/html", b"z", _ARRAY_ARG, None),
+    ("POST", "api.test", None, "a[b30]=c", _FORM, b"z", _ARRAY_ARG, None),
+    ("POST", "api.test", None, "a{31=b", _UTF8_FORM, b"z=1", _BAD_NAME, None),
+    ("POST", "api.test", None, "a32=b", _UTF8_FORM, b"z=1", None, "superfluous_charset"),
+    ("GET", "search.messages", "admin", "query=%FF", None, None, None, None),
+    ("GET", "search.all", "admin", "query=%FF", None, None, None, None),
+    ("GET", "search.files", "admin", "query=%FF", None, None, None, None),
+]
+
+
+def test_slack_answers_a_query_string_as_real_does(client, tokens_yaml):
+    credentials = {
+        None: {},
+        "admin": {"authorization": f"Bearer {tokens_yaml['admin_token']}"},
+        "bogus": {"authorization": "Bearer xoxb-not-a-real-token"},
+    }
+    answered, expected = {}, {}
+    for verb, method, credential, query, content_type, body, error, warning in _QUERY_ROWS:
+        headers = dict(credentials[credential])
+        if content_type is not None:
+            headers["content-type"] = content_type
+        sent = {} if body is None else {"content": body}
+        r = client.request(verb, f"/slack/api/{method}?{query}", headers=headers, **sent)
+        j = r.json()
+        key = (verb, method, credential, query, content_type, body)
+        answered[key] = (r.status_code, j.get("ok"), j.get("error"), j.get("warning"))
+        expected[key] = (200, error is None, error, warning)
+    assert answered == expected
 
 
 _PAGE = "<real's 404 page>"

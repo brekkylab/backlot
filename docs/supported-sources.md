@@ -37,7 +37,7 @@ Ordered as the table above, by `source_type`.
 
 | Endpoint | Notes |
 |---|---|
-| `content` | `spaceKey`, `type` (`page` or `blogpost`), `title` (the whole title, ignoring ASCII case). An unknown `spaceKey`, one the caller cannot reach and a repeated one are real's 404, and each other `type` gets real's answer (`backlot.routers.atlassian._CONTENT_TYPES`) |
+| `content` | `spaceKey`, `type` (`page` or `blogpost`), `title` (the whole title, ignoring ASCII case), `status` (all content is `current`, so an empty value or one naming `current` or `any` lists it, any other value lists nothing, and `trashed` alone beside a `spaceKey` is real's 403). An unknown `spaceKey`, one the caller cannot reach and a repeated one are real's 404, and each other `type` gets real's answer (`backlot.routers.atlassian._CONTENT_TYPES`) |
 | `content/{id}` | `status` and `version` (`backlot.routers.atlassian.confluence_content_get`): a `version` above the page's current one, `draft` and a `status` holding neither `current` nor `any` are real's 404s, and `historical` with no `version`, a `status` real does not fetch by `version` beside one, and a `version` that is no integer are its 400s. A lower `version` serves the current page |
 | `content/{id}/child/attachment` | always the empty page: a record states no attachment |
 | `content/{id}/child/comment` | |

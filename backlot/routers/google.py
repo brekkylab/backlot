@@ -1666,6 +1666,11 @@ _GMAIL_MSGID_BEFORE_BRACE = re.compile(
     r"(?:^|[ \t\n\r\f\v({])-*rfc822msgid:[^ \t\n\r\f\v()]+\Z", re.I | re.A
 )
 
+# A `rfc822msgid:` value with nothing after it at the end of a `{…}` group's inner text: the
+# `}` closes on an empty bare value, where the value before a space is read as one that matches
+# no message (`_gmail_group_msgid_empty`).
+_GMAIL_MSGID_BARE_EMPTY_AT_END = re.compile(r"(?:^|[ \t\n\r\f\v({])-*rfc822msgid:\Z", re.I | re.A)
+
 
 def _gmail_brace_glued(q: str, start: int, end: int) -> bool:
     """Whether the `}` at ``q[end]`` ends the `rfc822msgid:` value right before it instead of
@@ -2443,7 +2448,86 @@ def _gmail_msgid_empty(q: str) -> bool:
     if re.search(r'rfc822msgid:""', q, re.I | re.A) is None:
         return False
     ops = _parse_gmail_q(q)[1]
-    return "" in (ops.get("rfc822msgid", []) + ops.get("-rfc822msgid", []))
+    if "" in ops.get("rfc822msgid", []) + ops.get("-rfc822msgid", []):
+        return True
+    found = [ops]
+    while found:
+        ops = found.pop()
+        for key in (_GMAIL_ANY, _GMAIL_NOT_ANY, _GMAIL_NOT_ALL):
+            for inner in ops.get(key, []):
+                inner_ops = _parse_gmail_q(inner)[1]
+                if "" in inner_ops.get("-rfc822msgid", []):
+                    return True
+                found.append(inner_ops)
+    return False
+
+
+def _gmail_or_groups(q: str) -> str:
+    """``q`` with each run of top-level terms a capital `OR` joins written as the `{…}` group of
+    those terms, with a space inside each brace so no `}` touches a value
+    (:func:`_gmail_brace_glued`). A term is what lies between whitespace outside quotes and
+    brackets, with the `NOT`s in front of it, and it is put in brackets when
+    :func:`_gmail_group_items` would split it. `OR`s in a row join as one, an `OR` with no term on
+    one side is left out, and a lower-case `or` stays a word of the search. Measured against
+    gmail.googleapis.com on `messages.list`: on 2026-10-22 `from:me OR NOT subject:"` answered the
+    ids of `from:me`, where `NOT subject:"` alone answered none; on 2026-10-31
+    `probe from:me OR to:me`, `from:me OR to:me probe`, `probe -from:me OR to:me`,
+    `label:inbox probe OR from:me` and `from:me OR to:me OR label:inbox probe` answered, in order,
+    the ids of `probe (from:me OR to:me)`, `(from:me OR to:me) probe`, `probe (-from:me OR to:me)`,
+    `label:inbox (probe OR from:me)` and `(from:me OR to:me OR label:inbox) probe`; on 2026-11-10
+    `"()" OR probe` answered those of `probe`; and on 2026-12-08 `rfc822msgid:"" OR rfc822msgid:A`,
+    `rfc822msgid:"" OR -rfc822msgid:A` and `rfc822msgid:"" OR subject:zzzqxv` answered as each did
+    in braces (:func:`_gmail_group_msgid_empty`): A's message, every message but A's, and a refusal;
+    and on 2026-12-09 `from:me OR OR to:me` answered the ids of `from:me OR to:me`, `from:me OR` and
+    `OR from:me` those of `from:me`, `OR` every message, and `from:me or to:me` the ids of
+    `from:me "or" to:me`."""
+    words, i, n = [], 0, len(q)
+    while i < n:
+        if q[i] in " \t\n\r\f\v":
+            i += 1
+            continue
+        start, depth = i, 0
+        while i < n and (depth or q[i] not in " \t\n\r\f\v"):
+            if q[i] == '"':
+                k = q.find('"', i + 1)
+                i = n if k == -1 else k + 1
+                continue
+            depth = max(0, depth + {"(": 1, "{": 1, ")": -1, "}": -1}.get(q[i], 0))
+            i += 1
+        words.append(q[start:i])
+    units: list[tuple[str, bool]] = []
+    nots: list[str] = []
+    for word in words:
+        if word == "NOT":
+            nots.append(word)
+            continue
+        units.append((" ".join([*nots, word]), word != "OR"))
+        nots = []
+    if nots:
+        units.append((" ".join(nots), False))
+    out, changed, j = [], False, 0
+    while j < len(units):
+        text, is_term = units[j]
+        j += 1
+        if (text, is_term) == ("OR", False):
+            changed = True
+            continue
+        run = [text]
+        while is_term:
+            k = j
+            while k < len(units) and units[k] == ("OR", False):
+                k += 1
+            if k == j or k == len(units) or not units[k][1]:
+                break
+            run.append(units[k][0])
+            j = k + 1
+        if len(run) == 1:
+            out.append(text)
+            continue
+        changed = True
+        terms = [t if len(_gmail_group_items(t)) == 1 else f"({t})" for t in run]
+        out.append("{ " + " ".join(terms) + " }")
+    return " ".join(out) if changed else q
 
 
 def _gmail_group_msgid_empty(conn, mailbox, ids, q: str, caller_email: str | None) -> bool:
@@ -2468,6 +2552,8 @@ def _gmail_group_msgid_empty(conn, mailbox, ids, q: str, caller_email: str | Non
         groups = [(g, False) for g in ops.get(_GMAIL_ANY, [])]
         groups += [(g, True) for g in ops.get(_GMAIL_NOT_ANY, [])]
         for inner, negated in groups:
+            if _GMAIL_MSGID_BARE_EMPTY_AT_END.search(inner):
+                return True
             if _gmail_msgid_empty(inner):
                 items = _gmail_group_items(inner)
                 beside = any(
@@ -2750,6 +2836,27 @@ def _gmail_size_match(row, sizes: dict, caller_email: str | None) -> bool:
     return True
 
 
+_GMAIL_EMPTY_MSGID_TERM = re.compile(r"-*rfc822msgid:\"\"", re.I | re.A)
+
+
+def _gmail_drop_empty_msgid(group: str) -> str:
+    """``group``, the inner text of a `-(…)` group, without its empty `rfc822msgid:` values: an
+    empty value matches no message, so inside a negated group it would leave the group answering
+    every message, where real answers every message but the ones the group's other terms name.
+    Measured against gmail.googleapis.com on 2026-12-08: `-(rfc822msgid:"" rfc822msgid:A)`
+    answered every message but A's."""
+    kept = []
+    for item in _gmail_group_items(group):
+        if isinstance(item, str):
+            if _GMAIL_EMPTY_MSGID_TERM.fullmatch(item):
+                continue
+            kept.append(item)
+        else:
+            negated, sub = item
+            kept.append(f"-({sub})" if negated else f"({sub})")
+    return " ".join(kept)
+
+
 def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) -> list:
     """Full ACL+mailbox-filtered match set for a Gmail `q` (FTS-ranked when free text is
     present; otherwise the mailbox listing). The caller paginates the returned rows."""
@@ -2813,7 +2920,13 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         }
         rows = [row for row in rows if row["id"] not in excluded]
     for group in groups:
-        out = {r["id"] for r in _gmail_query(conn, mailbox, ids, group, caller_email)}
+        # A `-(…)` group's `OR`s join its terms as a top-level `OR` does (`_gmail_or_groups`).
+        # Measured against gmail.googleapis.com on 2026-12-09: `-(from:me OR to:me)` answered
+        # every message neither `from:me` nor `to:me` answers, `-(probe from:me OR to:me)` every
+        # message but the ones holding `probe` that either answers, and `-(from:me OR)` every
+        # message `from:me` does not.
+        inner = _gmail_or_groups(_gmail_drop_empty_msgid(group))
+        out = {r["id"] for r in _gmail_query(conn, mailbox, ids, inner, caller_email)}
         rows = [r for r in rows if r["id"] not in out]
     for inner in any_groups:
         keep = _gmail_brace_ids(conn, mailbox, ids, inner, caller_email)
@@ -3012,7 +3125,7 @@ async def gmail_messages_list(user_id: str, request: Request):
     limit, offset = _gmail_page(request, "messages", sizes)
     q = request.query_params.get("q", "") or ""
     if q.strip():  # search: filter the ACL-visible set by the query, then paginate
-        searched = _gmail_long_runs(q)
+        searched = _gmail_or_groups(_gmail_long_runs(q))
         reader = caller.email or _service_email(request)
         if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(
             conn, mailbox, ids, searched, reader
@@ -3128,7 +3241,7 @@ async def gmail_threads_list(user_id: str, request: Request):
     if q.strip():
         # A search returns the THREADS its matches are in: Gmail lists a thread whose match is in a
         # reply, and lists it once even when several of its messages match.
-        searched = _gmail_long_runs(q)
+        searched = _gmail_or_groups(_gmail_long_runs(q))
         reader = caller.email or _service_email(request)
         matched = (
             []

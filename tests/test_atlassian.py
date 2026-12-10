@@ -5985,12 +5985,62 @@ _RESTRICTION_EXPAND_ROWS = [
     ("expand=", f"read{{operation {_BOTH_LISTS}}} update{{operation {_BOTH_LISTS}}} _links"),
     (
         "expand=read.content",
-        "read{operation _expandable{restrictions} _links} _expandable{update} _links",
+        "read{content operation _expandable{restrictions} _links} _expandable{update} _links",
     ),
     (
         "expand=read.content,update",
-        f"read{{operation _expandable{{restrictions}} _links}} update{{operation {_NO_LISTS}}} _links",
+        "read{content operation _expandable{restrictions} _links}"
+        f" update{{operation {_NO_LISTS}}} _links",
     ),
+    (
+        "expand=update.content",
+        "update{content operation _expandable{restrictions} _links} _expandable{read} _links",
+    ),
+    (
+        "expand=read.content,update.content",
+        "read{content operation _expandable{restrictions} _links}"
+        " update{content operation _expandable{restrictions} _links} _links",
+    ),
+    (
+        "expand=update.content,read",
+        f"read{{operation {_NO_LISTS}}}"
+        " update{content operation _expandable{restrictions} _links} _links",
+    ),
+    (
+        "expand=read.content,read.restrictions.user",
+        "read{content operation restrictions{user _expandable{group}} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.restrictions.user,read.content",
+        "read{content operation restrictions{user _expandable{group}} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.content,read.restrictions",
+        "read{content operation restrictions{_expandable{user group}} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.content.bogus",
+        "read{content operation _expandable{restrictions} _links} _expandable{update} _links",
+    ),
+    (
+        "expand=read.content.",
+        "read{content operation _expandable{restrictions} _links} _expandable{update} _links",
+    ),
+    (
+        "expand=read.content,",
+        "read{content operation _expandable{restrictions} _links} _expandable{update} _links",
+    ),
+    ("expand=read.Content", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
+    (
+        "expand=read.restrictions.content",
+        "read{operation restrictions{_expandable{user group}} _expandable{content} _links}"
+        " _expandable{update} _links",
+    ),
+    ("expand=content", "_expandable{read update} _links"),
+    ("expand=READ.content", "_expandable{read update} _links"),
     ("expand=read", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
     ("expand=update", f"update{{operation {_NO_LISTS}}} _expandable{{read}} _links"),
     (
@@ -6094,26 +6144,40 @@ def test_confluence_restrictions_answer_what_expand_names_in_real_shape(private_
                 assert result[op]["_links"] == {"self": f"{path}/{op}"}
                 if "user" in result[op].get("restrictions", {}):
                     assert result[op]["restrictions"]["user"]["results"]
-        if query.startswith("expand=read.content"):
-            assert list(result["read"])[0] == "content"
-            content = result["read"].pop("content", {})
-            assert list(content) == [
-                "id",
-                "type",
-                "subType",
-                "subtype",
-                "ari",
-                "base64EncodedAri",
-                "status",
-                "title",
-                "macroRenderedOutput",
-                "extensions",
-                "_expandable",
-                "_links",
-            ]
-            assert content["id"] == str(cid)
-            assert content["title"] == "P"
-            assert "content" not in result["read"]["_expandable"]
+                if "content" in result[op]:
+                    content = result[op]["content"]
+                    assert list(content) == [
+                        "id",
+                        "type",
+                        "ari",
+                        "base64EncodedAri",
+                        "status",
+                        "title",
+                        "macroRenderedOutput",
+                        "extensions",
+                        "_expandable",
+                        "_links",
+                    ]
+                    assert content["id"] == str(cid)
+                    assert content["title"] == "P"
+                    assert list(content["_expandable"]) == [
+                        "container",
+                        "metadata",
+                        "restrictions",
+                        "history",
+                        "body",
+                        "version",
+                        "descendants",
+                        "space",
+                        "childTypes",
+                        "schedulePublishInfo",
+                        "operations",
+                        "schedulePublishDate",
+                        "children",
+                        "ancestors",
+                        "draftVersion",
+                    ]
+                    result[op]["content"] = None  # the row names the page without descending
         actual.append((query, _members(result)))
         expected.append((query, members))
     assert actual == expected

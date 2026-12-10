@@ -4949,22 +4949,26 @@ async def confluence_restrictions(content_id: str, request: Request):
             op["_expandable"] = {"content": content}
         else:
             op["_expandable"] = {"restrictions": "", "content": content}
-        # Confluence Cloud, 2026-10-17: read.content serves the page here and
-        # removes its unexpanded link; read.content,update leaves update alone.
-        if paths is not None and ["content"] in paths:
+        # Confluence Cloud, 2026-12-08: an item whose first segment after the operation is `content`
+        # (`read.content`, `read.content.bogus`, `read.content.`) serves the page as the operation's
+        # first member and takes `content` off its `_expandable`, which goes when nothing is left,
+        # as under `read.content,read.restrictions.user`. `read.content.space` expands the page's
+        # `space`, which is not served here. On the nine pages measured, `subType` and `subtype`
+        # were on the two live docs, not the rest.
+        if paths is not None and any(p[:1] == ["content"] for p in paths):
             page_row = store.confluence_by_id(conn, content_id, visible_ids=ids)
             page = _confluence_page(conn, request, page_row, "")
             op["content"] = {
                 "id": page["id"],
                 "type": page["type"],
-                "subType": "",
-                "subtype": "",
                 **{k: page[k] for k in ("ari", "base64EncodedAri", "status", "title")},
                 "macroRenderedOutput": {},
                 "extensions": {},
                 **{k: page[k] for k in ("_expandable", "_links")},
             }
             op["_expandable"].pop("content")
+            if not op["_expandable"]:
+                del op["_expandable"]
             op = {"content": op.pop("content"), **op}
         op["_links"] = {"self": f"{path}/{name}"}
         return op
@@ -4997,8 +5001,7 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
     compares each segment as sent. `READ`, ` read`, `read ` and `.read` name no operation;
     `read.restrictions.USER`, `read..restrictions` and `read.Restrictions.user` name no list; a
     segment past the list (`read.restrictions.user.bogus`) is ignored. `expand=` answers as no
-    `expand` does, and `expand=%20` names nothing. `read.content` expands the page into the
-    operation, leaving only restrictions under its `_expandable`."""
+    `expand` does, and `expand=%20` names nothing."""
     items = [i for value in request.query_params.getlist("expand") for i in value.split(",") if i]
     if not items:
         return None

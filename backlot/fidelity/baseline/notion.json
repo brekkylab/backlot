@@ -3,7 +3,7 @@
   "endpoints": [
     "https://developers.notion.com/openapi.json"
   ],
-  "measured": "2026-11-17",
+  "measured": "2026-12-10",
   "operations": [
     {
       "operation": "DELETE /v1/agents/{}",
@@ -106,6 +106,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "GET /v1/custom_block_definitions/{}",
+      "id": "get-custom-block-definition",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus states a custom block definition, and the published document adds no list or create operation beside these two, so there is no definition to read or write. Read live on 2026-12-10 with Notion-Version 2026-12-01 and 2025-09-03 alike: an unknown id is 404 object_not_found `Could not find custom_block_definition with ID: <id>.`, and the connected workspace has no definition to measure a 200 against."
     },
     {
       "operation": "GET /v1/custom_emojis",
@@ -249,6 +257,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "PATCH /v1/custom_block_definitions/{}",
+      "id": "update-custom-block-definition",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus states a custom block definition, and the published document adds no list or create operation beside these two, so there is no definition to read or write. Sent live on 2026-12-10 with an unknown id and `{}`, under Notion-Version 2026-12-01 and 2025-09-03 alike: 400 validation_error, its message asking for at least one of `data_sources`, `pages` or `is_public`."
     },
     {
       "operation": "PATCH /v1/data_sources/{}",

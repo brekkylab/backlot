@@ -4642,6 +4642,19 @@ async def confluence_content_list(request: Request):
     container = _content_space(conn, ids, space_key) if space_key else None
     posting_day = _str_param(request, "postingDay", "") or ""
     _refuse_a_malformed_posting_day(posting_day)
+    # Backlot holds current content only. Measured on Confluence Cloud on 2026-12-08 and 2026-12-09,
+    # with `status` read as `_content_statuses` reads it: an empty `status` and a set naming
+    # `current` listed the pages (`any`; `current` after a space or a tab, or before a space;
+    # `current,trashed`; `trashed,current`; `current` and `trashed` sent as two `status`), and
+    # these none: `trashed`, `archived`, `draft`, `historical`, `bogus`, `CURRENT`, `current` after
+    # a no-break space, `trashed,archived`. Beside a `spaceKey`, `trashed` alone was refused
+    # (`trashed`, after a space or a tab, `trashed,trashed`, `trashed` sent twice), and these were
+    # not: `current`, `any`, `archived`, `draft`, `historical`, `bogus`, `TRASHED`, `trashed` after
+    # a no-break space, `trashed,archived`, `archived,trashed`, `trashed,draft`, `current,trashed`,
+    # `any,trashed`.
+    statuses = _content_statuses(request)
+    if space_key and statuses == ["trashed"]:
+        raise errors_atlassian.trashed_content_in_space()
     if answer == "unfetchable":
         raise errors_atlassian.content_finder_cannot_fetch(content_type)
     _refuse_negative_page_params(limit, start)
@@ -4666,15 +4679,7 @@ async def confluence_content_list(request: Request):
         raise errors_atlassian.custom_content_orderby()
     if orderby.partition(" ")[0] == "id":
         raise errors_atlassian.unknown_content_orderby_id()
-    # Backlot holds current content only. Measured on Confluence Cloud on 2026-12-08: `status`
-    # of `current`, an empty one, `current,trashed` and `trashed,current` listed the pages, and
-    # `trashed`, `archived`, `draft`, `historical`, `bogus` and `CURRENT` none; beside a
-    # `spaceKey`, `trashed` was refused and the others listed none. A list without `current` that
-    # holds `trashed` was not sent beside a `spaceKey`; it is refused here as `trashed` is.
-    statuses = (_str_param(request, "status", "") or "").split(",")
-    current = statuses == [""] or "current" in statuses
-    if not current and space_key and "trashed" in statuses:
-        raise errors_atlassian.trashed_content_in_space()
+    current = not statuses or "current" in statuses
     if answer is None or not current:
         total, rows = 0, []
     else:
@@ -4727,9 +4732,9 @@ async def confluence_content_list(request: Request):
         limit=limit,
         size=len(rows),
         total=total,
-        link_head=("spaceKey",),
+        head=("spaceKey",),
         marked=("postingDay",),
-        trail_first=("orderby", "type"),
+        trail_first=("orderby", "title", "type"),
     )
     return {"results": results, "start": start, "limit": limit, "size": len(rows), "_links": links}
 
@@ -5274,7 +5279,8 @@ def _confluence_version(row) -> int:
 
 
 def _content_statuses(request: Request) -> list[str]:
-    """`content/{id}`'s `status` as the set real reads it into, in the order real names it.
+    """`content`'s and `content/{id}`'s `status` as the set real reads it into, in the order real
+    names it.
 
     A lone value is split at its commas and each member trimmed as Java's `String.trim` trims; the
     values of a repeated `status` are taken whole and untrimmed. `any` stands for `current` and
@@ -7842,11 +7848,14 @@ _CONTENT_START_BOUND = 100_000
 # query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is the 404; then a
 # `postingDay` that does not read is `_refuse_a_malformed_posting_day`'s 400, beside `bogus` (with a
 # title too), `page`, `blogpost`, `comment`, `folder`, `whiteboard` and `attachment` (2026-12-05);
-# then `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit` or
-# `start` is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s
-# 400 and `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone.
-# A type not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known
-# space or a title, whatever `start` is.
+# then beside a known space `trashed_content_in_space`'s 403 (`confluence_content_list` says for
+# which `status`), beside `comment`, `whiteboard`, `bogus`, `bogus` with an `orderby`, a negative
+# `limit` or `start` and `orderby=id` (2026-12-09); then `comment` and `folder` are
+# `content_finder_cannot_fetch`'s 501; then a negative `limit` or `start` is the 400; then
+# `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s 400 and `attachment` is
+# `attachment_without_container`'s 500, beside a space or a title as alone. A type not in this table
+# is `unknown_content_type`'s 501 alone, and an empty page beside a known space or a title, whatever
+# `start` is.
 _CONTENT_TYPES = {
     "page": "listed",
     "blogpost": "listed",
@@ -7904,13 +7913,14 @@ def _confluence_carried(
     ``own`` names what the route writes into its links itself, so it is not carried as well.
 
     ``marked`` names what rides after a link's marker and the names in ``first``, ahead of
-    `limit`, on `next` and `prev` alike, and ``trail_first`` what leads the parameters after
-    `start`, in that order whichever order they were sent in. Both are `content`'s, measured on
-    2026-12-08: its `next` carried `spaceKey`, `next=true`, `expand`, `postingDay`, `limit`,
-    `start`, `orderby`, `type`, and its `prev` `spaceKey`, `expand`, `prev=true`, `postingDay`,
-    `limit`, `start`, `orderby`, `type`, with `orderby`, `type` and `spaceKey` sent in other
-    orders too. `status` and `title`, each sent without the other two, came after `start`; where
-    they land beside `orderby` and `type` was not measured, so they trail those two here.
+    `limit`, and ``trail_first`` what leads the parameters after `start`, in that order whichever
+    order they were sent in. Both are `content`'s, measured on 2026-12-08: its `next` carried
+    `spaceKey`, the marker, `expand`, `postingDay`, `limit`, `start`, `orderby`, `type`, and its
+    `prev` `spaceKey`, `expand`, the marker, `postingDay`, `limit`, `start`, `orderby`, `type`,
+    with `orderby`, `type` and `spaceKey` sent in other orders too. On 2026-12-09 its `self`
+    carried `spaceKey`, `expand`, `postingDay`, `orderby`, `type`, `status`, sent in the opposite
+    order, and its `next` and `self` `orderby`, `title`, `type`, `status`, sent as `title`,
+    `type`, `orderby`, `status`.
 
     Each parameter is carried as the request spelt it, name and value, from the raw query string.
     Measured on `content` and `space` on 2026-10-15: a bare or escaped comma, a lower-case `%2c`,
@@ -7955,7 +7965,6 @@ def _confluence_envelope(
     sent_cursor: str | None = None,
     reached: int | None = None,
     head: tuple[str, ...] = (),
-    link_head: tuple[str, ...] = (),
     marked: tuple[str, ...] = (),
     trail_first: tuple[str, ...] = (),
 ) -> dict:
@@ -7974,22 +7983,21 @@ def _confluence_envelope(
     three hops at `limit=0`, `1` and `2`: the sent one is not carried the way other parameters are,
     so `self` holds no cursor and `next` the new one alone, and `prev` is where it goes back out.
 
-    ``head`` is passed to :func:`_confluence_carried`, which says where those parameters ride.
-    ``link_head``, ``marked`` and ``trail_first`` go to it for `next` and `prev` only: `content`
-    measured them on those links, and its `self` keeps the order it had.
+    ``head``, ``marked`` and ``trail_first`` are passed to :func:`_confluence_carried`, which says
+    where those parameters ride. `self` carries them where `next` does, without the marker,
+    `limit` and `start`.
     """
     own = () if sent_cursor is None else ("cursor",)
-    front, lead, _, trail = _confluence_carried(request, own=own, head=head)
-    query = "&".join(p for p in (front.rstrip("&"), lead.rstrip("&"), trail) if p)
+    front, lead, after_marker, trail = _confluence_carried(
+        request, own=own, head=head, marked=marked, trail_first=trail_first
+    )
+    query = "&".join(p.rstrip("&") for p in (front, lead, after_marker, trail) if p)
     links = {
         "base": f"{_site(request)}/wiki",
         "context": "/wiki",
         "self": f"{_site(request)}/wiki{route}" + (f"?{query}" if query else ""),
     }
     sent = quote(sent_cursor, safe="") if sent_cursor else None
-    front, lead, after_marker, trail = _confluence_carried(
-        request, own=own, head=head + link_head, marked=marked, trail_first=trail_first
-    )
     links.update(
         confluence_page_links(
             route,

@@ -988,10 +988,8 @@ def start_too_large() -> AtlassianError:
 
 
 def trashed_content_in_space() -> AtlassianError:
-    """`content`'s 403 for `status=trashed` beside a `spaceKey`. Measured on Confluence Cloud on
-    2026-12-08: the message below; `archived`, `draft`, `historical` and `bogus` beside a
-    `spaceKey`, and `trashed` without one, answered 200 and no content. The rest of the body is the
-    shape the service layer's other refusals carry (:func:`_service_refusal`)."""
+    """`content`'s 403 (``backlot.routers.atlassian.confluence_content_list`` says when), the body
+    as Confluence Cloud answered it on 2026-12-09."""
     return _service_refusal(
         403,
         "api.PermissionException",

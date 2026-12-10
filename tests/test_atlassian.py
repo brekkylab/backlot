@@ -2670,6 +2670,9 @@ _ORDERBY_ID = _bare(400, "java.lang.IllegalArgumentException: Unknown order by f
 _ORDERBY_CUSTOM = _bare(
     400, "java.lang.IllegalArgumentException: orderBy is not supported for custom content"
 )
+_TRASHED = _service(
+    403, "api.PermissionException", "User not permitted to read trashed or deleted content."
+)
 
 
 # The rows `_CONTENT_TYPES` records, each a request real answered with the site's space key where
@@ -2860,6 +2863,48 @@ _CONTENT_SPACE_AND_TYPE = [
     *[
         ([("orderby", value), ("type", "attachment"), ("spaceKey", "handbook")], _ATTACHMENT)
         for value in ("title", "id")
+    ],
+    # `status`, alone and beside a space
+    *[
+        ([("status", value)], want)
+        for value, want in (
+            ("current", "listed"), ("", "listed"), ("any", "listed"), ("current,trashed", "listed"),
+            ("trashed,current", "listed"), ("current ", "listed"), (" current", "listed"),
+            ("\tcurrent", "listed"), ("\u00a0current", "empty"),
+            ("trashed", "empty"), ("archived", "empty"), ("draft", "empty"),
+            ("historical", "empty"), ("bogus", "empty"), ("CURRENT", "empty"),
+            ("trashed,archived", "empty"),
+        )
+    ],
+    ([("status", "current"), ("status", "trashed")], "listed"),
+    ([("status", "trashed"), ("status", "current")], "listed"),
+    *[
+        ([("spaceKey", "handbook"), ("status", value)], want)
+        for value, want in (
+            ("current", "listed"), ("any", "listed"), ("current,trashed", "listed"),
+            ("any,trashed", "listed"), ("archived", "empty"), ("draft", "empty"),
+            ("historical", "empty"), ("bogus", "empty"), ("TRASHED", "empty"),
+            ("trashed,archived", "empty"), ("archived,trashed", "empty"),
+            ("trashed,draft", "empty"), ("trashed", _TRASHED), (" trashed", _TRASHED),
+            ("trashed,trashed", _TRASHED), ("\ttrashed", _TRASHED), ("\u00a0trashed", "empty"),
+        )
+    ],
+    ([("spaceKey", "handbook"), ("status", "trashed"), ("status", "trashed")], _TRASHED),
+    # `status=trashed` beside a space, and the listing's other refusals
+    ([("spaceKey", "NOSUCHKEY1820"), ("status", "trashed")], _no_space("NOSUCHKEY1820")),
+    *[
+        ([("spaceKey", "handbook"), ("status", "trashed"), query], want)
+        for query, want in (
+            (("start", "100001"), _START), (("orderby", "bogus"), _orderby("field", "bogus")),
+            (("postingDay", "bogus"), _not_a_number("bogus")),
+        )
+    ],
+    *[
+        ([("spaceKey", "handbook"), ("status", "trashed"), *query], _TRASHED)
+        for query in (
+            [("limit", "-1")], [("start", "-1")], [("type", "comment")], [("type", "whiteboard")],
+            [("type", "bogus")], [("orderby", "id")], [("type", "bogus"), ("orderby", "title")],
+        )
     ],
 ]
 # fmt: on
@@ -4234,53 +4279,6 @@ def test_confluence_content_list_orders_by_orderby(client, admin_h):
             {"next", "prev"} & set(body["_links"]),
         )
     assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
-
-
-@pytest.mark.parametrize(
-    "status, in_space, answer",
-    [
-        ("current", False, "listed"),
-        ("", False, "listed"),
-        ("current,trashed", False, "listed"),
-        ("trashed,current", False, "listed"),
-        ("trashed", False, "none"),
-        ("archived", False, "none"),
-        ("draft", False, "none"),
-        ("historical", False, "none"),
-        ("bogus", False, "none"),
-        ("CURRENT", False, "none"),
-        ("current", True, "listed"),
-        ("archived", True, "none"),
-        ("draft", True, "none"),
-        ("historical", True, "none"),
-        ("bogus", True, "none"),
-        ("trashed", True, "refused"),
-    ],
-)
-def test_confluence_content_list_reads_status(client, admin_h, status, in_space, answer):
-    """`status` as Confluence Cloud answered it on 2026-12-08: `current`, an empty value and a
-    list holding `current` list the content, any other value none, and `trashed` beside a
-    `spaceKey` is a 403 (``backlot.routers.atlassian.confluence_content_list``)."""
-    api = "/atlassian/wiki/rest/api/content"
-    params = {"spaceKey": _SPACE_KEYS["po"]} if in_space else {}
-    every = client.get(api, headers=admin_h, params=params).json()["size"]
-    assert every > 0
-    r = client.get(api, headers=admin_h, params=params | {"status": status})
-    if answer == "refused":
-        assert r.status_code == 403
-        assert r.json() == {
-            "statusCode": 403,
-            "data": {"authorized": True, "valid": True, "errors": [], "successful": True},
-            "message": "com.atlassian.confluence.api.service.exceptions.api.PermissionException: "
-            "User not permitted to read trashed or deleted content.",
-        }
-        return
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["size"] == (every if answer == "listed" else 0)
-    assert len(body["results"]) == body["size"]
-    if answer == "none":
-        assert "next" not in body["_links"]
 
 
 def test_confluence_content_list_reverses_equal_titles_under_desc_and_pages_the_sorted_listing(
@@ -7945,7 +7943,8 @@ def test_confluence_listings_read_limit_and_start(client, admin_h, route, zero_r
 
 
 # (the request after `/wiki/rest/api`, the page link it answers, that link, the `self` after
-# `/wiki/rest/api`), with `{hb}` and `{po}` read from `_SPACE_KEYS`
+# `/wiki/rest/api`), with `{hb}` and `{po}` read from `_SPACE_KEYS`; a row whose page answers no
+# page link has `None` for both
 _CARRIED_ROWS = [
     (
         "/content?limit=1&bogus=x",
@@ -8029,7 +8028,7 @@ _CARRIED_ROWS = [
         "/content?type=page&expand=history&spaceKey={po}&limit=0",
         "next",
         "/rest/api/content?spaceKey={po}&next=true&expand=history&limit=0&start=0&type=page",
-        "/content?expand=history&type=page&spaceKey={po}",
+        "/content?spaceKey={po}&expand=history&type=page",
     ),
     (
         "/content?orderby=title&postingDay=2026-01-01&type=page&expand=history&spaceKey={po}"
@@ -8037,19 +8036,54 @@ _CARRIED_ROWS = [
         "prev",
         "/rest/api/content?spaceKey={po}&expand=history&prev=true&postingDay=2026-01-01&limit=1"
         "&start=0&orderby=title&type=page",
-        "/content?expand=history&orderby=title&postingDay=2026-01-01&type=page&spaceKey={po}",
+        "/content?spaceKey={po}&expand=history&postingDay=2026-01-01&orderby=title&type=page",
     ),
     (
         "/content?type=page&orderby=title&limit=0",
         "next",
         "/rest/api/content?next=true&limit=0&start=0&orderby=title&type=page",
-        "/content?type=page&orderby=title",
+        "/content?orderby=title&type=page",
     ),
     (
         "/content?status=current&limit=0",
         "next",
         "/rest/api/content?next=true&limit=0&start=0&status=current",
         "/content?status=current",
+    ),
+    (
+        "/content?status=current&orderby=title&type=page&limit=1",
+        "next",
+        "/rest/api/content?next=true&limit=1&start=1&orderby=title&type=page&status=current",
+        "/content?orderby=title&type=page&status=current",
+    ),
+    (
+        "/content?spaceKey={po}&expand=history&orderby=title&type=page&status=current&limit=1"
+        "&start=1",
+        "prev",
+        "/rest/api/content?spaceKey={po}&expand=history&prev=true&limit=1&start=0&orderby=title"
+        "&type=page&status=current",
+        "/content?spaceKey={po}&expand=history&orderby=title&type=page&status=current",
+    ),
+    (
+        "/content?status=current&type=page&orderby=title&postingDay=2026-12-01&expand=history"
+        "&spaceKey={po}&limit=1",
+        None,
+        None,
+        "/content?spaceKey={po}&expand=history&postingDay=2026-12-01&orderby=title&type=page"
+        "&status=current",
+    ),
+    (
+        "/content?title=zzqq1820&type=page&orderby=title&status=current",
+        None,
+        None,
+        "/content?orderby=title&title=zzqq1820&type=page&status=current",
+    ),
+    (
+        "/content?title=Engineering%20Handbook&type=page&orderby=title&status=current&limit=0",
+        "next",
+        "/rest/api/content?next=true&limit=0&start=0&orderby=title&title=Engineering%20Handbook"
+        "&type=page&status=current",
+        "/content?orderby=title&title=Engineering%20Handbook&type=page&status=current",
     ),
 ]
 
@@ -8062,7 +8096,10 @@ def test_confluence_a_carried_parameter_is_spelt_and_placed_as_measured(
     their parameters."""
     api = "/atlassian/wiki/rest/api"
     links = client.get(api + request_path.format(**_SPACE_KEYS), headers=admin_h).json()["_links"]
-    assert links[which] == link.format(**_SPACE_KEYS)
+    if which is None:
+        assert "next" not in links and "prev" not in links
+    else:
+        assert links[which] == link.format(**_SPACE_KEYS)
     assert links["self"] == "http://testserver/wiki/rest/api" + self_path.format(**_SPACE_KEYS)
 
 

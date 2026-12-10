@@ -1738,6 +1738,11 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
             f"CASE {status} WHEN 'to do' THEN 0 WHEN 'in progress' THEN 1 ELSE 2 END",
             status,
         ),
+        # Jira Cloud's issue search sorted the summaries `alpha`, `Payment 10`, `Payment 2`,
+        # `payment 3` and `Zeta` in that order for `summary ASC` and without a direction, and in the
+        # reverse order for `summary DESC`; two equal summaries came newest first in all three
+        # (2026-12-02).
+        "summary": (f"lower({prefix}title)",),
     }
     # These aliases sorted as their mapped fields in Jira Cloud issue search on 2026-12-01.
     # On that site, issue IDs rose with the issue keys.
@@ -1754,7 +1759,7 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
     for field, direction in fields:
         field = aliases.get(field, field)
         if field in columns:
-            asc = direction == "asc" or (direction is None and field == "key")
+            asc = direction == "asc" or (direction is None and field in ("key", "summary"))
             terms.extend(f"{column} {'ASC' if asc else 'DESC'}" for column in columns[field])
     # Jira Cloud GET /rest/api/3/search/jql used created DESC without a recognized sort field
     # (2026-11-28). On 2026-12-01, issues tied on status kept that order under both directions.
@@ -5078,6 +5083,28 @@ def count_slack_channel_members(conn, channel) -> int:
 
 def all_user_emails(conn) -> list[str]:
     return [r[0] for r in conn.execute("SELECT id FROM principals WHERE type = 'user' ORDER BY id")]
+
+
+def github_named_emails(conn, visible_ids: set[str] | None = None) -> list[str]:
+    """Every address the GitHub rows a caller can see name as a user: their authors, assignees,
+    requested reviewers, reviewers (``reviewer@x`` for a review with none, as
+    :func:`backlot.routers.github.pull_reviews` serves it), closers and mergers, and their
+    comments' authors. Not all are principals: an assignee is not registered as one."""
+    clause, params = _acl_clause("github", visible_ids=visible_ids)
+    rows = conn.execute(
+        "WITH seen AS (SELECT repo, number, author_email, closed_by, merged_by, assignees, "
+        f"requested_reviewers, reviews FROM {table('github')} WHERE 1=1{clause}) "
+        "SELECT author_email FROM seen "
+        "UNION SELECT closed_by FROM seen UNION SELECT merged_by FROM seen "
+        "UNION SELECT value FROM seen, json_each(COALESCE(assignees, '[]')) "
+        "UNION SELECT value FROM seen, json_each(COALESCE(requested_reviewers, '[]')) "
+        "UNION SELECT COALESCE(json_extract(value, '$.author_email'), 'reviewer@x') "
+        "FROM seen, json_each(COALESCE(reviews, '[]')) "
+        "UNION SELECT c.author_email FROM github_comments c JOIN seen USING (repo, number)",
+        params,
+    )
+    # the corpus schema lets a review's author be a number
+    return [r[0] for r in rows if r[0] and isinstance(r[0], str)]
 
 
 def slack_is_deactivated(conn, email) -> bool:

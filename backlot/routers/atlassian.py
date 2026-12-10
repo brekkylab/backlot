@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import base64
 import binascii
+import calendar
 import hashlib
 import json
+import math
 import re
 import time
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from html.entities import codepoint2name
+from operator import eq, ge, gt, le, lt
 from pathlib import Path
 from urllib.parse import quote
 
@@ -31,7 +34,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 from starlette.routing import Match
 
-from backlot import auth, store, synth
+from backlot import auth, gdocs, store, synth
 from backlot.acl import Caller
 from backlot.config import get_settings
 from backlot.errors import atlassian as errors_atlassian
@@ -168,7 +171,7 @@ class ConfluencePage(_ALoose):
 # separated per method after FastAPI has built the document, by
 # :func:`backlot.openapi.jira_search_placement`, because one ROUTE serves both methods.
 _X_JIRA_SEARCH = {
-    "parameters": [qp("jql"), qp("maxResults", "integer"), qp("nextPageToken")],
+    "parameters": [qp("jql"), qp("maxResults", "integer"), qp("nextPageToken"), qp("fields")],
     "requestBody": {
         # Real refuses a POST carrying no body: the missing `Content-Type` is its 415, and the
         # header with an empty body is `No content to map to Object due to end of input`.
@@ -181,6 +184,7 @@ _X_JIRA_SEARCH = {
                         "jql": {"type": "string"},
                         "maxResults": {"type": "integer"},
                         "nextPageToken": {"type": "string"},
+                        "fields": {"type": "array", "items": {"type": "string"}},
                     },
                 }
             }
@@ -188,6 +192,10 @@ _X_JIRA_SEARCH = {
     },
 }
 _P_EXPAND = {"parameters": [qp("expand")]}
+# `GET issue` honours `fields` too, but `_P_EXPAND` is shared with a Confluence route that does
+# not, so the issue routes declare the pair themselves.
+_P_ISSUE = {"parameters": [qp("expand"), qp("fields")]}
+_P_CONTENT_GET = {"parameters": [qp("expand"), qp("status"), qp("version", "integer")]}
 # `expand` is NOT declared here. The endpoint takes one on real Jira, and `expand=renderedBody`
 # returns each comment's body as HTML, which Backlot does not produce — and `qp` exists only for
 # parameters Backlot honours, because advertising one it ignores makes a client ask for data that
@@ -199,6 +207,7 @@ _P_JIRA_COMMENTS = {
 _P_CQL = {
     "parameters": [
         qp("cql", required=True),
+        qp("cqlcontext"),
         qp("cursor"),
         qp("limit", "integer"),
         qp("start", "integer"),
@@ -210,6 +219,15 @@ _P_CONTENT = {
         qp("spaceKey"),
         qp("type"),
         qp("title"),
+        qp("postingDay"),
+        qp(
+            "orderby",
+            description=(
+                "`title` or `history.createdDate`, optionally followed by a space and then `asc`, "
+                "`desc` or nothing; other values but an empty one are refused. The listing's order "
+                "does not follow it."
+            ),
+        ),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -219,6 +237,8 @@ _P_SPACE = {
         qp("expand"),
         qp("spaceKey"),
         qp("type"),
+        qp("status"),
+        qp("label"),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -574,6 +594,58 @@ def _jira_project_order(raw: str) -> None:
 
 # The `projectTypeKey` of every project served here.
 _JIRA_PROJECT_TYPE = "software"
+# Case-sensitive enum values accepted by Jira Cloud's `GET /rest/api/3/project/search` for `status`
+# (comma-separated or repeated) and `action`.
+_JIRA_PROJECT_STATUSES = frozenset({"live", "archived", "deleted"})
+_JIRA_PROJECT_ACTIONS = frozenset({"view", "browse", "edit", "create"})
+
+
+def _jira_project_statuses(request: Request) -> set[str] | None:
+    """The `status` values ``project/search`` narrows the listing to, or ``None`` when it was sent
+    none or a lone empty one; Jira's conversion 400 for a value naming no status.
+
+    Measured against Jira Cloud on 2026-12-02. A lone `status` is a list split at its commas and a
+    repeated one a value per entry, each trimmed of what Java's `String.trim` removes
+    (:data:`_JAVA_TRIMMED`) and compared in its case. `live`, `live,archived` and `live, archived`
+    kept the project, as did `live` with a space or U+0001 in front or a space or U+001F behind and
+    `live` beside a second `status` of ` archived`; `archived`, `deleted` and `archived,deleted`
+    kept none, and a lone empty value filtered nothing. `LIVE`, `bogus`, ` bogus`, `live` behind a
+    no-break space, `live,bogus` and `bogus,` were the 400 naming the value as sent, and `live`
+    beside a second `status` of `bogus` or of `live,archived` the 400 naming a Java array. A member
+    the trim leaves empty (in `live,`, `,live`, a lone space and `,`, and an empty value or a space
+    beside a second `status`) is the empty string in the set, which :func:`jira_project_search`
+    answers with real's 500.
+    """
+    values = request.query_params.getlist("status")
+    if not values or values == [""]:
+        return None
+    members = values[0].split(",") if len(values) == 1 else values
+    statuses = {member.strip(_JAVA_TRIMMED) for member in members}
+    if statuses - _JIRA_PROJECT_STATUSES - {""}:
+        raise errors_atlassian.integer_conversion_failure(_echoed_path(request), "status", values)
+    return statuses
+
+
+def _jira_project_action(request: Request) -> None:
+    """Jira's conversion 400 for a ``project/search`` `action` naming no action.
+
+    Measured against Jira Cloud on 2026-12-02. The first `action` is the one read, trimmed of
+    :data:`_JAVA_TRIMMED`, compared in its case and not split at its commas: `view`, `browse`,
+    `create`, ` browse`, `browse` behind U+0001, and `browse` or ` browse` before a second `action`
+    of `bogus` listed the project, and `VIEW`, `Browse`, `bogus`, ` bogus`, `browse` behind a
+    no-break space, `browse,view` and `browse,` were the 400 naming the value as sent, as `bogus` or
+    `BROWSE` before a second `action` and a space before `bogus` were the 400 naming a Java array.
+    An empty first value filters nothing, before `browse` and before `bogus`, and so does a lone
+    value the trim leaves empty. `edit` listed no project for the account measured, which is not
+    modelled: an `action` that converts keeps the listing here.
+    """
+    values = request.query_params.getlist("action")
+    if not values or values[0] == "" or (len(values) == 1 and not values[0].strip(_JAVA_TRIMMED)):
+        return
+    if values[0].strip(_JAVA_TRIMMED) not in _JIRA_PROJECT_ACTIONS:
+        raise errors_atlassian.integer_conversion_failure(_echoed_path(request), "action", values)
+
+
 # What `typeKey` trims from each value: the 25 code points of Unicode's White_Space property, each
 # of which kept the project on 2026-10-25 in front of `software` and after it, where U+0001,
 # U+001C to U+001F, U+007F, U+00AD, U+180E, U+200B and U+FEFF kept none. `str.strip()` would take
@@ -583,9 +655,15 @@ _JIRA_TYPE_KEY_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3
 )
 
 
-def _jira_project_kept(request: Request, name: str, key: str, category: int | None) -> bool:
-    """Whether ``project/search`` keeps this project under `query`, `keys`, `typeKey` and the
-    ``category`` its `categoryId` converted to.
+def _jira_project_kept(
+    request: Request,
+    name: str,
+    key: str,
+    category: int | None,
+    statuses: set[str] | None,
+) -> bool:
+    """Whether ``project/search`` keeps this project under `query`, `keys`, `typeKey`, the
+    ``category`` its `categoryId` converted to and the ``statuses`` its `status` named.
 
     Measured against Jira Cloud on 2026-10-09 and 2026-10-22, on a site of one project. `query`
     keeps a project whose name or key holds the text, both lower-cased and nothing trimmed: the
@@ -601,7 +679,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
     `typeKey=business&typeKey=software` kept the project, `business`, `bogus`, `%01software` and
     `ſoftware` kept none, and an empty value or `,` filtered nothing, all at 200. A project here
     is software and carries no category, so any `categoryId` that converts keeps none
-    (`categoryId=99`, `0` and `-1` kept none).
+    (`categoryId=99`, `0` and `-1` kept none). Every project here is `live`, so ``statuses`` without
+    `live` keeps none.
     """
     query = request.query_params.get("query")
     if query:
@@ -618,6 +697,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
     }
     if types - {""} and _JIRA_PROJECT_TYPE not in types:
         return False
+    if statuses is not None and "live" not in statuses:
+        return False
     return category is None
 
 
@@ -631,6 +712,8 @@ def _jira_project_kept(request: Request, name: str, key: str, category: int | No
             qp("keys"),
             qp("typeKey"),
             qp("categoryId", "integer"),
+            qp("status"),
+            qp("action"),
         ]
     },
 )
@@ -641,31 +724,52 @@ async def jira_project_search(request: Request):
     limit = min(100, max(1, _int_param(request, "maxResults", 50)))
     # Converted after `startAt` and `maxResults` and before `orderBy` is read, as real converts it.
     category = _int_param(request, "categoryId", None, width=JAVA_LONG)
-    # Read for the refusal above. The sort itself is not served, so `orderBy` stays undeclared:
-    # `qp` is for a parameter Backlot honours, and advertising this one would offer a client an
-    # order the listing never applies. `backlot diff --source jira` keeps the gap.
+    # Then `action`, then `status`, each ahead of `orderBy` (Jira Cloud, 2026-12-02).
+    _jira_project_action(request)
+    statuses = _jira_project_statuses(request)
+    # Converted after `status` (Jira Cloud, 2026-12-03) and before `orderBy` is read (2026-12-02),
+    # as real converts it, and read for that refusal alone: the baseline's `nullsLast` entry says
+    # why the parameter is a gap.
+    _bool_param(request, "nullsLast")
+    # Read for the refusal of `_jira_project_order`. The sort itself is not served, so `orderBy`
+    # stays undeclared: `qp` is for a parameter Backlot honours, and advertising this one would
+    # offer a client an order the listing never applies. `backlot diff --source jira` keeps the gap.
     raw_order = _str_param(request, "orderBy")
     if raw_order is not None:
         _jira_project_order(raw_order)
+    if statuses is not None and "" in statuses:
+        # After the `orderBy` refusal: `orderBy=name`, `query=zzqq` and `startAt=5` beside
+        # `status=live,` left the 500 in place (Jira Cloud, 2026-12-02).
+        request.state.answered_5xx = True  # the vendor's own answer, not this server's
+        raise errors_atlassian.project_search_empty_status()
     conn = auth.conn(request)
     caller = _jira_caller(request)
     ids = auth.visible_ids(request, caller)
     values = []
     for r in _reachable_projects(conn, ids):
         key = _project_key(conn, r["name"])
-        if not _jira_project_kept(request, r["name"], key, category):
+        if not _jira_project_kept(request, r["name"], key, category, statuses):
             continue
+        project_id = _jira_project_id(r["name"])
+        # The members real answers for a classic project with no category, in the order it lists
+        # them. Measured 2026-12-02 on the 100 projects ecosystem.atlassian.net lists anonymously:
+        # every one classic, with this `expand` and an empty `properties` and with no `entityId` or
+        # `uuid`, and the 53 with a category adding `projectCategory` after `avatarUrls`. A next-gen
+        # project on another site carried `entityId` and `uuid` after `properties` the same day.
+        # Each of the 100 had a `self` ending in its `id`.
         values.append(
             {
-                "id": str(synth.github_user_id(r["name"])),
+                "expand": "description,lead,issueTypes,url,projectKeys,permissions,insight",
+                "self": f"{_site(request)}/rest/api/3/project/{project_id}",
+                "id": project_id,
                 "key": key,
                 "name": r["name"],
+                "avatarUrls": synth.avatar_urls("proj:" + key),
                 "projectTypeKey": _JIRA_PROJECT_TYPE,
                 "simplified": False,
                 "style": "classic",
                 "isPrivate": False,
-                "avatarUrls": synth.avatar_urls("proj:" + key),
-                "self": f"{_site(request)}/rest/api/3/project/{key}",
+                "properties": {},
             }
         )
     total = len(values)
@@ -944,9 +1048,9 @@ async def jira_project_role(
 # The `SearchAndReconcileRequestBean` fields real's POST form accepts, measured 2026-09-18 against
 # Jira Cloud (`failFast` 2026-10-12): `fields`, `fieldsByKeys`, `failFast`, `expand`, `properties`
 # and `reconcileIssues` are all read without a refusal, alongside the three Backlot itself acts on.
-# Backlot implements none of the six, the same gap `_P_EXPAND`'s comment notes for the comment
-# read, but they must stay off the unknown-property refusal below or that refusal would catch a
-# client using them.
+# Backlot implements `fields` (it narrows the issues served, Jira Cloud 2026-11-28) and none of
+# the other five, the same gap `_P_EXPAND`'s comment notes for the comment read, but they must
+# stay off the unknown-property refusal below or that refusal would catch a client using them.
 _JIRA_SEARCH_BODY_KEYS = frozenset(
     {
         "jql",
@@ -1106,12 +1210,19 @@ async def jira_search(request: Request):
             not isinstance(raw_fields, list)
             or any(isinstance(field, (list, dict)) for field in raw_fields)
         ):
-            # `fields` is declared by the request bean even though Backlot does not otherwise use
-            # it. Real Jira still binds its value: a list of scalars is served (`["id"]`, `[1]`,
-            # `[null]`, `[true]`), while an object, a bare string, a nested list or a list holding
-            # an object is a body-wide invalid-payload refusal (measured 2026-10-06; the lists of
-            # scalars and the bare string 2026-10-09).
+            # `fields` is declared by the request bean and Backlot applies it: a list of scalars
+            # is served (`["id"]`, `[1]`, `[null]`, `[true]`), while an object, a bare string, a
+            # nested list or a list holding an object is a body-wide invalid-payload refusal
+            # (measured 2026-10-06; the lists of scalars and the bare string 2026-10-09).
             raise errors_atlassian.body_not_read(errors_atlassian.BODY_NOT_AN_OBJECT)
+        # A scalar is its own spelling as a field name (`[1]`, `[null]`, `[true]` were all
+        # served, and none of those spellings names a field), and an empty list is the
+        # parameter unsent.
+        search_fields = None
+        if raw_fields is not None:
+            search_fields = [
+                token for token in (str(field).strip(" \t") for field in raw_fields) if token
+            ] or None
         # The other five members Backlot does not act on still have their values bound by the bean
         # (measured 2026-10-10 and 2026-10-11, `failFast` 2026-10-13): `expand` takes a scalar,
         # `properties` a list of scalars, `reconcileIssues` a list of what
@@ -1140,6 +1251,8 @@ async def jira_search(request: Request):
         # A JSON null is the parameter unsent, not the string "None": real answers
         # `{"jql": null}` with the same unbounded-JQL refusal it gives `{}` (measured 2026-09-16).
         jql = "" if raw_jql is None else str(raw_jql)
+        raw_expand = body.get("expand")
+        search_expand = "" if raw_expand is None else str(raw_expand)
         max_results_sent = "maxResults" in body
         limit = _jira_search_max_results(body["maxResults"]) if max_results_sent else default_size
         if raw_properties is not None and None in raw_properties:
@@ -1152,6 +1265,8 @@ async def jira_search(request: Request):
         reconcile_count = len(raw_reconcile) if isinstance(raw_reconcile, list) else 0
     else:
         jql = _str_param(request, "jql") or ""
+        search_expand = _str_param(request, "expand", "") or ""
+        search_fields = _jira_fields_tokens(_str_param(request, "fields"))
         max_results_sent = _jira_max_results_was_sent(request)
         limit = _int_param(request, "maxResults", default_size)
         # Each conversion is refused ahead of the page token, the range and the unbounded JQL:
@@ -1208,19 +1323,32 @@ async def jira_search(request: Request):
         # Real answers this after the page token, the range and the JQL, and before it looks up
         # the project (measured 2026-10-11).
         raise errors_atlassian.reconcile_issues_null()
-    container = _project_from_jql(conn, jql, request)
-    if container is _JIRA_PROJECT_UNRESOLVED:
-        # a project= clause was present but didn't match any project: strict 0 matches, not
-        # the unfiltered corpus.
+    projects = _project_from_jql(conn, jql, request)
+    if projects is not None and not projects:
+        # the project clauses keep no project: strict 0 matches, not the unfiltered corpus.
         return {"issues": [], "isLast": True}
+    # One project is scoped in the query; several are kept from the whole match set below.
+    container = next(iter(projects)) if projects and len(projects) == 1 else None
+    project_match = projects if projects and len(projects) > 1 else None
     term = _text_from_jql(jql)
     assignee_match = _assignee_from_jql(jql, caller)
+    history_match = _assignee_history_from_jql(jql, caller, lambda: _jira_known_users(conn, caller))
     key_match = _key_from_jql(jql)
-    if assignee_match is not None or key_match is not None:
-        # A clause `_assignee_from_jql` or `_key_from_jql` reads narrows the rows the project and
-        # the text term leave, so it is read over the whole match set and the page cut from what it
-        # keeps: a count taken before it would make `nextPageToken` promise rows the clause then
-        # drops.
+    name_match = _name_from_jql(jql)
+    date_match = _date_from_jql(jql)
+    label_match = _labels_from_jql(jql)
+    matches = (
+        project_match,
+        assignee_match,
+        history_match,
+        key_match,
+        name_match,
+        date_match,
+        label_match,
+    )
+    if any(match is not None for match in matches):
+        # Several projects, or a clause read into one of `matches`, narrows the full match set
+        # before pagination so the cursor counts only issues the search keeps.
         if term:
             matched = store.search_documents(
                 conn, term, "jira", ids, limit=100_000, container=container, jira_order=order_by
@@ -1232,8 +1360,13 @@ async def jira_search(request: Request):
         kept = [
             r
             for r in matched
-            if (assignee_match is None or assignee_match(r["assignee_email"]))
+            if (project_match is None or r["project"] in project_match)
+            and (assignee_match is None or assignee_match(r["assignee_email"]))
+            and (history_match is None or history_match(r))
             and (key_match is None or key_match(r))
+            and (name_match is None or name_match(r))
+            and (date_match is None or date_match(r))
+            and (label_match is None or label_match(r))
         ]
         total = len(kept)
         rows = kept[offset : offset + limit]
@@ -1254,21 +1387,31 @@ async def jira_search(request: Request):
         rows = store.list_documents(
             conn, "jira", container, ids, limit=limit, offset=offset, jira_order=order_by
         )
-    issues = [_jira_issue(conn, request, r, fields_only=True) for r in rows]
+    issues = [
+        _jira_issue(conn, request, r, fields_only=True, fields_request=search_fields) for r in rows
+    ]
     token = next_page_token(offset, len(rows), total, bind=jql)
-    return {
-        "issues": issues,
-        "isLast": token is None,
-        **({"nextPageToken": token} if token else {}),
-    }
+    page = {"issues": issues, "isLast": token is None}
+    expand_tokens = _jira_expand_tokens(search_expand)
+    if issues:  # Jira Cloud serves neither map on a page with no issues (2026-12-03).
+        # The maps cover the fields the page serves, which are none when no `fields` was sent
+        # (the issues are the id alone then) or when the names it named match nothing.
+        served_fields = issues[0].get("fields", {})
+        if "names" in expand_tokens:
+            page["names"] = _jira_expand_names(served_fields)
+        if "schema" in expand_tokens:
+            page["schema"] = _jira_expand_schema(served_fields)
+    if token:
+        page["nextPageToken"] = token
+    return page
 
 
 @router.get(
     "/rest/api/2/issue/{key}",  # atlassian-python-api uses v2 for issue fetch
     response_model=JiraIssue,
-    openapi_extra=_P_EXPAND,
+    openapi_extra=_P_ISSUE,
 )
-@router.get("/rest/api/3/issue/{key}", response_model=JiraIssue, openapi_extra=_P_EXPAND)
+@router.get("/rest/api/3/issue/{key}", response_model=JiraIssue, openapi_extra=_P_ISSUE)
 async def jira_get_issue(key: str, request: Request):
     # Jira Cloud GET issue validates the flags before looking up the issue, including with
     # no credential. Both API versions reject a lone empty value and use this priority
@@ -1277,7 +1420,13 @@ async def jira_get_issue(key: str, request: Request):
         _bool_param(request, name, empty_as_default=False)
     conn = auth.conn(request)
     row = _require_issue(request, conn, key)
-    return _jira_issue(conn, request, row, expand=_str_param(request, "expand", ""))
+    return _jira_issue(
+        conn,
+        request,
+        row,
+        expand=_str_param(request, "expand", ""),
+        fields_request=_jira_fields_tokens(_str_param(request, "fields")),
+    )
 
 
 @router.get(
@@ -1535,13 +1684,12 @@ _JIRA_FIELDS = [
         "name": "Parent",
         "custom": False,
         "navigable": True,
-        "searchable": False,
-        "schema": {"type": "issuelink", "system": "parent"},
+        "searchable": True,
     },
     {
         "id": "subtasks",
         "key": "subtasks",
-        "name": "Sub-Tasks",
+        "name": "Sub-tasks",
         "custom": False,
         "navigable": True,
         "searchable": False,
@@ -1811,6 +1959,58 @@ _JIRA_FIELDS = [
     },
 ]
 
+# `orderable` and `clauseNames` of each field above, as Jira Cloud's `/2/field` and `/3/field`
+# answered them on 2026-12-01, the first 15 as on 2026-11-28; real's `parent` carried no schema.
+_JIRA_FIELD_JQL = {
+    "summary": (True, ["summary"]),
+    "description": (True, ["description"]),
+    "status": (False, ["status"]),
+    "issuetype": (True, ["issuetype", "type", "worktype"]),
+    "priority": (True, ["priority"]),
+    "labels": (True, ["labels"]),
+    "assignee": (True, ["assignee"]),
+    "reporter": (True, ["reporter"]),
+    "created": (False, ["created", "createdDate"]),
+    "updated": (False, ["updated", "updatedDate"]),
+    "project": (False, ["project", "spaceJira"]),
+    "comment": (True, ["comment"]),
+    "issuelinks": (True, ["issueLink", "workItemLink"]),
+    "parent": (True, ["parent"]),
+    "subtasks": (False, ["subtasks"]),
+    "aggregateprogress": (False, []),
+    "aggregatetimeestimate": (False, []),
+    "aggregatetimeoriginalestimate": (False, []),
+    "aggregatetimespent": (False, []),
+    "attachment": (True, ["attachments"]),
+    "components": (True, ["component"]),
+    "creator": (False, ["creator"]),
+    "duedate": (True, ["due", "duedate"]),
+    "environment": (True, ["environment"]),
+    "fixVersions": (True, ["fixVersion"]),
+    "issuekey": (False, ["id", "issue", "issuekey", "key", "workItem", "workItemKey"]),
+    "issuerestriction": (True, []),
+    "lastViewed": (False, ["lastViewed"]),
+    "progress": (False, ["progress"]),
+    "resolution": (True, ["resolution"]),
+    "resolutiondate": (False, ["resolutiondate", "resolved"]),
+    "security": (True, ["level"]),
+    "statusCategory": (False, ["statusCategory"]),
+    "statuscategorychangedate": (False, ["statusCategoryChangedDate"]),
+    "thumbnail": (False, []),
+    "timeestimate": (False, ["remainingEstimate", "timeestimate"]),
+    "timeoriginalestimate": (False, ["originalEstimate", "timeoriginalestimate"]),
+    "timespent": (False, ["timespent"]),
+    "timetracking": (True, []),
+    "versions": (True, ["affectedVersion"]),
+    "votes": (False, ["votes"]),
+    "watches": (False, ["watchers"]),
+    "worklog": (True, []),
+    "workratio": (False, ["workratio"]),
+}
+for _field in _JIRA_FIELDS:
+    _field["orderable"], _field["clauseNames"] = _JIRA_FIELD_JQL[_field["id"]]
+del _field
+
 
 @router.get(
     "/rest/api/2/field", response_model=list[JiraField]
@@ -1819,13 +2019,6 @@ _JIRA_FIELDS = [
 async def jira_fields(request: Request):
     # No credential check: real Jira answers this to an anonymous caller (measured 2026-09-04).
     return _JIRA_FIELDS
-
-
-# sentinel: the JQL carried a `project = X` clause that didn't resolve to any known project.
-# Distinct from `None` (no project clause at all -> no filter), so callers never silently
-# collapse "unresolvable" into "unfiltered" (the fidelity gap found & fixed for Confluence's
-# space= handling applies identically to Jira's project= handling).
-_JIRA_PROJECT_UNRESOLVED = object()
 
 
 #: The characters JQL separates words with. A no-break space or U+2003 is part of the word beside
@@ -1967,12 +2160,16 @@ def _jql_operand(text: str) -> str:
     """A value in `_JqlParser._refuse_history`'s sentence: `EMPTY` for an unquoted `empty` or
     `null`, an unquoted whole number that fits a Java `long` as that number (`05` is `5`, `-0` is
     `0`), and any other value as its text in double quotes, escapes read and none added (`'zzq'`
-    is `"zzq"`, `"zz\\"q"` is `"zz"q"`, `5.5` is `"5.5"`)."""
+    is `"zzq"`, `"zz\\"q"` is `"zz"q"`, `5.5` is `"5.5"`).
+
+    Every value of a query is read here, so a number of any length has to be read: on
+    `GET search/jql`, `created >= ` and `labels = ` followed by 5000 `1`s each answered `200` (Jira
+    Cloud, 2026-12-05)."""
     if text[0] not in "\"'":
         if text.lower() in ("empty", "null"):
             return "EMPTY"
-        if re.fullmatch("-?[0-9]+", text) and -(2**63) <= int(text) < 2**63:
-            return str(int(text))
+        if re.fullmatch("-?[0-9]+", text) and (number := _java_long(text)) is not None:
+            return str(number)
     return f'"{_jql_text(text)}"'
 
 
@@ -2391,28 +2588,70 @@ class _JqlParser:
             self._next()
 
 
-def _project_from_jql(conn, jql: str, request: Request | None = None):
-    m = re.search(r"project\s*=\s*[\"']?([A-Za-z0-9_]+)", jql)
-    if not m:
+def _jql_field(*names: str) -> str:
+    """A regex for a clause's field, one of ``names``: unquoted, or in double or single quotes, as
+    Jira Cloud reads `"status" = "In Progress"` and `'project' = SCRUM` (2026-12-03). The caller
+    makes the match case-blind, as `"PROJECT"` is read too."""
+    group = "|".join(names)
+    return rf"""(?:\b(?:{group})|"(?:{group})"|'(?:{group})')"""
+
+
+def _project_from_jql(conn, jql: str, request: Request | None = None) -> set[str] | None:
+    """The projects the `project` clauses in ``jql`` keep, or ``None`` when none is read. An empty
+    set keeps no issue.
+
+    Measured on Jira Cloud on 2026-11-28, on a site of one project (`SCRUM`, id 10000) of six
+    issues: `project = scrum`, `project = "SCRUM"`, `project = 10000`, `project in (SCRUM)`,
+    `project in (SCRUM, ZZNOPE)`, `project not in (ZZNOPE)` and
+    `project = SCRUM OR project = ZZNOPE` kept all six, and `project = ZZNOPE`, `project = 99999`,
+    `project in (ZZNOPE)`, `project != SCRUM` and `project not in (SCRUM)` none. On 2026-12-05,
+    on a site whose one project was `SCRUM`, id 10000, with 12 issues, `project = "10000"`,
+    `project in ("10000")` and the project's name bare, quoted and in lower case kept all 12, and
+    `!=` with its name none.
+
+    Read beyond those: a project that no value names is kept by `!=` and `not in`, and each clause
+    narrows the answer, as `AND` does. When ``jql`` joins its clauses with `OR` or negates one with
+    `NOT`, only its first `project =` is read. Left unread: `is` and a function call."""
+
+    def named(values: list[str]) -> set[str]:
+        found = set()
+        for value in values:
+            container = _jira_container_for_key(conn, value, request)
+            if container is None:
+                rows = store.list_containers(conn, "jira")
+                ids = {_jira_project_id(r["name"]): r["name"] for r in rows}
+                container = ids.get(value)
+            if container is not None:
+                found.add(container)
+        return found
+
+    clauses = _jql_value_clauses(jql, ("project",), with_is=False)
+    if clauses is None:
+        m = re.search(_jql_field("project") + r"\s*=\s*[\"']?([A-Za-z0-9_]+)", jql, re.IGNORECASE)
+        return named([m.group(1)]) if m else None
+    if not clauses:
         return None
-    container = _jira_container_for_key(conn, m.group(1), request)
-    return container if container is not None else _JIRA_PROJECT_UNRESOLVED
+    kept = {r["name"] for r in store.list_containers(conn, "jira")}
+    for _, values, negate in clauses:
+        kept = kept - named(values) if negate else kept & named(values)
+    return kept
 
 
 def _text_from_jql(jql: str) -> str | None:
     """Extract the search term from a ``text ~``/``summary ~``/``description ~`` JQL clause
     (the `~` "contains" operator). Returns None when the JQL carries no text predicate."""
+    field = _jql_field("text", "summary", "description")
     m = (
-        re.search(r'\b(?:text|summary|description)\s*~\s*"([^"]+)"', jql)
-        or re.search(r"\b(?:text|summary|description)\s*~\s*'([^']+)'", jql)
-        or re.search(r"\b(?:text|summary|description)\s*~\s*([^\s()]+)", jql)
+        re.search(field + r'\s*~\s*"([^"]+)"', jql, re.IGNORECASE)
+        or re.search(field + r"\s*~\s*'([^']+)'", jql, re.IGNORECASE)
+        or re.search(field + r"\s*~\s*([^\s()]+)", jql, re.IGNORECASE)
     )
     return m.group(1).strip() if m else None
 
 
 _JQL_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s,()"']+(?:\s*\(\s*\))?)"""
 _JQL_ASSIGNEE_CLAUSE = re.compile(
-    rf"""\bassignee\s*(?:
+    rf"""{_jql_field("assignee")}\s*(?:
         (?P<cmp>!?=)\s*(?P<one>{_JQL_VALUE})
         | (?P<in>not\s+in|in)\s*\((?P<many>(?:[^()]|\(\s*\))*)\)
         | is\s+(?P<neg>not\s+)?(?:empty|null)\b
@@ -2468,6 +2707,232 @@ def _assignee_from_jql(jql: str, caller: Caller):
     return lambda email: named(email) if email else empty
 
 
+#: The tokens that may follow a history clause that is read: the end of the query, the `)` that
+#: closes a group, `AND` and `ORDER BY`. A clause followed by anything else (a time, an author, a
+#: second `from`) is not consumed whole, so it is not read.
+_JQL_HISTORY_ENDS = ("", ")", "&&", "&", "and", "order")
+
+
+def _jql_clause_level(tokens) -> list[bool]:
+    """For each token, whether it stands where a clause can begin, not inside the parentheses of
+    a value list or a function call: a `(` opens a group at the start of the query or after `(`,
+    `AND`, `OR`, `NOT` or their symbols, and any other `(` opens a list or a call."""
+    level, stack = [], []
+    for i, (text, _, _) in enumerate(tokens):
+        if text == ")" and stack:
+            stack.pop()
+        level.append(all(stack))
+        if text == "(":
+            opens = i == 0 or tokens[i - 1][0] in ("(", "&&", "&", "||", "|", "!")
+            stack.append(opens or _jql_word(tokens, i - 1) in ("and", "or", "not"))
+    return level
+
+
+def _jira_assignee_changes(row):
+    """The two sides of each change to the assignee in ``row``'s `changelog`, each an account id
+    and a name, empty when the change names none."""
+    log = store.jcol(row, "changelog")
+    if isinstance(log, dict):
+        log = log.get("histories")
+    for entry in log if isinstance(log, list) else ():
+        items = entry.get("items") if isinstance(entry, dict) else None
+        for item in items if isinstance(items, list) else ():
+            if isinstance(item, dict) and item.get("field") == "assignee":
+                ends = [item.get(key) for key in ("from", "fromString", "to", "toString")]
+                if all(end is None or isinstance(end, str) for end in ends):
+                    old_id, old_name, new_id, new_name = (end or "" for end in ends)
+                    yield (old_id, old_name), (new_id, new_name)
+
+
+def _jira_known_users(conn, caller: Caller) -> set[str]:
+    """Every account id, display name (lower case) and email (lower case) the Jira corpus knows:
+    the people on its issues and comments and the caller, named as `assignee =` names them, and
+    the account id and name (lower case) of each side of a change to an issue's assignee."""
+    emails = {caller.email} if caller.email else set()
+    for sql in (
+        "SELECT assignee_email, reporter_email, author_email FROM jira_issues",
+        "SELECT author_email FROM jira_comments",
+    ):
+        for row in conn.execute(sql):
+            emails.update(e for e in row if isinstance(e, str) and e)
+    known = set()
+    for row in conn.execute("SELECT changelog FROM jira_issues"):
+        for change in _jira_assignee_changes(row):
+            known |= {part for ident, name in change for part in (ident, name.lower())} - {""}
+    for email in emails:
+        actor = _jira_actor(email)
+        known |= {actor["accountId"], actor["displayName"].lower(), email.lower()}
+    return known
+
+
+#: Words that follow or end a history clause, so are not read as a user's name.
+_JQL_NOT_A_NAME = ("by", "after", "before", "on", "during", "from", "to", "in", "not", "null")
+
+
+def _assignee_history_from_jql(
+    jql: str, caller: Caller, known: Callable[[], set[str]] | None = None
+):
+    """A test of a row for the `assignee` clauses in ``jql`` that read its history, or ``None``
+    when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+
+    Measured on Jira Cloud on 2026-11-30 with `GET /rest/api/3/search/jql`, on a site of one
+    project of six unassigned issues, one of which had its assignee set to the caller and cleared
+    again: `assignee was currentUser()`, `was in (currentUser())`, `changed`,
+    `changed from currentUser()`, `changed to EMPTY` and `changed from EMPTY to currentUser()` kept
+    that issue alone, and so did `was EMPTY`, leaving out the five that never had an assignee.
+    `was not currentUser()` and `was not in (currentUser())` kept the five others.
+
+    Documented, not measured: Atlassian says `WAS` finds issues that "currently have or previously
+    had the specified value"
+    (https://support.atlassian.com/jira-software-cloud/docs/jql-operators/#WAS),
+    `WAS IN` those that had "any of multiple specified values" and `WAS NOT IN` those that have
+    "never been one of multiple specified values", and `CHANGED` those with "a value that had
+    changed for the specified field" with `FROM` and `TO` as its optional sides.
+
+    So `was`, `was in`, `was not` and `was not in` read the values an issue's assignee has held:
+    both sides of each `assignee` item of its `changelog`, and a non-empty `assignee_email`, the
+    value it holds now, with or without a change for it. `was EMPTY` reads the changelog alone, as
+    the five never assigned were not kept. `changed`, `changed from X`, `changed to Y` and
+    `changed from X to Y` read the `assignee` items alone, and `from` and `to` are the two sides of
+    one item, not of two.
+
+    A value is `currentUser()` or `EMPTY`. A side of an item is the caller's by its account id
+    (`from` or `to`) when it has one; only a side with no id falls back to its display name
+    (`fromString` or `toString`, ignoring case), which is how the corpus names an assignee it has
+    no id for and is local to it. A side with neither is `EMPTY`. A list is read only when every
+    member is one of these, and `was in` keeps an issue that held any of them, `was not in` one
+    that held none. A `changelog` is a list or an object with a `histories` list; an entry or
+    `items` of another type, and an item with a value that is not a string, are skipped.
+
+    Read beyond those: each clause narrowing the answer, as `AND` does.
+
+    The same measurement, on 2026-11-30: `assignee was nosuchuser` and
+    `assignee changed from nosuchuser` answered no issues and no `warningMessages`. So a named
+    operand, a quoted or bare name or an account id, that matches none of the account ids and
+    lower-case names and emails ``known`` returns keeps no issue, as does a list of nothing but
+    such names. Under `was not` such a name keeps every issue, as an unread clause does. ``known``
+    is called once, at the first named operand, so a search with none does not scan the corpus.
+
+    Left unread, so the clause filters nothing: a name or an account id ``known`` returns (the
+    answer for one was not measured), a list that mixes names with other values, a clause that is
+    not consumed whole (a time or an author after it, `by`, `after`, `before`, `on`, `during`, a
+    second `from` or `to`, `to` ahead of `from`, `was X from Y`), a function other than
+    `currentUser()`, `null`, `EMPTY` under `was not`, `was (X)`, a list that is not closed, and a
+    clause inside a value list or a function call."""
+    found = _jql_clause_starts(jql, ("assignee",))
+    if found is None:
+        return None
+    tokens, starts = found
+    level = _jql_clause_level(tokens)
+    me_id = me_name = None
+    if caller.email:
+        actor = _jira_actor(caller.email)
+        me_id, me_name = actor["accountId"], actor["displayName"].lower()
+    users = None  # what ``known`` returns, read at the first named operand
+
+    def is_known(name: str) -> bool:
+        nonlocal users
+        if users is None:
+            users = known()
+        return name in users or name.lower() in users
+
+    def word(i: int) -> str | None:
+        return _jql_word(tokens, i)
+
+    def raw(i: int) -> str | None:
+        return tokens[i][0] if 0 <= i < len(tokens) else None
+
+    def mine(side) -> bool:
+        """Whether a side, an account id and a name, is the caller's."""
+        ident, name = side
+        if ident:
+            return me_id is not None and ident == me_id
+        return bool(name) and name.lower() == me_name
+
+    def unknown(side) -> bool:
+        """The test of a name no known user has: no side is it."""
+        return False
+
+    def value(i: int):
+        """A test of one side for the value at token ``i``, and the token after it, or ``None``
+        for a value that is not read."""
+        if word(i) == "currentuser" and raw(i + 1) == "(" and raw(i + 2) == ")":
+            return mine, i + 3
+        if word(i) == "empty" and raw(i + 1) != "(":
+            return (lambda side: side == ("", "")), i + 1
+        if known is not None and 0 <= i < len(tokens) and tokens[i][2] and raw(i + 1) != "(":
+            bare = word(i)
+            if bare is None or bare not in _JQL_NOT_A_NAME:
+                if not is_known(_jql_text(tokens[i][0])):
+                    return unknown, i + 1
+        return None
+
+    def values(i: int):
+        """The tests for the one value or the list of values from token ``i``, and the token
+        after them, or ``None`` when one is not read or the list is not closed."""
+        listed = word(i) == "in" and raw(i + 1) == "("
+        i += 2 if listed else 0
+        tests = []
+        while (one := value(i)) is not None:
+            tests.append(one[0])
+            i = one[1]
+            if listed and raw(i) == ",":
+                i += 1
+            elif listed and raw(i) != ")":
+                return None
+            elif unknown in tests and any(t is not unknown for t in tests):
+                return None  # names mixed with other values
+            else:
+                return tests, i + listed
+        return None
+
+    def held(row):
+        """Each value ``row``'s assignee has had: the sides of its changes and the one it holds."""
+        for change in _jira_assignee_changes(row):
+            yield from change
+        email = row["assignee_email"]
+        if isinstance(email, str) and email:
+            actor = _jira_actor(email)
+            yield actor["accountId"], actor["displayName"]
+
+    def clause(i: int):
+        kind, j = word(i + 1), i + 2
+        if kind == "was":
+            negate = word(j) == "not"
+            parsed = values(j + negate)
+            if parsed is None:
+                return None
+            tests, j = parsed
+            if negate and any(t(("", "")) for t in tests):  # `EMPTY` under `was not`
+                return None
+
+            def test(row) -> bool:
+                return any(t(side) for side in held(row) for t in tests) != negate
+
+        elif kind == "changed":
+            ends = {"from": None, "to": None}
+            for end in ends:
+                if word(j) == end:
+                    one = value(j + 1)
+                    if one is None:
+                        return None
+                    ends[end], j = one
+            old, new = ends["from"], ends["to"]
+
+            def test(row) -> bool:
+                return any(
+                    (old is None or old(a)) and (new is None or new(b))
+                    for a, b in _jira_assignee_changes(row)
+                )
+
+        else:
+            return None
+        return test if (raw(j) or "").lower() in _JQL_HISTORY_ENDS else None
+
+    tests = [test for i, _ in starts if level[i] and (test := clause(i)) is not None]
+    return (lambda row: all(test(row) for test in tests)) if tests else None
+
+
 #: What a value of each field is read as: a key of letters, digits and `_`, a `-` and a number, or
 #: a numeric id. A value of another shape leaves its clause unread.
 _JQL_KEY_VALUE = {
@@ -2487,57 +2952,21 @@ def _key_from_jql(jql: str):
     key no issue has, in the project or in a project the site does not have, kept none. On the same
     site on 2026-12-01, `!=` and `in` kept under `issuekey` and `id` what they keep under `key`, `k`
     inside `in` or `!=` and a quoted K or N what the value unquoted keeps, and K with a zero before
-    its number, or `0N`, none.
+    its number, or `0N`, none; `key not in (K)` and `id not in (N)` kept the five others, and
+    `issuekey not in (K, L)` the four others.
 
     So a key value is compared upper-cased, as stored keys are, and an id value as spelled. Read
-    beyond those: each clause narrows the answer, as `AND` does. Left unread: `not in`, the range
-    operators, `is`, a function call, and a value that is not a key under `key` or `issuekey` or not
-    a number under `id` (`EMPTY` and `null` among them)."""
-    parser = _JqlParser(jql)
-    parser.parse()
-    tokens = parser.tokens
-
-    def word(i: int) -> str | None:
-        """Token ``i`` in lower case when it is an unquoted word, else ``None``."""
-        if 0 <= i < len(tokens) and tokens[i][2] and tokens[i][0][0] not in "\"'":
-            return tokens[i][0].lower()
+    beyond those: each clause narrows the answer, as `AND` does. Left unread: the range operators,
+    `is`, a function call, and a value that is not a key under `key` or `issuekey` or not a number
+    under `id` (`EMPTY` and `null` among them)."""
+    clauses = _jql_value_clauses(jql, _JQL_KEY_VALUE)
+    if clauses is None:
         return None
-
-    def raw(i: int) -> str | None:
-        return tokens[i][0] if 0 <= i < len(tokens) else None
-
-    def opens_clause(i: int) -> bool:
-        return i == 0 or raw(i - 1) in ("(", "&&", "&") or word(i - 1) == "and"
-
-    tests = []
-    for i in range(len(tokens)):
-        text = word(i)
-        if text == "or" or raw(i) in ("||", "|", "!"):
-            return None
-        if text == "not" and opens_clause(i):
-            return None
-        if text not in _JQL_KEY_VALUE or not opens_clause(i):
-            continue
-        shape = _JQL_KEY_VALUE[text]
-        if raw(i + 1) in ("=", "!=") and i + 2 < len(tokens) and tokens[i + 2][2]:
-            if raw(i + 3) == "(":  # a function call
-                continue
-            values = [_jql_text(tokens[i + 2][0])]
-            negate = raw(i + 1) == "!="
-        elif word(i + 1) == "in" and raw(i + 2) == "(":
-            values, j = [], i + 3
-            while raw(j) not in (")", None):
-                if raw(j) == "(":  # a function call among the values
-                    values = None
-                    break
-                if tokens[j][2]:
-                    values.append(_jql_text(tokens[j][0]))
-                j += 1
-            negate = False
-        else:
-            continue
-        if values and all(shape.fullmatch(value) for value in values):
-            tests.append((text == "id", values, negate))
+    tests = [
+        (field == "id", values, negate)
+        for field, values, negate in clauses
+        if all(_JQL_KEY_VALUE[field].fullmatch(value) for value in values)
+    ]
     if not tests:
         return None
 
@@ -2547,6 +2976,286 @@ def _key_from_jql(jql: str):
         return row["key"] in (value.upper() for value in values)
 
     return lambda row: all(named(row, by_id, values) != negate for by_id, values, negate in tests)
+
+
+def _jql_word(tokens, i: int) -> str | None:
+    """Token ``i`` in lower case when it is an unquoted word, else ``None``."""
+    if 0 <= i < len(tokens) and tokens[i][2] and tokens[i][0][0] not in "\"'":
+        return tokens[i][0].lower()
+    return None
+
+
+def _jql_clause_starts(jql: str, fields):
+    """The tokens of ``jql`` and, for each clause on a field named in ``fields``, the index of the
+    token naming it with that name in lower case, or ``None`` when ``jql`` joins its clauses with
+    `OR` or negates one with `NOT`."""
+    parser = _JqlParser(jql)
+    parser.parse()
+    tokens = parser.tokens
+
+    def opens_clause(i: int) -> bool:
+        return i == 0 or tokens[i - 1][0] in ("(", "&&", "&") or _jql_word(tokens, i - 1) == "and"
+
+    starts = []
+    for i in range(len(tokens)):
+        text = _jql_word(tokens, i)
+        if text == "or" or tokens[i][0] in ("||", "|", "!"):
+            return None
+        if text == "not" and opens_clause(i):
+            return None
+        # A field is read in quotes too, as `_jql_field` records.
+        name = _jql_text(tokens[i][0]).lower() if tokens[i][2] else None
+        if name in fields and opens_clause(i):
+            starts.append((i, name))
+    return tokens, starts
+
+
+def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, empty_as_none: bool = False):
+    """The `=`, `!=`, `in`, `not in`, `is` and `is not` clauses ``jql`` puts on a field named in
+    ``fields``, each as the field, its values and whether it is negated, or ``None`` when ``jql``
+    joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted, or
+    ``None`` in place of an unquoted `EMPTY` or `null` when ``empty_as_none`` is true. An `is`
+    clause is kept only when its value is `EMPTY` or `null` and ``with_is`` is true, and a clause
+    whose value is a function call is left out."""
+    found = _jql_clause_starts(jql, fields)
+    if found is None:
+        return None
+    tokens, starts = found
+
+    def word(i: int) -> str | None:
+        return _jql_word(tokens, i)
+
+    def raw(i: int) -> str | None:
+        return tokens[i][0] if 0 <= i < len(tokens) else None
+
+    def value(i: int) -> str | None:
+        if empty_as_none and word(i) in ("empty", "null"):
+            return None
+        return _jql_text(tokens[i][0])
+
+    clauses = []
+    for i, text in starts:
+        if raw(i + 1) in ("=", "!=") and i + 2 < len(tokens) and tokens[i + 2][2]:
+            if raw(i + 3) == "(":  # a function call
+                continue
+            values = [value(i + 2)]
+            negate = raw(i + 1) == "!="
+        elif not with_is and word(i + 1) == "is":
+            continue
+        elif word(i + 1) == "is" and word(i + 2) in ("empty", "null"):
+            values, negate = [value(i + 2) if empty_as_none else word(i + 2)], False
+        elif (word(i + 1), word(i + 2)) == ("is", "not") and word(i + 3) in ("empty", "null"):
+            values, negate = [value(i + 3) if empty_as_none else word(i + 3)], True
+        else:
+            negate = word(i + 1) == "not"
+            j = i + 2 if negate else i + 1
+            if word(j) != "in" or raw(j + 1) != "(":
+                continue
+            values, j = [], j + 2
+            while raw(j) not in (")", None):
+                if raw(j) == "(":  # a function call among the values
+                    values = None
+                    break
+                if tokens[j][2]:
+                    values.append(value(j))
+                j += 1
+        if values:
+            clauses.append((text, values, negate))
+    return clauses
+
+
+def _labels_from_jql(jql: str):
+    """A test of a row for the `labels` clauses in ``jql``, or ``None`` when it carries none, joins
+    its clauses with `OR` or negates one with `NOT`.
+
+    Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, one of which
+    carried two labels, L and M: `labels = L`, `labels = "L"` and L in upper case kept that issue,
+    and a prefix of L none; `labels in (L, nosuch)` kept that issue and `labels in (nosuch)` none.
+    `labels != L`, `labels not in (L)` and `labels not in (L, M)` kept none, leaving out the five
+    issues with no label too. `labels is EMPTY` kept those five, `labels is not EMPTY` the one and
+    `labels = L AND labels = M` the one. On 2026-12-06, on that project of twelve issues with no
+    label, `labels = EMPTY`, `= null`, `= NULL`, `in (EMPTY)` and `in (nosuch, EMPTY)` kept all
+    twelve, as `is EMPTY` did, and `= "EMPTY"`, `= "empty"`, `!= EMPTY` and `not in (EMPTY)` none,
+    as `is not EMPTY` did.
+
+    So a value is compared with each label, both in lower case, and an unquoted `EMPTY` or `null`
+    names an issue with no label. `=`, `in` and `is` keep an issue a value names, and `!=`,
+    `not in` and `is not` an issue that has a label and none of those named. Each clause narrows
+    the answer, as `AND` does. Left unread: `~`, a function call, and `is` with another value."""
+    clauses = _jql_value_clauses(jql, {"labels"}, empty_as_none=True)
+    if not clauses:
+        return None
+    tests = [
+        ({value.lower() for value in values if value is not None}, None in values, negate)
+        for _, values, negate in clauses
+    ]
+
+    def matches(row):
+        labels = {label.lower() for label in store.jcol(row, "labels")}
+        return all(
+            bool(labels) and labels.isdisjoint(named)
+            if negate
+            else not labels.isdisjoint(named) or (empty and not labels)
+            for named, empty, negate in tests
+        )
+
+    return matches
+
+
+#: The status or the issue type each field's clause is compared with: the one the issue serves.
+_JQL_NAME_FIELD = {
+    "status": lambda row: _jira_status(row["status"]),
+    "issuetype": lambda row: _issuetype(row["issuetype"], row["key"]),
+    "type": lambda row: _issuetype(row["issuetype"], row["key"]),
+}
+
+
+def _name_from_jql(jql: str):
+    """A test of a row for the `status`, `issuetype` and `type` clauses in ``jql``, or ``None``
+    when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+
+    Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, four `To Do` and
+    two `In Progress`: `status = "To Do"` and `status = "to do"` kept the four `To Do` issues,
+    `status = "In Progress"` the two others, `status in ("To Do", "In Progress")` all six and
+    `status != "To Do"` the two `In Progress`; `status = Done` and `status = "No Such Status"` kept
+    none. `issuetype = Task` kept four of the six and `issuetype = Nope` none.
+
+    On the same site on 2026-12-01, `type` kept what `issuetype` keeps under `=`, `!=`, `in` and
+    `not in`, and `not in` the issues whose status or type it does not name. An id kept what the
+    name of its status or type keeps, as `status = 10000`, `status = "10001"`, `issuetype = 10003`
+    and `type = 10004` did, and `99999` kept none. Under `status`, `= EMPTY`, `= null`,
+    `in (EMPTY)`, `is EMPTY` and `= "EMPTY"` kept none, as `issuetype = null` and
+    `issuetype is EMPTY` did, and `!= EMPTY`, `!= null`, `not in (EMPTY)` and `is not EMPTY` all
+    six. `"TO DO"` kept the `To Do` issues and `Tas` with a Kelvin sign (U+212A) after it the four
+    tasks, where `" To Do"`, `"To  Do"`, `"To Do "`, `"İn Progress"` (U+0130), `"ın progress"`
+    (U+0131) and `"In Progreſs"` (U+017F) kept none.
+
+    So a value is compared with the name the issue serves, both in lower case, or with its id, and
+    each clause narrows the answer, as `AND` does. `EMPTY` and `null` name no issue, as every issue
+    has a status and a type. Left unread: `was`, `changed`, a function call, and `is` with another
+    value."""
+    clauses = _jql_value_clauses(jql, _JQL_NAME_FIELD)
+    if not clauses:
+        return None
+    tests = [
+        (_JQL_NAME_FIELD[field], {value.lower() for value in values} - {"empty", "null"}, negate)
+        for field, values, negate in clauses
+    ]
+
+    def named(served: dict, values: set[str]) -> bool:
+        return served["name"].lower() in values or served["id"] in values
+
+    return lambda row: all(named(served(row), values) != negate for served, values, negate in tests)
+
+
+#: The date each field's clause is compared with, by the names `field` lists for it in
+#: `clauseNames`: its place in what :func:`_jira_times` returns.
+_JQL_DATE_FIELDS = {"created": 0, "createddate": 0, "updated": 1, "updateddate": 1}
+_JQL_COMPARISONS = {
+    "=": eq,
+    "<": lt,
+    "<=": le,
+    ">": gt,
+    ">=": ge,
+}
+_JQL_DATE = re.compile(
+    r"([0-9]{4})([-/])([0-9]{1,2})\2([0-9]{1,2})(?: ([0-9]{1,2}):([0-9]{2})(?::[0-9]{2})?)?"
+)
+_JQL_RELATIVE_DATE = re.compile(
+    r"([+-]?)([0-9]{1,9}[wdhm](?: [0-9]{1,9}[wdhm])*)", flags=re.IGNORECASE | re.ASCII
+)
+_JQL_UNIT_SECONDS = {"w": 604800, "d": 86400, "h": 3600, "m": 60}
+
+
+def _jql_moment(value: str, now: float, *, quoted: bool = False) -> float:
+    """The epoch second a date value names at ``now``: a date, its midnight when it has no time, in
+    UTC as the users served here are, an offset from ``now`` of one or more terms, the sign before
+    the first covering them all, or an integer with no unit: unquoted, milliseconds since the epoch,
+    and NaN past Java's `long`; quoted, minutes from ``now``, and minus infinity, before every
+    moment, past 2**62 milliseconds either way. A day past the end of its month, up to 31, names the
+    month's last day, `24:00` the next midnight, and seconds are dropped. NaN, which no comparison
+    matches, for any other value.
+
+    Measured on Jira Cloud on 2026-12-03, on a project of twelve issues and a user at UTC+9, under
+    `>=`: `-1D`, `-24H` and `-60M` kept what `"-1d"`, `-24h` and `-60m` kept, `"-2w 4d"` two issues
+    created 17 days before beside those `-2w` kept, `"2026-11-16 11:02:20"` one created at 11:02:16
+    on 2026-11-16, `"2026-11-16 24:00"` none of that date's, and `"2026-1-5"`, `"2026-11-16 9:05"`
+    and `"2026-02-30"` what a date there keeps, where `-1y`, `"-2w4d"`, `"-2w -4d"`,
+    `"0000-01-01"`, `"2026-11-16T11:00"`, `"16/Nov/26"` and `"2026-11-16 25:00"` kept none, as
+    `-1y`, `"0000-01-01"`, `"2026-1-5"`, `"2026-02-30"`, `"2026-11-16 25:00"` and
+    `"2026-11-16 11:60"` did under `<`. On the same site and date: unquoted `1790812800000`,
+    `01790812800000`, `1794794542095` (exact millisecond match), `1790812800`, `0` and `-2880`
+    compared as milliseconds since the epoch (`1790812800000.5` matched neither `>=` nor `<`),
+    while quoted `"-1440"`, `"-2880"`, `"-43200"`, `"1"` and `"1790812800000"` compared as minutes
+    from ``now``. On 2026-12-05, unquoted, `9223372036854775807` kept none under `>=` and every
+    issue under `<`, where `9223372036854775808` and 400 nines, with or without a minus, kept none
+    under either; quoted, `"76861433640456"` kept none under `>=`, where `"76861433640457"`, the
+    first count of minutes past 2**62 milliseconds, kept every issue, and `"9223372036854775807"`,
+    `"-153722850000000"` and 400 nines, with or without a minus, kept every issue under `>=` and
+    none under `<`."""
+    if relative := _JQL_RELATIVE_DATE.fullmatch(value):
+        terms = relative[2].lower().split(" ")
+        offset = sum(int(term[:-1]) * _JQL_UNIT_SECONDS[term[-1]] for term in terms)
+        return now - offset if relative[1] == "-" else now + offset
+    if date := _JQL_DATE.fullmatch(value):
+        year, month, day, hour, minute = (int(part or 0) for part in date.group(1, 3, 4, 5, 6))
+        if not (1 <= month <= 12 and 1 <= day <= 31 and minute < 60 and hour * 60 + minute <= 1440):
+            return math.nan
+        try:
+            day = min(day, calendar.monthrange(year, month)[1])
+            midnight = datetime(year, month, day, tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return math.nan
+        return midnight + hour * 3600 + minute * 60
+    if re.fullmatch("[+-]?[0-9]+" if quoted else "-?[0-9]+", value):
+        # Past 19 digits the value is out of both ranges below, so ``int`` never reads a long one.
+        number = int(value) if len(value.lstrip("+-0")) <= 19 else math.inf
+        if quoted:
+            return now + number * 60 if abs(number) * 60_000 <= 2**62 else -math.inf
+        return number / 1000 if -(2**63) <= number < 2**63 else math.nan
+    return math.nan
+
+
+def _date_from_jql(jql: str):
+    """A test of a row for the `created` and `updated` clauses in ``jql``, or ``None`` when it
+    carries none, joins its clauses with `OR` or negates one with `NOT`.
+
+    Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, two created on
+    2026-11-16 and four on 2026-09-03: `created >= "2026-03-01"` kept all six and
+    `created < "2026-02-01"` none; `created >= "2026-11-01"` kept the two and
+    `created < "2026-11-01"` the four; `created > "2026-09-03" AND created < "2026-11-16"` kept
+    four, those of the first date; `updated >= "2026-10-01"` kept three and
+    `updated >= "2030-01-01"` none; `created >= -30d` kept the two and `created >= -1d` none; and
+    `created = "2026-11-16"`, `created >= nope` and `created >= "2026-13-45"` kept none, at 200.
+
+    Atlassian's "JQL fields" page says of both fields that "if a time-component is not specified,
+    midnight will be assumed", that results are relative to the user's time zone, and names the
+    formats "yyyy/MM/dd HH:mm", "yyyy-MM-dd HH:mm", "yyyy/MM/dd" and "yyyy-MM-dd" and the relative
+    units "w", "d", "h" and "m" (read 2026-12-03).
+
+    Left unread: `!=`, `in`, `is` and a function call."""
+    found = _jql_clause_starts(jql, _JQL_DATE_FIELDS)
+    if found is None:
+        return None
+    tokens, starts = found
+    now = time.time()
+    tests = []
+    for i, field in starts:
+        clause = [text for text, _, _ in tokens[i + 1 : i + 4]]
+        if len(clause) < 2 or clause[0] not in _JQL_COMPARISONS or clause[2:] == ["("]:
+            continue
+        quoted = clause[1][0] in "\"'"
+        moment = _jql_moment(_jql_text(clause[1]), now, quoted=quoted) if tokens[i + 2][2] else None
+        if moment is not None:
+            tests.append((_JQL_DATE_FIELDS[field], _JQL_COMPARISONS[clause[0]], moment))
+    if not tests:
+        return None
+
+    def kept(row) -> bool:
+        times = _jira_times(row)
+        return all(compare(times[which], moment) for which, compare, moment in tests)
+
+    return kept
 
 
 # Jira Cloud has exactly three status categories; a status name maps to one of them.
@@ -2573,6 +3282,17 @@ def _status_category(status: str) -> dict:
         (status or "").strip().lower(), (2, "new", "blue-gray", "To Do")
     )
     return {"id": cid, "key": key, "colorName": color, "name": name}
+
+
+def _jira_status(status: str) -> dict:
+    # Jira Cloud's status carries a `description`, `""` on a `To Do` status (2026-12-05); the
+    # corpus records none, so it is served empty.
+    return {
+        "id": str(synth.github_user_id("status:" + status)),
+        "name": status,
+        "description": "",
+        "statusCategory": _status_category(status),
+    }
 
 
 def _jira_actor(email: str, site: str = "") -> dict:
@@ -2614,7 +3334,11 @@ def _jira_ref(request: Request, row, site: str = "") -> dict:
         "self": f"{site}/rest/api/3/issue/{row['numeric_id']}" if site else None,
         "fields": {
             "summary": row["title"],
-            "status": {"name": status, "statusCategory": _status_category(status)},
+            "status": {
+                "name": status,
+                "description": "",
+                "statusCategory": _status_category(status),
+            },
             "priority": {"name": row["priority"] or "Medium"},
             "issuetype": {"name": row["issuetype"]},
         },
@@ -2637,6 +3361,87 @@ def _jira_comment(c, site: str = "") -> dict:
     }
 
 
+# The `expand` member Jira Cloud serves on an issue, from GET issue and search/jql alike
+# (2026-11-28 and 2026-12-03).
+_JIRA_ISSUE_EXPAND = (
+    "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations"
+)
+_JIRA_FIELD_BY_ID = {f["id"]: f for f in _JIRA_FIELDS}
+
+#: The fields Jira Cloud's field list marks not navigable, which `*navigable` drops: the five
+#: `GET /rest/api/3/field` listed with `navigable: false` on 2026-11-28 (`attachment`, `comment`,
+#: `issuerestriction`, `timetracking`, `worklog`), the difference between the 52 fields `*all`
+#: served and the 47 `*navigable` served on the same site the same day.
+_JIRA_FIELDS_NOT_NAVIGABLE = {f["id"] for f in _JIRA_FIELDS if not f.get("navigable", True)}
+
+
+def _jira_fields_tokens(value: str | None) -> list[str] | None:
+    """The tokens of a Jira `fields` query value, or None when it was not sent.
+
+    Jira Cloud reads the value comma-separated, with a space or a tab around a name still
+    naming it (`fields=summary, status` served `status` and `summary`, 2026-11-28), and a
+    repeated parameter as one more comma-separated value (`fields=summary&fields=status`
+    served both, same day). An empty value is the parameter unsent: `fields=` served the
+    same 52 fields as no `fields` on `issue/{key}` the same day.
+    """
+    if not value:
+        return None
+    tokens = [part.strip(" \t") for part in value.split(",")]
+    tokens = [token for token in tokens if token]
+    return tokens or None
+
+
+def _jira_apply_fields(fields: dict, tokens: list[str], default: str) -> dict:
+    """The `fields` of an issue after Jira Cloud's `fields` parameter is applied.
+
+    Jira Cloud, measured 2026-11-28 on `search/jql` and `issue/{key}`: a name keeps that
+    field only, `*all` keeps every field, `*navigable` keeps every field its field list
+    marks navigable, and `-name` drops a name from whatever the rest keeps. Names match
+    case-sensitively, so `SUMMARY` keeps nothing, and `key` and `id` are not fields, so
+    neither keeps anything. An empty result is the empty dict: the issue then carries no
+    `fields` member at all, as `fields=nope` showed.
+
+    A value of exclusions alone drops them from ``default``, the route's own selection:
+    on 2026-12-05 `-description` served 51 of the 52 fields on `issue/{key}` and 46 on
+    `search/jql`, which left out the five not navigable as well, while `nope,-description`
+    served no `fields` on either.
+    """
+    drop = {token[1:] for token in tokens if token.startswith("-")}
+    keep: set[str] = set()
+    for token in [token for token in tokens if not token.startswith("-")] or [default]:
+        if token == "*all":
+            keep.update(fields)
+        elif token == "*navigable":
+            keep.update(k for k in fields if k not in _JIRA_FIELDS_NOT_NAVIGABLE)
+        else:
+            keep.add(token)
+    return {k: fields[k] for k in fields if k in keep and k not in drop}
+
+
+def _jira_expand_tokens(expand: str | None) -> set[str]:
+    """The comma-separated parts of a Jira `expand` value, without the spaces and tabs around each.
+
+    Jira Cloud reads them case-sensitively on `GET /rest/api/{2,3}/issue/{key}` and on
+    `GET`/`POST /rest/api/3/search/jql` (2026-11-28 and 2026-12-03): `names` and `schema` add the
+    matching map, and `NAMES` and `bogus` add neither. A part with a space or a tab around it still
+    adds its map, which on GET issue is empty when the space or tab comes first (`_jira_issue`).
+    """
+    return {part.strip(" \t") for part in (expand or "").split(",")}
+
+
+def _jira_expand_names(field_keys) -> dict[str, str]:
+    return {k: _JIRA_FIELD_BY_ID[k]["name"] for k in field_keys if k in _JIRA_FIELD_BY_ID}
+
+
+def _jira_expand_schema(field_keys) -> dict[str, dict]:
+    # `parent`, `issuekey` and `thumbnail` have no schema in Jira Cloud's field list (2026-12-03).
+    return {
+        k: _JIRA_FIELD_BY_ID[k]["schema"]
+        for k in field_keys
+        if "schema" in _JIRA_FIELD_BY_ID.get(k, {})
+    }
+
+
 def _issuetype(name: str, seed: str) -> dict:
     name = name or "Task"
     subtask = name.lower() in ("sub-task", "subtask")
@@ -2649,12 +3454,26 @@ def _issuetype(name: str, seed: str) -> dict:
     }
 
 
-def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool = False) -> dict:
-    site = _site(request)
+def _jira_times(row) -> tuple[int, int]:
+    """The epoch seconds an issue was created and last updated, as it is served."""
     # `is not None`: an issue dated 1970-01-01T00:00:00Z stores 0 and must serve it.
     created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(row["key"])
     updated = row["updated_ts"] if row["updated_ts"] is not None else created + 3600
+    return created, updated
+
+
+def _jira_issue(
+    conn,
+    request: Request,
+    row,
+    expand: str = "",
+    fields_only: bool = False,
+    fields_request: list[str] | None = None,
+) -> dict:
+    site = _site(request)
+    created, updated = _jira_times(row)
     pkey = _project_key(conn, row["project"])
+    project_id = _jira_project_id(row["project"])
     reporter = _jira_actor(row["reporter_email"] or row["author_email"], site)
     creator = _jira_actor(row["author_email"], site)
     assignee = _jira_actor(row["assignee_email"], site) if row["assignee_email"] else None
@@ -2673,19 +3492,16 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
         "description": _adf(row["content"]),
         "issuetype": _issuetype(row["issuetype"], row["key"]),
         "project": {
-            "id": str(synth.github_user_id(row["project"])),
+            # Jira Cloud issue/{key} and search/jql (2026-12-02) put self first and use the id.
+            "self": f"{site}/rest/api/3/project/{project_id}",
+            "id": project_id,
             "key": pkey,
             "name": row["project"],
             "projectTypeKey": _JIRA_PROJECT_TYPE,
             "simplified": False,
-            "self": f"{site}/rest/api/3/project/{pkey}",
             "avatarUrls": synth.avatar_urls("proj:" + pkey),
         },
-        "status": {
-            "id": str(synth.github_user_id("status:" + status)),
-            "name": status,
-            "statusCategory": _status_category(status),
-        },
+        "status": _jira_status(status),
         "priority": {
             "id": str(synth.github_user_id("prio:" + (row["priority"] or "Medium"))),
             "name": row["priority"] or "Medium",
@@ -2720,7 +3536,9 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
         "watches": {"watchCount": 0, "isWatching": False},
         "timetracking": {},
     }
-    if not fields_only:
+    if not fields_only or fields_request is not None:
+        # A search builds these too once it is sent `fields`: on 2026-12-05 `*all` served the
+        # same fields on `search/jql` as on `issue/{key}`, and `fields=comment` the comment on both.
         cs = store.doc_comments(conn, "jira", row["key"])
         fields["comment"] = {
             "comments": [_jira_comment(c, site) for c in cs],
@@ -2735,13 +3553,61 @@ def _jira_issue(conn, request: Request, row, expand: str = "", fields_only: bool
             prow = store.get_document(conn, "jira", row["parent_id"])
             if prow:
                 fields["parent"] = _jira_ref(request, prow, site)
+        # The system fields a Jira Cloud GET issue also served on a task with no time logged:
+        # `statusCategory` equal to `status.statusCategory`, the progress and time-tracking numbers
+        # empty, and `statuscategorychangedate` a datetime (measured 2026-11-28, and on 2026-12-03
+        # on each of 12 issues through API versions 2 and 3). On 2026-12-03
+        # `statuscategorychangedate` was under a second after `created` on an issue whose status
+        # never left its first category, and within a millisecond of the move on one moved to
+        # another category. The corpus records no category change, so the date is the
+        # resolution's, else the creation's.
+        fields.update(
+            {
+                "statusCategory": dict(fields["status"]["statusCategory"]),
+                "statuscategorychangedate": synth.jira_datetime(
+                    row["resolution_ts"] if row["resolution_ts"] else created
+                ),
+                "progress": {"progress": 0, "total": 0},
+                "aggregateprogress": {"progress": 0, "total": 0},
+                "timespent": None,
+                "timeestimate": None,
+                "timeoriginalestimate": None,
+                "aggregatetimespent": None,
+                "aggregatetimeestimate": None,
+                "aggregatetimeoriginalestimate": None,
+                "workratio": -1,
+                "worklog": {"startAt": 0, "maxResults": 20, "total": 0, "worklogs": []},
+                "environment": None,
+                "security": None,
+            }
+        )
+    if fields_request is not None:
+        # The `fields` parameter narrows the members served, on `search/jql` and on
+        # `issue/{key}` alike (Jira Cloud, 2026-11-28; see `_jira_apply_fields`).
+        fields = _jira_apply_fields(fields, fields_request, "*navigable" if fields_only else "*all")
     nid = row["numeric_id"]
+    if fields_only and fields_request is None:
+        # A search issue with no `fields` is the id alone (Jira Cloud, 2026-11-28).
+        return {"id": str(nid)}
     issue = {
+        "expand": _JIRA_ISSUE_EXPAND,
         "id": str(nid),
         "key": _issue_key(request, row),
         "self": f"{site}/rest/api/3/issue/{nid}",
-        "fields": fields,
     }
+    if not fields_only:
+        # Jira Cloud put both maps before `fields`, and served `"names": {}` for ` names` and
+        # `\tnames` where `names ` got the full map (2026-12-03).
+        expand_tokens = _jira_expand_tokens(expand)
+        unpadded = {part.rstrip(" \t") for part in expand.split(",")}
+        if "names" in expand_tokens:
+            issue["names"] = _jira_expand_names(fields) if "names" in unpadded else {}
+        if "schema" in expand_tokens:
+            issue["schema"] = _jira_expand_schema(fields) if "schema" in unpadded else {}
+    if fields:
+        # An empty selection carries no `fields` member at all (Jira Cloud, 2026-11-28:
+        # `fields=nope` served the issue without one).
+        issue["fields"] = fields
     if not fields_only and "changelog" in (expand or ""):
         hist = store.jcol(row, "changelog")
         issue["changelog"] = {
@@ -3025,9 +3891,10 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
 
 @router.get("/wiki/rest/api/space", response_model=ConfluenceResults, openapi_extra=_P_SPACE)
 async def confluence_spaces(request: Request):
-    """Paged the way `content` is (`?limit`/`?start`, both through `_confluence_page_params`), and
-    answering the `_links` every paged listing answers (:func:`_confluence_envelope`). `expand` is
-    applied per space through :func:`_space` and carried into `next`/`prev`/`self` too.
+    """Paged the way `content` is (`?limit`/`?start`, read here as `content` reads them, with the
+    `status` refusal below between their conversion and their other refusals), and answering the
+    `_links` every paged listing answers (:func:`_confluence_envelope`). `expand` is applied per
+    space through :func:`_space` and carried into `next`/`prev`/`self` too.
 
     `limit` is capped at 1000, as real caps it.
 
@@ -3048,18 +3915,59 @@ async def confluence_spaces(request: Request):
     nothing for a repeated `type`, `type=global&type=global` and `type=&type=global` among them.
     Every space Backlot serves is `global` (:func:`_space`), so `global` in any case keeps the
     listing, and any other value or a repeated `type` empties it.
+
+    `status` narrows the listing to the spaces of that status. Measured on the same site on
+    2026-11-28: `status=current` listed its three spaces, `status=archived` was a 200 with no
+    results, and `status=bogus` was a 400 whose `message` named the value
+    (:func:`errors_atlassian.unrecognized_space_status`). On 2026-12-02 the site matched the status
+    in any case (`CURRENT` listed the three spaces, `ARCHIVED` none) but trimmed nothing: a space
+    before or after `current`, a lone space and `archıved` with a dotless i (U+0131) were each the
+    400 naming the value as sent, as `BOGUS` was. It read an empty `status` as no narrowing, and
+    refused a repeated `status` naming the comma-join of its values (`current,current`,
+    `,archived`, and `,` for two empty values), as it refused `current,archived` sent as one value.
+    Every space Backlot serves is `current` (:func:`_space`), so `current` keeps the listing and
+    `archived` empties it. The refusal comes after a `limit` or `start` that does not convert, and
+    ahead of a broken escape in the query and of a negative `limit` or `start`, each measured that
+    day beside `status=bogus`.
+
+    `label` narrows the listing to the spaces that carry one of the labels it names. Measured on
+    2026-11-28 on a site of three spaces, one labelled `teams`: `label=nope` listed none, `teams`,
+    `teams,nope` and `nope,teams` listed that space, and an empty `label` listed all three. On
+    2026-12-05 Confluence Cloud read the value as a comma-separated list and refused it if a member,
+    trimmed as Java's `String.trim` trims, was empty or held an empty name after its first `:`
+    (:func:`errors_atlassian.blank_label_name`): `,`, `,teams`, `teams,`, a lone space or tab, `:`,
+    `global:` and `teams:` were the 400, and so were `label=&label=teams` and `label=nope&label=`,
+    whose comma-join holds an empty member. A no-break space or an em space alone, `:teams`,
+    `a:b:teams` and `global: teams` were 200. The refusal comes after `status`'s and ahead of a
+    broken escape in the query and of a negative `limit` or `start`, each measured beside
+    `label=,`. Backlot serves no labelled spaces, so any other non-empty value empties the listing.
     """
     conn = auth.conn(request)
     ids = auth.visible_ids(request, _confluence_caller(request))
-    limit, start = _confluence_page_params(request, cap=1000)
+    limit = _int_param(request, "limit", 25)
+    start = _int_param(request, "start", 0)
+    status = ",".join(request.query_params.getlist("status"))
+    if status and status.lower() not in ("current", "archived"):
+        raise errors_atlassian.unrecognized_space_status(status)
+    label = ",".join(request.query_params.getlist("label"))
+    for member in label.split(",") if label else ():
+        if not member.strip(_JAVA_TRIMMED).split(":", 1)[-1]:
+            raise errors_atlassian.blank_label_name()
+    _refuse_a_malformed_escape(request)
+    _refuse_negative_page_params(limit, start)
+    limit = min(limit, 1000)
     expand = _str_param(request, "expand", "") or ""
     # store.list_containers orders by name; real's own order is none of name, key or id (measured
     # 2026-09-17).
     reachable = _reachable_spaces(conn, ids)
+    if label:
+        reachable = []
     keys = _space_keys(request)
     if keys is not None:
         named = {_space_container_for_key(conn, key) for key in keys}
         reachable = [r for r in reachable if r["name"] in named]
+    if status.lower() == "archived":
+        reachable = []
     space_type = ",".join(request.query_params.getlist("type"))
     if space_type and space_type.lower() != "global":
         reachable = []
@@ -3118,6 +4026,56 @@ async def confluence_space_get(key: str, request: Request):
     return _space(request, conn, container, _str_param(request, "expand", "") or "", listed=False)
 
 
+def _cql_context(value: str) -> dict | None:
+    """The search context real reads from ``value``, or None when it refuses it.
+
+    Measured on Confluence Cloud on 2026-12-07. Real reads the first JSON value and ignores what
+    follows it, so `{"a":1} x` and `{"a":1}{"b":2}` are read. It refuses `NaN` and `Infinity`, a
+    number of more than 1000 digits as :func:`_jira_json_number` counts them, and nesting deeper
+    than 1000 levels; a value nested deep enough to exhaust Python's reader first is refused too.
+    The value is an object. A `spaceKey` that is an array or an object is refused, a `contentId`
+    is an integer or a string :func:`_parse_long` reads, within a `long` either way, and
+    `contentStatuses` is an array of strings; each of the three may be null. Seven other names
+    given an object were not read. Real answers a JSON null as the value, or among
+    `contentStatuses`, with a null-pointer 500, which this server refuses."""
+    oversized: list[_JiraOversizedNumber] = []
+    try:
+        context, _end = json.JSONDecoder(
+            parse_constant=_refuse_a_json_constant,
+            parse_int=_jira_json_number(int, oversized),
+            parse_float=_jira_json_number(float, oversized),
+        ).raw_decode(value.lstrip(" \t\n\r"))
+    except (ValueError, RecursionError):
+        return None
+    if oversized or not isinstance(context, dict):
+        return None
+    level, depth = [context], 0
+    while level and depth <= 1000:
+        depth += 1
+        level = [
+            inner
+            for outer in level
+            for inner in (outer.values() if isinstance(outer, dict) else outer)
+            if isinstance(inner, (dict, list))
+        ]
+    content_id = context.get("contentId")
+    statuses = context.get("contentStatuses")
+    valid = (
+        depth <= 1000
+        and not isinstance(context.get("spaceKey"), (list, dict))
+        and (
+            content_id is None
+            or (isinstance(content_id, str) and _parse_long(content_id) is not None)
+            or (type(content_id) is int and -(2**63) <= content_id < 2**63)
+        )
+        and (
+            statuses is None
+            or (isinstance(statuses, list) and all(isinstance(each, str) for each in statuses))
+        )
+    )
+    return context if valid else None
+
+
 @router.get("/wiki/rest/api/search", response_model=ConfluenceResults, openapi_extra=_P_CQL)
 async def confluence_cql_search(request: Request):
     """CQL search used by Confluence clients (e.g. mcp-atlassian). Real reads a query as a
@@ -3155,6 +4113,11 @@ async def confluence_cql_search(request: Request):
     if not cqls or not cqls[0]:
         raise errors_atlassian.cql_required()
     cql = cqls[0]
+    # the first value, before the negative check (Confluence Cloud, 2026-12-07)
+    context = (request.query_params.getlist("cqlcontext") or [""])[0]
+    parsed_context = _cql_context(context) if context else {}
+    if parsed_context is None:
+        raise errors_atlassian.cql_context_not_parsed(context)
     m = re.search(r'(?:text|title)\s*~\s*"?([^"~]+)"?', cql) or re.search(r'~\s*"?([^"~]+)"?', cql)
     term = m.group(1).strip() if m else ""
 
@@ -3462,6 +4425,15 @@ async def confluence_cql_search(request: Request):
         parents.update({str(r["id"]): r["parent_id"] for r in everything})
         matched = [r for r in everything if _match(r)]
 
+    # The corpus holds current content only, so a nonempty contentStatuses containing only
+    # draft/archived, in any case, lists nothing. Confluence Cloud GET /wiki/rest/api/search
+    # listed 9 pages without a context, and none for draft, archived or both (2026-12-07), or for
+    # ["DRAFT"], ["Draft"], ["ARCHIVED"], ["draft","draft"] or ["archived","draft"] (2026-12-09).
+    # Current/unknown statuses beside draft, an empty list and null kept current pages.
+    statuses = parsed_context.get("contentStatuses")
+    if statuses and all(status.lower() in ("draft", "archived") for status in statuses):
+        matched = []
+
     # An empty `cursor` is none, and of a repeated one the first is read, measured 2026-10-04.
     sent_cursor = (request.query_params.getlist("cursor") or [None])[0]
     after = _cql_search_after(sent_cursor) if sent_cursor else None
@@ -3591,6 +4563,75 @@ async def confluence_conversion_task(task_id: str, request: Request):
     )
 
 
+def _refuse_content_orderby(orderby: str) -> None:
+    """Confluence Cloud's refusals of an `orderby` on `GET /wiki/rest/api/content` it cannot read,
+    measured 2026-11-28 and 2026-12-06. The text after the first space is the direction, which
+    must be `asc` or `desc` when there is any, and the text before it is the field, which must be
+    `title`, `history.createdDate` or `id`. The direction is read first, each refusal names the
+    whole value, and an empty value is no `orderby`. Real answered these after a malformed escape
+    and `start`'s bound and ahead of the space lookup, `postingDay`, the type refusals and a
+    negative `limit`. After those, :func:`confluence_content_list` refuses a value this passes
+    beside a type Confluence does not have, and then `id`.
+    """
+    if not orderby:
+        return
+    field, _, direction = orderby.partition(" ")
+    if direction and direction not in ("asc", "desc"):
+        raise errors_atlassian.unsupported_content_orderby(orderby, "direction")
+    if field not in ("title", "history.createdDate", "id"):
+        raise errors_atlassian.unsupported_content_orderby(orderby, "field")
+
+
+def _all_content_rows(conn, container, ids, title, subtype):
+    """Every row `confluence_content_list` serves, in id order, in 1000-row batches: the listing
+    a sort or a day filter needs whole before it pages."""
+    rows = []
+    offset = 0
+    while True:
+        batch = store.list_documents(
+            conn,
+            "confluence",
+            container,
+            ids,
+            limit=1000,
+            offset=offset,
+            title=title,
+            subtype=subtype,
+        )
+        rows.extend(batch)
+        if len(batch) < 1000:
+            break
+        offset += len(batch)
+    return rows
+
+
+def _sort_content_rows(rows, orderby):
+    """Sort content rows as `orderby` asks: `title` by title, `history.createdDate` by creation
+    time, ascending unless the value ends with ` desc`. A row with no creation time takes the
+    synthesized one the `postingDay` filter uses. Rows with equal keys keep the id order they
+    arrived in, and `desc` reverses the whole ascending order, equal keys included: Confluence
+    Cloud listed two pages with one title in one order under `title` and in the opposite order
+    under `title desc` (2026-12-08, `limit=50`), but in one order under both beside a `title`
+    filter naming that title, which this does not reproduce. Title order here is code-point
+    order, which does not reproduce locale-specific collation; no `orderby` beside a `postingDay`
+    keeps the title order that filter measured."""
+    field, _, direction = orderby.partition(" ")
+    if field == "history.createdDate":
+
+        def created(row):
+            created = row["created_ts"]
+            if created is None:
+                created = synth.epoch(str(row["id"]))
+            return created
+
+        rows.sort(key=created)
+    else:
+        rows.sort(key=lambda row: row["title"])
+    if direction == "desc":
+        rows.reverse()
+    return rows
+
+
 @router.get("/wiki/rest/api/content", response_model=ConfluenceResults, openapi_extra=_P_CONTENT)
 async def confluence_content_list(request: Request):
     conn = auth.conn(request)
@@ -3606,8 +4647,12 @@ async def confluence_content_list(request: Request):
     if answer is not None and start > _CONTENT_START_BOUND:
         raise errors_atlassian.start_too_large()
     _refuse_a_malformed_escape(request)
+    orderby = _str_param(request, "orderby", "") or ""
+    _refuse_content_orderby(orderby)
     space_key = _str_param(request, "spaceKey")
     container = _content_space(conn, ids, space_key) if space_key else None
+    posting_day = _str_param(request, "postingDay", "") or ""
+    _refuse_a_malformed_posting_day(posting_day)
     if answer == "unfetchable":
         raise errors_atlassian.content_finder_cannot_fetch(content_type)
     _refuse_negative_page_params(limit, start)
@@ -3623,27 +4668,59 @@ async def confluence_content_list(request: Request):
     # space alone, and a repeated `title` in either order (`_str_param` joins it with a comma); an
     # empty `title` filters nothing.
     title = _str_param(request, "title") or None
+    # A type Confluence does not have: refused on its own, and beside a space or a title the
+    # filter that matches nothing.
+    if answer is None and container is None and title is None:
+        raise errors_atlassian.unknown_content_type(content_type)
+    # The `orderby` refusals that come last, as `_refuse_content_orderby` gives them.
+    if orderby and answer is None:
+        raise errors_atlassian.custom_content_orderby()
+    if orderby.partition(" ")[0] == "id":
+        raise errors_atlassian.unknown_content_orderby_id()
     if answer is None:
-        # A type Confluence does not have: refused on its own, and beside a space or a title the
-        # filter that matches nothing.
-        if container is None and title is None:
-            raise errors_atlassian.unknown_content_type(content_type)
         total, rows = 0, []
     else:
         subtype = content_type if _str_param(request, "type") else None
         total = store.count_documents(
             conn, "confluence", container, ids, title=title, subtype=subtype
         )
-        rows = store.list_documents(
-            conn,
-            "confluence",
-            container,
-            ids,
-            limit=limit,
-            offset=start,
-            title=title,
-            subtype=subtype,
-        )
+        # An `orderby` sorts the whole listing before pagination (measured on Confluence Cloud
+        # on 2026-12-06), so the page is a slice of the sorted rows, not of the id order
+        # `list_documents` serves. A `postingDay` below re-sorts its own day's rows.
+        if orderby and not posting_day:
+            rows = _sort_content_rows(
+                _all_content_rows(conn, container, ids, title, subtype), orderby
+            )[start : start + limit]
+        else:
+            rows = store.list_documents(
+                conn,
+                "confluence",
+                container,
+                ids,
+                limit=limit,
+                offset=start,
+                title=title,
+                subtype=subtype,
+            )
+    if answer is not None and posting_day:
+        parts = posting_day.split("-")
+        if len(parts) >= 3 and all(_parse_long(part) is not None for part in parts[:3]):
+            wanted = tuple(_parse_long(part) for part in parts[:3])
+            # A day's pages are listed before pagination (measured on Confluence Cloud on
+            # 2026-12-06): by title, unless an `orderby` names `history.createdDate`. The day is
+            # read in UTC here. Code-point title order does not reproduce locale-specific
+            # collation.
+            matching = []
+            for row in _all_content_rows(conn, container, ids, title, subtype):
+                created = row["created_ts"]
+                if created is None:
+                    created = synth.epoch(str(row["id"]))
+                stamp = datetime.fromtimestamp(created, timezone.utc)
+                if (stamp.year, stamp.month, stamp.day) == wanted:
+                    matching.append(row)
+            _sort_content_rows(matching, orderby)
+            total = len(matching)
+            rows = matching[start : start + limit]
     results = [_confluence_page(conn, request, r, expand) for r in rows]
     links = _confluence_envelope(
         request, "/rest/api/content", start=start, limit=limit, size=len(rows), total=total
@@ -3652,23 +4729,53 @@ async def confluence_content_list(request: Request):
 
 
 @router.get(
-    "/wiki/rest/api/content/{content_id}", response_model=ConfluencePage, openapi_extra=_P_EXPAND
+    "/wiki/rest/api/content/{content_id}",
+    response_model=ConfluencePage,
+    openapi_extra=_P_CONTENT_GET,
 )
 async def confluence_content_get(content_id: str, request: Request):
     conn = auth.conn(request)
     caller = _confluence_caller(request)
     content_id, attachment = _content_id(content_id)
+    # `version` and `status` as Confluence Cloud answered them on pages at version 1, on 2026-11-28
+    # and 2026-12-05. A `version` below 1 is none: `0` and `-1` served the page and left `status`
+    # to decide. Without one, a `status` holding `historical` was a 400, even beside `current`.
+    # With one, a member other than `current`, `trashed`, `archived` and `historical` was a 400
+    # naming the first such member in the set's order, and otherwise the version alone decided:
+    # `2` to `5`, `999` and 2147483647 were the 404 an id naming nothing gets. Both 400s came
+    # ahead of the page lookup: an id naming no page got them too. After it, with no version, a
+    # `status` holding `current` (or `any`) served the page, `draft` alone was that same 404 on
+    # seven pages and a draft on the other two (Backlot serves no drafts), and any other set was
+    # the 404 naming it. No page past version 1 was measured, so a lower `version` of a later page
+    # serves the current one.
+    version = _int_param(request, "version", None, confluence_type="java.lang.Integer")
+    if version is not None and version < 1:
+        version = None
+    statuses = _content_statuses(request)
+    if version is None and "historical" in statuses:
+        raise errors_atlassian.historical_content_without_a_version()
+    fetched_by_version = ("current", "trashed", "archived", "historical")
+    unfetched = [s for s in statuses if version is not None and s not in fetched_by_version]
+    if unfetched:
+        raise errors_atlassian.status_beside_a_version(unfetched[0])
     ids = auth.visible_ids(request, caller)
     row = store.confluence_by_id(conn, content_id, visible_ids=ids)
     if row is None or attachment:
         raise errors_atlassian.content_not_found("content", content_id, attachment=attachment)
+    if version is not None and version > _confluence_version(row):
+        raise errors_atlassian.content_not_found("content", content_id)
+    if version is None and statuses and "current" not in statuses:
+        if statuses == ["draft"]:
+            raise errors_atlassian.content_not_found("content", content_id)
+        named = ", ".join(statuses)
+        raise errors_atlassian.content_not_found("content", content_id, status=named)
     # With no `expand` sent, or an empty one, real expands `space`, `history` and `version` and
     # leaves the body unexpanded, measured on Confluence Cloud on 2026-10-23; a sent one expands
     # exactly what it names (:func:`_confluence_page`).
     expand = _str_param(request, "expand", None)
     if not expand:
         expand = "space,history,version"
-    return _confluence_page(conn, request, row, expand)
+    return _confluence_page(conn, request, row, expand, single=True)
 
 
 @router.get(
@@ -3706,6 +4813,36 @@ async def confluence_child_pages(content_id: str, request: Request):
     }
 
 
+def _confluence_comment(request: Request, content_id: str, comment) -> dict:
+    ts = (
+        comment["created_ts"]
+        if comment["created_ts"] is not None
+        else synth.epoch(str(comment["id"]))
+    )
+    author = comment["author_email"] or "unknown"
+    cid = synth.atlassian_comment_id(comment["id"])
+    return {
+        "id": cid,
+        "type": "comment",
+        **_confluence_content_aris(cid, "comment"),
+        "status": "current",
+        "title": f"Re: {content_id}",
+        "body": {
+            "storage": {"value": _storage(comment["body"]), "representation": "storage"},
+            "view": {"value": _view(comment["body"]), "representation": "view"},
+        },
+        "version": {
+            "number": 1,
+            "when": synth.rfc3339_millis(ts),
+            "by": _conf_user(author, _site(request)),
+            "minorEdit": False,
+            "message": "",
+        },
+        "extensions": {"location": "footer"},
+        "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
+    }
+
+
 @router.get("/wiki/rest/api/content/{content_id}/child/comment", openapi_extra=_P_CONTENT_CHILD)
 async def confluence_comments(content_id: str, request: Request):
     conn = auth.conn(request)
@@ -3718,33 +4855,7 @@ async def confluence_comments(content_id: str, request: Request):
         raise errors_atlassian.content_not_found("child/comment", content_id)
     _refuse_a_start_past_java_int(limit, start)
     comments = store.doc_comments(conn, "confluence", content_id)
-    results = []
-    for c in comments[start : start + limit]:
-        ts = c["created_ts"] if c["created_ts"] is not None else synth.epoch(str(c["id"]))
-        author = c["author_email"] or "unknown"
-        cid = synth.atlassian_comment_id(c["id"])
-        results.append(
-            {
-                "id": cid,
-                "type": "comment",
-                **_confluence_content_aris(cid, "comment"),
-                "status": "current",
-                "title": f"Re: {content_id}",
-                "body": {
-                    "storage": {"value": _storage(c["body"]), "representation": "storage"},
-                    "view": {"value": _view(c["body"]), "representation": "view"},
-                },
-                "version": {
-                    "number": 1,
-                    "when": synth.rfc3339_millis(ts),
-                    "by": _conf_user(author, _site(request)),
-                    "minorEdit": False,
-                    "message": "",
-                },
-                "extensions": {"location": "footer"},
-                "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
-            }
-        )
+    results = [_confluence_comment(request, content_id, c) for c in comments[start : start + limit]]
     return {
         "results": results,
         "start": start,
@@ -4149,15 +5260,45 @@ def _confluence_content_aris(content_id, kind: str) -> dict:
     return {"ari": f"{prefix}{kind}/{content_id}", "base64EncodedAri": encoded}
 
 
-def _confluence_page(conn, request: Request, row, expand: str, search: bool = False) -> dict:
+def _confluence_version(row) -> int:
+    """A page's current version number: BYO override, else 2 if the page was updated after
+    creation, else 1."""
+    created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
+    return row["version_number"] or (2 if row["updated_ts"] and row["updated_ts"] != created else 1)
+
+
+def _content_statuses(request: Request) -> list[str]:
+    """`content/{id}`'s `status` as the set real reads it into, in the order real names it.
+
+    A lone value is split at its commas and each member trimmed as Java's `String.trim` trims; the
+    values of a repeated `status` are taken whole and untrimmed. `any` stands for `current` and
+    `draft`, and the set iterates as a `java.util.HashSet` does (:func:`gdocs._java_hash_order`).
+    Measured on Confluence Cloud on 2026-12-05: a space or a tab before `current` served the page
+    and a no-break space did not. Real named `trashed,draft` as `[draft, trashed]`, `trashed,xyz`
+    as `[xyz, trashed]`, `zz,aa` as `[zz, aa]`, `bogus,bogus` as `[bogus]`, a `status` of
+    `bogus,current` beside one of `trashed` as `[bogus,current, trashed]`, and ` current` beside
+    `bogus` as `[bogus,  current]`. Beside a `version` it refused `any,xyz` as `draft` and
+    `any,bogus` as `bogus`. An empty member, as in `,`, `current,`, a lone space or `current`
+    beside an empty `status`, was a 500, and is left out here."""
+    values = request.query_params.getlist("status")
+    if len(values) == 1:
+        values = [v.strip(_JAVA_TRIMMED) for v in values[0].split(",")] if values[0] else []
+    members: list[str] = []
+    for value in values:
+        members += ["current", "draft"] if value == "any" else [value] if value else []
+    return gdocs._java_hash_order(dict.fromkeys(members))
+
+
+def _confluence_page(
+    conn, request: Request, row, expand: str, search: bool = False, single: bool = False
+) -> dict:
     created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
     updated = row["updated_ts"] if row["updated_ts"] is not None else created
     cid = row["id"]
     key = synth.confluence_space_key(row["space"])
     author = row["author_email"]
     ctype = row["subtype"] or "page"  # page | blogpost
-    # version number: BYO override, else 2 if the page was updated after creation, else 1
-    vnum = row["version_number"] or (2 if row["updated_ts"] and row["updated_ts"] != created else 1)
+    vnum = _confluence_version(row)
     webui = f"/spaces/{key}/{ctype}s/{cid}"
     # The properties `expand` names, read up to the first dot: the part before it is the
     # property, and what follows names something inside that property — so `body.storage`
@@ -4215,27 +5356,118 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
     # Confluence Cloud on 2026-11-18.
     if "container" in wanted:
         page["container"] = space_obj
-    if "children" in wanted:
-        child_types = (
-            "database",
-            "folder",
-            "attachment",
-            "slide",
-            "comment",
-            "page",
-            "embed",
-            "whiteboard",
-        )
-        page["children"] = {
-            "_expandable": {t: f"/rest/api/content/{cid}/child/{t}" for t in child_types},
-            "_links": {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/child"},
+    child_types = (
+        "database",
+        "folder",
+        "attachment",
+        "slide",
+        "comment",
+        "page",
+        "embed",
+        "whiteboard",
+    )
+    # `descendants` names the same eight under `_expandable`, each with the link of its `descendant`
+    # listing, measured on Confluence Cloud on 2026-12-03. `children.page` and `descendants.page`
+    # add a `page` in place of that name: a listing of `limit` 25 whatever `limit` the read sent,
+    # its `size` the pages it holds and 0 under a page with no children, each result the row
+    # `child/page` serves for an `expand` of what the term names after `page.`
+    # (`children.page.history` expands each row's `history`), measured on 2026-11-28 and 2026-12-03.
+    # Under a page whose children have none, the descendants are the pages `child/page` lists.
+    # Confluence's REST reference has `descendant` return "child pages at all levels, rather than
+    # just the direct child pages"; this server lists the deeper ones after them, a level at a time,
+    # an order not measured, as no page on the site measured sits two levels below another.
+    # `children.attachment`, `children.comment`, `descendants.attachment` and `descendants.comment`
+    # each add a listing of that type in place of its name, of `limit` 25, its `_links.self` the
+    # member's `child/<type>` or `descendant/<type>` listing. The comment listing holds the page's
+    # own comments under `descendants` too, each the row `child/comment` serves, and the attachment
+    # listing is empty, as `child/attachment` serves, a corpus record stating no attachment. On
+    # Confluence Cloud on 2026-12-06, `children` served `attachment`, `comment` and `page` in that
+    # order and `descendants` `comment` before `page`, whichever term came first, and a page with no
+    # comment of its own and a child with one listed no comment in either member, as
+    # `descendant/comment` did, while the child listed its comment in both.
+    expanded_child_types: dict[str, set[str]] = {}
+    pages_named: dict[str, list[str]] = {}
+    for term in (expand or "").split(","):
+        name, _, rest = term.partition(".")
+        sub, _, row_term = rest.partition(".")
+        if name in ("children", "descendants") and sub in ("page", "attachment", "comment"):
+            expanded_child_types.setdefault(name, set()).add(sub)
+            if sub == "page":
+                pages_named.setdefault(name, []).append(row_term)
+    ids = auth.visible_ids(request, auth.atlassian_caller(request)) if pages_named else None
+
+    def listing(results: list[dict], route: str) -> dict:
+        return {
+            "results": results,
+            "start": 0,
+            "limit": 25,
+            "size": len(results),
+            "_links": {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/{route}"},
         }
-    page["_links"] = {
+
+    def member(route: str, kids: list | None, name: str) -> dict:
+        named = expanded_child_types.get(name, set())
+        out: dict = {}
+        if "attachment" in named:
+            out["attachment"] = listing([], f"{route}/attachment")
+        if "comment" in named:
+            comments = store.doc_comments(conn, "confluence", cid)[:25]
+            out["comment"] = listing(
+                [_confluence_comment(request, cid, c) for c in comments], f"{route}/comment"
+            )
+        if "page" in named and kids is not None:
+            row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
+            out["page"] = listing(
+                [_confluence_page(conn, request, k, row_expand) for k in kids[:25]],
+                f"{route}/page",
+            )
+        types = [t for t in child_types if t not in named]
+        out["_expandable"] = {t: f"/rest/api/content/{cid}/{route}/{t}" for t in types}
+        out["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/{route}"}
+        return out
+
+    if "children" in wanted:
+        kids = None
+        if "page" in expanded_child_types.get("children", ()):
+            kids = store.children(conn, "confluence", cid, visible_ids=ids, limit=25)
+        page["children"] = member("child", kids, "children")
+    if "descendants" in wanted:
+        found = None
+        if "page" in expanded_child_types.get("descendants", ()):
+            found, seen, level = [], {str(cid)}, [cid]
+            while level and len(found) < 25:
+                below = []
+                for parent in level:
+                    for kid in store.children(conn, "confluence", parent, visible_ids=ids):
+                        if str(kid["id"]) not in seen:
+                            seen.add(str(kid["id"]))
+                            below.append(kid)
+                found.extend(below)
+                level = [kid["id"] for kid in below]
+        page["descendants"] = member("descendant", found, "descendants")
+    site = _site(request)
+    links = {
         "webui": webui,
         "tinyui": f"/x/{cid}",
         "editui": f"/pages/resumedraft.action?draftId={cid}",
-        "self": f"{_site(request)}/wiki/rest/api/content/{cid}",
+        "self": f"{site}/wiki/rest/api/content/{cid}",
     }
+    # The read of one content carries eight `_links` in this order, measured on a Confluence Cloud
+    # site's `/wiki/rest/api/content/{id}` on 2026-12-07 over seven pages, each of which gave
+    # `editui`, `edituiv2`, `context`, `self`, `collection` and `base` in the form served here. The
+    # site held no blog post: a blog post's `edituiv2` is this server's reading.
+    if single:
+        links = {
+            "editui": links["editui"],
+            "webui": webui,
+            "edituiv2": f"/spaces/{key}/{ctype}s/edit-v2/{cid}",
+            "context": "/wiki",
+            "self": links["self"],
+            "tinyui": links["tinyui"],
+            "collection": "/rest/api/content",
+            "base": f"{site}/wiki",
+        }
+    page["_links"] = links
 
     # The representations this server renders for a `body` expansion, in the order they are served.
     def atlas_doc_format() -> str:
@@ -4333,11 +5565,12 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
             "ancestors",
             "draftVersion",
         )
-        # The eight an `expand` serves, each of which leaves `_expandable` below.
+        # The nine an `expand` serves, each of which leaves `_expandable` below.
         served = wanted.keys() & {
             "space",
             "container",
             "children",
+            "descendants",
             "history",
             "version",
             "body",
@@ -4346,25 +5579,47 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
         }
         order = few if len(few) - len(served) <= 12 else many
         expandable = {name: links.get(name, "") for name in order}
-    # `space`, `container` and `children` were served above, before this dict existed, so they
-    # leave `_expandable` here.
-    for name in ("space", "container", "children"):
-        if name in wanted:
+    # `space`, `container`, `children` and `descendants` were served above, before this dict
+    # existed, so they leave `_expandable` here.
+    for name in ("space", "container", "children", "descendants"):
+        if name in page:
             expandable.pop(name)
     # A property that is served leaves `_expandable`: on the bare read real's `_expandable` lists
     # `body` and none of the three that read expanded, measured on 2026-10-23.
     if "history" in wanted:
         expandable.pop("history")
-        page["history"] = {
-            "latest": True,
-            "createdDate": synth.rfc3339_millis(created),
-            "createdBy": _conf_user(author, _site(request)),
-            "lastUpdated": {
+        # A `history` serves `lastUpdated` first and only to an `expand` that names it
+        # (`history.lastUpdated`), then `latest`, `createdBy` and `createdDate`, an `_expandable`
+        # naming the six members below, each empty, less each one `expand` names under `history.`,
+        # and a `_links.self` to the history. Measured on Confluence Cloud on 2026-12-07 on the
+        # content read, a listing row, a child listing's row, a `children.page` row and a search
+        # row's `content`, each at version 1; a name real does not know (`history.bogus`) takes
+        # none away. Real serves `contributors` and `ownedBy` to an `expand` that names them, and
+        # this server does not.
+        history = {}
+        if "lastUpdated" in wanted["history"]:
+            history["lastUpdated"] = {
                 "when": synth.rfc3339_millis(updated),
                 "by": _conf_user(author, _site(request)),
                 "number": vnum,
-            },
+            }
+        history["latest"] = True
+        history["createdBy"] = _conf_user(author, _site(request))
+        history["createdDate"] = synth.rfc3339_millis(created)
+        history["_expandable"] = {
+            name: ""
+            for name in (
+                "lastUpdated",
+                "previousVersion",
+                "lastOwnedBy",
+                "contributors",
+                "nextVersion",
+                "ownedBy",
+            )
+            if name not in wanted["history"]
         }
+        history["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/history"}
+        page["history"] = history
     if "version" in wanted:
         expandable.pop("version")
         page["version"] = {
@@ -4501,6 +5756,7 @@ def _confluence_page(conn, request: Request, row, expand: str, search: bool = Fa
             "version",
             "ancestors",
             "children",
+            "descendants",
             "container",
             "macroRenderedOutput",
             "body",
@@ -4558,8 +5814,13 @@ JAVA_LONG = (-(2**63), 2**63 - 1)
 
 
 def _int_param(
-    request: Request, name: str, default: int, *, width: tuple[int, int] = JAVA_INT
-) -> int:
+    request: Request,
+    name: str,
+    default: int | None,
+    *,
+    width: tuple[int, int] = JAVA_INT,
+    confluence_type: str = "int",
+) -> int | None:
     """One query parameter as an int, refused the way real refuses it.
 
     The FIRST value when the parameter repeats, not the last: `?startAt=3&startAt=5` is 3 on both
@@ -4572,6 +5833,11 @@ def _int_param(
     empty or whitespace-only is the default on Jira (`?startAt=&startAt=5` and `?maxResults=%20`
     are 200 with it) and, on Confluence, the default only when the parameter does not repeat:
     `?limit=&limit=5` is a 400 naming `",5"`, the array with an empty element in front.
+
+    ``confluence_type`` names the type Confluence converts to. A lone whitespace-only value is a
+    400 naming `""` for an `int`, as `content?limit=%20` is, and the default for a
+    `java.lang.Integer`: `content/{id}?version=%20` served the page, measured on Confluence Cloud
+    on 2026-12-05.
     """
     values = request.query_params.getlist(name)
     if not values:
@@ -4581,11 +5847,13 @@ def _int_param(
         return default
     raw = values[0]
     cleaned = errors_atlassian.strip_java_whitespace(raw)
-    if cleaned == "" and not confluence:
-        return default  # Jira alone reads a whitespace-only value as absent
+    if cleaned == "" and (not confluence or (confluence_type != "int" and len(values) == 1)):
+        return default
     n = _java_long(raw, width)
     if n is None:
-        raise errors_atlassian.integer_conversion_failure(_echoed_path(request), name, values)
+        raise errors_atlassian.integer_conversion_failure(
+            _echoed_path(request), name, values, confluence_type=confluence_type
+        )
     return n
 
 
@@ -4796,11 +6064,12 @@ def _confluence_page_params(
 ) -> tuple[int, int]:
     """Confluence's `limit` and `start`, which refuse a negative where Jira's clamp one.
 
-    Measured on the five routes that call it, `space` on 2026-09-14, `child/page`, `child/comment`
-    and `label` on 2026-09-23 and `child/attachment` on 2026-10-10: `?limit=-1` and `?start=-1` are
-    400. Unclamped, a listing would hand them to SQLite, which reads a negative LIMIT as no limit at
-    all and so would answer `?limit=-1` with the whole collection. `content` reads the pair itself,
-    since it puts refusals of its own between these (``_CONTENT_TYPES``).
+    Measured on `space` on 2026-09-14, and on the four routes that call it, `child/page`,
+    `child/comment` and `label` on 2026-09-23 and `child/attachment` on 2026-10-10: `?limit=-1` and
+    `?start=-1` are 400. Unclamped, a listing would hand them to SQLite, which reads a negative
+    LIMIT as no limit at all and so would answer `?limit=-1` with the whole collection. `content`
+    and `space` read the pair themselves, since each puts a refusal of its own between these
+    (``_CONTENT_TYPES``, :func:`confluence_spaces`).
 
     The three `child/*` listings call it before they look the page up, so on an id naming nothing
     its refusals come ahead of the 404: `?limit=abc` and `?limit=-1` are its 400s there. Measured
@@ -6516,7 +7785,7 @@ _NO_JSON = object()
 
 def _refuse_a_json_constant(name: str):
     """Refuses the three constants Python's JSON reads and real's does not
-    (:func:`_cql_search_after`)."""
+    (:func:`_cql_search_after`, :func:`_cql_context`)."""
     raise ValueError(name)
 
 
@@ -6564,12 +7833,14 @@ _CONTENT_START_BOUND = 100_000
 # `limit` or `start` below zero and a `start` past `_CONTENT_START_BOUND`, matched as sent (`Page`,
 # `Blogpost` and `COMMENT` are no type). After the conversion 400, a known type refuses a `start`
 # past the bound, where a type Confluence does not have never reads it; then a broken escape in the
-# query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is the 404; then
-# `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit` or `start`
-# is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s 400 and
-# `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone. A type
-# not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known space or
-# a title, whatever `start` is.
+# query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is the 404; then a
+# `postingDay` that does not read is `_refuse_a_malformed_posting_day`'s 400, beside `bogus` (with a
+# title too), `page`, `blogpost`, `comment`, `folder`, `whiteboard` and `attachment` (2026-12-05);
+# then `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit` or
+# `start` is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s
+# 400 and `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone.
+# A type not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known
+# space or a title, whatever `start` is.
 _CONTENT_TYPES = {
     "page": "listed",
     "blogpost": "listed",
@@ -6702,7 +7973,8 @@ def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) 
     so did a `limit` or `start` it could not convert on each listing, `content?start=100001` and
     `label?prefix=bogus`; a negative `limit` or `start` on each listing, a page ending past Java's
     `int` on the `child` ones and an id naming nothing on those and `label` came behind it.
-    `_confluence_page_params`, `confluence_content_list` and `confluence_labels` raise it there."""
+    `_confluence_page_params`, `confluence_content_list`, `confluence_labels` and
+    `confluence_spaces` raise it there."""
     query = request.scope["query_string"].decode("latin-1")
     uri = f"{_vendor_path(_echoed_path(request))}?{query}"
     if absolute_uri:
@@ -6710,6 +7982,49 @@ def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) 
     refused = errors_atlassian.malformed_escape_pair(uri)
     if refused is not None:
         raise refused
+
+
+def _refuse_a_malformed_posting_day(value: str) -> None:
+    """`content`'s 400s for a `postingDay` it cannot read. A value that passes with three numbers
+    filters pages by creation date.
+
+    Measured on Confluence Cloud on 2026-11-28 and 2026-12-05, with and without `type=blogpost`.
+    The value is split at `-` as Java's `String.split` splits it, the empty parts at the end
+    dropped, and its first three parts are read in turn as Java's `Integer.parseInt` reads them:
+    the first that does not read is named (`nope`, ` 2026`, `01T00:00`, `01 `, an empty part,
+    `3000000000`), so `2026-13-xx` names `xx`. A fourth part is not read (`2026-01-01-x` was a
+    200), an empty value was a 200, and fewer than three parts (`2026`, `2026-13-`, `20260101`) was
+    a 500, which is not copied. The three numbers are then checked as Joda's `LocalDate` checks
+    them, the year, then the month, then the day: `300000000-13-45` named the year, `2026-13-45`
+    the month and `2026-02-30` the day, with the year and month after it. Years 292278993 and
+    292278994 were a 500, also not copied.
+    """
+    parts = value.split("-")
+    while parts and not parts[-1]:
+        parts.pop()
+    numbers = []
+    for part in parts[:3]:
+        number = _parse_long(part)
+        if number is None or number > JAVA_INT[1]:
+            raise errors_atlassian.posting_day_not_a_number(part)
+        numbers.append(number)
+    if len(numbers) < 3:
+        return
+    year, month, day = numbers
+    if year > _JODA_YEARS[1]:
+        raise errors_atlassian.posting_day_out_of_range("year", year, *_JODA_YEARS)
+    if not 1 <= month <= 12:
+        raise errors_atlassian.posting_day_out_of_range("monthOfYear", month, 1, 12)
+    days = (31, 29 if calendar.isleap(year) else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+    if not 1 <= day <= days[month - 1]:
+        raise errors_atlassian.posting_day_out_of_range(
+            "dayOfMonth", day, 1, days[month - 1], f": year: {year} month: {month}"
+        )
+
+
+# The years Joda's ISO chronology accepts in a date, as `content` names them refusing a
+# `postingDay` past the second. A split `postingDay` holds no year below zero.
+_JODA_YEARS = (-292275055, 292278994)
 
 
 def _refuse_negative_page_params(limit: int, start: int) -> None:

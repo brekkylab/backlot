@@ -38,7 +38,7 @@ Ordered as the table above, by `source_type`.
 | Endpoint | Notes |
 |---|---|
 | `content` | `spaceKey`, `type` (`page` or `blogpost`), `title` (the whole title, ignoring ASCII case). An unknown `spaceKey`, one the caller cannot reach and a repeated one are real's 404, and each other `type` gets real's answer (`backlot.routers.atlassian._CONTENT_TYPES`) |
-| `content/{id}` | |
+| `content/{id}` | `status` and `version` (`backlot.routers.atlassian.confluence_content_get`): a `version` above the page's current one, `draft` and a `status` holding neither `current` nor `any` are real's 404s, and `historical` with no `version`, a `status` real does not fetch by `version` beside one, and a `version` that is no integer are its 400s. A lower `version` serves the current page |
 | `content/{id}/child/attachment` | always the empty page: a record states no attachment |
 | `content/{id}/child/comment` | |
 | `content/{id}/child/page` | |
@@ -47,8 +47,15 @@ Ordered as the table above, by `source_type`.
 | `contentbody/convert/async/{id}` | Invalid ids get the pattern's 400; a valid id naming no task gets 401 anonymously or 403 authenticated |
 | `contentbody/convert/async/bulk/tasks` | One FAILED task per `ids` value in request order, or an empty list. No route starts conversions |
 | `search` | CQL |
-| `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `expand=description,permissions` |
+| `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `status` (any case; every space is `current`, so `archived` lists nothing, an empty `status` narrows nothing, and any other value or a repeated `status` is a 400), `expand=description,permissions` |
 | `space/{key}` | `expand=description,permissions` |
+
+On `content`, `orderby` takes `title` or `history.createdDate`, optionally followed by a space and
+then `asc`, `desc` or nothing. Any other value but an empty one gets real's refusal, and so does a
+value it takes beside a `type` Confluence does not have
+(`backlot.routers.atlassian._refuse_content_orderby`). The listing is sorted by that field before it
+is paged, ascending unless the value ends with `desc`, with `title` in code-point order, and the
+day's pages under a `postingDay` follow the same value.
 
 `expand=permissions` carries the space's permission roster on either read, one entry per ACL grant
 — a user grant naming that user, a group or org grant naming none — for `read`/`space`, the only
@@ -147,8 +154,8 @@ Field names are snake_case, as Fireflies' own schema has them. Full introspectio
 | `user/repos` | The token's own reach. `visibility`, `sort`, `direction`; `type` and `affiliation` select on what the caller is to a repository, which a corpus does not state, and stay undeclared |
 | `rate_limit` | The windows the `x-ratelimit-*` headers report, `core`, `search` and `code_search`; a read of it does not count, and it answers with no credential at the anonymous limits, the one route here that does |
 | `repos/{o}/{r}` | |
-| `repos/{o}/{r}/issues[/{n}]` | `state` on the listing: `open`\|`closed`\|`all`; any other value is real's 422, and the repository is checked first, so an unknown repo is the 404 instead. `sort`, `direction`: real's enums and defaults, each order as measured. `labels`: comma-separated names, all required, matched without case; the last repeated parameter is read, and commas alone or whitespace alone filter nothing |
-| `repos/{o}/{r}/issues/{n}/comments` | |
+| `repos/{o}/{r}/issues[/{n}]` | `state` on the listing: `open`\|`closed`\|`all`; any other value is real's 422, and the repository is checked first, so an unknown repo is the 404 instead. `sort`, `direction`: real's enums and defaults, each order as measured. `labels`: comma-separated names, all required, matched without case; the last repeated parameter is read, and commas alone or whitespace alone filter nothing. `since`: rows updated at or after the given ISO 8601 time, which is US Pacific time when it names no zone, with fractional cutoffs read as whole seconds; malformed text and an empty value are a 422, with different messages |
+| `repos/{o}/{r}/issues/{n}/comments` | `since`: read as on `repos/{o}/{r}/issues`, but retaining the cutoff's fractional seconds; an empty value filters nothing, and malformed text is a 422 |
 | `repos/{o}/{r}/issues/comments/{id}` | |
 | `repos/{o}/{r}/pulls[/{n}]` | `state` on the listing: `open`\|`closed`\|`all`; any other value is served as `open`, which is what real does here where the issue listing refuses it. `sort`, `direction` as on issues; `long-running` orders by creation and filters nothing, as it does on the wire |
 | `repos/{o}/{r}/pulls/{n}/reviews` | |
@@ -158,7 +165,7 @@ Field names are snake_case, as Fireflies' own schema has them. Full introspectio
 | `repos/{o}/{r}/pulls/comments/{id}` | |
 | `repos/{o}/{r}/readme` | |
 | `repos/{o}/{r}/readme/{dir}` | That directory's README, and the repository's own for the empty directory a trailing slash sends |
-| `repos/{o}/{r}/contents[/{path}]` | |
+| `repos/{o}/{r}/contents[/{path}]` | A directory under `application/vnd.github.object` or `…object+json` is one object with `entries`; default JSON and raw media keep the directory array |
 | `repos/{o}/{r}/git/trees/{ref}` | |
 | `repos/{o}/{r}/git/blobs/{sha}` | |
 | `repos/{o}/{r}/git/ref/{ref}` | Takes the ref as a trailing path, so a branch named `release/2026-03` resolves. `heads/`, `tags/` and `pull/{n}/head` or `/merge` only, and not the fully-qualified `refs/heads/…` — real 404s that here |
@@ -223,28 +230,30 @@ archive reads (2026-11-10, 2026-11-15 and 2026-11-16).
 **Every response carries the five `x-ratelimit-*` headers** real puts on every answer its API gives,
 the errors included: `limit` at real's numbers (60 an hour for a caller with no credential, 5000 for
 a token, 30 and 10 for `search` and `code_search`, 500 for `webhook_deliveries`, which a token's
-operations on a repository's or an organization's webhooks count against), `remaining` and `used`
-counted per credential and per resource, `reset` the second that window closes, `resource` the one
-the request counted against. `core` measures an hour and the other three a minute, as real's do. A
-window that runs out is refused, 403, with `used` pinned at `limit` across the five headers, ahead
-of the API version check, the 401 a route that needs a credential answers a caller without one, and
-routing alike, for a caller with no credential (measured against api.github.com 2026-09-17 and
-2026-09-22) and for a token (2026-09-23) alike; a bearer that does not resolve still gets its own
-401, window spent or not (2026-09-23), when a space follows its scheme: in a header a tab sets apart
-(see the paragraph above) it is counted in the window real shares among the `Authorization` values
-it cannot parse, and refused once that window is spent (2026-10-14); the two `Basic` shapes the
-paragraph above counts in that window get their own 401 once it is spent, as with it fresh, when a
-space follows the scheme (2026-10-26). The refused request is not itself counted, which is why
-`used` holds at `limit` rather than climbing past it. The body differs by caller: two members
-(`message`, `documentation_url`) with no `Authorization`, three (`status` besides) for a token, each
-with its own `documentation_url`, and three for an `Authorization` real cannot parse, the anonymous
-sentence followed by the token's, with the token's `documentation_url` but for a `Basic` value
-naming no token after a space, which names a third page (2026-10-26 and 2026-10-28). Such a value
-has a `code_search` window of its own at `limit: 0`, so code search answers a `Basic` value naming
-no token with that 403 at once (2026-10-26). `BACKLOT_GITHUB_ENFORCE_RATE_LIMITS` turns the refusal
-off (see [configuration](configuration.md#github)). `GET /rate_limit` reports the same windows, does
-not count, and is never refused — the one route a client reads its way out of a spent window with,
-but not out of `search` for a caller with no `Authorization`, which it reports unused whatever that
+operations on a repository's or an organization's webhooks count against, and 60 for
+`mission_control`, which a token's repository task creation and pull agent-merge writes count
+against), `remaining` and `used` counted per credential and per resource, `reset` the second that
+window closes, `resource` the one the request counted against. `core` measures an hour and the other
+four a minute, as real's do. A window that runs out is refused, 403, with `used` pinned at `limit`
+across the five headers, ahead of the API version check, the 401 a route that needs a credential
+answers a caller without one, and routing alike, for a caller with no credential (measured against
+api.github.com 2026-09-17 and 2026-09-22) and for a token (2026-09-23) alike; a bearer that does not
+resolve still gets its own 401, window spent or not (2026-09-23), when a space follows its scheme:
+in a header a tab sets apart (see the paragraph above) it is counted in the window real shares among
+the `Authorization` values it cannot parse, and refused once that window is spent (2026-10-14); the
+two `Basic` shapes the paragraph above counts in that window get their own 401 once it is spent, as
+with it fresh, when a space follows the scheme (2026-10-26). The refused request is not itself
+counted, which is why `used` holds at `limit` rather than climbing past it. The body differs by
+caller: two members (`message`, `documentation_url`) with no `Authorization`, three (`status`
+besides) for a token, each with its own `documentation_url`, and three for an `Authorization` real
+cannot parse, the anonymous sentence followed by the token's, with the token's `documentation_url`
+but for a `Basic` value naming no token after a space, which names a third page (2026-10-26 and
+2026-10-28). Such a value has a `code_search` window of its own at `limit: 0`, so code search
+answers a `Basic` value naming no token with that 403 at once (2026-10-26).
+`BACKLOT_GITHUB_ENFORCE_RATE_LIMITS` turns the refusal off (see
+[configuration](configuration.md#github)). `GET /rate_limit` reports the same windows, does not
+count, and is never refused — the one route a client reads its way out of a spent window with, but
+not out of `search` for a caller with no `Authorization`, which it reports unused whatever that
 address has searched, even after its searches have spent the window and been refused (2026-11-02);
 `/rate_limit/` asked with no `Authorization` header is a plain-text `404 Not Found` that carries
 none of the five and counts nowhere, spent window or not (2026-09-23). Four answers carry none of
@@ -324,7 +333,7 @@ One `source_type` (`google_drive`) across four prefixes.
 
 | Endpoint | Notes |
 |---|---|
-| `/drive/v3/files` | `q`, parsed as the reference's grammar (`and`, `or`, `not`, parentheses, `\'` inside a value): `name` and `mimeType` with `contains`/`=`/`!=`, `fullText contains`, `modifiedTime`, `createdTime` and `viewedByMeTime` with `<`/`<=`/`=`/`!=`/`>`/`>=`, `trashed` and `starred`, each alone meaning `= true`, `sharedWithMe` as `= true` alone and never under a `not`, `… in parents` incl. `'root'`, `… in owners`; nothing is viewed or starred. A term Backlot cannot evaluate is a 400 on `q`, never a silently unfiltered listing, and so are a `q` of white space alone and a `not` straight before another. `orderBy`: the eleven keys the reference lists, each with or without ` asc` or ` desc`; `name_natural` as an English-language account lists it, in ICU's root collation as Python's `unicodedata` and a few tables give it (`backlot.collation` says where they sort otherwise), `recency` newest first whichever way, and files a key ties newest modification first. `fields` projection, validated |
+| `/drive/v3/files` | `q`, parsed as the reference's grammar (`and`, `or`, `not`, parentheses, `\'` inside a value): `name` and `mimeType` with `contains`/`=`/`!=`, `fullText contains`, `modifiedTime`, `createdTime` and `viewedByMeTime` with `<`/`<=`/`=`/`!=`/`>`/`>=`, `trashed` and `starred`, each alone meaning `= true`, `sharedWithMe` as `= true` alone and never under a `not`, `… in parents` incl. `'root'`, `… in owners`; nothing is viewed or starred. A parent id that names no file or folder the token can read is a 404, even under `or` or `not`; an existing non-folder file and `appDataFolder` have no children, and `root` is read in any ASCII case. A term Backlot cannot evaluate is a 400 on `q`, never a silently unfiltered listing, and so are a `q` of white space alone and a `not` straight before another. `orderBy`: the eleven keys the reference lists, each with or without ` asc` or ` desc`; `name_natural` as an English-language account lists it, in ICU's root collation as Python's `unicodedata` and a few tables give it (`backlot.collation` says where they sort otherwise), `recency` newest first whichever way, and files a key ties newest modification first. `fields` projection, validated |
 | `/drive/v3/files/{id}` | `fields` |
 | `/drive/v3/files/{id}/export` | |
 | `/drive/v3/files/{id}/permissions` | `fields`, validated and applied to the list and its entries |
@@ -592,8 +601,8 @@ carry none and count against neither. Nothing is refused past either count.
 
 | Endpoint | Notes |
 |---|---|
-| `search/jql` | `GET` or `POST`. JQL `project =`, `text`\|`summary`\|`description` `~` |
-| `issue/{key}` | |
+| `search/jql` | `GET` or `POST`. Without `fields`, each issue is its `id` alone. JQL `project` `=`\|`!=`\|`in`\|`not in`, `text`\|`summary`\|`description` `~`, `created`\|`updated` `=`\|`<`\|`<=`\|`>`\|`>=` |
+| `issue/{key}` | `fields` |
 | `issue/{key}/comment` | `startAt`, `maxResults` (max 100), `orderBy` `created`/`+created`/`-created` |
 | `field` | |
 | `issueLinkType[/{id}]` | Lists none, and finds none by id, for a caller with no credential that resolves |
@@ -710,6 +719,9 @@ call.
 
 Relay pagination (`first`/`after`, `last`/`before` → `{nodes, pageInfo}`), server-side `filter`
 compiled into SQL, and full introspection.
+
+`contains`, `startsWith` and `endsWith` are case-sensitive; `containsIgnoreCase` and
+`eqIgnoreCase` are not (see `_Comparator.render` in `backlot.graphql.linear_filters`).
 
 ### Microsoft Teams — `/msgraph/v1.0`
 
@@ -888,9 +900,9 @@ or a refusal, route by route as real answers it.
 | Endpoint | Notes |
 |---|---|
 | `POST search` | `filter` narrows to an object type and to the trash, which is empty here; `sort` is refused where real refuses it and otherwise not applied |
-| `pages/{id}` | |
+| `pages/{id}` | `filter_properties` selects a data-source row's properties by id or name, in the order listed; a lone `filter_properties=` selects none, any other empty name or an unknown one is refused, and a workspace page keeps its title |
 | `blocks/{id}` | |
-| `blocks/{id}/children` | |
+| `blocks/{id}/children` | A heading is never toggleable (`is_toggleable: false`) and a paragraph has no icon (`icon: null`) |
 | `databases/{id}` | Version-aware: `data_sources` from `2025-09-03`, inline `properties` before it |
 | `POST databases/{id}/query` | Versions before `2025-09-03` only |
 | `data_sources/{id}` | `2025-09-03` and later only |
@@ -1014,14 +1026,14 @@ Each method answers on `GET` and `POST` alike, as the real Web API does.
 |---|---|
 | `conversations.list` | `types` left out defaults to `public_channel` as the real API does, and a `types` of commas and ASCII white space alone lists no channels — pass `public_channel,private_channel` to crawl both. This corpus has no DMs, so `im`/`mpim` select nothing, and an unknown value is `invalid_types` |
 | `conversations.info` | |
-| `conversations.history` | `oldest`, `latest`, `inclusive` |
+| `conversations.history` | `oldest`, `latest`, `inclusive`; a `limit` from 1001 to 9223372036854775807 serves the default page and adds `"warnings": ["max_count_limit"]` |
 | `conversations.replies` | `oldest`, `latest`, `inclusive`, paginated |
 | `conversations.members` | Per-channel, paginated |
 | `users.list` | |
 | `users.info` | |
-| `search.messages` | |
-| `search.all` | |
-| `search.files` | |
+| `search.messages` | a `count` past 100 serves 20 and adds `max_count_limit` to `paging` and `pagination`, and a negative `count` serves 1 |
+| `search.all` | the same `count` rule on `messages` and `files` |
+| `search.files` | the same `count` rule |
 | `auth.test` | |
 | `api.test` | Auth-free connectivity check; a token it is sent meets the checks of the other methods' tokens, and `args` echoes it as `token` |
 | `chat.postMessage` | `thread_ts` posts a reply in that thread |
@@ -1040,6 +1052,11 @@ never written; [Writes, and where they go](write-overlay.md) covers what a read 
 the overlay back and how to reset it. `chat.postMessage`, `chat.postEphemeral`, `chat.update`,
 `chat.delete`, `reactions.add` and `reactions.remove` accept a JSON body as well as a form, which
 is what their `consumes` declares and where `slack_sdk` puts three of them.
+
+`users.info` resolves the built-in `USLACKBOT`, and `users.list` includes it first, before the
+corpus roster. It counts toward page limits and cursors. Its timezone fields retain the measured
+Pacific Standard Time snapshot rather than following daylight saving time; its avatar revision is
+synthesized, and its images use Slack's public Slackbot assets. It has no email or `has_2fa`.
 
 A person the [roster](../backlot/schemas/README.md) marks `deactivated: true` is Slack's offboarded
 member: `users.list` and `users.info` answer them `deleted: true`, `conversations.members` and
@@ -1073,18 +1090,21 @@ above is answered as real answers it, but for the requests the next paragraph na
 Slack's reference index (`docs.slack.dev/reference/methods.md`) lists is refused for its credential
 (`not_authed`, `invalid_auth`), but for `oauth.access`, which answers `invalid_code`, and
 `oauth.v2.access`, `oauth.v2.user.access` and `openid.connect.token`, which answer it too unless the
-credential sent is refused. `channels.mark`, `groups.mark`, `im.mark`, `mpim.mark`, `im.list` and
-`mpim.list`, which the index does not list, answer `method_deprecated` with real's message, and
-`invalid_auth` to a credential that does not resolve. Any other name is `unknown_method` with
-`req_method`, whatever the credential, `oauth.token` and the `apps.permissions` methods among them,
-and a path holding a byte other than an ASCII letter, a digit or `.` is real's HTML 404 page. A body
-real refuses is refused ahead of the credential and of `unknown_method`, and not read on a path that
-names no method. Under `PUT`, `PATCH` and `DELETE` a body is refused only for a name
-(`invalid_arg_name`, `invalid_array_arg`).
+credential sent is refused. A token that resolves gets `missing_scope` on the methods
+`backlot.routers.slack._MISSING_SCOPE` lists, with the scope real named as `needed` and, as
+`provided`, the scopes the methods above accept, where real names the scopes the token holds.
+`channels.mark`, `groups.mark`, `im.mark`, `mpim.mark`, `im.list` and `mpim.list`, which the index
+does not list, answer `method_deprecated` with real's message, and `invalid_auth` to a credential
+that does not resolve. Any other name is `unknown_method` with `req_method`, whatever the
+credential, `oauth.token` and the `apps.permissions` methods among them, and a path holding a byte
+other than an ASCII letter, a digit or `.` is real's HTML 404 page. A body real refuses is refused
+ahead of the credential and of `unknown_method`, and not read on a path that names no method. Under
+`PUT`, `PATCH` and `DELETE` a body is refused only for a name (`invalid_arg_name`,
+`invalid_array_arg`).
 
 Real answers these otherwise. A caller whose token resolves is left to the router's
-`{"detail": "Not Found"}` 404 on a method the index lists, where real checks the token's scopes, but
-for those that answer `invalid_code`. `blocks.validate`, `oauth.v2.exchange` and
+`{"detail": "Not Found"}` 404 on any other method the index lists, where real checks the token's
+scopes, but for those that answer `invalid_code`. `blocks.validate`, `oauth.v2.exchange` and
 `tooling.tokens.rotate`, whose answer turns on the arguments sent, are left to the router, but for a
 credential sent that does not resolve, which the first and last refuse as any method does, and a
 `GET` of `blocks.validate`, which is `unsupported_http_method`; so are a path ending in `/`, the

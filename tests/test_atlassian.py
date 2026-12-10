@@ -3648,7 +3648,7 @@ def test_confluence_cql_search_refuses_a_request_with_no_first_cql(client, admin
 
 def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
     """A row's `cqlcontext` is refused with :func:`backlot.errors.atlassian.cql_context_not_parsed`,
-    naming the first value sent, or served the results of the search without one; the last three
+    naming the first value sent, or served the matching results; the last three
     rows place the refusal among the route's other 400s."""
     url = "/atlassian/wiki/rest/api/search"
     page = [("cql", "type=page"), ("limit", "1")]
@@ -3706,10 +3706,28 @@ def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
         '{"contentId":-9223372036854775808}',
         '{"contentId":null}',
         '{"contentStatuses":["current"]}',
+        '{"contentStatuses":["Current"]}',
+        '{"contentStatuses":["CURRENT"]}',
+        '{"contentStatuses":["trashed"]}',
+        '{"contentStatuses":["nope"]}',
+        '{"contentStatuses":["current","draft"]}',
+        '{"contentStatuses":["nope","draft"]}',
         '{"contentStatuses":[]}',
         '{"contentStatuses":null}',
     )
+    # The status cases measured in confluence_cql_search, beside the parsing cases above.
+    empty = (
+        '{"contentStatuses":["draft"]}',
+        '{"contentStatuses":["archived"]}',
+        '{"contentStatuses":["draft","archived"]}',
+        '{"contentStatuses":["DRAFT"]}',
+        '{"contentStatuses":["Draft"]}',
+        '{"contentStatuses":["ARCHIVED"]}',
+        '{"contentStatuses":["draft","draft"]}',
+        '{"contentStatuses":["archived","draft"]}',
+    )
     rows = [
+        *(([*page, ("cqlcontext", value)], 200, (0, [])) for value in empty),
         *(([*page, ("cqlcontext", value)], 400, refused + value) for value in invalid),
         *(([*page, ("cqlcontext", value)], 200, served) for value in valid),
         ([*page, ("cqlcontext", ""), ("cqlcontext", "nope")], 200, served),
@@ -3733,7 +3751,7 @@ def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
         )
         got.append((query, r.status_code, answer))
     assert got == rows
-    assert not routers_atlassian._cql_context_binds('{"a":' + "[" * 10**6 + "]" * 10**6 + "}")
+    assert routers_atlassian._cql_context('{"a":' + "[" * 10**6 + "]" * 10**6 + "}") is None
 
 
 def test_confluence_cql_search_reads_its_content_type_as_jaxrs_does(client, admin_h):
@@ -4140,6 +4158,31 @@ def test_confluence_content_lists_the_pages_created_on_a_posting_day_by_title(tm
         ({"postingDay": "2026-09-03"}, ["Agenda", "Minutes", "Runbook"], set()),
         ({"postingDay": "2026-09-03", "limit": 2}, ["Agenda", "Minutes"], {"next"}),
         ({"postingDay": "2026-09-03", "limit": 2, "start": 2}, ["Runbook"], {"prev"}),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate"},
+            ["Runbook", "Minutes", "Agenda"],
+            set(),
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate desc"},
+            ["Agenda", "Minutes", "Runbook"],
+            set(),
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "title desc"},
+            ["Runbook", "Minutes", "Agenda"],
+            set(),
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate", "limit": 2},
+            ["Runbook", "Minutes"],
+            {"next"},
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate", "limit": 2, "start": 2},
+            ["Agenda"],
+            {"prev"},
+        ),
         ({"postingDay": "2026-09-04"}, ["Backlog"], set()),
         ({"postingDay": "2026-09-05"}, [], set()),
     ]
@@ -4156,6 +4199,113 @@ def test_confluence_content_lists_the_pages_created_on_a_posting_day_by_title(tm
                 {"next", "prev"} & set(body["_links"]),
             )
     assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
+
+
+def test_confluence_content_list_orders_by_orderby(client, admin_h):
+    """`orderby` sorts the listing before pagination: `title` by title and `history.createdDate`
+    by creation time, ascending unless the value ends with ` desc`, each `desc` the reverse of
+    its ascending order. The title order pinned here is code-point order, which does not
+    reproduce locale-specific collation (see
+    :func:`backlot.routers.atlassian._sort_content_rows`)."""
+    rows = [
+        (
+            {"orderby": "title"},
+            ["Compensation Bands 2026", "Engineering Handbook", "On-call Runbook"],
+            set(),
+        ),
+        (
+            {"orderby": "title desc"},
+            ["On-call Runbook", "Engineering Handbook", "Compensation Bands 2026"],
+            set(),
+        ),
+        (
+            {"orderby": "history.createdDate"},
+            ["Engineering Handbook", "On-call Runbook", "Compensation Bands 2026"],
+            set(),
+        ),
+        (
+            {"orderby": "history.createdDate desc"},
+            ["Compensation Bands 2026", "On-call Runbook", "Engineering Handbook"],
+            set(),
+        ),
+        (
+            {"orderby": "history.createdDate", "limit": 2},
+            ["Engineering Handbook", "On-call Runbook"],
+            {"next"},
+        ),
+        (
+            {"orderby": "history.createdDate", "limit": 2, "start": 2},
+            ["Compensation Bands 2026"],
+            {"prev"},
+        ),
+        (
+            {"orderby": "title desc", "limit": 2, "start": 2},
+            ["Compensation Bands 2026"],
+            {"prev"},
+        ),
+    ]
+    got = {}
+    for params, _, _ in rows:
+        body = client.get("/atlassian/wiki/rest/api/content", headers=admin_h, params=params).json()
+        got[tuple(params.items())] = (
+            [page["title"] for page in body["results"]],
+            {"next", "prev"} & set(body["_links"]),
+        )
+    assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
+
+
+def test_confluence_content_list_reverses_equal_titles_under_desc_and_pages_the_sorted_listing(
+    tmp_path,
+):
+    """A listing sorted by `orderby` pages as slices of one order, and `title desc` reverses pages
+    that share a title (see :func:`backlot.routers.atlassian._sort_content_rows`)."""
+    corpus = [
+        {
+            "source_type": "confluence",
+            "doc_id": doc_id,
+            "space": space,
+            "title": title,
+            "content": "Body.",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": created,
+        }
+        for doc_id, space, title, created in (
+            ("a", "One", "Overview", "2026-09-03T05:42:10Z"),
+            ("b", "Two", "Overview", "2026-09-15T06:11:52Z"),
+            ("c", "One", "Notes", "2026-09-03T05:42:20Z"),
+            ("d", "Two", "Notes", "2026-09-03T05:42:30Z"),
+            ("e", "One", "Zeta", "2026-09-03T05:42:40Z"),
+        )
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        def listing(**params):
+            body = client.get(
+                "/atlassian/wiki/rest/api/content",
+                headers=headers,
+                params={"expand": "space", "limit": 50, **params},
+            ).json()
+            return [(page["title"], page["space"]["key"]) for page in body["results"]]
+
+        by_id = listing()
+        ascending = listing(orderby="title")
+        descending = listing(orderby="title desc")
+        windows = {
+            (orderby, start): listing(orderby=orderby, limit=2, start=start)
+            for orderby in ("title", "title desc")
+            for start in range(len(by_id))
+        }
+    assert len({title for title, _ in ascending}) < len(ascending)
+    assert ascending == sorted(by_id, key=lambda row: row[0])
+    assert descending == ascending[::-1]
+    assert windows == {
+        (orderby, start): full[start : start + 2]
+        for orderby, full in (("title", ascending), ("title desc", descending))
+        for start in range(len(by_id))
+    }
 
 
 def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):

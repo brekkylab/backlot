@@ -4455,16 +4455,32 @@ async def confluence_cql_search(request: Request):
     results = []
     for r in rows:
         page = _confluence_page(conn, request, r, content_expand, search=True)
+        last_modified = _confluence_ts(r["updated_ts"], r["created_ts"], r["id"])
+        key = synth.confluence_space_key(r["space"])
+        # Measured on Confluence Cloud on 2026-12-08 over its nine pages: a page row carried the
+        # members below in this order. Its `breadcrumbs` was `[]` on all nine, six of which have
+        # an ancestor, its `score` was `0.0`, and its `resultGlobalContainer` was
+        # `{"title": <space name>, "displayUrl": "/spaces/<key>"}`. Its `iconCssClass` was
+        # `aui-icon content-type-page` on a page and `aui-icon content-type-live-page` on a live
+        # doc; the site held no blog post, so a blog post's is this server's reading. Its
+        # `friendlyLastModified` was the UTC date of `lastModified` as `Sep 03, 2026`, on dates
+        # from 2026-09-03 to 2026-10-31.
         results.append(
             {
                 "content": page,
                 "title": r["title"],
                 "excerpt": r["content"][:200],
                 "url": page["_links"]["webui"],
+                "resultGlobalContainer": {
+                    "title": r["space"],
+                    "displayUrl": f"/spaces/{key}",
+                },
+                "breadcrumbs": [],
                 "entityType": "content",
-                "lastModified": synth.rfc3339_millis(
-                    _confluence_ts(r["updated_ts"], r["created_ts"], r["id"])
-                ),
+                "iconCssClass": f"aui-icon content-type-{r['subtype'] or 'page'}",
+                "lastModified": synth.rfc3339_millis(last_modified),
+                "friendlyLastModified": synth.utc_datetime(last_modified).strftime("%b %d, %Y"),
+                "score": 0.0,
             }
         )
     links = _confluence_envelope(
@@ -4488,6 +4504,7 @@ async def confluence_cql_search(request: Request):
                 "totalSize": total,
                 "cqlQuery": _cql_written_back(tokens, _cql_space_key_spelling(conn, ids)),
                 "searchDuration": 5,
+                "archivedResultCount": 0,
                 "_links": links,
             }
         ),
@@ -5487,6 +5504,12 @@ def _confluence_page(
             "collection": "/rest/api/content",
             "base": f"{site}/wiki",
         }
+    # A search row's `content._links` is `webui`, `self` and `tinyui` when its `expand` names
+    # nothing under `content.`, and `self`, `tinyui`, `editui`, `webui` and `edituiv2` when it
+    # names anything there: on the same site and day, nine pages under `content.space` and three
+    # under each of `content.unknown`, `content.body.storage` and `content.version`.
+    if search and not wanted:
+        links = {"webui": webui, "self": links["self"], "tinyui": links["tinyui"]}
     page["_links"] = links
 
     # The representations this server renders for a `body` expansion, in the order they are served.

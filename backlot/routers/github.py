@@ -2511,6 +2511,11 @@ def _accept_members(request: Request) -> list[re.Match]:
     return [m for m in members if m[1]]
 
 
+#: The default Accept representation, also reported for unrouted 404s in the api.github.com
+#: measurements cited by `put_a_request_id_on_github_answers` (backlot.main).
+DEFAULT_MEDIA_TYPE = "github.v3; format=json"
+
+
 def media_type_header(request: Request, status_code: int) -> str | None:
     """The `x-github-media-type` api.github.com sent on 2026-11-28 and 2026-12-07 on repository,
     issue, tag, file, readme, issue-search and rate-limit reads, a missing repository, a bad
@@ -2524,7 +2529,7 @@ def media_type_header(request: Request, status_code: int) -> str | None:
     param of each member of the second form joins in, in that order, with a `.`. Members of
     neither form ahead of that first one put one `unknown, ` before the value, and ones after it
     are left out; with no member of either form the value is `unknown`. An `Accept` that is
-    missing, empty or only `*/*` gives `github.v3; format=json`, and a 401 gives it whatever the
+    missing, empty or only `*/*` gives :data:`DEFAULT_MEDIA_TYPE`, and a 401 gives it whatever the
     `Accept`, as it did under `application/xml` and `text/html`.
 
     A 304, OPTIONS, the 302 of a contents path that ends in `/` and code search's 200, with no
@@ -2540,7 +2545,7 @@ def media_type_header(request: Request, status_code: int) -> str | None:
         or status_code not in (200, 400, 401, 404, 422)
     ):
         return None
-    default = "github.v3; format=json"
+    default = DEFAULT_MEDIA_TYPE
     members = [media.strip(" \t") for media, _ in _ordered_accept(request)]
     if status_code == 401 or all(media == "*/*" for media in members):
         return default
@@ -3094,6 +3099,28 @@ CONTENTS_VARY = (
 #: `last-modified`. On 2026-12-07 none of those 304s had a `content-length`, and the 304 of the
 #: issue and tag listings had no `link` where their 200 had one.
 NOT_MODIFIED_DROPS = (b"content-type", b"content-length", b"link", b"x-github-media-type")
+
+
+def accepts_gzip(request: Request) -> bool:
+    """Whether real gzips a 200 for ``request``'s `Accept-Encoding`, which the first member whose
+    coding is `gzip`, in any case, decides: gzip with no parameter or with a `q` of 0.001 to 1 in
+    at most three decimals, and no gzip with a `q` of 0, a `q` it cannot read or any parameter but
+    `q`. Another coding is not read, `*` and `x-gzip` among them, and two `Accept-Encoding` lines
+    are read as one list in their order. Measured against api.github.com on 2026-12-09 (UTC) with
+    `GET` and a token that resolves, each spelling on its own cache-busted URL, on
+    `/repos/psf/requests` and, for `*`, on its issue and tag listings too.
+    """
+    for value in request.headers.getlist("accept-encoding"):
+        for member in value.split(","):
+            coding, _, parameters = member.partition(";")
+            if coding.strip(" \t").lower() == "gzip":
+                weight = re.fullmatch(
+                    r"[ \t]*(?:q=(0(?:[.][0-9]{0,3})?|1(?:[.]0{0,3})?)[ \t]*)?",
+                    parameters,
+                    re.IGNORECASE,
+                )
+                return weight is not None and float(weight[1] or "1") > 0
+    return False
 
 
 def validators(endpoint: Callable, path_params: dict, body: bytes) -> tuple[str, str | None] | None:

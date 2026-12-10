@@ -100,6 +100,28 @@ def _signed(base_url, path, token, method="GET", extra_headers=None, body=None):
     return httpx.request(method, url, headers=headers, content=body)
 
 
+def _raw_response(method, url, headers):
+    """Send header values as written, including whitespace HTTPX refuses to send."""
+    from http.client import HTTPConnection
+    from urllib.parse import urlsplit
+
+    import httpx
+
+    parts = urlsplit(url)
+    connection = HTTPConnection(parts.hostname, parts.port, timeout=10)
+    try:
+        connection.putrequest(method, parts.path + (f"?{parts.query}" if parts.query else ""))
+        for name, value in headers:
+            connection.putheader(name, value)
+        connection.endheaders()
+        response = connection.getresponse()
+        return httpx.Response(
+            response.status, headers=response.getheaders(), content=response.read()
+        )
+    finally:
+        connection.close()
+
+
 # A payload hash naming a trailing checksum (``backlot.routers.s3._TRAILERS``).
 _TRAILER = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
 _TRAILER_SENT = {"x-amz-content-sha256": _TRAILER}
@@ -1049,6 +1071,7 @@ _EMPTY_FRAMING = (None, None, "0")
 # buckets it reads on to their 404: code, message and the members between the message and
 # `<RequestId>`. A row with no code is the status with no body, and has its framing in place of
 # the members. A row that ends in `True` is signed, and the others are sent with no credential.
+# A 400 closes the connection and a 404 sends no `Connection` header.
 # fmt: off
 _PATH_REFUSAL_ROWS = [
     *[
@@ -1174,17 +1197,23 @@ def test_s3_a_path_real_cannot_read_is_refused_before_its_bucket(live_server):
         else:
             r = httpx.request(method, f"{base_url}/s3{path}")
         key = (method, path, signed)
+        connection = (r.headers.get("connection"), "close" if status == 400 else None)
         if error is None:
             framing = tuple(
                 r.headers.get(name)
                 for name in ("content-type", "transfer-encoding", "content-length")
             )
-            got[key] = (r.status_code, r.content, framing)
-            expected[key] = (status, b"", members)
+            got[key] = (r.status_code, r.content, framing, connection[0])
+            expected[key] = (status, b"", members, connection[1])
             continue
         named = re.search(r"<Code>([^<]+)</Code><Message>([^<]*)</Message>(.*)<RequestId>", r.text)
-        got[key] = (r.status_code, named and (named[1], named[2]), named and named[3])
-        expected[key] = (status, error, members)
+        got[key] = (
+            r.status_code,
+            named and (named[1], named[2]),
+            named and named[3],
+            connection[0],
+        )
+        expected[key] = (status, error, members, connection[1])
     assert len(got) == len(_PATH_REFUSAL_ROWS)
     assert got == expected
 
@@ -1535,9 +1564,7 @@ def test_s3_large_bucket_pagination_round_trips(big_bucket_client, big_bucket_se
 
 def test_s3_large_bucket_delimiter_returns_common_prefixes(big_bucket_client, big_bucket_settings):
     pytest.importorskip("botocore")
-    # Under a single month (250 objects, well within one SQL page) every "day" folder rolls up
-    # into one CommonPrefixes entry, computed over that bounded page — see the comment on
-    # backlot.routers.s3._list_objects for why this only holds a page's worth of raw rows at once.
+    # Under a single month (250 objects) every "day" folder rolls up into one CommonPrefixes entry.
     r = _s3_get(
         big_bucket_client,
         "/s3/big-bucket?list-type=2&prefix=logs/2026/01/&delimiter=/&max-keys=1000",
@@ -1623,43 +1650,113 @@ def test_s3_an_objects_subresource_answers_only_a_caller_who_can_read_the_object
     assert hidden.status_code == 404 and f"<Code>{code}</Code>" in hidden.text
 
 
-def test_s3_delimiter_common_prefix_not_duplicated_across_pages(
-    big_bucket_client, big_bucket_settings
+_MONTHS = [f"logs/2026/{m:02d}/" for m in range(1, 13)]
+_DAYS = [f"logs/2026/01/{d:02d}/" for d in range(1, 26)]
+# A delimited listing walked to its end: the bucket, the caller (``None`` the admin), the query and
+# each page it should come back as, ``(KeyCount, entries as served)``.
+_DELIMITED_WALKS = [
+    (
+        "straddle-bucket",
+        None,
+        "list-type=2&prefix=grp/&delimiter=/&max-keys=100",
+        [("2", ["grp/big/", "grp/small/"])],
+    ),
+    (
+        "straddle-bucket",
+        None,
+        "list-type=2&prefix=grp/&delimiter=/&max-keys=1",
+        [("1", ["grp/big/"]), ("1", ["grp/small/"])],
+    ),
+    (
+        "straddle-bucket",
+        None,
+        "prefix=grp/&delimiter=/&max-keys=1",
+        [(None, ["grp/big/"]), (None, ["grp/small/"])],
+    ),
+    (
+        "straddle-bucket",
+        None,
+        "versions&prefix=grp/&delimiter=/&max-keys=1",
+        [(None, ["grp/big/"]), (None, ["grp/small/"])],
+    ),
+    (
+        "big-bucket",
+        None,
+        "list-type=2&prefix=logs/2026/&delimiter=/&max-keys=5",
+        [("5", _MONTHS[:5]), ("5", _MONTHS[5:10]), ("2", _MONTHS[10:])],
+    ),
+    (
+        "big-bucket",
+        None,
+        "prefix=logs/2026/&delimiter=/&max-keys=5",
+        [(None, _MONTHS[:5]), (None, _MONTHS[5:10]), (None, _MONTHS[10:])],
+    ),
+    (
+        "big-bucket",
+        None,
+        "versions&prefix=logs/2026/&delimiter=/&max-keys=5",
+        [(None, _MONTHS[:5]), (None, _MONTHS[5:10]), (None, _MONTHS[10:])],
+    ),
+    (
+        "big-bucket",
+        "eng-bulk@acme.com",
+        "list-type=2&prefix=logs/2026/01/&delimiter=/&max-keys=10",
+        [("10", _DAYS[:10]), ("10", _DAYS[10:20]), ("5", _DAYS[20:])],
+    ),
+    # `a b.txt` and `a+b.txt` roll up under `a`, between keys that stand alone.
+    (
+        "encoded-bucket",
+        None,
+        "list-type=2&delimiter=a&max-keys=3",
+        [("3", ["100%.csv", "run books/x.txt", "a"]), ("2", ["zz.txt", "한글/x.txt"])],
+    ),
+    (
+        "encoded-bucket",
+        None,
+        "delimiter=a&max-keys=3",
+        [(None, ["100%.csv", "run books/x.txt", "a"]), (None, ["zz.txt", "한글/x.txt"])],
+    ),
+]
+
+
+def _walk(client, bucket, query, token) -> list[tuple[str | None, list[str]]]:
+    """Every page of a listing, following the cursor each one names, as ``(KeyCount, entries as
+    served)``."""
+    cursors = (
+        ("NextContinuationToken", "continuation-token"),
+        ("NextMarker", "marker"),
+        ("NextKeyMarker", "key-marker"),
+    )
+    pages, cursor = [], ""
+    while cursor is not None and len(pages) < 40:
+        r = _s3_get(client, f"/s3/{bucket}?{query}{cursor}", token)
+        assert r.status_code == 200, r.text
+        root = ET.fromstring(r.text)
+        entries = [
+            c.findtext(f"{{{S3NS}}}Key") or c.findtext(f"{{{S3NS}}}Prefix")
+            for c in root
+            if c.tag.endswith(("Contents", "Version", "CommonPrefixes"))
+        ]
+        pages.append((root.findtext(f"{{{S3NS}}}KeyCount"), entries))
+        sent = [(name, root.findtext(f"{{{S3NS}}}{element}")) for element, name in cursors]
+        cursor = next((f"&{name}={quote(value, safe='')}" for name, value in sent if value), None)
+    return pages
+
+
+def test_s3_a_delimited_walk_fills_every_page_but_the_last_and_lists_each_entry_once(
+    big_bucket_client, big_bucket_settings, big_bucket_tokens
 ):
-    """Fix 3 (correctness): "straddle-bucket" has one 150-object folder ("grp/big/") — bigger
-    than a max-keys=100 page — plus a small trailing folder ("grp/small/"). Before the fix, the
-    "grp/big/" CommonPrefixes group straddled the page cutoff and was emitted on BOTH the page
-    where it started and the page where it resumed. Traverse every page and assert each
-    CommonPrefixes/Content appears exactly once, with no gaps."""
+    """A group takes one slot of a page however many keys it holds, as ``backlot.routers.s3._page``
+    records real's listings doing, so only a walk's last page is short of ``max-keys``, and no
+    entry comes twice or is left out. "straddle-bucket" holds a 150-key folder and a 5-key one, and
+    "big-bucket" 250 keys under each month, 10 under each day, 5 of them the scoped caller's."""
     pytest.importorskip("botocore")
     admin = big_bucket_settings.admin_token
-    from urllib.parse import quote
-
-    seen_prefixes: list[str] = []
-    seen_keys: list[str] = []
-    url = "/s3/straddle-bucket?list-type=2&prefix=grp/&delimiter=/&max-keys=100"
-    pages = 0
-    while True:
-        pages += 1
-        assert pages <= 10, "too many pages — pagination isn't converging"
-        r = _s3_get(big_bucket_client, url, admin)
-        assert r.status_code == 200
-        root = ET.fromstring(r.text)
-        seen_prefixes += [
-            cp.findtext(f"{{{S3NS}}}Prefix") for cp in root.findall(f"{{{S3NS}}}CommonPrefixes")
-        ]
-        seen_keys += _s3_keys(root)
-        token = root.findtext(f"{{{S3NS}}}NextContinuationToken")
-        if root.findtext(f"{{{S3NS}}}IsTruncated") != "true":
-            assert token is None
-            break
-        assert token
-        url = f"/s3/straddle-bucket?list-type=2&prefix=grp/&delimiter=/&max-keys=100&continuation-token={quote(token)}"
-
-    # every CommonPrefixes appears EXACTLY once across all pages (no dup)...
-    assert seen_prefixes == ["grp/big/", "grp/small/"]
-    # ...and no plain Contents at all — both "folders" fully roll up under the delimiter (no gap)
-    assert seen_keys == []
+    walked = [
+        _walk(big_bucket_client, bucket, query, big_bucket_tokens[caller] if caller else admin)
+        for bucket, caller, query, _ in _DELIMITED_WALKS
+    ]
+    assert walked == [pages for *_, pages in _DELIMITED_WALKS]
 
 
 def test_s3_max_keys_zero_returns_empty_page_safely(big_bucket_client, big_bucket_settings):
@@ -3317,6 +3414,9 @@ def test_a_range_beside_an_if_range_that_does_not_hold_is_the_whole_object(live_
         etag + "x": 206,
         '"*"': 206,
         own["last-modified"]: 206,
+        # The date whitespace `backlot.routers.s3._http_date` reads on GET and HEAD.
+        own["last-modified"] + "  ": 206,
+        own["last-modified"] + "\t": 200,
         format_datetime(modified + timedelta(days=1), usegmt=True): 206,
         etag.strip('"'): 200,
         "w/" + etag: 200,
@@ -3329,13 +3429,14 @@ def test_a_range_beside_an_if_range_that_does_not_hold_is_the_whole_object(live_
     answers, expected = {}, {}
     for value, status in rows.items():
         for method in ("GET", "HEAD"):
-            r = _signed(
+            url, signed = _sign_get(
                 base_url,
                 OBJECT_PATH,
                 settings.admin_token,
                 method=method,
                 extra_headers={"Range": "bytes=0-3", "If-Range": value},
             )
+            r = _raw_response(method, url, signed.items())
             whole = status == 200
             answers[method, value] = (
                 r.status_code,
@@ -7990,6 +8091,9 @@ _CONDITION_ROWS = [
     ([(_IM, "")], "", 412, _IM),
     # A date (`backlot.routers.s3._http_date`), and an `If-Modified-Since` only up to now.
     ([(_IMS, "{lm:%a, %d %b %Y %H:%M:%S GMT}")], "", 304, None),
+    # The trailing spaces and tab `backlot.routers.s3._http_date` distinguishes.
+    ([(_IMS, "{lm:%a, %d %b %Y %H:%M:%S GMT}  ")], "", 304, None),
+    ([(_IMS, "{lm:%a, %d %b %Y %H:%M:%S GMT}\t")], "", 200, None),
     ([(_IMS, "{lm:%A, %d-%b-%y %H:%M:%S GMT}")], "", 304, None),
     ([(_IMS, "{lm:%a %b} {lm.day:2} {lm:%H:%M:%S %Y}")], "", 304, None),
     ([(_IMS, "{lm:%a, %d %b %Y %H:%M:%S} GMT+00:00")], "", 304, None),
@@ -8008,6 +8112,8 @@ _CONDITION_ROWS = [
     ([(_IMS, "garbage"), (_IMS, "{lm:%a, %d %b %Y %H:%M:%S GMT}")], "", 200, None),
     ([(_IMS, "")], "", 200, None),
     ([(_IUS, "{before:%a, %d %b %Y %H:%M:%S GMT}")], "", 412, _IUS),
+    ([(_IUS, "{before:%a, %d %b %Y %H:%M:%S GMT}  ")], "", 412, _IUS),
+    ([(_IUS, "{before:%a, %d %b %Y %H:%M:%S GMT}\t")], "", 200, None),
     ([(_IUS, "Thu, 32 {prev:%b %Y} 00:00:00 GMT")], "", 412, _IUS),
     ([(_IUS, "Thu, 01 Jan 1970 00:00:00 GMT")], "", 412, _IUS),
     ([(_IUS, "{lm:%a, %d %b %Y %H:%M:%S GMT}")], "", 200, None),
@@ -8058,8 +8164,6 @@ _CONDITION_ROWS = [
 
 def _answers_its_conditions(base_url, token, values, sent, query, status, condition):
     """One row of ``_CONDITION_ROWS`` on a GET and a HEAD, ``values`` filling in its placeholders."""
-    import httpx
-
     etag, lm = values["etag"], values["last_modified"]
     sent = [(name, value.format(**values)) for name, value in sent]
     names = [name for name, _ in sent]
@@ -8074,7 +8178,7 @@ def _answers_its_conditions(base_url, token, values, sent, query, status, condit
     }
     for method in ("GET", "HEAD"):
         url, signed = _sign_get(base_url, path, token, method=method, extra_headers=signed_headers)
-        r = httpx.request(method, url, headers=[*signed.items(), *repeated])
+        r = _raw_response(method, url, [*signed.items(), *repeated])
         assert r.status_code == status, (method, r.text)
         if status == 304:
             assert r.content == b"", method

@@ -53,8 +53,9 @@ Ordered as the table above, by `source_type`.
 On `content`, `orderby` takes `title` or `history.createdDate`, optionally followed by a space and
 then `asc`, `desc` or nothing. Any other value but an empty one gets real's refusal, and so does a
 value it takes beside a `type` Confluence does not have
-(`backlot.routers.atlassian._refuse_content_orderby`). The listing keeps its order whatever the
-value.
+(`backlot.routers.atlassian._refuse_content_orderby`). The listing is sorted by that field before it
+is paged, ascending unless the value ends with `desc`, with `title` in code-point order, and the
+day's pages under a `postingDay` follow the same value.
 
 `expand=permissions` carries the space's permission roster on either read, one entry per ACL grant
 — a user grant naming that user, a group or org grant naming none — for `read`/`space`, the only
@@ -1089,18 +1090,21 @@ above is answered as real answers it, but for the requests the next paragraph na
 Slack's reference index (`docs.slack.dev/reference/methods.md`) lists is refused for its credential
 (`not_authed`, `invalid_auth`), but for `oauth.access`, which answers `invalid_code`, and
 `oauth.v2.access`, `oauth.v2.user.access` and `openid.connect.token`, which answer it too unless the
-credential sent is refused. `channels.mark`, `groups.mark`, `im.mark`, `mpim.mark`, `im.list` and
-`mpim.list`, which the index does not list, answer `method_deprecated` with real's message, and
-`invalid_auth` to a credential that does not resolve. Any other name is `unknown_method` with
-`req_method`, whatever the credential, `oauth.token` and the `apps.permissions` methods among them,
-and a path holding a byte other than an ASCII letter, a digit or `.` is real's HTML 404 page. A body
-real refuses is refused ahead of the credential and of `unknown_method`, and not read on a path that
-names no method. Under `PUT`, `PATCH` and `DELETE` a body is refused only for a name
-(`invalid_arg_name`, `invalid_array_arg`).
+credential sent is refused. A token that resolves gets `missing_scope` on the methods
+`backlot.routers.slack._MISSING_SCOPE` lists, with the scope real named as `needed` and, as
+`provided`, the scopes the methods above accept, where real names the scopes the token holds.
+`channels.mark`, `groups.mark`, `im.mark`, `mpim.mark`, `im.list` and `mpim.list`, which the index
+does not list, answer `method_deprecated` with real's message, and `invalid_auth` to a credential
+that does not resolve. Any other name is `unknown_method` with `req_method`, whatever the
+credential, `oauth.token` and the `apps.permissions` methods among them, and a path holding a byte
+other than an ASCII letter, a digit or `.` is real's HTML 404 page. A body real refuses is refused
+ahead of the credential and of `unknown_method`, and not read on a path that names no method. Under
+`PUT`, `PATCH` and `DELETE` a body is refused only for a name (`invalid_arg_name`,
+`invalid_array_arg`).
 
 Real answers these otherwise. A caller whose token resolves is left to the router's
-`{"detail": "Not Found"}` 404 on a method the index lists, where real checks the token's scopes, but
-for those that answer `invalid_code`. `blocks.validate`, `oauth.v2.exchange` and
+`{"detail": "Not Found"}` 404 on any other method the index lists, where real checks the token's
+scopes, but for those that answer `invalid_code`. `blocks.validate`, `oauth.v2.exchange` and
 `tooling.tokens.rotate`, whose answer turns on the arguments sent, are left to the router, but for a
 credential sent that does not resolve, which the first and last refuse as any method does, and a
 `GET` of `blocks.validate`, which is `unsupported_http_method`; so are a path ending in `/`, the

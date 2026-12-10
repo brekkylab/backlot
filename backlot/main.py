@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import email.utils
+import gzip
 import json
 import logging
 import re
@@ -510,9 +511,10 @@ async def refuse_a_credential_on_an_agent_path(request: Request, call_next):
     path, published or not; an `OPTIONS` whose credential resolves goes on to the router.
 
     Registered after `refuse_an_unserved_github_operation`, which keeps the paths an operation of
-    the baseline publishes on a family, and before the version echo and the rate-limit headers, so
-    the answers leave through them: no echo, and the five `x-ratelimit-*` as ``_github_routes``
-    and the state :func:`github.refused_an_unserved_operation_uncounted` reads give them.
+    ``backlot.routers.github._PUBLISHED_NOT_SERVED`` names on a family, and before the version echo
+    and the rate-limit headers, so the answers leave through them: no echo, and the five
+    `x-ratelimit-*` as ``_github_routes`` and the state
+    :func:`github.refused_an_unserved_operation_uncounted` reads give them.
     """
     try:
         answer = await github.refuse_a_credential_on_an_agent_path(request)
@@ -589,6 +591,82 @@ async def put_a_correlation_id_on_hubspot_answers(request: Request, call_next):
     response = await hubspot.correlate(request, response)
     response.headers.update(hubspot.rate_limit_headers(request, response.status_code))
     return response
+
+
+def _github_validated_route(scope: Scope) -> tuple[Callable, dict] | None:
+    """The route and path parameters of a `GET` that ``github.validators`` serves an `etag` for, or
+    None: the repository, its issue and tag listings and a contents file."""
+    if scope["method"] != "GET":
+        return None
+    for route in github.router.routes:
+        match, child = route.matches(scope)
+        if match is Match.FULL:
+            if route.endpoint in (
+                github.get_repo,
+                github.list_issues,
+                github.list_tags,
+                github.get_contents,
+            ):
+                return route.endpoint, child["path_params"]
+            return None
+    return None
+
+
+@_middleware(lambda scope: _github_validated_route(scope) is not None)
+async def report_github_validators(request: Request, call_next):
+    """Put an `etag`, a `vary` and, where real has one, a `last-modified` on the 200 of the
+    repository, its issue and tag listings and a contents file (``github.validators``), and answer
+    a request ``github.is_not_modified`` finds matched with a 304 that carries those and the
+    answer's other headers but its body and those ``github.NOT_MODIFIED_DROPS`` names.
+
+    Registered before ``echo_github_api_version`` and ``report_github_rate_limit``, which makes it
+    the inner of them: the 304 carries their headers as the 200 does. A status other than 200 and
+    an answer that is not a JSON body go by untouched.
+    """
+    response = await call_next(request)
+    if response.status_code != 200 or not response.headers.get("content-type", "").startswith(
+        "application/json"
+    ):
+        return response
+    endpoint, path_params = _github_validated_route(request.scope)
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    found = github.validators(endpoint, path_params, body)
+    if found is None:
+        return _rebuilt(response, body)
+    etag, last_modified = found
+    if github.is_not_modified(request, endpoint, etag, last_modified):
+        tagged = Response(status_code=304)
+        tagged.raw_headers = [
+            (name, value)
+            for name, value in response.raw_headers
+            if name not in github.NOT_MODIFIED_DROPS
+        ]
+    else:
+        # Real gzips the 200 of the repository and its issue and tag listings under an
+        # `Accept-Encoding` that takes gzip (`github.accepts_gzip`), sends it with no
+        # `content-length` and puts its `etag` behind `W/`, where the 304 above keeps it strong;
+        # a contents file it does not gzip (api.github.com, 2026-12-07 and 2026-12-09).
+        compressed = endpoint is not github.get_contents and github.accepts_gzip(request)
+        tagged = _rebuilt(response, gzip.compress(body, mtime=0) if compressed else body)
+        if compressed:
+            tagged.headers["content-encoding"] = "gzip"
+            del tagged.headers["content-length"]
+            request.state.github_gzipped = True
+            etag = f"W/{etag}"
+    tagged.headers["etag"] = etag
+    tagged.headers["vary"] = (
+        github.CONTENTS_VARY if endpoint is github.get_contents else github.VALIDATED_VARY
+    )
+    if last_modified is not None:
+        tagged.headers["last-modified"] = last_modified
+    return tagged
+
+
+def _rebuilt(response: Response, body: bytes) -> Response:
+    """``response`` with its body, read out of the stream, as a ``Response`` of its own."""
+    rebuilt = Response(body, status_code=response.status_code)
+    rebuilt.raw_headers = response.raw_headers
+    return rebuilt
 
 
 @_middleware(lambda scope: _url_path(scope).startswith("/github"))
@@ -681,10 +759,9 @@ async def refuse_a_nul_in_a_name_a_github_route_reads(request: Request, call_nex
 
 @_middleware(lambda scope: errors.s3.owns(_url_path(scope)))
 async def refuse_an_s3_path_real_cannot_read(request: Request, call_next):
-    """Answer an `/s3` path whose escapes do not decode, or whose bucket holds a character no bucket
-    name holds, as real does (``s3.path_refusal``), ahead of the route and the credential.
-    Registered before ``answer_s3_with_request_ids``, which makes it the inner of the two, so the
-    refusal carries the request's ids."""
+    """Answer an `/s3` path real cannot read as real does (``s3.path_refusal``), ahead of the route
+    and the credential. Registered before ``answer_s3_with_request_ids``, which makes it the inner
+    of the two, so the refusal carries the request's ids."""
     refusal = s3.path_refusal(request.method, request.scope["raw_path"])
     return refusal if refusal is not None else await call_next(request)
 
@@ -712,8 +789,8 @@ async def answer_s3_with_request_ids(request: Request, call_next):
 async def report_github_rate_limit(request: Request, call_next):
     """Refuse a `/github` request whose window is already spent, real's 403 (see
     ``backlot.routers.github.rate_limit_refusal``), and otherwise put the five `x-ratelimit-*`
-    headers on the answer real carries them on, 200 and error alike, counting each against the
-    caller's window for the resource (``backlot.routers.github.rate_limit_headers``).
+    headers on the answer real carries them on, 200, 304 and error alike, counting each but a 304
+    against the caller's window for the resource (``backlot.routers.github.rate_limit_headers``).
 
     Middleware for the reason the version echo is: the headers ride on answers no route handler
     builds, the exception handlers' 401s and 404s and the raw and diff media types' own responses
@@ -1811,10 +1888,10 @@ async def answer_head_as_the_get_without_its_body(request: Request, call_next):
     `content-length` a client reads a `HEAD` for is the GET body's length and computing the body is
     the only way to have that number; a `HEAD` costs what its GET costs, here as on real.
 
-    What the vendors do NOT share is the `content-length`: GitHub and HubSpot declare the length
-    of the body the `GET` would have carried (HubSpot's `HEAD` on `search` declared the 229 of its
-    `GET`'s 405 page, measured 2026-10-19), and Atlassian's, Google's and Notion's answers split,
-    so that header is asked for rather than assumed, through ``errors.head_content_length``. The
+    What the vendors do NOT share is the `content-length`: HubSpot declares the length of the
+    body the `GET` would have carried (its `HEAD` on `search` declared the 229 of its `GET`'s 405
+    page, measured 2026-10-19), and Atlassian's, GitHub's, Google's and Notion's answers split, so
+    that header is asked for rather than assumed, through ``errors.head_content_length``. The
     request is marked ``answering_head`` on its state for ``errors.google.jsonp_callback`` and
     ``routers.github._validate_api_version``, which read it.
 
@@ -2345,6 +2422,9 @@ async def refuse_a_broken_escape_in_a_github_query(request: Request, call_next):
         or (route.path == github.RATE_LIMIT_PATH and "authorization" not in request.headers)
     ):
         return await call_next(request)
+    # api.github.com, 2026-12-07: this empty query-escape 400 carries no x-github-media-type,
+    # with a token or without one.
+    request.state.github_no_media_type = True
     return Response(
         b"", status_code=400, headers={"Vary": "Accept-Encoding, Accept, X-Requested-With"}
     )
@@ -2440,7 +2520,10 @@ async def answer_a_github_rate_limit_front_404(request: Request, call_next):
     `x-ratelimit-*`. Registered inside :func:`answer_a_github_request_target_past_its_bound`,
     which lets such a request through, and inside :func:`put_a_request_id_on_github_answers`, so
     the answer carries its request id, and outside :func:`report_github_rate_limit`, so it is not
-    counted."""
+    counted. That front's 404 to a `GET` of `/rate_limit/x` and to a `HEAD` and a `POST` of
+    `/rate_limit` carried no `x-github-media-type` (api.github.com, 2026-12-07), so the request is
+    marked ``request.state.github_no_media_type``."""
+    request.state.github_no_media_type = True
     return PlainTextResponse("404 Not Found", status_code=404)
 
 
@@ -2452,6 +2535,15 @@ async def put_a_request_id_on_github_answers(request: Request, call_next):
     (:func:`answer_a_github_request_target_past_its_bound`) are outside it and carry none, as on
     real (api.github.com, 2026-10-23 and 2026-10-29).
 
+    It also puts an `x-github-media-type` on `/github` answers, except on the agents backend's
+    answers and those whose request is marked ``request.state.github_no_media_type``. A 404 for
+    a path :func:`_github_routes` does not name gets ``github.DEFAULT_MEDIA_TYPE``, independent
+    of `Accept`. Measurements reported for api.github.com on 2026-12-08:
+    `/nosuchroute`, its nested spelling, a repository's `/nosuch` and its trailing slash kept
+    `github.v3; format=json` across the Accept values sent, credentials and methods, including
+    OPTIONS. A routed missing issue or repository followed `Accept`. Any other answer keeps
+    ``github.media_type_header``'s value.
+
     Registered after the other `/github` middlewares but
     :func:`answer_a_github_request_target_past_its_bound`, so it wraps them and the refusals they
     answer early carry it too. Made before the route runs (``backlot.routers.github.request_id`` has
@@ -2461,6 +2553,18 @@ async def put_a_request_id_on_github_answers(request: Request, call_next):
     request.state.github_request_id = rid
     response = await call_next(request)
     response.headers.setdefault(github.REQUEST_ID_HEADER, rid)
+    if (
+        (request.url.path == "/github" or request.url.path.startswith("/github/"))
+        and not getattr(request.state, "github_no_media_type", False)
+        and not github.answered_by_the_agents_backend(request)
+    ):
+        representation = (
+            github.DEFAULT_MEDIA_TYPE
+            if response.status_code == 404 and not _github_routes(request.scope)
+            else github.media_type_header(request, response.status_code)
+        )
+        if representation is not None:
+            response.headers["x-github-media-type"] = representation
     return response
 
 
@@ -2694,7 +2798,8 @@ async def vendor_json_media_type(request: Request, call_next):
     """Put the vendor's own `content-type` on a JSON body, where one is measured.
 
     Real GitHub answers `application/json; charset=utf-8` on every JSON response but code search's
-    (see ``backlot.errors.github.json_media_type``), Jira `application/json;charset=UTF-8` on
+    (see ``backlot.errors.github.json_media_type``) and the agents backend's
+    (``github.answered_by_the_agents_backend``), Jira `application/json;charset=UTF-8` on
     every `application/json` body but its gateway's 403
     (``backlot.errors.atlassian.json_media_type``), and Notion `application/json; charset=utf-8` on
     every JSON answer (``backlot.errors.notion.json_media_type``); FastAPI's ``JSONResponse``
@@ -2710,11 +2815,14 @@ async def vendor_json_media_type(request: Request, call_next):
     The status goes along with the path because the answer can depend on it: code search's own 200
     and 422 carry no charset where the gateway's 401 on the same path does. An answer given in front
     of Jira is not Jira's, and keeps the type its layer gives (the edge's `;` 400,
-    ``errors.atlassian.front_door``).
+    ``errors.atlassian.front_door``), and so does one the GitHub agents backend gives, whose path
+    and status do not tell it.
     """
     response = await call_next(request)
-    if response.headers.get("content-type") == "application/json" and not request.scope.get(
-        "atlassian_front_door"
+    if (
+        response.headers.get("content-type") == "application/json"
+        and not request.scope.get("atlassian_front_door")
+        and not github.answered_by_the_agents_backend(request)
     ):
         media_type = errors.json_media_type(request.url.path, response.status_code)
         if media_type is not None:

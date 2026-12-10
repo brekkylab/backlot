@@ -2204,33 +2204,77 @@ def _sql_prefilter(body: dict):
     return (_join_balanced(frags, "AND"), params) if frags else None
 
 
+# The properties a contact or company `query` is read against. HubSpot search, 2026-11-28 and
+# 2026-12-08: the record id, `lifecyclestage` and, on contacts, `city` and `jobtitle` matched no
+# record.
+_SEARCHED = {
+    "contacts": ("firstname", "lastname", "email"),
+    "companies": ("name", "domain"),
+}
+# The characters real cuts a query into chunks at. HubSpot contacts search, 2026-12-08, with one
+# character between a first name and a last name: the contact was found for a tab, a line feed, a
+# carriage return, U+0020, U+00A0, U+2000 to U+200A, U+202F, U+205F and U+3000. No record was found
+# for the other characters of U+0001 to U+0020 and U+007F to U+00A0, nor for U+00AD, U+1680,
+# U+180E, U+200B to U+200D, U+2028, U+2029, U+2060 and U+FEFF.
+_QUERY_SPACE = re.compile(r"[\t\n\r \xa0\u2000-\u200a\u202f\u205f\u3000]+")
+# A query of a single character of this class listed all five contacts, as did U+00A0 and U+3000
+# together. A single character of the other code points above listed none.
+_QUERY_BLANK = re.compile(r"[\t-\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*")
+
+
+def _search_words(text: str) -> list[str]:
+    """The words real's search reads in ``text``, folded by :func:`_hubspot_fold`. On HubSpot
+    contacts search, 2026-12-08, appending U+0439, U+03B1, U+3042, U+6F22, U+0661, U+02B0, U+00AA,
+    U+2160 or U+2170 to a first name left no contact, and appending U+00B2, U+00BD, U+2460,
+    U+2665, U+20AC, ``_`` or ``-`` left the contact the bare name found. So a word is a run of
+    characters of categories L, Nd and Nl. A mark joins the word before it: ``b``, U+0302 and
+    ``ob`` matched no contact where ``bob`` did, and ``a`` with U+0301 after it matched as U+00E1
+    does. U+0301 at the start of a query matched as the query without it did."""
+    runs, run = [], ""
+    for ch in text:
+        kind = unicodedata.category(ch)
+        if kind[0] == "L" or kind in ("Nd", "Nl") or (kind[0] == "M" and run):
+            run += ch
+        else:
+            runs.append(run)
+            run = ""
+    runs.append(run)
+    return [word for word in map(_hubspot_fold, runs) if word]
+
+
+def _query_hits(props: dict, fields: tuple[str, ...], query: str) -> bool:
+    """Whether a record's ``fields`` answer a free-text ``query``. HubSpot contacts and companies
+    search, 2026-12-08: a record matched when each chunk of the query, the text between spaces, had
+    its words in one property, in either order and apart, and the last word of the last chunk began
+    a word. A chunk with its words in two properties, or with a word before the last that only
+    began a word, matched no record. A chunk with no word, such as ``.``, added no condition, and a
+    query of such chunks matched no record. A query of the blank characters of ``_QUERY_BLANK``
+    matched every contact, and the empty query and spaces every company."""
+    if _QUERY_BLANK.fullmatch(query):
+        return True
+    chunks = [words for chunk in _QUERY_SPACE.split(query) if (words := _search_words(chunk))]
+    held = [set(_search_words(str(props.get(field) or ""))) for field in fields]
+    for i, words in enumerate(chunks):
+        whole, prefix = (words[:-1], words[-1]) if i == len(chunks) - 1 else (words, None)
+        if not any(
+            set(whole) <= have and (prefix is None or any(w.startswith(prefix) for w in have))
+            for have in held
+        ):
+            return False
+    return bool(chunks)
+
+
 def _matches(row, body: dict) -> bool:
     """``filterGroups`` are OR-ed; the ``filters`` inside one group are AND-ed. A free-text
     ``query`` additionally has to hit the record's text."""
-    q = (body.get("query") or "").strip().lower()
-    if q:
-        fields = {
-            "contacts": ("firstname", "lastname", "email"),
-            "companies": ("name", "domain"),
-        }.get(_canonical(row["object_type"]))
-        if fields is None:
-            if q not in f"{row['title']} {row['content']}".lower():
-                return False
-        else:
-            # HubSpot contacts/companies, 2026-11-28: preceding query words
-            # match whole words, the last a prefix; email @ and . split words.
-            props = _props(row)
-            words = {
-                word
-                for field in fields
-                for word in re.split(r"[\s@.]+", str(props.get(field) or "").lower())
-                if word
-            }
-            query = [word for word in re.split(r"[\s@.]+", q) if word]
-            if not query or not all(word in words for word in query[:-1]):
-                return False
-            if not any(word.startswith(query[-1]) for word in words):
-                return False
+    query = body.get("query") or ""
+    fields = _SEARCHED.get(_canonical(row["object_type"]))
+    if fields is None:
+        q = query.strip().lower()
+        if q and q not in f"{row['title']} {row['content']}".lower():
+            return False
+    elif not _query_hits(_props(row), fields, query):
+        return False
     groups = body.get("filterGroups") or []
     if not groups:
         return True

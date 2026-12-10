@@ -473,13 +473,15 @@ _INT_NAME = re.compile(r"0|-?[1-9][0-9]*")
 
 
 class Undecodable(str):
-    """A form value whose bytes are not UTF-8. Real reads it as an argument that is there and names
-    nothing: `channel=%FF` is `channel_not_found`, `limit=%FF` the number refusal and `token=%FF`
-    `invalid_auth`, beside a valid bearer header too. So it is a U+FFFD to the methods, and
-    `api_test` echoes it as `null`, as real does. Two arguments are the exceptions: real answers
-    `internal_error` for a search's `query`, on each search method, after the credential and the
-    number and `sort_dir` refusals, and `conversations_replies` reads its `ts` from `text`, the
-    value with U+FFFD in place of what is not UTF-8 and the rest kept."""
+    """A form or query-string value whose bytes are not UTF-8. Real reads a form's as an argument
+    that is there and names nothing: `channel=%FF` is `channel_not_found`, `limit=%FF` the number
+    refusal and `token=%FF` `invalid_auth`, beside a valid bearer header too. So it is a U+FFFD to
+    the methods, and `api_test` echoes it as `null`, as real does. Two arguments are the exceptions:
+    real answers `internal_error` for a search's `query` in a form, on each search method, after the
+    credential and the number and `sort_dir` refusals, and `conversations_replies` reads its `ts`
+    from `text`, the value with U+FFFD in place of what is not UTF-8 and the rest kept. A search's
+    `query` in the query string is served (slack.com/api, 2026-12-09, `query=%FF` on each search
+    method)."""
 
     text: str
 

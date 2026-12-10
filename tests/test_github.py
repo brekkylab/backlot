@@ -3864,16 +3864,16 @@ _COUNTED_TOKEN_SHAPED = [
 #: fifty-five are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
 #: `/orgs/{}` path `/organizations/{id}` is rewritten to, the fourteenth on a path whose
 #: slash-terminated spelling a route matches, and the thirty-seven after the two custom-pattern dry
-#: runs on `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`, `rules/branches`,
-#: `branches/rename`, `commits/comments` and the writes to `branches/{}/protection` and its
-#: sub-resources, whose parameter takes one or more segments; the next two are in
-#: `_ROUTED_UNPUBLISHED`; the next four are baseline rows that `_ROUTED_AS` and `_NOT_ROUTED` keep
-#: out of it, and the five after them a second segment where the operation's parameter takes one;
-#: the two after them are no operation, though a parsed URL ends the first at its decoded `#` and a
-#: `missing_param` row of the baseline spells the second's path; the next is a method GitHub does
-#: not publish on a path whose `PATCH` it does, which real answered a bad bearer with its 404; the
-#: two after it are paths under `/agents/automations/{}` that real answered 404 for every
-#: credential; the six after them are paths outside the two agent families
+#: runs on `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`,
+#: `rules/branches`, `branches/rename`, `commits/comments` and the writes to
+#: `branches/{}/protection` and its sub-resources, whose parameter takes one or more segments; the
+#: next two are in `_ROUTED_UNPUBLISHED`; the next four are baseline rows that `_ROUTED_AS` and
+#: `_NOT_ROUTED` keep out of it, and the five after them a second segment where the operation's
+#: parameter takes one; the two after them are no operation, though a parsed URL ends the first at
+#: its decoded `#` and a `missing_param` row of the baseline spells the second's path; the next is a
+#: method GitHub does not publish on a path whose `PATCH` it does, which real answered a bad bearer
+#: with its 404; the two after it are paths under `/agents/automations/{}` that real answered 404
+#: for every credential; the six after them are paths outside the two agent families
 #: (`backlot.routers.github.under_an_agent_family`), which real answered 404 for every credential
 #: too; and the last two are no GitHub request at all.
 _UNSERVED_ROWS = [
@@ -3988,13 +3988,14 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     runs with a bad bearer, an unknown scheme and a bearer after a tab, with each header below on
     each refused row before the dry runs, and with no header on the first eleven. The two dry runs
     were measured with no header, unpinned and pinned to `1999-01-01`, `Bearer nope`, `Digest x`,
-    and `Basic Zm9vOmJhcg==`, unpinned and pinned (their baseline note). Real answered the
-    unpinned `Basic` value there with the feature 404 a token gets, `Feature not available…`, where
-    this test asserts the 401 every baseline gap gives, and a token's 404 there carries that message
-    too, where the admin token here gets the router's 404. On the two refused rows between `git/trees` and the dry runs and the two under
-    `/agents/automations`, two of those headers have no answer of real's: a bearer after a tab that
-    resolves was not sent on the two writes, and `Basic Zm9vOmJhcg==` on the two under
-    `/agents/automations` was answered 403 "API rate limit exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
+    and `Basic Zm9vOmJhcg==`, unpinned and pinned (their baseline note). Real answered the unpinned
+    `Basic` value there with the feature 404 a token gets, `Feature not available…`, where this test
+    asserts the 401 every baseline gap gives, and a token's 404 there carries that message too,
+    where the admin token here gets the router's 404. On the two refused rows between `git/trees`
+    and the dry runs and the two under `/agents/automations`, two of those headers have no answer of
+    real's: a bearer after a tab that resolves was not sent on the two writes, and
+    `Basic Zm9vOmJhcg==` on the two under `/agents/automations` was answered 403 "API rate limit
+    exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
     `rules/branches` real answered `Digest x` with the public repository's 200 list of refs, 302 to
     the archive, 404 for the comparison or 200 `[]` of rules, and a bearer after a tab with 401 "Bad
     credentials"; here `Digest x` is 401 "Requires authentication", and a bearer after a tab on a

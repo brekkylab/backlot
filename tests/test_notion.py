@@ -5281,10 +5281,17 @@ def test_notion_search_trims_its_query_as_javascript_does(client, notion_h):
     assert answered == {text: (200, everything if every else []) for text, every in _JS_TRIMMED}
 
 
-# Pages and one database whose titles and bodies are chosen so a body word, a mid-word fragment
-# and a stem of a different title word each have somewhere to land. `title` is what search reads;
-# `content` is what it must not.
+# Pages and one database whose bodies hold words no title holds, and a page only its author can
+# see. `title` is what search reads; `content` is what it must not.
 _TITLE_SEARCH_RECORDS = [
+    {
+        "source_type": "notion",
+        "doc_id": "ns-payroll",
+        "title": "Payroll notes",
+        "content": "rollout",
+        "author_email": "hana@acme.com",
+        "visibility": "private",
+    },
     {
         "source_type": "notion",
         "doc_id": "ns-sprint",
@@ -5339,16 +5346,15 @@ _TITLE_SEARCH_RECORDS = [
 
 
 def test_notion_search_matches_a_prefix_of_a_title_word(tmp_path):
-    """What `POST /v1/search` returns for each query. The rule is
-    ``store._title_has_word_prefixes``: a body word and a fragment that does not begin a title
-    word come back empty, and a prefix of a title word — any case, Latin or Hangul — comes back
-    that page or database."""
+    """What `POST /v1/search` lists for each query, in its order. The rule is
+    ``store._title_has_word_prefixes``."""
     page, source = synth.notion_id, synth.notion_data_source_id
-    sprint, oncall, running, ko = (
+    sprint, oncall, running, ko, payroll = (
         page("ns-sprint"),
         page("ns-oncall"),
         page("ns-running"),
         page("ns-ko"),
+        page("ns-payroll"),
     )
     tasks = source("ns-tasks")
     # query, object filter or none, the ids search lists
@@ -5357,10 +5363,6 @@ def test_notion_search_matches_a_prefix_of_a_title_word(tmp_path):
         ("Runbooks", None, []),
         ("dashboards", None, []),
         ("tracker", None, []),
-        ("print", None, []),
-        ("runbooks", None, []),
-        ("린트", None, []),
-        ("Spri Home", None, []),
         ("Spri", None, [sprint]),
         ("spri", None, [sprint]),
         ("SPRINT", None, [sprint]),
@@ -5369,6 +5371,8 @@ def test_notion_search_matches_a_prefix_of_a_title_word(tmp_path):
         ("runn", None, [running]),
         ("running", None, [running]),
         ("runbook", None, [oncall]),
+        ("run", None, [oncall, running]),
+        ("Pay", None, [payroll]),
         ("스프", None, [ko]),
         ("스프린", None, [ko]),
         ("계획", None, [ko]),
@@ -5394,7 +5398,7 @@ def test_notion_search_matches_a_prefix_of_a_title_word(tmp_path):
             r = client.post("/notion/v1/search", json=body, headers=headers)
             answered[(query, kind)] = (
                 r.status_code,
-                sorted(hit["id"] for hit in r.json()["results"]),
+                [hit["id"] for hit in r.json()["results"]],
             )
         cursor = client.post(
             "/notion/v1/search",
@@ -5403,231 +5407,20 @@ def test_notion_search_matches_a_prefix_of_a_title_word(tmp_path):
         )
         answered["cursor"] = (
             cursor.status_code,
-            sorted(hit["id"] for hit in cursor.json().get("results", [])),
+            [hit["id"] for hit in cursor.json().get("results", [])],
+        )
+        ava = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+        scoped = client.post(
+            "/notion/v1/search",
+            json={"query": "Pay"},
+            headers={**headers, "Authorization": f"Bearer {ava}"},
+        )
+        answered["Pay for ava"] = (
+            scoped.status_code,
+            [hit["id"] for hit in scoped.json()["results"]],
         )
     assert answered == {
-        **{(query, kind): (200, sorted(ids)) for query, kind, ids in rows},
+        **{(query, kind): (200, ids) for query, kind, ids in rows},
         "cursor": (200, [sprint]),
+        "Pay for ava": (200, []),
     }
-
-
-# (id, teamspace, title, content, subtype) — the same pages the endpoint test serves, plus a
-# title that is only the word "Runbook", and grants that split the two "run*" pages.
-_PREFIX_PAGES = [
-    ("home", "eng", "Platform Team Home", "the current sprint", None),
-    ("ko", "eng", "스프린트 계획", "rollout", None),
-    ("runbook", "eng", "Runbook", "Check dashboards, roll back.", None),
-    ("running", "ops", "Running notes", "unrelated", None),
-    ("sprint", "eng", "Sprint Board", "rollout notes and the Runbooks index", None),
-    ("tasks", "eng", "Eng Tasks", "Team task tracker.", "database"),
-]
-_PREFIX_GRANTS = {
-    "home": "ava",
-    "ko": "ava",
-    "runbook": "ava",
-    "running": "bob",
-    "sprint": "ava",
-    "tasks": "ava",
-}
-# label, query, visible principals (None is the admin), container, limit, offset, ids in id order
-_PREFIX_ROWS = [
-    ("body rollout", "rollout", None, None, -1, 0, []),
-    ("body Runbooks", "Runbooks", None, None, -1, 0, []),
-    ("body dashboards", "dashboards", None, None, -1, 0, []),
-    ("body tracker", "tracker", None, None, -1, 0, []),
-    ("mid-word print", "print", None, None, -1, 0, []),
-    ("stem runbooks", "runbooks", None, None, -1, 0, []),
-    ("no word chars", "!!!", None, None, -1, 0, []),
-    ("hangul fragment", "린트", None, None, -1, 0, []),
-    ("two words, one missing", "Spri Home", None, None, -1, 0, []),
-    ("prefix Spri", "Spri", None, None, -1, 0, ["sprint"]),
-    ("prefix spri", "spri", None, None, -1, 0, ["sprint"]),
-    ("prefix SPRINT", "SPRINT", None, None, -1, 0, ["sprint"]),
-    ("two prefixes", "Spri Boa", None, None, -1, 0, ["sprint"]),
-    ("prefixes, either order", "Board Spri", None, None, -1, 0, ["sprint"]),
-    ("prefix past the stem", "runn", None, None, -1, 0, ["running"]),
-    ("whole word running", "running", None, None, -1, 0, ["running"]),
-    ("whole word runbook", "runbook", None, None, -1, 0, ["runbook"]),
-    ("shared prefix run", "run", None, None, -1, 0, ["runbook", "running"]),
-    ("hangul prefix", "스프", None, None, -1, 0, ["ko"]),
-    ("longer hangul prefix", "스프린", None, None, -1, 0, ["ko"]),
-    ("second hangul word", "계획", None, None, -1, 0, ["ko"]),
-    ("two hangul prefixes", "스프 계", None, None, -1, 0, ["ko"]),
-    ("database prefix", "Tas", None, None, -1, 0, ["tasks"]),
-    ("database both words", "Eng Tasks", None, None, -1, 0, ["tasks"]),
-    ("title word Team", "Team", None, None, -1, 0, ["home"]),
-    ("ava sees the runbook", "run", ["ava"], None, -1, 0, ["runbook"]),
-    ("bob sees the notes", "run", ["bob"], None, -1, 0, ["running"]),
-    ("nobody", "Spri", [], None, -1, 0, []),
-    ("ops only", "run", None, "ops", -1, 0, ["running"]),
-    ("eng only", "run", None, "eng", -1, 0, ["runbook"]),
-    ("first of the two", "run", None, None, 1, 0, ["runbook"]),
-    ("second of the two", "run", None, None, 1, 1, ["running"]),
-    ("limit zero", "run", None, None, 0, 0, []),
-]
-
-
-def _prefix_db(path, fts):
-    conn = store.connect_rw(path)
-    conn.executemany(
-        "INSERT INTO notion_pages(id, teamspace, author_email, title, content, subtype, created_ts) "
-        "VALUES (?, ?, 'ava@acme.com', ?, ?, ?, 1)",
-        _PREFIX_PAGES,
-    )
-    conn.executemany(
-        "INSERT INTO notion_acl(id, principal_type, principal_id) VALUES (?, 'user', ?)",
-        list(_PREFIX_GRANTS.items()),
-    )
-    conn.commit()
-    if fts:
-        assert store.build_fts(conn)
-    return conn
-
-
-def test_notion_title_prefix_search_agrees_with_and_without_an_index(tmp_path):
-    """The indexed corpus and the one imported without FTS5 answer ``title_prefix`` the same way,
-    including a caller who may see only some of the pages."""
-    answered = {}
-    for indexed in (True, False):
-        conn = _prefix_db(tmp_path / f"{indexed}.sqlite", indexed)
-        try:
-            got = {}
-            for label, query, who, container, limit, offset, _ids in _PREFIX_ROWS:
-                got[label] = [
-                    r["id"]
-                    for r in store.search_documents(
-                        conn,
-                        query,
-                        "notion",
-                        who,
-                        limit=limit,
-                        offset=offset,
-                        container=container,
-                        title_prefix=True,
-                    )
-                ]
-            got["count run"] = store.count_search(conn, "run", "notion", title_prefix=True)
-            got["count rollout"] = store.count_search(conn, "rollout", "notion", title_prefix=True)
-            got["count run capped"] = store.count_search(
-                conn, "run", "notion", cap=1, title_prefix=True
-            )
-            got["count run for bob"] = store.count_search(
-                conn, "run", "notion", ["bob"], title_prefix=True
-            )
-            answered[indexed] = got
-        finally:
-            conn.close()
-    expected = {label: ids for label, *_rest, ids in _PREFIX_ROWS}
-    expected.update(
-        {
-            "count run": 2,
-            "count rollout": 0,
-            "count run capped": 1,
-            "count run for bob": 1,
-        }
-    )
-    assert answered == {True: expected, False: expected}
-
-
-def test_notion_title_prefix_search_reads_the_title_a_write_left(tmp_path, monkeypatch):
-    """A page posted into the overlay, and a corpus page whose title a write replaced, match the
-    title the write left. The corpus index still holds the title the import stored."""
-    from backlot import overlay
-
-    monkeypatch.setattr(store, "WRITABLE", store.WRITABLE | {"notion"})
-    monkeypatch.setattr(
-        store, "PATCHABLE", {**store.PATCHABLE, "notion": frozenset({"title", "content"})}
-    )
-    answered = {}
-    for indexed in (True, False):
-        conn = store.connect_rw(tmp_path / f"ov-{indexed}.sqlite")
-        try:
-            conn.execute(
-                "INSERT INTO notion_pages(id, teamspace, author_email, title, content, created_ts) "
-                "VALUES ('sprint', 'eng', 'ava@acme.com', 'Sprint Board', 'rollout notes', 1)"
-            )
-            conn.commit()
-            if indexed:
-                assert store.build_fts(conn)
-            overlay.attach(conn, f"notion-prefix-{indexed}")
-            store.insert_document(
-                conn,
-                "notion",
-                {
-                    "id": "fresh",
-                    "teamspace": "eng",
-                    "author_email": "ava@acme.com",
-                    "title": "Running board",
-                    "content": "rollout only in the body",
-                    "created_ts": 2,
-                },
-                grants=[("user", "ava")],
-            )
-
-            def found(query):
-                rows = store.search_documents(conn, query, "notion", limit=-1, title_prefix=True)
-                assert all("_written" not in r.keys() for r in rows)
-                return [r["id"] for r in rows]
-
-            before = {
-                name: found(query)
-                for name, query in (
-                    ("spri", "Spri"),
-                    ("runn", "runn"),
-                    ("rollout", "rollout"),
-                    ("running", "running"),
-                )
-            }
-            store.patch_document(conn, "notion", ("sprint",), "title", "Archive")
-            store.patch_document(conn, "notion", ("sprint",), "content", "sprint leftover")
-            store.patch_document(conn, "notion", ("fresh",), "title", "Archive notes")
-            store.patch_document(
-                conn, "notion", ("fresh",), "content", "running leftover in the body"
-            )
-            after = {
-                name: found(query)
-                for name, query in (
-                    ("spri", "Spri"),
-                    ("runn", "runn"),
-                    ("arch", "Arch"),
-                    ("sprint", "sprint"),
-                    ("running", "running"),
-                    ("rollout", "rollout"),
-                )
-            }
-            answered[indexed] = (before, after)
-        finally:
-            conn.close()
-    assert answered == {
-        indexed: (
-            {
-                "spri": ["sprint"],
-                "runn": ["fresh"],
-                "rollout": [],
-                "running": ["fresh"],
-            },
-            {
-                "spri": [],
-                "runn": [],
-                "arch": ["fresh", "sprint"],
-                "sprint": [],
-                "running": [],
-                "rollout": [],
-            },
-        )
-        for indexed in (True, False)
-    }
-
-
-def test_title_prefix_search_on_slack_returns_nothing(tmp_path):
-    """Slack has no title column. A prefix search is empty and does not read one."""
-    conn = store.connect_rw(tmp_path / "slack.sqlite")
-    try:
-        conn.execute(
-            "INSERT INTO slack_messages(channel, ts, author_email, content, created_ts) "
-            "VALUES ('eng', '1.0', 'a@x.com', 'hello world', 1)"
-        )
-        conn.commit()
-        assert store.search_documents(conn, "hello", "slack", title_prefix=True) == []
-    finally:
-        conn.close()

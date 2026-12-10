@@ -7947,7 +7947,17 @@ _COMMIT_SERVED_AS = {
         "application/vnd.github.sha,application/vnd.github.diff; charset=utf-8",
         "diff",
     ),
-    "application/vnd.github.diff;q=0": ("application/json; charset=utf-8", "json"),
+    "application/vnd.github.diff;q=0": ("application/vnd.github.diff; charset=utf-8", "diff"),
+    "application/vnd.github.diff;q=0, application/json": (
+        "application/json,application/vnd.github.diff; charset=utf-8",
+        "diff",
+    ),
+    "application/vnd.github.patch, application/vnd.github.sha": (
+        "application/vnd.github.patch,application/vnd.github.sha; charset=utf-8",
+        "patch",
+    ),
+    "application/vnd.github.diff;q=0, */*": ("application/json; charset=utf-8", "json"),
+    "application/vnd.github.PATCH": ("application/json; charset=utf-8", "json"),
     "application/vnd.github.raw": ("application/json; charset=utf-8", "json"),
     "Application/vnd.github.SHA": ("application/json; charset=utf-8", "json"),
     "Application/vnd.github.DIFF": ("application/json; charset=utf-8", "json"),
@@ -7959,16 +7969,16 @@ _COMMIT_SERVED_AS = {
 }
 
 
-def test_github_commit_is_served_as_the_sha_representation_accept_names(
-    gh_client, gh_admin_h, gh_org
-):
-    """Under `diff`, `patch` and `sha`, `commits/{ref}` serves the unified diff, mbox patch or
-    40-hex sha with the `Accept` spelling echoed in `content-type` and its `etag`, and otherwise
-    the commit's JSON."""
+def test_github_commit_is_served_as_the_representation_accept_names(gh_client, gh_admin_h, gh_org):
+    """`commits/main` under each `Accept` of `_COMMIT_SERVED_AS`, with the `etag` and
+    `x-github-media-type` each representation carries; a patch ends with `---` and the diff."""
     c, _ = gh_client
     repo = f"/github/repos/{gh_org}/codebase"
     commit = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()
     sha = commit["sha"]
+    diff = c.get(
+        f"{repo}/commits/main", headers={**gh_admin_h, "Accept": "application/vnd.github.diff"}
+    ).text
     answers, etags, media_types = {}, {}, {}
     for accept in _COMMIT_SERVED_AS:
         headers = {
@@ -7987,7 +7997,7 @@ def test_github_commit_is_served_as_the_sha_representation_accept_names(
             and lines[1].startswith("From: ")
             and lines[2].startswith("Date: ")
             and lines[3].startswith("Subject: [PATCH] ")
-            and "\ndiff --git a/" in r.text
+            and r.text.endswith(f"\n---\n{diff}")
         ):
             body = "patch"
         else:
@@ -8006,6 +8016,7 @@ def test_github_commit_is_served_as_the_sha_representation_accept_names(
     assert all(e and re.fullmatch(r'"[0-9a-f]{64}"', e) for e in diff_patch_etags.values())
     spellings = (
         "application/vnd.github.diff",
+        "application/vnd.github.diff;q=0",
         "application/vnd.github.v3.diff",
         "application/vnd.github.diff+json",
         "application/vnd.github.patch",
@@ -8014,6 +8025,7 @@ def test_github_commit_is_served_as_the_sha_representation_accept_names(
     assert len({etags[a] for a in spellings}) == len(spellings)
     assert {a: media_types[a] for a in spellings} == {
         "application/vnd.github.diff": "github.v3; param=diff",
+        "application/vnd.github.diff;q=0": "github.v3; param=diff",
         "application/vnd.github.v3.diff": "github.v3; param=diff",
         "application/vnd.github.diff+json": "github.v3; param=diff; format=json",
         "application/vnd.github.patch": "github.v3; param=patch",
@@ -8021,53 +8033,45 @@ def test_github_commit_is_served_as_the_sha_representation_accept_names(
     }
 
 
-def test_github_commit_sha_representation_names_the_commit_each_ref_stands_for(
+def test_github_commit_representations_name_the_commit_each_ref_stands_for(
     gh_client, gh_admin_h, gh_org, diff_pr
 ):
-    """A branch name, sha prefix of 5+ chars, full sha and PR head sha each resolve under `sha`,
-    `diff` and `patch`, and a 4-char prefix or unknown ref is still real's 422, as JSON."""
+    """A branch name, a sha prefix of 5+ characters and the full sha in either case each answer
+    every representation with the snapshot commit's, a pull's base sha with the snapshot's under its
+    own sha, and the pull's head sha with the pull's own; a 4-char prefix or unknown ref is still
+    real's 422, as JSON."""
     c, _, _, pr_num = diff_pr
     repo = f"/github/repos/{gh_org}/diffable"
     sha = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()["sha"]
     pr = c.get(f"{repo}/pulls/{pr_num}", headers=gh_admin_h).json()
-    pr_sha = pr["head"]["sha"]
-    pr_diff = c.get(
-        f"{repo}/pulls/{pr_num}", headers={**gh_admin_h, "Accept": "application/vnd.github.diff"}
-    ).text
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    media = {kind: f"application/vnd.github.{kind}" for kind in ("sha", "diff", "patch")}
 
+    def served(path, kind):
+        return c.get(f"{repo}/{path}", headers={**gh_admin_h, "Accept": media[kind]}).text
+
+    diff, patch = served("commits/main", "diff"), served("commits/main", "patch")
+    want = {
+        **{
+            ref: {"sha": sha, "diff": diff, "patch": patch}
+            for ref in ("main", sha, sha[:7], sha.upper())
+        },
+        base: {"sha": base, "diff": diff, "patch": patch.replace(sha, base, 1)},
+        head: {
+            "sha": head,
+            "diff": served(f"pulls/{pr_num}", "diff"),
+            "patch": served(f"pulls/{pr_num}", "patch"),
+        },
+    }
     answers = {}
-    for media in (
-        "application/vnd.github.sha",
-        "application/vnd.github.diff",
-        "application/vnd.github.patch",
-    ):
-        accept = {**gh_admin_h, "Accept": media}
-        for ref in ("main", sha, sha[:7], sha.upper(), pr_sha):
-            r = c.get(f"{repo}/commits/{ref}", headers=accept)
-            target_sha = pr_sha if ref == pr_sha else sha
-            if media.endswith(".sha"):
-                ok = r.text == target_sha
-            elif media.endswith(".diff"):
-                ok = (
-                    r.text == pr_diff
-                    if ref == pr_sha
-                    else r.text.startswith("diff --git a/") and "\nindex " in r.text
-                )
-            else:
-                ok = r.text.startswith(f"From {target_sha} Mon Sep 17 00:00:00 2001\n") and (
-                    f"Subject: [PATCH] {pr['title']}" in r.text
-                    if ref == pr_sha
-                    else "Subject: [PATCH] Snapshot of diffable" in r.text
-                )
-            answers[media, ref] = (r.status_code, r.headers["content-type"], ok)
+    for ref in want:
+        for kind in media:
+            r = c.get(f"{repo}/commits/{ref}", headers={**gh_admin_h, "Accept": media[kind]})
+            answers[ref, kind] = (r.status_code, r.headers["content-type"], r.text)
     assert answers == {
-        (media, ref): (200, f"{media}; charset=utf-8", True)
-        for media in (
-            "application/vnd.github.sha",
-            "application/vnd.github.diff",
-            "application/vnd.github.patch",
-        )
-        for ref in ("main", sha, sha[:7], sha.upper(), pr_sha)
+        (ref, kind): (200, f"{media[kind]}; charset=utf-8", body)
+        for ref, bodies in want.items()
+        for kind, body in bodies.items()
     }
     bad = {}
     for media in (
@@ -8093,9 +8097,9 @@ def test_github_commit_sha_representation_names_the_commit_each_ref_stands_for(
     }
 
 
-@pytest.mark.parametrize("media", ["application/vnd.github.diff", "application/vnd.github.patch"])
-def test_github_commit_diff_and_patch_are_acl_scoped(tmp_path, media):
-    """A commit's diff and patch expose only files visible to the caller's token."""
+@pytest.mark.parametrize(("who", "secret"), [("admin", True), ("outsider@x.com", False)])
+def test_github_commit_diff_and_patch_are_acl_scoped(tmp_path, who, secret):
+    """A commit's diff and patch carry the private file to the admin and not to the outsider."""
     s = tiny_corpus(
         tmp_path,
         [
@@ -8131,23 +8135,29 @@ def test_github_commit_diff_and_patch_are_acl_scoped(tmp_path, media):
             },
         ],
     )
+    users = yaml.safe_load(s.tokens_path.read_text(encoding="utf-8"))["users"]
+    token = (
+        s.admin_token if who == "admin" else next(u["token"] for u in users if u["email"] == who)
+    )
+    seen = {}
     with client_for(s, reload=True) as c:
         admin = {"Authorization": f"Bearer {s.admin_token}"}
         org = c.get("/_meta/users", headers=admin).json()["org"]
-        users = yaml.safe_load(s.tokens_path.read_text(encoding="utf-8"))["users"]
-        outsider = next(u["token"] for u in users if u["email"] == "outsider@x.com")
-        admin_r = c.get(
-            f"/github/repos/{org}/scoped/commits/main",
-            headers={**admin, "Accept": media},
-        )
-        user_r = c.get(
-            f"/github/repos/{org}/scoped/commits/main",
-            headers={"Authorization": f"Bearer {outsider}", "Accept": media},
-        )
-        assert admin_r.status_code == 200 and user_r.status_code == 200
-        assert "README.md" in admin_r.text and "top-secret-token" in admin_r.text
-        assert "README.md" in user_r.text and "secret.txt" not in user_r.text
-        assert "top-secret-token" not in user_r.text
+        for media in ("application/vnd.github.diff", "application/vnd.github.patch"):
+            r = c.get(
+                f"/github/repos/{org}/scoped/commits/main",
+                headers={"Authorization": f"Bearer {token}", "Accept": media},
+            )
+            seen[media] = (
+                r.status_code,
+                "+# public readme\n" in r.text,
+                "secret.txt" in r.text,
+                "+top-secret-token\n" in r.text,
+            )
+    assert seen == {
+        "application/vnd.github.diff": (200, True, secret, secret),
+        "application/vnd.github.patch": (200, True, secret, secret),
+    }
 
 
 def test_github_pull_representation_content_type_echoes_accept(diff_pr):

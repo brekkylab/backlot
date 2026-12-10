@@ -5470,28 +5470,26 @@ async def get_commit(owner: str, repo: str, sha: str, request: Request):
     # value `/branches/main` reports under `commit.sha` (both `dae7ef63…` on psf/requests), and
     # carries it in `url` and `node_id` too.
     sha = resolved
-    # `diff`, `patch` and `sha` are representations of the commit: `diff` and `patch` serve a
-    # unified diff and an mbox patch with a strong 64-hex `ETag` that varies by spelling (measured
-    # 2026-11-28 on psf/requests, at 2022-11-28, for `application/vnd.github.diff`, `…patch`,
-    # `…v3.diff`, `…diff+json` and `…patch+json`), and `sha` serves the 40-hex sha alone with the
-    # quoted sha as its `ETag` (measured 2026-11-29 on psf/requests, for `…sha`, `…sha+json` and
-    # `…v3.sha` on a branch name, a 7-character prefix and the full sha alike). A `sha` at `q=0` is
-    # still the sha, and a `*/*` weighted above any of them is the JSON. A diff or a patch named on
-    # either side of `sha` is the diff or the patch, and so is a diff at `q=0` beside `sha`
-    # (`diff;q=0, sha` and `sha;q=0, diff;q=0` on 2026-11-30), which `_accept_types` leaves out; the
-    # names here are read from every member. `raw` stays the JSON commit.
+    # `diff`, `patch` and `sha` are representations of the commit: the diff and the patch are
+    # :func:`_commit_diff_response`'s, and the sha is the 40-hex sha alone with the sha in quotes as
+    # its `ETag`. A member names one at any weight, `q=0` too, by its name as spelt (`DIFF` and
+    # `PATCH` are the JSON). A diff or a patch named beside the sha is the diff or the patch, a diff
+    # beside a patch is the diff, and a `*/*` weighted above all of them is the JSON. Measured on
+    # psf/requests at 2022-11-28: `…diff`, `…v3.diff`, `…diff+json`, `…patch` and `…patch+json` on
+    # 2026-11-28; `…sha`, `…sha+json` and `…v3.sha` on a branch name, a 7-character prefix and the
+    # full sha alike on 2026-11-29; `diff;q=0, sha` and `sha;q=0, diff;q=0` on 2026-11-30; and on
+    # 2026-12-10 `diff;q=0`, `sha;q=0`, `…DIFF` and `…PATCH` alone, `diff;q=0` beside
+    # `application/json`, `text/html` and `raw` and, as the JSON, beside `*/*` on either side,
+    # `patch;q=0` beside `sha`, and `diff, patch` and `patch, diff`. `raw` alone is the JSON.
     named = {
         m[2] for member in _accept_members(request) if (m := _GITHUB_MEDIA.fullmatch(member[1]))
     }
-    wants_sha = _github_media(request, "sha")
-    wants_patch = _github_media(request, "patch")
-    wants_diff = _github_media(request, "diff") or (wants_sha and "diff" in named)
     if not _wildcard_leads(request):
-        if wants_diff or wants_patch:
+        if named & {"diff", "patch"}:
             return _commit_diff_response(
-                conn, owner, repo, sha, ids, request, as_patch=wants_patch and not wants_diff
+                conn, owner, repo, sha, ids, request, as_patch="diff" not in named
             )
-        if wants_sha:
+        if "sha" in named:
             return Response(
                 content=sha.encode(),
                 headers={
@@ -6630,14 +6628,16 @@ def _pr_diff(files: list[dict], base_sha: str) -> str:
 def _format_mbox(
     sha: str, login: str, email_addr: str, ts: int, subject: str, body: str, diff: str
 ) -> str:
-    """One commit or pull as a `git am`-able mail patch (`Accept: application/vnd.github.patch`)."""
+    """One commit or pull as a `git am`-able mail patch (`Accept: application/vnd.github.patch`),
+    ending at the diff's last line: the patches real served on 2026-12-10 for the head commit of
+    psf/requests and for its pull 7619 carried no `-- ` signature after it."""
     body_block = f"{body}\n" if body else ""
     return (
         f"From {sha} Mon Sep 17 00:00:00 2001\n"
         f"From: {login} <{email_addr}>\n"
         f"Date: {format_datetime(synth.utc_datetime(ts), usegmt=True)}\n"
         f"Subject: [PATCH] {subject}\n\n"
-        f"{body_block}---\n{diff}-- \n2.45.0\n"
+        f"{body_block}---\n{diff}"
     )
 
 
@@ -6672,51 +6672,41 @@ def _commit_pull(conn, repo: str, sha: str, ids):
 def _commit_diff_response(
     conn, owner: str, repo: str, sha: str, ids, request: Request, *, as_patch: bool
 ) -> Response:
-    """The commit as a unified diff or an mbox patch, echoing `Accept` in `Content-Type` with a
-    strong 64-hex `ETag` that varies by spelling. A visible pull's head commit serves that pull's
-    changeset; the repository's snapshot commit (and any base sha) diffs every file visible to the
-    caller as added, so ACL scoping holds and the diff is git-apply-able."""
+    """The commit as a unified diff or an mbox patch, echoing `Accept` in `Content-Type`. A visible
+    pull's head commit is that pull's diff or patch, as :func:`get_pull` serves it; the repository's
+    snapshot commit and a pull's base diff the files visible to the caller as added, so ACL scoping
+    holds and the diff applies to an empty tree.
+
+    The `ETag` is a strong 64-hex value that follows the `Accept` sent: on 2026-12-10 `…diff` and
+    `…diff;q=0` drew the same `etag` each time they were sent, three times and twice, and those two
+    and `…diff;Q=0` drew three different ones under the same `content-type`."""
     ab = _api_base(request)
     pr_row = _commit_pull(conn, repo, sha, ids)
     if pr_row is not None:
         files = _pr_files(conn, owner, repo, pr_row, ab, ids)
-        diff = _pr_diff(files, sha[::-1])
-        if as_patch:
-            ts = pr_row["created_ts"] or synth.epoch(_seed(pr_row))
-            email_addr = pr_row["author_email"] or "unknown@users.noreply.github.com"
-            text = _format_mbox(
-                sha,
-                synth.github_login(email_addr),
-                email_addr,
-                ts,
-                pr_row["title"],
-                (pr_row["content"] or "").rstrip("\n"),
-                diff,
-            )
-        else:
-            text = diff
+        obj = _pr_obj(conn, owner, repo, pr_row, ab, ids=ids, files=files)
+        diff = _pr_diff(files, obj["base"]["sha"])
+        text = _pr_mbox(pr_row, obj, diff) if as_patch else diff
     else:
         files = [
             _changed_file(f"commit:{repo}", owner, repo, row, "added", sha, ab)
             for row in store.list_repo_files(conn, repo, ids)
         ]
         diff = _pr_diff(files, "0" * 40)
-        if as_patch:
-            text = _format_mbox(
-                sha,
-                owner,
-                f"{owner}@users.noreply.github.com",
-                _repo_timestamps(repo)[2],
-                f"Snapshot of {repo}",
-                "",
-                diff,
-            )
-        else:
-            text = diff
+        email_addr = f"{owner}@users.noreply.github.com"
+        ts = _repo_timestamps(repo)[2]
+        text = (
+            _format_mbox(sha, owner, email_addr, ts, f"Snapshot of {repo}", "", diff)
+            if as_patch
+            else diff
+        )
     body = text.encode()
-    content_type = _representation_content_type(request)
-    digest = hashlib.sha256(content_type.encode() + b"\x00" + body).hexdigest()
-    return Response(content=body, headers={"Content-Type": content_type, "ETag": f'"{digest}"'})
+    accept = ",".join(request.headers.getlist("accept")).encode("latin-1")
+    etag = hashlib.sha256(accept + b"\x00" + body).hexdigest()
+    return Response(
+        content=body,
+        headers={"Content-Type": _representation_content_type(request), "ETag": f'"{etag}"'},
+    )
 
 
 def _resolved_review_comments(conn, row, repo_files) -> list[tuple]:

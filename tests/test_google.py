@@ -15928,6 +15928,52 @@ def test_gmail_an_empty_or_lone_quoted_operator(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+#: A date operator left with nothing but a lone quote after it is the word it spells: `after:"`,
+#: `before:"` and `older:"` answer what `after`, `before` and `older` answer, as `has:"` already
+#: does (the comment in `_parse_gmail_q` where a date operator's value is read). The corpus holds
+#: each of the four words in one message, so the lone-quote rows can be told from the bare
+#: operator rows and from a bare word.
+_GMAIL_LONE_QUOTE_DATE_ROWS = [
+    ('has:"', ["plan"]),
+    ('after:"', ["plan"]),
+    ('before:"', ["plan"]),
+    ('older:"', ["plan"]),
+    ("has", ["plan"]),
+    ("after", ["plan"]),
+    ("before", ["plan"]),
+    ("older", ["plan"]),
+    ("has:", ["plan"]),
+    ("after:", ["plan"]),
+    ("before:", ["plan"]),
+    ("older:", ["plan"]),
+]
+
+
+def test_gmail_a_lone_quoted_date_operator_is_its_name(tmp_path):
+    """Each row is how the comment at `_GMAIL_DATE_KEYS` in `_parse_gmail_q` reads its query,
+    over both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": content,
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for doc_id, title, content in [
+            ("plan", "Rollout plan", "it has a plan before lunch, after the older one"),
+            ("lunch", "Lunch", "Friday?"),
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_LONE_QUOTE_DATE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 #: A `has:`, `newer_than:` or `older_than:` with a value Gmail does not know, an age in hours, a
 #: `has:` value in another case or in quotes, a value of the three in brackets, a `q` of separators
 #: alone, a `subject:` value with punctuation at an end or of punctuation alone, a `subject:` value

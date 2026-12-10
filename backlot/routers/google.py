@@ -2068,6 +2068,20 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             if key in _GMAIL_DATE_KEYS:
                 if value == "-":
                     return m.group(0)
+                # A date operator left with nothing but a lone quote after it is the
+                # word it spells. Measured against gmail.googleapis.com on 2026-10-31,
+                # comparing `messages.list` id sets: `after:"`, `before:"` and
+                # `older:"` each answered what `after`, `before` and `older` answer,
+                # as `has:"` already reads (the comment at
+                # `_GMAIL_HAS_UNCLOSED_QUOTE`); `newer:"` was not measured, so it
+                # keeps answering nothing.
+                if (
+                    value == '"'
+                    and m.group(1).lower() in ("after", "before", "older")
+                    and not m.group(0).startswith("-")
+                    and not m.string[m.end() :].strip()
+                ):
+                    return m.group(1).lower()
                 read = _gmail_q_date(value)
                 ops.setdefault(_GMAIL_NOTHING if read is None else key, []).append(read or value)
                 return " "

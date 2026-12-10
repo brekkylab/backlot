@@ -2060,9 +2060,11 @@ async def parse_slack_form(request: Request, call_next):
     _, error = slack.registered_query(request)
     if request.method != "GET" and error != "invalid_arg_name":
         content_type = slack.post_content_type(request)
-        args, body_error = slack.read_body(
-            request.method, content_type, await request.body(), method
-        )
+        body = await request.body()
+        # The raw body, for `render_slack_callback_and_pretty`'s raw fallback: this layer
+        # has read it, and the layer outside has not -- each layer holds its own request.
+        request.state._slack_form_body = body
+        args, body_error = slack.read_body(request.method, content_type, body, method)
         if error is None or body_error == "invalid_arg_name":
             error = body_error
         request.state._form = args
@@ -2097,6 +2099,164 @@ async def warn_slack_post_charset(request: Request, call_next):
         status_code=response.status_code,
         headers=headers,
     )
+
+
+def _slack_param_from_raw(request: Request, name: str) -> str | None:
+    """`slack._param(request, name)`, recovering the value from a raw source where it is not
+    the value real reads.
+
+    A parse refusal (`parse_slack_form` stashed `slack_arguments_refused`) throws the refused
+    source's arguments away, so a `callback`/`pretty` beside the refused name is read from
+    the raw sources instead, form body first and query string second, by `slack`'s pair
+    helpers alone -- never `_register`, which would refuse it again. The form body is read
+    ahead of the query string even where `_param` still returns a query value, because a
+    refusal in the body leaves the query's arguments standing in `_param` while real reads
+    the body's `callback`/`pretty` there (measured against slack.com/api/api.test on
+    2026-12-10: a query `callback=q&pretty=0` beside a form body
+    `callback=f&pretty=1&foo[]=1`). With no parse refusal, a value `_param` returns, an
+    empty string included, is the value and the raw sources are not consulted; where it
+    returns None the raw sources are consulted in the same form-then-query order. The form
+    body is only one the layers inside this one have already read: the cached `_body`
+    where this request holds one, else the raw body `parse_slack_form` stashed on the
+    state when it read it (each middleware layer holds its own request object, so an inner
+    layer's `_body` never reaches this one), on a method but `GET`. The raw form body is
+    searched only where `slack.post_content_type(request)` starts with `slack._FORM`:
+    a `text/plain` body is not searched (measured against slack.com/api/api.test on
+    2026-12-10: `Content-Type: text/plain` with a body `callback=f&pretty=1&foo=bar`
+    answered plain and compact, with a `missing_charset` warning -- the body's
+    `callback`/`pretty` did not shape the answer and `foo` did not enter `args`; a
+    query `callback=q` beside that same body wrapped, the body ignored). Multipart and
+    JSON bodies are likewise not searched here; the normal `_param` path reads those
+    under its own rules. This layer reads no body itself, ahead of `call_next` or
+    after it, so a body nobody read is not recovered
+    from -- it is skipped here rather than waited on, and the query string is consulted
+    instead. That leaves one composition uncovered on purpose: where a query name real
+    refuses (`invalid_arg_name`) keeps `parse_slack_form` from reading the body at all, a
+    `callback`/`pretty` sent only in that unread form body is not recovered. Raw names are
+    read as real reads them, through `slack._registered_name`: a name with leading spaces
+    is the name it registers, and an array name (`callback[]`) registers nothing here.
+    """
+
+    def _raw_value(pairs) -> str | None:
+        found: str | None = None
+        for raw_name, raw_value in pairs:
+            registered = slack._registered_name(raw_name)
+            if registered is None:
+                continue
+            base, is_array = registered
+            if is_array or base != name:
+                continue
+            found = raw_value.decode("utf-8", errors="replace")
+        return found
+
+    def _raw_form_value() -> str | None:
+        form_body = getattr(request, "_body", None) or getattr(
+            request.state, "_slack_form_body", None
+        )
+        if (
+            form_body
+            and request.method != "GET"
+            and slack.post_content_type(request).startswith(slack._FORM)
+        ):
+            return _raw_value(slack._form_pairs(form_body))
+        return None
+
+    def _raw_query_value() -> str | None:
+        return _raw_value(slack._query_pairs(request.scope.get("query_string", b"")))
+
+    if getattr(request.state, "slack_arguments_refused", False):
+        found = _raw_form_value()
+        return found if found is not None else _raw_query_value()
+    value = slack._param(request, name)
+    if value is not None:
+        return value
+    found = _raw_form_value()
+    if found is not None:
+        return found
+    return _raw_query_value()
+
+
+@_middleware(
+    lambda scope: (
+        _url_path(scope).startswith("/slack/api/") and scope["method"] in slack.UNSERVED_METHODS
+    )
+)
+async def render_slack_callback_and_pretty(request: Request, call_next):
+    """Wrap a Slack answer in `callback`'s call, or indent it for `pretty`, as real does.
+
+    Measured against slack.com/api on 2026-10-20: a non-empty `callback` that is not exactly
+    `<script>` answers `/* */ <callback>(<JSON>);` under `application/json; charset=utf-8`,
+    in the query string or a form body alike, on `auth.test`'s `not_authed`, `api.test`,
+    `conversations.list`'s `invalid_arguments`, `emoji.list` and a name no method has
+    (`unknown_method`); a `pretty` that is present, non-empty and not `0` (`1`, `2`, `true`,
+    `false`, `x` and `yes` among them) answers the JSON at four-space indent with a trailing
+    newline. Together, that newline comes outside the wrap, after the `;`: the answer is
+    `/* */ <callback>(<indented JSON>);` followed by a newline. A `callback` UTF-8 cannot
+    encode -- one holding a lone surrogate, as a JSON body can carry -- is not wrapped at
+    all: the answer goes back plain, unindented as well. Only an answer whose body parses
+    as JSON is transformed. A parse refusal's answer is shaped the same way (measured
+    against slack.com/api/api.test on 2026-12-10: `callback=f&foo[]=1` in the query string
+    or a form body answers the wrap around `invalid_array_arg`, `callback=f&a{1=b` in a form
+    body the wrap around `invalid_arg_name`, and `pretty=1` beside either a query `a{1=b`
+    or `foo[]=1` the indented refusal): `_slack_param_from_raw` recovers `callback`/`pretty`
+    there, where `_param` reads none, the form body ahead of the query string where both
+    send one (measured the same day: a query `callback=q&pretty=0` beside a form body
+    `callback=f&pretty=1&foo[]=1` answers the wrap and indent of `f` and `1`). Registered for every method in ``slack.UNSERVED_METHODS``:
+    measured against slack.com/api/api.test on 2026-12-10, a `PUT`, `PATCH` or `DELETE` with
+    `?callback=f` answers the wrap around `{"ok":true,"args":{}}`, as a `GET` does. A `GET`'s
+    form body is not read: measured there the same day, a `GET` with a form body
+    `callback=f&pretty=1&foo=bar` answers the plain compact body, the body treated as absent.
+    Only an HTTP 200 answer is shaped: a non-200 answer passes through untouched, before
+    `callback`/`pretty` are read, because a framework refusal here (the router's 405
+    `{"detail":"Method Not Allowed"}`, a 404) is not a Slack answer to wrap or indent --
+    as :func:`warn_slack_post_charset` likewise leaves a non-200 answer alone. A 200 Slack
+    answer (a served method, a refusal in Slack's own shape, or `unknown_method` for a name
+    no route serves, by whatever method) is shaped as above. Measured against slack.com on
+    2026-12-10: `PUT nonexistent.method?callback=f&pretty=1` answers the wrap around the
+    indented `unknown_method` body at 200.
+
+    Registered after :func:`warn_slack_post_charset` and :func:`parse_slack_form`, which makes
+    it outside both: the warning is added to the JSON before any wrap breaks it, and the form
+    `parse_slack_form` stashed on the request's state is what ``slack._param`` reads here, so
+    the arguments are read after `call_next` -- reading them first would miss a form body.
+    No body is read here, before `call_next` or after it: an incomplete body is never waited
+    on. On a parse refusal the raw fallback in :func:`_slack_param_from_raw` therefore
+    recovers `callback`/`pretty` only from a form body the layers inside have already read,
+    and where the body was never read -- a query `invalid_arg_name`, which keeps
+    `parse_slack_form` from reading it -- a form body's `callback`/`pretty` is not
+    recovered, only the query string's is.
+    """
+    response = await call_next(request)
+    if response.status_code != 200:
+        return response
+    callback = _slack_param_from_raw(request, "callback")
+    if not isinstance(callback, str):
+        callback = None
+    pretty = _slack_param_from_raw(request, "pretty")
+    if not isinstance(pretty, str):
+        pretty = None
+    wrap = callback if callback and callback != "<script>" else None
+    indent = pretty is not None and pretty != "" and pretty != "0"
+    if wrap is None and not indent:
+        return response
+    try:
+        wrap_bytes = wrap.encode("utf-8") if wrap is not None else None
+    except UnicodeEncodeError:
+        return response
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    headers = {k: v for k, v in response.headers.items() if k != "content-length"}
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return Response(body, status_code=response.status_code, headers=headers)
+    if indent:
+        body = json.dumps(parsed, indent=4).encode("utf-8")
+    if wrap_bytes is not None:
+        body = b"/* */ " + wrap_bytes + b"(" + body + b");"
+    if indent:
+        body += b"\n"
+    headers["content-type"] = "application/json; charset=utf-8"
+    return Response(body, status_code=response.status_code, headers=headers)
 
 
 #: The headers Cloudflare puts beside the `Content-Type` of its answers to a `CONNECT`, a `PURGE`

@@ -114,7 +114,12 @@ class GmailAttachment(_GLoose):
     data: str
 
 
-_P_GMAIL_LIST = [qp("maxResults", "integer"), qp("pageToken"), qp("q")]
+_P_GMAIL_LIST = [
+    qp("maxResults", "integer"),
+    qp("pageToken"),
+    qp("q"),
+    qp("includeSpamTrash", "boolean"),
+]
 _P_GMAIL_FORMAT = [qp("format"), qp("metadataHeaders")]
 
 
@@ -2969,6 +2974,45 @@ def _gmail_uint32(raw: str) -> int:
     )
 
 
+# The `format` enums `messages.get` and `threads.get` read, as the proto layer reads them
+# (`_query_enum`): the names are the proto's, so `MINIMAL` answers as `minimal` does, a number
+# names the value it is the number of, and anything else — an empty value included — is the 400
+# the issue records (`Invalid value at 'format' (type.googleapis.com/caribou.api.proto.…Format)`).
+# `threads.get` holds no `RAW`: real refuses it with that same 400, measured on 2026-09-30.
+_GMAIL_MESSAGE_FORMAT = protojson.Enum(
+    "type.googleapis.com/caribou.api.proto.GetMessageRequest.Format",
+    ("FORMAT_UNSPECIFIED", "MINIMAL", "FULL", "RAW", "METADATA"),
+)
+_GMAIL_THREAD_FORMAT = protojson.Enum(
+    "type.googleapis.com/caribou.api.proto.GetThreadRequest.Format",
+    ("FORMAT_UNSPECIFIED", "MINIMAL", "FULL", "METADATA"),
+)
+
+
+def _gmail_format(request: Request, route: str) -> str:
+    """The `format` a Gmail get serves, in the spelling :func:`_gmail_message` reads — `full`
+    when the request sends none, or `FORMAT_UNSPECIFIED`.
+
+    Read before the id and before the other-mailbox refusal: measured on 2026-10-01, real
+    reads `format` ahead of the id on both get routes, so a refused `format` is its 400
+    whatever the id is, and on 2026-10-13 the refusal comes ahead of the other-mailbox
+    refusal too."""
+    enum = _GMAIL_MESSAGE_FORMAT if route == "messages" else _GMAIL_THREAD_FORMAT
+    name = _query_enum(request.query_params.get("format", "full"), "format", enum)
+    return "full" if name == "FORMAT_UNSPECIFIED" else name.lower()
+
+
+def _gmail_include_spam_trash(request: Request) -> bool:
+    """Whether `messages.list` or `threads.list` is asked to include spam and trash, read as
+    the proto layer reads a bool (:func:`_query_bool`): `abc` is its 400, measured on
+    2026-09-30.
+
+    Read after `maxResults` and before the other-mailbox refusal, as the 2026-10-13
+    measurement says. The value changes nothing on a corpus whose messages carry no `SPAM`
+    or `TRASH` label, so it is read for the refusal alone until a corpus says otherwise."""
+    return _query_bool(request.query_params.get("includeSpamTrash"), "include_spam_trash")
+
+
 def _gmail_ids(row) -> tuple[str, str]:
     """``(id, threadId)`` for a row. A message that is its own thread root reports the same value
     twice, as real Gmail does.
@@ -2989,6 +3033,7 @@ async def gmail_messages_list(user_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
     sizes = _gmail_max_results(request)
+    _gmail_include_spam_trash(request)
     _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     mailbox = _mailbox_container(conn, caller, user_id)  # None = all mailboxes
@@ -3028,14 +3073,16 @@ async def gmail_messages_list(user_id: str, request: Request):
 )
 async def gmail_messages_get(user_id: str, msg_id: str, request: Request):
     conn = auth.conn(request)
-    caller = _mailbox_caller(request, user_id)
+    caller = _require(request)
+    fmt = _gmail_format(request, "messages")
+    _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     row = _gmail_doc(conn, ids, msg_id)
     if row is None:
         raise gerr.not_found_entity()
     return _gmail_message(
         row,
-        request.query_params.get("format", "full"),
+        fmt,
         caller.email,
         request.query_params.getlist("metadataHeaders"),
     )
@@ -3099,6 +3146,7 @@ async def gmail_threads_list(user_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
     sizes = _gmail_max_results(request)
+    _gmail_include_spam_trash(request)
     _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     # The MAILBOX's threads, like messages.list and like real Gmail — not the threads the caller
@@ -3147,7 +3195,9 @@ async def gmail_threads_list(user_id: str, request: Request):
 )
 async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
     conn = auth.conn(request)
-    caller = _mailbox_caller(request, user_id)
+    caller = _require(request)
+    fmt = _gmail_format(request, "threads")
+    _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     thread_key = _gmail_resolve(thread_id)
     msgs = store.gmail_thread(conn, thread_key, visible_ids=ids)
@@ -3160,7 +3210,6 @@ async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
         if row is None or _gmail_ids(row)[0] != _gmail_ids(row)[1]:
             raise gerr.not_found_entity()
         msgs = [row]
-    fmt = request.query_params.get("format", "full")
     named = request.query_params.getlist("metadataHeaders")
     # No `snippet`: real serves one on a `threads.list` entry and not on `threads.get`, with or
     # without `format=minimal` — measured on 2026-09-30. An id in uppercase, with zeros in front, or

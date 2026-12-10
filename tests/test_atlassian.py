@@ -162,21 +162,99 @@ _MEASURED_OTHER_SYSTEM_FIELDS = {
 }
 
 
+#: The pair `_JIRA_FIELD_JQL` holds for each of the 44 system fields, by id, as real answered it.
+_MEASURED_FIELD_JQL = {
+    "summary": (True, ["summary"]),
+    "description": (True, ["description"]),
+    "status": (False, ["status"]),
+    "issuetype": (True, ["issuetype", "type", "worktype"]),
+    "priority": (True, ["priority"]),
+    "labels": (True, ["labels"]),
+    "assignee": (True, ["assignee"]),
+    "reporter": (True, ["reporter"]),
+    "created": (False, ["created", "createdDate"]),
+    "updated": (False, ["updated", "updatedDate"]),
+    "project": (False, ["project", "spaceJira"]),
+    "comment": (True, ["comment"]),
+    "issuelinks": (True, ["issueLink", "workItemLink"]),
+    "parent": (True, ["parent"]),
+    "subtasks": (False, ["subtasks"]),
+    "aggregateprogress": (False, []),
+    "aggregatetimeestimate": (False, []),
+    "aggregatetimeoriginalestimate": (False, []),
+    "aggregatetimespent": (False, []),
+    "attachment": (True, ["attachments"]),
+    "components": (True, ["component"]),
+    "creator": (False, ["creator"]),
+    "duedate": (True, ["due", "duedate"]),
+    "environment": (True, ["environment"]),
+    "fixVersions": (True, ["fixVersion"]),
+    "issuekey": (False, ["id", "issue", "issuekey", "key", "workItem", "workItemKey"]),
+    "issuerestriction": (True, []),
+    "lastViewed": (False, ["lastViewed"]),
+    "progress": (False, ["progress"]),
+    "resolution": (True, ["resolution"]),
+    "resolutiondate": (False, ["resolutiondate", "resolved"]),
+    "security": (True, ["level"]),
+    "statusCategory": (False, ["statusCategory"]),
+    "statuscategorychangedate": (False, ["statusCategoryChangedDate"]),
+    "thumbnail": (False, []),
+    "timeestimate": (False, ["remainingEstimate", "timeestimate"]),
+    "timeoriginalestimate": (False, ["originalEstimate", "timeoriginalestimate"]),
+    "timespent": (False, ["timespent"]),
+    "timetracking": (True, []),
+    "versions": (True, ["affectedVersion"]),
+    "votes": (False, ["votes"]),
+    "watches": (False, ["watchers"]),
+    "worklog": (True, []),
+    "workratio": (False, ["workratio"]),
+}
+
+#: The `parent` and `subtasks` entries real answered, member for member. The comment above
+#: `_JIRA_FIELD_JQL` records the measurement.
+_MEASURED_PARENT_AND_SUBTASKS = {
+    "parent": {
+        "id": "parent",
+        "key": "parent",
+        "name": "Parent",
+        "custom": False,
+        "orderable": True,
+        "navigable": True,
+        "searchable": True,
+        "clauseNames": ["parent"],
+    },
+    "subtasks": {
+        "id": "subtasks",
+        "key": "subtasks",
+        "name": "Sub-tasks",
+        "custom": False,
+        "orderable": False,
+        "navigable": True,
+        "searchable": False,
+        "clauseNames": ["subtasks"],
+        "schema": {"type": "array", "items": "issuelinks", "system": "subtasks"},
+    },
+}
+
+
 def test_jira_field_lists_the_measured_system_fields(client, admin_h):
-    """`field` lists 44 system fields under 44 distinct ids on `/2` and `/3`, among them the entries
-    of `_MEASURED_OTHER_SYSTEM_FIELDS`, member for member."""
+    """`field` lists 44 system fields under 44 distinct ids on `/2` and `/3`, each carrying its pair
+    of `_MEASURED_FIELD_JQL`, among them the entries of `_MEASURED_OTHER_SYSTEM_FIELDS` and
+    `_MEASURED_PARENT_AND_SUBTASKS`, member for member."""
     expected = {
         field_id: {
             "id": field_id,
             "key": field_id,
             "name": name,
             "custom": False,
+            "orderable": _MEASURED_FIELD_JQL[field_id][0],
             "navigable": navigable,
             "searchable": searchable,
+            "clauseNames": _MEASURED_FIELD_JQL[field_id][1],
             **({} if schema is None else {"schema": {**schema, "system": field_id}}),
         }
         for field_id, (name, navigable, searchable, schema) in _MEASURED_OTHER_SYSTEM_FIELDS.items()
-    }
+    } | _MEASURED_PARENT_AND_SUBTASKS
     rows = ["/atlassian/rest/api/3/field", "/atlassian/rest/api/2/field"]
     answers = []
     for path in rows:
@@ -186,10 +264,11 @@ def test_jira_field_lists_the_measured_system_fields(client, admin_h):
             (
                 len(system),
                 len({f["id"] for f in system}),
+                {f["id"]: (f["orderable"], f["clauseNames"]) for f in system},
                 {f["id"]: f for f in system if f["id"] in expected},
             )
         )
-    assert answers == [(44, 44, expected)] * len(rows)
+    assert answers == [(44, 44, _MEASURED_FIELD_JQL, expected)] * len(rows)
 
 
 @pytest.mark.parametrize("host", [None, "jira.example.test"])
@@ -456,6 +535,286 @@ def test_jira_project_search_refuses_an_order_by_naming_no_field(
     }
 
 
+def test_jira_issue_and_search_expand_names_schema(tmp_path):
+    """GET issue and GET/POST search/jql serve `expand=names` and `expand=schema` as
+    `_jira_expand_tokens` reads them, and include `expand` on each issue."""
+    issue_record = {
+        "source_type": "jira",
+        "project": "scrum",
+        "content": "Body",
+        "author_email": "a@x.com",
+        "visibility": "public",
+    }
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {**issue_record, "doc_id": "issue-scrum-1", "title": "First issue"},
+            {
+                **issue_record,
+                "doc_id": "issue-scrum-2",
+                "title": "Child issue",
+                "parent": "issue-scrum-1",
+            },
+        ],
+    )
+    with client_for(settings, reload=True) as client:
+        admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
+        key = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": "project = SCRUM", "maxResults": 1, "fields": "summary"},
+            headers=admin_h,
+        ).json()["issues"][0]["key"]
+
+        expected_expand = (
+            "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations"
+        )
+
+        issue = client.get(f"/atlassian/rest/api/3/issue/{key}", headers=admin_h).json()
+        assert issue["expand"] == expected_expand
+        assert "names" not in issue
+        assert "schema" not in issue
+
+        expanded = client.get(
+            f"/atlassian/rest/api/3/issue/{key}",
+            params={"expand": "names,schema"},
+            headers=admin_h,
+        ).json()
+        assert expanded["expand"] == expected_expand
+        assert expanded["names"]["issuetype"] == "Issue Type"
+        assert expanded["schema"]["issuetype"] == {"type": "issuetype", "system": "issuetype"}
+        assert list(expanded)[-3:] == ["names", "schema", "fields"]
+
+        for padded, names in ((" names", {}), ("\tnames", {}), ("names ", expanded["names"])):
+            resp = client.get(
+                f"/atlassian/rest/api/3/issue/{key}",
+                params={"expand": padded},
+                headers=admin_h,
+            ).json()
+            assert resp["names"] == names
+        spaced = client.get(
+            f"/atlassian/rest/api/3/issue/{key}",
+            params={"expand": "names, schema"},
+            headers=admin_h,
+        ).json()
+        assert spaced["names"] == expanded["names"]
+        assert spaced["schema"] == {}
+
+        for ignored in ("NAMES", "bogus"):
+            resp = client.get(
+                f"/atlassian/rest/api/3/issue/{key}",
+                params={"expand": ignored},
+                headers=admin_h,
+            ).json()
+            assert "names" not in resp
+            assert "schema" not in resp
+
+        page_names = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={
+                "jql": "project = SCRUM",
+                "maxResults": 1,
+                "expand": "names",
+                "fields": "summary",
+            },
+            headers=admin_h,
+        ).json()
+        assert page_names["names"]["summary"] == "Summary"
+        assert "schema" not in page_names
+        assert page_names["issues"][0]["expand"] == expected_expand
+
+        page_padded = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={
+                "jql": "project = SCRUM",
+                "maxResults": 1,
+                "expand": " names",
+                "fields": "summary",
+            },
+            headers=admin_h,
+        ).json()
+        assert page_padded["names"] == page_names["names"]
+
+        empty = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": 'project = SCRUM AND summary ~ "zzqq"', "expand": "names,schema"},
+            headers=admin_h,
+        )
+        assert empty.status_code == 200
+        assert list(empty.json()) == ["issues", "isLast"]
+
+        page_schema = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={
+                "jql": "project = SCRUM",
+                "maxResults": 1,
+                "expand": "schema",
+                "fields": "summary",
+            },
+            headers=admin_h,
+        ).json()
+        assert page_schema["schema"]["summary"] == {"type": "string", "system": "summary"}
+        assert "names" not in page_schema
+
+        page_changelog = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": "project = SCRUM", "maxResults": 1, "expand": "changelog"},
+            headers=admin_h,
+        ).json()
+        assert "names" not in page_changelog
+        assert "schema" not in page_changelog
+
+        post_names = client.post(
+            "/atlassian/rest/api/3/search/jql",
+            json={
+                "jql": "project = SCRUM",
+                "maxResults": 1,
+                "expand": "names",
+                "fields": ["summary"],
+            },
+            headers=admin_h,
+        ).json()
+        assert post_names["names"]["summary"] == "Summary"
+
+        child = next(
+            i["key"]
+            for i in client.get(
+                "/atlassian/rest/api/3/search/jql",
+                params={"jql": "project = SCRUM", "fields": "summary"},
+                headers=admin_h,
+            ).json()["issues"]
+            if i["fields"]["summary"] == "Child issue"
+        )
+        subtask = client.get(
+            f"/atlassian/rest/api/3/issue/{child}",
+            params={"expand": "names,schema"},
+            headers=admin_h,
+        )
+        assert subtask.status_code == 200
+        assert subtask.json()["names"]["parent"] == "Parent"
+        assert "parent" not in subtask.json()["schema"]
+
+
+def test_jira_search_and_issue_read_fields_as_real_does(client, admin_h):
+    """`search/jql` and `issue/{key}` read the `fields` parameter as Jira Cloud does (the
+    measurement is recorded at `_jira_apply_fields`): a search with no `fields` serves the id
+    alone, a name serves that field only, `*all` every field — the same fields the issue read
+    serves — `*navigable` every field the field list marks navigable, and `-name` drops a
+    name, from the navigable fields on a search and from every field on the issue read; a
+    name that matches nothing leaves the issue with no `fields` member at all.
+    """
+    key = client.get(
+        "/atlassian/rest/api/3/search/jql",
+        headers=admin_h,
+        params={"jql": "project = payments", "maxResults": 1, "fields": "summary"},
+    ).json()["issues"][0]["key"]
+    search_url = "/atlassian/rest/api/3/search/jql"
+    issue_url = f"/atlassian/rest/api/3/issue/{key}"
+
+    def search(params):
+        r = client.get(
+            search_url,
+            headers=admin_h,
+            params={"jql": "project = payments", "maxResults": 1, **params},
+        )
+        assert r.status_code == 200, r.text
+        return r.json()["issues"][0]
+
+    def issue(params):
+        r = client.get(issue_url, headers=admin_h, params=params)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    # the issue without `fields` serves every field; the counts below are relative to that
+    full = issue({})["fields"]
+
+    # a search with no `fields` serves the id alone, and an empty value is the same
+    for params in ({}, {"fields": ""}):
+        assert sorted(search(params)) == ["id"]
+    # a name serves that field only, with the issue's other members alongside
+    named = search({"fields": "summary"})
+    assert sorted(named) == ["expand", "fields", "id", "key", "self"]
+    assert list(named["fields"]) == ["summary"]
+    for params in (
+        {"fields": "summary,status"},
+        {"fields": "summary, status"},
+        {"fields": ["summary", "status"]},
+    ):
+        assert sorted(search(params)["fields"]) == ["status", "summary"]
+    # a name that matches nothing leaves no `fields` member: `nope`, a name in the wrong case,
+    # and `key`/`id`, which are members of the issue, not fields of it
+    for params in ({"fields": "nope"}, {"fields": "SUMMARY"}, {"fields": "key"}, {"fields": "id"}):
+        found = search(params)
+        assert sorted(found) == ["expand", "id", "key", "self"]
+    # `*all` serves every field the issue read serves, `*navigable` every one but the four
+    # the field list marks not navigable and this server carries
+    assert search({"fields": "*all"})["fields"] == full
+    navigable = search({"fields": "*navigable"})["fields"]
+    assert len(navigable) == len(full) - 4
+    assert not ({"attachment", "comment", "timetracking", "worklog"} & set(navigable))
+    assert "summary" in navigable
+    # a search asked for a name serves that field alone, including the ones the issue read
+    # builds only once `fields` is sent (see `_jira_issue`)
+    for name in (
+        "comment",
+        "worklog",
+        "issuelinks",
+        "subtasks",
+        "statusCategory",
+        "progress",
+        "environment",
+    ):
+        assert sorted(search({"fields": name})["fields"]) == [name]
+    # an exclusion alone drops from the navigable fields on a search, not from every field,
+    # and an exclusion beside a name that matches nothing leaves no `fields` member
+    dropped = search({"fields": "-description"})["fields"]
+    assert len(dropped) == len(navigable) - 1 and "description" not in dropped
+    assert not ({"attachment", "comment", "timetracking", "worklog"} & set(dropped))
+    assert sorted(search({"fields": "nope,-description"})) == ["expand", "id", "key", "self"]
+    # the page's `names` map covers the fields the page serves, which here are none
+    names = client.get(
+        search_url,
+        headers=admin_h,
+        params={"jql": "project = payments", "maxResults": 1, "expand": "names"},
+    ).json()
+    assert names["names"] == {}
+
+    assert sorted(issue({})) == ["expand", "fields", "id", "key", "self"]
+    assert issue({"fields": ""})["fields"] == full
+    assert sorted(issue({"fields": "summary,status"})["fields"]) == ["status", "summary"]
+    for params in ({"fields": "summary, status"}, {"fields": ["summary", "status"]}):
+        assert sorted(issue(params)["fields"]) == ["status", "summary"]
+    for params in (
+        {"fields": "nope"},
+        {"fields": "SUMMARY"},
+        {"fields": "key"},
+        {"fields": "nope,-description"},
+    ):
+        assert "fields" not in issue(params)
+    assert issue({"fields": "*all"})["fields"] == full
+    dropped = issue({"fields": "-description"})["fields"]
+    assert len(dropped) == len(full) - 1 and "description" not in dropped
+    navigable = issue({"fields": "*navigable"})["fields"]
+    assert len(navigable) == len(full) - 4
+    assert not ({"attachment", "comment", "timetracking", "worklog"} & set(navigable))
+    kept = issue({"fields": "*all,-comment"})["fields"]
+    assert len(kept) == len(full) - 1 and "comment" not in kept
+
+    # the POST form reads `fields` from the body the same way, as a list of names
+    def search_post(fields):
+        r = client.post(
+            search_url,
+            headers=admin_h,
+            json={"jql": "project = payments", "maxResults": 1, "fields": fields},
+        )
+        assert r.status_code == 200, r.text
+        return r.json()["issues"][0]
+
+    assert sorted(search_post(["summary"])["fields"]) == ["summary"]
+    assert sorted(search_post(["summary", "status"])["fields"]) == ["status", "summary"]
+    assert sorted(search_post([])) == ["id"]
+    assert "fields" not in search_post([1])
+
+
 def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
     """`project/search` applies `query`, `keys`, `typeKey` and `categoryId`, so a value that
     matches no project is an empty page (`_jira_project_kept`)."""
@@ -480,6 +839,25 @@ def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
         assert listing.status_code == 200, listing.text
         projects = listing.json()["values"]
         assert len(projects) == 2
+        for project in projects:  # the members `jira_project_search` records, in real's order
+            assert list(project) == [
+                "expand",
+                "self",
+                "id",
+                "key",
+                "name",
+                "avatarUrls",
+                "projectTypeKey",
+                "simplified",
+                "style",
+                "isPrivate",
+                "properties",
+            ]
+            assert project["expand"] == (
+                "description,lead,issueTypes,url,projectKeys,permissions,insight"
+            )
+            assert project["properties"] == {}
+            assert project["self"] == f"http://testserver/rest/api/3/project/{project['id']}"
         one, other = projects[0], projects[1]
 
         def keys_of(params):
@@ -662,25 +1040,153 @@ _CONVERSION_ROWS = [
     ([("maxResults", "0xZ")], "maxResults", "0xZ"),
     ([("categoryId", "0x8000000000000000")], "categoryId", "0x8000000000000000"),
     ([("categoryId", "#")], "categoryId", "#"),
+    ([("nullsLast", "abc")], "nullsLast", "abc"),
+    ([("nullsLast", "2")], "nullsLast", "2"),
+    ([("nullsLast", " abc ")], "nullsLast", " abc "),
+    ([("nullsLast", " ")], "nullsLast", " "),
+    ([("nullsLast", "\xa0true")], "nullsLast", "\xa0true"),
+    ([("nullsLast", "abc"), ("orderBy", "bogus")], "nullsLast", "abc"),
+    ([("nullsLast", "abc"), ("startAt", "x")], "startAt", "x"),
+    ([("nullsLast", "abc"), ("maxResults", "x")], "maxResults", "x"),
+    ([("maxResults", "x"), ("nullsLast", "abc")], "maxResults", "x"),
+    ([("nullsLast", "abc"), ("categoryId", "x")], "categoryId", "x"),
+    ([("categoryId", "x"), ("nullsLast", "abc")], "categoryId", "x"),
+    ([("nullsLast", "true")], None, None),
+    ([("nullsLast", "false")], None, None),
+    ([("nullsLast", "")], None, None),
+    ([("nullsLast", "TRUE")], None, None),
+    ([("nullsLast", "yes")], None, None),
+    ([("nullsLast", "on")], None, None),
+    ([("nullsLast", "no")], None, None),
+    ([("nullsLast", "0")], None, None),
+    ([("nullsLast", "\x01true")], None, None),
+    ([("nullsLast", "ye\u017f")], None, None),
+    ([("nullsLast", "true"), ("nullsLast", "abc")], None, None),
+    # `action` and `status` naming none of their values, alone and beside the other refusals
+    ([("status", "LIVE")], "status", "LIVE"),
+    ([("status", " bogus")], "status", " bogus"),
+    ([("status", "\xa0live")], "status", "\xa0live"),
+    ([("status", "live,bogus")], "status", "live,bogus"),
+    ([("status", "bogus,")], "status", "bogus,"),
+    ([("status", "live"), ("status", "bogus")], "status", None),
+    ([("status", "live,archived"), ("status", "live")], "status", None),
+    ([("status", ""), ("status", "bogus")], "status", None),
+    ([("action", "VIEW")], "action", "VIEW"),
+    ([("action", " bogus")], "action", " bogus"),
+    ([("action", "browse,view")], "action", "browse,view"),
+    ([("action", "bogus"), ("action", "browse")], "action", None),
+    ([("action", " "), ("action", "bogus")], "action", None),
+    ([("status", "bogus"), ("startAt", "x")], "startAt", "x"),
+    ([("categoryId", "x"), ("status", "bogus")], "categoryId", "x"),
+    ([("maxResults", "x"), ("action", "bogus")], "maxResults", "x"),
+    ([("status", "bogus"), ("action", "bogus")], "action", "bogus"),
+    ([("action", "bogus"), ("status", "bogus")], "action", "bogus"),
+    ([("status", "bogus"), ("orderBy", "bogus")], "status", "bogus"),
+    ([("action", "bogus"), ("orderBy", "bogus")], "action", "bogus"),
+    ([("status", "live,"), ("action", "bogus")], "action", "bogus"),
+    ([("status", "live,"), ("categoryId", "x")], "categoryId", "x"),
+    ([("nullsLast", "x"), ("action", "bogus")], "action", "bogus"),
+    ([("action", "bogus"), ("nullsLast", "x")], "action", "bogus"),
+    ([("nullsLast", "x"), ("status", "bogus")], "status", "bogus"),
+    ([("status", "bogus"), ("nullsLast", "x")], "status", "bogus"),
+    ([("status", "live,"), ("nullsLast", "x")], "nullsLast", "x"),
 ]
 
 
 def _conversion(client, admin_h, query, name, value):
-    """The measured integer refusal precedes orderBy validation in either URL order."""
+    """The measured 400 for a value that does not convert, ahead of any `orderBy` refusal, or the
+    listing where ``name`` is None; a ``value`` of None with a ``name`` stands for a Java array's
+    `toString`."""
     response = client.get("/atlassian/rest/api/3/project/search", params=query, headers=admin_h)
+    if name is None:
+        assert response.status_code == 200, response.text
+        listing = client.get("/atlassian/rest/api/3/project/search", headers=admin_h).json()
+        # the links carry the query as sent (`_project_search_link`), so they are left out
+        unlinked = ("self", "nextPage")
+        assert {k: v for k, v in response.json().items() if k not in unlinked} == {
+            k: v for k, v in listing.items() if k not in unlinked
+        }
+        return
     assert response.status_code == 400, response.text
     assert response.headers["content-type"] == "application/problem+json;charset=UTF-8"
-    assert response.json() == {
+    body = response.json()
+    detail = body.pop("detail")
+    if value is None:
+        assert re.fullmatch(
+            rf"Failed to convert '{name}' with value: '\[Ljava\.lang\.String;@[0-9a-f]+'", detail
+        ), detail
+    else:
+        assert detail == f"Failed to convert '{name}' with value: '{value}'"
+    assert body == {
         "type": "about:blank",
         "title": "Bad Request",
         "status": 400,
-        "detail": f"Failed to convert '{name}' with value: '{value}'",
         "instance": "/rest/api/3/project/search",
     }
 
 
-def test_jira_project_search_integer_conversion_precedes_order(client, admin_h):
+def test_jira_project_search_conversion_precedes_order(client, admin_h):
     assert _failures(_conversion, _CONVERSION_ROWS, client, admin_h) == {}
+
+
+def test_jira_project_search_reads_status_and_action(client, admin_h):
+    """The `total` `project/search` lists for each `status` and `action` that converts, and its
+    answer to a `status` member the trim leaves empty (`_jira_project_statuses`)."""
+    url = "/atlassian/rest/api/3/project/search"
+    every = client.get(url, headers=admin_h).json()["total"]
+    assert every > 0
+    failed = (500, "application/json;charset=UTF-8", {"status-code": 500, "stack-trace": ""})
+    order_refused = (
+        400,
+        "application/json;charset=UTF-8",
+        {
+            "errorMessages": [
+                "The field to order by should be one of [name, key, owner, category, issueCount, "
+                "lastIssueUpdatedTime, archivedDate, deletedDate]. Instead, it was: bogus."
+            ],
+            "errors": {},
+        },
+    )
+    rows = [
+        ([("status", "live")], every),
+        ([("status", "archived")], 0),
+        ([("status", "deleted")], 0),
+        ([("status", "archived,deleted")], 0),
+        ([("status", "live,archived")], every),
+        ([("status", "live, archived")], every),
+        ([("status", "\x01live")], every),
+        ([("status", "live\x1f")], every),
+        ([("status", "live"), ("status", " archived")], every),
+        ([("status", "")], every),
+        ([("action", "view")], every),
+        ([("action", "browse")], every),
+        ([("action", "create")], every),
+        ([("action", "\x01browse")], every),
+        ([("action", " ")], every),
+        ([("action", "")], every),
+        ([("action", "browse"), ("action", "bogus")], every),
+        ([("action", ""), ("action", "bogus")], every),
+        ([("status", "live,")], failed),
+        ([("status", ",live")], failed),
+        ([("status", " ")], failed),
+        ([("status", ",")], failed),
+        ([("status", ""), ("status", "live")], failed),
+        ([("status", "live"), ("status", " ")], failed),
+        ([("status", "live,"), ("orderBy", "name")], failed),
+        ([("status", "live,"), ("query", "zzqq")], failed),
+        ([("status", "live,"), ("startAt", "5")], failed),
+        ([("nullsLast", "true"), ("status", "live,")], failed),
+        ([("status", "live,"), ("orderBy", "bogus")], order_refused),
+        ([("status", " "), ("orderBy", "bogus")], order_refused),
+    ]
+    answers = []
+    for query, _ in rows:
+        r = client.get(url, params=query, headers=admin_h)
+        if r.status_code == 200:
+            answers.append(r.json()["total"])
+        else:
+            answers.append((r.status_code, r.headers["content-type"], r.json()))
+    assert answers == [want for _, want in rows]
 
 
 _ROLE_SEGMENTS = [
@@ -1239,7 +1745,9 @@ def test_jira_search_filtered_by_project(client, admin_h):
 
     # literal project name (a legitimate JQL project= token) narrows to that project's issues
     by_name = client.get(
-        "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project = payments"}
+        "/atlassian/rest/api/3/search/jql",
+        headers=admin_h,
+        params={"jql": "project = payments", "fields": "summary,project"},
     ).json()
     titles = {i["fields"]["summary"] for i in by_name["issues"]}
     assert titles == {
@@ -1253,7 +1761,7 @@ def test_jira_search_filtered_by_project(client, admin_h):
     by_key = client.get(
         "/atlassian/rest/api/3/search/jql",
         headers=admin_h,
-        params={"jql": f"project = {synth_key}"},
+        params={"jql": f"project = {synth_key}", "fields": "summary,project"},
     ).json()
     assert {i["fields"]["summary"] for i in by_key["issues"]} == titles
 
@@ -1261,9 +1769,10 @@ def test_jira_search_filtered_by_project(client, admin_h):
     # the synthesized one above -- the served spelling resolves...
     served_key = by_key["issues"][0]["key"]
     assert served_key.startswith(synth_key + "-")
-    assert (
-        client.get(f"/atlassian/rest/api/3/issue/{served_key}", headers=admin_h).status_code == 200
+    report = client.get(
+        f"/atlassian/rest/api/3/issue/{served_key}", headers=admin_h, params={"fields": "project"}
     )
+    assert report.status_code == 200, report.text
     # ...but the literal container NAME as an issue-key prefix does not, even though it resolves
     # perfectly well as a JQL project TOKEN just above: `_jira_container_for_key`'s three-way
     # tolerance (provided prefix / synthesized key / literal name) is a deliberate affordance for
@@ -1274,6 +1783,16 @@ def test_jira_search_filtered_by_project(client, admin_h):
     suffix = served_key.rsplit("-", 1)[1]
     aliased = client.get(f"/atlassian/rest/api/3/issue/payments-{suffix}", headers=admin_h)
     assert aliased.status_code == 404
+
+    # an issue's `fields.project`, from `issue/{key}` and from `search/jql` alike, lists `self`
+    # first and ends it in the project's `id`
+    project = report.json()["fields"]["project"]
+    assert project["self"] == f"http://testserver/rest/api/3/project/{project['id']}"
+    expected_fields = ["self", "id", "key", "name", "projectTypeKey", "simplified", "avatarUrls"]
+    assert list(project) == expected_fields
+    assert [list(issue["fields"]["project"].items()) for issue in by_key["issues"]] == [
+        list(project.items())
+    ] * len(by_key["issues"])
 
     # an unresolvable project is strict: zero results, not the unfiltered corpus
     bogus = client.get(
@@ -1287,7 +1806,9 @@ def test_jira_search_filtered_by_project(client, admin_h):
     # and an `ORDER BY` alone, are both the unbounded refusal -- see
     # test_jira_search_reads_a_jql_as_real_does.
     unfiltered = client.get(
-        "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project is not EMPTY"}
+        "/atlassian/rest/api/3/search/jql",
+        headers=admin_h,
+        params={"jql": "project is not EMPTY", "fields": "summary,project"},
     ).json()
     assert {i["fields"]["summary"] for i in unfiltered["issues"]} == titles
 
@@ -1301,7 +1822,7 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
             "source_type": "jira",
             "key": f"PAY-{number}",
             "project": "pay",
-            "title": f"Payment {number}",
+            "title": title,
             "content": "Relevant payment work",
             "author_email": "owner@example.com",
             "assignee": "owner@example.com",
@@ -1309,10 +1830,10 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
             "created": f"2026-02-{created:02}T00:00:00Z",
             "updated": f"2026-03-{updated:02}T00:00:00Z",
         }
-        for number, status, created, updated in (
-            (1, "To Do", 2, 3),
-            (2, "To Do", 3, 1),
-            (10, "In Progress", 1, 2),
+        for number, title, status, created, updated in (
+            (1, "Payment 1", "To Do", 2, 3),
+            (2, "Payment 2", "To Do", 3, 1),
+            (10, "payment 10", "In Progress", 1, 2),
         )
     ]
     rows = [
@@ -1330,6 +1851,9 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
         (" ORDER BY status ASC", [2, 1, 10]),
         (" ORDER BY status DESC", [10, 2, 1]),
         (" ORDER BY status", [10, 2, 1]),
+        (" ORDER BY summary ASC", [1, 10, 2]),
+        (" ORDER BY summary DESC", [2, 10, 1]),
+        (" ORDER BY summary", [1, 10, 2]),
         (" ORDER BY nosuch", [2, 1, 10]),
         (" AND summary ~ Payment ORDER BY key DESC", [10, 2, 1]),
         (" AND assignee is not EMPTY ORDER BY key ASC", [1, 2, 10]),
@@ -1341,7 +1865,7 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
         headers = {"Authorization": f"Bearer {token}"}
         answers = {}
         for suffix, _ in rows:
-            params = {"jql": f"project = PAY{suffix}", "maxResults": 1}
+            params = {"jql": f"project = PAY{suffix}", "maxResults": 1, "fields": "summary"}
             pages = []
             for _ in corpus:
                 response = client.get(
@@ -1361,12 +1885,13 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
     assert answers == expected
 
 
-def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
-    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
-    what each clause was measured to keep is at `_assignee_from_jql` and `_key_from_jql`. In a row,
-    `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's
-    issues, `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a
-    zero before its number, and `{ann}` is ann's account id."""
+def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
+    each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql`, `_name_from_jql`
+    and `_labels_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the
+    served keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
+    `{ann_key_zero}` the same key with a zero before its number, `{todo_id}` and `{task_id}` are the
+    ids of the status and the type ann's issue serves, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1375,12 +1900,15 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
             "title": title,
             "content": "c",
             "author_email": assignee or "ann.lee@x.com",
+            "status": status,
+            "issuetype": issuetype,
+            "labels": {"j1": ["v2", "security"], "j3": ["status"]}.get(doc_id, []),
             **({"assignee": assignee} if assignee else {}),
         }
-        for doc_id, title, assignee in (
-            ("j1", "ann's", "ann.lee@x.com"),
-            ("j2", "bo's", "bo.kim@x.com"),
-            ("j3", "nobody's", None),
+        for doc_id, title, assignee, status, issuetype in (
+            ("j1", "ann's", "ann.lee@x.com", "To Do", "Task"),
+            ("j2", "bo's", "bo.kim@x.com", "In Progress", "Bug"),
+            ("j3", "nobody's", None, "Done", "Task"),
         )
     ]
     ann = synth.atlassian_account_id("ann.lee@x.com")
@@ -1428,6 +1956,7 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
         ("id != {ann_id}", ["bo's", "nobody's"]),
         ("key is not EMPTY", ["ann's", "bo's", "nobody's"]),
         ("key not in (NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("key not in ({ann_key})", ["bo's", "nobody's"]),
         ("key in ({ann_key}, {bo_key}) AND key != {bo_key}", ["ann's"]),
         ("key = {bo_key} AND assignee = {ann}", []),
         ("(key = {ann_key} OR key != {ann_key})", ["ann's", "bo's", "nobody's"]),
@@ -1438,6 +1967,82 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
         ("NOT (key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
         ("!(key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
         ('summary ~ "key = NOPE-1"', []),
+        ('status = "To Do"', ["ann's"]),
+        ('status = "to do"', ["ann's"]),
+        ('status = "In Progress"', ["bo's"]),
+        ("status = Done", ["nobody's"]),
+        ('status in ("To Do", "In Progress")', ["ann's", "bo's"]),
+        ('status != "To Do"', ["bo's", "nobody's"]),
+        ('status = "No Such Status"', []),
+        ("issuetype = Task", ["ann's", "nobody's"]),
+        ("issuetype = Nope", []),
+        ('status = "To Do" AND issuetype = Task', ["ann's"]),
+        ("status = Done AND assignee is not EMPTY", []),
+        ('status not in ("No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ('status not in ("To Do")', ["bo's", "nobody's"]),
+        ("issuetype not in (Task)", ["bo's"]),
+        ("type = Task", ["ann's", "nobody's"]),
+        ("type != Task", ["bo's"]),
+        ('STATUS = "TO DO"', ["ann's"]),
+        ('issuetype = "Tas\u212a"', ["ann's", "nobody's"]),
+        ('status = "In Progre\u017fs"', []),
+        ('status = " To Do"', []),
+        ("status = {todo_id}", ["ann's"]),
+        ('status = "{todo_id}"', ["ann's"]),
+        ("issuetype = {task_id}", ["ann's", "nobody's"]),
+        ("status = EMPTY", []),
+        ("issuetype = null", []),
+        ("status is EMPTY", []),
+        ('status in ("To Do", EMPTY)', ["ann's"]),
+        ("status != EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("status is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("status in (EMPTY)", []),
+        ('status = "EMPTY"', []),
+        ("issuetype is EMPTY", []),
+        ("status != null", ["ann's", "bo's", "nobody's"]),
+        ("status not in (EMPTY)", ["ann's", "bo's", "nobody's"]),
+        ("status = 99999", []),
+        ("status != {todo_id}", ["bo's", "nobody's"]),
+        ("status not in ({todo_id})", ["bo's", "nobody's"]),
+        ('status in ({todo_id}, "In Progress")', ["ann's", "bo's"]),
+        ("type = {task_id}", ["ann's", "nobody's"]),
+        ("type in (Bug, Nope)", ["bo's"]),
+        ("type not in (Task)", ["bo's"]),
+        ('status not in ("To Do") AND type = Task', ["nobody's"]),
+        ("(status = Done OR status != Done)", ["ann's", "bo's", "nobody's"]),
+        ('NOT (status = "No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ('"status" = "To Do"', ["ann's"]),
+        ('"Status" = "In Progress"', ["bo's"]),
+        ("'status' = \"In Progress\"", ["bo's"]),
+        ('"status" != "To Do"', ["bo's", "nobody's"]),
+        ('"issuetype" = Bug', ["bo's"]),
+        ('"type" = Bug', ["bo's"]),
+        ('"key" = {ann_key}', ["ann's"]),
+        ('"issuekey" in ({ann_key}, {bo_key})', ["ann's", "bo's"]),
+        ('"summary" ~ nobody', ["nobody's"]),
+        ('"text" ~ nobody', ["nobody's"]),
+        ('"assignee" is EMPTY', ["nobody's"]),
+        ('"assignee" is not EMPTY', ["ann's", "bo's"]),
+        ('("status" = Done OR "status" != Done)', ["ann's", "bo's", "nobody's"]),
+        ('NOT ("status" = "No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ("labels = V2", ["ann's"]),
+        ('labels = "v2"', ["ann's"]),
+        ("labels = v", []),
+        ("labels in (v2, nosuch)", ["ann's"]),
+        ("labels != v2", ["nobody's"]),
+        ("labels not in (v2, status)", []),
+        ("labels is EMPTY", ["bo's"]),
+        ("labels is not EMPTY", ["ann's", "nobody's"]),
+        ("labels = EMPTY", ["bo's"]),
+        ("labels = null", ["bo's"]),
+        ("labels = NULL", ["bo's"]),
+        ("labels in (EMPTY)", ["bo's"]),
+        ("labels in (nosuch, EMPTY)", ["bo's"]),
+        ('labels = "EMPTY"', []),
+        ("labels != EMPTY", ["ann's", "nobody's"]),
+        ("labels = v2 AND labels = security", ["ann's"]),
+        ("labels = v2 AND labels = status", []),
+        ('labels = "status" AND "status" = Done', ["nobody's"]),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
@@ -1447,7 +2052,12 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
             r = client.get(
                 "/atlassian/rest/api/3/search/jql",
                 headers={"Authorization": f"Bearer {token}"},
-                params={"jql": f"project = pay AND {clause}", "maxResults": 50, **params},
+                params={
+                    "jql": f"project = pay AND {clause}",
+                    "maxResults": 50,
+                    "fields": "summary,status,issuetype",
+                    **params,
+                },
             )
             assert r.status_code == 200, r.text
             return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
@@ -1465,6 +2075,8 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
             "ann_id": served["ann's"]["id"],
             "bo_key": served["bo's"]["key"],
             "bo_id": served["bo's"]["id"],
+            "todo_id": served["ann's"]["fields"]["status"]["id"],
+            "task_id": served["ann's"]["fields"]["issuetype"]["id"],
         }
         answers = {
             clause: titles(
@@ -1489,6 +2101,511 @@ def test_jira_search_filters_on_assignee_and_key_clauses(tmp_path):
         assert sorted(first + second) == ["bo's", "nobody's"] and page["isLast"] is True
 
 
+def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypatch):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps in
+    the order of `ORDER BY summary`, as bo, with `{bo}` bo's account id; what each was measured to
+    keep is at `_assignee_history_from_jql`. `was bo's` and `never's` copy the two kinds of issue
+    the measurement's six come to: an assignee that became bo and went back to nobody, and no
+    assignee at all. The others are states the measurement did not have: `by id's` has that history
+    written as account ids with no names, `reassigned` has a move from ann to bo, `created bo's`
+    and `created ann's` were assigned when they were made and have no changelog, `ann then bo's`
+    went from nobody to ann to bo in two changes, `other id's` has ann's account id beside bo's
+    name, `unknown's` has an assignee named Unknown, `status only's` changes only its status (and
+    has an entry with no items), `wrapped's` keeps its changelog as an object with `histories` and
+    `junk's` as entries that are not changes, and `carol's` went from nobody to `{carol}`, Carol
+    Day, an account no other row of the corpus names."""
+
+    def history(*changes, field="assignee"):
+        return [
+            {
+                "id": str(n),
+                "created": f"2026-11-28T07:49:{30 + n}.222+0000",
+                "items": [{"field": field, **change}],
+            }
+            for n, change in enumerate(changes, 1)
+        ]
+
+    bo = synth.atlassian_account_id("bo.kim@x.com")
+    ann = synth.atlassian_account_id("ann.lee@x.com")
+    carol = synth.atlassian_account_id("carol.day@x.com")
+    no_one = {"from": None, "fromString": None}
+    issue = {
+        "source_type": "jira",
+        "project": "pay",
+        "content": "c",
+        "author_email": "bo.kim@x.com",
+        "issuetype": "Task",
+        "status": "To Do",
+        "created": "2026-11-28T07:40:00Z",
+    }
+    # title: its changelog, its assignee and its status
+    issues = {
+        "was bo's": (
+            history(
+                {**no_one, "toString": "Bo Kim"},
+                {"fromString": "Bo Kim", "to": None, "toString": None},
+            ),
+            None,
+            "To Do",
+        ),
+        "never's": (None, None, "To Do"),
+        "by id's": (history({**no_one, "to": bo}, {"from": bo, "to": None}), None, "To Do"),
+        "reassigned": (history({"from": ann, "to": bo}), "bo.kim@x.com", "To Do"),
+        "created bo's": (None, "bo.kim@x.com", "Done"),
+        "created ann's": (None, "ann.lee@x.com", "To Do"),
+        "ann then bo's": (
+            history(
+                {**no_one, "to": ann, "toString": "Ann Lee"},
+                {"from": ann, "fromString": "Ann Lee", "to": bo, "toString": "Bo Kim"},
+            ),
+            "bo.kim@x.com",
+            "To Do",
+        ),
+        "other id's": (
+            history({**no_one, "to": ann, "toString": "Bo Kim"}),
+            "ann.lee@x.com",
+            "To Do",
+        ),
+        "carol's": (history({**no_one, "to": carol, "toString": "Carol Day"}), None, "To Do"),
+        "unknown's": (history({**no_one, "toString": "Unknown"}), None, "To Do"),
+        "status only's": (
+            [
+                *history({"fromString": "To Do", "toString": "Done"}, field="status"),
+                {"id": "9", "created": "2026-11-28T07:50:00.000+0000"},
+            ],
+            None,
+            "To Do",
+        ),
+        "wrapped's": ({"histories": history({**no_one, "toString": "Bo Kim"})}, None, "To Do"),
+        "junk's": (
+            [
+                None,
+                {"items": None},
+                {"items": [None, "assignee"]},
+                *history({"fromString": 7, "toString": ["Bo Kim"]}),
+            ],
+            None,
+            "To Do",
+        ),
+    }
+    corpus = [
+        {
+            **issue,
+            "doc_id": f"j{n}",
+            "title": title,
+            "status": status,
+            **({"changelog": log} if log else {}),
+            **({"assignee": assignee} if assignee else {}),
+        }
+        for n, (title, (log, assignee, status)) in enumerate(issues.items(), 1)
+    ]
+
+    def order(*titles):
+        return sorted(titles, key=str.lower)
+
+    everyone = order(*issues)
+    was_bo = order(
+        "by id's", "ann then bo's", "created bo's", "reassigned", "was bo's", "wrapped's"
+    )
+    was_empty = order(
+        "by id's", "ann then bo's", "carol's", "other id's", "unknown's", "was bo's", "wrapped's"
+    )
+    never_bo = order(*set(everyone) - set(was_bo))
+    changed = order(
+        "by id's",
+        "ann then bo's",
+        "carol's",
+        "other id's",
+        "reassigned",
+        "unknown's",
+        "was bo's",
+        "wrapped's",
+    )
+    rows = [
+        # the clause as written: bo is assigned `created bo's`, `reassigned` and `ann then bo's`
+        ("assignee = currentUser()", order("ann then bo's", "created bo's", "reassigned")),
+        # the WAS family reads the changelog and the assignee an issue holds now
+        ("assignee was currentUser()", was_bo),
+        ("assignee was in (currentUser())", was_bo),
+        ("assignee was EMPTY", was_empty),
+        ("assignee was in (EMPTY)", was_empty),
+        ("assignee was not currentUser()", never_bo),
+        ("assignee was not in (currentUser())", never_bo),
+        ("assignee was not in (currentUser(), currentUser())", never_bo),
+        # each value of a list hits an issue the other does not, in either order
+        ("assignee was in (currentUser(), EMPTY)", order(*set(was_bo) | set(was_empty))),
+        ("assignee was in (EMPTY, currentUser())", order(*set(was_bo) | set(was_empty))),
+        ("assignee was in (currentUser(), currentUser())", was_bo),
+        # CHANGED reads the transitions alone, and from and to are the two sides of one change
+        ("assignee changed", changed),
+        ("assignee changed from currentUser()", ["by id's", "was bo's"]),
+        ("assignee changed to EMPTY", ["by id's", "was bo's"]),
+        ("assignee changed from EMPTY", was_empty),
+        (
+            "assignee changed to currentUser()",
+            order("by id's", "ann then bo's", "reassigned", "was bo's", "wrapped's"),
+        ),
+        ("assignee changed from EMPTY to currentUser()", ["by id's", "was bo's", "wrapped's"]),
+        # the keywords in any case, the field quoted, and tabs and newlines between the tokens
+        ("ASSIGNEE WAS currentUser ( )", was_bo),
+        ("assignee\tWAS\nIN\t(currentuser(),\nempty)", order(*set(was_bo) | set(was_empty))),
+        ('"assignee" changed', changed),
+        ("assignee changed ORDER BY summary DESC", changed[::-1]),
+        # each clause narrows the answer, with the other filters
+        ("assignee was currentUser() AND assignee was EMPTY", order(*set(was_bo) & set(was_empty))),
+        ("assignee = currentUser() AND assignee was EMPTY", ["ann then bo's"]),
+        ("status = Done AND assignee was currentUser()", ["created bo's"]),
+        ("status = Done AND assignee was not currentUser()", []),
+        ("(assignee was currentUser() AND status = Done)", ["created bo's"]),
+        # left unread, so every issue stays: an `OR` or a `NOT`, a time or an author
+        ("(assignee was currentUser() OR assignee was EMPTY)", everyone),
+        ("NOT assignee was currentUser()", everyone),
+        ("assignee was currentUser() by nosuchuser", everyone),
+        ("assignee was in (currentUser()) by nosuchuser", everyone),
+        ('assignee was currentUser() after "2026-11-29"', everyone),
+        ('assignee was currentUser() before "2026-11-27"', everyone),
+        ('assignee was currentUser() on "2026-11-27"', everyone),
+        ('assignee was currentUser() during ("2026-11-27", "2026-11-28")', everyone),
+        ("assignee changed by nosuchuser", everyone),
+        # a name nobody in the corpus has keeps no issue (measured: `was nosuchuser` and
+        # `changed from nosuchuser` answered none, with no warning), alone or as a whole list
+        ("assignee was nosuchuser", []),
+        ("assignee changed from nosuchuser", []),
+        ('assignee was "no such user"', []),
+        ("assignee was in (nosuchuser)", []),
+        ("assignee was in (nosuchuser, other)", []),
+        ("assignee changed to nosuchuser", []),
+        ("assignee changed from nosuchuser to other", []),
+        ("assignee changed from EMPTY to nosuchuser", []),
+        ('assignee was "EMPTY"', []),
+        ('assignee changed from "empty"', []),
+        # a name or an account id a user has is not measured, so it is left unread
+        ('assignee was "bo kim"', everyone),
+        ('assignee was "Ann Lee"', everyone),
+        ("assignee was {bo}", everyone),
+        ('assignee was "bo.kim@x.com"', everyone),
+        ('assignee was "BO.KIM@X.COM"', everyone),
+        ("assignee was in ({bo})", everyone),
+        ('assignee was in ("bo kim", "ann lee")', everyone),
+        ('assignee was in ("bo kim", nosuchuser)', everyone),
+        ("assignee changed to {bo}", everyone),
+        ('assignee changed to "Bo Kim"', everyone),
+        ('assignee changed from "ann lee"', everyone),
+        ("assignee changed from {bo} to nosuchuser", everyone),
+        # and so is one that only a change to an assignee has
+        ('assignee was "carol day"', everyone),
+        ("assignee was {carol}", everyone),
+        ("assignee changed to {carol}", everyone),
+        # a list that mixes names with other values, and a name under `was not`
+        ("assignee was in (currentUser(), nosuchuser)", everyone),
+        ("assignee was in (nosuchuser, EMPTY)", everyone),
+        ("assignee was not nosuchuser", everyone),
+        ("assignee was not in (nosuchuser)", everyone),
+        ("assignee was not in (currentUser(), nosuchuser)", everyone),
+        ('assignee was "currentUser"()', everyone),
+        ("assignee was nosuchuser by other", everyone),
+        # a function other than currentUser(), `null`, and `EMPTY` under `was not`
+        ("assignee was currentLogin()", everyone),
+        ("assignee was currentUser(x)", everyone),
+        ("assignee changed from currentLogin()", everyone),
+        ("assignee was null", everyone),
+        ("assignee changed to null", everyone),
+        ("assignee was not EMPTY", everyone),
+        ("assignee was not in (currentUser(), EMPTY)", everyone),
+        # a clause that is not read whole: both sides in the other order, a side twice, a `from`
+        # after `was`, and a value or a list that is a group
+        ("assignee changed to currentUser() from EMPTY", everyone),
+        ("assignee changed from EMPTY from currentUser()", everyone),
+        ("assignee changed to EMPTY to currentUser()", everyone),
+        ("assignee changed from EMPTY to currentUser() to EMPTY", everyone),
+        ("assignee was currentUser() from EMPTY", everyone),
+        ("assignee was currentUser() to EMPTY", everyone),
+        ("assignee was (currentUser())", everyone),
+        ("assignee was in ((currentUser()))", everyone),
+        ("assignee was in (EMPTY, (currentUser()))", everyone),
+        ("assignee changed from (currentUser())", everyone),
+        # a clause inside the values of another is no clause of the query
+        ('component = "x OR assignee was currentUser()"', everyone),
+        ('component = "x) AND assignee was currentUser()"', everyone),
+        ("component = f(assignee was currentUser())", everyone),
+        ("component = f(x, assignee changed to EMPTY)", everyone),
+        ("component in (assignee, x) AND assignee was currentUser()", was_bo),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        tokens = {u["email"]: u["token"] for u in written["users"]}
+        warned = {}
+
+        def search(clause, token, **params):
+            order_by = "" if "ORDER BY" in clause else " ORDER BY summary"
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {token}"},
+                params={
+                    "jql": f"project = pay AND {clause}{order_by}",
+                    "fields": "summary",
+                    **params,
+                },
+            )
+            assert r.status_code == 200, r.text
+            warned[clause] = r.json().get("warningMessages")
+            return [i["fields"]["summary"] for i in r.json()["issues"]], r.json()
+
+        answers = {
+            clause: search(clause.format(bo=bo, carol=carol), tokens["bo.kim@x.com"])[0]
+            for clause, _ in rows
+        }
+        assert answers == {clause: want for clause, want in rows}
+        # Jira's unknown-user warning is not written for these
+        assert not any(warned.values())
+        # the admin token is no one's account, so `currentUser()` names nobody there
+        admin = written["admin_token"]
+        assert search("assignee was currentUser()", admin)[0] == []
+        assert search("assignee was not currentUser()", admin)[0] == everyone
+        # the page is cut from what the clause keeps: a hit after a candidate it drops comes in
+        # the page it is, and the last page is the last
+        pages, token = [], None
+        while True:
+            titles, page = search(
+                "assignee was currentUser()",
+                tokens["bo.kim@x.com"],
+                maxResults=4,
+                **({"nextPageToken": token} if token else {}),
+            )
+            pages.append((titles, page["isLast"]))
+            token = page.get("nextPageToken")
+            if page["isLast"]:
+                break
+        assert pages == [(was_bo[:4], False), (was_bo[4:], True)]
+        # the users the corpus has are read once, and only for a clause that names one
+        looked_up = []
+        known_users = routers_atlassian._jira_known_users
+        monkeypatch.setattr(
+            routers_atlassian,
+            "_jira_known_users",
+            lambda *a: looked_up.append(a) or known_users(*a),
+        )
+        for clause in ("status = Done", 'assignee = "bo.kim@x.com"', "assignee was currentUser()"):
+            search(clause, tokens["bo.kim@x.com"])
+        assert looked_up == []
+        search("assignee was nosuchuser AND assignee changed to other", tokens["bo.kim@x.com"])
+        assert len(looked_up) == 1
+
+
+def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
+    what real was measured to keep is at `_date_from_jql` and `_jql_moment`. `recent` was created
+    ten days and updated two hours before the test ran."""
+    now = int(time.time())
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": title,
+            "project": "pay",
+            "title": title,
+            "content": "c",
+            "author_email": "ann.lee@x.com",
+            "created": created,
+            "updated": updated,
+        }
+        for title, created, updated in (
+            ("september", "2026-09-03T10:00:00Z", "2026-09-04T10:00:00Z"),
+            ("november", "2026-11-16T07:00:00Z", "2026-11-20T07:00:00Z"),
+            ("recent", now - 10 * 86400, now - 7200),
+        )
+    ]
+    every = ["november", "recent", "september"]
+    rows = [
+        ('created >= "2026-03-01"', every),
+        ('"created" >= "2026-11-01"', ["november", "recent"]),
+        ("'updated' < \"2026-11-01\"", ["september"]),
+        ('"UPDATED" >= "2026-11-18"', ["november", "recent"]),
+        ('created < "2026-02-01"', []),
+        ('created >= "2026-11-01"', ["november", "recent"]),
+        ('created < "2026-11-01"', ["september"]),
+        ('created > "2026-09-03" AND created < "2026-11-16"', ["september"]),
+        ('created = "2026-11-16"', []),
+        ('created = "2026-11-16 07:00"', ["november"]),
+        ('created <= "2026/11/16 07:00"', ["november", "september"]),
+        ('created > "2026/11/16"', ["november", "recent"]),
+        ('created >= "2026-1-5"', every),
+        ('created < "2026-1-5"', []),
+        ('created = "2026-11-16 7:00"', ["november"]),
+        ('created >= "2026-11-16 07:00:30"', ["november", "recent"]),
+        ('created >= "2026-11-16 24:00"', ["recent"]),
+        ('created >= "2026-02-30"', every),
+        ('created < "2026-02-30"', []),
+        ('created >= "0000-01-01"', []),
+        ('created < "0000-01-01"', []),
+        ('updated >= "2026-11-18"', ["november", "recent"]),
+        ('updated >= "2999-01-01"', []),
+        ('createdDate < "2026-11-01"', ["september"]),
+        ('updatedDate < "2026-11-01"', ["september"]),
+        ("created >= -2w", ["recent"]),
+        ("created >= -11d", ["recent"]),
+        ("created >= -11D", ["recent"]),
+        ('created >= "-1w 4d"', ["recent"]),
+        ('created <= "-1w 4d"', ["november", "september"]),
+        ('created >= "-1d"', []),
+        ("created < -1d", every),
+        ("updated >= -3h", ["recent"]),
+        ("updated >= -60m", []),
+        ("updated >= -60M", []),
+        ("created >= 1790812800000", ["november", "recent"]),
+        ("created < 1790812800000", ["september"]),
+        ("updated >= 1790812800000", ["november", "recent"]),
+        ("created >= 01790812800000", ["november", "recent"]),
+        ("created = 1794812400000", ["november"]),
+        ("created = 1794812400001", []),
+        ("created >= 1794812400001", ["recent"]),
+        ("created >= 1790812800", every),
+        ("created >= 0", every),
+        ("created >= -2880", every),
+        ("created < 0", []),
+        ("created >= 1790812800000.5", []),
+        ("created < 1790812800000.5", []),
+        ('created >= "-15000"', ["recent"]),
+        ('created < "-15000"', ["november", "september"]),
+        ('created >= "-1440"', []),
+        ('created >= "1"', []),
+        ('created < "1"', every),
+        ('created >= "1790812800000"', []),
+        ('created < "1790812800000"', every),
+        ("created >= 9223372036854775807", []),
+        ("created < 9223372036854775807", every),
+        ("created >= 9223372036854775808", []),
+        ("created < 9223372036854775808", []),
+        ("created >= " + "9" * 400, []),
+        ("created < -" + "9" * 400, []),
+        ('created >= "76861433640456"', []),
+        ('created >= "76861433640457"', every),
+        ('created >= "9223372036854775807"', every),
+        ('created < "9223372036854775807"', []),
+        ('created >= "' + "9" * 400 + '"', every),
+        ('created < "-' + "9" * 400 + '"', []),
+        ('created >= "-1w4d"', []),
+        ('created >= "-1w -4d"', []),
+        ("created >= -1y", []),
+        ("created < -1y", []),
+        ("created >= nope", []),
+        ('created >= "2026-13-45"', []),
+        ('created < "2026-11-16 25:00"', []),
+        ('created < "2026-11-16 11:60"', []),
+        ('created >= "2026-11-16T07:00"', []),
+        ('created >= "16/Nov/26"', []),
+        ('created < "2026-11-01" AND summary ~ september', ["september"]),
+        ('created < "2026-11-01" AND summary ~ november', []),
+        ('(created < "2026-02-01" OR updated < "2026-02-01")', every),
+        ('NOT created < "2026-02-01"', every),
+        ('summary ~ "created < 2026"', []),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+
+        def search(clause, **params):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params={
+                    "jql": f"project = pay AND {clause}",
+                    "maxResults": 50,
+                    "fields": "summary",
+                    **params,
+                },
+            )
+            assert r.status_code == 200, r.text
+            return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
+
+        answers = {clause: search(clause)[0] for clause, _ in rows}
+        assert answers == {clause: want for clause, want in rows}
+
+        # the page is cut from what the clause keeps
+        clause = 'created >= "2026-11-01"'
+        first, page = search(clause, maxResults=1)
+        assert len(first) == 1 and page["isLast"] is False
+        second, page = search(clause, maxResults=1, nextPageToken=page["nextPageToken"])
+        assert sorted(first + second) == ["november", "recent"] and page["isLast"] is True
+
+
+def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals(tmp_path):
+    """Each row is a whole `jql` and the summaries of the issues it keeps; real reads the field
+    name in quotes or in capitals as bare, as `_jql_field` records. What each operator and a
+    project's id keep is at `_project_from_jql`."""
+    pay_id, ops_id = synth.github_user_id("pay"), synth.github_user_id("ops")
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": title,
+            "project": project,
+            "title": title,
+            "content": "c",
+            "author_email": "ann.lee@x.com",
+        }
+        for project, title in (("pay", "in pay"), ("ops", "in ops"), ("misc", "in misc"))
+    ]
+    rows = [
+        ("project = pay", ["in pay"]),
+        ('"project" = pay', ["in pay"]),
+        ("'project' = pay", ["in pay"]),
+        ('"PROJECT" = "pay"', ["in pay"]),
+        ("PROJECT = pay", ["in pay"]),
+        ('"project" = ops', ["in ops"]),
+        ('"project" = nosuch', []),
+        ('"project" = pay AND "summary" ~ ops', []),
+        ("project = PAY", ["in pay"]),
+        ("project = pay OR project = nosuch", ["in pay"]),
+        ("project in (pay)", ["in pay"]),
+        ('project IN ("PAY", nosuch)', ["in pay"]),
+        ("project in (nosuch)", []),
+        ("project in (pay, ops)", ["in ops", "in pay"]),
+        ("project in (pay, ops) AND summary ~ ops", ["in ops"]),
+        ("project != pay", ["in misc", "in ops"]),
+        ("project != nosuch", ["in misc", "in ops", "in pay"]),
+        ("project != pay AND project != ops", ["in misc"]),
+        ("project not in (pay)", ["in misc", "in ops"]),
+        ("project NOT IN (nosuch)", ["in misc", "in ops", "in pay"]),
+        ("project not in (pay, ops)", ["in misc"]),
+        (f"project = {pay_id}", ["in pay"]),
+        (f'project = "{pay_id}"', ["in pay"]),
+        (f"project in ({ops_id}, nosuch)", ["in ops"]),
+        (f"project != {pay_id}", ["in misc", "in ops"]),
+        ("project = 99999", []),
+        ("project = pay AND (labels = a OR labels = b)", ["in pay"]),
+        ("project is not EMPTY", ["in misc", "in ops", "in pay"]),
+        ('summary ~ "project != pay"', []),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        answers = {}
+        for jql, _ in rows:
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params={"jql": jql, "maxResults": 50, "fields": "summary"},
+            )
+            assert r.status_code == 200, r.text
+            answers[jql] = sorted(i["fields"]["summary"] for i in r.json()["issues"])
+        assert answers == {jql: want for jql, want in rows}
+
+        # Two projects of the three are kept from the whole match set before the page is cut, so
+        # pages of one issue hold one each and the last carries no `nextPageToken`.
+        pages, token = [], None
+        for _ in range(3):
+            params = {"jql": "project in (pay, ops)", "maxResults": 1, "fields": "summary"}
+            if token:
+                params["nextPageToken"] = token
+            page = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params=params,
+            ).json()
+            pages.append([i["fields"]["summary"] for i in page["issues"]])
+            token = page.get("nextPageToken")
+            if token is None:
+                break
+        assert sorted(pages) == [["in ops"], ["in pay"]] and token is None
+
+
 def _service(status, exception, message):
     data = {"authorized": True, "valid": True, "errors": [], "successful": True}
     return status, {
@@ -1508,6 +2625,10 @@ def _no_space(key):
 
 def _no_type(name):
     return _service(501, _NOT_IMPLEMENTED, f"Cannot find custom content type : {name}")
+
+
+def _number_format(rest):
+    return f'java.lang.NumberFormatException: For input string: "{rest}"'
 
 
 def _bare(status, message):
@@ -1535,6 +2656,20 @@ def _not_custom(name):
     return _bare(
         400, f"java.lang.IllegalArgumentException: Type is not a custom content type : {name}"
     )
+
+
+def _not_a_number(part):
+    return _bare(400, _number_format(part))
+
+
+def _orderby(part, value):
+    return _service(400, "api.BadRequestException", f"Unsupported orderBy {part}: {value}")
+
+
+_ORDERBY_ID = _bare(400, "java.lang.IllegalArgumentException: Unknown order by field: ID")
+_ORDERBY_CUSTOM = _bare(
+    400, "java.lang.IllegalArgumentException: orderBy is not supported for custom content"
+)
 
 
 # The rows `_CONTENT_TYPES` records, each a request real answered with the site's space key where
@@ -1610,6 +2745,122 @@ _CONTENT_SPACE_AND_TYPE = [
     ([("spaceKey", "NOPE"), ("type", "attachment")], _no_space("NOPE")),
     ([("spaceKey", "handbook"), ("type", "attachment")], _ATTACHMENT),
     ([("title", "{title}"), ("type", "attachment")], _ATTACHMENT),
+    ([("postingDay", "nope"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    ([("postingDay", "2026"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    ([("postingDay", "nope"), ("start", "100001")], _START),
+    ([("postingDay", "nope"), ("type", "page"), ("start", "100001")], _START),
+    ([("postingDay", "nope"), ("type", "bogus"), ("start", "100001")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "page")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "bogus")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "bogus"), ("title", "x")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("title", "x")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "comment")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "folder")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "whiteboard")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "attachment")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("limit", "-1")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("postingDay", "2026-01-01")], _not_a_number("nope,2026")),
+    ([("postingDay", "2026-01-01"), ("postingDay", "nope")], _not_a_number("01,nope")),
+    ([("postingDay", "2026-01-01"), ("postingDay", "2026-01-01")], _not_a_number("01,2026")),
+    # `orderby`, alone and repeated
+    *[
+        ([("orderby", value)], _orderby("field", value))
+        for value in (
+            "bogus", "created", "lastmodified", "modified", "version", "name", "type", "status",
+            "space", "creator", "history", "history.lastUpdated", "history.createddate",
+            "History.createdDate", "history.createdDate.x", "TITLE", "ID", "Id", "title:asc",
+            "-title", "title\tasc", "title,id", "id,title", "title,title", " ", "ID asc",
+            "TITLE asc", "bogus asc",
+        )
+    ],
+    *[
+        ([("orderby", value)], _orderby("direction", value))
+        for value in (
+            "title DESC", "title ASC", "history.createdDate DESC", "history.createdDate foo",
+            "bogus DESC", "id foo", "title asc desc", "title asc,history.createdDate", "title asc ",
+            "title  asc", " title", "  ",
+        )
+    ],
+    *[([("orderby", value)], _ORDERBY_ID) for value in ("id", "id asc", "id desc")],
+    *[
+        ([("orderby", value)], "listed")
+        for value in (
+            "title", "title asc", "title desc", "history.createdDate", "history.createdDate asc",
+            "history.createdDate desc", "title ", "",
+        )
+    ],
+    ([("orderby", "title"), ("orderby", "bogus")], _orderby("field", "title,bogus")),
+    ([("orderby", "bogus"), ("orderby", "title")], _orderby("field", "bogus,title")),
+    ([("orderby", "title"), ("orderby", "title")], _orderby("field", "title,title")),
+    ([("orderby", "id"), ("orderby", "title")], _orderby("field", "id,title")),
+    ([("orderby", "title"), ("orderby", "")], _orderby("field", "title,")),
+    ([("orderby", ""), ("orderby", "title")], _orderby("field", ",title")),
+    # `orderby` beside the listing's other refusals, in the order `_refuse_content_orderby` gives
+    ([("orderby", "bogus"), ("start", "100001")], _START),
+    ([("orderby", "title DESC"), ("start", "100001")], _START),
+    ([("orderby", "bogus"), ("type", "bogus"), ("start", "100001")], _orderby("field", "bogus")),
+    *[
+        ([("orderby", value), *query], _orderby(part, value))
+        for part, value in (("field", "bogus"), ("direction", "title DESC"))
+        for query in (
+            [("spaceKey", "NOPE")], [("postingDay", "nope")], [("type", "comment")],
+            [("limit", "-1")], [("type", "whiteboard")], [("type", "attachment")],
+            [("type", "bogus")], [("type", "bogus"), ("spaceKey", "handbook")],
+            [("type", "bogus"), ("title", "x")], [("spaceKey", "handbook")], [("title", "x")],
+            [("limit", "0")], [("expand", "bogus")],
+        )
+    ],
+    ([("orderby", "id"), ("start", "100001")], _START),
+    ([("orderby", "id"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    ([("orderby", "id"), ("postingDay", "nope")], _not_a_number("nope")),
+    ([("orderby", "id"), ("limit", "-1")], _NEGATIVE_LIMIT),
+    ([("orderby", "id"), ("type", "bogus"), ("start", "100001")], _no_type("bogus")),
+    *[
+        ([("orderby", value), *query], want)
+        for value in ("title", "title ", "id", "history.createdDate desc", "")
+        for query, want in (
+            ([("type", "whiteboard")], _not_custom("whiteboard")),
+            ([("type", "comment")], _COMMENTS),
+            ([("type", "attachment")], _ATTACHMENT),
+            ([("type", "bogus")], _no_type("bogus")),
+        )
+    ],
+    *[
+        ([("orderby", value), ("type", "bogus"), query], _ORDERBY_CUSTOM)
+        for value in ("title", "title ", "id", "history.createdDate desc")
+        for query in (("spaceKey", "handbook"), ("title", "x"))
+    ],
+    ([("orderby", "title"), ("type", "bogus"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    *[
+        ([("orderby", "title"), ("type", "bogus"), query, ("start", "100001")], _ORDERBY_CUSTOM)
+        for query in (("spaceKey", "handbook"), ("title", "x"))
+    ],
+    ([("orderby", ""), ("type", "bogus"), ("spaceKey", "handbook")], "empty"),
+    ([("orderby", ""), ("type", "bogus"), ("title", "x")], "empty"),
+    *[
+        ([("orderby", value), ("type", "blogpost")], "empty")
+        for value in ("title", "title ", "history.createdDate desc", "")
+    ],
+    *[
+        ([("orderby", "id"), *query], _ORDERBY_ID)
+        for query in (
+            [("type", "blogpost")], [("spaceKey", "handbook")], [("title", "x")], [("limit", "0")],
+            [("expand", "bogus")],
+        )
+    ],
+    *[
+        ([("orderby", value), ("type", "bogus"), ("spaceKey", "handbook"), query], want)
+        for value in ("title", "id")
+        for query, want in (
+            (("postingDay", "nope"), _not_a_number("nope")),
+            (("limit", "-1"), _NEGATIVE_LIMIT),
+        )
+    ],
+    ([("orderby", "title"), ("type", "whiteboard"), ("spaceKey", "handbook")], _not_custom("whiteboard")),
+    *[
+        ([("orderby", value), ("type", "attachment"), ("spaceKey", "handbook")], _ATTACHMENT)
+        for value in ("title", "id")
+    ],
 ]
 # fmt: on
 
@@ -2395,6 +3646,114 @@ def test_confluence_cql_search_refuses_a_request_with_no_first_cql(client, admin
     assert _failures(_no_first_cql, _NO_FIRST_CQL, client, admin_h) == {}
 
 
+def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
+    """A row's `cqlcontext` is refused with :func:`backlot.errors.atlassian.cql_context_not_parsed`,
+    naming the first value sent, or served the matching results; the last three
+    rows place the refusal among the route's other 400s."""
+    url = "/atlassian/wiki/rest/api/search"
+    page = [("cql", "type=page"), ("limit", "1")]
+    baseline = client.get(url, headers=admin_h, params=page).json()
+    served = (baseline["totalSize"], [row["content"]["id"] for row in baseline["results"]])
+    exception = "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
+    refused = exception + "Could not parse Search Context from cql context param "
+    invalid = (
+        "nope",
+        '{"a":',
+        "[]",
+        "1",
+        '""',
+        "true",
+        " ",
+        '{"a":NaN}',
+        '{"a":Infinity}',
+        "{'a':1}",
+        '{"a":' + "1" * 1001 + "}",
+        '{"a":' + "1" * 4301 + "}",
+        '{"a":1.' + "1" * 999 + "e1}",
+        '{"a":' + "[" * 1000 + "]" * 1000 + "}",
+        '{"spaceKey":{}}',
+        '{"spaceKey":["x"]}',
+        '{"contentId":"abc"}',
+        '{"contentId":" 1"}',
+        '{"contentId":"9223372036854775808"}',
+        '{"contentId":9223372036854775808}',
+        '{"contentId":1.0}',
+        '{"contentId":true}',
+        '{"contentStatuses":"current"}',
+        '{"contentStatuses":[1]}',
+        # real answers these two with a null-pointer 500
+        "null",
+        '{"contentStatuses":[null]}',
+    )
+    valid = (
+        "{}",
+        '{"a":1}',
+        '{"spaceKey":1}',
+        '{"spaceKey":"MFS"}',
+        '{"spaceKey":"ZZNOPE"}',
+        "",
+        " {} ",
+        '{"a":1} x',
+        '{"a":1}{"b":2}',
+        '{"a":-' + "1" * 1000 + "}",
+        '{"a":1.' + "1" * 998 + "e1}",
+        '{"a":' + "[" * 500 + "]" * 500 + "}",
+        '{"spaceKey":null}',
+        '{"spaceKey":true}',
+        '{"contentId":"+1"}',
+        '{"contentId":"\u0665"}',
+        '{"contentId":"0123"}',
+        '{"contentId":-9223372036854775808}',
+        '{"contentId":null}',
+        '{"contentStatuses":["current"]}',
+        '{"contentStatuses":["Current"]}',
+        '{"contentStatuses":["CURRENT"]}',
+        '{"contentStatuses":["trashed"]}',
+        '{"contentStatuses":["nope"]}',
+        '{"contentStatuses":["current","draft"]}',
+        '{"contentStatuses":["nope","draft"]}',
+        '{"contentStatuses":[]}',
+        '{"contentStatuses":null}',
+    )
+    # The status cases measured in confluence_cql_search, beside the parsing cases above.
+    empty = (
+        '{"contentStatuses":["draft"]}',
+        '{"contentStatuses":["archived"]}',
+        '{"contentStatuses":["draft","archived"]}',
+        '{"contentStatuses":["DRAFT"]}',
+        '{"contentStatuses":["Draft"]}',
+        '{"contentStatuses":["ARCHIVED"]}',
+        '{"contentStatuses":["draft","draft"]}',
+        '{"contentStatuses":["archived","draft"]}',
+    )
+    rows = [
+        *(([*page, ("cqlcontext", value)], 200, (0, [])) for value in empty),
+        *(([*page, ("cqlcontext", value)], 400, refused + value) for value in invalid),
+        *(([*page, ("cqlcontext", value)], 200, served) for value in valid),
+        ([*page, ("cqlcontext", ""), ("cqlcontext", "nope")], 200, served),
+        ([*page, ("cqlcontext", "nope"), ("cqlcontext", "{}")], 400, refused + "nope"),
+        (
+            [("limit", "1"), ("cqlcontext", "nope")],
+            400,
+            exception + "cql query parameter is required",
+        ),
+        ([("cql", "type=page"), ("limit", "-1"), ("cqlcontext", "nope")], 400, refused + "nope"),
+        ([("cql", "type=page and"), ("limit", "1"), ("cqlcontext", "nope")], 400, refused + "nope"),
+    ]
+    got = []
+    for query, _, _ in rows:
+        r = client.get(url, headers=admin_h, params=query)
+        body = r.json()
+        answer = (
+            body.get("message")
+            if r.status_code != 200
+            else (body["totalSize"], [row["content"]["id"] for row in body["results"]])
+        )
+        got.append((query, r.status_code, answer))
+    assert got == rows
+    assert routers_atlassian._cql_context('{"a":' + "[" * 10**6 + "]" * 10**6 + "}") is None
+
+
 def test_confluence_cql_search_reads_its_content_type_as_jaxrs_does(client, admin_h):
     """Pins the search's `Content-Type` refusal (``_refuse_the_search_media_type`` and
     ``_CONFLUENCE_JAXRS_GETS`` in ``backlot.routers.atlassian``), with no credential and with one,
@@ -2643,7 +4002,8 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
         broken(f"{missing}/child/comment?x=%zz", 49),
         broken(f"{missing}/child/attachment?x=%zz", 69, site="http://testserver"),
         broken(f"{missing}/label?x=%zz", 41),
-        # ahead of a negative or zero page, a page past Java's `int`, a type and a missing key or id
+        # ahead of a negative or zero page, a page past Java's `int`, a type, a `postingDay` that
+        # does not read, an `orderby` and a missing key or id
         broken("/wiki/rest/api/space?limit=-1&x=%zz", 32),
         broken("/wiki/rest/api/space?spaceKey=NOSUCHZZ&x=%zz", 41),
         broken(f"{content}?start=-1&x=%zz", 34),
@@ -2651,6 +4011,11 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
         broken(f"{content}?type=nope&x=%zz", 35),
         broken(f"{content}?type=attachment&x=%zz", 41),
         broken(f"{content}?spaceKey=NOSUCHZZ&x=%zz", 43),
+        broken(f"{content}?postingDay=nope&x=%zz", 41),
+        broken(f"{content}?x=%zz&postingDay=nope", 25),
+        broken(f"{content}?orderby=bogus&x=%zz", 39),
+        broken(f"{content}?x=%zz&orderby=bogus", 25),
+        broken(f"{content}?orderby=id&x=%zz", 36),
         broken(f"{missing}/child/page?limit=-1&x=%zz", 55),
         broken(f"{missing}/child/comment?limit=-1&x=%zz", 58),
         broken(
@@ -2659,8 +4024,10 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
             site="http://testserver",
         ),
         broken(f"{missing}/label?limit=0&x=%zz", 49),
-        # behind the conversion, the bound on `start`, the label prefix and the anonymous 403
+        # behind the conversion, the bound on `start`, the label prefix, `space`'s `status` and
+        # blank `label`, and the anonymous 403
         ("/wiki/rest/api/space?limit=abc&x=%zz", "admin", *abc),
+        ("/wiki/rest/api/space?limit=abc&status=bogus&x=%zz", "admin", *abc),
         (f"{missing}/child/attachment?limit=abc&x=%zz", "admin", *abc),
         (f"{content}?start=100001&x=%zz", "admin", *_START),
         (
@@ -2668,6 +4035,9 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
             "admin",
             *_service(400, "api.BadRequestException", "Could not convert label prefixes :[bogus]"),
         ),
+        ("/wiki/rest/api/space?status=bogus&x=%zz", "admin", *_unrecognized_status("bogus")),
+        ("/wiki/rest/api/space?label=,&x=%zz", "admin", *_BLANK_LABEL),
+        ("/wiki/rest/api/space?x=%zz&label=,", "admin", *_BLANK_LABEL),
         (
             "/wiki/rest/api/space?x=%zz",
             None,
@@ -2683,6 +4053,259 @@ def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admi
         (f"/wiki/rest/api/space/{key}?x=%zz", "admin", 200, None),
     ]
     assert _failures(_malformed_escape, rows, client, admin_h) == {}
+
+
+def test_confluence_content_refuses_a_malformed_posting_day(client, admin_h):
+    """Confluence Cloud's answers, as `_refuse_a_malformed_posting_day` records them, but for the
+    rows under the last comment: real answered those a 500, which is not copied."""
+
+    def joda(message):
+        return _bare(400, f"org.joda.time.IllegalFieldValueException: {message}")
+
+    years = "must be in the range [-292275055,292278994]"
+    # fmt: off
+    rows = [
+        # the first of the first three parts that does not read as an `int`
+        ("nope", _not_a_number("nope")),
+        ("nope-13-45", _not_a_number("nope")),
+        ("2026-13-xx", _not_a_number("xx")),
+        ("2026-13-45x", _not_a_number("45x")),
+        ("2026-01-01T00:00", _not_a_number("01T00:00")),
+        (" 2026-01-01", _not_a_number(" 2026")),
+        ("2026-01-01 ", _not_a_number("01 ")),
+        ("2026--01", _not_a_number("")),
+        ("-2026-01-01", _not_a_number("")),
+        ("3000000000-01-01", _not_a_number("3000000000")),
+        ("99999999999999999999-01-01", _not_a_number("99999999999999999999")),
+        ("2026-2147483648-01", _not_a_number("2147483648")),
+        ("2026-01-2147483648", _not_a_number("2147483648")),
+        # a year, a month or a day out of range
+        ("300000000-13-45", joda(f"Value 300000000 for year {years}")),
+        ("300000000-01-01", joda(f"Value 300000000 for year {years}")),
+        ("2147483647-01-01", joda(f"Value 2147483647 for year {years}")),
+        ("292278995-01-01", joda(f"Value 292278995 for year {years}")),
+        ("2026-13-45", joda("Value 13 for monthOfYear must be in the range [1,12]")),
+        ("2026-00-01", joda("Value 0 for monthOfYear must be in the range [1,12]")),
+        ("2026-01-45", joda("Value 45 for dayOfMonth must be in the range [1,31]: year: 2026 month: 1")),
+        ("2026-01-00", joda("Value 0 for dayOfMonth must be in the range [1,31]: year: 2026 month: 1")),
+        ("2026-02-30", joda("Value 30 for dayOfMonth must be in the range [1,28]: year: 2026 month: 2")),
+        ("2025-02-29", joda("Value 29 for dayOfMonth must be in the range [1,28]: year: 2025 month: 2")),
+        ("1900-02-29", joda("Value 29 for dayOfMonth must be in the range [1,28]: year: 1900 month: 2")),
+        ("2026-04-31", joda("Value 31 for dayOfMonth must be in the range [1,30]: year: 2026 month: 4")),
+        # a day
+        ("", (200, None)),
+        ("2026-01-01", (200, None)),
+        ("2026-1-1", (200, None)),
+        ("2026-09-03", (200, None)),
+        ("2026-12-01", (200, None)),
+        ("2026-12-31", (200, None)),
+        ("2024-02-29", (200, None)),
+        ("2000-02-29", (200, None)),
+        ("0-02-29", (200, None)),
+        ("0-01-01", (200, None)),
+        ("+2026-01-01", (200, None)),
+        ("2026-+1-01", (200, None)),
+        ("\u0662\u0660\u0662\u0666-01-01", (200, None)),
+        ("2026-\u0660\u0661-01", (200, None)),
+        ("2026-01-01-x", (200, None)),
+        ("2026-01-01-", (200, None)),
+        # real's 500s
+        ("20260101", (200, None)),
+        ("2026", (200, None)),
+        ("2026-1", (200, None)),
+        ("2026-13", (200, None)),
+        ("2026-13-", (200, None)),
+        ("-", (200, None)),
+        ("--", (200, None)),
+        ("292278993-01-01", (200, None)),
+        ("292278994-01-01", (200, None)),
+    ]
+    # fmt: on
+    got, want = {}, {}
+    for value, answer in rows:
+        for extra in ({}, {"type": "blogpost"}):
+            r = client.get(
+                "/atlassian/wiki/rest/api/content",
+                params={"postingDay": value, **extra},
+                headers=admin_h,
+            )
+            key = (value, extra.get("type"))
+            got[key] = (r.status_code, r.json() if r.status_code != 200 else None)
+            want[key] = answer
+    assert got == want
+
+
+def test_confluence_content_lists_the_pages_created_on_a_posting_day_by_title(tmp_path):
+    corpus = [
+        {
+            "source_type": "confluence",
+            "doc_id": doc_id,
+            "space": "Ops",
+            "title": title,
+            "content": "Body.",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": created,
+        }
+        for doc_id, title, created in (
+            ("a", "Runbook", "2026-09-03T05:42:10Z"),
+            ("b", "Agenda", "2026-09-03T05:42:46Z"),
+            ("c", "Minutes", "2026-09-03T05:42:37Z"),
+            ("d", "Backlog", "2026-09-04T05:42:10Z"),
+        )
+    ]
+    rows = [
+        ({"postingDay": "2026-09-03"}, ["Agenda", "Minutes", "Runbook"], set()),
+        ({"postingDay": "2026-09-03", "limit": 2}, ["Agenda", "Minutes"], {"next"}),
+        ({"postingDay": "2026-09-03", "limit": 2, "start": 2}, ["Runbook"], {"prev"}),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate"},
+            ["Runbook", "Minutes", "Agenda"],
+            set(),
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate desc"},
+            ["Agenda", "Minutes", "Runbook"],
+            set(),
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "title desc"},
+            ["Runbook", "Minutes", "Agenda"],
+            set(),
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate", "limit": 2},
+            ["Runbook", "Minutes"],
+            {"next"},
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate", "limit": 2, "start": 2},
+            ["Agenda"],
+            {"prev"},
+        ),
+        ({"postingDay": "2026-09-04"}, ["Backlog"], set()),
+        ({"postingDay": "2026-09-05"}, [], set()),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        got = {}
+        for params, _, _ in rows:
+            body = client.get(
+                "/atlassian/wiki/rest/api/content", headers=headers, params=params
+            ).json()
+            got[tuple(params.items())] = (
+                [page["title"] for page in body["results"]],
+                {"next", "prev"} & set(body["_links"]),
+            )
+    assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
+
+
+def test_confluence_content_list_orders_by_orderby(client, admin_h):
+    """`orderby` sorts the listing before pagination: `title` by title and `history.createdDate`
+    by creation time, ascending unless the value ends with ` desc`, each `desc` the reverse of
+    its ascending order. The title order pinned here is code-point order, which does not
+    reproduce locale-specific collation (see
+    :func:`backlot.routers.atlassian._sort_content_rows`)."""
+    rows = [
+        (
+            {"orderby": "title"},
+            ["Compensation Bands 2026", "Engineering Handbook", "On-call Runbook"],
+            set(),
+        ),
+        (
+            {"orderby": "title desc"},
+            ["On-call Runbook", "Engineering Handbook", "Compensation Bands 2026"],
+            set(),
+        ),
+        (
+            {"orderby": "history.createdDate"},
+            ["Engineering Handbook", "On-call Runbook", "Compensation Bands 2026"],
+            set(),
+        ),
+        (
+            {"orderby": "history.createdDate desc"},
+            ["Compensation Bands 2026", "On-call Runbook", "Engineering Handbook"],
+            set(),
+        ),
+        (
+            {"orderby": "history.createdDate", "limit": 2},
+            ["Engineering Handbook", "On-call Runbook"],
+            {"next"},
+        ),
+        (
+            {"orderby": "history.createdDate", "limit": 2, "start": 2},
+            ["Compensation Bands 2026"],
+            {"prev"},
+        ),
+        (
+            {"orderby": "title desc", "limit": 2, "start": 2},
+            ["Compensation Bands 2026"],
+            {"prev"},
+        ),
+    ]
+    got = {}
+    for params, _, _ in rows:
+        body = client.get("/atlassian/wiki/rest/api/content", headers=admin_h, params=params).json()
+        got[tuple(params.items())] = (
+            [page["title"] for page in body["results"]],
+            {"next", "prev"} & set(body["_links"]),
+        )
+    assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
+
+
+def test_confluence_content_list_reverses_equal_titles_under_desc_and_pages_the_sorted_listing(
+    tmp_path,
+):
+    """A listing sorted by `orderby` pages as slices of one order, and `title desc` reverses pages
+    that share a title (see :func:`backlot.routers.atlassian._sort_content_rows`)."""
+    corpus = [
+        {
+            "source_type": "confluence",
+            "doc_id": doc_id,
+            "space": space,
+            "title": title,
+            "content": "Body.",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": created,
+        }
+        for doc_id, space, title, created in (
+            ("a", "One", "Overview", "2026-09-03T05:42:10Z"),
+            ("b", "Two", "Overview", "2026-09-15T06:11:52Z"),
+            ("c", "One", "Notes", "2026-09-03T05:42:20Z"),
+            ("d", "Two", "Notes", "2026-09-03T05:42:30Z"),
+            ("e", "One", "Zeta", "2026-09-03T05:42:40Z"),
+        )
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        def listing(**params):
+            body = client.get(
+                "/atlassian/wiki/rest/api/content",
+                headers=headers,
+                params={"expand": "space", "limit": 50, **params},
+            ).json()
+            return [(page["title"], page["space"]["key"]) for page in body["results"]]
+
+        by_id = listing()
+        ascending = listing(orderby="title")
+        descending = listing(orderby="title desc")
+        windows = {
+            (orderby, start): listing(orderby=orderby, limit=2, start=start)
+            for orderby in ("title", "title desc")
+            for start in range(len(by_id))
+        }
+    assert len({title for title, _ in ascending}) < len(ascending)
+    assert ascending == sorted(by_id, key=lambda row: row[0])
+    assert descending == ascending[::-1]
+    assert windows == {
+        (orderby, start): full[start : start + 2]
+        for orderby, full in (("title", ascending), ("title desc", descending))
+        for start in range(len(by_id))
+    }
 
 
 def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
@@ -2747,8 +4370,8 @@ def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
         == "/rest/api/space?expand=description&prev=true&limit=1&start=0"
     )
 
-    # a negative or unconvertible value is refused the same way `content` refuses it — shared
-    # through `_confluence_page_params` — proved once here rather than the whole matrix again.
+    # a negative value is refused the same way `content` refuses it, through the shared
+    # `_refuse_negative_page_params`, proved once here rather than the whole matrix again.
     negative = client.get("/atlassian/wiki/rest/api/space?limit=-1", headers=admin_h)
     assert negative.status_code == 400
     assert (
@@ -2771,9 +4394,18 @@ _SPACE_KEYS = {
     "po_lower": synth.confluence_space_key("people-ops").lower(),
 }
 
-# What `space?spaceKey=` and `space?type=` list, as `_space_keys` and `confluence_spaces` record
-# real reading them: the query, whose token asks, the spaces listed, and whether the page answers a
-# `next`. ava reaches `handbook` alone, and both spaces are served as `global`.
+
+def _unrecognized_status(value):
+    message = f"Could not fetch spaces with unrecognized status {value}"
+    return _service(400, "api.BadRequestException", message)
+
+
+_BLANK_LABEL = _bare(400, "java.lang.IllegalArgumentException: Label name cannot be blank")
+
+# What `space?spaceKey=`, `space?type=`, `space?status=` and `space?label=` list over the bundled
+# corpus: query, caller, expected names or refusal, and whether the result has a `next`. Backlot
+# serves no labelled spaces; ava reaches `handbook` alone, and both spaces are `global` and
+# `current`.
 # fmt: off
 _SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "admin", ["people-ops"], False),
@@ -2798,17 +4430,61 @@ _SPACE_FILTER_ROWS = [
     ([("type", "global")], "admin", ["handbook", "people-ops"], False),
     ([("type", "GLOBAL")], "admin", ["handbook", "people-ops"], False),
     ([("type", "")], "admin", ["handbook", "people-ops"], False),
+    ([("label", "nope")], "admin", [], False),
+    ([("label", "teams,nope")], "admin", [], False),
+    ([("label", "")], "admin", ["handbook", "people-ops"], False),
+    ([("label", "\u00a0")], "admin", [], False),
+    ([("label", "\u2003")], "admin", [], False),
+    ([("label", ":teams")], "admin", [], False),
+    ([("label", "a:b:teams")], "admin", [], False),
+    ([("label", "global: teams")], "admin", [], False),
+    ([("label", ",")], "admin", _BLANK_LABEL, False),
+    ([("label", ",,")], "admin", _BLANK_LABEL, False),
+    ([("label", ",teams")], "admin", _BLANK_LABEL, False),
+    ([("label", "teams,")], "admin", _BLANK_LABEL, False),
+    ([("label", " ")], "admin", _BLANK_LABEL, False),
+    ([("label", "\t")], "admin", _BLANK_LABEL, False),
+    ([("label", ":")], "admin", _BLANK_LABEL, False),
+    ([("label", "global:")], "admin", _BLANK_LABEL, False),
+    ([("label", "team:")], "admin", _BLANK_LABEL, False),
+    ([("label", "teams:")], "admin", _BLANK_LABEL, False),
+    ([("label", ""), ("label", "")], "admin", _BLANK_LABEL, False),
+    ([("label", ""), ("label", "teams")], "admin", _BLANK_LABEL, False),
+    ([("label", "nope"), ("label", "")], "admin", _BLANK_LABEL, False),
+    ([("label", ","), ("status", "bogus")], "admin", _unrecognized_status("bogus"), False),
+    ([("label", "nope"), ("status", "bogus")], "admin", _unrecognized_status("bogus"), False),
+    ([("label", ","), ("limit", "-1")], "admin", _BLANK_LABEL, False),
+    ([("label", ","), ("start", "-1")], "admin", _BLANK_LABEL, False),
+    ([("label", ","), ("spaceKey", "NOPE")], "admin", _BLANK_LABEL, False),
+    ([("label", ","), ("type", "bogus")], "admin", _BLANK_LABEL, False),
+    ([("label", "nope"), ("limit", "-1")], "admin", _NEGATIVE_LIMIT, False),
     ([("type", " global")], "admin", [], False),
     ([("type", "personal")], "admin", [], False),
     ([("type", "bogus")], "admin", [], False),
     ([("type", "global"), ("type", "global")], "admin", [], False),
     ([("type", ""), ("type", "global")], "admin", [], False),
+    ([("status", "current")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "CURRENT")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "archived")], "admin", [], False),
+    ([("status", "ARCHIVED")], "admin", [], False),
+    ([("status", "bogus")], "admin", _unrecognized_status("bogus"), False),
+    ([("status", "BOGUS")], "admin", _unrecognized_status("BOGUS"), False),
+    ([("status", " current")], "admin", _unrecognized_status(" current"), False),
+    ([("status", "arch\u0131ved")], "admin", _unrecognized_status("arch\u0131ved"), False),
+    ([("status", "current,archived")], "admin", _unrecognized_status("current,archived"), False),
+    ([("status", "current"), ("status", "current")], "admin", _unrecognized_status("current,current"), False),
+    ([("status", ""), ("status", "archived")], "admin", _unrecognized_status(",archived"), False),
+    ([("status", ""), ("status", "")], "admin", _unrecognized_status(","), False),
+    ([("status", "bogus"), ("start", "-1")], "admin", _unrecognized_status("bogus"), False),
+    ([("status", "current"), ("limit", "1")], "admin", ["handbook"], True),
+    ([("status", "current"), ("limit", "1")], "ava", ["handbook"], False),
 ]
 # fmt: on
 
 
 @pytest.mark.parametrize("params, caller, names, has_next", _SPACE_FILTER_ROWS)
-def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
+def test_confluence_space_listing_lists_the_spaces_space_key_type_status_and_label(
     client, admin_h, tokens, params, caller, names, has_next
 ):
     """Over the bundled corpus, for an admin and for ava, the scoped token the narrowing must not
@@ -2819,6 +4495,9 @@ def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
     )
     sent = [(name, value.format(**_SPACE_KEYS)) for name, value in params]
     r = client.get("/atlassian/wiki/rest/api/space", params=sent, headers=headers)
+    if isinstance(names, tuple):
+        assert (r.status_code, r.json()) == names
+        return
     assert r.status_code == 200, r.text
     body = r.json()
     assert [s["name"] for s in body["results"]] == names
@@ -2826,11 +4505,27 @@ def test_confluence_space_listing_lists_the_spaces_space_key_and_type_name(
     assert ("next" in body["_links"]) is has_next
 
 
-def test_confluence_space_listing_declares_the_parameters_it_reads(client):
-    """The served spec names `spaceKey` and `type` beside the page pair and `expand`, so a
-    generated client can find the narrowings."""
-    op = client.app.openapi()["paths"]["/atlassian/wiki/rest/api/space"]["get"]
-    assert {p["name"] for p in op["parameters"]} == {"expand", "spaceKey", "type", "limit", "start"}
+def test_confluence_listings_declare_the_parameters_they_read(client):
+    """The parameters each listing reads, in the served spec and in its generated MCP tools."""
+    from backlot.openapi import build_mcp_spec
+
+    full = client.app.openapi()
+    rows = [
+        (
+            "/atlassian/wiki/rest/api/space",
+            {"expand", "spaceKey", "type", "status", "label", "limit", "start"},
+        ),
+        (
+            "/atlassian/wiki/rest/api/content",
+            {"expand", "spaceKey", "type", "title", "postingDay", "limit", "start", "orderby"},
+        ),
+    ]
+    declared, expected = {}, {}
+    for scope, spec in (("OpenAPI", full), ("MCP", build_mcp_spec(full, "atlassian"))):
+        for path, want in rows:
+            declared[scope, path] = {p["name"] for p in spec["paths"][path]["get"]["parameters"]}
+            expected[scope, path] = want
+    assert declared == expected
 
 
 def test_confluence_single_space_get(client, admin_h):
@@ -2968,7 +4663,9 @@ def test_atlassian_serverinfo_has_typed_response_schema(client):
 
 def test_atlassian_responses_unchanged_by_enrichment(client, admin_h):
     search = client.get(
-        "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project is not EMPTY"}
+        "/atlassian/rest/api/3/search/jql",
+        headers=admin_h,
+        params={"jql": "project is not EMPTY", "fields": "summary"},
     ).json()
     assert "issues" in search and "isLast" in search and search["issues"]
     key = search["issues"][0]["key"]
@@ -3307,6 +5004,24 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
                     "descendants",
                 ],
             ),
+            (
+                "body,metadata,descendants",
+                ["descendants", "body", "metadata"],
+                [
+                    "childTypes",
+                    "container",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "restrictions",
+                    "history",
+                    "ancestors",
+                    "version",
+                    "draftVersion",
+                    "space",
+                ],
+            ),
         ]
         reads = [
             c.get(f"{api}/content/{pid}", headers=h, params={"expand": expand}).json()
@@ -3538,6 +5253,267 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
                 "mediaToken": "",
                 "content": f"/rest/api/content/{pid}",
             }, name
+
+
+def _page_tree():
+    """A page with a comment and two children, one of them private to its author and one with a
+    comment and a child of its own, and a page with none."""
+
+    def page(doc_id, title, parent=None, author="ava@acme.com", visibility="public", comments=()):
+        record = {
+            "source_type": "confluence",
+            "doc_id": doc_id,
+            "space": "eng",
+            "title": title,
+            "content": "body",
+            "author_email": author,
+            "visibility": visibility,
+            "created": "2026-10-01T09:00:00Z",
+            "comments": [{"content": text, "author_email": author} for text in comments],
+        }
+        return record if parent is None else {**record, "parent": parent}
+
+    return [
+        page("p", "parent", comments=["on the parent"]),
+        page("c1", "child one", parent="p", comments=["on child one"]),
+        page("c2", "child two", parent="p", author="bob@acme.com", visibility="private"),
+        page("g", "grandchild", parent="c1"),
+        page("lone", "no children"),
+    ]
+
+
+def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_path):
+    """`children` and `descendants` serve their member, and `children.page` and `descendants.page`
+    add a `page` listing to it, each result the row `child/page` serves (see `_confluence_page`)."""
+    settings = tiny_corpus(tmp_path, _page_tree())
+    pid, lone = served_id("confluence", "p"), served_id("confluence", "lone")
+    c1, g = served_id("confluence", "c1"), served_id("confluence", "g")
+    # Each row: (page, query, the members served after `title`, `children`'s and `descendants`'
+    # members, each `page`'s `limit` and `size`, the two names still under `_expandable`).
+    rows = (
+        (pid, {"expand": "children"}, ["children"], {"children": ["_expandable", "_links"]}, {}),
+        (
+            pid,
+            {"expand": "descendants"},
+            ["descendants"],
+            {"descendants": ["_expandable", "_links"]},
+            {},
+        ),
+        (
+            pid,
+            {"expand": "children.page"},
+            ["children"],
+            {"children": ["page", "_expandable", "_links"]},
+            {"children": (25, 2)},
+        ),
+        (
+            pid,
+            {"expand": "children.page", "limit": "1"},
+            ["children"],
+            {"children": ["page", "_expandable", "_links"]},
+            {"children": (25, 2)},
+        ),
+        (
+            pid,
+            {"expand": "descendants.page"},
+            ["descendants"],
+            {"descendants": ["page", "_expandable", "_links"]},
+            {"descendants": (25, 3)},
+        ),
+        (
+            pid,
+            {"expand": "descendants.page,children.page"},
+            ["children", "descendants"],
+            {
+                "children": ["page", "_expandable", "_links"],
+                "descendants": ["page", "_expandable", "_links"],
+            },
+            {"children": (25, 2), "descendants": (25, 3)},
+        ),
+        (
+            lone,
+            {"expand": "children.page,descendants.page"},
+            ["children", "descendants"],
+            {
+                "children": ["page", "_expandable", "_links"],
+                "descendants": ["page", "_expandable", "_links"],
+            },
+            {"children": (25, 0), "descendants": (25, 0)},
+        ),
+    )
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        got = []
+        for cid, query, _served, _members, _pages in rows:
+            j = c.get(f"{api}/content/{cid}", headers=h, params=query).json()
+            named = ("children", "descendants")
+            got.append(
+                (
+                    list(j)[list(j).index("title") + 1 : list(j).index("_expandable")],
+                    {k: list(j[k]) for k in named if k in j},
+                    {
+                        k: (j[k]["page"]["limit"], j[k]["page"]["size"])
+                        for k in named
+                        if "page" in j.get(k, {})
+                    },
+                    sorted(k for k in named if k in j["_expandable"]),
+                )
+            )
+        assert got == [
+            (
+                served,
+                members,
+                pages,
+                sorted(k for k in ("children", "descendants") if k not in served),
+            )
+            for _cid, _query, served, members, pages in rows
+        ]
+
+        both = c.get(
+            f"{api}/content/{pid}", headers=h, params={"expand": "children.page,descendants.page"}
+        ).json()
+        listed = c.get(f"{api}/content/{pid}/child/page", headers=h).json()["results"]
+        below = c.get(f"{api}/content/{c1}/child/page", headers=h).json()["results"]
+        # The children are the rows `child/page` lists, and the descendants those, then the level
+        # below them.
+        assert both["children"]["page"]["results"] == listed
+        assert both["descendants"]["page"]["results"] == listed + below
+        assert [r["id"] for r in below] == [str(g)]
+        assert [list(both[k]["page"]) for k in ("children", "descendants")] == [
+            ["results", "start", "limit", "size", "_links"]
+        ] * 2
+        assert both["children"]["page"]["start"] == both["descendants"]["page"]["start"] == 0
+        assert both["children"]["page"]["_links"] == {
+            "self": f"http://testserver/wiki/rest/api/content/{pid}/child/page"
+        }
+        assert both["descendants"]["page"]["_links"] == {
+            "self": f"http://testserver/wiki/rest/api/content/{pid}/descendant/page"
+        }
+        assert both["descendants"]["_links"] == {
+            "self": f"http://testserver/wiki/rest/api/content/{pid}/descendant"
+        }
+        # A served `page` leaves the member's `_expandable`; the other seven child types stay.
+        seven = ["database", "folder", "attachment", "slide", "comment", "embed", "whiteboard"]
+        assert list(both["children"]["_expandable"].items()) == [
+            (kind, f"/rest/api/content/{pid}/child/{kind}") for kind in seven
+        ]
+        assert list(both["descendants"]["_expandable"].items()) == [
+            (kind, f"/rest/api/content/{pid}/descendant/{kind}") for kind in seven
+        ]
+        # What a term names after `page.` expands each result, as `child/page` expands its rows.
+        nested = c.get(
+            f"{api}/content/{pid}",
+            headers=h,
+            params={
+                "expand": "children.page.history,children.page.children.page,descendants.page.version"
+            },
+        ).json()
+        child_rows = c.get(
+            f"{api}/content/{pid}/child/page", headers=h, params={"expand": "history,children.page"}
+        ).json()["results"]
+        version_rows = [
+            row
+            for parent in (pid, c1)
+            for row in c.get(
+                f"{api}/content/{parent}/child/page", headers=h, params={"expand": "version"}
+            ).json()["results"]
+        ]
+        assert nested["children"]["page"]["results"] == child_rows
+        assert nested["descendants"]["page"]["results"] == version_rows
+
+
+def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_path):
+    """`children.attachment`, `children.comment`, `descendants.attachment`, and
+    `descendants.comment` add their listing in place of their name under `_expandable`, with each
+    comment listing holding only the page's own comments."""
+    settings = tiny_corpus(tmp_path, _page_tree())
+    pid, c1 = served_id("confluence", "p"), served_id("confluence", "c1")
+    six = ["database", "folder", "slide", "page", "embed", "whiteboard"]
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        media = c.get(
+            f"{api}/content/{pid}",
+            headers=h,
+            params={
+                "expand": "children.attachment,children.comment,descendants.attachment,descendants.comment"
+            },
+        ).json()
+        own, under_c1 = (
+            c.get(f"{api}/content/{doc}/child/comment", headers=h).json()["results"]
+            for doc in (pid, c1)
+        )
+        assert [len(own), len(under_c1)] == [1, 1]
+        # Each member's comment listing is the page's own comment: the one on `c1` is in neither.
+        for member_name, route in (("children", "child"), ("descendants", "descendant")):
+            assert list(media[member_name]) == [
+                "attachment",
+                "comment",
+                "_expandable",
+                "_links",
+            ]
+            assert list(media[member_name]["_expandable"].items()) == [
+                (kind, f"/rest/api/content/{pid}/{route}/{kind}") for kind in six
+            ]
+            for kind, results, size in (("attachment", [], 0), ("comment", own, 1)):
+                assert media[member_name][kind] == {
+                    "results": results,
+                    "start": 0,
+                    "limit": 25,
+                    "size": size,
+                    "_links": {
+                        "self": f"http://testserver/wiki/rest/api/content/{pid}/{route}/{kind}"
+                    },
+                }
+
+        for term, member_name, route, kind in (
+            ("children.attachment", "children", "child", "attachment"),
+            ("children.comment", "children", "child", "comment"),
+            ("descendants.attachment", "descendants", "descendant", "attachment"),
+            ("descendants.comment", "descendants", "descendant", "comment"),
+        ):
+            single = c.get(f"{api}/content/{pid}", headers=h, params={"expand": term}).json()
+            assert list(single[member_name]) == [kind, "_expandable", "_links"]
+            assert kind not in single[member_name]["_expandable"]
+            other = "comment" if kind == "attachment" else "attachment"
+            assert (
+                single[member_name]["_expandable"][other]
+                == f"/rest/api/content/{pid}/{route}/{other}"
+            )
+
+
+@pytest.mark.parametrize(
+    "who, children, descendants",
+    [
+        ("admin", ["child one", "child two"], ["child one", "child two", "grandchild"]),
+        ("bob@acme.com", ["child one", "child two"], ["child one", "child two", "grandchild"]),
+        ("ava@acme.com", ["child one"], ["child one", "grandchild"]),
+    ],
+)
+def test_confluence_children_page_and_descendants_page_list_only_visible_pages(
+    tmp_path, who, children, descendants
+):
+    """The pages `children.page` and `descendants.page` list are the ones the caller may read: a
+    private child is listed for the admin token and its author, and not for another user."""
+    settings = tiny_corpus(tmp_path, _page_tree())
+    written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+    tokens = {u["email"]: u["token"] for u in written["users"]}
+    tokens["admin"] = written["admin_token"]
+    with client_for(settings, reload=True) as c:
+        j = c.get(
+            f"/atlassian/wiki/rest/api/content/{served_id('confluence', 'p')}",
+            headers={"Authorization": f"Bearer {tokens[who]}"},
+            params={"expand": "children.page,descendants.page"},
+        ).json()
+    titles = {
+        k: sorted(r["title"] for r in j[k]["page"]["results"]) for k in ("children", "descendants")
+    }
+    assert titles == {"children": children, "descendants": descendants}
+    assert [j[k]["page"]["size"] for k in ("children", "descendants")] == [
+        len(children),
+        len(descendants),
+    ]
 
 
 def test_confluence_body_representation_members_named_by_expand(tmp_path):
@@ -4061,6 +6037,8 @@ def test_jira_status_category_and_fields(tmp_path):
     d = _jira_issue(conn, bare_request(), _jira_row(conn, "D"))["fields"]
     assert d["reporter"]["emailAddress"] == "ava@acme.com"
     assert f["resolution"]["name"] == "Done" and f["resolutiondate"].startswith("2026-03-01")
+    assert f["statuscategorychangedate"] == f["resolutiondate"]
+    assert d["statuscategorychangedate"] == d["created"]
     assert f["duedate"] == "2026-04-01" and f["fixVersions"][0]["name"] == "1.2.0"
     # richer actor object
     assert "avatarUrls" in f["assignee"] and f["assignee"]["accountType"] == "atlassian"
@@ -4350,10 +6328,6 @@ _CANNOT_PARSE = (
 )
 
 
-def _number_format(rest):
-    return f'java.lang.NumberFormatException: For input string: "{rest}"'
-
-
 @pytest.mark.parametrize(
     "sent, read",
     [
@@ -4561,6 +6535,186 @@ def test_confluence_reads_the_content_id_after_the_credential(client, path):
     assert "caller cannot access Confluence" in r.json()["message"]
 
 
+def test_confluence_content_get_reads_status_and_version_as_real_does(tmp_path):
+    """`content/{id}` answers each `status` and `version` with real's status and body: the values
+    measured on pages at version 1, on an id naming no page and on one `ContentId` cannot read,
+    and on a page at version 3, which no reading had, the versions around its own."""
+    page = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "probe",
+        "content": "body",
+        "visibility": "public",
+    }
+    third = {**page, "doc_id": "t", "title": "probe at 3", "version_number": 3}
+    settings = tiny_corpus(tmp_path, [page, third])
+    pid, tid, none = served_id("confluence", "p"), served_id("confluence", "t"), 999999999
+
+    def missing(cid):
+        sentence = f"No content found with id : {cid}"
+        return 404, {
+            "statusCode": 404,
+            "data": {
+                "authorized": False,
+                "valid": False,
+                "errors": [{"message": {"translation": sentence, "args": []}}],
+                "successful": False,
+            },
+            "message": f"com.atlassian.confluence.api.service.exceptions.api.NotFoundException: {sentence}",
+        }
+
+    def refused(statuses):
+        sentence = f"No content found with id : {pid} and status [{statuses}]"
+        return _service(404, "api.NotFoundException", sentence)
+
+    def by_version(status):
+        message = (
+            "Only historical content can be fetched by version "
+            f"('status={status}' cannot be used with 'version' parameter)"
+        )
+        return _service(400, "api.BadRequestException", message)
+
+    historical = _service(
+        400,
+        "api.BadRequestException",
+        "Cannot fetch historical content without specifying a version",
+    )
+
+    def unconverted(value, given="java.lang.String"):
+        return _bare(
+            400,
+            "org.springframework.web.method.annotation.MethodArgumentTypeMismatchException: "
+            f"Failed to convert value of type '{given}' to required type "
+            "'java.lang.Integer'; nested exception is java.lang.NumberFormatException: "
+            f'For input string: "{value}"',
+        )
+
+    unparsed = _bare(400, f"{_CONTENT_ID_400_HEAD}[abc]; nested exception is {_CANNOT_PARSE}")
+
+    # fmt: off
+    rows = [
+        (pid, "", 200),
+        # `status` alone
+        (pid, "status=", 200),
+        (pid, "status=current", 200),
+        (pid, "status=any", 200),
+        (pid, "status=%20current", 200),
+        (pid, "status=%09current", 200),
+        (pid, "status=current,trashed", 200),
+        (pid, "status=trashed,current", 200),
+        (pid, "status=current&status=trashed", 200),
+        (pid, "status=trashed&status=current", 200),
+        (pid, "status=any,bogus", 200),
+        (pid, "status=draft,any", 200),
+        (pid, "status=draft", missing(pid)),
+        (pid, "status=draft,draft", missing(pid)),
+        (pid, "status=trashed", refused("trashed")),
+        (pid, "status=bogus", refused("bogus")),
+        (pid, "status=CURRENT", refused("CURRENT")),
+        (pid, "status=archived", refused("archived")),
+        (pid, "status=deleted", refused("deleted")),
+        (pid, "status=HISTORICAL", refused("HISTORICAL")),
+        (pid, "status=%C2%A0current", refused("\u00a0current")),
+        (pid, "status=%20bogus", refused("bogus")),
+        (pid, "status=%20bogus,%20trashed%20", refused("bogus, trashed")),
+        (pid, "status=bogus&status=trashed", refused("bogus, trashed")),
+        (pid, "status=trashed,draft", refused("draft, trashed")),
+        (pid, "status=draft,bogus", refused("bogus, draft")),
+        (pid, "status=trashed,xyz", refused("xyz, trashed")),
+        (pid, "status=CURRENT,bogus", refused("bogus, CURRENT")),
+        (pid, "status=zz,aa", refused("zz, aa")),
+        (pid, "status=aa,zz", refused("aa, zz")),
+        (pid, "status=bogus,bogus", refused("bogus")),
+        (pid, "status=bogus,current&status=trashed", refused("bogus,current, trashed")),
+        (pid, "status=%20current&status=bogus", refused("bogus,  current")),
+        (pid, "status=%20trashed&status=%20bogus", refused(" trashed,  bogus")),
+        (pid, "status=historical", historical),
+        (pid, "status=%20historical", historical),
+        (pid, "status=historical,current", historical),
+        (pid, "status=bogus,historical", historical),
+        (pid, "status=historical&status=current", historical),
+        # real answered these with a 500, a `NullPointerException` on the empty member
+        (pid, "status=,", 200),
+        (pid, "status=current,", 200),
+        (pid, "status=%20", 200),
+        (pid, "status=current&status=", 200),
+        (pid, "status=bogus,", refused("bogus")),
+        # `version` alone
+        (pid, "version=", 200),
+        (pid, "version=%20", 200),
+        (pid, "version=0", 200),
+        (pid, "version=1", 200),
+        (pid, "version=-1", 200),
+        (pid, "version=%2B1", 200),
+        (pid, "version=0x1", 200),
+        (pid, "version=%D9%A1", 200),
+        (pid, "version=1&version=2", 200),
+        (pid, "version=1&version=abc", 200),
+        (pid, "version=2", missing(pid)),
+        (pid, "version=3", missing(pid)),
+        (pid, "version=999", missing(pid)),
+        (pid, "version=2147483647", missing(pid)),
+        (pid, "version=2&version=1", missing(pid)),
+        (pid, "version=abc", unconverted("abc")),
+        (pid, "version=1.0", unconverted("1.0")),
+        (pid, "version=2147483648", unconverted("2147483648")),
+        (pid, "version=%C2%A0", unconverted("\u00a0")),
+        (pid, "version=abc&version=1", unconverted("abc,1", "java.lang.String[]")),
+        # both
+        (pid, "status=current&version=1", 200),
+        (pid, "status=trashed&version=1", 200),
+        (pid, "status=archived,trashed&version=1", 200),
+        (pid, "status=historical&version=1", 200),
+        (pid, "status=any&version=0", 200),
+        (pid, "status=current&version=2", missing(pid)),
+        (pid, "status=current,trashed&version=2", missing(pid)),
+        (pid, "status=historical&version=2", missing(pid)),
+        (pid, "status=draft&version=0", missing(pid)),
+        (pid, "status=trashed&version=0", refused("trashed")),
+        (pid, "status=bogus&version=", refused("bogus")),
+        (pid, "status=historical&version=0", historical),
+        (pid, "status=historical&version=", historical),
+        (pid, "status=historical&version=abc", unconverted("abc")),
+        (pid, "status=bogus&version=1", by_version("bogus")),
+        (pid, "status=bogus&version=999", by_version("bogus")),
+        (pid, "status=draft&version=1", by_version("draft")),
+        (pid, "status=any&version=1", by_version("draft")),
+        (pid, "status=CURRENT&version=1", by_version("CURRENT")),
+        (pid, "status=deleted&version=1", by_version("deleted")),
+        (pid, "status=current,bogus&version=1", by_version("bogus")),
+        (pid, "status=zz,aa&version=1", by_version("zz")),
+        (pid, "status=xyz,nope&version=1", by_version("nope")),
+        (pid, "status=any,xyz&version=1", by_version("draft")),
+        (pid, "status=any,bogus&version=1", by_version("bogus")),
+        (pid, "status=draft,current&version=1", by_version("draft")),
+        # an id naming no page
+        (none, "status=bogus", missing(none)),
+        (none, "status=historical&version=1", missing(none)),
+        (none, "status=historical", historical),
+        (none, "status=bogus&version=1", by_version("bogus")),
+        (none, "version=abc", unconverted("abc")),
+        # an id `ContentId` cannot read
+        ("abc", "version=abc", unparsed),
+        ("abc", "status=bogus", unparsed),
+        # a page at version 3
+        (tid, "version=2", 200),
+        (tid, "version=3", 200),
+        (tid, "version=4", missing(tid)),
+    ]
+    # fmt: on
+    with client_for(settings, reload=True) as c:
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        answers = []
+        for cid, query, _ in rows:
+            r = c.get(f"/atlassian/wiki/rest/api/content/{cid}?{query}", headers=headers)
+            answers.append((cid, query, 200 if r.status_code == 200 else (r.status_code, r.json())))
+        paths = c.app.openapi()["paths"]
+    assert answers == rows
+    declared = paths["/atlassian/wiki/rest/api/content/{content_id}"]["get"]["parameters"]
+    assert {p["name"] for p in declared if p["in"] == "query"} == {"expand", "status", "version"}
+
+
 # --- Jira: a page of comments is a page -------------------------------------------------------
 #
 # Measured against Jira Cloud on an issue with no comments, which settles every one of these:
@@ -4724,6 +6878,37 @@ def _issue_get(client, admin_h, path, query, signed, named):
 def test_jira_get_issue_converts_its_boolean_parameters_ahead_of_the_lookup(paged):
     client, headers = paged
     assert _failures(_issue_get, _ISSUE_GET_ROWS, client, headers) == {}
+
+
+@pytest.mark.parametrize("version", ["2", "3"])
+def test_jira_get_issue_serves_the_progress_time_tracking_and_status_category_fields(
+    paged, version
+):
+    """The fields `_jira_issue` adds to a task with no time logged, as its comment records them."""
+    client, headers = paged
+    r = client.get(f"/atlassian/rest/api/{version}/issue/PAY-7", headers=headers)
+    assert r.status_code == 200, r.text
+    fields = r.json()["fields"]
+    empty = {"progress": 0, "total": 0}
+    assert {k: fields[k] for k in ("progress", "aggregateprogress", "workratio", "worklog")} == {
+        "progress": empty,
+        "aggregateprogress": empty,
+        "workratio": -1,
+        "worklog": {"startAt": 0, "maxResults": 20, "total": 0, "worklogs": []},
+    }
+    for name in (
+        "timespent",
+        "timeestimate",
+        "timeoriginalestimate",
+        "aggregatetimespent",
+        "aggregatetimeestimate",
+        "aggregatetimeoriginalestimate",
+        "environment",
+        "security",
+    ):
+        assert name in fields and fields[name] is None, name
+    assert fields["statusCategory"] == fields["status"]["statusCategory"]
+    assert fields["statuscategorychangedate"] == fields["created"]
 
 
 def _bodies(d):
@@ -6540,20 +8725,32 @@ def test_jira_search_post_takes_its_parameters_from_the_body_and_get_from_the_qu
     client, admin_h
 ):
     """Measured 2026-09-15 across the four placements."""
-    page1 = _search_post(client, admin_h, jql="project = payments", maxResults=1)
+    page1 = _search_post(
+        client, admin_h, jql="project = payments", maxResults=1, fields=["summary"]
+    )
     assert page1.status_code == 200, page1.text
     token = page1.json()["nextPageToken"]
     first = page1.json()["issues"][0]["key"]
 
     # the body is read
     in_body = _search_post(
-        client, admin_h, jql="project = payments", maxResults=1, nextPageToken=token
+        client,
+        admin_h,
+        jql="project = payments",
+        maxResults=1,
+        nextPageToken=token,
+        fields=["summary"],
     )
     assert in_body.json()["issues"][0]["key"] != first
 
     # the query string is not, on this method
     in_query = _search_post(
-        client, admin_h, query=f"?nextPageToken={token}", jql="project = payments", maxResults=1
+        client,
+        admin_h,
+        query=f"?nextPageToken={token}",
+        jql="project = payments",
+        maxResults=1,
+        fields=["summary"],
     )
     assert in_query.json()["issues"][0]["key"] == first
 
@@ -6563,7 +8760,7 @@ def test_jira_search_post_takes_its_parameters_from_the_body_and_get_from_the_qu
 
     # while the GET form reads exactly the parameters the POST form ignores
     got = client.get(
-        f"/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1&nextPageToken={token}",
+        f"/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1&nextPageToken={token}&fields=summary",
         headers=admin_h,
     )
     assert got.status_code == 200, got.text
@@ -6612,6 +8809,11 @@ _JQL_ROWS = [
         for jql in ("order by key", "ORDER BY created DESC", "order\tby key", "  order by key")
     ],
     ("post", 2, {}, {"jql": "order by key", "maxResults": 1}, _UNBOUNDED_JQL),
+    # A number of 5000 digits is a value like any other (see `_jql_operand`).
+    *[
+        ("get", 3, {"jql": f"project = payments AND {clause} {'1' * 5000}"}, None, None)
+        for clause in ("created >=", "labels =")
+    ],
     *[
         row
         for jql, refused in (
@@ -7959,6 +10161,7 @@ def test_jira_search_declares_each_placement_on_the_method_that_reads_it(client)
         "jql",
         "maxResults",
         "nextPageToken",
+        "fields",
     }
     assert "requestBody" not in paths["get"]
     assert "parameters" not in paths["post"] or paths["post"]["parameters"] == []
@@ -8244,12 +10447,13 @@ def test_jira_search_refuses_a_page_token_it_cannot_decode(client, admin_h, meth
 def test_jira_search_still_pages_on_a_token_it_issued(client, admin_h):
     """The refusal above must not catch the tokens Backlot hands out, on either method."""
     first = client.get(
-        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1", headers=admin_h
+        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1&fields=summary",
+        headers=admin_h,
     ).json()
     assert (
         client.get(
             f"/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1"
-            f"&nextPageToken={first['nextPageToken']}",
+            f"&nextPageToken={first['nextPageToken']}&fields=summary",
             headers=admin_h,
         ).json()["issues"][0]["key"]
         != first["issues"][0]["key"]
@@ -8281,10 +10485,12 @@ def _jql_page_token(client, admin_h, first, keys, method, jql, refused):
         r = client.get(
             "/atlassian/rest/api/3/search/jql",
             headers=admin_h,
-            params={"jql": jql, "maxResults": 3, "nextPageToken": token},
+            params={"jql": jql, "maxResults": 3, "nextPageToken": token, "fields": "summary"},
         )
     else:
-        r = _search_post(client, admin_h, jql=jql, maxResults=3, nextPageToken=token)
+        r = _search_post(
+            client, admin_h, jql=jql, maxResults=3, nextPageToken=token, fields=["summary"]
+        )
     if refused:
         assert r.status_code == 400, r.text
         assert r.json() == {
@@ -8299,7 +10505,7 @@ def _jql_page_token(client, admin_h, first, keys, method, jql, refused):
 def test_jira_search_binds_a_page_token_to_the_jql_that_minted_it(client, admin_h):
     """A token from the first page of `project = payments` is served with that `jql` alone, at
     the issues after the first; what real was measured to answer is at `jira_search`."""
-    url = "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments"
+    url = "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&fields=summary"
     first = client.get(f"{url}&maxResults=1", headers=admin_h).json()
     keys = [i["key"] for i in client.get(f"{url}&maxResults=4", headers=admin_h).json()["issues"]]
     assert len(keys) == 3
@@ -8455,6 +10661,98 @@ def test_confluence_space_reads_carry_the_identifiers_and_links_real_sends(clien
     assert sorted(single["_links"]) == ["base", "collection", "context", "self", "webui"]
     assert single["_links"]["collection"] == "/rest/api/space"
     assert single["_links"]["webui"] == f"/spaces/{key}"
+
+
+def test_confluence_content_read_carries_the_links_and_history_real_sends(client, admin_h):
+    """A content read's `_links`, and the `history` a read, a listing row and a search row serve,
+    carry the members real sends in real's order; `_confluence_page` records the measurement."""
+    cid = client.get("/atlassian/wiki/rest/api/content", headers=admin_h).json()["results"][0]["id"]
+
+    def read(**params):
+        return client.get(f"/atlassian/wiki/rest/api/content/{cid}", headers=admin_h, params=params)
+
+    key = read(expand="space").json()["space"]["key"]
+
+    links = read(expand="history.lastUpdated").json()["_links"]
+    assert list(links) == [
+        "editui",
+        "webui",
+        "edituiv2",
+        "context",
+        "self",
+        "tinyui",
+        "collection",
+        "base",
+    ]
+    assert [
+        links[name] for name in ("editui", "edituiv2", "context", "self", "collection", "base")
+    ] == [
+        f"/pages/resumedraft.action?draftId={cid}",
+        f"/spaces/{key}/pages/edit-v2/{cid}",
+        "/wiki",
+        f"http://testserver/wiki/rest/api/content/{cid}",
+        "/rest/api/content",
+        "http://testserver/wiki",
+    ]
+
+    listed = client.get(
+        "/atlassian/wiki/rest/api/content", headers=admin_h, params={"expand": "history"}
+    ).json()["results"][0]
+    found = client.get(
+        "/atlassian/wiki/rest/api/search",
+        headers=admin_h,
+        params={"cql": f"id={cid}", "expand": "content.history"},
+    ).json()["results"][0]["content"]
+    assert listed["id"] == found["id"] == cid
+    got = [
+        (list(history), list(history["_expandable"].items()), history["_links"])
+        for history in (
+            read(expand="history").json()["history"],
+            listed["history"],
+            found["history"],
+            read(expand="history.bogus").json()["history"],
+            read(expand="history.lastUpdated").json()["history"],
+            read(expand="history.previousVersion").json()["history"],
+        )
+    ]
+    six = [
+        ("lastUpdated", ""),
+        ("previousVersion", ""),
+        ("lastOwnedBy", ""),
+        ("contributors", ""),
+        ("nextVersion", ""),
+        ("ownedBy", ""),
+    ]
+    members = ["latest", "createdBy", "createdDate", "_expandable", "_links"]
+    to_history = {"self": f"http://testserver/wiki/rest/api/content/{cid}/history"}
+    assert got == [
+        (members, six, to_history),
+        (members, six, to_history),
+        (members, six, to_history),
+        (members, six, to_history),
+        (
+            ["lastUpdated", *members],
+            [
+                ("previousVersion", ""),
+                ("lastOwnedBy", ""),
+                ("contributors", ""),
+                ("nextVersion", ""),
+                ("ownedBy", ""),
+            ],
+            to_history,
+        ),
+        (
+            members,
+            [
+                ("lastUpdated", ""),
+                ("lastOwnedBy", ""),
+                ("contributors", ""),
+                ("nextVersion", ""),
+                ("ownedBy", ""),
+            ],
+            to_history,
+        ),
+    ]
 
 
 def test_confluence_expands_permissions_with_one_entry_per_grant(tmp_path):
@@ -10054,7 +12352,8 @@ def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, toke
     writes an `int` by default.
     """
     issues = client.get(
-        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=50", headers=admin_h
+        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=50&fields=summary",
+        headers=admin_h,
     ).json()["issues"]
     assert issues
     for issue in issues:

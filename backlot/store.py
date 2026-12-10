@@ -3847,6 +3847,30 @@ def _without(row: sqlite3.Row, *drop: str) -> sqlite3.Row:
     return {k: row[k] for k in row.keys() if k not in drop}
 
 
+def _title_word_prefix_tokens(query: str) -> list[str]:
+    """The query's words, lowercased. Empty when it holds no word characters."""
+    return re.findall(r"\w+", (query or "").lower())
+
+
+def _title_has_word_prefixes(title: str, tokens: list[str]) -> bool:
+    """Whether every token is a prefix of some word of ``title``.
+
+    Measured against api.notion.com ``POST /v1/search`` on 2026-11-28: body-only words returned no
+    results; capitalised Latin title-word prefixes, a two-letter Korean title-word prefix, and whole
+    Latin words in lower and upper case matched the title. Five queries of fragments that do not
+    begin one Latin title word did not match, and fragments from the middle of other Latin title
+    words and of Korean title words did, so a fragment that does not begin a title word is not
+    settled; this does not match one.
+
+    The porter index stems the title (``Running`` is stored as ``run``), so a prefix query there
+    is a different match; this reads the title text.
+    """
+    if not tokens:
+        return False
+    words = re.findall(r"\w+", (title or "").lower())
+    return all(any(word.startswith(token) for word in words) for token in tokens)
+
+
 def search_documents(
     conn,
     query,

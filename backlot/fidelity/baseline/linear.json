@@ -3,7 +3,7 @@
   "endpoints": [
     "https://api.linear.app/graphql"
   ],
-  "measured": "2026-12-04",
+  "measured": "2026-12-10",
   "root": {
     "query": "Query"
   },
@@ -857,11 +857,7 @@
           "status": "implemented"
         },
         "isWorkspaceLevel": {
-          "status": "missing",
-          "type": "Boolean!",
-          "kind": "missing_field",
-          "severity": "gap",
-          "note": "Linear's own description: \"Whether the document is at the workspace level, outside any team, project, or other parent entity.\" `documents` answers an empty page for every corpus (`resolve_documents`), so no `Document` is ever reached for this field to resolve on. Measured against api.linear.app on 2026-12-04: `documents(first: 2){nodes{id isWorkspaceLevel}}` answers an empty list in the workspace measured, so how the vendor derives it was not seen."
+          "status": "implemented"
         },
         "issue": {
           "status": "implemented"
@@ -933,11 +929,7 @@
           "status": "implemented"
         },
         "teamPinnedResources": {
-          "status": "missing",
-          "type": "[TeamPinnedResource!]!",
-          "kind": "missing_field",
-          "severity": "gap",
-          "note": "Linear's own description: \"References to team homes where the document is pinned.\" No corpus states a pinned resource: a Linear record here is an issue with its team, its comments and the people on it. `documents` answers an empty page for every corpus, so no `Document` is reached either, and this schema declares no `TeamPinnedResource`."
+          "status": "implemented"
         },
         "title": {
           "status": "implemented"
@@ -1123,6 +1115,42 @@
           "status": "implemented"
         },
         "view": {
+          "status": "implemented"
+        }
+      }
+    },
+    "EntityExternalLink": {
+      "type_kind": "OBJECT",
+      "status": "implemented",
+      "fields": {
+        "archivedAt": {
+          "status": "implemented"
+        },
+        "createdAt": {
+          "status": "implemented"
+        },
+        "creator": {
+          "status": "implemented"
+        },
+        "id": {
+          "status": "implemented"
+        },
+        "initiative": {
+          "status": "implemented"
+        },
+        "label": {
+          "status": "implemented"
+        },
+        "project": {
+          "status": "implemented"
+        },
+        "sortOrder": {
+          "status": "implemented"
+        },
+        "updatedAt": {
+          "status": "implemented"
+        },
+        "url": {
           "status": "implemented"
         }
       }
@@ -6325,14 +6353,14 @@
           "type": "[TeamPinnedResource!]!",
           "kind": "missing_field",
           "severity": "gap",
-          "note": "Linear's own description: \"Returns the resources pinned on a team home.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. This schema declares no `TeamPinnedResource`. Measured against api.linear.app on 2026-12-04: `teamPinnedResources(teamId:)` for a team of the workspace measured answers `[]`."
+          "note": "Linear's own description: \"Returns the resources pinned on a team home.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. `TeamPinnedResource` is declared, since `Team.pinnedResources` and `Document.teamPinnedResources` list it, and is never reached. Measured against api.linear.app on 2026-12-04: `teamPinnedResources(teamId:)` for a team of the workspace measured answers `[]`."
         },
         "teamResourceSections": {
           "status": "missing",
           "type": "[TeamResourceSection!]!",
           "kind": "missing_field",
           "severity": "gap",
-          "note": "Linear's own description: \"Returns the sections shown on a team home.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. This schema declares no `TeamResourceSection`. Measured against api.linear.app on 2026-12-04: `teamResourceSections(teamId:)` for a team of the workspace measured answers `[]`."
+          "note": "Linear's own description: \"Returns the sections shown on a team home.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. `TeamResourceSection` is declared, since `Team.resourceSections` lists it, and is never reached. Measured against api.linear.app on 2026-12-04: `teamResourceSections(teamId:)` for a team of the workspace measured answers `[]`."
         },
         "teams": {
           "status": "implemented",
@@ -7519,11 +7547,7 @@
           "status": "implemented"
         },
         "pinnedResources": {
-          "status": "missing",
-          "type": "[TeamPinnedResource!]!",
-          "kind": "missing_field",
-          "severity": "gap",
-          "note": "Linear's own description: \"Documents and external links pinned to the team home, optionally grouped under sections.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. This schema declares no `TeamPinnedResource`. Measured against api.linear.app on 2026-12-04: `teams(first: 1){nodes{pinnedResources{id}}}` answers `[]` in the workspace measured."
+          "status": "implemented"
         },
         "private": {
           "status": "implemented"
@@ -7578,11 +7602,7 @@
           "status": "implemented"
         },
         "resourceSections": {
-          "status": "missing",
-          "type": "[TeamResourceSection!]!",
-          "kind": "missing_field",
-          "severity": "gap",
-          "note": "Linear's own description: \"Sections shown on the team home that group pinned resources.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. This schema declares no `TeamResourceSection`. Measured against api.linear.app on 2026-12-04: `teams(first: 1){nodes{resourceSections{id}}}` answers `[]` in the workspace measured."
+          "status": "implemented"
         },
         "retiredAt": {
           "status": "implemented"
@@ -7851,6 +7871,87 @@
           "status": "implemented"
         },
         "pageInfo": {
+          "status": "implemented"
+        }
+      }
+    },
+    "TeamPinnedResource": {
+      "type_kind": "OBJECT",
+      "status": "implemented",
+      "fields": {
+        "archivedAt": {
+          "status": "implemented"
+        },
+        "cardSortOrder": {
+          "status": "implemented"
+        },
+        "createdAt": {
+          "status": "implemented"
+        },
+        "creator": {
+          "status": "implemented"
+        },
+        "document": {
+          "status": "implemented"
+        },
+        "entityExternalLink": {
+          "status": "implemented"
+        },
+        "id": {
+          "status": "implemented"
+        },
+        "section": {
+          "status": "implemented"
+        },
+        "showAsCard": {
+          "status": "implemented"
+        },
+        "sortOrder": {
+          "status": "implemented"
+        },
+        "team": {
+          "status": "implemented"
+        },
+        "updatedAt": {
+          "status": "implemented"
+        },
+        "updatedBy": {
+          "status": "implemented"
+        }
+      }
+    },
+    "TeamResourceSection": {
+      "type_kind": "OBJECT",
+      "status": "implemented",
+      "fields": {
+        "archivedAt": {
+          "status": "implemented"
+        },
+        "createdAt": {
+          "status": "implemented"
+        },
+        "creator": {
+          "status": "implemented"
+        },
+        "id": {
+          "status": "implemented"
+        },
+        "isDefault": {
+          "status": "implemented"
+        },
+        "sortOrder": {
+          "status": "implemented"
+        },
+        "team": {
+          "status": "implemented"
+        },
+        "title": {
+          "status": "implemented"
+        },
+        "updatedAt": {
+          "status": "implemented"
+        },
+        "updatedBy": {
           "status": "implemented"
         }
       }

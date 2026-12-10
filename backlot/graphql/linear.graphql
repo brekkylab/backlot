@@ -1145,9 +1145,9 @@ type Team {
   projects(after: String, before: String, first: Int, includeArchived: Boolean, last: Int, orderBy: PaginationOrderBy, includeSubTeams: Boolean = false): ProjectConnection!
   # No `filter`: `CycleFilter` is not declared here.
   cycles(after: String, before: String, first: Int, includeArchived: Boolean, last: Int, orderBy: PaginationOrderBy): CycleConnection!
-  """Always empty: no corpus states a pinned resource."""
+  """Always empty."""
   pinnedResources: [TeamPinnedResource!]!
-  """Always empty: no corpus states a resource section."""
+  """Always empty."""
   resourceSections: [TeamResourceSection!]!
 }
 

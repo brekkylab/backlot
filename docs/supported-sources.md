@@ -1092,7 +1092,9 @@ Slack's reference index (`docs.slack.dev/reference/methods.md`) lists is refused
 `oauth.v2.access`, `oauth.v2.user.access` and `openid.connect.token`, which answer it too unless the
 credential sent is refused. A token that resolves gets `missing_scope` on the methods
 `backlot.routers.slack._MISSING_SCOPE` lists, with the scope real named as `needed` and, as
-`provided`, the scopes the methods above accept, where real names the scopes the token holds.
+`provided`, the scopes the methods above accept, where real names the scopes the token holds. It
+gets `not_an_enterprise` on the methods `backlot.routers.slack._NOT_AN_ENTERPRISE` lists, as real
+answers a token that belongs to no Enterprise organization.
 `channels.mark`, `groups.mark`, `im.mark`, `mpim.mark`, `im.list` and `mpim.list`, which the index
 does not list, answer `method_deprecated` with real's message, and `invalid_auth` to a credential
 that does not resolve. Any other name is `unknown_method` with `req_method`, whatever the
@@ -1104,7 +1106,7 @@ ahead of the credential and of `unknown_method`, and not read on a path that nam
 
 Real answers these otherwise. A caller whose token resolves is left to the router's
 `{"detail": "Not Found"}` 404 on any other method the index lists, where real checks the token's
-scopes, but for those that answer `invalid_code`. `blocks.validate`, `oauth.v2.exchange` and
+scopes or organization, but for those that answer `invalid_code`. `blocks.validate`, `oauth.v2.exchange` and
 `tooling.tokens.rotate`, whose answer turns on the arguments sent, are left to the router, but for a
 credential sent that does not resolve, which the first and last refuse as any method does, and a
 `GET` of `blocks.validate`, which is `unsupported_http_method`; so are a path ending in `/`, the

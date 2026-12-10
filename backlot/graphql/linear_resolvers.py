@@ -841,6 +841,10 @@ def _team(container: str, info) -> dict:
         "autoCloseParentIssues": None,
         "defaultTemplateForMembersId": None,
         "defaultTemplateForNonMembersId": None,
+        # A real team answered both `[]` to `@linear/sdk` 104.2.0's `teams()` (api.linear.app,
+        # 2026-12-10), and no corpus states a pinned resource or a resource section.
+        "pinnedResources": [],
+        "resourceSections": [],
         "_container": container,  # not a schema field: how Team.issues knows what to query
     }
 

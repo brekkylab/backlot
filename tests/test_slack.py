@@ -4821,6 +4821,15 @@ _PUBLISHED_ANSWERS = {
     },
     "oauth.v2.exchange": (_LEFT, _LEFT, _LEFT),
     "tooling.tokens.rotate": (_LEFT, "invalid_auth", _LEFT),
+    **{
+        name: ("not_authed", "invalid_auth", "not_an_enterprise")
+        for name in (
+            "admin.analytics.slackbot.skills",
+            "admin.analytics.slackbot.tools",
+            "slackbot.feedback.list",
+            "slackbot.traces.list",
+        )
+    },
 }
 
 
@@ -4842,6 +4851,7 @@ def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
         "admin.analytics.slackbot.tools",
         "apps.user.connection.bulkUpdate",
         "apps.user.connection.requestAuth",
+        "slackbot.feedback.list",
         "slackbot.skillSets.create",
         "slackbot.skillSets.delete",
         "slackbot.skillSets.info",
@@ -4851,6 +4861,7 @@ def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
         "slackbot.skillSets.library.remove",
         "slackbot.skillSets.list",
         "slackbot.skillSets.update",
+        "slackbot.traces.list",
         "todos.create",
         "todos.list",
         "todos.update",

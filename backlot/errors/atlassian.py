@@ -987,6 +987,16 @@ def start_too_large() -> AtlassianError:
     )
 
 
+def trashed_content_in_space() -> AtlassianError:
+    """`content`'s 403 (``backlot.routers.atlassian.confluence_content_list`` says when), the body
+    as Confluence Cloud answered it on 2026-12-09."""
+    return _service_refusal(
+        403,
+        "api.PermissionException",
+        "User not permitted to read trashed or deleted content.",
+    )
+
+
 def search_cursor_refused(*, failed: bool = False) -> AtlassianError:
     """The CQL search's refusal of a `cursor` it cannot page by
     (``backlot.routers.atlassian._cql_search_after`` says which): a 400, or with ``failed`` a 500.

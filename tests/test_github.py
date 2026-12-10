@@ -3861,19 +3861,19 @@ _COUNTED_TOKEN_SHAPED = [
 
 
 #: (method, path, whether it is refused, the status a caller it does not refuse gets). The first
-#: fifty-three are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
+#: fifty-five are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
 #: `/orgs/{}` path `/organizations/{id}` is rewritten to, the fourteenth on a path whose
-#: slash-terminated spelling a route matches, and the thirty-seven after `security-advisories` on
-#: `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`, `rules/branches`,
-#: `branches/rename`, `commits/comments` and the writes to `branches/{}/protection` and its
-#: sub-resources, whose parameter takes one or more segments; the next two are in
-#: `_ROUTED_UNPUBLISHED`; the next four are baseline rows that `_ROUTED_AS` and `_NOT_ROUTED` keep
-#: out of it, and the five after them a second segment where the operation's parameter takes one;
-#: the two after them are no operation, though a parsed URL ends the first at its decoded `#` and a
-#: `missing_param` row of the baseline spells the second's path; the next is a method GitHub does
-#: not publish on a path whose `PATCH` it does, which real answered a bad bearer with its 404; the
-#: two after it are paths under `/agents/automations/{}` that real answered 404 for every
-#: credential; the six after them are paths outside the two agent families
+#: slash-terminated spelling a route matches, and the thirty-seven after the two custom-pattern dry
+#: runs on `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`,
+#: `rules/branches`, `branches/rename`, `commits/comments` and the writes to
+#: `branches/{}/protection` and its sub-resources, whose parameter takes one or more segments; the
+#: next two are in `_ROUTED_UNPUBLISHED`; the next four are baseline rows that `_ROUTED_AS` and
+#: `_NOT_ROUTED` keep out of it, and the five after them a second segment where the operation's
+#: parameter takes one; the two after them are no operation, though a parsed URL ends the first at
+#: its decoded `#` and a `missing_param` row of the baseline spells the second's path; the next is a
+#: method GitHub does not publish on a path whose `PATCH` it does, which real answered a bad bearer
+#: with its 404; the two after it are paths under `/agents/automations/{}` that real answered 404
+#: for every credential; the six after them are paths outside the two agent families
 #: (`backlot.routers.github.under_an_agent_family`), which real answered 404 for every credential
 #: too; and the last two are no GitHub request at all.
 _UNSERVED_ROWS = [
@@ -3898,6 +3898,8 @@ _UNSERVED_ROWS = [
         True,
         404,
     ),
+    ("POST", "/github/repos/{org}/codebase/secret-scanning/custom-patterns/dry-runs", True, 404),
+    ("GET", "/github/orgs/{org}/secret-scanning/custom-patterns/dry-runs/1", True, 404),
     ("PUT", "/github/repos/{org}/codebase/contents/a", True, 405),
     ("PUT", "/github/repos/{org}/codebase/contents/a/b", True, 405),
     ("DELETE", "/github/repos/{org}/codebase/git/refs/x", True, 404),
@@ -3982,11 +3984,16 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     header that carries no credential, then for a token that does not resolve, then the version's
     400, counted, ahead of the router's answer to the admin token and of the refusal of a `Basic`
     value that names no token, each carrying the version echo. A row not refused is the router's
-    answer for any caller. Real was measured on each row but the last with a bad bearer, an unknown
-    scheme and a bearer after a tab, with each header below on each refused row but the thirty-seven
-    after `security-advisories`, and with no header on the first eleven. On the two refused rows
-    after `git/trees` and the two under `/agents/automations`, two of those headers have no answer
-    of real's: a bearer after a tab that resolves was not sent on the two writes, and
+    answer for any caller. Real was measured on each row but the last and the two custom-pattern dry
+    runs with a bad bearer, an unknown scheme and a bearer after a tab, with each header below on
+    each refused row before the dry runs, and with no header on the first eleven. The two dry runs
+    were measured with no header, unpinned and pinned to `1999-01-01`, `Bearer nope`, `Digest x`,
+    and `Basic Zm9vOmJhcg==`, unpinned and pinned (their baseline note). Real answered the unpinned
+    `Basic` value there with the feature 404 a token gets, `Feature not available…`, where this test
+    asserts the 401 every baseline gap gives, and a token's 404 there carries that message too,
+    where the admin token here gets the router's 404. On the two refused rows between `git/trees`
+    and the dry runs and the two under `/agents/automations`, two of those headers have no answer of
+    real's: a bearer after a tab that resolves was not sent on the two writes, and
     `Basic Zm9vOmJhcg==` on the two under `/agents/automations` was answered 403 "API rate limit
     exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
     `rules/branches` real answered `Digest x` with the public repository's 200 list of refs, 302 to
@@ -10258,7 +10265,8 @@ _AUTOMATIONS_ROWS = [
 
 
 def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_client, gh_admin_h):
-    """Each answer carries no version echo, with an unknown version pinned or not."""
+    """Each answer carries no version echo, with an unknown version pinned or not, and the text 404
+    carries no `x-github-media-type` either."""
     c, _ = gh_client
     pinned = {**gh_admin_h, "X-GitHub-Api-Version": "1999-01-01"}
     answered, expected = {}, {}
@@ -10267,6 +10275,8 @@ def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_c
             r = c.request(method, f"/github{path}", headers=headers)
             again = c.request(method, f"/github{path}", headers=headers)
             content_type = r.headers.get("content-type")
+            if answer in (_TEXT_404, _HEAD_TEXT_404):
+                assert "x-github-media-type" not in r.headers, (method, path)
             answered[(method, path, headers is pinned)] = (
                 r.status_code,
                 content_type.split(";")[0] if content_type else None,

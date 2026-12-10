@@ -1575,6 +1575,7 @@ async def refuse_a_credential_on_a_github_route_spelt_in_another_case(
                 await refuse_an_unserved_operation(request)
             finally:
                 request.scope["path"] = path
+            request.state.github_agents_backend = True
             return PlainTextResponse("404 page not found\n", status_code=404)
         return None
     if not _served_without_a_credential_spelt_in_another_case(
@@ -1649,10 +1650,14 @@ def is_an_automations_operation(method: str, path: str) -> bool:
 
 
 def answered_by_the_agents_backend(request: Request) -> bool:
-    """Whether this request was answered with one of the agents backend's own JSON bodies, the 403
-    of :data:`_COPILOT_PLAN_REQUIRED` or the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND` or
+    """Whether this request was answered with one of the agents backend's own bodies: the 403 of
+    :data:`_COPILOT_PLAN_REQUIRED` or the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND` or
     :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND`, which real sends as `application/json` with no
-    charset.
+    charset, or the text `404 page not found`, which real sends with no `x-github-media-type`
+    (measured against api.github.com with a token that resolves: on 2026-12-08, a `GET` of three
+    agent family paths no operation names and a `HEAD` of the first; on 2026-12-09, a `GET` of
+    `/AGENTS/automations`, `/agents/AUTOMATIONS` and `/agents/automations/1/TASKS` and a `HEAD` of
+    the first).
 
     The answer is marked where it is made because its path and status do not tell it from answers
     that carry the charset: real's spent-window 403 on `PATCH /agents/repos/1/1/automations/1`,
@@ -1739,7 +1744,8 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
     that count on `mission_control` on :data:`_AGENT_MISSION_CONTROL_OPERATIONS`. The 403,
     :data:`_AGENT_AUTOMATION_NOT_FOUND` and :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND` are the agents
     backend's own and go without the charset the 401s here carry, so each is marked for
-    :func:`answered_by_the_agents_backend`.
+    :func:`answered_by_the_agents_backend`, as the text 404 is, which real sent with no
+    `x-github-media-type`.
     """
     if "authorization" not in request.headers:
         counted = request.method not in _UNCOUNTED_METHODS and request.method != "OPTIONS"
@@ -1771,6 +1777,7 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
             return Response(
                 _AGENT_AUTOMATION_TASKS_NOT_FOUND, status_code=404, media_type="application/json"
             )
+        request.state.github_agents_backend = True
         return PlainTextResponse("404 page not found\n", status_code=404)
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
         request.state.github_agents_backend = True
@@ -3099,6 +3106,28 @@ CONTENTS_VARY = (
 #: `last-modified`. On 2026-12-07 none of those 304s had a `content-length`, and the 304 of the
 #: issue and tag listings had no `link` where their 200 had one.
 NOT_MODIFIED_DROPS = (b"content-type", b"content-length", b"link", b"x-github-media-type")
+
+
+def accepts_gzip(request: Request) -> bool:
+    """Whether real gzips a 200 for ``request``'s `Accept-Encoding`, which the first member whose
+    coding is `gzip`, in any case, decides: gzip with no parameter or with a `q` of 0.001 to 1 in
+    at most three decimals, and no gzip with a `q` of 0, a `q` it cannot read or any parameter but
+    `q`. Another coding is not read, `*` and `x-gzip` among them, and two `Accept-Encoding` lines
+    are read as one list in their order. Measured against api.github.com on 2026-12-09 (UTC) with
+    `GET` and a token that resolves, each spelling on its own cache-busted URL, on
+    `/repos/psf/requests` and, for `*`, on its issue and tag listings too.
+    """
+    for value in request.headers.getlist("accept-encoding"):
+        for member in value.split(","):
+            coding, _, parameters = member.partition(";")
+            if coding.strip(" \t").lower() == "gzip":
+                weight = re.fullmatch(
+                    r"[ \t]*(?:q=(0(?:[.][0-9]{0,3})?|1(?:[.]0{0,3})?)[ \t]*)?",
+                    parameters,
+                    re.IGNORECASE,
+                )
+                return weight is not None and float(weight[1] or "1") > 0
+    return False
 
 
 def validators(endpoint: Callable, path_params: dict, body: bytes) -> tuple[str, str | None] | None:

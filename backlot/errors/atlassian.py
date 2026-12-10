@@ -473,7 +473,7 @@ def _service_refusal(status: int, exception: str, message: str) -> AtlassianErro
 
 def cql_context_not_parsed(value: str) -> AtlassianError:
     """Confluence Cloud `/wiki/rest/api/search` refuses a `cqlcontext` it does not read as a
-    search context (`_cql_context_binds` in `backlot.routers.atlassian`) with this message,
+    search context (`_cql_context` in `backlot.routers.atlassian`) with this message,
     naming the value as sent (measured 2026-11-28)."""
     return _service_refusal(
         400,
@@ -984,6 +984,16 @@ def start_too_large() -> AtlassianError:
         "api.BadRequestException",
         "Start of this size is no longer supported. If you need to fetch this amount of content, "
         "please use either the search endpoint or get the content by a space at a time.",
+    )
+
+
+def trashed_content_in_space() -> AtlassianError:
+    """`content`'s 403 (``backlot.routers.atlassian.confluence_content_list`` says when), the body
+    as Confluence Cloud answered it on 2026-12-09."""
+    return _service_refusal(
+        403,
+        "api.PermissionException",
+        "User not permitted to read trashed or deleted content.",
     )
 
 

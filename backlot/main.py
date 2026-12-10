@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import email.utils
+import gzip
 import json
 import logging
 import re
@@ -641,7 +642,17 @@ async def report_github_validators(request: Request, call_next):
             if name not in github.NOT_MODIFIED_DROPS
         ]
     else:
-        tagged = _rebuilt(response, body)
+        # Real gzips the 200 of the repository and its issue and tag listings under an
+        # `Accept-Encoding` that takes gzip (`github.accepts_gzip`), sends it with no
+        # `content-length` and puts its `etag` behind `W/`, where the 304 above keeps it strong;
+        # a contents file it does not gzip (api.github.com, 2026-12-07 and 2026-12-09).
+        compressed = endpoint is not github.get_contents and github.accepts_gzip(request)
+        tagged = _rebuilt(response, gzip.compress(body, mtime=0) if compressed else body)
+        if compressed:
+            tagged.headers["content-encoding"] = "gzip"
+            del tagged.headers["content-length"]
+            request.state.github_gzipped = True
+            etag = f"W/{etag}"
     tagged.headers["etag"] = etag
     tagged.headers["vary"] = (
         github.CONTENTS_VARY if endpoint is github.get_contents else github.VALIDATED_VARY
@@ -1877,10 +1888,10 @@ async def answer_head_as_the_get_without_its_body(request: Request, call_next):
     `content-length` a client reads a `HEAD` for is the GET body's length and computing the body is
     the only way to have that number; a `HEAD` costs what its GET costs, here as on real.
 
-    What the vendors do NOT share is the `content-length`: GitHub and HubSpot declare the length
-    of the body the `GET` would have carried (HubSpot's `HEAD` on `search` declared the 229 of its
-    `GET`'s 405 page, measured 2026-10-19), and Atlassian's, Google's and Notion's answers split,
-    so that header is asked for rather than assumed, through ``errors.head_content_length``. The
+    What the vendors do NOT share is the `content-length`: HubSpot declares the length of the
+    body the `GET` would have carried (its `HEAD` on `search` declared the 229 of its `GET`'s 405
+    page, measured 2026-10-19), and Atlassian's, GitHub's, Google's and Notion's answers split, so
+    that header is asked for rather than assumed, through ``errors.head_content_length``. The
     request is marked ``answering_head`` on its state for ``errors.google.jsonp_callback`` and
     ``routers.github._validate_api_version``, which read it.
 
@@ -2018,8 +2029,8 @@ def _some_slack_route_matches(scope: Scope) -> bool:
 async def answer_an_unserved_slack_method(request: Request, call_next):
     """A request to a `/slack/api/` path no Slack route matches, by one of
     ``slack.UNSERVED_METHODS``, is answered as real answers it (``slack.unserved_answer``).
-    Registered before ``parse_slack_form``, which makes it the inner of the two: a body real refuses
-    is refused first, as real refuses it, and a token sent in the body is read here."""
+    Registered before ``parse_slack_form``, which makes it the inner of the two: a query or a body
+    real refuses is refused first, as real refuses it, and a token sent in the body is read here."""
     answer = slack.unserved_answer(request)
     if answer is not None:
         return answer
@@ -2028,24 +2039,36 @@ async def answer_an_unserved_slack_method(request: Request, call_next):
 
 @_middleware(
     lambda scope: (
-        scope["method"] != "GET"
-        and scope["method"] in slack.UNSERVED_METHODS
-        and slack.method_name(scope["path"]) is not None
+        scope["method"] in slack.UNSERVED_METHODS and slack.method_name(scope["path"]) is not None
     )
 )
 async def parse_slack_form(request: Request, call_next):
-    """Read the body of a Slack request with one, any of ``slack.UNSERVED_METHODS`` but `GET`, to a
-    path ``slack.method_name`` reads as a method's name, served here or not, before the method runs,
-    as real does (``slack.read_body``): answer one real refuses with its error, or stash the
-    arguments it carries for the router's param lookup and the token's (``slack._param``,
-    ``auth.slack_token``)."""
+    """Read the query string of a Slack request by any of ``slack.UNSERVED_METHODS``, and its body
+    but on a `GET`, to a path ``slack.method_name`` reads as a method's name, served here or not,
+    before the method runs, as real does (``slack.registered_query``, ``slack.read_body``): answer
+    one real refuses with its error, or stash the arguments the body carries for the router's param
+    lookup and the token's (``slack._param``, ``auth.slack_token``).
+
+    A name real does not take in the query is refused ahead of any refusal of the body, a name it
+    does not take in the body ahead of an array in the query, and that array ahead of the body's
+    other refusals. Measured against slack.com/api on 2026-12-09 on `api.test`, `auth.test`,
+    `conversations.list` and a method no route here serves: a query name real does not take was
+    refused under no token, a bogus one, a bogus `token` query parameter and a user token that
+    resolves, and ahead of an unreadable `limit`; an array was refused under a bogus token and the
+    user token."""
     method = slack.method_name(request.scope["path"])
-    content_type = slack.post_content_type(request)
-    args, error = slack.read_body(request.method, content_type, await request.body(), method)
+    _, error = slack.registered_query(request)
+    if request.method != "GET" and error != "invalid_arg_name":
+        content_type = slack.post_content_type(request)
+        args, body_error = slack.read_body(
+            request.method, content_type, await request.body(), method
+        )
+        if error is None or body_error == "invalid_arg_name":
+            error = body_error
+        request.state._form = args
     if error is not None:
-        request.state.slack_body_refused = True
+        request.state.slack_arguments_refused = True
         return JSONResponse({"ok": False, "error": error})
-    request.state._form = args
     return await call_next(request)
 
 
@@ -2056,14 +2079,14 @@ async def warn_slack_post_charset(request: Request, call_next):
     Middleware because the answers it goes on are built all over the router, the refusals of
     ``slack._caller_or_error`` and ``slack._missing_argument`` among them. The body is rendered
     again by ``JSONResponse``, which renders every Slack answer, so a warned answer is the unwarned
-    one's bytes with the two keys added; ``slack.attach_warning`` says where they go. A body
-    ``parse_slack_form`` refuses is answered with no warning, as real answers it.
+    one's bytes with the two keys added; ``slack.attach_warning`` says where they go. A query or a
+    body ``parse_slack_form`` refuses is answered with no warning, as real answers it.
     """
     warning = slack.post_charset_warning(
         slack.post_content_type(request), bool(await request.body())
     )
     response = await call_next(request)
-    refused = getattr(request.state, "slack_body_refused", False)
+    refused = getattr(request.state, "slack_arguments_refused", False)
     if warning is None or response.status_code != 200 or refused:
         return response
 

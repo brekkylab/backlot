@@ -4026,8 +4026,8 @@ async def confluence_space_get(key: str, request: Request):
     return _space(request, conn, container, _str_param(request, "expand", "") or "", listed=False)
 
 
-def _cql_context_binds(value: str) -> bool:
-    """Whether real reads ``value``, a `cqlcontext`, as a search context.
+def _cql_context(value: str) -> dict | None:
+    """The search context real reads from ``value``, or None when it refuses it.
 
     Measured on Confluence Cloud on 2026-12-07. Real reads the first JSON value and ignores what
     follows it, so `{"a":1} x` and `{"a":1}{"b":2}` are read. It refuses `NaN` and `Infinity`, a
@@ -4046,9 +4046,9 @@ def _cql_context_binds(value: str) -> bool:
             parse_float=_jira_json_number(float, oversized),
         ).raw_decode(value.lstrip(" \t\n\r"))
     except (ValueError, RecursionError):
-        return False
+        return None
     if oversized or not isinstance(context, dict):
-        return False
+        return None
     level, depth = [context], 0
     while level and depth <= 1000:
         depth += 1
@@ -4060,7 +4060,7 @@ def _cql_context_binds(value: str) -> bool:
         ]
     content_id = context.get("contentId")
     statuses = context.get("contentStatuses")
-    return (
+    valid = (
         depth <= 1000
         and not isinstance(context.get("spaceKey"), (list, dict))
         and (
@@ -4073,6 +4073,7 @@ def _cql_context_binds(value: str) -> bool:
             or (isinstance(statuses, list) and all(isinstance(each, str) for each in statuses))
         )
     )
+    return context if valid else None
 
 
 @router.get("/wiki/rest/api/search", response_model=ConfluenceResults, openapi_extra=_P_CQL)
@@ -4114,7 +4115,8 @@ async def confluence_cql_search(request: Request):
     cql = cqls[0]
     # the first value, before the negative check (Confluence Cloud, 2026-12-07)
     context = (request.query_params.getlist("cqlcontext") or [""])[0]
-    if context and not _cql_context_binds(context):
+    parsed_context = _cql_context(context) if context else {}
+    if parsed_context is None:
         raise errors_atlassian.cql_context_not_parsed(context)
     m = re.search(r'(?:text|title)\s*~\s*"?([^"~]+)"?', cql) or re.search(r'~\s*"?([^"~]+)"?', cql)
     term = m.group(1).strip() if m else ""
@@ -4423,6 +4425,15 @@ async def confluence_cql_search(request: Request):
         parents.update({str(r["id"]): r["parent_id"] for r in everything})
         matched = [r for r in everything if _match(r)]
 
+    # The corpus holds current content only, so a nonempty contentStatuses containing only
+    # draft/archived, in any case, lists nothing. Confluence Cloud GET /wiki/rest/api/search
+    # listed 9 pages without a context, and none for draft, archived or both (2026-12-07), or for
+    # ["DRAFT"], ["Draft"], ["ARCHIVED"], ["draft","draft"] or ["archived","draft"] (2026-12-09).
+    # Current/unknown statuses beside draft, an empty list and null kept current pages.
+    statuses = parsed_context.get("contentStatuses")
+    if statuses and all(status.lower() in ("draft", "archived") for status in statuses):
+        matched = []
+
     # An empty `cursor` is none, and of a repeated one the first is read, measured 2026-10-04.
     sent_cursor = (request.query_params.getlist("cursor") or [None])[0]
     after = _cql_search_after(sent_cursor) if sent_cursor else None
@@ -4444,16 +4455,32 @@ async def confluence_cql_search(request: Request):
     results = []
     for r in rows:
         page = _confluence_page(conn, request, r, content_expand, search=True)
+        last_modified = _confluence_ts(r["updated_ts"], r["created_ts"], r["id"])
+        key = synth.confluence_space_key(r["space"])
+        # Measured on Confluence Cloud on 2026-12-08 over its nine pages: a page row carried the
+        # members below in this order. Its `breadcrumbs` was `[]` on all nine, six of which have
+        # an ancestor, its `score` was `0.0`, and its `resultGlobalContainer` was
+        # `{"title": <space name>, "displayUrl": "/spaces/<key>"}`. Its `iconCssClass` was
+        # `aui-icon content-type-page` on a page and `aui-icon content-type-live-page` on a live
+        # doc; the site held no blog post, so a blog post's is this server's reading. Its
+        # `friendlyLastModified` was the UTC date of `lastModified` as `Sep 03, 2026`, on dates
+        # from 2026-09-03 to 2026-10-31.
         results.append(
             {
                 "content": page,
                 "title": r["title"],
                 "excerpt": r["content"][:200],
                 "url": page["_links"]["webui"],
+                "resultGlobalContainer": {
+                    "title": r["space"],
+                    "displayUrl": f"/spaces/{key}",
+                },
+                "breadcrumbs": [],
                 "entityType": "content",
-                "lastModified": synth.rfc3339_millis(
-                    _confluence_ts(r["updated_ts"], r["created_ts"], r["id"])
-                ),
+                "iconCssClass": f"aui-icon content-type-{r['subtype'] or 'page'}",
+                "lastModified": synth.rfc3339_millis(last_modified),
+                "friendlyLastModified": synth.utc_datetime(last_modified).strftime("%b %d, %Y"),
+                "score": 0.0,
             }
         )
     links = _confluence_envelope(
@@ -4477,6 +4504,7 @@ async def confluence_cql_search(request: Request):
                 "totalSize": total,
                 "cqlQuery": _cql_written_back(tokens, _cql_space_key_spelling(conn, ids)),
                 "searchDuration": 5,
+                "archivedResultCount": 0,
                 "_links": links,
             }
         ),
@@ -5015,6 +5043,27 @@ async def confluence_restrictions(content_id: str, request: Request):
             op["_expandable"] = {"content": content}
         else:
             op["_expandable"] = {"restrictions": "", "content": content}
+        # Confluence Cloud, 2026-12-08: an item whose first segment after the operation is `content`
+        # (`read.content`, `read.content.bogus`, `read.content.`) serves the page as the operation's
+        # first member and takes `content` off its `_expandable`, which goes when nothing is left,
+        # as under `read.content,read.restrictions.user`. `read.content.space` expands the page's
+        # `space`, which is not served here. On the nine pages measured, `subType` and `subtype`
+        # were on the two live docs, not the rest.
+        if paths is not None and any(p[:1] == ["content"] for p in paths):
+            page_row = store.confluence_by_id(conn, content_id, visible_ids=ids)
+            page = _confluence_page(conn, request, page_row, "")
+            op["content"] = {
+                "id": page["id"],
+                "type": page["type"],
+                **{k: page[k] for k in ("ari", "base64EncodedAri", "status", "title")},
+                "macroRenderedOutput": {},
+                "extensions": {},
+                **{k: page[k] for k in ("_expandable", "_links")},
+            }
+            op["_expandable"].pop("content")
+            if not op["_expandable"]:
+                del op["_expandable"]
+            op = {"content": op.pop("content"), **op}
         op["_links"] = {"self": f"{path}/{name}"}
         return op
 
@@ -5046,8 +5095,7 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
     compares each segment as sent. `READ`, ` read`, `read ` and `.read` name no operation;
     `read.restrictions.USER`, `read..restrictions` and `read.Restrictions.user` name no list; a
     segment past the list (`read.restrictions.user.bogus`) is ignored. `expand=` answers as no
-    `expand` does, and `expand=%20` names nothing. `read.content` expands the page into the
-    operation, which is not modelled here: it answers as `read` does."""
+    `expand` does, and `expand=%20` names nothing."""
     items = [i for value in request.query_params.getlist("expand") for i in value.split(",") if i]
     if not items:
         return None
@@ -5479,6 +5527,12 @@ def _confluence_page(
             "collection": "/rest/api/content",
             "base": f"{site}/wiki",
         }
+    # A search row's `content._links` is `webui`, `self` and `tinyui` when its `expand` names
+    # nothing under `content.`, and `self`, `tinyui`, `editui`, `webui` and `edituiv2` when it
+    # names anything there: on the same site and day, nine pages under `content.space` and three
+    # under each of `content.unknown`, `content.body.storage` and `content.version`.
+    if search and not wanted:
+        links = {"webui": webui, "self": links["self"], "tinyui": links["tinyui"]}
     page["_links"] = links
 
     # The representations this server renders for a `body` expansion, in the order they are served.
@@ -7797,7 +7851,7 @@ _NO_JSON = object()
 
 def _refuse_a_json_constant(name: str):
     """Refuses the three constants Python's JSON reads and real's does not
-    (:func:`_cql_search_after`, :func:`_cql_context_binds`)."""
+    (:func:`_cql_search_after`, :func:`_cql_context`)."""
     raise ValueError(name)
 
 

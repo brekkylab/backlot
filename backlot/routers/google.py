@@ -1287,7 +1287,12 @@ def _gmail_q_date(v: str) -> str | None:
 
 def _gmail_negated_date(m: re.Match) -> str:
     """A negated date operator as the one it flips to, or nothing at all when its value does not
-    read (the comment at `_GMAIL_DATE_KEYS`)."""
+    read (the comment at `_GMAIL_DATE_KEYS`). With a lone quote ending the search for its value, it
+    is the word it spells, negated: measured on 2026-12-10, comparing `messages.list` id sets,
+    `-after:"`, `NOT after:"`, `-before:"`, `-older:"`, `NOT older:"`, `-newer:"` and
+    `NOT newer:"` answered what `-after`, `-before`, `-older` and `-newer` answer."""
+    if m.group(2) == '"' and not m.string[m.end() :].strip():
+        return f"-{m.group(1)}"
     if _gmail_q_date(m.group(2)) is None:
         return " "
     return f"{_GMAIL_NEGATION[m.group(1).lower()]}:{m.group(2)}"
@@ -2068,16 +2073,15 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             if key in _GMAIL_DATE_KEYS:
                 if value == "-":
                     return m.group(0)
-                # A date operator left with nothing but a lone quote after it is the
-                # word it spells. Measured against gmail.googleapis.com on 2026-10-31,
-                # comparing `messages.list` id sets: `after:"`, `before:"` and
-                # `older:"` each answered what `after`, `before` and `older` answer,
-                # as `has:"` already reads (the comment at
-                # `_GMAIL_HAS_UNCLOSED_QUOTE`); `newer:"` was not measured, so it
-                # keeps answering nothing.
+                # A date operator whose value is a lone quote ending the search is the word it
+                # spells. Measured against gmail.googleapis.com, comparing `messages.list` id
+                # sets: on 2026-10-31 `after:"`, `before:"` and `older:"` answered what `after`,
+                # `before` and `older` answer, and on 2026-12-10 `newer:"`, `AFTER:"` and
+                # `probe after:"` what `newer`, `after` and `probe after` answer, where
+                # `after:" probe` answered nothing. With a `-` in front it is
+                # `_gmail_negated_date`'s.
                 if (
                     value == '"'
-                    and m.group(1).lower() in ("after", "before", "older")
                     and not m.group(0).startswith("-")
                     and not m.string[m.end() :].strip()
                 ):

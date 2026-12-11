@@ -15869,6 +15869,17 @@ _GMAIL_EMPTY_OPERATOR_ROWS = [
     ('subject:" " lunch', ["lunch"]),
     ('label:"" lunch', []),
     ("after:", ["after"]),
+    ('after:"', ["after"]),
+    ('before:"', ["after"]),
+    ('older:"', ["after"]),
+    ('newer:"', ["after"]),
+    ('AFTER:"', ["after"]),
+    ('has:"', ["after"]),
+    ('friday after:"', ["after"]),
+    ('after:" meeting', []),
+    ('-after:"', ["plan", "lunch"]),
+    ('NOT older:"', ["plan", "lunch"]),
+    ('-newer:"', ["plan", "lunch"]),
     ('label:"', ["plan", "lunch", "after"]),
     ('in:"', ["plan", "lunch", "after"]),
     ('subject:"', ["plan", "lunch", "after"]),
@@ -15902,9 +15913,11 @@ _GMAIL_EMPTY_OPERATOR_ROWS = [
 
 def test_gmail_an_empty_or_lone_quoted_operator(tmp_path):
     """Each row is how the comments on `_GMAIL_DROPPED_WHEN_EMPTY`, `_GMAIL_SPACED` and
-    `_GMAIL_LONE_QUOTE` read its query, over both listings; the corpus holds the word `after` so
-    that a bare `after:` can be told from a dropped one, and `subject:" after` from a search
-    term."""
+    `_GMAIL_LONE_QUOTE`, the one on a date operator's lone quote in `_parse_gmail_q`, and
+    `_gmail_negated_date` read its query, over both listings. One message holds `after`, `before`,
+    `older`, `newer` and `has`, so that a bare or lone-quoted operator can be told from a dropped
+    one and `subject:" after` from a search term, and `friday`, as `lunch` does, so that
+    `friday after:"` can be told from `friday` alone."""
     records = [
         {
             "source_type": "gmail",
@@ -15919,58 +15932,12 @@ def test_gmail_an_empty_or_lone_quoted_operator(tmp_path):
         for doc_id, title, content in [
             ("plan", "Rollout plan", "attached"),
             ("lunch", "Lunch", "Friday?"),
-            ("after", "Later", "see after the meeting"),
+            ("after", "Later", "after the meeting on Friday, before the older and newer one has"),
         ]
     ]
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_EMPTY_OPERATOR_ROWS
-    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
-
-
-#: A date operator left with nothing but a lone quote after it is the word it spells: `after:"`,
-#: `before:"` and `older:"` answer what `after`, `before` and `older` answer, as `has:"` already
-#: does (the comment in `_parse_gmail_q` where a date operator's value is read). The corpus holds
-#: each of the four words in one message, so the lone-quote rows can be told from the bare
-#: operator rows and from a bare word.
-_GMAIL_LONE_QUOTE_DATE_ROWS = [
-    ('has:"', ["plan"]),
-    ('after:"', ["plan"]),
-    ('before:"', ["plan"]),
-    ('older:"', ["plan"]),
-    ("has", ["plan"]),
-    ("after", ["plan"]),
-    ("before", ["plan"]),
-    ("older", ["plan"]),
-    ("has:", ["plan"]),
-    ("after:", ["plan"]),
-    ("before:", ["plan"]),
-    ("older:", ["plan"]),
-]
-
-
-def test_gmail_a_lone_quoted_date_operator_is_its_name(tmp_path):
-    """Each row is how the comment at `_GMAIL_DATE_KEYS` in `_parse_gmail_q` reads its query,
-    over both listings."""
-    records = [
-        {
-            "source_type": "gmail",
-            "doc_id": doc_id,
-            "mailbox": "ava",
-            "title": title,
-            "content": content,
-            "author_email": "ava@acme.com",
-            "readers": ["ava@acme.com"],
-            "created": "2026-03-01T09:00:00Z",
-        }
-        for doc_id, title, content in [
-            ("plan", "Rollout plan", "it has a plan before lunch, after the older one"),
-            ("lunch", "Lunch", "Friday?"),
-        ]
-    ]
-    settings = tiny_corpus(tmp_path, records)
-    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
-    rows = _GMAIL_LONE_QUOTE_DATE_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 

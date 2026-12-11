@@ -8422,8 +8422,9 @@ def test_github_pull_accept_patch_returns_an_mbox_patch(diff_pr, declared_pr):
     assert served == {path: (200, "From ", subject, stat) for path, (subject, stat) in rows.items()}
 
 
-# (filename, status, additions, deletions) and the diffstat: real's for psf/requests pull 7619 and
-# spring-boot commit 07a33bd3 (see `_diffstat`), git 2.56's for the rest bar `empty.txt`, which git
+# (filename, status, additions, deletions) and the diffstat: real's for psf/requests pull 7619,
+# spring-boot commit 07a33bd3 and labuladong/fucking-algorithm commit ea12e107 (see `_diffstat`),
+# git 2.54's for the added quoted names and git 2.56's for the rest bar `empty.txt`, which git
 # lists with a 0: a file with no hunk is not in Backlot's diff, so it is not in the stat either.
 _DIFFSTATS = [
     (
@@ -8503,6 +8504,27 @@ _DIFFSTATS = [
     (
         [("a" * 80, "modified", 3, 0)],
         f" ...{'a' * 59} | 3 +++\n 1 file changed, 3 insertions(+)\n\n",
+    ),
+    (
+        [
+            ("README.md", "modified", 1, 1),
+            ("数据结构系列/dijkstra算法.md", "modified", 1, 0),
+            ("算法思维系列/花式遍历.md", "modified", 2, 234),
+        ],
+        " README.md                                     |   2 +-\n"
+        ' .../dijkstra\\347\\256\\227\\346\\263\\225.md"      |   1 +\n'
+        ' ...61\\345\\274\\217\\351\\201\\215\\345\\216\\206.md" | 236 +-----------------\n'
+        " 3 files changed, 4 insertions(+), 235 deletions(-)\n\n",
+    ),
+    (
+        [('a"b.txt', "added", 1, 0), ("café.txt", "added", 1, 0), ("tab\tx.txt", "added", 1, 0)],
+        ' "a\\"b.txt"        | 1 +\n'
+        ' "caf\\303\\251.txt" | 1 +\n'
+        ' "tab\\tx.txt"      | 1 +\n'
+        " 3 files changed, 3 insertions(+)\n"
+        ' create mode 100644 "a\\"b.txt"\n'
+        ' create mode 100644 "caf\\303\\251.txt"\n'
+        ' create mode 100644 "tab\\tx.txt"\n\n',
     ),
 ]
 

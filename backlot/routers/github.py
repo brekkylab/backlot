@@ -6632,22 +6632,50 @@ def _pr_diff(files: list[dict], base_sha: str) -> str:
     return "".join(out)
 
 
+#: The bytes git's `quote_c_style` escapes by name, after a backslash (`cq_lookup` in quote.c).
+_GIT_NAMED_ESCAPES = {7: "a", 8: "b", 9: "t", 10: "n", 11: "v", 12: "f", 13: "r", 34: '"', 92: "\\"}
+
+
+def _git_quoted(path: str) -> str:
+    """`path` as git writes a name with `core.quotePath` on, its default. A name of printable ASCII
+    bytes other than `"` and a backslash is written as it is. Any other name goes in double quotes,
+    with `"`, the backslash and the control characters of :data:`_GIT_NAMED_ESCAPES` escaped by
+    name, and the remaining bytes outside printable ASCII, those of a UTF-8 character included, as
+    a backslash and three octal digits each."""
+    raw = path.encode("utf-8")
+    if all(0x20 <= byte < 0x7F and byte not in (34, 92) for byte in raw):
+        return path
+    out = []
+    for byte in raw:
+        if byte in _GIT_NAMED_ESCAPES:
+            out.append(f"\\{_GIT_NAMED_ESCAPES[byte]}")
+        elif 0x20 <= byte < 0x7F:
+            out.append(chr(byte))
+        else:
+            out.append(f"\\{byte:03o}")
+    return '"' + "".join(out) + '"'
+
+
 def _diffstat(files: list[dict]) -> str:
     """The `git format-patch` diffstat of the files :func:`_pr_diff` writes, with the blank line
     that ends it: the per-file lines at a width of 72, the totals and a `create mode` line per added
     file. On 2026-12-10 the patches real served for pull 7619 of psf/requests and for commits
     07a33bd3 and 43dff62c of spring-projects/spring-boot carried the same bytes `git format-patch`
-    writes for them, truncated paths and scaled bars included.
+    writes for them, truncated paths and scaled bars included. Each name is :func:`_git_quoted`,
+    and a quoted name is measured and truncated as written: on 2026-12-11 the patch real served
+    for commit ea12e107 of labuladong/fucking-algorithm wrote `数据结构系列/dijkstra算法.md` in its
+    diffstat as `.../dijkstra\\347\\256\\227\\346\\263\\225.md"`.
 
     Mirrors `show_stats` and `print_stat_summary` in git's diff.c for text files, which are all
     Backlot diffs: no binary, renamed or removed file reaches here."""
     shown = [f for f in files if f.get("patch")]
     if not shown:
         return ""
+    names = [_git_quoted(f["filename"]) for f in shown]
     width = 72
     max_change = max(f["additions"] + f["deletions"] for f in shown)
     number_width = len(str(max_change))
-    name_width = max(len(f["filename"]) for f in shown)
+    name_width = max(len(name) for name in names)
     graph_width = max_change
     if name_width + number_width + 6 + graph_width > width:
         if graph_width > width * 3 // 8 - number_width - 6:
@@ -6661,8 +6689,8 @@ def _diffstat(files: list[dict]) -> str:
         return 1 + n * (graph_width - 1) // max_change if n else 0
 
     out = []
-    for f in shown:
-        name, prefix, room = f["filename"], "", name_width
+    for f, name in zip(shown, names):
+        prefix, room = "", name_width
         if len(name) > name_width:
             prefix, room = "...", max(name_width - 3, 0)
             name = name[len(name) - room :]
@@ -6689,7 +6717,9 @@ def _diffstat(files: list[dict]) -> str:
     if dels or not ins:
         summary += f", {dels} deletion{'' if dels == 1 else 's'}(-)"
     out.append(summary + "\n")
-    out.extend(f" create mode 100644 {f['filename']}\n" for f in shown if f["status"] == "added")
+    out.extend(
+        f" create mode 100644 {name}\n" for f, name in zip(shown, names) if f["status"] == "added"
+    )
     return "".join(out) + "\n"
 
 

@@ -192,14 +192,14 @@ def test_each_way_to_start_a_server_can_turn_it_off(monkeypatch, hello, capsys, 
             os.environ.pop("BACKLOT_TELEMETRY", None)
             get_settings.cache_clear()
             assert isinstance(runner.invoke(backlot.cli.app, argv).exception, _Started)
-        for telemetry in (True, False):
+        for telemetry_on in (True, False):
             os.environ.pop("BACKLOT_TELEMETRY", None)
             capsys.readouterr()
             # serve()'s notice names the endpoint the child sends to, `ENDPOINT` as the recorder
             # module writes it, however this process's exporter is pointed.
             with _ExportTo(UNREACHABLE):
                 with pytest.raises(_Started):
-                    with backlot.server.serve(data_dir=hello.data_dir, telemetry=telemetry):
+                    with backlot.server.serve(data_dir=hello.data_dir, telemetry=telemetry_on):
                         pass
                 seen.append(notice(ENDPOINT) in capsys.readouterr().err)
     assert seen == [True, False, True, False, None, True, "0", False]

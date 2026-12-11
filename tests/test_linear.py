@@ -5280,7 +5280,11 @@ LINEAR_TYPES = {
     "Document.generalAccess": "DocumentShareRole",
     "Document.personalUser": "User",
     "Document.workspaceAccess": "DocumentShareRole",
+    "Document.isWorkspaceLevel": "Boolean!",
+    "Document.teamPinnedResources": "[TeamPinnedResource!]!",
     "Team.initiativesEnabled": "Boolean!",
+    "Team.pinnedResources": "[TeamPinnedResource!]!",
+    "Team.resourceSections": "[TeamResourceSection!]!",
     "Team.viewerCanJoin": "Boolean!",
     "Team.viewerCanLeave": "Boolean!",
     "Team.viewerMembership": "TeamMembership",
@@ -5434,14 +5438,15 @@ def test_counts_are_served_as_json_integers(fclient):
 
 
 def test_fields_the_sdk_fragments_select_resolve_to_what_backlot_serves(fclient):
-    """All four are non-null, so a declaration with nothing behind it voids the whole result. A
+    """All six are non-null, so a declaration with nothing behind it voids the whole result. A
     real team answers `initiativesEnabled: false` (measured 2026-09-07); the admin token is in no
     team, so it may join this one and has none to leave; Backlot serves no project resources, so
-    `resourceCount` is a count rather than a stand-in."""
+    `resourceCount` is a count rather than a stand-in. A team's pinned resources and resource
+    sections are empty, as `_team` records a real team answering."""
     r = post(
         fclient,
-        '{ issue(id: "ENG-2") { team { initiativesEnabled viewerCanJoin viewerCanLeave }'
-        " project { resourceCount } } }",
+        '{ issue(id: "ENG-2") { team { initiativesEnabled viewerCanJoin viewerCanLeave'
+        " pinnedResources { id } resourceSections { id } } project { resourceCount } } }",
     ).json()
     assert "errors" not in r, r.get("errors")
     d = r["data"]["issue"]
@@ -5451,8 +5456,10 @@ def test_fields_the_sdk_fragments_select_resolve_to_what_backlot_serves(fclient)
         team["viewerCanJoin"],
         team["viewerCanLeave"],
         d["project"]["resourceCount"],
+        team["pinnedResources"],
+        team["resourceSections"],
     )
-    assert served == (False, True, False, 0)
+    assert served == (False, True, False, 0, [], [])
 
 
 _AGENT_SESSIONS = "query($v: Boolean) { viewer { supportsAgentSessions(forCurrentUser: $v) } }"

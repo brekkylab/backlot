@@ -572,10 +572,31 @@ def read_post_body(
     return args or {}, None
 
 
+#: The most arrays and objects a JSON body real parses nests, the outermost counted. Measured
+#: against slack.com/api on 2026-12-11 with an object whose `d` member opens a nest of arrays:
+#: `api.test` read the body's `callback` at 511 and read a body nesting 512, 513, 514, 100001 or
+#: 1000001 as no body, and `reactions.add` answered a body nesting 512 or 100001 `invalid_json`.
+_JSON_MAX_NESTING = 511
+
+
+def _json_nesting(value: object) -> int:
+    """How many arrays and objects nest in a parsed JSON `value`, the outermost counted."""
+    deepest, pending = 0, [(value, 1)]
+    while pending:
+        item, depth = pending.pop()
+        if isinstance(item, dict):
+            item = list(item.values())
+        if isinstance(item, list):
+            deepest = max(deepest, depth)
+            pending.extend((member, depth + 1) for member in item)
+    return deepest
+
+
 def _json_args(body: bytes) -> dict[str, str]:
     """The arguments a JSON object body carries, as the text a form field would have carried: a
     client that sends `7` or `true` and one that sends `"7"` or `"true"` name the same argument,
-    and a handler reads one type rather than two. A body that is not an object carries none.
+    and a handler reads one type rather than two. A body that is not an object carries none, and
+    neither does one nesting more than :data:`_JSON_MAX_NESTING` arrays and objects.
 
     `token` is dropped. It is a credential in a FORM body and `auth.slack_token` reads it ahead
     of the header, which is right there and wrong here: measured against slack.com on 2026-10-22,
@@ -585,9 +606,9 @@ def _json_args(body: bytes) -> dict[str, str]:
     """
     try:
         parsed = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
-    if not isinstance(parsed, dict):
+    if not isinstance(parsed, dict) or _json_nesting(parsed) > _JSON_MAX_NESTING:
         return {}
     return {
         k: v if isinstance(v, str) else json.dumps(v)
@@ -1697,20 +1718,31 @@ async def api_test(request: Request):
     ``auth.slack_query_token_refused`` refuses, one that resolves included; with none, the request
     is served. The query's arguments come first in `args`, then the body's, and the token read is
     `token`: in the place of the body's `token` field, an empty one included, and last when it came
-    in the bearer header alone. A non-empty `error` answers `ok: false` with that error, `null` for
-    one that is not UTF-8, and `args` beside it. Measured against slack.com/api on 2026-10-13 and
-    2026-10-20."""
+    in the bearer header alone. `t`, `pretty`, `slack_route` and `callback`, and every name
+    starting `_x_` (case-sensitive), are dropped from `args` wherever they were sent, and
+    ``backlot.main.render_slack_callback_and_pretty`` shapes the answer with `pretty` and
+    `callback`. A non-empty `error` answers `ok: false` with that error, `null` for one that is not
+    UTF-8, and `args` beside it. Measured against slack.com/api on 2026-10-13 and 2026-10-20."""
     query, _ = registered_query(request)
     if _credential_sent(request):
         _, refusal = _caller_or_error(request)
         if refusal is not None:
             return refusal
+    dropped = ("t", "pretty", "slack_route", "callback")
     args: dict[str, str | None] = {
-        k: None if isinstance(v, Undecodable) else v for k, v in query.items()
+        k: None if isinstance(v, Undecodable) else v
+        for k, v in query.items()
+        if k not in dropped and not k.startswith("_x_")
     }
     form = getattr(request.state, "_form", None)
     if form:
-        args.update({k: None if isinstance(v, Undecodable) else v for k, v in form.items()})
+        args.update(
+            {
+                k: None if isinstance(v, Undecodable) else v
+                for k, v in form.items()
+                if k not in dropped and not k.startswith("_x_")
+            }
+        )
     token = auth.slack_token(request)
     if token is not None:
         args["token"] = token

@@ -2100,6 +2100,106 @@ async def warn_slack_post_charset(request: Request, call_next):
     )
 
 
+def _registered_last(pairs, name: str) -> str | None:
+    """The value of the last of `pairs` whose name real registers as `name`, or None. A name is
+    read by ``slack._registered_name``: ` callback`, a space ahead of it, is `callback`, and
+    `callback[]` is no `callback`."""
+    found = None
+    for raw_name, raw_value in pairs:
+        if raw_value is not None and slack._registered_name(raw_name) == (name, False):
+            try:
+                found = raw_value.decode("utf-8")
+            except UnicodeDecodeError:
+                found = slack.Undecodable(raw_value)
+    return found
+
+
+def _slack_shaping_param(request: Request, sent: bytes, name: str) -> str | None:
+    """The `callback` or `pretty` that shapes a Slack answer: the body's where it sends one, else
+    the query string's, whether or not real refuses either. A multipart or form body is read as
+    ``slack.read_post_body`` reads one, on a method but `GET`, and a JSON object under
+    `application/json` on a `POST` alone.
+
+    On 2026-12-11 real answered each row of ``tests/test_slack.py::_SLACK_BODY_BEFORE_QUERY`` as
+    that table gives it. On 2026-12-10 a `text/plain` body `callback=f&pretty=1&foo=bar` and a
+    `GET`'s form body sending the same were read as no body: neither shaped the answer or put `foo`
+    in `args`."""
+    if request.method != "GET" and sent:
+        content_type = slack.post_content_type(request)
+        pairs = slack._multipart_parts(content_type, sent)
+        if pairs is None and content_type.lower().startswith(slack._FORM):
+            pairs = slack._form_pairs(sent)
+        if pairs is not None:
+            found = _registered_last(pairs, name)
+        elif request.method == "POST" and content_type.split(";", 1)[0] == "application/json":
+            found = slack._json_args(sent).get(name)
+        else:
+            found = None
+        if found is not None:
+            return found
+    return _registered_last(slack._query_pairs(request.scope.get("query_string", b"")), name)
+
+
+@_middleware(
+    lambda scope: (
+        _url_path(scope).startswith("/slack/api/") and scope["method"] in slack.UNSERVED_METHODS
+    )
+)
+async def render_slack_callback_and_pretty(request: Request, call_next):
+    """Wrap a Slack answer in `callback`'s call, or indent it for `pretty`, as real does, with the
+    two :func:`_slack_shaping_param` reads.
+
+    Measured against slack.com/api on 2026-10-20: a non-empty `callback` that is not exactly
+    `<script>` answers `/* */ <callback>(<JSON>);` under `application/json; charset=utf-8` on
+    `auth.test`'s `not_authed`, `api.test`, `conversations.list`'s `invalid_arguments`,
+    `emoji.list` and a name no method has (`unknown_method`). A `pretty` that is present,
+    non-empty and not `0` (`1`, `2`, `true`, `false`, `x` and `yes` among them) answers the JSON
+    at four-space indent with a trailing newline, which comes after the `;` when both are sent. A
+    `callback` UTF-8 cannot encode, a lone surrogate a JSON body carries, leaves the answer plain
+    and unindented. On 2026-12-10 `api.test` shaped its `invalid_array_arg` and `invalid_arg_name`
+    the same way, answered `?callback=f` by `PUT`, `PATCH` and `DELETE` as by `GET`, and
+    `PUT nonexistent.method?callback=f&pretty=1` answered the wrap around the indented
+    `unknown_method`. On 2026-12-11 `api.test?callback=%FF` answered unwrapped, and
+    `?callback=%FF&pretty=1` and `?pretty=%FF` indented: a `callback` whose bytes are not UTF-8
+    wraps nothing, and such a `pretty` indents.
+
+    Only a 200 whose body parses as JSON is shaped: a non-200 here is the router's 405 or a 404,
+    not a Slack answer. Registered after :func:`parse_slack_form` and
+    :func:`warn_slack_post_charset`, which makes it outside both: the refusals the first answers
+    are shaped, and the second's warning is in the JSON before a wrap.
+    """
+    sent = await request.body() if request.method != "GET" else b""
+    response = await call_next(request)
+    if response.status_code != 200:
+        return response
+    callback = _slack_shaping_param(request, sent, "callback")
+    pretty = _slack_shaping_param(request, sent, "pretty")
+    wrap = callback if callback and callback != "<script>" else None
+    if isinstance(wrap, slack.Undecodable):
+        wrap = None
+    indent = pretty is not None and pretty != "" and pretty != "0"
+    if wrap is None and not indent:
+        return response
+    try:
+        wrap_bytes = wrap.encode("utf-8") if wrap is not None else None
+    except UnicodeEncodeError:
+        return response
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    headers = {k: v for k, v in response.headers.items() if k != "content-length"}
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return Response(body, status_code=response.status_code, headers=headers)
+    if indent:
+        body = json.dumps(parsed, indent=4).encode("utf-8")
+    if wrap_bytes is not None:
+        body = b"/* */ " + wrap_bytes + b"(" + body + b");"
+    if indent:
+        body += b"\n"
+    headers["content-type"] = "application/json; charset=utf-8"
+    return Response(body, status_code=response.status_code, headers=headers)
+
+
 #: The headers Cloudflare puts beside the `Content-Type` of its answers to a `CONNECT`, a `PURGE`
 #: and a cut escape in front of Linear and Fireflies.
 _CLOUDFLARE_PRIVATE = {

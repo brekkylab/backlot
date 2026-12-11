@@ -114,7 +114,12 @@ class GmailAttachment(_GLoose):
     data: str
 
 
-_P_GMAIL_LIST = [qp("maxResults", "integer"), qp("pageToken"), qp("q")]
+_P_GMAIL_LIST = [
+    qp("maxResults", "integer"),
+    qp("pageToken"),
+    qp("q"),
+    qp("includeSpamTrash", "boolean"),
+]
 _P_GMAIL_FORMAT = [qp("format"), qp("metadataHeaders")]
 
 
@@ -1287,7 +1292,12 @@ def _gmail_q_date(v: str) -> str | None:
 
 def _gmail_negated_date(m: re.Match) -> str:
     """A negated date operator as the one it flips to, or nothing at all when its value does not
-    read (the comment at `_GMAIL_DATE_KEYS`)."""
+    read (the comment at `_GMAIL_DATE_KEYS`). With a lone quote ending the search for its value, it
+    is the word it spells, negated: measured on 2026-12-10, comparing `messages.list` id sets,
+    `-after:"`, `NOT after:"`, `-before:"`, `-older:"`, `NOT older:"`, `-newer:"` and
+    `NOT newer:"` answered what `-after`, `-before`, `-older` and `-newer` answer."""
+    if m.group(2) == '"' and not m.string[m.end() :].strip():
+        return f"-{m.group(1)}"
     if _gmail_q_date(m.group(2)) is None:
         return " "
     return f"{_GMAIL_NEGATION[m.group(1).lower()]}:{m.group(2)}"
@@ -2080,6 +2090,19 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             if key in _GMAIL_DATE_KEYS:
                 if value == "-":
                     return m.group(0)
+                # A date operator whose value is a lone quote ending the search is the word it
+                # spells. Measured against gmail.googleapis.com, comparing `messages.list` id
+                # sets: on 2026-10-31 `after:"`, `before:"` and `older:"` answered what `after`,
+                # `before` and `older` answer, and on 2026-12-10 `newer:"`, `AFTER:"` and
+                # `probe after:"` what `newer`, `after` and `probe after` answer, where
+                # `after:" probe` answered nothing. With a `-` in front it is
+                # `_gmail_negated_date`'s.
+                if (
+                    value == '"'
+                    and not m.group(0).startswith("-")
+                    and not m.string[m.end() :].strip()
+                ):
+                    return m.group(1).lower()
                 read = _gmail_q_date(value)
                 ops.setdefault(_GMAIL_NOTHING if read is None else key, []).append(read or value)
                 return " "
@@ -3044,9 +3067,16 @@ def _by_thread(rows) -> list:
 
 def _gmail_max_results(request: Request) -> list[int]:
     """Every `maxResults` the request sends, each read as Gmail's proto layer reads it, a uint32
-    (:func:`_gmail_uint32`). Where that refusal stands is :func:`_refuse_another_mailbox`'s to say.
-    What the method makes of the values is :func:`_gmail_page`'s."""
-    return _typed_query(request, {"maxResults": _gmail_uint32})["maxResults"]
+    (:func:`_gmail_uint32`), with every `includeSpamTrash` read beside them
+    (:func:`_gmail_include_spam_trash`). A bad value of either, at any repeat, is refused in one
+    400 naming each. Measured on 2026-12-10 on both listings:
+    `includeSpamTrash=abc&includeSpamTrash=true` and the same two in the other order were each
+    the 400 naming `abc`, and `maxResults=abc&includeSpamTrash=abc` the 400 naming both, on
+    `messages.list` either first from one request to the next. Where that refusal stands is
+    :func:`_refuse_another_mailbox`'s to say. What the method makes of the values is
+    :func:`_gmail_page`'s."""
+    readers = {"maxResults": _gmail_uint32, "includeSpamTrash": _gmail_include_spam_trash}
+    return _typed_query(request, readers)["maxResults"]
 
 
 def _gmail_page(request: Request, listing: str, sizes: list[int]) -> tuple[int, int]:
@@ -3105,6 +3135,56 @@ def _gmail_uint32(raw: str) -> int:
     raise gerr.invalid_field_value(
         "max_results", f"Invalid value at 'max_results' (TYPE_UINT32), \"{raw}\""
     )
+
+
+# The `format` enums `messages.get` and `threads.get` read (`_query_enum`), each name at the
+# number real serves it for. Measured on 2026-12-10: on `messages.get`, `1` to `4` answered
+# `minimal`, `full`, `raw` and `metadata`, while `0` and `FORMAT_UNSPECIFIED` were refused, as
+# `_gmail_format` refuses the name at 0, and `5`, which answered as `2` does, is refused here, no
+# name being known for it. On `threads.get`, `0`, `1` and `2` answered `full`, `metadata` and
+# `minimal`, and `3`, `FORMAT_UNSPECIFIED` and `raw` were refused, `raw` as on 2026-09-30.
+_GMAIL_MESSAGE_FORMAT = protojson.Enum(
+    "type.googleapis.com/caribou.api.proto.GetMessageRequest.Format",
+    ("FORMAT_UNSPECIFIED", "MINIMAL", "FULL", "RAW", "METADATA"),
+)
+_GMAIL_THREAD_FORMAT = protojson.Enum(
+    "type.googleapis.com/caribou.api.proto.GetThreadRequest.Format",
+    ("FULL", "METADATA", "MINIMAL"),
+)
+
+
+def _gmail_format(request: Request, route: str) -> str:
+    """The `format` a Gmail get serves, lower-cased as :func:`_gmail_message` reads it: the last
+    one sent, or `full` when the request sends none.
+
+    Every repeat is read as the route's enum, and one real cannot read is its 400 at either end:
+    measured on 2026-12-10 on both gets, `bogus&full` and `full&bogus` were each the 400 naming
+    `bogus`, while `minimal&full` answered `full` and `full&minimal` `minimal`.
+
+    Read before the id and before the other-mailbox refusal: measured on 2026-10-01, real
+    reads `format` ahead of the id on both get routes, so a refused `format` is its 400
+    whatever the id is, and on 2026-10-13 the refusal comes ahead of the other-mailbox
+    refusal too."""
+    enum = _GMAIL_MESSAGE_FORMAT if route == "messages" else _GMAIL_THREAD_FORMAT
+
+    def read(raw: str) -> str:
+        name = _query_enum(raw, "format", enum)
+        if name == "FORMAT_UNSPECIFIED":
+            raise gerr.invalid_field_value("format", _enum_error("format", enum, raw))
+        return name
+
+    sent = _typed_query(request, {"format": read})["format"]
+    return sent[-1].lower() if sent else "full"
+
+
+def _gmail_include_spam_trash(raw: str) -> bool:
+    """One `includeSpamTrash` sent to `messages.list` or `threads.list`, read as the proto layer
+    reads a bool (:func:`_query_bool`): measured on 2026-12-10, `1`, `yes`, `t`, `Y`, `0`, `no`
+    and `TRUE` were served and an empty value, `on`, `2`, `01` and `1.0` refused.
+
+    The value changes nothing on a corpus whose messages carry no `SPAM` or `TRASH` label, so it
+    is read for the refusal alone until a corpus says otherwise."""
+    return _query_bool(raw, "include_spam_trash")
 
 
 def _gmail_ids(row) -> tuple[str, str]:
@@ -3166,14 +3246,16 @@ async def gmail_messages_list(user_id: str, request: Request):
 )
 async def gmail_messages_get(user_id: str, msg_id: str, request: Request):
     conn = auth.conn(request)
-    caller = _mailbox_caller(request, user_id)
+    caller = _require(request)
+    fmt = _gmail_format(request, "messages")
+    _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     row = _gmail_doc(conn, ids, msg_id)
     if row is None:
         raise gerr.not_found_entity()
     return _gmail_message(
         row,
-        request.query_params.get("format", "full"),
+        fmt,
         caller.email,
         request.query_params.getlist("metadataHeaders"),
     )
@@ -3285,7 +3367,9 @@ async def gmail_threads_list(user_id: str, request: Request):
 )
 async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
     conn = auth.conn(request)
-    caller = _mailbox_caller(request, user_id)
+    caller = _require(request)
+    fmt = _gmail_format(request, "threads")
+    _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     thread_key = _gmail_resolve(thread_id)
     msgs = store.gmail_thread(conn, thread_key, visible_ids=ids)
@@ -3298,7 +3382,6 @@ async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
         if row is None or _gmail_ids(row)[0] != _gmail_ids(row)[1]:
             raise gerr.not_found_entity()
         msgs = [row]
-    fmt = request.query_params.get("format", "full")
     named = request.query_params.getlist("metadataHeaders")
     # No `snippet`: real serves one on a `threads.list` entry and not on `threads.get`, with or
     # without `format=minimal` — measured on 2026-09-30. An id in uppercase, with zeros in front, or

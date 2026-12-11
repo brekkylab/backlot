@@ -580,6 +580,46 @@ _SLACK_BODY_BEFORE_QUERY = [
         b"callback=f&pretty=1",
         b'/* */ f({\n    "ok": false,\n    "error": "invalid_array_arg"\n});\n',
     ),
+    (
+        "POST",
+        "api.test?callback=q",
+        "application/json",
+        b'{"callback":"f","d":' + b"[" * 510 + b"]" * 510 + b"}",
+        (
+            b'/* */ f({"ok":true,"args":{},"warning":"missing_charset",'
+            b'"response_metadata":{"warnings":["missing_charset"]}});'
+        ),
+    ),
+    (
+        "POST",
+        "api.test?callback=q",
+        "application/json",
+        b'{"callback":"f","d":' + b"[" * 511 + b"]" * 511 + b"}",
+        (
+            b'/* */ q({"ok":true,"args":{},"warning":"missing_charset",'
+            b'"response_metadata":{"warnings":["missing_charset"]}});'
+        ),
+    ),
+    (
+        "POST",
+        "api.test?callback=q&foo=1",
+        "application/json",
+        b'{"callback":"f","bar":"2","d":' + b"[" * 1000000 + b"]" * 1000000 + b"}",
+        (
+            b'/* */ q({"ok":true,"args":{"foo":"1"},"warning":"missing_charset",'
+            b'"response_metadata":{"warnings":["missing_charset"]}});'
+        ),
+    ),
+    (
+        "POST",
+        "api.test?callback=q&foo=1",
+        "application/json",
+        b'{"callback":',
+        (
+            b'/* */ q({"ok":true,"args":{"foo":"1"},"warning":"missing_charset",'
+            b'"response_metadata":{"warnings":["missing_charset"]}});'
+        ),
+    ),
 ]
 
 

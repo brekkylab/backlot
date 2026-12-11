@@ -572,10 +572,31 @@ def read_post_body(
     return args or {}, None
 
 
+#: The most arrays and objects a JSON body real parses nests, the outermost counted. Measured
+#: against slack.com/api on 2026-12-11 with an object whose `d` member opens a nest of arrays:
+#: `api.test` read the body's `callback` at 511 and read a body nesting 512, 513, 514, 100001 or
+#: 1000001 as no body, and `reactions.add` answered a body nesting 512 or 100001 `invalid_json`.
+_JSON_MAX_NESTING = 511
+
+
+def _json_nesting(value: object) -> int:
+    """How many arrays and objects nest in a parsed JSON `value`, the outermost counted."""
+    deepest, pending = 0, [(value, 1)]
+    while pending:
+        item, depth = pending.pop()
+        if isinstance(item, dict):
+            item = list(item.values())
+        if isinstance(item, list):
+            deepest = max(deepest, depth)
+            pending.extend((member, depth + 1) for member in item)
+    return deepest
+
+
 def _json_args(body: bytes) -> dict[str, str]:
     """The arguments a JSON object body carries, as the text a form field would have carried: a
     client that sends `7` or `true` and one that sends `"7"` or `"true"` name the same argument,
-    and a handler reads one type rather than two. A body that is not an object carries none.
+    and a handler reads one type rather than two. A body that is not an object carries none, and
+    neither does one nesting more than :data:`_JSON_MAX_NESTING` arrays and objects.
 
     `token` is dropped. It is a credential in a FORM body and `auth.slack_token` reads it ahead
     of the header, which is right there and wrong here: measured against slack.com on 2026-10-22,
@@ -585,9 +606,9 @@ def _json_args(body: bytes) -> dict[str, str]:
     """
     try:
         parsed = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
-    if not isinstance(parsed, dict):
+    if not isinstance(parsed, dict) or _json_nesting(parsed) > _JSON_MAX_NESTING:
         return {}
     return {
         k: v if isinstance(v, str) else json.dumps(v)

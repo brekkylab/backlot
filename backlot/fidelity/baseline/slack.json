@@ -3,7 +3,7 @@
   "endpoints": [
     "https://docs.slack.dev/reference/methods.md"
   ],
-  "measured": "2026-12-02",
+  "measured": "2026-12-10",
   "operations": [
     {
       "operation": "admin.analytics.getFile",
@@ -1990,10 +1990,6 @@
       "id": "conversations.info",
       "status": "implemented",
       "params": {
-        "include_locale": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "token": {
           "kind": "missing_param",
           "severity": "gap",
@@ -2074,10 +2070,6 @@
           "severity": "gap"
         },
         "channel.latest": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "channel.locale": {
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -3165,10 +3157,6 @@
       "id": "search.all",
       "status": "implemented",
       "params": {
-        "highlight": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "team_id": {
           "kind": "missing_param",
           "severity": "gap"
@@ -3180,37 +3168,51 @@
         }
       },
       "fields": {
-        "messages.matches[].channel.is_ext_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].blocks": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: a match carried `blocks` when `conversations.history` or `conversations.replies` served the message with them, the same blocks on the ten compared, and none for a `bot_add` or a `channel_purpose` message, which those serve with none. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
-        "messages.matches[].channel.is_mpim": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_archived": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.is_org_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_channel": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.is_pending_ext_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_group": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.is_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_im": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.pending_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "messages.matches[].iid": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].db_message": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: each of the 80 matches found for two words carried `db_message`, an empty object. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
         "messages.matches[].next": {
           "kind": "missing_field",
           "severity": "gap"
+        },
+        "messages.matches[].no_reactions": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: a match carried `no_reactions` `true` when `conversations.history` served the message with no reactions and no `no_reactions` member when it served some, on the ten compared. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
         "messages.matches[].previous": {
           "kind": "missing_field",
@@ -3259,10 +3261,6 @@
           "kind": "missing_param",
           "severity": "gap"
         },
-        "highlight": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "team_id": {
           "kind": "missing_param",
           "severity": "gap"
@@ -3274,33 +3272,47 @@
         }
       },
       "fields": {
-        "messages.matches[].channel.is_ext_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].blocks": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: a match carried `blocks` when `conversations.history` or `conversations.replies` served the message with them, the same blocks on the ten compared, and none for a `bot_add` or a `channel_purpose` message, which those serve with none. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
-        "messages.matches[].channel.is_mpim": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_archived": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.is_org_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_channel": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.is_pending_ext_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_group": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.is_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_im": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.pending_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].db_message": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: each of the 80 matches found for two words carried `db_message`, an empty object. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
-        "messages.matches[].iid": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].no_reactions": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: a match carried `no_reactions` `true` when `conversations.history` served the message with no reactions and no `no_reactions` member when it served some, on the ten compared. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         }
       }
     },
@@ -3387,6 +3399,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "slackbot.feedback.list",
+      "id": "slackbot.feedback.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-10 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `not_an_enterprise` to a user token whose `auth.test` names no `enterprise_id`, where `slackbot.feedback.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those three credentials. No credential in the environment belongs to an Enterprise organization, so a successful response shape rests on the reference alone."
     },
     {
       "operation": "slackbot.skillSets.create",
@@ -3517,6 +3537,14 @@
       "note": "Measured against slack.com on 2026-10-29 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token whose scopes do not include it, where `slackbot.skills.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those three credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
     },
     {
+      "operation": "slackbot.traces.list",
+      "id": "slackbot.traces.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-10 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `not_an_enterprise` to a user token whose `auth.test` names no `enterprise_id`, where `slackbot.feedback.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those three credentials. No credential in the environment belongs to an Enterprise organization, so a successful response shape rests on the reference alone."
+    },
+    {
       "operation": "stars.add",
       "id": "stars.add",
       "status": "missing",
@@ -3599,6 +3627,30 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "todos.create",
+      "id": "todos.create",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-08 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `todos:write` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `todos.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `todos:write` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "todos.list",
+      "id": "todos.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-08 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `todos:read` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `todos.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `todos:read` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "todos.update",
+      "id": "todos.update",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-08 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `todos:write` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `todos.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `todos:write` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
     },
     {
       "operation": "tooling.tokens.rotate",
@@ -3696,10 +3748,6 @@
       "id": "users.info",
       "status": "implemented",
       "params": {
-        "include_locale": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "token": {
           "kind": "missing_param",
           "severity": "gap",
@@ -3756,10 +3804,6 @@
           "severity": "gap"
         },
         "user.is_workflow_bot": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.locale": {
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -3962,10 +4006,6 @@
       "id": "users.list",
       "status": "implemented",
       "params": {
-        "include_locale": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "team_id": {
           "kind": "missing_param",
           "severity": "gap"
@@ -4026,10 +4066,6 @@
           "severity": "gap"
         },
         "members[].is_workflow_bot": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].locale": {
           "kind": "missing_field",
           "severity": "gap"
         },

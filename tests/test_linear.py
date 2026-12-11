@@ -141,8 +141,11 @@ def test_linear_issue_by_uuid_and_by_identifier(client, admin_h, ro_conn):
     by_key = gql(client, '{ issue(id: "ENG-101") { id identifier title } }', admin_h)
     issue = by_key.json()["data"]["issue"]
     assert issue["identifier"] == "ENG-101"
-    by_uuid = gql(client, "{ issue(id: %s) { identifier } }" % lit(issue["id"]), admin_h)
-    assert by_uuid.json()["data"]["issue"]["identifier"] == "ENG-101"
+    # `linear_filters.as_served_id` records what an upper-case id answered.
+    got = []
+    for value in (issue["id"], issue["id"].upper()):
+        got.append(gql(client, "{ issue(id: %s) { identifier } }" % lit(value), admin_h).json())
+    assert got == [{"data": {"issue": {"identifier": "ENG-101"}}}] * 2
 
 
 def test_linear_issue_by_identifier_is_case_insensitive(client, admin_h):
@@ -192,18 +195,10 @@ def test_linear_comment_url_is_the_issue_url_with_the_ids_first_eight(client, ad
 def test_linear_team_resolves_by_key_and_uuid(client, admin_h, ro_conn):
     key = gql(client, '{ team(id: "ENG") { id key name } }', admin_h).json()["data"]["team"]
     assert (key["key"], key["name"]) == ("ENG", "engineering")
-    assert (
-        gql(client, "{ team(id: %s) { key } }" % lit(key["id"]), admin_h).json()["data"]["team"][
-            "key"
-        ]
-        == "ENG"
-    )
-    # The container's own raw name is a third, Backlot-only affordance on top of the two real
-    # spellings above (key, uuid) -- costs nothing, so it stays alongside them.
-    assert (
-        gql(client, '{ team(id: "engineering") { key } }', admin_h).json()["data"]["team"]["key"]
-        == "ENG"
-    )
+    got = []
+    for value in (key["id"], key["id"].upper(), "engineering"):
+        got.append(gql(client, "{ team(id: %s) { key } }" % lit(value), admin_h).json())
+    assert got == [{"data": {"team": {"key": "ENG"}}}] * 3
 
 
 def test_linear_team_issue_count_excludes_archived_issues(tmp_path):
@@ -346,7 +341,11 @@ def test_linear_team_lists_its_states_labels_projects_and_cycles(client, admin_h
     assert [s["id"] for s in nodes] == sorted((s["id"] for s in nodes), reverse=True)
     for state in nodes:
         q = "{ workflowState(id: %s) { id name type color position createdAt } }"
-        assert gql(client, q % lit(state["id"]), admin_h).json()["data"]["workflowState"] == state
+        got = [
+            gql(client, q % lit(value), admin_h).json()
+            for value in (state["id"], state["id"].upper())
+        ]
+        assert got == [{"data": {"workflowState": state}}] * 2
     assert {s["name"] for s in des["started"]["nodes"]} == {"In Progress", "In Review"}
     triage = {s["name"]: s["position"] for s in lists("BLA", admin_h)["states"]["nodes"]}
     assert triage["Triage"] == -0.5
@@ -788,17 +787,23 @@ def test_linear_by_id_relation_roots_answer(client, admin_h):
         "cycle { id } labels { nodes { id } } } }",
         admin_h,
     ).json()["data"]["issue"]
-    assert gql(
-        client,
-        "{ workflowState(id: %s) { name team { key } } }" % lit(issue["state"]["id"]),
-        admin_h,
-    ).json()["data"]["workflowState"] == {"name": "In Progress", "team": {"key": "ENG"}}
-    assert (
-        gql(client, "{ user(id: %s) { email } }" % lit(issue["assignee"]["id"]), admin_h).json()[
-            "data"
-        ]["user"]["email"]
-        == "bob@acme.com"
-    )
+    cases = [
+        (
+            "workflowState",
+            issue["state"]["id"],
+            "name team { key }",
+            {"name": "In Progress", "team": {"key": "ENG"}},
+        ),
+        ("user", issue["assignee"]["id"], "email", {"email": "bob@acme.com"}),
+    ]
+    got, expected = [], []
+    for root, value, fields, entity in cases:
+        for spelling in (value, value.upper()):
+            got.append(
+                gql(client, "{ %s(id: %s) { %s } }" % (root, lit(spelling), fields), admin_h).json()
+            )
+            expected.append({"data": {root: entity}})
+    assert got == expected
     assert (
         gql(client, "{ project(id: %s) { name } }" % lit(issue["project"]["id"]), admin_h).json()[
             "data"
@@ -3742,11 +3747,20 @@ def test_issue_filter_by_id_resolves_both_key_spaces_and_a_bogus_id_matches_noth
         json={"query": '{ issue(id: "ENG-1") { id } }'},
         headers={"Authorization": fclient.__dict__["_admin"]},
     ).json()["data"]["issue"]["id"]
-    assert ids(fclient, '{id: {eq: "ENG-1"}}') == ["ENG-1"]  # identifier form
-    assert ids(fclient, '{id: {eq: "%s"}}' % uuid) == ["ENG-1"]  # served UUID form
-    assert ids(fclient, '{id: {eq: "ZZZ-404"}}') == []  # sentinel: matches nothing
-    assert ids(fclient, '{id: {eq: "eng-1"}}') == ["ENG-1"]  # case-insensitive, as Linear's is
-    assert ids(fclient, '{id: {in: ["%s", "ENG-2", "ZZZ-9"]}}' % uuid) == ["ENG-1", "ENG-2"]
+    cases = [
+        ('{id: {eq: "ENG-1"}}', ["ENG-1"]),
+        ('{id: {eq: "%s"}}' % uuid, ["ENG-1"]),
+        ('{id: {eq: "%s"}}' % uuid.upper(), ["ENG-1"]),
+        ('{id: {eq: "ZZZ-404"}}', []),
+        ('{id: {eq: "eng-1"}}', ["ENG-1"]),
+        ('{id: {in: ["%s", "ENG-2", "ZZZ-9"]}}' % uuid, ["ENG-1", "ENG-2"]),
+        ('{id: {in: ["%s"]}}' % uuid.upper(), ["ENG-1"]),
+        ('{id: {neq: "%s"}}' % uuid.upper(), ["DES-1", "ENG-2"]),
+        ('{id: {nin: ["%s"]}}' % uuid.upper(), ["DES-1", "ENG-2"]),
+        ('{id: {eq: "ABCDEFAB-1234-4234-8234-ABCDEFABCDEF"}}', []),
+        ('{id: {in: ["ABCDEFAB-1234-4234-8234-ABCDEFABCDEF"]}}', []),
+    ]
+    assert [ids(fclient, query) for query, _ in cases] == [want for _, want in cases]
 
 
 # --- string comparators --------------------------------------------------------------
@@ -3925,9 +3939,28 @@ def test_derived_state_type_expands_to_the_matching_names(fclient):
 
 
 def test_derived_team_key_is_not_the_team_name(fclient):
-    assert ids(fclient, '{team: {key: {eq: "ENG"}}}') == ["ENG-1", "ENG-2"]
-    assert ids(fclient, '{team: {name: {eq: "engineering"}}}') == ["ENG-1", "ENG-2"]
-    assert ids(fclient, '{team: {key: {eq: "engineering"}}}') == []  # key != name
+    team_id = synth.linear_team_id("engineering")
+    cases = [
+        ('{team: {key: {eq: "ENG"}}}', ["ENG-1", "ENG-2"]),
+        ('{team: {name: {eq: "engineering"}}}', ["ENG-1", "ENG-2"]),
+        ('{team: {key: {eq: "engineering"}}}', []),
+        ('{team: {id: {eq: "%s"}}}' % team_id, ["ENG-1", "ENG-2"]),
+        ('{team: {id: {eq: "%s"}}}' % team_id.upper(), ["ENG-1", "ENG-2"]),
+        ('{team: {id: {in: ["%s"]}}}' % team_id.upper(), ["ENG-1", "ENG-2"]),
+        ('{team: {id: {neq: "%s"}}}' % team_id.upper(), ["DES-1"]),
+        ('{team: {id: {nin: ["%s"]}}}' % team_id.upper(), ["DES-1"]),
+        ('{team: {id: {eq: "ABCDEFAB-1234-4234-8234-ABCDEFABCDEF"}}}', []),
+        ('{team: {name: {eq: "ENGINEERING"}}}', []),
+        ('{team: {key: {eq: "eng"}}}', []),
+        # As Linear answered on 2026-12-07.
+        ("{team: {id: {eq: null}}}", []),
+        ("{team: {id: {neq: null}}}", ALL),
+        ("{team: {id: {}}}", ALL),
+        ("{team: {id: null}}", ALL),
+        ("{team: {id: {in: []}}}", []),
+        ("{team: {id: {nin: []}}}", ALL),
+    ]
+    assert [ids(fclient, query) for query, _ in cases] == [want for _, want in cases]
 
 
 def test_negated_derived_filter_keeps_null_column_rows(fclient):
@@ -5247,7 +5280,11 @@ LINEAR_TYPES = {
     "Document.generalAccess": "DocumentShareRole",
     "Document.personalUser": "User",
     "Document.workspaceAccess": "DocumentShareRole",
+    "Document.isWorkspaceLevel": "Boolean!",
+    "Document.teamPinnedResources": "[TeamPinnedResource!]!",
     "Team.initiativesEnabled": "Boolean!",
+    "Team.pinnedResources": "[TeamPinnedResource!]!",
+    "Team.resourceSections": "[TeamResourceSection!]!",
     "Team.viewerCanJoin": "Boolean!",
     "Team.viewerCanLeave": "Boolean!",
     "Team.viewerMembership": "TeamMembership",
@@ -5401,14 +5438,15 @@ def test_counts_are_served_as_json_integers(fclient):
 
 
 def test_fields_the_sdk_fragments_select_resolve_to_what_backlot_serves(fclient):
-    """All four are non-null, so a declaration with nothing behind it voids the whole result. A
+    """All six are non-null, so a declaration with nothing behind it voids the whole result. A
     real team answers `initiativesEnabled: false` (measured 2026-09-07); the admin token is in no
     team, so it may join this one and has none to leave; Backlot serves no project resources, so
-    `resourceCount` is a count rather than a stand-in."""
+    `resourceCount` is a count rather than a stand-in. A team's pinned resources and resource
+    sections are empty, as `_team` records a real team answering."""
     r = post(
         fclient,
-        '{ issue(id: "ENG-2") { team { initiativesEnabled viewerCanJoin viewerCanLeave }'
-        " project { resourceCount } } }",
+        '{ issue(id: "ENG-2") { team { initiativesEnabled viewerCanJoin viewerCanLeave'
+        " pinnedResources { id } resourceSections { id } } project { resourceCount } } }",
     ).json()
     assert "errors" not in r, r.get("errors")
     d = r["data"]["issue"]
@@ -5418,8 +5456,10 @@ def test_fields_the_sdk_fragments_select_resolve_to_what_backlot_serves(fclient)
         team["viewerCanJoin"],
         team["viewerCanLeave"],
         d["project"]["resourceCount"],
+        team["pinnedResources"],
+        team["resourceSections"],
     )
-    assert served == (False, True, False, 0)
+    assert served == (False, True, False, 0, [], [])
 
 
 _AGENT_SESSIONS = "query($v: Boolean) { viewer { supportsAgentSessions(forCurrentUser: $v) } }"
@@ -5890,6 +5930,91 @@ def test_an_issue_id_of_neither_shape_is_an_argument_validation_error(fclient):
     assert (
         r.json()["errors"][0]["message"] == "Argument Validation Error"
     )  # one bad value fails the list
+    # A null list operand is a condition every row passes (`linear_resolvers._resolve_issue_ids`
+    # records the measurements).
+    assert ids(fclient, "{id: {in: null}}") == ALL
+    assert ids(fclient, "{id: {nin: null}}") == ALL
+
+
+def test_a_team_id_that_is_not_a_uuid_is_refused_before_the_lookup(fclient):
+    """`TeamFilter.id` refuses an operand `TEAM_UUID` does not take before the lookup, with the
+    refusal `_team_id_validation_error` records, and a null `in` or `nin` with Linear's
+    `Internal server error`, where an id no team has is an empty page and `eq: null` and
+    `neq: null` stay conditions (`_Comparator.render`)."""
+    nil = "00000000-0000-0000-0000-000000000000"  # the validator takes it
+    unknown = "AAAABBBB-CCCC-4DDD-8EEE-FFFF00001111"  # well-shaped; no team has it
+    got, expected = {}, {}
+    for op, raw, message in (
+        ("eq", "not-a-uuid", "eq must be a UUID"),
+        ("eq", "", "eq must be a UUID"),
+        ("neq", "", "neq must be a UUID"),
+        ("in", [""], "each value in in must be a UUID"),
+        ("eq", "aaaabbbb-cccc-0ddd-8eee-ffff00001111", "eq must be a UUID"),  # version 0
+        ("eq", "aaaabbbb-cccc-4ddd-ceee-ffff00001111", "eq must be a UUID"),  # variant c
+    ):
+        literal = f"{{team: {{id: {{{op}: {json.dumps(raw)}}}}}}}"
+        comparator = {op: raw}
+        err = post(
+            fclient, "{ issues(first: 50, filter: %s) { nodes { identifier } } }" % literal
+        ).json()["errors"][0]
+        got[literal] = {"message": err["message"], "extensions": err["extensions"]}
+        expected[literal] = {
+            "message": "Argument Validation Error",
+            "extensions": {
+                "code": "INVALID_INPUT",
+                "validationErrors": [
+                    {
+                        "target": {"team": {"id": comparator}},
+                        "value": {"id": comparator},
+                        "property": "team",
+                        "children": [
+                            {
+                                "target": {"id": comparator},
+                                "value": comparator,
+                                "property": "id",
+                                "children": [
+                                    {
+                                        "target": comparator,
+                                        "value": raw,
+                                        "property": op,
+                                        "children": [],
+                                        "constraints": {"isUuid": message},
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+                "type": "invalid input",
+                "userError": True,
+            },
+        }
+    # The same gate under `and` / `or`.
+    for literal in (
+        '{team: {and: [{id: {eq: "not-a-uuid"}}]}}',
+        '{team: {or: [{name: {eq: "design"}}, {id: {in: ["not-a-uuid"]}}]}}',
+    ):
+        r = post(fclient, "{ issues(first: 50, filter: %s) { nodes { identifier } } }" % literal)
+        got[literal] = r.json()["errors"][0]["message"]
+        expected[literal] = "Argument Validation Error"
+    # A null list answers Linear's own internal error; the scalar nulls stay conditions.
+    for literal in ("{team: {id: {in: null}}}", "{team: {id: {nin: null}}}"):
+        err = post(
+            fclient, "{ issues(first: 50, filter: %s) { nodes { identifier } } }" % literal
+        ).json()["errors"][0]
+        got[literal] = (err["message"], err["extensions"])
+        expected[literal] = (
+            "Internal server error",
+            {"code": "INTERNAL_SERVER_ERROR", "type": "internal error", "userError": False},
+        )
+    assert got == expected
+    assert ids(fclient, "{team: {id: {eq: null}}}") == []  # a null comparison matches nothing
+    assert ids(fclient, "{team: {id: {neq: null}}}") == ALL  # a negative with null
+    assert ids(fclient, '{team: {id: {eq: "%s"}}}' % unknown) == []  # a well-shaped miss: a page
+    assert (
+        ids(fclient, '{team: {id: {eq: "%s"}}}' % unknown.lower()) == []
+    )  # an id in either case names no team either
+    assert ids(fclient, '{team: {id: {eq: "%s"}}}' % nil) == []  # the nil UUID: a page
 
 
 def test_source_type_comparator_evaluates_every_operator(fclient):

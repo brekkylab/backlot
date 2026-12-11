@@ -3,7 +3,7 @@
   "endpoints": [
     "https://api.linear.app/graphql"
   ],
-  "measured": "2026-12-02",
+  "measured": "2026-12-10",
   "root": {
     "query": "Query"
   },
@@ -836,11 +836,7 @@
           "status": "implemented"
         },
         "cycle": {
-          "status": "extra",
-          "kind": "extra_field",
-          "severity": "breaking",
-          "detail": "Backlot serves cycle: Cycle; the vendor has no such field",
-          "note": "Answered by api.linear.app but absent from introspection: measured 2026-11-10, `__type(name:\"Document\")` lists no `cycle`, and a query selecting it answers 200 without a validation error, while an unknown field answers 400 `GRAPHQL_VALIDATION_FAILED`. Backlot keeps serving it."
+          "status": "implemented"
         },
         "documentContentId": {
           "status": "implemented"
@@ -858,6 +854,9 @@
           "status": "implemented"
         },
         "initiative": {
+          "status": "implemented"
+        },
+        "isWorkspaceLevel": {
           "status": "implemented"
         },
         "issue": {
@@ -927,6 +926,9 @@
           "note": "Answered by api.linear.app but absent from introspection: measured 2026-11-10, `__type(name:\"Document\")` lists no `summary`, and a query selecting it answers 200 without a validation error, while an unknown field answers 400 `GRAPHQL_VALIDATION_FAILED`. Backlot keeps serving it."
         },
         "team": {
+          "status": "implemented"
+        },
+        "teamPinnedResources": {
           "status": "implemented"
         },
         "title": {
@@ -1045,6 +1047,13 @@
           "severity": "gap",
           "note": "`InitiativeFilter` is not declared. `documents` answers an empty connection, so no filter key narrows anything."
         },
+        "isWorkspaceLevel": {
+          "status": "missing",
+          "type": "BooleanComparator",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "`BooleanComparator` is not declared. `documents` answers an empty connection, so no filter key narrows anything."
+        },
         "issue": {
           "status": "implemented"
         },
@@ -1106,6 +1115,42 @@
           "status": "implemented"
         },
         "view": {
+          "status": "implemented"
+        }
+      }
+    },
+    "EntityExternalLink": {
+      "type_kind": "OBJECT",
+      "status": "implemented",
+      "fields": {
+        "archivedAt": {
+          "status": "implemented"
+        },
+        "createdAt": {
+          "status": "implemented"
+        },
+        "creator": {
+          "status": "implemented"
+        },
+        "id": {
+          "status": "implemented"
+        },
+        "initiative": {
+          "status": "implemented"
+        },
+        "label": {
+          "status": "implemented"
+        },
+        "project": {
+          "status": "implemented"
+        },
+        "sortOrder": {
+          "status": "implemented"
+        },
+        "updatedAt": {
+          "status": "implemented"
+        },
+        "url": {
           "status": "implemented"
         }
       }
@@ -5571,7 +5616,7 @@
           "type": "Document!",
           "kind": "missing_field",
           "severity": "gap",
-          "note": "No corpus states a document. Linear's own description of `Document`: \"A rich-text document that lives within a project, initiative, team, issue, release, or cycle.\" A Linear record here is an issue with its team, its comments and the people on it, and nothing in it is a document, so `Document` is one of the id-only stubs at the top of `backlot/graphql/linear.graphql`, and this root, `documents` and the `Document.*` entries here, its fields beyond `id`, are gaps. The one field in this schema that answers a `Document`, `DocumentContent.document`, is never reached: `Comment.documentContent` and `Project.documentContent` resolve to null and `Release.releaseNotes` is an empty list. Measured against api.linear.app on 2026-10-07: none of the vendor's `Document` fields is deprecated, and the workspace measured has no document, `documents(first: 50, includeArchived: true)` answering an empty list."
+          "note": "No corpus states a document: a Linear record here is an issue with its team, its comments and the people on it. `Document` is declared in `backlot/graphql/linear.graphql` with every vendor field except the `Document.*` gaps in this file, and `documents` answers an empty page for every corpus (`resolve_documents`), so there is no id this root could answer. The one field in this schema that answers a `Document`, `DocumentContent.document`, is never reached: `Comment.documentContent` and `Project.documentContent` resolve to null and `Release.releaseNotes` is an empty list. Measured against api.linear.app on 2026-10-07: none of the vendor's `Document` fields is deprecated, and the workspace measured has no document, `documents(first: 50, includeArchived: true)` answering an empty list."
         },
         "documentContentHistory": {
           "status": "missing",
@@ -6303,6 +6348,20 @@
             }
           }
         },
+        "teamPinnedResources": {
+          "status": "missing",
+          "type": "[TeamPinnedResource!]!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description: \"Returns the resources pinned on a team home.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. `TeamPinnedResource` is declared, since `Team.pinnedResources` and `Document.teamPinnedResources` list it, and is never reached. Measured against api.linear.app on 2026-12-04: `teamPinnedResources(teamId:)` for a team of the workspace measured answers `[]`."
+        },
+        "teamResourceSections": {
+          "status": "missing",
+          "type": "[TeamResourceSection!]!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description: \"Returns the sections shown on a team home.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. `TeamResourceSection` is declared, since `Team.resourceSections` lists it, and is never reached. Measured against api.linear.app on 2026-12-04: `teamResourceSections(teamId:)` for a team of the workspace measured answers `[]`."
+        },
         "teams": {
           "status": "implemented",
           "args": {
@@ -6388,6 +6447,27 @@
           "type": "UsageAlertConnection!",
           "kind": "missing_field",
           "severity": "gap"
+        },
+        "usageCreditBalance": {
+          "status": "missing",
+          "type": "UsageCreditBalance!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description opens \"[ALPHA] The workspace's AI credit balance and the credit grants it is made of.\" and says it requires the workspace billing permission and, for an API key, the `admin` scope. No corpus states a workspace's billing: a Linear record here is an issue with its team, its comments and the people on it, and `Query.organization` is a gap in this file as well. Serving one workspace's measured spend or balance would present it as every corpus's. Measured against api.linear.app on 2026-12-04: it takes no arguments and answers a non-null `UsageCreditBalance`, whose fields are `balanceUsd` and `grants`. This schema declares no `UsageCreditBalance`."
+        },
+        "usageSessions": {
+          "status": "missing",
+          "type": "UsageSessionSpendConnection!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description opens \"[ALPHA] Usage sessions with billed AI spend in a period, ordered by start time ascending, then ID ascending.\" and says it requires the workspace billing permission. No corpus states a workspace's billing: a Linear record here is an issue with its team, its comments and the people on it, and `Query.organization` is a gap in this file as well. Serving one workspace's measured spend or balance would present it as every corpus's. Measured against api.linear.app on 2026-12-04: it takes `startsAt`, `endsAt`, `filter` and `before`, `after`, `first` and `last`, and answers a `UsageSessionSpendConnection!`, which this schema does not declare."
+        },
+        "usageSpend": {
+          "status": "missing",
+          "type": "UsageSpendConnection!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description opens \"[ALPHA] Billed AI spend in a period, with one row for each time bucket and group that has spend.\" and says it requires the workspace billing permission. No corpus states a workspace's billing: a Linear record here is an issue with its team, its comments and the people on it, and `Query.organization` is a gap in this file as well. Serving one workspace's measured spend or balance would present it as every corpus's. Measured against api.linear.app on 2026-12-04: it takes `startsAt`, `endsAt`, `groupBy`, `interval`, `timeZone`, `filter` and `before`, `after`, `first` and `last`, and answers a `UsageSpendConnection!`, which this schema does not declare."
         },
         "user": {
           "status": "implemented",
@@ -6482,6 +6562,20 @@
           "type": "WorkflowStateConnection!",
           "kind": "missing_field",
           "severity": "gap"
+        },
+        "workspacePinnedResources": {
+          "status": "missing",
+          "type": "[WorkspacePinnedResource!]!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description: \"Returns the resources pinned on the workspace home.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. This schema declares no `WorkspacePinnedResource`. Measured against api.linear.app on 2026-12-04: it answers `[]` in the workspace measured."
+        },
+        "workspaceResourceSections": {
+          "status": "missing",
+          "type": "[WorkspaceResourceSection!]!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description: \"Returns the sections shown on the workspace home.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. This schema declares no `WorkspaceResourceSection`. Measured against api.linear.app on 2026-12-04: it answers `[]` in the workspace measured."
         }
       }
     },
@@ -7452,6 +7546,9 @@
         "parent": {
           "status": "implemented"
         },
+        "pinnedResources": {
+          "status": "implemented"
+        },
         "private": {
           "status": "implemented"
         },
@@ -7502,6 +7599,9 @@
           "severity": "gap"
         },
         "requirePriorityToLeaveTriage": {
+          "status": "implemented"
+        },
+        "resourceSections": {
           "status": "implemented"
         },
         "retiredAt": {
@@ -7771,6 +7871,87 @@
           "status": "implemented"
         },
         "pageInfo": {
+          "status": "implemented"
+        }
+      }
+    },
+    "TeamPinnedResource": {
+      "type_kind": "OBJECT",
+      "status": "implemented",
+      "fields": {
+        "archivedAt": {
+          "status": "implemented"
+        },
+        "cardSortOrder": {
+          "status": "implemented"
+        },
+        "createdAt": {
+          "status": "implemented"
+        },
+        "creator": {
+          "status": "implemented"
+        },
+        "document": {
+          "status": "implemented"
+        },
+        "entityExternalLink": {
+          "status": "implemented"
+        },
+        "id": {
+          "status": "implemented"
+        },
+        "section": {
+          "status": "implemented"
+        },
+        "showAsCard": {
+          "status": "implemented"
+        },
+        "sortOrder": {
+          "status": "implemented"
+        },
+        "team": {
+          "status": "implemented"
+        },
+        "updatedAt": {
+          "status": "implemented"
+        },
+        "updatedBy": {
+          "status": "implemented"
+        }
+      }
+    },
+    "TeamResourceSection": {
+      "type_kind": "OBJECT",
+      "status": "implemented",
+      "fields": {
+        "archivedAt": {
+          "status": "implemented"
+        },
+        "createdAt": {
+          "status": "implemented"
+        },
+        "creator": {
+          "status": "implemented"
+        },
+        "id": {
+          "status": "implemented"
+        },
+        "isDefault": {
+          "status": "implemented"
+        },
+        "sortOrder": {
+          "status": "implemented"
+        },
+        "team": {
+          "status": "implemented"
+        },
+        "title": {
+          "status": "implemented"
+        },
+        "updatedAt": {
+          "status": "implemented"
+        },
+        "updatedBy": {
           "status": "implemented"
         }
       }

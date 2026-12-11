@@ -131,6 +131,7 @@ _ADVERTISED_PARAMS = [
     ("/notion/v1/users", {"start_cursor", "page_size"}),
     ("/atlassian/rest/api/3/search/jql", {"jql", "maxResults", "nextPageToken"}),
     ("/atlassian/wiki/rest/api/search", {"cql"}),
+    ("/atlassian/wiki/rest/api/content", {"spaceKey", "type", "title", "postingDay"}),
 ]
 
 
@@ -759,7 +760,7 @@ def test_a_graphql_vendor_writes_a_lone_surrogate_as_an_escape(
 # the middlewares only that method runs.
 _ADMIN = "Bearer {admin}"
 _RUNS = [
-    pytest.param("GET", "/slack/api/auth.test", {}, [], id="slack"),
+    pytest.param("GET", "/slack/api/auth.test", {}, ["parse_slack_form"], id="slack"),
     pytest.param(
         "POST",
         "/slack/api/auth.test",

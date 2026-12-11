@@ -8,19 +8,23 @@ or call the response builder directly.
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
 import json
 import re
 import string
 import time
+from datetime import date
 from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 import yaml
+from fastapi import HTTPException
 
 from backlot import store, synth
 from backlot.config import Settings
 from backlot.pagination import encode_cursor
+from backlot.routers.github import _since
 from tests._helpers import (
     build_corpus,
     client_for,
@@ -119,10 +123,11 @@ def test_github_a_contents_path_ending_in_a_slash_redirects(gh_client, gh_org, g
             # the row is what went on the wire, not a spelling the client normalised first
             r.request.url.raw_path.decode().endswith(f"/codebase/{path}"),
             r.status_code,
+            r.headers.get("x-github-media-type"),
             r.headers["location"].split("/github/", 1)[1],
         )
     assert answered == {
-        path: (True, 302, f"repositories/{rid}/{target}")
+        path: (True, 302, None, f"repositories/{rid}/{target}")
         for path, target in _CONTENTS_REDIRECT_ROWS
     }
 
@@ -557,6 +562,27 @@ def gh_labelled(tmp_path_factory):
             "subtype": kind,
             "visibility": visibility,
             "author_email": "hana@acme.com" if visibility == "private" else "bob@acme.com",
+            # cleo authors and comments on nothing: the corpus names that login as an assignee only
+            "assignees": {
+                "Bug": ["bob@acme.com"],
+                "Fix": ["bob@acme.com", "cleo@acme.com"],
+                "Private bug": ["hana@acme.com", "dana@acme.com"],
+            }.get(title, []),
+            # logins the pull names only as a requested reviewer and as a reviewer
+            **(
+                {
+                    "requested_reviewers": ["erin@acme.com"],
+                    "reviews": [
+                        {"author_email": "rita@acme.com", "state": "APPROVED"},
+                        # the schema takes a number here, which is no one's login
+                        {"author_email": 7, "state": "COMMENTED"},
+                        # a review with no author is served as `reviewer`
+                        {"state": "COMMENTED"},
+                    ],
+                }
+                if title == "Fix"
+                else {}
+            ),
             "state": "open",
             "created": "2026-09-01T00:00:00Z",
             "updated": [
@@ -632,6 +658,8 @@ _LABEL_FILTER = {
 _BOB = synth.github_login("bob@acme.com")
 _HANA = synth.github_login("hana@acme.com")
 _BY_BOB = {"Bug", "Docs", "Fix"}
+_CLEO = synth.github_login("cleo@acme.com")
+_ASSIGNED = {"Bug", "Fix", "Private bug"}
 
 #: What api.github.com served `GET /repos/psf/requests/issues?state=all` for each `creator`,
 #: transposed to this corpus (the rule and its date are in
@@ -649,6 +677,31 @@ _CREATOR_FILTER = {
     f"creator={_BOB}&creator=": _LABELLED,
     # beside `labels`, the two filters are both applied
     f"creator={_BOB}&labels=documentation": {"Docs", "Fix"},
+}
+
+
+#: What api.github.com served the same listing for each `assignee`, transposed to this corpus
+#: (the rule and its dates are in :func:`backlot.routers.github.list_issues`): the rows a login is
+#: among the assignees of, compared without case; `[]` for an account with none, here the org and
+#: the pull's requested reviewer and reviewers; the assigned rows for `*` and the others for
+#: `none`; nothing filtered without `=`; and of a repeated parameter the last one read.
+_ASSIGNEE_FILTER = {
+    f"assignee={_BOB}": {"Bug", "Fix"},
+    f"assignee={_BOB.upper()}": {"Bug", "Fix"},
+    f"assignee={_CLEO}": {"Fix"},
+    f"assignee={_HANA}": {"Private bug"},
+    "assignee=acme": set(),
+    "assignee=erin": set(),
+    "assignee=rita": set(),
+    "assignee=reviewer": set(),
+    # trailing spaces are not part of a login
+    f"assignee={_BOB}%20%20": {"Bug", "Fix"},
+    f"assignee={_BOB}+": {"Bug", "Fix"},
+    "assignee=*": _ASSIGNED,
+    "assignee=none": {"Docs"},
+    "assignee": _LABELLED,
+    "assignee=zz-no-such-login&assignee=*": _ASSIGNED,
+    f"assignee={_BOB}&labels=documentation": {"Fix"},
 }
 
 
@@ -674,6 +727,26 @@ _SINCE_FILTER = {
     "since=2026-11-20T00:00:00.000001Z": {"Docs", "Fix", "Private bug"},
     "since=2026-11-20T00:00:00.500Z": {"Docs", "Fix", "Private bug"},
     "since=2026-11-20T00:00:00.999999Z": {"Docs", "Fix", "Private bug"},
+    # lowercase `z`, second 60 and hour 24
+    "since=2026-11-20T00:00:00z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19T23:59:60Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19T24:00:00Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19T24:00:00": {"Private bug"},
+    "since=2026-11-19T24:00Z": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19T24:00": {"Private bug"},
+    "since=2026-11-19%2024:00": {"Private bug"},
+    "since=2026-11-19%2024": {"Private bug"},
+    "since=2026-11-20T24": {"Private bug"},
+    "since=2026-11-20T24Z": {"Private bug"},
+    # an hour with no colon after it, and a week date before a time
+    "since=2026-11-19T17": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19T1700": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-19%2017": {"Fix", "Private bug"},
+    "since=2026-11-19%201700": {"Docs", "Fix", "Private bug"},
+    "since=2026-11-20T02Z": {"Private bug"},
+    "since=2026-11-20T24-0100": {"Private bug"},
+    "since=2026-W47-5T00:00:00Z": set(),
+    "since=2026-W47-5%2000:00:00Z": set(),
     "since=2026-11-20T00:00:01Z": {"Fix", "Private bug"},
     "since=2026-11-20T01:00:00Z": {"Fix", "Private bug"},
     "since=2026-11-19T16:00:00&labels=bug": {"Fix", "Private bug"},
@@ -688,10 +761,10 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
     asked by the admin and by a token that cannot see the private issue, to which hana's login
     serves `[]`. The pull is served like the issues, and the source file never is. Then the answer
     each listing, the issues and an issue's comments, gives a `since` it cannot read, alone and
-    beside another refused value."""
+    beside another refused value, and the issues give an `assignee` that names no account."""
     c, url, admin, scoped = gh_labelled
     callers = {"admin": (admin, set()), "scoped": (scoped, {"Private bug"})}
-    filters = _LABEL_FILTER | _CREATOR_FILTER | _SINCE_FILTER
+    filters = _LABEL_FILTER | _CREATOR_FILTER | _ASSIGNEE_FILTER | _SINCE_FILTER
     answered = {}
     for who, (headers, _) in callers.items():
         for query in filters:
@@ -727,7 +800,35 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
             "status": "422",
         },
     )
+
+    def bad_assignee(value):
+        error = {"value": value, "resource": "Issue", "field": "assignee", "code": "invalid"}
+        return (422, {**bad_state[1], "errors": [error]})
+
+    bad_milestone = (
+        422,
+        {
+            **bad_state[1],
+            "errors": [
+                {"value": "abc", "resource": "Issue", "field": "milestone", "code": "invalid"}
+            ],
+        },
+    )
     expected = {
+        (url, "assignee=zz-no-such-login"): bad_assignee("zz-no-such-login"),
+        (url, "assignee="): bad_assignee(""),
+        (url, "assignee=None"): bad_assignee("None"),
+        (url, "assignee=NONE"): bad_assignee("NONE"),
+        (url, f"assignee=%20{_BOB}"): bad_assignee(f" {_BOB}"),
+        (url, f"assignee={_BOB}%09"): bad_assignee(f"{_BOB}\t"),
+        (url, "assignee=%20"): bad_assignee(" "),
+        (url, "assignee=none%20"): bad_assignee("none "),
+        (url, "assignee=*%20"): bad_assignee("* "),
+        (url, "assignee=none&assignee=zz-no-such-login"): bad_assignee("zz-no-such-login"),
+        (url, "assignee=&since=nope"): bad_assignee(""),
+        (url, "assignee=&state=bogus"): bad_state,
+        (url, "assignee=&milestone=abc"): bad_milestone,
+        (missing_repo, "assignee="): refused(404, "Not Found", issues_anchor),
         (url, "since=nope"): on_issues,
         (url, "since=1700000000"): on_issues,
         (url, "since=2026-02-32"): on_issues,
@@ -735,6 +836,17 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
         (url, "since=2026-11-00"): on_issues,
         (url, "since=2026-13-01"): on_issues,
         (url, "since="): on_empty,
+        (url, "since=2026-W47-5"): on_issues,
+        (url, "since=2026-W4"): on_issues,
+        (url, "since=2026-W"): on_issues,
+        (url, "since=2026W475"): on_issues,
+        (url, "since=2026-W47T03:00:00Z"): on_issues,
+        (url, "since=2026W475T03:00:00Z"): on_issues,
+        (url, "since=2026-W4T03:00:00Z"): on_issues,
+        (url, "since=2026-W47-5T03Z"): on_issues,
+        (url, "since=2026-11-20T23:60:00Z"): on_issues,
+        (url, "since=2026-11-20T24:30:00Z"): on_issues,
+        (url, "since=2026-11-20T24:00:01Z"): on_issues,
         (url, "since=nope&state=bogus"): bad_state,
         (url, "since=&state=bogus"): bad_state,
         (url, "since=nope&sort=bogus"): on_issues,
@@ -747,6 +859,8 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
         (comments_url, "since=1700000000"): on_comments,
         (comments_url, "since=2026-02-32"): on_comments,
         (comments_url, "since=2026-00-01"): on_comments,
+        (comments_url, "since=2026-W40-2"): on_comments,
+        (comments_url, "since=2026-09-29T24:30:00"): on_comments,
         (comments_url, "since=nope&per_page=abc"): on_comments,
         (comments_url, "since="): (200, comments),
         (f"{url}/999999/comments", "since=nope"): refused(404, "Not Found", comments_anchor),
@@ -756,6 +870,89 @@ def test_github_the_issue_and_comment_listings_serve_what_their_filters_keep(gh_
         response = c.get(f"{endpoint}?{query}", headers=admin)
         answered[endpoint, query] = (response.status_code, response.json())
     assert answered == expected
+    # a login only a hidden row names is no account to a caller who cannot see that row
+    hidden_only = c.get(f"{url}?assignee=dana", headers=scoped)
+    assert (hidden_only.status_code, hidden_only.json()) == bad_assignee("dana")
+    assert [row["title"] for row in c.get(f"{url}?assignee=dana", headers=admin).json()] == [
+        "Private bug"
+    ]
+
+
+#: Each `since` form with an hour and no colon after it, beside the plain value real kept the rows
+#: of, as the cutoff it becomes (the readings are in :func:`backlot.routers.github._since`).
+_HOUR_ALONE = {
+    # after `T`
+    "2026-11-16T02": "2026-11-16T00:00:00",
+    "2026-11-16T02Z": "2026-11-16T00:00:00",
+    "2026-11-16T0000Z": "2026-11-16T00:00:00",
+    "2026-11-16T0230": "2026-11-16T00:00:00",
+    "2026-11-16T0230Z": "2026-11-16T00:00:00",
+    "2026-11-16T023000Z": "2026-11-16T00:00:00",
+    "2026-11-16T1230": "2026-11-16T00:00:00",
+    "2026-11-16T2400": "2026-11-16T00:00:00",
+    "2026-11-16T240000Z": "2026-11-16T00:00:00",
+    "2026-11-16T02+0900": "2026-11-16T00:00:00",
+    "2026-11-16T02+09": "2026-11-16T00:00:00",
+    "2026-11-16T02-0900": "2026-11-16T00:00:00",
+    "2026-11-16T24-12": "2026-11-16T00:00:00",
+    "2026-11-16T24-0100": "2026-11-16T00:00:00",
+    "2026-11-16T24Z": "2026-11-16T00:00:00",
+    # after a space
+    "2026-11-16 02": "2026-11-16T02:00:00",
+    "2026-11-16 12": "2026-11-16T12:00:00",
+    "2026-11-16 02Z": "2026-11-16T00:00:00",
+    "2026-11-16 0230": "2026-11-16T00:00:00",
+    "2026-11-16 0230Z": "2026-11-16T00:00:00",
+    "2026-11-16 1230": "2026-11-16T00:00:00",
+    "2026-11-16 2400": "2026-11-16T00:00:00",
+    "2026-11-16 02+0900": "2026-11-16T00:00:00",
+    "2026-11-16 02+09": "2026-11-16T00:00:00",
+    "2026-11-16 02-0900": "2026-11-16T00:00:00",
+    # before an offset with a colon
+    "2026-11-16T02+09:00": "2026-11-16T09:00:00",
+    "2026-11-16 02+09:00": "2026-11-16T09:00:00",
+    "2026-11-16 02-09:00": "2026-11-16T09:00:00",
+    "2026-11-16T02-12:00": "2026-11-16T12:00:00",
+    "2026-11-16T24-01:00": "2026-11-16T01:00:00",
+    "2026-11-16T24+05:30": "2026-11-16T05:30:00",
+}
+
+
+def test_github_since_reads_an_hour_alone_and_an_offset_after_it_as_real_does():
+    """Each row on the issue listing, which compares whole seconds, and on comments, which compare
+    the fraction too."""
+    for value, plain in _HOUR_ALONE.items():
+        assert _since(value) == _since(plain), value
+        assert _since(value, comments=True) == _since(plain, comments=True), value
+
+
+#: Week dates before a time, each with the day it was sent on, and the value real kept the rows of
+#: on that day.
+_WEEK_DATE_BEFORE_TIME = {
+    ("2026-W47-5T00:04:23Z", date(2026, 12, 2)): "2026-12-02T00:04:23Z",
+    ("2026-W01-1T00:04:23Z", date(2026, 12, 2)): "2026-12-02T00:04:23Z",
+    ("2026-W40-2T00:54:10", date(2026, 12, 2)): "2026-12-02T00:54:10",
+    ("2026-W47-5T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W47-5 03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W47-8T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W47-0T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W53-1T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W54-1T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+    ("2026-W00-1T03:00:00Z", date(2026, 12, 3)): "2026-12-03T03:00:00Z",
+}
+
+
+def test_github_since_reads_a_week_date_before_a_time_on_the_day_of_the_request():
+    """The week date's own day (`2026-W47-5` is 2026-11-20) is not read, the request's day is, and
+    the same value is read on another day when the request is made on another day. A week date
+    alone is refused."""
+    for (value, today), on_today in _WEEK_DATE_BEFORE_TIME.items():
+        assert _since(value, today=today) == _since(on_today), value
+        assert _since(value, comments=True, today=today) == _since(on_today, comments=True), value
+    assert _since("2026-W47-5T00:04:23Z", today=date(2026, 12, 3)) == _since("2026-12-03T00:04:23Z")
+    with pytest.raises(HTTPException) as refused:
+        _since("2026-W47-5", today=date(2026, 12, 2))
+    assert refused.value.status_code == 422
 
 
 #: Walks of one-row pages, each query with the titles it serves and the filter parameters its page
@@ -778,6 +975,8 @@ _FILTERED_WALKS = {
         {"Docs", "Fix"},
         [f"creator={_BOB}", "labels=documentation"],
     ),
+    f"assignee={_BOB.upper()}": ({"Bug", "Fix"}, [f"assignee={_BOB.upper()}"]),
+    "assignee=*": (_ASSIGNED, ["assignee=%2A"]),
 }
 
 
@@ -805,7 +1004,7 @@ def test_github_the_issue_and_comment_listings_filter_before_they_page(gh_labell
                 sorted(
                     param
                     for param in nxt.partition("?")[2].split("&")
-                    if param.startswith(("labels=", "creator=", "since="))
+                    if param.startswith(("labels=", "creator=", "assignee=", "since="))
                 )
             )
             r = c.get(nxt, headers=admin)
@@ -814,6 +1013,13 @@ def test_github_the_issue_and_comment_listings_filter_before_they_page(gh_labell
         query: ([200] * len(titles), sorted(titles), [sorted(params)] * (len(titles) - 1))
         for query, (titles, params) in _FILTERED_WALKS.items()
     }
+    # An `assignee` with no `=` is served, its links carry `assignee=`, and following one is the
+    # empty value's 422, as real's own `next` was.
+    first = c.get(f"{url}?assignee&per_page=1", headers=admin)
+    nxt = _link_rels(first.headers["Link"])["next"]
+    followed = c.get(nxt, headers=admin)
+    assert (first.status_code, "assignee=" in nxt.partition("?")[2].split("&")) == (200, True)
+    assert (followed.status_code, followed.json()["errors"][0]["value"]) == (422, "")
     issue = next(row for row in c.get(url, headers=admin).json() if row["title"] == "Bug")
     comments_url = f"{url}/{issue['number']}/comments"
     cases = {
@@ -1593,10 +1799,99 @@ def test_github_a_subtree_sha_resolves_to_that_subtree(
     assert {e["path"] for e in body["tree"]} == expected
 
 
-def test_github_contents_dir(gh_client, gh_admin_h, gh_org):
+def test_github_tree_names_the_commit_or_the_tree_its_ref_resolves_to(
+    gh_client, gh_admin_h, gh_org
+):
     c, _ = gh_client
-    body = c.get(f"/github/repos/{gh_org}/codebase/contents/src", headers=gh_admin_h).json()
-    assert {(e["name"], e["type"]) for e in body} == {("main.py", "file"), ("pkg", "dir")}
+    repo = f"/github/repos/{gh_org}/codebase"
+    commit = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()
+    sha, tree = commit["sha"], commit["commit"]["tree"]["sha"]
+    root = c.get(f"{repo}/git/trees/{tree}", headers=gh_admin_h).json()
+    src = next(e["sha"] for e in root["tree"] if e["path"] == "src")
+    rows = {
+        "main": sha,
+        "refs/heads/main": sha,
+        sha: sha,
+        sha[:6]: sha,
+        sha.upper(): sha,
+        tree: tree,
+        tree[:6]: tree,
+        tree[:7].upper(): tree,
+        src[:5]: src,
+        src.upper(): src,
+    }
+    got = {}
+    for ref in rows:
+        body = c.get(f"{repo}/git/trees/{ref}", headers=gh_admin_h).json()
+        got[ref] = (body.get("sha"), body.get("url"))
+    assert got == {ref: (s, f"http://testserver{repo}/git/trees/{s}") for ref, s in rows.items()}
+    too_short = c.get(f"{repo}/git/trees/{tree[:4]}", headers=gh_admin_h)
+    assert too_short.status_code == 404, (
+        "a tree prefix under 5 characters is refused, as a commit's is"
+    )
+
+
+def test_github_contents_directories(gh_client, gh_admin_h, gh_org):
+    """Object media wraps the ordinary entries and describes their directory (see
+    `_contents_response`); default JSON and raw media retain the array.
+    """
+    c, _ = gh_client
+    repo = f"/github/repos/{gh_org}/codebase"
+    tree = c.get(repo + "/git/trees/main", headers=gh_admin_h, params={"recursive": 1}).json()
+    shas = {entry["path"]: entry["sha"] for entry in tree["tree"]}
+    branch = c.get(f"/github/repos/{gh_org}/codebase/branches/main", headers=gh_admin_h).json()
+    shas[""] = branch["commit"]["commit"]["tree"]["sha"]
+    paths = {"src": {"main.py", "pkg"}, "src/pkg": {"utils.py"}, "": {"README.md", "src", "config"}}
+    media = {
+        "application/vnd.github+json": False,
+        "application/vnd.github.raw": False,
+        "application/vnd.github.object": True,
+        "application/vnd.github.object+json": True,
+        "application/vnd.github.object;q=0": True,
+        "application/vnd.github.raw, application/vnd.github.object": True,
+        "application/vnd.github.object, application/vnd.github.raw": True,
+        "*/*;q=1, application/vnd.github.object;q=0.5": False,
+    }
+    answered, expected = {}, {}
+    for path, names in paths.items():
+        endpoint = repo + "/contents" + ("/" + path if path else "")
+        entries = c.get(endpoint, headers=gh_admin_h).json()
+        assert {entry["name"] for entry in entries} == names
+        url = f"http://testserver{repo}/contents/{path}?ref=main"
+        html = f"https://github.com/{gh_org}/codebase/tree/main/{path}"
+        git = f"http://testserver{repo}/git/trees/{shas[path]}"
+        directory = {
+            "name": path.rsplit("/", 1)[-1],
+            "path": path,
+            "sha": shas[path],
+            "size": 0,
+            "url": url,
+            "html_url": html,
+            "git_url": git,
+            "download_url": None,
+            "type": "dir",
+            "_links": {"self": url, "git": git, "html": html},
+            "entries": entries,
+        }
+        for accept, wrapped in media.items():
+            response = c.get(endpoint, headers={**gh_admin_h, "Accept": accept})
+            answered[path, accept] = (response.status_code, response.json())
+            expected[path, accept] = (200, directory if wrapped else entries)
+    assert answered == expected
+    slashed = c.get(
+        f"/github/repos/{gh_org}/diffable/contents",
+        headers={**gh_admin_h, "Accept": "application/vnd.github.object"},
+        params={"ref": "chore/rename"},
+    ).json()
+    url = f"http://testserver/github/repos/{gh_org}/diffable/contents/?ref=chore/rename"
+    html = f"https://github.com/{gh_org}/diffable/tree/chore/rename/"
+    links = (
+        slashed["url"],
+        slashed["html_url"],
+        slashed["_links"]["self"],
+        slashed["_links"]["html"],
+    )
+    assert links == (url, html, url, html)
 
 
 def test_github_contents_file(gh_client, gh_admin_h, gh_org):
@@ -1608,11 +1903,14 @@ def test_github_contents_file(gh_client, gh_admin_h, gh_org):
     assert body["sha"] == hashlib.sha1(content.encode()).hexdigest()
     assert body["name"] == "main.py" and body["path"] == "src/main.py"
 
-
-def test_github_contents_root(gh_client, gh_admin_h, gh_org):
-    c, _ = gh_client
-    body = c.get(f"/github/repos/{gh_org}/codebase/contents", headers=gh_admin_h).json()
-    assert {e["name"] for e in body} == {"README.md", "src", "config"}
+    answered = {
+        accept: c.get(
+            f"/github/repos/{gh_org}/codebase/contents/src/main.py",
+            headers={**gh_admin_h, "Accept": accept},
+        ).json()
+        for accept in ("application/vnd.github.object", "application/vnd.github.object+json")
+    }
+    assert answered == {accept: body for accept in answered}
 
 
 def test_github_blob_by_sha(gh_client, gh_admin_h, gh_org):
@@ -2173,6 +2471,130 @@ def test_github_a_name_the_branch_listing_omits_is_not_a_ref(gh_client, gh_admin
         assert commit.json()["message"] == f"No commit found for SHA: {ghost}"
 
 
+def test_github_ref_prefixes_and_sha_abbreviations_match_real(gh_client, gh_admin_h, gh_org):
+    """Ref prefixes (`refs/heads/`, `heads/`, `refs/tags/`, `tags/`), sha prefixes of 5+ chars
+    and upper-case shas resolve across routes as `backlot.routers.github._resolve_commit_ish`
+    records; 4-char sha prefixes and upper-case branch names are refused.
+    """
+    c, _ = gh_client
+    stated = f"/github/repos/{gh_org}/stated-repo"
+    sha = c.get(f"{stated}/commits/trunk", headers=gh_admin_h).json()["sha"]
+    table = {
+        "trunk": (200, 200, 200, 200, 200),
+        "release/2026-03": (200, 200, 200, 200, 200),
+        "refs/heads/trunk": (200, 200, 200, 200, 200),
+        "refs/heads/release/2026-03": (200, 200, 200, 200, 200),
+        "heads/trunk": (200, 200, 200, 200, 404),
+        "v1.0": (200, 200, 200, 200, 404),
+        "refs/tags/v1.0": (200, 200, 200, 200, 404),
+        "tags/v1.0": (422, 200, 422, 200, 404),
+        "tags/v9.9": (422, 404, 404, 404, 404),
+        sha: (200, 200, 200, 200, 404),
+        sha[:5]: (200, 200, 200, 200, 404),
+        sha[:7]: (200, 200, 200, 200, 404),
+        sha.upper(): (200, 200, 200, 200, 404),
+        sha[:7].upper(): (200, 200, 200, 200, 404),
+        sha[:4]: (422, 404, 404, 404, 404),
+        "TRUNK": (422, 404, 404, 404, 404),
+        "refs/heads/TRUNK": (422, 404, 404, 404, 404),
+    }
+    got = {}
+    for ref in table:
+        got[ref] = (
+            c.get(f"{stated}/commits/{ref}", headers=gh_admin_h).status_code,
+            c.get(
+                f"{stated}/contents/main.py", headers=gh_admin_h, params={"ref": ref}
+            ).status_code,
+            c.get(f"{stated}/git/trees/{ref}", headers=gh_admin_h).status_code,
+            c.get(f"{stated}/statuses/{ref}", headers=gh_admin_h).status_code,
+            c.get(f"{stated}/branches/{ref}", headers=gh_admin_h).status_code,
+        )
+    assert got == table
+
+    # `/branches/refs/heads/{branch}` resolves to the branch itself, and commit sha prefixes
+    # expand to the full 40-hex lower-case sha (for both repo and pull commits).
+    assert (
+        c.get(f"{stated}/branches/refs/heads/trunk", headers=gh_admin_h).json()["name"] == "trunk"
+    )
+    assert c.get(f"{stated}/commits/{sha[:7]}", headers=gh_admin_h).json()["sha"] == sha
+    assert c.get(f"{stated}/commits/{sha.upper()}", headers=gh_admin_h).json()["sha"] == sha
+    pull_sha = c.get(f"{stated}/pulls", headers=gh_admin_h).json()[0]["head"]["sha"]
+    assert c.get(f"{stated}/commits/{pull_sha[:7]}", headers=gh_admin_h).json()["sha"] == pull_sha
+
+    bad_tree = c.get(f"{stated}/git/trees/tags/v1.0", headers=gh_admin_h)
+    assert bad_tree.json()["message"] == (
+        "Invalid object requested. SHA must identify a commit or a tree."
+    )
+    bad_commit = c.get(f"{stated}/commits/tags/v1.0", headers=gh_admin_h)
+    assert bad_commit.json()["message"] == "No commit found for SHA: tags/v1.0"
+
+    # `/readme?ref=` shares `_require_ref` with `/contents`.
+    codebase = f"/github/repos/{gh_org}/codebase"
+    cb_sha = c.get(f"{codebase}/commits/main", headers=gh_admin_h).json()["sha"]
+    readme_table = {
+        "main": 200,
+        "refs/heads/main": 200,
+        "heads/main": 200,
+        cb_sha[:7]: 200,
+        cb_sha[:12].upper(): 200,
+        cb_sha[:4]: 404,
+        "refs/heads/MAIN": 404,
+        "MAIN": 404,
+    }
+    readme_got = {
+        ref: c.get(f"{codebase}/readme", headers=gh_admin_h, params={"ref": ref}).status_code
+        for ref in readme_table
+    }
+    assert readme_got == readme_table
+
+
+def test_github_readme_refuses_a_tags_ref_that_contents_resolves(tmp_path):
+    """`contents` resolves `tags/{tag}`, while `readme` and `readme/{dir}` refuse it with real's
+    `No commit found for the ref` 404 (see `backlot.routers.github._resolve_commit_ish`).
+    """
+    records = [
+        {
+            "source_type": "github",
+            "subtype": "repo",
+            "repo": "tagged-repo",
+            "default_branch": "main",
+            "branches": [{"name": "main"}],
+            "tags": ["v1.0"],
+        },
+        *(
+            {
+                "source_type": "github",
+                "subtype": "file",
+                "doc_id": f"file-{i}",
+                "repo": "tagged-repo",
+                "path": path,
+                "content": "# hello\n",
+                "readers": ["ava@acme.com"],
+            }
+            for i, path in enumerate(("README.md", "docs/README.md"))
+        ),
+    ]
+    s = tiny_corpus(tmp_path, records)
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=h).json()["org"]
+        base = f"/github/repos/{org}/tagged-repo"
+        got = {}
+        for ref in ("refs/tags/v1.0", "tags/v1.0"):
+            got[ref] = [
+                (r.status_code, r.json().get("message"))
+                for r in (
+                    c.get(f"{base}/{path}", headers=h, params={"ref": ref})
+                    for path in ("contents/README.md", "readme", "readme/docs")
+                )
+            ]
+        missing = (404, "No commit found for the ref tags/v1.0")
+        assert got == {
+            "refs/tags/v1.0": [(200, None)] * 3,
+            "tags/v1.0": [(200, None), missing, missing],
+        }
+
+
 def test_github_git_ref_resolves_a_pulls_own_ref(gh_client, gh_admin_h, gh_org):
     """`refs/pull/{n}/head` and `…/merge` are refs real GitHub serves for a pull that exists, and
     404s for a number that does not — measured on pydantic/pydantic, where #13686 answers both and
@@ -2214,8 +2636,8 @@ def test_github_git_ref_resolves_a_pulls_own_ref(gh_client, gh_admin_h, gh_org):
 def test_github_a_ref_check_reads_the_repos_pulls_once(gh_client, gh_admin_h, gh_org):
     """The routes that ask whether a ref exists read the pulls behind that answer once.
 
-    `_commit_ish` is the branch names and the commit shas together, and both are derived from the
-    same rows — so fetching them separately ran the ACL-joined pull scan twice for every
+    `_resolve_commit_ish` checks the branch names and commit shas together, and both are derived
+    from the same rows — so fetching them separately ran the ACL-joined pull scan twice for every
     `/commits`, `git/trees`, `/statuses` and `?ref=` request. Counted rather than described,
     because nothing else in the suite fails when it doubles.
 
@@ -3439,19 +3861,19 @@ _COUNTED_TOKEN_SHAPED = [
 
 
 #: (method, path, whether it is refused, the status a caller it does not refuse gets). The first
-#: fifty-four are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
+#: fifty-five are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
 #: `/orgs/{}` path `/organizations/{id}` is rewritten to, the fourteenth on a path whose
-#: slash-terminated spelling a route matches, and the thirty-seven after `security-advisories` on
-#: `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`, `rules/branches`,
-#: `branches/rename`, `commits/comments` and the writes to `branches/{}/protection` and its
-#: sub-resources, whose parameter takes one or more segments; the next two are in
-#: `_ROUTED_UNPUBLISHED`; the next four are baseline rows that `_ROUTED_AS` and `_NOT_ROUTED` keep
-#: out of it, and the five after them a second segment where the operation's parameter takes one;
-#: the two after them are no operation, though a parsed URL ends the first at its decoded `#` and a
-#: `missing_param` row of the baseline spells the second's path; the next is a method GitHub does
-#: not publish on a path whose `PATCH` it does, which real answered a bad bearer with its 404; the
-#: two after it are paths under `/agents/automations/{}` that real answered 404 for every
-#: credential; the six after them are paths outside the two agent families
+#: slash-terminated spelling a route matches, and the thirty-seven after the two custom-pattern dry
+#: runs on `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`,
+#: `rules/branches`, `branches/rename`, `commits/comments` and the writes to
+#: `branches/{}/protection` and its sub-resources, whose parameter takes one or more segments; the
+#: next two are in `_ROUTED_UNPUBLISHED`; the next four are baseline rows that `_ROUTED_AS` and
+#: `_NOT_ROUTED` keep out of it, and the five after them a second segment where the operation's
+#: parameter takes one; the two after them are no operation, though a parsed URL ends the first at
+#: its decoded `#` and a `missing_param` row of the baseline spells the second's path; the next is a
+#: method GitHub does not publish on a path whose `PATCH` it does, which real answered a bad bearer
+#: with its 404; the two after it are paths under `/agents/automations/{}` that real answered 404
+#: for every credential; the six after them are paths outside the two agent families
 #: (`backlot.routers.github.under_an_agent_family`), which real answered 404 for every credential
 #: too; and the last two are no GitHub request at all.
 _UNSERVED_ROWS = [
@@ -3470,13 +3892,14 @@ _UNSERVED_ROWS = [
     ("GET", "/github/organizations/1/settings/billing/usage", True, 404),
     ("POST", "/github/repos/{org}/codebase/git/trees", True, 404),
     ("POST", "/github/repos/{org}/codebase/issues/1/artifacts", True, 404),
-    ("PUT", "/github/agents/repos/{org}/codebase/pulls/1/agent-merge", True, 404),
     (
         "POST",
         "/github/repos/{org}/codebase/security-advisories/GHSA-gc5v-m9x4-r6x2/comments",
         True,
         404,
     ),
+    ("POST", "/github/repos/{org}/codebase/secret-scanning/custom-patterns/dry-runs", True, 404),
+    ("GET", "/github/orgs/{org}/secret-scanning/custom-patterns/dry-runs/1", True, 404),
     ("PUT", "/github/repos/{org}/codebase/contents/a", True, 405),
     ("PUT", "/github/repos/{org}/codebase/contents/a/b", True, 405),
     ("DELETE", "/github/repos/{org}/codebase/git/refs/x", True, 404),
@@ -3561,13 +3984,18 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     header that carries no credential, then for a token that does not resolve, then the version's
     400, counted, ahead of the router's answer to the admin token and of the refusal of a `Basic`
     value that names no token, each carrying the version echo. A row not refused is the router's
-    answer for any caller. Real was measured on each row but the last with a bad bearer, an unknown
-    scheme and a bearer after a tab, with each header below on each refused row but the thirty-seven
-    after `security-advisories`, and with no header on the first eleven. On the three refused rows
-    after `git/trees` and the two under `/agents/automations`, two of those headers have no answer
-    of real's: a bearer after a tab that resolves was not sent on the three writes, and
-    `Basic Zm9vOmJhcg==` on the three under `/agents` was answered 403 "API rate limit exceeded"
-    with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
+    answer for any caller. Real was measured on each row but the last and the two custom-pattern dry
+    runs with a bad bearer, an unknown scheme and a bearer after a tab, with each header below on
+    each refused row before the dry runs, and with no header on the first eleven. The two dry runs
+    were measured with no header, unpinned and pinned to `1999-01-01`, `Bearer nope`, `Digest x`,
+    and `Basic Zm9vOmJhcg==`, unpinned and pinned (their baseline note). Real answered the unpinned
+    `Basic` value there with the feature 404 a token gets, `Feature not available…`, where this test
+    asserts the 401 every baseline gap gives, and a token's 404 there carries that message too,
+    where the admin token here gets the router's 404. On the two refused rows between `git/trees`
+    and the dry runs and the two under `/agents/automations`, two of those headers have no answer of
+    real's: a bearer after a tab that resolves was not sent on the two writes, and
+    `Basic Zm9vOmJhcg==` on the two under `/agents/automations` was answered 403 "API rate limit
+    exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
     `rules/branches` real answered `Digest x` with the public repository's 200 list of refs, 302 to
     the archive, 404 for the comparison or 200 `[]` of rules, and a bearer after a tab with 401 "Bad
     credentials"; here `Digest x` is 401 "Requires authentication", and a bearer after a tab on a
@@ -3578,7 +4006,7 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     is 401 "Requires authentication", and a bearer after a tab on a row of `_COUNTED_APART_ROWS` is
     asserted there.
 
-    On the three refused rows under `/agents` no version is read
+    On the two refused rows under `/agents` no version is read
     (`backlot.routers.github.honours_api_version`): their answers carry no echo, and a pinned
     unknown version is no 400 and keeps the five `x-ratelimit-*`.
     """
@@ -4288,13 +4716,15 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
     )
     statuses = []
     for path, headers, params in rows:
-        get = c.get(path, headers=headers, params=params)
+        headers = {**headers, "Accept-Encoding": "identity"}
+        with c.stream("GET", path, headers=headers, params=params) as get:
+            wire = b"".join(get.iter_raw())
         head = c.head(path, headers=headers, params=params)
         assert head.status_code == get.status_code, (path, params)
         assert head.content == b"", (path, params)
         assert head.headers["content-length"] == get.headers["content-length"], (path, params)
-        assert head.headers["content-length"] == str(len(get.content)), (path, params)
-        for name in ("content-type", "link", "x-github-api-version-selected"):
+        assert head.headers["content-length"] == str(len(wire)), (path, params)
+        for name in ("content-type", "content-encoding", "link", "x-github-api-version-selected"):
             assert head.headers.get(name) == get.headers.get(name), (path, params, name)
         statuses.append(head.status_code)
     assert statuses == [200, 200, 200, 200, 404, 401, 422, 200, 400, 400]
@@ -4334,9 +4764,11 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
         await c.app(scope, receive, record)
 
     # No `with`: a second lifespan on the app would overwrite the state gh_client started.
-    assert TestClient(recording).head(codebase, headers=gh_admin_h).status_code == 200
+    identity = {**gh_admin_h, "Accept-Encoding": "identity"}
+    assert TestClient(recording).head(codebase, headers=identity).status_code == 200
     start = next(m for m in sent if m["type"] == "http.response.start")
-    body = c.get(codebase, headers=gh_admin_h).content
+    with c.stream("GET", codebase, headers=identity) as get:
+        body = b"".join(get.iter_raw())
     assert dict(start["headers"])[b"content-length"] == str(len(body)).encode()
     assert sum(len(m.get("body", b"")) for m in sent if m["type"] == "http.response.body") == 0
     # a vendor whose `HEAD` is not measured is refused as before
@@ -5182,15 +5614,115 @@ def test_github_a_ref_selected_file_carries_the_ref_in_its_own_links(gh_client, 
     assert again["sha"] == body["sha"]
     assert again["content"] == body["content"]
 
-    # HEAD's own response is unchanged -- no ref, no query string
+    # HEAD carries the repository's default branch as ?ref=main in url and _links.self
     head = c.get(url, headers=gh_admin_h).json()
-    assert "?" not in head["url"] and "?" not in head["_links"]["self"]
+    assert head["url"].endswith("/contents/svc/rate.py?ref=main")
+    assert head["_links"]["self"] == head["url"]
+    assert head["html_url"].endswith("/blob/main/svc/rate.py")
+    assert head["download_url"].endswith("/main/svc/rate.py")
+
+    # a directory read at the ref lists the snapshot its entry's links serve
+    svc = f"/github/repos/{gh_org}/history-repo/contents/svc"
+    listed = c.get(svc, headers=gh_admin_h, params={"ref": "pr-1"}).json()
+    entry = next(e for e in listed if e["name"] == "rate.py")
+    assert entry["url"] == body["url"]
+    assert (entry["sha"], entry["size"]) == (body["sha"], body["size"])
 
     # /readme serves the same underlying object, so it takes the ref too
     readme = f"/github/repos/{gh_org}/history-repo/readme"
     raw = {**gh_admin_h, "Accept": "application/vnd.github.raw"}
     assert "second" in c.get(readme, headers=raw).text  # HEAD
     assert "first" in c.get(readme, headers=raw, params={"ref": "pr-1"}).text
+
+
+def test_github_contents_links_keep_slash_and_name_ref_on_files_and_dirs(tmp_path):
+    """A file's links and a directory's entries name the ref read, or the default branch without
+    one: see `_file_obj` and `_contents_child`."""
+    records = [
+        {
+            "source_type": "github",
+            "subtype": "repo",
+            "repo": "slash-repo",
+            "default_branch": "main",
+            "branches": [{"name": "main"}, {"name": "release/2026-03"}],
+            "tags": ["v2.32.3"],
+        },
+        {
+            "source_type": "github",
+            "subtype": "file",
+            "doc_id": "file-readme",
+            "repo": "slash-repo",
+            "path": "README.md",
+            "content": "# hello\n",
+            "readers": ["ava@acme.com"],
+        },
+        {
+            "source_type": "github",
+            "subtype": "file",
+            "doc_id": "file-nested",
+            "repo": "slash-repo",
+            "path": "docs/guide.md",
+            "content": "guide\n",
+            "readers": ["ava@acme.com"],
+        },
+    ]
+    s = tiny_corpus(tmp_path, records)
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=h).json()["org"]
+        base = f"/github/repos/{org}/slash-repo/contents"
+
+        # File read without ref -> ?ref=main
+        f_default = c.get(f"{base}/README.md", headers=h).json()
+        assert f_default["url"].endswith("/contents/README.md?ref=main")
+        assert f_default["_links"]["self"] == f_default["url"]
+        assert f_default["html_url"] == f"https://github.com/{org}/slash-repo/blob/main/README.md"
+        assert f_default["_links"]["html"] == f_default["html_url"]
+        assert (
+            f_default["download_url"]
+            == f"https://raw.githubusercontent.com/{org}/slash-repo/main/README.md"
+        )
+
+        # File read with slash ref -> slash kept unencoded everywhere
+        f_slash = c.get(f"{base}/README.md", headers=h, params={"ref": "release/2026-03"}).json()
+        assert "%2F" not in f_slash["url"]
+        assert f_slash["url"].endswith("/contents/README.md?ref=release/2026-03")
+        assert f_slash["_links"]["self"] == f_slash["url"]
+        assert (
+            f_slash["html_url"]
+            == f"https://github.com/{org}/slash-repo/blob/release/2026-03/README.md"
+        )
+        assert f_slash["_links"]["html"] == f_slash["html_url"]
+        assert (
+            f_slash["download_url"]
+            == f"https://raw.githubusercontent.com/{org}/slash-repo/release/2026-03/README.md"
+        )
+
+        # Directory listing without ref and with slash ref / tag ref
+        for params, expected_ref in (
+            ({}, "main"),
+            ({"ref": "release/2026-03"}, "release/2026-03"),
+            ({"ref": "v2.32.3"}, "v2.32.3"),
+        ):
+            entries = {e["name"]: e for e in c.get(base, headers=h, params=params).json()}
+            readme = entries["README.md"]
+            assert readme["url"].endswith(f"/contents/README.md?ref={expected_ref}")
+            assert readme["_links"]["self"] == readme["url"]
+            assert (
+                readme["html_url"]
+                == f"https://github.com/{org}/slash-repo/blob/{expected_ref}/README.md"
+            )
+            assert (
+                readme["download_url"]
+                == f"https://raw.githubusercontent.com/{org}/slash-repo/{expected_ref}/README.md"
+            )
+            docs = entries["docs"]
+            assert docs["url"].endswith(f"/contents/docs?ref={expected_ref}")
+            assert docs["_links"]["self"] == docs["url"]
+            assert (
+                docs["html_url"] == f"https://github.com/{org}/slash-repo/tree/{expected_ref}/docs"
+            )
+            assert docs["download_url"] is None
 
 
 def test_github_every_snapshot_keeps_its_own_blob(gh_client, gh_admin_h, gh_org):
@@ -5303,6 +5835,26 @@ def test_github_file_acl_scoped(gh_client, gh_admin_h, gh_org, gh_user_tokens):
     raw = {"Accept": "application/vnd.github.raw"}
     assert c.get(secret, headers={**member_h, **raw}).status_code == 200
     assert c.get(secret, headers={**nonmember_h, **raw}).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "caller,visible", [("admin", True), ("hana@acme.com", True), ("bob@acme.com", False)]
+)
+def test_github_object_contents_are_acl_scoped(
+    gh_client, gh_admin_h, gh_org, gh_user_tokens, caller, visible
+):
+    c, _ = gh_client
+    headers = (
+        gh_admin_h if caller == "admin" else {"Authorization": f"Bearer {gh_user_tokens[caller]}"}
+    )
+    headers = {**headers, "Accept": "application/vnd.github.object"}
+    repo = f"/github/repos/{gh_org}/codebase/contents"
+    root = c.get(repo, headers=headers).json()
+    assert ("config" in {entry["name"] for entry in root["entries"]}) is visible
+    directory = c.get(repo + "/config", headers=headers)
+    assert directory.status_code == (200 if visible else 404)
+    if visible:
+        assert [entry["name"] for entry in directory.json()["entries"]] == ["secret.yaml"]
 
 
 # --- media-type negotiation: Accept: application/vnd.github.raw ----------
@@ -5424,10 +5976,20 @@ def test_github_a_container_only_repo_reaches_the_admin_and_no_scoped_caller(tmp
         for listing in ("/github/user/repos", f"/github/orgs/{org}/repos"):
             assert names(admin, listing) == ["docs-site", "pipeline"], listing
             assert names(ava, listing) == ["docs-site"], listing
-        assert c.get(f"/github/repos/{org}/pipeline", headers=admin).status_code == 200
-        assert c.get(f"/github/repos/{org}/pipeline", headers=ava).status_code == 404
+        got = {}
+        for who, headers, repo, status in (
+            ("admin", admin, "pipeline", 200),
+            ("ava", ava, "pipeline", 404),
+            ("ava", ava, "docs-site", 200),
+        ):
+            response = c.get(f"/github/repos/{org}/{repo}", headers=headers)
+            got[who, repo] = response.status_code, response.headers.get("x-github-media-type")
+        assert got == {
+            ("admin", "pipeline"): (200, "github.v3; format=json"),
+            ("ava", "pipeline"): (404, "github.v3; format=json"),
+            ("ava", "docs-site"): (200, "github.v3; format=json"),
+        }
         assert c.get(f"/github/repos/{org}/pipeline/issues", headers=admin).json() == []
-        assert c.get(f"/github/repos/{org}/docs-site", headers=ava).status_code == 200
         # the `repo:` qualifier on an issue search resolves the repo by the same rule: the admin
         # searches the empty repo and gets nothing, a scoped caller gets the 422 a repo they cannot
         # see shares with one that does not exist, so the record's existence is not confirmed
@@ -5917,6 +6479,246 @@ def test_github_json_carries_the_charset_real_sends_except_on_code_search(
         200,
         "application/json;charset=UTF-8",
     )
+
+
+def test_github_media_type_header_names_the_representation_accept_selects(
+    gh_client, gh_admin_h, gh_org, monkeypatch
+):
+    # the requests whose answers `media_type_header` and `put_a_request_id_on_github_answers`
+    # (``backlot.main``) record, and `/health`, outside `/github`
+    c, _ = gh_client
+    from backlot import synth
+    from backlot.routers import github
+
+    # Exercise representation selection without spending an anonymous caller's 60-request window.
+    monkeypatch.setattr(github.get_settings(), "github_enforce_rate_limits", False)
+    default = "github.v3; format=json"
+    issue = f"/github/repos/{gh_org}/gateway/issues/{synth.github_number('gh-pr-1')}"
+    media = {
+        None: default,
+        "*/*": default,
+        "*/*;q=0": default,
+        "application/vnd.github+json": default,
+        "application/vnd.github.v3+json": default,
+        "application/json": "github.v3",
+        "application/json;q=0": "github.v3",
+        "application/*": "github.v3",
+        "text/*": "github.v3",
+        "Application/JSON": "github.v3",
+        "APPLICATION/*": "github.v3",
+        "TEXT/*": "github.v3",
+        "application/vnd.github": "github.v3",
+        "application/vnd.github.v3": "github.v3",
+        "application/vnd.github.v4+json": "github.v4; format=json",
+        "application/vnd.github.v2+json": "github.v3; param=v2; format=json",
+        "application/vnd.github.v5+json": "github.v3; param=v5; format=json",
+        "application/vnd.github.V3+json": "github.v3; param=V3; format=json",
+        **{
+            f"application/vnd.github.{name}": f"github.v3; param={name}"
+            for name in ("raw", "sha", "html", "diff", "nope")
+        },
+        **{
+            f"application/vnd.github.{name}+json": f"github.v3; param={name}; format=json"
+            for name in ("full", "text", "html", "object", "squirrel-girl-preview")
+        },
+        "application/vnd.github.v3.raw": "github.v3; param=raw",
+        "application/vnd.github.v3.raw+json": "github.v3; param=raw; format=json",
+        "application/vnd.github.v4.raw": "github.v4; param=raw",
+        # several members, read in the order `_ordered_accept` gives them
+        "application/json, application/json": "github.v3",
+        "application/json, text/html": "github.v3",
+        "text/html, application/json": "unknown, github.v3",
+        "application/xml, application/json": "unknown, github.v3",
+        "text/html, application/xml, application/json": "unknown, github.v3",
+        "application/xml, text/html, application/json": "unknown, github.v3",
+        "text/html;q=0.5, application/json": "github.v3",
+        "text/html, */*": "unknown, github.v3",
+        "*/*, text/html": "unknown, github.v3",
+        "*/*, application/json": "github.v3",
+        "application/json, */*": "github.v3",
+        "text/*, application/json": "github.v3",
+        "application/json, application/*": "github.v3",
+        "application/vnd.github+json, */*": default,
+        "*/*, application/vnd.github+json": default,
+        "application/json, application/vnd.github.v3+json": "github.v3",
+        "application/json, application/vnd.github.v4+json": "github.v3",
+        "application/*, application/vnd.github.v4+json": "github.v4; format=json",
+        "application/vnd.github.raw, application/json": "github.v3; param=raw",
+        "application/vnd.github.raw;q=0.5, application/json": "github.v3; param=raw",
+        "application/json;q=0.5, application/vnd.github.raw": "github.v3; param=raw",
+        "application/vnd.github.raw, text/html": "github.v3; param=raw",
+        "application/vnd.github.raw, application/xml": "github.v3; param=raw",
+        "text/html, application/vnd.github.raw": "unknown, github.v3; param=raw",
+        "application/json, text/html, application/vnd.github.raw": "github.v3; param=raw",
+        "text/html, application/json, application/vnd.github.raw": "unknown, github.v3; param=raw",
+        "text/html, application/xml, application/vnd.github.raw, application/json": (
+            "unknown, github.v3; param=raw"
+        ),
+        "*/*, application/vnd.github.raw": "github.v3; param=raw",
+        "application/vnd.github.raw, application/vnd.github.diff": "github.v3; param=raw.diff",
+        "application/vnd.github.diff, application/vnd.github.raw": "github.v3; param=diff.raw",
+        "application/vnd.github.diff;q=0.5, application/vnd.github.raw": (
+            "github.v3; param=raw.diff"
+        ),
+        "application/vnd.github.v3+json, application/vnd.github.raw": (
+            "github.v3; param=raw; format=json"
+        ),
+        "application/vnd.github.v4+json, application/vnd.github.raw": (
+            "github.v4; param=raw; format=json"
+        ),
+        "application/vnd.github.raw, application/vnd.github.v4+json": "github.v3; param=raw",
+    }
+    rows = [("GET", issue, accept, gh_admin_h, 200, want) for accept, want in media.items()]
+    rows += [
+        ("GET", f"/github/repos/{gh_org}/codebase{rest}", None, gh_admin_h, 200, default)
+        for rest in ("", "/issues?per_page=1", "/tags?per_page=1", "/contents/README.md")
+    ]
+    # The unmatched JSON 404s measured in `put_a_request_id_on_github_answers` (backlot.main).
+    # The broader Accept, credential and method cross-product checks the local rule; it does not
+    # attribute every combination to a vendor measurement.
+    unmatched = (
+        "/github/nosuchroute",
+        "/github/nosuchroute/a/b",
+        f"/github/repos/{gh_org}/codebase/nosuch",
+        f"/github/repos/{gh_org}/codebase/nosuch/",
+        f"/github/repos/{gh_org}/codebase/",
+    )
+    rows += [
+        (method, path, accept, headers, 404, default)
+        for path in unmatched
+        for method in ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS")
+        for accept in (None, "application/vnd.github.raw")
+        for headers in (gh_admin_h, {"Authorization": "Bearer nope"}, {})
+    ]
+    rows += [
+        ("GET", path, accept, headers, 404, default)
+        for path in unmatched
+        for accept in (*media, "application/xml", "text/html", "bogus/type", "")
+        for headers in (gh_admin_h, {"Authorization": "Bearer nope"}, {})
+    ]
+    rows += [
+        ("GET", "/github/rate_limit/y", "application/vnd.github.raw", gh_admin_h, 404, default),
+        *[
+            ("GET", path, accept, gh_admin_h, 404, want)
+            for path in (
+                f"/github/repos/{gh_org}/codebase/issues/99999999",
+                f"/github/repos/{gh_org}/ghost-zz-9876",
+            )
+            for accept, want in (
+                ("application/vnd.github.raw", "github.v3; param=raw"),
+                ("application/json", "github.v3"),
+            )
+        ],
+        (
+            "GET",
+            f"/github/repos/{gh_org}/codebase/readme",
+            "application/vnd.github.raw",
+            gh_admin_h,
+            200,
+            "github.v3; param=raw",
+        ),
+        ("GET", "/github/search/issues?q=is:open", None, gh_admin_h, 200, default),
+        ("GET", "/github/search/issues", None, gh_admin_h, 422, default),
+        ("GET", "/github/rate_limit", None, gh_admin_h, 200, default),
+        ("GET", f"/github/repos/{gh_org}/ghost-zz-9876", None, gh_admin_h, 404, default),
+        (
+            "GET",
+            f"/github/repos/{gh_org}/codebase",
+            None,
+            {**gh_admin_h, "X-GitHub-Api-Version": "2099-01-01"},
+            400,
+            default,
+        ),
+        *[
+            (
+                "GET",
+                f"/github/repos/{gh_org}/codebase",
+                accept,
+                {"Authorization": "Bearer nope"},
+                401,
+                default,
+            )
+            for accept in ("application/xml", "text/html")
+        ],
+        ("GET", "/github/search/code?q=extension:md", None, gh_admin_h, 200, None),
+        ("GET", "/github/search/code?q=extension:md", "application/xml", gh_admin_h, 200, None),
+        ("GET", f"/github/repos/{gh_org}/codebase%zz", None, {}, 400, default),
+        # the answers marked `github_no_media_type` (``backlot.main``)
+        ("GET", f"/github/repos/{gh_org}/codebase?q=%zz", None, gh_admin_h, 400, None),
+        ("GET", f"/github/repos/{gh_org}/codebase?q=%zz", None, {}, 400, None),
+        ("GET", "/github/rate_limit/x", None, {}, 404, None),
+        ("HEAD", "/github/rate_limit", None, {}, 404, None),
+        ("POST", "/github/rate_limit", None, {}, 404, None),
+        # OPTIONS has no representation header, and real's 204 is not this server's 405
+        ("OPTIONS", f"/github/repos/{gh_org}/codebase", None, gh_admin_h, 405, None),
+        ("GET", "/health", None, {}, 200, None),
+        # Local namespace controls: a similar prefix and other sources are outside GitHub.
+        ("GET", "/githubish", None, {}, 404, None),
+        ("GET", "/githubish/path", None, {}, 404, None),
+        ("GET", "/githubish/nosuchroute", None, {}, 404, None),
+        ("GET", "/github", None, {}, 404, default),
+        ("GET", "/github/search/code/nosuch", None, {}, 404, default),
+        ("GET", "/github-other/nosuchroute", None, {}, 404, None),
+        ("GET", "/slack/api/nosuchroute", None, {}, 200, None),
+        ("GET", "/notion/nosuchroute", None, {}, 400, None),
+    ]
+    got, expected = {}, {}
+    for i, (method, path, accept, headers, status, want) in enumerate(rows):
+        request = c.build_request(
+            method, path, headers={**headers, **({"Accept": accept} if accept is not None else {})}
+        )
+        if accept is None:
+            request.headers.pop("accept", None)
+        response = c.send(request)
+        if path == "/github/rate_limit/x":
+            assert response.text == "404 Not Found"
+            assert response.headers["content-type"] == "text/plain; charset=utf-8"
+        if path in unmatched:
+            assert response.headers.get("x-github-request-id")
+            assert (
+                response.content == b""
+                if method == "HEAD"
+                else response.json()["message"] == "Not Found"
+            ), (method, path, accept, response.status_code, response.text)
+        got[i] = response.status_code, response.headers.get("x-github-media-type")
+        expected[i] = status, want
+    assert got == expected, (
+        f"{sum(got[i] != expected[i] for i in got)} of {len(rows)} HTTP rows differ"
+    )
+    # A 204 and a 304 carry none either, sent through the middleware itself so that the rows do not
+    # depend on which routes answer with them.
+    import asyncio
+
+    from starlette.requests import Request
+    from starlette.responses import Response
+
+    from backlot.main import put_a_request_id_on_github_answers
+
+    repo = f"/github/repos/{gh_org}/codebase"
+
+    async def headers_for(status):
+        async def answer(_):
+            return Response(status_code=status)
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": repo,
+                "raw_path": repo.encode(),
+                "scheme": "http",
+                "server": ("testserver", 80),
+                "headers": [],
+                "query_string": b"",
+            }
+        )
+        response = await put_a_request_id_on_github_answers(request, answer)
+        return response.status_code, response.headers.get("x-github-media-type")
+
+    assert {status: asyncio.run(headers_for(status)) for status in (204, 304)} == {
+        204: (204, None),
+        304: (304, None),
+    }
 
 
 def test_github_unsupported_api_version_is_refused_ahead_of_a_missing_credential_and_the_owner(
@@ -6615,17 +7417,16 @@ def test_github_pull_files_lists_the_changed_files(diff_pr):
     assert c.get(f"/github/repos/{org}/diffable/pulls/{num}/files", headers=h).json() == files
 
 
-@pytest.mark.parametrize("which", ["synthesized", "declared"])
+@pytest.mark.parametrize("which", ["synthesized", "declared", "commit"])
 def test_github_pull_diff_reverse_applies_with_real_git(
     gh_client, gh_admin_h, gh_org, tmp_path, which
 ):
     """The claim a synthesized diff has to earn: real `git apply` accepts it.
 
-    The snapshot Backlot serves IS the pull's head, so `git apply --reverse` must be able to walk
-    it back to the base. Nothing weaker proves it — a hunk header off by one line, or context that
-    doesn't match the file, still looks like a diff and still passes a shape assertion. Run for both
-    changeset kinds: declaring the files changes WHICH files are in the diff, not whether the hunks
-    are real.
+    The snapshot Backlot serves IS the pull's head (and the repository's snapshot commit), so
+    `git apply --reverse` must be able to walk it back to the base. Nothing weaker proves it — a
+    hunk header off by one line, or context that doesn't match the file, still looks like a diff
+    and still passes a shape assertion. Run for both pull changeset kinds and the snapshot commit.
     """
     import shutil
     import subprocess
@@ -6635,9 +7436,13 @@ def test_github_pull_diff_reverse_applies_with_real_git(
     if shutil.which("git") is None:  # pragma: no cover - git is present everywhere this runs
         pytest.skip("git not available")
     c, _ = gh_client
-    num = synth.github_number("gh-diff-pr" if which == "synthesized" else "gh-diff-pr-declared")
+    if which == "commit":
+        path = f"/github/repos/{gh_org}/diffable/commits/main"
+    else:
+        num = synth.github_number("gh-diff-pr" if which == "synthesized" else "gh-diff-pr-declared")
+        path = f"/github/repos/{gh_org}/diffable/pulls/{num}"
     diff = c.get(
-        f"/github/repos/{gh_org}/diffable/pulls/{num}",
+        path,
         headers={**gh_admin_h, "Accept": "application/vnd.github.diff"},
     ).text
     assert diff, "the changeset must not be empty for this repo"
@@ -6659,8 +7464,8 @@ def test_github_pull_diff_reverse_applies_with_real_git(
         ).text
         dest = wt / e["path"]
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(raw, encoding="utf-8")
-    (wt / "pr.diff").write_text(diff, encoding="utf-8")
+        dest.write_text(raw, encoding="utf-8", newline="\n")
+    (wt / "pr.diff").write_text(diff, encoding="utf-8", newline="\n")
     r = subprocess.run(
         ["git", "apply", "--reverse", "--check", "-v", "pr.diff"],
         cwd=wt,
@@ -7051,106 +7856,315 @@ _PULL_CONTENT_TYPE = [
 ]
 
 
-#: The `Content-Type` a commit is served with under each `Accept`, in the measurement `get_commit`
-#: records (`psf/requests` `commits/{sha}`): the `sha` representation (`_github_media`), in each
-#: spelling the real API honours, echoes the members in the order `_representation_content_type`
-#: gives, and `application/json; charset=utf-8` is the commit's JSON. The rows that also name a
-#: `diff` or a `patch` are Backlot's answer rather than real's (see `get_commit`).
+#: The `(Content-Type, representation)` a commit is served with under each `Accept`, in the
+#: measurements `get_commit` records (`psf/requests` `commits/{ref}`): `diff`, `patch` and `sha`
+#: echo the members in the order `_representation_content_type` gives, and
+#: `application/json; charset=utf-8` is the commit's JSON.
 _COMMIT_SERVED_AS = {
-    "application/vnd.github.sha": "application/vnd.github.sha; charset=utf-8",
-    "application/vnd.github.sha+json": "application/vnd.github.sha+json; charset=utf-8",
-    "application/vnd.github.v3.sha": "application/vnd.github.v3.sha; charset=utf-8",
-    "application/vnd.github.v3.sha+json": "application/vnd.github.v3.sha+json; charset=utf-8",
-    "application/vnd.GitHub.sha": "application/vnd.GitHub.sha; charset=utf-8",
-    "application/vnd.github.V3.sha": "application/vnd.github.V3.sha; charset=utf-8",
-    "application/vnd.github.sha;q=0": "application/vnd.github.sha; charset=utf-8",
+    "application/vnd.github.sha": ("application/vnd.github.sha; charset=utf-8", "sha"),
+    "application/vnd.github.sha+json": ("application/vnd.github.sha+json; charset=utf-8", "sha"),
+    "application/vnd.github.v3.sha": ("application/vnd.github.v3.sha; charset=utf-8", "sha"),
+    "application/vnd.github.v3.sha+json": (
+        "application/vnd.github.v3.sha+json; charset=utf-8",
+        "sha",
+    ),
+    "application/vnd.GitHub.sha": ("application/vnd.GitHub.sha; charset=utf-8", "sha"),
+    "application/vnd.github.V3.sha": ("application/vnd.github.V3.sha; charset=utf-8", "sha"),
+    "application/vnd.github.sha;q=0": ("application/vnd.github.sha; charset=utf-8", "sha"),
     "application/vnd.github.sha x;q=0, application/json": (
-        "application/vnd.github.sha,application/json; charset=utf-8"
+        "application/vnd.github.sha,application/json; charset=utf-8",
+        "sha",
     ),
     "application/vnd.github.sha; q=0, application/json": (
-        "application/json,application/vnd.github.sha; charset=utf-8"
+        "application/json,application/vnd.github.sha; charset=utf-8",
+        "sha",
     ),
-    "application/vnd.github.sha;q=1;q=0": "application/vnd.github.sha; charset=utf-8",
-    'application/vnd.github.sha;q="0"': "application/vnd.github.sha; charset=utf-8",
-    "application/vnd.github.sha;q=00": "application/vnd.github.sha; charset=utf-8",
-    "application/vnd.github.sha;charset=utf-8;q=0": "application/vnd.github.sha; charset=utf-8",
-    "application/vnd.github.sha;q=0;charset=utf-8": "application/vnd.github.sha; charset=utf-8",
-    "text/html, application/vnd.github.sha": "text/html,application/vnd.github.sha; charset=utf-8",
-    "application/vnd.github.sha, text/html": "application/vnd.github.sha,text/html; charset=utf-8",
+    "application/vnd.github.sha;q=1;q=0": ("application/vnd.github.sha; charset=utf-8", "sha"),
+    'application/vnd.github.sha;q="0"': ("application/vnd.github.sha; charset=utf-8", "sha"),
+    "application/vnd.github.sha;q=00": ("application/vnd.github.sha; charset=utf-8", "sha"),
+    "application/vnd.github.sha;charset=utf-8;q=0": (
+        "application/vnd.github.sha; charset=utf-8",
+        "sha",
+    ),
+    "application/vnd.github.sha;q=0;charset=utf-8": (
+        "application/vnd.github.sha; charset=utf-8",
+        "sha",
+    ),
+    "text/html, application/vnd.github.sha": (
+        "text/html,application/vnd.github.sha; charset=utf-8",
+        "sha",
+    ),
+    "application/vnd.github.sha, text/html": (
+        "application/vnd.github.sha,text/html; charset=utf-8",
+        "sha",
+    ),
     "application/vnd.github.sha, application/vnd.github.raw": (
-        "application/vnd.github.sha,application/vnd.github.raw; charset=utf-8"
+        "application/vnd.github.sha,application/vnd.github.raw; charset=utf-8",
+        "sha",
     ),
     "application/vnd.github.sha, application/json;q=0.9": (
-        "application/vnd.github.sha,application/json; charset=utf-8"
+        "application/vnd.github.sha,application/json; charset=utf-8",
+        "sha",
     ),
-    "*/*, application/vnd.github.sha": "application/vnd.github.sha,*/*; charset=utf-8",
-    "Application/vnd.github.SHA": "application/json; charset=utf-8",
-    "*/*": "application/json; charset=utf-8",
-    "*/*;q=0.9, application/vnd.github.sha;q=0.5": "application/json; charset=utf-8",
-    "application/vnd.github.sha;q=0, */*": "application/json; charset=utf-8",
-    "application/vnd.github.sha, application/vnd.github.diff": "application/json; charset=utf-8",
-    "application/vnd.github.diff, application/vnd.github.sha": "application/json; charset=utf-8",
-    "application/vnd.github.sha, application/vnd.github.patch": "application/json; charset=utf-8",
+    "*/*, application/vnd.github.sha": ("application/vnd.github.sha,*/*; charset=utf-8", "sha"),
+    "application/vnd.github.diff": ("application/vnd.github.diff; charset=utf-8", "diff"),
+    "application/vnd.github.v3.diff": ("application/vnd.github.v3.diff; charset=utf-8", "diff"),
+    "application/vnd.github.diff+json": ("application/vnd.github.diff+json; charset=utf-8", "diff"),
+    "application/vnd.github.v3.diff+json": (
+        "application/vnd.github.v3.diff+json; charset=utf-8",
+        "diff",
+    ),
+    "Application/vnd.github.diff": ("Application/vnd.github.diff; charset=utf-8", "diff"),
+    "application/vnd.github.patch": ("application/vnd.github.patch; charset=utf-8", "patch"),
+    "application/vnd.github.v3.patch": ("application/vnd.github.v3.patch; charset=utf-8", "patch"),
+    "application/vnd.github.patch+json": (
+        "application/vnd.github.patch+json; charset=utf-8",
+        "patch",
+    ),
+    "application/vnd.github.v3.patch+json": (
+        "application/vnd.github.v3.patch+json; charset=utf-8",
+        "patch",
+    ),
+    "application/vnd.github.patch;q=0": ("application/vnd.github.patch; charset=utf-8", "patch"),
+    "application/vnd.github.diff, application/vnd.github.patch": (
+        "application/vnd.github.diff,application/vnd.github.patch; charset=utf-8",
+        "diff",
+    ),
+    "application/vnd.github.patch, application/vnd.github.diff": (
+        "application/vnd.github.patch,application/vnd.github.diff; charset=utf-8",
+        "diff",
+    ),
+    "application/vnd.github.sha, application/vnd.github.diff": (
+        "application/vnd.github.sha,application/vnd.github.diff; charset=utf-8",
+        "diff",
+    ),
+    "application/vnd.github.diff, application/vnd.github.sha": (
+        "application/vnd.github.diff,application/vnd.github.sha; charset=utf-8",
+        "diff",
+    ),
+    "application/vnd.github.sha, application/vnd.github.patch": (
+        "application/vnd.github.sha,application/vnd.github.patch; charset=utf-8",
+        "patch",
+    ),
     "application/vnd.github.diff;q=0, application/vnd.github.sha": (
-        "application/json; charset=utf-8"
+        "application/vnd.github.sha,application/vnd.github.diff; charset=utf-8",
+        "diff",
     ),
     "application/vnd.github.sha;q=0, application/vnd.github.diff;q=0": (
-        "application/json; charset=utf-8"
+        "application/vnd.github.sha,application/vnd.github.diff; charset=utf-8",
+        "diff",
     ),
+    "application/vnd.github.diff;q=0": ("application/vnd.github.diff; charset=utf-8", "diff"),
+    "application/vnd.github.diff;q=0, application/json": (
+        "application/json,application/vnd.github.diff; charset=utf-8",
+        "diff",
+    ),
+    "application/vnd.github.patch, application/vnd.github.sha": (
+        "application/vnd.github.patch,application/vnd.github.sha; charset=utf-8",
+        "patch",
+    ),
+    "application/vnd.github.diff;q=0, */*": ("application/json; charset=utf-8", "json"),
+    "application/vnd.github.PATCH": ("application/json; charset=utf-8", "json"),
+    "application/vnd.github.raw": ("application/json; charset=utf-8", "json"),
+    "Application/vnd.github.SHA": ("application/json; charset=utf-8", "json"),
+    "Application/vnd.github.DIFF": ("application/json; charset=utf-8", "json"),
+    "*/*": ("application/json; charset=utf-8", "json"),
+    "*/*;q=0.9, application/vnd.github.sha;q=0.5": ("application/json; charset=utf-8", "json"),
+    "*/*;q=0.9, application/vnd.github.diff;q=0.5": ("application/json; charset=utf-8", "json"),
+    "*/*;q=0.9, application/vnd.github.patch;q=0.5": ("application/json; charset=utf-8", "json"),
+    "application/vnd.github.sha;q=0, */*": ("application/json; charset=utf-8", "json"),
 }
 
 
-def test_github_commit_is_served_as_the_sha_representation_accept_names(
-    gh_client, gh_admin_h, gh_org
-):
-    """Under the `sha` media type `commits/{ref}` is the commit's 40-hex sha and nothing else, with
-    the sha in quotes as its `etag`, and otherwise the commit's JSON."""
+def test_github_commit_is_served_as_the_representation_accept_names(gh_client, gh_admin_h, gh_org):
+    """`commits/main` under each `Accept` of `_COMMIT_SERVED_AS`, with the `etag` and
+    `x-github-media-type` each representation carries; a patch ends with `---` and the diff."""
     c, _ = gh_client
-    repo = f"/github/repos/{gh_org}/gateway"
+    repo = f"/github/repos/{gh_org}/codebase"
     commit = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()
     sha = commit["sha"]
-    answers, etags = {}, {}
+    diff = c.get(
+        f"{repo}/commits/main", headers={**gh_admin_h, "Accept": "application/vnd.github.diff"}
+    ).text
+    answers, etags, media_types = {}, {}, {}
     for accept in _COMMIT_SERVED_AS:
         headers = {
             **{k: v.encode() for k, v in gh_admin_h.items()},
             "Accept": accept.encode("latin-1"),
         }
         r = _sent_raw(c, f"{repo}/commits/main", headers)
+        lines = r.text.splitlines()
         if r.content == sha.encode():
-            body, etags[accept] = "sha", r.headers.get("etag")
+            body = "sha"
+        elif r.text.startswith("diff --git a/") and "\nindex " in r.text:
+            body = "diff"
+        elif (
+            len(lines) >= 4
+            and lines[0] == f"From {sha} Mon Sep 17 00:00:00 2001"
+            and lines[1].startswith("From: ")
+            and lines[2].startswith("Date: ")
+            and lines[3].startswith("Subject: [PATCH] ")
+            and r.text.endswith(f"\n---\n{diff}")
+        ):
+            body = "patch"
         else:
-            body = "json" if r.text.startswith("{") and r.json() == commit else r.text[:20]
+            body = "json" if r.text.startswith("{") and r.json() == commit else r.text[:30]
         answers[accept] = (r.status_code, r.headers["content-type"], body)
-    json_type = "application/json; charset=utf-8"
-    want = {a: (200, t, "json" if t == json_type else "sha") for a, t in _COMMIT_SERVED_AS.items()}
-    assert answers == want
-    assert etags == {a: f'"{sha}"' for a, (_, _, body) in want.items() if body == "sha"}
-
-
-def test_github_commit_sha_representation_names_the_commit_each_ref_stands_for(
-    gh_client, gh_admin_h, gh_org
-):
-    """A branch name and the full sha each answer with the one commit's sha, and under the media
-    type a ref naming no commit is still real's 422, as JSON.
-
-    An abbreviated sha is left out: api.github.com answers a prefix of 7 characters or more with
-    the full sha and a shorter one with the 422, where this route refuses every prefix under 40
-    characters whatever the `Accept` — a divergence in how a ref resolves, not in the media type."""
-    c, _ = gh_client
-    repo = f"/github/repos/{gh_org}/gateway"
-    accept = {**gh_admin_h, "Accept": "application/vnd.github.sha"}
-    sha = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()["sha"]
-    answers = {}
-    for ref in ("main", sha):
-        r = c.get(f"{repo}/commits/{ref}", headers=accept)
-        answers[ref] = r.text
-    r = c.get(f"{repo}/commits/zz-no-such-ref", headers=accept)
-    assert answers == {"main": sha, sha: sha}
-    assert (r.status_code, r.headers["content-type"], r.json()["message"]) == (
-        422,
-        "application/json; charset=utf-8",
-        "No commit found for SHA: zz-no-such-ref",
+        if body in ("sha", "diff", "patch"):
+            etags[accept] = r.headers.get("etag")
+        media_types[accept] = r.headers.get("x-github-media-type")
+    assert answers == {a: (200, ct, kind) for a, (ct, kind) in _COMMIT_SERVED_AS.items()}
+    assert {a: etags[a] for a, (_, k) in _COMMIT_SERVED_AS.items() if k == "sha"} == {
+        a: f'"{sha}"' for a, (_, k) in _COMMIT_SERVED_AS.items() if k == "sha"
+    }
+    diff_patch_etags = {
+        a: etags[a] for a, (_, k) in _COMMIT_SERVED_AS.items() if k in ("diff", "patch")
+    }
+    assert all(e and re.fullmatch(r'"[0-9a-f]{64}"', e) for e in diff_patch_etags.values())
+    spellings = (
+        "application/vnd.github.diff",
+        "application/vnd.github.diff;q=0",
+        "application/vnd.github.v3.diff",
+        "application/vnd.github.diff+json",
+        "application/vnd.github.patch",
+        "application/vnd.github.patch+json",
     )
+    assert len({etags[a] for a in spellings}) == len(spellings)
+    assert {a: media_types[a] for a in spellings} == {
+        "application/vnd.github.diff": "github.v3; param=diff",
+        "application/vnd.github.diff;q=0": "github.v3; param=diff",
+        "application/vnd.github.v3.diff": "github.v3; param=diff",
+        "application/vnd.github.diff+json": "github.v3; param=diff; format=json",
+        "application/vnd.github.patch": "github.v3; param=patch",
+        "application/vnd.github.patch+json": "github.v3; param=patch; format=json",
+    }
+
+
+def test_github_commit_representations_name_the_commit_each_ref_stands_for(
+    gh_client, gh_admin_h, gh_org, diff_pr
+):
+    """A branch name, a sha prefix of 5+ characters and the full sha in either case each answer
+    every representation with the snapshot commit's, a pull's base sha with the snapshot's under its
+    own sha, and the pull's head sha with the pull's own; a 4-char prefix or unknown ref is still
+    real's 422, as JSON."""
+    c, _, _, pr_num = diff_pr
+    repo = f"/github/repos/{gh_org}/diffable"
+    sha = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()["sha"]
+    pr = c.get(f"{repo}/pulls/{pr_num}", headers=gh_admin_h).json()
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    media = {kind: f"application/vnd.github.{kind}" for kind in ("sha", "diff", "patch")}
+
+    def served(path, kind):
+        return c.get(f"{repo}/{path}", headers={**gh_admin_h, "Accept": media[kind]}).text
+
+    diff, patch = served("commits/main", "diff"), served("commits/main", "patch")
+    want = {
+        **{
+            ref: {"sha": sha, "diff": diff, "patch": patch}
+            for ref in ("main", sha, sha[:7], sha.upper())
+        },
+        base: {"sha": base, "diff": diff, "patch": patch.replace(sha, base, 1)},
+        head: {
+            "sha": head,
+            "diff": served(f"pulls/{pr_num}", "diff"),
+            "patch": served(f"pulls/{pr_num}", "patch"),
+        },
+    }
+    answers = {}
+    for ref in want:
+        for kind in media:
+            r = c.get(f"{repo}/commits/{ref}", headers={**gh_admin_h, "Accept": media[kind]})
+            answers[ref, kind] = (r.status_code, r.headers["content-type"], r.text)
+    assert answers == {
+        (ref, kind): (200, f"{media[kind]}; charset=utf-8", body)
+        for ref, bodies in want.items()
+        for kind, body in bodies.items()
+    }
+    bad = {}
+    for media in (
+        "application/vnd.github.sha",
+        "application/vnd.github.diff",
+        "application/vnd.github.patch",
+    ):
+        for ghost in ("zz-no-such-ref", sha[:4]):
+            r = c.get(f"{repo}/commits/{ghost}", headers={**gh_admin_h, "Accept": media})
+            bad[media, ghost] = (r.status_code, r.headers["content-type"], r.json()["message"])
+    assert bad == {
+        (media, ghost): (
+            422,
+            "application/json; charset=utf-8",
+            f"No commit found for SHA: {ghost}",
+        )
+        for media in (
+            "application/vnd.github.sha",
+            "application/vnd.github.diff",
+            "application/vnd.github.patch",
+        )
+        for ghost in ("zz-no-such-ref", sha[:4])
+    }
+
+
+@pytest.mark.parametrize(("who", "secret"), [("admin", True), ("outsider@x.com", False)])
+def test_github_commit_diff_and_patch_are_acl_scoped(tmp_path, who, secret):
+    """A commit's diff and patch carry the private file to the admin and not to the outsider."""
+    s = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "github",
+                "doc_id": "gh-commit-pub",
+                "repo": "scoped",
+                "subtype": "file",
+                "path": "README.md",
+                "content": "# public readme\n",
+                "author_email": "owner@x.com",
+                "visibility": "public",
+            },
+            {
+                "source_type": "github",
+                "doc_id": "gh-commit-priv",
+                "repo": "scoped",
+                "subtype": "file",
+                "path": "secret.txt",
+                "content": "top-secret-token\n",
+                "author_email": "owner@x.com",
+                "visibility": "private",
+            },
+            {
+                "source_type": "github",
+                "doc_id": "gh-commit-outsider",
+                "repo": "scoped",
+                "title": "public issue",
+                "content": "visible to outsider",
+                "author_email": "outsider@x.com",
+                "visibility": "public",
+                "number": 1,
+            },
+        ],
+    )
+    users = yaml.safe_load(s.tokens_path.read_text(encoding="utf-8"))["users"]
+    token = (
+        s.admin_token if who == "admin" else next(u["token"] for u in users if u["email"] == who)
+    )
+    seen = {}
+    with client_for(s, reload=True) as c:
+        admin = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=admin).json()["org"]
+        for media in ("application/vnd.github.diff", "application/vnd.github.patch"):
+            r = c.get(
+                f"/github/repos/{org}/scoped/commits/main",
+                headers={"Authorization": f"Bearer {token}", "Accept": media},
+            )
+            seen[media] = (
+                r.status_code,
+                "+# public readme\n" in r.text,
+                "secret.txt" in r.text,
+                "+top-secret-token\n" in r.text,
+            )
+    assert seen == {
+        "application/vnd.github.diff": (200, True, secret, secret),
+        "application/vnd.github.patch": (200, True, secret, secret),
+    }
 
 
 def test_github_pull_representation_content_type_echoes_accept(diff_pr):
@@ -9048,6 +10062,8 @@ def test_github_rate_limit_refuses_an_anonymous_caller_too_and_the_switch_turns_
         }
         refused = c.get("/github/user/repos")
         assert refused.status_code == 403
+        # `github.media_type_header` leaves a spent window's 403 out, and its docstring says why
+        assert "x-github-media-type" not in refused.headers
         assert refused.json() == {
             "message": (
                 "API rate limit exceeded for testclient. (But here's the good news: "
@@ -9069,6 +10085,7 @@ def test_github_rate_limit_refuses_an_anonymous_caller_too_and_the_switch_turns_
             "/github/user/repos", headers={"X-GitHub-Api-Version": "1999-01-01"}
         )
         assert bad_version_spent.status_code == 403
+        assert "x-github-media-type" not in bad_version_spent.headers
         assert _ratelimit(bad_version_spent) == _ratelimit(second)  # still pinned, not counted
         control = c.get(
             "/github/search/issues",
@@ -9462,7 +10479,8 @@ _AUTOMATIONS_ROWS = [
 
 
 def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_client, gh_admin_h):
-    """Each answer carries no version echo, with an unknown version pinned or not."""
+    """Each answer carries no version echo, with an unknown version pinned or not, and the text 404
+    carries no `x-github-media-type` either."""
     c, _ = gh_client
     pinned = {**gh_admin_h, "X-GitHub-Api-Version": "1999-01-01"}
     answered, expected = {}, {}
@@ -9471,6 +10489,8 @@ def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_c
             r = c.request(method, f"/github{path}", headers=headers)
             again = c.request(method, f"/github{path}", headers=headers)
             content_type = r.headers.get("content-type")
+            if answer in (_TEXT_404, _HEAD_TEXT_404):
+                assert "x-github-media-type" not in r.headers, (method, path)
             answered[(method, path, headers is pinned)] = (
                 r.status_code,
                 content_type.split(";")[0] if content_type else None,
@@ -9487,15 +10507,42 @@ def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_c
 
 #: (method, a path under `/github/agents/repos` or `/github/agents/tasks`, and what a token that
 #: resolves gets, in the columns of `_AUTOMATIONS_ROWS`): the router's JSON 404 with the five
-#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation tags
-#: the answers ``backlot.routers.github._AGENT_TAG_OPERATIONS`` records; the agents backend's text
-#: `404 page not found` for a path no operation names or an operation spelt in another case; and
-#: for a `HEAD` the agents backend's 405 with the `Allow` lines of
+#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation tags,
+#: on a repository's automations and on its task creation and a pull's agent-merge writes the
+#: answers ``backlot.routers.github._AGENT_TAG_OPERATIONS``,
+#: ``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS`` and
+#: ``backlot.routers.github._AGENT_MISSION_CONTROL_OPERATIONS`` record; the agents backend's text
+#: `404 page not found` for a path no operation names or an operation spelt in another case; and for
+#: a `HEAD` the agents backend's 405 with the `Allow` lines of
 #: ``backlot.routers.github._AGENT_HEAD_ALLOW`` and the GET's answer with no body elsewhere.
 _JSON_404_CORE = (
     404,
     "application/json",
     b'{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}',
+    "core",
+    1,
+    None,
+)
+#: A repository's automations, listed or one by id or name, and an automation's revisions, to a
+#: token with no Copilot license: the agents backend's own `not found`, where the router's 404 names
+#: itself `Not Found` and states its `status`
+#: (``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS``).
+_AUTOMATION_NOT_FOUND_404 = (
+    404,
+    "application/json",
+    b'{"documentation_url":"https://docs.github.com/rest","message":"not found"}\n',
+    "core",
+    1,
+    None,
+)
+_AUTOMATION_TASKS_NOT_FOUND_404 = (
+    404,
+    "application/json",
+    (
+        b'{"documentation_url":"https://docs.github.com/rest",'
+        b'"error_code":"automation_not_found",'
+        b'"message":"Automation not found or you do not have access"}\n'
+    ),
     "core",
     1,
     None,
@@ -9508,15 +10555,17 @@ _HEAD_405_DELETE_GET_PUT = (405, None, b"", "core", 1, ("DELETE", "GET", "PUT"))
 _HEAD_405_GET_PATCH = (405, None, b"", "core", 1, ("GET", "PATCH"))
 _405_DELETE_PUT = (405, None, b"", "core", 1, ("DELETE", "PUT"))
 _COPILOT_403 = (403, "application/json", _COPILOT, "core", 1, None)
+_COPILOT_MISSION_CONTROL_403 = (403, "application/json", _COPILOT, "mission_control", 1, None)
 _AGENT_REPOS_AND_TASKS_ROWS = [
-    ("GET", "/agents/repos/psf/requests/automations", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/available-tools", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/available-triggers", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/1", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/2", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/1/revisions", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/automations/1/tasks", _JSON_404_CORE),
+    ("GET", "/agents/repos/psf/requests/automations", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/available-tools", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/available-triggers", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/1", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/2", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/abc", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/1/revisions", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/1/tasks", _AUTOMATION_TASKS_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/pulls/1/agent-merge", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/tasks", _JSON_404_CORE),
     ("GET", "/agents/repos/psf/requests/tasks/1", _JSON_404_CORE),
@@ -9562,6 +10611,10 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("HEAD", "/agents/tasks/1/nosuch", _HEAD_TEXT_404),
     ("HEAD", "/AGENTS/repos/psf/requests/tasks", _HEAD_TEXT_404),
     ("HEAD", "/agents/REPOS/psf/requests/tasks", _HEAD_TEXT_404),
+    ("POST", "/agents/repos/psf/requests/automations", _COPILOT_403),
+    ("PATCH", "/agents/repos/psf/requests/automations/1", _COPILOT_403),
+    ("DELETE", "/agents/repos/psf/requests/automations/1", _COPILOT_403),
+    ("POST", "/agents/repos/psf/requests/automations/1/tasks", _COPILOT_403),
     ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
     ("DELETE", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
@@ -9570,7 +10623,91 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("POST", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
     ("PUT", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT_403),
+    ("POST", "/agents/repos/psf/requests/tasks", _COPILOT_MISSION_CONTROL_403),
+    ("PUT", "/agents/repos/psf/requests/pulls/1/agent-merge", _COPILOT_MISSION_CONTROL_403),
+    ("DELETE", "/agents/repos/psf/requests/pulls/1/agent-merge", _COPILOT_MISSION_CONTROL_403),
 ]
+
+
+#: (method, path, the body) of the agents backend's own JSON answers to a token that resolves, each
+#: measured with `content-type: application/json` and none of the charset the rest of the API
+#: carries (``backlot.routers.github.answered_by_the_agents_backend``): the 403
+#: `copilot_plan_required` on a write under either family, an operation of the baseline or a path no
+#: operation names, and the 404 `not found` on a repository's automations.
+_AGENT_BACKEND_JSON = [
+    ("POST", "/agents/repos/psf/requests/automations", _COPILOT),
+    ("PATCH", "/agents/repos/psf/requests/automations/1", _COPILOT),
+    ("DELETE", "/agents/repos/psf/requests/automations/1", _COPILOT),
+    ("POST", "/agents/repos/psf/requests/automations/1/tasks", _COPILOT),
+    ("POST", "/agents/tasks", _COPILOT),
+    ("PATCH", "/agents/tasks/1", _COPILOT),
+    ("DELETE", "/agents/tasks/1", _COPILOT),
+    ("GET", "/agents/repos/psf/requests/automations", _AUTOMATION_NOT_FOUND_404[2]),
+    ("GET", "/agents/repos/psf/requests/automations/1", _AUTOMATION_NOT_FOUND_404[2]),
+    ("GET", "/agents/repos/psf/requests/automations/available-tools", _AUTOMATION_NOT_FOUND_404[2]),
+    ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404[2]),
+    (
+        "GET",
+        "/agents/repos/psf/requests/automations/1/tasks",
+        _AUTOMATION_TASKS_NOT_FOUND_404[2],
+    ),
+    ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT),
+    ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
+    ("DELETE", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
+    ("PUT", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT),
+    ("DELETE", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT),
+    ("POST", "/agents/repos/psf/requests/automations/1/tags", _COPILOT),
+    ("PATCH", "/agents/repos/psf/requests/automations/1/tags/1", _COPILOT),
+    ("POST", "/agents/repos/psf/requests/automation-tags/1", _COPILOT),
+    ("PUT", "/agents/repos/psf/requests/automation-tags", _COPILOT),
+]
+
+
+@pytest.mark.parametrize("method, path, body", _AGENT_BACKEND_JSON)
+def test_github_the_agents_backend_json_carries_no_charset(
+    gh_client, gh_admin_h, method, path, body
+):
+    """The agents backend's own JSON answers carry `application/json` with no charset, compared as
+    the whole string, where the 401 the gateway gives the same path with no credential carries it
+    (:func:`backlot.routers.github.answered_by_the_agents_backend`). The rows of
+    `_AGENT_REPOS_AND_TASKS_ROWS` above read the type before the `;`, so this one reads the whole
+    header."""
+    c, _ = gh_client
+    url = f"/github{path}"
+    for headers in (gh_admin_h, {**gh_admin_h, "X-GitHub-Api-Version": "1999-01-01"}):
+        r = c.request(
+            method, url, headers=headers, content=b"{}" if method in ("POST", "PATCH") else None
+        )
+        assert (r.status_code, r.content) == (403 if body is _COPILOT else 404, body), (
+            path,
+            headers,
+        )
+        assert r.headers["content-type"] == "application/json", (path, headers)
+        assert "x-github-media-type" not in r.headers, (path, headers)
+        assert r.headers["x-ratelimit-resource"] == "core", (path, headers)
+    anonymous = c.request(method, url)
+    assert anonymous.status_code == 401, path
+    assert anonymous.headers["content-type"] == "application/json; charset=utf-8", path
+
+
+def test_github_the_mission_control_writes_share_a_window_of_a_minute(tmp_path):
+    """The three writes answer what ``backlot.routers.github.MISSION_CONTROL_RATE_LIMIT_WINDOW``
+    records of real."""
+    with corpus_client(tmp_path, []) as (c, s):
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        base = "/github/agents/repos/psf/requests"
+        writes = [
+            ("POST", f"{base}/tasks", b"{}"),
+            ("PUT", f"{base}/pulls/1/agent-merge", b"{}"),
+            ("DELETE", f"{base}/pulls/1/agent-merge", None),
+        ]
+        for expected_used, (method, url, body) in enumerate(writes, start=1):
+            r = c.request(method, url, headers=h, content=body)
+            assert r.status_code == 403
+            assert r.headers["x-ratelimit-resource"] == "mission_control"
+            assert r.headers["x-ratelimit-limit"] == "60"
+            assert r.headers["x-ratelimit-used"] == str(expected_used)
+            assert 0 < int(r.headers["x-ratelimit-reset"]) - time.time() <= 60
 
 
 @pytest.mark.parametrize("headers", _COUNTED_TOKEN_SHAPED)
@@ -9709,6 +10846,7 @@ def test_github_code_search_answers_an_unparseable_caller_from_its_zero_window(
         ("Basic eDp5", "/github/repos/psf/gateway", "BASIC_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Basic eDp5", "/github/user/repos", "BASIC_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Basic eDp5", "/github/search/issues?q=x", "BASIC_RATE_LIMIT_EXCEEDED_DOCS"),
+        ("Basic eDp5", "/github/agents/repos/1/1/tasks/1", "BASIC_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Digest x", "/github/repos/psf/gateway", "TOKEN_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Digest x", "/github/search/issues?q=x", "TOKEN_RATE_LIMIT_EXCEEDED_DOCS"),
         ("Foo bar", "/github/repos/psf/gateway", "TOKEN_RATE_LIMIT_EXCEEDED_DOCS"),
@@ -9725,7 +10863,8 @@ def test_github_an_unparseable_callers_spent_window_403_carries_the_tokens_sente
 ):
     """Once the window such values share is spent, its 403 is the anonymous caller's sentence and
     then the token's, with a `status` and the `documentation_url` of the value's kind, on `core`
-    and on `search` alike."""
+    and on `search` alike, and `application/json; charset=utf-8` on an agent family's path as on
+    the rest."""
     from backlot.routers import github as gh
 
     with corpus_client(tmp_path, []) as (c, _):
@@ -9744,6 +10883,7 @@ def test_github_an_unparseable_callers_spent_window_403_carries_the_tokens_sente
         r = c.get(path, headers={"Authorization": value})
         assert r.status_code == 403
         _assert_unparseable_refusal(r, anonymous, getattr(gh, docs))
+        assert r.headers["content-type"] == "application/json; charset=utf-8"
 
 
 def test_github_repository_id_leading_integer(gh_client, gh_admin_h):
@@ -9840,3 +10980,193 @@ def test_github_organization_id_canonicalization(gh_client, gh_admin_h):
         r = c.get(f"/github/organizations/{rest}", headers=gh_admin_h)
         answered[rest] = (r.status_code, r.json())
     assert answered == rows
+
+
+_VALIDATED_VARY = (
+    "Accept, Authorization, Cookie, X-GitHub-OTP,Accept-Encoding, Accept, X-Requested-With"
+)
+_CONTENTS_VARY = (
+    "Accept, Authorization, Cookie, X-GitHub-OTP, Accept-Encoding, Accept, X-Requested-With"
+)
+
+# The repository, its issue and tag listings and a contents file carry an `etag`, their `vary`
+# and, on all but the issue listing, a `last-modified`, and a matching conditional request, `GET`
+# or `HEAD`, is an empty 304 that keeps them, has none of the headers
+# `backlot.routers.github.NOT_MODIFIED_DROPS` names and leaves `x-ratelimit-used` where it was.
+# The measurement is the one `backlot.routers.github.validators`, `is_not_modified` and
+# `rate_limit_headers` record: an `If-None-Match` of the answer's own `etag` or `*` drew the 304
+# on all four, an `If-Modified-Since` at or after the `last-modified` drew it where there was one,
+# and `"bogus"`, `garbage` and a date of 1990 drew the 200; the last column is what an empty
+# `If-None-Match` beside a date of 2099 drew. The two listings are of repositories with a second
+# page, so their 200 carries a `link`.
+_VALIDATED_ROUTES = [
+    pytest.param("codebase", True, _VALIDATED_VARY, 200, id="repository"),
+    pytest.param("diffable/issues?per_page=1", False, _VALIDATED_VARY, 200, id="issues"),
+    pytest.param("stated-repo/tags?per_page=1", True, _VALIDATED_VARY, 200, id="tags"),
+    pytest.param("codebase/contents/README.md", True, _CONTENTS_VARY, 304, id="contents file"),
+]
+
+
+@pytest.mark.parametrize("rest, has_last_modified, vary, empty_none_match", _VALIDATED_ROUTES)
+def test_github_a_matching_conditional_request_is_an_empty_304(
+    gh_client, gh_admin_h, gh_org, rest, has_last_modified, vary, empty_none_match
+):
+    c, _ = gh_client
+    gh_admin_h = {**gh_admin_h, "Accept-Encoding": "identity"}
+    url = f"/github/repos/{gh_org}/{rest}"
+    answer = c.get(url, headers=gh_admin_h)
+    assert answer.status_code == 200
+    etag = answer.headers["etag"]
+    assert re.fullmatch(r'"[0-9a-f]{40}"|"[0-9a-f]{64}"', etag)
+    assert answer.headers["vary"] == vary
+    assert ("last-modified" in answer.headers) is has_last_modified
+    again = c.get(url, headers=gh_admin_h)
+    assert again.headers["etag"] == etag
+    used = again.headers["x-ratelimit-used"]
+
+    matching = [
+        {"If-None-Match": etag},
+        {"If-None-Match": f"W/{etag}"},
+        {"If-None-Match": f'"bogus", {etag}'},
+        {"If-None-Match": "*"},
+    ]
+    if has_last_modified:
+        matching += [
+            {"If-Modified-Since": answer.headers["last-modified"]},
+            {"If-Modified-Since": "Sat, 03 Oct 2099 00:00:00 GMT"},
+        ]
+    for sent in matching:
+        r = c.get(url, headers={**gh_admin_h, **sent})
+        assert (r.status_code, r.content, sent) == (304, b"", sent)
+        assert [
+            name
+            for name in ("content-length", "content-type", "link", "x-github-media-type")
+            if name in r.headers
+        ] == []
+        assert r.headers["etag"] == etag
+        assert r.headers["vary"] == vary
+        assert r.headers.get("last-modified") == answer.headers.get("last-modified")
+        assert r.headers["x-ratelimit-used"] == used
+    head = c.head(url, headers={**gh_admin_h, "If-None-Match": etag})
+    assert (head.status_code, head.content, head.headers["x-ratelimit-used"]) == (304, b"", used)
+
+    unmatched = [
+        {"If-None-Match": '"bogus"'},
+        {"If-Modified-Since": "garbage"},
+        {"If-Modified-Since": "Mon, 01 Jan 1990 00:00:00 GMT"},
+    ]
+    if not has_last_modified:
+        unmatched.append({"If-Modified-Since": "Sat, 03 Oct 2099 00:00:00 GMT"})
+    for sent in unmatched:
+        r = c.get(url, headers={**gh_admin_h, **sent})
+        assert (r.status_code, sent) == (200, sent)
+        assert r.content == answer.content
+        assert r.headers["etag"] == etag
+
+    late = {"If-None-Match": "", "If-Modified-Since": "Sat, 03 Oct 2099 00:00:00 GMT"}
+    assert c.get(url, headers={**gh_admin_h, **late}).status_code == empty_none_match
+
+    # The gzip measurement in backlot.main.report_github_validators: the same
+    # validator weakly; a weak conditional request gets the strong tag on its 304.
+    answered, expected = {}, {}
+    for encoding, accepts_gzip in [
+        ("gzip", True),
+        ("GZip", True),
+        ("gzip ; q=1", True),
+        ("gzip;q=0.001", True),
+        ("gzip;q=1.000", True),
+        ("br, gzip;q=0.5", True),
+        ("gzip, gzip;q=0", True),
+        ("gzip;q=0.5, *;q=0", True),
+        ("gzip;q=0", False),
+        ("gzip;Q=0", False),
+        ("gzip;q=0.000", False),
+        ("gzip;q=0.0001", False),
+        ("gzip;q=1.0001", False),
+        ("gzip;q=2", False),
+        ("gzip;q=abc", False),
+        ("gzip;level=9", False),
+        ("gzip;q=1;x=y", False),
+        ("gzip;q=0, gzip", False),
+        ("gzip;q=2, gzip", False),
+        ("gzip;q=abc, gzip", False),
+        ("gzip;level=9, gzip", False),
+        ("gzip;q=0.0001, gzip", False),
+        ("x-gzip", False),
+        ("notgzip", False),
+        ("*", False),
+        ("*;q=0.5", False),
+        ("gzip;q=0, *;q=1", False),
+        ("identity", False),
+        ("", False),
+        (("gzip;q=0", "gzip"), False),
+        (("gzip", "gzip;q=0"), True),
+    ]:
+        encodings = encoding if isinstance(encoding, tuple) else (encoding,)
+        headers = [(k, v) for k, v in gh_admin_h.items() if k.lower() != "accept-encoding"]
+        headers += [("Accept-Encoding", value) for value in encodings]
+        compressed = accepts_gzip and "contents/" not in rest
+        with c.stream("GET", url, headers=headers) as r:
+            wire = b"".join(r.iter_raw())
+            decoded = gzip.decompress(wire) if r.headers.get("content-encoding") == "gzip" else wire
+            answered[encoding] = (
+                r.status_code,
+                r.headers.get("content-encoding"),
+                r.headers["etag"],
+                r.headers.get("content-length"),
+                decoded == answer.content,
+                r.headers["vary"],
+                r.headers.get("last-modified"),
+                r.headers.get("link"),
+            )
+            expected[encoding] = (
+                200,
+                "gzip" if compressed else None,
+                f"W/{etag}" if compressed else etag,
+                None if compressed else answer.headers["content-length"],
+                True,
+                vary,
+                answer.headers.get("last-modified"),
+                answer.headers.get("link"),
+            )
+        head = c.head(url, headers=headers)
+        answered[(encoding, "head")] = (
+            head.status_code,
+            head.headers.get("content-encoding"),
+            head.headers["etag"],
+            head.headers.get("content-length"),
+            head.content,
+        )
+        expected[(encoding, "head")] = (*expected[encoding][:4], b"")
+        conditional = [*headers, ("If-None-Match", f"W/{etag}")]
+        cached = c.get(url, headers=conditional)
+        answered[(encoding, "cached")] = (
+            cached.status_code,
+            cached.content,
+            cached.headers["etag"],
+            cached.headers.get("content-encoding"),
+            cached.headers.get("content-length"),
+        )
+        expected[(encoding, "cached")] = (304, b"", etag, None, None)
+    assert answered == expected
+
+
+def test_github_a_conditional_request_on_a_404_and_a_401_is_answered_as_without_it(
+    gh_client, gh_admin_h, gh_org
+):
+    """A 404 and an unauthenticated 401 carry no validators and are not turned into a 304."""
+    c, _ = gh_client
+    answered, expected = {}, {}
+    for rest, headers, status in [
+        ("no-such-repo", gh_admin_h, 404),
+        ("codebase", {}, 401),
+    ]:
+        for condition in ({}, {"If-None-Match": "*"}):
+            r = c.get(
+                f"/github/repos/{gh_org}/{rest}",
+                headers={**headers, "Accept-Encoding": "gzip", **condition},
+            )
+            key = (rest, bool(condition))
+            answered[key] = (r.status_code, r.headers.get("etag"))
+            expected[key] = (status, None)
+    assert answered == expected

@@ -3,7 +3,7 @@
   "endpoints": [
     "https://raw.githubusercontent.com/github/rest-api-description/main/descriptions/api.github.com/api.github.com.json"
   ],
-  "measured": "2026-12-02",
+  "measured": "2026-12-10",
   "operations": [
     {
       "operation": "DELETE /agents/repos/{}/{}/automation-tags/{}",
@@ -575,6 +575,14 @@
       "severity": "gap"
     },
     {
+      "operation": "DELETE /orgs/{}/secret-scanning/custom-patterns/dry-runs/{}",
+      "id": "secret-scanning/cancel-bulk-dry-run-org-custom-patterns",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a secret-scanning custom pattern or a dry run of one, so these six (start, get and cancel a dry run, each for a repository and an organization) are not served, beside the eight custom-pattern operations this baseline already lists (list, bulk create, bulk delete and update, each for a repository and an organization). Read from the vendor's published OpenAPI document (github/rest-api-description, `secret-scanning`) on 2026-12-10. Measured against api.github.com on 2026-12-10 on a public repository and its organization, each request on its own cache-busted URL: with a token carrying `repo` and `read:org`, a `GET` of dry run 1 answered 404 `Feature not available in this repository.` on the repository and 404 `Feature not available in this organization.` on the organization, each with its own operation's `documentation_url`, as the repository's custom-pattern list did, where `\u2026/secret-scanning/custom-patternz` answered 404 `Not Found`; a `POST` of the repository's dry runs and a `GET` of the organization's dry run 1 answered 401 `Requires authentication` with no `Authorization` header, and so did the same with `X-GitHub-Api-Version: 1999-01-01`, with the five `x-ratelimit-*` and no version echo, and `Digest x`, with neither; `Bearer nope` answered 401 `Bad credentials`; `Basic Zm9vOmJhcg==` pinned to `1999-01-01` answered the version's 400 with the five; and `Basic Zm9vOmJhcg==` unpinned answered the feature 404 a token gets, with its operation's `documentation_url`, the echo `2022-11-28` and the five, as the repository's custom-pattern list did. Backlot answers that `Basic` value 401 `Requires authentication` with the echo and the five, here as on the custom-pattern list. No populated answer was seen, so its shape is not known."
+    },
+    {
       "operation": "DELETE /orgs/{}/security-managers/teams/{}",
       "id": "orgs/remove-security-manager-team",
       "status": "missing",
@@ -1141,6 +1149,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "DELETE /repos/{}/{}/secret-scanning/custom-patterns/dry-runs/{}",
+      "id": "secret-scanning/cancel-bulk-dry-run-repo-custom-patterns",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a secret-scanning custom pattern or a dry run of one, so these six (start, get and cancel a dry run, each for a repository and an organization) are not served, beside the eight custom-pattern operations this baseline already lists (list, bulk create, bulk delete and update, each for a repository and an organization). Read from the vendor's published OpenAPI document (github/rest-api-description, `secret-scanning`) on 2026-12-10. Measured against api.github.com on 2026-12-10 on a public repository and its organization, each request on its own cache-busted URL: with a token carrying `repo` and `read:org`, a `GET` of dry run 1 answered 404 `Feature not available in this repository.` on the repository and 404 `Feature not available in this organization.` on the organization, each with its own operation's `documentation_url`, as the repository's custom-pattern list did, where `\u2026/secret-scanning/custom-patternz` answered 404 `Not Found`; a `POST` of the repository's dry runs and a `GET` of the organization's dry run 1 answered 401 `Requires authentication` with no `Authorization` header, and so did the same with `X-GitHub-Api-Version: 1999-01-01`, with the five `x-ratelimit-*` and no version echo, and `Digest x`, with neither; `Bearer nope` answered 401 `Bad credentials`; `Basic Zm9vOmJhcg==` pinned to `1999-01-01` answered the version's 400 with the five; and `Basic Zm9vOmJhcg==` unpinned answered the feature 404 a token gets, with its operation's `documentation_url`, the echo `2022-11-28` and the five, as the repository's custom-pattern list did. Backlot answers that `Basic` value 401 `Requires authentication` with the echo and the five, here as on the custom-pattern list. No populated answer was seen, so its shape is not known."
     },
     {
       "operation": "DELETE /repos/{}/{}/subscription",
@@ -3211,6 +3227,14 @@
       "severity": "gap"
     },
     {
+      "operation": "GET /orgs/{}/secret-scanning/custom-patterns/dry-runs/{}",
+      "id": "secret-scanning/get-bulk-dry-run-org-custom-patterns",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a secret-scanning custom pattern or a dry run of one, so these six (start, get and cancel a dry run, each for a repository and an organization) are not served, beside the eight custom-pattern operations this baseline already lists (list, bulk create, bulk delete and update, each for a repository and an organization). Read from the vendor's published OpenAPI document (github/rest-api-description, `secret-scanning`) on 2026-12-10. Measured against api.github.com on 2026-12-10 on a public repository and its organization, each request on its own cache-busted URL: with a token carrying `repo` and `read:org`, a `GET` of dry run 1 answered 404 `Feature not available in this repository.` on the repository and 404 `Feature not available in this organization.` on the organization, each with its own operation's `documentation_url`, as the repository's custom-pattern list did, where `\u2026/secret-scanning/custom-patternz` answered 404 `Not Found`; a `POST` of the repository's dry runs and a `GET` of the organization's dry run 1 answered 401 `Requires authentication` with no `Authorization` header, and so did the same with `X-GitHub-Api-Version: 1999-01-01`, with the five `x-ratelimit-*` and no version echo, and `Digest x`, with neither; `Bearer nope` answered 401 `Bad credentials`; `Basic Zm9vOmJhcg==` pinned to `1999-01-01` answered the version's 400 with the five; and `Basic Zm9vOmJhcg==` unpinned answered the feature 404 a token gets, with its operation's `documentation_url`, the echo `2022-11-28` and the five, as the repository's custom-pattern list did. Backlot answers that `Basic` value 401 `Requires authentication` with the echo and the five, here as on the custom-pattern list. No populated answer was seen, so its shape is not known."
+    },
+    {
       "operation": "GET /orgs/{}/secret-scanning/pattern-configurations",
       "id": "secret-scanning/list-org-pattern-configs",
       "status": "missing",
@@ -4602,10 +4626,6 @@
       "id": "issues/list-for-repo",
       "status": "implemented",
       "params": {
-        "assignee": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "issue_field_values": {
           "kind": "missing_param",
           "severity": "gap"
@@ -5130,6 +5150,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "GET /repos/{}/{}/secret-scanning/custom-patterns/dry-runs/{}",
+      "id": "secret-scanning/get-bulk-dry-run-repo-custom-patterns",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a secret-scanning custom pattern or a dry run of one, so these six (start, get and cancel a dry run, each for a repository and an organization) are not served, beside the eight custom-pattern operations this baseline already lists (list, bulk create, bulk delete and update, each for a repository and an organization). Read from the vendor's published OpenAPI document (github/rest-api-description, `secret-scanning`) on 2026-12-10. Measured against api.github.com on 2026-12-10 on a public repository and its organization, each request on its own cache-busted URL: with a token carrying `repo` and `read:org`, a `GET` of dry run 1 answered 404 `Feature not available in this repository.` on the repository and 404 `Feature not available in this organization.` on the organization, each with its own operation's `documentation_url`, as the repository's custom-pattern list did, where `\u2026/secret-scanning/custom-patternz` answered 404 `Not Found`; a `POST` of the repository's dry runs and a `GET` of the organization's dry run 1 answered 401 `Requires authentication` with no `Authorization` header, and so did the same with `X-GitHub-Api-Version: 1999-01-01`, with the five `x-ratelimit-*` and no version echo, and `Digest x`, with neither; `Bearer nope` answered 401 `Bad credentials`; `Basic Zm9vOmJhcg==` pinned to `1999-01-01` answered the version's 400 with the five; and `Basic Zm9vOmJhcg==` unpinned answered the feature 404 a token gets, with its operation's `documentation_url`, the echo `2022-11-28` and the five, as the repository's custom-pattern list did. Backlot answers that `Basic` value 401 `Requires authentication` with the echo and the five, here as on the custom-pattern list. No populated answer was seen, so its shape is not known."
     },
     {
       "operation": "GET /repos/{}/{}/secret-scanning/scan-history",
@@ -7190,6 +7218,14 @@
       "severity": "gap"
     },
     {
+      "operation": "POST /orgs/{}/secret-scanning/custom-patterns/dry-runs",
+      "id": "secret-scanning/bulk-dry-run-org-custom-patterns",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a secret-scanning custom pattern or a dry run of one, so these six (start, get and cancel a dry run, each for a repository and an organization) are not served, beside the eight custom-pattern operations this baseline already lists (list, bulk create, bulk delete and update, each for a repository and an organization). Read from the vendor's published OpenAPI document (github/rest-api-description, `secret-scanning`) on 2026-12-10. Measured against api.github.com on 2026-12-10 on a public repository and its organization, each request on its own cache-busted URL: with a token carrying `repo` and `read:org`, a `GET` of dry run 1 answered 404 `Feature not available in this repository.` on the repository and 404 `Feature not available in this organization.` on the organization, each with its own operation's `documentation_url`, as the repository's custom-pattern list did, where `\u2026/secret-scanning/custom-patternz` answered 404 `Not Found`; a `POST` of the repository's dry runs and a `GET` of the organization's dry run 1 answered 401 `Requires authentication` with no `Authorization` header, and so did the same with `X-GitHub-Api-Version: 1999-01-01`, with the five `x-ratelimit-*` and no version echo, and `Digest x`, with neither; `Bearer nope` answered 401 `Bad credentials`; `Basic Zm9vOmJhcg==` pinned to `1999-01-01` answered the version's 400 with the five; and `Basic Zm9vOmJhcg==` unpinned answered the feature 404 a token gets, with its operation's `documentation_url`, the echo `2022-11-28` and the five, as the repository's custom-pattern list did. Backlot answers that `Basic` value 401 `Requires authentication` with the echo and the five, here as on the custom-pattern list. No populated answer was seen, so its shape is not known."
+    },
+    {
       "operation": "POST /orgs/{}/settings/network-configurations",
       "id": "hosted-compute/create-network-configuration-for-org",
       "status": "missing",
@@ -7855,6 +7891,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "POST /repos/{}/{}/secret-scanning/custom-patterns/dry-runs",
+      "id": "secret-scanning/bulk-dry-run-repo-custom-patterns",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a secret-scanning custom pattern or a dry run of one, so these six (start, get and cancel a dry run, each for a repository and an organization) are not served, beside the eight custom-pattern operations this baseline already lists (list, bulk create, bulk delete and update, each for a repository and an organization). Read from the vendor's published OpenAPI document (github/rest-api-description, `secret-scanning`) on 2026-12-10. Measured against api.github.com on 2026-12-10 on a public repository and its organization, each request on its own cache-busted URL: with a token carrying `repo` and `read:org`, a `GET` of dry run 1 answered 404 `Feature not available in this repository.` on the repository and 404 `Feature not available in this organization.` on the organization, each with its own operation's `documentation_url`, as the repository's custom-pattern list did, where `\u2026/secret-scanning/custom-patternz` answered 404 `Not Found`; a `POST` of the repository's dry runs and a `GET` of the organization's dry run 1 answered 401 `Requires authentication` with no `Authorization` header, and so did the same with `X-GitHub-Api-Version: 1999-01-01`, with the five `x-ratelimit-*` and no version echo, and `Digest x`, with neither; `Bearer nope` answered 401 `Bad credentials`; `Basic Zm9vOmJhcg==` pinned to `1999-01-01` answered the version's 400 with the five; and `Basic Zm9vOmJhcg==` unpinned answered the feature 404 a token gets, with its operation's `documentation_url`, the echo `2022-11-28` and the five, as the repository's custom-pattern list did. Backlot answers that `Basic` value 401 `Requires authentication` with the echo and the five, here as on the custom-pattern list. No populated answer was seen, so its shape is not known."
     },
     {
       "operation": "POST /repos/{}/{}/secret-scanning/push-protection-bypasses",

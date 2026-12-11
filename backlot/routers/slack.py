@@ -16,6 +16,7 @@ import math
 import re
 import time
 import urllib.parse
+import uuid
 from collections.abc import Callable
 
 from fastapi import APIRouter, Request
@@ -35,7 +36,9 @@ router = APIRouter(prefix="/slack/api", tags=["slack"])
 # --- OpenAPI enrichment --------------------------------------------------
 # Params are read query-or-form via _param/_int, so we document them with openapi_extra instead
 # of changing the handler signatures (which would break the form-body read path). Response models
-# use extra="allow" so the builders' full field set passes through unfiltered.
+# use extra="allow" so the builders' full field set passes through unfiltered. A model serves the
+# fields it declares first, in the order declared (`ok` on `_SlackOk`), then the rest in the order
+# the handler returns them.
 
 
 class _SlackOk(BaseModel):
@@ -86,6 +89,18 @@ class SlackApiTest(_SlackOk):
 
 
 class SlackSearch(_SlackOk):
+    """`search.messages` answers `query` before `messages`, measured against slack.com/api on
+    2026-12-02."""
+
+    query: str = ""
+    messages: dict = {}
+
+
+class SlackSearchAll(_SlackOk):
+    """`search.all` answers `query` before `messages`, measured against slack.com/api on
+    2026-12-01."""
+
+    query: str = ""
     messages: dict = {}
 
 
@@ -94,9 +109,11 @@ class SlackFileSearch(_SlackOk):
 
     Its own model rather than :class:`SlackSearch`, because a declared field with a default is
     SERVED whether or not the handler returns it: measured 2026-09-22, `search.files` answers
-    `{files, ok, query}` against slack.com. `search.all` is the method that answers both blocks.
+    `{files, ok, query}` against slack.com, and on 2026-12-02 it answered `query` before `files`.
+    `search.all` is the method that answers both blocks.
     """
 
+    query: str = ""
     files: dict = {}
 
 
@@ -116,7 +133,8 @@ _P_CONVERSATIONS_LIST = _P_PAGED + [
     )
 ]
 _P_CHANNEL = [qp("channel", required=True)]
-_P_INFO = [qp("channel", required=True), qp("include_num_members", "boolean")]
+_P_LOCALE = qp("include_locale", "boolean")
+_P_INFO = [qp("channel", required=True), qp("include_num_members", "boolean"), _P_LOCALE]
 
 # The one workspace Backlot emulates. Every conversation is in it, shared with nobody, so the
 # sharing ids below are all this team or empty.
@@ -154,13 +172,22 @@ _P_HISTORY = [
     qp("inclusive", "boolean"),
 ]
 _P_REPLIES = [qp("channel", required=True), qp("ts", required=True)] + _P_HISTORY[1:]
-_P_USER = [qp("user", required=True)]
+_P_USER = [qp("user", required=True), _P_LOCALE]
 _P_SEARCH = [
     qp("query", required=True),
     qp("count", "integer"),
     qp("page", "integer"),
     qp("sort"),
     qp("sort_dir"),
+    qp(
+        "highlight",
+        "boolean",
+        description=(
+            "Marks the query's terms in each message match's text between U+E000 and U+E001."
+            " Any value but 0 and the empty string marks; those two, and an absent parameter,"
+            " leave the text as stored."
+        ),
+    ),
 ]
 _P_SEARCH_FILES = [qp("query", required=True), qp("count", "integer")]
 
@@ -457,15 +484,22 @@ _INT_NAME = re.compile(r"0|-?[1-9][0-9]*")
 
 
 class Undecodable(str):
-    """A form value whose bytes are not UTF-8. Real reads it as an argument that is there and names
-    nothing: `channel=%FF` is `channel_not_found`, `limit=%FF` the number refusal and `token=%FF`
-    `invalid_auth`, beside a valid bearer header too. So it is a U+FFFD to the methods, and
-    `api_test` echoes it as `null`, as real does. A search's `query` is the exception: real answers
-    `internal_error` for one on each search method, after the credential and the number and
-    `sort_dir` refusals."""
+    """A form or query-string value whose bytes are not UTF-8. Real reads a form's as an argument
+    that is there and names nothing: `channel=%FF` is `channel_not_found`, `limit=%FF` the number
+    refusal and `token=%FF` `invalid_auth`, beside a valid bearer header too. So it is a U+FFFD to
+    the methods, and `api_test` echoes it as `null`, as real does. Two arguments are the exceptions:
+    real answers `internal_error` for a search's `query` in a form, on each search method, after the
+    credential and the number and `sort_dir` refusals, and `conversations_replies` reads its `ts`
+    from `text`, the value with U+FFFD in place of what is not UTF-8 and the rest kept. A search's
+    `query` in the query string is served (slack.com/api, 2026-12-09, `query=%FF` on each search
+    method)."""
 
-    def __new__(cls):
-        return super().__new__(cls, "\ufffd")
+    text: str
+
+    def __new__(cls, raw: bytes):
+        value = super().__new__(cls, "\ufffd")
+        value.text = raw.decode("utf-8", "replace")
+        return value
 
 
 def post_content_type(request: Request) -> str:
@@ -597,6 +631,18 @@ def read_body(
     return args, error
 
 
+def read_query_string(query: bytes) -> tuple[dict[str, str], str | None]:
+    """The arguments a query string carries, as real reads them, and the error real refuses them
+    with instead of running the method, or None. The names are read as a body's names are read
+    (:func:`_register`): `.` and a space are `_`, a `[` with no `]` after it is `_`, and an integer
+    name is no argument. Its pieces are read by :func:`_query_pairs`, and a query that names
+    nothing is no argument rather than a refusal.
+
+    Measured against slack.com/api on 2026-10-20, one `GET /api/api.test` per row."""
+    args, error = _register(_query_pairs(query))
+    return args or {}, error
+
+
 def _form_pairs(body: bytes) -> list[tuple[bytes, bytes]]:
     """The decoded (name, value) of each `&`-separated piece of a form body that holds a `=`: a
     piece without one is dropped (`a=b&c` reads `a` alone, and `a` alone is `invalid_form_data`).
@@ -606,6 +652,17 @@ def _form_pairs(body: bytes) -> list[tuple[bytes, bytes]]:
         name, eq, value = piece.partition(b"=")
         if eq:
             pairs.append((_unquote(name), _unquote(value)))
+    return pairs
+
+
+def _query_pairs(query: bytes) -> list[tuple[bytes, bytes]]:
+    """The decoded (name, value) of each `&`-separated piece of a query string: a piece without
+    `=` is an argument with an empty value (`?a` echoes `"a": ""`), where a form body drops it
+    (:func:`_form_pairs`). `+` is a space and `%XX` a byte, and any other `%` is kept as sent."""
+    pairs = []
+    for piece in query.split(b"&"):
+        name, eq, value = piece.partition(b"=")
+        pairs.append((_unquote(name), _unquote(value) if eq else b""))
     return pairs
 
 
@@ -985,7 +1042,7 @@ def _register(pairs: list[tuple[bytes, bytes | None]]) -> tuple[dict | None, str
         try:
             args[name] = raw_value.decode("utf-8")
         except UnicodeDecodeError:
-            args[name] = Undecodable()
+            args[name] = Undecodable(raw_value)
     if not registered:
         return None, None
     if any(not _ARG_NAME.fullmatch(name) for name in args):
@@ -1073,6 +1130,115 @@ _ANSWERED_BY_ARGUMENTS = {
     "oauth.v2.exchange": False,
     "tooling.tokens.rotate": True,
 }
+#: The scope a method no route here serves needs, for the methods measured as real refusing
+#: for scope to a token that resolves, by name. Measured against slack.com/api on 2026-10-31,
+#: each as a `GET` with no argument, to the user token of an app created on 2026-09-17 and, for
+#: `emoji.list`, `files.list`, `pins.list` and `team.info`, to its bot token too, and on
+#: 2026-10-20 for `emoji.list`, `files.list` and `admin.users.list`: each answered `200` with
+#: `missing_scope`, `needed` the scope below and `provided` the token's scopes as the
+#: `x-oauth-scopes` header of its `auth.test` answer gives them. On 2026-12-08 the three `todos`
+#: methods answered that user token the same, each as a `GET` and as a `POST` with no argument, and
+#: so did the `slackbot.*` methods below and the `admin.*` ones but `admin.conversations.search` and
+#: `admin.users.list`, each as a `GET` and as a form `POST` with no argument. Each `needed` below is
+#: also the scope the method's own page on docs.slack.dev lists for a user token, read 2026-12-09
+#: for those 26 methods, 2026-12-08 for the three `todos` methods and 2026-12-01 for the rest. The
+#: four served methods the bot token was refused for (`conversations.list`, `conversations.info`,
+#: `users.list`, `users.info`) are not here: a token that resolves is served them here whatever
+#: scopes it holds. A method neither this table nor :data:`_NOT_AN_ENTERPRISE` holds keeps the
+#: router's 404 for a token that resolves, until it is measured the same way.
+_MISSING_SCOPE: dict[str, str] = {
+    "admin.analytics.members.activity": "admin.analytics:read",
+    "admin.analytics.members.metadata": "admin.analytics:read",
+    "admin.conversations.kick": "admin.conversations:write",
+    "admin.conversations.search": "admin.conversations:read",
+    "admin.slackbot.skills.list": "admin.skills:read",
+    "admin.slackbot.skills.publish": "admin.skills:write",
+    "admin.slackbot.skills.setAutoEnabled": "admin.skills:write",
+    "admin.slackbot.skills.unpublish": "admin.skills:write",
+    "admin.users.access.pause": "admin.users:write",
+    "admin.users.access.resume": "admin.users:write",
+    "admin.users.deactivate": "admin.users:write",
+    "admin.users.list": "admin.users:read",
+    "bookmarks.list": "bookmarks:read",
+    "dnd.info": "dnd:read",
+    "emoji.list": "emoji:read",
+    "files.info": "files:read",
+    "files.list": "files:read",
+    "files.remote.list": "remote_files:read",
+    "pins.list": "pins:read",
+    "reminders.list": "reminders:read",
+    "slackbot.skillSets.create": "skills:write",
+    "slackbot.skillSets.delete": "skills:write",
+    "slackbot.skillSets.info": "skills:read",
+    "slackbot.skillSets.items.add": "skills:write",
+    "slackbot.skillSets.items.remove": "skills:write",
+    "slackbot.skillSets.library.add": "skills:write",
+    "slackbot.skillSets.library.remove": "skills:write",
+    "slackbot.skillSets.list": "skills:read",
+    "slackbot.skillSets.update": "skills:write",
+    "slackbot.skills.create": "skills:write",
+    "slackbot.skills.delete": "skills:write",
+    "slackbot.skills.info": "skills:read",
+    "slackbot.skills.library.add": "skills:write",
+    "slackbot.skills.library.remove": "skills:write",
+    "slackbot.skills.list": "skills:read",
+    "slackbot.skills.update": "skills:write",
+    "stars.list": "stars:read",
+    "team.info": "team:read",
+    "team.profile.get": "users.profile:read",
+    "todos.create": "todos:write",
+    "todos.list": "todos:read",
+    "todos.update": "todos:write",
+    "usergroups.list": "usergroups:read",
+    "usergroups.users.list": "usergroups:read",
+    "users.profile.get": "users.profile:read",
+}
+#: Methods no route here serves that real answers `not_an_enterprise` to a token that resolves but
+#: belongs to no Enterprise organization, as every Backlot token does (its `auth.test` answers
+#: `is_enterprise_install: false` and names no `enterprise_id`). Measured against slack.com/api on
+#: 2026-12-10, each as a `GET` and as a `POST` with no argument, to such a user token; with no
+#: token and a bogus one each answered `not_authed` and `invalid_auth`, and
+#: `slackbot.feedback.nosuchthing` and `admin.analytics.nosuchthing` answered `unknown_method`
+#: with all three.
+_NOT_AN_ENTERPRISE = frozenset(
+    {
+        "admin.analytics.slackbot.skills",
+        "admin.analytics.slackbot.tools",
+        "slackbot.feedback.list",
+        "slackbot.traces.list",
+    }
+)
+#: The scopes each method Backlot serves accepts, as the method's own page on docs.slack.dev
+#: lists them for a user token, read 2026-12-01. The three search methods list `search:read` for
+#: a user token and none for a bot token; `api.test`, `auth.test` and `chat.getPermalink` list
+#: none for either. A Backlot token holds no scopes of its own, so what :func:`unserved_answer`
+#: reports as `provided` is the union of these, in sorted order.
+_SERVED_SCOPES: dict[str, tuple[str, ...]] = {
+    "api.test": (),
+    "auth.test": (),
+    "chat.delete": ("chat:write",),
+    "chat.getPermalink": (),
+    "chat.postEphemeral": ("chat:write",),
+    "chat.postMessage": ("chat:write",),
+    "chat.update": ("chat:write",),
+    "conversations.history": ("groups:history", "im:history", "mpim:history", "channels:history"),
+    "conversations.info": ("groups:read", "im:read", "mpim:read", "channels:read"),
+    "conversations.list": ("groups:read", "im:read", "mpim:read", "channels:read"),
+    "conversations.members": ("groups:read", "im:read", "mpim:read", "channels:read"),
+    "conversations.replies": ("groups:history", "im:history", "mpim:history", "channels:history"),
+    "reactions.add": ("reactions:write",),
+    "reactions.get": ("reactions:read",),
+    "reactions.list": ("reactions:read",),
+    "reactions.remove": ("reactions:write",),
+    "search.all": ("search:read",),
+    "search.files": ("search:read",),
+    "search.messages": ("search:read",),
+    "users.info": ("users:read",),
+    "users.list": ("users:read",),
+}
+_PROVIDED_SCOPES = ",".join(
+    sorted({scope for scopes in _SERVED_SCOPES.values() for scope in scopes})
+)
 #: Real's answer to a path that names no method, where :func:`unserved_answer` gives it, but for the
 #: bytes :data:`_METHOD_NAME` says real refuses at its front end: this page, 1736 bytes under
 #: `text/html; charset=utf-8`, the same on each of the 611 answers that carried it on 2026-10-20.
@@ -1176,11 +1342,12 @@ def unserved_answer(request: Request) -> Response | None:
     the method's credential refusal (``_caller_or_error``) for a method Slack has, ahead of whatever
     the method would read, or the answer :data:`_OTHER_ANSWERS` holds for it; `unknown_method` with
     the name for one it has none by, whatever the credential; and its 404 page for a path that names
-    no method. A credential that resolves, on a method :data:`_OTHER_ANSWERS` does not hold, is left
-    to the router, and so is a method of :data:`_ANSWERED_BY_ARGUMENTS` but for the answers its
-    comment gives here, and so are an empty name, the names `.` and `..`, a path ending in `/`, and
-    a name after an escaped run, which ``backlot.main.merge_slashes_before_a_slack_method_name``
-    does not merge."""
+    no method. A credential that resolves, on a method :data:`_OTHER_ANSWERS` does not hold, is
+    answered `not_an_enterprise` where :data:`_NOT_AN_ENTERPRISE` holds it, `missing_scope` where
+    :data:`_MISSING_SCOPE` holds the scope it needs, and left to the router otherwise, and so is a
+    method of :data:`_ANSWERED_BY_ARGUMENTS` but for the answers its comment gives here, and so are
+    an empty name, the names `.` and `..`, a path ending in `/`, and a name after an escaped run,
+    which ``backlot.main.merge_slashes_before_a_slack_method_name`` does not merge."""
     path = request.scope["path"]
     rest = path.removeprefix("/slack/api/")
     if rest in ("", ".", "..") or path.endswith("/"):
@@ -1201,6 +1368,19 @@ def unserved_answer(request: Request) -> Response | None:
         return JSONResponse({"ok": False, "error": "unknown_method", "req_method": name})
     refusal = _caller_or_error(request)[1]
     if other is None:
+        if refusal is None:
+            if name in _NOT_AN_ENTERPRISE:
+                return _err("not_an_enterprise")
+            needed = _MISSING_SCOPE.get(name)
+            if needed is not None:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": "missing_scope",
+                        "needed": needed,
+                        "provided": _PROVIDED_SCOPES,
+                    }
+                )
         return refusal
     answer, refused_first = other
     if refused_first and refusal is not None and _credential_sent(request):
@@ -1375,6 +1555,82 @@ def _handle(email: str) -> str:
     return email.split("@")[0].replace(".", "")
 
 
+def _slackbot_obj(*, listed: bool = False) -> dict:
+    """Slack's built-in member, not a principal or an app bot.
+
+    Measured on slack.com/api on 2026-11-28 and 2026-12-04 (`users.info?user=USLACKBOT`,
+    `users.list`): 20 user keys and 23 profile keys, no email, `is_bot: false`; the list puts it
+    first and adds only `profile.fields: {}`. On 2026-11-28 lowercase `uslackbot` was
+    `user_not_found`. On 2026-12-04 the images were at `a.slack-edge.com/80588`, and the token was a
+    user's that is not an admin: `has_2fa` was on that user's member alone, not on Slackbot. The
+    timezone fields are the values read on both dates, Pacific Standard Time; the avatar revision is
+    synthesized.
+    """
+    profile = {
+        "always_active": True,
+        "avatar_hash": "sv" + synth._digest(SLACKBOT_ID)[:10],
+        "display_name": "Slackbot",
+        "display_name_normalized": "Slackbot",
+        "real_name": "Slackbot",
+        "real_name_normalized": "Slackbot",
+        "first_name": "slackbot",
+        "last_name": "",
+        "phone": "",
+        "skype": "",
+        "title": "",
+        "status_emoji": "",
+        "status_text": "",
+        "status_text_canonical": "",
+        "status_emoji_display_info": [],
+        "status_expiration": 0,
+        "team": TEAM_ID,
+        **{
+            f"image_{size}": f"https://a.slack-edge.com/80588/img/slackbot_{size}.png"
+            for size in (24, 32, 48, 72, 512)
+        },
+        "image_192": (
+            "https://a.slack-edge.com/80588/marketing/img/avatars/slackbot/avatar-slackbot.png"
+        ),
+        **({"fields": {}} if listed else {}),
+    }
+    return {
+        "color": "757575",
+        "deleted": False,
+        "id": SLACKBOT_ID,
+        "is_admin": False,
+        "is_app_user": False,
+        "is_bot": False,
+        "is_email_confirmed": False,
+        "is_owner": False,
+        "is_primary_owner": False,
+        "is_restricted": False,
+        "is_ultra_restricted": False,
+        "name": "slackbot",
+        "profile": profile,
+        "real_name": "Slackbot",
+        "team_id": TEAM_ID,
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Standard Time",
+        "tz_offset": -28800,
+        "updated": 0,
+        "who_can_share_contact_card": "EVERYONE",
+    }
+
+
+def _with_locale(request: Request, obj: dict) -> dict:
+    """A user or channel object, with its `locale` when `include_locale` asks for it.
+
+    Measured on slack.com/api on 2026-12-05 with `true`: `users.info` added it to a person and a
+    bot and `users.list` to each member neither deleted nor Slackbot, `users.info` gave a deleted
+    member none and Slackbot one, and `conversations.info` added it to a public channel. In
+    `users.info` on the token's own member, `1` added it too, and `false` and `0` did not. No
+    corpus states a locale, so each one served is ``en-US``.
+    """
+    if _flag(request, "include_locale") and not obj.get("deleted"):
+        obj["locale"] = "en-US"
+    return obj
+
+
 def _user_obj(conn, email: str, caller: Caller) -> dict:
     u = store.get_user(conn, email)
     display = u["display_name"] if u else email.split("@")[0]
@@ -1460,18 +1716,21 @@ async def api_test(request: Request):
     is served. The query's arguments come first in `args`, then the body's, and the token read is
     `token`: in the place of the body's `token` field, an empty one included, and last when it came
     in the bearer header alone. A non-empty `error` answers `ok: false` with that error, `null` for
-    a body's that is not UTF-8, and `args` beside it. A JSON body's members are read as arguments,
-    and one that does not parse or is a string is refused after the credential
+    one that is not UTF-8, and `args` beside it. A JSON body's members are read as arguments, and
+    one that does not parse or is a string is refused after the credential
     (:data:`JSON_REFUSALS`). Measured against slack.com/api on 2026-10-13, 2026-10-20 and
     2026-10-31."""
+    query, _ = registered_query(request)
     if _credential_sent(request):
         _, refusal = _caller_or_error(request)
         if refusal is not None:
             return refusal
     if json_refusal := getattr(request.state, "slack_json_refusal", None):
-        request.state.slack_body_refused = True
+        request.state.slack_arguments_refused = True
         return JSONResponse({"ok": False, "error": json_refusal})
-    args: dict[str, str | None] = dict(request.query_params)
+    args: dict[str, str | None] = {
+        k: None if isinstance(v, Undecodable) else v for k, v in query.items()
+    }
     form = getattr(request.state, "_form", None)
     if form:
         args.update({k: None if isinstance(v, Undecodable) else v for k, v in form.items()})
@@ -1586,7 +1845,7 @@ async def conversations_info(request: Request):
         visible_ids=ids,
         caller=caller,
     )
-    return {"ok": True, "channel": ch}
+    return {"ok": True, "channel": _with_locale(request, ch)}
 
 
 @router.api_route(
@@ -1694,8 +1953,9 @@ async def conversations_history(request: Request):
     # Real adds a top-level `"warnings": ["max_count_limit"]` when `limit` reads as more than 1000,
     # ahead of `response_metadata` (slack.com/api, 2026-12-02, a channel of 330 messages): `1001`,
     # `1.001e3`, `2147483648`, `9223372036854775807` and `9.2e18` carry it, and `999`, `1000`,
-    # `1000.5`, `1e3`, `9223372036854775808`, `1e19`, `1e300` and `1e400` do not. The last four
-    # read as negative or as 0, so the bound is on the value as read.
+    # `1000.5`, `1e3`, `9223372036854775808`, `1e19`, `1e300` and `1e400` do not, nor do `2e19`,
+    # `3e19` and `1e20` on a channel of more than 100. The last seven read as negative or as 0, so
+    # the bound is on the value as read.
     sent = _param(request, "limit")
     if sent is not None and (_slack_number("limit", sent) or 0) > 1000:
         body["warnings"] = ["max_count_limit"]
@@ -1728,8 +1988,9 @@ async def conversations_replies(request: Request):
     # space, tab, LF, CR, NUL, NBSP, U+3000, `x` or `.9` after it, or a space, tab, NBSP, `x`, `+`
     # or `0` before it, served the thread, a reply's with a space or `x` after it served that
     # reply, and the root's with a seventh fraction digit, or its seconds alone, was
-    # `thread_not_found`.
-    ts = _slack_ts(_param(request, "ts"))
+    # `thread_not_found`. In a form body, the root's ts with `%FF` after it served the thread too.
+    sent = _param(request, "ts")
+    ts = _slack_ts(sent.text if isinstance(sent, Undecodable) else sent)
     name = _channel_name(conn, _param(request, "channel") or "")
     ids = auth.visible_ids(request, caller)
     # The channel is answered before the thread, and answered the same way its siblings answer it.
@@ -1881,7 +2142,7 @@ async def conversations_members(request: Request):
     methods=["GET", "POST"],
     response_model=SlackUsersList,
     response_model_exclude_unset=True,
-    openapi_extra={"parameters": _P_PAGED},
+    openapi_extra={"parameters": _P_PAGED + [_P_LOCALE]},
 )
 async def users_list(request: Request):
     conn = auth.conn(request)
@@ -1899,18 +2160,19 @@ async def users_list(request: Request):
             return _err("fatal_error")
         if sent:
             return _err("internal_error")
-        emails = store.all_user_emails(conn)
+        emails = [None, *store.all_user_emails(conn)]
         cursor = next_cursor(0, 1, len(emails))
         return {  # what real answers here is recorded with the pages below
             "ok": True,
-            **({"offset": synth.slack_user_id(emails[0])} if cursor else {}),
+            **({"offset": SLACKBOT_ID} if cursor else {}),
             "members": [],
             "cache_ts": int(time.time()),
             "response_metadata": {"next_cursor": cursor},
         }
-    # The roster is the registered user principals — the employee directory plus internal mail/doc
-    # authors. Slack transcript speakers are NOT added, and that is a limitation of the upstream
-    # dataset rather than a modelling choice, so it is stated plainly here and in the README.
+    # Slackbot precedes the registered user principals — the employee directory plus internal
+    # mail/doc authors. Slack transcript speakers are NOT added, and that is a limitation of the
+    # upstream dataset rather than a modelling choice, so it is stated plainly here and in the
+    # README.
     #
     # The speakers are NOT "mostly external": measured on a real corpus, of 74,138 distinct
     # speakers only 3,971 (5.4%) are principals and ALL 70,167 of the rest are on the org's own
@@ -1924,9 +2186,25 @@ async def users_list(request: Request):
     offset = decode_cursor_or_none(_param(request, "cursor"))
     if offset is None:
         return _err("invalid_cursor")
-    emails = store.all_user_emails(conn)
-    page = emails[offset : offset + limit]
-    members = [_user_obj(conn, e, caller) for e in page]
+    emails = [None, *store.all_user_emails(conn)]
+    # A first page whose `limit`, as sent, equals the member count serves one member fewer, and a
+    # next cursor whose page holds the last one; a page after a cursor is served as asked. Measured
+    # on slack.com/api, a workspace of 27 members: on 2026-12-02 `limit=26` served 26 members,
+    # `limit=27` served 26 and `limit=28` all 27 with no next page; on 2026-12-03 the page after a
+    # cursor served the 26 left at `limit=26` and at `limit=27` after `limit=1`, and the 25 left at
+    # `limit=25` after `limit=2`; `limit=9` served 9, 9 and 9, the last with no next page, and no
+    # `limit` all 27. A roster of one is served whole: a page of no members here would carry a
+    # cursor back to itself.
+    sent = _param(request, "limit")
+    asked = None if sent is None else _slack_number("limit", sent)
+    page_size = limit - 1 if offset == 0 and asked == limit == len(emails) > 1 else limit
+    page = emails[offset : offset + page_size]
+    members = [
+        _slackbot_obj(listed=True)
+        if e is None
+        else _with_locale(request, _user_obj(conn, e, caller))
+        for e in page
+    ]
     cursor = next_cursor(offset, len(page), len(emails))
     # Real answers `offset` right after `ok` on a page with a next page, naming the next page's
     # first member, and `cache_ts`, the second of the answer's `Date` header, after `members`
@@ -1957,15 +2235,16 @@ async def users_info(request: Request):
     if err is not None:
         return err
     uid = _param(request, "user")
-    for e in store.all_user_emails(conn):
-        if synth.slack_user_id(e) == uid:
-            return {"ok": True, "user": _user_obj(conn, e, caller)}
+    if uid == SLACKBOT_ID:
+        return {"ok": True, "user": _with_locale(request, _slackbot_obj())}
     # Display-only Slack speakers/bots (deploybot@…, payments-bot slugged to paymentsbot@…) aren't
     # principals; resolve them from the message authors so their IDs don't come back user_not_found.
-    email = _slack_author_by_uid(request, conn, uid)
-    if email:
-        return {"ok": True, "user": _user_obj(conn, email, caller)}
-    return _err("user_not_found")
+    email = next(
+        (e for e in store.all_user_emails(conn) if synth.slack_user_id(e) == uid), None
+    ) or _slack_author_by_uid(request, conn, uid)
+    if not email:
+        return _err("user_not_found")
+    return {"ok": True, "user": _with_locale(request, _user_obj(conn, email, caller))}
 
 
 def _slack_author_by_uid(request: Request, conn, uid: str) -> str | None:
@@ -2013,9 +2292,12 @@ def _parse_slack_query(raw: str) -> tuple[str, str | None, bool]:
     return text.strip(), container, phrase
 
 
-def _search_block(total: int, count: int, sent: int, matches_on: Callable[[int], list]) -> dict:
-    """A `messages` or `files` block of ``total`` hits, ``count`` to a page, on the page `page` sent
-    as ``sent`` serves: ``matches_on(offset)`` returns that page's matches. Measured against
+def _search_block(
+    total: int, count: int, sent: int, matches_on: Callable[[int, int], list]
+) -> dict:
+    """A `messages` or `files` block of ``total`` hits, ``count`` sent to a page, on the page `page`
+    sent as ``sent`` serves: ``matches_on(offset, count)`` returns that page's matches for the
+    ``count`` the last paragraph serves, which is not always the one sent. Measured against
     slack.com/api on 2026-11-28 on search.messages, search.files and search.all, at `count` 0, 1,
     20 and 100: `count=0` answers no pages, 0 and -1 serve page 1, a page above 100 serves page 1
     with `max_page_limit` however many pages there are, a page past the last of one or more pages
@@ -2023,15 +2305,27 @@ def _search_block(total: int, count: int, sent: int, matches_on: Callable[[int],
     no warning. Each warning is in both `paging` and `pagination`, whose `first` and `last` count
     from the page's first slot, so past the last page `first` is one above `last`. Each block of
     search.all reads `page` against its own pages: over 37 message hits and 20 file hits,
-    `count=1&page=21` served page 21 of the messages and `max_total_pages` on the files."""
+    `count=1&page=21` served page 21 of the messages and `max_total_pages` on the files.
+
+    A `count` past 100 is served as 20, with `max_count_limit` ahead of the page's own warning, and
+    a negative one as 1, on the same three methods (2026-12-02, one query of 63 message hits and 75
+    file hits): `101`, `1000` and `9223372036854775807` served 20 to a page, `count=101&page=5`
+    added `max_total_pages` after `max_count_limit`, `count=101&page=101` served page 1 with
+    `max_page_limit` after it, and `-1`, `-2`, `-100` and `-9223372036854775808` served one match to
+    a page."""
+    warnings = []
+    if count > 100:
+        count, warnings = 20, ["max_count_limit"]
+    elif count < 0:
+        count = 1
     pages = (total + count - 1) // count if count else 0
-    page, warnings = max(1, sent), []
+    page = max(1, sent)
     if page > 100:
-        page, warnings = 1, ["max_page_limit"]
+        page, warnings = 1, [*warnings, "max_page_limit"]
     elif 0 < pages < page:
-        warnings = ["max_total_pages"]
+        warnings = [*warnings, "max_total_pages"]
     offset = (page - 1) * count
-    matches = matches_on(offset)
+    matches = matches_on(offset, count)
     block = {
         "total": total,
         "pagination": {
@@ -2050,10 +2344,58 @@ def _search_block(total: int, count: int, sent: int, matches_on: Callable[[int],
     return block
 
 
-def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
+# Slack's highlight markers, the private-use pair its docs name for marking the query's terms
+# in search results ("All search methods support the `highlight` parameter", docs.slack.dev
+# reference for search.messages, read 2026-12-08): U+E000 starts a marked span, U+E001 ends it.
+_HL_START, _HL_END = "\ue000", "\ue001"
+
+
+def _highlight_param(request: Request) -> bool:
+    """Whether `highlight` marks the query's terms. Measured against slack.com/api on 2026-11-28:
+    `highlight=1`, `=true` and `=abc` each wrapped the term, while `=0` and an empty value left the
+    text as stored -- so the switch is the value itself, not whether it names a truthy word, and
+    an absent parameter is the plain side."""
+    return _param(request, "highlight") not in (None, "", "0")
+
+
+def _marked_texts(conn, texts: list[str], terms: str, phrase: bool) -> list[str]:
+    """`texts` with what the search matched in each wrapped in Slack's markers. The match is the
+    search's own, `store._fts_match` over the parsed query, run through an FTS5 table with the
+    index's tokenizer, so a word the search found by its stem is the word marked: on 2026-12-08 a
+    one-word query on slack.com/api wrapped that word's plural in the hits whose text held it. A
+    text the match does not reach, and every text of a corpus searched without FTS5, is returned
+    as stored.
+
+    The table is written under `overlay.LOCK`, for the reason `store._fts_query_terms` gives for
+    its own."""
+    match = store._fts_match(terms, phrase=phrase)
+    if not match or not store._has_fts(conn, "slack"):
+        return texts
+    with overlay.LOCK:
+        conn.execute("DROP TABLE IF EXISTS temp.slack_highlight")
+        conn.execute(
+            "CREATE VIRTUAL TABLE temp.slack_highlight USING fts5(t, tokenize='porter unicode61')"
+        )
+        conn.executemany(
+            "INSERT INTO temp.slack_highlight(rowid, t) VALUES (?, ?)",
+            list(enumerate(texts, 1)),
+        )
+        marked = dict(
+            conn.execute(
+                "SELECT rowid, highlight(slack_highlight, 0, ?, ?) FROM temp.slack_highlight "
+                "WHERE slack_highlight MATCH ?",
+                (_HL_START, _HL_END, match),
+            )
+        )
+        conn.execute("DROP TABLE temp.slack_highlight")
+    return [marked.get(i, text) for i, text in enumerate(texts, 1)]
+
+
+def _messages_block(request: Request, *, empty_sort_dir_ok: bool, highlight: bool = False):
     """Shared message-search core for search.messages and search.all. Returns (query, block,
     counts) or (error_dict, None, None). `empty_sort_dir_ok` is search.messages' half of the rule on
-    `_SORT_DIRS`."""
+    `_SORT_DIRS`; `highlight` marks what the search matched in each match's text
+    (`_marked_texts`)."""
     conn = auth.conn(request)
     caller, err = _caller_or_error(request)
     if err is not None:
@@ -2064,7 +2406,8 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
     if err is not None:
         return err, None, None
     query = _param(request, "query") or ""
-    if isinstance(query, Undecodable):
+    form = getattr(request.state, "_form", None) or {}
+    if isinstance(form.get("query"), Undecodable):
         return _err("internal_error"), None, None
     # Absent is `invalid_arguments` above, and blank is `no_query` (`_QUERY_BLANKS`).
     if not query.strip(_QUERY_BLANKS):
@@ -2081,7 +2424,7 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
     if sort == "timestamp":
         order_by = "recency_asc" if sort_dir == "asc" else "recency"
 
-    def matches_on(offset: int) -> list:
+    def matches_on(offset: int, count: int) -> list:
         rows = store.search_documents(
             conn,
             terms,
@@ -2093,7 +2436,14 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
             phrase=phrase,
             order_by=order_by,
         )
-        return [_search_match(conn, r) for r in rows]
+        matches = [_search_match(conn, r) for r in rows]
+        if highlight:
+            # `text` alone: on 2026-12-08 slack.com/api marked the text of ten hits and none of
+            # their `blocks`.
+            texts = _marked_texts(conn, [m["text"] for m in matches], terms, phrase)
+            for m, text in zip(matches, texts):
+                m["text"] = text
+        return matches
 
     return query, _search_block(total, count, counts["page"], matches_on), counts
 
@@ -2105,7 +2455,9 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool):
     openapi_extra={"parameters": _P_SEARCH},
 )
 async def search_messages(request: Request):
-    query, block, _ = _messages_block(request, empty_sort_dir_ok=True)
+    query, block, _ = _messages_block(
+        request, empty_sort_dir_ok=True, highlight=_highlight_param(request)
+    )
     if block is None:
         return query  # error dict
     return {"ok": True, "query": query, "messages": block}
@@ -2131,18 +2483,19 @@ async def search_files(request: Request):
     if err is not None:
         return err
     query = _param(request, "query") or ""
-    if isinstance(query, Undecodable):
+    form = getattr(request.state, "_form", None) or {}
+    if isinstance(form.get("query"), Undecodable):
         return _err("internal_error")
     if not query.strip(_QUERY_BLANKS):
         return _err("no_query")
-    files = _search_block(0, counts["count"], counts["page"], lambda offset: [])
+    files = _search_block(0, counts["count"], counts["page"], lambda offset, count: [])
     return {"ok": True, "query": query, "files": files}
 
 
 @router.api_route(
     "/search.all",
     methods=["GET", "POST"],
-    response_model=SlackSearch,
+    response_model=SlackSearchAll,
     openapi_extra={"parameters": _P_SEARCH},
 )
 async def search_all(request: Request):
@@ -2155,10 +2508,12 @@ async def search_all(request: Request):
     that same value at `count=0`, `count=-1`, `count=101`, `page=0`, `page=2`, `page=1000`,
     `cursor=*`, `highlight=true` and `sort=timestamp`, and on the two queries whose ``messages``
     and ``files`` had matches, 38 and 20 on one and 7 and 4 on the other."""
-    query, block, counts = _messages_block(request, empty_sort_dir_ok=False)
+    query, block, counts = _messages_block(
+        request, empty_sort_dir_ok=False, highlight=_highlight_param(request)
+    )
     if block is None:
         return query  # error dict
-    files = _search_block(0, counts["count"], counts["page"], lambda offset: [])
+    files = _search_block(0, counts["count"], counts["page"], lambda offset, count: [])
     posts = {"total": 0, "matches": []}
     return {"ok": True, "query": query, "messages": block, "files": files, "posts": posts}
 
@@ -3101,29 +3456,64 @@ def _search_match(conn, row) -> dict:
     (`docs.slack.dev/reference/methods/search.messages`, read 2026-09-22). It goes through
     `_handle` for that reason: a hit and a user object name one person, and a client that reads
     the id off `user` and the handle off `username` must not get two spellings of them.
+
+    Measured against slack.com on 2026-11-28 and 2026-12-06: a match carries the message's
+    `blocks` as `conversations.history` serves them, an empty `db_message`, `no_reactions` `true`
+    when the message has no reactions and no such member when it has some, and an `iid`, a
+    version 4 UUID that differed for one message between two requests of the same query and
+    between `search.messages` and `search.all`, so it is minted for each match served.
     """
     ch = row["channel"]
     cid = synth.slack_channel_id(ch)
     text = row["content"]
     ts = row["ts"]
+    seed = f"{ch}:{ts}"
+    # Measured against slack.com/api on 2026-12-06: `search.messages` and `search.all` hits in a
+    # channel no other workspace shares, public or private, carry these 13 keys, with `is_channel`
+    # true, `is_private` telling the two apart, `is_archived` true only in an archived channel,
+    # every other `is_*` flag false and `pending_shared` `[]`. Backlot channels are
+    # single-workspace and nothing archives one, so each key but `id`, `name` and `is_private` is a
+    # constant.
     m = {
         "type": "message",
         "team": TEAM_ID,
         "channel": {
             "id": cid,
             "name": ch,
+            "is_channel": True,
+            "is_group": False,
+            "is_im": False,
+            "is_mpim": False,
             "is_private": not store.container_has_public(conn, "slack", ch),
+            "is_shared": False,
+            "is_org_shared": False,
+            "is_ext_shared": False,
+            "is_pending_ext_shared": False,
+            "is_archived": False,
+            "pending_shared": [],
         },
         "user": _uid(row["author_email"]),
         "username": _handle(row["author_email"]),
         "ts": ts,
         "text": text,
         "permalink": f"https://{get_settings().org_name}.slack.com/archives/{cid}/p{ts.replace('.', '')}",
+        "db_message": {},
+        "iid": str(uuid.uuid4()),
     }
-    if row[
-        "thread_ts"
-    ]:  # a hit inside a thread carries its root ts so the client can fetch replies
-        m["thread_ts"] = row["thread_ts"]
+    if row["subtype"] in (None, "thread_broadcast"):
+        blocks = synth.slack_blocks(text, seed)
+        if blocks:
+            m["blocks"] = blocks
+    if not _reactions(row):
+        m["no_reactions"] = True
+    # A hit carries no `thread_ts`, and one inside a thread ends its permalink in
+    # `?thread_ts=<root ts>`, with no `cid`. Measured against slack.com/api `search.messages` on
+    # 2026-12-06 on 78 matches: none of the 31 thread roots, 36 replies and 11 standalone messages
+    # carried `thread_ts`, the roots' and replies' permalinks ended in `?thread_ts=` and the
+    # thread's ts (a root's own), and the standalone ones had no query. `search.all` answered the
+    # same way on 2026-12-07, on 79 matches: 31 roots, 36 replies and 12 standalone messages.
+    if row["thread_ts"]:
+        m["permalink"] += f"?thread_ts={row['thread_ts']}"
     return m
 
 
@@ -3510,15 +3900,27 @@ def _channel_name(conn, channel_id: str) -> str | None:
     return None
 
 
+def registered_query(request: Request) -> tuple[dict[str, str], str | None]:
+    """A request's query string as real reads it (:func:`read_query_string`), parsed once per
+    request."""
+    cached = getattr(request.state, "_query", None)
+    if cached is None:
+        cached = read_query_string(request.scope.get("query_string", b""))
+        request.state._query = cached
+    return cached
+
+
 def _param(request: Request, key: str) -> str | None:
     """An argument's value: the body's (``read_post_body``), else the query string's. Real reads the
     body's when both send one (slack.com/api, 2026-10-20): on `api.test`, on `limit` on
     `conversations.list`, `users.list` and `conversations.history`, on `count` on `search.messages`
-    and on `types` on `conversations.list`."""
+    and on `types` on `conversations.list`. The query string's names are read as real reads them
+    (:func:`registered_query`), so `a.b` in the query is the `a_b` a method asks for."""
     form = getattr(request.state, "_form", None)
     if form and key in form:
         return form[key]
-    return request.query_params.get(key)
+    query, _ = registered_query(request)
+    return query.get(key)
 
 
 # How real reads the numbers a paged method takes, measured against slack.com/api from 2026-10-10
@@ -3539,9 +3941,11 @@ def _slack_number(key: str, raw: str, *, decimal: bool | None = None) -> int | N
     refuses it. A decimal argument is its integer part (`1.5` is 1, `3.99999` is 3, `-1.5` is -1).
     One too large for a float is zero when it is positive (`1e400`), which `_limit` serves as no
     `limit`, as real served every item, and -2**63 when it is negative, which each method serves
-    as it serves `-2`. An integer part at or past 2**63 wraps around 2**64, so
-    `9223372036854775808` and `1e19` are negative and `1e300` is zero, and one below -2**63 stays
-    negative: the reading that every row of the measurement on `_limit` agrees with.
+    as it serves `-2`. A value at or past 2**63 is read as a double: below 2**64 its integer part
+    wraps around, so `9223372036854775808` and `1e19` are negative, and at or past 2**64 it is
+    zero, as `conversations.history` and `users.list` read them on 2026-12-02: the largest double
+    below 2**64 as negative, and `18446744073709551615`, which a double holds as 2**64, as no
+    `limit`. One below -2**63 stays negative.
 
     Which of the two rules a key takes is a property of the method, not of the name. `limit` is
     decimal on the paged read methods and an integer on `reactions.list`, where `1.5`, `2e0` and
@@ -3556,7 +3960,9 @@ def _slack_number(key: str, raw: str, *, decimal: bool | None = None) -> int | N
         if math.isinf(x):
             return 0 if x > 0 else -(2**63)
         n = int(x)
-        return (n + 2**63) % 2**64 - 2**63 if n >= 2**63 else n
+        if n >= 2**64:
+            return 0
+        return n - 2**64 if n >= 2**63 else n
     if not _SLACK_INTEGER.fullmatch(raw):
         return None
     return _within_64_bits(raw)

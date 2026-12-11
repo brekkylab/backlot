@@ -3847,6 +3847,30 @@ def _without(row: sqlite3.Row, *drop: str) -> sqlite3.Row:
     return {k: row[k] for k in row.keys() if k not in drop}
 
 
+def _title_word_prefix_tokens(query: str) -> list[str]:
+    """The query's words, lowercased. Empty when it holds no word characters."""
+    return re.findall(r"\w+", (query or "").lower())
+
+
+def _title_has_word_prefixes(title: str, tokens: list[str]) -> bool:
+    """Whether every token is a prefix of some word of ``title``.
+
+    Measured against api.notion.com ``POST /v1/search`` on 2026-11-28: body-only words returned no
+    results; capitalised Latin title-word prefixes, a two-letter Korean title-word prefix, and whole
+    Latin words in lower and upper case matched the title. Five queries of fragments that do not
+    begin one Latin title word did not match, and fragments from the middle of other Latin title
+    words and of Korean title words did, so a fragment that does not begin a title word is not
+    settled; this does not match one.
+
+    The porter index stems the title (``Running`` is stored as ``run``), so a prefix query there
+    is a different match; this reads the title text.
+    """
+    if not tokens:
+        return False
+    words = re.findall(r"\w+", (title or "").lower())
+    return all(any(word.startswith(token) for word in words) for token in tokens)
+
+
 def search_documents(
     conn,
     query,
@@ -5083,6 +5107,28 @@ def count_slack_channel_members(conn, channel) -> int:
 
 def all_user_emails(conn) -> list[str]:
     return [r[0] for r in conn.execute("SELECT id FROM principals WHERE type = 'user' ORDER BY id")]
+
+
+def github_named_emails(conn, visible_ids: set[str] | None = None) -> list[str]:
+    """Every address the GitHub rows a caller can see name as a user: their authors, assignees,
+    requested reviewers, reviewers (``reviewer@x`` for a review with none, as
+    :func:`backlot.routers.github.pull_reviews` serves it), closers and mergers, and their
+    comments' authors. Not all are principals: an assignee is not registered as one."""
+    clause, params = _acl_clause("github", visible_ids=visible_ids)
+    rows = conn.execute(
+        "WITH seen AS (SELECT repo, number, author_email, closed_by, merged_by, assignees, "
+        f"requested_reviewers, reviews FROM {table('github')} WHERE 1=1{clause}) "
+        "SELECT author_email FROM seen "
+        "UNION SELECT closed_by FROM seen UNION SELECT merged_by FROM seen "
+        "UNION SELECT value FROM seen, json_each(COALESCE(assignees, '[]')) "
+        "UNION SELECT value FROM seen, json_each(COALESCE(requested_reviewers, '[]')) "
+        "UNION SELECT COALESCE(json_extract(value, '$.author_email'), 'reviewer@x') "
+        "FROM seen, json_each(COALESCE(reviews, '[]')) "
+        "UNION SELECT c.author_email FROM github_comments c JOIN seen USING (repo, number)",
+        params,
+    )
+    # the corpus schema lets a review's author be a number
+    return [r[0] for r in rows if r[0] and isinstance(r[0], str)]
 
 
 def slack_is_deactivated(conn, email) -> bool:

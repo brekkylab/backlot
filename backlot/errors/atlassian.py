@@ -349,10 +349,14 @@ def _spring_number_failure(text: str) -> str:
     return f'For input string: "{text[:index]}{digits}" under radix 16'
 
 
-def integer_conversion_failure(path: str, name: str, values: list[str]) -> AtlassianError:
+def integer_conversion_failure(
+    path: str, name: str, values: list[str], *, confluence_type: str = "int"
+) -> AtlassianError:
     """The 400 either product answers for a query parameter it cannot read as an ``int``, which
-    Jira also answers for one it cannot read as a boolean and for a path variable it cannot read as
-    a `long` (``backlot.routers.atlassian._role_id``).
+    Jira also answers for one it cannot read as a boolean, for a path variable it cannot read as a
+    `long` (``backlot.routers.atlassian._role_id``) and for a `project/search` `status` or `action`
+    naming none of its values (``backlot.routers.atlassian._jira_project_statuses`` and
+    ``_jira_project_action``).
 
     Measured on Jira Cloud and Confluence Cloud, 2026-09-14, on
     `GET /rest/api/3/issue/{key}/comment` and `GET /wiki/rest/api/space`. The two bodies share no
@@ -371,6 +375,10 @@ def integer_conversion_failure(path: str, name: str, values: list[str]) -> Atlas
     whitespace-only value names `""`. The cleaning is per value and the join comes after, which is
     the only order that matches all three of `?limit=%20abc%20&limit=2` naming `"abc,2"`,
     `?limit=abc&limit=%202%20` naming `"abc,2"` and `?limit=%20&limit=2` naming `",2"`.
+
+    ``confluence_type`` is the type Confluence's message says it could not reach: `int` for most
+    parameters, and `java.lang.Integer` for `content/{id}`'s `version`, measured on Confluence
+    Cloud with `version=abc` on 2026-11-28.
     """
     if is_confluence(path):
         shown = ",".join(strip_java_whitespace(v) for v in values)
@@ -382,7 +390,7 @@ def integer_conversion_failure(path: str, name: str, values: list[str]) -> Atlas
                 "message": (
                     "org.springframework.web.method.annotation."
                     "MethodArgumentTypeMismatchException: Failed to convert value of type "
-                    f"'{java_type}' to required type 'int'; nested exception is "
+                    f"'{java_type}' to required type '{confluence_type}'; nested exception is "
                     f"java.lang.NumberFormatException: {_spring_number_failure(shown)}"
                 ),
             },
@@ -460,6 +468,17 @@ def _service_refusal(status: int, exception: str, message: str) -> AtlassianErro
             "data": {"authorized": True, "valid": True, "errors": [], "successful": True},
             "message": f"com.atlassian.confluence.api.service.exceptions.{exception}: {message}",
         },
+    )
+
+
+def cql_context_not_parsed(value: str) -> AtlassianError:
+    """Confluence Cloud `/wiki/rest/api/search` refuses a `cqlcontext` it does not read as a
+    search context (`_cql_context` in `backlot.routers.atlassian`) with this message,
+    naming the value as sent (measured 2026-11-28)."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        f"Could not parse Search Context from cql context param {value}",
     )
 
 
@@ -694,6 +713,18 @@ def unrecognized_space_status(status: str) -> AtlassianError:
     )
 
 
+def blank_label_name() -> AtlassianError:
+    """The space listing's 400 for a `label` naming a blank label: the bare exception string.
+    Which values are blank, and the measurement, are ``routers.atlassian.confluence_spaces``'s."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: Label name cannot be blank",
+        },
+    )
+
+
 def no_space_with_key(space_key: str) -> AtlassianError:
     """`content`'s refusal of a space key naming no space, as sent: the key is not trimmed (`' '` is
     named as a space), and a repeated one is its comma-join, which no key holds. Where it comes
@@ -716,6 +747,40 @@ def space_not_found(space_key: str) -> AtlassianError:
                 "org.springframework.web.server.ResponseStatusException: "
                 f'404 NOT_FOUND "No space found with key : {space_key}"'
             ),
+        },
+    )
+
+
+def unsupported_content_orderby(value: str, component: str) -> AtlassianError:
+    """`content`'s refusal of an `orderby` whose field or direction, ``component``, it does not
+    take, naming the whole value (``routers.atlassian._refuse_content_orderby``)."""
+    return _service_refusal(
+        400, "api.BadRequestException", f"Unsupported orderBy {component}: {value}"
+    )
+
+
+def unknown_content_orderby_id() -> AtlassianError:
+    """`content`'s refusal of an `orderby` whose field is `id`, alone or with a direction: Java's
+    bare exception, the field in upper case (``routers.atlassian.confluence_content_list``)."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: Unknown order by field: ID",
+        },
+    )
+
+
+def custom_content_orderby() -> AtlassianError:
+    """`content`'s refusal of an `orderby` it takes beside a type Confluence does not have, which
+    it reads as a custom content type: Java's bare exception
+    (``routers.atlassian.confluence_content_list``)."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: orderBy is not supported for custom "
+            "content",
         },
     )
 
@@ -766,7 +831,9 @@ _CONTENT_NOT_FOUND = {
 }
 
 
-def content_not_found(route: str, content_id: int, *, attachment: bool = False) -> AtlassianError:
+def content_not_found(
+    route: str, content_id: int, *, attachment: bool = False, status: str | None = None
+) -> AtlassianError:
     """Confluence's 404 for a content id naming no page, in the three members and the two `data`
     shapes :data:`_CONTENT_NOT_FOUND` records.
 
@@ -781,13 +848,20 @@ def content_not_found(route: str, content_id: int, *, attachment: bool = False) 
     `content/att229469` and `content/att229469/label` (229469 a page that serves) and
     `att999999999` on both are `NotFoundException: null` beside `authorized` false and `valid`
     true. The other four routes read the number alone and answer as for the bare id.
+
+    ``status`` is the set of statuses `content/{id}` refused a readable page under, as
+    ``routers.atlassian._content_statuses`` names it. The sentence then names it, and the `data` is
+    the service layer's: `No content found with id : 327804 and status [bogus, trashed]` beside
+    `authorized` true, measured on Confluence Cloud on 2026-12-05.
     """
     sentence_of, readable = _CONTENT_NOT_FOUND[route]
     if attachment:
         sentence = "null"
         data = {"authorized": False, "valid": True, "errors": [], "successful": False}
-    elif readable:
+    elif readable or status is not None:
         sentence = sentence_of(content_id)
+        if status is not None:
+            sentence = f"{sentence} and status [{status}]"
         data = {"authorized": True, "valid": True, "errors": [], "successful": True}
     else:
         sentence = sentence_of(content_id)
@@ -806,6 +880,28 @@ def content_not_found(route: str, content_id: int, *, attachment: bool = False) 
                 f"com.atlassian.confluence.api.service.exceptions.api.NotFoundException: {sentence}"
             ),
         },
+    )
+
+
+def historical_content_without_a_version() -> AtlassianError:
+    """`content/{id}`'s refusal of a `status` holding `historical` with no `version` to fetch.
+    Where it comes among the route's refusals is ``routers.atlassian.confluence_content_get``'s."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        "Cannot fetch historical content without specifying a version",
+    )
+
+
+def status_beside_a_version(status: str) -> AtlassianError:
+    """`content/{id}`'s refusal of a `status` member it does not fetch by `version`, named as
+    ``routers.atlassian._content_statuses`` reads it. Which members, and the measurement, are
+    ``routers.atlassian.confluence_content_get``'s."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        "Only historical content can be fetched by version "
+        f"('status={status}' cannot be used with 'version' parameter)",
     )
 
 
@@ -891,6 +987,16 @@ def start_too_large() -> AtlassianError:
     )
 
 
+def trashed_content_in_space() -> AtlassianError:
+    """`content`'s 403 (``backlot.routers.atlassian.confluence_content_list`` says when), the body
+    as Confluence Cloud answered it on 2026-12-09."""
+    return _service_refusal(
+        403,
+        "api.PermissionException",
+        "User not permitted to read trashed or deleted content.",
+    )
+
+
 def search_cursor_refused(*, failed: bool = False) -> AtlassianError:
     """The CQL search's refusal of a `cursor` it cannot page by
     (``backlot.routers.atlassian._cql_search_after`` says which): a 400, or with ``failed`` a 500.
@@ -937,6 +1043,35 @@ def search_next_out_of_range() -> AtlassianError:
                 "parsed but the search manager was unable to execute the search. Error message: "
                 "java.lang.IllegalArgumentException"
             ),
+        },
+    )
+
+
+def posting_day_not_a_number(part: str) -> AtlassianError:
+    """`content`'s 400 for a `postingDay` holding a part that does not read as a Java `int`: the
+    bare exception string. The measurement, and which part is named, are
+    ``backlot.routers.atlassian._refuse_a_malformed_posting_day``'s."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": f'java.lang.NumberFormatException: For input string: "{part}"',
+        },
+    )
+
+
+def posting_day_out_of_range(
+    field: str, value: int, low: int, high: int, explain: str = ""
+) -> AtlassianError:
+    """`content`'s 400 for a `postingDay` whose ``field`` (`year`, `monthOfYear` or `dayOfMonth`)
+    is outside ``low`` to ``high``, with ``explain`` after the range where real adds one. The
+    measurement is ``backlot.routers.atlassian._refuse_a_malformed_posting_day``'s."""
+    message = f"Value {value} for {field} must be in the range [{low},{high}]"
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": f"org.joda.time.IllegalFieldValueException: {message}{explain}",
         },
     )
 
@@ -2578,6 +2713,16 @@ def jql_stack_overflow() -> AtlassianError:
     )
 
 
+def project_search_empty_status() -> AtlassianError:
+    """Jira's 500 for a `project/search` `status` holding a member that is empty once trimmed
+    (``backlot.routers.atlassian._jira_project_statuses``), measured 2026-12-02: the status and an
+    empty stack trace with no `message`, on `application/json;charset=UTF-8`.
+    """
+    return AtlassianError(
+        500, {"status-code": 500, "stack-trace": ""}, media_type=JIRA_JSON_MEDIA_TYPE
+    )
+
+
 def properties_null_element(index: int) -> AtlassianError:
     """Jira's 500 for a `search/jql` body whose `properties` list holds a ``null``, measured
     2026-10-10: the message names the first null's index (`["a", null]` names index 1), on the
@@ -2709,8 +2854,8 @@ def _jira_v2_spellings() -> dict[str, str]:
     """The `/rest/api/2` spelling of each operation the Jira baseline acknowledges ``missing``
     under `/rest/api/3` and lists under `/rest/api/2` not at all, the `/rest/api/3` row it spells.
 
-    Jira serves under `/rest/api/2` what its v3 document alone publishes (the nine under `bulk/`
-    and the two under `agents/bulk/invoke/`), and answers it there as under `/rest/api/3`. Measured
+    Jira serves under `/rest/api/2` the eleven operations its v3 document alone publishes under
+    `bulk/` and `agents/bulk/invoke/`, and answers each there as under `/rest/api/3`. Measured
     on Jira Cloud 2026-10-13 under both versions: with no credential, the three `GET`s, the eight
     `POST`s with `{}` as `application/json` and an `OPTIONS` on each path were the 401, and each
     `POST` with a `text/plain` body the 415; with a non-administrator's credential,
@@ -2718,8 +2863,12 @@ def _jira_v2_spellings() -> dict[str, str]:
     two agent invocations their 400, while `POST bulk/issues/nosuchthing` was the 404 of a path
     neither document publishes. The baseline lists what each document publishes, so these spellings
     are read here rather than written there.
+
+    `agents/sessions/search` has none: on 2026-12-10, with no credential and with a
+    non-administrator's, every `POST` to `/rest/api/2/agents/sessions/search` drew 404 "No endpoint
+    POST /rest/api/2/agents/sessions/search."
     """
-    listed = {e["operation"] for e in _JIRA_BASELINE}
+    listed = {e["operation"] for e in _JIRA_BASELINE} | {"POST /rest/api/2/agents/sessions/search"}
     spellings = {}
     for e in _JIRA_BASELINE:
         method, path = e["operation"].split(" ", 1)

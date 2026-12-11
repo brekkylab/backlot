@@ -11,12 +11,14 @@ import json
 import re
 import time
 import urllib.parse
+import uuid
 
 import pytest
 import yaml
 from fastapi.responses import JSONResponse
 
 from backlot import published, store, synth
+from backlot.fidelity import Baseline, baseline_path
 from backlot.routers import slack
 from tests._helpers import (
     client_for,
@@ -110,6 +112,29 @@ _TOKEN = "<the token>"
         ("get", "foo=1", "bearer {admin}", None, {"foo": "1"}),
         ("get", "foo=1", "Basic Zm9vOmJhcg==", None, {"foo": "1"}),
         ("get", "token=&foo=1", None, None, {"token": "", "foo": "1"}),
+        # a query string's names, read as a body's are (``slack.read_query_string`` dates the
+        # measurement); `{{` sends a literal `{` through the `.format` in `_send`, so the
+        # query sent is `a{=b`
+        ("get", "a.b=c", None, None, {"a_b": "c"}),
+        ("get", "a+b=c", None, None, {"a_b": "c"}),
+        ("get", "a[=c", None, None, {"a_": "c"}),
+        ("get", "a[b]=c", None, None, "invalid_array_arg"),
+        ("get", "a{{=b", None, None, "invalid_arg_name"),
+        ("get", "1=c&d=e", None, None, {"d": "e"}),
+        ("get", "a=%FF", None, None, {"a": None}),
+        ("get", "a", None, None, {"a": ""}),
+        ("get", "=x", None, None, {}),
+        ("get", "[a]=c", None, None, {}),
+        ("get", "a[]=c", None, None, "invalid_array_arg"),
+        ("get", "a]=c", None, None, "invalid_arg_name"),
+        ("get", "%C3%BC=c", None, None, "invalid_arg_name"),
+        ("get", "a" * 300 + "=c", None, None, "invalid_arg_name"),
+        ("get", "error=%FF", None, None, (None, {"error": None})),
+        # the query's names beside a body, on a POST
+        ("post", "a{{=b", None, "z=1", "invalid_arg_name"),
+        ("post", "a[b]=c", None, "z=1", "invalid_array_arg"),
+        ("post", "a.b=c", None, "z=1", {"a_b": "c", "z": "1"}),
+        ("post", "a=%FF", None, "z=1", {"a": None, "z": "1"}),
         # a credential, echoed as `token` where the body put it and last from the header
         ("get", "foo=1", "Bearer {admin}", None, {"foo": "1", "token": _TOKEN}),
         ("post", "foo=1", None, "token={admin}", {"foo": "1", "token": _TOKEN}),
@@ -197,12 +222,79 @@ def test_slack_users_info_resolves_author(client, admin_h, ro_conn):
         0
     ]
     uid = synth.slack_user_id(email)
-    j = client.post("/slack/api/users.info", headers=admin_h, data={"user": uid}).json()
-    assert j["ok"] is True
-    assert j["user"]["id"] == uid and j["user"]["profile"]["email"] == email
-    # a bogus id still 404s (clause honored, cache doesn't invent users)
-    bad = client.post("/slack/api/users.info", headers=admin_h, data={"user": "UZZZZZZZZZZ"}).json()
-    assert bad == {"ok": False, "error": "user_not_found"}
+    # Slackbot's members and values are the measurement `_slackbot_obj` records, its avatar
+    # revision aside, which is Backlot's own.
+    profile = {
+        **dict.fromkeys(
+            ("display_name", "display_name_normalized", "real_name", "real_name_normalized"),
+            "Slackbot",
+        ),
+        **dict.fromkeys(
+            (
+                "last_name",
+                "phone",
+                "skype",
+                "title",
+                "status_emoji",
+                "status_text",
+                "status_text_canonical",
+            ),
+            "",
+        ),
+        "always_active": True,
+        "avatar_hash": "sv034cca8ea2",
+        "first_name": "slackbot",
+        "status_emoji_display_info": [],
+        "status_expiration": 0,
+        "team": slack.TEAM_ID,
+        **{
+            f"image_{size}": f"https://a.slack-edge.com/80588/img/slackbot_{size}.png"
+            for size in (24, 32, 48, 72, 512)
+        },
+        "image_192": (
+            "https://a.slack-edge.com/80588/marketing/img/avatars/slackbot/avatar-slackbot.png"
+        ),
+    }
+    slackbot = {
+        **dict.fromkeys(
+            (
+                "deleted",
+                "is_admin",
+                "is_app_user",
+                "is_bot",
+                "is_email_confirmed",
+                "is_owner",
+                "is_primary_owner",
+                "is_restricted",
+                "is_ultra_restricted",
+            ),
+            False,
+        ),
+        "color": "757575",
+        "id": "USLACKBOT",
+        "name": "slackbot",
+        "profile": profile,
+        "real_name": "Slackbot",
+        "team_id": slack.TEAM_ID,
+        "tz": "America/Los_Angeles",
+        "tz_label": "Pacific Standard Time",
+        "tz_offset": -28800,
+        "updated": 0,
+        "who_can_share_contact_card": "EVERYONE",
+    }
+    rows = [
+        (uid, (uid, email)),
+        ("UZZZZZZZZZZ", {"ok": False, "error": "user_not_found"}),
+        ("USLACKBOT", {"ok": True, "user": slackbot}),
+        ("uslackbot", {"ok": False, "error": "user_not_found"}),
+    ]
+    got = {}
+    for user, _ in rows:
+        j = client.post("/slack/api/users.info", headers=admin_h, data={"user": user}).json()
+        if user == uid and j.get("ok"):
+            j = (j["user"]["id"], j["user"]["profile"]["email"])
+        got[user] = j
+    assert got == dict(rows)
 
 
 # --- Slack fidelity ---------------------------------------------------------------------
@@ -1152,6 +1244,9 @@ _SORT_DIR_ROWS = [
     ([("query", "the"), ("sort_dir", " asc")], "enum"),
     ([("query", "the"), ("sort_dir", "asc")], "ok"),
     ([("query", "the"), ("sort_dir", "desc")], "ok"),
+    # a dotted name in the query is the underscored one the method asks for: `bogus`
+    # is refused only when the lookup finds it, not when it falls back to the default
+    ([("query", "the"), ("sort.dir", "bogus")], "enum"),
     ([("query", "the"), ("sort_dir", "")], {"search.messages": "ok"}),
     ([("query", "the"), ("sort_dir", "asc"), ("sort_dir", "bogus")], "enum"),
     ([("query", "the"), ("sort_dir", "bogus"), ("sort_dir", "asc")], "ok"),
@@ -1188,10 +1283,65 @@ def test_slack_search_sort_dir_outside_the_enum_is_invalid_arguments(client, adm
     assert got == expected
 
 
+def test_slack_search_marks_the_query_terms_when_highlight_is_sent(client, admin_h):
+    """`highlight` wraps what the search matched in each hit's `text` between U+E000 and U+E001,
+    a word found by its stem included, on search.messages and on search.all's `messages`, and
+    leaves `blocks` as stored (`slack._highlight_param`, `slack._marked_texts` and the call in
+    `slack._messages_block` record the measurements)."""
+    s, e = "\ue000", "\ue001"
+
+    def matches(method, query, **params):
+        j = client.get(
+            f"/slack/api/{method}",
+            headers=admin_h,
+            params={"query": query, "count": 100, **params},
+        ).json()
+        return j["messages"]["matches"]
+
+    def texts(method, query, **params):
+        return [m["text"] for m in matches(method, query, **params)]
+
+    seeing = "Anyone else seeing 502s from the gateway?"
+    marked = [f"Anyone else seeing 502s from {s}the{e} gateway?"]
+    freeze = "Reminder: production deploy freeze starts Friday."
+    got = {
+        f"highlight={value!r}": texts("search.messages", "the", highlight=value)
+        for value in ("1", "true", "abc", "0", "")
+    }
+    got["absent"] = texts("search.messages", "the")
+    got["upper-case query"] = texts("search.messages", "THE", highlight="1")
+    got["two words"] = texts("search.messages", "deploy freeze", highlight="1")
+    got["a stem"] = texts("search.messages", "start", highlight="1")
+    got["search.all"] = texts("search.all", "the", highlight="1")
+    got["blocks"] = [m.get("blocks") for m in matches("search.messages", "the", highlight="1")]
+    plain_blocks = [m.get("blocks") for m in matches("search.messages", "the")]
+    expected = {
+        "highlight='1'": marked,
+        "highlight='true'": marked,
+        "highlight='abc'": marked,
+        "highlight='0'": [seeing],
+        "highlight=''": [seeing],
+        "absent": [seeing],
+        "upper-case query": marked,
+        "two words": [freeze.replace("deploy freeze", f"{s}deploy{e} {s}freeze{e}")],
+        "a stem": [freeze.replace("starts", f"{s}starts{e}")],
+        "search.all": marked,
+        "blocks": plain_blocks,
+    }
+    assert got == expected
+    assert seeing in json.dumps(plain_blocks)  # the blocks carry the text as stored
+
+
 def _unstamped(answer: dict) -> dict:
-    """``answer`` without `cache_ts`, the epoch second `users.list` answers at, so two requests
-    for the same page compare equal when a second turns between them."""
-    return {k: v for k, v in answer.items() if k != "cache_ts"}
+    """``answer`` without `cache_ts`, the epoch second `users.list` answers at, and without each
+    search match's `iid`, minted for each answer, so two requests for the same page compare
+    equal."""
+    out = {k: v for k, v in answer.items() if k != "cache_ts"}
+    messages = out.get("messages")
+    if isinstance(messages, dict) and "matches" in messages:
+        matches = [{k: v for k, v in m.items() if k != "iid"} for m in messages["matches"]]
+        out["messages"] = {**messages, "matches": matches}
+    return out
 
 
 _UNSET = "<the argument left out>"
@@ -1480,19 +1630,19 @@ _OUT_OF_RANGE_LIMITS = [
     *(
         (m, v, _EVERY)
         for m in ("conversations.list", "conversations.members")
-        for v in ("-1", "-1.5", "-5", "-9223372036854775809", "-1e19", "1e19", "9.3e18")
+        for v in ("-1", "-1.5", "-5", "-9223372036854775809", "-1e19", "1e19", "9.3e18", "1.84e19")
         + _NEGATIVE_PAST_A_FLOAT
     ),
     *(
         ("conversations.history", v, 1)
-        for v in ("-1", "-1.5", "-2", "-9223372036854775808", "-1e19", "1e19", "9.3e18")
+        for v in ("-1", "-1.5", "-2", "-9223372036854775808", "-1e19", "1e19", "9.3e18", "1.84e19")
         + _NEGATIVE_PAST_A_FLOAT
     ),
     *(("users.list", v, 0) for v in ("-1", "-1.5")),
     *(
         ("users.list", v, _FATAL)
         for v in ("-2", "-5", "-9223372036854775808", "-9223372036854775809", "-1e19")
-        + ("9223372036854775808", "9.3e18", "1e19")
+        + ("9223372036854775808", "9.3e18", "1e19", "1.84e19")
         + _NEGATIVE_PAST_A_FLOAT
     ),
     *(
@@ -1500,6 +1650,20 @@ _OUT_OF_RANGE_LIMITS = [
         for m in ("users.list", "conversations.history")
         for v in ("9223372036854775807", "9.2e18", "1e300")
     ),
+    # A `limit` a double holds as 2**64 or more is no `limit`, on every method, and the largest
+    # double below 2**64 is negative (the measurement on `_slack_number`)
+    *(
+        (m, v, _EVERY)
+        for m in (
+            "conversations.list",
+            "conversations.members",
+            "users.list",
+            "conversations.history",
+        )
+        for v in ("1.85e19", "2e19", "3e19", "1e20", "18446744073709551615", "18446744073709551616")
+    ),
+    ("conversations.history", "18446744073709549568", 1),
+    ("users.list", "18446744073709549568", _FATAL),
     *((m, "1", 1) for m in ("conversations.list", "conversations.members", "users.list")),
 ]
 
@@ -1509,7 +1673,7 @@ _OUT_OF_RANGE_LIMITS = [
 )
 def test_slack_negative_and_out_of_range_limits(paged_slack, method):
     """A negative `limit`, and one past a signed 64-bit integer, as slack.com/api answered each:
-    the rows of the measurement on `_limit`, with `limit=1` as the control."""
+    the rows of the measurements on `_limit` and `_slack_number`, with `limit=1` as the control."""
     client, admin_h = paged_slack
     channels = client.get("/slack/api/conversations.list", headers=admin_h).json()["channels"]
     general = next(ch["id"] for ch in channels if ch["name"] == "general")
@@ -1555,6 +1719,12 @@ def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_of
         for m in client.get(users, headers=admin_h, params={"limit": 1000}).json()["members"]
     ]
     assert len(every) > 6  # three `limit=3` pages or more
+    info = client.get("/slack/api/users.info", headers=admin_h, params={"user": "USLACKBOT"}).json()
+    first = client.get(users, headers=admin_h, params={"limit": 1}).json()["members"]
+    expected_first = (info.get("user") or {}) | {
+        "profile": {**(info.get("user") or {}).get("profile", {}), "fields": {}}
+    }
+    assert (every[0], first) == ("USLACKBOT", [expected_first])
     keys = ["ok", "offset", "members", "cache_ts", "response_metadata"]
     got, expected = {}, {}
 
@@ -1577,6 +1747,52 @@ def test_slack_users_list_answers_cache_ts_and_the_next_pages_first_member_as_of
     expected["limit=1000"] = ([k for k in keys if k != "offset"], True, None)
     read("limit=-1", {"limit": -1})
     expected["limit=-1"] = (keys, True, every[0])
+    assert got == expected
+
+
+def test_slack_users_list_serves_one_member_fewer_at_a_limit_equal_to_the_member_count(
+    client, admin_h, sample_settings, tmp_path, monkeypatch
+):
+    """The size of each page a walk by `next_cursor` is served, from a first query and the one
+    sent with each cursor after it, as `users_list` records."""
+    users = "/slack/api/users.list"
+    total = len(client.get(users, headers=admin_h, params={"limit": 1000}).json()["members"])
+    assert total > 2
+
+    def walk(c, h, first, then):
+        sizes, params = [], first
+        while len(sizes) <= total:
+            j = c.get(users, headers=h, params=params).json()
+            sizes.append(len(j["members"]))
+            if not j["response_metadata"]["next_cursor"]:
+                break
+            params = {**then, "cursor": j["response_metadata"]["next_cursor"]}
+        return sizes
+
+    rows = [
+        ("count + 1", {"limit": total + 1}, {}, [total]),
+        ("count, then count", {"limit": total}, {"limit": total}, [total - 1, 1]),
+        ("count - 1, then count - 1", {"limit": total - 1}, {"limit": total - 1}, [total - 1, 1]),
+        ("1, then count - 1", {"limit": 1}, {"limit": total - 1}, [1, total - 1]),
+        ("1, then count", {"limit": 1}, {"limit": total}, [1, total - 1]),
+        ("none", {}, {}, [total]),
+        ("0", {"limit": 0}, {}, [total]),
+    ]
+    # The page size of a request with no `limit`, at the member count, for the last two rows.
+    monkeypatch.setenv("BACKLOT_DEFAULT_PAGE_SIZE", str(total))
+    with client_for(sample_settings, reload=True) as c:
+        got = {row: walk(c, admin_h, first, then) for row, first, then, _ in rows}
+    expected = {row: sizes for row, _, _, sizes in rows}
+    one = {"source_type": "slack", "doc_id": "s-one", "channel": "general", "content": "hi"}
+    one |= {"author_email": "ava@x.com", "visibility": "public"}
+    with corpus_client(tmp_path, [one]) as (c, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        got["a roster of one: 1, then 1"] = walk(c, h, {"limit": 1}, {"limit": 1})
+    expected["a roster of one: 1, then 1"] = [1, 1]
+    with corpus_client(tmp_path / "empty", []) as (c, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        got["Slackbot alone: 1, then 1"] = walk(c, h, {"limit": 1}, {"limit": 1})
+    expected["Slackbot alone: 1, then 1"] = [1]
     assert got == expected
 
 
@@ -1616,6 +1832,7 @@ _HISTORY_LIMITS = [
     (1000, "9223372036854775807", 100, True, _WARNED, ["warnings", "response_metadata"]),
     (1000, "9223372036854775808", 1, True, None, ["response_metadata"]),
     (1000, "1e300", 100, True, None, ["response_metadata"]),
+    (1000, "2e19", 100, True, None, ["response_metadata"]),
     (5000, "2000", 100, True, _WARNED, ["warnings", "response_metadata"]),
     (250, "300", 250, True, None, ["response_metadata"]),
 ]
@@ -1660,14 +1877,19 @@ def test_slack_search_all_answers_its_three_blocks_and_search_files_only_its_own
     assert j["ok"] is True
     assert "messages" in j and "files" in j
     assert j["files"]["total"] == 0 and j["files"]["matches"] == []
-    # `posts` is a third member, and holds no paging: search.all answers these five keys and
-    # `"posts": {"total": 0, "matches": []}`, as the measurement on `search_all` records.
-    assert set(j) == {"ok", "query", "messages", "files", "posts"}
+    # `posts` is a third member, and holds no paging: search.all answers these five keys in this
+    # order and `"posts": {"total": 0, "matches": []}`, as `SlackSearchAll` and the measurement on
+    # `search_all` record.
+    assert list(j) == ["ok", "query", "messages", "files", "posts"]
     assert j["posts"] == {"total": 0, "matches": []}
     # search.files must not carry `messages`: a client reading it off a file search gets a
     # KeyError from the real API (see SlackFileSearch's docstring in backlot/routers/slack.py).
+    # search.files and search.messages answer `query` before their block, as `SlackFileSearch` and
+    # `SlackSearch` record.
     f = client.post("/slack/api/search.files", headers=admin_h, data={"query": "the"}).json()
-    assert set(f) == {"ok", "query", "files"}
+    assert list(f) == ["ok", "query", "files"]
+    m = client.post("/slack/api/search.messages", headers=admin_h, data={"query": "the"}).json()
+    assert list(m) == ["ok", "query", "messages"]
 
 
 def _paged(n, total, count, page, pages, first, last, *warnings):
@@ -1686,7 +1908,7 @@ def _paged(n, total, count, page, pages, first, last, *warnings):
     return n, paging, pagination
 
 
-_PAST, _LIMIT = "max_total_pages", "max_page_limit"
+_PAST, _LIMIT, _COUNT = "max_total_pages", "max_page_limit", "max_count_limit"
 _NONE = {"query": "zzqqxxnohit"}
 _TWO = {"query": "502", "count": "1"}
 #: The rule on `_search_block` over SAMPLE, where `502` matches two messages, `zzqqxxnohit` none,
@@ -1703,6 +1925,39 @@ _SEARCH_PAGE_ROWS = [
     ("search.messages", {**_TWO, "page": "0"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
     ("search.messages", {**_TWO, "page": "-1"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
     ("search.messages", {**_TWO, "count": "0"}, {"messages": _paged(0, 2, 0, 1, 0, 1, 0)}),
+    ("search.messages", {**_TWO, "count": "-1"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "count": "-2"}, {"messages": _paged(1, 2, 1, 1, 2, 1, 1)}),
+    ("search.messages", {**_TWO, "count": "100"}, {"messages": _paged(2, 2, 100, 1, 1, 1, 2)}),
+    (
+        "search.messages",
+        {**_TWO, "count": "101"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "1000"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "101", "page": "2"},
+        {"messages": _paged(0, 2, 20, 2, 1, 21, 20, _COUNT, _PAST)},
+    ),
+    (
+        "search.messages",
+        {**_TWO, "count": "101", "page": "101"},
+        {"messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT, _LIMIT)},
+    ),
+    ("search.files", {**_NONE, "count": "-1"}, {"files": _paged(0, 0, 1, 1, 0, 1, 0)}),
+    ("search.files", {**_NONE, "count": "101"}, {"files": _paged(0, 0, 20, 1, 0, 1, 0, _COUNT)}),
+    (
+        "search.all",
+        {**_TWO, "count": "101"},
+        {
+            "messages": _paged(2, 2, 20, 1, 1, 1, 2, _COUNT),
+            "files": _paged(0, 0, 20, 1, 0, 1, 0, _COUNT),
+        },
+    ),
     ("search.messages", {**_NONE, "page": "2"}, {"messages": _paged(0, 0, 20, 2, 0, 21, 20)}),
     (
         "search.messages",
@@ -1768,7 +2023,6 @@ def test_slack_replies_answer_a_reply_ts_with_that_reply(client, admin_h):
     matches = sr["messages"]["matches"]
     assert matches, "expected a slack search hit for the reply text"
     hit = next(m for m in matches if "Rolled back" in m["text"])
-    assert "thread_ts" in hit, "a threaded search hit must carry its root thread_ts"
     rep = client.post(
         "/slack/api/conversations.replies",
         headers=admin_h,
@@ -1778,7 +2032,93 @@ def test_slack_replies_answer_a_reply_ts_with_that_reply(client, admin_h):
     # No `latest` or `oldest` beside them, which `conversations.history` echoes.
     assert set(rep) == {"ok", "messages", "has_more"}
     assert [m["ts"] for m in rep["messages"]] == [hit["ts"]]
-    assert rep["messages"][0]["thread_ts"] == hit["thread_ts"]
+    assert hit["permalink"].endswith(f"?thread_ts={rep['messages'][0]['thread_ts']}")
+
+
+# A search hit on a thread root, on a reply and on a standalone message: the query, the start of
+# the hit's text, and where the message sits.
+_THREAD_SEARCH_ROWS = [
+    ("gateway", "Anyone else seeing 502s", "root"),
+    ("Rolled back", "Rolled back; 502s", "reply"),
+    ("deploy freeze", "Reminder: production deploy", "alone"),
+]
+
+
+def test_slack_search_match_names_its_thread_in_the_permalink_not_in_thread_ts(client, admin_h):
+    # `_search_match` records the measurement.
+    hits = {}
+    for method in ("search.messages", "search.all"):
+        for query, text, where in _THREAD_SEARCH_ROWS:
+            matches = client.post(
+                f"/slack/api/{method}", headers=admin_h, data={"query": query}
+            ).json()["messages"]["matches"]
+            hits[method, where] = next(m for m in matches if m["text"].startswith(text))
+    root = hits["search.messages", "root"]["ts"]
+    got = {k: ("thread_ts" in h, h["permalink"].partition("?")[2]) for k, h in hits.items()}
+    assert got == {
+        ("search.messages", "root"): (False, f"thread_ts={root}"),
+        ("search.messages", "reply"): (False, f"thread_ts={root}"),
+        ("search.messages", "alone"): (False, ""),
+        ("search.all", "root"): (False, f"thread_ts={root}"),
+        ("search.all", "reply"): (False, f"thread_ts={root}"),
+        ("search.all", "alone"): (False, ""),
+    }
+
+
+def test_slack_search_matches_carry_blocks_db_message_iid_and_no_reactions(tmp_path):
+    records = [
+        {
+            "source_type": "slack",
+            "doc_id": "s-plain",
+            "channel": "inc",
+            "content": "searchmatchtoken plain message",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": 1700000100,
+        },
+        {
+            "source_type": "slack",
+            "doc_id": "s-reacted",
+            "channel": "inc",
+            "content": "searchmatchtoken reacted message",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": 1700000200,
+            "reactions": [{"name": "thumbsup", "users": ["ava@acme.com"]}],
+        },
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        history = client.get(
+            "/slack/api/conversations.history",
+            headers=h,
+            params={"channel": synth.slack_channel_id("inc")},
+        ).json()["messages"]
+        blocks = {m["text"]: m["blocks"] for m in history}
+        got, iids = {}, []
+        for method in ("search.messages", "search.all"):
+            for run in (1, 2):
+                matches = client.get(
+                    f"/slack/api/{method}", headers=h, params={"query": "searchmatchtoken"}
+                ).json()["messages"]["matches"]
+                for hit in matches:
+                    iids.append(hit["iid"])
+                    got[method, run, hit["text"]] = (
+                        hit["blocks"],
+                        hit["db_message"],
+                        hit.get("no_reactions", "absent"),
+                    )
+        assert got == {
+            (method, run, text): (blocks[text], {}, no_reactions)
+            for method in ("search.messages", "search.all")
+            for run in (1, 2)
+            for text, no_reactions in (
+                ("searchmatchtoken plain message", True),
+                ("searchmatchtoken reacted message", "absent"),
+            )
+        }
+        assert len(set(iids)) == len(iids) == 8
+        assert {uuid.UUID(iid).version for iid in iids} == {4}
 
 
 # --- Slack: enrichment did not change the responses ---------------------------------------
@@ -2261,9 +2601,9 @@ def test_thread_ts_and_latest_reply_follow_a_replys_own_clock(tmp_path):
 
 
 def test_every_in_thread_message_serves_the_roots_ts(tmp_path):
-    """Both endpoints that serve in-thread rows — the thread itself and a page of search hits
-    inside one — report the root's ts as `thread_ts`, so the value a client is handed is the one
-    it fetches the thread with."""
+    """Both endpoints that serve in-thread rows, the thread itself and a page of search hits
+    inside one, report the root's ts: as `thread_ts` on the thread and in a search hit's
+    permalink, so the value a client is handed is the one it fetches the thread with."""
     records = [
         {
             "source_type": "slack",
@@ -2296,7 +2636,7 @@ def test_every_in_thread_message_serves_the_roots_ts(tmp_path):
             "/slack/api/search.messages", headers=h, params={"query": "reply", "count": 100}
         ).json()["messages"]["matches"]
         assert len(found) >= 30
-        assert {m["thread_ts"] for m in found} == {root_ts}
+        assert {m["permalink"].partition("?thread_ts=")[2] for m in found} == {root_ts}
 
 
 def test_thread_rooted_at_epoch_zero_stays_coherent(tmp_path):
@@ -2480,7 +2820,7 @@ def test_slack_one_person_has_one_handle_across_the_surface(tmp_path):
         member = next(
             m
             for m in client.post("/slack/api/users.list", headers=h).json()["members"]
-            if m["profile"]["email"] == "ava.chen@acme.com"
+            if m["profile"].get("email") == "ava.chen@acme.com"
         )
         (hit,) = client.post(
             "/slack/api/search.messages", headers=h, params={"query": "gateway"}
@@ -2700,7 +3040,7 @@ def test_slack_has_2fa_answers_an_admin_caller_or_the_callers_own_member_and_onl
 
         def listed(headers):
             members = client.get("/slack/api/users.list", headers=headers).json()["members"]
-            return {u["profile"]["email"]: u for u in members}
+            return {u["profile"]["email"]: u for u in members if "email" in u["profile"]}
 
         by_ava, by_admin = listed(ava_h), listed(admin_h)
         assert "has_2fa" in by_ava["ava@acme.com"] and "has_2fa" not in by_ava["bo@acme.com"]
@@ -2757,6 +3097,7 @@ def test_slack_deactivation_changes_every_slack_answer_about_a_member_and_nothin
         by_email = {
             u["profile"]["email"]: u
             for u in client.get("/slack/api/users.list", headers=admin_h).json()["members"]
+            if "email" in u["profile"]
         }
         assert by_email["ava@acme.com"]["deleted"] is True
         assert "is_forgotten" not in by_email["ava@acme.com"]
@@ -2796,6 +3137,33 @@ def test_slack_deactivation_changes_every_slack_answer_about_a_member_and_nothin
         }
         assert listed["board-comp"]["is_private"] is True
         assert listed["incidents"]["is_private"] is False
+
+        # `include_locale`: see `_with_locale`. Each row is the argument sent and the `locale`
+        # on the object answered.
+        incidents = listed["incidents"]["id"]
+        rows = [
+            ("users.info", {"user": bo_uid}, "true", "en-US"),
+            ("users.info", {"user": bo_uid}, "1", "en-US"),
+            ("users.info", {"user": bo_uid}, "false", None),
+            ("users.info", {"user": bo_uid}, "0", None),
+            ("users.info", {"user": bo_uid}, None, None),
+            ("users.info", {"user": ava_uid}, "true", None),
+            ("users.info", {"user": "USLACKBOT"}, "true", "en-US"),
+            ("conversations.info", {"channel": incidents}, "true", "en-US"),
+            ("conversations.info", {"channel": incidents}, None, None),
+        ]
+        got = []
+        for method, params, sent, _ in rows:
+            extra = {} if sent is None else {"include_locale": sent}
+            answer = client.get(f"/slack/api/{method}", headers=admin_h, params=params | extra)
+            obj = answer.json()["user" if method == "users.info" else "channel"]
+            got.append((method, params, sent, obj.get("locale")))
+        assert got == rows
+        members = client.get(
+            "/slack/api/users.list", headers=admin_h, params={"include_locale": "true"}
+        ).json()["members"]
+        assert {m["id"]: m["locale"] for m in members if "locale" in m} == {bo_uid: "en-US"}
+
         # The two kinds of channel derive membership from different facts — speakers for a public
         # one, grantees for a private one — so deactivation has to be excluded from both.
         for name in ("incidents", "board-comp"):
@@ -4015,6 +4383,75 @@ def test_slack_refuses_a_body_before_the_method_runs(
     assert elsewhere.status_code == 404
 
 
+_LIST = "conversations.list"
+_NO_METHOD = "no.such.method"
+_UTF8_FORM = f"{_FORM}; charset=utf-8"
+_BAD_NAME = "invalid_arg_name"
+_ARRAY_ARG = "invalid_array_arg"
+
+#: A query string beside a credential, an argument and a body, as slack.com/api answered each:
+#: (verb, method, credential, query, `Content-Type`, body, real's error or None for `ok: true`,
+#: real's `warning`). ``backlot.main.parse_slack_form`` dates the rows on names and arrays, and
+#: ``slack.Undecodable`` the rows on a search. `no.such.method` is a method no route serves.
+_QUERY_ROWS = [
+    ("GET", "api.test", "admin", "a{1=b", None, None, _BAD_NAME, None),
+    ("GET", "api.test", "bogus", "a{2=b", None, None, _BAD_NAME, None),
+    ("GET", "api.test", "bogus", "a[b3]=c", None, None, _ARRAY_ARG, None),
+    ("GET", "api.test", "bogus", "a.b4=c", None, None, "invalid_auth", None),
+    ("GET", _LIST, None, "a{5=b", None, None, _BAD_NAME, None),
+    ("GET", _LIST, "bogus", "a{6=b", None, None, _BAD_NAME, None),
+    ("GET", _LIST, "admin", "a{7=b", None, None, _BAD_NAME, None),
+    ("GET", _LIST, "admin", "limit=1&a[b8]=c", None, None, _ARRAY_ARG, None),
+    ("GET", _LIST, "admin", "limit=1&a.b9=c", None, None, None, None),
+    ("GET", _LIST, "admin", "limit=abc&a{10=b", None, None, _BAD_NAME, None),
+    ("GET", _LIST, "admin", "limit=1&a[b21]=c&a{=d", None, None, _BAD_NAME, None),
+    ("GET", _LIST, None, "token=xoxp-0-0-0-bogus&a{14=b", None, None, _BAD_NAME, None),
+    ("GET", "auth.test", "admin", "a{12=b", None, None, _BAD_NAME, None),
+    ("GET", "auth.test", None, "a{13=b", None, None, _BAD_NAME, None),
+    ("GET", _NO_METHOD, None, "a{16=b", None, None, _BAD_NAME, None),
+    ("GET", _NO_METHOD, "admin", "a{19=b", None, None, _BAD_NAME, None),
+    ("POST", _LIST, "admin", "a{11=b", _FORM, b"z=1", _BAD_NAME, None),
+    ("POST", "api.test", None, "a{17=b", _FORM, b"c[d]=1", _BAD_NAME, None),
+    ("POST", "api.test", None, "a[b18]=c", _FORM, b"d{=1", _BAD_NAME, None),
+    ("POST", "api.test", None, "a[b20]=c", _FORM, b"z=1", _ARRAY_ARG, None),
+    ("POST", "api.test", None, "a{22=b", None, b"z=1", _BAD_NAME, None),
+    ("POST", "api.test", None, "a{23=b", "text/html", b"z", _BAD_NAME, None),
+    ("POST", "api.test", None, "a{24=b", _FORM, b"z", _BAD_NAME, None),
+    ("PUT", "api.test", None, "a{25=b", _FORM, b"z=1", _BAD_NAME, None),
+    ("POST", "api.test", None, "a{26=b", "text/plain; charset=bogus", b"z", _BAD_NAME, None),
+    ("POST", "api.test", None, "a26=b", None, b"z=1", "missing_post_type", None),
+    ("POST", "api.test", None, "a27=b", "text/html", b"z", "invalid_post_type", None),
+    ("POST", "api.test", None, "a[b28]=c", None, b"z=1", _ARRAY_ARG, None),
+    ("POST", "api.test", None, "a[b29]=c", "text/html", b"z", _ARRAY_ARG, None),
+    ("POST", "api.test", None, "a[b30]=c", _FORM, b"z", _ARRAY_ARG, None),
+    ("POST", "api.test", None, "a{31=b", _UTF8_FORM, b"z=1", _BAD_NAME, None),
+    ("POST", "api.test", None, "a32=b", _UTF8_FORM, b"z=1", None, "superfluous_charset"),
+    ("GET", "search.messages", "admin", "query=%FF", None, None, None, None),
+    ("GET", "search.all", "admin", "query=%FF", None, None, None, None),
+    ("GET", "search.files", "admin", "query=%FF", None, None, None, None),
+]
+
+
+def test_slack_answers_a_query_string_as_real_does(client, tokens_yaml):
+    credentials = {
+        None: {},
+        "admin": {"authorization": f"Bearer {tokens_yaml['admin_token']}"},
+        "bogus": {"authorization": "Bearer xoxb-not-a-real-token"},
+    }
+    answered, expected = {}, {}
+    for verb, method, credential, query, content_type, body, error, warning in _QUERY_ROWS:
+        headers = dict(credentials[credential])
+        if content_type is not None:
+            headers["content-type"] = content_type
+        sent = {} if body is None else {"content": body}
+        r = client.request(verb, f"/slack/api/{method}?{query}", headers=headers, **sent)
+        j = r.json()
+        key = (verb, method, credential, query, content_type, body)
+        answered[key] = (r.status_code, j.get("ok"), j.get("error"), j.get("warning"))
+        expected[key] = (200, error is None, error, warning)
+    assert answered == expected
+
+
 _PAGE = "<real's 404 page>"
 _FILE_NOT_FOUND = "<Apache's 404 page>"
 _ROUTED = "<the route's answer>"
@@ -4035,6 +4472,74 @@ _LIST_RETIRED = {
         "messages": [_RETIRED_MESSAGE.format("conversations.list or users.conversations")]
     },
 }
+#: The scopes a Backlot token holds: the union of the scopes the methods Backlot serves accept,
+#: as `slack._PROVIDED_SCOPES` computes them. Pinned literally here, so a change to what Backlot
+#: serves fails these tests until the expectation is re-derived.
+_PROVIDED = (
+    "channels:history,channels:read,chat:write,groups:history,groups:read,im:history,im:read,"
+    "mpim:history,mpim:read,reactions:read,reactions:write,search:read,users:read"
+)
+#: The methods measured as real refusing for scope to a token that resolves, with the scope
+#: each needs, as `slack._MISSING_SCOPE` holds them.
+_MISSING_SCOPE = {
+    "admin.analytics.members.activity": "admin.analytics:read",
+    "admin.analytics.members.metadata": "admin.analytics:read",
+    "admin.conversations.kick": "admin.conversations:write",
+    "admin.conversations.search": "admin.conversations:read",
+    "admin.slackbot.skills.list": "admin.skills:read",
+    "admin.slackbot.skills.publish": "admin.skills:write",
+    "admin.slackbot.skills.setAutoEnabled": "admin.skills:write",
+    "admin.slackbot.skills.unpublish": "admin.skills:write",
+    "admin.users.access.pause": "admin.users:write",
+    "admin.users.access.resume": "admin.users:write",
+    "admin.users.deactivate": "admin.users:write",
+    "admin.users.list": "admin.users:read",
+    "bookmarks.list": "bookmarks:read",
+    "dnd.info": "dnd:read",
+    "emoji.list": "emoji:read",
+    "files.info": "files:read",
+    "files.list": "files:read",
+    "files.remote.list": "remote_files:read",
+    "pins.list": "pins:read",
+    "reminders.list": "reminders:read",
+    "slackbot.skillSets.create": "skills:write",
+    "slackbot.skillSets.delete": "skills:write",
+    "slackbot.skillSets.info": "skills:read",
+    "slackbot.skillSets.items.add": "skills:write",
+    "slackbot.skillSets.items.remove": "skills:write",
+    "slackbot.skillSets.library.add": "skills:write",
+    "slackbot.skillSets.library.remove": "skills:write",
+    "slackbot.skillSets.list": "skills:read",
+    "slackbot.skillSets.update": "skills:write",
+    "slackbot.skills.create": "skills:write",
+    "slackbot.skills.delete": "skills:write",
+    "slackbot.skills.info": "skills:read",
+    "slackbot.skills.library.add": "skills:write",
+    "slackbot.skills.library.remove": "skills:write",
+    "slackbot.skills.list": "skills:read",
+    "slackbot.skills.update": "skills:write",
+    "stars.list": "stars:read",
+    "team.info": "team:read",
+    "team.profile.get": "users.profile:read",
+    "todos.create": "todos:write",
+    "todos.list": "todos:read",
+    "todos.update": "todos:write",
+    "usergroups.list": "usergroups:read",
+    "usergroups.users.list": "usergroups:read",
+    "users.profile.get": "users.profile:read",
+}
+
+
+def _missing_scope_answer(name):
+    """Real's answer to `name` for a token that resolves, from :data:`_MISSING_SCOPE`."""
+    return {
+        "ok": False,
+        "error": "missing_scope",
+        "needed": _MISSING_SCOPE[name],
+        "provided": _PROVIDED,
+    }
+
+
 _ROUTED_ROWS = (("PUT", "api.test"), ("PATCH", "conversations.list"), ("DELETE", "auth.test"))
 _RETIRED = (
     "apps.permissions.info",
@@ -4185,10 +4690,11 @@ _NO_ROUTE_ROWS = [
     ("GET", "/oauth.access", "admin", None, None, "invalid_code"),
     ("GET", "\\nonexistent.method", None, None, None, ("unknown_method", "nonexistent.method")),
     ("POST", "/nonexistent.method", None, _FORM, b"{}", "invalid_form_data"),
-    # left to the router: a token that resolves, a method of `slack._ANSWERED_BY_ARGUMENTS`, a
-    # path ending in `/`, the dot segments, a name after a `/` or `\\` sent escaped, and a
-    # method outside `slack.UNSERVED_METHODS`, its body unread
-    ("GET", "emoji.list", "admin", None, None, _LEFT),
+    # a token that resolves on a method the measurement above covers is answered `missing_scope`,
+    # and on one it did not measure is left to the router, as are a method of
+    # `slack._ANSWERED_BY_ARGUMENTS`, a path ending in `/`, the dot segments, a name after a `/`
+    # or `\\` sent escaped, and a method outside `slack.UNSERVED_METHODS`, its body unread
+    ("GET", "emoji.list", "admin", None, None, _missing_scope_answer("emoji.list")),
     ("GET", "files.getUploadURLExternal", "admin", None, None, _LEFT),
     ("POST", "blocks.validate", None, _FORM, b"", _LEFT),
     *((verb, "blocks.validate", None, None, None, _LEFT) for verb in ("PUT", "PATCH", "DELETE")),
@@ -4322,36 +4828,65 @@ def test_slack_a_method_amid_what_real_reads_past_is_the_method(
     assert got == expected
 
 
-# The two answers here where they are not `not_authed` and `invalid_auth`: real's, or `_LEFT` for
-# those `slack._ANSWERED_BY_ARGUMENTS` leaves to the router.
+# The three answers here where they are not `not_authed`, `invalid_auth` and the router's 404:
+# real's, or `_LEFT` for those `slack._ANSWERED_BY_ARGUMENTS` leaves to the router, the third
+# being the answer to a token that resolves. A method `_MISSING_SCOPE` holds is answered
+# `missing_scope` for one that resolves.
 _PUBLISHED_ANSWERS = {
-    "oauth.access": ("invalid_code", "invalid_code"),
+    "oauth.access": ("invalid_code", "invalid_code", "invalid_code"),
     **{
-        name: ("invalid_code", "invalid_auth")
+        name: ("invalid_code", "invalid_auth", "invalid_code")
         for name in ("oauth.v2.access", "oauth.v2.user.access", "openid.connect.token")
     },
     "blocks.validate": {
-        "GET": ("unsupported_http_method", "unsupported_http_method"),
-        "POST": (_LEFT, "invalid_auth"),
+        "GET": (
+            "unsupported_http_method",
+            "unsupported_http_method",
+            "unsupported_http_method",
+        ),
+        "POST": (_LEFT, "invalid_auth", _LEFT),
     },
-    "oauth.v2.exchange": (_LEFT, _LEFT),
-    "tooling.tokens.rotate": (_LEFT, "invalid_auth"),
+    "oauth.v2.exchange": (_LEFT, _LEFT, _LEFT),
+    "tooling.tokens.rotate": (_LEFT, "invalid_auth", _LEFT),
+    **{
+        name: ("not_authed", "invalid_auth", "not_an_enterprise")
+        for name in (
+            "admin.analytics.slackbot.skills",
+            "admin.analytics.slackbot.tools",
+            "slackbot.feedback.list",
+            "slackbot.traces.list",
+        )
+    },
 }
 
 
-def test_slack_answers_each_published_method_no_route_serves(client):
+def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
     """Each method the baseline lists as published and not served, answered as real answered it but
     those ``slack._ANSWERED_BY_ARGUMENTS`` leaves to the router (``slack._PUBLISHED_NOT_SERVED``
-    dates the measurements): with no credential and a bogus one, for a `GET` and a `POST`."""
-    credentials = (("none", {}), ("bogus", {"Authorization": "Bearer xoxb-not-a-real-token"}))
+    dates the measurements): with no credential, a bogus one and one that resolves, for a `GET`
+    and a `POST`."""
+    credentials = (
+        ("none", {}),
+        ("bogus", {"Authorization": "Bearer xoxb-not-a-real-token"}),
+        ("admin", admin_h),
+    )
     got, expected = {}, {}
     assert {
         "admin.analytics.members.activity",
         "admin.analytics.members.metadata",
         "admin.analytics.slackbot.skills",
         "admin.analytics.slackbot.tools",
+        "admin.conversations.kick",
+        "admin.slackbot.skills.list",
+        "admin.slackbot.skills.publish",
+        "admin.slackbot.skills.setAutoEnabled",
+        "admin.slackbot.skills.unpublish",
+        "admin.users.access.pause",
+        "admin.users.access.resume",
+        "admin.users.deactivate",
         "apps.user.connection.bulkUpdate",
         "apps.user.connection.requestAuth",
+        "slackbot.feedback.list",
         "slackbot.skillSets.create",
         "slackbot.skillSets.delete",
         "slackbot.skillSets.info",
@@ -4361,9 +4896,31 @@ def test_slack_answers_each_published_method_no_route_serves(client):
         "slackbot.skillSets.library.remove",
         "slackbot.skillSets.list",
         "slackbot.skillSets.update",
+        "slackbot.skills.create",
+        "slackbot.skills.delete",
+        "slackbot.skills.info",
+        "slackbot.skills.library.add",
+        "slackbot.skills.library.remove",
+        "slackbot.skills.list",
+        "slackbot.skills.update",
+        "slackbot.traces.list",
+        "todos.create",
+        "todos.list",
+        "todos.update",
     } <= set(published.missing_operations("slack"))
+    # `_PROVIDED` is the union over `slack._SERVED_SCOPES`, which names each method a route serves
+    assert {r.path.removeprefix("/slack/api/") for r in slack.router.routes} == set(
+        slack._SERVED_SCOPES
+    )
     for name in sorted(published.missing_operations("slack")):
-        answers = _PUBLISHED_ANSWERS.get(name, ("not_authed", "invalid_auth"))
+        answers = _PUBLISHED_ANSWERS.get(
+            name,
+            (
+                "not_authed",
+                "invalid_auth",
+                _missing_scope_answer(name) if name in _MISSING_SCOPE else _LEFT,
+            ),
+        )
         for verb in ("GET", "POST"):
             errors = answers[verb] if isinstance(answers, dict) else answers
             for (credential, headers), error in zip(credentials, errors):
@@ -4372,12 +4929,41 @@ def test_slack_answers_each_published_method_no_route_serves(client):
                 r = client.request(verb, f"/slack/api/{name}", headers=headers, content=b"")
                 key = (name, verb, credential)
                 got[key] = (r.status_code, r.content)
-                expected[key] = (
-                    (404, b'{"detail":"Not Found"}')
-                    if error == _LEFT
-                    else (200, JSONResponse({"ok": False, "error": error}).body)
-                )
+                if error == _LEFT:
+                    expected[key] = (404, b'{"detail":"Not Found"}')
+                elif isinstance(error, dict):
+                    expected[key] = (200, JSONResponse(error).body)
+                else:
+                    expected[key] = (200, JSONResponse({"ok": False, "error": error}).body)
     assert got == expected
+
+
+#: The two phrasings a baseline note uses when it records a `missing_scope` measured to a user
+#: token: "`missing_scope` naming `SCOPE` to a user token ..." and "`missing_scope` with
+#: `needed` `SCOPE` to a user token ...".
+_MISSING_SCOPE_NOTE = re.compile(
+    r"`missing_scope` (?:naming|with `needed`) `(?P<scope>[a-z0-9_.:-]+)` to a user token"
+)
+
+
+def test_a_baseline_note_recording_missing_scope_is_in_the_missing_scope_table():
+    """Every method whose baseline note records a `missing_scope` measured to a user token,
+    naming the scope it needs, is in `slack._MISSING_SCOPE` with that scope, so a measured
+    refusal cannot sit in the baseline while the router still answers the method 404. A note
+    that names `missing_scope` and a user token in a phrasing `_MISSING_SCOPE_NOTE` does not read
+    fails the test."""
+    noted, unread = {}, []
+    for finding in Baseline.load(baseline_path("slack")).acknowledged.values():
+        if "missing_scope" not in finding.note or "user token" not in finding.note:
+            continue
+        match = _MISSING_SCOPE_NOTE.search(finding.note)
+        if match is None:
+            unread.append(finding.path)
+        else:
+            noted[finding.path] = match["scope"]
+    assert unread == []
+    assert noted, "no baseline note records a user-token missing_scope"
+    assert {name: slack._MISSING_SCOPE.get(name) for name in noted} == noted
 
 
 # --- writes -----------------------------------------------------------------------------------
@@ -4669,8 +5255,8 @@ _LESS = ["[ERROR] must be less than 1000 [json-pointer:/limit]"]
 # Each row is what `conversations.replies` is sent beside `channel` and the parent's `ts`, a
 # value of None not being sent; the messages it serves by place in the thread, the parent 0, or
 # the error and its lines; and the place its next cursor names. An int `ts`, bound or cursor is the
-# place of a message, a (before, place, after) `ts` is that message's ts between the two, and a
-# bytes cursor is sent in base64.
+# place of a message, a (before, place, after) `ts` is that message's ts between the two, `after`
+# in bytes when it is not UTF-8, and a bytes cursor is sent in base64.
 _REPLIES_ROWS = [
     ({}, [0, 1, 2, 3, 4, 5], None),
     ({"limit": 1}, [0, 5], 4),
@@ -4724,6 +5310,8 @@ _REPLIES_ROWS = [
     ),
     ({"ts": ("", 2, "x")}, [2], None),
     ({"ts": ("", 0, "0")}, ("thread_not_found", None), None),
+    # a byte that is not UTF-8 after it
+    ({"ts": ("", 0, b"\xff")}, [0, 1, 2, 3, 4, 5], None),
     # a reply's ts is that reply
     ({"ts": 2, "limit": 1}, [2], None),
     ({"ts": 2, "cursor": 4}, [2], None),
@@ -4778,7 +5366,9 @@ def test_slack_replies_page_a_thread(wclient, slack_thread):
         if isinstance(v, bytes):
             return _b64(v)
         if isinstance(v, tuple):
-            return v[0] + ts[v[1]] + v[2]
+            before, place, after = v
+            value = before + ts[place]
+            return (value.encode() if isinstance(after, bytes) else value) + after
         if not isinstance(v, int) or k == "limit":
             return v
         return _next_ts_of(ts[v]) if k == "cursor" else ts[v]
@@ -4787,7 +5377,11 @@ def test_slack_replies_page_a_thread(wclient, slack_thread):
     for params, served, then in _REPLIES_ROWS:
         sent = {"channel": cid, "ts": ts[0], **{k: at(k, v) for k, v in params.items()}}
         sent = {k: v for k, v in sent.items() if v is not None}
-        body = wclient.post("/slack/api/conversations.replies", headers=h, data=sent).json()
+        body = wclient.post(
+            "/slack/api/conversations.replies",
+            headers={**h, "Content-Type": _FORM},
+            content=urllib.parse.urlencode(sent),
+        ).json()
         key = " ".join(f"{k}={_shown(v)}" for k, v in params.items()) or "nothing"
         lines = body.get("response_metadata", {}).get("messages")
         if isinstance(served, tuple):
@@ -6867,3 +7461,51 @@ def test_a_reply_names_its_threads_root_in_parent_user_id(wclient, tokens, admin
             ([m.get("parent_user_id") for m in answers], {m.get("parent_user_id") for m in listed})
         )
     assert got == [([uid] * 4, {uid}) for _, uid in rows]
+
+
+def test_slack_search_messages_channel_carries_measured_members(tmp_path):
+    """`search.messages` and `search.all` serve a hit's `channel` with the 13 members
+    `_search_match` records."""
+    from backlot.acl import Acl
+
+    records = [
+        {
+            "source_type": "slack",
+            "channel": "general",
+            "content": "canary public hit",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        },
+        {
+            "source_type": "slack",
+            "channel": "board-comp",
+            "content": "canary private hit",
+            "author_email": "ava@acme.com",
+            "readers": ["user:ava@acme.com"],
+        },
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        token = Acl.load(settings.tokens_path, settings.admin_token, settings.org_name)
+        ava = {"Authorization": f"Bearer {token.email_to_token()['ava@acme.com']}"}
+        for method in ("search.messages", "search.all"):
+            matches = client.get(
+                f"/slack/api/{method}", params={"query": "canary"}, headers=ava
+            ).json()["messages"]["matches"]
+            by_name = {m["channel"]["name"]: m["channel"] for m in matches}
+            assert set(by_name) == {"general", "board-comp"}
+            for name, is_private in (("general", False), ("board-comp", True)):
+                assert by_name[name] == {
+                    "id": synth.slack_channel_id(name),
+                    "name": name,
+                    "is_channel": True,
+                    "is_group": False,
+                    "is_im": False,
+                    "is_mpim": False,
+                    "is_private": is_private,
+                    "is_shared": False,
+                    "is_org_shared": False,
+                    "is_ext_shared": False,
+                    "is_pending_ext_shared": False,
+                    "is_archived": False,
+                    "pending_shared": [],
+                }

@@ -504,11 +504,13 @@ def _http_date(value: str) -> datetime | None:
     """A condition's date as real S3 read an `If-Modified-Since` and an `If-Unmodified-Since`
     (us-east-1, 2026-10-13), or ``None`` where it read none and left the condition out: as
     ``sigv2.parse_date`` reads a `Date`, except that the ISO 8601 basic form an `x-amz-date` takes
-    is no date here, and neither is a year past 9999, which a `Date` is a 500 for."""
+    is no date here, and neither is a year past 9999, which a `Date` is a 500 for. A date followed
+    by spaces is read as the date, and one followed by a tab is none, on `If-Modified-Since`,
+    `If-Unmodified-Since` and `If-Range`, GET and HEAD alike (us-east-1, 2026-12-08)."""
     if value[:1].isdigit():
         return None
     try:
-        return sigv2.parse_date(value)
+        return sigv2.parse_date(value.rstrip(" "))
     except sigv2.DateOutOfRange:
         return None
 
@@ -541,6 +543,24 @@ def _precondition(request, etag: str, last_modified: datetime):
             if d is not None and d <= now and last_modified <= d:
                 return ("304", None)
     return None
+
+
+def _if_range_holds(request, etag: str, last_modified: datetime) -> bool:
+    """Whether a `Range` is read beside the request's `If-Range`, as real S3 read one (us-east-1,
+    `Range: bytes=0-3`, GET and HEAD alike, 2026-11-28 and 2026-12-07): with no `If-Range`, with
+    one whose first line starts with `"` or `W/` and whose lines ``_etag_matches`` matches to the
+    unquoted ETag ``etag``, or with one whose first line is a date ``_http_date`` reads that is
+    neither before ``last_modified`` nor after now. So `"x", "<etag>"`, `"<etag>"x` and a date a
+    second after `Last-Modified` keep the range, where the bare ETag, `w/"<etag>"`, `*`, a date in
+    the future and `Last-Modified` in ISO 8601 give the whole object at 200 with no
+    `Content-Range`."""
+    sent = request.headers.getlist("if-range")
+    if not sent:
+        return True
+    if sent[0].startswith(('"', "W/")):
+        return _etag_matches(sent, etag)
+    d = _http_date(sent[0])
+    return d is not None and last_modified <= d <= datetime.now(timezone.utc)
 
 
 def _xml(
@@ -701,11 +721,21 @@ _BUCKET_CHARACTERS = re.compile(r"[-.0-9A-Z_a-z]*")
 
 
 def path_refusal(method: str, raw_path: bytes) -> Response | None:
-    """Real's 400 for a path it cannot read, or None: `InvalidURI`, naming the path as sent, where
-    its escapes do not decode to UTF-8 (``backlot.utf8_escapes.decodes``); then `InvalidBucketName`,
+    """Real's 400 for a path it cannot read, or None: an empty 400 with no `Content-Type` where the
+    bucket, its escapes decoded, is `..`; then `InvalidURI`, naming the path as sent, where its
+    escapes do not decode to UTF-8 (``backlot.utf8_escapes.decodes``); then `InvalidBucketName`,
     naming the bucket with its escapes decoded and a `+` as a space, where the bucket so decoded
-    holds a character outside :data:`_BUCKET_CHARACTERS`. A `HEAD` gets the status and no body
-    (:func:`_head`).
+    holds a character outside :data:`_BUCKET_CHARACTERS` or a nonempty name has fewer than 3 or
+    more than 255 characters. A `HEAD` refused with either of the last two gets the status and no
+    body (:func:`_head`). Each of these 400s closes the connection and a `NoSuchBucket` 404 keeps
+    it, measured on 2026-12-07 and 2026-12-08 (UTC) against `s3.us-east-1.amazonaws.com` on signed
+    requests and on unsigned ones, some with raw bytes past 0x7F in the target.
+
+    Measured on 2026-11-28 (UTC) against `s3.us-east-1.amazonaws.com`, signed, with names of 1, 2,
+    3, 63, 64, 255, 256 and 257 characters, and on 2026-12-07 with no credential, where the length
+    counted was the decoded one, and a bucket sent as `..`, `%2E%2E`, `%2e%2e` or `.%2E` was the
+    empty 400 on a `GET`, `HEAD`, `PUT`, `POST`, `DELETE`, `PATCH` and `OPTIONS` and ahead of a
+    key's `%80`.
 
     Measured on 2026-10-30 (UTC) against `s3.us-east-1.amazonaws.com` with no credential, with a
     `GET` at a bucket that does not exist and in its key: in a bucket name, each printable ASCII
@@ -726,25 +756,31 @@ def path_refusal(method: str, raw_path: bytes) -> Response | None:
     `InvalidURI` naming the path as sent. On 2026-11-09 a `GET` of `\\no%2Fpe` named `\\no` and
     one of `\\nope#x` named `\\nope#x`. Each closed the connection."""
     path = raw_path.removeprefix(b"/s3")
+    decoded = urllib.parse.unquote_plus(path.decode("latin-1"))
+    # a target that starts with a `\` has no `/` ahead of its bucket, which is its first segment
+    rooted = decoded.partition("/")[2] if decoded.startswith("/") else decoded
+    bucket = rooted.partition("/")[0]
+    close = {"Connection": "close"}
+    if bucket == "..":
+        return Response(status_code=400, headers=close)
     if not utf8_escapes.decodes(path):
         refusal = _error(
             "InvalidURI",
             "Couldn't parse the specified URI.",
             f"<URI>{_xml_text(path.decode('latin-1'))}</URI>",
         )
+    elif _BUCKET_CHARACTERS.fullmatch(bucket) and (not bucket or 3 <= len(bucket) <= 255):
+        return None
     else:
-        decoded = urllib.parse.unquote_plus(path.decode("latin-1"))
-        # a target that starts with a `\` has no `/` ahead of its bucket, which is its first segment
-        rooted = decoded.partition("/")[2] if decoded.startswith("/") else decoded
-        bucket = rooted.partition("/")[0]
-        if _BUCKET_CHARACTERS.fullmatch(bucket):
-            return None
         refusal = _error(
             "InvalidBucketName",
             "The specified bucket is not valid.",
             f"<BucketName>{_xml_text(bucket)}</BucketName>",
         )
-    return _head(400) if method == "HEAD" else refusal
+    if method == "HEAD":
+        return _head(400, close)
+    refusal.headers.update(close)
+    return refusal
 
 
 def _no_such_key(key: str) -> Response:
@@ -1047,8 +1083,10 @@ def _head_refusal(selected: list[str], served_on_get: frozenset[str]) -> Respons
     return _head(405, {"Allow": "GET"} if selected[0] in served_on_get else None)
 
 
-def _auth(request: Request):
+def _auth(request: Request, *, parts_before_payload: bool = False):
     """``(caller, visible_ids, None)``, or ``(None, None, refusal)`` for a credential real refuses.
+
+    ``parts_before_payload`` is ``backlot.auth.resolve_sigv4``'s.
 
     An unsigned request is the anonymous caller's, who can see nothing (``backlot.acl``), so every
     bucket is one it cannot see: `NoSuchBucket`, the answer a user gets for a bucket it holds no
@@ -1056,7 +1094,7 @@ def _auth(request: Request):
     (measured 2026-09-29); for one this corpus holds, real says `AccessDenied`, and saying
     `NoSuchBucket` instead keeps an anonymous caller from learning which names the corpus holds.
     """
-    caller, refusal = auth.resolve_sigv4(request)
+    caller, refusal = auth.resolve_sigv4(request, parts_before_payload=parts_before_payload)
     if refusal is not None:
         return None, None, _refused_credential(refusal, request.method == "HEAD")
     return caller, auth.visible_ids(request, caller), None
@@ -1094,10 +1132,10 @@ def _encode_key_token(key: str) -> str:
 
 def _encode_group_token(group_successor: str) -> str:
     """A cursor that resumes past a WHOLE rolled-up CommonPrefixes group at once, rather than
-    past just the last raw key seen — used when the last entry on a page is a CommonPrefix whose
-    raw keys aren't all fetched yet (see ``_list_objects``). ``group_successor`` is already
-    ``store.key_successor(group)``; resumes INCLUSIVE of it (``key >= group_successor``), since
-    that's the smallest key that could possibly fall outside the group."""
+    past just the last raw key seen — used when a truncated page ends on a CommonPrefix (see
+    ``_page``). ``group_successor`` is already ``store.key_successor(group)``; resumes INCLUSIVE
+    of it (``key >= group_successor``), since that's the smallest key that could possibly fall
+    outside the group."""
     return base64.urlsafe_b64encode(("g:" + group_successor).encode()).decode()
 
 
@@ -1419,9 +1457,9 @@ def _group_of(key: str, prefix: str, delimiter: str) -> str | None:
 
 
 def _resume_after(marker: str, prefix: str, delimiter: str) -> tuple[str | None, str | None, bool]:
-    """The bound a V1 ``marker`` resumes from, and ListObjectVersions' ``key-marker``, as
-    ``(after, at, past_the_end)``: inside a group it resumes past the whole group, and anywhere
-    else past the key itself (see ``_list_objects``)."""
+    """The bound a V1 ``marker`` or V2 ``start-after`` resumes from, and ListObjectVersions'
+    ``key-marker``, as ``(after, at, past_the_end)``: inside a group it resumes past the whole
+    group, and anywhere else past the key itself (see ``_list_objects``)."""
     group = _group_of(marker, prefix, delimiter)
     if group:
         at = store.key_successor(group)
@@ -1441,85 +1479,74 @@ def _page(
     at: str | None,
     past_the_end: bool,
     served: int,
-) -> tuple[list, dict, list[tuple[str, str]], bool, str | None]:
-    """One page of rows from the bound ``after``/``at``, rolled up by ``delimiter``, as ``(rows,
-    by_key, entries, is_truncated, group_successor)``: ``entries`` in key order, ``kind`` ``obj``
-    or ``cp``, and ``group_successor`` set when the page ends on a group whose keys run on past it
-    (both listings and ListObjectVersions page this way)."""
-    # The one SQL query: prefix + keyset (`key > after` / `key >= at`) + ACL all pushed down,
-    # walking idx_s3_key(bucket, key) directly in sorted order. Ask for one extra row so IsTruncated
-    # is a plain length check (and so we can tell, below, whether a trailing rolled-up group extends
-    # past this page) — no separate COUNT(*) query. `served` is what this page may hold: the echo is
-    # uncapped but what comes back is not. served=0 is its own case — `rows` is empty after
-    # trimming, IsTruncated is false the way real answers it, and nothing below reads the overflow
-    # row.
-    rows = (
-        []
-        if past_the_end
-        else store.list_s3_objects(
+) -> tuple[dict, list[tuple[str, str]], bool, str | None]:
+    """One page of entries from the bound ``after``/``at``, rolled up by ``delimiter``, as
+    ``(by_key, entries, is_truncated, group_successor)``: ``entries`` in key order, ``kind`` ``obj``
+    or ``cp``, and ``group_successor`` the bound past the group a truncated page ends on (both
+    listings and ListObjectVersions page this way).
+
+    A group takes one of the page's ``served`` slots however many keys it holds, so every page but
+    the last is full. Measured against Amazon S3's ListObjectsV2 and ListObjects on 2026-11-28, on
+    a bucket of 10 keys and 18 common prefixes at its root with 222 more keys under those prefixes:
+    ``delimiter=/&max-keys=2`` walked 14 pages of exactly 2 entries on each, V2's ``KeyCount`` 2 on
+    every one, and ``max-keys=3`` answered one key and two common prefixes with ``KeyCount`` 3.
+    ListObjectVersions pages the same way. On 2026-12-06, on a bucket whose root holds three keys
+    and the common prefixes ``dir/`` of three keys and ``f/`` of two,
+    ``versions&delimiter=/&max-keys=3`` answered the keys ``a.txt`` and ``e.txt`` and the common
+    prefix ``dir/``.
+    """
+    # Each query pushes the prefix, the keyset bound (`key > after` / `key >= at`) and the ACL down
+    # to idx_s3_key(bucket, key) and asks for the slots still open plus one row, the entry that
+    # says IsTruncated. Rows arrive key-ascending, so a first-seen rollup leaves `entries` in key
+    # order: what KeyCount counts and what the cursors are cut from (the caller writes the body in
+    # real's document order, which is not this one). A range scan cannot step over a group, so a
+    # batch that ends inside one is followed by a query from `key_successor(group)`: a group's keys
+    # share a prefix and are contiguous, and one index seek passes them all. A page with no group
+    # is one query, and served=0 none: a page of nothing whose IsTruncated is false.
+    by_key: dict = {}
+    entries: list[tuple[str, str]] = []
+    is_truncated = False
+    group = None  # the group the last row read rolls up into
+    while served > 0 and not past_the_end:
+        want = served + 1 - len(entries)
+        rows = store.list_s3_objects(
             conn,
             bucket,
             prefix=prefix,
             start_after=after,
             start_at=at,
             visible_ids=visible,
-            limit=served + 1,
+            limit=want,
         )
-    )
-    is_truncated = served > 0 and len(rows) > served
-    overflow_row = rows[served] if is_truncated else None  # first not-yet-returned raw row
-    rows = rows[:served]
-    by_key = {r["key"]: r for r in rows}
-
-    # Split into (CommonPrefixes, Contents) using the delimiter, S3-style. `rows` is already
-    # key-ascending (straight off idx_s3_key), so a first-seen dedup below puts `entries` in key
-    # order for free — no second sort. Key order is what KeyCount counts and what both cursors are
-    # cut from; the caller writes the body in real's document order, which is not this one.
-    #
-    # Bounded rollup: CommonPrefixes are computed only over THIS page (<= served+1 raw rows),
-    # never the whole bucket/prefix. Real S3 can afford to enumerate every CommonPrefixes for a
-    # huge delimited listing in one response because it skips whole key ranges internally without
-    # reading every key under them; a plain SQL range scan can't do that skip, so a "folder" (a
-    # rolled-up CommonPrefixes group) can hold more raw keys than fit in one page.
-    entries: list[tuple[str, str]] = []
-    seen_prefix: set[str] = set()
-    for r in rows:
-        k = r["key"]
-        group = _group_of(k, prefix, delimiter)
-        if group is not None:
-            if group not in seen_prefix:
-                seen_prefix.add(group)
+        for r in rows:
+            k = r["key"]
+            if group is not None and k.startswith(group):
+                continue
+            if len(entries) == served:
+                is_truncated = True
+                break
+            group = _group_of(k, prefix, delimiter)
+            if group is None:
+                by_key[k] = r
+                entries.append(("obj", k))
+            else:
                 entries.append(("cp", group))
+        if is_truncated or len(rows) < want:
+            break
+        if group is None:
+            after, at = rows[-1]["key"], None
             continue
-        entries.append(("obj", k))
-
-    # NextContinuationToken: normally the last *raw* key fetched (exclusive keyset bound), same
-    # as before. But if the LAST entry on this page is a CommonPrefixes group and that group's raw
-    # keys extend past this page (the one overflow row we fetched is still inside it — keys
-    # sharing a prefix are always lexicographically contiguous, so if the very next raw key isn't
-    # in the group, nothing further out is either), resuming at "key > last raw key" would walk
-    # straight back into the SAME group and re-emit its already-returned CommonPrefixes on the
-    # next page. Instead resume at "key >= key_successor(group)" — past the group's entire key
-    # range in one bounded index seek, never re-scanning its rows — so each CommonPrefixes is
-    # emitted at most once across all pages, and plain keys still use the last-key cursor.
-    # V1 and ListObjectVersions need no such split: their cursor IS the last entry, group or key,
-    # and a marker naming a group is read back as that same bound (``_resume_after``).
+        after, at = None, store.key_successor(group)
+        if at is None:
+            # That group's key range runs to the end of what a key can spell (see
+            # ``store.key_successor``), so every row still unread rolls up into the entry this
+            # page already carries: the page is complete, not truncated with no cursor to leave by.
+            break
     last_kind, last_val = entries[-1] if entries else (None, None)
-    group_runs_on = (
-        is_truncated
-        and last_kind == "cp"
-        and overflow_row is not None
-        and overflow_row["key"].startswith(last_val)
-    )
-    group_successor = store.key_successor(last_val) if group_runs_on else None
-    if group_runs_on and group_successor is None:
-        # That group's key range runs to the end of what a key can spell (see
-        # ``store.key_successor``), so every row still unfetched rolls up into the CommonPrefixes
-        # entry this page already carries: the page holds every entry there is, and saying
-        # truncated would leave a client a page it cannot page out of — there is no cursor to give
-        # it and nothing left to fetch with one.
-        is_truncated = False
-    return rows, by_key, entries, is_truncated, group_successor
+    # Past the whole group, so a V2 token never walks back into it and emits it again. V1 and
+    # ListObjectVersions name the entry itself, which ``_resume_after`` reads as this same bound.
+    group_successor = store.key_successor(last_val) if is_truncated and last_kind == "cp" else None
+    return by_key, entries, is_truncated, group_successor
 
 
 def _list_objects(
@@ -1620,20 +1647,21 @@ def _list_objects(
         else:
             at = value
     elif start_after:
-        after = start_after
+        # S3 skips the whole delimiter group holding StartAfter (measured 2026-12-06).
+        after, at, past_the_end = _resume_after(start_after, prefix, delimiter)
     elif marker:
         after, at, past_the_end = _resume_after(marker, prefix, delimiter)
     served = min(max_keys, _MAX_KEYS)
-    rows, by_key, entries, is_truncated, group_successor = _page(
+    by_key, entries, is_truncated, group_successor = _page(
         conn, bucket, visible, prefix, delimiter, after, at, past_the_end, served
     )
     last_val = entries[-1][1] if entries else None
     next_token = None
-    if is_truncated and rows and v2:
+    if is_truncated and v2:
         next_token = (
             _encode_group_token(group_successor)
             if group_successor is not None
-            else _encode_key_token(rows[-1]["key"])
+            else _encode_key_token(last_val)
         )
     next_marker = last_val if (is_truncated and entries and not v2 and delimiter) else None
 
@@ -1886,7 +1914,7 @@ def _list_object_versions(request: Request, conn, bucket: str, visible, max_keys
         after, at, past_the_end = _resume_after(key_marker, prefix, delimiter or "")
     else:
         after, at, past_the_end = None, None, False
-    _, by_key, entries, is_truncated, _ = _page(
+    by_key, entries, is_truncated, _ = _page(
         conn,
         bucket,
         visible,
@@ -2114,7 +2142,21 @@ async def object_get(request: Request, bucket: str, key: str):
     `versioning`, `location`, `uploads`, `torrent`, and the conflict "acl, partNumber, uploadId"),
     and a valued one (`?part=x` is GetObject, `?part=x&uploadId=b&partNumber=1` the 405 naming
     `PART`), and so did a HEAD, each measured 2026-11-30. `?part=x&part=y` and `?part=x&part=x` were
-    GetObject and `?part=x&part=y&uploadId=b&partNumber=1` the 405 (2026-12-02)."""
+    GetObject and `?part=x&part=y&uploadId=b&partNumber=1` the 405 (2026-12-02).
+
+    GetObject, a GET with no selector, reads with ``_auth``'s ``parts_before_payload``. Beside a
+    current date, real GetObject answered a malformed header with the three-components 400 in 42 of
+    48 sends and with the hash's 400 in the rest (2026-12-04). With no date, it answered a malformed
+    header beside 64 hex digits or `UNSIGNED-PAYLOAD` with the date's 403 in every send, as it did
+    one beside 64 hex digits with an unreadable date or one two hours back; with no date and no hash
+    or `bogus`, with the date's 403 in 17 of 24 sends and the hash's 400 in the rest; and a header
+    of the right shape with no date and no hash with the date's 403 in 10 of 16 (2026-12-05). A GET
+    with `?acl`, `?tagging`, `?torrent`, `?versioning` or `?location` and a HEAD read the payload
+    hash first, so neither takes ``parts_before_payload``: the GET answered a malformed header with
+    the hash's 400 ahead of the header's and the date's in every send, and the HEAD answered 403 to
+    a malformed header beside 64 hex digits or `UNSIGNED-PAYLOAD` with no date and 400 to one with
+    no hash and no date, malformed or of the right shape (eight sends each, 2026-12-05).
+    """
     head = request.method == "HEAD"
     q = request.query_params
     selected = _key_selected(q)
@@ -2131,7 +2173,7 @@ async def object_get(request: Request, bucket: str, key: str):
     refused = _read_refusal(request, selected, _OBJECT_GET_REFUSALS, _OBJECT_GETS, first)
     if refused is not None:
         return refused
-    caller, visible, err = _auth(request)
+    caller, visible, err = _auth(request, parts_before_payload=not head and not selected)
     if err:
         return err
     # An unsigned GET or HEAD of an object with an override is real's 400, naming no bucket or key,
@@ -2276,10 +2318,12 @@ async def object_get(request: Request, bucket: str, key: str):
     headers["Content-Type"] = ctype
 
     rng = request.headers.get("range")
+    if rng and not _if_range_holds(request, etag.strip('"'), _http_date(last_modified)):
+        rng = None
     status, start, end = 200, 0, total - 1
     if rng:
         parsed = _parse_range(rng, total)
-        if parsed is None:
+        if parsed is _UNSATISFIABLE:
             # No `Content-Range` beside it, on a GET or a HEAD (measured 2026-09-29): real names
             # the size in the body alone.
             if head:
@@ -2290,9 +2334,10 @@ async def object_get(request: Request, bucket: str, key: str):
                 f"<RangeRequested>{escape(rng)}</RangeRequested>"
                 f"<ActualObjectSize>{total}</ActualObjectSize>",
             )
-        start, end = parsed
-        status = 206
-        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        if parsed is not None:
+            start, end = parsed
+            status = 206
+            headers["Content-Range"] = f"bytes {start}-{end}/{total}"
 
     if number is not None:
         # The one part is the whole object, sent as the 206 of its range (2026-09-29).
@@ -2402,7 +2447,10 @@ def _get_part(request: Request, bucket: str) -> Response:
     date with no date and `RequestTimeTooSkewed` dated 2020-01-01; `AWS garbage` got that 403 for an
     empty or unreadable date and, as `Bearer garbage` did, the 500 for one past the year 9999; and
     with a current date `AWS  garbage` got the 400 naming the header as sent and `AWS  <key>:sig`
-    ``_V4_ALGORITHM_ONLY``.
+    ``_V4_ALGORITHM_ONLY``. With a current date `AWS4-HMAC-SHA256 garbage` got the 400 naming the
+    header's three components with no `x-amz-content-sha256`, with `UNSIGNED-PAYLOAD` (2026-12-02)
+    and with `bogus` (2026-12-04), and `AWS4-ECDSA-P256-SHA256 garbage` got it with none
+    (2026-12-04), so the components are read ahead of the payload hash here (``date_first``).
 
     Its query is refused in this order: a repeated `part`, then a missing or repeated `uploadId`,
     then a missing or repeated `partNumber`, the missing one as above and the repeated one 400
@@ -2653,25 +2701,66 @@ def _object_subresource(request: Request, bucket: str, key: str, row, selector: 
     )
 
 
+# One range real reads: `bytes=` exactly as spelt, then `first-last`, `first-` or `-suffix`, in
+# ASCII digits with no space and no second range.
+_READABLE_RANGE = re.compile(r"bytes=([0-9]*)-([0-9]*)")
+_UNSATISFIABLE = "unsatisfiable"
+
+
+def _range_number(digits: str) -> int | None:
+    """One number of a `Range` as real reads it, a Java long, or None past 2**63 - 1, where real
+    reads no range and serves the whole object at 200. The leading zeros come off first, so a run
+    of them never reaches `int()`, which refuses a string of more than 4300 digits.
+
+    Measured against s3.us-east-1.amazonaws.com on 2026-12-03, on a 3358-byte object, GET and HEAD
+    alike: `bytes=0-9223372036854775807` and `bytes=-9223372036854775807` were the 206 of the whole
+    object and `bytes=9223372036854775807-` a 416, where `bytes=0-9223372036854775808`,
+    `bytes=9223372036854775808-`, `bytes=-9223372036854775808` and a number of 30 or 4301 nines in
+    each place were a 200; `bytes=0-` then 4301 zeros and a `3` was the 206 of `bytes=0-3`.
+    """
+    digits = digits.lstrip("0") or "0"
+    if len(digits) > 19:
+        return None
+    value = int(digits)
+    return value if value < 2**63 else None
+
+
 def _parse_range(header: str, total: int):
-    """Parse a single-range ``bytes=…`` header -> (start, end) inclusive, or None if unsatisfiable."""
-    if not header.startswith("bytes="):
+    """A `Range` header -> (start, end) inclusive, ``_UNSATISFIABLE`` for a range real reads but
+    the object cannot hold (its 416), or None for one real does not read, which it answers with the
+    whole object at 200 and no `Content-Range`.
+
+    Measured against s3.us-east-1.amazonaws.com on 2026-11-28, path-style and signed. On a
+    3187-byte object real served the whole object at 200 for `bytes=a-b`, `bytes=5-3`, `0-3`,
+    `bytes=`, `bytes=-`, `bits=0-3`, `Bytes=0-3`, `bytes= 0-3`, `bytes=0-3,5-7` and
+    `bytes=0-5,2-7`, and a 416 for `bytes=3187-` and `bytes=-0`. On a 0-byte object it answered
+    `bytes=0-0`, `bytes=0-`, `bytes=-0`, `bytes=1-2` and `bytes=0-99` with a 416, and `bytes=-1`
+    and `bytes=-99` with a 200 holding no `Content-Range`, on a GET and a HEAD alike.
+    """
+    match = _READABLE_RANGE.fullmatch(header)
+    if match is None:
         return None
-    spec = header[len("bytes=") :].split(",")[0].strip()
-    lo, _, hi = spec.partition("-")
-    try:
-        if lo == "":  # suffix: bytes=-N (last N bytes)
-            n = int(hi)
-            if n <= 0:
-                return None
-            return max(0, total - n), total - 1
-        start = int(lo)
-        end = int(hi) if hi else total - 1
-    except ValueError:
+    lo, hi = match.groups()
+    if lo == "":
+        if hi == "":
+            return None
+        n = _range_number(hi)
+        if n is None:
+            return None
+        if n == 0:
+            return _UNSATISFIABLE
+        if total == 0:
+            return None
+        return max(0, total - n), total - 1
+    start = _range_number(lo)
+    end = _range_number(hi) if hi else None
+    if start is None or (hi and end is None):
         return None
-    if start >= total or start > end:
+    if end is not None and start > end:
         return None
-    return start, min(end, total - 1)
+    if start >= total:
+        return _UNSATISFIABLE
+    return start, total - 1 if end is None else min(end, total - 1)
 
 
 # --- methods this router does not serve -----------------------------------------------------

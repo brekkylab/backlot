@@ -2080,7 +2080,9 @@ def test_byo_provided_key_prefix_is_the_project_key(tmp_path):
         issue = c.get("/atlassian/rest/api/3/issue/PAY-7", headers=hdr).json()
         assert issue["fields"]["project"]["key"] == "PAY"
         found = c.get(
-            "/atlassian/rest/api/3/search/jql", headers=hdr, params={"jql": "project = PAY"}
+            "/atlassian/rest/api/3/search/jql",
+            headers=hdr,
+            params={"jql": "project = PAY", "fields": "summary"},
         ).json()
         assert [i["key"] for i in found["issues"]] == ["PAY-7"]
         projects = c.get("/atlassian/rest/api/3/project/search", headers=hdr).json()
@@ -2124,7 +2126,9 @@ def test_byo_one_provided_key_sets_the_prefix_for_its_keyless_siblings(tmp_path)
         assert served.json()["key"] == keyless
         assert served.json()["fields"]["project"]["key"] == "PAY"
         found = c.get(
-            "/atlassian/rest/api/3/search/jql", headers=hdr, params={"jql": "project = PAY"}
+            "/atlassian/rest/api/3/search/jql",
+            headers=hdr,
+            params={"jql": "project = PAY", "fields": "summary"},
         ).json()
         assert sorted(i["key"] for i in found["issues"]) == sorted([keyless, "PAY-7"])
         projects = c.get("/atlassian/rest/api/3/project/search", headers=hdr).json()
@@ -3871,7 +3875,9 @@ def test_byo_a_displaced_jira_key_moves_and_stays_reachable(tmp_path):
     }
     with client_for(settings, reload=True) as c:
         found = c.get(
-            "/atlassian/rest/api/3/search/jql", headers=hdr, params={"jql": "project = PAY"}
+            "/atlassian/rest/api/3/search/jql",
+            headers=hdr,
+            params={"jql": "project = PAY", "fields": "summary"},
         ).json()
         served = {i["fields"]["summary"]: i["key"] for i in found["issues"]}
         assert served["provided"] == stolen

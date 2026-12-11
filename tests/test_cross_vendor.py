@@ -760,12 +760,18 @@ def test_a_graphql_vendor_writes_a_lone_surrogate_as_an_escape(
 # the middlewares only that method runs.
 _ADMIN = "Bearer {admin}"
 _RUNS = [
-    pytest.param("GET", "/slack/api/auth.test", {}, ["parse_slack_form"], id="slack"),
+    pytest.param(
+        "GET",
+        "/slack/api/auth.test",
+        {},
+        ["render_slack_callback_and_pretty", "parse_slack_form"],
+        id="slack",
+    ),
     pytest.param(
         "POST",
         "/slack/api/auth.test",
         {"Content-Type": "application/x-www-form-urlencoded"},
-        ["warn_slack_post_charset", "parse_slack_form"],
+        ["render_slack_callback_and_pretty", "warn_slack_post_charset", "parse_slack_form"],
         id="slack POST",
     ),
     pytest.param(

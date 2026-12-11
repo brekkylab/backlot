@@ -3,7 +3,7 @@
   "endpoints": [
     "https://api.linear.app/graphql"
   ],
-  "measured": "2026-12-10",
+  "measured": "2026-12-11",
   "root": {
     "query": "Query"
   },
@@ -880,6 +880,13 @@
         "release": {
           "status": "implemented"
         },
+        "sharedWith": {
+          "status": "missing",
+          "type": "[DocumentSharedUser!]!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description begins: \"The users the document is shared with and their roles.\" No corpus states a document or whom one is shared with: a Linear record here is an issue with its team, its comments and the people on it. `documents` answers an empty page for every corpus (`resolve_documents`), and this schema declares no `DocumentSharedUser`. Measured against api.linear.app on 2026-12-11: `documents(first: 2, includeArchived: true){nodes{id sharedWith{role user{id}}}}` answers an empty list in the workspace measured."
+        },
         "slugId": {
           "status": "implemented"
         },
@@ -1089,6 +1096,13 @@
           "kind": "missing_field",
           "severity": "gap",
           "note": "`ContentComparator` is not declared. `documents` answers an empty connection, so no filter key narrows anything."
+        },
+        "sharedWith": {
+          "status": "missing",
+          "type": "UserCollectionFilter",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "`UserCollectionFilter` is not declared. `documents` answers an empty connection, so no filter key narrows anything. Measured against api.linear.app on 2026-12-11: `documents(first: 2, filter: {sharedWith: {some: {isMe: {eq: true}}}})` and `documents(first: 2, filter: {sharedWith: {length: {eq: 0}}})` each answer an empty list."
         },
         "slugId": {
           "status": "implemented"

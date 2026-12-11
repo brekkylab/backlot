@@ -1977,9 +1977,11 @@ async def parse_slack_form(request: Request, call_next):
     method = slack.method_name(request.scope["path"])
     content_type = slack.post_content_type(request)
     args, error = slack.read_body(request.method, content_type, await request.body(), method)
-    if error is not None:
+    if error is not None and not (method == "api.test" and error in slack.JSON_REFUSALS):
         request.state.slack_body_refused = True
         return JSONResponse({"ok": False, "error": error})
+    # `api.test` answers a JSON body it refuses after it has read the credential (``slack.api_test``).
+    request.state.slack_json_refusal = error
     request.state._form = args
     return await call_next(request)
 

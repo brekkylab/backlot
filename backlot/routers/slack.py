@@ -187,6 +187,17 @@ JSON_BODY_METHODS = frozenset(
     }
 )
 
+# The methods that read a JSON object's members as arguments, and the methods that refuse a JSON
+# body that is not one, measured against slack.com/api on 2026-10-20 and 2026-10-31 with a user
+# token. `api.test` and `conversations.history` read the members beside the six above, and
+# `conversations.history` refuses nothing: `{` and `[]` answer `invalid_arguments` for its channel.
+# `api.test` and `auth.test` refuse beside the six, `auth.test` though it takes no argument.
+# Every other read neither reads a JSON body nor refuses one.
+JSON_ARGUMENT_METHODS = JSON_BODY_METHODS | {"api.test", "conversations.history"}
+JSON_REFUSING_METHODS = JSON_BODY_METHODS | {"api.test", "auth.test"}
+#: What real answers a JSON body that does not parse, and a JSON string.
+JSON_REFUSALS = frozenset({"invalid_json", "json_not_object"})
+
 # The write surface. Each lists what Backlot actually READS, the way every other `_P_` here does:
 # a param the vendor documents but Backlot ignores stays an acknowledged gap in the fidelity
 # baseline rather than a declaration that promises behaviour it does not have.
@@ -510,7 +521,8 @@ def read_post_body(
     body is not read. `Content-Encoding` is not read: a gzipped body is read as the bytes it is,
     and a plain one under `gzip`, `bogus` or an empty value is read as itself.
 
-    A JSON body is read for the `method` in :data:`JSON_BODY_METHODS` alone, after every check
+    A JSON body is read for the `method` in :data:`JSON_ARGUMENT_METHODS` and refused, when it does
+    not parse or is a string, for the `method` in :data:`JSON_REFUSING_METHODS`, after every check
     above, so what a body is refused for does not turn on which method it was sent to. Whether a
     JSON body is READ does, and both answers are measured on slack.com: `POST chat.postMessage`
     sent one posted the message (2026-10-21), and `POST chat.getPermalink` sent one answers
@@ -533,15 +545,19 @@ def read_post_body(
             return {}, "invalid_charset"
     if args is None and body and media_type in (_FORM, _MULTIPART):
         return {}, "invalid_form_data"
-    if args is None and body and media_type == "application/json" and method in JSON_BODY_METHODS:
-        return _json_args(body), None
+    if args is None and body and media_type == "application/json":
+        if method in JSON_ARGUMENT_METHODS | JSON_REFUSING_METHODS:
+            return _json_args(body, refuses=method in JSON_REFUSING_METHODS)
     return args or {}, None
 
 
-def _json_args(body: bytes) -> dict[str, str]:
+def _json_args(body: bytes, refuses: bool) -> tuple[dict[str, str], str | None]:
     """The arguments a JSON object body carries, as the text a form field would have carried: a
     client that sends `7` or `true` and one that sends `"7"` or `"true"` name the same argument,
     and a handler reads one type rather than two. A body that is not an object carries none.
+
+    With ``refuses``, a body that does not parse is `invalid_json` and a string `json_not_object`.
+    An array, as measured, is refused by neither and carries no argument.
 
     `token` is dropped. It is a credential in a FORM body and `auth.slack_token` reads it ahead
     of the header, which is right there and wrong here: measured against slack.com on 2026-10-22,
@@ -552,14 +568,16 @@ def _json_args(body: bytes) -> dict[str, str]:
     try:
         parsed = json.loads(body)
     except ValueError:
-        return {}
+        return {}, "invalid_json" if refuses else None
+    if isinstance(parsed, str):
+        return {}, "json_not_object" if refuses else None
     if not isinstance(parsed, dict):
-        return {}
+        return {}, None
     return {
         k: v if isinstance(v, str) else json.dumps(v)
         for k, v in parsed.items()
         if v is not None and k != "token"
-    }
+    }, None
 
 
 def read_body(
@@ -1442,12 +1460,17 @@ async def api_test(request: Request):
     is served. The query's arguments come first in `args`, then the body's, and the token read is
     `token`: in the place of the body's `token` field, an empty one included, and last when it came
     in the bearer header alone. A non-empty `error` answers `ok: false` with that error, `null` for
-    a body's that is not UTF-8, and `args` beside it. Measured against slack.com/api on 2026-10-13
-    and 2026-10-20."""
+    a body's that is not UTF-8, and `args` beside it. A JSON body's members are read as arguments,
+    and one that does not parse or is a string is refused after the credential
+    (:data:`JSON_REFUSALS`). Measured against slack.com/api on 2026-10-13, 2026-10-20 and
+    2026-10-31."""
     if _credential_sent(request):
         _, refusal = _caller_or_error(request)
         if refusal is not None:
             return refusal
+    if json_refusal := getattr(request.state, "slack_json_refusal", None):
+        request.state.slack_body_refused = True
+        return JSONResponse({"ok": False, "error": json_refusal})
     args: dict[str, str | None] = dict(request.query_params)
     form = getattr(request.state, "_form", None)
     if form:

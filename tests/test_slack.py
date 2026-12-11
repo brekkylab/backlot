@@ -5724,6 +5724,56 @@ def test_a_json_body_is_read_only_where_the_spec_declares_one(wclient, tokens, m
     assert saw_the_arguments is reads_json, (method, answered, empty)
 
 
+# (method, JSON body, bearer, want): ``want`` is the error answered, the `args` `api.test` echoes,
+# or True for an answer that is `ok`.
+_JSON_BODIES = [
+    # `api.test` reads a JSON object's members as arguments, a number as the text a form would
+    # carry, and the token last. A body that is not an object carries none, an array included.
+    ("api.test", '{"foo":"1","n":1}', "{admin}", {"foo": "1", "n": "1", "token": _TOKEN}),
+    ("api.test", "[]", "{admin}", {"token": _TOKEN}),
+    # A body that does not parse is `invalid_json` and a string is `json_not_object`, answered
+    # after the credential on `api.test`.
+    ("api.test", "{", "{admin}", "invalid_json"),
+    ("api.test", '"x"', "{admin}", "json_not_object"),
+    ("api.test", "{", "{bogus}", "invalid_auth"),
+    # `auth.test` takes no argument and refuses the same two bodies.
+    ("auth.test", "{", "{admin}", "invalid_json"),
+    ("auth.test", '"x"', "{admin}", "json_not_object"),
+    ("auth.test", "{}", "{admin}", True),
+    # A write refuses them as well, where it answered `invalid_arguments`.
+    ("chat.postMessage", "{", "{admin}", "invalid_json"),
+    ("chat.postMessage", '"x"', "{admin}", "json_not_object"),
+    # `conversations.history` reads the body's `channel` and does not refuse one that does not
+    # parse: it answers for the channel it was never sent.
+    ("conversations.history", '{"channel":"C00000000"}', "{admin}", "channel_not_found"),
+    ("conversations.history", "{", "{admin}", "invalid_arguments"),
+    # A read that takes no JSON body neither reads one nor refuses one.
+    ("conversations.list", "{", "{admin}", True),
+]
+
+
+def test_a_json_body_is_read_and_refused_as_real_does(client, tokens_yaml):
+    """The methods that read a JSON body's members and the ones that refuse a body that does not
+    parse, as ``slack.JSON_ARGUMENT_METHODS`` and ``slack.JSON_REFUSING_METHODS`` record."""
+    t = {"admin": tokens_yaml["admin_token"], "bogus": "xoxb-not-a-real-token"}
+    got, expected = {}, {}
+    for method, body, bearer, want in _JSON_BODIES:
+        headers = {
+            "Authorization": f"Bearer {bearer.format(**t)}",
+            "Content-Type": "application/json",
+        }
+        j = client.post(f"/slack/api/{method}", headers=headers, content=body).json()
+        row = f"{method} {body} {bearer}"
+        if not j["ok"]:
+            got[row] = j["error"]
+        elif method == "api.test":
+            got[row] = {k: _TOKEN if v == t["admin"] else v for k, v in j["args"].items()}
+        else:
+            got[row] = True
+        expected[row] = want
+    assert got == expected
+
+
 def test_reactions_remove_takes_off_the_name_it_was_given(wclient, tokens):
     # Matching any reaction rather than the one named left the suite green.
     h = _uh(tokens, "ava@acme.com")

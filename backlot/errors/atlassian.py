@@ -152,8 +152,8 @@ def owns(path: str) -> bool:
     return path == PREFIX or path.startswith(f"{PREFIX}/")
 
 
-#: This envelope writes a control character's `\\u` escape in upper-case hex, as
-#: :func:`uppercase_control_escapes` does; `backlot.errors.refusal_response` reads the opt-in.
+#: Read by `backlot.errors.refusal_response`: on this envelope's paths, a refusal body that is a
+#: JSON object goes out through :func:`uppercase_control_escapes`.
 uppercase_control_hex = True
 
 
@@ -2363,10 +2363,9 @@ _CONTROL_ESCAPE = re.compile(r"\\(?:u00([0-9a-fA-F]{2})|.)", re.DOTALL)
 
 
 def uppercase_control_escapes(written: str) -> str:
-    """JSON text with each genuine `\\u00XX` escape's hex in upper case, as the writers Atlassian,
-    GitHub and HubSpot answer with write a control character on the paths measured for it:
-    `\\u000B`, where `json.dumps` writes `\\u000b`. Callers apply it only on those paths, so
-    every other answer keeps `json.dumps`' spelling.
+    """JSON text with each genuine `\\u00XX` escape's hex in upper case: `\\u000B`, where
+    `json.dumps` writes `\\u000b`, as Confluence, Jira and GitHub refusals and HubSpot's batch/read
+    207 wrote an echoed control character on 2026-10-12.
 
     Escapes are consumed one at a time, so only an escape the JSON text itself holds is
     upper-cased: a literal `\\u000b` in a string, which the text writes as `\\\\u000b`, keeps its
@@ -2391,10 +2390,9 @@ def rendered(request, status_code: int, body, headers=None) -> Response | None:
     Jira cannot read (:func:`accepts`): `foo` on a 405, the search's 415, the no-endpoint 404 and
     the 406, measured 2026-10-13, which are the ones such a header reaches. Confluence's `errors`
     list, on its 405, 406 and 415, is :func:`confluence_refusal`'s, and its other refusals are
-    written by :func:`_confluence_json` over :func:`uppercase_control_escapes`, whose escapes
-    past U+FFFF are real's own. The upper-casing is this refusal path's alone:
-    `_confluence_json` itself keeps `json.dumps`' spelling, as the CQL search's 200, which
-    writes through it directly, does.
+    :func:`_confluence_json`'s, whose escapes past U+FFFF are real's own, with each control
+    character's escape upper-cased by :func:`uppercase_control_escapes`. The CQL search's 200,
+    which :func:`_confluence_json` writes too, keeps `json.dumps`' lower-case hex.
     """
     if isinstance(body, bytes):
         return Response(body, status_code=status_code, headers=headers)

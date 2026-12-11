@@ -110,9 +110,8 @@ def owns(path: str) -> bool:
     return path.startswith(PREFIX)
 
 
-#: This envelope writes a control character's `\\u` escape in upper-case hex, as
-#: `backlot.errors.atlassian.uppercase_control_escapes` does; the dispatch in
-#: `backlot.errors.refusal_response` reads the opt-in.
+#: Read by `backlot.errors.refusal_response`: on this envelope's paths, a refusal body that is a
+#: JSON object goes out through `backlot.errors.atlassian.uppercase_control_escapes`.
 uppercase_control_hex = True
 
 

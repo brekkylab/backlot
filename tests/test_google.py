@@ -16073,6 +16073,17 @@ _GMAIL_EMPTY_OPERATOR_ROWS = [
     ('subject:" " lunch', ["lunch"]),
     ('label:"" lunch', []),
     ("after:", ["after"]),
+    ('after:"', ["after"]),
+    ('before:"', ["after"]),
+    ('older:"', ["after"]),
+    ('newer:"', ["after"]),
+    ('AFTER:"', ["after"]),
+    ('has:"', ["after"]),
+    ('friday after:"', ["after"]),
+    ('after:" meeting', []),
+    ('-after:"', ["plan", "lunch"]),
+    ('NOT older:"', ["plan", "lunch"]),
+    ('-newer:"', ["plan", "lunch"]),
     ('label:"', ["plan", "lunch", "after"]),
     ('in:"', ["plan", "lunch", "after"]),
     ('subject:"', ["plan", "lunch", "after"]),
@@ -16106,9 +16117,11 @@ _GMAIL_EMPTY_OPERATOR_ROWS = [
 
 def test_gmail_an_empty_or_lone_quoted_operator(tmp_path):
     """Each row is how the comments on `_GMAIL_DROPPED_WHEN_EMPTY`, `_GMAIL_SPACED` and
-    `_GMAIL_LONE_QUOTE` read its query, over both listings; the corpus holds the word `after` so
-    that a bare `after:` can be told from a dropped one, and `subject:" after` from a search
-    term."""
+    `_GMAIL_LONE_QUOTE`, the one on a date operator's lone quote in `_parse_gmail_q`, and
+    `_gmail_negated_date` read its query, over both listings. One message holds `after`, `before`,
+    `older`, `newer` and `has`, so that a bare or lone-quoted operator can be told from a dropped
+    one and `subject:" after` from a search term, and `friday`, as `lunch` does, so that
+    `friday after:"` can be told from `friday` alone."""
     records = [
         {
             "source_type": "gmail",
@@ -16123,7 +16136,7 @@ def test_gmail_an_empty_or_lone_quoted_operator(tmp_path):
         for doc_id, title, content in [
             ("plan", "Rollout plan", "attached"),
             ("lunch", "Lunch", "Friday?"),
-            ("after", "Later", "see after the meeting"),
+            ("after", "Later", "after the meeting on Friday, before the older and newer one has"),
         ]
     ]
     settings = tiny_corpus(tmp_path, records)

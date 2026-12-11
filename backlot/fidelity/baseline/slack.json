@@ -3,7 +3,7 @@
   "endpoints": [
     "https://docs.slack.dev/reference/methods.md"
   ],
-  "measured": "2026-12-08",
+  "measured": "2026-12-10",
   "operations": [
     {
       "operation": "admin.analytics.getFile",
@@ -3401,6 +3401,14 @@
       "severity": "gap"
     },
     {
+      "operation": "slackbot.feedback.list",
+      "id": "slackbot.feedback.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-10 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `not_an_enterprise` to a user token whose `auth.test` names no `enterprise_id`, where `slackbot.feedback.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those three credentials. No credential in the environment belongs to an Enterprise organization, so a successful response shape rests on the reference alone."
+    },
+    {
       "operation": "slackbot.skillSets.create",
       "id": "slackbot.skillSets.create",
       "status": "missing",
@@ -3527,6 +3535,14 @@
       "kind": "missing_operation",
       "severity": "gap",
       "note": "Measured against slack.com on 2026-10-29 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token whose scopes do not include it, where `slackbot.skills.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those three credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.traces.list",
+      "id": "slackbot.traces.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-10 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `not_an_enterprise` to a user token whose `auth.test` names no `enterprise_id`, where `slackbot.feedback.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those three credentials. No credential in the environment belongs to an Enterprise organization, so a successful response shape rests on the reference alone."
     },
     {
       "operation": "stars.add",

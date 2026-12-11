@@ -861,6 +861,12 @@
         "application/json"
       ]
     },
+    "POST /rest/api/3/agents/sessions/search": {
+      "consumes": [
+        "application/json"
+      ],
+      "body": "optional"
+    },
     "POST /rest/api/3/app/field/context/configuration/list": {
       "consumes": [
         "application/json"

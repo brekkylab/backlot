@@ -473,13 +473,15 @@ _INT_NAME = re.compile(r"0|-?[1-9][0-9]*")
 
 
 class Undecodable(str):
-    """A form value whose bytes are not UTF-8. Real reads it as an argument that is there and names
-    nothing: `channel=%FF` is `channel_not_found`, `limit=%FF` the number refusal and `token=%FF`
-    `invalid_auth`, beside a valid bearer header too. So it is a U+FFFD to the methods, and
-    `api_test` echoes it as `null`, as real does. Two arguments are the exceptions: real answers
-    `internal_error` for a search's `query`, on each search method, after the credential and the
-    number and `sort_dir` refusals, and `conversations_replies` reads its `ts` from `text`, the
-    value with U+FFFD in place of what is not UTF-8 and the rest kept."""
+    """A form or query-string value whose bytes are not UTF-8. Real reads a form's as an argument
+    that is there and names nothing: `channel=%FF` is `channel_not_found`, `limit=%FF` the number
+    refusal and `token=%FF` `invalid_auth`, beside a valid bearer header too. So it is a U+FFFD to
+    the methods, and `api_test` echoes it as `null`, as real does. Two arguments are the exceptions:
+    real answers `internal_error` for a search's `query` in a form, on each search method, after the
+    credential and the number and `sort_dir` refusals, and `conversations_replies` reads its `ts`
+    from `text`, the value with U+FFFD in place of what is not UTF-8 and the rest kept. A search's
+    `query` in the query string is served (slack.com/api, 2026-12-09, `query=%FF` on each search
+    method)."""
 
     text: str
 
@@ -611,6 +613,18 @@ def read_body(
     return args, error
 
 
+def read_query_string(query: bytes) -> tuple[dict[str, str], str | None]:
+    """The arguments a query string carries, as real reads them, and the error real refuses them
+    with instead of running the method, or None. The names are read as a body's names are read
+    (:func:`_register`): `.` and a space are `_`, a `[` with no `]` after it is `_`, and an integer
+    name is no argument. Its pieces are read by :func:`_query_pairs`, and a query that names
+    nothing is no argument rather than a refusal.
+
+    Measured against slack.com/api on 2026-10-20, one `GET /api/api.test` per row."""
+    args, error = _register(_query_pairs(query))
+    return args or {}, error
+
+
 def _form_pairs(body: bytes) -> list[tuple[bytes, bytes]]:
     """The decoded (name, value) of each `&`-separated piece of a form body that holds a `=`: a
     piece without one is dropped (`a=b&c` reads `a` alone, and `a` alone is `invalid_form_data`).
@@ -620,6 +634,17 @@ def _form_pairs(body: bytes) -> list[tuple[bytes, bytes]]:
         name, eq, value = piece.partition(b"=")
         if eq:
             pairs.append((_unquote(name), _unquote(value)))
+    return pairs
+
+
+def _query_pairs(query: bytes) -> list[tuple[bytes, bytes]]:
+    """The decoded (name, value) of each `&`-separated piece of a query string: a piece without
+    `=` is an argument with an empty value (`?a` echoes `"a": ""`), where a form body drops it
+    (:func:`_form_pairs`). `+` is a space and `%XX` a byte, and any other `%` is kept as sent."""
+    pairs = []
+    for piece in query.split(b"&"):
+        name, eq, value = piece.partition(b"=")
+        pairs.append((_unquote(name), _unquote(value) if eq else b""))
     return pairs
 
 
@@ -1094,15 +1119,27 @@ _ANSWERED_BY_ARGUMENTS = {
 #: 2026-10-20 for `emoji.list`, `files.list` and `admin.users.list`: each answered `200` with
 #: `missing_scope`, `needed` the scope below and `provided` the token's scopes as the
 #: `x-oauth-scopes` header of its `auth.test` answer gives them. On 2026-12-08 the three `todos`
-#: methods answered that user token the same, each as a `GET` and as a `POST` with no argument.
-#: Each `needed` below is also the scope the method's own page on docs.slack.dev lists for a user
-#: token, read 2026-12-01, and for the three `todos` methods read 2026-12-08. The four
-#: served methods the bot token was refused for (`conversations.list`, `conversations.info`,
+#: methods answered that user token the same, each as a `GET` and as a `POST` with no argument, and
+#: so did the `slackbot.*` methods below and the `admin.*` ones but `admin.conversations.search` and
+#: `admin.users.list`, each as a `GET` and as a form `POST` with no argument. Each `needed` below is
+#: also the scope the method's own page on docs.slack.dev lists for a user token, read 2026-12-09
+#: for those 26 methods, 2026-12-08 for the three `todos` methods and 2026-12-01 for the rest. The
+#: four served methods the bot token was refused for (`conversations.list`, `conversations.info`,
 #: `users.list`, `users.info`) are not here: a token that resolves is served them here whatever
-#: scopes it holds. A method not in this table keeps the router's 404 for a token that resolves,
-#: until it is measured the same way.
+#: scopes it holds. A method neither this table nor :data:`_NOT_AN_ENTERPRISE` holds keeps the
+#: router's 404 for a token that resolves, until it is measured the same way.
 _MISSING_SCOPE: dict[str, str] = {
+    "admin.analytics.members.activity": "admin.analytics:read",
+    "admin.analytics.members.metadata": "admin.analytics:read",
+    "admin.conversations.kick": "admin.conversations:write",
     "admin.conversations.search": "admin.conversations:read",
+    "admin.slackbot.skills.list": "admin.skills:read",
+    "admin.slackbot.skills.publish": "admin.skills:write",
+    "admin.slackbot.skills.setAutoEnabled": "admin.skills:write",
+    "admin.slackbot.skills.unpublish": "admin.skills:write",
+    "admin.users.access.pause": "admin.users:write",
+    "admin.users.access.resume": "admin.users:write",
+    "admin.users.deactivate": "admin.users:write",
     "admin.users.list": "admin.users:read",
     "bookmarks.list": "bookmarks:read",
     "dnd.info": "dnd:read",
@@ -1112,6 +1149,22 @@ _MISSING_SCOPE: dict[str, str] = {
     "files.remote.list": "remote_files:read",
     "pins.list": "pins:read",
     "reminders.list": "reminders:read",
+    "slackbot.skillSets.create": "skills:write",
+    "slackbot.skillSets.delete": "skills:write",
+    "slackbot.skillSets.info": "skills:read",
+    "slackbot.skillSets.items.add": "skills:write",
+    "slackbot.skillSets.items.remove": "skills:write",
+    "slackbot.skillSets.library.add": "skills:write",
+    "slackbot.skillSets.library.remove": "skills:write",
+    "slackbot.skillSets.list": "skills:read",
+    "slackbot.skillSets.update": "skills:write",
+    "slackbot.skills.create": "skills:write",
+    "slackbot.skills.delete": "skills:write",
+    "slackbot.skills.info": "skills:read",
+    "slackbot.skills.library.add": "skills:write",
+    "slackbot.skills.library.remove": "skills:write",
+    "slackbot.skills.list": "skills:read",
+    "slackbot.skills.update": "skills:write",
     "stars.list": "stars:read",
     "team.info": "team:read",
     "team.profile.get": "users.profile:read",
@@ -1122,6 +1175,21 @@ _MISSING_SCOPE: dict[str, str] = {
     "usergroups.users.list": "usergroups:read",
     "users.profile.get": "users.profile:read",
 }
+#: Methods no route here serves that real answers `not_an_enterprise` to a token that resolves but
+#: belongs to no Enterprise organization, as every Backlot token does (its `auth.test` answers
+#: `is_enterprise_install: false` and names no `enterprise_id`). Measured against slack.com/api on
+#: 2026-12-10, each as a `GET` and as a `POST` with no argument, to such a user token; with no
+#: token and a bogus one each answered `not_authed` and `invalid_auth`, and
+#: `slackbot.feedback.nosuchthing` and `admin.analytics.nosuchthing` answered `unknown_method`
+#: with all three.
+_NOT_AN_ENTERPRISE = frozenset(
+    {
+        "admin.analytics.slackbot.skills",
+        "admin.analytics.slackbot.tools",
+        "slackbot.feedback.list",
+        "slackbot.traces.list",
+    }
+)
 #: The scopes each method Backlot serves accepts, as the method's own page on docs.slack.dev
 #: lists them for a user token, read 2026-12-01. The three search methods list `search:read` for
 #: a user token and none for a bot token; `api.test`, `auth.test` and `chat.getPermalink` list
@@ -1257,11 +1325,11 @@ def unserved_answer(request: Request) -> Response | None:
     the method would read, or the answer :data:`_OTHER_ANSWERS` holds for it; `unknown_method` with
     the name for one it has none by, whatever the credential; and its 404 page for a path that names
     no method. A credential that resolves, on a method :data:`_OTHER_ANSWERS` does not hold, is
-    answered `missing_scope` where :data:`_MISSING_SCOPE` holds the scope it needs and left to the
-    router otherwise, and so is a method of :data:`_ANSWERED_BY_ARGUMENTS` but for the answers its
-    comment gives here, and so are an empty name, the names `.` and `..`, a path ending in `/`, and
-    a name after an escaped run, which ``backlot.main.merge_slashes_before_a_slack_method_name``
-    does not merge."""
+    answered `not_an_enterprise` where :data:`_NOT_AN_ENTERPRISE` holds it, `missing_scope` where
+    :data:`_MISSING_SCOPE` holds the scope it needs, and left to the router otherwise, and so is a
+    method of :data:`_ANSWERED_BY_ARGUMENTS` but for the answers its comment gives here, and so are
+    an empty name, the names `.` and `..`, a path ending in `/`, and a name after an escaped run,
+    which ``backlot.main.merge_slashes_before_a_slack_method_name`` does not merge."""
     path = request.scope["path"]
     rest = path.removeprefix("/slack/api/")
     if rest in ("", ".", "..") or path.endswith("/"):
@@ -1283,6 +1351,8 @@ def unserved_answer(request: Request) -> Response | None:
     refusal = _caller_or_error(request)[1]
     if other is None:
         if refusal is None:
+            if name in _NOT_AN_ENTERPRISE:
+                return _err("not_an_enterprise")
             needed = _MISSING_SCOPE.get(name)
             if needed is not None:
                 return JSONResponse(
@@ -1628,13 +1698,16 @@ async def api_test(request: Request):
     is served. The query's arguments come first in `args`, then the body's, and the token read is
     `token`: in the place of the body's `token` field, an empty one included, and last when it came
     in the bearer header alone. A non-empty `error` answers `ok: false` with that error, `null` for
-    a body's that is not UTF-8, and `args` beside it. Measured against slack.com/api on 2026-10-13
-    and 2026-10-20."""
+    one that is not UTF-8, and `args` beside it. Measured against slack.com/api on 2026-10-13 and
+    2026-10-20."""
+    query, _ = registered_query(request)
     if _credential_sent(request):
         _, refusal = _caller_or_error(request)
         if refusal is not None:
             return refusal
-    args: dict[str, str | None] = dict(request.query_params)
+    args: dict[str, str | None] = {
+        k: None if isinstance(v, Undecodable) else v for k, v in query.items()
+    }
     form = getattr(request.state, "_form", None)
     if form:
         args.update({k: None if isinstance(v, Undecodable) else v for k, v in form.items()})
@@ -2310,7 +2383,8 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool, highlight: boo
     if err is not None:
         return err, None, None
     query = _param(request, "query") or ""
-    if isinstance(query, Undecodable):
+    form = getattr(request.state, "_form", None) or {}
+    if isinstance(form.get("query"), Undecodable):
         return _err("internal_error"), None, None
     # Absent is `invalid_arguments` above, and blank is `no_query` (`_QUERY_BLANKS`).
     if not query.strip(_QUERY_BLANKS):
@@ -2386,7 +2460,8 @@ async def search_files(request: Request):
     if err is not None:
         return err
     query = _param(request, "query") or ""
-    if isinstance(query, Undecodable):
+    form = getattr(request.state, "_form", None) or {}
+    if isinstance(form.get("query"), Undecodable):
         return _err("internal_error")
     if not query.strip(_QUERY_BLANKS):
         return _err("no_query")
@@ -3802,15 +3877,27 @@ def _channel_name(conn, channel_id: str) -> str | None:
     return None
 
 
+def registered_query(request: Request) -> tuple[dict[str, str], str | None]:
+    """A request's query string as real reads it (:func:`read_query_string`), parsed once per
+    request."""
+    cached = getattr(request.state, "_query", None)
+    if cached is None:
+        cached = read_query_string(request.scope.get("query_string", b""))
+        request.state._query = cached
+    return cached
+
+
 def _param(request: Request, key: str) -> str | None:
     """An argument's value: the body's (``read_post_body``), else the query string's. Real reads the
     body's when both send one (slack.com/api, 2026-10-20): on `api.test`, on `limit` on
     `conversations.list`, `users.list` and `conversations.history`, on `count` on `search.messages`
-    and on `types` on `conversations.list`."""
+    and on `types` on `conversations.list`. The query string's names are read as real reads them
+    (:func:`registered_query`), so `a.b` in the query is the `a_b` a method asks for."""
     form = getattr(request.state, "_form", None)
     if form and key in form:
         return form[key]
-    return request.query_params.get(key)
+    query, _ = registered_query(request)
+    return query.get(key)
 
 
 # How real reads the numbers a paged method takes, measured against slack.com/api from 2026-10-10

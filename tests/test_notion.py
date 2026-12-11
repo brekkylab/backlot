@@ -218,6 +218,8 @@ _PUBLISHED_NOT_SERVED_ROWS = [
     ("POST", f"/notion/v1/ai/skills/{_ID}/upload"),
     ("POST", "/notion/v1/meeting_notes"),
     ("PATCH", f"/notion/v1/meeting_notes/{_ID}"),
+    ("GET", f"/notion/v1/custom_block_definitions/{_ID}"),
+    ("PATCH", f"/notion/v1/custom_block_definitions/{_ID}"),
 ]
 
 
@@ -5279,3 +5281,148 @@ def test_notion_search_trims_its_query_as_javascript_does(client, notion_h):
         r = client.post("/notion/v1/search", json={"query": text}, headers=notion_h)
         answered[text] = (r.status_code, r.json().get("results"))
     assert answered == {text: (200, everything if every else []) for text, every in _JS_TRIMMED}
+
+
+# Pages and one database whose bodies hold words no title holds, and a page only its author can
+# see. `title` is what search reads; `content` is what it must not.
+_TITLE_SEARCH_RECORDS = [
+    {
+        "source_type": "notion",
+        "doc_id": "ns-payroll",
+        "title": "Payroll notes",
+        "content": "rollout",
+        "author_email": "hana@acme.com",
+        "visibility": "private",
+    },
+    {
+        "source_type": "notion",
+        "doc_id": "ns-sprint",
+        "title": "Sprint Board",
+        "content": "rollout notes and the Runbooks index",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "notion",
+        "doc_id": "ns-home",
+        "title": "Platform Team Home",
+        "content": "the current sprint",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "notion",
+        "doc_id": "ns-oncall",
+        "title": "Notion On-call Runbook",
+        "content": "Check dashboards, roll back, page on-call.",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "notion",
+        "doc_id": "ns-running",
+        "title": "Running notes",
+        "content": "unrelated",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "notion",
+        "doc_id": "ns-ko",
+        "title": "스프린트 계획",
+        "content": "rollout",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "notion",
+        "doc_id": "ns-tasks",
+        "subtype": "database",
+        "title": "Eng Tasks",
+        "content": "Team task tracker.",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "properties": {"Status": {"type": "select"}},
+    },
+]
+
+
+def test_notion_search_matches_a_prefix_of_a_title_word(tmp_path):
+    """What `POST /v1/search` lists for each query, in its order. The rule is
+    ``store._title_has_word_prefixes``."""
+    page, source = synth.notion_id, synth.notion_data_source_id
+    sprint, oncall, running, ko, payroll = (
+        page("ns-sprint"),
+        page("ns-oncall"),
+        page("ns-running"),
+        page("ns-ko"),
+        page("ns-payroll"),
+    )
+    tasks = source("ns-tasks")
+    # query, object filter or none, the ids search lists
+    rows = [
+        ("rollout", None, []),
+        ("Runbooks", None, []),
+        ("dashboards", None, []),
+        ("tracker", None, []),
+        ("Spri", None, [sprint]),
+        ("spri", None, [sprint]),
+        ("SPRINT", None, [sprint]),
+        ("Spri Boa", None, [sprint]),
+        ("on-call", None, [oncall]),
+        ("runn", None, [running]),
+        ("running", None, [running]),
+        ("runbook", None, [oncall]),
+        ("run", None, [oncall, running]),
+        ("Pay", None, [payroll]),
+        ("스프", None, [ko]),
+        ("스프린", None, [ko]),
+        ("계획", None, [ko]),
+        ("스프 계", None, [ko]),
+        ("Tas", None, [tasks]),
+        ("Eng Tasks", None, [tasks]),
+        ("Tas", "page", []),
+        ("Tas", "data_source", [tasks]),
+        ("Spri", "page", [sprint]),
+        ("Spri", "data_source", []),
+    ]
+    settings = tiny_corpus(tmp_path, _TITLE_SEARCH_RECORDS)
+    with client_for(settings) as client:
+        headers = {
+            "Authorization": f"Bearer {settings.admin_token}",
+            "Notion-Version": DATA_SOURCES_VERSION,
+        }
+        answered = {}
+        for query, kind, _ids in rows:
+            body = {"query": query}
+            if kind:
+                body["filter"] = {"property": "object", "value": kind}
+            r = client.post("/notion/v1/search", json=body, headers=headers)
+            answered[(query, kind)] = (
+                r.status_code,
+                [hit["id"] for hit in r.json()["results"]],
+            )
+        cursor = client.post(
+            "/notion/v1/search",
+            json={"query": "Spri", "start_cursor": sprint, "page_size": 1},
+            headers=headers,
+        )
+        answered["cursor"] = (
+            cursor.status_code,
+            [hit["id"] for hit in cursor.json().get("results", [])],
+        )
+        ava = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+        scoped = client.post(
+            "/notion/v1/search",
+            json={"query": "Pay"},
+            headers={**headers, "Authorization": f"Bearer {ava}"},
+        )
+        answered["Pay for ava"] = (
+            scoped.status_code,
+            [hit["id"] for hit in scoped.json()["results"]],
+        )
+    assert answered == {
+        **{(query, kind): (200, ids) for query, kind, ids in rows},
+        "cursor": (200, [sprint]),
+        "Pay for ava": (200, []),
+    }

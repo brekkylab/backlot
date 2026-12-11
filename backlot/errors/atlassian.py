@@ -987,6 +987,16 @@ def start_too_large() -> AtlassianError:
     )
 
 
+def trashed_content_in_space() -> AtlassianError:
+    """`content`'s 403 (``backlot.routers.atlassian.confluence_content_list`` says when), the body
+    as Confluence Cloud answered it on 2026-12-09."""
+    return _service_refusal(
+        403,
+        "api.PermissionException",
+        "User not permitted to read trashed or deleted content.",
+    )
+
+
 def search_cursor_refused(*, failed: bool = False) -> AtlassianError:
     """The CQL search's refusal of a `cursor` it cannot page by
     (``backlot.routers.atlassian._cql_search_after`` says which): a 400, or with ``failed`` a 500.
@@ -2844,8 +2854,8 @@ def _jira_v2_spellings() -> dict[str, str]:
     """The `/rest/api/2` spelling of each operation the Jira baseline acknowledges ``missing``
     under `/rest/api/3` and lists under `/rest/api/2` not at all, the `/rest/api/3` row it spells.
 
-    Jira serves under `/rest/api/2` what its v3 document alone publishes (the nine under `bulk/`
-    and the two under `agents/bulk/invoke/`), and answers it there as under `/rest/api/3`. Measured
+    Jira serves under `/rest/api/2` the eleven operations its v3 document alone publishes under
+    `bulk/` and `agents/bulk/invoke/`, and answers each there as under `/rest/api/3`. Measured
     on Jira Cloud 2026-10-13 under both versions: with no credential, the three `GET`s, the eight
     `POST`s with `{}` as `application/json` and an `OPTIONS` on each path were the 401, and each
     `POST` with a `text/plain` body the 415; with a non-administrator's credential,
@@ -2853,8 +2863,12 @@ def _jira_v2_spellings() -> dict[str, str]:
     two agent invocations their 400, while `POST bulk/issues/nosuchthing` was the 404 of a path
     neither document publishes. The baseline lists what each document publishes, so these spellings
     are read here rather than written there.
+
+    `agents/sessions/search` has none: on 2026-12-10, with no credential and with a
+    non-administrator's, every `POST` to `/rest/api/2/agents/sessions/search` drew 404 "No endpoint
+    POST /rest/api/2/agents/sessions/search."
     """
-    listed = {e["operation"] for e in _JIRA_BASELINE}
+    listed = {e["operation"] for e in _JIRA_BASELINE} | {"POST /rest/api/2/agents/sessions/search"}
     spellings = {}
     for e in _JIRA_BASELINE:
         method, path = e["operation"].split(" ", 1)

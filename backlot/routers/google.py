@@ -2911,9 +2911,16 @@ def _by_thread(rows) -> list:
 
 def _gmail_max_results(request: Request) -> list[int]:
     """Every `maxResults` the request sends, each read as Gmail's proto layer reads it, a uint32
-    (:func:`_gmail_uint32`). Where that refusal stands is :func:`_refuse_another_mailbox`'s to say.
-    What the method makes of the values is :func:`_gmail_page`'s."""
-    return _typed_query(request, {"maxResults": _gmail_uint32})["maxResults"]
+    (:func:`_gmail_uint32`), with every `includeSpamTrash` read beside them
+    (:func:`_gmail_include_spam_trash`). A bad value of either, at any repeat, is refused in one
+    400 naming each. Measured on 2026-12-10 on both listings:
+    `includeSpamTrash=abc&includeSpamTrash=true` and the same two in the other order were each
+    the 400 naming `abc`, and `maxResults=abc&includeSpamTrash=abc` the 400 naming both, on
+    `messages.list` either first from one request to the next. Where that refusal stands is
+    :func:`_refuse_another_mailbox`'s to say. What the method makes of the values is
+    :func:`_gmail_page`'s."""
+    readers = {"maxResults": _gmail_uint32, "includeSpamTrash": _gmail_include_spam_trash}
+    return _typed_query(request, readers)["maxResults"]
 
 
 def _gmail_page(request: Request, listing: str, sizes: list[int]) -> tuple[int, int]:
@@ -2974,43 +2981,54 @@ def _gmail_uint32(raw: str) -> int:
     )
 
 
-# The `format` enums `messages.get` and `threads.get` read, as the proto layer reads them
-# (`_query_enum`): the names are the proto's, so `MINIMAL` answers as `minimal` does, a number
-# names the value it is the number of, and anything else — an empty value included — is the 400
-# the issue records (`Invalid value at 'format' (type.googleapis.com/caribou.api.proto.…Format)`).
-# `threads.get` holds no `RAW`: real refuses it with that same 400, measured on 2026-09-30.
+# The `format` enums `messages.get` and `threads.get` read (`_query_enum`), each name at the
+# number real serves it for. Measured on 2026-12-10: on `messages.get`, `1` to `4` answered
+# `minimal`, `full`, `raw` and `metadata`, while `0` and `FORMAT_UNSPECIFIED` were refused, as
+# `_gmail_format` refuses the name at 0, and `5`, which answered as `2` does, is refused here, no
+# name being known for it. On `threads.get`, `0`, `1` and `2` answered `full`, `metadata` and
+# `minimal`, and `3`, `FORMAT_UNSPECIFIED` and `raw` were refused, `raw` as on 2026-09-30.
 _GMAIL_MESSAGE_FORMAT = protojson.Enum(
     "type.googleapis.com/caribou.api.proto.GetMessageRequest.Format",
     ("FORMAT_UNSPECIFIED", "MINIMAL", "FULL", "RAW", "METADATA"),
 )
 _GMAIL_THREAD_FORMAT = protojson.Enum(
     "type.googleapis.com/caribou.api.proto.GetThreadRequest.Format",
-    ("FORMAT_UNSPECIFIED", "MINIMAL", "FULL", "METADATA"),
+    ("FULL", "METADATA", "MINIMAL"),
 )
 
 
 def _gmail_format(request: Request, route: str) -> str:
-    """The `format` a Gmail get serves, in the spelling :func:`_gmail_message` reads — `full`
-    when the request sends none, or `FORMAT_UNSPECIFIED`.
+    """The `format` a Gmail get serves, lower-cased as :func:`_gmail_message` reads it: the last
+    one sent, or `full` when the request sends none.
+
+    Every repeat is read as the route's enum, and one real cannot read is its 400 at either end:
+    measured on 2026-12-10 on both gets, `bogus&full` and `full&bogus` were each the 400 naming
+    `bogus`, while `minimal&full` answered `full` and `full&minimal` `minimal`.
 
     Read before the id and before the other-mailbox refusal: measured on 2026-10-01, real
     reads `format` ahead of the id on both get routes, so a refused `format` is its 400
     whatever the id is, and on 2026-10-13 the refusal comes ahead of the other-mailbox
     refusal too."""
     enum = _GMAIL_MESSAGE_FORMAT if route == "messages" else _GMAIL_THREAD_FORMAT
-    name = _query_enum(request.query_params.get("format", "full"), "format", enum)
-    return "full" if name == "FORMAT_UNSPECIFIED" else name.lower()
+
+    def read(raw: str) -> str:
+        name = _query_enum(raw, "format", enum)
+        if name == "FORMAT_UNSPECIFIED":
+            raise gerr.invalid_field_value("format", _enum_error("format", enum, raw))
+        return name
+
+    sent = _typed_query(request, {"format": read})["format"]
+    return sent[-1].lower() if sent else "full"
 
 
-def _gmail_include_spam_trash(request: Request) -> bool:
-    """Whether `messages.list` or `threads.list` is asked to include spam and trash, read as
-    the proto layer reads a bool (:func:`_query_bool`): `abc` is its 400, measured on
-    2026-09-30.
+def _gmail_include_spam_trash(raw: str) -> bool:
+    """One `includeSpamTrash` sent to `messages.list` or `threads.list`, read as the proto layer
+    reads a bool (:func:`_query_bool`): measured on 2026-12-10, `1`, `yes`, `t`, `Y`, `0`, `no`
+    and `TRUE` were served and an empty value, `on`, `2`, `01` and `1.0` refused.
 
-    Read after `maxResults` and before the other-mailbox refusal, as the 2026-10-13
-    measurement says. The value changes nothing on a corpus whose messages carry no `SPAM`
-    or `TRASH` label, so it is read for the refusal alone until a corpus says otherwise."""
-    return _query_bool(request.query_params.get("includeSpamTrash"), "include_spam_trash")
+    The value changes nothing on a corpus whose messages carry no `SPAM` or `TRASH` label, so it
+    is read for the refusal alone until a corpus says otherwise."""
+    return _query_bool(raw, "include_spam_trash")
 
 
 def _gmail_ids(row) -> tuple[str, str]:
@@ -3033,7 +3051,6 @@ async def gmail_messages_list(user_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
     sizes = _gmail_max_results(request)
-    _gmail_include_spam_trash(request)
     _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     mailbox = _mailbox_container(conn, caller, user_id)  # None = all mailboxes
@@ -3146,7 +3163,6 @@ async def gmail_threads_list(user_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
     sizes = _gmail_max_results(request)
-    _gmail_include_spam_trash(request)
     _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     # The MAILBOX's threads, like messages.list and like real Gmail — not the threads the caller

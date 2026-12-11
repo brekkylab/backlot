@@ -538,9 +538,11 @@ def test_gmail_an_unparsable_id_is_an_invalid_argument(client, admin_h):
     }
 
 
-def _gmail_invalid_value(field: str, message: str) -> dict:
-    """The 400 error object a proto-layer refusal of one typed value records
-    (:func:`gerr.invalid_field_value`), as :func:`_max_results_refusal` builds the uint32 one."""
+def _gmail_invalid_value(*violations: tuple[str, str]) -> dict:
+    """The 400 error object a proto-layer refusal of typed values records
+    (:func:`gerr.invalid_field_values`), one ``(field, message)`` pair per refused value, as
+    :func:`_max_results_refusal` builds the uint32 one."""
+    message = "\n".join(text for _, text in violations)
     return {
         "code": 400,
         "message": message,
@@ -549,16 +551,22 @@ def _gmail_invalid_value(field: str, message: str) -> dict:
         "details": [
             {
                 "@type": "type.googleapis.com/google.rpc.BadRequest",
-                "fieldViolations": [{"field": field, "description": message}],
+                "fieldViolations": [
+                    {"field": field, "description": text} for field, text in violations
+                ],
             }
         ],
     }
 
 
-def _gmail_bool_refusal(value: str) -> dict:
-    """The 400 an `includeSpamTrash` the proto layer cannot read as a bool records."""
+def _gmail_bool_refusal(*values: str) -> dict:
+    """The 400 naming each `includeSpamTrash` in ``values`` the proto layer cannot read as a
+    bool."""
     return _gmail_invalid_value(
-        "include_spam_trash", f"Invalid value at 'include_spam_trash' (TYPE_BOOL), \"{value}\""
+        *(
+            ("include_spam_trash", f"Invalid value at 'include_spam_trash' (TYPE_BOOL), \"{v}\"")
+            for v in values
+        )
     )
 
 
@@ -569,7 +577,7 @@ def _gmail_format_refusal(route: str, value: str) -> dict:
         if route == "messages"
         else "type.googleapis.com/caribou.api.proto.GetThreadRequest.Format"
     )
-    return _gmail_invalid_value("format", f"Invalid value at 'format' ({url}), \"{value}\"")
+    return _gmail_invalid_value(("format", f"Invalid value at 'format' ({url}), \"{value}\""))
 
 
 _GMAIL_NOT_FOUND_ERROR = {
@@ -603,11 +611,11 @@ def _gmail_message_shape(msg: dict) -> str:
     return "metadata" if "parts" not in payload else "full"
 
 
-# The rows `_gmail_format` and `_gmail_include_spam_trash` record: a `format` or
-# `includeSpamTrash` real refuses, and one it serves, on each route the issue names. Each
-# row is the route's path, its query, and the answer: an error object, a served listing's
-# length, or the message shape a served `format` answers in. The measurements are those
-# functions'.
+# The rows `_gmail_format`, `_gmail_include_spam_trash` and `_gmail_max_results` record: a
+# `format` or `includeSpamTrash` real refuses, and one it serves, on each route that reads it.
+# Each row is the route's path, its query (in the path when it repeats a name), and the answer:
+# an error object, a served listing's length, or the message shape a served `format` answers in.
+# The measurements are those functions'.
 # fmt: off
 _GMAIL_FORMAT_ROWS = [
     # includeSpamTrash on both listings: refused as a bool, served as one
@@ -621,7 +629,15 @@ _GMAIL_FORMAT_ROWS = [
     ("list", "messages", {"includeSpamTrash": "yes"}, ("count", 4)),
     ("list", "threads", {"includeSpamTrash": "bogus"}, ("error", _gmail_bool_refusal("bogus"))),
     ("list", "threads", {"includeSpamTrash": "true"}, ("count", 3)),
-    # format on messages.get: refused, served in that shape, and FORMAT_UNSPECIFIED as full
+    # every repeat is read, and a bad one is refused at either end and beside a bad maxResults
+    ("list", "messages?maxResults=1&includeSpamTrash=abc&includeSpamTrash=true", {}, ("error", _gmail_bool_refusal("abc"))),
+    ("list", "threads?maxResults=1&includeSpamTrash=true&includeSpamTrash=abc", {}, ("error", _gmail_bool_refusal("abc"))),
+    ("list", "messages?maxResults=1&includeSpamTrash=abc&includeSpamTrash=on", {}, ("error", _gmail_bool_refusal("abc", "on"))),
+    ("list", "messages?maxResults=abc&includeSpamTrash=abc", {}, ("error", _gmail_invalid_value(
+        ("max_results", "Invalid value at 'max_results' (TYPE_UINT32), \"abc\""),
+        ("include_spam_trash", "Invalid value at 'include_spam_trash' (TYPE_BOOL), \"abc\""),
+    ))),
+    # format on messages.get: refused, served in that shape, by name or number, the last repeat
     ("msg", "messages/{mid}", {"format": "bogus"}, ("error", _gmail_format_refusal("messages", "bogus"))),
     ("msg", "messages/{mid}", {"format": ""}, ("error", _gmail_format_refusal("messages", ""))),
     ("msg", "messages/{mid}", {"format": "MINIMAL"}, ("shape", "minimal")),
@@ -632,15 +648,29 @@ _GMAIL_FORMAT_ROWS = [
     ("msg", "messages/{mid}", {"format": "RAW"}, ("shape", "raw")),
     ("msg", "messages/{mid}", {"format": "metadata"}, ("shape", "metadata")),
     ("msg", "messages/{mid}", {"format": "METADATA"}, ("shape", "metadata")),
-    ("msg", "messages/{mid}", {"format": "0"}, ("shape", "full")),
+    ("msg", "messages/{mid}", {"format": "0"}, ("error", _gmail_format_refusal("messages", "0"))),
+    ("msg", "messages/{mid}", {"format": "FORMAT_UNSPECIFIED"}, ("error", _gmail_format_refusal("messages", "FORMAT_UNSPECIFIED"))),
     ("msg", "messages/{mid}", {"format": "1"}, ("shape", "minimal")),
-    # format on threads.get: refused, raw refused, served in that shape
+    ("msg", "messages/{mid}", {"format": "4"}, ("shape", "metadata")),
+    ("msg", "messages/{mid}", {"format": "6"}, ("error", _gmail_format_refusal("messages", "6"))),
+    ("msg", "messages/{mid}?format=bogus&format=full", {}, ("error", _gmail_format_refusal("messages", "bogus"))),
+    ("msg", "messages/{mid}?format=full&format=bogus", {}, ("error", _gmail_format_refusal("messages", "bogus"))),
+    ("msg", "messages/{mid}?format=minimal&format=full", {}, ("shape", "full")),
+    ("msg", "messages/{mid}?format=full&format=minimal", {}, ("shape", "minimal")),
+    # format on threads.get: refused, raw refused, served in that shape, by name or number
     ("thread", "threads/{tid}", {"format": "bogus"}, ("error", _gmail_format_refusal("threads", "bogus"))),
     ("thread", "threads/{tid}", {"format": "raw"}, ("error", _gmail_format_refusal("threads", "raw"))),
     ("thread", "threads/{tid}", {"format": "RAW"}, ("error", _gmail_format_refusal("threads", "RAW"))),
     ("thread", "threads/{tid}", {"format": "MINIMAL"}, ("shape", "minimal")),
     ("thread", "threads/{tid}", {"format": "metadata"}, ("shape", "metadata")),
     ("thread", "threads/{tid}", {"format": "full"}, ("shape", "full")),
+    ("thread", "threads/{tid}", {"format": "0"}, ("shape", "full")),
+    ("thread", "threads/{tid}", {"format": "1"}, ("shape", "metadata")),
+    ("thread", "threads/{tid}", {"format": "2"}, ("shape", "minimal")),
+    ("thread", "threads/{tid}", {"format": "3"}, ("error", _gmail_format_refusal("threads", "3"))),
+    ("thread", "threads/{tid}", {"format": "FORMAT_UNSPECIFIED"}, ("error", _gmail_format_refusal("threads", "FORMAT_UNSPECIFIED"))),
+    ("thread", "threads/{tid}?format=full&format=bogus", {}, ("error", _gmail_format_refusal("threads", "bogus"))),
+    ("thread", "threads/{tid}?format=minimal&format=full", {}, ("shape", "full")),
     # the format check runs ahead of the id check on both gets
     ("msg", "messages/{unknown}", {"format": "bogus"}, ("error", _gmail_format_refusal("messages", "bogus"))),
     ("msg", "messages/{unknown}", {"format": "MINIMAL"}, ("error", _GMAIL_NOT_FOUND_ERROR)),
@@ -649,14 +679,14 @@ _GMAIL_FORMAT_ROWS = [
     ("thread", "threads/{unknown}", {"format": "bogus"}, ("error", _gmail_format_refusal("threads", "bogus"))),
     ("thread", "threads/{reply}", {"format": "bogus"}, ("error", _gmail_format_refusal("threads", "bogus"))),
     ("thread", "threads/{reply}", {"format": "MINIMAL"}, ("error", _GMAIL_NOT_FOUND_ERROR)),
+    ("thread", "threads/zz", {"format": "bogus"}, ("error", _gmail_format_refusal("threads", "bogus"))),
+    ("thread", "threads/zz", {"format": "MINIMAL"}, ("error", _GMAIL_INVALID_ID_ERROR)),
 ]
 # fmt: on
 
 
 def test_gmail_format_and_include_spam_trash_are_read_as_real_reads_them(client, admin_h, ro_conn):
-    """The rows `_GMAIL_FORMAT_ROWS` records: a `format` or `includeSpamTrash` real refuses
-    is its 400, a `format` it serves answers in that shape, and the `format` check runs ahead
-    of the id check on both gets."""
+    """Each row of `_GMAIL_FORMAT_ROWS`, sent to the route it names over the sample corpus."""
     row = ro_conn.execute(
         "SELECT * FROM gmail_messages WHERE COALESCE(thread_id,'') != '' "
         "AND thread_id != id LIMIT 1"
@@ -675,7 +705,9 @@ def test_gmail_format_and_include_spam_trash_are_read_as_real_reads_them(client,
     )
     answered = {}
     for kind, path, params, want in _GMAIL_FORMAT_ROWS:
-        r = client.get(f"/gmail/v1/users/me/{path.format(**ids)}", headers=admin_h, params=params)
+        url = f"/gmail/v1/users/me/{path.format(**ids)}"
+        # `params or None`: httpx drops a query the path carries when `params` is given at all
+        r = client.get(url, headers=admin_h, params=params or None)
         if want[0] == "error":
             answered[kind, path, tuple(params.items())] = (r.status_code, r.json()["error"])
         elif want[0] == "count":

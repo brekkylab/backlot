@@ -1698,11 +1698,10 @@ async def api_test(request: Request):
     is served. The query's arguments come first in `args`, then the body's, and the token read is
     `token`: in the place of the body's `token` field, an empty one included, and last when it came
     in the bearer header alone. `t`, `pretty`, `slack_route` and `callback`, and every name
-    starting `_x_` (case-sensitive), are dropped from `args` wherever they were sent; `pretty`
-    and `callback` still shape the answer itself (see `backlot.main`'s Slack middleware). A
-    non-empty `error` answers `ok: false` with that error, `null` for
-    one that is not UTF-8, and `args` beside it. Measured against slack.com/api on 2026-10-13 and
-    2026-10-20."""
+    starting `_x_` (case-sensitive), are dropped from `args` wherever they were sent, and
+    ``backlot.main.render_slack_callback_and_pretty`` shapes the answer with `pretty` and
+    `callback`. A non-empty `error` answers `ok: false` with that error, `null` for one that is not
+    UTF-8, and `args` beside it. Measured against slack.com/api on 2026-10-13 and 2026-10-20."""
     query, _ = registered_query(request)
     if _credential_sent(request):
         _, refusal = _caller_or_error(request)

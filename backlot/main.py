@@ -2074,8 +2074,10 @@ async def parse_slack_form(request: Request, call_next):
             args = slack.JsonArgs()
             if body_error in slack.JSON_REFUSALS:
                 body_error = None
-        elif body_error in slack.JSON_REFUSALS:
-            # Real reads the credential ahead of these two refusals, and answers its error.
+        elif error is None and body_error in slack.JSON_REFUSALS:
+            # Real reads the credential ahead of these two refusals and answers its error, and an
+            # array in the query string ahead of the credential: `?a[]=1` beside `{` is
+            # `invalid_array_arg` under a bogus token and none (slack.com/api, 2026-12-12).
             _, credential_error = slack._caller_or_error(request)
             if credential_error is not None:
                 return credential_error

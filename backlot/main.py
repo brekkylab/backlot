@@ -2110,7 +2110,7 @@ async def warn_slack_post_charset(request: Request, call_next):
 
     body = b"".join([chunk async for chunk in response.body_iterator])
     headers = {k: v for k, v in response.headers.items() if k != "content-length"}
-    return JSONResponse(
+    return slack.SlackJSONResponse(
         slack.attach_warning(json.loads(body), warning),
         status_code=response.status_code,
         headers=headers,
@@ -2208,7 +2208,7 @@ async def render_slack_callback_and_pretty(request: Request, call_next):
     except ValueError:
         return Response(body, status_code=response.status_code, headers=headers)
     if indent:
-        body = json.dumps(parsed, indent=4).encode("utf-8")
+        body = slack.json_bytes(parsed, indent=4)
     if wrap_bytes is not None:
         body = b"/* */ " + wrap_bytes + b"(" + body + b");"
     if indent:

@@ -75,9 +75,9 @@ import json
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 
-from backlot.errors import atlassian, github, google, msgraph, notion, s3
+from backlot.errors import atlassian, github, google, msgraph, notion, s3, slack
 
-_ENVELOPES = (atlassian, github, google, msgraph, notion, s3)
+_ENVELOPES = (atlassian, github, google, msgraph, notion, s3, slack)
 
 
 def http_body(path: str, exc, query=None) -> dict | None:
@@ -208,6 +208,8 @@ __all__ = [
     "google",
     "msgraph",
     "notion",
+    "s3",
+    "slack",
     "http_body",
     "json_media_type",
     "method_not_allowed",

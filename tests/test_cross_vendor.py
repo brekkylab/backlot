@@ -764,14 +764,19 @@ _RUNS = [
         "GET",
         "/slack/api/auth.test",
         {},
-        ["render_slack_callback_and_pretty", "parse_slack_form"],
+        ["vendor_json_media_type", "render_slack_callback_and_pretty", "parse_slack_form"],
         id="slack",
     ),
     pytest.param(
         "POST",
         "/slack/api/auth.test",
         {"Content-Type": "application/x-www-form-urlencoded"},
-        ["render_slack_callback_and_pretty", "warn_slack_post_charset", "parse_slack_form"],
+        [
+            "vendor_json_media_type",
+            "render_slack_callback_and_pretty",
+            "warn_slack_post_charset",
+            "parse_slack_form",
+        ],
         id="slack POST",
     ),
     pytest.param(

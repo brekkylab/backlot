@@ -3709,7 +3709,7 @@ def test_slack_post_charset_warnings(client, admin_h):
         else:
             warning = j
         row = f"{verb} {method} {content_type!r} {body!r}"
-        rendered = r.content == JSONResponse(j).body
+        rendered = r.content == slack.json_bytes(j)
         got[row] = rendered, r.headers["content-length"] == str(len(r.content)), warning
         expected[row] = True, True, want_warning
     assert got == expected
@@ -5193,7 +5193,7 @@ def test_slack_answers_a_path_no_route_serves_as_real_does(client, admin_h):
                 "response_metadata": {"warnings": ["missing_charset"]},
             }
         got[key] = (r.status_code, r.content)
-        expected[key] = (200, JSONResponse(answer).body)
+        expected[key] = (200, slack.json_bytes(answer))
     assert len(got) == len(_NO_ROUTE_ROWS)
     assert got == expected
 
@@ -6441,7 +6441,7 @@ def test_a_json_body_callback_holding_only_a_surrogate_answers_plain_json(wclien
     assert r.content.startswith(b"{")
     answered = r.json()
     # `pretty` is skipped beside the wrap: the answer stays compact, unindented JSON.
-    assert r.content == JSONResponse(answered).body
+    assert r.content == slack.json_bytes(answered)
     assert b"\n" not in r.content
     assert answered["ok"] is True
     assert answered["message"]["text"] == "surrogate callback"
@@ -8095,3 +8095,48 @@ def test_slack_search_messages_channel_carries_measured_members(tmp_path):
                     "is_archived": False,
                     "pending_shared": [],
                 }
+
+
+def test_slack_answers_escape_slashes_and_non_ascii_as_ascii_with_utf8_charset(client, admin_h):
+    """Slack answers write `/` as `\\/` and non-ASCII as `\\uXXXX` escapes under
+    ``application/json; charset=utf-8`` (``backlot.routers.slack.json_bytes`` and
+    ``backlot.errors.slack.json_media_type``)."""
+    payload = "한글/é😀<>&'\"\t\u2028"
+    for params in ({}, {"pretty": "1"}, {"callback": "f"}, {"callback": "f", "pretty": "1"}):
+        r = client.get("/slack/api/api.test", params={"x": payload, **params})
+        assert r.status_code == 200
+        assert r.headers["content-type"] == "application/json; charset=utf-8"
+        assert all(b < 0x80 for b in r.content)
+        raw = r.content.decode("ascii")
+        assert r"\/" in raw
+        assert "\\ud83d\\ude00" in raw
+        assert "\\u2028" in raw
+        assert "<>&'" in raw
+        if "callback" in params:
+            body_json = raw.removeprefix("/* */ f(").removesuffix(");\n").removesuffix(");")
+        else:
+            body_json = raw
+        assert json.loads(body_json)["args"]["x"] == payload
+
+    for method, headers in (
+        ("auth.test", admin_h),
+        ("auth.test", {}),
+        ("auth.test", {"Authorization": "Bearer bogus"}),
+        ("nonexistent.method", {}),
+    ):
+        r = client.get(f"/slack/api/{method}", headers=headers)
+        assert r.status_code == 200
+        assert r.headers["content-type"] == "application/json; charset=utf-8"
+        assert all(b < 0x80 for b in r.content)
+        if method == "auth.test" and headers == admin_h:
+            assert b"https:\\/\\/" in r.content
+
+    warned = client.post(
+        "/slack/api/auth.test",
+        headers={**admin_h, "Content-Type": "application/json"},
+        content=b"{}",
+    )
+    assert warned.status_code == 200
+    assert warned.headers["content-type"] == "application/json; charset=utf-8"
+    assert b"https:\\/\\/" in warned.content
+    assert warned.json()["warning"] == "missing_charset"

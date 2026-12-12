@@ -20,7 +20,8 @@ import uuid
 from collections.abc import Callable
 
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse as _FastAPIJSONResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 from starlette.types import Scope
 
@@ -30,7 +31,31 @@ from backlot.config import get_settings
 from backlot.openapi import qp
 from backlot.pagination import decode_cursor_or_none, next_cursor
 
-router = APIRouter(prefix="/slack/api", tags=["slack"])
+
+def json_bytes(content: object, *, indent: int | None = None) -> bytes:
+    """Render a Slack JSON body: `/` escaped as `\\/` and non-ASCII as `\\uXXXX` escapes.
+
+    Measured against slack.com/api on 2026-10-10 (`api.test` and the twelve served methods):
+    every `/` is written `\\/`, every character outside ASCII is written `\\uXXXX` (a surrogate
+    pair above U+FFFF), and `<`, `>`, `&` and `'` are left unescaped, so the wire body is pure
+    ASCII.
+    """
+    text = (
+        json.dumps(content, ensure_ascii=True, allow_nan=False, indent=indent)
+        if indent is not None
+        else json.dumps(content, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    ).replace("/", r"\/")
+    return text.encode("ascii")
+
+
+class SlackJSONResponse(_FastAPIJSONResponse):
+    """JSON response using Slack's ASCII-escaped wire encoding (`\\/` and `\\uXXXX`)."""
+
+    def render(self, content: object) -> bytes:
+        return json_bytes(content)
+
+
+router = APIRouter(prefix="/slack/api", tags=["slack"], default_response_class=SlackJSONResponse)
 
 
 # --- OpenAPI enrichment --------------------------------------------------
@@ -271,8 +296,8 @@ _P_REACTION_LIST = [
 ]
 
 
-def _err(error: str) -> JSONResponse:
-    return JSONResponse({"ok": False, "error": error})
+def _err(error: str) -> SlackJSONResponse:
+    return SlackJSONResponse({"ok": False, "error": error})
 
 
 # Slack's conversation types. This corpus models channels only, so `im`/`mpim` select nothing —
@@ -447,7 +472,7 @@ def _credential_sent(request: Request) -> bool:
     return auth.slack_query_token_refused(request) or auth.slack_token(request) is not None
 
 
-def _missing_argument(request: Request, *names: str) -> JSONResponse | None:
+def _missing_argument(request: Request, *names: str) -> SlackJSONResponse | None:
     """``invalid_arguments`` if one of these required arguments was not sent at all.
 
     Slack answers this before it resolves anything, and a client branches on the two differently:
@@ -466,7 +491,7 @@ def _missing_argument(request: Request, *names: str) -> JSONResponse | None:
     """
     missing = [n for n in names if _param(request, n) is None]
     if missing:
-        return JSONResponse(
+        return SlackJSONResponse(
             {
                 "ok": False,
                 "error": "invalid_arguments",
@@ -1452,7 +1477,7 @@ def unserved_answer(request: Request) -> Response | None:
             return None
     other = _OTHER_ANSWERS.get(name)
     if other is None and name not in _PUBLISHED_NOT_SERVED:
-        return JSONResponse({"ok": False, "error": "unknown_method", "req_method": name})
+        return SlackJSONResponse({"ok": False, "error": "unknown_method", "req_method": name})
     refusal = _caller_or_error(request)[1]
     if other is None:
         if refusal is None:
@@ -1460,7 +1485,7 @@ def unserved_answer(request: Request) -> Response | None:
                 return _err("not_an_enterprise")
             needed = _MISSING_SCOPE.get(name)
             if needed is not None:
-                return JSONResponse(
+                return SlackJSONResponse(
                     {
                         "ok": False,
                         "error": "missing_scope",
@@ -1472,7 +1497,7 @@ def unserved_answer(request: Request) -> Response | None:
     answer, refused_first = other
     if refused_first and refusal is not None and _credential_sent(request):
         return refusal
-    return JSONResponse(answer)
+    return SlackJSONResponse(answer)
 
 
 def attach_warning(payload: dict, warning: str) -> dict:
@@ -1832,7 +1857,7 @@ async def api_test(request: Request):
     error = _param(request, "error")
     if error:
         error = None if isinstance(error, Undecodable) else error
-        return JSONResponse({"ok": False, "error": error, "args": args})
+        return SlackJSONResponse({"ok": False, "error": error, "args": args})
     return {"ok": True, "args": args}
 
 
@@ -2630,7 +2655,7 @@ _THREAD_TS_FLOOR = 631152000
 _THREAD_TS_AHEAD = 3600
 
 
-def _thread_ts_error(wanted) -> JSONResponse | None:
+def _thread_ts_error(wanted) -> SlackJSONResponse | None:
     """`invalid_thread_ts` for a `thread_ts` outside the window real accepts, else None.
 
     `_slack_ts` has already read the value the way real reads it (`1e9` is 19 seconds, `x5` is
@@ -2647,7 +2672,7 @@ def _thread_ts_error(wanted) -> JSONResponse | None:
     seconds = micros // 1_000_000
     if _THREAD_TS_FLOOR < seconds <= int(time.time()) + _THREAD_TS_AHEAD:
         return None
-    return JSONResponse(
+    return SlackJSONResponse(
         {
             "ok": False,
             "error": "invalid_thread_ts",
@@ -2656,7 +2681,7 @@ def _thread_ts_error(wanted) -> JSONResponse | None:
     )
 
 
-def _blocks_error(request: Request) -> JSONResponse | None:
+def _blocks_error(request: Request) -> SlackJSONResponse | None:
     """`invalid_blocks_format` for a `blocks` that is not a JSON array.
 
     Measured against slack.com on 2026-10-22: `blocks=abc`, `blocks={}` and an empty `blocks`
@@ -2907,7 +2932,7 @@ async def chat_post_ephemeral(request: Request):
         return err
     uid = _param(request, "user") or ""
     if not _SLACK_USER_ID.fullmatch(uid):
-        return JSONResponse(
+        return SlackJSONResponse(
             {
                 "ok": False,
                 "error": "invalid_arguments",
@@ -4108,7 +4133,7 @@ def _numbers(
             messages.append(_SORT_DIR_LINE)
     if not messages:
         return values, None
-    return values, JSONResponse(
+    return values, SlackJSONResponse(
         {"ok": False, "error": "invalid_arguments", "response_metadata": {"messages": messages}}
     )
 
@@ -4167,6 +4192,6 @@ def _replies_limit(request: Request) -> tuple[int, JSONResponse | None]:
     else:
         return int(value), None
     messages = [f"[ERROR] {line} [json-pointer:/limit]"]
-    return 0, JSONResponse(
+    return 0, SlackJSONResponse(
         {"ok": False, "error": "invalid_arguments", "response_metadata": {"messages": messages}}
     )

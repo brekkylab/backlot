@@ -6621,7 +6621,11 @@ def _pr_diff(files: list[dict], base_sha: str) -> str:
     for f in files:
         if not f.get("patch"):
             continue
-        a, b = f"a/{f['filename']}", f"b/{f['filename']}"
+        # Each name goes through `_git_quoted` with its `a/` or `b/` inside the quotes, as real
+        # wrote every name but `README.md` in the diff and the patch of commit ea12e107 of
+        # labuladong/fucking-algorithm on 2026-12-11 and in the diff of that repository's pull 2654
+        # on 2026-12-12.
+        a, b = _git_quoted(f"a/{f['filename']}"), _git_quoted(f"b/{f['filename']}")
         out.append(f"diff --git {a} {b}\n")
         short = f["sha"][:7]
         if f["status"] == "added":

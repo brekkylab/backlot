@@ -8549,6 +8549,69 @@ def test_github_patch_diffstat_is_what_git_format_patch_writes():
     assert served == [stat for _, stat in _DIFFSTATS]
 
 
+# (filename, status) and the `diff --git`, `---` and `+++` lines of its diff: real's for
+# labuladong/fucking-algorithm commit ea12e107 (see `_diffstat`), git 2.56's for README.md and
+# café.txt, and git 2.53's for the two names Windows cannot hold.
+_DIFF_HEADERS = [
+    (
+        ("README.md", "modified"),
+        ["diff --git a/README.md b/README.md", "--- a/README.md", "+++ b/README.md"],
+    ),
+    (
+        ("数据结构系列/dijkstra算法.md", "modified"),
+        [
+            r'diff --git "a/\346\225\260\346\215\256\347\273\223\346\236\204\347\263\273\345\210\227'
+            r'/dijkstra\347\256\227\346\263\225.md" "b/\346\225\260\346\215\256\347\273\223\346\236'
+            r'\204\347\263\273\345\210\227/dijkstra\347\256\227\346\263\225.md"',
+            r'--- "a/\346\225\260\346\215\256\347\273\223\346\236\204\347\263\273\345\210\227'
+            r'/dijkstra\347\256\227\346\263\225.md"',
+            r'+++ "b/\346\225\260\346\215\256\347\273\223\346\236\204\347\263\273\345\210\227'
+            r'/dijkstra\347\256\227\346\263\225.md"',
+        ],
+    ),
+    (
+        ("café.txt", "added"),
+        [
+            r'diff --git "a/caf\303\251.txt" "b/caf\303\251.txt"',
+            "--- /dev/null",
+            r'+++ "b/caf\303\251.txt"',
+        ],
+    ),
+    (
+        ('a"b.txt', "modified"),
+        [r'diff --git "a/a\"b.txt" "b/a\"b.txt"', r'--- "a/a\"b.txt"', r'+++ "b/a\"b.txt"'],
+    ),
+    (
+        ("tab\tx.txt", "modified"),
+        [r'diff --git "a/tab\tx.txt" "b/tab\tx.txt"', r'--- "a/tab\tx.txt"', r'+++ "b/tab\tx.txt"'],
+    ),
+]
+
+
+def test_github_diff_quotes_names_as_git_does():
+    """A name git quotes in a diffstat it quotes the same way in the `diff --git`, `---` and `+++`
+    lines of the diff, so the diff and the patch built from it write it as :func:`_git_quoted`."""
+    from backlot.routers.github import _pr_diff
+
+    served = []
+    for (name, status), _ in _DIFF_HEADERS:
+        diff = _pr_diff(
+            [
+                {
+                    "filename": name,
+                    "status": status,
+                    "sha": "1" * 40,
+                    "patch": "@@ -1 +1,2 @@\n a\n+b",
+                }
+            ],
+            "0" * 40,
+        )
+        served.append(
+            [line for line in diff.split("\n") if line.startswith(("diff ", "--- ", "+++ "))]
+        )
+    assert served == [lines for _, lines in _DIFF_HEADERS]
+
+
 # What api.github.com served for each `Accept` beside a raw at 2022-11-28: the raw bytes on the
 # routes each value names, the JSON envelope on the others (see `_wildcard_leads`).
 _RAW_BESIDE_A_WILDCARD = {

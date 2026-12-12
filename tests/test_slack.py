@@ -107,6 +107,17 @@ _TOKEN = "<the token>"
     [
         # no credential, and one that is none
         ("get", "foo=1", None, None, {"foo": "1"}),
+        # `t`, `slack_route` and `_x_`-prefixed names are not echoed (measured as
+        # ``slack.api_test`` records for `pretty`/`callback` too, which the test below covers
+        # beside the transforms they trigger in the answer itself)
+        (
+            "get",
+            "t=1&slack_route=x&_x_id=1&_x=k&_X_id=k2&x_x_id=k3&T=k4&tt=k5",
+            None,
+            None,
+            {"_x": "k", "_X_id": "k2", "x_x_id": "k3", "T": "k4", "tt": "k5"},
+        ),
+        ("post", "", None, "t=1&slack_route=x&_x_id=1&_x=k", {"_x": "k"}),
         ("post", "", None, "foo=bar", {"foo": "bar"}),
         ("get", "", "Bearer ", None, {}),
         ("get", "foo=1", "bearer {admin}", None, {"foo": "1"}),
@@ -202,6 +213,427 @@ def test_slack_api_test_reads_a_credential_and_echoes_it(
     else:
         expected = {"ok": True, "args": echo(want)}
     assert r.content == JSONResponse(expected).body
+
+
+def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
+    """`callback` wraps and `pretty` indents a Slack answer, in the query string or a form body
+    alike, on a served method, a refusal and a method no route serves; measured as
+    ``render_slack_callback_and_pretty`` and ``slack.api_test`` record (``api.test`` drops both
+    names from its `args` beside `t`, `slack_route` and `_x_` names, and an empty `callback` or
+    one that is exactly `<script>` answers plain JSON)."""
+    not_authed = JSONResponse({"ok": False, "error": "not_authed"}).body
+
+    def unwrapped(content: bytes, callback: str) -> bytes:
+        prefix = f"/* */ {callback}(".encode()
+        assert content.startswith(prefix) and content.endswith(b");")
+        return content[len(prefix) : -2]
+
+    # `pretty`: the value table was measured on `api.test`, as ``slack.api_test`` records --
+    # `1`, `2`, `true`, `false`, `x` and `yes` indent at four spaces with a trailing
+    # newline, while `0` and the empty value do not. On `auth.test` only `1` was measured
+    # indenting, asserted separately below.
+    api_test_body = {"ok": True, "args": {}}
+    pretty_body = (json.dumps(api_test_body, indent=4) + "\n").encode()
+    compact_body = JSONResponse(api_test_body).body
+    for value in ("1", "2", "true", "false", "x", "yes"):
+        r = client.get("/slack/api/api.test", params={"pretty": value})
+        assert r.content == pretty_body, value
+        assert r.headers["content-type"] == "application/json; charset=utf-8", value
+    for value in ("0", ""):
+        r = client.get("/slack/api/api.test", params={"pretty": value})
+        assert r.content == compact_body, value
+    r = client.get("/slack/api/auth.test", params={"pretty": "1"})
+    assert r.content == (json.dumps({"ok": False, "error": "not_authed"}, indent=4) + "\n").encode()
+    assert r.headers["content-type"] == "application/json; charset=utf-8"
+    # Measured on `api.test`: a non-ASCII `foo` answers with the `\u00e9`-escaped bytes, PHP's
+    # `json_encode` default -- the one `json.dumps`'s own default (`ensure_ascii=True`) also
+    # produces, so the expected body needs no flag.
+    r = client.get("/slack/api/api.test", params={"foo": "\u00e9", "pretty": "1"})
+    assert (
+        r.content == (json.dumps({"ok": True, "args": {"foo": "\u00e9"}}, indent=4) + "\n").encode()
+    )
+    r = client.post("/slack/api/api.test", data={"pretty": "1", "foo": "bar"})
+    assert r.content == (json.dumps({"ok": True, "args": {"foo": "bar"}}, indent=4) + "\n").encode()
+
+    # `callback`: wraps the answer's own bytes, name kept as sent; empty and `<script>` do not.
+    r = client.get("/slack/api/auth.test", params={"callback": "f.g"})
+    assert r.content == b"/* */ f.g(" + not_authed + b");"
+    assert r.headers["content-type"] == "application/json; charset=utf-8"
+    for value in ("", "<script>"):
+        r = client.get("/slack/api/auth.test", params={"callback": value})
+        assert r.content == not_authed, value
+    r = client.post("/slack/api/api.test", data={"callback": "f.g", "foo": "bar"})
+    assert json.loads(unwrapped(r.content, "f.g")) == {"ok": True, "args": {"foo": "bar"}}
+
+    # on the query path, `api.test` drops `callback` from `args` too, as the form POST above does.
+    r = client.get("/slack/api/api.test?callback=f")
+    assert json.loads(unwrapped(r.content, "f"))["args"] == {}
+
+    # both together: the indented JSON inside the wrap, `pretty`'s newline outside it, after `;`.
+    r = client.get("/slack/api/api.test?callback=f&pretty=1")
+    assert r.content == b'/* */ f({\n    "ok": true,\n    "args": {}\n});\n'
+
+    # `api.test` drops `t`, `pretty`, `slack_route` and `_x_` names from `args`
+    # (case-sensitive), beside the transform above; `callback`'s own drop is covered by the
+    # form POST above.
+    r = client.get(
+        "/slack/api/api.test",
+        params={
+            "t": "1",
+            "pretty": "1",
+            "slack_route": "s",
+            "_x_id": "9",
+            "_x": "k",
+            "_X_id": "k2",
+            "x_x_id": "k3",
+            "T": "k4",
+            "tt": "k5",
+            "foo": "bar",
+        },
+    )
+    inner = r.content
+    assert inner.endswith(b"\n")
+    assert json.loads(inner)["args"] == {
+        "_x": "k",
+        "_X_id": "k2",
+        "x_x_id": "k3",
+        "T": "k4",
+        "tt": "k5",
+        "foo": "bar",
+    }
+
+    # refusals answered by other layers: an unserved published method, an unknown one, and an
+    # `invalid_arguments` from inside a served method.
+    r = client.get("/slack/api/emoji.list", params={"callback": "f"})
+    assert unwrapped(r.content, "f") == not_authed
+    r = client.get("/slack/api/nonexistent.method", params={"callback": "f"})
+    assert json.loads(unwrapped(r.content, "f")) == {
+        "ok": False,
+        "error": "unknown_method",
+        "req_method": "nonexistent.method",
+    }
+    r = client.get(
+        "/slack/api/conversations.list", params={"limit": "abc", "callback": "f"}, headers=admin_h
+    )
+    assert json.loads(unwrapped(r.content, "f"))["error"] == "invalid_arguments"
+
+    # the charset warning is added to the JSON before the wrap, as it is to the plain answer.
+    r = client.post(
+        "/slack/api/auth.test",
+        params={"callback": "f"},
+        headers={"Content-Type": "application/json"},
+        content=b"{}",
+    )
+    warned = json.loads(unwrapped(r.content, "f"))
+    assert warned["warning"] == "missing_charset"
+    assert warned["response_metadata"] == {"warnings": ["missing_charset"]}
+
+    # parse refusals are shaped too (``render_slack_callback_and_pretty`` dates the
+    # measurement on `api.test`): `callback` and `pretty` are read beside a query or form
+    # argument real refuses (`invalid_array_arg`, `invalid_arg_name`).
+    r = client.get("/slack/api/api.test?callback=f&foo[]=1")
+    assert r.content == b'/* */ f({"ok":false,"error":"invalid_array_arg"});'
+    r = client.get("/slack/api/api.test?callback=f&a{1=b")
+    assert r.content == b'/* */ f({"ok":false,"error":"invalid_arg_name"});'
+    r = client.get("/slack/api/api.test?pretty=1&a{1=b")
+    assert (
+        r.content
+        == (json.dumps({"ok": False, "error": "invalid_arg_name"}, indent=4) + "\n").encode()
+    )
+    r = client.get("/slack/api/api.test?pretty=1&foo[]=1")
+    assert (
+        r.content
+        == (json.dumps({"ok": False, "error": "invalid_array_arg"}, indent=4) + "\n").encode()
+    )
+    r = client.post(
+        "/slack/api/api.test",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        content=b"callback=f&foo[]=1",
+    )
+    assert r.content == b'/* */ f({"ok":false,"error":"invalid_array_arg"});'
+    r = client.post(
+        "/slack/api/api.test",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        content=b"callback=f&a{1=b",
+    )
+    assert r.content == b'/* */ f({"ok":false,"error":"invalid_arg_name"});'
+    # A `PUT` to a name no route serves is Slack's own 200 `unknown_method`, so it is shaped
+    # like a `GET` one (as ``render_slack_callback_and_pretty`` records). A `GET` form body
+    # is ignored whole, `callback[]` answers the plain refusal, and a name sent with a
+    # leading space still wraps the refusal beside it.
+    r = client.request("PUT", "/slack/api/nonexistent.method?callback=f&pretty=1")
+    assert r.content == (
+        b'/* */ f({\n    "ok": false,\n    "error": "unknown_method",\n'
+        b'    "req_method": "nonexistent.method"\n});\n'
+    )
+    # A `DELETE` to a served method is the router's framework 405, not a Slack answer, so
+    # the wrap does not touch it: only the status and the absence of the wrap are pinned.
+    r = client.request("DELETE", "/slack/api/api.test?callback=f")
+    assert r.status_code == 405
+    assert not r.content.startswith(b"/* */")
+    r = client.request(
+        "GET",
+        "/slack/api/api.test",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        content=b"callback=f&pretty=1&foo=bar",
+    )
+    assert r.content == compact_body
+    # A `text/plain` body is read as no body (``_slack_shaping_param`` dates the
+    # measurement). The `missing_charset` warning Backlot adds is not pinned here.
+    r = client.post(
+        "/slack/api/api.test",
+        headers={"Content-Type": "text/plain"},
+        content=b"callback=f&pretty=1&foo=bar",
+    )
+    parsed = r.json()
+    assert parsed["ok"] is True
+    assert parsed["args"] == {}
+    assert r.content.startswith(b'{"ok":true')
+    r = client.get("/slack/api/api.test?callback[]=f")
+    assert r.content == b'{"ok":false,"error":"invalid_array_arg"}'
+    r = client.get("/slack/api/api.test?%20callback=f&foo[]=1")
+    assert r.content == b'/* */ f({"ok":false,"error":"invalid_array_arg"});'
+    # `%FF` as the `callback` and as the `pretty` (``render_slack_callback_and_pretty`` dates
+    # the measurement).
+    r = client.get("/slack/api/api.test?callback=%FF")
+    assert r.content == b'{"ok":true,"args":{}}'
+    r = client.get("/slack/api/api.test?callback=%FF&pretty=1")
+    assert r.content == b'{\n    "ok": true,\n    "args": {}\n}\n'
+    r = client.get("/slack/api/api.test?pretty=%FF")
+    assert r.content == b'{\n    "ok": true,\n    "args": {}\n}\n'
+    # outside the methods real shapes, the answer stays exactly as Backlot gives it: only
+    # the scope is pinned here, not a body this layer does not shape.
+    r = client.request("OPTIONS", "/slack/api/nonexistent.method?callback=f")
+    assert r.status_code == 404
+    assert not r.content.startswith(b"/* */")
+
+
+#: A multipart body sending `callback=f` and `pretty=1`.
+_CALLBACK_F_PRETTY_1 = (
+    b'--XyZ\r\nContent-Disposition: form-data; name="callback"\r\n\r\nf\r\n'
+    b'--XyZ\r\nContent-Disposition: form-data; name="pretty"\r\n\r\n1\r\n--XyZ--\r\n'
+)
+
+# What real answered each request with, byte for byte, on the date
+# `backlot.main._slack_shaping_param` gives: the method, the path under `/api/`, the Content-Type,
+# the body and the answer.
+_SLACK_BODY_BEFORE_QUERY = [
+    (
+        "POST",
+        "api.test?foo[]=1&callback=q&pretty=0",
+        "application/json",
+        b'{"callback": "f", "pretty": 1}',
+        b'/* */ f({\n    "ok": false,\n    "error": "invalid_array_arg"\n});\n',
+    ),
+    (
+        "POST",
+        "api.test?foo[]=1&callback=q&pretty=0",
+        "application/json; charset=utf-8",
+        b'{"callback": "f", "pretty": 1}',
+        b'/* */ f({\n    "ok": false,\n    "error": "invalid_array_arg"\n});\n',
+    ),
+    (
+        "POST",
+        "api.test?callback=q&pretty=0",
+        "application/json",
+        b'{"callback": "f", "pretty": 1}',
+        (
+            b'/* */ f({\n    "ok": true,\n    "args": {},'
+            b'\n    "warning": "missing_charset",\n'
+            b'    "response_metadata": {\n        "warnings": [\n'
+            b'            "missing_charset"\n        ]\n'
+            b"    }\n});\n"
+        ),
+    ),
+    (
+        "POST",
+        "api.test?callback=q&pretty=0",
+        "APPLICATION/X-WWW-FORM-URLENCODED",
+        b"callback=f&pretty=1&foo[]=1",
+        b'/* */ f({\n    "ok": false,\n    "error": "invalid_array_arg"\n});\n',
+    ),
+    (
+        "POST",
+        "api.test?callback=q&pretty=0",
+        "application/x-www-form-urlencoded",
+        b"callback=f&pretty=1&foo[]=1",
+        b'/* */ f({\n    "ok": false,\n    "error": "invalid_array_arg"\n});\n',
+    ),
+    (
+        "POST",
+        "api.test",
+        "APPLICATION/X-WWW-FORM-URLENCODED",
+        b"foo=bar&callback=f",
+        (
+            b'/* */ f({"ok":true,"args":{"foo":"bar"},'
+            b'"warning":"missing_charset","response_metadata":{"warnings":["missing_charset"]}});'
+        ),
+    ),
+    (
+        "POST",
+        "api.test?foo[]=1&callback=q&pretty=0",
+        "multipart/form-data; boundary=XyZ",
+        _CALLBACK_F_PRETTY_1,
+        b'/* */ f({\n    "ok": false,\n    "error": "invalid_array_arg"\n});\n',
+    ),
+    (
+        "POST",
+        "api.test?callback=q&pretty=0",
+        "multipart/form-data; boundary=XyZ",
+        _CALLBACK_F_PRETTY_1,
+        b'/* */ f({\n    "ok": true,\n    "args": {}\n});\n',
+    ),
+    (
+        "POST",
+        "api.test?a{1=b",
+        "application/x-www-form-urlencoded",
+        b"callback=f&pretty=1",
+        b'/* */ f({\n    "ok": false,\n    "error": "invalid_arg_name"\n});\n',
+    ),
+    (
+        "POST",
+        "api.test?pretty=1",
+        "application/json",
+        b'{"pretty": 0}',
+        (
+            b'{"ok":true,"args":{},"warning":"missing_charset",'
+            b'"response_metadata":{"warnings":["missing_charset"]}}'
+        ),
+    ),
+    (
+        "POST",
+        "api.test?foo[]=1&callback=q",
+        "application/json",
+        b'{"x": "y"}',
+        b'/* */ q({"ok":false,"error":"invalid_array_arg"});',
+    ),
+    (
+        "POST",
+        "nonexistent.method?callback=q&pretty=0",
+        "application/json",
+        b'{"callback": "f", "pretty": 1}',
+        (
+            b'/* */ f({\n    "ok": false,\n    "error": "unknown_method",'
+            b'\n    "req_method": "nonexistent.method",'
+            b'\n    "warning": "missing_charset",\n'
+            b'    "response_metadata": {\n        "warnings": [\n'
+            b'            "missing_charset"\n        ]\n'
+            b"    }\n});\n"
+        ),
+    ),
+    (
+        "POST",
+        "auth.test?callback=q&pretty=0",
+        "application/json",
+        b'{"callback": "f", "pretty": 1}',
+        (
+            b'/* */ f({\n    "ok": false,\n    "error": "not_authed",'
+            b'\n    "warning": "missing_charset",\n'
+            b'    "response_metadata": {\n        "warnings": [\n'
+            b'            "missing_charset"\n        ]\n'
+            b"    }\n});\n"
+        ),
+    ),
+    (
+        "PUT",
+        "nonexistent.method?callback=q&pretty=0",
+        "application/x-www-form-urlencoded",
+        b"callback=f&pretty=1",
+        (
+            b'/* */ f({\n    "ok": false,\n    "error": "unknown_method",'
+            b'\n    "req_method": "nonexistent.method"\n'
+            b"});\n"
+        ),
+    ),
+    (
+        "PATCH",
+        "nonexistent.method?callback=q&pretty=0",
+        "application/json",
+        b'{"callback": "f", "pretty": 1}',
+        (b'/* */ q({"ok":false,"error":"unknown_method","req_method":"nonexistent.method"});'),
+    ),
+    (
+        "DELETE",
+        "nonexistent.method?foo[]=1&callback=q&pretty=0",
+        "multipart/form-data; boundary=XyZ",
+        _CALLBACK_F_PRETTY_1,
+        b'/* */ f({\n    "ok": false,\n    "error": "invalid_array_arg"\n});\n',
+    ),
+    (
+        "PUT",
+        "nonexistent.method?callback=q&pretty=0",
+        "application/json",
+        b'{"callback": "f", "pretty": 1}',
+        (b'/* */ q({"ok":false,"error":"unknown_method","req_method":"nonexistent.method"});'),
+    ),
+    (
+        "DELETE",
+        "nonexistent.method?callback=q&pretty=0",
+        "application/json",
+        b'{"callback": "f", "pretty": 1}',
+        (b'/* */ q({"ok":false,"error":"unknown_method","req_method":"nonexistent.method"});'),
+    ),
+    (
+        "PATCH",
+        "nonexistent.method?foo[]=1&callback=q&pretty=0",
+        "application/x-www-form-urlencoded",
+        b"callback=f&pretty=1",
+        b'/* */ f({\n    "ok": false,\n    "error": "invalid_array_arg"\n});\n',
+    ),
+    (
+        "POST",
+        "api.test?callback=q",
+        "application/json",
+        b'{"callback":"f","d":' + b"[" * 510 + b"]" * 510 + b"}",
+        (
+            b'/* */ f({"ok":true,"args":{},"warning":"missing_charset",'
+            b'"response_metadata":{"warnings":["missing_charset"]}});'
+        ),
+    ),
+    (
+        "POST",
+        "api.test?callback=q",
+        "application/json",
+        b'{"callback":"f","d":' + b"[" * 511 + b"]" * 511 + b"}",
+        (
+            b'/* */ q({"ok":true,"args":{},"warning":"missing_charset",'
+            b'"response_metadata":{"warnings":["missing_charset"]}});'
+        ),
+    ),
+    (
+        "POST",
+        "api.test?callback=q&foo=1",
+        "application/json",
+        b'{"callback":"f","bar":"2","d":' + b"[" * 1000000 + b"]" * 1000000 + b"}",
+        (
+            b'/* */ q({"ok":true,"args":{"foo":"1"},"warning":"missing_charset",'
+            b'"response_metadata":{"warnings":["missing_charset"]}});'
+        ),
+    ),
+    (
+        "POST",
+        "api.test?callback=q&foo=1",
+        "application/json",
+        b'{"callback":',
+        (
+            b'/* */ q({"ok":true,"args":{"foo":"1"},"warning":"missing_charset",'
+            b'"response_metadata":{"warnings":["missing_charset"]}});'
+        ),
+    ),
+]
+
+
+def test_slack_shapes_an_answer_with_the_bodys_callback_and_pretty_ahead_of_the_querys(client):
+    answers = [
+        client.request(
+            method,
+            f"/slack/api/{target}",
+            headers={"Content-Type": content_type},
+            content=body,
+        ).content
+        for method, target, content_type, body, _ in _SLACK_BODY_BEFORE_QUERY
+    ]
+    assert answers == [answer for *_, answer in _SLACK_BODY_BEFORE_QUERY]
 
 
 def test_slack_accepts_form_field_token(client, tokens_yaml):
@@ -5984,6 +6416,49 @@ def test_a_json_token_is_not_a_credential(wclient, tokens):
         json=body,
     ).json()
     assert posted["message"]["user"] == synth.slack_user_id("bob@acme.com")
+
+
+def test_a_json_body_callback_holding_only_a_surrogate_answers_plain_json(wclient, tokens):
+    # ``render_slack_callback_and_pretty`` records the measurement: a `callback` holding only a
+    # lone surrogate, which a JSON body can carry and UTF-8 cannot encode, is not wrapped --
+    # real answers plain JSON, and wrapping it here must not turn a served write into a 500.
+    cid = synth.slack_channel_id("incidents")
+    bob = tokens["bob@acme.com"]
+    r = wclient.post(
+        "/slack/api/chat.postMessage",
+        headers={"Authorization": f"Bearer {bob}", "Content-Type": "application/json"},
+        content=json.dumps(
+            {
+                "channel": cid,
+                "text": "surrogate callback",
+                "callback": "\ud800",
+                "pretty": 1,
+            },
+            ensure_ascii=True,
+        ).encode(),
+    )
+    assert r.status_code == 200
+    assert r.content.startswith(b"{")
+    answered = r.json()
+    # `pretty` is skipped beside the wrap: the answer stays compact, unindented JSON.
+    assert r.content == JSONResponse(answered).body
+    assert b"\n" not in r.content
+    assert answered["ok"] is True
+    assert answered["message"]["text"] == "surrogate callback"
+    # The same setup with an ordinary callback is wrapped, so the plain answer above proves
+    # the surrogate alone held the wrap back -- without this, the case would also pass with
+    # the wrapping middleware removed altogether.
+    r = wclient.post(
+        "/slack/api/chat.postMessage",
+        headers={"Authorization": f"Bearer {bob}", "Content-Type": "application/json"},
+        content=json.dumps(
+            {"channel": cid, "text": "surrogate callback", "callback": "f"}
+        ).encode(),
+    )
+    assert r.status_code == 200
+    prefix = b"/* */ f("
+    assert r.content.startswith(prefix) and r.content.endswith(b");")
+    assert json.loads(r.content[len(prefix) : -2])["ok"] is True
 
 
 _BLOCKS_SENT = [

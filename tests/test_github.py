@@ -1206,7 +1206,7 @@ def test_github_state_is_reals_enum_refused_on_issues_and_absorbed_on_pulls(tmp_
         open_rows = c.get(f"{base}/pulls", headers=h, params={"state": "open"}).json()
         assert [r["title"] for r in open_rows] == ["PR open"]
         assert len(c.get(f"{base}/pulls", headers=h, params={"state": "all"}).json()) == 2
-        for value in ("bogus", "OPEN", ""):
+        for value in ("bogus", "OPEN", "", "\x0bbogus"):
             issues = c.get(f"{base}/issues", headers=h, params={"state": value})
             assert issues.status_code == 422, value
             assert issues.headers["content-type"] == "application/json; charset=utf-8"
@@ -1218,6 +1218,10 @@ def test_github_state_is_reals_enum_refused_on_issues_and_absorbed_on_pulls(tmp_
                 "documentation_url": "https://docs.github.com/v3/issues/#list-issues",
                 "status": "422",
             }, value
+            if "\x0b" in value:
+                # the row holding a control character, whose `\\u` escape real writes upper-case
+                assert rb'"value":"\u000Bbogus"' in issues.content, value
+                assert rb"\u000b" not in issues.content, value
             absorbed = c.get(f"{base}/pulls", headers=h, params={"state": value})
             assert absorbed.status_code == 200, value
             assert absorbed.json() == open_rows, value
@@ -7978,7 +7982,8 @@ _COMMIT_SERVED_AS = {
 
 def test_github_commit_is_served_as_the_representation_accept_names(gh_client, gh_admin_h, gh_org):
     """`commits/main` under each `Accept` of `_COMMIT_SERVED_AS`, with the `etag` and
-    `x-github-media-type` each representation carries; a patch ends with `---` and the diff."""
+    `x-github-media-type` each representation carries; a patch ends with `---`, its diffstat and
+    the diff."""
     c, _ = gh_client
     repo = f"/github/repos/{gh_org}/codebase"
     commit = c.get(f"{repo}/commits/main", headers=gh_admin_h).json()
@@ -8004,7 +8009,8 @@ def test_github_commit_is_served_as_the_representation_accept_names(gh_client, g
             and lines[1].startswith("From: ")
             and lines[2].startswith("Date: ")
             and lines[3].startswith("Subject: [PATCH] ")
-            and r.text.endswith(f"\n---\n{diff}")
+            and r.text.endswith(diff)
+            and re.search(r"\n---\n(?: .*\n)+\n\Z", r.text.removesuffix(diff))
         ):
             body = "patch"
         else:
@@ -8372,17 +8378,175 @@ def test_github_repeated_accept_fields_are_read_together(diff_pr):
     }
 
 
-def test_github_pull_accept_patch_returns_an_mbox_patch(diff_pr):
-    """The `patch` media type is a git-am-able mail patch, not the same bytes as `diff`."""
+def test_github_pull_accept_patch_returns_an_mbox_patch(diff_pr, declared_pr):
+    """The `patch` media type is a git-am-able mail patch, not the same bytes as `diff`: after the
+    subject comes `---`, the diffstat `git format-patch` writes for the diff, and the diff. Each
+    stat below is what git 2.56 wrote for the same change, in the diff's own file order."""
     c, h, org, num = diff_pr
-    r = c.get(
-        f"/github/repos/{org}/diffable/pulls/{num}",
-        headers={**h, "Accept": "application/vnd.github.patch"},
-    )
-    assert r.status_code == 200
-    assert r.text.startswith("From ")
-    assert "Subject: [PATCH] Tighten the run() argv handling" in r.text
-    assert "diff --git " in r.text
+    declared = declared_pr[3]
+    rows = {
+        f"pulls/{num}": (
+            "Tighten the run() argv handling",
+            " secret/keys.txt | 1 +\n 1 file changed, 1 insertion(+)\n\n",
+        ),
+        f"pulls/{declared}": (
+            "Rename line_1 and document the config",
+            " pkg/core.py   | 1 -\n"
+            " app.py        | 2 ++\n"
+            " pkg/conf.toml | 1 +\n"
+            " README.md     | 2 --\n"
+            " 4 files changed, 3 insertions(+), 3 deletions(-)\n\n",
+        ),
+        "commits/main": (
+            "Snapshot of diffable",
+            " README.md          |  3 +++\n"
+            " app.py             |  5 +++++\n"
+            " pkg/conf.toml      |  2 ++\n"
+            " pkg/core.py        | 30 ++++++++++++++++++++++++++++++\n"
+            " pkg/no_newline.cfg |  3 +++\n"
+            " secret/keys.txt    |  2 ++\n"
+            " 6 files changed, 45 insertions(+)\n"
+            " create mode 100644 README.md\n"
+            " create mode 100644 app.py\n"
+            " create mode 100644 pkg/conf.toml\n"
+            " create mode 100644 pkg/core.py\n"
+            " create mode 100644 pkg/no_newline.cfg\n"
+            " create mode 100644 secret/keys.txt\n\n",
+        ),
+    }
+    served = {}
+    for path in rows:
+        url = f"/github/repos/{org}/diffable/{path}"
+        r = c.get(url, headers={**h, "Accept": "application/vnd.github.patch"})
+        diff = c.get(url, headers={**h, "Accept": "application/vnd.github.diff"}).text
+        subject = re.search(r"^Subject: \[PATCH\] (.*)$", r.text, re.MULTILINE)
+        head = r.text.removesuffix(diff)
+        stat = head[head.rindex("\n---\n") + 5 :] if diff and head != r.text else None
+        served[path] = (r.status_code, r.text[:5], subject and subject[1], stat)
+    assert served == {path: (200, "From ", subject, stat) for path, (subject, stat) in rows.items()}
+
+
+# (filename, status, additions, deletions) and the diffstat: real's for psf/requests pull 7619,
+# spring-boot commit 07a33bd3 and labuladong/fucking-algorithm commit ea12e107 (see `_diffstat`),
+# git 2.54's for the added quoted names and git 2.56's for the rest bar `empty.txt`, which git
+# lists with a 0: a file with no hunk is not in Backlot's diff, so it is not in the stat either.
+_DIFFSTATS = [
+    (
+        [(".pre-commit-config.yaml", "modified", 1, 1)],
+        " .pre-commit-config.yaml | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n\n",
+    ),
+    (
+        [
+            (
+                "buildSrc/src/main/java/org/springframework/boot/build/bom/bomr/version/"
+                "ArtifactVersionDependencyVersion.java",
+                "modified",
+                12,
+                5,
+            ),
+            (
+                "buildSrc/src/main/java/org/springframework/boot/build/bom/bomr/version/"
+                "MultipleComponentsDependencyVersion.java",
+                "modified",
+                13,
+                0,
+            ),
+            (
+                "buildSrc/src/test/java/org/springframework/boot/build/bom/bomr/"
+                "MoveToSnapshotsTests.java",
+                "modified",
+                27,
+                0,
+            ),
+            (
+                "buildSrc/src/test/java/org/springframework/boot/build/bom/bomr/"
+                "ReleaseScheduleTests.java",
+                "modified",
+                1,
+                1,
+            ),
+            (
+                "buildSrc/src/test/java/org/springframework/boot/build/bom/bomr/version/"
+                "ArtifactVersionDependencyVersionTests.java",
+                "modified",
+                5,
+                0,
+            ),
+            (
+                "buildSrc/src/test/java/org/springframework/boot/build/bom/bomr/version/"
+                "MultipleComponentsDependencyVersionTests.java",
+                "modified",
+                20,
+                0,
+            ),
+            ("buildSrc/src/test/resources/releases.json", "modified", 6, 0),
+        ],
+        " .../ArtifactVersionDependencyVersion.java     | 17 ++++++++----\n"
+        " .../MultipleComponentsDependencyVersion.java  | 13 +++++++++\n"
+        " .../build/bom/bomr/MoveToSnapshotsTests.java  | 27 +++++++++++++++++++\n"
+        " .../build/bom/bomr/ReleaseScheduleTests.java  |  2 +-\n"
+        " ...ArtifactVersionDependencyVersionTests.java |  5 ++++\n"
+        " ...tipleComponentsDependencyVersionTests.java | 20 ++++++++++++++\n"
+        " buildSrc/src/test/resources/releases.json     |  6 +++++\n"
+        " 7 files changed, 84 insertions(+), 6 deletions(-)\n\n",
+    ),
+    (
+        [("notes.md", "added", 1, 0), ("empty.txt", "added", 0, 0)],
+        " notes.md | 1 +\n 1 file changed, 1 insertion(+)\n create mode 100644 notes.md\n\n",
+    ),
+    (
+        [("src/a.py", "modified", 0, 1), ("src/b.py", "modified", 0, 2)],
+        " src/a.py | 1 -\n src/b.py | 2 --\n 2 files changed, 3 deletions(-)\n\n",
+    ),
+    (
+        [("docs/big.md", "added", 300, 0), ("lib/x.py", "modified", 0, 1)],
+        " docs/big.md | 300 ++++++++++++++++++++++++++++++++++++++++++++++++++++\n"
+        " lib/x.py    |   1 -\n"
+        " 2 files changed, 300 insertions(+), 1 deletion(-)\n"
+        " create mode 100644 docs/big.md\n\n",
+    ),
+    (
+        [("a" * 80, "modified", 3, 0)],
+        f" ...{'a' * 59} | 3 +++\n 1 file changed, 3 insertions(+)\n\n",
+    ),
+    (
+        [
+            ("README.md", "modified", 1, 1),
+            ("数据结构系列/dijkstra算法.md", "modified", 1, 0),
+            ("算法思维系列/花式遍历.md", "modified", 2, 234),
+        ],
+        " README.md                                     |   2 +-\n"
+        ' .../dijkstra\\347\\256\\227\\346\\263\\225.md"      |   1 +\n'
+        ' ...61\\345\\274\\217\\351\\201\\215\\345\\216\\206.md" | 236 +-----------------\n'
+        " 3 files changed, 4 insertions(+), 235 deletions(-)\n\n",
+    ),
+    (
+        [('a"b.txt', "added", 1, 0), ("café.txt", "added", 1, 0), ("tab\tx.txt", "added", 1, 0)],
+        ' "a\\"b.txt"        | 1 +\n'
+        ' "caf\\303\\251.txt" | 1 +\n'
+        ' "tab\\tx.txt"      | 1 +\n'
+        " 3 files changed, 3 insertions(+)\n"
+        ' create mode 100644 "a\\"b.txt"\n'
+        ' create mode 100644 "caf\\303\\251.txt"\n'
+        ' create mode 100644 "tab\\tx.txt"\n\n',
+    ),
+]
+
+
+def test_github_patch_diffstat_is_what_git_format_patch_writes():
+    from backlot.routers.github import _diffstat
+
+    served = [
+        _diffstat(
+            [
+                {"filename": name, "status": status, "additions": add, "deletions": dele}
+                | ({"patch": "@@"} if add or dele else {})
+                for name, status, add, dele in files
+            ]
+        )
+        for files, _ in _DIFFSTATS
+    ]
+    assert served == [stat for _, stat in _DIFFSTATS]
 
 
 # What api.github.com served for each `Accept` beside a raw at 2022-11-28: the raw bytes on the

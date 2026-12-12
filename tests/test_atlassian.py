@@ -4795,6 +4795,38 @@ def test_confluence_writes_a_character_past_the_bmp_as_surrogate_escapes(tmp_pat
         assert "é".encode() in inside.content
 
 
+def test_confluence_writes_a_control_character_escape_in_upper_case_hex(client, admin_h):
+    """Pins the bytes of a Confluence refusal naming a control character in a space key sent
+    to `GET /atlassian/wiki/rest/api/content?spaceKey=<value>` (404, the key echoed): real
+    writes the `\\u` escape's hex in upper case, where a literal backslash-u in the key and a
+    two-character escape keep the spelling `json.dumps` gives them, and U+007F stays its raw
+    byte."""
+    api = "/atlassian/wiki/rest/api"
+    rows = (
+        # (path as sent, bytes named, bytes never written)
+        (f"{api}/content?spaceKey=%0B", rb'key : \u000B"', rb"\u000b"),
+        (f"{api}/content?spaceKey=%0E", rb'key : \u000E"', rb"\u000e"),
+        (f"{api}/content?spaceKey=%0F", rb'key : \u000F"', rb"\u000f"),
+        (f"{api}/content?spaceKey=%1A", rb'key : \u001A"', rb"\u001a"),
+        (f"{api}/content?spaceKey=%1B", rb'key : \u001B"', rb"\u001b"),
+        (f"{api}/content?spaceKey=%1C", rb'key : \u001C"', rb"\u001c"),
+        (f"{api}/content?spaceKey=%1D", rb'key : \u001D"', rb"\u001d"),
+        (f"{api}/content?spaceKey=%1E", rb'key : \u001E"', rb"\u001e"),
+        (f"{api}/content?spaceKey=%1F", rb'key : \u001F"', rb"\u001f"),
+        (f"{api}/content?spaceKey=%0B%0C", rb'key : \u000B\f"', rb"\u000b"),
+        (f"{api}/content?spaceKey=%5Cu000b", rb"key : \\u000b", rb"\\u000B"),
+        (f"{api}/content?spaceKey=%5C%0B", rb"key : \\\u000B", rb"\\\u000b"),
+        (f"{api}/content?spaceKey=%09", rb'key : \t"', rb"\u0009"),
+        (f"{api}/content?spaceKey=%7F", b'key : \x7f"', rb"\u007f"),
+    )
+    for path, written, never in rows:
+        answer = client.get(path, headers=admin_h)
+        assert answer.status_code == 404, path
+        assert written in answer.content, path
+        assert never not in answer.content, path
+        assert answer.headers["content-length"] == str(len(answer.content)), path
+
+
 # --- OpenAPI enrichment: atlassian (jira + confluence) ------------------------------------
 
 
@@ -7585,6 +7617,7 @@ _INTEGER_REFUSALS = [
     (*row, slash)
     for row in [
         ("maxResults", "abc", "PAY-7"),
+        ("maxResults", "\x0babc", "PAY-7"),
         ("startAt", "abc", "PAY-7"),
         ("maxResults", "1.5", "PAY-7"),
         # where Python's own int() reads 10
@@ -7656,6 +7689,10 @@ def test_jira_refuses_an_integer_parameter_it_cannot_convert(paged, param, value
         "detail": f"Failed to convert '{param}' with value: '{value}'",
         "instance": f"/rest/api/3/issue/{key}/comment{slash}",
     }
+    if "\x0b" in value:
+        # the row holding a control character, whose `\\u` escape real writes in upper-case hex
+        assert rb"'\u000Babc'" in r.content
+        assert rb"\u000b" not in r.content
 
 
 @pytest.mark.parametrize(

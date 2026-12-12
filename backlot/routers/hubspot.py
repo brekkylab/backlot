@@ -40,7 +40,7 @@ from backlot import ascii_folding, auth, published, store, synth
 from backlot.acl import Caller
 from backlot.config import get_settings
 from backlot.errors.atlassian import _java_double as _parse_java_double
-from backlot.errors.atlassian import strip_java_whitespace
+from backlot.errors.atlassian import strip_java_whitespace, uppercase_control_escapes
 from backlot.openapi import qp
 from backlot.routers import json_body
 
@@ -177,6 +177,17 @@ class _EscapedJSONResponse(JSONResponse):
     def render(self, content) -> bytes:
         text = json.dumps(content, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         return _SURROGATE.sub(lambda m: f"\\u{ord(m[0]):04X}", text).encode()
+
+
+class _UppercaseEscapedJSONResponse(_EscapedJSONResponse):
+    """`_EscapedJSONResponse` with each control character's own `\\u` escape in upper-case hex
+    too, as `errors.atlassian.uppercase_control_escapes` writes it: batch/read's 207, the one
+    answer measured to take that spelling. Its 200 keeps `JSONResponse`'s own."""
+
+    def render(self, content) -> bytes:
+        text = json.dumps(content, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        text = _SURROGATE.sub(lambda m: f"\\u{ord(m[0]):04X}", text)
+        return uppercase_control_escapes(text).encode()
 
 
 def _error(status: int, message: str, category: str = "VALIDATION_ERROR") -> JSONResponse:
@@ -2868,7 +2879,9 @@ async def batch_read(object_type: str, request: Request):
             }
         ]
         out["numErrors"] = 1
-    return JSONResponse(status_code=207 if missing else 200, content=out)
+    if missing:
+        return _UppercaseEscapedJSONResponse(status_code=207, content=out)
+    return JSONResponse(status_code=200, content=out)
 
 
 @router.get(

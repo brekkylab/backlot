@@ -110,6 +110,11 @@ def owns(path: str) -> bool:
     return path.startswith(PREFIX)
 
 
+#: Read by `backlot.errors.refusal_response`: on this envelope's paths, a refusal body that is a
+#: JSON object goes out through `backlot.errors.atlassian.uppercase_control_escapes`.
+uppercase_control_hex = True
+
+
 #: What real's JSON responses declare, 200 and error alike, on every GitHub route measured but one.
 JSON_MEDIA_TYPE = "application/json; charset=utf-8"
 

@@ -8549,9 +8549,9 @@ def test_github_patch_diffstat_is_what_git_format_patch_writes():
     assert served == [stat for _, stat in _DIFFSTATS]
 
 
-# (filename, status) and the `diff --git`, `---` and `+++` lines of its diff: real's for
-# labuladong/fucking-algorithm commit ea12e107 (see `_diffstat`), git 2.56's for README.md and
-# café.txt, and git 2.53's for the two names Windows cannot hold.
+# (filename, status) and the `diff --git`, `---` and `+++` lines of its diff: real's for the first
+# two, in labuladong/fucking-algorithm commit ea12e107 (see `_pr_diff`), git 2.56's for café.txt,
+# and git 2.53's for the two names Windows cannot hold.
 _DIFF_HEADERS = [
     (
         ("README.md", "modified"),
@@ -8589,8 +8589,6 @@ _DIFF_HEADERS = [
 
 
 def test_github_diff_quotes_names_as_git_does():
-    """A name git quotes in a diffstat it quotes the same way in the `diff --git`, `---` and `+++`
-    lines of the diff, so the diff and the patch built from it write it as :func:`_git_quoted`."""
     from backlot.routers.github import _pr_diff
 
     served = []

@@ -2062,8 +2062,25 @@ async def parse_slack_form(request: Request, call_next):
     if request.method != "GET" and error != "invalid_arg_name":
         content_type = slack.post_content_type(request)
         args, body_error = slack.read_body(
-            request.method, content_type, await request.body(), method
+            request.method,
+            content_type,
+            await request.body(),
+            method,
+            bool(request.scope.get("query_string")),
         )
+        no_credential = method == "api.test" and not slack._credential_sent(request)
+        if no_credential and content_type.split(";", 1)[0] == "application/json":
+            # With no credential `api.test` reads no member of a JSON body and refuses none.
+            args = slack.JsonArgs()
+            if body_error in slack.JSON_REFUSALS:
+                body_error = None
+        elif error is None and body_error in slack.JSON_REFUSALS:
+            # Real reads the credential ahead of these two refusals and answers its error, and an
+            # array in the query string ahead of the credential: `?a[]=1` beside `{` is
+            # `invalid_array_arg` under a bogus token and none (slack.com/api, 2026-12-12).
+            _, credential_error = slack._caller_or_error(request)
+            if credential_error is not None:
+                return credential_error
         if error is None or body_error == "invalid_arg_name":
             error = body_error
         request.state._form = args
@@ -2132,7 +2149,7 @@ def _slack_shaping_param(request: Request, sent: bytes, name: str) -> str | None
         if pairs is not None:
             found = _registered_last(pairs, name)
         elif request.method == "POST" and content_type.split(";", 1)[0] == "application/json":
-            found = slack._json_args(sent).get(name)
+            found = slack.json_members(sent, raw_text=True).get(name)
         else:
             found = None
         if found is not None:

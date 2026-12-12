@@ -6396,8 +6396,8 @@ def test_each_write_method_declares_the_arguments_it_reads(client):
 
 
 def test_a_json_token_is_not_a_credential(wclient, tokens):
-    # `_json_args` records the measurement. Dropping the `k != "token"` guard left the suite
-    # green, and with it a client is authenticated as whoever a stale field in its payload names.
+    # `json_members` records the measurement. Dropping its `token` guard left the suite green, and
+    # with it a client is authenticated as whoever a stale field in its payload names.
     cid = synth.slack_channel_id("incidents")
     ava, bob = tokens["ava@acme.com"], tokens["bob@acme.com"]
     body = {"token": ava, "channel": cid, "text": "whose message?"}
@@ -6764,7 +6764,7 @@ def test_a_permalink_names_the_thread_only_for_a_message_in_one(wclient, tokens)
         ("reactions.get", False),
     ],
 )
-def test_a_json_body_is_read_only_where_the_spec_declares_one(wclient, tokens, method, reads_json):
+def test_a_json_body_is_read_where_the_spec_declares_one(wclient, tokens, method, reads_json):
     # `JSON_BODY_METHODS` records the measurement, and dropping any member of it left the suite
     # green. The property is whether the body was READ: a method that does not read one answers
     # `invalid_arguments` for the arguments it never saw, where one that does gets past argument
@@ -6791,6 +6791,167 @@ def test_a_json_body_is_read_only_where_the_spec_declares_one(wclient, tokens, m
     empty = wclient.post(f"/slack/api/{method}", headers=h, json={}).json()
     saw_the_arguments = answered != empty
     assert saw_the_arguments is reads_json, (method, answered, empty)
+
+
+# (label, method, query string, JSON body, bearer, want): ``want`` is the error answered, the
+# `args` `api.test` echoes, in that order, or True for an answer that is `ok`.
+_JSON_BODIES = [
+    # Under a token, `api.test` reads a JSON object's members as arguments: a number as the text a
+    # form would carry, a `null` as `null` in its place, a string that is not UTF-8 as `null`, and
+    # the token last. A body that is no object carries none.
+    (
+        "members",
+        "api.test",
+        "",
+        '{"foo":"1","n":1}',
+        "{admin}",
+        {"foo": "1", "n": "1", "token": _TOKEN},
+    ),
+    ("array", "api.test", "", "[]", "{admin}", {"token": _TOKEN}),
+    ("null", "api.test", "", '{"a":1,"b":null}', "{admin}", {"a": "1", "b": None, "token": _TOKEN}),
+    (
+        "null first",
+        "api.test",
+        "",
+        '{"b":null,"a":1}',
+        "{admin}",
+        {"b": None, "a": "1", "token": _TOKEN},
+    ),
+    ("null alone", "api.test", "", '{"a":null}', "{admin}", {"a": None, "token": _TOKEN}),
+    ("surrogate", "api.test", "", '{"foo":"\\ud800"}', "{admin}", {"foo": None, "token": _TOKEN}),
+    # With no token it reads none and refuses none.
+    ("members, no token", "api.test", "", '{"foo":"1","n":1}', None, {}),
+    ("{, no token", "api.test", "", "{", None, {}),
+    ('"x", no token', "api.test", "", '"x"', None, {}),
+    ("nested 512, no token", "api.test", "", "NEST512", None, {}),
+    ("surrogate, no token", "api.test", "", '{"foo":"\\ud800"}', None, {}),
+    # A body that does not parse is `invalid_json`, `"x"` `json_not_object` and one nesting 512
+    # arrays and objects `invalid_json`, each after the credential.
+    ("{", "api.test", "", "{", "{admin}", "invalid_json"),
+    ('"x"', "api.test", "", '"x"', "{admin}", "json_not_object"),
+    ("nested 512", "api.test", "", "NEST512", "{admin}", "invalid_json"),
+    ("{, bogus token", "api.test", "", "{", "{bogus}", "invalid_auth"),
+    ('"x", bogus token', "api.test", "", '"x"', "{bogus}", "invalid_auth"),
+    ("[1], bogus token", "api.test", "", "[1]", "{bogus}", "invalid_auth"),
+    # Any other value that is no object is `json_not_object` too, but the ones `_json_object`
+    # reads as no body.
+    ("[1]", "api.test", "", "[1]", "{admin}", "json_not_object"),
+    ("[null]", "api.test", "", "[null]", "{admin}", "json_not_object"),
+    ("true", "api.test", "", "true", "{admin}", "json_not_object"),
+    ("1.5", "api.test", "", "1.5", "{admin}", "json_not_object"),
+    ('"00"', "api.test", "", '"00"', "{admin}", "json_not_object"),
+    ('"false"', "api.test", "", '"false"', "{admin}", "json_not_object"),
+    ('" "', "api.test", "", '" "', "{admin}", "json_not_object"),
+    ("null body", "api.test", "", "null", "{admin}", {"token": _TOKEN}),
+    ("false", "api.test", "", "false", "{admin}", {"token": _TOKEN}),
+    ("-0.0", "api.test", "", "-0.0", "{admin}", {"token": _TOKEN}),
+    ('""', "api.test", "", '""', "{admin}", {"token": _TOKEN}),
+    ('"0"', "api.test", "", '"0"', "{admin}", {"token": _TOKEN}),
+    ("[1]", "auth.test", "", "[1]", "{admin}", "json_not_object"),
+    ('"0"', "auth.test", "", '"0"', "{admin}", True),
+    ("[1]", "chat.postMessage", "", "[1]", "{admin}", "json_not_object"),
+    ('"0"', "chat.postMessage", "", '"0"', "{admin}", "invalid_arguments"),
+    ("[1]", "conversations.history", "", "[1]", "{admin}", "json_not_object"),
+    # An array in the query string is refused ahead of the credential, so ahead of these too.
+    ("{, bogus token", "api.test", "?a[]=1", "{", "{bogus}", "invalid_array_arg"),
+    ("{, bogus token", "chat.postMessage", "?a[]=1", "{", "{bogus}", "invalid_array_arg"),
+    ("{, no token", "chat.postMessage", "?a[]=1", "{", None, "invalid_array_arg"),
+    # `auth.test` takes no argument and refuses the same bodies, and every method that refuses
+    # one answers the credential's error ahead of it.
+    ("{", "auth.test", "", "{", "{admin}", "invalid_json"),
+    ('"x"', "auth.test", "", '"x"', "{admin}", "json_not_object"),
+    ("nested 512", "auth.test", "", "NEST512", "{admin}", "invalid_json"),
+    ("{}", "auth.test", "", "{}", "{admin}", True),
+    ("{, bogus token", "auth.test", "", "{", "{bogus}", "invalid_auth"),
+    ('"x", bogus token', "auth.test", "", '"x"', "{bogus}", "invalid_auth"),
+    ("{, no token", "auth.test", "", "{", None, "not_authed"),
+    ('"x", no token', "auth.test", "", '"x"', None, "not_authed"),
+    ("{", "chat.postMessage", "", "{", "{admin}", "invalid_json"),
+    ('"x"', "chat.postMessage", "", '"x"', "{admin}", "json_not_object"),
+    ("{, bogus token", "chat.postMessage", "", "{", "{bogus}", "invalid_auth"),
+    ('"x", bogus token', "chat.postMessage", "", '"x"', "{bogus}", "invalid_auth"),
+    ("{, no token", "chat.postMessage", "", "{", None, "not_authed"),
+    ('"x", no token', "chat.postMessage", "", '"x"', None, "not_authed"),
+    ("{", "chat.update", "", "{", "{admin}", "invalid_json"),
+    ("{, bogus token", "chat.update", "", "{", "{bogus}", "invalid_auth"),
+    ('"x"', "reactions.add", "", '"x"', "{admin}", "json_not_object"),
+    ('"x", no token', "reactions.add", "", '"x"', None, "not_authed"),
+    # `conversations.history` reads the body's `channel`, and refuses a body that does not parse
+    # only where the URL has no query string: a query string reads it as no body.
+    (
+        "channel",
+        "conversations.history",
+        "",
+        '{"channel":"C00000000"}',
+        "{admin}",
+        "channel_not_found",
+    ),
+    ("{", "conversations.history", "", "{", "{admin}", "invalid_json"),
+    ('"x"', "conversations.history", "", '"x"', "{admin}", "json_not_object"),
+    ("{, bogus token", "conversations.history", "", "{", "{bogus}", "invalid_auth"),
+    ("{, no token", "conversations.history", "", "{", None, "not_authed"),
+    ("{, query", "conversations.history", "?_=x", "{", "{admin}", "invalid_arguments"),
+    ('"x", query', "conversations.history", "?_=x", '"x"', "{admin}", "invalid_arguments"),
+    ("[1], query", "conversations.history", "?_=x", "[1]", "{admin}", "invalid_arguments"),
+    (
+        "{, channel query",
+        "conversations.history",
+        "?channel=C00000000",
+        "{",
+        "{admin}",
+        "channel_not_found",
+    ),
+    # A name real does not take is `invalid_arg_name` ahead of the credential, on a method that
+    # reads no JSON body too; a form's `.` and space are `_`, and a JSON name's are no name.
+    ("a.b", "api.test", "", '{"a.b":"c"}', "{admin}", "invalid_arg_name"),
+    ("a.b, no token", "api.test", "", '{"a.b":"c"}', None, "invalid_arg_name"),
+    ("empty name", "api.test", "", '{"":"c"}', "{admin}", "invalid_arg_name"),
+    ("a b", "api.test", "", '{"a b":"c"}', "{admin}", "invalid_arg_name"),
+    ("101 characters", "api.test", "", '{"%s":"c"}' % ("a" * 101), "{admin}", "invalid_arg_name"),
+    ("surrogate name", "api.test", "", '{"\\ud800":"x"}', "{admin}", "invalid_arg_name"),
+    ("surrogate name, no token", "api.test", "", '{"\\ud800":"x"}', None, "invalid_arg_name"),
+    (
+        "100 characters",
+        "api.test",
+        "",
+        '{"%s":"c"}' % ("a" * 100),
+        "{admin}",
+        {"a" * 100: "c", "token": _TOKEN},
+    ),
+    ("a-b:c_1", "api.test", "", '{"a-b:c_1":"c"}', "{admin}", {"a-b:c_1": "c", "token": _TOKEN}),
+    ("a.b", "auth.test", "", '{"a.b":"c"}', None, "invalid_arg_name"),
+    ("a.b", "chat.postMessage", "", '{"a.b":"c"}', "{bogus}", "invalid_arg_name"),
+    ("a.b", "conversations.history", "", '{"a.b":"c"}', "{admin}", "invalid_arg_name"),
+    ("a.b", "conversations.list", "", '{"a.b":"c"}', "{admin}", "invalid_arg_name"),
+    # A read that takes no JSON body neither reads one nor refuses one, a query string or not.
+    ("{", "conversations.list", "", "{", "{admin}", True),
+    ('"x"', "conversations.list", "", '"x"', "{admin}", True),
+    ("nested 512", "conversations.list", "", "NEST512", "{admin}", True),
+    ("[1]", "conversations.list", "", "[1]", "{admin}", True),
+]
+
+
+def test_a_json_body_is_read_and_refused_as_real_does(client, tokens_yaml):
+    """The methods that read a JSON body's members and the ones that refuse a body that does not
+    parse, in the order ``slack.read_post_body`` and ``parse_slack_form`` record."""
+    t = {"admin": tokens_yaml["admin_token"], "bogus": "xoxb-not-a-real-token"}
+    nested = '{"d":' + "[" * 511 + "]" * 511 + "}"
+    got, expected = {}, {}
+    for label, method, query, body, bearer, want in _JSON_BODIES:
+        headers = {"Content-Type": "application/json"}
+        if bearer is not None:
+            headers["Authorization"] = f"Bearer {bearer.format(**t)}"
+        content = nested if body == "NEST512" else body
+        j = client.post(f"/slack/api/{method}{query}", headers=headers, content=content).json()
+        row = f"{method}{query} {label}"
+        if not j["ok"]:
+            got[row] = j["error"]
+        elif method == "api.test":
+            got[row] = [(k, _TOKEN if v == t["admin"] else v) for k, v in j["args"].items()]
+        else:
+            got[row] = True
+        expected[row] = list(want.items()) if isinstance(want, dict) else want
+    assert got == expected
 
 
 def test_reactions_remove_takes_off_the_name_it_was_given(wclient, tokens):

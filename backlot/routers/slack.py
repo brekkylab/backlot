@@ -191,18 +191,19 @@ _P_SEARCH = [
 ]
 _P_SEARCH_FILES = [qp("query", required=True), qp("count", "integer")]
 
-# The methods that read arguments from a JSON body as well as a form. Slack's own spec says which:
-# `consumes` on these six lists `application/json` beside the urlencoded type, and on every other
-# method here -- the reads, and the three write-adjacent methods the spec types GET
-# (`chat.getPermalink`, `reactions.get`, `reactions.list`) -- it lists the form type alone.
+# The methods whose spec takes arguments from a JSON body as well as a form: `consumes` on these
+# six lists `application/json` beside the urlencoded type, and on every other method here -- the
+# reads, and the three write-adjacent methods the spec types GET (`chat.getPermalink`,
+# `reactions.get`, `reactions.list`) -- it lists the form type alone.
 #
 # Both halves of the split are measured against slack.com. `POST chat.postMessage` carrying
-# `channel` and `text` as JSON posted the message and echoed the text it was sent (2026-10-21),
-# so real reads a JSON body where its spec declares one. `POST chat.getPermalink` with its
-# arguments as JSON answers `invalid_arguments` ("missing required field: channel"), so it
-# ignores one where its spec declines one. `slack_sdk` 3.44.1 sends `chat.postMessage`,
-# `chat.update` and `chat.postEphemeral` as JSON (`WebClient.api_call(..., json=kwargs)`) and the
-# rest as form, so a client that works against real works here only if this set is right.
+# `channel` and `text` as JSON posted the message and echoed the text it was sent (2026-10-21), so
+# real reads a JSON body where its spec declares one. `POST chat.getPermalink` with its arguments as
+# JSON answers `invalid_arguments` ("missing required field: channel"), so it ignores the one its
+# spec declines. Real reads one beyond this set too (:data:`JSON_ARGUMENT_METHODS`). `slack_sdk`
+# 3.44.1 sends `chat.postMessage`, `chat.update` and `chat.postEphemeral` as JSON
+# (`WebClient.api_call(..., json=kwargs)`) and the rest as form, so a client that works against real
+# works here only if this set is right.
 JSON_BODY_METHODS = frozenset(
     {
         "chat.postMessage",
@@ -213,6 +214,29 @@ JSON_BODY_METHODS = frozenset(
         "reactions.remove",
     }
 )
+
+# The methods that read a JSON object's members as arguments, and the methods that refuse a JSON
+# body that is not one (:func:`json_refuses`), measured against slack.com/api on 2026-12-11 and
+# 2026-12-12 with a user token. `api.test` and `conversations.history` read the members beside the
+# six above. `api.test` and `auth.test` refuse beside the six, `auth.test` though it takes no
+# argument. `conversations.history` refuses only a request whose URL has no query string: `{` is
+# `invalid_json` and `"x"` `json_not_object` there, and under a query string either reads as no
+# body, `invalid_arguments` for the channel under `?_=x` and `channel_not_found` under
+# `?channel=C00000000`.
+JSON_ARGUMENT_METHODS = JSON_BODY_METHODS | {"api.test", "conversations.history"}
+JSON_REFUSING_METHODS = JSON_BODY_METHODS | {"api.test", "auth.test"}
+#: What real answers a JSON body :func:`_json_object` refuses. They wait for the credential,
+#: which real reads first (:func:`json_refuses`).
+JSON_REFUSALS = frozenset({"invalid_json", "json_not_object"})
+
+
+def json_refuses(method: str | None, has_query: bool) -> bool:
+    """Whether real answers ``method`` the refusal :func:`_json_object` reads off a JSON body,
+    `invalid_json` or `json_not_object` (:data:`JSON_REFUSALS`): the methods of
+    :data:`JSON_REFUSING_METHODS`, and `conversations.history` where the request's URL has no query
+    string."""
+    return method in JSON_REFUSING_METHODS or (method == "conversations.history" and not has_query)
+
 
 # The write surface. Each lists what Backlot actually READS, the way every other `_P_` here does:
 # a param the vendor documents but Backlot ignores stays an acknowledged gap in the fidelity
@@ -473,15 +497,15 @@ _INT_NAME = re.compile(r"0|-?[1-9][0-9]*")
 
 
 class Undecodable(str):
-    """A form or query-string value whose bytes are not UTF-8. Real reads a form's as an argument
-    that is there and names nothing: `channel=%FF` is `channel_not_found`, `limit=%FF` the number
-    refusal and `token=%FF` `invalid_auth`, beside a valid bearer header too. So it is a U+FFFD to
-    the methods, and `api_test` echoes it as `null`, as real does. Two arguments are the exceptions:
-    real answers `internal_error` for a search's `query` in a form, on each search method, after the
-    credential and the number and `sort_dir` refusals, and `conversations_replies` reads its `ts`
-    from `text`, the value with U+FFFD in place of what is not UTF-8 and the rest kept. A search's
-    `query` in the query string is served (slack.com/api, 2026-12-09, `query=%FF` on each search
-    method)."""
+    """A form or query-string value whose bytes are not UTF-8, or a JSON body's string with a lone
+    surrogate. Real reads a form's as an argument that is there and names nothing: `channel=%FF` is
+    `channel_not_found`, `limit=%FF` the number refusal and `token=%FF` `invalid_auth`, beside a
+    valid bearer header too. So it is a U+FFFD to the methods, and `api_test` echoes it as `null`,
+    as real does. Two arguments are the exceptions: real answers `internal_error` for a search's
+    `query` in a form, on each search method, after the credential and the number and `sort_dir`
+    refusals, and `conversations_replies` reads its `ts` from `text`, the value with U+FFFD in place
+    of what is not UTF-8 and the rest kept. A search's `query` in the query string is served
+    (slack.com/api, 2026-12-09, `query=%FF` on each search method)."""
 
     text: str
 
@@ -531,11 +555,12 @@ def post_charset_warning(content_type: str | None, has_body: bool) -> str | None
 
 
 def read_post_body(
-    content_type: str | None, body: bytes, method: str | None = None
+    content_type: str | None, body: bytes, method: str | None = None, has_query: bool = False
 ) -> tuple[dict[str, str], str | None]:
     """The arguments a POST body carries, and the error real answers it with instead of running the
     method, or None. Each error comes ahead of the credential, a `token` query parameter included,
-    and of the arguments, in the order the checks here run.
+    and of the arguments, in the order the checks here run, but `invalid_json` and
+    `json_not_object` (:data:`JSON_REFUSALS`), which wait for the credential.
 
     A body is read as multipart when :func:`_rfc1867_boundary` reads a boundary off its
     Content-Type, else as a form when the Content-Type starts with the form type in any case
@@ -544,11 +569,13 @@ def read_post_body(
     body is not read. `Content-Encoding` is not read: a gzipped body is read as the bytes it is,
     and a plain one under `gzip`, `bogus` or an empty value is read as itself.
 
-    A JSON body is read for the `method` in :data:`JSON_BODY_METHODS` alone, after every check
-    above, so what a body is refused for does not turn on which method it was sent to. Whether a
-    JSON body is READ does, and both answers are measured on slack.com: `POST chat.postMessage`
-    sent one posted the message (2026-10-21), and `POST chat.getPermalink` sent one answers
-    `invalid_arguments` ("missing required field: channel").
+    A JSON body goes to :func:`_json_args` after every check above, on every method, one that reads
+    no JSON body included. Whether the members are READ turns on the method
+    (:data:`JSON_ARGUMENT_METHODS`), measured on slack.com: `POST chat.postMessage` sent one posted
+    the message (2026-10-21), and `POST chat.getPermalink` sent one answers `invalid_arguments`
+    ("missing required field: channel"). Whether a refusal :func:`_json_object` reads off it is
+    answered turns on the method too, and on ``has_query`` for `conversations.history`
+    (:func:`json_refuses`).
     """
     if not content_type:
         return {}, "missing_post_type" if body else None
@@ -567,8 +594,11 @@ def read_post_body(
             return {}, "invalid_charset"
     if args is None and body and media_type in (_FORM, _MULTIPART):
         return {}, "invalid_form_data"
-    if args is None and body and media_type == "application/json" and method in JSON_BODY_METHODS:
-        return _json_args(body), None
+    if args is None and body and media_type == "application/json":
+        members, error = _json_args(body, json_refuses(method, has_query))
+        if error is not None or method not in JSON_ARGUMENT_METHODS:
+            return JsonArgs(), error
+        return members, None
     return args or {}, None
 
 
@@ -592,11 +622,42 @@ def _json_nesting(value: object) -> int:
     return deepest
 
 
-def _json_args(body: bytes) -> dict[str, str]:
-    """The arguments a JSON object body carries, as the text a form field would have carried: a
+class JsonArgs(dict):
+    """The members of a JSON object body, as :func:`json_members` reads them, and ``order``, the
+    name of each but `token` in the order sent. A `null` member is no argument to a method, so its
+    name is in ``order`` and is not a key."""
+
+    order: tuple[str, ...] = ()
+
+
+def _json_object(body: bytes) -> tuple[dict | None, str | None]:
+    """The object a JSON body is, or None and the refusal real answers it: `invalid_json` for a body
+    that does not parse or nests more than :data:`_JSON_MAX_NESTING` arrays and objects, and
+    `json_not_object` for any other value but `null`, `false`, a zero, `""`, `"0"` and `[]`, which
+    are no refusal and carry no argument. `api.test` under a user token answered `1`, `1.5`, `true`,
+    `" "`, `"00"`, `"0.0"`, `"false"`, `[1]`, `["a"]`, `[{}]`, `[[]]` and `[null]`
+    `json_not_object`, and echoed the token alone for `0`, `-0`, `0.0`, `-0.0`, `0e0`, `false`,
+    `null`, `""`, `"0"` and `[]`; `chat.postMessage`, `auth.test` and `conversations.history`
+    answered `[1]` `json_not_object`, and `chat.postMessage` and `auth.test` took `"0"` as no body
+    (slack.com/api, 2026-12-12)."""
+    try:
+        parsed = json.loads(body)
+    except (ValueError, RecursionError):
+        return None, "invalid_json"
+    if _json_nesting(parsed) > _JSON_MAX_NESTING:
+        return None, "invalid_json"
+    if isinstance(parsed, dict):
+        return parsed, None
+    return None, None if not parsed or parsed == "0" else "json_not_object"
+
+
+def json_members(body: bytes, raw_text: bool = False) -> JsonArgs:
+    """The members a JSON object body carries, as the text a form field would have carried: a
     client that sends `7` or `true` and one that sends `"7"` or `"true"` name the same argument,
-    and a handler reads one type rather than two. A body that is not an object carries none, and
-    neither does one nesting more than :data:`_JSON_MAX_NESTING` arrays and objects.
+    and a handler reads one type rather than two. A body that is no object, or nests too deep,
+    carries none. A string that is not UTF-8 (a lone surrogate) is read as a form value that is not
+    UTF-8 is (:class:`Undecodable`), unless ``raw_text``: the `callback` that shapes an answer is
+    the string as sent.
 
     `token` is dropped. It is a credential in a FORM body and `auth.slack_token` reads it ahead
     of the header, which is right there and wrong here: measured against slack.com on 2026-10-22,
@@ -604,21 +665,44 @@ def _json_args(body: bytes) -> dict[str, str]:
     `token` beside a valid header is answered for the header. Kept, it would authenticate a
     client as whoever a stale field in its own payload names.
     """
-    try:
-        parsed = json.loads(body)
-    except (ValueError, RecursionError):
-        return {}
-    if not isinstance(parsed, dict) or _json_nesting(parsed) > _JSON_MAX_NESTING:
-        return {}
-    return {
-        k: v if isinstance(v, str) else json.dumps(v)
-        for k, v in parsed.items()
-        if v is not None and k != "token"
-    }
+    parsed, _ = _json_object(body)
+    args, order = JsonArgs(), []
+    for name, value in (parsed or {}).items():
+        if name == "token":
+            continue
+        order.append(name)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            value = json.dumps(value)
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            if not raw_text:
+                value = Undecodable(value.encode("utf-8", "surrogatepass"))
+        args[name] = value
+    args.order = tuple(order)
+    return args
+
+
+def _json_args(body: bytes, refuses: bool = False) -> tuple[JsonArgs, str | None]:
+    """:func:`json_members` and the error real refuses the body with: `invalid_arg_name` for a
+    member name :data:`_ARG_NAME` does not take, the name as sent (a form's `.` and space are `_`,
+    a JSON name's are not a name), and with ``refuses``, :data:`JSON_REFUSALS`."""
+    parsed, refusal = _json_object(body)
+    if parsed is not None and any(not _ARG_NAME.fullmatch(name) for name in parsed):
+        return JsonArgs(), "invalid_arg_name"
+    if refusal is not None and refuses:
+        return JsonArgs(), refusal
+    return json_members(body), None
 
 
 def read_body(
-    verb: str, content_type: str | None, body: bytes, method: str | None = None
+    verb: str,
+    content_type: str | None,
+    body: bytes,
+    method: str | None = None,
+    has_query: bool = False,
 ) -> tuple[dict[str, str], str | None]:
     """:func:`read_post_body` for a request's verb: a `PUT`, `PATCH` or `DELETE` body is read as a
     `POST`'s and refused only for a name, `invalid_arg_name` or `invalid_array_arg`. Measured
@@ -626,9 +710,9 @@ def read_body(
     `invalid_auth`, and a form `{}`, a body with no Content-Type and one under `text/html` are read
     as no body.
 
-    ``method`` is the Slack method the path names, which decides whether a JSON body is read at
-    all (:data:`JSON_BODY_METHODS`)."""
-    args, error = read_post_body(content_type, body, method)
+    ``method`` is the Slack method the path names and ``has_query`` whether the URL has a query
+    string, which :func:`read_post_body` reads a JSON body by."""
+    args, error = read_post_body(content_type, body, method, has_query)
     if verb != "POST" and error not in ("invalid_arg_name", "invalid_array_arg"):
         return args, None
     return args, error
@@ -1722,7 +1806,10 @@ async def api_test(request: Request):
     starting `_x_` (case-sensitive), are dropped from `args` wherever they were sent, and
     ``backlot.main.render_slack_callback_and_pretty`` shapes the answer with `pretty` and
     `callback`. A non-empty `error` answers `ok: false` with that error, `null` for one that is not
-    UTF-8, and `args` beside it. Measured against slack.com/api on 2026-10-13 and 2026-10-20."""
+    UTF-8, and `args` beside it. With a bearer token, a JSON body's members are read as arguments
+    in the order sent, a `null` one echoed as `null` in its place; with none, none is read and none
+    refused (``parse_slack_form``). Measured against slack.com/api on 2026-10-13, 2026-10-20,
+    2026-12-11 and 2026-12-12."""
     query, _ = registered_query(request)
     if _credential_sent(request):
         _, refusal = _caller_or_error(request)
@@ -1735,14 +1822,10 @@ async def api_test(request: Request):
         if k not in dropped and not k.startswith("_x_")
     }
     form = getattr(request.state, "_form", None)
-    if form:
-        args.update(
-            {
-                k: None if isinstance(v, Undecodable) else v
-                for k, v in form.items()
-                if k not in dropped and not k.startswith("_x_")
-            }
-        )
+    for k in getattr(form, "order", form or ()):
+        if k not in dropped and not k.startswith("_x_"):
+            v = form.get(k)
+            args[k] = None if isinstance(v, Undecodable) else v
     token = auth.slack_token(request)
     if token is not None:
         args["token"] = token

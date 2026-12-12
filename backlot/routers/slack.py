@@ -225,15 +225,16 @@ JSON_BODY_METHODS = frozenset(
 # `?channel=C00000000`.
 JSON_ARGUMENT_METHODS = JSON_BODY_METHODS | {"api.test", "conversations.history"}
 JSON_REFUSING_METHODS = JSON_BODY_METHODS | {"api.test", "auth.test"}
-#: What real answers a JSON body that does not parse or nests too deep, and a JSON string. They
-#: wait for the credential, which real reads first (:func:`json_refuses`).
+#: What real answers a JSON body :func:`_json_object` refuses. They wait for the credential,
+#: which real reads first (:func:`json_refuses`).
 JSON_REFUSALS = frozenset({"invalid_json", "json_not_object"})
 
 
 def json_refuses(method: str | None, has_query: bool) -> bool:
-    """Whether real refuses a JSON body that is no object for ``method``, as `invalid_json` or
-    `json_not_object` (:data:`JSON_REFUSALS`): the methods of :data:`JSON_REFUSING_METHODS`, and
-    `conversations.history` where the request's URL has no query string."""
+    """Whether real answers ``method`` the refusal :func:`_json_object` reads off a JSON body,
+    `invalid_json` or `json_not_object` (:data:`JSON_REFUSALS`): the methods of
+    :data:`JSON_REFUSING_METHODS`, and `conversations.history` where the request's URL has no query
+    string."""
     return method in JSON_REFUSING_METHODS or (method == "conversations.history" and not has_query)
 
 
@@ -572,8 +573,9 @@ def read_post_body(
     no JSON body included. Whether the members are READ turns on the method
     (:data:`JSON_ARGUMENT_METHODS`), measured on slack.com: `POST chat.postMessage` sent one posted
     the message (2026-10-21), and `POST chat.getPermalink` sent one answers `invalid_arguments`
-    ("missing required field: channel"). Whether one that is no object is refused turns on the
-    method too, and on ``has_query`` for `conversations.history` (:func:`json_refuses`).
+    ("missing required field: channel"). Whether a refusal :func:`_json_object` reads off it is
+    answered turns on the method too, and on ``has_query`` for `conversations.history`
+    (:func:`json_refuses`).
     """
     if not content_type:
         return {}, "missing_post_type" if body else None
@@ -631,17 +633,22 @@ class JsonArgs(dict):
 def _json_object(body: bytes) -> tuple[dict | None, str | None]:
     """The object a JSON body is, or None and the refusal real answers it: `invalid_json` for a body
     that does not parse or nests more than :data:`_JSON_MAX_NESTING` arrays and objects, and
-    `json_not_object` for a string. An array, a number, `true` and `null` are no object and no
-    refusal (`[]` is measured), and carry no argument."""
+    `json_not_object` for any other value but `null`, `false`, a zero, `""`, `"0"` and `[]`, which
+    are no refusal and carry no argument. `api.test` under a user token answered `1`, `1.5`, `true`,
+    `" "`, `"00"`, `"0.0"`, `"false"`, `[1]`, `["a"]`, `[{}]`, `[[]]` and `[null]`
+    `json_not_object`, and echoed the token alone for `0`, `-0`, `0.0`, `-0.0`, `0e0`, `false`,
+    `null`, `""`, `"0"` and `[]`; `chat.postMessage`, `auth.test` and `conversations.history`
+    answered `[1]` `json_not_object`, and `chat.postMessage` and `auth.test` took `"0"` as no body
+    (slack.com/api, 2026-12-12)."""
     try:
         parsed = json.loads(body)
     except (ValueError, RecursionError):
         return None, "invalid_json"
-    if isinstance(parsed, str):
-        return None, "json_not_object"
     if _json_nesting(parsed) > _JSON_MAX_NESTING:
         return None, "invalid_json"
-    return (parsed, None) if isinstance(parsed, dict) else (None, None)
+    if isinstance(parsed, dict):
+        return parsed, None
+    return None, None if not parsed or parsed == "0" else "json_not_object"
 
 
 def json_members(body: bytes, raw_text: bool = False) -> JsonArgs:

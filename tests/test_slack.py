@@ -6798,7 +6798,7 @@ def test_a_json_body_is_read_where_the_spec_declares_one(wclient, tokens, method
 _JSON_BODIES = [
     # Under a token, `api.test` reads a JSON object's members as arguments: a number as the text a
     # form would carry, a `null` as `null` in its place, a string that is not UTF-8 as `null`, and
-    # the token last. A body that is no object carries none, an array included.
+    # the token last. A body that is no object carries none.
     (
         "members",
         "api.test",
@@ -6825,13 +6825,33 @@ _JSON_BODIES = [
     ('"x", no token', "api.test", "", '"x"', None, {}),
     ("nested 512, no token", "api.test", "", "NEST512", None, {}),
     ("surrogate, no token", "api.test", "", '{"foo":"\\ud800"}', None, {}),
-    # A body that does not parse is `invalid_json`, a string `json_not_object` and one nesting 512
+    # A body that does not parse is `invalid_json`, `"x"` `json_not_object` and one nesting 512
     # arrays and objects `invalid_json`, each after the credential.
     ("{", "api.test", "", "{", "{admin}", "invalid_json"),
     ('"x"', "api.test", "", '"x"', "{admin}", "json_not_object"),
     ("nested 512", "api.test", "", "NEST512", "{admin}", "invalid_json"),
     ("{, bogus token", "api.test", "", "{", "{bogus}", "invalid_auth"),
     ('"x", bogus token', "api.test", "", '"x"', "{bogus}", "invalid_auth"),
+    ("[1], bogus token", "api.test", "", "[1]", "{bogus}", "invalid_auth"),
+    # Any other value that is no object is `json_not_object` too, but the ones `_json_object`
+    # reads as no body.
+    ("[1]", "api.test", "", "[1]", "{admin}", "json_not_object"),
+    ("[null]", "api.test", "", "[null]", "{admin}", "json_not_object"),
+    ("true", "api.test", "", "true", "{admin}", "json_not_object"),
+    ("1.5", "api.test", "", "1.5", "{admin}", "json_not_object"),
+    ('"00"', "api.test", "", '"00"', "{admin}", "json_not_object"),
+    ('"false"', "api.test", "", '"false"', "{admin}", "json_not_object"),
+    ('" "', "api.test", "", '" "', "{admin}", "json_not_object"),
+    ("null body", "api.test", "", "null", "{admin}", {"token": _TOKEN}),
+    ("false", "api.test", "", "false", "{admin}", {"token": _TOKEN}),
+    ("-0.0", "api.test", "", "-0.0", "{admin}", {"token": _TOKEN}),
+    ('""', "api.test", "", '""', "{admin}", {"token": _TOKEN}),
+    ('"0"', "api.test", "", '"0"', "{admin}", {"token": _TOKEN}),
+    ("[1]", "auth.test", "", "[1]", "{admin}", "json_not_object"),
+    ('"0"', "auth.test", "", '"0"', "{admin}", True),
+    ("[1]", "chat.postMessage", "", "[1]", "{admin}", "json_not_object"),
+    ('"0"', "chat.postMessage", "", '"0"', "{admin}", "invalid_arguments"),
+    ("[1]", "conversations.history", "", "[1]", "{admin}", "json_not_object"),
     # An array in the query string is refused ahead of the credential, so ahead of these too.
     ("{, bogus token", "api.test", "?a[]=1", "{", "{bogus}", "invalid_array_arg"),
     ("{, bogus token", "chat.postMessage", "?a[]=1", "{", "{bogus}", "invalid_array_arg"),
@@ -6872,6 +6892,7 @@ _JSON_BODIES = [
     ("{, no token", "conversations.history", "", "{", None, "not_authed"),
     ("{, query", "conversations.history", "?_=x", "{", "{admin}", "invalid_arguments"),
     ('"x", query', "conversations.history", "?_=x", '"x"', "{admin}", "invalid_arguments"),
+    ("[1], query", "conversations.history", "?_=x", "[1]", "{admin}", "invalid_arguments"),
     (
         "{, channel query",
         "conversations.history",
@@ -6906,6 +6927,7 @@ _JSON_BODIES = [
     ("{", "conversations.list", "", "{", "{admin}", True),
     ('"x"', "conversations.list", "", '"x"', "{admin}", True),
     ("nested 512", "conversations.list", "", "NEST512", "{admin}", True),
+    ("[1]", "conversations.list", "", "[1]", "{admin}", True),
 ]
 
 

@@ -2667,8 +2667,10 @@ class GitHubIssueSearch(_Loose):
     total_count: int
     incomplete_results: bool
     items: list[GitHubIssue]
-    # After `items`, where real sends it; a response's members go out in the order declared here.
+    # After `items`, where real sends them; a response's members go out in the order declared here.
     search_type: str
+    # Sent only on a search real falls back from (`_lexical_fallback_reason`).
+    lexical_fallback_reason: list[str] = []
 
 
 class GitHubCodeHit(_Loose):
@@ -3305,6 +3307,40 @@ def _issue_qual_match(row, quals: dict) -> bool:
     return True
 
 
+#: The `search_type` values that ask real for something other than a lexical search. It matches
+#: them as written: `SEMANTIC` is answered as a request without the parameter is.
+_ISSUE_SEARCH_TYPES = ("semantic", "hybrid")
+
+
+def _lexical_fallback_reason(free: str, quals: dict) -> list[str]:
+    """Why real answers a `semantic` or `hybrid` search of this `q` with a lexical one, in the
+    order it lists the reasons, or nothing where it runs the search it was asked for.
+
+    Measured against api.github.com on 2026-10-10 and 2026-12-13 on `repo:psf/requests` beside each
+    `q` below, `hybrid` falling back wherever both were asked:
+
+    - no free text (`is:issue`, `is:issue label:bug`, `is:issue in:title`) is `no_text_terms`
+    - a `"` in the free text, closed or not, is `quoted_text`; one around a qualifier's value is not
+    - a `q` not limited to issues is `non_issue_target`: neither `is:issue` nor `type:issue`, or
+      `is:pr` or `type:pr` beside it. The value is matched as written, so `is:ISSUE` is one too
+    - an upper-case `OR` is `or_boolean_not_supported`, where `or`, `AND` and `NOT` are searched
+
+    `is:pr "timeout"` answers the second and third together and `is:pr timeout OR connection` the
+    third and fourth. GitHub's description lists four more reasons, none of which follows from `q`
+    alone."""
+    targets = quals.get("is", []) + quals.get("type", [])
+    reasons = []
+    if not free:
+        reasons.append("no_text_terms")
+    if '"' in free:
+        reasons.append("quoted_text")
+    if "issue" not in targets or "pr" in targets:
+        reasons.append("non_issue_target")
+    if "OR" in free.split():
+        reasons.append("or_boolean_not_supported")
+    return reasons
+
+
 def _search_paged(
     request: Request,
     response: Response,
@@ -3333,9 +3369,11 @@ def _search_paged(
             _page_base_url(request), {"q": q}, page, per_page, total
         )
     else:
+        # Real's page urls carry `search_type` as the caller sent it, an empty one included
+        # (measured 2026-12-13), so a client that follows them stays in the search it asked for.
         link = github_link_header(
             _page_base_url(request),
-            {"q": q},
+            {"q": q, **_sent(request, "search_type")},
             page,
             per_page,
             total,
@@ -3346,11 +3384,17 @@ def _search_paged(
         response.headers["Link"] = link
 
 
-@router.get("/search/issues", response_model=GitHubIssueSearch)
+@router.get("/search/issues", response_model=GitHubIssueSearch, response_model_exclude_unset=True)
 async def search_issues(
     request: Request,
     response: Response,
     q: str = Query("", description="Issues/PRs search query"),
+    search_type: str = _enum_param(
+        None,
+        "The search to run over issues, lexical when not given. Backlot matches lexically for "
+        "each of them.",
+        _ISSUE_SEARCH_TYPES,
+    ),
     page: PageParam = None,
     per_page: PageParam = None,
 ):
@@ -3404,15 +3448,21 @@ async def search_issues(
         for r in matched[start : start + per_page]
     ]
     _search_paged(request, response, q, page, per_page, len(matched))
-    # Real answers `lexical` to a search that does not ask for `search_type=semantic` or `hybrid`,
-    # an empty one included (measured 2026-10-10). This route ignores `search_type` and always
-    # matches lexically.
-    return {
+    answer = {
         "total_count": len(matched),
         "incomplete_results": False,
         "items": items,
         "search_type": "lexical",
     }
+    # Real answers `lexical` to a search that does not ask for `search_type=semantic` or `hybrid`,
+    # an empty one included (measured 2026-10-10), and to one that does where it falls back. The
+    # matches are lexical here whichever is answered: for `semantic` real's are fewer and others.
+    if search_type in _ISSUE_SEARCH_TYPES:
+        if reasons := _lexical_fallback_reason(free, quals):
+            answer["lexical_fallback_reason"] = reasons
+        else:
+            answer["search_type"] = search_type
+    return answer
 
 
 # --- code search ----------------------------------------------------------------

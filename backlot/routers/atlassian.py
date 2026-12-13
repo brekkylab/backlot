@@ -6332,11 +6332,13 @@ _CQL_DATE_FUNCTIONS = frozenset(
         "endOfYear",
     )
 )
-# A relative date as a date function reads it: a sign, a number, and a unit. `now("-1d")` and
-# `now("-4w")` were measured, and `now("x")` and `now("a'b")` (Confluence Cloud, 2026-10-31) and
-# `now("1")`, `now("+1")` and `startOfDay("1")` (Confluence Cloud, 2026-11-04) were refused as
-# invalid relative dates.
-_CQL_RELATIVE_DATE = re.compile(r"([+-]?[0-9]+)([wdMyhm])")
+# The units of a relative date, the last character of a date function's argument
+# (:func:`_cql_relative_date`). `now("-1d")` and `now("-4w")` were measured, and `now("x")` and
+# `now("a'b")` (Confluence Cloud, 2026-10-31) and `now("1")`, `now("+1")` and `startOfDay("1")`
+# (Confluence Cloud, 2026-11-04) were refused as invalid relative dates.
+_CQL_RELATIVE_DATE_UNITS = frozenset("wdMyhm")
+# A relative date's units that are a duration, in minutes; `M` and `y` are calendar steps.
+_CQL_UNIT_MINUTES = {"w": 7 * 24 * 60, "d": 24 * 60, "h": 60, "m": 1}
 
 
 # The 58 fields CQL has, in the 22 row-groups of the grid measured on Confluence Cloud on
@@ -6635,10 +6637,30 @@ def _cql_function_arity(name: str, args: list[tuple[str, str]]) -> bool:
     return False
 
 
+def _cql_relative_date(value: str) -> tuple[int, str] | None:
+    """A date function's argument as real reads a relative date, its amount and its unit, or None
+    where it is no relative date: with the spaces around it trimmed, all but its last character a
+    Java `int` as :func:`_parse_long` reads its digits, and the last character the unit, which may
+    be none of :data:`_CQL_RELATIVE_DATE_UNITS`. Measured on Confluence Cloud
+    `GET /wiki/rest/api/search` on 2026-12-01: `created > now(x)` ran for `"٥d"`, `" 1d"`, `"1d "`
+    and `"+1d"`, and was refused as an invalid relative date for `"x1"`, `"1dd"`, `"1 d"`,
+    `"2147483648d"` and `"9999999999d"`. `type = now(x)` was refused the same for `0`, `.5`, `1.5`
+    and `9223372036854775807`, whose characters before the last are no Java `int`, and failed with
+    :func:`backlot.errors.atlassian.cql_relative_date_unit_failed` for `12`, `1.`, `00` and
+    `2147483648`, whose characters before the last are one; so did `created > now(x)` for `"1x"`,
+    `"-1x"`, `"1D"` and `"1s"`."""
+    value = value.strip(" ")
+    amount = _parse_long(value[:-1])
+    if amount is None or not JAVA_INT[0] <= amount <= JAVA_INT[1]:
+        return None
+    return amount, value[-1]
+
+
 def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
     """The refusal a call of ``name`` with ``args`` is answered with where it cannot run, or None
     for one that runs: `currentSpace()` for want of a space, a date function whose argument real
-    cannot read as a relative date, and `recentlyViewedContent` with a word or a decimal for its
+    cannot read as a relative date (:func:`_cql_relative_date`) or whose unit is none of
+    :data:`_CQL_RELATIVE_DATE_UNITS`, and `recentlyViewedContent` with a word or a decimal for its
     count, which real cannot read as a size limit: `id in recentlyViewedContent(x)` answered
     `Invalid size limit : x`, and `1.5`, `a.b` and `x, 6` for the `x` the same naming `1.5`, `a.b`
     and `x` (Confluence Cloud, 2026-11-05 and 2026-11-07); and `recentlyViewedContent` with a
@@ -6654,8 +6676,11 @@ def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
     if name in _CQL_DATE_FUNCTIONS and args:
         kind, text = args[0]
         value = _cql_unquote(kind, text) if kind == "QUOTED" else text
-        if not _CQL_RELATIVE_DATE.fullmatch(value):
+        relative = _cql_relative_date(value)
+        if relative is None:
             return errors_atlassian.cql_invalid_relative_date(value)
+        if relative[1] not in _CQL_RELATIVE_DATE_UNITS:
+            return errors_atlassian.cql_relative_date_unit_failed()
     if name == "recentlyViewedContent" and args:
         kind, text = args[0]
         if kind == "WORD" or kind == "NUMBER" and "." in text:
@@ -7221,17 +7246,19 @@ def _cql_named_value(kind: str, text: str, call, current_user: str | None, now: 
     answered `type in (recentlyViewedContent(5))` with `Unsupported value for type` naming that
     page's id, and `type in (recentlyViewedContent(5, 1))`, which gives no id, with 200 and no
     results (Confluence Cloud, 2026-11-28). This server keeps no recently viewed content, so the
-    call gives no id here and no value is named for the field to refuse."""
+    call gives no id here and no value is named for the field to refuse. A date function whose
+    moment :func:`_cql_apply_offset` refuses gives None too, and is answered with that refusal;
+    whether real answers it or the field's refusal first was not measured."""
     if call is None:
         return _cql_unquote(kind, text)
     name, args = call
     if name == "currentContent":
         return "0"
     if name in _CQL_DATE_FUNCTIONS:
-        moment = _cql_date_function_moment(
+        moment, refusal = _cql_date_function_moment(
             name, args, now.astimezone(_CQL_NAMED_VALUE_TZ), _CQL_NAMED_VALUE_TZ
         )
-        return moment.strftime("%Y-%m-%d %H:%M")
+        return None if refusal is not None else moment.strftime("%Y-%m-%d %H:%M")
     if name == "recentlyViewedContent":
         return None
     return _cql_function_value(name, args, current_user)
@@ -7319,8 +7346,10 @@ def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now
     """The 400 real answers a CQL it reads but cannot run, or None for one it runs, after
     :func:`_cql_refusal` and before :func:`_cql_search_after`: a function that cannot run, an
     escaped end quote (``errors.atlassian.cql_escaped_end_quote``) and a value its field does not
-    take (:func:`_cql_value_fault`), the first of them from the left, and with none of them a clause
-    the search service refuses (`_CQL_SEARCH_REFUSES`). A function value is named for
+    take (:func:`_cql_value_fault`), the first of them from the left, and with none of them the
+    refusal of a date function's moment (:func:`_cql_apply_offset`), then a clause the search
+    service refuses (`_CQL_SEARCH_REFUSES`). Where those fall against one another and against the
+    400s before them was not measured. A function value is named for
     ``current_user`` at ``now`` (:func:`_cql_named_value`). With an even number of backslashes
     before a quote, `_CQL_TOKEN` reads them in pairs and the quote closes the value; with an odd
     number the quote is escaped, and where no later quote closes the value the token ends at it all
@@ -7336,6 +7365,7 @@ def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now
     `title = "" and created > now("x")` and `siteSearch !~ x and id = abc` answered the refusal of
     the second."""
     faults = []
+    dated = []
     for at, (kind, text) in enumerate(tokens):
         if (
             kind == "WORD"
@@ -7351,6 +7381,8 @@ def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now
                 fault = _cql_function_cannot_run(name, args)
                 if fault is not None:
                     faults.append((at, fault))
+                elif name in _CQL_DATE_FUNCTIONS and args:
+                    dated.append((name, args))
         elif kind == "QUOTED" and text[-2] == "\\":
             faults.append((at, errors_atlassian.cql_escaped_end_quote(text)))
     faulted = {at for at, _ in faults}
@@ -7365,6 +7397,10 @@ def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now
                 faults.append((at, fault))
     if faults:
         return min(faults, key=lambda fault: fault[0])[1]
+    for name, args in dated:
+        _, refusal = _cql_date_function_moment(name, args, now)
+        if refusal is not None:
+            return refusal
     for field, operator, values in clauses:
         if any(_cql_search_refuses(field, operator, *value[1:]) for value in values):
             return errors_atlassian.search_cursor_refused()
@@ -7406,29 +7442,61 @@ def _cql_add_months(moment: datetime, months: int) -> datetime:
     return moment.replace(year=year, month=month, day=min(moment.day, last))
 
 
-def _cql_apply_offset(moment: datetime, amount: int, unit: str) -> datetime:
-    """A relative-date offset applied to `moment`: weeks, days, hours and minutes are durations;
-    months and years are calendar steps, so adding them keeps the day of the month."""
-    if unit == "w":
-        return moment + timedelta(weeks=amount)
-    if unit == "d":
-        return moment + timedelta(days=amount)
-    if unit == "h":
-        return moment + timedelta(hours=amount)
-    if unit == "m":
-        return moment + timedelta(minutes=amount)
-    if unit == "M":
-        return _cql_add_months(moment, amount)
-    return _cql_add_months(moment, amount * 12)
+# The first year a relative date reaches here, the mirror of year 9999, the last `datetime` holds,
+# and how long before year 1 that year starts: 400 Gregorian years are 146,097 days.
+_CQL_EARLIEST_YEAR = -9999
+_CQL_BEFORE_YEAR_ONE = timedelta(days=(1 - _CQL_EARLIEST_YEAR) // 400 * 146_097)
+
+
+def _cql_apply_offset(
+    moment: datetime, amount: int, unit: str
+) -> tuple[datetime, errors_atlassian.AtlassianError | None]:
+    """A relative-date offset applied to `moment`, and the refusal real answers where the search
+    cannot run at the moment it reaches, or None. Weeks, days, hours and minutes are durations;
+    months and years are calendar steps, so adding them keeps the day of the month.
+
+    Measured on Confluence Cloud `GET /wiki/rest/api/search` on 2026-12-01, `created > now(x)` ran
+    for `"100000d"` and `"2147483647m"`, about 4,083 years ahead, and for `"-3000000d"`, about
+    8,214 years back; it was :func:`backlot.errors.atlassian.search_cursor_refused`'s 400 for
+    `"3000000d"`, about 8,214 years ahead, `"2147483647d"`, `"2147483647h"`, `"2147483647w"`,
+    `"2147483647M"` and `"-2147483648d"`; and `"2147483647y"` failed with
+    :func:`backlot.errors.atlassian.cql_date_overflow`, naming the year and the years added. Nothing
+    between those was measured. Here a moment past year 9999, the last `datetime` holds, is that
+    400, and so is one before :data:`_CQL_EARLIEST_YEAR`; one from that year up to year 1 runs as
+    the first moment `datetime` holds, earlier than every record, and a refusal that names its value
+    (:func:`_cql_named_value`) names that moment, where what real names was not measured. The
+    overflow is answered here where the year and the years added sum past a Java `int`, which a
+    negative number of years never does."""
+    earliest = datetime.min.replace(tzinfo=moment.tzinfo)
+    if unit in ("M", "y"):
+        if unit == "y" and moment.year + amount > JAVA_INT[1]:
+            return moment, errors_atlassian.cql_date_overflow(moment.year, amount)
+        months = amount if unit == "M" else amount * 12
+        year = moment.year + (moment.month - 1 + months) // 12
+        if year > datetime.max.year or year < _CQL_EARLIEST_YEAR:
+            return moment, errors_atlassian.search_cursor_refused()
+        if year < 1:
+            return earliest, None
+        return _cql_add_months(moment, months), None
+    minute = timedelta(minutes=1)
+    elapsed = moment - earliest
+    minutes = elapsed // minute + amount * _CQL_UNIT_MINUTES[unit]
+    latest = datetime.max.replace(tzinfo=moment.tzinfo) - earliest
+    if minutes > latest // minute or minutes < -(_CQL_BEFORE_YEAR_ONE // minute):
+        return moment, errors_atlassian.search_cursor_refused()
+    if minutes < 0:
+        return earliest, None
+    return earliest + timedelta(minutes=minutes) + elapsed % minute, None
 
 
 def _cql_date_function_moment(
     name: str, args: list[tuple[str, str]], now: datetime, tz: timezone = timezone.utc
-) -> datetime:
+) -> tuple[datetime, errors_atlassian.AtlassianError | None]:
     """The moment a call of the date function ``name`` with ``args`` reads at ``now``, in ``tz``:
     `now` itself, the start of its day, week, month or year, or the start of the next day, week,
-    month or year, moved by the relative date in its one quoted argument, if any.
-    :func:`_cql_cannot_run` refuses an argument that is no relative date before this reads it.
+    month or year, moved by the relative date in its one quoted argument, if any; and the refusal
+    of :func:`_cql_apply_offset` where it gives one, or None. :func:`_cql_cannot_run` refuses an
+    argument that is no relative date, and the refusal, before the search reads the moment.
     `endOfMonth()` is the start of the next month, not its last minute: real named it
     `2026-12-01 00:00` for November (Confluence Cloud, 2026-11-24), and on 2026-11-25 and
     2026-11-26 `endOfDay()` `2026-11-27 00:00`, `endOfWeek()` `2026-11-30 00:00`, a Monday, and
@@ -7451,9 +7519,8 @@ def _cql_date_function_moment(
     elif name == "endOfYear":
         base = datetime(now.year + 1, 1, 1, tzinfo=tz)
     if args:
-        match = _CQL_RELATIVE_DATE.fullmatch(_cql_unquote(*args[0]))
-        base = _cql_apply_offset(base, int(match.group(1)), match.group(2))
-    return base
+        return _cql_apply_offset(base, *_cql_relative_date(_cql_unquote(*args[0])))
+    return base, None
 
 
 def _cql_date_hit(spec: tuple, op: str, moment: int) -> bool:
@@ -7658,7 +7725,8 @@ def _cql_parse(tokens: list[tuple[str, str]], current_user: str | None, now: dat
             return ("never",)
         if args and args[0][0] != "QUOTED":
             raise _CQLRefusal(errors_atlassian.cql_not_parsed())
-        return ("instant", int(_cql_date_function_moment(name, args, now).timestamp()))
+        moment, _ = _cql_date_function_moment(name, args, now)
+        return ("instant", int(moment.timestamp()))
 
     def _cql_parsed_date(text):
         """A date or datetime string as a spec: a date alone is its whole UTC day, a datetime

@@ -611,6 +611,34 @@ def cql_invalid_relative_date(value: str) -> AtlassianError:
     return _service_refusal(400, "api.BadRequestException", f"Invalid relative date : {value}")
 
 
+def cql_relative_date_unit_failed() -> AtlassianError:
+    """The CQL search's 500 for a relative date whose unit, its last character, is none of the six
+    it takes, which names no value: `created > now("1x")`, `created > now("12")` and
+    `type = now(1.)` each answered it (Confluence Cloud, 2026-12-01). Which values reach it is
+    ``routers.atlassian._cql_relative_date``'s."""
+    return _service_refusal(
+        500, "ecosystem.ServiceException", "IllegalArgumentException executing cql : "
+    )
+
+
+def cql_date_overflow(year: int, years: int) -> AtlassianError:
+    """The CQL search's 500 for a relative date in years that takes the year past a Java `int`,
+    naming the year and the years added: `created > now("2147483647y")` answered
+    `java.lang.ArithmeticException: The calculation caused an overflow: 2026 + 2147483647`, with no
+    `data` (Confluence Cloud, 2026-12-01). When it is answered is
+    ``routers.atlassian._cql_apply_offset``'s."""
+    return AtlassianError(
+        500,
+        {
+            "statusCode": 500,
+            "message": (
+                "java.lang.ArithmeticException: The calculation caused an overflow: "
+                f"{year} + {years}"
+            ),
+        },
+    )
+
+
 def cql_invalid_size_limit(value: str) -> AtlassianError:
     """The CQL search's refusal of a `recentlyViewedContent` count real cannot read as a size limit,
     the count as sent: `id in recentlyViewedContent(x)` answered `Invalid size limit : x`, and
@@ -1007,7 +1035,8 @@ def search_cursor_refused(*, failed: bool = False) -> AtlassianError:
     (``backlot.routers.atlassian._cql_search_after`` says which): a 400, or with ``failed`` a 500.
     Both bodies name the search service behind the route, which is where the token is read. The
     400 is also the refusal of a clause that service refuses
-    (``backlot.routers.atlassian._CQL_SEARCH_REFUSES``)."""
+    (``backlot.routers.atlassian._CQL_SEARCH_REFUSES``), and of a relative date that moves a date
+    function too far (``backlot.routers.atlassian._cql_apply_offset``)."""
     status = 500 if failed else 400
     failure = (
         "There was an error returned from XP-Search Aggregator API: HTTP/1.1 500 Internal Server "

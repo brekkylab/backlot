@@ -1800,7 +1800,8 @@ async def api_test(request: Request):
     A credential sent is read as on every other method (``_caller_or_error``) and refused ahead of
     an `error` argument when it does not resolve, and so is a `token` query parameter
     ``auth.slack_query_token_refused`` refuses, one that resolves included; with none, the request
-    is served. The query's arguments come first in `args`, then the body's, and the token read is
+    is served. The query's arguments come first in `args`, then the body's, but beside a JSON body
+    under a credential the query's are not read, and the token read is
     `token`: in the place of the body's `token` field, an empty one included, and last when it came
     in the bearer header alone. `t`, `pretty`, `slack_route` and `callback`, and every name
     starting `_x_` (case-sensitive), are dropped from `args` wherever they were sent, and
@@ -1815,6 +1816,11 @@ async def api_test(request: Request):
         _, refusal = _caller_or_error(request)
         if refusal is not None:
             return refusal
+        # Under a bearer token real echoed none of the query string's arguments beside a JSON body,
+        # an empty one included (slack.com/api, 2026-12-12).
+        media_type = post_content_type(request).split(";", 1)[0]
+        if request.method != "GET" and media_type == "application/json":
+            query = {}
     dropped = ("t", "pretty", "slack_route", "callback")
     args: dict[str, str | None] = {
         k: None if isinstance(v, Undecodable) else v
@@ -4007,10 +4013,16 @@ def _param(request: Request, key: str) -> str | None:
     body's when both send one (slack.com/api, 2026-10-20): on `api.test`, on `limit` on
     `conversations.list`, `users.list` and `conversations.history`, on `count` on `search.messages`
     and on `types` on `conversations.list`. The query string's names are read as real reads them
-    (:func:`registered_query`), so `a.b` in the query is the `a_b` a method asks for."""
+    (:func:`registered_query`), so `a.b` in the query is the `a_b` a method asks for.
+
+    Beside a JSON object with a member it reads no query-string argument: under a bearer token,
+    `conversations.history` with `?channel=` beside `{"limit":1}` answered `invalid_arguments`,
+    and beside `{}` read the query's `channel` (slack.com/api, 2026-12-12)."""
     form = getattr(request.state, "_form", None)
     if form and key in form:
         return form[key]
+    if isinstance(form, JsonArgs) and form.order:
+        return None
     query, _ = registered_query(request)
     return query.get(key)
 

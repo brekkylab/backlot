@@ -6819,8 +6819,13 @@ _JSON_BODIES = [
     ),
     ("null alone", "api.test", "", '{"a":null}', "{admin}", {"a": None, "token": _TOKEN}),
     ("surrogate", "api.test", "", '{"foo":"\\ud800"}', "{admin}", {"foo": None, "token": _TOKEN}),
-    # With no token it reads none and refuses none.
+    # Under a token it reads no query-string argument beside a JSON body, an empty one included.
+    ("query", "api.test", "?_=x1", '{"a":1}', "{admin}", {"a": "1", "token": _TOKEN}),
+    ("two queries", "api.test", "?_=x3&foo=3", '{"a":1}', "{admin}", {"a": "1", "token": _TOKEN}),
+    ("query, empty body", "api.test", "?_=x5", "", "{admin}", {"token": _TOKEN}),
+    # With no token it reads none and refuses none, and reads the query string.
     ("members, no token", "api.test", "", '{"foo":"1","n":1}', None, {}),
+    ("query, no token", "api.test", "?_=x7", '{"a":1}', None, {"_": "x7"}),
     ("{, no token", "api.test", "", "{", None, {}),
     ('"x", no token', "api.test", "", '"x"', None, {}),
     ("nested 512, no token", "api.test", "", "NEST512", None, {}),
@@ -6883,6 +6888,23 @@ _JSON_BODIES = [
         "conversations.history",
         "",
         '{"channel":"C00000000"}',
+        "{admin}",
+        "channel_not_found",
+    ),
+    # Beside an object with a member it reads no query-string argument, and beside `{}` it does.
+    (
+        "channel query, member",
+        "conversations.history",
+        "?channel=C00000000",
+        '{"limit":1}',
+        "{admin}",
+        "invalid_arguments",
+    ),
+    (
+        "channel query, {}",
+        "conversations.history",
+        "?channel=C00000000",
+        "{}",
         "{admin}",
         "channel_not_found",
     ),

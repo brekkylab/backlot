@@ -6538,11 +6538,9 @@ def test_confluence_restrictions_answer_what_expand_names_in_real_shape(private_
 
 
 def test_confluence_restrictions_serve_the_members_an_item_names_past_content(private_page):
-    """Each row is the page `read.content` serves with the member an item names past `content`
-    on it, as the comment in `confluence_restrictions` records: the member sits where the
-    measurement puts it — `space`, `history`, `version` and `ancestors` after `title`, `body`
-    after `macroRenderedOutput` and `restrictions` after `extensions` — with its name off the
-    page's `_expandable`, and the members named together sit in the order the table names them."""
+    """Each row is a page under `read` with the members its items name, as the comment in
+    `confluence_restrictions` records them, and the loop after the rows holds a page's
+    `restrictions` to the answer the same items get on their own."""
     import asyncio
     import types
 
@@ -6588,24 +6586,61 @@ def test_confluence_restrictions_serve_the_members_an_item_names_past_content(pr
             "read.content.restrictions",
             [*bare, "macroRenderedOutput", "extensions", "restrictions", *tail],
         ),
+        (
+            "read.content.children",
+            [*bare, "children", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.descendants",
+            [*bare, "descendants", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.container",
+            [*bare, "container", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.metadata",
+            [*bare, "macroRenderedOutput", "metadata", "extensions", *tail],
+        ),
         ("read.content.bogus", [*bare, "macroRenderedOutput", "extensions", *tail]),
         (
-            "expand=read.content.space,read.content.history,read.content.version,"
-            "read.content.ancestors,read.content.body.storage,read.content.restrictions",
+            "expand=read.content,read.restrictions.space,read.bogus.body.storage",
+            [*bare, "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "expand=read.content.restrictions,read.content.metadata,read.content.body.storage,"
+            "read.content.container,read.content.descendants,read.content.children,"
+            "read.content.ancestors,read.content.version,read.content.history,read.content.space",
             [
                 *bare,
                 "space",
                 "history",
                 "version",
                 "ancestors",
+                "children",
+                "descendants",
+                "container",
                 "macroRenderedOutput",
                 "body",
+                "metadata",
                 "extensions",
                 "restrictions",
                 *tail,
             ],
         ),
     ]
+    named = (
+        "space",
+        "history",
+        "version",
+        "ancestors",
+        "children",
+        "descendants",
+        "container",
+        "body",
+        "metadata",
+        "restrictions",
+    )
     for query, members in rows:
         scope["query_string"] = (
             query if query.startswith("expand=") else f"expand={query}"
@@ -6614,20 +6649,12 @@ def test_confluence_restrictions_serve_the_members_an_item_names_past_content(pr
         result = asyncio.run(confluence_restrictions(str(cid), request))
         content = result["read"]["content"]
         assert list(content) == members, query
-        served = [
-            m
-            for m in ("space", "history", "version", "ancestors", "body", "restrictions")
-            if m in content
-        ]
-        assert served == [
-            m
-            for m in ("space", "history", "version", "ancestors", "body", "restrictions")
-            if m in members
-        ], query
+        served = [m for m in named if m in content]
+        assert served == [m for m in named if m in members], query
         assert [m for m in served if m in content["_expandable"]] == [], query
         assert len(content["_expandable"]) == 15 - len(served), query
-        if "space" in content:
-            assert list(content["space"]) == [
+        for space in [content[m] for m in ("space", "container") if m in content]:
+            assert list(space) == [
                 "id",
                 "ari",
                 "key",
@@ -6638,7 +6665,7 @@ def test_confluence_restrictions_serve_the_members_an_item_names_past_content(pr
                 "_expandable",
                 "_links",
             ], query
-            assert content["space"]["name"] == "hb"
+            assert space["name"] == "hb"
         if "history" in content:
             assert list(content["history"]) == [
                 "latest",
@@ -6668,6 +6695,14 @@ def test_confluence_restrictions_serve_the_members_an_item_names_past_content(pr
         if "restrictions" in content:
             assert list(content["restrictions"]) == ["_expandable", "_links"], query
             assert content["restrictions"]["_expandable"] == {"read": "", "update": ""}, query
+    for tail in ("read", "update", "read.restrictions.user", "update.restrictions"):
+        scope["query_string"] = f"expand=read.content.restrictions.{tail}".encode()
+        restrictions = asyncio.run(confluence_restrictions(str(cid), Request(scope)))["read"][
+            "content"
+        ]["restrictions"]
+        scope["query_string"] = f"expand={tail}".encode()
+        answer = asyncio.run(confluence_restrictions(str(cid), Request(scope)))
+        assert restrictions == {**answer, "_links": {"self": answer["_links"]["self"]}}, tail
 
 
 _HANDBOOK = served_id("confluence", "cf-handbook")

@@ -3369,11 +3369,14 @@ def _search_paged(
             _page_base_url(request), {"q": q}, page, per_page, total
         )
     else:
-        # Real's page urls carry `search_type` as the caller sent it, an empty one included
-        # (measured 2026-12-13), so a client that follows them stays in the search it asked for.
+        # Real's page urls carry `search_type` as the caller sent it, an empty one included, so a
+        # client that follows them stays in the search it asked for. Real writes the parameters in
+        # the order the caller sent them, `page` last when it was not sent, and a repeated
+        # `search_type` once, at its first position, with its last value (measured 2026-12-13).
+        sent = [k for k in request.query_params if k in ("q", "search_type", "per_page", "page")]
         link = github_link_header(
             _page_base_url(request),
-            {"q": q, **_sent(request, "search_type")},
+            _sent(request, *sent),
             page,
             per_page,
             total,

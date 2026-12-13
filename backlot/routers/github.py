@@ -747,10 +747,10 @@ _AGENT_MISSION_CONTROL_OPERATIONS = frozenset(
 #: `/agents/repos/psf/requests/tasks` and the `abc` of
 #: `/agents/repos/psf/requests/pulls/abc/agent-merge` were each 422 `Validation Failed`;
 #: `/agents/tasks/00000000-0000-0000-0000-000000000000` and
-#: `/agents/repos/nosuch-owner-q7x/nosuch/tasks` were each 404 `{"error_code":"not_found",
-#: "message":"not found"}`, and `/agents/repos/psf/requests/pulls/1/agent-merge` 404
-#: `{"message":"Not found."}` — each `content-type: application/json`, real's own bodies
-#: Backlot stores no agent task, so a served list is the empty one.
+#: `/agents/repos/nosuch-owner-q7x/nosuch/tasks` were each 404 with the `not_found` body, and
+#: `/agents/repos/psf/requests/pulls/1/agent-merge` 404 `{"message":"Not found."}` — each
+#: `content-type: application/json`, real's own bodies. Backlot stores no agent task, so a served
+#: list is the empty one.
 _AGENT_TASK_OPERATIONS = frozenset(
     {
         "GET /agents/tasks",
@@ -885,12 +885,15 @@ _MISSION_CONTROL_WRITES = published.operations(_AGENT_MISSION_CONTROL_OPERATIONS
 #: comment records.
 _AGENT_TASK_READS = published.operations(_AGENT_TASK_OPERATIONS)
 
-#: The id a task path takes: the one shape every id real read rather than refused had — the
-#: all-zero UUID was a 404 and `1` and `abc` the 422 — so the dashed hexadecimal form
-#: alone. Which other spellings real reads is open; a dashless or braced form is refused here as
-#: `1` is.
+#: The id a task path takes: the four spellings `github.com/google/uuid`'s `Parse` reads — each a
+#: 404 measured on api.github.com on 2026-12-13 — the dashed hexadecimal form, the same in braces,
+#: `urn:uuid:` before it in any case and the dashless 32 digits; `1` and `abc`, 37 characters, a `g`
+#: among the 32, underscores for the dashes and a dash moved one place were the 422 (2026-11-25 and
+#: 2026-12-13).
 _TASK_ID = re.compile(
-    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"(?i:urn:uuid:)?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}"
+    r"|[0-9a-fA-F]{32}"
 )
 
 #: The five paths' parameters, read off the decoded path the way `published` matches an operation.
@@ -900,17 +903,22 @@ _TASK = re.compile(r"/agents/tasks/([^/]+)")
 _REPO_TASK = re.compile(r"/agents/repos/([^/]+)/([^/]+)/tasks/([^/]+)")
 _AGENT_MERGE = re.compile(r"/agents/repos/([^/]+)/([^/]+)/pulls/([^/]+)/agent-merge")
 
-#: Real's answer to a task list a token that resolves, an empty one, measured on api.github.com
-#: on 2026-11-25. The
-#: trailing newline is the agents backend's own, as the 404s below carry it.
+#: Real's answer to a task list a token that resolves, an empty one, measured on api.github.com on
+#: 2026-11-25. The trailing newline is the agents backend's own, as the 404 of a task id below
+#: carries it and the 404 of a repository and the `strconv.ParseUint` 422s do not (2026-12-13).
 _TASKS_EMPTY = b'{"tasks":[]}\n'
 
-#: Real's answer to a task id or a repository a caller that resolves cannot read, measured on
-#: api.github.com on 2026-11-25.
+#: Real's answer to a task id no caller's task matches, measured on api.github.com on 2026-11-25:
+#: real stores no agent task, so the id names none.
 _TASK_NOT_FOUND = (
     b'{"documentation_url":"https://docs.github.com/rest",'
     b'"error_code":"not_found","message":"not found"}\n'
 )
+
+#: Real's answer to a repository a caller that resolves cannot read, measured on api.github.com on
+#: 2026-12-13: the body of :data:`_TASK_NOT_FOUND` without the trailing newline, which the task id's
+#: own 404 keeps.
+_REPO_TASKS_NOT_FOUND = _TASK_NOT_FOUND[:-1]
 
 #: Real's answer to a task id no UUID spells, measured on api.github.com on 2026-11-25.
 _TASK_VALIDATION = (
@@ -919,47 +927,74 @@ _TASK_VALIDATION = (
     b'"message":"Validation Failed"}\n'
 )
 
-#: Real's answer to a `pull_number` that is no number, measured on api.github.com on 2026-11-25: the error's message
-#: names the value as Go's `%q` quotes it. The dashless 32-digit form and every other spelling a
-#: number is not take it too, as `strconv.ParseUint` refuses them the same way; a number too large
-#: for its `uint64` is unmeasured and read as one that fits.
+#: Real's answer to an `agent-merge` a number names, measured on api.github.com on 2026-11-25: no
+#: pull the caller can read carries one whatever its size — `18446744073709551615` and `7` spelt
+#: `007` take it too (2026-12-13).
 _AGENT_MERGE_NOT_FOUND = (
     b'{"documentation_url":"https://docs.github.com/rest","message":"Not found."}\n'
 )
 
+#: Real's answer to a `pull_number` that parses to none, measured on api.github.com on 2026-12-13:
+#: `0` names no pull, and the merge names its own state as the reason.
+_AGENT_MERGE_NO_STATE = (
+    b'{"documentation_url":"https://docs.github.com/rest",'
+    b'"message":"invalid agent merge PR state: repository owner/name and pull request number'
+    b' are required"}\n'
+)
 
-def _agent_merge_validation(pull: str) -> bytes:
-    """Real's 422 for a `pull_number` that does not parse, the message naming the value sent."""
+
+def _agent_merge_validation(pull: str, refusal: str) -> bytes:
+    """Real's 422 for a `pull_number` `strconv.ParseUint` refuses — ``refusal`` names the refusal —
+    the message naming the value sent as Go's `%q` quotes it, with no trailing newline: the JSON is
+    Go's own, which leaves `é` as its UTF-8 bytes and writes `<` as `\\u003c`, where Python's
+    `json.dumps` escapes and leaves them the other way round."""
     message = (
         "Invalid format for parameter pull_number: error binding string parameter: "
-        f"strconv.ParseUint: parsing {json.dumps(pull)}: invalid syntax"
+        f"strconv.ParseUint: parsing {json.dumps(pull, ensure_ascii=False)}: {refusal}"
     )
     return (
         b'{"documentation_url":"https://docs.github.com/rest",'
         b'"errors":[{"code":"custom","message":'
-        + json.dumps(message).encode()
-        + b'}],"message":"Validation Failed"}\n'
+        + json.dumps(message, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .encode()
+        + b'}],"message":"Validation Failed"}'
     )
 
 
 def _an_agent_task_read_answer(request: Request, path: str) -> Response:
     """Real's answer to one of :data:`_AGENT_TASK_READS` for a token that resolves, measured on
-    api.github.com on 2026-11-25: the empty task lists, the 422 a task id no UUID spells and a
-    `pull_number` no number spells, and the 404s a task or a repository the caller cannot read
-    gets — the 422s
-    ahead of the repository, as the parameter binding the `agent-merge` error names happens before
-    any lookup. A repository's list and its task read ask whether the caller can see the repository
-    at all, the same predicate every repo route resolves through (:func:`_repo_visible`), so a
-    scoped token is told nothing about a repository hidden from it. An `agent-merge` asks for no
-    repository: the pull it names is not found in one the caller can read either way.
+    api.github.com on 2026-11-25 and 2026-12-13: the empty task lists, the 422 a task id no UUID
+    spells and a `pull_number` no number or no `uint64` spells, and the 404s a task or a repository
+    the caller cannot read gets — the 422s ahead of the repository, as the parameter binding the
+    `agent-merge` error names happens before any lookup. A repository's list asks whether the caller
+    can see the repository at all, the same predicate every repo route resolves through
+    (:func:`_repo_visible`), so a scoped token is told nothing about a repository hidden from it;
+    its task read asks nothing, answered before the repository as real answered the all-zero UUID
+    under one no caller can read. An `agent-merge` asks for no repository: the pull it names is not
+    found in one the caller can read either way, and a `pull_number` that parses to `0` is told the
+    state the merge names itself.
     """
     if m := _AGENT_MERGE.fullmatch(path):
         pull = m[3]
-        if re.fullmatch(r"[0-9]+", pull):
-            return Response(_AGENT_MERGE_NOT_FOUND, status_code=404, media_type="application/json")
-        return Response(
-            _agent_merge_validation(pull), status_code=422, media_type="application/json"
-        )
+        if not re.fullmatch(r"[0-9]+", pull):
+            return Response(
+                _agent_merge_validation(pull, "invalid syntax"),
+                status_code=422,
+                media_type="application/json",
+            )
+        number = int(pull)
+        if number > 0xFFFFFFFFFFFFFFFF:
+            return Response(
+                _agent_merge_validation(pull, "value out of range"),
+                status_code=422,
+                media_type="application/json",
+            )
+        if number == 0:
+            return Response(_AGENT_MERGE_NO_STATE, status_code=422, media_type="application/json")
+        return Response(_AGENT_MERGE_NOT_FOUND, status_code=404, media_type="application/json")
     task = None
     repo = None
     if m := _TASK.fullmatch(path):
@@ -982,7 +1017,7 @@ def _an_agent_task_read_answer(request: Request, path: str) -> Response:
         spelled = store.container_spelling(conn, "github", name)
         org = _org(request)
         if spelled is None or owner.lower() != org.lower() or not _repo_visible(conn, spelled, ids):
-            return Response(_TASK_NOT_FOUND, status_code=404, media_type="application/json")
+            return Response(_REPO_TASKS_NOT_FOUND, status_code=404, media_type="application/json")
     return Response(_TASKS_EMPTY, status_code=200, media_type="application/json")
 
 
@@ -1782,9 +1817,9 @@ def answered_by_the_agents_backend(request: Request) -> bool:
     """Whether this request was answered with one of the agents backend's own bodies: the 403 of
     :data:`_COPILOT_PLAN_REQUIRED`, the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND` or
     :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND`, or an answer of
-    :func:`_an_agent_task_read_answer` — the 200, the 422s and the two 404s of
-    :data:`_AGENT_TASK_READS` — which real sends as `application/json` with no
-    charset, or the text `404 page not found`, which real sends with no `x-github-media-type`
+    :func:`_an_agent_task_read_answer` — the 200, the 422s and the 404s of :data:`_AGENT_TASK_READS`
+    — which real sends as `application/json` with no charset, or the text `404 page not found`,
+    which real sends with no `x-github-media-type`
     (measured against api.github.com with a token that resolves: on 2026-12-08, a `GET` of three
     agent family paths no operation names and a `HEAD` of the first; on 2026-12-09, a `GET` of
     `/AGENTS/automations`, `/agents/AUTOMATIONS` and `/agents/automations/1/TASKS` and a `HEAD` of

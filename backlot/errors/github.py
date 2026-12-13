@@ -341,9 +341,9 @@ def head_method_not_allowed(request: Request, response: Response) -> Response | 
     before the 405 — with no `Authorization` or a bad bearer each was the 401 — so the GET's answer
     decides: its answers a token that resolves gets are refused this way — the 404 the automation
     reads give, the 200, the 422s and the 404s of
-    :data:`backlot.routers.github._AGENT_TASK_READS`, measured on api.github.com on 2026-11-25, each
-    an answer the backend gives a
-    token alone — and the 405 of a tag membership, which gets its `Allow` lines once. A `HEAD` on
+    :data:`backlot.routers.github._AGENT_TASK_READS`, measured on api.github.com on 2026-11-25,
+    each an answer the backend gives a token alone — and the 405 of a tag membership, which gets its
+    `Allow` lines once. A `HEAD` on
     a path no operation names keeps the GET's answer: the JSON 404 on `/agents/automations/1/nosuch`
     and `/agents/automations/`, and the text 404 on `/agents/repos/{o}/{r}/nosuch` and
     `/agents/tasks/1/nosuch` (2026-11-24). One on an operation spelt in another case keeps the GET's

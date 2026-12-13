@@ -20,6 +20,7 @@ from tests._helpers import (
     corpus_client,
     crawl_hubspot,
     db_count,
+    epoch_of,
     outcome,
     sent_as,
     served_id,
@@ -667,6 +668,11 @@ def test_hubspot_refuses_an_unserved_operation_for_its_credential(client, author
         ("POST", "/hubspot/crm/v4/associations/usage/high-usage-report/abc"),
         ("PATCH", "/hubspot/crm/v3/objects/zzz/1"),
         ("DELETE", "/hubspot/crm/v3/objects/2-999/1"),
+        ("GET", "/hubspot/crm/v3/owners/1"),
+        ("POST", "/hubspot/crm/v3/properties/contacts"),
+        ("GET", "/hubspot/crm/v3/lists/1"),
+        ("PUT", "/hubspot/crm/v3/lists/1/memberships/add"),
+        ("GET", "/hubspot/account-info/v3/api-usage/daily/private-apps"),
     )
     answered = {}
     for method, path in operations:
@@ -4711,3 +4717,458 @@ def test_hubspot_query_matches_searchable_words_and_last_prefix(tmp_path):
             )
             expected.append((object_type, query, 200, total, total))
     assert actual == expected
+
+
+# The reads `backlot.routers.hubspot` serves from HubSpot's Account Info, Owners, Properties and
+# Lists documents.
+_ACCOUNT_AND_LIST_READS = [
+    ("GET", "/hubspot/account-info/v3/details", None),
+    ("GET", "/hubspot/crm/v3/owners", None),
+    ("GET", "/hubspot/crm/v3/properties/contacts", None),
+    ("POST", "/hubspot/crm/v3/lists/search", {}),
+    ("GET", "/hubspot/crm/v3/lists/1/memberships", None),
+]
+
+
+@pytest.mark.parametrize("authorization", [None, "Bearer nope", "bearer"])
+def test_hubspot_refuses_the_account_owner_property_and_list_reads_without_a_key(
+    client, admin_h, authorization
+):
+    """Each is the INVALID_AUTHENTICATION 401 the object reads answer, for no key, a key that names
+    nothing and a scheme spelled as HubSpot does not take it."""
+    if authorization == "bearer":
+        authorization = "bearer " + admin_h["Authorization"].removeprefix("Bearer ")
+    headers = {"Authorization": authorization} if authorization else {}
+    answered = {}
+    for method, path, body in _ACCOUNT_AND_LIST_READS:
+        r = client.request(method, path, headers=headers, json=body)
+        answered[path] = (r.status_code, _body(r)["category"], r.headers.get(_AUTH_FAILURE))
+    refused = (401, "INVALID_AUTHENTICATION", "401 Unauthorized")
+    assert answered == {path: refused for _, path, _ in _ACCOUNT_AND_LIST_READS}
+
+
+def test_hubspot_serves_the_accounts_details(client, admin_h):
+    """Every member the document requires, in the order of its schema, for the one portal every key
+    reads."""
+    r = client.get("/hubspot/account-info/v3/details", headers=admin_h)
+    body = r.json()
+    assert (r.status_code, r.headers["content-type"]) == (200, _JSON)
+    assert isinstance(body.pop("portalId"), int)
+    assert body == {
+        "accountType": "STANDARD",
+        "timeZone": "UTC",
+        "companyCurrency": "USD",
+        "additionalCurrencies": [],
+        "utcOffset": "+00:00",
+        "utcOffsetMilliseconds": 0,
+        "uiDomain": "app.hubspot.com",
+        "dataHostingLocation": "na1",
+    }
+
+
+def _owner_ids(r) -> list[tuple[str, str]]:
+    return [(o["id"], o["email"]) for o in r.json()["results"]]
+
+
+def test_hubspot_lists_the_portals_owners(client, admin_h, tokens_yaml):
+    """An owner is an author of CRM records, listed to every key in id order. `limit` pages them
+    and `after` resumes past an id, `email` keeps one address in any case, and `archived=true`
+    lists none. A `limit` outside 1 to 500 and an `after` that is not an id are 400s."""
+    users = {u["email"]: u["token"] for u in tokens_yaml["users"]}
+    ava_h = {"Authorization": f"Bearer {users['ava@acme.com']}"}
+    everyone = client.get("/hubspot/crm/v3/owners", headers=admin_h)
+    owners = _owner_ids(everyone)
+    assert sorted(email for _, email in owners) == ["hana@acme.com", "rep@acme.com"]
+    assert [int(oid) for oid, _ in owners] == sorted(int(oid) for oid, _ in owners)
+    first = everyone.json()["results"][0]
+    assert list(first) == [
+        "id",
+        "email",
+        "type",
+        "firstName",
+        "lastName",
+        "userId",
+        "userIdIncludingInactive",
+        "createdAt",
+        "updatedAt",
+        "archived",
+    ]
+    assert (first["type"], first["archived"]) == ("PERSON", False)
+    assert first["userId"] == first["userIdIncludingInactive"]
+
+    rows = [
+        ({}, ava_h, 200, owners, None),
+        ({"limit": 1}, admin_h, 200, owners[:1], owners[0][0]),
+        ({"limit": 1, "after": owners[0][0]}, admin_h, 200, owners[1:], None),
+        (
+            {"email": "REP@acme.com"},
+            admin_h,
+            200,
+            [o for o in owners if o[1] == "rep@acme.com"],
+            None,
+        ),
+        ({"archived": "true"}, admin_h, 200, [], None),
+        ({"limit": 0}, admin_h, 400, None, None),
+        ({"limit": 501}, admin_h, 400, None, None),
+        ({"after": "abc"}, admin_h, 400, None, None),
+    ]
+    answered, expected = [], []
+    for params, headers, status, listed, after in rows:
+        r = client.get("/hubspot/crm/v3/owners", headers=headers, params=params)
+        if r.status_code == 200:
+            nxt = r.json().get("paging", {}).get("next", {}).get("after")
+            answered.append((params, r.status_code, _owner_ids(r), nxt))
+        else:
+            answered.append((params, r.status_code, None, None))
+        expected.append((params, status, listed, after))
+    assert answered == expected
+
+
+def test_hubspot_an_owner_is_the_id_its_records_state(tmp_path):
+    """The `hubspot_owner_id` an author's records state is that owner's id, so a record names its
+    owner, and the name the corpus gives the author is split at its first space. An author whose
+    records state none gets an id of nine digits."""
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": f"hs-own-{i}",
+            "object_type": "contacts",
+            "title": title,
+            "content": title,
+            "author_email": email,
+            "author_name": name,
+            "visibility": "public",
+            "properties": props,
+            "created": f"2026-03-0{i}T09:00:00Z",
+        }
+        for i, (title, email, name, props) in enumerate(
+            [
+                ("Ava", "dana@acme.com", "Dana Whitfield", {"hubspot_owner_id": "4242"}),
+                ("Ben", "dana@acme.com", "Dana Whitfield", {}),
+                ("Cy", "tom@acme.com", "Tom van Alvarez", {"firstname": "Cy"}),
+            ],
+            start=1,
+        )
+    ]
+    with corpus_client(tmp_path, records) as (owner_client, settings):
+        admin = {"Authorization": f"Bearer {settings.admin_token}"}
+        owners = owner_client.get("/hubspot/crm/v3/owners", headers=admin).json()["results"]
+    named = {o["email"]: (o["id"], o["firstName"], o["lastName"]) for o in owners}
+    assert named["dana@acme.com"] == ("4242", "Dana", "Whitfield")
+    tom_id, *tom_name = named["tom@acme.com"]
+    assert tom_name == ["Tom", "van Alvarez"]
+    assert re.fullmatch(r"[1-9][0-9]{8}", tom_id)
+
+
+def _properties(r) -> list[tuple[str, str, str]]:
+    return [(p["name"], p["type"], p["fieldType"]) for p in r.json()["results"]]
+
+
+def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
+    """One definition per property the type's records hold, archived records' among them, by name,
+    each a custom property labelled by its name. `properties` keeps the names it lists, and
+    `archived=true` and a sensitive `dataSensitivity` list none."""
+    url = "/hubspot/crm/v3/properties/companies"
+    r = client.get(url, headers=admin_h)
+    assert _properties(r) == [
+        ("domain", "string", "text"),
+        ("employees", "string", "text"),
+        ("founded", "date", "date"),
+        ("industry", "string", "text"),
+        ("lifecyclestage", "string", "text"),
+        ("name", "string", "text"),
+    ]
+    domain = r.json()["results"][0]
+    for stamp in (domain.pop("createdAt"), domain.pop("updatedAt")):
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", stamp)
+    assert domain == {
+        "name": "domain",
+        "label": "domain",
+        "type": "string",
+        "fieldType": "text",
+        "description": "",
+        "groupName": "companyinformation",
+        "options": [],
+        "displayOrder": -1,
+        "calculated": False,
+        "externalOptions": False,
+        "hasUniqueValue": False,
+        "hidden": False,
+        "hubspotDefined": False,
+        "modificationMetadata": {
+            "archivable": True,
+            "readOnlyDefinition": False,
+            "readOnlyValue": False,
+        },
+        "formField": True,
+        "dataSensitivity": "non_sensitive",
+        "archived": False,
+    }
+    rows = [
+        ("companies", {"properties": "name,domain"}, 200, [("domain",), ("name",)]),
+        ("company", {"properties": "name"}, 200, [("name",)]),
+        ("companies", {"archived": "true"}, 200, []),
+        ("companies", {"dataSensitivity": "sensitive"}, 200, []),
+        ("deals", {}, 200, []),
+        ("widgets", {}, 400, None),
+    ]
+    answered, expected = [], []
+    for object_type, params, status, names in rows:
+        r = client.get(f"/hubspot/crm/v3/properties/{object_type}", headers=admin_h, params=params)
+        got = [(p["name"],) for p in r.json()["results"]] if r.status_code == 200 else None
+        answered.append((object_type, params, r.status_code, got))
+        expected.append((object_type, params, status, names))
+    assert answered == expected
+    refused = client.get("/hubspot/crm/v3/properties/widgets", headers=admin_h)
+    assert _body(refused) == _cannot_infer("widgets")
+
+
+def test_hubspot_a_propertys_type_is_read_off_its_values(tmp_path):
+    """A property whose values are each a boolean is a `bool`, each a number a `number`, any a list
+    an `enumeration` whose options are the values held, each an ISO date or time a `date` or
+    `datetime`, and anything else a `string`."""
+    held = [
+        {"opted_in": True, "score": 3, "tags": ["a", "b"], "met": "2026-03-01", "seen": "x"},
+        {"opted_in": False, "score": 4.5, "tags": "c", "met": "2026-03-02T10:00:00Z", "seen": 1},
+    ]
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": f"hs-prop-{i}",
+            "object_type": "contacts",
+            "title": f"Contact {i}",
+            "content": f"Contact {i}",
+            "author_email": "rep@acme.com",
+            "visibility": "public",
+            "properties": props,
+            "created": f"2026-03-0{i}T09:00:00Z",
+        }
+        for i, props in enumerate(held, start=1)
+    ]
+    with corpus_client(tmp_path, records) as (prop_client, settings):
+        admin = {"Authorization": f"Bearer {settings.admin_token}"}
+        r = prop_client.get("/hubspot/crm/v3/properties/contacts", headers=admin)
+    assert _properties(r) == [
+        ("met", "datetime", "date"),
+        ("opted_in", "bool", "booleancheckbox"),
+        ("score", "number", "number"),
+        ("seen", "string", "text"),
+        ("tags", "enumeration", "checkbox"),
+    ]
+    tags = r.json()["results"][-1]["options"]
+    assert [(o["label"], o["value"], o["displayOrder"]) for o in tags] == [
+        ("a", "a", 0),
+        ("b", "b", 1),
+        ("c", "c", 2),
+    ]
+
+
+def _list_names(r) -> list[tuple[str, str, str]]:
+    return [
+        (entry["objectTypeId"], entry["name"], entry["additionalProperties"]["hs_list_size"])
+        for entry in r.json()["lists"]
+    ]
+
+
+def _lists_by_name(client, headers) -> dict[tuple[str, str], str]:
+    r = client.post("/hubspot/crm/v3/lists/search", headers=headers, json={})
+    return {(e["objectTypeId"], e["name"]): e["listId"] for e in r.json()["lists"]}
+
+
+def test_hubspot_searches_lists_by_name_type_and_processing_type(client, admin_h):
+    """A corpus list is a MANUAL list of one object type, so `Key accounts` on contacts and on
+    companies are two lists. `query` matches part of a name in any case, `count` and `offset` page,
+    the `offset` answered is where the next page starts, and a `count` past 500 or a negative
+    `offset` is a 400."""
+    every = client.post("/hubspot/crm/v3/lists/search", headers=admin_h, json={})
+    lists = sorted(_list_names(every))
+    assert lists == [
+        ("0-1", "Key accounts", "1"),
+        ("0-2", "Key accounts", "3"),
+        ("0-2", "Under NDA", "1"),
+    ]
+    ids = [entry["listId"] for entry in every.json()["lists"]]
+    assert ids == sorted(ids, key=int)
+    nda = next(e for e in every.json()["lists"] if e["name"] == "Under NDA")
+    added = nda["additionalProperties"].pop("hs_last_record_added_at")
+    assert added == str(epoch_of("2026-03-06T09:00:00Z") * 1000)
+    assert {k: v for k, v in nda.items() if k != "listId"} == {
+        "additionalProperties": {"hs_list_size": "1"},
+        "createdAt": "2026-03-06T09:00:00.000Z",
+        "listVersion": 1,
+        "name": "Under NDA",
+        "objectTypeId": "0-2",
+        "processingStatus": "COMPLETE",
+        "processingType": "MANUAL",
+        "updatedAt": "2026-03-06T09:00:00.000Z",
+    }
+    ordered = _list_names(every)
+    rows = [
+        ({"query": "KEY"}, 200, [e for e in ordered if e[1] == "Key accounts"], False, 2, 2),
+        ({"objectTypeId": "0-1"}, 200, [e for e in ordered if e[0] == "0-1"], False, 1, 1),
+        ({"processingTypes": ["DYNAMIC"]}, 200, [], False, 0, 0),
+        ({"processingTypes": ["MANUAL", "SNAPSHOT"], "count": 1}, 200, ordered[:1], True, 1, 3),
+        ({"count": 1, "offset": 1}, 200, ordered[1:2], True, 2, 3),
+        ({"offset": 3}, 200, [], False, 3, 3),
+        ({"listIds": [nda["listId"]]}, 200, [("0-2", "Under NDA", "1")], False, 1, 1),
+        ({"count": 501}, 400, None, None, None, None),
+        ({"offset": -1}, 400, None, None, None, None),
+        ({"count": "5"}, 400, None, None, None, None),
+    ]
+    answered, expected = [], []
+    for body, status, names, more, offset, total in rows:
+        r = client.post("/hubspot/crm/v3/lists/search", headers=admin_h, json=body)
+        if r.status_code == 200:
+            j = r.json()
+            assert list(j) == ["hasMore", "lists", "offset", "total"]
+            answered.append((body, 200, _list_names(r), j["hasMore"], j["offset"], j["total"]))
+        else:
+            answered.append((body, r.status_code, None, None, None, None))
+        expected.append((body, status, names, more, offset, total))
+    assert answered == expected
+
+
+def test_hubspot_pages_a_lists_memberships(client, admin_h):
+    """Members come by record id as a number, ascending past `after` and descending below `before`,
+    each with its record's creation time, and `total` counts them all. A `limit` outside 1 to 250
+    or a cursor that is not an id is a 400, and a list no one has is a 404."""
+    key_accounts = _lists_by_name(client, admin_h)[("0-2", "Key accounts")]
+    url = f"/hubspot/crm/v3/lists/{key_accounts}/memberships"
+    members = sorted(
+        (served_id("hubspot", seed) for seed in ("hs-co-acme", "hs-co-secret", "hs-co-borealis")),
+        key=int,
+    )
+    whole = client.get(url, headers=admin_h).json()
+    assert [m["recordId"] for m in whole["results"]] == members
+    acme = next(m for m in whole["results"] if m["recordId"] == served_id("hubspot", "hs-co-acme"))
+    assert acme == {"recordId": acme["recordId"], "membershipTimestamp": "2026-03-01T09:00:00.000Z"}
+    low, mid, high = members
+    rows = [
+        ({}, 200, members, None, 3),
+        ({"limit": 2}, 200, [low, mid], {"next": {"after": mid, "link": f"?after={mid}"}}, 3),
+        (
+            {"limit": 2, "after": mid},
+            200,
+            [high],
+            {"prev": {"before": high, "link": f"?before={high}"}},
+            3,
+        ),
+        (
+            {"limit": 1, "before": high},
+            200,
+            [mid],
+            {
+                "next": {"after": mid, "link": f"?after={mid}"},
+                "prev": {"before": mid, "link": f"?before={mid}"},
+            },
+            3,
+        ),
+        ({"limit": 0}, 400, None, None, None),
+        ({"limit": 251}, 400, None, None, None),
+        ({"after": "abc"}, 400, None, None, None),
+        ({"before": "1.5"}, 400, None, None, None),
+    ]
+    answered, expected = [], []
+    for params, status, ids, paging, total in rows:
+        r = client.get(url, headers=admin_h, params=params)
+        if r.status_code == 200:
+            j = r.json()
+            got = [m["recordId"] for m in j["results"]]
+            answered.append((params, 200, got, j.get("paging"), j["total"]))
+        else:
+            answered.append((params, r.status_code, None, None, None))
+        expected.append((params, status, ids, paging, total))
+    assert answered == expected
+    taken = set(_lists_by_name(client, admin_h).values())
+    missing = next(str(n) for n in range(1, 1_000_000) if str(n) not in taken)
+    r = client.get(f"/hubspot/crm/v3/lists/{missing}/memberships", headers=admin_h)
+    assert (r.status_code, _body(r)["category"]) == (404, "OBJECT_NOT_FOUND")
+
+
+@pytest.mark.parametrize(
+    ("who", "sizes", "members"),
+    [
+        (
+            "admin",
+            {("0-1", "Key accounts"): "1", ("0-2", "Key accounts"): "3", ("0-2", "Under NDA"): "1"},
+            ["hs-co-acme", "hs-co-secret", "hs-co-borealis"],
+        ),
+        (
+            "hana@acme.com",
+            {("0-1", "Key accounts"): "1", ("0-2", "Key accounts"): "3", ("0-2", "Under NDA"): "1"},
+            ["hs-co-acme", "hs-co-secret", "hs-co-borealis"],
+        ),
+        (
+            "ava@acme.com",
+            {("0-1", "Key accounts"): "1", ("0-2", "Key accounts"): "2"},
+            ["hs-co-acme", "hs-co-borealis"],
+        ),
+    ],
+)
+def test_hubspot_a_list_shows_a_key_only_the_members_it_may_read(
+    client, admin_h, tokens_yaml, who, sizes, members
+):
+    """`Stealth Health Co` is readable by hana alone. Another key's search leaves out `Under NDA`,
+    whose one member it is, and counts `Key accounts` without it, and that key's memberships leave
+    it out and answer `Under NDA` as a list that does not exist. The list ids stay the admin's."""
+    users = {u["email"]: u["token"] for u in tokens_yaml["users"]}
+    headers = admin_h if who == "admin" else {"Authorization": f"Bearer {users[who]}"}
+    ids = _lists_by_name(client, admin_h)
+    r = client.post("/hubspot/crm/v3/lists/search", headers=headers, json={})
+    assert {(t, n): size for t, n, size in _list_names(r)} == sizes
+    assert _lists_by_name(client, headers) == {key: ids[key] for key in sizes}
+    url = f"/hubspot/crm/v3/lists/{ids[('0-2', 'Key accounts')]}/memberships"
+    listed = client.get(url, headers=headers).json()
+    assert [m["recordId"] for m in listed["results"]] == sorted(
+        (served_id("hubspot", seed) for seed in members), key=int
+    )
+    assert listed["total"] == len(members)
+    nda = client.get(
+        f"/hubspot/crm/v3/lists/{ids[('0-2', 'Under NDA')]}/memberships", headers=headers
+    )
+    assert nda.status_code == (200 if ("0-2", "Under NDA") in sizes else 404)
+
+
+@pytest.mark.parametrize(
+    ("who", "names"),
+    [
+        ("admin", ["name", "nda_terms"]),
+        ("hana@acme.com", ["name", "nda_terms"]),
+        ("rep@acme.com", ["name"]),
+    ],
+)
+def test_hubspot_a_property_shows_a_key_only_what_its_records_hold(tmp_path, who, names):
+    """A property held only by a record the key cannot read is not listed to it, and neither is a
+    value it holds, where every key reads every owner."""
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "hs-acl-open",
+            "object_type": "companies",
+            "title": "Open Co",
+            "content": "Open Co",
+            "author_email": "rep@acme.com",
+            "visibility": "public",
+            "properties": {"name": "Open Co"},
+            "created": "2026-03-01T09:00:00Z",
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "hs-acl-closed",
+            "object_type": "companies",
+            "title": "Closed Co",
+            "content": "Closed Co",
+            "author_email": "hana@acme.com",
+            "readers": ["hana@acme.com"],
+            "properties": {"name": "Closed Co", "nda_terms": "five years"},
+            "created": "2026-03-02T09:00:00Z",
+        },
+    ]
+    with corpus_client(tmp_path, records) as (acl_client, settings):
+        users = {u["email"]: u["token"] for u in acl_client.get("/_meta/users").json()["users"]}
+        token = settings.admin_token if who == "admin" else users[who]
+        headers = {"Authorization": f"Bearer {token}"}
+        listed = acl_client.get("/hubspot/crm/v3/properties/companies", headers=headers).json()
+        owners = acl_client.get("/hubspot/crm/v3/owners", headers=headers).json()["results"]
+    assert [p["name"] for p in listed["results"]] == names
+    assert sorted(o["email"] for o in owners) == ["hana@acme.com", "rep@acme.com"]

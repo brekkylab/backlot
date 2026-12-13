@@ -2734,6 +2734,72 @@ def hubspot_associations(
     return conn.execute(sql, params).fetchall()
 
 
+def hubspot_owner_rows(conn) -> list[sqlite3.Row]:
+    """One row per author of a CRM record: the name the corpus gave them, the smallest
+    `hubspot_owner_id` their records state, and the earliest and latest of their records' times.
+    Unscoped by ACL, since HubSpot's owners are the portal's users and every key reads them."""
+    return conn.execute(
+        "SELECT author_email, MAX(owner_display) AS owner_display, "
+        "MIN(CAST(json_extract(properties, '$.hubspot_owner_id') AS TEXT)) AS stated_id, "
+        "MIN(created_ts) AS created_ts, MAX(COALESCE(updated_ts, created_ts)) AS updated_ts "
+        "FROM hubspot_objects GROUP BY author_email ORDER BY author_email"
+    ).fetchall()
+
+
+def hubspot_property_rows(conn, object_type, visible_ids=None) -> sqlite3.Cursor:
+    """The stored properties and times of every record of ``object_type`` the caller may read,
+    archived ones included, in id order. ``object_type`` may be several spellings of one type."""
+    types = [object_type] if isinstance(object_type, str) else list(object_type)
+    clause, cparams = _acl_clause("hubspot", visible_ids=visible_ids)
+    return conn.execute(
+        "SELECT properties, created_ts, updated_ts FROM hubspot_objects "
+        f"WHERE object_type IN ({','.join('?' * len(types))}) AND properties IS NOT NULL"
+        f"{clause} ORDER BY id",
+        [*types, *cparams],
+    )
+
+
+def hubspot_lists(conn, visible_ids=None) -> list[sqlite3.Row]:
+    """Each static list with a live member the caller may read, by the object type and name the
+    corpus wrote: how many such members it has, and the earliest and latest of their creation
+    times."""
+    clause, cparams = _acl_clause("hubspot", "m", visible_ids, cols=("record_id",))
+    return conn.execute(
+        "SELECT m.object_type, m.list_name, COUNT(*) AS size, MIN(o.created_ts) AS first_ts, "
+        "MAX(o.created_ts) AS last_ts FROM hubspot_list_members m "
+        "JOIN hubspot_objects o ON o.id = m.record_id "
+        f"WHERE o.archived IS NULL{clause} GROUP BY m.object_type, m.list_name",
+        cparams,
+    ).fetchall()
+
+
+def hubspot_list_members(
+    conn, object_type, list_name, *, after=None, before=None, visible_ids=None, limit=100
+) -> list[sqlite3.Row]:
+    """One page of a static list's live members the caller may read, ordered by record id as a
+    number: ascending past ``after``, or descending below ``before`` when only that is given."""
+    types = [object_type] if isinstance(object_type, str) else list(object_type)
+    sql = (
+        "SELECT m.record_id, o.created_ts FROM hubspot_list_members m "
+        "JOIN hubspot_objects o ON o.id = m.record_id "
+        f"WHERE m.object_type IN ({','.join('?' * len(types))}) AND m.list_name = ? "
+        "AND o.archived IS NULL"
+    )
+    params: list = [*types, list_name]
+    descending = after is None and before is not None
+    if after is not None:
+        sql += " AND CAST(m.record_id AS INTEGER) > ?"
+        params.append(after)
+    elif before is not None:
+        sql += " AND CAST(m.record_id AS INTEGER) < ?"
+        params.append(before)
+    clause, cparams = _acl_clause("hubspot", "m", visible_ids, cols=("record_id",))
+    sql += clause + f" ORDER BY CAST(m.record_id AS INTEGER) {'DESC' if descending else 'ASC'}"
+    sql += " LIMIT ?"
+    params += cparams + [limit]
+    return conn.execute(sql, params).fetchall()
+
+
 def list_drive_folder(
     conn, folder, visible_ids=None, limit=100, offset=0, trash=False
 ) -> list[sqlite3.Row]:

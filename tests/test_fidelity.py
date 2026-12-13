@@ -476,12 +476,20 @@ def test_a_google_source_is_compared_against_every_api_it_is_served_through():
     assert COMPARISONS["gmail"].batch_mount == ("/batch",)
 
 
-def test_hubspot_compares_its_v4_associations_surface_too():
-    """Associations are their own API at their own version with their own published document. The
-    CRM v3 document does not declare them, so mounting only `crm/v3` left the association read
-    compared against nothing."""
+def test_hubspot_compares_each_api_against_its_own_document():
+    """Associations, owners, properties, lists and the account's details are each their own API
+    with their own published document. The CRM objects document declares none of them, so
+    mounting all of `crm/v3` under it would report the owners, properties and lists reads as
+    invented, and mounting only `crm/v3` left the association read compared against nothing."""
     mounts = {m for s in COMPARISONS["hubspot"].specs for m in s.mount}
-    assert mounts == {"/hubspot/crm/v3", "/hubspot/crm/v4"}
+    assert mounts == {
+        "/hubspot/crm/v3/objects",
+        "/hubspot/crm/v4",
+        "/hubspot/crm/v3/owners",
+        "/hubspot/crm/v3/properties",
+        "/hubspot/crm/v3/lists",
+        "/hubspot/account-info/v3",
+    }
 
 
 def test_jira_compares_both_rest_versions_against_their_own_documents():

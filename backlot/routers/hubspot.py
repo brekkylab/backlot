@@ -2958,3 +2958,434 @@ async def list_associations(
         after = out["results"][-1]["toObjectId"]
         out["paging"] = {"next": {"after": after, "link": f"?after={after}"}}
     return out
+
+
+# --------------------------------------------------------------------------- account, owners,
+# properties and lists
+#
+# Shapes, parameters and page sizes below follow HubSpot's published documents for Account Info v3,
+# CRM Owners v3, Properties v3 and Lists v3 as read on 2026-12-13. None of these routes has been
+# measured against api.hubapi.com, so the messages of their own 400s and 404s are Backlot's.
+
+_DIGITS = re.compile(r"[0-9]+")
+
+
+class HubspotAccount(_HLoose):
+    portalId: int
+    accountType: str
+    timeZone: str
+    companyCurrency: str
+    additionalCurrencies: list[str]
+    utcOffset: str
+    utcOffsetMilliseconds: int
+    uiDomain: str
+    dataHostingLocation: str
+
+
+# One portal serves every key. A corpus states no time zone, currency or hosting region, so the
+# portal is a standard one in North America on UTC and USD.
+_PORTAL_ID = 10_000_000 + synth.hnum("hubspot-portal") % 90_000_000
+
+
+@router.get("/account-info/v3/details", response_model=HubspotAccount)
+async def account_details(request: Request):
+    if _caller(request) is None:
+        return _unauthenticated()
+    return {
+        "portalId": _PORTAL_ID,
+        "accountType": "STANDARD",
+        "timeZone": "UTC",
+        "companyCurrency": "USD",
+        "additionalCurrencies": [],
+        "utcOffset": "+00:00",
+        "utcOffsetMilliseconds": 0,
+        "uiDomain": "app.hubspot.com",
+        "dataHostingLocation": "na1",
+    }
+
+
+_OWNERS_PAGE_MAX = 500
+_P_OWNERS = [qp("limit", "integer"), qp("after"), qp("email"), qp("archived", "boolean")]
+
+
+def _owners(conn) -> list[dict]:
+    """Every owner, in id order. An owner is an author of CRM records, and its id is the
+    `hubspot_owner_id` those records state, so a record and its owner name each other. An author
+    whose records state none gets one derived from the address, moved past any id already taken.
+    `firstName` is the stated name up to its first space and `lastName` the rest."""
+    rows = store.hubspot_owner_rows(conn)
+    taken = {r["stated_id"] for r in rows if r["stated_id"] and _DIGITS.fullmatch(r["stated_id"])}
+    used: set[str] = set()
+    owners = []
+    for r in rows:
+        oid = r["stated_id"]
+        if oid not in taken or oid in used:
+            n = synth.hnum("hubspot-owner:" + r["author_email"]) % 900_000_000
+            while str(100_000_000 + n) in taken:
+                n = (n + 1) % 900_000_000
+            oid = str(100_000_000 + n)
+            taken.add(oid)
+        used.add(oid)
+        first, _, last = (r["owner_display"] or "").partition(" ")
+        user_id = 1_000_000 + synth.hnum("hubspot-user:" + r["author_email"]) % 99_000_000
+        owners.append(
+            {
+                "id": oid,
+                "email": r["author_email"],
+                "type": "PERSON",
+                "firstName": first,
+                "lastName": last,
+                "userId": user_id,
+                "userIdIncludingInactive": user_id,
+                "createdAt": _crm_time(r["created_ts"]),
+                "updatedAt": _crm_time(r["updated_ts"]),
+                "archived": False,
+            }
+        )
+    return sorted(owners, key=lambda o: int(o["id"]))
+
+
+def _numeric_cursor(request: Request, name: str) -> int | None | JSONResponse:
+    """The first ``name`` in the query as a record or owner id, None when absent, or a 400."""
+    raw = _first_query(request.query_params, name)
+    if raw is None or raw == "":
+        return None
+    if not _DIGITS.fullmatch(raw):
+        return _error(400, f"Invalid '{name}' cursor: {raw}")
+    return int(raw)
+
+
+def _ranged_limit(request: Request, default: int, most: int) -> int | JSONResponse:
+    """`limit` as :func:`_query_limit` reads it, or a 400 outside 1 to ``most``."""
+    limit = _query_limit(request, default)
+    if isinstance(limit, JSONResponse) or 1 <= limit <= most:
+        return limit
+    return _limit_out_of_range(f"Limit must be between 1 and {most}.", limit)
+
+
+@router.get("/crm/v3/owners", response_model=HubspotPage, openapi_extra={"parameters": _P_OWNERS})
+async def list_owners(request: Request):
+    """The portal's owners, paged by id. `email` keeps the owner with that address, in any case,
+    and `archived=true` lists none, since no owner is archived."""
+    if _caller(request) is None:
+        return _unauthenticated()
+    limit = _ranged_limit(request, 100, _OWNERS_PAGE_MAX)
+    if isinstance(limit, JSONResponse):
+        return limit
+    after = _numeric_cursor(request, "after")
+    if isinstance(after, JSONResponse):
+        return after
+    if _flag(_first_query(request.query_params, "archived")):
+        return {"results": []}
+    owners = _owners(auth.conn(request))
+    email = request.query_params.get("email")
+    if email:
+        owners = [o for o in owners if o["email"].lower() == email.lower()]
+    if after is not None:
+        owners = [o for o in owners if int(o["id"]) > after]
+    out: dict = {"results": owners[:limit]}
+    if len(owners) > limit:
+        last = owners[limit - 1]["id"]
+        out["paging"] = {"next": {"after": last, "link": f"?after={last}"}}
+    return out
+
+
+_P_PROPERTIES = [qp("archived", "boolean"), qp("dataSensitivity"), qp("properties")]
+_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_DATETIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9:.]+(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?")
+
+
+def _property_type(values: list) -> tuple[str, str]:
+    """The `type` and `fieldType` a property's stored values read as: `bool` where each is a
+    boolean, `number` where each is a number, `enumeration` shown as checkboxes where any is a
+    list, `date` where each is an ISO 8601 date, `datetime` where each is a date or a date and
+    time, and `string` otherwise."""
+    if not values:
+        return "string", "text"
+    if all(isinstance(v, bool) for v in values):
+        return "bool", "booleancheckbox"
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+        return "number", "number"
+    if any(isinstance(v, list) for v in values):
+        return "enumeration", "checkbox"
+    if all(isinstance(v, str) and _DATE.fullmatch(v) for v in values):
+        return "date", "date"
+    if all(isinstance(v, str) and _DATETIME.fullmatch(v) for v in values):
+        return "datetime", "date"
+    return "string", "text"
+
+
+def _property_definition(name: str, group: str, seen: dict) -> dict:
+    """One property definition, read off the values the caller's records hold for it. The corpus
+    does not say which properties HubSpot defines, so each reads as a custom property labelled by
+    its name; an enumeration's options are the values those records hold, in sorted order."""
+    kind, field = _property_type(seen["values"])
+    options: set[str] = set()
+    if kind == "enumeration":
+        for value in seen["values"]:
+            for item in value if isinstance(value, list) else [value]:
+                options.add(_served_property(item))
+    return {
+        "updatedAt": _crm_time(seen["updated"]),
+        "createdAt": _crm_time(seen["created"]),
+        "name": name,
+        "label": name,
+        "type": kind,
+        "fieldType": field,
+        "description": "",
+        "groupName": group,
+        "options": [
+            {"label": value, "value": value, "displayOrder": i, "hidden": False}
+            for i, value in enumerate(sorted(options))
+        ],
+        "displayOrder": -1,
+        "calculated": False,
+        "externalOptions": False,
+        "hasUniqueValue": False,
+        "hidden": False,
+        "hubspotDefined": False,
+        "modificationMetadata": {
+            "archivable": True,
+            "readOnlyDefinition": False,
+            "readOnlyValue": False,
+        },
+        "formField": True,
+        "dataSensitivity": "non_sensitive",
+        "archived": False,
+    }
+
+
+@router.get(
+    "/crm/v3/properties/{object_type}",
+    response_model=HubspotPage,
+    openapi_extra={"parameters": _P_PROPERTIES},
+)
+async def list_properties(object_type: str, request: Request):
+    """Every property the caller's records of the type hold, by name. `properties` keeps the names
+    it lists; `archived=true` and a `dataSensitivity` other than `non_sensitive` list none, since
+    no property here is archived or sensitive."""
+    caller = _caller(request)
+    if caller is None:
+        return _unauthenticated()
+    spellings = _resolve_type(request, object_type)
+    if spellings is None:
+        return _unknown_type(object_type)
+    qp = request.query_params
+    sensitivity = qp.get("dataSensitivity") or "non_sensitive"
+    if _flag(_first_query(qp, "archived")) or sensitivity != "non_sensitive":
+        return {"results": []}
+    seen: dict[str, dict] = {}
+    rows = store.hubspot_property_rows(
+        auth.conn(request), spellings, auth.visible_ids(request, caller)
+    )
+    for row in rows:
+        updated = row["created_ts"] if row["updated_ts"] is None else row["updated_ts"]
+        for name, value in _props(row).items():
+            entry = seen.setdefault(
+                name, {"values": [], "created": row["created_ts"], "updated": updated}
+            )
+            if value is not None:
+                entry["values"].append(value)
+            entry["created"] = min(entry["created"], row["created_ts"])
+            entry["updated"] = max(entry["updated"], updated)
+    canonical = _canonical(object_type) or object_type
+    group = f"{_PLURAL.get(canonical, canonical)}information"
+    wanted = _keep(qp.get("properties"))
+    return {
+        "results": [
+            _property_definition(name, group, seen[name])
+            for name in sorted(seen)
+            if not wanted or name in wanted
+        ]
+    }
+
+
+_LISTS_COUNT_MAX = 500
+_MEMBERS_PAGE_MAX = 250
+_B_LIST_SEARCH = {
+    "requestBody": {
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "processingTypes": {"type": "array", "items": {"type": "string"}},
+                        "listIds": {"type": "array", "items": {"type": "string"}},
+                        "objectTypeId": {"type": "string"},
+                        "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                        "count": {"type": "integer"},
+                        "offset": {"type": "integer"},
+                    },
+                }
+            }
+        }
+    }
+}
+_P_MEMBERS = [qp("limit", "integer"), qp("after"), qp("before")]
+
+
+class HubspotListSearch(_HLoose):
+    hasMore: bool
+    lists: list[dict]
+    offset: int
+    total: int
+
+
+def _object_type_id(canonical: str) -> str:
+    """The objectTypeId of a standard type, or a custom type's own name, which has none here."""
+    return next((tid for tid, name in _TYPE_IDS.items() if name == canonical), canonical)
+
+
+def _merged_lists(rows) -> dict[tuple[str, str], dict]:
+    """:func:`store.hubspot_lists` rows keyed by each type's canonical name and the list's name, so
+    a list the corpus filed under two spellings of one type is one list."""
+    merged: dict[tuple[str, str], dict] = {}
+    for r in rows:
+        key = (_canonical(r["object_type"]) or r["object_type"], r["list_name"])
+        entry = merged.setdefault(key, {"size": 0, "first": r["first_ts"], "last": r["last_ts"]})
+        entry["size"] += r["size"]
+        entry["first"] = min(entry["first"], r["first_ts"])
+        entry["last"] = max(entry["last"], r["last_ts"])
+    return merged
+
+
+def _visible_lists(request: Request, caller: Caller) -> list[dict]:
+    """The lists the caller can see a member of, in listId order. A listId is derived from the
+    list's type and name, and assigned over every list in the portal, so a caller who sees fewer
+    lists sees the same ids."""
+    conn = auth.conn(request)
+    ids: dict[tuple[str, str], str] = {}
+    taken: set[int] = set()
+    for key in sorted(_merged_lists(store.hubspot_lists(conn))):
+        n = synth.hnum(f"hubspot-list:{key[0]}:{key[1]}") % 999_999 + 1
+        while n in taken:
+            n = n % 999_999 + 1
+        taken.add(n)
+        ids[key] = str(n)
+    visible = _merged_lists(store.hubspot_lists(conn, auth.visible_ids(request, caller)))
+    out = [
+        {"listId": ids[key], "type": key[0], "name": key[1], **entry}
+        for key, entry in visible.items()
+    ]
+    return sorted(out, key=lambda entry: int(entry["listId"]))
+
+
+def _list_result(entry: dict) -> dict:
+    """One list as the search answers it: a MANUAL list, its size and its latest member's
+    addition among the default `additionalProperties`. HubSpot leaves out one that is empty, and
+    a corpus list has no folder, reference or removal to report."""
+    return {
+        "additionalProperties": {
+            "hs_last_record_added_at": str(round(entry["last"] * 1000)),
+            "hs_list_size": str(entry["size"]),
+        },
+        "createdAt": _crm_time(entry["first"]),
+        "listId": entry["listId"],
+        "listVersion": 1,
+        "name": entry["name"],
+        "objectTypeId": _object_type_id(entry["type"]),
+        "processingStatus": "COMPLETE",
+        "processingType": "MANUAL",
+        "updatedAt": _crm_time(entry["last"]),
+    }
+
+
+def _string_list(value) -> list[str] | None:
+    """A body member that must be a list of strings, or None where it is absent or is not."""
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return value
+    return None
+
+
+@router.post("/crm/v3/lists/search", response_model=HubspotListSearch, openapi_extra=_B_LIST_SEARCH)
+async def search_lists(request: Request):
+    """The lists whose name holds `query` in any case, narrowed to the `processingTypes`, `listIds`
+    and `objectTypeId` given, `count` of them (20 unless asked) from `offset` on. The `offset`
+    answered is where the next page starts. `sort` is not read."""
+    caller = _caller(request)
+    if caller is None:
+        return _unauthenticated()
+    body = await json_body(request)
+    count, offset = body.get("count", 20), body.get("offset", 0)
+    for name, value in (("count", count), ("offset", offset)):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return _error(400, f"Invalid input: {name} must be a whole number of 0 or more")
+    if count > _LISTS_COUNT_MAX:
+        return _error(400, f"Invalid input: count must be at most {_LISTS_COUNT_MAX}")
+    lists = _visible_lists(request, caller)
+    query = body.get("query")
+    if isinstance(query, str) and query:
+        lists = [entry for entry in lists if query.lower() in entry["name"].lower()]
+    if _string_list(body.get("processingTypes")):
+        lists = [entry for entry in lists if "MANUAL" in body["processingTypes"]]
+    if _string_list(body.get("listIds")):
+        lists = [entry for entry in lists if entry["listId"] in body["listIds"]]
+    if isinstance(body.get("objectTypeId"), str):
+        lists = [e for e in lists if _object_type_id(e["type"]) == body["objectTypeId"]]
+    page = lists[offset : offset + count]
+    return {
+        "hasMore": offset + len(page) < len(lists),
+        "lists": [_list_result(entry) for entry in page],
+        "offset": offset + len(page),
+        "total": len(lists),
+    }
+
+
+@router.get(
+    "/crm/v3/lists/{list_id}/memberships",
+    response_model=HubspotPage,
+    openapi_extra={"parameters": _P_MEMBERS},
+)
+async def list_memberships(list_id: str, request: Request):
+    """A list's members the caller can read, by record id: ascending past `after`, or descending
+    below `before` when only that is given, `limit` of them (100 unless asked, at most 250). Each
+    is the record's id and the time it was created, which stands for when it joined the list.
+    `total` counts every member the caller can read."""
+    caller = _caller(request)
+    if caller is None:
+        return _unauthenticated()
+    limit = _ranged_limit(request, 100, _MEMBERS_PAGE_MAX)
+    if isinstance(limit, JSONResponse):
+        return limit
+    after = _numeric_cursor(request, "after")
+    if isinstance(after, JSONResponse):
+        return after
+    before = _numeric_cursor(request, "before")
+    if isinstance(before, JSONResponse):
+        return before
+    entry = next((e for e in _visible_lists(request, caller) if e["listId"] == list_id), None)
+    if entry is None:
+        return _error(404, f"List {list_id} does not exist.", "OBJECT_NOT_FOUND")
+    rows = store.hubspot_list_members(
+        auth.conn(request),
+        _aliases(entry["type"]),
+        entry["name"],
+        after=after,
+        before=before,
+        visible_ids=auth.visible_ids(request, caller),
+        limit=limit + 1,
+    )
+    results = [
+        {"recordId": r["record_id"], "membershipTimestamp": _crm_time(r["created_ts"])}
+        for r in rows[:limit]
+    ]
+    out: dict = {"results": results}
+    paging: dict = {}
+    descending = after is None and before is not None
+    if results:
+        first, last = results[0]["recordId"], results[-1]["recordId"]
+        more = len(rows) > limit
+        if descending:
+            paging["next"] = {"after": first, "link": f"?after={first}"}
+            if more:
+                paging["prev"] = {"before": last, "link": f"?before={last}"}
+        else:
+            if more:
+                paging["next"] = {"after": last, "link": f"?after={last}"}
+            if after is not None:
+                paging["prev"] = {"before": first, "link": f"?before={first}"}
+    if paging:
+        out["paging"] = paging
+    out["total"] = entry["size"]
+    return out

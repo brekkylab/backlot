@@ -5050,20 +5050,71 @@ async def confluence_restrictions(content_id: str, request: Request):
         # Confluence Cloud, 2026-12-08: an item whose first segment after the operation is `content`
         # (`read.content`, `read.content.bogus`, `read.content.`) serves the page as the operation's
         # first member and takes `content` off its `_expandable`, which goes when nothing is left,
-        # as under `read.content,read.restrictions.user`. `read.content.space` expands the page's
-        # `space`, which is not served here. On the nine pages measured, `subType` and `subtype`
-        # were on the two live docs, not the rest.
+        # as under `read.content,read.restrictions.user`. An item naming a member past `content`
+        # serves that member on the page, in the position the measurement gives — `space`,
+        # `history`, `version` and `ancestors` right after `title`, `body` after
+        # `macroRenderedOutput` and `restrictions` after `extensions` — with the member's name off
+        # the page's `_expandable`; `bogus` and an item naming only `content` serve none. The
+        # page's `space` is the space read's own object (id, ari, key, alias, name, type, status,
+        # …), not the bare member a content read serves, and its `version` opens `by`, `when`,
+        # `friendlyWhen`, `message`, `number`, where a content read's opens `number`. What the
+        # `restrictions` member holds past its `_expandable` and `_links` — the two keys the
+        # measurement names — was not measured; the `_expandable` names the two operations this
+        # answer serves and `_links.self` the answer. On the nine pages measured, `subType` and
+        # `subtype` were on the two live docs, not the rest.
         if paths is not None and any(p[:1] == ["content"] for p in paths):
             page_row = store.confluence_by_id(conn, content_id, visible_ids=ids)
-            page = _confluence_page(conn, request, page_row, "")
-            op["content"] = {
+            members = [".".join(p[1:]) for p in paths if len(p) > 1 and p[1]]
+            page_expand = ",".join(
+                t for t in members if t != "restrictions" and not t.startswith("restrictions.")
+            )
+            page = _confluence_page(conn, request, page_row, page_expand)
+            restrictions = any(
+                t == "restrictions" or t.startswith("restrictions.") for t in members
+            )
+            if restrictions:
+                page["_expandable"].pop("restrictions")
+            content_page = {
                 "id": page["id"],
                 "type": page["type"],
                 **{k: page[k] for k in ("ari", "base64EncodedAri", "status", "title")},
-                "macroRenderedOutput": {},
-                "extensions": {},
-                **{k: page[k] for k in ("_expandable", "_links")},
             }
+            for member in ("space", "history", "version", "ancestors"):
+                if not any(t == member or t.startswith(member + ".") for t in members):
+                    continue
+                if member == "space":
+                    tails = ",".join(
+                        dict.fromkeys(t[len("space.") :] for t in members if t.startswith("space."))
+                    )
+                    content_page["space"] = _space(
+                        request, conn, page_row["space"], tails, listed=True
+                    )
+                elif member == "version":
+                    content_page["version"] = {
+                        **{
+                            k: page["version"][k]
+                            for k in ("by", "when", "friendlyWhen", "message", "number")
+                        },
+                        **{
+                            k: v
+                            for k, v in page["version"].items()
+                            if k not in ("by", "when", "friendlyWhen", "message", "number")
+                        },
+                    }
+                else:
+                    content_page[member] = page[member]
+            content_page["macroRenderedOutput"] = {}
+            if "body" in page:
+                content_page["body"] = page["body"]
+            content_page["extensions"] = {}
+            if restrictions:
+                content_page["restrictions"] = {
+                    "_expandable": dict.fromkeys(_RESTRICTION_OPERATIONS, ""),
+                    "_links": {"self": path},
+                }
+            content_page["_expandable"] = page["_expandable"]
+            content_page["_links"] = page["_links"]
+            op["content"] = content_page
             op["_expandable"].pop("content")
             if not op["_expandable"]:
                 del op["_expandable"]

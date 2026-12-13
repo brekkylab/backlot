@@ -15,7 +15,6 @@ import uuid
 
 import pytest
 import yaml
-from fastapi.responses import JSONResponse
 
 from backlot import published, store, synth
 from backlot.fidelity import Baseline, baseline_path
@@ -32,6 +31,12 @@ from tests._helpers import (
 
 _FORM = "application/x-www-form-urlencoded"
 _MULTIPART = "multipart/form-data; boundary=b"
+_JSON_TYPE = "application/json; charset=utf-8"
+
+
+def _compact(answer) -> bytes:
+    text = json.dumps(answer, allow_nan=False, separators=(",", ":"))
+    return text.replace("/", r"\/").encode("ascii")
 
 
 def _parts(fields) -> bytes:
@@ -212,7 +217,36 @@ def test_slack_api_test_reads_a_credential_and_echoes_it(
         expected = {"ok": False, "error": want[0], "args": echo(want[1])}
     else:
         expected = {"ok": True, "args": echo(want)}
-    assert r.content == JSONResponse(expected).body
+    assert r.content == _compact(expected)
+
+
+def test_slack_api_test_escapes_slashes_and_non_ascii(client):
+    """The 47-byte echo and the longer one ending in a backslash, a slash and a literal DEL,
+    as measured on Slack's api.test (see ``slack.escape_json``)."""
+    short = rb'{"ok":true,"args":{"x":"\ud55c\uae00\/\u00e9"}}'
+    value = "한글/é😀<>&'\"\t\u2028\u2029\\/\x7f"
+    escaped = rb"""\ud55c\uae00\/\u00e9\ud83d\ude00<>&'\"\t\u2028\u2029\\\/""" + b"\x7f"
+    pretty = b'{\n    "ok": true,\n    "args": {\n        "x": "' + escaped + b'"\n    }\n}'
+    rows = [
+        ("한글/é", {}, short),
+        ("한글/é", {"callback": "f"}, b"/* */ f(" + short + b");"),
+        (value, {}, b'{"ok":true,"args":{"x":"' + escaped + b'"}}'),
+        (value, {"pretty": "1"}, pretty + b"\n"),
+        (value, {"callback": "f", "pretty": "1"}, b"/* */ f(" + pretty + b");\n"),
+    ]
+    got, expected = {}, {}
+    for x, params, body in rows:
+        r = client.get("/slack/api/api.test", params={"x": x, **params})
+        inner = r.content.rstrip(b"\n").removeprefix(b"/* */ f(").removesuffix(b");")
+        key = x, tuple(params)
+        got[key] = (
+            r.content,
+            r.headers["content-type"],
+            r.headers["content-length"],
+            json.loads(inner),
+        )
+        expected[key] = body, _JSON_TYPE, str(len(body)), {"ok": True, "args": {"x": x}}
+    assert got == expected
 
 
 def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
@@ -221,7 +255,7 @@ def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
     ``render_slack_callback_and_pretty`` and ``slack.api_test`` record (``api.test`` drops both
     names from its `args` beside `t`, `slack_route` and `_x_` names, and an empty `callback` or
     one that is exactly `<script>` answers plain JSON)."""
-    not_authed = JSONResponse({"ok": False, "error": "not_authed"}).body
+    not_authed = _compact({"ok": False, "error": "not_authed"})
 
     def unwrapped(content: bytes, callback: str) -> bytes:
         prefix = f"/* */ {callback}(".encode()
@@ -234,17 +268,17 @@ def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
     # indenting, asserted separately below.
     api_test_body = {"ok": True, "args": {}}
     pretty_body = (json.dumps(api_test_body, indent=4) + "\n").encode()
-    compact_body = JSONResponse(api_test_body).body
+    compact_body = _compact(api_test_body)
     for value in ("1", "2", "true", "false", "x", "yes"):
         r = client.get("/slack/api/api.test", params={"pretty": value})
         assert r.content == pretty_body, value
-        assert r.headers["content-type"] == "application/json; charset=utf-8", value
+        assert r.headers["content-type"] == _JSON_TYPE, value
     for value in ("0", ""):
         r = client.get("/slack/api/api.test", params={"pretty": value})
         assert r.content == compact_body, value
     r = client.get("/slack/api/auth.test", params={"pretty": "1"})
     assert r.content == (json.dumps({"ok": False, "error": "not_authed"}, indent=4) + "\n").encode()
-    assert r.headers["content-type"] == "application/json; charset=utf-8"
+    assert r.headers["content-type"] == _JSON_TYPE
     # Measured on `api.test`: a non-ASCII `foo` answers with the `\u00e9`-escaped bytes, PHP's
     # `json_encode` default -- the one `json.dumps`'s own default (`ensure_ascii=True`) also
     # produces, so the expected body needs no flag.
@@ -258,7 +292,7 @@ def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
     # `callback`: wraps the answer's own bytes, name kept as sent; empty and `<script>` do not.
     r = client.get("/slack/api/auth.test", params={"callback": "f.g"})
     assert r.content == b"/* */ f.g(" + not_authed + b");"
-    assert r.headers["content-type"] == "application/json; charset=utf-8"
+    assert r.headers["content-type"] == _JSON_TYPE
     for value in ("", "<script>"):
         r = client.get("/slack/api/auth.test", params={"callback": value})
         assert r.content == not_authed, value
@@ -367,9 +401,10 @@ def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
         b'    "req_method": "nonexistent.method"\n});\n'
     )
     # A `DELETE` to a served method is the router's framework 405, not a Slack answer, so
-    # the wrap does not touch it: only the status and the absence of the wrap are pinned.
+    # it keeps its bare media type and is never wrapped.
     r = client.request("DELETE", "/slack/api/api.test?callback=f")
     assert r.status_code == 405
+    assert r.headers["content-type"] == "application/json"
     assert not r.content.startswith(b"/* */")
     r = client.request(
         "GET",
@@ -889,10 +924,10 @@ def test_slack_auth_error_split_is_uniform_across_methods(client, tokens_yaml):
         "search.all",
         "search.files",
     ):
-        assert client.post(f"/slack/api/{path}").json()["error"] == "not_authed", path
-        assert client.post(f"/slack/api/{path}", headers=bogus).json()["error"] == (
-            "invalid_auth"
-        ), path
+        for headers, error in (({}, "not_authed"), (bogus, "invalid_auth")):
+            r = client.post(f"/slack/api/{path}", headers=headers)
+            assert r.json()["error"] == error, path
+            assert r.headers["content-type"] == _JSON_TYPE, path
         assert client.get(f"/slack/api/{path}", params=in_query).json() == {
             "ok": False,
             "error": "invalid_auth",
@@ -1033,7 +1068,10 @@ def test_slack_auth_test_answers_reals_members_in_reals_order(client, admin_h, t
     """A user token's `ok: true` answer has real's members in real's order (see the comment in
     `auth_test`), and the admin token's answer carries `is_enterprise_install: false` too."""
     user_h = {"Authorization": f"Bearer {tokens['ava@acme.com']}"}
-    me = getattr(client, method)("/slack/api/auth.test", headers=user_h).json()
+    r = getattr(client, method)("/slack/api/auth.test", headers=user_h)
+    assert rb'"url":"https:\/\/acme.slack.com\/"' in r.content
+    assert r.headers["content-type"] == _JSON_TYPE
+    me = r.json()
     assert list(me) == ["ok", "url", "team", "user", "team_id", "user_id", "is_enterprise_install"]
     assert me["is_enterprise_install"] is False
     admin = getattr(client, method)("/slack/api/auth.test", headers=admin_h).json()
@@ -3709,9 +3747,10 @@ def test_slack_post_charset_warnings(client, admin_h):
         else:
             warning = j
         row = f"{verb} {method} {content_type!r} {body!r}"
-        rendered = r.content == JSONResponse(j).body
-        got[row] = rendered, r.headers["content-length"] == str(len(r.content)), warning
-        expected[row] = True, True, want_warning
+        rendered = r.content == _compact(j)
+        length = r.headers["content-length"] == str(len(r.content))
+        got[row] = rendered, length, r.headers["content-type"], warning
+        expected[row] = True, True, _JSON_TYPE, want_warning
     assert got == expected
 
 
@@ -3771,7 +3810,7 @@ def test_slack_post_charset_warning_on_a_refusal(
     elif token is not None:
         headers["authorization"] = f"Bearer {token}"
     r = client.post(f"/slack/api/{method}", headers=headers, content=body)
-    assert r.content == JSONResponse(want).body
+    assert r.content == _compact(want)
 
 
 _POST_BODIES = [
@@ -3889,6 +3928,8 @@ _POST_BODIES = [
         b"a=b",
         ({"a": "b"}, "superfluous_charset"),
     ),
+    # The measured echo and warning together, with the escapes still in the warned answer.
+    ("POST", f"{_FORM}; charset=utf-8", b"x=%C3%A9%2F", ({"x": "é/"}, "superfluous_charset")),
     ("POST", _FORM, b"a=b&c", {"a": "b"}),
     ("POST", _FORM, b"a==b", {"a": "=b"}),
     ("POST", _FORM, b"a=b&a=c", {"a": "c"}),
@@ -4734,7 +4775,7 @@ def test_slack_reads_a_post_body_as_real_reads_it(client):
                 answer |= {"warning": warning, "response_metadata": {"warnings": [warning]}}
         row = f"{i} {verb} {content_type!r} {body[:80]!r}"
         got[row] = r.content
-        expected[row] = JSONResponse(answer).body
+        expected[row] = _compact(answer)
     assert got == expected
 
 
@@ -4806,7 +4847,8 @@ def test_slack_refuses_a_body_before_the_method_runs(
     sent = dict(headers) if content_type is None else {**headers, "content-type": content_type}
     url = f"/slack/api/{method}"
     r = client.post(url, headers=sent, params=params, content=body)
-    assert r.content == JSONResponse({"ok": False, "error": error}).body
+    assert r.content == _compact({"ok": False, "error": error})
+    assert r.headers["content-type"] == _JSON_TYPE
     got = client.request("GET", url, headers=sent, params=params, content=body)
     assert _unstamped(got.json()) == _unstamped(
         client.get(url, headers=headers, params=params).json()
@@ -5192,8 +5234,8 @@ def test_slack_answers_a_path_no_route_serves_as_real_does(client, admin_h):
                 "warning": "missing_charset",
                 "response_metadata": {"warnings": ["missing_charset"]},
             }
-        got[key] = (r.status_code, r.content)
-        expected[key] = (200, JSONResponse(answer).body)
+        got[key] = (r.status_code, r.headers["content-type"], r.content)
+        expected[key] = (200, _JSON_TYPE, _compact(answer))
     assert len(got) == len(_NO_ROUTE_ROWS)
     assert got == expected
 
@@ -5364,9 +5406,9 @@ def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
                 if error == _LEFT:
                     expected[key] = (404, b'{"detail":"Not Found"}')
                 elif isinstance(error, dict):
-                    expected[key] = (200, JSONResponse(error).body)
+                    expected[key] = (200, _compact(error))
                 else:
-                    expected[key] = (200, JSONResponse({"ok": False, "error": error}).body)
+                    expected[key] = (200, _compact({"ok": False, "error": error}))
     assert got == expected
 
 
@@ -6441,7 +6483,7 @@ def test_a_json_body_callback_holding_only_a_surrogate_answers_plain_json(wclien
     assert r.content.startswith(b"{")
     answered = r.json()
     # `pretty` is skipped beside the wrap: the answer stays compact, unindented JSON.
-    assert r.content == JSONResponse(answered).body
+    assert r.content == _compact(answered)
     assert b"\n" not in r.content
     assert answered["ok"] is True
     assert answered["message"]["text"] == "surrogate callback"

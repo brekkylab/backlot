@@ -5208,6 +5208,46 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
                 ],
             ),
             (
+                "childTypes",
+                ["childTypes"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "childTypes.page",
+                ["childTypes"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
                 "childTypes.all",
                 ["childTypes"],
                 [
@@ -5279,6 +5319,22 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
         ]
         # What `childTypes`, `operations` and `restrictions` hold: the page has a child page and
         # no comment, and its `read` restrictions are what `restriction/byOperation` serves.
+        kinds = (
+            "database",
+            "folder",
+            "attachment",
+            "slide",
+            "comment",
+            "embed",
+            "page",
+            "whiteboard",
+        )
+        assert reads[-5]["childTypes"] == {"_expandable": dict.fromkeys(["all", *kinds], "")}
+        assert list(reads[-4]["childTypes"]) == ["page", "_expandable"]
+        assert list(reads[-4]["childTypes"]["_expandable"]) == [
+            "all",
+            *(k for k in kinds if k != "page"),
+        ]
         child_types, operations, restrictions = (
             j[m] for j, (_e, [m], _n) in zip(reads[-3:], expansions[-3:], strict=True)
         )
@@ -5302,35 +5358,27 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
                         },
                     },
                 )
-                for kind in (
-                    "attachment",
-                    "comment",
-                    "database",
-                    "embed",
-                    "folder",
-                    "page",
-                    "slide",
-                    "whiteboard",
-                )
+                for kind in kinds
             ],
             [
-                ("clear_permissions", "page"),
-                ("create", "attachment"),
-                ("create", "comment"),
-                ("create", "database"),
-                ("create", "embed"),
-                ("create", "folder"),
-                ("create", "page"),
-                ("create", "slide"),
-                ("create", "whiteboard"),
-                ("create_public_link", "page"),
                 ("read", "page"),
-                ("set_reaction", "page"),
                 ("update", "page"),
+                ("clear_permissions", "page"),
                 ("view_analytics", "page"),
+                ("set_reaction", "page"),
                 ("view_reaction", "page"),
+                ("create_public_link", "page"),
+                ("create", "database"),
+                ("create", "folder"),
+                ("create", "attachment"),
+                ("create", "slide"),
+                ("create", "comment"),
+                ("create", "page"),
+                ("create", "embed"),
+                ("create", "whiteboard"),
             ],
             [
+                ("read", by_operation["read"]),
                 ("_expandable", {"update": ""}),
                 (
                     "_links",
@@ -5339,7 +5387,6 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
                         "/restriction/byOperation"
                     },
                 ),
-                ("read", by_operation["read"]),
             ],
         ]
         assert list(by_operation["read"]["restrictions"]) == ["user", "_expandable"]

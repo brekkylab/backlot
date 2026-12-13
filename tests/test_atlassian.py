@@ -5207,6 +5207,66 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
                     "space",
                 ],
             ),
+            (
+                "childTypes.all",
+                ["childTypes"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "operations",
+                ["operations"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "restrictions.read.restrictions.user",
+                ["restrictions"],
+                [
+                    "container",
+                    "metadata",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
         ]
         reads = [
             c.get(f"{api}/content/{pid}", headers=h, params={"expand": expand}).json()
@@ -5217,6 +5277,72 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
             ([*first, *members, "_expandable", "_links"], names)
             for _expand, members, names in expansions
         ]
+        # What `childTypes`, `operations` and `restrictions` hold: the page has a child page and
+        # no comment, and its `read` restrictions are what `restriction/byOperation` serves.
+        child_types, operations, restrictions = (
+            j[m] for j, (_e, [m], _n) in zip(reads[-3:], expansions[-3:], strict=True)
+        )
+        by_operation = c.get(
+            f"{api}/content/{pid}/restriction/byOperation",
+            headers=h,
+            params={"expand": "read.restrictions.user"},
+        ).json()
+        assert [
+            list(child_types.items()),
+            [(o["operation"], o["targetType"]) for o in operations],
+            list(restrictions.items()),
+        ] == [
+            [
+                (
+                    kind,
+                    {
+                        "value": kind == "page",
+                        "_links": {
+                            "self": f"http://testserver/wiki/rest/api/content/{pid}/child/{kind}"
+                        },
+                    },
+                )
+                for kind in (
+                    "attachment",
+                    "comment",
+                    "database",
+                    "embed",
+                    "folder",
+                    "page",
+                    "slide",
+                    "whiteboard",
+                )
+            ],
+            [
+                ("clear_permissions", "page"),
+                ("create", "attachment"),
+                ("create", "comment"),
+                ("create", "database"),
+                ("create", "embed"),
+                ("create", "folder"),
+                ("create", "page"),
+                ("create", "slide"),
+                ("create", "whiteboard"),
+                ("create_public_link", "page"),
+                ("read", "page"),
+                ("set_reaction", "page"),
+                ("update", "page"),
+                ("view_analytics", "page"),
+                ("view_reaction", "page"),
+            ],
+            [
+                ("_expandable", {"update": ""}),
+                (
+                    "_links",
+                    {
+                        "self": f"http://testserver/wiki/rest/api/content/{pid}"
+                        "/restriction/byOperation"
+                    },
+                ),
+                ("read", by_operation["read"]),
+            ],
+        ]
+        assert list(by_operation["read"]["restrictions"]) == ["user", "_expandable"]
         # What `container`, `children` and `metadata` hold.
         both = reads[3]
         assert both["container"] == both["space"]

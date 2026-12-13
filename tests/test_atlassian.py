@@ -3524,20 +3524,35 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         (three + " and created < endOfWeek()", {"Guide", "Child", "Grand"}),
         (three + " and created < endOfYear()", {"Guide", "Child", "Grand"}),
         (three + ' and created > endOfDay("-10y")', {"Guide", "Child", "Grand"}),
-        # relative dates real ran: spaces around one, a non-ASCII digit, a sign, a number of
-        # minutes about 4,083 years ahead, and one before year 1, earlier than every record
+        # relative dates real ran: spaces or a tab around one, a non-ASCII digit, a sign, a number
+        # of minutes about 4,083 years ahead, dates before year 1, searched with the year of their
+        # era as `_cql_searched_instant` in `backlot.routers.atlassian` records, and 9999-12-30
         (three + ' and created < now("1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now(" 1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now("1d ")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("\t1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now("\u0665d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now("+1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now("100000d")', {"Guide", "Child", "Grand"}),
         (three + ' and created > now("2147483647m")', set()),
-        (three + ' and created > now("-3000000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created >= now("-3000000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created < now("-3000000d")', set()),
-        (three + ' and created <= now("-3000000d")', set()),
+        (three + ' and created > now("-800000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("-800000d")', set()),
+        (three + ' and created > now("-1500000d")', set()),
+        (three + ' and created < now("-1500000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created > now("-3000000d")', set()),
+        (three + ' and created >= now("-3000000d")', set()),
+        (three + ' and created < now("-3000000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created <= now("-3000000d")', {"Guide", "Child", "Grand"}),
         (three + ' and created = now("-3000000d")', set()),
+        (three + f' and created > now("{_days_from_today(-9999, 10, 17)}d")', set()),
+        (
+            three + f' and created < now("{_days_from_today(-9999, 10, 17)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (
+            three + f' and created < now("{_days_from_today(9999, 12, 30)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
         # `title` under `=` and `in (...)`: the whole title, case aside
         (three + ' and title = "Guide"', {"Guide"}),
         (three + ' and title != "Guide"', {"Child", "Grand"}),
@@ -15962,7 +15977,8 @@ def test_jira_operations_that_answer_an_accept_with_no_406(client):
 
 _CQL_PREFIX = "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
 _CQL_FAILED_PREFIX = "com.atlassian.confluence.api.service.exceptions.ecosystem.ServiceException: "
-_CQL_UNIT_FAILED = "IllegalArgumentException executing cql : "
+_CQL_DATE_FAILED = "IllegalArgumentException executing cql : "
+_CQL_EMPTY_DATE = "java.lang.StringIndexOutOfBoundsException: Index 0 out of bounds for length 0"
 _CQL_NOT_PARSED = "Could not parse cql : "
 _CQL_CURRENT_SPACE = (
     "Unable to execute function 'currentSpace', the required contexts were not present : space"
@@ -15995,6 +16011,14 @@ _CQL_FILESIZE = "field filesize requires a value between 0 and 92233720368547758
 _CQL_USER_OPERATOR = (
     "Operator is not supported for field 'user'. Supported operators are : =, !=, IN, NOT IN"
 )
+
+
+def _days_from_today(year, month, day):
+    """How many days from today, in UTC, ``(year, month, day)`` falls, for a year past 9999 or
+    before 1 as well."""
+    cycles, year = divmod(year - 1, 400)
+    today = datetime.now(timezone.utc).date()
+    return (datetime(year + 1, month, day).date() - today).days + cycles * 146_097
 
 
 # What real answered each `cql` with on Confluence Cloud, as `_CQL_TOKEN`, `_cql_written_back`
@@ -16502,6 +16526,16 @@ _CQL_PARSE_ROWS = [
             ('created > now("2147483647h")', _REFUSED),
             ('created > now("2147483647w")', _REFUSED),
             ('created > now("2147483647M")', _REFUSED),
+            ('created > now("292276967y")', _REFUSED),
+            ('created > now("-292277080y")', _REFUSED),
+            (f'created > now("{_days_from_today(10000, 1, 2)}d")', _REFUSED),
+            (f'created > now("{_days_from_today(-9999, 10, 14)}d")', _REFUSED),
+            ('created > now("\u20031d")', "Invalid relative date : \u20031d"),
+            ('created > now("3000000d") and id = abc', _CQL_CONTENT_ID),
+            ('id = abc and created > now("1x")', _CQL_CONTENT_ID),
+            ('id = abc and created > now("")', _CQL_CONTENT_ID),
+            ('id = abc and created > now("300000000y")', _CQL_CONTENT_ID),
+            ('id = abc and created > now("2147483647y")', _CQL_CONTENT_ID),
             ('created > now("-1d", "x")', _CQL_NOT_PARSED),
             ("id in recentlyViewedContent()", _CQL_NOT_PARSED),
             ('label = currentUser("x")', _CQL_NOT_PARSED),
@@ -19303,32 +19337,47 @@ _CQL_PARSE_ROWS = [
             ("(label = select) type", _cql_reserved("select")),
         ]
     ],
-    # A relative date whose unit, its last character, is none of the six real takes, and one in
-    # years that takes the year past a Java `int`, as `_cql_relative_date` and `_cql_apply_offset`
-    # in `backlot.routers.atlassian` record them.
+    # A relative date real cannot apply: a unit, its last character, none of the six it takes,
+    # years that take the year past a Java `int` or past the years real's dates hold, and one
+    # empty once trimmed, each answered where it stands in the CQL, as `_cql_function_cannot_run`
+    # and `_cql_apply_offset` in `backlot.routers.atlassian` record them.
     *[
         (cql, 500, message)
         for cql, message in [
-            ('created > now("12")', _CQL_UNIT_FAILED),
-            ('created > now("1x")', _CQL_UNIT_FAILED),
-            ('created > now("+1x")', _CQL_UNIT_FAILED),
-            ('created > now("-1x")', _CQL_UNIT_FAILED),
-            ('created > now("1D")', _CQL_UNIT_FAILED),
-            ('created > now("1s")', _CQL_UNIT_FAILED),
-            ('created > now("1.")', _CQL_UNIT_FAILED),
-            ("created > now(12)", _CQL_UNIT_FAILED),
-            ("created > startOfDay(01)", _CQL_UNIT_FAILED),
-            ("label = endOfMonth(1.)", _CQL_UNIT_FAILED),
-            ("type = now(1.)", _CQL_UNIT_FAILED),
-            ("type = now(00)", _CQL_UNIT_FAILED),
-            ("type = now(2147483648)", _CQL_UNIT_FAILED),
-            ("type = now(9999999999)", _CQL_UNIT_FAILED),
-            ('type = now("10")', _CQL_UNIT_FAILED),
-            (
-                'created > now("2147483647y")',
-                "java.lang.ArithmeticException: The calculation caused an overflow: "
-                f"{datetime.now(timezone.utc).year} + 2147483647",
-            ),
+            ('created > now("12")', _CQL_DATE_FAILED),
+            ('created > now("1x")', _CQL_DATE_FAILED),
+            ('created > now("+1x")', _CQL_DATE_FAILED),
+            ('created > now("-1x")', _CQL_DATE_FAILED),
+            ('created > now("1D")', _CQL_DATE_FAILED),
+            ('created > now("1s")', _CQL_DATE_FAILED),
+            ('created > now("1.")', _CQL_DATE_FAILED),
+            ("created > now(12)", _CQL_DATE_FAILED),
+            ("created > startOfDay(01)", _CQL_DATE_FAILED),
+            ("label = endOfMonth(1.)", _CQL_DATE_FAILED),
+            ("type = now(1.)", _CQL_DATE_FAILED),
+            ("type = now(00)", _CQL_DATE_FAILED),
+            ("type = now(2147483648)", _CQL_DATE_FAILED),
+            ("type = now(9999999999)", _CQL_DATE_FAILED),
+            ('type = now("10")', _CQL_DATE_FAILED),
+            ('created > now("1x") and id = abc', _CQL_DATE_FAILED),
+            ('created > now("292276968y")', _CQL_DATE_FAILED),
+            ('created > now("-292277081y")', _CQL_DATE_FAILED),
+            ('created > now("300000000y")', _CQL_DATE_FAILED),
+            ('created > now("-2147483648y")', _CQL_DATE_FAILED),
+            ('created > now("")', _CQL_EMPTY_DATE),
+            ('created > now(" ")', _CQL_EMPTY_DATE),
+            ('created > now("") and id = abc', _CQL_EMPTY_DATE),
+            *[
+                (
+                    cql,
+                    "java.lang.ArithmeticException: The calculation caused an overflow: "
+                    f"{datetime.now(timezone.utc).year} + 2147483647",
+                )
+                for cql in (
+                    'created > now("2147483647y")',
+                    'created > now("2147483647y") and id = abc',
+                )
+            ],
         ]
     ],
 ]
@@ -19383,6 +19432,9 @@ def test_confluence_cql_value_refusals_name_a_function_at_a_moment():
         ("filesize = startOfDay()", _CQL_PREFIX + _CQL_FILESIZE + "2026-11-25 00:00"),
         # a function that cannot run answers for itself, not for the value it would be
         ("type = currentSpace()", _CQL_PREFIX + _CQL_CURRENT_SPACE),
+        # a moment the search would refuse, named past year 9999 and before year 1
+        ('type = now("3000000d")', _CQL_PREFIX + _cql_unsupported_type("10240-08-15 01:15")),
+        ('type = now("-3000000d")', _CQL_PREFIX + _cql_unsupported_type("-6187-03-07 01:15")),
         (
             'created > now("2147483647y")',
             "java.lang.ArithmeticException: The calculation caused an overflow: 2026 + 2147483647",

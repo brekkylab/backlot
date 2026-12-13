@@ -1475,6 +1475,26 @@ def unserved_answer(request: Request) -> Response | None:
     return JSONResponse(answer)
 
 
+def escape_json(body: bytes) -> bytes:
+    r"""Slack's spelling of a UTF-8 JSON body, before a callback wraps it.
+
+    Measured on slack.com/api on 2026-10-10 across twelve methods, including the URLs on
+    `auth.test`, and on `api.test` again on 2026-12-12. Every slash is `\/` and every character
+    above ASCII takes a `\u` escape (a surrogate pair above U+FFFF). DEL stays a single byte
+    even under `pretty`, so ask ``json.dumps`` to escape only the runs outside ASCII.
+
+    Both those runs and slashes can occur only inside strings. FastAPI and ``json.dumps``
+    leave each slash bare and already quote any backslashes ahead of it.
+    """
+    if not body.isascii():
+        body = re.sub(
+            rb"[\x80-\xff]+",
+            lambda m: json.dumps(m[0].decode("utf-8"))[1:-1].encode("ascii"),
+            body,
+        )
+    return body.replace(b"/", rb"\/")
+
+
 def attach_warning(payload: dict, warning: str) -> dict:
     """Add `warning` and `response_metadata.warnings` to a Slack answer where real puts them:
     `warning` after the method's own keys, `response_metadata` after it, and `warnings` after

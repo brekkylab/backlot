@@ -754,6 +754,13 @@ CREATE TABLE IF NOT EXISTS hubspot_associations (
 );
 CREATE INDEX IF NOT EXISTS idx_hubspot_assoc_from ON hubspot_associations(from_id, to_type);
 
+-- A static list is its object type and the name the corpus gives it; its served id is assigned by
+-- `routers.hubspot`. `record_id` is the member's served id, as an association names its target.
+CREATE TABLE IF NOT EXISTS hubspot_list_members (
+    object_type TEXT NOT NULL, list_name TEXT NOT NULL, record_id TEXT NOT NULL,
+    PRIMARY KEY (object_type, list_name, record_id)
+);
+
 -- ── Linear: issues + their comments. Columns keep LINEAR's vocabulary, not Jira's (`state` not
 -- status, `estimate` not story points, `branch_name`), so the payload cannot drift toward the wrong
 -- vendor's model. `priority` is Linear's own 0-4 integer (0 none, 1 urgent … 4 low), not the corpus's

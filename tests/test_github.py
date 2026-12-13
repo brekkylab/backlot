@@ -9255,18 +9255,40 @@ def test_github_search_envelope_members_and_their_order_match_real(client, admin
     assert answered == expected
 
 
-def test_github_issue_search_page_urls_carry_search_type_as_sent(gh_client, gh_admin_h):
+# A query sent to `/search/issues`, and the query of the `next` url its answer links.
+_SEARCH_NEXT_QUERIES = [
+    ("q=repo:diffable+is:pr&per_page=1", "q=repo%3Adiffable+is%3Apr&per_page=1&page=2"),
+    (
+        "q=repo:diffable+is:pr&per_page=1&search_type=semantic",
+        "q=repo%3Adiffable+is%3Apr&per_page=1&search_type=semantic&page=2",
+    ),
+    (
+        "search_type=hybrid&q=repo:diffable+is:pr&per_page=1",
+        "search_type=hybrid&q=repo%3Adiffable+is%3Apr&per_page=1&page=2",
+    ),
+    (
+        "q=repo:diffable+is:pr&search_type=&per_page=1",
+        "q=repo%3Adiffable+is%3Apr&search_type=&per_page=1&page=2",
+    ),
+    (
+        "q=repo:diffable+is:pr&search_type=semantic&search_type=lexical&per_page=1",
+        "q=repo%3Adiffable+is%3Apr&search_type=lexical&per_page=1&page=2",
+    ),
+    (
+        "page=1&per_page=1&search_type=hybrid&q=repo:diffable+is:pr",
+        "page=2&per_page=1&search_type=hybrid&q=repo%3Adiffable+is%3Apr",
+    ),
+]
+
+
+def test_github_issue_search_page_urls_carry_the_query_as_sent(gh_client, gh_admin_h):
     """A client that follows `next` stays in the search it asked for (`_search_paged`)."""
     c, _ = gh_client
-
-    def next_url(params):
-        params = {"q": "repo:diffable is:pr", "per_page": 1, **params}
-        r = c.get("/github/search/issues", headers=gh_admin_h, params=params)
-        return _link_rels(r.headers["Link"])["next"]
-
-    assert "search_type" not in next_url({})
-    assert "search_type=semantic&" in next_url({"search_type": "semantic"})
-    assert "search_type=&" in next_url({"search_type": ""})
+    answered = []
+    for sent, _ in _SEARCH_NEXT_QUERIES:
+        r = c.get(f"/github/search/issues?{sent}", headers=gh_admin_h)
+        answered.append((sent, _link_rels(r.headers["Link"])["next"].partition("?")[2]))
+    assert answered == _SEARCH_NEXT_QUERIES
 
 
 def test_github_issue_search_schema_requires_search_type(client):

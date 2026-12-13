@@ -238,6 +238,7 @@ _P_SPACE = {
         qp("spaceKey"),
         qp("type"),
         qp("status"),
+        qp("favourite", "boolean"),
         qp("label"),
         qp("limit", "integer"),
         qp("start", "integer"),
@@ -3941,11 +3942,19 @@ async def confluence_spaces(request: Request):
     `a:b:teams` and `global: teams` were 200. The refusal comes after `status`'s and ahead of a
     broken escape in the query and of a negative `limit` or `start`, each measured beside
     `label=,`. Backlot serves no labelled spaces, so any other non-empty value empties the listing.
+
+    `favourite` filters the listing by whether a space is marked as a favourite. On 2026-11-28, on a
+    site with three spaces, `favourite=true` listed one, `favourite=false` listed the other two and
+    `favourite=abc` was a 400 (:func:`errors_atlassian.invalid_boolean`). Backlot records no
+    favourites, so `true` returns no spaces and `false` returns them all.
     """
     conn = auth.conn(request)
     ids = auth.visible_ids(request, _confluence_caller(request))
     limit = _int_param(request, "limit", 25)
     start = _int_param(request, "start", 0)
+    favourite = request.query_params.get("favourite", "").lower()
+    if favourite and favourite not in ("true", "false"):
+        raise errors_atlassian.invalid_boolean(request.query_params["favourite"])
     status = ",".join(request.query_params.getlist("status"))
     if status and status.lower() not in ("current", "archived"):
         raise errors_atlassian.unrecognized_space_status(status)
@@ -3967,6 +3976,8 @@ async def confluence_spaces(request: Request):
         named = {_space_container_for_key(conn, key) for key in keys}
         reachable = [r for r in reachable if r["name"] in named]
     if status.lower() == "archived":
+        reachable = []
+    if favourite == "true":
         reachable = []
     space_type = ",".join(request.query_params.getlist("type"))
     if space_type and space_type.lower() != "global":

@@ -4632,6 +4632,23 @@ _SPACE_FILTER_ROWS = [
     ([("status", "bogus"), ("start", "-1")], "admin", _unrecognized_status("bogus"), False),
     ([("status", "current"), ("limit", "1")], "admin", ["handbook"], True),
     ([("status", "current"), ("limit", "1")], "ava", ["handbook"], False),
+    ([("favourite", "true")], "admin", [], False),
+    ([("favourite", "false")], "admin", ["handbook", "people-ops"], False),
+    (
+        [("favourite", "abc")],
+        "admin",
+        (
+            400,
+            {
+                "statusCode": 400,
+                "message": "org.springframework.web.method.annotation."
+                "MethodArgumentTypeMismatchException: Failed to convert value of type "
+                "'java.lang.String' to required type 'java.lang.Boolean'; nested exception is "
+                "java.lang.IllegalArgumentException: Invalid boolean value [abc]",
+            },
+        ),
+        False,
+    ),
 ]
 # fmt: on
 
@@ -4666,7 +4683,7 @@ def test_confluence_listings_declare_the_parameters_they_read(client):
     rows = [
         (
             "/atlassian/wiki/rest/api/space",
-            {"expand", "spaceKey", "type", "status", "label", "limit", "start"},
+            {"expand", "spaceKey", "type", "status", "label", "favourite", "limit", "start"},
         ),
         (
             "/atlassian/wiki/rest/api/content",

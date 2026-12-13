@@ -730,9 +730,10 @@ def blank_label_name() -> AtlassianError:
     )
 
 
-def invalid_boolean(value: str) -> AtlassianError:
-    """The space listing's 400 for a `favourite` that is not a boolean, measured on Confluence
-    Cloud, 2026-11-28, with `favourite=abc`."""
+def invalid_boolean(values: list[str]) -> AtlassianError:
+    """The space listing's 400 for a `favourite` that is not a boolean, naming every value sent,
+    joined with `,` (Confluence Cloud, 2026-11-28 and 2026-12-13)."""
+    value = ",".join(values)
     return AtlassianError(
         400,
         {

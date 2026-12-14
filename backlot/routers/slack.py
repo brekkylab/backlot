@@ -462,7 +462,8 @@ def _missing_argument(request: Request, *names: str) -> JSONResponse | None:
 
     Measured on 2026-10-05 and 2026-10-07: real adds `response_metadata.messages`, one
     `[ERROR] missing required field: <name>` per argument not sent, in the order `names` lists them
-    (`channel` before `ts` on conversations.replies).
+    (`channel` before `ts` on conversations.replies). chat.update and chat.delete named `ts` before
+    `channel` on 2026-12-13, under a user token with neither in a form body or a JSON body.
     """
     missing = [n for n in names if _param(request, n) is None]
     if missing:
@@ -3023,8 +3024,6 @@ async def chat_update(request: Request):
     caller, err = _caller_or_error(request)
     if err is not None:
         return err
-    # Real names a missing `ts` before a missing `channel` here and on chat.delete: measured
-    # 2026-12-13 under a user token, with neither in a form body or a JSON body.
     if err := _missing_argument(request, "ts", "channel"):
         return err
     name, ts, row, err = _own_message(request, conn, caller, "ts", "cant_update_message")
@@ -3103,7 +3102,6 @@ async def chat_delete(request: Request):
     caller, err = _caller_or_error(request)
     if err is not None:
         return err
-    # `ts` before `channel`, as chat.update lists them.
     if err := _missing_argument(request, "ts", "channel"):
         return err
     name, ts, _row, err = _own_message(request, conn, caller, "ts", "cant_delete_message")

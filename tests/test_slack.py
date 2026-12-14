@@ -7200,8 +7200,7 @@ def test_every_write_method_names_each_argument_it_requires(wclient, tokens, met
         assert (
             f"[ERROR] missing required field: {name}" in (answered["response_metadata"]["messages"])
         ), (method, name)
-    # With none of them sent, each is named once, in the order real lists them: `required` is
-    # in that order (`ts` before `channel` on chat.update and chat.delete).
+    # With none of them sent, each is named once, in the order of `required`, which is real's.
     rest = {k: v for k, v in filled.items() if k not in required}
     answered = wclient.post(f"/slack/api/{method}", headers=h, data=rest).json()
     assert answered["response_metadata"]["messages"] == [

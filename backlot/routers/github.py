@@ -577,9 +577,8 @@ async def _validate_api_version(request: Request) -> None:
 
 async def _validate_path_owner(request: Request) -> None:
     """404 a request whose ``{owner}``/``{org}`` segment is not the org we serve, except on an
-    `/agents` path, where the route answers another owner with the agents backend's own 404
-    (:func:`automation_configuration`), and hand the handlers the org's OWN spelling of it rather
-    than the caller's.
+    `/agents` path, whose owner :func:`automation_configuration` answers itself, and hand the
+    handlers the org's OWN spelling of it rather than the caller's.
 
     Real GitHub 404s a wrong owner; echoing whatever was asked for back into the response lets a
     client's owner-handling bug pass against Backlot and fail in production. A router-wide

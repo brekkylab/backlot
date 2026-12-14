@@ -597,6 +597,7 @@ SAMPLE = [
             "employees": "150",
             "founded": "2011-03-01",
         },
+        "lists": ["Key accounts"],
         "created": "2026-03-01T09:00:00Z",
     },
     {
@@ -611,6 +612,7 @@ SAMPLE = [
         "visibility": "public",
         "properties": {"firstname": "Ava", "lastname": "Stone", "email": "ava@acme-health.com"},
         "associations": [{"to": "hs-co-acme", "label": "Primary"}],
+        "lists": ["Key accounts"],
         "created": "2026-03-02T11:00:00Z",
     },
     {
@@ -640,6 +642,7 @@ SAMPLE = [
         "author_groups": ["people"],
         "readers": ["hana@acme.com"],
         "properties": {"name": "Stealth Health Co", "lifecyclestage": "qualified"},
+        "lists": ["Key accounts", "Under NDA"],
         "created": "2026-03-06T09:00:00Z",
     },
     # Two more companies so a small page size actually produces a cursor: with only two rows a
@@ -662,6 +665,7 @@ SAMPLE = [
             "employees": "400",
             "founded": "2014-06-01",
         },
+        "lists": ["Key accounts"],
         "created": "2026-03-08T09:00:00Z",
     },
     # `archived` is only meaningful if something is archived: this row is excluded from the default

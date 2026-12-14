@@ -623,11 +623,13 @@ def _json_nesting(value: object) -> int:
 
 
 class JsonArgs(dict):
-    """The members of a JSON object body, as :func:`json_members` reads them, and ``order``, the
-    name of each but `token` in the order sent. A `null` member is no argument to a method, so its
-    name is in ``order`` and is not a key."""
+    """The members of a JSON object body, as :func:`json_members` reads them, ``order``, the name
+    of each but `token` in the order sent, and ``any_member``, whether the object had a member,
+    `token` included. A `null` member is no argument to a method, so its name is in ``order`` and
+    is not a key."""
 
     order: tuple[str, ...] = ()
+    any_member: bool = False
 
 
 def _json_object(body: bytes) -> tuple[dict | None, str | None]:
@@ -682,6 +684,7 @@ def json_members(body: bytes, raw_text: bool = False) -> JsonArgs:
                 value = Undecodable(value.encode("utf-8", "surrogatepass"))
         args[name] = value
     args.order = tuple(order)
+    args.any_member = bool(parsed)
     return args
 
 
@@ -1820,7 +1823,8 @@ async def api_test(request: Request):
     A credential sent is read as on every other method (``_caller_or_error``) and refused ahead of
     an `error` argument when it does not resolve, and so is a `token` query parameter
     ``auth.slack_query_token_refused`` refuses, one that resolves included; with none, the request
-    is served. The query's arguments come first in `args`, then the body's, and the token read is
+    is served. The query's arguments come first in `args`, then the body's, but beside a JSON body
+    under a credential the query's are not read (:func:`json_hides_query`), and the token read is
     `token`: in the place of the body's `token` field, an empty one included, and last when it came
     in the bearer header alone. `t`, `pretty`, `slack_route` and `callback`, and every name
     starting `_x_` (case-sensitive), are dropped from `args` wherever they were sent, and
@@ -1835,6 +1839,8 @@ async def api_test(request: Request):
         _, refusal = _caller_or_error(request)
         if refusal is not None:
             return refusal
+        if json_hides_query(request):
+            query = {}
     dropped = ("t", "pretty", "slack_route", "callback")
     args: dict[str, str | None] = {
         k: None if isinstance(v, Undecodable) else v
@@ -4027,12 +4033,44 @@ def _param(request: Request, key: str) -> str | None:
     body's when both send one (slack.com/api, 2026-10-20): on `api.test`, on `limit` on
     `conversations.list`, `users.list` and `conversations.history`, on `count` on `search.messages`
     and on `types` on `conversations.list`. The query string's names are read as real reads them
-    (:func:`registered_query`), so `a.b` in the query is the `a_b` a method asks for."""
+    (:func:`registered_query`), so `a.b` in the query is the `a_b` a method asks for.
+
+    Beside a JSON body it reads no query-string argument where :func:`json_hides_query` says real
+    reads none."""
     form = getattr(request.state, "_form", None)
     if form and key in form:
         return form[key]
+    if json_hides_query(request):
+        return None
     query, _ = registered_query(request)
     return query.get(key)
+
+
+def json_hides_query(request: Request) -> bool:
+    """Whether real reads none of the query string's arguments beside a request's JSON body: under a
+    credential, on `api.test` and the methods of :data:`JSON_BODY_METHODS` beside any JSON body,
+    and on `conversations.history` beside an object with a member, a `null` one or `token`
+    included.
+
+    Measured against slack.com/api under a bearer user token on 2026-12-12 and 2026-12-13.
+    `api.test` echoed none of the query's arguments beside `{"a":1}`, `{}`, `null`, `[]` and an
+    empty body, and read no `error` from it beside `{"a":1}`, `{}` and an empty body; with no token
+    it read both. With a write's required arguments split between the query string and a JSON
+    object, the six writes answered `invalid_arguments` (`reactions.remove` `no_item_specified`),
+    and with all of them in the query string `chat.postMessage`, `chat.delete` and `reactions.add`
+    answered it beside `{}`, and `chat.postMessage` beside `null` and an empty body too.
+    `conversations.history` with `?channel=` answered `invalid_arguments` beside `{"limit":1}`,
+    `{"limit":null}` and `{"token":"x"}`, and read that `channel` beside `{}`, `null`, `[]` and an
+    empty body."""
+    if request.method == "GET" or not _credential_sent(request):
+        return False
+    if post_content_type(request).split(";", 1)[0] != "application/json":
+        return False
+    method = method_name(request.scope["path"])
+    if method == "conversations.history":
+        form = getattr(request.state, "_form", None)
+        return isinstance(form, JsonArgs) and form.any_member
+    return method == "api.test" or method in JSON_BODY_METHODS
 
 
 # How real reads the numbers a paged method takes, measured against slack.com/api from 2026-10-10

@@ -5207,6 +5207,106 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
                     "space",
                 ],
             ),
+            (
+                "childTypes",
+                ["childTypes"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "childTypes.page",
+                ["childTypes"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "childTypes.all",
+                ["childTypes"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "operations",
+                ["operations"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "restrictions.read.restrictions.user",
+                ["restrictions"],
+                [
+                    "container",
+                    "metadata",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
         ]
         reads = [
             c.get(f"{api}/content/{pid}", headers=h, params={"expand": expand}).json()
@@ -5217,6 +5317,79 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
             ([*first, *members, "_expandable", "_links"], names)
             for _expand, members, names in expansions
         ]
+        # What `childTypes`, `operations` and `restrictions` hold: the page has a child page and
+        # no comment, and its `read` restrictions are what `restriction/byOperation` serves.
+        kinds = (
+            "database",
+            "folder",
+            "attachment",
+            "slide",
+            "comment",
+            "embed",
+            "page",
+            "whiteboard",
+        )
+        assert reads[-5]["childTypes"] == {"_expandable": dict.fromkeys(["all", *kinds], "")}
+        assert list(reads[-4]["childTypes"]) == ["page", "_expandable"]
+        assert list(reads[-4]["childTypes"]["_expandable"]) == [
+            "all",
+            *(k for k in kinds if k != "page"),
+        ]
+        child_types, operations, restrictions = (
+            j[m] for j, (_e, [m], _n) in zip(reads[-3:], expansions[-3:], strict=True)
+        )
+        by_operation = c.get(
+            f"{api}/content/{pid}/restriction/byOperation",
+            headers=h,
+            params={"expand": "read.restrictions.user"},
+        ).json()
+        assert [
+            list(child_types.items()),
+            [(o["operation"], o["targetType"]) for o in operations],
+            list(restrictions.items()),
+        ] == [
+            [
+                (
+                    kind,
+                    {
+                        "value": kind == "page",
+                        "_links": {
+                            "self": f"http://testserver/wiki/rest/api/content/{pid}/child/{kind}"
+                        },
+                    },
+                )
+                for kind in kinds
+            ],
+            [
+                ("read", "page"),
+                ("update", "page"),
+                ("clear_permissions", "page"),
+                ("view_analytics", "page"),
+                ("set_reaction", "page"),
+                ("view_reaction", "page"),
+                ("create_public_link", "page"),
+                ("create", "database"),
+                ("create", "folder"),
+                ("create", "attachment"),
+                ("create", "slide"),
+                ("create", "comment"),
+                ("create", "page"),
+                ("create", "embed"),
+                ("create", "whiteboard"),
+            ],
+            [
+                ("read", by_operation["read"]),
+                ("_expandable", {"update": ""}),
+                (
+                    "_links",
+                    {
+                        "self": f"http://testserver/wiki/rest/api/content/{pid}"
+                        "/restriction/byOperation"
+                    },
+                ),
+            ],
+        ]
+        assert list(by_operation["read"]["restrictions"]) == ["user", "_expandable"]
         # What `container`, `children` and `metadata` hold.
         both = reads[3]
         assert both["container"] == both["space"]
@@ -6456,7 +6629,7 @@ _RESTRICTION_EXPAND_ROWS = [
 
 def test_confluence_restrictions_answer_what_expand_names_in_real_shape(private_page):
     """Each row is real's answer to the same query, member names and order, as measured where
-    `_restriction_expansions` and the comment in `confluence_restrictions` say. Every operation
+    `_restriction_expansions` and the comment in `_restriction_operations` say. Every operation
     served links to itself, and the answer ends with real's links."""
     import asyncio
     import types
@@ -6539,7 +6712,7 @@ def test_confluence_restrictions_answer_what_expand_names_in_real_shape(private_
 
 def test_confluence_restrictions_serve_the_members_an_item_names_past_content(private_page):
     """Each row is a page under `read` with the members its items name, as the comment in
-    `confluence_restrictions` records them, and the loop after the rows holds a page's
+    `_restriction_operations` records them, and the loop after the rows holds a page's
     `restrictions` to the answer the same items get on their own."""
     import asyncio
     import types
@@ -6587,8 +6760,16 @@ def test_confluence_restrictions_serve_the_members_an_item_names_past_content(pr
             [*bare, "macroRenderedOutput", "extensions", "restrictions", *tail],
         ),
         (
+            "read.content.operations",
+            [*bare, "operations", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
             "read.content.children",
             [*bare, "children", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.childTypes",
+            [*bare, "childTypes", "macroRenderedOutput", "extensions", *tail],
         ),
         (
             "read.content.descendants",
@@ -6609,15 +6790,18 @@ def test_confluence_restrictions_serve_the_members_an_item_names_past_content(pr
         ),
         (
             "expand=read.content.restrictions,read.content.metadata,read.content.body.storage,"
-            "read.content.container,read.content.descendants,read.content.children,"
-            "read.content.ancestors,read.content.version,read.content.history,read.content.space",
+            "read.content.container,read.content.descendants,read.content.childTypes,"
+            "read.content.children,read.content.operations,read.content.ancestors,"
+            "read.content.version,read.content.history,read.content.space",
             [
                 *bare,
                 "space",
                 "history",
                 "version",
                 "ancestors",
+                "operations",
                 "children",
+                "childTypes",
                 "descendants",
                 "container",
                 "macroRenderedOutput",
@@ -6634,7 +6818,9 @@ def test_confluence_restrictions_serve_the_members_an_item_names_past_content(pr
         "history",
         "version",
         "ancestors",
+        "operations",
         "children",
+        "childTypes",
         "descendants",
         "container",
         "body",
@@ -6689,6 +6875,12 @@ def test_confluence_restrictions_serve_the_members_an_item_names_past_content(pr
         if "ancestors" in content:
             assert [a["title"] for a in content["ancestors"]] == ["Parent"], query
             assert content["ancestors"][0]["id"] == str(parent), query
+        if "operations" in content:
+            assert len(content["operations"]) == 15, query
+            assert content["operations"][0] == {"operation": "read", "targetType": "page"}, query
+        if "childTypes" in content:
+            assert list(content["childTypes"]) == ["_expandable"], query
+            assert list(content["childTypes"]["_expandable"])[:2] == ["all", "database"], query
         if "body" in content:
             assert list(content["body"]) == ["storage", "_expandable"], query
             assert content["body"]["storage"]["representation"] == "storage", query

@@ -118,7 +118,7 @@ def test_unauthenticated_is_rejected(client):
 
 
 _ADVERTISED_PARAMS = [
-    ("/github/search/issues", {"q", "page", "per_page"}),
+    ("/github/search/issues", {"q", "search_type", "page", "per_page"}),
     ("/slack/api/search.messages", {"query", "count", "page"}),
     ("/slack/api/conversations.history", {"channel", "limit", "cursor"}),
     (

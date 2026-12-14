@@ -3,7 +3,7 @@
   "endpoints": [
     "https://raw.githubusercontent.com/github/rest-api-description/main/descriptions/api.github.com/api.github.com.json"
   ],
-  "measured": "2026-12-10",
+  "measured": "2026-12-14",
   "operations": [
     {
       "operation": "DELETE /agents/repos/{}/{}/automation-tags/{}",
@@ -1463,6 +1463,11 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "GET /agents/repos/{}/{}/automations/configuration",
+      "id": "agent-automations/get-repo-automation-configuration",
+      "status": "implemented"
     },
     {
       "operation": "GET /agents/repos/{}/{}/automations/{}",
@@ -5394,10 +5399,6 @@
           "severity": "gap"
         },
         "order": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "search_type": {
           "kind": "missing_param",
           "severity": "gap"
         },

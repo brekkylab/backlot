@@ -2095,10 +2095,9 @@ async def warn_slack_post_charset(request: Request, call_next):
     """Add the charset warning ``slack.post_charset_warning`` decides to a Slack POST's answer.
 
     Middleware because the answers it goes on are built all over the router, the refusals of
-    ``slack._caller_or_error`` and ``slack._missing_argument`` among them. The body is rendered
-    again by ``JSONResponse``, which renders every Slack answer, so a warned answer is the unwarned
-    one's bytes with the two keys added; ``slack.attach_warning`` says where they go. A query or a
-    body ``parse_slack_form`` refuses is answered with no warning, as real answers it.
+    ``slack._caller_or_error`` and ``slack._missing_argument`` among them. ``slack.attach_warning``
+    places the two keys before ``render_slack_callback_and_pretty`` escapes the whole answer.
+    A query or a body ``parse_slack_form`` refuses is answered with no warning, as real answers it.
     """
     warning = slack.post_charset_warning(
         slack.post_content_type(request), bool(await request.body())
@@ -2163,8 +2162,11 @@ def _slack_shaping_param(request: Request, sent: bytes, name: str) -> str | None
     )
 )
 async def render_slack_callback_and_pretty(request: Request, call_next):
-    """Wrap a Slack answer in `callback`'s call, or indent it for `pretty`, as real does, with the
-    two :func:`_slack_shaping_param` reads.
+    """Escape each Slack JSON answer, indenting it for `pretty` and wrapping it for `callback`.
+
+    On 2026-10-10 slack.com/api answered all twelve methods measured, `not_authed`, `invalid_auth`
+    and `unknown_method` under `application/json; charset=utf-8`. Apply that type and
+    ``slack.escape_json`` together, after any POST warning and before the callback's own slashes.
 
     Measured against slack.com/api on 2026-10-20: a non-empty `callback` that is not exactly
     `<script>` answers `/* */ <callback>(<JSON>);` under `application/json; charset=utf-8` on
@@ -2180,14 +2182,13 @@ async def render_slack_callback_and_pretty(request: Request, call_next):
     `?callback=%FF&pretty=1` and `?pretty=%FF` indented: a `callback` whose bytes are not UTF-8
     wraps nothing, and such a `pretty` indents.
 
-    Only a 200 whose body parses as JSON is shaped: a non-200 here is the router's 405 or a 404,
-    not a Slack answer. Registered after :func:`parse_slack_form` and
-    :func:`warn_slack_post_charset`, which makes it outside both: the refusals the first answers
-    are shaped, and the second's warning is in the JSON before a wrap.
+    Only a JSON 200 is shaped. The router's 405 and the 404 pages keep their own types and
+    bodies. Registered outside :func:`parse_slack_form` and :func:`warn_slack_post_charset` so
+    their refusals and warnings get the same rendering as a method's answer.
     """
     sent = await request.body() if request.method != "GET" else b""
     response = await call_next(request)
-    if response.status_code != 200:
+    if response.status_code != 200 or response.headers.get("content-type") != "application/json":
         return response
     callback = _slack_shaping_param(request, sent, "callback")
     pretty = _slack_shaping_param(request, sent, "pretty")
@@ -2195,26 +2196,23 @@ async def render_slack_callback_and_pretty(request: Request, call_next):
     if isinstance(wrap, slack.Undecodable):
         wrap = None
     indent = pretty is not None and pretty != "" and pretty != "0"
-    if wrap is None and not indent:
-        return response
     try:
         wrap_bytes = wrap.encode("utf-8") if wrap is not None else None
     except UnicodeEncodeError:
-        return response
+        wrap_bytes = None
+        indent = False
     body = b"".join([chunk async for chunk in response.body_iterator])
-    headers = {k: v for k, v in response.headers.items() if k != "content-length"}
-    try:
-        parsed = json.loads(body)
-    except ValueError:
-        return Response(body, status_code=response.status_code, headers=headers)
     if indent:
-        body = json.dumps(parsed, indent=4).encode("utf-8")
+        body = json.dumps(json.loads(body), ensure_ascii=False, indent=4).encode("utf-8")
+    body = slack.escape_json(body)
     if wrap_bytes is not None:
         body = b"/* */ " + wrap_bytes + b"(" + body + b");"
     if indent:
         body += b"\n"
-    headers["content-type"] = "application/json; charset=utf-8"
-    return Response(body, status_code=response.status_code, headers=headers)
+    rendered = _rebuilt(response, body)
+    rendered.headers["content-type"] = "application/json; charset=utf-8"
+    rendered.headers["content-length"] = str(len(body))
+    return rendered
 
 
 #: The headers Cloudflare puts beside the `Content-Type` of its answers to a `CONNECT`, a `PURGE`

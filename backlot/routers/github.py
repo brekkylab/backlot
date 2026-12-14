@@ -453,13 +453,28 @@ def _go_printable(ch: str) -> bool:
     return ch.isprintable()
 
 
+#: The control characters Go's `strconv.Quote` writes with a letter.
+_GO_ESCAPES = {
+    "\a": "\\a",
+    "\b": "\\b",
+    "\f": "\\f",
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+    "\v": "\\v",
+}
+
+
 def _go_quoted(value: str) -> str:
     """``value``'s bytes in double quotes as Go's `strconv.Quote` writes them, which is how real's
-    backend names the version it refused: `"` and `\\` behind a backslash, a tab as `\\t`, a byte
-    that is not UTF-8 as `\\x` and its two hex digits, a character Go does not print as `\\u` and
-    four (`\\U` and eight past U+FFFF), and every other character as it came. What Go prints is
+    backend names the version it refused and the `pull_number` an `agent-merge` read refused: `"`
+    and `\\` behind a backslash, BEL, backspace, form feed, LF, CR, tab and vertical tab as `\\a`,
+    `\\b`, `\\f`, `\\n`, `\\r`, `\\t` and `\\v`, any other byte below 0x20 and DEL as `\\x` and its
+    two hex digits, a byte that is not UTF-8 the same way, a character Go does not print as `\\u`
+    and four (`\\U` and eight past U+FFFF), and every other character as it came. What Go prints is
     what :func:`_go_printable` keeps. ``value`` is :func:`_read_api_version`'s reading on the
-    backend, each byte that is not UTF-8 still a surrogate.
+    backend, each byte that is not UTF-8 still a surrogate, or a `pull_number` as the path decodes
+    it.
 
     Measured against api.github.com on 2026-10-19, sending each byte from 0x01 to 0xFF but CR and
     LF between an `a` and a `b` on `contents/README.md`, then UTF-8 sequences the same way: the
@@ -470,7 +485,10 @@ def _go_quoted(value: str) -> str:
     control bytes and DEL were the front door's 400 and reached no backend. Real's Go carries
     Unicode 15.0, as Python 3.12 does: U+1F6DC and U+31350, new in 15.0, came back as sent, and
     U+2EBF0, U+31EF and U+2FFC from 15.1 and U+1CC00, U+0897 and U+1E5D0 from 16.0 as escapes, as
-    were U+0C5C and U+1E6C0 from 17.0 on 2026-10-25.
+    were U+0C5C and U+1E6C0 from 17.0 on 2026-10-25. A path reaches the backend with those bytes:
+    on 2026-12-14 an `agent-merge` read's `pull_number` of 0x07, 0x08, 0x0C, 0x0A, 0x0D or 0x0B
+    between an `a` and a `b` was named with `\\a`, `\\b`, `\\f`, `\\n`, `\\r` or `\\v`, and 0x01,
+    0x1F and DEL with `\\x01`, `\\x1f` and `\\x7f`.
     """
     out = []
     for ch in value:
@@ -479,8 +497,10 @@ def _go_quoted(value: str) -> str:
             out.append(f"\\x{cp & 0xFF:02x}")
         elif ch in '"\\':
             out.append("\\" + ch)
-        elif ch == "\t":
-            out.append("\\t")
+        elif ch in _GO_ESCAPES:
+            out.append(_GO_ESCAPES[ch])
+        elif cp < 0x20 or cp == 0x7F:
+            out.append(f"\\x{cp:02x}")
         elif _go_printable(ch):
             out.append(ch)
         else:
@@ -556,7 +576,8 @@ async def _validate_api_version(request: Request) -> None:
 
 
 async def _validate_path_owner(request: Request) -> None:
-    """404 a request whose ``{owner}``/``{org}`` segment is not the org we serve, and hand the
+    """404 a request whose ``{owner}``/``{org}`` segment is not the org we serve, except on an
+    `/agents` path, whose owner :func:`automation_configuration` answers itself, and hand the
     handlers the org's OWN spelling of it rather than the caller's.
 
     Real GitHub 404s a wrong owner; echoing whatever was asked for back into the response lets a
@@ -591,6 +612,8 @@ async def _validate_path_owner(request: Request) -> None:
         return
     canonical = _org(request)
     if owner.lower() != canonical.lower():
+        if _an_agent_path(request.scope["path"]):
+            return
         raise HTTPException(status_code=404, detail="Not Found")
     request.path_params[key] = canonical
 
@@ -737,11 +760,35 @@ _AGENT_MISSION_CONTROL_OPERATIONS = frozenset(
         "DELETE /agents/repos/{}/{}/pulls/{}/agent-merge",
     }
 )
+#: The five task and agent-merge `GET`s the baseline lists as missing, answered by
+#: :func:`refuse_a_credential_on_an_agent_path` rather than :func:`refuse_an_unserved_operation`,
+#: as :data:`_AGENT_TAG_OPERATIONS` and :data:`_AGENT_AUTOMATION_OPERATIONS` are. Measured against
+#: api.github.com on 2026-11-25 between 15:22:03 and 15:22:10 UTC, one `GET` per path on its own
+#: cache-busted URL with a token that resolves and `Accept: application/vnd.github+json`:
+#: `/agents/tasks` and `/agents/repos/psf/requests/tasks` (as `PSF/REQUESTS`, and `t%61sks`)
+#: were each 200 `{"tasks":[]}`; `/agents/tasks/1`, `/agents/tasks/abc`, the same two under
+#: `/agents/repos/psf/requests/tasks` and the `abc` of
+#: `/agents/repos/psf/requests/pulls/abc/agent-merge` were each 422 `Validation Failed`;
+#: `/agents/tasks/00000000-0000-0000-0000-000000000000` and
+#: `/agents/repos/nosuch-owner-q7x/nosuch/tasks` were each 404 with the `not_found` body, and
+#: `/agents/repos/psf/requests/pulls/1/agent-merge` 404 `{"message":"Not found."}` — each
+#: `content-type: application/json`, real's own bodies. Backlot stores no agent task, so a served
+#: list is the empty one.
+_AGENT_TASK_OPERATIONS = frozenset(
+    {
+        "GET /agents/tasks",
+        "GET /agents/tasks/{}",
+        "GET /agents/repos/{}/{}/tasks",
+        "GET /agents/repos/{}/{}/tasks/{}",
+        "GET /agents/repos/{}/{}/pulls/{}/agent-merge",
+    }
+)
 #: The GitHub baseline's ``missing`` operations (``backlot.published``), read as `_ROUTED_AS` and
-#: `_NOT_ROUTED` say, less :data:`_AGENT_TAG_OPERATIONS`, :data:`_AGENT_AUTOMATION_OPERATIONS` and
-#: :data:`_AGENT_MISSION_CONTROL_OPERATIONS`. One under `/organizations/{}` is matched at
-#: `/orgs/{}`, the path ``backlot.main``'s `resolve_github_id_paths` hands on for it; real answered
-#: each of the 13 under both with "Bad credentials" for `Bearer nope` (2026-10-14).
+#: `_NOT_ROUTED` say, less :data:`_AGENT_TAG_OPERATIONS`, :data:`_AGENT_AUTOMATION_OPERATIONS`,
+#: :data:`_AGENT_MISSION_CONTROL_OPERATIONS` and :data:`_AGENT_TASK_OPERATIONS`. One under
+#: `/organizations/{}` is matched at `/orgs/{}`, the path ``backlot.main``'s
+#: `resolve_github_id_paths` hands on for it; real answered each of the 13 under both with "Bad
+#: credentials" for `Bearer nope` (2026-10-14).
 _PUBLISHED_NOT_SERVED = published.operations(
     _ROUTED_AS.get(op, op).replace(" /organizations/", " /orgs/", 1)
     for op in published.missing_operations("github")
@@ -749,6 +796,7 @@ _PUBLISHED_NOT_SERVED = published.operations(
     and op not in _AGENT_TAG_OPERATIONS
     and op not in _AGENT_AUTOMATION_OPERATIONS
     and op not in _AGENT_MISSION_CONTROL_OPERATIONS
+    and op not in _AGENT_TASK_OPERATIONS
 )
 #: The two operations api.github.com routes though its description does not publish them,
 #: matched one segment at a time: `GET /agents/automations/{available-tools,available-triggers,1}`
@@ -855,6 +903,165 @@ _AGENT_AUTOMATION_TASKS_NOT_FOUND = (
     b'"message":"Automation not found or you do not have access"}\n'
 )
 _MISSION_CONTROL_WRITES = published.operations(_AGENT_MISSION_CONTROL_OPERATIONS)
+#: A repository's automation configuration, matched ahead of :data:`_AGENT_AUTOMATION_READS`, whose
+#: `…/automations/{}` would otherwise read `configuration` as an automation id.
+_AGENT_AUTOMATION_CONFIGURATION = published.operations(
+    ("GET /agents/repos/{}/{}/automations/configuration",)
+)
+#: Real's 200 to :data:`_AGENT_AUTOMATION_CONFIGURATION` (:func:`automation_configuration`).
+_AGENT_AUTOMATION_CONFIGURATION_BODY = (
+    b'{"allow_read_access_triggers":false,"automations_enabled":false,'
+    b'"can_manage_automations":false,"require_trigger_scoped_writes":false}\n'
+)
+#: Real's 404 to :data:`_AGENT_AUTOMATION_CONFIGURATION` on a repository the caller cannot see or
+#: that does not exist.
+_AGENT_REPOSITORY_NOT_FOUND = (
+    b'{"documentation_url":"https://docs.github.com/rest","message":"Repository not found"}\n'
+)
+#: The `GET`s of :data:`_AGENT_TASK_OPERATIONS`, which
+#: :func:`refuse_a_credential_on_an_agent_path` answers for a token with the measurements its
+#: comment records.
+_AGENT_TASK_READS = published.operations(_AGENT_TASK_OPERATIONS)
+
+#: The id a task path takes, matched on its UTF-8 bytes, which is how `github.com/google/uuid`'s
+#: `Parse` counts it: the dashed hexadecimal form, the same with any one byte before and after it,
+#: `urn:uuid:` before it with its ASCII letters in any case, and the dashless 32 digits. Measured on
+#: api.github.com on 2026-12-13 and 2026-12-14: `{…}`, `(…)`, `x…x` and both cases of `urn:uuid:`
+#: were each a 404, and `1`, `abc`, 37 characters, a `g` among the 32, underscores for the dashes,
+#: a dash moved one place, `é` before the dashed form and `urn:uuıd:` with a dotless i the 422.
+_TASK_ID = re.compile(
+    rb"(?i:urn:uuid:)?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    rb"|[\x00-\xff][0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    rb"[\x00-\xff]|[0-9a-fA-F]{32}"
+)
+
+#: The five paths' parameters, read off the decoded path the way `published` matches an operation.
+_TASK_LIST = re.compile(r"/agents/tasks")
+_REPO_TASKS = re.compile(r"/agents/repos/([^/]+)/([^/]+)/tasks")
+_TASK = re.compile(r"/agents/tasks/([^/]+)")
+_REPO_TASK = re.compile(r"/agents/repos/([^/]+)/([^/]+)/tasks/([^/]+)")
+_AGENT_MERGE = re.compile(r"/agents/repos/([^/]+)/([^/]+)/pulls/([^/]+)/agent-merge")
+
+#: Real's answer to a task list a token that resolves, an empty one, measured on api.github.com on
+#: 2026-11-25. The trailing newline is the agents backend's own, as the 404 of a task id below
+#: carries it and the 404 of a repository and the `strconv.ParseUint` 422s do not (2026-12-13).
+_TASKS_EMPTY = b'{"tasks":[]}\n'
+
+#: Real's answer to a task id no caller's task matches, measured on api.github.com on 2026-11-25:
+#: real stores no agent task, so the id names none.
+_TASK_NOT_FOUND = (
+    b'{"documentation_url":"https://docs.github.com/rest",'
+    b'"error_code":"not_found","message":"not found"}\n'
+)
+
+#: Real's answer to a repository a caller that resolves cannot read, measured on api.github.com on
+#: 2026-12-13: the body of :data:`_TASK_NOT_FOUND` without the trailing newline, which the task id's
+#: own 404 keeps.
+_REPO_TASKS_NOT_FOUND = _TASK_NOT_FOUND[:-1]
+
+#: Real's answer to a task id no UUID spells, measured on api.github.com on 2026-11-25.
+_TASK_VALIDATION = (
+    b'{"documentation_url":"https://docs.github.com/rest",'
+    b'"error_code":"validation_failed","errors":[{"code":"invalid"}],'
+    b'"message":"Validation Failed"}\n'
+)
+
+#: Real's answer to an `agent-merge` a number names, measured on api.github.com on 2026-11-25: no
+#: pull the caller can read carries one whatever its size — `18446744073709551615` and `7` spelt
+#: `007` take it too (2026-12-13).
+_AGENT_MERGE_NOT_FOUND = (
+    b'{"documentation_url":"https://docs.github.com/rest","message":"Not found."}\n'
+)
+
+#: Real's answer to a `pull_number` that parses to none, measured on api.github.com on 2026-12-13:
+#: `0` names no pull, and the merge names its own state as the reason.
+_AGENT_MERGE_NO_STATE = (
+    b'{"documentation_url":"https://docs.github.com/rest",'
+    b'"message":"invalid agent merge PR state: repository owner/name and pull request number'
+    b' are required"}\n'
+)
+
+
+def _agent_merge_validation(pull: str, refusal: str) -> bytes:
+    """Real's 422 for a `pull_number` `strconv.ParseUint` refuses — ``refusal`` names the refusal —
+    the message naming the value as Go's `%q` quotes it (:func:`_go_quoted`), with no trailing
+    newline: the JSON is Go's own, which leaves `é` as its UTF-8 bytes and writes `<` as `\\u003c`,
+    where Python's `json.dumps` escapes and leaves them the other way round. The value is the path's
+    as Starlette decodes it, so a byte that is not UTF-8 arrives as U+FFFD and is named as it came,
+    where real named `%FF` with `\\xff` on 2026-12-14."""
+    message = (
+        "Invalid format for parameter pull_number: error binding string parameter: "
+        f"strconv.ParseUint: parsing {_go_quoted(pull)}: {refusal}"
+    )
+    return (
+        b'{"documentation_url":"https://docs.github.com/rest",'
+        b'"errors":[{"code":"custom","message":'
+        + json.dumps(message, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .encode()
+        + b'}],"message":"Validation Failed"}'
+    )
+
+
+def _an_agent_task_read_answer(request: Request, path: str) -> Response:
+    """Real's answer to one of :data:`_AGENT_TASK_READS` for a token that resolves, measured on
+    api.github.com on 2026-11-25 and 2026-12-13: the empty task lists, the 422 a task id no UUID
+    spells and a `pull_number` no number or no `uint64` spells, and the 404s a task or a repository
+    the caller cannot read gets — the 422s ahead of the repository, as the parameter binding the
+    `agent-merge` error names happens before any lookup. A repository's list asks whether the caller
+    can see the repository at all, the same predicate every repo route resolves through
+    (:func:`_repo_visible`), so a scoped token is told nothing about a repository hidden from it;
+    its task read asks nothing, answered before the repository as real answered the all-zero UUID
+    under one no caller can read. An `agent-merge` asks for no repository: the pull it names is not
+    found in one the caller can read either way, and a `pull_number` that parses to `0` is told the
+    state the merge names itself.
+    """
+    if m := _AGENT_MERGE.fullmatch(path):
+        pull = m[3]
+        if not re.fullmatch(r"[0-9]+", pull):
+            return Response(
+                _agent_merge_validation(pull, "invalid syntax"),
+                status_code=422,
+                media_type="application/json",
+            )
+        digits = pull.lstrip("0")
+        # compared as digits first: `int` refuses a string past 4300 of them, and real answered 300
+        # and 4301 nines alike with `value out of range` (2026-12-14)
+        if len(digits) > 20 or int(digits or "0") > 0xFFFFFFFFFFFFFFFF:
+            return Response(
+                _agent_merge_validation(pull, "value out of range"),
+                status_code=422,
+                media_type="application/json",
+            )
+        if not digits:
+            return Response(_AGENT_MERGE_NO_STATE, status_code=422, media_type="application/json")
+        return Response(_AGENT_MERGE_NOT_FOUND, status_code=404, media_type="application/json")
+    task = None
+    repo = None
+    if m := _TASK.fullmatch(path):
+        task = m[1]
+    elif m := _REPO_TASK.fullmatch(path):
+        task, repo = m[3], (m[1], m[2])
+    elif m := _REPO_TASKS.fullmatch(path):
+        repo = (m[1], m[2])
+    if task is not None:
+        if not _TASK_ID.fullmatch(task.encode()):
+            return Response(_TASK_VALIDATION, status_code=422, media_type="application/json")
+        # no agent task is stored, so one the caller names is not found — in a repository the
+        # caller can read as in one it cannot, the same 404 either way
+        return Response(_TASK_NOT_FOUND, status_code=404, media_type="application/json")
+    if repo is not None:
+        owner, name = repo
+        conn = auth.conn(request)
+        caller = auth.acl(request).resolve(auth.github_credential(request))
+        ids = auth.visible_ids(request, caller)
+        spelled = store.container_spelling(conn, "github", name)
+        org = _org(request)
+        if spelled is None or owner.lower() != org.lower() or not _repo_visible(conn, spelled, ids):
+            return Response(_REPO_TASKS_NOT_FOUND, status_code=404, media_type="application/json")
+    return Response(_TASKS_EMPTY, status_code=200, media_type="application/json")
 
 
 def agent_head_allow(method: str, path: str) -> tuple[str, ...] | None:
@@ -1651,13 +1858,15 @@ def is_an_automations_operation(method: str, path: str) -> bool:
 
 def answered_by_the_agents_backend(request: Request) -> bool:
     """Whether this request was answered with one of the agents backend's own bodies: the 403 of
-    :data:`_COPILOT_PLAN_REQUIRED` or the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND` or
-    :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND`, which real sends as `application/json` with no
-    charset, or the text `404 page not found`, which real sends with no `x-github-media-type`
-    (measured against api.github.com with a token that resolves: on 2026-12-08, a `GET` of three
-    agent family paths no operation names and a `HEAD` of the first; on 2026-12-09, a `GET` of
-    `/AGENTS/automations`, `/agents/AUTOMATIONS` and `/agents/automations/1/TASKS` and a `HEAD` of
-    the first).
+    :data:`_COPILOT_PLAN_REQUIRED`, the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND` or
+    :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND`, or an answer of
+    :func:`_an_agent_task_read_answer` — the 200, the 422s and the 404s of :data:`_AGENT_TASK_READS`
+    — or :func:`automation_configuration`'s 200 and its :data:`_AGENT_REPOSITORY_NOT_FOUND`, which
+    real sends as `application/json` with no charset, or the text `404 page not found`,
+    which real sends with no `x-github-media-type` (measured against api.github.com with a token
+    that resolves: on 2026-12-08, a `GET` of three agent family paths no operation names and a
+    `HEAD` of the first; on 2026-12-09, a `GET` of `/AGENTS/automations`, `/agents/AUTOMATIONS` and
+    `/agents/automations/1/TASKS` and a `HEAD` of the first).
 
     The answer is marked where it is made because its path and status do not tell it from answers
     that carry the charset: real's spent-window 403 on `PATCH /agents/repos/1/1/automations/1`,
@@ -1726,8 +1935,11 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
     but for the empty 404 on one of :data:`_AGENT_TAG_READS`, the 405 on a tag membership
     (:data:`_AGENT_TAG_OPERATIONS`), :data:`_AGENT_AUTOMATION_NOT_FOUND` on one of
     :data:`_AGENT_AUTOMATION_READS` and :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND` on an automation's
-    tasks (:data:`_AGENT_AUTOMATION_TASKS_READ`), and :data:`_COPILOT_PLAN_REQUIRED` on a `POST`,
-    `PUT`, `PATCH` or `DELETE`; an `OPTIONS` goes on to the router, though real answered it a 204
+    tasks (:data:`_AGENT_AUTOMATION_TASKS_READ`), the empty task lists, the task-id and
+    `pull_number` 422s and the 404s of :data:`_AGENT_TASK_READS`
+    (:func:`_an_agent_task_read_answer`), and :data:`_COPILOT_PLAN_REQUIRED` on a `POST`,
+    `PUT`, `PATCH` or `DELETE`; a `GET` of :data:`_AGENT_AUTOMATION_CONFIGURATION` goes on to
+    :func:`automation_configuration`, and an `OPTIONS` to the router, though real answered it a 204
     with the `access-control-*` headers. No version is read on the way
     (:func:`honours_api_version`).
 
@@ -1760,6 +1972,8 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
         _require(request)
     if request.method == "GET":
         path = request.scope["path"].removeprefix("/github")
+        if published.includes(_AGENT_AUTOMATION_CONFIGURATION, "GET", path):
+            return None
         if published.includes(_AGENT_TAG_READS, "GET", path):
             return Response(status_code=404)
         if published.includes(_AGENT_TAG_MEMBERSHIP, "GET", path):
@@ -1777,6 +1991,9 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
             return Response(
                 _AGENT_AUTOMATION_TASKS_NOT_FOUND, status_code=404, media_type="application/json"
             )
+        if published.includes(_AGENT_TASK_READS, "GET", path):
+            request.state.github_agents_backend = True
+            return _an_agent_task_read_answer(request, path)
         request.state.github_agents_backend = True
         return PlainTextResponse("404 page not found\n", status_code=404)
     if request.method in ("POST", "PUT", "PATCH", "DELETE"):
@@ -2667,8 +2884,10 @@ class GitHubIssueSearch(_Loose):
     total_count: int
     incomplete_results: bool
     items: list[GitHubIssue]
-    # After `items`, where real sends it; a response's members go out in the order declared here.
+    # After `items`, where real sends them; a response's members go out in the order declared here.
     search_type: str
+    # Sent only on a search real falls back from (`_lexical_fallback_reason`).
+    lexical_fallback_reason: list[str] = []
 
 
 class GitHubCodeHit(_Loose):
@@ -3305,6 +3524,40 @@ def _issue_qual_match(row, quals: dict) -> bool:
     return True
 
 
+#: The `search_type` values that ask real for something other than a lexical search. It matches
+#: them as written: `SEMANTIC` is answered as a request without the parameter is.
+_ISSUE_SEARCH_TYPES = ("semantic", "hybrid")
+
+
+def _lexical_fallback_reason(free: str, quals: dict) -> list[str]:
+    """Why real answers a `semantic` or `hybrid` search of this `q` with a lexical one, in the
+    order it lists the reasons, or nothing where it runs the search it was asked for.
+
+    Measured against api.github.com on 2026-10-10 and 2026-12-13 on `repo:psf/requests` beside each
+    `q` below, `hybrid` falling back wherever both were asked:
+
+    - no free text (`is:issue`, `is:issue label:bug`, `is:issue in:title`) is `no_text_terms`
+    - a `"` in the free text, closed or not, is `quoted_text`; one around a qualifier's value is not
+    - a `q` not limited to issues is `non_issue_target`: neither `is:issue` nor `type:issue`, or
+      `is:pr` or `type:pr` beside it. The value is matched as written, so `is:ISSUE` is one too
+    - an upper-case `OR` is `or_boolean_not_supported`, where `or`, `AND` and `NOT` are searched
+
+    `is:pr "timeout"` answers the second and third together and `is:pr timeout OR connection` the
+    third and fourth. GitHub's description lists four more reasons, none of which follows from `q`
+    alone."""
+    targets = quals.get("is", []) + quals.get("type", [])
+    reasons = []
+    if not free:
+        reasons.append("no_text_terms")
+    if '"' in free:
+        reasons.append("quoted_text")
+    if "issue" not in targets or "pr" in targets:
+        reasons.append("non_issue_target")
+    if "OR" in free.split():
+        reasons.append("or_boolean_not_supported")
+    return reasons
+
+
 def _search_paged(
     request: Request,
     response: Response,
@@ -3333,9 +3586,14 @@ def _search_paged(
             _page_base_url(request), {"q": q}, page, per_page, total
         )
     else:
+        # Real's page urls carry `search_type` as the caller sent it, an empty one included, so a
+        # client that follows them stays in the search it asked for. Real writes the parameters in
+        # the order the caller sent them, `page` last when it was not sent, and a repeated
+        # `search_type` once, at its first position, with its last value (measured 2026-12-13).
+        sent = [k for k in request.query_params if k in ("q", "search_type", "per_page", "page")]
         link = github_link_header(
             _page_base_url(request),
-            {"q": q},
+            _sent(request, *sent),
             page,
             per_page,
             total,
@@ -3346,11 +3604,17 @@ def _search_paged(
         response.headers["Link"] = link
 
 
-@router.get("/search/issues", response_model=GitHubIssueSearch)
+@router.get("/search/issues", response_model=GitHubIssueSearch, response_model_exclude_unset=True)
 async def search_issues(
     request: Request,
     response: Response,
     q: str = Query("", description="Issues/PRs search query"),
+    search_type: str = _enum_param(
+        None,
+        "The search to run over issues, lexical when not given. Backlot matches lexically for "
+        "each of them.",
+        _ISSUE_SEARCH_TYPES,
+    ),
     page: PageParam = None,
     per_page: PageParam = None,
 ):
@@ -3404,15 +3668,21 @@ async def search_issues(
         for r in matched[start : start + per_page]
     ]
     _search_paged(request, response, q, page, per_page, len(matched))
-    # Real answers `lexical` to a search that does not ask for `search_type=semantic` or `hybrid`,
-    # an empty one included (measured 2026-10-10). This route ignores `search_type` and always
-    # matches lexically.
-    return {
+    answer = {
         "total_count": len(matched),
         "incomplete_results": False,
         "items": items,
         "search_type": "lexical",
     }
+    # Real answers `lexical` to a search that does not ask for `search_type=semantic` or `hybrid`,
+    # an empty one included (measured 2026-10-10), and to one that does where it falls back. The
+    # matches are lexical here whichever is answered: for `semantic` real's are fewer and others.
+    if search_type in _ISSUE_SEARCH_TYPES:
+        if reasons := _lexical_fallback_reason(free, quals):
+            answer["lexical_fallback_reason"] = reasons
+        else:
+            answer["search_type"] = search_type
+    return answer
 
 
 # --- code search ----------------------------------------------------------------
@@ -4021,6 +4291,42 @@ async def get_repo(owner: str, repo: str, request: Request):
     ids = auth.visible_ids(request, caller)
     _require_repo(conn, repo, ids)
     return _repo_obj(conn, owner, repo, _api_base(request))
+
+
+@router.get("/agents/repos/{owner}/{repo}/automations/configuration")
+async def automation_configuration(owner: str, repo: str, request: Request):
+    """A repository's automation configuration. No corpus record states a plan or a repository's
+    automation setting, so this answers as an account with no Copilot license, as the writes of
+    :data:`_AGENT_AUTOMATION_OPERATIONS` do.
+
+    Measured against api.github.com on 2026-12-14 between 03:57 and 03:59 UTC, each request on its
+    own cache-busted URL with `Accept: application/vnd.github+json`, each answer `application/json`
+    with no charset: a token of an account with no Copilot license got
+    :data:`_AGENT_AUTOMATION_CONFIGURATION_BODY`, 134 bytes with the keys in alphabetical order
+    rather than the published schema's, and `cache-control: private, no-store`,
+    on `core` and counted, on a public repository it does not own, one it maintains, and a public
+    repository and a fork another account owns; and :data:`_AGENT_REPOSITORY_NOT_FOUND`, 86 bytes,
+    on a repository that does not exist and on a private one it cannot see. An account on GitHub
+    Pro got `automations_enabled` and `can_manage_automations` `true` on each of the four private
+    repositories it owns, and every flag `false` on its public repository, its fork and a public
+    repository it does not own. `…/automations/1` and `…/automations/configuratio` were the 404 of
+    :data:`_AGENT_AUTOMATION_NOT_FOUND`, so `configuration` is a route of its own. On 2026-12-14 at
+    04:38 UTC, with the same token, an owner and repository in upper or mixed case got the same
+    200, and `…/automations/CONFIGURATION` and `…/automations/Configuration` the 404 of
+    :data:`_AGENT_AUTOMATION_NOT_FOUND`, so only the segment's own spelling names this route.
+
+    An owner other than the org served, whose repositories no corpus holds, gets the same
+    :data:`_AGENT_REPOSITORY_NOT_FOUND`.
+    """
+    request.state.github_agents_backend = True
+    ids = auth.visible_ids(request, _require(request))
+    if owner != _org(request) or not _repo_visible(auth.conn(request), repo, ids):
+        return Response(_AGENT_REPOSITORY_NOT_FOUND, status_code=404, media_type="application/json")
+    return Response(
+        _AGENT_AUTOMATION_CONFIGURATION_BODY,
+        media_type="application/json",
+        headers={"cache-control": "private, no-store"},
+    )
 
 
 #: The values `state` takes on the issue and pull listings, as GitHub's OpenAPI description declares
@@ -6621,7 +6927,11 @@ def _pr_diff(files: list[dict], base_sha: str) -> str:
     for f in files:
         if not f.get("patch"):
             continue
-        a, b = f"a/{f['filename']}", f"b/{f['filename']}"
+        # Each name goes through `_git_quoted` with its `a/` or `b/` inside the quotes, as real
+        # wrote every name but `README.md` in the diff and the patch of commit ea12e107 of
+        # labuladong/fucking-algorithm on 2026-12-11 and in the diff of that repository's pull 2654
+        # on 2026-12-12.
+        a, b = _git_quoted(f"a/{f['filename']}"), _git_quoted(f"b/{f['filename']}")
         # Real git diff appends a trailing tab to `---` and `+++` headers (not `/dev/null` or
         # `diff --git`) when the filename contains a space (measured via git and api.github.com).
         tab = "\t" if " " in f["filename"] else ""

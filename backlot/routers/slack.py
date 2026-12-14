@@ -623,11 +623,13 @@ def _json_nesting(value: object) -> int:
 
 
 class JsonArgs(dict):
-    """The members of a JSON object body, as :func:`json_members` reads them, and ``order``, the
-    name of each but `token` in the order sent. A `null` member is no argument to a method, so its
-    name is in ``order`` and is not a key."""
+    """The members of a JSON object body, as :func:`json_members` reads them, ``order``, the name
+    of each but `token` in the order sent, and ``any_member``, whether the object had a member,
+    `token` included. A `null` member is no argument to a method, so its name is in ``order`` and
+    is not a key."""
 
     order: tuple[str, ...] = ()
+    any_member: bool = False
 
 
 def _json_object(body: bytes) -> tuple[dict | None, str | None]:
@@ -682,6 +684,7 @@ def json_members(body: bytes, raw_text: bool = False) -> JsonArgs:
                 value = Undecodable(value.encode("utf-8", "surrogatepass"))
         args[name] = value
     args.order = tuple(order)
+    args.any_member = bool(parsed)
     return args
 
 
@@ -1228,12 +1231,18 @@ _ANSWERED_BY_ARGUMENTS = {
 #: so did the `slackbot.*` methods below and the `admin.*` ones but `admin.conversations.search` and
 #: `admin.users.list`, each as a `GET` and as a form `POST` with no argument. Each `needed` below is
 #: also the scope the method's own page on docs.slack.dev lists for a user token, read 2026-12-09
-#: for those 26 methods, 2026-12-08 for the three `todos` methods and 2026-12-01 for the rest. The
-#: four served methods the bot token was refused for (`conversations.list`, `conversations.info`,
+#: for those 26 methods, 2026-12-08 for the three `todos` methods and 2026-12-01 for the rest. On
+#: 2026-12-14 the two `admin.analytics.channels` methods, the three `apps.collaborators` methods,
+#: `apps.connectManager`, `apps.disconnectManager` and `apps.managedInstall` answered that user
+#: token the same, each as a `GET` and as a form `POST` with no argument, and each `needed` is the
+#: scope its page on docs.slack.dev lists for a user token, read that day. The four served
+#: methods the bot token was refused for (`conversations.list`, `conversations.info`,
 #: `users.list`, `users.info`) are not here: a token that resolves is served them here whatever
 #: scopes it holds. A method neither this table nor :data:`_NOT_AN_ENTERPRISE` holds keeps the
 #: router's 404 for a token that resolves, until it is measured the same way.
 _MISSING_SCOPE: dict[str, str] = {
+    "admin.analytics.channels.activity": "admin.analytics:read",
+    "admin.analytics.channels.metadata": "admin.analytics:read",
     "admin.analytics.members.activity": "admin.analytics:read",
     "admin.analytics.members.metadata": "admin.analytics:read",
     "admin.conversations.kick": "admin.conversations:write",
@@ -1246,6 +1255,12 @@ _MISSING_SCOPE: dict[str, str] = {
     "admin.users.access.resume": "admin.users:write",
     "admin.users.deactivate": "admin.users:write",
     "admin.users.list": "admin.users:read",
+    "apps.collaborators.add": "app_configurations:write",
+    "apps.collaborators.list": "app_configurations:read",
+    "apps.collaborators.remove": "app_configurations:write",
+    "apps.connectManager": "app_configurations:write",
+    "apps.disconnectManager": "app_configurations:write",
+    "apps.managedInstall": "managed_apps:install",
     "bookmarks.list": "bookmarks:read",
     "dnd.info": "dnd:read",
     "emoji.list": "emoji:read",
@@ -1286,11 +1301,13 @@ _MISSING_SCOPE: dict[str, str] = {
 #: 2026-12-10, each as a `GET` and as a `POST` with no argument, to such a user token; with no
 #: token and a bogus one each answered `not_authed` and `invalid_auth`, and
 #: `slackbot.feedback.nosuchthing` and `admin.analytics.nosuchthing` answered `unknown_method`
-#: with all three.
+#: with all three. On 2026-12-14 `apps.managed.teamAccess.revoke` answered the same, and
+#: `apps.managed.teamAccess.nosuchthing` answered `unknown_method` with all three.
 _NOT_AN_ENTERPRISE = frozenset(
     {
         "admin.analytics.slackbot.skills",
         "admin.analytics.slackbot.tools",
+        "apps.managed.teamAccess.revoke",
         "slackbot.feedback.list",
         "slackbot.traces.list",
     }
@@ -1473,6 +1490,26 @@ def unserved_answer(request: Request) -> Response | None:
     if refused_first and refusal is not None and _credential_sent(request):
         return refusal
     return JSONResponse(answer)
+
+
+def escape_json(body: bytes) -> bytes:
+    r"""Slack's spelling of a UTF-8 JSON body, before a callback wraps it.
+
+    Measured on slack.com/api on 2026-10-10 across twelve methods, including the URLs on
+    `auth.test`, and on `api.test` again on 2026-12-12. Every slash is `\/` and every character
+    above ASCII takes a `\u` escape (a surrogate pair above U+FFFF). DEL stays a single byte
+    even under `pretty`, so ask ``json.dumps`` to escape only the runs outside ASCII.
+
+    Both those runs and slashes can occur only inside strings. FastAPI and ``json.dumps``
+    leave each slash bare and already quote any backslashes ahead of it.
+    """
+    if not body.isascii():
+        body = re.sub(
+            rb"[\x80-\xff]+",
+            lambda m: json.dumps(m[0].decode("utf-8"))[1:-1].encode("ascii"),
+            body,
+        )
+    return body.replace(b"/", rb"\/")
 
 
 def attach_warning(payload: dict, warning: str) -> dict:
@@ -1800,7 +1837,8 @@ async def api_test(request: Request):
     A credential sent is read as on every other method (``_caller_or_error``) and refused ahead of
     an `error` argument when it does not resolve, and so is a `token` query parameter
     ``auth.slack_query_token_refused`` refuses, one that resolves included; with none, the request
-    is served. The query's arguments come first in `args`, then the body's, and the token read is
+    is served. The query's arguments come first in `args`, then the body's, but beside a JSON body
+    under a credential the query's are not read (:func:`json_hides_query`), and the token read is
     `token`: in the place of the body's `token` field, an empty one included, and last when it came
     in the bearer header alone. `t`, `pretty`, `slack_route` and `callback`, and every name
     starting `_x_` (case-sensitive), are dropped from `args` wherever they were sent, and
@@ -1815,6 +1853,8 @@ async def api_test(request: Request):
         _, refusal = _caller_or_error(request)
         if refusal is not None:
             return refusal
+        if json_hides_query(request):
+            query = {}
     dropped = ("t", "pretty", "slack_route", "callback")
     args: dict[str, str | None] = {
         k: None if isinstance(v, Undecodable) else v
@@ -4007,12 +4047,44 @@ def _param(request: Request, key: str) -> str | None:
     body's when both send one (slack.com/api, 2026-10-20): on `api.test`, on `limit` on
     `conversations.list`, `users.list` and `conversations.history`, on `count` on `search.messages`
     and on `types` on `conversations.list`. The query string's names are read as real reads them
-    (:func:`registered_query`), so `a.b` in the query is the `a_b` a method asks for."""
+    (:func:`registered_query`), so `a.b` in the query is the `a_b` a method asks for.
+
+    Beside a JSON body it reads no query-string argument where :func:`json_hides_query` says real
+    reads none."""
     form = getattr(request.state, "_form", None)
     if form and key in form:
         return form[key]
+    if json_hides_query(request):
+        return None
     query, _ = registered_query(request)
     return query.get(key)
+
+
+def json_hides_query(request: Request) -> bool:
+    """Whether real reads none of the query string's arguments beside a request's JSON body: under a
+    credential, on `api.test` and the methods of :data:`JSON_BODY_METHODS` beside any JSON body,
+    and on `conversations.history` beside an object with a member, a `null` one or `token`
+    included.
+
+    Measured against slack.com/api under a bearer user token on 2026-12-12 and 2026-12-13.
+    `api.test` echoed none of the query's arguments beside `{"a":1}`, `{}`, `null`, `[]` and an
+    empty body, and read no `error` from it beside `{"a":1}`, `{}` and an empty body; with no token
+    it read both. With a write's required arguments split between the query string and a JSON
+    object, the six writes answered `invalid_arguments` (`reactions.remove` `no_item_specified`),
+    and with all of them in the query string `chat.postMessage`, `chat.delete` and `reactions.add`
+    answered it beside `{}`, and `chat.postMessage` beside `null` and an empty body too.
+    `conversations.history` with `?channel=` answered `invalid_arguments` beside `{"limit":1}`,
+    `{"limit":null}` and `{"token":"x"}`, and read that `channel` beside `{}`, `null`, `[]` and an
+    empty body."""
+    if request.method == "GET" or not _credential_sent(request):
+        return False
+    if post_content_type(request).split(";", 1)[0] != "application/json":
+        return False
+    method = method_name(request.scope["path"])
+    if method == "conversations.history":
+        form = getattr(request.state, "_form", None)
+        return isinstance(form, JsonArgs) and form.any_member
+    return method == "api.test" or method in JSON_BODY_METHODS
 
 
 # How real reads the numbers a paged method takes, measured against slack.com/api from 2026-10-10

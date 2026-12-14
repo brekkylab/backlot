@@ -10929,7 +10929,9 @@ def test_github_the_agents_backend_json_carries_no_charset(
     assert anonymous.headers["content-type"] == "application/json; charset=utf-8", path
 
 
-def test_github_a_repositorys_automation_configuration_is_served_on_a_repo_the_caller_sees(tmp_path):
+def test_github_a_repositorys_automation_configuration_is_served_on_a_repo_the_caller_sees(
+    tmp_path,
+):
     """`GET …/automations/configuration` answers each caller as an account with no Copilot license
     is answered on a repository it can see, and the agents backend's `Repository not found` on one it
     cannot see or that does not exist (``backlot.routers.github.automation_configuration``). With no
@@ -10953,7 +10955,9 @@ def test_github_a_repositorys_automation_configuration_is_served_on_a_repo_the_c
             ("ava", ava, "pipeline"),
             ("ava", ava, "nosuch"),
         ):
-            r = c.get(f"/github/agents/repos/{org}/{repo}/automations/configuration", headers=headers)
+            r = c.get(
+                f"/github/agents/repos/{org}/{repo}/automations/configuration", headers=headers
+            )
             got[who, repo] = (
                 r.status_code,
                 r.content,

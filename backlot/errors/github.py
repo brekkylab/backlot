@@ -51,6 +51,8 @@ ROUTE_DOCS: dict[str, str] = {
     "/github/orgs/{org}/repos": _DOCS + "repos/repos#list-organization-repositories",
     "/github/user/repos": _DOCS + "repos/repos#list-repositories-for-the-authenticated-user",
     "/github/repos/{owner}/{repo}": _DOCS + "repos/repos#get-a-repository",
+    # the agents backend's own 404 names the root (`automation_configuration`)
+    "/github/agents/repos/{owner}/{repo}/automations/configuration": DOCS_ROOT,
     "/github/repos/{owner}/{repo}/issues": _DOCS + "issues/issues#list-repository-issues",
     "/github/repos/{owner}/{repo}/issues/comments/{comment_id}": (
         _DOCS + "issues/comments#get-an-issue-comment"

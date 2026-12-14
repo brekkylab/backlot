@@ -1852,10 +1852,11 @@ def _gmail_closed_quote(m: re.Match) -> str:
 
 
 _GMAIL_LONG_RUN = re.compile(r"[A-Za-z0-9]{522,}")
-# The operators whose value keeps a long run, read by `_gmail_long_runs`; after `has:` only an
-# unbracketed one, as the comment on a quoted `has:` value in `_parse_gmail_q` measures.
+# The operators whose value keeps a long run, read by `_gmail_long_runs`; after `has:` only one
+# right after `has:`, its quote or its square brackets, as the comment on a quoted `has:` value in
+# `_parse_gmail_q` measures.
 _GMAIL_RUN_KEPT_IN = re.compile(
-    r'(?i:(?:label|in|is|category|newer_than|older_than):"?[()\[\]]*|has:"?)\Z'
+    r'(?i:(?:label|in|is|category|newer_than|older_than):"?[()\[\]]*|has:(?:"|\[+)?)\Z'
 )
 
 
@@ -2165,19 +2166,29 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                 and not _GMAIL_ADDRESS_WORD.search(value)
             ):
                 return " "
-            # A quoted `has:` value of a long run, or holding no word character, is the word `has`,
+            # A quoted `has:` value holding no word character outside a long run is the word `has`,
             # or `-has` with a `-` in front: real answers the ids of `has` for `has:""`, `has:"()"`,
             # `has:"R"` and `has:"(R)"` with R a run of 522 letters, and for `has:"[R]"`; on
-            # 2026-11-23 the ids of `-has` for `-has:""`, `-has:"()"` and `-has:"R"`, and those of
-            # `has` for `has:(R)`, whose run `_gmail_long_runs` leaves out. A quoted `has:` value is
-            # not stripped of brackets: `has:"(attachment)"` answered nothing where `has:attachment`
-            # answered many.
+            # 2026-11-23 the ids of `-has` for `-has:""`, `-has:"()"` and `-has:"R"`, those of `has`
+            # for `has:(R)` and nothing for `has:[R]`: `_gmail_long_runs` leaves the first run out
+            # and keeps the second. A letter or digit past ASCII is a word character: on 2026-12-14
+            # `has:"é"`, `has:"中"` and `has:"٣"` answered nothing where `has:"-"` answered the ids
+            # of `has`. A quoted `has:` value is not stripped of brackets: `has:"(attachment)"`
+            # answered nothing where `has:attachment` answered many. A run beside a word is part of
+            # the phrase below: on 2026-11-23 `has:"R the"` answered nothing, as `"has R the"` did.
             if (
                 key == "has"
                 and value.startswith('"')
-                and (not _GMAIL_ADDRESS_WORD.search(value) or _GMAIL_LONG_RUN.search(value))
+                and not _GMAIL_ADDRESS_WORD.search(_GMAIL_LONG_RUN.sub("", value))
             ):
                 return stored
+            # A quoted `has:` value whose only word characters are `_` and `&` matches nothing, and
+            # every message with a `-` in front: on 2026-11-23 `has:"&"` and `has:"_"` answered
+            # nothing, and on 2026-12-14 `-has:"&"` and `-has:"_"` the ids of an empty `q`.
+            if key == "has" and value.startswith('"') and not re.search(r"[^\W_]", value):
+                if not stored.startswith("-"):
+                    ops.setdefault(_GMAIL_NOTHING, []).append(value)
+                return " "
             # Any other quoted `has:` value is the phrase of the word `has` and that value, and
             # matches no `has:` kind: measured against gmail.googleapis.com on 2026-11-23,
             # `has:"attachment"`, `has:"pdf"` and `has:"drive"` answered no messages, where

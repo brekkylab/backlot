@@ -8732,6 +8732,12 @@ def test_github_diff_ends_header_paths_containing_spaces_with_a_tab():
                 "status": "modified",
                 "patch": "@@ -1 +1 @@\n-a\n+b\n",
             },
+            {
+                "sha": "e" * 40,
+                "filename": "sp ace\u00e9.md",
+                "status": "modified",
+                "patch": "@@ -1 +1 @@\n-a\n+b\n",
+            },
         ],
         "d" * 40,
     )
@@ -8748,6 +8754,9 @@ def test_github_diff_ends_header_paths_containing_spaces_with_a_tab():
         "diff --git a/README.md b/README.md",
         "--- a/README.md",
         "+++ b/README.md",
+        'diff --git "a/sp ace\\303\\251.md" "b/sp ace\\303\\251.md"',
+        '--- "a/sp ace\\303\\251.md"\t',
+        '+++ "b/sp ace\\303\\251.md"\t',
     ]
 
 

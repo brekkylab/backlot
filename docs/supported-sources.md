@@ -596,14 +596,18 @@ The CRM API is polymorphic over `{objectType}`, so the object, association and p
 across every object type rather than there being a set per type.
 
 Owners, property definitions and lists are read off the corpus's records. An owner is an author of
-records, and its id is the `hubspot_owner_id` those records state, or one derived from the address
-where they state none. A property is any name a record of the type holds, typed by its values and
-served as a custom property labelled by its name, since a corpus does not say which properties
-HubSpot defines. A list is a name in a record's `lists`, served as a MANUAL list of that record's
-type; a member's `membershipTimestamp` is the record's creation time. Owners are served to every
-key, as HubSpot serves them; properties and lists show a key only what the records it can read
-hold. The account's details describe one standard portal on UTC and USD. These five follow
-HubSpot's published documents and have not been measured against api.hubapi.com.
+records, and its id is the smallest all-digit `hubspot_owner_id` those records state, or one
+derived from the address where they state none. A property is any name a record of the type holds,
+typed by its values and served as a custom property labelled by its name, since a corpus does not
+say which properties HubSpot defines. That holds for a name HubSpot defines too: real serves
+`email`, `firstname` and `lastname` labelled `Email`, `First Name` and `Last Name` in
+`contactinformation`, with `hubspotDefined` and a read-only definition, where Backlot serves them as
+custom ones. A list is a name in a record's `lists`, served as a MANUAL list of that record's type;
+a member's `membershipTimestamp` is the record's creation time. Owners are served to every key, as
+HubSpot serves them; properties and lists show a key only what the records it can read hold. The
+account's details describe one standard portal on UTC and USD. The account details, owners and
+properties reads were measured against api.hubapi.com on 2026-12-14; the two list routes follow
+HubSpot's published document and have not been measured.
 
 A keyed answer carries `x-hubspot-ratelimit-daily` and `-daily-remaining`, counted per key over the
 calendar day in UTC, `BACKLOT_HUBSPOT_PER_DAY` a day (250000, a free portal's), with search and

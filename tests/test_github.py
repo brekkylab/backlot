@@ -10730,15 +10730,199 @@ def test_github_an_agents_path_is_answered_as_the_agents_backend_answers_it(gh_c
     assert answered == expected
 
 
+def test_github_the_task_reads_answer_for_the_repository_the_caller_can_see(
+    gh_client, gh_admin_h, gh_org, gh_user_tokens
+):
+    """The corpus's own repository answers the empty task list, in any case and under a decoded
+    escape, and a scoped token that cannot see a repository is told nothing about it, the answers
+    `backlot.routers.github._AGENT_TASK_OPERATIONS` records: the list reads the same visibility
+    every repo route does (:func:`backlot.routers.github._repo_visible`), so a repository with a
+    public document is served to a scoped token and one without one 404s for it, the repository's
+    404 without the newline the task read's 404 keeps. Real's bodies carry `application/json` with
+    no charset (:func:`backlot.routers.github.answered_by_the_agents_backend`), and a `pull_number`
+    a number does not spell takes the 422 that names it, as Go's `%q` and its JSON spell the
+    name."""
+    c, _ = gh_client
+    scoped = {"Authorization": f"Bearer {gh_user_tokens['bob@acme.com']}"}
+    task_404 = (
+        b'{"documentation_url":"https://docs.github.com/rest",'
+        b'"error_code":"not_found","message":"not found"}\n'
+    )
+    task_422 = (
+        b'{"documentation_url":"https://docs.github.com/rest",'
+        b'"error_code":"validation_failed","errors":[{"code":"invalid"}],'
+        b'"message":"Validation Failed"}\n'
+    )
+    merge_404 = b'{"documentation_url":"https://docs.github.com/rest","message":"Not found."}\n'
+
+    def merge_422(name: bytes, refusal: bytes = b"invalid syntax") -> bytes:
+        """Real's 422 for a `pull_number`, ``name`` as its JSON spells Go's `%q` of the value."""
+        return (
+            b'{"documentation_url":"https://docs.github.com/rest",'
+            b'"errors":[{"code":"custom","message":"Invalid format for parameter pull_number: '
+            b'error binding string parameter: strconv.ParseUint: parsing \\"'
+            + name
+            + b'\\": '
+            + refusal
+            + b'"}],"message":"Validation Failed"}'
+        )
+
+    merge_422_zero = (
+        b'{"documentation_url":"https://docs.github.com/rest",'
+        b'"message":"invalid agent merge PR state: repository owner/name and pull request '
+        b'number are required"}\n'
+    )
+    rows = [
+        (f"/agents/repos/{gh_org}/codebase/tasks", gh_admin_h, 200, b'{"tasks":[]}\n'),
+        (f"/agents/repos/{gh_org.upper()}/CODEBASE/tasks", gh_admin_h, 200, b'{"tasks":[]}\n'),
+        (f"/agents/repos/{gh_org}/codebase/t%61sks", gh_admin_h, 200, b'{"tasks":[]}\n'),
+        # a repository with a public document serves the scoped caller's list too; one without one
+        # is told nothing, without the newline the task read's own 404 carries
+        (f"/agents/repos/{gh_org}/stated-repo/tasks", gh_admin_h, 200, b'{"tasks":[]}\n'),
+        (f"/agents/repos/{gh_org}/stated-repo/tasks", scoped, 200, b'{"tasks":[]}\n'),
+        (f"/agents/repos/{gh_org}/vault/tasks", scoped, 404, task_404[:-1]),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/abc/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"abc"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%3Cb/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"a\\u003cb"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/%C3%A9/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"\xc3\xa9"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%01b/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"a\\\\x01b"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%0Ab/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"a\\\\nb"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%7Fb/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"a\\\\x7fb"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%C2%A0b/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"a\\\\u00a0b"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%E2%80%A8b/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"a\\\\u2028b"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%22b%5Cc/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b'a\\\\\\"b\\\\\\\\c'),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/{'9' * 4301}/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"9" * 4301, b"value out of range"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/18446744073709551616/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"18446744073709551616", b"value out of range"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/0/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422_zero,
+        ),
+        (f"/agents/repos/{gh_org}/codebase/pulls/1/agent-merge", gh_admin_h, 404, merge_404),
+        (f"/agents/repos/{gh_org}/codebase/pulls/007/agent-merge", gh_admin_h, 404, merge_404),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/18446744073709551615/agent-merge",
+            gh_admin_h,
+            404,
+            merge_404,
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/tasks/00000000-0000-0000-0000-000000000000",
+            gh_admin_h,
+            404,
+            task_404,
+        ),
+        # each spelling ``backlot.routers.github._TASK_ID`` takes names a task real stores none of;
+        # a spelling that is no UUID takes the 422
+        ("/agents/tasks/00000000-0000-0000-0000-000000000000", gh_admin_h, 404, task_404),
+        ("/agents/tasks/{00000000-0000-0000-0000-000000000000}", gh_admin_h, 404, task_404),
+        ("/agents/tasks/(00000000-0000-0000-0000-000000000000)", gh_admin_h, 404, task_404),
+        ("/agents/tasks/x00000000-0000-0000-0000-000000000000x", gh_admin_h, 404, task_404),
+        ("/agents/tasks/%C3%A900000000-0000-0000-0000-000000000000", gh_admin_h, 422, task_422),
+        (
+            "/agents/tasks/urn:uu%C4%B1d:00000000-0000-0000-0000-000000000000",
+            gh_admin_h,
+            422,
+            task_422,
+        ),
+        (
+            "/agents/tasks/urn:uuid:00000000-0000-0000-0000-000000000000",
+            gh_admin_h,
+            404,
+            task_404,
+        ),
+        (
+            "/agents/tasks/URN:UUID:00000000-0000-0000-0000-000000000000",
+            gh_admin_h,
+            404,
+            task_404,
+        ),
+        ("/agents/tasks/00000000000000000000000000000000", gh_admin_h, 404, task_404),
+        (
+            "/agents/tasks/00000000_0000_0000_0000_000000000000",
+            gh_admin_h,
+            422,
+            task_422,
+        ),
+    ]
+    for path, headers, status, body in rows:
+        for sent in (headers, {**headers, "X-GitHub-Api-Version": "1999-01-01"}):
+            r = c.get(f"/github{path}", headers=sent)
+            assert (r.status_code, r.content) == (status, body), (path, sent)
+            assert r.headers["content-type"] == "application/json", (path, sent)
+            assert "x-github-media-type" not in r.headers, (path, sent)
+            assert r.headers["x-ratelimit-resource"] == "core", (path, sent)
+            assert "x-github-api-version-selected" not in r.headers, (path, sent)
+
+
 #: (method, a path under `/github/agents/repos` or `/github/agents/tasks`, and what a token that
 #: resolves gets, in the columns of `_AUTOMATIONS_ROWS`): the router's JSON 404 with the five
-#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation tags,
-#: on a repository's automations and on its task creation and a pull's agent-merge writes the
-#: answers ``backlot.routers.github._AGENT_TAG_OPERATIONS``,
-#: ``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS`` and
-#: ``backlot.routers.github._AGENT_MISSION_CONTROL_OPERATIONS`` record; the agents backend's text
-#: `404 page not found` for a path no operation names or an operation spelt in another case; and for
-#: a `HEAD` the agents backend's 405 with the `Allow` lines of
+#: `x-ratelimit-*` on `core` for an operation the baseline lists as missing, but on automation
+#: tags, on a repository's automations, on its task creation and a pull's agent-merge writes, and
+#: on the five task and agent-merge `GET`s, the answers
+#: ``backlot.routers.github._AGENT_TAG_OPERATIONS``,
+#: ``backlot.routers.github._AGENT_AUTOMATION_OPERATIONS``,
+#: ``backlot.routers.github._AGENT_MISSION_CONTROL_OPERATIONS`` and
+#: ``backlot.routers.github._AGENT_TASK_OPERATIONS`` record — the last the empty task list, the 422
+#: a task id or a `pull_number` real refuses, and its own 404s, as that data's comment measures
+#: them, with the repository of these rows one the corpus does not hold; the agents backend's text
+#: `404 page not found` for a path no operation names or an operation spelt in another case; and
+#: for a `HEAD` the agents backend's 405 with the `Allow` lines of
 #: ``backlot.routers.github._AGENT_HEAD_ALLOW`` and the GET's answer with no body elsewhere.
 _JSON_404_CORE = (
     404,
@@ -10782,6 +10966,53 @@ _REPOSITORY_NOT_FOUND_404 = (
     1,
     None,
 )
+#: The answers of the five task and agent-merge `GET`s a token that resolves gets, as
+#: `backlot.routers.github._AGENT_TASK_OPERATIONS` records them, in the
+#: columns of `_AUTOMATIONS_ROWS`, for the repository of the rows that hold one: the corpus's
+#: spelling decides, so `psf/requests` below is one the corpus does not hold.
+_TASKS_EMPTY_200 = (200, "application/json", b'{"tasks":[]}\n', "core", 1, None)
+_TASK_NOT_FOUND_404 = (
+    404,
+    "application/json",
+    (
+        b'{"documentation_url":"https://docs.github.com/rest",'
+        b'"error_code":"not_found","message":"not found"}\n'
+    ),
+    "core",
+    1,
+    None,
+)
+_REPO_TASKS_NOT_FOUND_404 = (
+    404,
+    "application/json",
+    (
+        b'{"documentation_url":"https://docs.github.com/rest",'
+        b'"error_code":"not_found","message":"not found"}'
+    ),
+    "core",
+    1,
+    None,
+)
+_TASK_VALIDATION_422 = (
+    422,
+    "application/json",
+    (
+        b'{"documentation_url":"https://docs.github.com/rest",'
+        b'"error_code":"validation_failed","errors":[{"code":"invalid"}],'
+        b'"message":"Validation Failed"}\n'
+    ),
+    "core",
+    1,
+    None,
+)
+_AGENT_MERGE_NOT_FOUND_404 = (
+    404,
+    "application/json",
+    b'{"documentation_url":"https://docs.github.com/rest","message":"Not found."}\n',
+    "core",
+    1,
+    None,
+)
 _HEAD_405_GET_POST = (405, None, b"", "core", 1, ("GET", "POST"))
 _HEAD_405_GET_PATCH_DELETE = (405, None, b"", "core", 1, ("GET", "PATCH", "DELETE"))
 _HEAD_405_DELETE_GET_PATCH = (405, None, b"", "core", 1, ("DELETE", "GET", "PATCH"))
@@ -10803,11 +11034,11 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations/1/tasks", _AUTOMATION_TASKS_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/configuratio", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/configuration", _REPOSITORY_NOT_FOUND_404),
-    ("GET", "/agents/repos/psf/requests/pulls/1/agent-merge", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/tasks", _JSON_404_CORE),
-    ("GET", "/agents/repos/psf/requests/tasks/1", _JSON_404_CORE),
-    ("GET", "/agents/tasks", _JSON_404_CORE),
-    ("GET", "/agents/tasks/1", _JSON_404_CORE),
+    ("GET", "/agents/repos/psf/requests/pulls/1/agent-merge", _AGENT_MERGE_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/tasks", _REPO_TASKS_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/tasks/1", _TASK_VALIDATION_422),
+    ("GET", "/agents/tasks", _TASKS_EMPTY_200),
+    ("GET", "/agents/tasks/1", _TASK_VALIDATION_422),
     ("GET", "/agents/repos/psf/requests/automation-tags", _EMPTY_404),
     ("GET", "/agents/repos/psf/requests/automation-tags/1", _EMPTY_404),
     ("GET", "/agents/repos/psf/requests/automation-tags/abc", _EMPTY_404),

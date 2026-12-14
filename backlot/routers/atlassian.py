@@ -5082,17 +5082,19 @@ def _restriction_operations(
         # first member and takes `content` off its `_expandable`, which goes when nothing is left,
         # as under `read.content,read.restrictions.user`. An item naming a member past `content`
         # serves that member on the page with its name off the page's `_expandable`, in the order
-        # `space`, `history`, `version`, `ancestors`, `children`, `descendants`, `container`, then
-        # `macroRenderedOutput`, `body`, `metadata`, `extensions` and `restrictions`, the same with
-        # the items named in opposite orders (2026-12-13); `bogus` and an item naming only
-        # `content` serve none. The page's `space` and `container` are each the space read's own
-        # object (id, ari, key, alias, name, type, status, …), not the bare member a content read
-        # serves, and its `version` opens `by`, `when`, `friendlyWhen`, `message`, `number`, where
-        # a content read's opens `number`. The page's `restrictions` is this answer for the items
-        # past `restrictions`, with `_links` naming only `self`: `restrictions` alone serves no
-        # operation and lists both under its `_expandable`, `restrictions.read` serves `read`
-        # without its lists, and `restrictions.read.restrictions.user` serves `read` with the user
-        # list (2026-12-13). Real refuses an item naming `content` again past `restrictions`
+        # `space`, `history`, `version`, `ancestors`, `operations`, `children`, `childTypes`,
+        # `descendants`, `container`, then `macroRenderedOutput`, `body`, `metadata`, `extensions`
+        # and `restrictions`, the same with the items named in opposite orders (2026-12-13,
+        # `operations` and `childTypes` on a live doc, each as a content read serves it); `bogus`
+        # and an item naming only `content` serve none. The page's `space` and `container` are each
+        # the space read's own object (id, ari, key, alias, name, type, status, …), not the bare
+        # member a content read serves, and its `version` opens `by`, `when`, `friendlyWhen`,
+        # `message`, `number`, where a content read's opens `number`. The page's `restrictions` is
+        # this answer for the items past `restrictions`, with `_links` naming only `self`:
+        # `restrictions` alone serves no operation and lists both under its `_expandable`,
+        # `restrictions.read` serves `read` without its lists, and
+        # `restrictions.read.restrictions.user` serves `read` with the user list (2026-12-13). Real
+        # refuses an item naming `content` again past `restrictions`
         # (`read.content.restrictions.read.content`) with a 400, `Cannot recursively expand :
         # content`, and this server serves that operation without the page. On the nine pages
         # measured, `subType` and `subtype` were on the two live docs, not the rest.
@@ -5116,7 +5118,9 @@ def _restriction_operations(
                 "history",
                 "version",
                 "ancestors",
+                "operations",
                 "children",
+                "childTypes",
                 "descendants",
                 "container",
             ):

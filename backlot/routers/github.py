@@ -1863,7 +1863,8 @@ def answered_by_the_agents_backend(request: Request) -> bool:
     :data:`_COPILOT_PLAN_REQUIRED`, the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND` or
     :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND`, or an answer of
     :func:`_an_agent_task_read_answer` — the 200, the 422s and the 404s of :data:`_AGENT_TASK_READS`
-    — which real sends as `application/json` with no charset, or the text `404 page not found`,
+    — or :func:`automation_configuration`'s 200 and its :data:`_AGENT_REPOSITORY_NOT_FOUND`, which
+    real sends as `application/json` with no charset, or the text `404 page not found`,
     which real sends with no `x-github-media-type` (measured against api.github.com with a token
     that resolves: on 2026-12-08, a `GET` of three agent family paths no operation names and a
     `HEAD` of the first; on 2026-12-09, a `GET` of `/AGENTS/automations`, `/agents/AUTOMATIONS` and
@@ -4257,10 +4258,9 @@ async def automation_configuration(owner: str, repo: str, request: Request):
     on `core` and counted, on a public repository it does not own, one it maintains, and a public
     repository and a fork another account owns; and :data:`_AGENT_REPOSITORY_NOT_FOUND`, 86 bytes,
     on a repository that does not exist and on a private one it cannot see, an owner other than the
-    org served included. An account on GitHub Pro
-    got `automations_enabled` and `can_manage_automations` `true` on each of the four private
-    repositories it owns, and every flag `false` on its public repository, its fork and a public
-    repository it does not own. `…/automations/1` and `…/automations/configuratio` were the 404 of
+    org served included. An account on GitHub Pro got `automations_enabled` and
+    `can_manage_automations` `true` on each of the four private repositories it owns, and every
+    flag `false` on its public repository, its fork and a public repository it does not own. `…/automations/1` and `…/automations/configuratio` were the 404 of
     :data:`_AGENT_AUTOMATION_NOT_FOUND`, so `configuration` is a route of its own.
     """
     request.state.github_agents_backend = True

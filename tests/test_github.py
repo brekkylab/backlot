@@ -11163,9 +11163,9 @@ def test_github_the_agents_backend_json_carries_no_charset(
 def test_github_a_repositorys_automation_configuration_is_served_on_a_repo_the_caller_sees(
     tmp_path,
 ):
-    """`GET …/automations/configuration` answers each caller as an account with no Copilot license
-    is answered on a repository it can see, and the agents backend's `Repository not found` on one it
-    cannot see or that does not exist (``backlot.routers.github.automation_configuration``). With no
+    """`GET …/automations/configuration` answers each caller on a repository it can see as real
+    answers an account with no Copilot license, and with the agents backend's `Repository not found`
+    on one it cannot see or that does not exist (``backlot.routers.github.automation_configuration``). With no
     credential or a bad one it is the gateway's 401, and a `HEAD` on a repository the caller can see
     is the 405 of the automation-by-id row."""
     settings = build_corpus(tmp_path, _GH_CONTAINER_ONLY_DOCS)

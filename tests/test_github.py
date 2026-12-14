@@ -11775,6 +11775,77 @@ def test_github_a_matching_conditional_request_is_an_empty_304(
     assert answered == expected
 
 
+def test_github_21_more_routes_carry_an_etag_and_a_matching_if_none_match_is_an_empty_304(
+    gh_client, gh_admin_h, gh_org
+):
+    """The measurement of 21 more routes `backlot.routers.github.validators` records: each route
+    below answered its 200 with a strong `etag`, 40-hex on a directory of `contents` and on
+    `readme` and 64-hex on the rest, and a `last-modified` on the ten marked, and an `If-None-Match`
+    of `*` or of the answer's own `etag` with an empty 304 that keeps the `etag` and the
+    `last-modified`. A tag the answer does not carry draws the 200."""
+    c, _ = gh_client
+    h = {**gh_admin_h, "Accept-Encoding": "identity"}
+    repo = f"/github/repos/{gh_org}"
+    pull = c.get(f"{repo}/gateway/pulls?state=all", headers=h).json()[0]
+    number, head = pull["number"], pull["head"]["sha"]
+    comment = c.get(f"{repo}/gateway/issues/{number}/comments", headers=h).json()[0]["id"]
+    blob = next(
+        e["sha"]
+        for e in c.get(f"{repo}/codebase/git/trees/main", headers=h).json()["tree"]
+        if e["type"] == "blob"
+    )
+    rows = {
+        f"/github/orgs/{gh_org}": (64, True),
+        f"/github/orgs/{gh_org}/repos": (64, False),
+        "/github/user/repos": (64, False),
+        f"{repo}/gateway/issues/{number}": (64, True),
+        f"{repo}/gateway/issues/{number}/comments": (64, False),
+        f"{repo}/gateway/issues/comments/{comment}": (64, False),
+        f"{repo}/gateway/pulls?state=all": (64, False),
+        f"{repo}/gateway/pulls/{number}": (64, True),
+        f"{repo}/gateway/pulls/{number}/reviews": (64, False),
+        f"{repo}/gateway/pulls/{number}/comments": (64, False),
+        f"{repo}/gateway/pulls/{number}/commits": (64, True),
+        f"{repo}/gateway/pulls/{number}/files": (64, True),
+        f"{repo}/gateway/statuses/{head}": (64, False),
+        f"{repo}/codebase/git/ref/heads/main": (64, True),
+        f"{repo}/codebase/git/trees/main": (64, True),
+        f"{repo}/codebase/contents": (40, True),
+        f"{repo}/codebase/contents/src": (40, True),
+        f"{repo}/codebase/git/blobs/{blob}": (64, False),
+        f"{repo}/codebase/branches": (64, False),
+        f"{repo}/codebase/branches/main": (64, False),
+        f"{repo}/codebase/commits/main": (64, True),
+        f"{repo}/codebase/readme": (40, True),
+    }
+    answered, expected = {}, {}
+    for url, (hex_length, has_last_modified) in rows.items():
+        answer = c.get(url, headers=h)
+        etag = answer.headers.get("etag", "")
+        last_modified = answer.headers.get("last-modified")
+        answered[url] = (
+            answer.status_code,
+            re.fullmatch(f'"[0-9a-f]{{{hex_length}}}"', etag) is not None,
+            last_modified is not None,
+            c.get(url, headers=h).headers.get("etag"),
+        )
+        expected[url] = (200, True, has_last_modified, etag)
+        for sent in ("*", etag, f"W/{etag}"):
+            r = c.get(url, headers={**h, "If-None-Match": sent})
+            answered[(url, sent)] = (
+                r.status_code,
+                r.content,
+                r.headers.get("etag"),
+                r.headers.get("last-modified"),
+                "content-type" in r.headers,
+            )
+            expected[(url, sent)] = (304, b"", etag, last_modified, False)
+        r = c.get(url, headers={**h, "If-None-Match": '"bogus"'})
+        answered[(url, "bogus")] = (r.status_code, r.content == answer.content)
+        expected[(url, "bogus")] = (200, True)
+    assert answered == expected
+
+
 def test_github_a_conditional_request_on_a_404_and_a_401_is_answered_as_without_it(
     gh_client, gh_admin_h, gh_org
 ):

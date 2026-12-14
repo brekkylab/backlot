@@ -592,7 +592,8 @@ async def _validate_path_owner(request: Request) -> None:
     canonical = _org(request)
     if owner.lower() != canonical.lower():
         if _an_agent_path(request.scope["path"]):
-            # the agents backend answers an owner it cannot find itself (`automation_configuration`)
+            # an /agents path answers another owner with the agents backend's own 404
+            # (`automation_configuration`)
             return
         raise HTTPException(status_code=404, detail="Not Found")
     request.path_params[key] = canonical
@@ -865,8 +866,8 @@ _MISSION_CONTROL_WRITES = published.operations(_AGENT_MISSION_CONTROL_OPERATIONS
 _AGENT_AUTOMATION_CONFIGURATION = published.operations(
     ("GET /agents/repos/{}/{}/automations/configuration",)
 )
-#: Real's answers to :data:`_AGENT_AUTOMATION_CONFIGURATION` for a token that resolves, as
-#: :func:`automation_configuration` measures them.
+#: Real's 200 to :data:`_AGENT_AUTOMATION_CONFIGURATION` on a repository the caller can see, and
+#: :data:`_AGENT_REPOSITORY_NOT_FOUND` its 404 on one it cannot (:func:`automation_configuration`).
 _AGENT_AUTOMATION_CONFIGURATION_BODY = (
     b'{"allow_read_access_triggers":false,"automations_enabled":false,'
     b'"can_manage_automations":false,"require_trigger_scoped_writes":false}\n'
@@ -4065,9 +4066,7 @@ async def automation_configuration(owner: str, repo: str, request: Request):
     got `automations_enabled` and `can_manage_automations` `true` on each of the four private
     repositories it owns, and every flag `false` on its public repository, its fork and a public
     repository it does not own. `…/automations/1` and `…/automations/configuratio` were the 404 of
-    :data:`_AGENT_AUTOMATION_NOT_FOUND`, so `configuration` is a route of its own. A `HEAD` is the
-    405 with the `Allow` lines of the automation-by-id row of :data:`_AGENT_HEAD_ALLOW`
-    (``backlot.errors.github.head_method_not_allowed``).
+    :data:`_AGENT_AUTOMATION_NOT_FOUND`, so `configuration` is a route of its own.
     """
     request.state.github_agents_backend = True
     ids = auth.visible_ids(request, _require(request))

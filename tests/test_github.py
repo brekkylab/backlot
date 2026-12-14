@@ -10935,7 +10935,8 @@ def test_github_a_repositorys_automation_configuration_is_served_on_a_repo_the_c
     """`GET …/automations/configuration` answers each caller as an account with no Copilot license
     is answered on a repository it can see, and the agents backend's `Repository not found` on one it
     cannot see or that does not exist (``backlot.routers.github.automation_configuration``). With no
-    credential or a bad one it is the gateway's 401, as before the route was served."""
+    credential or a bad one it is the gateway's 401, and a `HEAD` on a repository the caller can see
+    is the 405 of the automation-by-id row."""
     settings = build_corpus(tmp_path, _GH_CONTAINER_ONLY_DOCS)
     with client_for(settings, reload=True) as c:
         org = c.get("/_meta/users").json()["org"]
@@ -10982,6 +10983,12 @@ def test_github_a_repositorys_automation_configuration_is_served_on_a_repo_the_c
         ):
             r = c.get(url, headers=headers)
             assert (r.status_code, r.json()["message"]) == (401, message), headers
+        head = c.head(url, headers=admin)
+        assert (head.status_code, head.content, head.headers.get_list("allow")) == (
+            405,
+            b"",
+            ["DELETE", "GET", "PATCH"],
+        )
 
 
 def test_github_the_mission_control_writes_share_a_window_of_a_minute(tmp_path):

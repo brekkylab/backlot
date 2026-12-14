@@ -1231,12 +1231,18 @@ _ANSWERED_BY_ARGUMENTS = {
 #: so did the `slackbot.*` methods below and the `admin.*` ones but `admin.conversations.search` and
 #: `admin.users.list`, each as a `GET` and as a form `POST` with no argument. Each `needed` below is
 #: also the scope the method's own page on docs.slack.dev lists for a user token, read 2026-12-09
-#: for those 26 methods, 2026-12-08 for the three `todos` methods and 2026-12-01 for the rest. The
-#: four served methods the bot token was refused for (`conversations.list`, `conversations.info`,
+#: for those 26 methods, 2026-12-08 for the three `todos` methods and 2026-12-01 for the rest. On
+#: 2026-12-14 the two `admin.analytics.channels` methods, the three `apps.collaborators` methods,
+#: `apps.connectManager`, `apps.disconnectManager` and `apps.managedInstall` answered that user
+#: token the same, each as a `GET` and as a form `POST` with no argument, and each `needed` is the
+#: scope its page on docs.slack.dev lists for a user token, read that day. The four served
+#: methods the bot token was refused for (`conversations.list`, `conversations.info`,
 #: `users.list`, `users.info`) are not here: a token that resolves is served them here whatever
 #: scopes it holds. A method neither this table nor :data:`_NOT_AN_ENTERPRISE` holds keeps the
 #: router's 404 for a token that resolves, until it is measured the same way.
 _MISSING_SCOPE: dict[str, str] = {
+    "admin.analytics.channels.activity": "admin.analytics:read",
+    "admin.analytics.channels.metadata": "admin.analytics:read",
     "admin.analytics.members.activity": "admin.analytics:read",
     "admin.analytics.members.metadata": "admin.analytics:read",
     "admin.conversations.kick": "admin.conversations:write",
@@ -1249,6 +1255,12 @@ _MISSING_SCOPE: dict[str, str] = {
     "admin.users.access.resume": "admin.users:write",
     "admin.users.deactivate": "admin.users:write",
     "admin.users.list": "admin.users:read",
+    "apps.collaborators.add": "app_configurations:write",
+    "apps.collaborators.list": "app_configurations:read",
+    "apps.collaborators.remove": "app_configurations:write",
+    "apps.connectManager": "app_configurations:write",
+    "apps.disconnectManager": "app_configurations:write",
+    "apps.managedInstall": "managed_apps:install",
     "bookmarks.list": "bookmarks:read",
     "dnd.info": "dnd:read",
     "emoji.list": "emoji:read",
@@ -1289,11 +1301,13 @@ _MISSING_SCOPE: dict[str, str] = {
 #: 2026-12-10, each as a `GET` and as a `POST` with no argument, to such a user token; with no
 #: token and a bogus one each answered `not_authed` and `invalid_auth`, and
 #: `slackbot.feedback.nosuchthing` and `admin.analytics.nosuchthing` answered `unknown_method`
-#: with all three.
+#: with all three. On 2026-12-14 `apps.managed.teamAccess.revoke` answered the same, and
+#: `apps.managed.teamAccess.nosuchthing` answered `unknown_method` with all three.
 _NOT_AN_ENTERPRISE = frozenset(
     {
         "admin.analytics.slackbot.skills",
         "admin.analytics.slackbot.tools",
+        "apps.managed.teamAccess.revoke",
         "slackbot.feedback.list",
         "slackbot.traces.list",
     }

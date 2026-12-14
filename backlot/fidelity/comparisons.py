@@ -433,7 +433,7 @@ OPENAPI = {
         specs=(
             Spec(
                 spec_url="https://api.hubspot.com/public/api/spec/v1/specs",
-                mount=("/hubspot/crm/v3",),
+                mount=("/hubspot/crm/v3/objects",),
                 strip="/hubspot",
                 resolve_url=hubspot_catalog.entry("Custom Objects", "3"),
             ),
@@ -445,6 +445,32 @@ OPENAPI = {
                 mount=("/hubspot/crm/v4",),
                 strip="/hubspot",
                 resolve_url=hubspot_catalog.entry("Associations", "4"),
+            ),
+            # Owners, properties, lists and the account's details are four more APIs, each its own
+            # document in the index, so each `crm/v3` family is mounted apart from the objects.
+            Spec(
+                spec_url="https://api.hubspot.com/public/api/spec/v1/specs",
+                mount=("/hubspot/crm/v3/owners",),
+                strip="/hubspot",
+                resolve_url=hubspot_catalog.entry("Crm Owners", "3"),
+            ),
+            Spec(
+                spec_url="https://api.hubspot.com/public/api/spec/v1/specs",
+                mount=("/hubspot/crm/v3/properties",),
+                strip="/hubspot",
+                resolve_url=hubspot_catalog.entry("Properties", "3"),
+            ),
+            Spec(
+                spec_url="https://api.hubspot.com/public/api/spec/v1/specs",
+                mount=("/hubspot/crm/v3/lists",),
+                strip="/hubspot",
+                resolve_url=hubspot_catalog.entry("Lists", "3"),
+            ),
+            Spec(
+                spec_url="https://api.hubspot.com/public/api/spec/v1/specs",
+                mount=("/hubspot/account-info/v3",),
+                strip="/hubspot",
+                resolve_url=hubspot_catalog.entry("Account Info", "3"),
             ),
         ),
     ),

@@ -296,6 +296,22 @@ def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
     for value in ("", "<script>"):
         r = client.get("/slack/api/auth.test", params={"callback": value})
         assert r.content == not_authed, value
+    # The names `render_slack_callback_and_pretty` records on `api.test`: ASCII letters, digits,
+    # `.`, `_` and `-` wrap, and a name holding any other character answers as with no
+    # `callback`, indented beside `pretty`.
+    wrapping = ["a", "A9", "1a", "_a", "a-b", "a.b", "a_b", "a0b", "f.g", "a..b", ".a", "a."]
+    wrapping.append("a.b.c.d")
+    plain = [f"a{c}b" for c in "!\"#$%&'()*+,/:;<=>?@[\\]^`{|}~ \t\u00e9"] + ["$a", "a[0]"]
+    answered, expected = {}, {}
+    for name in [*wrapping, *plain]:
+        r = client.get("/slack/api/api.test", params={"callback": name})
+        answered[name] = (r.status_code, r.headers["content-type"], r.content)
+        body = b"/* */ " + name.encode() + b"(" + compact_body + b");"
+        expected[name] = (200, _JSON_TYPE, body if name in wrapping else compact_body)
+    r = client.get("/slack/api/api.test", params={"callback": "a/b", "pretty": "1"})
+    answered[("a/b", "pretty")] = r.content
+    expected[("a/b", "pretty")] = pretty_body
+    assert answered == expected
     r = client.post("/slack/api/api.test", data={"callback": "f.g", "foo": "bar"})
     assert json.loads(unwrapped(r.content, "f.g")) == {"ok": True, "args": {"foo": "bar"}}
 

@@ -2156,6 +2156,11 @@ def _slack_shaping_param(request: Request, sent: bytes, name: str) -> str | None
     return _registered_last(slack._query_pairs(request.scope.get("query_string", b"")), name)
 
 
+#: The `callback` names slack.com/api wraps an answer in: ASCII letters, digits, `.`, `_` and `-`,
+#: measured on `api.test` on 2026-12-13 as :func:`render_slack_callback_and_pretty` records.
+_SLACK_CALLBACK_NAME = re.compile(r"[A-Za-z0-9._-]+")
+
+
 @_middleware(
     lambda scope: (
         _url_path(scope).startswith("/slack/api/") and scope["method"] in slack.UNSERVED_METHODS
@@ -2180,7 +2185,12 @@ async def render_slack_callback_and_pretty(request: Request, call_next):
     `PUT nonexistent.method?callback=f&pretty=1` answered the wrap around the indented
     `unknown_method`. On 2026-12-11 `api.test?callback=%FF` answered unwrapped, and
     `?callback=%FF&pretty=1` and `?pretty=%FF` indented: a `callback` whose bytes are not UTF-8
-    wraps nothing, and such a `pretty` indents.
+    wraps nothing, and such a `pretty` indents. On 2026-12-13 `api.test` wrapped each `callback`
+    made of ASCII letters, digits, `.`, `_` and `-` (`a`, `A9`, `1a`, `_a`, `a-b`, `a.b`, `.a`,
+    `a.`, `a..b`, `a.b.c.d` among them) and answered as with no `callback` one holding any other
+    character: each of the other 29 ASCII punctuation characters, a space, a tab and `é` between
+    `a` and `b`, `$a` and `a[0]`; `?callback=a/b&pretty=1` answered the indented JSON unwrapped
+    (:data:`_SLACK_CALLBACK_NAME`). `<script>` is one of those.
 
     Only a JSON 200 is shaped. The router's 405 and the 404 pages keep their own types and
     bodies. Registered outside :func:`parse_slack_form` and :func:`warn_slack_post_charset` so
@@ -2192,15 +2202,15 @@ async def render_slack_callback_and_pretty(request: Request, call_next):
         return response
     callback = _slack_shaping_param(request, sent, "callback")
     pretty = _slack_shaping_param(request, sent, "pretty")
-    wrap = callback if callback and callback != "<script>" else None
-    if isinstance(wrap, slack.Undecodable):
-        wrap = None
+    wrap = callback if callback and not isinstance(callback, slack.Undecodable) else None
     indent = pretty is not None and pretty != "" and pretty != "0"
     try:
         wrap_bytes = wrap.encode("utf-8") if wrap is not None else None
     except UnicodeEncodeError:
         wrap_bytes = None
         indent = False
+    if wrap_bytes is not None and _SLACK_CALLBACK_NAME.fullmatch(wrap) is None:
+        wrap_bytes = None
     body = b"".join([chunk async for chunk in response.body_iterator])
     if indent:
         body = json.dumps(json.loads(body), ensure_ascii=False, indent=4).encode("utf-8")

@@ -8709,6 +8709,57 @@ def test_github_diff_never_emits_a_file_header_with_no_body(tmp_path):
     assert r.returncode == 0, r.stderr
 
 
+def test_github_diff_ends_header_paths_containing_spaces_with_a_tab():
+    from backlot.routers.github import _pr_diff
+
+    diff = _pr_diff(
+        [
+            {
+                "sha": "a" * 40,
+                "filename": "docs/Release Notes.md",
+                "status": "modified",
+                "patch": "@@ -1 +1 @@\n-old\n+new\n",
+            },
+            {
+                "sha": "b" * 40,
+                "filename": "new guide.md",
+                "status": "added",
+                "patch": "@@ -0,0 +1 @@\n+hi\n",
+            },
+            {
+                "sha": "c" * 40,
+                "filename": "README.md",
+                "status": "modified",
+                "patch": "@@ -1 +1 @@\n-a\n+b\n",
+            },
+            {
+                "sha": "e" * 40,
+                "filename": "sp ace\u00e9.md",
+                "status": "modified",
+                "patch": "@@ -1 +1 @@\n-a\n+b\n",
+            },
+        ],
+        "d" * 40,
+    )
+    header_lines = [
+        line for line in diff.splitlines() if line.startswith(("diff --git ", "--- ", "+++ "))
+    ]
+    assert header_lines == [
+        "diff --git a/docs/Release Notes.md b/docs/Release Notes.md",
+        "--- a/docs/Release Notes.md\t",
+        "+++ b/docs/Release Notes.md\t",
+        "diff --git a/new guide.md b/new guide.md",
+        "--- /dev/null",
+        "+++ b/new guide.md\t",
+        "diff --git a/README.md b/README.md",
+        "--- a/README.md",
+        "+++ b/README.md",
+        'diff --git "a/sp ace\\303\\251.md" "b/sp ace\\303\\251.md"',
+        '--- "a/sp ace\\303\\251.md"\t',
+        '+++ "b/sp ace\\303\\251.md"\t',
+    ]
+
+
 # --- a corpus-declared changeset: `changed_paths` ---------------------------------------
 
 

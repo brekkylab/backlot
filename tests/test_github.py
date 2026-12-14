@@ -9185,24 +9185,110 @@ def test_github_the_statuses_listing_declares_the_page_parameters_real_accepts(c
     assert {"page", "per_page"} <= {p["name"] for p in op.get("parameters", [])}
 
 
-@pytest.mark.parametrize(
-    "path, q, search_type",
-    [
-        ("/github/search/issues", "is:issue", "lexical"),
-        ("/github/search/issues", "is:pr", "lexical"),
-        ("/github/search/issues", "no-matching-issue-lexical-search", "lexical"),
-        ("/github/search/code", "extension:md", None),
-    ],
-)
-def test_github_search_envelope_members_and_their_order_match_real(
-    client, admin_h, path, q, search_type
-):
-    """Issue search sends `search_type` last, after `items`; code search sends no such member."""
-    response = client.get(path, params={"q": q}, headers=admin_h)
-    assert response.status_code == 200
-    members = ["total_count", "incomplete_results", "items"] + ["search_type"] * bool(search_type)
-    assert list(response.json()) == members
-    assert response.json().get("search_type") == search_type
+# A search route, the `q` and `search_type` sent to it (None for none), and the members its answer
+# carries after `items`: `search_type`, then `lexical_fallback_reason`.
+_SEARCH_ENVELOPES = [
+    ("code", "extension:md", None, []),
+    ("issues", "is:issue", None, ["lexical"]),
+    ("issues", "is:pr", None, ["lexical"]),
+    ("issues", "no-matching-issue-lexical-search", None, ["lexical"]),
+    ("issues", "is:issue timeout", "semantic", ["semantic"]),
+    ("issues", "is:issue timeout", "hybrid", ["hybrid"]),
+    ("issues", "type:issue timeout", "hybrid", ["hybrid"]),
+    ("issues", 'is:issue label:"Feature Request" timeout', "semantic", ["semantic"]),
+    ("issues", "is:issue timeout or connection", "semantic", ["semantic"]),
+    # a value real does not know, or knows in another case, asks for nothing
+    ("issues", "is:issue timeout", "lexical", ["lexical"]),
+    ("issues", "is:issue timeout", "SEMANTIC", ["lexical"]),
+    ("issues", "is:issue timeout", "bogus", ["lexical"]),
+    ("issues", "is:issue timeout", "", ["lexical"]),
+    ("issues", "is:issue", "semantic", ["lexical", ["no_text_terms"]]),
+    ("issues", "is:issue", "hybrid", ["lexical", ["no_text_terms"]]),
+    ("issues", "is:pr", "semantic", ["lexical", ["no_text_terms", "non_issue_target"]]),
+    ("issues", "is:pr timeout", "semantic", ["lexical", ["non_issue_target"]]),
+    ("issues", "timeout", "hybrid", ["lexical", ["non_issue_target"]]),
+    ("issues", "is:ISSUE timeout", "semantic", ["lexical", ["non_issue_target"]]),
+    ("issues", "is:issue type:pr timeout", "hybrid", ["lexical", ["non_issue_target"]]),
+    ("issues", 'is:issue "timeout"', "hybrid", ["lexical", ["quoted_text"]]),
+    ("issues", 'is:issue "timeout', "semantic", ["lexical", ["quoted_text"]]),
+    ("issues", 'is:pr "timeout"', "hybrid", ["lexical", ["quoted_text", "non_issue_target"]]),
+    (
+        "issues",
+        "is:issue timeout OR connection",
+        "semantic",
+        ["lexical", ["or_boolean_not_supported"]],
+    ),
+    (
+        "issues",
+        "is:pr timeout OR connection",
+        "semantic",
+        ["lexical", ["non_issue_target", "or_boolean_not_supported"]],
+    ),
+    (
+        "issues",
+        'is:issue "timeout" OR connection',
+        "semantic",
+        ["lexical", ["quoted_text", "or_boolean_not_supported"]],
+    ),
+]
+
+
+def test_github_search_envelope_members_and_their_order_match_real(client, admin_h, monkeypatch):
+    """Issue search sends `search_type` after `items`, and after it the reasons a `semantic` or
+    `hybrid` search was answered with a lexical one, where it was; code search sends neither. Each
+    issue row with a `search_type` is an answer api.github.com gave to the same `q` beside
+    `repo:psf/requests` (`_lexical_fallback_reason` carries the measurement)."""
+    from backlot.routers import github as gh
+
+    # more searches than real's minute holds
+    monkeypatch.setattr(gh.get_settings(), "github_enforce_rate_limits", False)
+    envelope = ["total_count", "incomplete_results", "items"]
+    tail = ["search_type", "lexical_fallback_reason"]
+    expected, answered = [], []
+    for route, q, sent, values in _SEARCH_ENVELOPES:
+        params = {"q": q} if sent is None else {"q": q, "search_type": sent}
+        response = client.get(f"/github/search/{route}", params=params, headers=admin_h)
+        assert response.status_code == 200, params
+        body = response.json()
+        expected.append((route, q, sent, envelope + tail[: len(values)], values))
+        answered.append((route, q, sent, list(body), list(body.values())[3:]))
+    assert answered == expected
+
+
+# A query sent to `/search/issues`, and the query of the `next` url its answer links.
+_SEARCH_NEXT_QUERIES = [
+    ("q=repo:diffable+is:pr&per_page=1", "q=repo%3Adiffable+is%3Apr&per_page=1&page=2"),
+    (
+        "q=repo:diffable+is:pr&per_page=1&search_type=semantic",
+        "q=repo%3Adiffable+is%3Apr&per_page=1&search_type=semantic&page=2",
+    ),
+    (
+        "search_type=hybrid&q=repo:diffable+is:pr&per_page=1",
+        "search_type=hybrid&q=repo%3Adiffable+is%3Apr&per_page=1&page=2",
+    ),
+    (
+        "q=repo:diffable+is:pr&search_type=&per_page=1",
+        "q=repo%3Adiffable+is%3Apr&search_type=&per_page=1&page=2",
+    ),
+    (
+        "q=repo:diffable+is:pr&search_type=semantic&search_type=lexical&per_page=1",
+        "q=repo%3Adiffable+is%3Apr&search_type=lexical&per_page=1&page=2",
+    ),
+    (
+        "page=1&per_page=1&search_type=hybrid&q=repo:diffable+is:pr",
+        "page=2&per_page=1&search_type=hybrid&q=repo%3Adiffable+is%3Apr",
+    ),
+]
+
+
+def test_github_issue_search_page_urls_carry_the_query_as_sent(gh_client, gh_admin_h):
+    """A client that follows `next` stays in the search it asked for (`_search_paged`)."""
+    c, _ = gh_client
+    answered = []
+    for sent, _ in _SEARCH_NEXT_QUERIES:
+        r = c.get(f"/github/search/issues?{sent}", headers=gh_admin_h)
+        answered.append((sent, _link_rels(r.headers["Link"])["next"].partition("?")[2]))
+    assert answered == _SEARCH_NEXT_QUERIES
 
 
 def test_github_issue_search_schema_requires_search_type(client):

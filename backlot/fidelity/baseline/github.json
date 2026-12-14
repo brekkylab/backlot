@@ -5402,10 +5402,6 @@
           "kind": "missing_param",
           "severity": "gap"
         },
-        "search_type": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "sort": {
           "kind": "missing_param",
           "severity": "gap"

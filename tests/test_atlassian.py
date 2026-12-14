@@ -4555,10 +4555,20 @@ def _unrecognized_status(value):
 
 _BLANK_LABEL = _bare(400, "java.lang.IllegalArgumentException: Label name cannot be blank")
 
-# What `space?spaceKey=`, `space?type=`, `space?status=` and `space?label=` list over the bundled
-# corpus: query, caller, expected names or refusal, and whether the result has a `next`. Backlot
-# serves no labelled spaces; ava reaches `handbook` alone, and both spaces are `global` and
-# `current`.
+
+def _bad_favourite(value):
+    return _bare(
+        400,
+        "org.springframework.web.method.annotation.MethodArgumentTypeMismatchException: Failed to"
+        " convert value of type 'java.lang.String' to required type 'java.lang.Boolean'; nested"
+        f" exception is java.lang.IllegalArgumentException: Invalid boolean value [{value}]",
+    )
+
+
+# What `space?spaceKey=`, `space?type=`, `space?status=`, `space?label=` and `space?favourite=` list
+# over the bundled corpus: query, caller, expected names or refusal, and whether the result has a
+# `next`. Backlot serves no labelled or favourite spaces; ava reaches `handbook` alone, and both
+# spaces are `global` and `current`.
 # fmt: off
 _SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "admin", ["people-ops"], False),
@@ -4632,6 +4642,19 @@ _SPACE_FILTER_ROWS = [
     ([("status", "bogus"), ("start", "-1")], "admin", _unrecognized_status("bogus"), False),
     ([("status", "current"), ("limit", "1")], "admin", ["handbook"], True),
     ([("status", "current"), ("limit", "1")], "ava", ["handbook"], False),
+    ([("favourite", "true")], "admin", [], False),
+    ([("favourite", "TRUE")], "admin", [], False),
+    ([("favourite", "yes")], "admin", [], False),
+    ([("favourite", " 1 ")], "admin", [], False),
+    ([("favourite", "false")], "admin", ["handbook", "people-ops"], False),
+    ([("favourite", "off")], "admin", ["handbook", "people-ops"], False),
+    ([("favourite", " ")], "admin", ["handbook", "people-ops"], False),
+    ([("favourite", ""), ("favourite", "true")], "admin", ["handbook", "people-ops"], False),
+    ([("favourite", "true"), ("favourite", "abc")], "admin", [], False),
+    ([("favourite", "abc")], "admin", _bad_favourite("abc"), False),
+    ([("favourite", " abc")], "admin", _bad_favourite(" abc"), False),
+    ([("favourite", "abc"), ("favourite", "true")], "admin", _bad_favourite("abc,true"), False),
+    ([("favourite", "abc"), ("limit", "abc")], "admin", _bad_favourite("abc"), False),
 ]
 # fmt: on
 
@@ -4666,7 +4689,7 @@ def test_confluence_listings_declare_the_parameters_they_read(client):
     rows = [
         (
             "/atlassian/wiki/rest/api/space",
-            {"expand", "spaceKey", "type", "status", "label", "limit", "start"},
+            {"expand", "spaceKey", "type", "status", "label", "favourite", "limit", "start"},
         ),
         (
             "/atlassian/wiki/rest/api/content",

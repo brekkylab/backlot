@@ -238,6 +238,7 @@ _P_SPACE = {
         qp("spaceKey"),
         qp("type"),
         qp("status"),
+        qp("favourite", "boolean"),
         qp("label"),
         qp("limit", "integer"),
         qp("start", "integer"),
@@ -3889,6 +3890,24 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
     return space
 
 
+def _favourite(request: Request) -> bool | None:
+    """The space listing's `favourite`, or None when it narrows nothing.
+
+    Measured on Confluence Cloud on 2026-12-13: the first value is read, trimmed as Java's
+    `String.trim` trims and in any case, as a key of :data:`_JIRA_QUERY_BOOLEANS`, and a first
+    value the trim empties narrows nothing. Any other first value is
+    :func:`errors_atlassian.invalid_boolean`, ahead of the listing's other refusals."""
+    values = request.query_params.getlist("favourite")
+    if not values:
+        return None
+    word = values[0].strip(_JAVA_TRIMMED).lower()
+    if not word:
+        return None
+    if word not in _JIRA_QUERY_BOOLEANS:
+        raise errors_atlassian.invalid_boolean(values)
+    return _JIRA_QUERY_BOOLEANS[word]
+
+
 @router.get("/wiki/rest/api/space", response_model=ConfluenceResults, openapi_extra=_P_SPACE)
 async def confluence_spaces(request: Request):
     """Paged the way `content` is (`?limit`/`?start`, read here as `content` reads them, with the
@@ -3941,9 +3960,14 @@ async def confluence_spaces(request: Request):
     `a:b:teams` and `global: teams` were 200. The refusal comes after `status`'s and ahead of a
     broken escape in the query and of a negative `limit` or `start`, each measured beside
     `label=,`. Backlot serves no labelled spaces, so any other non-empty value empties the listing.
+
+    `favourite` narrows the listing to the spaces the caller marked as a favourite, or to the
+    others, as :func:`_favourite` reads it. Backlot records no favourites, so a favourite listing
+    is empty and the other is the whole listing.
     """
     conn = auth.conn(request)
     ids = auth.visible_ids(request, _confluence_caller(request))
+    favourite = _favourite(request)
     limit = _int_param(request, "limit", 25)
     start = _int_param(request, "start", 0)
     status = ",".join(request.query_params.getlist("status"))
@@ -3967,6 +3991,8 @@ async def confluence_spaces(request: Request):
         named = {_space_container_for_key(conn, key) for key in keys}
         reachable = [r for r in reachable if r["name"] in named]
     if status.lower() == "archived":
+        reachable = []
+    if favourite:
         reachable = []
     space_type = ",".join(request.query_params.getlist("type"))
     if space_type and space_type.lower() != "global":

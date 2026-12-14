@@ -730,6 +730,22 @@ def blank_label_name() -> AtlassianError:
     )
 
 
+def invalid_boolean(values: list[str]) -> AtlassianError:
+    """The space listing's 400 for a `favourite` that is not a boolean, naming every value sent,
+    joined with `,` (Confluence Cloud, 2026-11-28 and 2026-12-13)."""
+    value = ",".join(values)
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "org.springframework.web.method.annotation."
+            "MethodArgumentTypeMismatchException: Failed to convert value of type "
+            "'java.lang.String' to required type 'java.lang.Boolean'; nested exception is "
+            f"java.lang.IllegalArgumentException: Invalid boolean value [{value}]",
+        },
+    )
+
+
 def no_space_with_key(space_key: str) -> AtlassianError:
     """`content`'s refusal of a space key naming no space, as sent: the key is not trimmed (`' '` is
     named as a space), and a repeated one is its comma-join, which no key holds. Where it comes

@@ -3077,8 +3077,8 @@ def _numeric_cursor(request: Request, name: str) -> int | None | JSONResponse:
 
 
 def _ranged_limit(request: Request, default: int, most: int) -> int | JSONResponse:
-    """`limit` as :func:`_query_limit` reads it, or real's 400 for one below 1 or past ``most``,
-    as the owners read answered `0`, `-1` and `501` (api.hubapi.com, 2026-12-14)."""
+    """`limit` as :func:`_query_limit` reads it, or a 400 for one below 1 or past ``most``, with
+    the messages the owners read answered `0`, `-1` and `501` with (api.hubapi.com, 2026-12-14)."""
     limit = _query_limit(request, default)
     if isinstance(limit, JSONResponse):
         return limit
@@ -3210,11 +3210,11 @@ def _property_definition(name: str, group: str, seen: dict) -> dict:
 )
 async def list_properties(object_type: str, request: Request):
     """Every property the caller's records of the type hold, by name. `archived=true` and a
-    `dataSensitivity` other than `non_sensitive` list none, since no property here is archived or
-    sensitive. Measured against api.hubapi.com on 2026-12-14: `properties`, comma-separated or
-    repeated, names the members each definition keeps, so a name no definition has leaves each
-    `{}` and an empty one keeps them whole; `dataSensitivity` is read in any case, and a value
-    outside its enum is a 400 with no `category`."""
+    `dataSensitivity` of `sensitive` or `highly_sensitive` list none, since no property here is
+    archived or sensitive. Measured against api.hubapi.com on 2026-12-14: `properties`,
+    comma-separated or repeated, names the members each definition keeps, so a name no definition
+    has leaves each `{}` and an empty one keeps them whole; `dataSensitivity` is read in any case,
+    and a value outside its enum is a 400 with no `category`."""
     caller = _caller(request)
     if caller is None:
         return _unauthenticated()

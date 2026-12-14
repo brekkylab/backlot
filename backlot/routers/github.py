@@ -576,8 +576,10 @@ async def _validate_api_version(request: Request) -> None:
 
 
 async def _validate_path_owner(request: Request) -> None:
-    """404 a request whose ``{owner}``/``{org}`` segment is not the org we serve, and hand the
-    handlers the org's OWN spelling of it rather than the caller's.
+    """404 a request whose ``{owner}``/``{org}`` segment is not the org we serve, except on an
+    `/agents` path, where the route answers another owner with the agents backend's own 404
+    (:func:`automation_configuration`), and hand the handlers the org's OWN spelling of it rather
+    than the caller's.
 
     Real GitHub 404s a wrong owner; echoing whatever was asked for back into the response lets a
     client's owner-handling bug pass against Backlot and fail in production. A router-wide
@@ -612,8 +614,6 @@ async def _validate_path_owner(request: Request) -> None:
     canonical = _org(request)
     if owner.lower() != canonical.lower():
         if _an_agent_path(request.scope["path"]):
-            # an /agents path answers another owner with the agents backend's own 404
-            # (`automation_configuration`)
             return
         raise HTTPException(status_code=404, detail="Not Found")
     request.path_params[key] = canonical
@@ -4242,12 +4242,9 @@ async def get_repo(owner: str, repo: str, request: Request):
 
 @router.get("/agents/repos/{owner}/{repo}/automations/configuration")
 async def automation_configuration(owner: str, repo: str, request: Request):
-    """A repository's automation configuration, as real answers an account with no Copilot license:
-    every flag `false` on a repository the caller can see, and the agents backend's `Repository not
-    found` on one it cannot see or that does not exist, each under `application/json` with no
-    charset (:func:`answered_by_the_agents_backend`). No corpus record states a plan or a
-    repository's automation setting, and the writes of :data:`_AGENT_AUTOMATION_OPERATIONS` already
-    answer as that account. :func:`refuse_a_credential_on_an_agent_path` has read the credential.
+    """A repository's automation configuration. No corpus record states a plan or a repository's
+    automation setting, so this answers as an account with no Copilot license, as the writes of
+    :data:`_AGENT_AUTOMATION_OPERATIONS` do.
 
     Measured against api.github.com on 2026-12-14 between 03:57 and 03:59 UTC, each request on its
     own cache-busted URL with `Accept: application/vnd.github+json`: a token of an account with no

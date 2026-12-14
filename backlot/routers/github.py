@@ -591,6 +591,9 @@ async def _validate_path_owner(request: Request) -> None:
         return
     canonical = _org(request)
     if owner.lower() != canonical.lower():
+        if _an_agent_path(request.scope["path"]):
+            # the agents backend answers an owner it cannot find itself (`automation_configuration`)
+            return
         raise HTTPException(status_code=404, detail="Not Found")
     request.path_params[key] = canonical
 
@@ -855,6 +858,22 @@ _AGENT_AUTOMATION_TASKS_NOT_FOUND = (
     b'"message":"Automation not found or you do not have access"}\n'
 )
 _MISSION_CONTROL_WRITES = published.operations(_AGENT_MISSION_CONTROL_OPERATIONS)
+#: A repository's automation configuration, which :func:`refuse_a_credential_on_an_agent_path` hands
+#: on to :func:`automation_configuration` once the credential resolves. It is matched ahead of
+#: :data:`_AGENT_AUTOMATION_READS`, whose `…/automations/{}` would otherwise read `configuration` as
+#: an automation id.
+_AGENT_AUTOMATION_CONFIGURATION = published.operations(
+    ("GET /agents/repos/{}/{}/automations/configuration",)
+)
+#: Real's answers to :data:`_AGENT_AUTOMATION_CONFIGURATION` for a token that resolves, as
+#: :func:`automation_configuration` measures them.
+_AGENT_AUTOMATION_CONFIGURATION_BODY = (
+    b'{"allow_read_access_triggers":false,"automations_enabled":false,'
+    b'"can_manage_automations":false,"require_trigger_scoped_writes":false}\n'
+)
+_AGENT_REPOSITORY_NOT_FOUND = (
+    b'{"documentation_url":"https://docs.github.com/rest","message":"Repository not found"}\n'
+)
 
 
 def agent_head_allow(method: str, path: str) -> tuple[str, ...] | None:
@@ -1727,7 +1746,8 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
     (:data:`_AGENT_TAG_OPERATIONS`), :data:`_AGENT_AUTOMATION_NOT_FOUND` on one of
     :data:`_AGENT_AUTOMATION_READS` and :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND` on an automation's
     tasks (:data:`_AGENT_AUTOMATION_TASKS_READ`), and :data:`_COPILOT_PLAN_REQUIRED` on a `POST`,
-    `PUT`, `PATCH` or `DELETE`; an `OPTIONS` goes on to the router, though real answered it a 204
+    `PUT`, `PATCH` or `DELETE`; a `GET` of :data:`_AGENT_AUTOMATION_CONFIGURATION` goes on to
+    :func:`automation_configuration`, and an `OPTIONS` to the router, though real answered it a 204
     with the `access-control-*` headers. No version is read on the way
     (:func:`honours_api_version`).
 
@@ -1760,6 +1780,8 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
         _require(request)
     if request.method == "GET":
         path = request.scope["path"].removeprefix("/github")
+        if published.includes(_AGENT_AUTOMATION_CONFIGURATION, "GET", path):
+            return None
         if published.includes(_AGENT_TAG_READS, "GET", path):
             return Response(status_code=404)
         if published.includes(_AGENT_TAG_MEMBERSHIP, "GET", path):
@@ -4021,6 +4043,41 @@ async def get_repo(owner: str, repo: str, request: Request):
     ids = auth.visible_ids(request, caller)
     _require_repo(conn, repo, ids)
     return _repo_obj(conn, owner, repo, _api_base(request))
+
+
+@router.get("/agents/repos/{owner}/{repo}/automations/configuration")
+async def automation_configuration(owner: str, repo: str, request: Request):
+    """A repository's automation configuration, as real answers an account with no Copilot license:
+    every flag `false` on a repository the caller can see, and the agents backend's `Repository not
+    found` on one it cannot see or that does not exist, each under `application/json` with no
+    charset (:func:`answered_by_the_agents_backend`). No corpus record states a plan or a
+    repository's automation setting, and the writes of :data:`_AGENT_AUTOMATION_OPERATIONS` already
+    answer as that account. :func:`refuse_a_credential_on_an_agent_path` has read the credential.
+
+    Measured against api.github.com on 2026-12-14 between 03:57 and 03:59 UTC, each request on its
+    own cache-busted URL with `Accept: application/vnd.github+json`: a token of an account with no
+    Copilot license got :data:`_AGENT_AUTOMATION_CONFIGURATION_BODY`, 134 bytes with the keys in
+    alphabetical order rather than the published schema's, and `cache-control: private, no-store`,
+    on `core` and counted, on a public repository it does not own, one it maintains, and a public
+    repository and a fork another account owns; and :data:`_AGENT_REPOSITORY_NOT_FOUND`, 86 bytes,
+    on a repository that does not exist and on a private one it cannot see, an owner other than the
+    org served included. An account on GitHub Pro
+    got `automations_enabled` and `can_manage_automations` `true` on each of the four private
+    repositories it owns, and every flag `false` on its public repository, its fork and a public
+    repository it does not own. `…/automations/1` and `…/automations/configuratio` were the 404 of
+    :data:`_AGENT_AUTOMATION_NOT_FOUND`, so `configuration` is a route of its own. A `HEAD` is the
+    405 with the `Allow` lines of the automation-by-id row of :data:`_AGENT_HEAD_ALLOW`
+    (``backlot.errors.github.head_method_not_allowed``).
+    """
+    request.state.github_agents_backend = True
+    ids = auth.visible_ids(request, _require(request))
+    if owner != _org(request) or not _repo_visible(auth.conn(request), repo, ids):
+        return Response(_AGENT_REPOSITORY_NOT_FOUND, status_code=404, media_type="application/json")
+    return Response(
+        _AGENT_AUTOMATION_CONFIGURATION_BODY,
+        media_type="application/json",
+        headers={"cache-control": "private, no-store"},
+    )
 
 
 #: The values `state` takes on the issue and pull listings, as GitHub's OpenAPI description declares

@@ -339,8 +339,9 @@ def head_method_not_allowed(request: Request, response: Response) -> Response | 
     (2026-11-23). On an `/agents/repos` or `/agents/tasks` operation the 405 names the methods of
     :data:`backlot.routers.github._AGENT_HEAD_ALLOW`, one `Allow` line each. The credential is read
     before the 405 — with no `Authorization` or a bad bearer each was the 401 — so the GET's answer
-    decides: only its 404, the answer a token that resolves gets, is refused this way, and the 405
-    of a tag membership, which gets its `Allow` lines once. A `HEAD` on a path no operation names
+    decides: only the answers a token that resolves gets are refused this way, the 404 and the 200
+    of a repository's automation configuration, and the 405 of a tag membership, which gets its
+    `Allow` lines once. A `HEAD` on a path no operation names
     keeps the GET's answer: the JSON 404 on `/agents/automations/1/nosuch` and
     `/agents/automations/`, and the text 404 on `/agents/repos/{o}/{r}/nosuch` and
     `/agents/tasks/1/nosuch` (2026-11-24). One on an operation spelt in another case keeps the GET's
@@ -350,7 +351,7 @@ def head_method_not_allowed(request: Request, response: Response) -> Response | 
     """
     from backlot.routers.github import agent_head_allow, is_an_automations_operation
 
-    if response.status_code not in (404, 405):
+    if response.status_code not in (200, 404, 405):
         return None
     if is_an_automations_operation("GET", request.scope["path"]):
         allow = ("GET",)

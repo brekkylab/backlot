@@ -3132,6 +3132,7 @@ async def list_owners(request: Request):
 
 
 _P_PROPERTIES = [qp("archived", "boolean"), qp("dataSensitivity"), qp("properties")]
+_DATA_SENSITIVITIES = ("highly_sensitive", "non_sensitive", "sensitive")
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _DATETIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9:.]+(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?")
 
@@ -3157,15 +3158,19 @@ def _property_type(values: list) -> tuple[str, str]:
 
 
 def _property_definition(name: str, group: str, seen: dict) -> dict:
-    """One property definition, read off the values the caller's records hold for it. The corpus
-    does not say which properties HubSpot defines, so each reads as a custom property labelled by
-    its name; an enumeration's options are the values those records hold, in sorted order."""
+    """One property definition, read off the values the caller's records hold for it, in the
+    members and order real served a custom contact property in (api.hubapi.com, 2026-12-14). The
+    corpus does not say which properties HubSpot defines, so each reads as a custom property
+    labelled by its name, created by the author of the earliest record holding it and updated by
+    the author of the latest. An enumeration's options are the strings, numbers and booleans those
+    records hold, in sorted order."""
     kind, field = _property_type(seen["values"])
     options: set[str] = set()
     if kind == "enumeration":
         for value in seen["values"]:
             for item in value if isinstance(value, list) else [value]:
-                options.add(_served_property(item))
+                if isinstance(item, (str, int, float)):
+                    options.add(_served_property(item))
     return {
         "updatedAt": _crm_time(seen["updated"]),
         "createdAt": _crm_time(seen["created"]),
@@ -3179,12 +3184,14 @@ def _property_definition(name: str, group: str, seen: dict) -> dict:
             {"label": value, "value": value, "displayOrder": i, "hidden": False}
             for i, value in enumerate(sorted(options))
         ],
+        "createdUserId": str(_user_id(seen["creator"])),
+        "updatedUserId": str(_user_id(seen["updater"])),
         "displayOrder": -1,
         "calculated": False,
         "externalOptions": False,
+        "archived": False,
         "hasUniqueValue": False,
         "hidden": False,
-        "hubspotDefined": False,
         "modificationMetadata": {
             "archivable": True,
             "readOnlyDefinition": False,
@@ -3192,7 +3199,6 @@ def _property_definition(name: str, group: str, seen: dict) -> dict:
         },
         "formField": True,
         "dataSensitivity": "non_sensitive",
-        "archived": False,
     }
 
 
@@ -3202,9 +3208,12 @@ def _property_definition(name: str, group: str, seen: dict) -> dict:
     openapi_extra={"parameters": _P_PROPERTIES},
 )
 async def list_properties(object_type: str, request: Request):
-    """Every property the caller's records of the type hold, by name. `properties` keeps the names
-    it lists; `archived=true` and a `dataSensitivity` other than `non_sensitive` list none, since
-    no property here is archived or sensitive."""
+    """Every property the caller's records of the type hold, by name. `archived=true` and a
+    `dataSensitivity` other than `non_sensitive` list none, since no property here is archived or
+    sensitive. Measured against api.hubapi.com on 2026-12-14: `properties`, comma-separated or
+    repeated, names the members each definition keeps, so a name no definition has leaves each
+    `{}` and an empty one keeps them whole; `dataSensitivity` is read in any case, and a value
+    outside its enum is a 400 with no `category`."""
     caller = _caller(request)
     if caller is None:
         return _unauthenticated()
@@ -3212,7 +3221,17 @@ async def list_properties(object_type: str, request: Request):
     if spellings is None:
         return _unknown_type(object_type)
     qp = request.query_params
-    sensitivity = qp.get("dataSensitivity") or "non_sensitive"
+    sensitivity = (qp.get("dataSensitivity") or "non_sensitive").lower()
+    if sensitivity not in _DATA_SENSITIVITIES:
+        return _EscapedJSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "message": (
+                    f"Invalid enum constant '{qp['dataSensitivity']}' for class DataSensitivity"
+                ),
+            },
+        )
     if _flag(_first_query(qp, "archived")) or sensitivity != "non_sensitive":
         return {"results": []}
     seen: dict[str, dict] = {}
@@ -3223,22 +3242,28 @@ async def list_properties(object_type: str, request: Request):
         updated = row["created_ts"] if row["updated_ts"] is None else row["updated_ts"]
         for name, value in _props(row).items():
             entry = seen.setdefault(
-                name, {"values": [], "created": row["created_ts"], "updated": updated}
+                name,
+                {
+                    "values": [],
+                    "created": row["created_ts"],
+                    "creator": row["author_email"],
+                    "updated": updated,
+                    "updater": row["author_email"],
+                },
             )
             if value is not None:
                 entry["values"].append(value)
-            entry["created"] = min(entry["created"], row["created_ts"])
-            entry["updated"] = max(entry["updated"], updated)
+            if row["created_ts"] < entry["created"]:
+                entry["created"], entry["creator"] = row["created_ts"], row["author_email"]
+            if updated > entry["updated"]:
+                entry["updated"], entry["updater"] = updated, row["author_email"]
     canonical = _canonical(object_type) or object_type
     group = f"{_PLURAL.get(canonical, canonical)}information"
-    wanted = _keep(qp.get("properties"))
-    return {
-        "results": [
-            _property_definition(name, group, seen[name])
-            for name in sorted(seen)
-            if not wanted or name in wanted
-        ]
-    }
+    members = [m for value in qp.getlist("properties") for m in value.split(",") if m]
+    definitions = [_property_definition(name, group, seen[name]) for name in sorted(seen)]
+    if members:
+        definitions = [{k: v for k, v in d.items() if k in members} for d in definitions]
+    return {"results": definitions}
 
 
 _LISTS_COUNT_MAX = 500

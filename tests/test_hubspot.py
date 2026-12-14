@@ -4882,11 +4882,13 @@ def _properties(r) -> list[tuple[str, str, str]]:
 
 def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
     """One definition per property the type's records hold, archived records' among them, by name,
-    each a custom property labelled by its name. `properties` keeps the names it lists, and
-    `archived=true` and a sensitive `dataSensitivity` list none."""
+    each a custom property labelled by its name, in real's members and order. `properties` names
+    the members each definition keeps, `archived=true` and a sensitive `dataSensitivity` list none,
+    and a `dataSensitivity` outside its enum is a 400."""
     url = "/hubspot/crm/v3/properties/companies"
     r = client.get(url, headers=admin_h)
-    assert _properties(r) == [
+    typed = _properties(r)
+    assert typed == [
         ("domain", "string", "text"),
         ("employees", "string", "text"),
         ("founded", "date", "date"),
@@ -4897,7 +4899,9 @@ def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
     domain = r.json()["results"][0]
     for stamp in (domain.pop("createdAt"), domain.pop("updatedAt")):
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", stamp)
-    assert domain == {
+    for user in (domain.pop("createdUserId"), domain.pop("updatedUserId")):
+        assert re.fullmatch(r"[1-9][0-9]*", user)
+    custom = {
         "name": "domain",
         "label": "domain",
         "type": "string",
@@ -4908,9 +4912,9 @@ def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
         "displayOrder": -1,
         "calculated": False,
         "externalOptions": False,
+        "archived": False,
         "hasUniqueValue": False,
         "hidden": False,
-        "hubspotDefined": False,
         "modificationMetadata": {
             "archivable": True,
             "readOnlyDefinition": False,
@@ -4918,34 +4922,52 @@ def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
         },
         "formField": True,
         "dataSensitivity": "non_sensitive",
-        "archived": False,
     }
+    assert list(domain.items()) == list(custom.items())
+    assert client.get(url, headers=admin_h, params={"properties": ""}).json() == r.json()
+    names = [name for name, _, _ in typed]
     rows = [
-        ("companies", {"properties": "name,domain"}, 200, [("domain",), ("name",)]),
-        ("company", {"properties": "name"}, 200, [("name",)]),
+        ("companies", {"properties": "name,label"}, 200, [{"name": n, "label": n} for n in names]),
+        ("company", {"properties": "name"}, 200, [{"name": n} for n in names]),
+        (
+            "companies",
+            [("properties", "name"), ("properties", "type")],
+            200,
+            [{"name": n, "type": t} for n, t, _ in typed],
+        ),
+        ("companies", {"properties": "domain,industry"}, 200, [{}] * len(names)),
         ("companies", {"archived": "true"}, 200, []),
-        ("companies", {"dataSensitivity": "sensitive"}, 200, []),
+        ("companies", {"dataSensitivity": "SENSITIVE"}, 200, []),
+        (
+            "companies",
+            {"dataSensitivity": "bogus"},
+            400,
+            {
+                "status": "error",
+                "message": "Invalid enum constant 'bogus' for class DataSensitivity",
+            },
+        ),
         ("deals", {}, 200, []),
-        ("widgets", {}, 400, None),
+        ("widgets", {}, 400, _cannot_infer("widgets")),
     ]
     answered, expected = [], []
-    for object_type, params, status, names in rows:
+    for object_type, params, status, served in rows:
         r = client.get(f"/hubspot/crm/v3/properties/{object_type}", headers=admin_h, params=params)
-        got = [(p["name"],) for p in r.json()["results"]] if r.status_code == 200 else None
+        got = r.json()["results"] if r.status_code == 200 else _body(r)
         answered.append((object_type, params, r.status_code, got))
-        expected.append((object_type, params, status, names))
+        expected.append((object_type, params, status, served))
     assert answered == expected
-    refused = client.get("/hubspot/crm/v3/properties/widgets", headers=admin_h)
-    assert _body(refused) == _cannot_infer("widgets")
 
 
 def test_hubspot_a_propertys_type_is_read_off_its_values(tmp_path):
     """A property whose values are each a boolean is a `bool`, each a number a `number`, any a list
-    an `enumeration` whose options are the values held, each an ISO date or time a `date` or
-    `datetime`, and anything else a `string`."""
+    an `enumeration` whose options are the strings, numbers and booleans held, each an ISO date or
+    time a `date` or `datetime`, and anything else a `string`."""
     held = [
         {"opted_in": True, "score": 3, "tags": ["a", "b"], "met": "2026-03-01", "seen": "x"},
         {"opted_in": False, "score": 4.5, "tags": "c", "met": "2026-03-02T10:00:00Z", "seen": 1},
+        {"tags": ["d", None]},
+        {"tags": [{"value": "e"}]},
     ]
     records = [
         {
@@ -4976,6 +4998,7 @@ def test_hubspot_a_propertys_type_is_read_off_its_values(tmp_path):
         ("a", "a", 0),
         ("b", "b", 1),
         ("c", "c", 2),
+        ("d", "d", 3),
     ]
 
 

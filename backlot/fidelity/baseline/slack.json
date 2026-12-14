@@ -3,8 +3,24 @@
   "endpoints": [
     "https://docs.slack.dev/reference/methods.md"
   ],
-  "measured": "2026-12-10",
+  "measured": "2026-12-14",
   "operations": [
+    {
+      "operation": "admin.analytics.channels.activity",
+      "id": "admin.analytics.channels.activity",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `admin.analytics:read` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `admin.analytics.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `admin.analytics:read` for a user token only and says the method is only available on an Enterprise plan, and no credential in the environment holds that scope or belongs to an Enterprise organization (`auth.test` names no `enterprise_id`), so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "admin.analytics.channels.metadata",
+      "id": "admin.analytics.channels.metadata",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `admin.analytics:read` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `admin.analytics.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `admin.analytics:read` for a user token only and says the method is only available on an Enterprise plan, and no credential in the environment holds that scope or belongs to an Enterprise organization (`auth.test` names no `enterprise_id`), so a successful response shape rests on the reference alone."
+    },
     {
       "operation": "admin.analytics.getFile",
       "id": "admin.analytics.getFile",
@@ -1066,6 +1082,38 @@
       "severity": "gap"
     },
     {
+      "operation": "apps.collaborators.add",
+      "id": "apps.collaborators.add",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `app_configurations:write` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `apps.collaborators.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `app_configurations:write` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "apps.collaborators.list",
+      "id": "apps.collaborators.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `app_configurations:read` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `apps.collaborators.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `app_configurations:read` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "apps.collaborators.remove",
+      "id": "apps.collaborators.remove",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `app_configurations:write` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `apps.collaborators.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `app_configurations:write` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "apps.connectManager",
+      "id": "apps.connectManager",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `app_configurations:write` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `apps.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `app_configurations:write` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
       "operation": "apps.connections.open",
       "id": "apps.connections.open",
       "status": "missing",
@@ -1136,6 +1184,14 @@
       "severity": "gap"
     },
     {
+      "operation": "apps.disconnectManager",
+      "id": "apps.disconnectManager",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `app_configurations:write` to a user token without that scope, and `missing_scope` naming `app_configurations:write` to a bot token too, where `apps.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Slack's reference lists `app_configurations:write` for a user token and for a bot token, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
       "operation": "apps.event.authorizations.list",
       "id": "apps.event.authorizations.list",
       "status": "missing",
@@ -1155,6 +1211,22 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "apps.managed.teamAccess.revoke",
+      "id": "apps.managed.teamAccess.revoke",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `not_an_enterprise` to a user token whose `auth.test` names no `enterprise_id` and to a bot token, where `apps.managed.teamAccess.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Slack's reference asks for an org-level token, and no credential in the environment belongs to an Enterprise organization, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "apps.managedInstall",
+      "id": "apps.managedInstall",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `managed_apps:install` to a user token without that scope, and `missing_scope` naming `managed_apps:install` to a bot token too, where `apps.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Slack's reference lists `managed_apps:install` for a user token and for a bot token, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
     },
     {
       "operation": "apps.manifest.create",

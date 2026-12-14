@@ -3524,6 +3524,35 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         (three + " and created < endOfWeek()", {"Guide", "Child", "Grand"}),
         (three + " and created < endOfYear()", {"Guide", "Child", "Grand"}),
         (three + ' and created > endOfDay("-10y")', {"Guide", "Child", "Grand"}),
+        # relative dates real ran: spaces or a tab around one, a non-ASCII digit, a sign, a number
+        # of minutes about 4,083 years ahead, dates before year 1, searched with the year of their
+        # era as `_cql_searched_instant` in `backlot.routers.atlassian` records, and 9999-12-30
+        (three + ' and created < now("1d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now(" 1d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("1d ")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("\t1d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("\u0665d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("+1d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("100000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created > now("2147483647m")', set()),
+        (three + ' and created > now("-800000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("-800000d")', set()),
+        (three + ' and created > now("-1500000d")', set()),
+        (three + ' and created < now("-1500000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created > now("-3000000d")', set()),
+        (three + ' and created >= now("-3000000d")', set()),
+        (three + ' and created < now("-3000000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created <= now("-3000000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created = now("-3000000d")', set()),
+        (three + f' and created > now("{_days_from_today(-9999, 10, 17)}d")', set()),
+        (
+            three + f' and created < now("{_days_from_today(-9999, 10, 17)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (
+            three + f' and created < now("{_days_from_today(9999, 12, 30)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
         # `title` under `=` and `in (...)`: the whole title, case aside
         (three + ' and title = "Guide"', {"Guide"}),
         (three + ' and title != "Guide"', {"Child", "Grand"}),
@@ -4555,10 +4584,20 @@ def _unrecognized_status(value):
 
 _BLANK_LABEL = _bare(400, "java.lang.IllegalArgumentException: Label name cannot be blank")
 
-# What `space?spaceKey=`, `space?type=`, `space?status=` and `space?label=` list over the bundled
-# corpus: query, caller, expected names or refusal, and whether the result has a `next`. Backlot
-# serves no labelled spaces; ava reaches `handbook` alone, and both spaces are `global` and
-# `current`.
+
+def _bad_favourite(value):
+    return _bare(
+        400,
+        "org.springframework.web.method.annotation.MethodArgumentTypeMismatchException: Failed to"
+        " convert value of type 'java.lang.String' to required type 'java.lang.Boolean'; nested"
+        f" exception is java.lang.IllegalArgumentException: Invalid boolean value [{value}]",
+    )
+
+
+# What `space?spaceKey=`, `space?type=`, `space?status=`, `space?label=` and `space?favourite=` list
+# over the bundled corpus: query, caller, expected names or refusal, and whether the result has a
+# `next`. Backlot serves no labelled or favourite spaces; ava reaches `handbook` alone, and both
+# spaces are `global` and `current`.
 # fmt: off
 _SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "admin", ["people-ops"], False),
@@ -4632,6 +4671,19 @@ _SPACE_FILTER_ROWS = [
     ([("status", "bogus"), ("start", "-1")], "admin", _unrecognized_status("bogus"), False),
     ([("status", "current"), ("limit", "1")], "admin", ["handbook"], True),
     ([("status", "current"), ("limit", "1")], "ava", ["handbook"], False),
+    ([("favourite", "true")], "admin", [], False),
+    ([("favourite", "TRUE")], "admin", [], False),
+    ([("favourite", "yes")], "admin", [], False),
+    ([("favourite", " 1 ")], "admin", [], False),
+    ([("favourite", "false")], "admin", ["handbook", "people-ops"], False),
+    ([("favourite", "off")], "admin", ["handbook", "people-ops"], False),
+    ([("favourite", " ")], "admin", ["handbook", "people-ops"], False),
+    ([("favourite", ""), ("favourite", "true")], "admin", ["handbook", "people-ops"], False),
+    ([("favourite", "true"), ("favourite", "abc")], "admin", [], False),
+    ([("favourite", "abc")], "admin", _bad_favourite("abc"), False),
+    ([("favourite", " abc")], "admin", _bad_favourite(" abc"), False),
+    ([("favourite", "abc"), ("favourite", "true")], "admin", _bad_favourite("abc,true"), False),
+    ([("favourite", "abc"), ("limit", "abc")], "admin", _bad_favourite("abc"), False),
 ]
 # fmt: on
 
@@ -4666,7 +4718,7 @@ def test_confluence_listings_declare_the_parameters_they_read(client):
     rows = [
         (
             "/atlassian/wiki/rest/api/space",
-            {"expand", "spaceKey", "type", "status", "label", "limit", "start"},
+            {"expand", "spaceKey", "type", "status", "label", "favourite", "limit", "start"},
         ),
         (
             "/atlassian/wiki/rest/api/content",
@@ -5207,6 +5259,106 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
                     "space",
                 ],
             ),
+            (
+                "childTypes",
+                ["childTypes"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "childTypes.page",
+                ["childTypes"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "childTypes.all",
+                ["childTypes"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "operations",
+                ["operations"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "restrictions.read.restrictions.user",
+                ["restrictions"],
+                [
+                    "container",
+                    "metadata",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
         ]
         reads = [
             c.get(f"{api}/content/{pid}", headers=h, params={"expand": expand}).json()
@@ -5217,6 +5369,79 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
             ([*first, *members, "_expandable", "_links"], names)
             for _expand, members, names in expansions
         ]
+        # What `childTypes`, `operations` and `restrictions` hold: the page has a child page and
+        # no comment, and its `read` restrictions are what `restriction/byOperation` serves.
+        kinds = (
+            "database",
+            "folder",
+            "attachment",
+            "slide",
+            "comment",
+            "embed",
+            "page",
+            "whiteboard",
+        )
+        assert reads[-5]["childTypes"] == {"_expandable": dict.fromkeys(["all", *kinds], "")}
+        assert list(reads[-4]["childTypes"]) == ["page", "_expandable"]
+        assert list(reads[-4]["childTypes"]["_expandable"]) == [
+            "all",
+            *(k for k in kinds if k != "page"),
+        ]
+        child_types, operations, restrictions = (
+            j[m] for j, (_e, [m], _n) in zip(reads[-3:], expansions[-3:], strict=True)
+        )
+        by_operation = c.get(
+            f"{api}/content/{pid}/restriction/byOperation",
+            headers=h,
+            params={"expand": "read.restrictions.user"},
+        ).json()
+        assert [
+            list(child_types.items()),
+            [(o["operation"], o["targetType"]) for o in operations],
+            list(restrictions.items()),
+        ] == [
+            [
+                (
+                    kind,
+                    {
+                        "value": kind == "page",
+                        "_links": {
+                            "self": f"http://testserver/wiki/rest/api/content/{pid}/child/{kind}"
+                        },
+                    },
+                )
+                for kind in kinds
+            ],
+            [
+                ("read", "page"),
+                ("update", "page"),
+                ("clear_permissions", "page"),
+                ("view_analytics", "page"),
+                ("set_reaction", "page"),
+                ("view_reaction", "page"),
+                ("create_public_link", "page"),
+                ("create", "database"),
+                ("create", "folder"),
+                ("create", "attachment"),
+                ("create", "slide"),
+                ("create", "comment"),
+                ("create", "page"),
+                ("create", "embed"),
+                ("create", "whiteboard"),
+            ],
+            [
+                ("read", by_operation["read"]),
+                ("_expandable", {"update": ""}),
+                (
+                    "_links",
+                    {
+                        "self": f"http://testserver/wiki/rest/api/content/{pid}"
+                        "/restriction/byOperation"
+                    },
+                ),
+            ],
+        ]
+        assert list(by_operation["read"]["restrictions"]) == ["user", "_expandable"]
         # What `container`, `children` and `metadata` hold.
         both = reads[3]
         assert both["container"] == both["space"]
@@ -6307,13 +6532,23 @@ _NO_LISTS = "_expandable{restrictions content} _links"
 
 @pytest.fixture(scope="module")
 def private_page(tmp_path_factory):
-    """One private Confluence page, built once for every `expand` row."""
+    """One private Confluence page under a parent of its own, built once for every `expand` row."""
     return tiny_corpus(
         tmp_path_factory.mktemp("private_page"),
         [
             {
                 "source_type": "confluence",
+                "doc_id": "c1",
+                "space": "hb",
+                "title": "Parent",
+                "content": "x",
+                "author_email": "a@x.com",
+                "visibility": "private",
+            },
+            {
+                "source_type": "confluence",
                 "doc_id": "c2",
+                "parent": "c1",
                 "space": "hb",
                 "title": "P",
                 "content": "x",
@@ -6446,7 +6681,7 @@ _RESTRICTION_EXPAND_ROWS = [
 
 def test_confluence_restrictions_answer_what_expand_names_in_real_shape(private_page):
     """Each row is real's answer to the same query, member names and order, as measured where
-    `_restriction_expansions` and the comment in `confluence_restrictions` say. Every operation
+    `_restriction_expansions` and the comment in `_restriction_operations` say. Every operation
     served links to itself, and the answer ends with real's links."""
     import asyncio
     import types
@@ -6525,6 +6760,193 @@ def test_confluence_restrictions_answer_what_expand_names_in_real_shape(private_
         actual.append((query, _members(result)))
         expected.append((query, members))
     assert actual == expected
+
+
+def test_confluence_restrictions_serve_the_members_an_item_names_past_content(private_page):
+    """Each row is a page under `read` with the members its items name, as the comment in
+    `_restriction_operations` records them, and the loop after the rows holds a page's
+    `restrictions` to the answer the same items get on their own."""
+    import asyncio
+    import types
+
+    from starlette.requests import Request
+
+    from backlot.acl import Acl
+    from backlot.routers.atlassian import confluence_restrictions
+
+    s = private_page
+    conn = store.connect_ro(s.db_path)
+    cid = served_id("confluence", "c2")
+    parent = served_id("confluence", "c1")
+    app = types.SimpleNamespace(
+        state=types.SimpleNamespace(
+            conn=conn,
+            acl=Acl.load(s.tokens_path, s.admin_token, s.org_name),
+        )
+    )
+    scope = {
+        "type": "http",
+        "scheme": "http",
+        "server": ("m", 80),
+        "path": "/",
+        "query_string": b"",
+        "app": app,
+        "headers": [(b"authorization", f"Bearer {s.admin_token}".encode())],
+    }
+    bare = ["id", "type", "ari", "base64EncodedAri", "status", "title"]
+    tail = ["_expandable", "_links"]
+    rows = [
+        ("read.content.space", [*bare, "space", "macroRenderedOutput", "extensions", *tail]),
+        ("read.content.history", [*bare, "history", "macroRenderedOutput", "extensions", *tail]),
+        ("read.content.version", [*bare, "version", "macroRenderedOutput", "extensions", *tail]),
+        (
+            "read.content.ancestors",
+            [*bare, "ancestors", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.body.storage",
+            [*bare, "macroRenderedOutput", "body", "extensions", *tail],
+        ),
+        (
+            "read.content.restrictions",
+            [*bare, "macroRenderedOutput", "extensions", "restrictions", *tail],
+        ),
+        (
+            "read.content.operations",
+            [*bare, "operations", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.children",
+            [*bare, "children", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.childTypes",
+            [*bare, "childTypes", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.descendants",
+            [*bare, "descendants", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.container",
+            [*bare, "container", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.metadata",
+            [*bare, "macroRenderedOutput", "metadata", "extensions", *tail],
+        ),
+        ("read.content.bogus", [*bare, "macroRenderedOutput", "extensions", *tail]),
+        (
+            "expand=read.content,read.restrictions.space,read.bogus.body.storage",
+            [*bare, "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "expand=read.content.restrictions,read.content.metadata,read.content.body.storage,"
+            "read.content.container,read.content.descendants,read.content.childTypes,"
+            "read.content.children,read.content.operations,read.content.ancestors,"
+            "read.content.version,read.content.history,read.content.space",
+            [
+                *bare,
+                "space",
+                "history",
+                "version",
+                "ancestors",
+                "operations",
+                "children",
+                "childTypes",
+                "descendants",
+                "container",
+                "macroRenderedOutput",
+                "body",
+                "metadata",
+                "extensions",
+                "restrictions",
+                *tail,
+            ],
+        ),
+    ]
+    named = (
+        "space",
+        "history",
+        "version",
+        "ancestors",
+        "operations",
+        "children",
+        "childTypes",
+        "descendants",
+        "container",
+        "body",
+        "metadata",
+        "restrictions",
+    )
+    for query, members in rows:
+        scope["query_string"] = (
+            query if query.startswith("expand=") else f"expand={query}"
+        ).encode()
+        request = Request(scope)
+        result = asyncio.run(confluence_restrictions(str(cid), request))
+        content = result["read"]["content"]
+        assert list(content) == members, query
+        served = [m for m in named if m in content]
+        assert served == [m for m in named if m in members], query
+        assert [m for m in served if m in content["_expandable"]] == [], query
+        assert len(content["_expandable"]) == 15 - len(served), query
+        for space in [content[m] for m in ("space", "container") if m in content]:
+            assert list(space) == [
+                "id",
+                "ari",
+                "key",
+                "alias",
+                "name",
+                "type",
+                "status",
+                "_expandable",
+                "_links",
+            ], query
+            assert space["name"] == "hb"
+        if "history" in content:
+            assert list(content["history"]) == [
+                "latest",
+                "createdBy",
+                "createdDate",
+                "_expandable",
+                "_links",
+            ], query
+        if "version" in content:
+            assert list(content["version"]) == [
+                "by",
+                "when",
+                "friendlyWhen",
+                "message",
+                "number",
+                "minorEdit",
+                "contentTypeModified",
+                "_expandable",
+                "_links",
+            ], query
+        if "ancestors" in content:
+            assert [a["title"] for a in content["ancestors"]] == ["Parent"], query
+            assert content["ancestors"][0]["id"] == str(parent), query
+        if "operations" in content:
+            assert len(content["operations"]) == 15, query
+            assert content["operations"][0] == {"operation": "read", "targetType": "page"}, query
+        if "childTypes" in content:
+            assert list(content["childTypes"]) == ["_expandable"], query
+            assert list(content["childTypes"]["_expandable"])[:2] == ["all", "database"], query
+        if "body" in content:
+            assert list(content["body"]) == ["storage", "_expandable"], query
+            assert content["body"]["storage"]["representation"] == "storage", query
+        if "restrictions" in content:
+            assert list(content["restrictions"]) == ["_expandable", "_links"], query
+            assert content["restrictions"]["_expandable"] == {"read": "", "update": ""}, query
+    for tail in ("read", "update", "read.restrictions.user", "update.restrictions"):
+        scope["query_string"] = f"expand=read.content.restrictions.{tail}".encode()
+        restrictions = asyncio.run(confluence_restrictions(str(cid), Request(scope)))["read"][
+            "content"
+        ]["restrictions"]
+        scope["query_string"] = f"expand={tail}".encode()
+        answer = asyncio.run(confluence_restrictions(str(cid), Request(scope)))
+        assert restrictions == {**answer, "_links": {"self": answer["_links"]["self"]}}, tail
 
 
 _HANDBOOK = served_id("confluence", "cf-handbook")
@@ -15947,6 +16369,9 @@ def test_jira_operations_that_answer_an_accept_with_no_406(client):
 
 
 _CQL_PREFIX = "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
+_CQL_FAILED_PREFIX = "com.atlassian.confluence.api.service.exceptions.ecosystem.ServiceException: "
+_CQL_DATE_FAILED = "IllegalArgumentException executing cql : "
+_CQL_EMPTY_DATE = "java.lang.StringIndexOutOfBoundsException: Index 0 out of bounds for length 0"
 _CQL_NOT_PARSED = "Could not parse cql : "
 _CQL_CURRENT_SPACE = (
     "Unable to execute function 'currentSpace', the required contexts were not present : space"
@@ -15981,9 +16406,18 @@ _CQL_USER_OPERATOR = (
 )
 
 
+def _days_from_today(year, month, day):
+    """How many days from today, in UTC, ``(year, month, day)`` falls, for a year past 9999 or
+    before 1 as well."""
+    cycles, year = divmod(year - 1, 400)
+    today = datetime.now(timezone.utc).date()
+    return (datetime(year + 1, month, day).date() - today).days + cycles * 146_097
+
+
 # What real answered each `cql` with on Confluence Cloud, as `_CQL_TOKEN`, `_cql_written_back`
 # and `_cql_refusal` in `backlot.routers.atlassian` record it: the `cqlQuery` of a 200, or the
-# message of a 400 after `_CQL_PREFIX`.
+# message of a 400 after `_CQL_PREFIX`, or of a 500 after `_CQL_FAILED_PREFIX` unless it names a
+# `java.lang` exception.
 _CQL_PARSE_ROWS = [
     *[
         (cql, 200, written)
@@ -16340,6 +16774,8 @@ _CQL_PARSE_ROWS = [
             ("type = now(.5)", "Invalid relative date : .5"),
             ("type = now(1.0)", "Invalid relative date : 1.0"),
             ("type = now(01.5)", "Invalid relative date : 01.5"),
+            ("type = now(99999999999)", "Invalid relative date : 99999999999"),
+            ("type = now(9223372036854775807)", "Invalid relative date : 9223372036854775807"),
             ("type = now(1, 2)", _CQL_NOT_PARSED),
             ("created > now(1) and id=abc", "Invalid relative date : 1"),
             ("id=abc and created > now(1)", _CQL_CONTENT_ID),
@@ -16472,6 +16908,27 @@ _CQL_PARSE_ROWS = [
             ('created > now("+1")', "Invalid relative date : +1"),
             ('created > startOfDay("1")', "Invalid relative date : 1"),
             ('label = now("1")', "Invalid relative date : 1"),
+            ('created > now("x1")', "Invalid relative date : x1"),
+            ('created > now("1dd")', "Invalid relative date : 1dd"),
+            ('created > now("1 d")', "Invalid relative date : 1 d"),
+            ('created > now("2147483648d")', "Invalid relative date : 2147483648d"),
+            ('created > now("9999999999d")', "Invalid relative date : 9999999999d"),
+            ('created > now("3000000d")', _REFUSED),
+            ('created > now("2147483647d")', _REFUSED),
+            ('created > now("-2147483648d")', _REFUSED),
+            ('created > now("2147483647h")', _REFUSED),
+            ('created > now("2147483647w")', _REFUSED),
+            ('created > now("2147483647M")', _REFUSED),
+            ('created > now("292276967y")', _REFUSED),
+            ('created > now("-292277080y")', _REFUSED),
+            (f'created > now("{_days_from_today(10000, 1, 2)}d")', _REFUSED),
+            (f'created > now("{_days_from_today(-9999, 10, 14)}d")', _REFUSED),
+            ('created > now("\u20031d")', "Invalid relative date : \u20031d"),
+            ('created > now("3000000d") and id = abc', _CQL_CONTENT_ID),
+            ('id = abc and created > now("1x")', _CQL_CONTENT_ID),
+            ('id = abc and created > now("")', _CQL_CONTENT_ID),
+            ('id = abc and created > now("300000000y")', _CQL_CONTENT_ID),
+            ('id = abc and created > now("2147483647y")', _CQL_CONTENT_ID),
             ('created > now("-1d", "x")', _CQL_NOT_PARSED),
             ("id in recentlyViewedContent()", _CQL_NOT_PARSED),
             ('label = currentUser("x")', _CQL_NOT_PARSED),
@@ -19273,25 +19730,73 @@ _CQL_PARSE_ROWS = [
             ("(label = select) type", _cql_reserved("select")),
         ]
     ],
+    # A relative date real cannot apply: a unit, its last character, none of the six it takes,
+    # years that take the year past a Java `int` or past the years real's dates hold, and one
+    # empty once trimmed, each answered where it stands in the CQL, as `_cql_function_cannot_run`
+    # and `_cql_apply_offset` in `backlot.routers.atlassian` record them.
+    *[
+        (cql, 500, message)
+        for cql, message in [
+            ('created > now("12")', _CQL_DATE_FAILED),
+            ('created > now("1x")', _CQL_DATE_FAILED),
+            ('created > now("+1x")', _CQL_DATE_FAILED),
+            ('created > now("-1x")', _CQL_DATE_FAILED),
+            ('created > now("1D")', _CQL_DATE_FAILED),
+            ('created > now("1s")', _CQL_DATE_FAILED),
+            ('created > now("1.")', _CQL_DATE_FAILED),
+            ("created > now(12)", _CQL_DATE_FAILED),
+            ("created > startOfDay(01)", _CQL_DATE_FAILED),
+            ("label = endOfMonth(1.)", _CQL_DATE_FAILED),
+            ("type = now(1.)", _CQL_DATE_FAILED),
+            ("type = now(00)", _CQL_DATE_FAILED),
+            ("type = now(2147483648)", _CQL_DATE_FAILED),
+            ("type = now(9999999999)", _CQL_DATE_FAILED),
+            ('type = now("10")', _CQL_DATE_FAILED),
+            ('created > now("1x") and id = abc', _CQL_DATE_FAILED),
+            ('created > now("292276968y")', _CQL_DATE_FAILED),
+            ('created > now("-292277081y")', _CQL_DATE_FAILED),
+            ('created > now("300000000y")', _CQL_DATE_FAILED),
+            ('created > now("-2147483648y")', _CQL_DATE_FAILED),
+            ('created > now("")', _CQL_EMPTY_DATE),
+            ('created > now(" ")', _CQL_EMPTY_DATE),
+            ('created > now("") and id = abc', _CQL_EMPTY_DATE),
+            *[
+                (
+                    cql,
+                    "java.lang.ArithmeticException: The calculation caused an overflow: "
+                    f"{datetime.now(timezone.utc).year} + 2147483647",
+                )
+                for cql in (
+                    'created > now("2147483647y")',
+                    'created > now("2147483647y") and id = abc',
+                )
+            ],
+        ]
+    ],
 ]
 
 
 def test_confluence_cql_search_reads_the_query_as_real_does(client, admin_h):
-    """The rows `_CQL_PARSE_ROWS` records, each refusal with the `data` object of a service
-    refusal but `_REFUSED`, the search service's, which carries none."""
+    """The rows `_CQL_PARSE_ROWS` records, each in JSON, and each refusal with the `data` object of
+    a service refusal but `_REFUSED`, the search service's, and a `java.lang` exception's 500, which
+    carry none."""
 
     def answer(status, written):
+        media = "application/json"
         if status == 200:
-            return (200, written)
-        if written == _REFUSED:
-            return (400, {"statusCode": 400, "message": _REFUSED})
+            return (200, media, written)
+        if written == _REFUSED or written.startswith("java.lang."):
+            return (status, media, {"statusCode": status, "message": written})
+        prefix = _CQL_PREFIX if status == 400 else _CQL_FAILED_PREFIX
         refused = {"authorized": True, "valid": True, "errors": [], "successful": True}
-        return (400, {"statusCode": 400, "data": refused, "message": _CQL_PREFIX + written})
+        return (status, media, {"statusCode": status, "data": refused, "message": prefix + written})
 
     answered = {}
     for cql, _, _ in _CQL_PARSE_ROWS:
         r = client.get("/atlassian/wiki/rest/api/search", headers=admin_h, params={"cql": cql})
-        answered[cql] = (r.status_code, r.json()["cqlQuery"] if r.status_code == 200 else r.json())
+        kind = r.headers["content-type"]
+        body = r.json() if kind == "application/json" else r.text
+        answered[cql] = (r.status_code, kind, body["cqlQuery"] if r.status_code == 200 else body)
     assert len(answered) == len(_CQL_PARSE_ROWS)
     assert answered == {cql: answer(status, written) for cql, status, written in _CQL_PARSE_ROWS}
 
@@ -19320,6 +19825,13 @@ def test_confluence_cql_value_refusals_name_a_function_at_a_moment():
         ("filesize = startOfDay()", _CQL_PREFIX + _CQL_FILESIZE + "2026-11-25 00:00"),
         # a function that cannot run answers for itself, not for the value it would be
         ("type = currentSpace()", _CQL_PREFIX + _CQL_CURRENT_SPACE),
+        # a moment the search would refuse, named past year 9999 and before year 1
+        ('type = now("3000000d")', _CQL_PREFIX + _cql_unsupported_type("10240-08-15 01:15")),
+        ('type = now("-3000000d")', _CQL_PREFIX + _cql_unsupported_type("-6187-03-07 01:15")),
+        (
+            'created > now("2147483647y")',
+            "java.lang.ArithmeticException: The calculation caused an overflow: 2026 + 2147483647",
+        ),
     ]
     now = datetime(2026, 11, 24, 16, 15, tzinfo=timezone.utc)
     answered = {

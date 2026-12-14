@@ -904,19 +904,17 @@ _AGENT_AUTOMATION_TASKS_NOT_FOUND = (
     b'"message":"Automation not found or you do not have access"}\n'
 )
 _MISSION_CONTROL_WRITES = published.operations(_AGENT_MISSION_CONTROL_OPERATIONS)
-#: A repository's automation configuration, which :func:`refuse_a_credential_on_an_agent_path` hands
-#: on to :func:`automation_configuration` once the credential resolves. It is matched ahead of
-#: :data:`_AGENT_AUTOMATION_READS`, whose `…/automations/{}` would otherwise read `configuration` as
-#: an automation id.
+#: A repository's automation configuration, matched ahead of :data:`_AGENT_AUTOMATION_READS`, whose
+#: `…/automations/{}` would otherwise read `configuration` as an automation id.
 _AGENT_AUTOMATION_CONFIGURATION = published.operations(
     ("GET /agents/repos/{}/{}/automations/configuration",)
 )
-#: Real's 200 to :data:`_AGENT_AUTOMATION_CONFIGURATION` on a repository the caller can see, and
-#: :data:`_AGENT_REPOSITORY_NOT_FOUND` its 404 on one it cannot (:func:`automation_configuration`).
+#: Real's 200 to :data:`_AGENT_AUTOMATION_CONFIGURATION` (:func:`automation_configuration`).
 _AGENT_AUTOMATION_CONFIGURATION_BODY = (
     b'{"allow_read_access_triggers":false,"automations_enabled":false,'
     b'"can_manage_automations":false,"require_trigger_scoped_writes":false}\n'
 )
+#: Its 404.
 _AGENT_REPOSITORY_NOT_FOUND = (
     b'{"documentation_url":"https://docs.github.com/rest","message":"Repository not found"}\n'
 )

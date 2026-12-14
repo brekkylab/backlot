@@ -6480,13 +6480,23 @@ _NO_LISTS = "_expandable{restrictions content} _links"
 
 @pytest.fixture(scope="module")
 def private_page(tmp_path_factory):
-    """One private Confluence page, built once for every `expand` row."""
+    """One private Confluence page under a parent of its own, built once for every `expand` row."""
     return tiny_corpus(
         tmp_path_factory.mktemp("private_page"),
         [
             {
                 "source_type": "confluence",
+                "doc_id": "c1",
+                "space": "hb",
+                "title": "Parent",
+                "content": "x",
+                "author_email": "a@x.com",
+                "visibility": "private",
+            },
+            {
+                "source_type": "confluence",
                 "doc_id": "c2",
+                "parent": "c1",
                 "space": "hb",
                 "title": "P",
                 "content": "x",
@@ -6698,6 +6708,174 @@ def test_confluence_restrictions_answer_what_expand_names_in_real_shape(private_
         actual.append((query, _members(result)))
         expected.append((query, members))
     assert actual == expected
+
+
+def test_confluence_restrictions_serve_the_members_an_item_names_past_content(private_page):
+    """Each row is a page under `read` with the members its items name, as the comment in
+    `confluence_restrictions` records them, and the loop after the rows holds a page's
+    `restrictions` to the answer the same items get on their own."""
+    import asyncio
+    import types
+
+    from starlette.requests import Request
+
+    from backlot.acl import Acl
+    from backlot.routers.atlassian import confluence_restrictions
+
+    s = private_page
+    conn = store.connect_ro(s.db_path)
+    cid = served_id("confluence", "c2")
+    parent = served_id("confluence", "c1")
+    app = types.SimpleNamespace(
+        state=types.SimpleNamespace(
+            conn=conn,
+            acl=Acl.load(s.tokens_path, s.admin_token, s.org_name),
+        )
+    )
+    scope = {
+        "type": "http",
+        "scheme": "http",
+        "server": ("m", 80),
+        "path": "/",
+        "query_string": b"",
+        "app": app,
+        "headers": [(b"authorization", f"Bearer {s.admin_token}".encode())],
+    }
+    bare = ["id", "type", "ari", "base64EncodedAri", "status", "title"]
+    tail = ["_expandable", "_links"]
+    rows = [
+        ("read.content.space", [*bare, "space", "macroRenderedOutput", "extensions", *tail]),
+        ("read.content.history", [*bare, "history", "macroRenderedOutput", "extensions", *tail]),
+        ("read.content.version", [*bare, "version", "macroRenderedOutput", "extensions", *tail]),
+        (
+            "read.content.ancestors",
+            [*bare, "ancestors", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.body.storage",
+            [*bare, "macroRenderedOutput", "body", "extensions", *tail],
+        ),
+        (
+            "read.content.restrictions",
+            [*bare, "macroRenderedOutput", "extensions", "restrictions", *tail],
+        ),
+        (
+            "read.content.children",
+            [*bare, "children", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.descendants",
+            [*bare, "descendants", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.container",
+            [*bare, "container", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.metadata",
+            [*bare, "macroRenderedOutput", "metadata", "extensions", *tail],
+        ),
+        ("read.content.bogus", [*bare, "macroRenderedOutput", "extensions", *tail]),
+        (
+            "expand=read.content,read.restrictions.space,read.bogus.body.storage",
+            [*bare, "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "expand=read.content.restrictions,read.content.metadata,read.content.body.storage,"
+            "read.content.container,read.content.descendants,read.content.children,"
+            "read.content.ancestors,read.content.version,read.content.history,read.content.space",
+            [
+                *bare,
+                "space",
+                "history",
+                "version",
+                "ancestors",
+                "children",
+                "descendants",
+                "container",
+                "macroRenderedOutput",
+                "body",
+                "metadata",
+                "extensions",
+                "restrictions",
+                *tail,
+            ],
+        ),
+    ]
+    named = (
+        "space",
+        "history",
+        "version",
+        "ancestors",
+        "children",
+        "descendants",
+        "container",
+        "body",
+        "metadata",
+        "restrictions",
+    )
+    for query, members in rows:
+        scope["query_string"] = (
+            query if query.startswith("expand=") else f"expand={query}"
+        ).encode()
+        request = Request(scope)
+        result = asyncio.run(confluence_restrictions(str(cid), request))
+        content = result["read"]["content"]
+        assert list(content) == members, query
+        served = [m for m in named if m in content]
+        assert served == [m for m in named if m in members], query
+        assert [m for m in served if m in content["_expandable"]] == [], query
+        assert len(content["_expandable"]) == 15 - len(served), query
+        for space in [content[m] for m in ("space", "container") if m in content]:
+            assert list(space) == [
+                "id",
+                "ari",
+                "key",
+                "alias",
+                "name",
+                "type",
+                "status",
+                "_expandable",
+                "_links",
+            ], query
+            assert space["name"] == "hb"
+        if "history" in content:
+            assert list(content["history"]) == [
+                "latest",
+                "createdBy",
+                "createdDate",
+                "_expandable",
+                "_links",
+            ], query
+        if "version" in content:
+            assert list(content["version"]) == [
+                "by",
+                "when",
+                "friendlyWhen",
+                "message",
+                "number",
+                "minorEdit",
+                "contentTypeModified",
+                "_expandable",
+                "_links",
+            ], query
+        if "ancestors" in content:
+            assert [a["title"] for a in content["ancestors"]] == ["Parent"], query
+            assert content["ancestors"][0]["id"] == str(parent), query
+        if "body" in content:
+            assert list(content["body"]) == ["storage", "_expandable"], query
+            assert content["body"]["storage"]["representation"] == "storage", query
+        if "restrictions" in content:
+            assert list(content["restrictions"]) == ["_expandable", "_links"], query
+            assert content["restrictions"]["_expandable"] == {"read": "", "update": ""}, query
+    for tail in ("read", "update", "read.restrictions.user", "update.restrictions"):
+        scope["query_string"] = f"expand=read.content.restrictions.{tail}".encode()
+        restrictions = asyncio.run(confluence_restrictions(str(cid), Request(scope)))["read"][
+            "content"
+        ]["restrictions"]
+        scope["query_string"] = f"expand={tail}".encode()
+        answer = asyncio.run(confluence_restrictions(str(cid), Request(scope)))
+        assert restrictions == {**answer, "_links": {"self": answer["_links"]["self"]}}, tail
 
 
 _HANDBOOK = served_id("confluence", "cf-handbook")

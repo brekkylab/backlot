@@ -5017,8 +5017,6 @@ async def confluence_restrictions(content_id: str, request: Request):
     site = _site(request)
     named = _restriction_expansions(request)
     answer = _restriction_operations(conn, request, content_id, ids, named)
-    if unnamed := [name for name in _RESTRICTION_OPERATIONS if name not in answer]:
-        answer["_expandable"] = dict.fromkeys(unnamed, "")
     # The answer's own `self` names the id as read, after `att` when it was sent with one, where the
     # operations' links and `content` name it alone (Confluence Cloud, 2026-10-21 and 2026-11-12).
     listing_id = f"att{content_id}" if attachment else str(content_id)
@@ -5035,12 +5033,19 @@ _RESTRICTION_OPERATIONS = ("read", "update")
 
 
 def _restriction_operations(
-    conn, request: Request, content_id: str, ids, named: dict[str, list[list[str]]] | None
+    conn,
+    request: Request,
+    content_id: str,
+    ids,
+    named: dict[str, list[list[str]]] | None,
+    *,
+    nested: bool = False,
 ) -> dict:
     """The operations `restriction/byOperation` serves for `named` (see
     :func:`_restriction_expansions`), each under its name, in real's order: both, with both lists,
-    for None, and otherwise those `named` names. A page's `restrictions` expansion serves the same
-    objects (see `_confluence_page`)."""
+    for None, and otherwise those `named` names, with the others under an `_expandable`. A page's
+    `restrictions` serves the same objects, built with ``nested``, which serves no page inside an
+    operation (see `_confluence_page`)."""
     emails = store.doc_member_emails(conn, "confluence", content_id)
     site = _site(request)
     users = [] if emails is None else [_conf_user(e, site) for e in sorted(emails)]
@@ -5058,9 +5063,8 @@ def _restriction_operations(
     # ahead of update whatever order `expand` names them in. A named operation comes with its
     # `restrictions` only when `expand` names them, and then with the lists it names, user ahead of
     # group, and the others under the `restrictions` object's own `_expandable`.
-    def _op(name):
+    def _op(name, paths, *, nested=False):
         op = {"operation": name}
-        paths = None if named is None else named[name]
         if paths is None or any(p[:1] == ["restrictions"] for p in paths):
             kinds = [
                 k
@@ -5076,20 +5080,82 @@ def _restriction_operations(
         # Confluence Cloud, 2026-12-08: an item whose first segment after the operation is `content`
         # (`read.content`, `read.content.bogus`, `read.content.`) serves the page as the operation's
         # first member and takes `content` off its `_expandable`, which goes when nothing is left,
-        # as under `read.content,read.restrictions.user`. `read.content.space` expands the page's
-        # `space`, which is not served here. On the nine pages measured, `subType` and `subtype`
-        # were on the two live docs, not the rest.
-        if paths is not None and any(p[:1] == ["content"] for p in paths):
+        # as under `read.content,read.restrictions.user`. An item naming a member past `content`
+        # serves that member on the page with its name off the page's `_expandable`, in the order
+        # `space`, `history`, `version`, `ancestors`, `children`, `descendants`, `container`, then
+        # `macroRenderedOutput`, `body`, `metadata`, `extensions` and `restrictions`, the same with
+        # the items named in opposite orders (2026-12-13); `bogus` and an item naming only
+        # `content` serve none. The page's `space` and `container` are each the space read's own
+        # object (id, ari, key, alias, name, type, status, …), not the bare member a content read
+        # serves, and its `version` opens `by`, `when`, `friendlyWhen`, `message`, `number`, where
+        # a content read's opens `number`. The page's `restrictions` is this answer for the items
+        # past `restrictions`, with `_links` naming only `self`: `restrictions` alone serves no
+        # operation and lists both under its `_expandable`, `restrictions.read` serves `read`
+        # without its lists, and `restrictions.read.restrictions.user` serves `read` with the user
+        # list (2026-12-13). Real refuses an item naming `content` again past `restrictions`
+        # (`read.content.restrictions.read.content`) with a 400, `Cannot recursively expand :
+        # content`, and this server serves that operation without the page. On the nine pages
+        # measured, `subType` and `subtype` were on the two live docs, not the rest.
+        if not nested and paths is not None and any(p[:1] == ["content"] for p in paths):
             page_row = store.confluence_by_id(conn, content_id, visible_ids=ids)
-            page = _confluence_page(conn, request, page_row, "")
-            op["content"] = {
+            members = [
+                ".".join(p[1:]) for p in paths if p[:1] == ["content"] and len(p) > 1 and p[1]
+            ]
+            under = [t.split(".")[1:] for t in members if t.split(".")[0] == "restrictions"]
+            page_expand = ",".join(t for t in members if t.split(".")[0] != "restrictions")
+            page = _confluence_page(conn, request, page_row, page_expand)
+            if under:
+                page["_expandable"].pop("restrictions")
+            content_page = {
                 "id": page["id"],
                 "type": page["type"],
                 **{k: page[k] for k in ("ari", "base64EncodedAri", "status", "title")},
-                "macroRenderedOutput": {},
-                "extensions": {},
-                **{k: page[k] for k in ("_expandable", "_links")},
             }
+            for member in (
+                "space",
+                "history",
+                "version",
+                "ancestors",
+                "children",
+                "descendants",
+                "container",
+            ):
+                if member not in page:
+                    continue
+                if member in ("space", "container"):
+                    tails = ",".join(
+                        dict.fromkeys(
+                            t.partition(".")[2] for t in members if t.split(".")[0] == member
+                        )
+                    )
+                    content_page[member] = _space(
+                        request, conn, page_row["space"], tails, listed=True
+                    )
+                elif member == "version":
+                    first = ("by", "when", "friendlyWhen", "message", "number")
+                    content_page["version"] = {
+                        **{k: page["version"][k] for k in first},
+                        **{k: v for k, v in page["version"].items() if k not in first},
+                    }
+                else:
+                    content_page[member] = page[member]
+            content_page["macroRenderedOutput"] = {}
+            for member in ("body", "metadata"):
+                if member in page:
+                    content_page[member] = page[member]
+            content_page["extensions"] = {}
+            if under:
+                inner: dict[str, list[list[str]]] = {}
+                for segments in under:
+                    if segments and segments[0] in _RESTRICTION_OPERATIONS:
+                        inner.setdefault(segments[0], []).append(segments[1:])
+                content_page["restrictions"] = {
+                    **_restriction_operations(conn, request, content_id, ids, inner, nested=True),
+                    "_links": {"self": path},
+                }
+            content_page["_expandable"] = page["_expandable"]
+            content_page["_links"] = page["_links"]
+            op["content"] = content_page
             op["_expandable"].pop("content")
             if not op["_expandable"]:
                 del op["_expandable"]
@@ -5097,7 +5163,14 @@ def _restriction_operations(
         op["_links"] = {"self": f"{path}/{name}"}
         return op
 
-    return {name: _op(name) for name in _RESTRICTION_OPERATIONS if named is None or name in named}
+    answer = {
+        name: _op(name, None if named is None else named[name], nested=nested)
+        for name in _RESTRICTION_OPERATIONS
+        if named is None or name in named
+    }
+    if unnamed := [name for name in _RESTRICTION_OPERATIONS if name not in answer]:
+        answer["_expandable"] = dict.fromkeys(unnamed, "")
+    return answer
 
 
 def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | None:
@@ -5929,14 +6002,10 @@ def _confluence_page(
                 if term.startswith("restrictions.") and term != "restrictions."
             ]
         )
-        operations = _restriction_operations(conn, request, str(cid), ids, named)
-        restrictions: dict = {}
-        if unnamed := [name for name in _RESTRICTION_OPERATIONS if name not in operations]:
-            restrictions["_expandable"] = dict.fromkeys(unnamed, "")
-        restrictions["_links"] = {
-            "self": f"{site}/wiki/rest/api/content/{cid}/restriction/byOperation"
+        page["restrictions"] = {
+            **_restriction_operations(conn, request, str(cid), ids, named, nested=True),
+            "_links": {"self": f"{site}/wiki/rest/api/content/{cid}/restriction/byOperation"},
         }
-        page["restrictions"] = {**operations, **restrictions}
     for name in ("operations", "childTypes", "restrictions"):
         if extra[name]:
             expandable.pop(name)

@@ -610,7 +610,7 @@ def _github_validated_route(scope: Scope) -> tuple[Callable, dict] | None:
 
 @_middleware(lambda scope: _github_validated_route(scope) is not None)
 async def report_github_validators(request: Request, call_next):
-    """Put an `etag` and, where real has them, a `last-modified` and a `vary` on the 200 of the
+    """Put an `etag`, a `vary` and, where real has one, a `last-modified` on the 200 of the
     routes ``github.validates`` names (``github.validators``), and answer a request
     ``github.is_not_modified`` finds matched with a 304 that carries those and the answer's other
     headers but its body and those ``github.NOT_MODIFIED_DROPS`` names.
@@ -644,8 +644,9 @@ async def report_github_validators(request: Request, call_next):
         # Real gzips the 200 of the repository and its issue and tag listings under an
         # `Accept-Encoding` that takes gzip (`github.accepts_gzip`), sends it with no
         # `content-length` and puts its `etag` behind `W/`, where the 304 above keeps it strong;
-        # a contents file it does not gzip (api.github.com, 2026-12-07 and 2026-12-09).
-        compressed = found.gzips and github.accepts_gzip(request)
+        # a contents file it does not gzip (api.github.com, 2026-12-07 and 2026-12-09), nor an
+        # empty list, which it sends plain (measured 2026-12-14).
+        compressed = found.gzips and github.accepts_gzip(request) and body != b"[]"
         tagged = _rebuilt(response, gzip.compress(body, mtime=0) if compressed else body)
         if compressed:
             tagged.headers["content-encoding"] = "gzip"
@@ -653,8 +654,7 @@ async def report_github_validators(request: Request, call_next):
             request.state.github_gzipped = True
             etag = f"W/{etag}"
     tagged.headers["etag"] = etag
-    if found.vary is not None:
-        tagged.headers["vary"] = found.vary
+    tagged.headers["vary"] = found.vary
     if found.last_modified is not None:
         tagged.headers["last-modified"] = found.last_modified
     return tagged

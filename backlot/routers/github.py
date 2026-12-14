@@ -3351,13 +3351,12 @@ def accepts_gzip(request: Request) -> bool:
 
 class Validators(NamedTuple):
     """What real puts on the 200 of a route :func:`validators` serves: the `etag`, the
-    `last-modified` where it has one, the `vary` where it was measured (None where it was not), and
-    whether real gzips the 200 for an `Accept-Encoding` that takes gzip
-    (``backlot.main.report_github_validators``)."""
+    `last-modified` where it has one, the `vary`, and whether real gzips the 200 for an
+    `Accept-Encoding` that takes gzip (``backlot.main.report_github_validators``)."""
 
     etag: str
     last_modified: str | None
-    vary: str | None
+    vary: str
     gzips: bool
 
 
@@ -3415,12 +3414,16 @@ def validators(endpoint: Callable, path_params: dict, body: bytes) -> Validators
     repository, `issues/{number}`, `issues/{number}/comments`, `issues/comments/{id}`, `pulls`,
     `pulls/{number}` and its `reviews`, `comments`, `commits` and `files`, `statuses/{sha}`,
     `git/ref/{ref}`, `git/trees/{ref}`, `git/blobs/{sha}`, `branches`, `branches/{branch}` and
-    `commits/{ref}`. Ten
-    of them had a `last-modified` too: `orgs/{org}`, `issues/{number}`, `pulls/{number}` and its
-    `commits` and `files`, `git/ref/{ref}`, `git/trees/{ref}`, the `contents` directory,
-    `commits/{ref}` and `readme`. `readme` is a file, so its 40-hex value is its blob `sha`; a
-    directory has no blob, and how real computes its 40-hex value is not known, so here it is the
-    SHA-1 of the body. Real's `vary` and gzip on these 21 were not measured, so they carry neither.
+    `commits/{ref}`. Ten of them had a `last-modified` too: `orgs/{org}`, `issues/{number}`,
+    `pulls/{number}` and its `commits` and `files`, `git/ref/{ref}`, `git/trees/{ref}`, the
+    `contents` directory, `commits/{ref}` and `readme`. `readme` is a file, so its 40-hex value is
+    its blob `sha`. On 2026-12-14 (UTC) `contents`, `contents/src` and `contents/src/requests` of
+    `psf/requests` each had the `sha` of the root tree of the commit `main` names as its `etag`,
+    so a directory listing here has the repository's tree `sha` (:func:`_repo_tree_sha`). The same
+    day each of the 21 but `pulls/{number}` and `contents` carried :data:`VALIDATED_VARY` and
+    gzipped its 200 for an `Accept-Encoding` of `gzip`; those two, and `contents/src` and
+    `contents/src/requests`, carried :data:`CONTENTS_VARY` and were not gzipped, as a contents file
+    is not.
     """
     if endpoint in (get_contents, get_contents_root, get_readme):
         try:
@@ -3429,18 +3432,23 @@ def validators(endpoint: Callable, path_params: dict, body: bytes) -> Validators
             return None
         pushed = _http_date(_repo_timestamps(path_params["repo"])[2])
         if isinstance(answer, list):
-            return Validators(f'"{hashlib.sha1(body).hexdigest()}"', pushed, None, False)
+            tree = f'"{_repo_tree_sha(path_params["repo"])}"'
+            return Validators(tree, pushed, CONTENTS_VARY, False)
         if not isinstance(answer, dict) or answer.get("type") != "file" or "sha" not in answer:
             return None
-        vary = CONTENTS_VARY if endpoint is get_contents else None
-        return Validators(f'"{answer["sha"]}"', pushed, vary, False)
+        if endpoint is get_readme:
+            return Validators(f'"{answer["sha"]}"', pushed, VALIDATED_VARY, True)
+        return Validators(f'"{answer["sha"]}"', pushed, CONTENTS_VARY, False)
     etag = f'"{hashlib.sha256(body).hexdigest()}"'
     if endpoint is list_issues:
         return Validators(etag, None, VALIDATED_VARY, True)
     if endpoint in (get_repo, list_tags):
         updated = _http_date(_repo_timestamps(path_params["repo"])[1])
         return Validators(etag, updated, VALIDATED_VARY, True)
-    return Validators(etag, _last_modified(endpoint, path_params, body), None, False)
+    last_modified = _last_modified(endpoint, path_params, body)
+    if endpoint is get_pull:
+        return Validators(etag, last_modified, CONTENTS_VARY, False)
+    return Validators(etag, last_modified, VALIDATED_VARY, True)
 
 
 def _last_modified(endpoint: Callable, path_params: dict, body: bytes) -> str | None:
@@ -3490,13 +3498,21 @@ def is_not_modified(
     `If-Modified-Since` of 2099 drew the 200 on all four. An empty one sent with that date drew the
     200 on the repository and the tag listing, and the 304 on `README.md`, `src/requests/api.py` and
     `src/requests/models.py` of `psf/requests`, so it is read as sent on the repository and its
-    listings and as absent on a contents file.
+    listings and as absent on a contents file. Measured on 2026-12-14 (UTC), a `W/`-prefixed tag
+    did not match on `pulls/{number}`, and an empty `If-None-Match` was likewise read as absent
+    on the contents directory and on `pulls/{number}`.
     """
     none_match = ",".join(request.headers.getlist("if-none-match")).strip(" \t")
-    if none_match or ("if-none-match" in request.headers and endpoint is not get_contents):
+    if none_match or (
+        "if-none-match" in request.headers
+        and endpoint not in (get_contents, get_contents_root, get_pull)
+    ):
         if none_match == "*":
             return True
-        sent = (tag.strip(" \t").removeprefix("W/") for tag in none_match.split(","))
+        if endpoint is get_pull:
+            sent = (tag.strip(" \t") for tag in none_match.split(","))
+        else:
+            sent = (tag.strip(" \t").removeprefix("W/") for tag in none_match.split(","))
         return etag in sent
     since = request.headers.get("if-modified-since")
     if since is None or last_modified is None:

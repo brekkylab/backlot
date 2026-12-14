@@ -11042,6 +11042,16 @@ _AUTOMATION_TASKS_NOT_FOUND_404 = (
     1,
     None,
 )
+#: A repository's automation configuration on a repository the caller cannot see, or that does not
+#: exist (``backlot.routers.github.automation_configuration``).
+_REPOSITORY_NOT_FOUND_404 = (
+    404,
+    "application/json",
+    b'{"documentation_url":"https://docs.github.com/rest","message":"Repository not found"}\n',
+    "core",
+    1,
+    None,
+)
 #: The answers of the five task and agent-merge `GET`s a token that resolves gets, as
 #: `backlot.routers.github._AGENT_TASK_OPERATIONS` records them, in the
 #: columns of `_AUTOMATIONS_ROWS`, for the repository of the rows that hold one: the corpus's
@@ -11108,6 +11118,9 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations/1/revisions", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/tasks", _AUTOMATION_TASKS_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/configuratio", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/CONFIGURATION", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/configuration", _REPOSITORY_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/pulls/1/agent-merge", _AGENT_MERGE_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/tasks", _REPO_TASKS_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/tasks/1", _TASK_VALIDATION_422),
@@ -11136,6 +11149,7 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ),
     ("HEAD", "/agents/repos/psf/requests/automations/1", _HEAD_405_DELETE_GET_PATCH),
     ("HEAD", "/agents/repos/psf/requests/automations/2", _HEAD_405_DELETE_GET_PATCH),
+    ("HEAD", "/agents/repos/psf/requests/automations/configuration", _HEAD_405_DELETE_GET_PATCH),
     ("HEAD", "/agents/repos/psf/requests/automations/1/revisions", _HEAD_405_GET),
     ("HEAD", "/agents/repos/psf/requests/automations/1/revisions/1", _HEAD_405_GET),
     ("HEAD", "/agents/repos/psf/requests/automations/1/tasks", _HEAD_405_GET_POST),
@@ -11156,6 +11170,7 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("POST", "/agents/repos/psf/requests/automations", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automations/1", _COPILOT_403),
     ("DELETE", "/agents/repos/psf/requests/automations/1", _COPILOT_403),
+    ("PATCH", "/agents/repos/psf/requests/automations/configuration", _COPILOT_403),
     ("POST", "/agents/repos/psf/requests/automations/1/tasks", _COPILOT_403),
     ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
@@ -11230,6 +11245,73 @@ def test_github_the_agents_backend_json_carries_no_charset(
     anonymous = c.request(method, url)
     assert anonymous.status_code == 401, path
     assert anonymous.headers["content-type"] == "application/json; charset=utf-8", path
+
+
+def test_github_a_repositorys_automation_configuration_is_served_on_a_repo_the_caller_sees(
+    tmp_path,
+):
+    """`GET …/automations/configuration` answers each caller on a repository it can see as real
+    answers an account with no Copilot license, counted on `core`, whatever the case of the owner
+    and repository, and with the agents backend's `Repository not found` on one it cannot see or
+    that does not exist (``backlot.routers.github.automation_configuration``). With no credential
+    or a bad one it is the gateway's 401, and a `HEAD` on a repository the caller can see is the
+    405 of the automation-by-id row."""
+    settings = build_corpus(tmp_path, _GH_CONTAINER_ONLY_DOCS)
+    with client_for(settings, reload=True) as c:
+        org = c.get("/_meta/users").json()["org"]
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        admin = {"Authorization": f"Bearer {tokens['admin_token']}"}
+        ava = {"Authorization": f"Bearer {tok(tokens, 'ava@acme.com')}"}
+        configuration = (
+            b'{"allow_read_access_triggers":false,"automations_enabled":false,'
+            b'"can_manage_automations":false,"require_trigger_scoped_writes":false}\n'
+        )
+        got = {}
+        for who, headers, repo in (
+            ("admin", admin, "pipeline"),
+            ("admin", admin, "DOCS-SITE"),
+            ("admin", admin, "docs-site"),
+            ("admin", admin, "nosuch"),
+            ("ava", ava, "docs-site"),
+            ("ava", ava, "pipeline"),
+            ("ava", ava, "nosuch"),
+        ):
+            owner = org.upper() if repo.isupper() else org
+            url = f"/github/agents/repos/{owner}/{repo}/automations/configuration"
+            r = c.get(url, headers=headers)
+            again = c.get(url, headers=headers)
+            assert int(again.headers["x-ratelimit-used"]) == int(r.headers["x-ratelimit-used"]) + 1
+            got[who, repo] = (
+                r.status_code,
+                r.content,
+                r.headers["content-type"],
+                r.headers.get("cache-control"),
+                r.headers["x-ratelimit-resource"],
+            )
+        served = (200, configuration, "application/json", "private, no-store", "core")
+        refused = (404, _REPOSITORY_NOT_FOUND_404[2], "application/json", None, "core")
+        assert got == {
+            ("admin", "pipeline"): served,
+            ("admin", "DOCS-SITE"): served,
+            ("admin", "docs-site"): served,
+            ("admin", "nosuch"): refused,
+            ("ava", "docs-site"): served,
+            ("ava", "pipeline"): refused,
+            ("ava", "nosuch"): refused,
+        }
+        url = f"/github/agents/repos/{org}/docs-site/automations/configuration"
+        for headers, message in (
+            ({}, "Requires authentication"),
+            ({"Authorization": "Bearer nope"}, "Bad credentials"),
+        ):
+            r = c.get(url, headers=headers)
+            assert (r.status_code, r.json()["message"]) == (401, message), headers
+        head = c.head(url, headers=admin)
+        assert (head.status_code, head.content, head.headers.get_list("allow")) == (
+            405,
+            b"",
+            ["DELETE", "GET", "PATCH"],
+        )
 
 
 def test_github_the_mission_control_writes_share_a_window_of_a_minute(tmp_path):

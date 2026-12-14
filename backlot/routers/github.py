@@ -576,7 +576,8 @@ async def _validate_api_version(request: Request) -> None:
 
 
 async def _validate_path_owner(request: Request) -> None:
-    """404 a request whose ``{owner}``/``{org}`` segment is not the org we serve, and hand the
+    """404 a request whose ``{owner}``/``{org}`` segment is not the org we serve, except on an
+    `/agents` path, whose owner :func:`automation_configuration` answers itself, and hand the
     handlers the org's OWN spelling of it rather than the caller's.
 
     Real GitHub 404s a wrong owner; echoing whatever was asked for back into the response lets a
@@ -611,6 +612,8 @@ async def _validate_path_owner(request: Request) -> None:
         return
     canonical = _org(request)
     if owner.lower() != canonical.lower():
+        if _an_agent_path(request.scope["path"]):
+            return
         raise HTTPException(status_code=404, detail="Not Found")
     request.path_params[key] = canonical
 
@@ -900,6 +903,21 @@ _AGENT_AUTOMATION_TASKS_NOT_FOUND = (
     b'"message":"Automation not found or you do not have access"}\n'
 )
 _MISSION_CONTROL_WRITES = published.operations(_AGENT_MISSION_CONTROL_OPERATIONS)
+#: A repository's automation configuration, matched ahead of :data:`_AGENT_AUTOMATION_READS`, whose
+#: `…/automations/{}` would otherwise read `configuration` as an automation id.
+_AGENT_AUTOMATION_CONFIGURATION = published.operations(
+    ("GET /agents/repos/{}/{}/automations/configuration",)
+)
+#: Real's 200 to :data:`_AGENT_AUTOMATION_CONFIGURATION` (:func:`automation_configuration`).
+_AGENT_AUTOMATION_CONFIGURATION_BODY = (
+    b'{"allow_read_access_triggers":false,"automations_enabled":false,'
+    b'"can_manage_automations":false,"require_trigger_scoped_writes":false}\n'
+)
+#: Real's 404 to :data:`_AGENT_AUTOMATION_CONFIGURATION` on a repository the caller cannot see or
+#: that does not exist.
+_AGENT_REPOSITORY_NOT_FOUND = (
+    b'{"documentation_url":"https://docs.github.com/rest","message":"Repository not found"}\n'
+)
 #: The `GET`s of :data:`_AGENT_TASK_OPERATIONS`, which
 #: :func:`refuse_a_credential_on_an_agent_path` answers for a token with the measurements its
 #: comment records.
@@ -1843,7 +1861,8 @@ def answered_by_the_agents_backend(request: Request) -> bool:
     :data:`_COPILOT_PLAN_REQUIRED`, the 404 of :data:`_AGENT_AUTOMATION_NOT_FOUND` or
     :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND`, or an answer of
     :func:`_an_agent_task_read_answer` — the 200, the 422s and the 404s of :data:`_AGENT_TASK_READS`
-    — which real sends as `application/json` with no charset, or the text `404 page not found`,
+    — or :func:`automation_configuration`'s 200 and its :data:`_AGENT_REPOSITORY_NOT_FOUND`, which
+    real sends as `application/json` with no charset, or the text `404 page not found`,
     which real sends with no `x-github-media-type` (measured against api.github.com with a token
     that resolves: on 2026-12-08, a `GET` of three agent family paths no operation names and a
     `HEAD` of the first; on 2026-12-09, a `GET` of `/AGENTS/automations`, `/agents/AUTOMATIONS` and
@@ -1919,7 +1938,8 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
     tasks (:data:`_AGENT_AUTOMATION_TASKS_READ`), the empty task lists, the task-id and
     `pull_number` 422s and the 404s of :data:`_AGENT_TASK_READS`
     (:func:`_an_agent_task_read_answer`), and :data:`_COPILOT_PLAN_REQUIRED` on a `POST`,
-    `PUT`, `PATCH` or `DELETE`; an `OPTIONS` goes on to the router, though real answered it a 204
+    `PUT`, `PATCH` or `DELETE`; a `GET` of :data:`_AGENT_AUTOMATION_CONFIGURATION` goes on to
+    :func:`automation_configuration`, and an `OPTIONS` to the router, though real answered it a 204
     with the `access-control-*` headers. No version is read on the way
     (:func:`honours_api_version`).
 
@@ -1952,6 +1972,8 @@ async def refuse_a_credential_on_an_agent_path(request: Request) -> Response | N
         _require(request)
     if request.method == "GET":
         path = request.scope["path"].removeprefix("/github")
+        if published.includes(_AGENT_AUTOMATION_CONFIGURATION, "GET", path):
+            return None
         if published.includes(_AGENT_TAG_READS, "GET", path):
             return Response(status_code=404)
         if published.includes(_AGENT_TAG_MEMBERSHIP, "GET", path):
@@ -4269,6 +4291,42 @@ async def get_repo(owner: str, repo: str, request: Request):
     ids = auth.visible_ids(request, caller)
     _require_repo(conn, repo, ids)
     return _repo_obj(conn, owner, repo, _api_base(request))
+
+
+@router.get("/agents/repos/{owner}/{repo}/automations/configuration")
+async def automation_configuration(owner: str, repo: str, request: Request):
+    """A repository's automation configuration. No corpus record states a plan or a repository's
+    automation setting, so this answers as an account with no Copilot license, as the writes of
+    :data:`_AGENT_AUTOMATION_OPERATIONS` do.
+
+    Measured against api.github.com on 2026-12-14 between 03:57 and 03:59 UTC, each request on its
+    own cache-busted URL with `Accept: application/vnd.github+json`, each answer `application/json`
+    with no charset: a token of an account with no Copilot license got
+    :data:`_AGENT_AUTOMATION_CONFIGURATION_BODY`, 134 bytes with the keys in alphabetical order
+    rather than the published schema's, and `cache-control: private, no-store`,
+    on `core` and counted, on a public repository it does not own, one it maintains, and a public
+    repository and a fork another account owns; and :data:`_AGENT_REPOSITORY_NOT_FOUND`, 86 bytes,
+    on a repository that does not exist and on a private one it cannot see. An account on GitHub
+    Pro got `automations_enabled` and `can_manage_automations` `true` on each of the four private
+    repositories it owns, and every flag `false` on its public repository, its fork and a public
+    repository it does not own. `…/automations/1` and `…/automations/configuratio` were the 404 of
+    :data:`_AGENT_AUTOMATION_NOT_FOUND`, so `configuration` is a route of its own. On 2026-12-14 at
+    04:38 UTC, with the same token, an owner and repository in upper or mixed case got the same
+    200, and `…/automations/CONFIGURATION` and `…/automations/Configuration` the 404 of
+    :data:`_AGENT_AUTOMATION_NOT_FOUND`, so only the segment's own spelling names this route.
+
+    An owner other than the org served, whose repositories no corpus holds, gets the same
+    :data:`_AGENT_REPOSITORY_NOT_FOUND`.
+    """
+    request.state.github_agents_backend = True
+    ids = auth.visible_ids(request, _require(request))
+    if owner != _org(request) or not _repo_visible(auth.conn(request), repo, ids):
+        return Response(_AGENT_REPOSITORY_NOT_FOUND, status_code=404, media_type="application/json")
+    return Response(
+        _AGENT_AUTOMATION_CONFIGURATION_BODY,
+        media_type="application/json",
+        headers={"cache-control": "private, no-store"},
+    )
 
 
 #: The values `state` takes on the issue and pull listings, as GitHub's OpenAPI description declares

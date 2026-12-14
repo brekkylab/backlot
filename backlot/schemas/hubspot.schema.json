@@ -106,6 +106,14 @@
         "additionalProperties": false
       }
     },
+    "lists": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Names of the static lists this record is a member of. A list holds records of one object type, so one name on two types is two lists. Each is served as a MANUAL list by /crm/v3/lists/search and /crm/v3/lists/{listId}/memberships."
+    },
     "archived": {
       "type": "boolean",
       "description": "Archived records are excluded unless the request asks for archived=true."

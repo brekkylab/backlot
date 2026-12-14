@@ -4956,6 +4956,8 @@ _PROVIDED = (
 #: The methods measured as real refusing for scope to a token that resolves, with the scope
 #: each needs, as `slack._MISSING_SCOPE` holds them.
 _MISSING_SCOPE = {
+    "admin.analytics.channels.activity": "admin.analytics:read",
+    "admin.analytics.channels.metadata": "admin.analytics:read",
     "admin.analytics.members.activity": "admin.analytics:read",
     "admin.analytics.members.metadata": "admin.analytics:read",
     "admin.conversations.kick": "admin.conversations:write",
@@ -4968,6 +4970,12 @@ _MISSING_SCOPE = {
     "admin.users.access.resume": "admin.users:write",
     "admin.users.deactivate": "admin.users:write",
     "admin.users.list": "admin.users:read",
+    "apps.collaborators.add": "app_configurations:write",
+    "apps.collaborators.list": "app_configurations:read",
+    "apps.collaborators.remove": "app_configurations:write",
+    "apps.connectManager": "app_configurations:write",
+    "apps.disconnectManager": "app_configurations:write",
+    "apps.managedInstall": "managed_apps:install",
     "bookmarks.list": "bookmarks:read",
     "dnd.info": "dnd:read",
     "emoji.list": "emoji:read",
@@ -5327,6 +5335,7 @@ _PUBLISHED_ANSWERS = {
         for name in (
             "admin.analytics.slackbot.skills",
             "admin.analytics.slackbot.tools",
+            "apps.managed.teamAccess.revoke",
             "slackbot.feedback.list",
             "slackbot.traces.list",
         )
@@ -5346,6 +5355,8 @@ def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
     )
     got, expected = {}, {}
     assert {
+        "admin.analytics.channels.activity",
+        "admin.analytics.channels.metadata",
         "admin.analytics.members.activity",
         "admin.analytics.members.metadata",
         "admin.analytics.slackbot.skills",
@@ -5358,6 +5369,13 @@ def test_slack_answers_each_published_method_no_route_serves(client, admin_h):
         "admin.users.access.pause",
         "admin.users.access.resume",
         "admin.users.deactivate",
+        "apps.collaborators.add",
+        "apps.collaborators.list",
+        "apps.collaborators.remove",
+        "apps.connectManager",
+        "apps.disconnectManager",
+        "apps.managed.teamAccess.revoke",
+        "apps.managedInstall",
         "apps.user.connection.bulkUpdate",
         "apps.user.connection.requestAuth",
         "slackbot.feedback.list",

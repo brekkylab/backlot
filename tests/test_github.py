@@ -8709,6 +8709,57 @@ def test_github_diff_never_emits_a_file_header_with_no_body(tmp_path):
     assert r.returncode == 0, r.stderr
 
 
+def test_github_diff_ends_header_paths_containing_spaces_with_a_tab():
+    from backlot.routers.github import _pr_diff
+
+    diff = _pr_diff(
+        [
+            {
+                "sha": "a" * 40,
+                "filename": "docs/Release Notes.md",
+                "status": "modified",
+                "patch": "@@ -1 +1 @@\n-old\n+new\n",
+            },
+            {
+                "sha": "b" * 40,
+                "filename": "new guide.md",
+                "status": "added",
+                "patch": "@@ -0,0 +1 @@\n+hi\n",
+            },
+            {
+                "sha": "c" * 40,
+                "filename": "README.md",
+                "status": "modified",
+                "patch": "@@ -1 +1 @@\n-a\n+b\n",
+            },
+            {
+                "sha": "e" * 40,
+                "filename": "sp ace\u00e9.md",
+                "status": "modified",
+                "patch": "@@ -1 +1 @@\n-a\n+b\n",
+            },
+        ],
+        "d" * 40,
+    )
+    header_lines = [
+        line for line in diff.splitlines() if line.startswith(("diff --git ", "--- ", "+++ "))
+    ]
+    assert header_lines == [
+        "diff --git a/docs/Release Notes.md b/docs/Release Notes.md",
+        "--- a/docs/Release Notes.md\t",
+        "+++ b/docs/Release Notes.md\t",
+        "diff --git a/new guide.md b/new guide.md",
+        "--- /dev/null",
+        "+++ b/new guide.md\t",
+        "diff --git a/README.md b/README.md",
+        "--- a/README.md",
+        "+++ b/README.md",
+        'diff --git "a/sp ace\\303\\251.md" "b/sp ace\\303\\251.md"',
+        '--- "a/sp ace\\303\\251.md"\t',
+        '+++ "b/sp ace\\303\\251.md"\t',
+    ]
+
+
 # --- a corpus-declared changeset: `changed_paths` ---------------------------------------
 
 
@@ -9185,24 +9236,110 @@ def test_github_the_statuses_listing_declares_the_page_parameters_real_accepts(c
     assert {"page", "per_page"} <= {p["name"] for p in op.get("parameters", [])}
 
 
-@pytest.mark.parametrize(
-    "path, q, search_type",
-    [
-        ("/github/search/issues", "is:issue", "lexical"),
-        ("/github/search/issues", "is:pr", "lexical"),
-        ("/github/search/issues", "no-matching-issue-lexical-search", "lexical"),
-        ("/github/search/code", "extension:md", None),
-    ],
-)
-def test_github_search_envelope_members_and_their_order_match_real(
-    client, admin_h, path, q, search_type
-):
-    """Issue search sends `search_type` last, after `items`; code search sends no such member."""
-    response = client.get(path, params={"q": q}, headers=admin_h)
-    assert response.status_code == 200
-    members = ["total_count", "incomplete_results", "items"] + ["search_type"] * bool(search_type)
-    assert list(response.json()) == members
-    assert response.json().get("search_type") == search_type
+# A search route, the `q` and `search_type` sent to it (None for none), and the members its answer
+# carries after `items`: `search_type`, then `lexical_fallback_reason`.
+_SEARCH_ENVELOPES = [
+    ("code", "extension:md", None, []),
+    ("issues", "is:issue", None, ["lexical"]),
+    ("issues", "is:pr", None, ["lexical"]),
+    ("issues", "no-matching-issue-lexical-search", None, ["lexical"]),
+    ("issues", "is:issue timeout", "semantic", ["semantic"]),
+    ("issues", "is:issue timeout", "hybrid", ["hybrid"]),
+    ("issues", "type:issue timeout", "hybrid", ["hybrid"]),
+    ("issues", 'is:issue label:"Feature Request" timeout', "semantic", ["semantic"]),
+    ("issues", "is:issue timeout or connection", "semantic", ["semantic"]),
+    # a value real does not know, or knows in another case, asks for nothing
+    ("issues", "is:issue timeout", "lexical", ["lexical"]),
+    ("issues", "is:issue timeout", "SEMANTIC", ["lexical"]),
+    ("issues", "is:issue timeout", "bogus", ["lexical"]),
+    ("issues", "is:issue timeout", "", ["lexical"]),
+    ("issues", "is:issue", "semantic", ["lexical", ["no_text_terms"]]),
+    ("issues", "is:issue", "hybrid", ["lexical", ["no_text_terms"]]),
+    ("issues", "is:pr", "semantic", ["lexical", ["no_text_terms", "non_issue_target"]]),
+    ("issues", "is:pr timeout", "semantic", ["lexical", ["non_issue_target"]]),
+    ("issues", "timeout", "hybrid", ["lexical", ["non_issue_target"]]),
+    ("issues", "is:ISSUE timeout", "semantic", ["lexical", ["non_issue_target"]]),
+    ("issues", "is:issue type:pr timeout", "hybrid", ["lexical", ["non_issue_target"]]),
+    ("issues", 'is:issue "timeout"', "hybrid", ["lexical", ["quoted_text"]]),
+    ("issues", 'is:issue "timeout', "semantic", ["lexical", ["quoted_text"]]),
+    ("issues", 'is:pr "timeout"', "hybrid", ["lexical", ["quoted_text", "non_issue_target"]]),
+    (
+        "issues",
+        "is:issue timeout OR connection",
+        "semantic",
+        ["lexical", ["or_boolean_not_supported"]],
+    ),
+    (
+        "issues",
+        "is:pr timeout OR connection",
+        "semantic",
+        ["lexical", ["non_issue_target", "or_boolean_not_supported"]],
+    ),
+    (
+        "issues",
+        'is:issue "timeout" OR connection',
+        "semantic",
+        ["lexical", ["quoted_text", "or_boolean_not_supported"]],
+    ),
+]
+
+
+def test_github_search_envelope_members_and_their_order_match_real(client, admin_h, monkeypatch):
+    """Issue search sends `search_type` after `items`, and after it the reasons a `semantic` or
+    `hybrid` search was answered with a lexical one, where it was; code search sends neither. Each
+    issue row with a `search_type` is an answer api.github.com gave to the same `q` beside
+    `repo:psf/requests` (`_lexical_fallback_reason` carries the measurement)."""
+    from backlot.routers import github as gh
+
+    # more searches than real's minute holds
+    monkeypatch.setattr(gh.get_settings(), "github_enforce_rate_limits", False)
+    envelope = ["total_count", "incomplete_results", "items"]
+    tail = ["search_type", "lexical_fallback_reason"]
+    expected, answered = [], []
+    for route, q, sent, values in _SEARCH_ENVELOPES:
+        params = {"q": q} if sent is None else {"q": q, "search_type": sent}
+        response = client.get(f"/github/search/{route}", params=params, headers=admin_h)
+        assert response.status_code == 200, params
+        body = response.json()
+        expected.append((route, q, sent, envelope + tail[: len(values)], values))
+        answered.append((route, q, sent, list(body), list(body.values())[3:]))
+    assert answered == expected
+
+
+# A query sent to `/search/issues`, and the query of the `next` url its answer links.
+_SEARCH_NEXT_QUERIES = [
+    ("q=repo:diffable+is:pr&per_page=1", "q=repo%3Adiffable+is%3Apr&per_page=1&page=2"),
+    (
+        "q=repo:diffable+is:pr&per_page=1&search_type=semantic",
+        "q=repo%3Adiffable+is%3Apr&per_page=1&search_type=semantic&page=2",
+    ),
+    (
+        "search_type=hybrid&q=repo:diffable+is:pr&per_page=1",
+        "search_type=hybrid&q=repo%3Adiffable+is%3Apr&per_page=1&page=2",
+    ),
+    (
+        "q=repo:diffable+is:pr&search_type=&per_page=1",
+        "q=repo%3Adiffable+is%3Apr&search_type=&per_page=1&page=2",
+    ),
+    (
+        "q=repo:diffable+is:pr&search_type=semantic&search_type=lexical&per_page=1",
+        "q=repo%3Adiffable+is%3Apr&search_type=lexical&per_page=1&page=2",
+    ),
+    (
+        "page=1&per_page=1&search_type=hybrid&q=repo:diffable+is:pr",
+        "page=2&per_page=1&search_type=hybrid&q=repo%3Adiffable+is%3Apr",
+    ),
+]
+
+
+def test_github_issue_search_page_urls_carry_the_query_as_sent(gh_client, gh_admin_h):
+    """A client that follows `next` stays in the search it asked for (`_search_paged`)."""
+    c, _ = gh_client
+    answered = []
+    for sent, _ in _SEARCH_NEXT_QUERIES:
+        r = c.get(f"/github/search/issues?{sent}", headers=gh_admin_h)
+        answered.append((sent, _link_rels(r.headers["Link"])["next"].partition("?")[2]))
+    assert answered == _SEARCH_NEXT_QUERIES
 
 
 def test_github_issue_search_schema_requires_search_type(client):
@@ -10956,6 +11093,16 @@ _AUTOMATION_TASKS_NOT_FOUND_404 = (
     1,
     None,
 )
+#: A repository's automation configuration on a repository the caller cannot see, or that does not
+#: exist (``backlot.routers.github.automation_configuration``).
+_REPOSITORY_NOT_FOUND_404 = (
+    404,
+    "application/json",
+    b'{"documentation_url":"https://docs.github.com/rest","message":"Repository not found"}\n',
+    "core",
+    1,
+    None,
+)
 #: The answers of the five task and agent-merge `GET`s a token that resolves gets, as
 #: `backlot.routers.github._AGENT_TASK_OPERATIONS` records them, in the
 #: columns of `_AUTOMATIONS_ROWS`, for the repository of the rows that hold one: the corpus's
@@ -11022,6 +11169,9 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations/1/revisions", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/tasks", _AUTOMATION_TASKS_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/configuratio", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/CONFIGURATION", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/configuration", _REPOSITORY_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/pulls/1/agent-merge", _AGENT_MERGE_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/tasks", _REPO_TASKS_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/tasks/1", _TASK_VALIDATION_422),
@@ -11050,6 +11200,7 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ),
     ("HEAD", "/agents/repos/psf/requests/automations/1", _HEAD_405_DELETE_GET_PATCH),
     ("HEAD", "/agents/repos/psf/requests/automations/2", _HEAD_405_DELETE_GET_PATCH),
+    ("HEAD", "/agents/repos/psf/requests/automations/configuration", _HEAD_405_DELETE_GET_PATCH),
     ("HEAD", "/agents/repos/psf/requests/automations/1/revisions", _HEAD_405_GET),
     ("HEAD", "/agents/repos/psf/requests/automations/1/revisions/1", _HEAD_405_GET),
     ("HEAD", "/agents/repos/psf/requests/automations/1/tasks", _HEAD_405_GET_POST),
@@ -11070,6 +11221,7 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("POST", "/agents/repos/psf/requests/automations", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automations/1", _COPILOT_403),
     ("DELETE", "/agents/repos/psf/requests/automations/1", _COPILOT_403),
+    ("PATCH", "/agents/repos/psf/requests/automations/configuration", _COPILOT_403),
     ("POST", "/agents/repos/psf/requests/automations/1/tasks", _COPILOT_403),
     ("POST", "/agents/repos/psf/requests/automation-tags", _COPILOT_403),
     ("PATCH", "/agents/repos/psf/requests/automation-tags/1", _COPILOT_403),
@@ -11144,6 +11296,73 @@ def test_github_the_agents_backend_json_carries_no_charset(
     anonymous = c.request(method, url)
     assert anonymous.status_code == 401, path
     assert anonymous.headers["content-type"] == "application/json; charset=utf-8", path
+
+
+def test_github_a_repositorys_automation_configuration_is_served_on_a_repo_the_caller_sees(
+    tmp_path,
+):
+    """`GET …/automations/configuration` answers each caller on a repository it can see as real
+    answers an account with no Copilot license, counted on `core`, whatever the case of the owner
+    and repository, and with the agents backend's `Repository not found` on one it cannot see or
+    that does not exist (``backlot.routers.github.automation_configuration``). With no credential
+    or a bad one it is the gateway's 401, and a `HEAD` on a repository the caller can see is the
+    405 of the automation-by-id row."""
+    settings = build_corpus(tmp_path, _GH_CONTAINER_ONLY_DOCS)
+    with client_for(settings, reload=True) as c:
+        org = c.get("/_meta/users").json()["org"]
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        admin = {"Authorization": f"Bearer {tokens['admin_token']}"}
+        ava = {"Authorization": f"Bearer {tok(tokens, 'ava@acme.com')}"}
+        configuration = (
+            b'{"allow_read_access_triggers":false,"automations_enabled":false,'
+            b'"can_manage_automations":false,"require_trigger_scoped_writes":false}\n'
+        )
+        got = {}
+        for who, headers, repo in (
+            ("admin", admin, "pipeline"),
+            ("admin", admin, "DOCS-SITE"),
+            ("admin", admin, "docs-site"),
+            ("admin", admin, "nosuch"),
+            ("ava", ava, "docs-site"),
+            ("ava", ava, "pipeline"),
+            ("ava", ava, "nosuch"),
+        ):
+            owner = org.upper() if repo.isupper() else org
+            url = f"/github/agents/repos/{owner}/{repo}/automations/configuration"
+            r = c.get(url, headers=headers)
+            again = c.get(url, headers=headers)
+            assert int(again.headers["x-ratelimit-used"]) == int(r.headers["x-ratelimit-used"]) + 1
+            got[who, repo] = (
+                r.status_code,
+                r.content,
+                r.headers["content-type"],
+                r.headers.get("cache-control"),
+                r.headers["x-ratelimit-resource"],
+            )
+        served = (200, configuration, "application/json", "private, no-store", "core")
+        refused = (404, _REPOSITORY_NOT_FOUND_404[2], "application/json", None, "core")
+        assert got == {
+            ("admin", "pipeline"): served,
+            ("admin", "DOCS-SITE"): served,
+            ("admin", "docs-site"): served,
+            ("admin", "nosuch"): refused,
+            ("ava", "docs-site"): served,
+            ("ava", "pipeline"): refused,
+            ("ava", "nosuch"): refused,
+        }
+        url = f"/github/agents/repos/{org}/docs-site/automations/configuration"
+        for headers, message in (
+            ({}, "Requires authentication"),
+            ({"Authorization": "Bearer nope"}, "Bad credentials"),
+        ):
+            r = c.get(url, headers=headers)
+            assert (r.status_code, r.json()["message"]) == (401, message), headers
+        head = c.head(url, headers=admin)
+        assert (head.status_code, head.content, head.headers.get_list("allow")) == (
+            405,
+            b"",
+            ["DELETE", "GET", "PATCH"],
+        )
 
 
 def test_github_the_mission_control_writes_share_a_window_of_a_minute(tmp_path):

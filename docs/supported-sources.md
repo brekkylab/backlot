@@ -17,10 +17,10 @@ Generated from `backlot/schemas/*.schema.json` and the app's own `/openapi.json`
 |---|---|---|---|---|---|
 | `confluence` | Confluence | `/atlassian/wiki/rest/api` | 12 | [`confluence.schema.json`](../backlot/schemas/confluence.schema.json) | A Confluence page or blogpost. |
 | `fireflies` | Fireflies | `/fireflies/graphql` | GraphQL (one endpoint, `POST` or `GET`) | [`fireflies.schema.json`](../backlot/schemas/fireflies.schema.json) | A Fireflies.ai meeting transcript. |
-| `github` | GitHub | `/github` | 34 | [`github.schema.json`](../backlot/schemas/github.schema.json) | A GitHub issue, pull request, file, or the repository itself. |
+| `github` | GitHub | `/github` | 35 | [`github.schema.json`](../backlot/schemas/github.schema.json) | A GitHub issue, pull request, file, or the repository itself. |
 | `gmail` | Gmail | `/gmail/v1` | 8 | [`gmail.schema.json`](../backlot/schemas/gmail.schema.json) | A Gmail message. |
 | `google_drive` | Google Drive, Docs, Sheets, Slides | `/drive/v3` `/docs/v1` `/sheets/v4` `/slides/v1` | 23 | [`google_drive.schema.json`](../backlot/schemas/google_drive.schema.json) | A Google Drive file. |
-| `hubspot` | HubSpot | `/hubspot` | 5 | [`hubspot.schema.json`](../backlot/schemas/hubspot.schema.json) | A HubSpot CRM record (contact, company, deal, ticket, note, …). |
+| `hubspot` | HubSpot | `/hubspot` | 10 | [`hubspot.schema.json`](../backlot/schemas/hubspot.schema.json) | A HubSpot CRM record (contact, company, deal, ticket, note, …). |
 | `jira` | Jira | `/atlassian/rest/api` | 17 | [`jira.schema.json`](../backlot/schemas/jira.schema.json) | A Jira issue. |
 | `linear` | Linear | `/linear/graphql` | GraphQL (one endpoint, `POST` or `GET`) | [`linear.schema.json`](../backlot/schemas/linear.schema.json) | A Linear issue. |
 | `msteams` | Microsoft Teams | `/msgraph/v1.0` | 13 | [`msteams.schema.json`](../backlot/schemas/msteams.schema.json) | A Microsoft Teams channel message. |
@@ -47,7 +47,7 @@ Ordered as the table above, by `source_type`.
 | `contentbody/convert/async/{id}` | Invalid ids get the pattern's 400; a valid id naming no task gets 401 anonymously or 403 authenticated |
 | `contentbody/convert/async/bulk/tasks` | One FAILED task per `ids` value in request order, or an empty list. No route starts conversions |
 | `search` | CQL |
-| `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `status` (any case; every space is `current`, so `archived` lists nothing, an empty `status` narrows nothing, and any other value or a repeated `status` is a 400), `expand=description,permissions` |
+| `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `status` (any case; every space is `current`, so `archived` lists nothing, an empty `status` narrows nothing, and any other value or a repeated `status` is a 400), `favourite` (the first value, trimmed, in any case, as `true`, `yes`, `on` or `1` or as `false`, `no`, `off` or `0`; no space is a favourite, so `true` lists nothing, `false` and an empty value narrow nothing, and any other value is a 400), `expand=description,permissions` |
 | `space/{key}` | `expand=description,permissions` |
 
 On `content`, `orderby` takes `title` or `history.createdDate`, optionally followed by a space and
@@ -146,7 +146,7 @@ Field names are snake_case, as Fireflies' own schema has them. Full introspectio
 
 | Endpoint | Notes |
 |---|---|
-| `search/issues` | `q`: free text + `repo:` `is:` `state:` `type:` `label:` `author:` |
+| `search/issues` | `q`: free text + `repo:` `is:` `state:` `type:` `label:` `author:`; `search_type`: `semantic` and `hybrid` are answered as real answers them, over lexical matches |
 | `search/code` | `q`: free text over a file's body and path + `repo:` `path:` `filename:` `extension:` `in:file`/`in:path` |
 | `orgs/{org}` | |
 | `orgs/{org}/repos` | `type`, `sort`, `direction`: real's enums and defaults, each direction as measured; `created`, `updated` and `pushed` are one derived order here |
@@ -577,7 +577,7 @@ families — `files/`, `labels///` and `spreadsheets/{id}/` each answer what the
 answers — while a doubled slash mid-path is kept, as a segment no route matches. Measured against
 the live Drive, Gmail, Sheets, Docs and Slides APIs on 2026-10-11.
 
-### HubSpot — `/hubspot/crm/v3` `/hubspot/crm/v4`
+### HubSpot — `/hubspot/crm/v3` `/hubspot/crm/v4` `/hubspot/account-info/v3`
 
 | Endpoint | Notes |
 |---|---|
@@ -586,9 +586,28 @@ the live Drive, Gmail, Sheets, Docs and Slides APIs on 2026-10-11.
 | `POST v3/objects/{objectType}/search` | `filterGroups` OR-ed, `filters` AND-ed, 13 operators over any property |
 | `POST v3/objects/{objectType}/batch/read` | |
 | `v4/objects/{type}/{id}/associations/{toType}` | |
+| `v3/owners` | `limit` max 500, `after`, `email`, `archived` |
+| `v3/properties/{objectType}` | `properties`, `archived`, `dataSensitivity` |
+| `POST v3/lists/search` | `query`, `processingTypes`, `listIds`, `objectTypeId`, `count` max 500, `offset` |
+| `v3/lists/{listId}/memberships` | `limit` max 250, `after`, `before` |
+| `account-info/v3/details` | |
 
-The CRM API is polymorphic over `{objectType}`, so these five work across every object type rather
-than there being a set per type.
+The CRM API is polymorphic over `{objectType}`, so the object, association and property reads work
+across every object type rather than there being a set per type.
+
+Owners, property definitions and lists are read off the corpus's records. An owner is an author of
+records, and its id is the smallest all-digit `hubspot_owner_id` those records state, or one
+derived from the address where they state none. A property is any name a record of the type holds,
+typed by its values and served as a custom property labelled by its name, since a corpus does not
+say which properties HubSpot defines. That holds for a name HubSpot defines too: real serves
+`email`, `firstname` and `lastname` labelled `Email`, `First Name` and `Last Name` in
+`contactinformation`, with `hubspotDefined` and a read-only definition, where Backlot serves them as
+custom ones. A list is a name in a record's `lists`, served as a MANUAL list of that record's type;
+a member's `membershipTimestamp` is the record's creation time. Owners are served to every key, as
+HubSpot serves them; properties and lists show a key only what the records it can read hold. The
+account's details describe one standard portal on UTC and USD. The account details, owners and
+properties reads were measured against api.hubapi.com on 2026-12-14; the two list routes follow
+HubSpot's published document and have not been measured.
 
 A keyed answer carries `x-hubspot-ratelimit-daily` and `-daily-remaining`, counted per key over the
 calendar day in UTC, `BACKLOT_HUBSPOT_PER_DAY` a day (250000, a free portal's), with search and

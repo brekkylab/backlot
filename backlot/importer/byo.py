@@ -1946,6 +1946,7 @@ class _Loader:
         # object type. dataset id -> object_type, plus the declared links.
         self.hs_types = {}
         self.hs_links = []  # (from dataset id, from_type, declaration)
+        self.hs_lists = []  # (member dataset id, object_type, list name)
         # Linear relations name a target by its dataset id and are resolved after the whole corpus
         # is read, since a target may appear on a later line.
         self.lin_links = []
@@ -2843,6 +2844,8 @@ class _Loader:
             hs_types[doc_id] = container
             for a in rec.get("associations") or []:
                 hs_links.append((doc_id, container, a))
+            for name in rec.get("lists") or []:
+                self.hs_lists.append((doc_id, container, name))
 
         transcript_id = self.keys[(src, doc_id)][0] if src == "fireflies" else None
         for j, s in enumerate(sentences or [], start=1):
@@ -3238,6 +3241,15 @@ class _Loader:
                         label,
                     ),
                 )
+
+        # A list member is named by its served id, which a probed record has only once every
+        # record is written.
+        for member_doc, object_type, name in self.hs_lists:
+            conn.execute(
+                "INSERT OR IGNORE INTO hubspot_list_members(object_type, list_name, record_id) "
+                "VALUES (?,?,?)",
+                (object_type, name, resolve("hubspot", member_doc, "list", member_doc)[0]),
+            )
 
         # Linear parents: `parent` names the target by IDENTIFIER, so it can only be resolved once
         # every issue is loaded. `Issue.children` reads `parent_id`, so without this a corpus would

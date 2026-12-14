@@ -6548,11 +6548,13 @@ _CQL_DATE_FUNCTIONS = frozenset(
         "endOfYear",
     )
 )
-# A relative date as a date function reads it: a sign, a number, and a unit. `now("-1d")` and
-# `now("-4w")` were measured, and `now("x")` and `now("a'b")` (Confluence Cloud, 2026-10-31) and
-# `now("1")`, `now("+1")` and `startOfDay("1")` (Confluence Cloud, 2026-11-04) were refused as
-# invalid relative dates.
-_CQL_RELATIVE_DATE = re.compile(r"([+-]?[0-9]+)([wdMyhm])")
+# The units of a relative date, the last character of a date function's argument
+# (:func:`_cql_relative_date`). `now("-1d")` and `now("-4w")` were measured, and `now("x")` and
+# `now("a'b")` (Confluence Cloud, 2026-10-31) and `now("1")`, `now("+1")` and `startOfDay("1")`
+# (Confluence Cloud, 2026-11-04) were refused as invalid relative dates.
+_CQL_RELATIVE_DATE_UNITS = frozenset("wdMyhm")
+# A relative date's units that are a duration, in seconds; `M` and `y` are calendar steps.
+_CQL_UNIT_SECONDS = {"w": 7 * 86_400, "d": 86_400, "h": 3_600, "m": 60}
 
 
 # The 58 fields CQL has, in the 22 row-groups of the grid measured on Confluence Cloud on
@@ -6851,10 +6853,33 @@ def _cql_function_arity(name: str, args: list[tuple[str, str]]) -> bool:
     return False
 
 
+def _cql_relative_date(value: str) -> tuple[int, str] | None:
+    """A date function's argument as real reads a relative date, its amount and its unit, or None
+    where it is no relative date: with what Java's `String.trim` removes (:data:`_JAVA_TRIMMED`)
+    trimmed from both ends, all but its last character a Java `int` as :func:`_parse_long` reads its
+    digits, and the last character the unit, which may be none of
+    :data:`_CQL_RELATIVE_DATE_UNITS`. Measured on Confluence Cloud `GET /wiki/rest/api/search` on
+    2026-12-01: `created > now(x)` ran for `"٥d"`, `" 1d"`, `"1d "` and `"+1d"`, and was refused as
+    an invalid relative date for `"x1"`, `"1dd"`, `"1 d"`, `"2147483648d"` and `"9999999999d"`; on
+    2026-12-13 it ran for `1d` after a tab and was refused the same for `1d` after an em space.
+    `type = now(x)` was refused the same for `0`, `.5`, `1.5` and `9223372036854775807`, whose
+    characters before the last are no Java `int`, and failed with
+    :func:`backlot.errors.atlassian.cql_relative_date_failed` for `12`, `1.`, `00` and
+    `2147483648`, whose characters before the last are one; so did `created > now(x)` for `"1x"`,
+    `"-1x"`, `"1D"` and `"1s"`."""
+    value = value.strip(_JAVA_TRIMMED)
+    amount = _parse_long(value[:-1])
+    if amount is None or not JAVA_INT[0] <= amount <= JAVA_INT[1]:
+        return None
+    return amount, value[-1]
+
+
 def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
     """The refusal a call of ``name`` with ``args`` is answered with where it cannot run, or None
-    for one that runs: `currentSpace()` for want of a space, a date function whose argument real
-    cannot read as a relative date, and `recentlyViewedContent` with a word or a decimal for its
+    for one that runs: `currentSpace()` for want of a space, a date function whose argument is
+    empty once trimmed (``errors.atlassian.cql_relative_date_empty``), real cannot read as a
+    relative date (:func:`_cql_relative_date`) or has a unit none of
+    :data:`_CQL_RELATIVE_DATE_UNITS`, and `recentlyViewedContent` with a word or a decimal for its
     count, which real cannot read as a size limit: `id in recentlyViewedContent(x)` answered
     `Invalid size limit : x`, and `1.5`, `a.b` and `x, 6` for the `x` the same naming `1.5`, `a.b`
     and `x` (Confluence Cloud, 2026-11-05 and 2026-11-07); and `recentlyViewedContent` with a
@@ -6870,8 +6895,13 @@ def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
     if name in _CQL_DATE_FUNCTIONS and args:
         kind, text = args[0]
         value = _cql_unquote(kind, text) if kind == "QUOTED" else text
-        if not _CQL_RELATIVE_DATE.fullmatch(value):
+        if not value.strip(_JAVA_TRIMMED):
+            return errors_atlassian.cql_relative_date_empty()
+        relative = _cql_relative_date(value)
+        if relative is None:
             return errors_atlassian.cql_invalid_relative_date(value)
+        if relative[1] not in _CQL_RELATIVE_DATE_UNITS:
+            return errors_atlassian.cql_relative_date_failed()
     if name == "recentlyViewedContent" and args:
         kind, text = args[0]
         if kind == "WORD" or kind == "NUMBER" and "." in text:
@@ -7437,17 +7467,27 @@ def _cql_named_value(kind: str, text: str, call, current_user: str | None, now: 
     answered `type in (recentlyViewedContent(5))` with `Unsupported value for type` naming that
     page's id, and `type in (recentlyViewedContent(5, 1))`, which gives no id, with 200 and no
     results (Confluence Cloud, 2026-11-28). This server keeps no recently viewed content, so the
-    call gives no id here and no value is named for the field to refuse."""
+    call gives no id here and no value is named for the field to refuse. A date function
+    :func:`_cql_apply_offset` fails on gives None too, as :func:`_cql_cannot_run` answers that
+    failure where the call stands. One whose moment the search refuses
+    (:func:`_cql_searched_instant`) is named all the same, in :func:`_cql_date`'s calendar: real
+    named `type = now("3000000d")` `10240-09-03 01:35` and `type = now("-3000000d")`
+    `-6187-03-26 01:35` (Confluence Cloud, 2026-12-13)."""
     if call is None:
         return _cql_unquote(kind, text)
     name, args = call
     if name == "currentContent":
         return "0"
     if name in _CQL_DATE_FUNCTIONS:
-        moment = _cql_date_function_moment(
+        moment, failure = _cql_date_function_moment(
             name, args, now.astimezone(_CQL_NAMED_VALUE_TZ), _CQL_NAMED_VALUE_TZ
         )
-        return moment.strftime("%Y-%m-%d %H:%M")
+        if failure is not None:
+            return None
+        shift = int(_CQL_NAMED_VALUE_TZ.utcoffset(None).total_seconds())
+        days, time = divmod(moment + shift, 86_400)
+        year, month, day = _cql_date(days)
+        return f"{year:04}-{month:02}-{day:02} {time // 3600:02}:{time // 60 % 60:02}"
     if name == "recentlyViewedContent":
         return None
     return _cql_function_value(name, args, current_user)
@@ -7532,11 +7572,14 @@ def _cql_search_refuses(field: str, operator: str, kind: str, text: str, call) -
 
 
 def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now: datetime):
-    """The 400 real answers a CQL it reads but cannot run, or None for one it runs, after
-    :func:`_cql_refusal` and before :func:`_cql_search_after`: a function that cannot run, an
-    escaped end quote (``errors.atlassian.cql_escaped_end_quote``) and a value its field does not
-    take (:func:`_cql_value_fault`), the first of them from the left, and with none of them a clause
-    the search service refuses (`_CQL_SEARCH_REFUSES`). A function value is named for
+    """The refusal real answers a CQL it reads but cannot run, or None for one it runs, after
+    :func:`_cql_refusal` and before :func:`_cql_search_after`: a function that cannot run, among
+    them a date function whose relative date :func:`_cql_apply_offset` fails on, an escaped end
+    quote (``errors.atlassian.cql_escaped_end_quote``) and a value its field does not take
+    (:func:`_cql_value_fault`), the first of them from the left, and with none of them the cursor's
+    400 for a date function whose moment the search refuses (:func:`_cql_searched_instant`) or a
+    clause the search service refuses (`_CQL_SEARCH_REFUSES`). Where those fall against the 400s
+    before them, :func:`_cql_refusal`'s, was not measured. A function value is named for
     ``current_user`` at ``now`` (:func:`_cql_named_value`). With an even number of backslashes
     before a quote, `_CQL_TOKEN` reads them in pairs and the quote closes the value; with an odd
     number the quote is escaped, and where no later quote closes the value the token ends at it all
@@ -7550,8 +7593,13 @@ def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now
     `user ~ x and type = Page` each answered the refusal of its first clause, and so did each with
     its two clauses the other way round, where `title = "" and type=Page`,
     `title = "" and created > now("x")` and `siteSearch !~ x and id = abc` answered the refusal of
-    the second."""
+    the second. On 2026-12-13 `created > now("2147483647y") and id = abc`,
+    `created > now("1x") and id = abc` and `created > now("") and id = abc` each answered the
+    failure of its first clause, and each with its two clauses the other way round, and
+    `id = abc and created > now("300000000y")` and `created > now("3000000d") and id = abc`, the
+    refusal of `id = abc`."""
     faults = []
+    refused = False
     for at, (kind, text) in enumerate(tokens):
         if (
             kind == "WORD"
@@ -7565,6 +7613,9 @@ def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now
                 continue
             if name in _CQL_FUNCTIONS:
                 fault = _cql_function_cannot_run(name, args)
+                if fault is None and name in _CQL_DATE_FUNCTIONS and args:
+                    moment, fault = _cql_date_function_moment(name, args, now)
+                    refused = refused or fault is None and _cql_searched_instant(moment) is None
                 if fault is not None:
                     faults.append((at, fault))
         elif kind == "QUOTED" and text[-2] == "\\":
@@ -7581,6 +7632,8 @@ def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now
                 faults.append((at, fault))
     if faults:
         return min(faults, key=lambda fault: fault[0])[1]
+    if refused:
+        return errors_atlassian.search_cursor_refused()
     for field, operator, values in clauses:
         if any(_cql_search_refuses(field, operator, *value[1:]) for value in values):
             return errors_atlassian.search_cursor_refused()
@@ -7622,33 +7675,117 @@ def _cql_add_months(moment: datetime, months: int) -> datetime:
     return moment.replace(year=year, month=month, day=min(moment.day, last))
 
 
-def _cql_apply_offset(moment: datetime, amount: int, unit: str) -> datetime:
-    """A relative-date offset applied to `moment`: weeks, days, hours and minutes are durations;
-    months and years are calendar steps, so adding them keeps the day of the month."""
-    if unit == "w":
-        return moment + timedelta(weeks=amount)
-    if unit == "d":
-        return moment + timedelta(days=amount)
-    if unit == "h":
-        return moment + timedelta(hours=amount)
-    if unit == "m":
-        return moment + timedelta(minutes=amount)
-    if unit == "M":
-        return _cql_add_months(moment, amount)
-    return _cql_add_months(moment, amount * 12)
+# The days from 0001-01-01 to 1970-01-01, as `datetime.toordinal` counts them.
+_CQL_EPOCH_ORDINAL = datetime(1970, 1, 1).toordinal()
+
+
+def _cql_days(year: int, month: int, day: int) -> int:
+    """The days from 1970-01-01 to a date of the proleptic Gregorian calendar, with a year 0 before
+    year 1, for any year: whole cycles of 400 years, 146,097 days, move it into the years
+    `datetime` holds."""
+    cycles, year = divmod(year - 1, 400)
+    return cycles * 146_097 + datetime(year + 1, month, day).toordinal() - _CQL_EPOCH_ORDINAL
+
+
+def _cql_date(days: int) -> tuple[int, int, int]:
+    """The inverse of :func:`_cql_days`: the date ``days`` after 1970-01-01 as
+    ``(year, month, day)``."""
+    cycles, ordinal = divmod(days + _CQL_EPOCH_ORDINAL - 1, 146_097)
+    date = datetime.fromordinal(ordinal + 1)
+    return date.year + cycles * 400, date.month, date.day
+
+
+# 1 January 1904 of the Julian calendar in days from 1970-01-01: it fell on 14 January 1904 of
+# the Gregorian one.
+_CQL_JULIAN_1904 = datetime(1904, 1, 14).toordinal() - _CQL_EPOCH_ORDINAL
+
+
+def _cql_julian_date(days: int) -> tuple[int, int, int]:
+    """The Julian calendar's ``(year, month, day)`` for ``days`` from 1970-01-01, with a year 0
+    before year 1. Its leap years come every 4 years, 1,461 days, as the Gregorian calendar's do
+    from 1904 to 1907, so the date is counted in those four years."""
+    cycles, rest = divmod(days - _CQL_JULIAN_1904, 1461)
+    date = datetime(1904, 1, 1) + timedelta(days=rest)
+    return date.year + cycles * 4, date.month, date.day
+
+
+# 15 October 1582, the first day of the Gregorian calendar, in days from 1970-01-01.
+_CQL_GREGORIAN_START = _cql_days(1582, 10, 15)
+
+
+def _cql_searched_instant(moment: int) -> int | None:
+    """The instant real's search compares a date function's ``moment`` with, both in seconds from
+    1970-01-01, or None where the search refuses it. Real writes the moment's date in UTC as
+    `java.util.GregorianCalendar` does, Julian before :data:`_CQL_GREGORIAN_START` and with the
+    year of its era for its year, and the search reads that date back, refusing a year past 9999.
+
+    On Confluence Cloud on 2026-12-13, a `created` clause ran with `now(x)` for `x` a number of
+    hours that reached 9999-12-31 23:35 UTC and was refused for one that reached 10000-01-01 01:35
+    UTC; it ran for 1 January 9999 BC 00:37 UTC of the Julian calendar and was refused an hour
+    earlier. `created > now("-1500000d")`, about 2081 BC, matched no page where
+    `created < now("-1500000d")` matched every one, and `"-800000d"`, about 165 BC, the other way
+    round. On 2026-12-01 `"3000000d"`, `"2147483647h"` and `"-2147483648d"` were refused."""
+    days, time = divmod(moment, 86_400)
+    if days < _CQL_GREGORIAN_START:
+        year, month, day = _cql_julian_date(days)
+    else:
+        year, month, day = _cql_date(days)
+    year = year if year > 0 else 1 - year
+    if year > 9999:
+        return None
+    return _cql_days(year, month, day) * 86_400 + time
+
+
+# The first and last years of Joda-Time's ISO chronology, which real moves a date function's
+# moment in.
+_CQL_YEARS = (-292_275_054, 292_278_993)
+
+
+def _cql_apply_offset(
+    moment: int, tz: timezone, amount: int, unit: str
+) -> tuple[int, errors_atlassian.AtlassianError | None]:
+    """A relative-date offset applied to ``moment``, in seconds from 1970-01-01, and the 500 real
+    fails with where it cannot apply it, or None. Weeks, days, hours and minutes are durations;
+    months and years are calendar steps in ``tz``, in :func:`_cql_days`'s calendar, which keep the
+    day of the month and take the last day of a month that lacks it. Years fail with
+    :func:`backlot.errors.atlassian.cql_date_overflow` where the year and the years added sum past a
+    Java `int`, which a negative number of years never does, and otherwise with
+    :func:`backlot.errors.atlassian.cql_relative_date_failed` where they reach a year outside
+    :data:`_CQL_YEARS`.
+
+    On Confluence Cloud `created > now("2147483647y")` failed with the overflow naming
+    `2026 + 2147483647` (2026-12-01), and on 2026-12-13 `created > now(x)` failed with the other for
+    `"292276968y"`, `"-292277081y"`, `"300000000y"` and `"-2147483648y"`, where `"-292277080y"` and
+    `"292276967y"`, which reach the first and the last of those years, were the search's to
+    refuse."""
+    if unit not in ("M", "y"):
+        return moment + amount * _CQL_UNIT_SECONDS[unit], None
+    shift = int(tz.utcoffset(None).total_seconds())
+    days, time = divmod(moment + shift, 86_400)
+    year, month, day = _cql_date(days)
+    if unit == "y":
+        if year + amount > JAVA_INT[1]:
+            return moment, errors_atlassian.cql_date_overflow(year, amount)
+        if not _CQL_YEARS[0] <= year + amount <= _CQL_YEARS[1]:
+            return moment, errors_atlassian.cql_relative_date_failed()
+    year, month = divmod(year * 12 + month - 1 + (amount if unit == "M" else amount * 12), 12)
+    month += 1
+    last = 29 if month == 2 and calendar.isleap(year) else calendar.mdays[month]
+    return _cql_days(year, month, min(day, last)) * 86_400 + time - shift, None
 
 
 def _cql_date_function_moment(
     name: str, args: list[tuple[str, str]], now: datetime, tz: timezone = timezone.utc
-) -> datetime:
-    """The moment a call of the date function ``name`` with ``args`` reads at ``now``, in ``tz``:
-    `now` itself, the start of its day, week, month or year, or the start of the next day, week,
-    month or year, moved by the relative date in its one quoted argument, if any.
-    :func:`_cql_cannot_run` refuses an argument that is no relative date before this reads it.
-    `endOfMonth()` is the start of the next month, not its last minute: real named it
-    `2026-12-01 00:00` for November (Confluence Cloud, 2026-11-24), and on 2026-11-25 and
-    2026-11-26 `endOfDay()` `2026-11-27 00:00`, `endOfWeek()` `2026-11-30 00:00`, a Monday, and
-    `endOfYear()` `2027-01-01 00:00`."""
+) -> tuple[int, errors_atlassian.AtlassianError | None]:
+    """The moment a call of the date function ``name`` with ``args`` reads at ``now``, in seconds
+    from 1970-01-01, its calendar in ``tz``: `now` itself, the start of its day, week, month or
+    year, or the start of the next day, week, month or year, moved by the relative date in its one
+    quoted argument, if any; and the failure of :func:`_cql_apply_offset` where it gives one, or
+    None. :func:`_cql_cannot_run` refuses an argument that is no relative date, and answers the
+    failure, before the search reads the moment. `endOfMonth()` is the start of the next month, not
+    its last minute: real named it `2026-12-01 00:00` for November (Confluence Cloud, 2026-11-24),
+    and on 2026-11-25 and 2026-11-26 `endOfDay()` `2026-11-27 00:00`, `endOfWeek()`
+    `2026-11-30 00:00`, a Monday, and `endOfYear()` `2027-01-01 00:00`."""
     base = now
     if name == "startOfYear":
         base = datetime(now.year, 1, 1, tzinfo=tz)
@@ -7666,10 +7803,10 @@ def _cql_date_function_moment(
         base = _cql_add_months(datetime(now.year, now.month, 1, tzinfo=tz), 1)
     elif name == "endOfYear":
         base = datetime(now.year + 1, 1, 1, tzinfo=tz)
+    moment = int(base.timestamp())
     if args:
-        match = _CQL_RELATIVE_DATE.fullmatch(_cql_unquote(*args[0]))
-        base = _cql_apply_offset(base, int(match.group(1)), match.group(2))
-    return base
+        return _cql_apply_offset(moment, tz, *_cql_relative_date(_cql_unquote(*args[0])))
+    return moment, None
 
 
 def _cql_date_hit(spec: tuple, op: str, moment: int) -> bool:
@@ -7874,7 +8011,8 @@ def _cql_parse(tokens: list[tuple[str, str]], current_user: str | None, now: dat
             return ("never",)
         if args and args[0][0] != "QUOTED":
             raise _CQLRefusal(errors_atlassian.cql_not_parsed())
-        return ("instant", int(_cql_date_function_moment(name, args, now).timestamp()))
+        moment, _ = _cql_date_function_moment(name, args, now)
+        return ("instant", _cql_searched_instant(moment))
 
     def _cql_parsed_date(text):
         """A date or datetime string as a spec: a date alone is its whole UTC day, a datetime

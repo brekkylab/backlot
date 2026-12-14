@@ -611,6 +611,50 @@ def cql_invalid_relative_date(value: str) -> AtlassianError:
     return _service_refusal(400, "api.BadRequestException", f"Invalid relative date : {value}")
 
 
+def cql_relative_date_failed() -> AtlassianError:
+    """The 500, naming no value, of a CQL search with a relative date real cannot apply: one whose
+    unit, its last character, is none of the six it takes, and years that reach a year outside the
+    ones real's dates hold. `created > now("1x")`, `created > now("12")` and `type = now(1.)`
+    (Confluence Cloud, 2026-12-01) and `created > now("300000000y")` (2026-12-13) each answered
+    it. Which values reach it is ``routers.atlassian._cql_relative_date``'s and
+    ``_cql_apply_offset``'s."""
+    return _service_refusal(
+        500, "ecosystem.ServiceException", "IllegalArgumentException executing cql : "
+    )
+
+
+def cql_relative_date_empty() -> AtlassianError:
+    """The 500, with no `data`, of a CQL search with an empty relative date, once trimmed:
+    `created > now("")` and `created > now(" ")` each answered it (Confluence Cloud, 2026-12-13)."""
+    return AtlassianError(
+        500,
+        {
+            "statusCode": 500,
+            "message": (
+                "java.lang.StringIndexOutOfBoundsException: Index 0 out of bounds for length 0"
+            ),
+        },
+    )
+
+
+def cql_date_overflow(year: int, years: int) -> AtlassianError:
+    """The CQL search's 500 for a relative date in years that takes the year past a Java `int`,
+    naming the year and the years added: `created > now("2147483647y")` answered
+    `java.lang.ArithmeticException: The calculation caused an overflow: 2026 + 2147483647`, with no
+    `data` (Confluence Cloud, 2026-12-01). When it is answered is
+    ``routers.atlassian._cql_apply_offset``'s."""
+    return AtlassianError(
+        500,
+        {
+            "statusCode": 500,
+            "message": (
+                "java.lang.ArithmeticException: The calculation caused an overflow: "
+                f"{year} + {years}"
+            ),
+        },
+    )
+
+
 def cql_invalid_size_limit(value: str) -> AtlassianError:
     """The CQL search's refusal of a `recentlyViewedContent` count real cannot read as a size limit,
     the count as sent: `id in recentlyViewedContent(x)` answered `Invalid size limit : x`, and

@@ -2735,24 +2735,28 @@ def hubspot_associations(
 
 
 def hubspot_owner_rows(conn) -> list[sqlite3.Row]:
-    """One row per author of a CRM record: the name the corpus gave them, the smallest
-    `hubspot_owner_id` their records state, and the earliest and latest of their records' times.
-    Unscoped by ACL, since HubSpot's owners are the portal's users and every key reads them."""
+    """One row per author of a CRM record: the name the corpus gave them, the distinct
+    `hubspot_owner_id` values made of digits alone that their records state, comma-separated, and
+    the earliest and latest of their records' times. Unscoped by ACL, since HubSpot's owners are
+    the portal's users and every key reads them."""
     return conn.execute(
         "SELECT author_email, MAX(owner_display) AS owner_display, "
-        "MIN(CAST(json_extract(properties, '$.hubspot_owner_id') AS TEXT)) AS stated_id, "
-        "MIN(created_ts) AS created_ts, MAX(COALESCE(updated_ts, created_ts)) AS updated_ts "
-        "FROM hubspot_objects GROUP BY author_email ORDER BY author_email"
+        "GROUP_CONCAT(DISTINCT CASE WHEN sid <> '' AND sid NOT GLOB '*[^0-9]*' THEN sid END) "
+        "AS stated_ids, MIN(created_ts) AS created_ts, "
+        "MAX(COALESCE(updated_ts, created_ts)) AS updated_ts FROM ("
+        "SELECT *, CAST(json_extract(properties, '$.hubspot_owner_id') AS TEXT) AS sid "
+        "FROM hubspot_objects) GROUP BY author_email ORDER BY author_email"
     ).fetchall()
 
 
 def hubspot_property_rows(conn, object_type, visible_ids=None) -> sqlite3.Cursor:
-    """The stored properties and times of every record of ``object_type`` the caller may read,
-    archived ones included, in id order. ``object_type`` may be several spellings of one type."""
+    """The stored properties, times and author of every record of ``object_type`` the caller may
+    read, archived ones included, in id order. ``object_type`` may be several spellings of one
+    type."""
     types = [object_type] if isinstance(object_type, str) else list(object_type)
     clause, cparams = _acl_clause("hubspot", visible_ids=visible_ids)
     return conn.execute(
-        "SELECT properties, created_ts, updated_ts FROM hubspot_objects "
+        "SELECT properties, created_ts, updated_ts, author_email FROM hubspot_objects "
         f"WHERE object_type IN ({','.join('?' * len(types))}) AND properties IS NOT NULL"
         f"{clause} ORDER BY id",
         [*types, *cparams],

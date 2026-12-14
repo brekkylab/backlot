@@ -4772,8 +4772,9 @@ def _owner_ids(r) -> list[tuple[str, str]]:
 
 def test_hubspot_lists_the_portals_owners(client, admin_h, tokens_yaml):
     """An owner is an author of CRM records, listed to every key in id order. `limit` pages them
-    and `after` resumes past an id, `email` keeps one address in any case, and `archived=true`
-    lists none. A `limit` outside 1 to 500 and an `after` that is not an id are 400s."""
+    and `after` resumes past an id the read issued, `email` keeps one address in any case and an
+    empty one none, and `archived=true` lists none. A `limit` outside 1 to 500 and an `after` the
+    read did not issue are 400s."""
     users = {u["email"]: u["token"] for u in tokens_yaml["users"]}
     ava_h = {"Authorization": f"Bearer {users['ava@acme.com']}"}
     everyone = client.get("/hubspot/crm/v3/owners", headers=admin_h)
@@ -4807,11 +4808,23 @@ def test_hubspot_lists_the_portals_owners(client, admin_h, tokens_yaml):
             [o for o in owners if o[1] == "rep@acme.com"],
             None,
         ),
+        ({"email": ""}, admin_h, 200, [], None),
         ({"archived": "true"}, admin_h, 200, [], None),
-        ({"limit": 0}, admin_h, 400, None, None),
-        ({"limit": 501}, admin_h, 400, None, None),
-        ({"after": "abc"}, admin_h, 400, None, None),
+        ({"limit": 0}, admin_h, 400, "Limit must be positive.", {"limit": ["0"]}),
+        ({"limit": -1}, admin_h, 400, "Limit must be positive.", {"limit": ["-1"]}),
+        ({"limit": 501}, admin_h, 400, "Maximum limit is 500", {"limit": ["501"]}),
     ]
+    last = owners[-1][0]
+    for after in ("abc", "1", "", last, "9" * 4301):
+        rows.append(
+            (
+                {"after": after},
+                admin_h,
+                400,
+                "Invalid paging token provided.",
+                {"after": [f"Optional[{after}]"]},
+            )
+        )
     answered, expected = [], []
     for params, headers, status, listed, after in rows:
         r = client.get("/hubspot/crm/v3/owners", headers=headers, params=params)
@@ -4819,15 +4832,16 @@ def test_hubspot_lists_the_portals_owners(client, admin_h, tokens_yaml):
             nxt = r.json().get("paging", {}).get("next", {}).get("after")
             answered.append((params, r.status_code, _owner_ids(r), nxt))
         else:
-            answered.append((params, r.status_code, None, None))
+            body = _body(r)
+            answered.append((params, r.status_code, body["message"], body.get("context")))
         expected.append((params, status, listed, after))
     assert answered == expected
 
 
 def test_hubspot_an_owner_is_the_id_its_records_state(tmp_path):
-    """The `hubspot_owner_id` an author's records state is that owner's id, so a record names its
-    owner, and the name the corpus gives the author is split at its first space. An author whose
-    records state none gets an id of nine digits."""
+    """The smallest all-digit `hubspot_owner_id` an author's records state is that owner's id, so a
+    record names its owner, and the name the corpus gives the author is split at its first space.
+    An author whose records state none gets an id of nine digits."""
     records = [
         {
             "source_type": "hubspot",
@@ -4846,6 +4860,8 @@ def test_hubspot_an_owner_is_the_id_its_records_state(tmp_path):
                 ("Ava", "dana@acme.com", "Dana Whitfield", {"hubspot_owner_id": "4242"}),
                 ("Ben", "dana@acme.com", "Dana Whitfield", {}),
                 ("Cy", "tom@acme.com", "Tom van Alvarez", {"firstname": "Cy"}),
+                ("Di", "dana@acme.com", "Dana Whitfield", {"hubspot_owner_id": ""}),
+                ("Ed", "dana@acme.com", "Dana Whitfield", {"hubspot_owner_id": "10000"}),
             ],
             start=1,
         )
@@ -5031,7 +5047,8 @@ def test_hubspot_searches_lists_by_name_type_and_processing_type(client, admin_h
 def test_hubspot_pages_a_lists_memberships(client, admin_h):
     """Members come by record id as a number, ascending past `after` and descending below `before`,
     each with its record's creation time, and `total` counts them all. A `limit` outside 1 to 250
-    or a cursor that is not an id is a 400, and a list no one has is a 404."""
+    or a cursor that is not an id up to SQLite's largest integer is a 400, and a list no one has is
+    a 404."""
     key_accounts = _lists_by_name(client, admin_h)[("0-2", "Key accounts")]
     url = f"/hubspot/crm/v3/lists/{key_accounts}/memberships"
     members = sorted(
@@ -5063,10 +5080,14 @@ def test_hubspot_pages_a_lists_memberships(client, admin_h):
             },
             3,
         ),
+        ({"after": str(2**63 - 1)}, 200, [], None, 3),
         ({"limit": 0}, 400, None, None, None),
         ({"limit": 251}, 400, None, None, None),
         ({"after": "abc"}, 400, None, None, None),
         ({"before": "1.5"}, 400, None, None, None),
+        ({"after": str(2**63)}, 400, None, None, None),
+        ({"before": str(2**63)}, 400, None, None, None),
+        ({"after": "9" * 4301}, 400, None, None, None),
     ]
     answered, expected = [], []
     for params, status, ids, paging, total in rows:

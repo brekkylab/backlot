@@ -3008,17 +3008,32 @@ _OWNERS_PAGE_MAX = 500
 _P_OWNERS = [qp("limit", "integer"), qp("after"), qp("email"), qp("archived", "boolean")]
 
 
+def _user_id(email: str) -> int:
+    return 1_000_000 + synth.hnum("hubspot-user:" + email) % 99_000_000
+
+
+def _id_order(oid: str) -> tuple:
+    """An id of digits ordered as a number without `int`, which refuses one of 4301 digits."""
+    return len(oid.lstrip("0")), oid.lstrip("0"), oid
+
+
+def _smallest_id(stated: str | None) -> str | None:
+    """The smallest of the comma-separated ids :func:`store.hubspot_owner_rows` gives."""
+    return min(stated.split(","), key=_id_order) if stated else None
+
+
 def _owners(conn) -> list[dict]:
-    """Every owner, in id order. An owner is an author of CRM records, and its id is the
-    `hubspot_owner_id` those records state, so a record and its owner name each other. An author
-    whose records state none gets one derived from the address, moved past any id already taken.
-    `firstName` is the stated name up to its first space and `lastName` the rest."""
+    """Every owner, in id order. An owner is an author of CRM records, and its id is the smallest
+    `hubspot_owner_id` made of digits that those records state, so a record and its owner name each
+    other. An author whose records state none gets one derived from the address, moved past any id
+    already taken. `firstName` is the stated name up to its first space and `lastName` the rest."""
     rows = store.hubspot_owner_rows(conn)
-    taken = {r["stated_id"] for r in rows if r["stated_id"] and _DIGITS.fullmatch(r["stated_id"])}
+    stated = {r["author_email"]: _smallest_id(r["stated_ids"]) for r in rows}
+    taken = {oid for oid in stated.values() if oid}
     used: set[str] = set()
     owners = []
     for r in rows:
-        oid = r["stated_id"]
+        oid = stated[r["author_email"]]
         if oid not in taken or oid in used:
             n = synth.hnum("hubspot-owner:" + r["author_email"]) % 900_000_000
             while str(100_000_000 + n) in taken:
@@ -3027,7 +3042,7 @@ def _owners(conn) -> list[dict]:
             taken.add(oid)
         used.add(oid)
         first, _, last = (r["owner_display"] or "").partition(" ")
-        user_id = 1_000_000 + synth.hnum("hubspot-user:" + r["author_email"]) % 99_000_000
+        user_id = _user_id(r["author_email"])
         owners.append(
             {
                 "id": oid,
@@ -3042,47 +3057,73 @@ def _owners(conn) -> list[dict]:
                 "archived": False,
             }
         )
-    return sorted(owners, key=lambda o: int(o["id"]))
+    return sorted(owners, key=lambda o: _id_order(o["id"]))
+
+
+_SQLITE_INT_MAX = 2**63 - 1
 
 
 def _numeric_cursor(request: Request, name: str) -> int | None | JSONResponse:
-    """The first ``name`` in the query as a record or owner id, None when absent, or a 400."""
+    """The first ``name`` in the query as a record id, None when absent, or a 400 for one that is
+    not digits or is past the largest integer SQLite compares a record id with."""
     raw = _first_query(request.query_params, name)
     if raw is None or raw == "":
         return None
-    if not _DIGITS.fullmatch(raw):
+    digits = raw.lstrip("0") or "0"
+    if not _DIGITS.fullmatch(raw) or len(digits) > 19 or int(digits) > _SQLITE_INT_MAX:
         return _error(400, f"Invalid '{name}' cursor: {raw}")
-    return int(raw)
+    return int(digits)
 
 
 def _ranged_limit(request: Request, default: int, most: int) -> int | JSONResponse:
-    """`limit` as :func:`_query_limit` reads it, or a 400 outside 1 to ``most``."""
+    """`limit` as :func:`_query_limit` reads it, or real's 400 for one below 1 or past ``most``,
+    as the owners read answered `0`, `-1` and `501` (api.hubapi.com, 2026-12-14)."""
     limit = _query_limit(request, default)
-    if isinstance(limit, JSONResponse) or 1 <= limit <= most:
+    if isinstance(limit, JSONResponse):
         return limit
-    return _limit_out_of_range(f"Limit must be between 1 and {most}.", limit)
+    if limit < 1:
+        return _limit_out_of_range("Limit must be positive.", limit)
+    if limit > most:
+        return _limit_out_of_range(f"Maximum limit is {most}", limit)
+    return limit
+
+
+def _invalid_paging_token(raw: str) -> JSONResponse:
+    """Real's 400 for an owners `after` it did not issue: `abc`, `1` and an empty value each got it
+    from api.hubapi.com on 2026-12-14, naming the value as Java's `Optional` prints it."""
+    return _EscapedJSONResponse(
+        status_code=400,
+        content={
+            "status": "error",
+            "message": "Invalid paging token provided.",
+            "context": {"after": [f"Optional[{raw}]"]},
+            "category": "VALIDATION_ERROR",
+        },
+    )
 
 
 @router.get("/crm/v3/owners", response_model=HubspotPage, openapi_extra={"parameters": _P_OWNERS})
 async def list_owners(request: Request):
     """The portal's owners, paged by id. `email` keeps the owner with that address, in any case,
-    and `archived=true` lists none, since no owner is archived."""
+    and an empty one none, and `archived=true` lists none, since no owner is archived. `after` is
+    a paging token: one this read would not put in `paging.next.after` is refused."""
     if _caller(request) is None:
         return _unauthenticated()
     limit = _ranged_limit(request, 100, _OWNERS_PAGE_MAX)
     if isinstance(limit, JSONResponse):
         return limit
-    after = _numeric_cursor(request, "after")
-    if isinstance(after, JSONResponse):
-        return after
-    if _flag(_first_query(request.query_params, "archived")):
-        return {"results": []}
     owners = _owners(auth.conn(request))
     email = request.query_params.get("email")
-    if email:
+    if email is not None:
         owners = [o for o in owners if o["email"].lower() == email.lower()]
+    after = _first_query(request.query_params, "after")
     if after is not None:
-        owners = [o for o in owners if int(o["id"]) > after]
+        issued = [o["id"] for o in owners[:-1]]
+        if after not in issued:
+            return _invalid_paging_token(after)
+        owners = owners[issued.index(after) + 1 :]
+    if _flag(_first_query(request.query_params, "archived")):
+        return {"results": []}
     out: dict = {"results": owners[:limit]}
     if len(owners) > limit:
         last = owners[limit - 1]["id"]

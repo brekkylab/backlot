@@ -254,7 +254,7 @@ def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
     alike, on a served method, a refusal and a method no route serves; measured as
     ``render_slack_callback_and_pretty`` and ``slack.api_test`` record (``api.test`` drops both
     names from its `args` beside `t`, `slack_route` and `_x_` names, and an empty `callback` or
-    one that is exactly `<script>` answers plain JSON)."""
+    one ``backlot.main._SLACK_CALLBACK_NAME`` does not match answers plain JSON)."""
     not_authed = _compact({"ok": False, "error": "not_authed"})
 
     def unwrapped(content: bytes, callback: str) -> bytes:
@@ -311,6 +311,19 @@ def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
     r = client.get("/slack/api/api.test", params={"callback": "a/b", "pretty": "1"})
     answered[("a/b", "pretty")] = r.content
     expected[("a/b", "pretty")] = pretty_body
+    # A body's `callback`, read ahead of the query's `q.r`, is held to the same names.
+    warned = (
+        b'{"ok":true,"args":{},"warning":"missing_charset",'
+        b'"response_metadata":{"warnings":["missing_charset"]}}'
+    )
+    for kind, name, body in [
+        ("data", "a/b", compact_body),
+        ("json", "a/b", warned),
+        ("json", "f.g", b"/* */ f.g(" + warned + b");"),
+    ]:
+        r = client.post("/slack/api/api.test?callback=q.r", **{kind: {"callback": name}})
+        answered[(kind, name)] = r.content
+        expected[(kind, name)] = body
     assert answered == expected
     r = client.post("/slack/api/api.test", data={"callback": "f.g", "foo": "bar"})
     assert json.loads(unwrapped(r.content, "f.g")) == {"ok": True, "args": {"foo": "bar"}}

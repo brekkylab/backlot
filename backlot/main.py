@@ -2156,8 +2156,8 @@ def _slack_shaping_param(request: Request, sent: bytes, name: str) -> str | None
     return _registered_last(slack._query_pairs(request.scope.get("query_string", b"")), name)
 
 
-#: The `callback` names slack.com/api wraps an answer in: ASCII letters, digits, `.`, `_` and `-`,
-#: measured on `api.test` on 2026-12-13 as :func:`render_slack_callback_and_pretty` records.
+#: The `callback` names slack.com/api wraps an answer in, as
+#: :func:`render_slack_callback_and_pretty` records.
 _SLACK_CALLBACK_NAME = re.compile(r"[A-Za-z0-9._-]+")
 
 
@@ -2173,10 +2173,10 @@ async def render_slack_callback_and_pretty(request: Request, call_next):
     and `unknown_method` under `application/json; charset=utf-8`. Apply that type and
     ``slack.escape_json`` together, after any POST warning and before the callback's own slashes.
 
-    Measured against slack.com/api on 2026-10-20: a non-empty `callback` that is not exactly
-    `<script>` answers `/* */ <callback>(<JSON>);` under `application/json; charset=utf-8` on
-    `auth.test`'s `not_authed`, `api.test`, `conversations.list`'s `invalid_arguments`,
-    `emoji.list` and a name no method has (`unknown_method`). A `pretty` that is present,
+    Measured against slack.com/api on 2026-10-20: `callback=f` answered `/* */ f(<JSON>);` under
+    `application/json; charset=utf-8` on `auth.test`'s `not_authed`, `api.test`,
+    `conversations.list`'s `invalid_arguments`, `emoji.list` and a name no method has
+    (`unknown_method`), and an empty `callback` answered plain. A `pretty` that is present,
     non-empty and not `0` (`1`, `2`, `true`, `false`, `x` and `yes` among them) answers the JSON
     at four-space indent with a trailing newline, which comes after the `;` when both are sent. A
     `callback` UTF-8 cannot encode, a lone surrogate a JSON body carries, leaves the answer plain
@@ -2190,7 +2190,10 @@ async def render_slack_callback_and_pretty(request: Request, call_next):
     `a.`, `a..b`, `a.b.c.d` among them) and answered as with no `callback` one holding any other
     character: each of the other 29 ASCII punctuation characters, a space, a tab and `é` between
     `a` and `b`, `$a` and `a[0]`; `?callback=a/b&pretty=1` answered the indented JSON unwrapped
-    (:data:`_SLACK_CALLBACK_NAME`). `<script>` is one of those.
+    (:data:`_SLACK_CALLBACK_NAME`). `<script>` is one of those. On 2026-12-14
+    `api.test?callback=q.r` answered a form or JSON body's `callback=a/b` unwrapped and wrapped a
+    JSON body's `f.g` in `f.g`: a body's `callback` is held to the same names, and the query's
+    wraps nothing when the body sends one outside them.
 
     Only a JSON 200 is shaped. The router's 405 and the 404 pages keep their own types and
     bodies. Registered outside :func:`parse_slack_form` and :func:`warn_slack_post_charset` so

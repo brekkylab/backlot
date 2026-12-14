@@ -3023,7 +3023,9 @@ async def chat_update(request: Request):
     caller, err = _caller_or_error(request)
     if err is not None:
         return err
-    if err := _missing_argument(request, "channel", "ts"):
+    # Real names a missing `ts` before a missing `channel` here and on chat.delete: measured
+    # 2026-12-13 under a user token, with neither in a form body or a JSON body.
+    if err := _missing_argument(request, "ts", "channel"):
         return err
     name, ts, row, err = _own_message(request, conn, caller, "ts", "cant_update_message")
     if err is not None:
@@ -3101,7 +3103,8 @@ async def chat_delete(request: Request):
     caller, err = _caller_or_error(request)
     if err is not None:
         return err
-    if err := _missing_argument(request, "channel", "ts"):
+    # `ts` before `channel`, as chat.update lists them.
+    if err := _missing_argument(request, "ts", "channel"):
         return err
     name, ts, _row, err = _own_message(request, conn, caller, "ts", "cant_delete_message")
     if err is not None:

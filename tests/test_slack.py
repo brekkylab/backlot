@@ -7143,8 +7143,8 @@ def test_a_written_message_is_in_a_search_under_either_sort_and_an_in_filter(wcl
 _WRITE_METHODS = {
     "chat.postMessage": ({"channel": "CID", "text": "x"}, ["channel"]),
     "chat.postEphemeral": ({"channel": "CID", "user": "UID", "text": "x"}, ["user", "channel"]),
-    "chat.update": ({"channel": "CID", "ts": "TS", "text": "x"}, ["channel", "ts"]),
-    "chat.delete": ({"channel": "CID", "ts": "TS"}, ["channel", "ts"]),
+    "chat.update": ({"channel": "CID", "ts": "TS", "text": "x"}, ["ts", "channel"]),
+    "chat.delete": ({"channel": "CID", "ts": "TS"}, ["ts", "channel"]),
     "chat.getPermalink": ({"channel": "CID", "message_ts": "TS"}, ["channel", "message_ts"]),
     "reactions.add": (
         {"channel": "CID", "timestamp": "TS", "name": "eyes"},
@@ -7200,6 +7200,13 @@ def test_every_write_method_names_each_argument_it_requires(wclient, tokens, met
         assert (
             f"[ERROR] missing required field: {name}" in (answered["response_metadata"]["messages"])
         ), (method, name)
+    # With none of them sent, each is named once, in the order real lists them: `required` is
+    # in that order (`ts` before `channel` on chat.update and chat.delete).
+    rest = {k: v for k, v in filled.items() if k not in required}
+    answered = wclient.post(f"/slack/api/{method}", headers=h, data=rest).json()
+    assert answered["response_metadata"]["messages"] == [
+        f"[ERROR] missing required field: {name}" for name in required
+    ], method
 
 
 @pytest.mark.parametrize(

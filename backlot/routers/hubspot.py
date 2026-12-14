@@ -2966,8 +2966,7 @@ async def list_associations(
 # Shapes, parameters and page sizes below follow HubSpot's published documents for Account Info v3,
 # CRM Owners v3, Properties v3 and Lists v3 as read on 2026-12-13. The account details, owners and
 # properties reads were measured against api.hubapi.com on 2026-12-14, with a private app's key on a
-# portal with one owner; the two list routes were not, so the messages of their own 400s and 404s
-# are Backlot's.
+# portal with one owner.
 
 _DIGITS = re.compile(r"[0-9]+")
 

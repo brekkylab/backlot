@@ -453,13 +453,28 @@ def _go_printable(ch: str) -> bool:
     return ch.isprintable()
 
 
+#: The control characters Go's `strconv.Quote` writes with a letter.
+_GO_ESCAPES = {
+    "\a": "\\a",
+    "\b": "\\b",
+    "\f": "\\f",
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+    "\v": "\\v",
+}
+
+
 def _go_quoted(value: str) -> str:
     """``value``'s bytes in double quotes as Go's `strconv.Quote` writes them, which is how real's
-    backend names the version it refused: `"` and `\\` behind a backslash, a tab as `\\t`, a byte
-    that is not UTF-8 as `\\x` and its two hex digits, a character Go does not print as `\\u` and
-    four (`\\U` and eight past U+FFFF), and every other character as it came. What Go prints is
+    backend names the version it refused and the `pull_number` an `agent-merge` read refused: `"`
+    and `\\` behind a backslash, BEL, backspace, form feed, LF, CR, tab and vertical tab as `\\a`,
+    `\\b`, `\\f`, `\\n`, `\\r`, `\\t` and `\\v`, any other byte below 0x20 and DEL as `\\x` and its
+    two hex digits, a byte that is not UTF-8 the same way, a character Go does not print as `\\u`
+    and four (`\\U` and eight past U+FFFF), and every other character as it came. What Go prints is
     what :func:`_go_printable` keeps. ``value`` is :func:`_read_api_version`'s reading on the
-    backend, each byte that is not UTF-8 still a surrogate.
+    backend, each byte that is not UTF-8 still a surrogate, or a `pull_number` as the path decodes
+    it.
 
     Measured against api.github.com on 2026-10-19, sending each byte from 0x01 to 0xFF but CR and
     LF between an `a` and a `b` on `contents/README.md`, then UTF-8 sequences the same way: the
@@ -470,7 +485,10 @@ def _go_quoted(value: str) -> str:
     control bytes and DEL were the front door's 400 and reached no backend. Real's Go carries
     Unicode 15.0, as Python 3.12 does: U+1F6DC and U+31350, new in 15.0, came back as sent, and
     U+2EBF0, U+31EF and U+2FFC from 15.1 and U+1CC00, U+0897 and U+1E5D0 from 16.0 as escapes, as
-    were U+0C5C and U+1E6C0 from 17.0 on 2026-10-25.
+    were U+0C5C and U+1E6C0 from 17.0 on 2026-10-25. A path reaches the backend with those bytes:
+    on 2026-12-14 an `agent-merge` read's `pull_number` of 0x07, 0x08, 0x0C, 0x0A, 0x0D or 0x0B
+    between an `a` and a `b` was named with `\\a`, `\\b`, `\\f`, `\\n`, `\\r` or `\\v`, and 0x01,
+    0x1F and DEL with `\\x01`, `\\x1f` and `\\x7f`.
     """
     out = []
     for ch in value:
@@ -479,8 +497,10 @@ def _go_quoted(value: str) -> str:
             out.append(f"\\x{cp & 0xFF:02x}")
         elif ch in '"\\':
             out.append("\\" + ch)
-        elif ch == "\t":
-            out.append("\\t")
+        elif ch in _GO_ESCAPES:
+            out.append(_GO_ESCAPES[ch])
+        elif cp < 0x20 or cp == 0x7F:
+            out.append(f"\\x{cp:02x}")
         elif _go_printable(ch):
             out.append(ch)
         else:
@@ -763,9 +783,9 @@ _AGENT_TASK_OPERATIONS = frozenset(
 #: The GitHub baseline's ``missing`` operations (``backlot.published``), read as `_ROUTED_AS` and
 #: `_NOT_ROUTED` say, less :data:`_AGENT_TAG_OPERATIONS`, :data:`_AGENT_AUTOMATION_OPERATIONS`,
 #: :data:`_AGENT_MISSION_CONTROL_OPERATIONS` and :data:`_AGENT_TASK_OPERATIONS`. One under
-#: `/organizations/{}` is matched at `/orgs/{}`, the path ``backlot.main``'s `resolve_github_id_paths`
-#: hands on for it; real answered each of the 13 under both with "Bad credentials" for `Bearer nope`
-#: (2026-10-14).
+#: `/organizations/{}` is matched at `/orgs/{}`, the path ``backlot.main``'s
+#: `resolve_github_id_paths` hands on for it; real answered each of the 13 under both with "Bad
+#: credentials" for `Bearer nope` (2026-10-14).
 _PUBLISHED_NOT_SERVED = published.operations(
     _ROUTED_AS.get(op, op).replace(" /organizations/", " /orgs/", 1)
     for op in published.missing_operations("github")
@@ -885,15 +905,16 @@ _MISSION_CONTROL_WRITES = published.operations(_AGENT_MISSION_CONTROL_OPERATIONS
 #: comment records.
 _AGENT_TASK_READS = published.operations(_AGENT_TASK_OPERATIONS)
 
-#: The id a task path takes: the four spellings `github.com/google/uuid`'s `Parse` reads — each a
-#: 404 measured on api.github.com on 2026-12-13 — the dashed hexadecimal form, the same in braces,
-#: `urn:uuid:` before it in any case and the dashless 32 digits; `1` and `abc`, 37 characters, a `g`
-#: among the 32, underscores for the dashes and a dash moved one place were the 422 (2026-11-25 and
-#: 2026-12-13).
+#: The id a task path takes, matched on its UTF-8 bytes, which is how `github.com/google/uuid`'s
+#: `Parse` counts it: the dashed hexadecimal form, the same with any one byte before and after it,
+#: `urn:uuid:` before it with its ASCII letters in any case, and the dashless 32 digits. Measured on
+#: api.github.com on 2026-12-13 and 2026-12-14: `{…}`, `(…)`, `x…x` and both cases of `urn:uuid:`
+#: were each a 404, and `1`, `abc`, 37 characters, a `g` among the 32, underscores for the dashes,
+#: a dash moved one place, `é` before the dashed form and `urn:uuıd:` with a dotless i the 422.
 _TASK_ID = re.compile(
-    r"(?i:urn:uuid:)?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-    r"|\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}"
-    r"|[0-9a-fA-F]{32}"
+    rb"(?i:urn:uuid:)?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    rb"|[\x00-\xff][0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    rb"[\x00-\xff]|[0-9a-fA-F]{32}"
 )
 
 #: The five paths' parameters, read off the decoded path the way `published` matches an operation.
@@ -945,12 +966,14 @@ _AGENT_MERGE_NO_STATE = (
 
 def _agent_merge_validation(pull: str, refusal: str) -> bytes:
     """Real's 422 for a `pull_number` `strconv.ParseUint` refuses — ``refusal`` names the refusal —
-    the message naming the value sent as Go's `%q` quotes it, with no trailing newline: the JSON is
-    Go's own, which leaves `é` as its UTF-8 bytes and writes `<` as `\\u003c`, where Python's
-    `json.dumps` escapes and leaves them the other way round."""
+    the message naming the value as Go's `%q` quotes it (:func:`_go_quoted`), with no trailing
+    newline: the JSON is Go's own, which leaves `é` as its UTF-8 bytes and writes `<` as `\\u003c`,
+    where Python's `json.dumps` escapes and leaves them the other way round. The value is the path's
+    as Starlette decodes it, so a byte that is not UTF-8 arrives as U+FFFD and is named as it came,
+    where real named `%FF` with `\\xff` on 2026-12-14."""
     message = (
         "Invalid format for parameter pull_number: error binding string parameter: "
-        f"strconv.ParseUint: parsing {json.dumps(pull, ensure_ascii=False)}: {refusal}"
+        f"strconv.ParseUint: parsing {_go_quoted(pull)}: {refusal}"
     )
     return (
         b'{"documentation_url":"https://docs.github.com/rest",'
@@ -985,14 +1008,16 @@ def _an_agent_task_read_answer(request: Request, path: str) -> Response:
                 status_code=422,
                 media_type="application/json",
             )
-        number = int(pull)
-        if number > 0xFFFFFFFFFFFFFFFF:
+        digits = pull.lstrip("0")
+        # compared as digits first: `int` refuses a string past 4300 of them, and real answered 300
+        # and 4301 nines alike with `value out of range` (2026-12-14)
+        if len(digits) > 20 or int(digits or "0") > 0xFFFFFFFFFFFFFFFF:
             return Response(
                 _agent_merge_validation(pull, "value out of range"),
                 status_code=422,
                 media_type="application/json",
             )
-        if number == 0:
+        if not digits:
             return Response(_AGENT_MERGE_NO_STATE, status_code=422, media_type="application/json")
         return Response(_AGENT_MERGE_NOT_FOUND, status_code=404, media_type="application/json")
     task = None
@@ -1004,7 +1029,7 @@ def _an_agent_task_read_answer(request: Request, path: str) -> Response:
     elif m := _REPO_TASKS.fullmatch(path):
         repo = (m[1], m[2])
     if task is not None:
-        if not _TASK_ID.fullmatch(task):
+        if not _TASK_ID.fullmatch(task.encode()):
             return Response(_TASK_VALIDATION, status_code=422, media_type="application/json")
         # no agent task is stored, so one the caller names is not found — in a repository the
         # caller can read as in one it cannot, the same 404 either way
@@ -1819,11 +1844,10 @@ def answered_by_the_agents_backend(request: Request) -> bool:
     :data:`_AGENT_AUTOMATION_TASKS_NOT_FOUND`, or an answer of
     :func:`_an_agent_task_read_answer` — the 200, the 422s and the 404s of :data:`_AGENT_TASK_READS`
     — which real sends as `application/json` with no charset, or the text `404 page not found`,
-    which real sends with no `x-github-media-type`
-    (measured against api.github.com with a token that resolves: on 2026-12-08, a `GET` of three
-    agent family paths no operation names and a `HEAD` of the first; on 2026-12-09, a `GET` of
-    `/AGENTS/automations`, `/agents/AUTOMATIONS` and `/agents/automations/1/TASKS` and a `HEAD` of
-    the first).
+    which real sends with no `x-github-media-type` (measured against api.github.com with a token
+    that resolves: on 2026-12-08, a `GET` of three agent family paths no operation names and a
+    `HEAD` of the first; on 2026-12-09, a `GET` of `/AGENTS/automations`, `/agents/AUTOMATIONS` and
+    `/agents/automations/1/TASKS` and a `HEAD` of the first).
 
     The answer is marked where it is made because its path and status do not tell it from answers
     that carry the charset: real's spent-window 403 on `PATCH /agents/repos/1/1/automations/1`,

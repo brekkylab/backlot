@@ -10693,33 +10693,19 @@ def test_github_the_task_reads_answer_for_the_repository_the_caller_can_see(
         b'"message":"Validation Failed"}\n'
     )
     merge_404 = b'{"documentation_url":"https://docs.github.com/rest","message":"Not found."}\n'
-    merge_422 = (
-        b'{"documentation_url":"https://docs.github.com/rest",'
-        b'"errors":[{"code":"custom","message":"Invalid format for parameter pull_number: '
-        b'error binding string parameter: strconv.ParseUint: parsing \\"abc\\": invalid syntax"}],'
-        b'"message":"Validation Failed"}'
-    )
-    merge_422_lt = (
-        b'{"documentation_url":"https://docs.github.com/rest",'
-        b'"errors":[{"code":"custom","message":"Invalid format for parameter pull_number: '
-        b'error binding string parameter: strconv.ParseUint: parsing \\"a\\u003cb\\": '
-        b'invalid syntax"}],'
-        b'"message":"Validation Failed"}'
-    )
-    merge_422_e = (
-        b'{"documentation_url":"https://docs.github.com/rest",'
-        b'"errors":[{"code":"custom","message":"Invalid format for parameter pull_number: '
-        b'error binding string parameter: strconv.ParseUint: parsing \\"\xc3\xa9\\": '
-        b'invalid syntax"}],'
-        b'"message":"Validation Failed"}'
-    )
-    merge_422_range = (
-        b'{"documentation_url":"https://docs.github.com/rest",'
-        b'"errors":[{"code":"custom","message":"Invalid format for parameter pull_number: '
-        b"error binding string parameter: strconv.ParseUint: parsing "
-        b'\\"18446744073709551616\\": value out of range"}],'
-        b'"message":"Validation Failed"}'
-    )
+
+    def merge_422(name: bytes, refusal: bytes = b"invalid syntax") -> bytes:
+        """Real's 422 for a `pull_number`, ``name`` as its JSON spells Go's `%q` of the value."""
+        return (
+            b'{"documentation_url":"https://docs.github.com/rest",'
+            b'"errors":[{"code":"custom","message":"Invalid format for parameter pull_number: '
+            b'error binding string parameter: strconv.ParseUint: parsing \\"'
+            + name
+            + b'\\": '
+            + refusal
+            + b'"}],"message":"Validation Failed"}'
+        )
+
     merge_422_zero = (
         b'{"documentation_url":"https://docs.github.com/rest",'
         b'"message":"invalid agent merge PR state: repository owner/name and pull request '
@@ -10738,15 +10724,67 @@ def test_github_the_task_reads_answer_for_the_repository_the_caller_can_see(
             f"/agents/repos/{gh_org}/codebase/pulls/abc/agent-merge",
             gh_admin_h,
             422,
-            merge_422,
+            merge_422(b"abc"),
         ),
-        (f"/agents/repos/{gh_org}/codebase/pulls/a%3Cb/agent-merge", gh_admin_h, 422, merge_422_lt),
-        (f"/agents/repos/{gh_org}/codebase/pulls/%C3%A9/agent-merge", gh_admin_h, 422, merge_422_e),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%3Cb/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"a\\u003cb"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/%C3%A9/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"\xc3\xa9"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%01b/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"a\\\\x01b"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%0Ab/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"a\\\\nb"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%7Fb/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"a\\\\x7fb"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%C2%A0b/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"a\\\\u00a0b"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%E2%80%A8b/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"a\\\\u2028b"),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/a%22b%5Cc/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b'a\\\\\\"b\\\\\\\\c'),
+        ),
+        (
+            f"/agents/repos/{gh_org}/codebase/pulls/{'9' * 4301}/agent-merge",
+            gh_admin_h,
+            422,
+            merge_422(b"9" * 4301, b"value out of range"),
+        ),
         (
             f"/agents/repos/{gh_org}/codebase/pulls/18446744073709551616/agent-merge",
             gh_admin_h,
             422,
-            merge_422_range,
+            merge_422(b"18446744073709551616", b"value out of range"),
         ),
         (
             f"/agents/repos/{gh_org}/codebase/pulls/0/agent-merge",
@@ -10768,10 +10806,19 @@ def test_github_the_task_reads_answer_for_the_repository_the_caller_can_see(
             404,
             task_404,
         ),
-        # the four spellings a UUID takes each name a task real stores none of, as uuid.Parse reads
-        # them; a spelling that is no UUID takes the 422
+        # each spelling ``backlot.routers.github._TASK_ID`` takes names a task real stores none of;
+        # a spelling that is no UUID takes the 422
         ("/agents/tasks/00000000-0000-0000-0000-000000000000", gh_admin_h, 404, task_404),
         ("/agents/tasks/{00000000-0000-0000-0000-000000000000}", gh_admin_h, 404, task_404),
+        ("/agents/tasks/(00000000-0000-0000-0000-000000000000)", gh_admin_h, 404, task_404),
+        ("/agents/tasks/x00000000-0000-0000-0000-000000000000x", gh_admin_h, 404, task_404),
+        ("/agents/tasks/%C3%A900000000-0000-0000-0000-000000000000", gh_admin_h, 422, task_422),
+        (
+            "/agents/tasks/urn:uu%C4%B1d:00000000-0000-0000-0000-000000000000",
+            gh_admin_h,
+            422,
+            task_422,
+        ),
         (
             "/agents/tasks/urn:uuid:00000000-0000-0000-0000-000000000000",
             gh_admin_h,

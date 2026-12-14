@@ -4247,9 +4247,10 @@ async def automation_configuration(owner: str, repo: str, request: Request):
     :data:`_AGENT_AUTOMATION_OPERATIONS` do.
 
     Measured against api.github.com on 2026-12-14 between 03:57 and 03:59 UTC, each request on its
-    own cache-busted URL with `Accept: application/vnd.github+json`: a token of an account with no
-    Copilot license got :data:`_AGENT_AUTOMATION_CONFIGURATION_BODY`, 134 bytes with the keys in
-    alphabetical order rather than the published schema's, and `cache-control: private, no-store`,
+    own cache-busted URL with `Accept: application/vnd.github+json`, each answer `application/json`
+    with no charset: a token of an account with no Copilot license got
+    :data:`_AGENT_AUTOMATION_CONFIGURATION_BODY`, 134 bytes with the keys in alphabetical order
+    rather than the published schema's, and `cache-control: private, no-store`,
     on `core` and counted, on a public repository it does not own, one it maintains, and a public
     repository and a fork another account owns; and :data:`_AGENT_REPOSITORY_NOT_FOUND`, 86 bytes,
     on a repository that does not exist and on a private one it cannot see. An account on GitHub
@@ -4261,7 +4262,8 @@ async def automation_configuration(owner: str, repo: str, request: Request):
     200, and `…/automations/CONFIGURATION` and `…/automations/Configuration` the 404 of
     :data:`_AGENT_AUTOMATION_NOT_FOUND`, so only the segment's own spelling names this route.
 
-    An owner other than the org served gets the same :data:`_AGENT_REPOSITORY_NOT_FOUND`.
+    An owner other than the org served, whose repositories no corpus holds, gets the same
+    :data:`_AGENT_REPOSITORY_NOT_FOUND`.
     """
     request.state.github_agents_backend = True
     ids = auth.visible_ids(request, _require(request))

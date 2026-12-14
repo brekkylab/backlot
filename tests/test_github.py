@@ -11033,6 +11033,7 @@ _AGENT_REPOS_AND_TASKS_ROWS = [
     ("GET", "/agents/repos/psf/requests/automations/1/revisions/1", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/1/tasks", _AUTOMATION_TASKS_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/configuratio", _AUTOMATION_NOT_FOUND_404),
+    ("GET", "/agents/repos/psf/requests/automations/CONFIGURATION", _AUTOMATION_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/automations/configuration", _REPOSITORY_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/pulls/1/agent-merge", _AGENT_MERGE_NOT_FOUND_404),
     ("GET", "/agents/repos/psf/requests/tasks", _REPO_TASKS_NOT_FOUND_404),
@@ -11164,10 +11165,11 @@ def test_github_a_repositorys_automation_configuration_is_served_on_a_repo_the_c
     tmp_path,
 ):
     """`GET …/automations/configuration` answers each caller on a repository it can see as real
-    answers an account with no Copilot license, and with the agents backend's `Repository not found`
-    on one it cannot see or that does not exist (``backlot.routers.github.automation_configuration``). With no
-    credential or a bad one it is the gateway's 401, and a `HEAD` on a repository the caller can see
-    is the 405 of the automation-by-id row."""
+    answers an account with no Copilot license, counted on `core`, whatever the case of the owner
+    and repository, and with the agents backend's `Repository not found` on one it cannot see or
+    that does not exist (``backlot.routers.github.automation_configuration``). With no credential
+    or a bad one it is the gateway's 401, and a `HEAD` on a repository the caller can see is the
+    405 of the automation-by-id row."""
     settings = build_corpus(tmp_path, _GH_CONTAINER_ONLY_DOCS)
     with client_for(settings, reload=True) as c:
         org = c.get("/_meta/users").json()["org"]
@@ -11181,15 +11183,18 @@ def test_github_a_repositorys_automation_configuration_is_served_on_a_repo_the_c
         got = {}
         for who, headers, repo in (
             ("admin", admin, "pipeline"),
+            ("admin", admin, "DOCS-SITE"),
             ("admin", admin, "docs-site"),
             ("admin", admin, "nosuch"),
             ("ava", ava, "docs-site"),
             ("ava", ava, "pipeline"),
             ("ava", ava, "nosuch"),
         ):
-            r = c.get(
-                f"/github/agents/repos/{org}/{repo}/automations/configuration", headers=headers
-            )
+            owner = org.upper() if repo.isupper() else org
+            url = f"/github/agents/repos/{owner}/{repo}/automations/configuration"
+            r = c.get(url, headers=headers)
+            again = c.get(url, headers=headers)
+            assert int(again.headers["x-ratelimit-used"]) == int(r.headers["x-ratelimit-used"]) + 1
             got[who, repo] = (
                 r.status_code,
                 r.content,
@@ -11201,6 +11206,7 @@ def test_github_a_repositorys_automation_configuration_is_served_on_a_repo_the_c
         refused = (404, _REPOSITORY_NOT_FOUND_404[2], "application/json", None, "core")
         assert got == {
             ("admin", "pipeline"): served,
+            ("admin", "DOCS-SITE"): served,
             ("admin", "docs-site"): served,
             ("admin", "nosuch"): refused,
             ("ava", "docs-site"): served,

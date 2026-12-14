@@ -914,7 +914,8 @@ _AGENT_AUTOMATION_CONFIGURATION_BODY = (
     b'{"allow_read_access_triggers":false,"automations_enabled":false,'
     b'"can_manage_automations":false,"require_trigger_scoped_writes":false}\n'
 )
-#: Its 404.
+#: Real's 404 to :data:`_AGENT_AUTOMATION_CONFIGURATION` on a repository the caller cannot see or
+#: that does not exist.
 _AGENT_REPOSITORY_NOT_FOUND = (
     b'{"documentation_url":"https://docs.github.com/rest","message":"Repository not found"}\n'
 )
@@ -4252,11 +4253,16 @@ async def automation_configuration(owner: str, repo: str, request: Request):
     alphabetical order rather than the published schema's, and `cache-control: private, no-store`,
     on `core` and counted, on a public repository it does not own, one it maintains, and a public
     repository and a fork another account owns; and :data:`_AGENT_REPOSITORY_NOT_FOUND`, 86 bytes,
-    on a repository that does not exist and on a private one it cannot see, an owner other than the
-    org served included. An account on GitHub Pro got `automations_enabled` and
-    `can_manage_automations` `true` on each of the four private repositories it owns, and every
-    flag `false` on its public repository, its fork and a public repository it does not own. `…/automations/1` and `…/automations/configuratio` were the 404 of
-    :data:`_AGENT_AUTOMATION_NOT_FOUND`, so `configuration` is a route of its own.
+    on a repository that does not exist and on a private one it cannot see. An account on GitHub
+    Pro got `automations_enabled` and `can_manage_automations` `true` on each of the four private
+    repositories it owns, and every flag `false` on its public repository, its fork and a public
+    repository it does not own. `…/automations/1` and `…/automations/configuratio` were the 404 of
+    :data:`_AGENT_AUTOMATION_NOT_FOUND`, so `configuration` is a route of its own. On 2026-12-14 at
+    04:38 UTC, with the same token, an owner and repository in upper or mixed case got the same
+    200, and `…/automations/CONFIGURATION` and `…/automations/Configuration` the 404 of
+    :data:`_AGENT_AUTOMATION_NOT_FOUND`, so only the segment's own spelling names this route.
+
+    An owner other than the org served gets the same :data:`_AGENT_REPOSITORY_NOT_FOUND`.
     """
     request.state.github_agents_backend = True
     ids = auth.visible_ids(request, _require(request))

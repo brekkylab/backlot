@@ -347,10 +347,10 @@ def head_method_not_allowed(request: Request, response: Response) -> Response | 
     200 of a repository's automation configuration (2026-12-14); and the 405 of a tag membership,
     which gets its `Allow` lines once. A `HEAD` on a path no operation names keeps the GET's answer:
     the JSON 404 on `/agents/automations/1/nosuch` and `/agents/automations/`, and the text 404 on
-    `/agents/repos/{o}/{r}/nosuch` and `/agents/tasks/1/nosuch` (2026-11-24). One on an operation spelt in another case keeps the GET's
-    text 404 (`/AGENTS/automations`, 2026-11-23; `/AGENTS/repos/{o}/{r}/tasks`, 2026-11-24).
-    Imported lazily, as :func:`_routes` is, so the dependency between this package and the router
-    stays one-way.
+    `/agents/repos/{o}/{r}/nosuch` and `/agents/tasks/1/nosuch` (2026-11-24). One on an operation
+    spelt in another case keeps the GET's text 404 (`/AGENTS/automations`, 2026-11-23;
+    `/AGENTS/repos/{o}/{r}/tasks`, 2026-11-24). Imported lazily, as :func:`_routes` is, so the
+    dependency between this package and the router stays one-way.
     """
     from backlot.routers.github import agent_head_allow, is_an_automations_operation
 

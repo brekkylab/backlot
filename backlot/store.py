@@ -4565,15 +4565,16 @@ def confluence_by_id(conn, page_id, visible_ids=None) -> sqlite3.Row | None:
 def confluence_space_homepage(conn, space: str, visible_ids=None) -> sqlite3.Row | None:
     """The page Backlot serves as ``space``'s home page for a caller.
 
-    A corpus names no home page for a space, so we pick deterministically among the documents in
-    ``space`` the caller can see: a top-level ``page`` (``parent_id IS NULL``) first, then any
-    ``page``, then any remaining document, breaking ties by ``created_ts`` then ``id``.
+    A corpus names no home page for a space, so we pick deterministically among the pages in
+    ``space`` the caller can see: a top-level one (``parent_id IS NULL``) first, breaking ties by
+    ``created_ts`` then ``id``. Real served a ``page`` as the home page of each space measured, so
+    a space whose caller can see no page has none here.
     """
     clause, cp = _acl_clause("confluence", visible_ids=visible_ids)
     return conn.execute(
-        f"SELECT * FROM confluence_pages WHERE space = ?{clause} "
-        "ORDER BY CASE WHEN COALESCE(subtype, 'page') = 'page' THEN 0 ELSE 1 END, "
-        "CASE WHEN parent_id IS NULL THEN 0 ELSE 1 END, created_ts ASC, id ASC LIMIT 1",
+        f"SELECT * FROM confluence_pages WHERE space = ? AND COALESCE(subtype, 'page') = 'page'"
+        f"{clause} ORDER BY CASE WHEN parent_id IS NULL THEN 0 ELSE 1 END, created_ts ASC, id ASC "
+        "LIMIT 1",
         [space, *cp],
     ).fetchone()
 

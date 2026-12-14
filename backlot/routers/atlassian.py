@@ -3804,9 +3804,12 @@ def _space_expandable(
 def _space_homepage(request: Request, conn, row, expand: str) -> dict:
     """One space's home page, as `?expand=homepage` renders it.
 
-    Measured on Confluence Cloud on 2026-12-13 on a personal space and a global space: the expanded
-    `homepage` carries `id`, `type`, `ari`, `base64EncodedAri`, `status`, `title`,
-    `macroRenderedOutput`, `extensions`, an `_expandable` of fifteen names, and `_links`.
+    Measured on Confluence Cloud on 2026-12-13 and 2026-12-14 on a personal space and a global
+    space: the expanded `homepage` carries `id`, `type`, `ari`, `base64EncodedAri`, `status`,
+    `title`, `macroRenderedOutput`, `extensions`, an `_expandable` of fifteen names, and `_links` of
+    `self`, `tinyui`, `editui`, `webui` and `edituiv2`, its `webui` the space's overview and its
+    `editui` and `edituiv2` the page's `edit-v2` path. Real's `extensions` held a `position` on both
+    spaces, which a corpus does not give, so it is empty here.
     """
     page = _confluence_page(conn, request, row, expand)
     out = {
@@ -3835,7 +3838,15 @@ def _space_homepage(request: Request, conn, row, expand: str) -> dict:
     if "restrictions" in page:
         out["restrictions"] = page["restrictions"]
     out["_expandable"] = page["_expandable"]
-    out["_links"] = page["_links"]
+    key = synth.confluence_space_key(row["space"])
+    edit = f"/spaces/{key}/pages/edit-v2/{page['id']}"
+    out["_links"] = {
+        "self": page["_links"]["self"],
+        "tinyui": page["_links"]["tinyui"],
+        "editui": edit,
+        "webui": f"/spaces/{key}/overview",
+        "edituiv2": edit,
+    }
     return out
 
 

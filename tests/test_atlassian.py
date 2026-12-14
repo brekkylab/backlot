@@ -11727,11 +11727,9 @@ def test_confluence_description_carries_a_value_only_for_the_rendering_asked_for
         assert got.get("_expandable") == expandable
 
 
-def test_confluence_space_expand_homepage_serves_home_page_and_reorders_expandable(client, admin_h):
-    """Measured 2026-12-13 on a personal and a global space: `expand=homepage` places `homepage`
-    between `name` and `type` (carrying `macroRenderedOutput`, `extensions`, fifteen `_expandable`
-    names and `_links`) and drops `homepage` from the space's `_expandable`, listing its twelve
-    remaining names in real's order. Both space reads and `restriction/byOperation` share `_space`."""
+def test_confluence_space_expand_homepage_serves_the_page_in_reals_order(client, admin_h):
+    """Both space reads and `restriction/byOperation`'s nested space, as `_space`,
+    `_space_expandable` and `_space_homepage` record real answering them."""
     bare_listed = client.get("/atlassian/wiki/rest/api/space", headers=admin_h).json()["results"][0]
     key = bare_listed["key"]
     bare_single = client.get(f"/atlassian/wiki/rest/api/space/{key}", headers=admin_h).json()
@@ -11799,7 +11797,25 @@ def test_confluence_space_expand_homepage_serves_home_page_and_reorders_expandab
             "_links",
         ]
         assert home["type"] == "page"
-        assert len(home["_expandable"]) == 15
+        assert list(home["_expandable"]) == [
+            "container",
+            "metadata",
+            "restrictions",
+            "history",
+            "body",
+            "version",
+            "descendants",
+            "space",
+            "childTypes",
+            "schedulePublishInfo",
+            "operations",
+            "schedulePublishDate",
+            "children",
+            "ancestors",
+            "draftVersion",
+        ]
+        assert list(home["_links"]) == ["self", "tinyui", "editui", "webui", "edituiv2"]
+        assert home["_links"]["webui"] == f"/spaces/{key}/overview"
         assert bare_single["_expandable"]["homepage"] == f"/rest/api/content/{home['id']}"
     assert single["homepage"] == listed["homepage"]
 
@@ -11810,7 +11826,8 @@ def test_confluence_space_expand_homepage_serves_home_page_and_reorders_expandab
     assert "storage" in with_body["homepage"]["body"]
     assert "body" not in with_body["homepage"]["_expandable"]
 
-    # `restriction/byOperation?expand=read.content.space.homepage` renders the page's space the same way.
+    # `restriction/byOperation?expand=read.content.space.homepage` renders the page's space the
+    # same way.
     cid = single["homepage"]["id"]
     restr = client.get(
         f"/atlassian/wiki/rest/api/content/{cid}/restriction/byOperation"

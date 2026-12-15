@@ -254,7 +254,7 @@ def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
     alike, on a served method, a refusal and a method no route serves; measured as
     ``render_slack_callback_and_pretty`` and ``slack.api_test`` record (``api.test`` drops both
     names from its `args` beside `t`, `slack_route` and `_x_` names, and an empty `callback` or
-    one that is exactly `<script>` answers plain JSON)."""
+    one ``backlot.main._SLACK_CALLBACK_NAME`` does not match answers plain JSON)."""
     not_authed = _compact({"ok": False, "error": "not_authed"})
 
     def unwrapped(content: bytes, callback: str) -> bytes:
@@ -296,6 +296,35 @@ def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
     for value in ("", "<script>"):
         r = client.get("/slack/api/auth.test", params={"callback": value})
         assert r.content == not_authed, value
+    # The names `render_slack_callback_and_pretty` records on `api.test`: ASCII letters, digits,
+    # `.`, `_` and `-` wrap, and a name holding any other character answers as with no
+    # `callback`, indented beside `pretty`.
+    wrapping = ["a", "A9", "1a", "_a", "a-b", "a.b", "a_b", "a0b", "f.g", "a..b", ".a", "a."]
+    wrapping.append("a.b.c.d")
+    plain = [f"a{c}b" for c in "!\"#$%&'()*+,/:;<=>?@[\\]^`{|}~ \t\u00e9"] + ["$a", "a[0]"]
+    answered, expected = {}, {}
+    for name in [*wrapping, *plain]:
+        r = client.get("/slack/api/api.test", params={"callback": name})
+        answered[name] = (r.status_code, r.headers["content-type"], r.content)
+        body = b"/* */ " + name.encode() + b"(" + compact_body + b");"
+        expected[name] = (200, _JSON_TYPE, body if name in wrapping else compact_body)
+    r = client.get("/slack/api/api.test", params={"callback": "a/b", "pretty": "1"})
+    answered[("a/b", "pretty")] = r.content
+    expected[("a/b", "pretty")] = pretty_body
+    # A body's `callback`, read ahead of the query's `q.r`, is held to the same names.
+    warned = (
+        b'{"ok":true,"args":{},"warning":"missing_charset",'
+        b'"response_metadata":{"warnings":["missing_charset"]}}'
+    )
+    for kind, name, body in [
+        ("data", "a/b", compact_body),
+        ("json", "a/b", warned),
+        ("json", "f.g", b"/* */ f.g(" + warned + b");"),
+    ]:
+        r = client.post("/slack/api/api.test?callback=q.r", **{kind: {"callback": name}})
+        answered[(kind, name)] = r.content
+        expected[(kind, name)] = body
+    assert answered == expected
     r = client.post("/slack/api/api.test", data={"callback": "f.g", "foo": "bar"})
     assert json.loads(unwrapped(r.content, "f.g")) == {"ok": True, "args": {"foo": "bar"}}
 
@@ -7161,8 +7190,8 @@ def test_a_written_message_is_in_a_search_under_either_sort_and_an_in_filter(wcl
 _WRITE_METHODS = {
     "chat.postMessage": ({"channel": "CID", "text": "x"}, ["channel"]),
     "chat.postEphemeral": ({"channel": "CID", "user": "UID", "text": "x"}, ["user", "channel"]),
-    "chat.update": ({"channel": "CID", "ts": "TS", "text": "x"}, ["channel", "ts"]),
-    "chat.delete": ({"channel": "CID", "ts": "TS"}, ["channel", "ts"]),
+    "chat.update": ({"channel": "CID", "ts": "TS", "text": "x"}, ["ts", "channel"]),
+    "chat.delete": ({"channel": "CID", "ts": "TS"}, ["ts", "channel"]),
     "chat.getPermalink": ({"channel": "CID", "message_ts": "TS"}, ["channel", "message_ts"]),
     "reactions.add": (
         {"channel": "CID", "timestamp": "TS", "name": "eyes"},
@@ -7218,6 +7247,12 @@ def test_every_write_method_names_each_argument_it_requires(wclient, tokens, met
         assert (
             f"[ERROR] missing required field: {name}" in (answered["response_metadata"]["messages"])
         ), (method, name)
+    # With none of them sent, each is named once, in the order of `required`, which is real's.
+    rest = {k: v for k, v in filled.items() if k not in required}
+    answered = wclient.post(f"/slack/api/{method}", headers=h, data=rest).json()
+    assert answered["response_metadata"]["messages"] == [
+        f"[ERROR] missing required field: {name}" for name in required
+    ], method
 
 
 @pytest.mark.parametrize(

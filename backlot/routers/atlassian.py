@@ -4844,6 +4844,16 @@ async def confluence_content_get(content_id: str, request: Request):
     expand = _str_param(request, "expand", None)
     if not expand:
         expand = "space,history,version"
+    if _expands_content_in_restrictions(
+        _restriction_items(
+            [
+                term.removeprefix("restrictions.")
+                for term in expand.split(",")
+                if term.startswith("restrictions.")
+            ]
+        )
+    ):
+        raise errors_atlassian.cannot_recursively_expand()
     return _confluence_page(conn, request, row, expand, single=True)
 
 
@@ -5042,6 +5052,17 @@ async def confluence_restrictions(content_id: str, request: Request):
         raise errors_atlassian.content_not_found("restriction/byOperation", content_id)
     site = _site(request)
     named = _restriction_expansions(request)
+    if named is not None and _expands_content_in_restrictions(
+        _restriction_items(
+            [
+                ".".join(p[2:])
+                for paths in named.values()
+                for p in paths
+                if p[:2] == ["content", "restrictions"]
+            ]
+        )
+    ):
+        raise errors_atlassian.cannot_recursively_expand()
     answer = _restriction_operations(conn, request, content_id, ids, named)
     # The answer's own `self` names the id as read, after `att` when it was sent with one, where the
     # operations' links and `content` name it alone (Confluence Cloud, 2026-10-21 and 2026-11-12).
@@ -5119,10 +5140,9 @@ def _restriction_operations(
         # this answer for the items past `restrictions`, with `_links` naming only `self`:
         # `restrictions` alone serves no operation and lists both under its `_expandable`,
         # `restrictions.read` serves `read` without its lists, and
-        # `restrictions.read.restrictions.user` serves `read` with the user list (2026-12-13). Real
-        # refuses an item naming `content` again past `restrictions`
-        # (`read.content.restrictions.read.content`) with a 400, `Cannot recursively expand :
-        # content`, and this server serves that operation without the page. On the nine pages
+        # `restrictions.read.restrictions.user` serves `read` with the user list (2026-12-13). An
+        # item naming `content` again past `restrictions` (`read.content.restrictions.read.content`)
+        # is refused before this, by :func:`_expands_content_in_restrictions`. On the nine pages
         # measured, `subType` and `subtype` were on the two live docs, not the rest.
         if not nested and paths is not None and any(p[:1] == ["content"] for p in paths):
             page_row = store.confluence_by_id(conn, content_id, visible_ids=ids)
@@ -5218,6 +5238,20 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
     if not items:
         return None
     return _restriction_items(items)
+
+
+def _expands_content_in_restrictions(named: dict[str, list[list[str]]]) -> bool:
+    """Whether ``named``, the items a page's `restrictions` is expanded with (see
+    :func:`_restriction_items`), names an operation's `content`, which is the page itself again.
+
+    Measured on Confluence Cloud, 2026-12-13: `restriction/byOperation` with
+    `expand=read.content.restrictions.read.content`, and the same item with `.space` after it, and a
+    content read with `expand=restrictions.read.content` each answered a 400, `Cannot recursively
+    expand : content` (:func:`errors_atlassian.cannot_recursively_expand`), where
+    `read.content.restrictions.read`, `read.content.restrictions.update` and
+    `restrictions.read.restrictions.user` were each a 200. `content` under `update` was not
+    measured; it is refused the same, as the message names `content` and no operation."""
+    return any(p[:1] == ["content"] for paths in named.values() for p in paths)
 
 
 def _restriction_items(items: list[str]) -> dict[str, list[list[str]]]:

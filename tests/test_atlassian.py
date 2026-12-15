@@ -6762,6 +6762,48 @@ def test_confluence_restrictions_answer_what_expand_names_in_real_shape(private_
     assert actual == expected
 
 
+def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_path):
+    """An `expand` item naming a page's `content` again inside its own `restrictions` is real's
+    400 on `restriction/byOperation` and on a content read, as
+    `_expands_content_in_restrictions` records it; the items beside them that real serves are
+    served."""
+    page = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "probe",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    settings = tiny_corpus(tmp_path, [page])
+    refused = _bare(400, "java.lang.IllegalArgumentException: Cannot recursively expand : content")
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid = served_id("confluence", "p")
+        by_operation = f"{api}/content/{pid}/restriction/byOperation"
+        for path, expand, status in [
+            (by_operation, "read.content.restrictions.read.content", 400),
+            (by_operation, "read.content.restrictions.read.content.space", 400),
+            (by_operation, "read.content.restrictions.update.content", 400),
+            (by_operation, "update,read.content.restrictions.read.content", 400),
+            (by_operation, "read.content.restrictions.read", 200),
+            (by_operation, "read.content.restrictions.update", 200),
+            (by_operation, "read.content.restrictions.read.restrictions.user", 200),
+            (by_operation, "read.restrictions.content", 200),
+            (f"{api}/content/{pid}", "restrictions.read.content", 400),
+            (f"{api}/content/{pid}", "space,restrictions.read.content.space", 400),
+            (f"{api}/content/{pid}", "restrictions.read.restrictions.user", 200),
+            (f"{api}/content/{pid}", "restrictions.read", 200),
+        ]:
+            r = c.get(path, headers=h, params={"expand": expand})
+            assert r.status_code == status, expand
+            if status == 400:
+                assert (r.status_code, r.json()) == refused, expand
+
+
 def test_confluence_restrictions_serve_the_members_an_item_names_past_content(private_page):
     """Each row is a page under `read` with the members its items name, as the comment in
     `_restriction_operations` records them, and the loop after the rows holds a page's

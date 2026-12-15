@@ -4436,6 +4436,130 @@ _PARAMETER_ROWS = [
 # fmt: on
 
 
+def test_s3_listings_read_optional_object_attributes(live_server):
+    """The optional attributes and refusal order measured in
+    ``backlot.routers.s3._optional_object_attributes_refusal``.
+    """
+    import httpx
+
+    base_url, settings = live_server
+    header = "x-amz-optional-object-attributes"
+    message = "Invalid attribute name specified."
+    bucket = "/s3/eng-artifacts"
+    rows = []
+    for query in ("", "?list-type=2", "?versions"):
+        for sent, invalid in (
+            (None, None),
+            ("RestoreStatus", None),
+            ("RestoreStatus,RestoreStatus", None),
+            ("RestoreStatus, RestoreStatus", None),
+            ("RestoreStatus,", None),
+            (",", None),
+            ("bogus", "bogus"),
+            ("restorestatus", "restorestatus"),
+            ("RESTORESTATUS", "RESTORESTATUS"),
+            ("Restore Status", "Restore Status"),
+            ("RestoreStatus;bogus", "RestoreStatus;bogus"),
+            ("a&b<c", "a&b<c"),
+            ("Checksum", "Checksum"),
+            ("ETag", "ETag"),
+            ("", ""),
+            ("RestoreStatus,bogus", "bogus"),
+            ("RestoreStatus, bogus", "bogus"),
+            ("bogus,zzz", "bogus"),
+            ("zzz,bogus", "zzz"),
+            ("RestoreStatus,,bogus", ""),
+        ):
+            answer = (
+                (200, None, None, None, None)
+                if invalid is None
+                else (400, "InvalidArgument", message, header, invalid)
+            )
+            rows.append(("GET", bucket + query, sent, True, answer))
+        separator = "&" if query else "?"
+        for extra in ("max-keys=-1", "encoding-type=bogus"):
+            rows.append(
+                (
+                    "GET",
+                    bucket + query + separator + extra,
+                    "bogus",
+                    True,
+                    (400, "InvalidArgument", message, header, "bogus"),
+                )
+            )
+        rows.append(
+            (
+                "GET",
+                bucket + query + separator + "max-keys=abc",
+                "bogus",
+                True,
+                (400, "InvalidArgument", _MAX_KEYS_ABC[1], "max-keys", "abc"),
+            )
+        )
+    for path in (
+        bucket + "?session",
+        bucket + "?list-type=2&continuation-token=bogus",
+        bucket + "?list-type=2&marker=x",
+        bucket + "?start-after=x",
+        "/s3/no-such-bucket?list-type=2",
+        "/s3/no-such-bucket?versions",
+    ):
+        rows.append(
+            ("GET", path, "bogus", True, (400, "InvalidArgument", message, header, "bogus"))
+        )
+    rows.extend(
+        [
+            (
+                "GET",
+                bucket + "?versions&version-id-marker=x",
+                "bogus",
+                True,
+                (400, "InvalidArgument", _MARKER_WITHOUT_KEY[1], "version-id-marker", "x"),
+            ),
+            (
+                "GET",
+                bucket + "?list-type=2",
+                "bogus",
+                False,
+                (400, "InvalidArgument", message, header, "bogus"),
+            ),
+            ("HEAD", bucket, "bogus", True, (400, b"")),
+            ("HEAD", bucket, "RestoreStatus", True, (200, b"")),
+        ]
+    )
+    for path in (
+        bucket + "?uploads",
+        bucket + "?location",
+        bucket + "?acl",
+        bucket + "?versioning",
+        OBJECT_PATH,
+    ):
+        rows.append(("GET", path, "bogus", True, (200, None, None, None, None)))
+    answers, expected = {}, {}
+    for i, (method, path, sent, signed, answer) in enumerate(rows):
+        headers = {} if sent is None else {header: sent}
+        if signed:
+            r = _signed(base_url, path, settings.admin_token, method=method, extra_headers=headers)
+        else:
+            r = httpx.request(method, base_url + path, headers=headers)
+        if method == "HEAD":
+            actual = (r.status_code, r.content)
+        elif r.status_code == 200:
+            actual = (200, None, None, None, None)
+        else:
+            root = ET.fromstring(r.content)
+            actual = (
+                r.status_code,
+                *(
+                    root.findtext(name)
+                    for name in ("Code", "Message", "ArgumentName", "ArgumentValue")
+                ),
+            )
+        answers[i, method, path, sent] = actual
+        expected[i, method, path, sent] = answer
+    assert answers == expected
+
+
 def test_s3_a_parameter_real_refuses_is_refused_with_reals_message_and_members(live_server):
     base_url, settings = live_server
     answers, expected = {}, {}

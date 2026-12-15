@@ -6067,6 +6067,14 @@ def _confluence_page(
         else:
             page["metadata"] = {"_expandable": dict.fromkeys(metadata_expandable_names, "")}
         expandable.pop("metadata")
+    # Each ancestor carries these members in this order, `macroRenderedOutput` empty, the fifteen
+    # `_expandable` names and values its own content read gives with none of them expanded, and an
+    # `editui` equal to its `edituiv2`. Measured on Confluence Cloud on 2026-12-13 and 2026-12-15
+    # (UTC), on ancestors that are a space's home page and on two that are not, in
+    # `content/{id}?expand=ancestors`, and on a home page in `restriction/byOperation`
+    # (`read.content.ancestors`), a `content` and a `child/page` row and a search row
+    # (`content.ancestors`). Real's `extensions` held the page's `position`, which a corpus does not
+    # give, so it is empty here, and `tinyui` and `webui` take the forms a content read has here.
     if "ancestors" in wanted:
         ancestors, pid = [], row["parent_id"]
         while pid:
@@ -6074,14 +6082,33 @@ def _confluence_page(
             if prow is None:
                 break
             pcid = prow["id"]
+            ptype = prow["subtype"] or "page"
+            ancestor_links = {
+                "container": f"/rest/api/space/{key}",
+                "children": f"/rest/api/content/{pcid}/child",
+                "restrictions": f"/rest/api/content/{pcid}/restriction/byOperation",
+                "history": f"/rest/api/content/{pcid}/history",
+                "descendants": f"/rest/api/content/{pcid}/descendant",
+                "space": f"/rest/api/space/{key}",
+            }
             ancestors.insert(
                 0,
                 {
                     "id": str(pcid),
-                    "type": prow["subtype"] or "page",
+                    "type": ptype,
+                    **(_confluence_content_aris(pcid, "page") if ptype == "page" else {}),
                     "status": "current",
                     "title": prow["title"],
-                    "_links": {"webui": f"/spaces/{key}/pages/{pcid}"},
+                    "macroRenderedOutput": {},
+                    "extensions": {},
+                    "_expandable": {name: ancestor_links.get(name, "") for name in many},
+                    "_links": {
+                        "self": f"{site}/wiki/rest/api/content/{pcid}",
+                        "tinyui": f"/x/{pcid}",
+                        "editui": f"/spaces/{key}/pages/edit-v2/{pcid}",
+                        "webui": f"/spaces/{key}/pages/{pcid}",
+                        "edituiv2": f"/spaces/{key}/pages/edit-v2/{pcid}",
+                    },
                 },
             )
             pid = prow["parent_id"]

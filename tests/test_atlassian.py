@@ -6789,6 +6789,73 @@ def test_confluence_restrictions_answer_what_expand_names_in_real_shape(private_
     assert actual == expected
 
 
+def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_path):
+    """An `expand` item naming `content` after a page's `restrictions` is real's 400, and the items
+    beside it that real serves are served, as `_expands_content_in_restrictions` records them."""
+    page = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "probe",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    child = {**page, "doc_id": "c", "title": "child", "parent": "p"}
+    settings = tiny_corpus(tmp_path, [page, child])
+    refused = _bare(400, "java.lang.IllegalArgumentException: Cannot recursively expand : content")
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid, cid = served_id("confluence", "p"), served_id("confluence", "c")
+        content = f"{api}/content/{pid}"
+        by_operation = f"{content}/restriction/byOperation"
+        rows = {
+            f"{by_operation}?expand=read.content.restrictions.read.content": 400,
+            f"{by_operation}?expand=read.content.restrictions.read.content.space": 400,
+            f"{by_operation}?expand=read.content.restrictions.update.content": 400,
+            f"{by_operation}?expand=update.content.restrictions.read.content": 400,
+            f"{by_operation}?expand=update,read.content.restrictions.read.content": 400,
+            f"{by_operation}?expand=read.content.restrictions.content": 400,
+            f"{by_operation}?expand=read.content.restrictions.read.restrictions.content": 400,
+            f"{by_operation}?expand=read.content.restrictions.read": 200,
+            f"{by_operation}?expand=read.content.restrictions.update": 200,
+            f"{by_operation}?expand=read.content.restrictions.read.restrictions.user": 200,
+            f"{by_operation}?expand=read.content.restrictions.read.CONTENT": 200,
+            f"{by_operation}?expand=read.content.content": 200,
+            f"{by_operation}?expand=read.restrictions.content": 200,
+            f"{content}?expand=restrictions.read.content": 400,
+            f"{content}?expand=space,restrictions.read.content.space": 400,
+            f"{content}?expand=space&expand=restrictions.read.content": 400,
+            f"{content}?expand=restrictions.content": 400,
+            f"{content}?expand=restrictions.bogus.content": 400,
+            f"{content}?expand=restrictions.a.b.c.d.content": 400,
+            f"{content}?expand=restrictions.contents": 200,
+            f"{content}?expand=%20restrictions.read.content": 200,
+            f"{content}?expand=restrictions.read.restrictions.user": 200,
+            f"{content}?expand=restrictions.read": 200,
+            # an id naming no page is its 404 first
+            f"{api}/content/1/restriction/byOperation?expand=read.content.restrictions.content": 404,
+            f"{api}/content/1?expand=restrictions.read.content": 404,
+            # an answer that lists pages is refused for a page it holds, and served holding none
+            f"{content}?expand=children.page.restrictions.read.content": 400,
+            f"{api}/content/{cid}?expand=children.page.restrictions.read.content": 200,
+            f"{api}/content?expand=restrictions.read.content": 400,
+            f"{content}/child/page?expand=restrictions.read.content": 400,
+            f"{api}/content/{cid}/child/page?expand=restrictions.read.content": 200,
+            f"{api}/search?cql=type=page&expand=content.restrictions.read.content": 400,
+            f"{api}/search?cql=title=zzq&expand=content.restrictions.read.content": 200,
+        }
+        got = {}
+        for url in rows:
+            r = c.get(url, headers=h)
+            got[url] = (r.status_code, r.json() if r.status_code == 400 else None)
+        assert got == {
+            url: refused if status == 400 else (status, None) for url, status in rows.items()
+        }
+
+
 def test_confluence_restrictions_serve_the_members_an_item_names_past_content(private_page):
     """Each row is a page under `read` with the members its items name, as the comment in
     `_restriction_operations` records them, and the loop after the rows holds a page's
@@ -11752,6 +11819,130 @@ def test_confluence_description_carries_a_value_only_for_the_rendering_asked_for
                 "embeddedContent": [],
             }
         assert got.get("_expandable") == expandable
+
+
+def test_confluence_space_expand_homepage_serves_the_page_in_reals_order(client, admin_h):
+    """Both space reads and `restriction/byOperation`'s nested space, as `_space`,
+    `_space_expandable` and `_space_homepage` record real answering them."""
+    bare_listed = client.get("/atlassian/wiki/rest/api/space", headers=admin_h).json()["results"][0]
+    key = bare_listed["key"]
+    bare_single = client.get(f"/atlassian/wiki/rest/api/space/{key}", headers=admin_h).json()
+    assert list(bare_single["_expandable"]) == [
+        "settings",
+        "metadata",
+        "identifiers",
+        "roles",
+        "icon",
+        "typeSettings",
+        "description",
+        "history",
+        "operations",
+        "lookAndFeel",
+        "permissions",
+        "theme",
+        "homepage",
+    ]
+
+    listed = client.get(
+        f"/atlassian/wiki/rest/api/space?spaceKey={key}&expand=homepage", headers=admin_h
+    ).json()["results"][0]
+    single = client.get(
+        f"/atlassian/wiki/rest/api/space/{key}?expand=homepage", headers=admin_h
+    ).json()
+    expected_expandable = [
+        "settings",
+        "metadata",
+        "operations",
+        "lookAndFeel",
+        "identifiers",
+        "permissions",
+        "roles",
+        "icon",
+        "typeSettings",
+        "description",
+        "theme",
+        "history",
+    ]
+    for space in (listed, single):
+        assert list(space) == [
+            "id",
+            "ari",
+            "key",
+            "alias",
+            "name",
+            "homepage",
+            "type",
+            "status",
+            "_expandable",
+            "_links",
+        ]
+        assert list(space["_expandable"]) == expected_expandable
+        home = space["homepage"]
+        assert list(home) == [
+            "id",
+            "type",
+            "ari",
+            "base64EncodedAri",
+            "status",
+            "title",
+            "macroRenderedOutput",
+            "extensions",
+            "_expandable",
+            "_links",
+        ]
+        assert home["type"] == "page"
+        assert list(home["_expandable"]) == [
+            "container",
+            "metadata",
+            "restrictions",
+            "history",
+            "body",
+            "version",
+            "descendants",
+            "space",
+            "childTypes",
+            "schedulePublishInfo",
+            "operations",
+            "schedulePublishDate",
+            "children",
+            "ancestors",
+            "draftVersion",
+        ]
+        assert list(home["_links"]) == ["self", "tinyui", "editui", "webui", "edituiv2"]
+        assert home["_links"]["webui"] == f"/spaces/{key}/overview"
+        assert bare_single["_expandable"]["homepage"] == f"/rest/api/content/{home['id']}"
+    assert single["homepage"] == listed["homepage"]
+
+    # Sub-expansions under `homepage.` forward to the rendered page.
+    with_body = client.get(
+        f"/atlassian/wiki/rest/api/space/{key}?expand=homepage.body.storage", headers=admin_h
+    ).json()
+    assert "storage" in with_body["homepage"]["body"]
+    assert "body" not in with_body["homepage"]["_expandable"]
+
+    # `restriction/byOperation?expand=read.content.space.homepage` renders the page's space the
+    # same way.
+    cid = single["homepage"]["id"]
+    restr = client.get(
+        f"/atlassian/wiki/rest/api/content/{cid}/restriction/byOperation"
+        "?expand=read.content.space.homepage",
+        headers=admin_h,
+    ).json()
+    nested_space = restr["read"]["content"]["space"]
+    assert list(nested_space) == [
+        "id",
+        "ari",
+        "key",
+        "alias",
+        "name",
+        "homepage",
+        "type",
+        "status",
+        "_expandable",
+        "_links",
+    ]
+    assert list(nested_space["_expandable"]) == expected_expandable
+    assert nested_space["homepage"]["id"] == cid
 
 
 def test_confluence_refuses_the_permission_read_before_it_resolves_the_key(client, admin_h):

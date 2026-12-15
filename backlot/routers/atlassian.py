@@ -3752,27 +3752,102 @@ def _require_space(request: Request, conn, key: str) -> str:
 
 
 # The thirteen keys real names under `_expandable` on a space, in real's own order. Measured on
-# Confluence Cloud, 2026-09-16, on a global space and two personal ones, which agreed: four
-# of the keys carry a path and nine are the empty string. `homepage` is one of the four there, and
-# is empty here — a corpus names no home page for a space, and a space without one is not something
-# the measurement could produce, so the empty string is this server's gap rather than a value real
-# was seen to send.
-def _space_expandable(key: str) -> dict:
-    return {
+# Confluence Cloud, 2026-09-16, on a global space and two personal ones, which agreed: four of the
+# keys carry a path (`settings`, `lookAndFeel`, `theme`, `homepage`) and nine are the empty string.
+# Measured again on 2026-12-13 on one personal and one global space: when `expand=homepage` removes
+# `homepage`, real lists the twelve remaining names in the second order below (`operations`,
+# `lookAndFeel` and `permissions` moving ahead of `identifiers`, `roles`, `icon`, `typeSettings`,
+# `description`, `theme` and `history`).
+def _space_expandable(
+    key: str, *, homepage_id: int | None = None, homepage_expanded: bool = False
+) -> dict:
+    paths = {
         "settings": f"/rest/api/space/{key}/settings",
-        "metadata": "",
-        "identifiers": "",
-        "roles": "",
-        "icon": "",
-        "typeSettings": "",
-        "description": "",
-        "history": "",
-        "operations": "",
         "lookAndFeel": f"/rest/api/settings/lookandfeel?spaceKey={key}",
-        "permissions": "",
         "theme": f"/rest/api/space/{key}/theme",
-        "homepage": "",
+        "homepage": f"/rest/api/content/{homepage_id}" if homepage_id is not None else "",
     }
+    if homepage_expanded:
+        order = (
+            "settings",
+            "metadata",
+            "operations",
+            "lookAndFeel",
+            "identifiers",
+            "permissions",
+            "roles",
+            "icon",
+            "typeSettings",
+            "description",
+            "theme",
+            "history",
+        )
+    else:
+        order = (
+            "settings",
+            "metadata",
+            "identifiers",
+            "roles",
+            "icon",
+            "typeSettings",
+            "description",
+            "history",
+            "operations",
+            "lookAndFeel",
+            "permissions",
+            "theme",
+            "homepage",
+        )
+    return {name: paths.get(name, "") for name in order}
+
+
+def _space_homepage(request: Request, conn, row, expand: str) -> dict:
+    """One space's home page, as `?expand=homepage` renders it.
+
+    Measured on Confluence Cloud on 2026-12-13 and 2026-12-14 on a personal space and a global
+    space: the expanded `homepage` carries `id`, `type`, `ari`, `base64EncodedAri`, `status`,
+    `title`, `macroRenderedOutput`, `extensions`, an `_expandable` of fifteen names, and `_links` of
+    `self`, `tinyui`, `editui`, `webui` and `edituiv2`, its `webui` the space's overview and its
+    `editui` and `edituiv2` the page's `edit-v2` path. Real's `extensions` held a `position` on both
+    spaces, which a corpus does not give, so it is empty here.
+    """
+    page = _confluence_page(conn, request, row, expand)
+    out = {
+        "id": page["id"],
+        "type": page["type"],
+        **{k: page[k] for k in ("ari", "base64EncodedAri", "status", "title") if k in page},
+    }
+    for member in (
+        "space",
+        "history",
+        "version",
+        "ancestors",
+        "operations",
+        "children",
+        "childTypes",
+        "descendants",
+        "container",
+    ):
+        if member in page:
+            out[member] = page[member]
+    out["macroRenderedOutput"] = {}
+    for member in ("body", "metadata"):
+        if member in page:
+            out[member] = page[member]
+    out["extensions"] = {}
+    if "restrictions" in page:
+        out["restrictions"] = page["restrictions"]
+    out["_expandable"] = page["_expandable"]
+    key = synth.confluence_space_key(row["space"])
+    edit = f"/spaces/{key}/pages/edit-v2/{page['id']}"
+    out["_links"] = {
+        "self": page["_links"]["self"],
+        "tinyui": page["_links"]["tinyui"],
+        "editui": edit,
+        "webui": f"/spaces/{key}/overview",
+        "edituiv2": edit,
+    }
+    return out
 
 
 def _space_permissions(request: Request, conn, container: str) -> list[dict]:
@@ -3849,6 +3924,21 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
     """
     key = synth.confluence_space_key(container)
     site = _site(request)
+    # A term names its property before the first dot and its sub-property after: real answers
+    # `expand=description.plain` and `expand=permissions.bogus` with the property expanded, and
+    # ignores a term naming no property (`descriptions`, `bogus`) rather than refusing it. Measured
+    # on Confluence Cloud, 2026-09-17, on `space/{key}`.
+    wanted: dict[str, set[str]] = {}
+    homepage_subs: list[str] = []
+    for term in (expand or "").split(","):
+        head, _, sub = term.strip().partition(".")
+        if head:
+            wanted.setdefault(head, set()).update([sub] if sub else [])
+            if head == "homepage" and sub:
+                homepage_subs.append(sub)
+    ids = auth.visible_ids(request, _confluence_caller(request))
+    home_row = store.confluence_space_homepage(conn, container, visible_ids=ids)
+    expand_homepage = "homepage" in wanted and home_row is not None
     space = {
         "id": synth.github_user_id(container),
         "ari": (
@@ -3858,19 +3948,21 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
         "key": key,
         "alias": key,
         "name": container,
-        "type": "global",
-        "status": "current",
-        "_expandable": _space_expandable(key),
     }
-    # A term names its property before the first dot and its sub-property after: real answers
-    # `expand=description.plain` and `expand=permissions.bogus` with the property expanded, and
-    # ignores a term naming no property (`descriptions`, `bogus`) rather than refusing it. Measured
-    # on Confluence Cloud, 2026-09-17, on `space/{key}`.
-    wanted: dict[str, set[str]] = {}
-    for term in (expand or "").split(","):
-        head, _, sub = term.strip().partition(".")
-        if head:
-            wanted.setdefault(head, set()).update([sub] if sub else [])
+    # Measured on Confluence Cloud, 2026-12-13, on a personal space and a global space:
+    # `expand=homepage` places `homepage` between `name` and `type` and drops `homepage` from
+    # `_expandable`.
+    if expand_homepage:
+        space["homepage"] = _space_homepage(
+            request, conn, home_row, ",".join(dict.fromkeys(homepage_subs))
+        )
+    space["type"] = "global"
+    space["status"] = "current"
+    space["_expandable"] = _space_expandable(
+        key,
+        homepage_id=home_row["id"] if home_row is not None else None,
+        homepage_expanded=expand_homepage,
+    )
     if "description" in wanted:
         space["description"] = _space_description(container, wanted["description"])
         space["_expandable"].pop("description", None)
@@ -5042,6 +5134,10 @@ async def confluence_restrictions(content_id: str, request: Request):
         raise errors_atlassian.content_not_found("restriction/byOperation", content_id)
     site = _site(request)
     named = _restriction_expansions(request)
+    if named is not None and _expands_content_in_restrictions(
+        [".".join(p[1:]) for paths in named.values() for p in paths if p[:1] == ["content"]]
+    ):
+        raise errors_atlassian.cannot_recursively_expand()
     answer = _restriction_operations(conn, request, content_id, ids, named)
     # The answer's own `self` names the id as read, after `att` when it was sent with one, where the
     # operations' links and `content` name it alone (Confluence Cloud, 2026-10-21 and 2026-11-12).
@@ -5119,10 +5215,9 @@ def _restriction_operations(
         # this answer for the items past `restrictions`, with `_links` naming only `self`:
         # `restrictions` alone serves no operation and lists both under its `_expandable`,
         # `restrictions.read` serves `read` without its lists, and
-        # `restrictions.read.restrictions.user` serves `read` with the user list (2026-12-13). Real
-        # refuses an item naming `content` again past `restrictions`
-        # (`read.content.restrictions.read.content`) with a 400, `Cannot recursively expand :
-        # content`, and this server serves that operation without the page. On the nine pages
+        # `restrictions.read.restrictions.user` serves `read` with the user list (2026-12-13). An
+        # item naming `content` again past `restrictions` (`read.content.restrictions.read.content`)
+        # is refused before this, by :func:`_expands_content_in_restrictions`. On the nine pages
         # measured, `subType` and `subtype` were on the two live docs, not the rest.
         if not nested and paths is not None and any(p[:1] == ["content"] for p in paths):
             page_row = store.confluence_by_id(conn, content_id, visible_ids=ids)
@@ -5218,6 +5313,28 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
     if not items:
         return None
     return _restriction_items(items)
+
+
+def _expands_content_in_restrictions(items: list[str]) -> bool:
+    """Whether one of ``items``, the `expand` items of a page, names `content` at any depth after
+    the page's `restrictions`.
+
+    Measured on Confluence Cloud, 2026-12-13 and 2026-12-15 (UTC): a content read answered a 400,
+    `Cannot recursively expand : content` (:func:`errors_atlassian.cannot_recursively_expand`), to
+    `restrictions.content`, `restrictions.read.content`, `restrictions.update.content`,
+    `restrictions.bogus.content`, `restrictions.read.restrictions.content` and
+    `restrictions.a.b.c.d.content`. `.space`, `.bogus` or a `.` after `restrictions.read.content`
+    changed nothing, nor did another item beside it, and `restrictions.contents` and
+    ` restrictions.read.content` were each a 200. `restriction/byOperation` answered the same to the
+    first five after `read.content.`, and a 200 to `read.content.restrictions.read.CONTENT`. On both
+    an id naming no page got its 404 instead.
+
+    On 2026-12-15 (UTC) a `content` listing, `child/page`, a `children.page` expansion and a CQL
+    search (`content.restrictions.read.content`) answered that 400 for a page they held, and a 200
+    when they held none, so :func:`_confluence_page` asks this of each page it builds."""
+    return any(
+        item.startswith("restrictions.") and "content" in item.split(".")[1:] for item in items
+    )
 
 
 def _restriction_items(items: list[str]) -> dict[str, list[list[str]]]:
@@ -5508,6 +5625,8 @@ def _confluence_page(
         head, _, sub = term.partition(".")
         if head:
             wanted.setdefault(head, set()).update([sub.partition(".")[0]] if sub else [])
+    if _expands_content_in_restrictions((expand or "").split(",")):
+        raise errors_atlassian.cannot_recursively_expand()
     # The three members a content read serves beside the nine below, as `expand` names them.
     extra = {
         "operations": not search and ctype == "page" and "operations" in wanted,

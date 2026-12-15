@@ -3073,6 +3073,61 @@ def test_github_issue_search_refuses_a_query_less_search(gh_client, gh_admin_h):
     )
 
 
+# An issue search's `q`, and the `total_count` it answers over the `gh_client` corpus: 11 issues
+# and pull requests, of them 2 issues, 1 pull request merged and closed, 2 labelled `bug`, one of
+# those also `gateway`, and 5 by bob.
+_ISSUE_SEARCH_NEGATIONS = {
+    "is:issue": 2,
+    "is:merged": 1,
+    "label:bug": 2,
+    "author:bob": 5,
+    "state:closed": 1,
+    # a negated label, author, state or `is:merged` leaves out what the qualifier keeps
+    "-label:bug": 9,
+    "-label:BUG": 9,
+    "label:bug -label:gateway": 1,
+    "-author:bob": 6,
+    "-author:BOB": 6,
+    "-state:closed": 10,
+    "-is:merged": 10,
+    "-is:MERGED": 10,
+    "is:pr -is:merged": 8,
+    # a negated state is matched as written
+    "-state:CLOSED": 11,
+    "state:closed -state:CLOSED": 1,
+    # and the same qualifier with the same value beside it is dropped
+    "label:bug -label:bug": 9,
+    "-label:BUG label:bug": 9,
+    "author:bob -author:BOB": 6,
+    "is:merged -is:merged": 10,
+    "state:closed -state:closed": 10,
+    # a negated `is:` other than `merged`, `type:` and `in:` are not applied
+    "-is:pr": 11,
+    "is:issue -is:pr": 2,
+    "is:issue -is:issue": 2,
+    "-is:open": 11,
+    "-type:issue": 11,
+    "-in:title": 11,
+}
+
+
+def test_github_issue_search_reads_a_negated_qualifier_as_real_does(
+    gh_client, gh_admin_h, monkeypatch
+):
+    """Each `q` answered as :func:`backlot.routers.github._issue_negations` records real
+    answering it beside `repo:psf/requests`."""
+    from backlot.routers import github as gh
+
+    # one search per entry, past real's 30-a-minute cap
+    monkeypatch.setattr(gh.get_settings(), "github_enforce_rate_limits", False)
+    c, _ = gh_client
+    answered = {}
+    for q in _ISSUE_SEARCH_NEGATIONS:
+        r = c.get("/github/search/issues", headers=gh_admin_h, params={"q": q})
+        answered[q] = r.json()["total_count"]
+    assert answered == _ISSUE_SEARCH_NEGATIONS
+
+
 def test_github_errors_answer_githubs_envelope(gh_client, gh_admin_h, gh_org):
     """`{"message", "documentation_url", "status"}`, not FastAPI's `{"detail": …}`.
 
@@ -9248,6 +9303,8 @@ _SEARCH_ENVELOPES = [
     ("issues", "type:issue timeout", "hybrid", ["hybrid"]),
     ("issues", 'is:issue label:"Feature Request" timeout', "semantic", ["semantic"]),
     ("issues", "is:issue timeout or connection", "semantic", ["semantic"]),
+    ("issues", "is:issue -is:pr timeout", "semantic", ["semantic"]),
+    ("issues", "is:issue -type:pr timeout", "semantic", ["semantic"]),
     # a value real does not know, or knows in another case, asks for nothing
     ("issues", "is:issue timeout", "lexical", ["lexical"]),
     ("issues", "is:issue timeout", "SEMANTIC", ["lexical"]),
@@ -9260,6 +9317,7 @@ _SEARCH_ENVELOPES = [
     ("issues", "timeout", "hybrid", ["lexical", ["non_issue_target"]]),
     ("issues", "is:ISSUE timeout", "semantic", ["lexical", ["non_issue_target"]]),
     ("issues", "is:issue type:pr timeout", "hybrid", ["lexical", ["non_issue_target"]]),
+    ("issues", "-is:issue timeout", "semantic", ["lexical", ["non_issue_target"]]),
     ("issues", 'is:issue "timeout"', "hybrid", ["lexical", ["quoted_text"]]),
     ("issues", 'is:issue "timeout', "semantic", ["lexical", ["quoted_text"]]),
     ("issues", 'is:pr "timeout"', "hybrid", ["lexical", ["quoted_text", "non_issue_target"]]),

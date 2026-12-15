@@ -3083,9 +3083,11 @@ _ISSUE_SEARCH_QUALIFIERS = {
     "author:bob": 5,
     "state:closed": 1,
     "state:open": 10,
-    # a state is matched as written
+    # a state is matched as written, and an `is:` or `type:` value in any case
     "state:CLOSED": 0,
     "state:Open": 0,
+    "is:CLOSED": 1,
+    "type:ISSUE": 2,
     # a qualifier follows a space, a tab, LF, CR, FF or VT, and nothing else
     "the": 10,
     "the label:bug": 1,
@@ -3099,6 +3101,15 @@ _ISSUE_SEARCH_QUALIFIERS = {
     "the \x1c-label:bug": 0,
     "the \xa0-label:bug": 0,
     "the\xa0-label:bug": 0,
+    # a `"` nothing closes is dropped, and a qualifier is read after a quoted run and not inside one
+    'the "label:bug': 1,
+    'the "-label:bug': 9,
+    '"the label:bug': 1,
+    '"the"label:bug': 1,
+    'the "label:bug"': 0,
+    'the "-label:bug"': 0,
+    '"the label:bug"': 0,
+    'the"label:bug': 0,
     # a negated label, author, state or `is:merged` leaves out what the qualifier keeps
     "-label:bug": 9,
     "-label:BUG": 9,

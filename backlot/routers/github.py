@@ -3580,8 +3580,10 @@ def _repo_visibility_keeps(value: str | None) -> Callable[[bool], bool] | None:
 # the line :func:`odata.is_blank` draws. Every run collapses to one space, so the ends are
 # stripped of spaces only and a separator at an end stays free text.
 _GH_Q_WS = re.compile(r"[^\S\x1c-\x1f]+")
-# A qualifier, with the `-` that negates it when one starts its term.
-_GH_OP = re.compile(r'(?:(?<!\S)(-))?(\w+):("[^"]*"|\S+)')
+# A qualifier, with the `-` that negates it, where it starts `q` or follows a space, a tab, LF,
+# CR, FF or VT. After U+00A0, U+001C, `-`, `.`, `,`, `(` or `)` it is free text (see
+# :func:`search_issues`); real also reads one after a `"` that opens a term, which this does not.
+_GH_OP = re.compile(r'(?<![^ \t\n\r\f\v])(-)?(\w+):("[^"]*"|\S+)')
 # The qualifiers each search endpoint honors. They differ because the resources do: an issue has a
 # state and an author, a file has a path and an extension. A key absent from the set stays as free
 # text, which is also what real does with a qualifier it does not know.
@@ -3677,8 +3679,11 @@ def _issue_qual_match(row, quals: dict) -> bool:
             return False
         if v == "merged" and not row["merged_at"]:
             return False
+    # A state is matched as written, as a negated one is (see :func:`_issue_negations`):
+    # `state:closed timeout` answered 803 beside `repo:psf/requests`, where `state:CLOSED timeout`
+    # and `state:Open timeout` answered 0 (measured against api.github.com on 2026-12-14).
     for v in quals.get("state", []):
-        if row["state"] != v.lower():
+        if row["state"] != v:
             return False
     for v in quals.get("label", []):
         if v.lower() not in labels:
@@ -3794,7 +3799,13 @@ async def search_issues(
     U+200B were each the search's 200 with `total_count` 0 (measured against api.github.com on
     2026-11-21 and 2026-11-24, UTC). So was each of U+001C to U+001F followed by a space and
     `is:issue`, and `is:issue` followed by U+001C with or without a space between (measured
-    2026-11-26, UTC)."""
+    2026-11-26, UTC).
+
+    A qualifier is one only at the start of `q` or after a space, a tab, LF, CR, FF or VT. Beside
+    `repo:psf/requests`, `timeout` and one of those six before `-label:Bug` answered 818, the 843
+    of `timeout` less the 25 of `label:Bug`, where `timeout`, a space, U+001C and `label:Bug`
+    answered 0, and so did `-label:Bug` after a space and U+001C, after a space and U+00A0, and
+    after U+00A0 alone (measured 2026-12-14, UTC)."""
     caller = _require(request)
     if not odata.strip_blanks(q):
         raise _search_validation_failed("q")

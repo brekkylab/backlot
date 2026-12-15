@@ -3349,9 +3349,51 @@ def accepts_gzip(request: Request) -> bool:
     return False
 
 
-def validators(endpoint: Callable, path_params: dict, body: bytes) -> tuple[str, str | None] | None:
-    """The `etag` and the `last-modified` real puts on the 200 of ``endpoint``'s JSON ``body``, or
-    None for an answer it carries neither on.
+class Validators(NamedTuple):
+    """What real puts on the 200 of a route :func:`validators` serves: the `etag`, the
+    `last-modified` where it has one, the `vary`, and whether real gzips the 200 for an
+    `Accept-Encoding` that takes gzip (``backlot.main.report_github_validators``)."""
+
+    etag: str
+    last_modified: str | None
+    vary: str
+    gzips: bool
+
+
+def validates(endpoint: Callable) -> bool:
+    """Whether a `GET` to ``endpoint`` carries the validators :func:`validators` names."""
+    return endpoint in (
+        get_repo,
+        list_issues,
+        list_tags,
+        get_contents,
+        get_contents_root,
+        get_org,
+        list_repos,
+        list_user_repos,
+        get_issue,
+        issue_comments,
+        get_issue_comment,
+        list_pulls,
+        get_pull,
+        pull_reviews,
+        pull_review_comments,
+        pull_commits,
+        pull_files,
+        commit_statuses,
+        get_git_ref,
+        get_tree,
+        get_blob,
+        list_branches,
+        get_branch,
+        get_commit,
+        get_readme,
+    )
+
+
+def validators(endpoint: Callable, path_params: dict, body: bytes) -> Validators | None:
+    """The validators real puts on the 200 of ``endpoint``'s JSON ``body``, or None for an answer it
+    carries none on.
 
     Measured against api.github.com on 2026-11-28 (UTC), on a public repository:
     `repos/{owner}/{repo}`, its issue listing, its tag listing and `contents/README.md` each had a
@@ -3362,23 +3404,78 @@ def validators(endpoint: Callable, path_params: dict, body: bytes) -> tuple[str,
     validator must. A file's 40-hex value is its blob `sha`, as real's was on each of 20 files under
     `src/requests` of `psf/requests` on 2026-12-07 (UTC). Nothing measured says what real's file
     `last-modified` is, which is a commit's date there and no commit date here, so it is the
-    repository's `pushed_at`, the time of the one snapshot commit Backlot keeps. A directory listing
-    is left without, though real's `contents` of `psf/requests` had a quoted 40-hex `etag` and a
-    `last-modified` on 2026-12-07 (UTC), and so is a file in a media type other than JSON, which is
-    not measured.
+    repository's `pushed_at`, the time of the one snapshot commit Backlot keeps. A file in a media
+    type other than JSON is not measured and is left without.
+
+    Measured against api.github.com on 2026-12-07 (UTC) with a token that resolves, on
+    `psf/requests` and the organization `psf`, the 200 of each of 21 more routes had a strong
+    `etag`: a quoted 40-hex value on a directory listing of `contents` and on `readme`, and a
+    quoted 64-hex value on `orgs/{org}`, `orgs/{org}/repos`, `user/repos` and, under the
+    repository, `issues/{number}`, `issues/{number}/comments`, `issues/comments/{id}`, `pulls`,
+    `pulls/{number}` and its `reviews`, `comments`, `commits` and `files`, `statuses/{sha}`,
+    `git/ref/{ref}`, `git/trees/{ref}`, `git/blobs/{sha}`, `branches`, `branches/{branch}` and
+    `commits/{ref}`. Ten of them had a `last-modified` too: `orgs/{org}`, `issues/{number}`,
+    `pulls/{number}` and its `commits` and `files`, `git/ref/{ref}`, `git/trees/{ref}`, the
+    `contents` directory, `commits/{ref}` and `readme`. `readme` is a file, so its 40-hex value is
+    its blob `sha`. On 2026-12-14 (UTC) `contents`, `contents/src` and `contents/src/requests` of
+    `psf/requests` each had the `sha` of the root tree of the commit `main` names as its `etag`,
+    so a directory listing here has the repository's tree `sha` (:func:`_repo_tree_sha`). The same
+    day each of the 21 but `pulls/{number}` and `contents` carried :data:`VALIDATED_VARY` and
+    gzipped its 200 for an `Accept-Encoding` of `gzip`; those two, and `contents/src` and
+    `contents/src/requests`, carried :data:`CONTENTS_VARY` and were not gzipped, as a contents file
+    is not.
     """
-    if endpoint is get_contents:
+    if endpoint in (get_contents, get_contents_root, get_readme):
         try:
-            file = json.loads(body)
+            answer = json.loads(body)
         except ValueError:
             return None
-        if not isinstance(file, dict) or file.get("type") != "file" or "sha" not in file:
+        pushed = _http_date(_repo_timestamps(path_params["repo"])[2])
+        if isinstance(answer, list):
+            tree = f'"{_repo_tree_sha(path_params["repo"])}"'
+            return Validators(tree, pushed, CONTENTS_VARY, False)
+        if not isinstance(answer, dict) or answer.get("type") != "file" or "sha" not in answer:
             return None
-        return f'"{file["sha"]}"', _http_date(_repo_timestamps(path_params["repo"])[2])
+        if endpoint is get_readme:
+            return Validators(f'"{answer["sha"]}"', pushed, VALIDATED_VARY, True)
+        return Validators(f'"{answer["sha"]}"', pushed, CONTENTS_VARY, False)
     etag = f'"{hashlib.sha256(body).hexdigest()}"'
     if endpoint is list_issues:
-        return etag, None
-    return etag, _http_date(_repo_timestamps(path_params["repo"])[1])
+        return Validators(etag, None, VALIDATED_VARY, True)
+    if endpoint in (get_repo, list_tags):
+        updated = _http_date(_repo_timestamps(path_params["repo"])[1])
+        return Validators(etag, updated, VALIDATED_VARY, True)
+    last_modified = _last_modified(endpoint, path_params, body)
+    if endpoint is get_pull:
+        return Validators(etag, last_modified, CONTENTS_VARY, False)
+    return Validators(etag, last_modified, VALIDATED_VARY, True)
+
+
+def _last_modified(endpoint: Callable, path_params: dict, body: bytes) -> str | None:
+    """The `last-modified` of the 200 of one of the 21 routes :func:`validators` names for
+    2026-12-07, or None on the eleven of them real put none on.
+
+    Which routes carry one is measured; what real's value is was not. Here an issue and a pull
+    request take their own `updated_at`, as the repository's `last-modified` is its `updated_at`.
+    An organization carries no date of its own, so its value is derived from its name as a
+    repository's dates are (:func:`_repo_timestamps`). A pull request's commits and files, a ref, a
+    tree and a commit take the repository's `pushed_at`, the time of the one snapshot commit
+    Backlot keeps, as a contents file does.
+    """
+    if endpoint is get_org:
+        return _http_date(synth.epoch("org:" + path_params["org"]))
+    if endpoint in (get_issue, get_pull):
+        try:
+            updated = json.loads(body)["updated_at"]
+        except (ValueError, KeyError, TypeError):
+            return None
+        return format_datetime(
+            datetime.strptime(updated, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc),
+            usegmt=True,
+        )
+    if endpoint in (pull_commits, pull_files, get_git_ref, get_tree, get_commit):
+        return _http_date(_repo_timestamps(path_params["repo"])[2])
+    return None
 
 
 def _http_date(ts: int) -> str:
@@ -3401,13 +3498,21 @@ def is_not_modified(
     `If-Modified-Since` of 2099 drew the 200 on all four. An empty one sent with that date drew the
     200 on the repository and the tag listing, and the 304 on `README.md`, `src/requests/api.py` and
     `src/requests/models.py` of `psf/requests`, so it is read as sent on the repository and its
-    listings and as absent on a contents file.
+    listings and as absent on a contents file. Measured on 2026-12-14 (UTC), a `W/`-prefixed tag
+    did not match on `pulls/{number}`, and an empty `If-None-Match` was likewise read as absent
+    on the contents directory and on `pulls/{number}`.
     """
     none_match = ",".join(request.headers.getlist("if-none-match")).strip(" \t")
-    if none_match or ("if-none-match" in request.headers and endpoint is not get_contents):
+    if none_match or (
+        "if-none-match" in request.headers
+        and endpoint not in (get_contents, get_contents_root, get_pull)
+    ):
         if none_match == "*":
             return True
-        sent = (tag.strip(" \t").removeprefix("W/") for tag in none_match.split(","))
+        if endpoint is get_pull:
+            sent = (tag.strip(" \t") for tag in none_match.split(","))
+        else:
+            sent = (tag.strip(" \t").removeprefix("W/") for tag in none_match.split(","))
         return etag in sent
     since = request.headers.get("if-modified-since")
     if since is None or last_modified is None:
@@ -3475,32 +3580,93 @@ def _repo_visibility_keeps(value: str | None) -> Callable[[bool], bool] | None:
 # the line :func:`odata.is_blank` draws. Every run collapses to one space, so the ends are
 # stripped of spaces only and a separator at an end stays free text.
 _GH_Q_WS = re.compile(r"[^\S\x1c-\x1f]+")
-_GH_OP = re.compile(r'(\w+):("[^"]*"|\S+)')
+# A qualifier, with the `-` that negates it when one starts its term.
+_GH_OP = re.compile(r'(?:(?<!\S)(-))?(\w+):("[^"]*"|\S+)')
 # The qualifiers each search endpoint honors. They differ because the resources do: an issue has a
 # state and an author, a file has a path and an extension. A key absent from the set stays as free
 # text, which is also what real does with a qualifier it does not know.
 _GH_ISSUE_QUALS = {"repo", "is", "state", "type", "label", "author", "in", "org", "user"}
 _GH_CODE_QUALS = {"repo", "path", "filename", "extension", "in"}
+# The issue-search qualifiers whose negation is read as one (see :func:`_issue_negations`).
+_GH_ISSUE_NEGATABLE = {"is", "state", "type", "label", "author", "in"}
+# The negated qualifiers an issue search applies, each with how a value is compared with another:
+# in any case, or as written.
+_GH_ISSUE_NEGATION_FOLDS = {"label": str.lower, "author": str.lower, "state": str, "is": str.lower}
 
 
-def _parse_q(q: str, keys: set[str]) -> tuple[str, dict]:
+def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple[str, dict]:
     """Split a GitHub search `q` into (free_text, qualifiers), honoring the keys in `keys`.
     Everything else is free text, matched full-text, a separator U+001C-U+001F among it: real
-    searches for one beside a qualifier (see :func:`search_issues` and :func:`search_code`)."""
+    searches for one beside a qualifier (see :func:`search_issues` and :func:`search_code`).
+
+    A `-` starting a qualifier whose key is in `negatable` negates it, and the value is kept
+    under the key with a `-` before it (`-label:bug` as ``{"-label": ["bug"]}``). Under a key
+    outside `negatable` the `-` stays as free text and the qualifier is read as written."""
     quals: dict[str, list[str]] = {}
 
     def _take(m):
-        key = m.group(1).lower()
+        key = m.group(2).lower()
         if key in keys:
-            quals.setdefault(key, []).append(m.group(2).strip('"'))
-            return " "
+            negated = m.group(1) is not None
+            name = "-" + key if negated and key in negatable else key
+            quals.setdefault(name, []).append(m.group(3).strip('"'))
+            return "- " if negated and key not in negatable else " "
         return m.group(0)
 
     free = _GH_Q_WS.sub(" ", _GH_OP.sub(_take, q)).strip(" ")
     return free, quals
 
 
+def _issue_negations(quals: dict) -> dict:
+    """The qualifiers an issue search applies once its negated ones are read as real reads them.
+
+    Measured against api.github.com on 2026-12-14, one `GET /search/issues` per `q` beside
+    `repo:psf/requests timeout`, which alone answered 843:
+
+    - `-label:Bug` answered 818, the 843 less the 25 of `label:Bug`, and `-label:bug` the same;
+      `-author:kennethreitz` and `-author:KENNETHREITZ` 835, less the 8 of `author:kennethreitz`;
+      `-is:merged` and `-is:MERGED` 789, less the 54 of `is:merged`; `-state:open` 803 and
+      `-state:closed` 40
+    - `-state:OPEN` answered 843, as `state:OPEN` answers 0, and `state:closed -state:CLOSED` the
+      803 of `state:closed`: a negated state is matched as written
+    - `-is:pr`, `-is:issue`, `-is:open`, `-is:closed`, `-type:pr`, `-type:issue` and
+      `-in:title` each answered 843, as if they were not there, and `is:issue -is:issue` the 718
+      of `is:issue`
+    - beside a negation, the same qualifier with the same value is dropped: `label:Bug -label:Bug`
+      and `-label:bug label:Bug` answered the 818 of `-label:Bug`,
+      `author:kennethreitz -author:KENNETHREITZ` 835, `is:merged -is:merged` 789 and
+      `state:closed -state:closed` 40, where `label:Bug -label:Planned` answered 20 of the 25
+
+    So `-is:` keeps only `merged`, and `-type:` and `-in:` keep nothing."""
+    out = {k: v for k, v in quals.items() if not k.startswith("-")}
+    for key, fold in _GH_ISSUE_NEGATION_FOLDS.items():
+        negated = quals.get("-" + key, [])
+        if key == "is":
+            negated = [v for v in negated if v.lower() == "merged"]
+        if negated:
+            dropped = {fold(v) for v in negated}
+            out[key] = [v for v in out.get(key, []) if fold(v) not in dropped]
+            out["-" + key] = negated
+    return out
+
+
+def _issue_author_is(row, value: str) -> bool:
+    """Whether `author:value` names the row's author: its login, or a part of its email."""
+    login = synth.github_login(row["author_email"]).lower()
+    return value.lower() == login or value.lower() in (row["author_email"] or "").lower()
+
+
 def _issue_qual_match(row, quals: dict) -> bool:
+    """Whether the row is kept by `quals`, as :func:`_issue_negations` leaves them."""
+    labels = [x.lower() for x in store.jcol(row, "labels")]
+    if quals.get("-is") and row["merged_at"]:
+        return False
+    if row["state"] in quals.get("-state", []):
+        return False
+    if any(v.lower() in labels for v in quals.get("-label", [])):
+        return False
+    if any(_issue_author_is(row, v) for v in quals.get("-author", [])):
+        return False
     for v in quals.get("is", []) + quals.get("type", []):
         v = v.lower()
         if v == "issue" and row["kind"] == "pull_request":
@@ -3515,11 +3681,10 @@ def _issue_qual_match(row, quals: dict) -> bool:
         if row["state"] != v.lower():
             return False
     for v in quals.get("label", []):
-        if v.lower() not in [x.lower() for x in store.jcol(row, "labels")]:
+        if v.lower() not in labels:
             return False
     for v in quals.get("author", []):
-        login = synth.github_login(row["author_email"]).lower()
-        if v.lower() != login and v.lower() not in (row["author_email"] or "").lower():
+        if not _issue_author_is(row, v):
             return False
     return True
 
@@ -3533,13 +3698,15 @@ def _lexical_fallback_reason(free: str, quals: dict) -> list[str]:
     """Why real answers a `semantic` or `hybrid` search of this `q` with a lexical one, in the
     order it lists the reasons, or nothing where it runs the search it was asked for.
 
-    Measured against api.github.com on 2026-10-10 and 2026-12-13 on `repo:psf/requests` beside each
-    `q` below, `hybrid` falling back wherever both were asked:
+    Measured against api.github.com on 2026-10-10, 2026-12-13 and 2026-12-14 on `repo:psf/requests`
+    beside each `q` below, `hybrid` falling back wherever both were asked:
 
     - no free text (`is:issue`, `is:issue label:bug`, `is:issue in:title`) is `no_text_terms`
     - a `"` in the free text, closed or not, is `quoted_text`; one around a qualifier's value is not
     - a `q` not limited to issues is `non_issue_target`: neither `is:issue` nor `type:issue`, or
-      `is:pr` or `type:pr` beside it. The value is matched as written, so `is:ISSUE` is one too
+      `is:pr` or `type:pr` beside it. The value is matched as written, so `is:ISSUE` is one too. A
+      negated one counts for neither: `is:issue -is:pr timeout` and `is:issue -type:pr timeout` ran
+      the semantic search, and `-is:issue timeout` fell back as `timeout` does
     - an upper-case `OR` is `or_boolean_not_supported`, where `or`, `AND` and `NOT` are searched
 
     `is:pr "timeout"` answers the second and third together and `is:pr timeout OR connection` the
@@ -3633,7 +3800,8 @@ async def search_issues(
         raise _search_validation_failed("q")
     conn = auth.conn(request)
     ids = auth.visible_ids(request, caller)
-    free, quals = _parse_q(q, _GH_ISSUE_QUALS)
+    free, quals = _parse_q(q, _GH_ISSUE_QUALS, _GH_ISSUE_NEGATABLE)
+    quals = _issue_negations(quals)
     # _org, not the setting directly: the owner a `repo:` is compared against, and the one in the
     # URLs these items carry, has to be the one the repo routes accept, or every link a client
     # follows out of a search hit 404s

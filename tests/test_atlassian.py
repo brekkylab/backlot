@@ -11794,6 +11794,130 @@ def test_confluence_description_carries_a_value_only_for_the_rendering_asked_for
         assert got.get("_expandable") == expandable
 
 
+def test_confluence_space_expand_homepage_serves_the_page_in_reals_order(client, admin_h):
+    """Both space reads and `restriction/byOperation`'s nested space, as `_space`,
+    `_space_expandable` and `_space_homepage` record real answering them."""
+    bare_listed = client.get("/atlassian/wiki/rest/api/space", headers=admin_h).json()["results"][0]
+    key = bare_listed["key"]
+    bare_single = client.get(f"/atlassian/wiki/rest/api/space/{key}", headers=admin_h).json()
+    assert list(bare_single["_expandable"]) == [
+        "settings",
+        "metadata",
+        "identifiers",
+        "roles",
+        "icon",
+        "typeSettings",
+        "description",
+        "history",
+        "operations",
+        "lookAndFeel",
+        "permissions",
+        "theme",
+        "homepage",
+    ]
+
+    listed = client.get(
+        f"/atlassian/wiki/rest/api/space?spaceKey={key}&expand=homepage", headers=admin_h
+    ).json()["results"][0]
+    single = client.get(
+        f"/atlassian/wiki/rest/api/space/{key}?expand=homepage", headers=admin_h
+    ).json()
+    expected_expandable = [
+        "settings",
+        "metadata",
+        "operations",
+        "lookAndFeel",
+        "identifiers",
+        "permissions",
+        "roles",
+        "icon",
+        "typeSettings",
+        "description",
+        "theme",
+        "history",
+    ]
+    for space in (listed, single):
+        assert list(space) == [
+            "id",
+            "ari",
+            "key",
+            "alias",
+            "name",
+            "homepage",
+            "type",
+            "status",
+            "_expandable",
+            "_links",
+        ]
+        assert list(space["_expandable"]) == expected_expandable
+        home = space["homepage"]
+        assert list(home) == [
+            "id",
+            "type",
+            "ari",
+            "base64EncodedAri",
+            "status",
+            "title",
+            "macroRenderedOutput",
+            "extensions",
+            "_expandable",
+            "_links",
+        ]
+        assert home["type"] == "page"
+        assert list(home["_expandable"]) == [
+            "container",
+            "metadata",
+            "restrictions",
+            "history",
+            "body",
+            "version",
+            "descendants",
+            "space",
+            "childTypes",
+            "schedulePublishInfo",
+            "operations",
+            "schedulePublishDate",
+            "children",
+            "ancestors",
+            "draftVersion",
+        ]
+        assert list(home["_links"]) == ["self", "tinyui", "editui", "webui", "edituiv2"]
+        assert home["_links"]["webui"] == f"/spaces/{key}/overview"
+        assert bare_single["_expandable"]["homepage"] == f"/rest/api/content/{home['id']}"
+    assert single["homepage"] == listed["homepage"]
+
+    # Sub-expansions under `homepage.` forward to the rendered page.
+    with_body = client.get(
+        f"/atlassian/wiki/rest/api/space/{key}?expand=homepage.body.storage", headers=admin_h
+    ).json()
+    assert "storage" in with_body["homepage"]["body"]
+    assert "body" not in with_body["homepage"]["_expandable"]
+
+    # `restriction/byOperation?expand=read.content.space.homepage` renders the page's space the
+    # same way.
+    cid = single["homepage"]["id"]
+    restr = client.get(
+        f"/atlassian/wiki/rest/api/content/{cid}/restriction/byOperation"
+        "?expand=read.content.space.homepage",
+        headers=admin_h,
+    ).json()
+    nested_space = restr["read"]["content"]["space"]
+    assert list(nested_space) == [
+        "id",
+        "ari",
+        "key",
+        "alias",
+        "name",
+        "homepage",
+        "type",
+        "status",
+        "_expandable",
+        "_links",
+    ]
+    assert list(nested_space["_expandable"]) == expected_expandable
+    assert nested_space["homepage"]["id"] == cid
+
+
 def test_confluence_refuses_the_permission_read_before_it_resolves_the_key(client, admin_h):
     """`GET space/NOSUCHSPACE/permission` is the same 405 as the key that names a space, measured
     2026-09-16 — the method is refused ahead of the lookup, so this route never reports whether a

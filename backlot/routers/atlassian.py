@@ -1332,7 +1332,9 @@ async def jira_search(request: Request):
     container = next(iter(projects)) if projects and len(projects) == 1 else None
     project_match = projects if projects and len(projects) > 1 else None
     term = _text_from_jql(jql)
-    assignee_match = _assignee_from_jql(jql, caller)
+    assignee_match = _person_from_jql(jql, caller, "assignee")
+    reporter_match = _person_from_jql(jql, caller, "reporter")
+    creator_match = _person_from_jql(jql, caller, "creator")
     history_match = _assignee_history_from_jql(jql, caller, lambda: _jira_known_users(conn, caller))
     key_match = _key_from_jql(jql)
     name_match = _name_from_jql(jql)
@@ -1341,6 +1343,8 @@ async def jira_search(request: Request):
     matches = (
         project_match,
         assignee_match,
+        reporter_match,
+        creator_match,
         history_match,
         key_match,
         name_match,
@@ -1363,6 +1367,8 @@ async def jira_search(request: Request):
             for r in matched
             if (project_match is None or r["project"] in project_match)
             and (assignee_match is None or assignee_match(r["assignee_email"]))
+            and (reporter_match is None or reporter_match(r["reporter_email"] or r["author_email"]))
+            and (creator_match is None or creator_match(r["author_email"]))
             and (history_match is None or history_match(r))
             and (key_match is None or key_match(r))
             and (name_match is None or name_match(r))
@@ -2651,19 +2657,26 @@ def _text_from_jql(jql: str) -> str | None:
 
 
 _JQL_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s,()"']+(?:\s*\(\s*\))?)"""
-_JQL_ASSIGNEE_CLAUSE = re.compile(
-    rf"""{_jql_field("assignee")}\s*(?:
-        (?P<cmp>!?=)\s*(?P<one>{_JQL_VALUE})
-        | (?P<in>not\s+in|in)\s*\((?P<many>(?:[^()]|\(\s*\))*)\)
-        | is\s+(?P<neg>not\s+)?(?:empty|null)\b
-    )""",
-    re.IGNORECASE | re.VERBOSE,
-)
+_JQL_PERSON_CLAUSES = {
+    field: re.compile(
+        rf"""{_jql_field(field)}\s*(?:
+            (?P<cmp>!?=)\s*(?P<one>{_JQL_VALUE})
+            | (?P<in>not\s+in|in)\s*\((?P<many>(?:[^()]|\(\s*\))*)\)
+            | is\s+(?P<neg>not\s+)?(?:empty|null)\b
+        )""",
+        re.IGNORECASE | re.VERBOSE,
+    )
+    for field in ("assignee", "reporter", "creator")
+}
 
 
-def _assignee_from_jql(jql: str, caller: Caller):
-    """A test of a row's `assignee_email` for an `assignee` clause in ``jql``, or ``None`` when it
-    carries none or joins its clauses with `OR`.
+def _person_from_jql(jql: str, caller: Caller, field: str):
+    """A test of a row's email for a ``field`` clause in ``jql`` (`assignee`, `reporter` or
+    `creator`), or ``None`` when it carries none or joins its clauses with `OR`.
+
+    The email is the row's `assignee_email` for `assignee`, its `reporter_email` or else its
+    `author_email` for `reporter`, and its `author_email` for `creator`: the three people
+    `_jira_issue` serves.
 
     Measured on Jira Cloud on 2026-11-28: `assignee = X` and `assignee in (X, Y)` keep the issues
     whose assignee is named by X, where X is the account id (case-sensitive: the id in upper case
@@ -2673,8 +2686,16 @@ def _assignee_from_jql(jql: str, caller: Caller):
     unassigned issues and `is not EMPTY` the assigned ones. On 2026-11-30 `= EMPTY`, `= null`,
     `= NULL` and `in (EMPTY)` kept the unassigned issues too, and `= "EMPTY"` none. Under an `OR`
     the clause does not bound the answer (`assignee = currentUser() OR assignee is EMPTY` kept the
-    unassigned issues, 2026-11-30), so it is not read there."""
-    m = _JQL_ASSIGNEE_CLAUSE.search(jql)
+    unassigned issues, 2026-11-30), so it is not read there.
+
+    `reporter` and `creator` were measured on 2026-12-15 on two Jira Cloud sites and answered as
+    `assignee` does for `=`, `!=`, `in`, `not in`, an account id, an email or a display name (the
+    last two in any case), `currentUser()`, `nobody`, `is EMPTY` and `= EMPTY`: over a project of
+    73 issues, `reporter = <account id>` and the display name kept 45, the first name alone none,
+    `in (<a>, <b>)` 71, `!=` and `not in` 28, `= nobody` and `is EMPTY` none, and `!= nobody` and
+    `is not EMPTY` all 73. The account id in upper case kept those 45 on one site and none on the
+    other, so its case is read as `assignee` reads it."""
+    m = _JQL_PERSON_CLAUSES[field].search(jql)
     if m is None:
         return None
     parser = _JqlParser(jql)

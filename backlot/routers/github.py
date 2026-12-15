@@ -6993,14 +6993,19 @@ def _pr_diff(files: list[dict], base_sha: str) -> str:
         # Each name goes through `_git_quoted` with its `a/` or `b/` inside the quotes, as real
         # wrote every name but `README.md` in the diff and the patch of commit ea12e107 of
         # labuladong/fucking-algorithm on 2026-12-11 and in the diff of that repository's pull 2654
-        # on 2026-12-12.
+        # on 2026-12-12. A `---` or `+++` name holding a space is followed by a tab, quoted or not,
+        # where `/dev/null` and the `diff --git` line are not: real in the diff of commit 855a4079
+        # of phw198/OutlookGoogleCalendarSync on 2026-12-12, and git 2.54 on 2026-12-14.
         a, b = _git_quoted(f"a/{f['filename']}"), _git_quoted(f"b/{f['filename']}")
+        tab = "\t" if " " in f["filename"] else ""
         out.append(f"diff --git {a} {b}\n")
         short = f["sha"][:7]
         if f["status"] == "added":
-            out.append(f"new file mode 100644\nindex 0000000..{short}\n--- /dev/null\n+++ {b}\n")
+            out.append(
+                f"new file mode 100644\nindex 0000000..{short}\n--- /dev/null\n+++ {b}{tab}\n"
+            )
         else:  # `removed` is never synthesized — see the changeset note above
-            out.append(f"index {base_sha[:7]}..{short} 100644\n--- {a}\n+++ {b}\n")
+            out.append(f"index {base_sha[:7]}..{short} 100644\n--- {a}{tab}\n+++ {b}{tab}\n")
         out.append(f["patch"] if f["patch"].endswith("\n") else f["patch"] + "\n")
     return "".join(out)
 

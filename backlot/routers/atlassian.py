@@ -9545,8 +9545,35 @@ def _confluence_serves_html(vendor_path: str) -> bool:
 
 
 #: The versions Confluence's plugins REST API is mounted at under `/wiki/rest/plugins/`, the two
-#: measured as mounts on 2026-11-10 (`plugins/1/x` is the product's page).
-_CONFLUENCE_PLUGINS_MOUNT = re.compile(r"^/wiki/rest/plugins/(?:1\.0|latest)/(?:([^/]+)/?)?$")
+#: measured as mounts on 2026-11-10 (`plugins/1/x` is the product's page), and the `1.0` mount spelt
+#: `PLUGINS` or `Plugins`, which Confluence Cloud answered as the mount on 2026-11-15
+#: (`PLUGINS/1.0/x` and `Plugins/1.0/x` with a credential and without one, `PLUGINS/1.0/x-key` with
+#: one). Those rows are not the mount matched in any case: a spelling not named here, such as
+#: `Plugins/latest/x`, stays JAX-RS's 404.
+_CONFLUENCE_PLUGINS_MOUNT = re.compile(
+    r"^/wiki/rest/(?:plugins/(?:1\.0|latest)|PLUGINS/1\.0|Plugins/1\.0)/(?:([^/]+)/?)?$"
+)
+
+#: The `latest` mount spelt `PLUGINS/latest/` or `plugins/LATEST/`, which Confluence Cloud answered
+#: on 2026-11-15 as one segment below the mount that does not end in `-key`: the 403 with no
+#: credential at both, and the task error with one at `PLUGINS/latest/`. A segment below either
+#: spelling (`PLUGINS/latest/x`, `plugins/LATEST/x`, `PLUGINS/latest/x-key`) was JAX-RS's 404, with a
+#: credential and without one.
+_CONFLUENCE_PLUGINS_LATEST_AS_SEGMENT = re.compile(
+    r"^/wiki/rest/(?:PLUGINS/latest|plugins/LATEST)/$"
+)
+
+#: The types the plugins REST API answers in at its mount, which `Accept` is checked against
+#: (``errors.atlassian.not_acceptable``).
+_CONFLUENCE_PLUGINS_PRODUCES = (
+    "application/json",
+    errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE,
+    errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE,
+)
+
+#: The methods the plugins REST API names in `Allow` on its 405 one segment below the mount,
+#: measured 2026-11-15 on `POST plugins/1.0/x` with no credential.
+_CONFLUENCE_PLUGINS_ALLOW = "HEAD,DELETE,GET,OPTIONS,PUT"
 
 
 def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response | None:
@@ -9561,17 +9588,52 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
     where it does not end in `-key` (`x-KEY` among them) and as an empty 404 under the plugin type
     where it does and names no app (`-key` alone among them), with a slash after the segment or
     none.
+
+    Ahead of all three, `Accept` is read as Jersey reads it, measured 2026-11-15 on `x` and `x-key`
+    with a credential and without one: `foo` is an empty 406 with no `content-type`, and
+    `application/json;q=2` the 400 saying it could not be parsed
+    (``errors.atlassian.not_acceptable``). A write one segment below the mount with no credential
+    is answered before any of that, measured the same day: `POST` on `x` is an empty 405 naming
+    :data:`_CONFLUENCE_PLUGINS_ALLOW`, `PUT` on `x-key` with `Content-Type: application/json` an
+    empty 415, and `DELETE` on `x-key` the 403. A write with a credential was not measured, since
+    `x-key` would name an app, and stays JAX-RS's 404.
     """
     match = _CONFLUENCE_PLUGINS_MOUNT.match(vendor_path)
-    if match is None:
+    if match is not None:
+        segment = match.group(1)
+    elif _CONFLUENCE_PLUGINS_LATEST_AS_SEGMENT.match(vendor_path):
+        segment = "latest"
+    else:
         return None
-    segment = match.group(1)
-    if auth.atlassian_caller(request).is_anonymous:
+    anonymous = auth.atlassian_caller(request).is_anonymous
+    accept = request.headers.get("accept")
+    if request.method != "GET":
+        if not anonymous or segment is None or errors_atlassian.jaxrs_cannot_parse(accept):
+            return None
+        if request.method == "POST":
+            return Response(status_code=405, headers={"Allow": _CONFLUENCE_PLUGINS_ALLOW})
+        if request.method == "PUT":
+            return Response(status_code=415)
+        if request.method == "DELETE":
+            return Response(
+                errors_atlassian.PLUGINS_NOT_PERMITTED,
+                status_code=403,
+                media_type="application/json",
+            )
+        return None
+    if segment is None and not anonymous:
+        return None
+    refused = errors_atlassian.not_acceptable(
+        request.url.path, accept, jaxrs=True, produces=_CONFLUENCE_PLUGINS_PRODUCES
+    )
+    if refused is not None:
+        if refused.status_code == 500:
+            request.state.answered_5xx = True  # Jersey's, not this server's
+        return Response(refused.body, status_code=refused.status_code, headers=refused.headers)
+    if anonymous:
         return Response(
             errors_atlassian.PLUGINS_NOT_PERMITTED, status_code=403, media_type="application/json"
         )
-    if segment is None:
-        return None
     if segment.endswith("-key"):
         return Response(b"", status_code=404, media_type=errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE)
     return Response(
@@ -9600,16 +9662,15 @@ def _confluence_not_found(request: Request) -> Response:
         # `Accept: application/json;q=2`, where a type Jersey reads leaves both alone; the page
         # above answered `foo` as it answers no type
         return refused
+    plugins = _confluence_plugins_answer(request, vendor_path)
+    if plugins is not None:
+        return plugins
     if errors_atlassian.jaxrs_cannot_parse(request.headers.get("accept")):
         # Jersey fails to write its 404 under an `Accept` it cannot parse: an empty 500 with no
         # `content-type`, measured 2026-10-14 on `nopesuchroute` and `nope/deeper` with `q=2`, a
         # blank member and `;foo`, with a credential and without one, and 2026-10-16 with U+00A0
         request.state.answered_5xx = True  # the vendor's own answer, not this server's
         return Response(b"", status_code=500)
-    if request.method == "GET":
-        plugins = _confluence_plugins_answer(request, vendor_path)
-        if plugins is not None:
-            return plugins
     url = f"{_site(request)}{vendor_path}"
     # the query as it arrived, for the reason `normalise_the_slashes_in_an_atlassian_path` reads
     # the path from the scope

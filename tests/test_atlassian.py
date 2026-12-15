@@ -15094,19 +15094,30 @@ def test_confluence_fails_a_multipart_write_with_no_boundary(client, admin_h):
     assert _failures(_multipart_no_boundary, _MULTIPART_NO_BOUNDARY, client, admin_h) == {}
 
 
-def _plugins_mount(client, admin_h, method, vendor_path, authorization, status, media, body):
-    headers = {} if authorization is None else admin_h
-    r = client.request(method, f"/atlassian{vendor_path}", headers=headers)
+def _plugins_mount(
+    client, admin_h, method, vendor_path, authorization, status, media, body, sent=None, allow=None
+):
+    headers = {**({} if authorization is None else admin_h), **(sent or {})}
+    content = b"{}" if method in ("POST", "PUT") else None
+    r = client.request(method, f"/atlassian{vendor_path}", headers=headers, content=content)
     assert r.status_code == status, r.text[:200]
     assert r.headers.get("content-type") == media
     if body is not None:
         assert r.content == body
+    assert r.headers.get("allow") == allow
 
+
+_FOO_ACCEPT = {"Accept": "foo"}
+_Q2_ACCEPT = {"Accept": "application/json;q=2"}
+_Q2_REFUSAL = (
+    b'The HTTP header field "Accept" with value "application/json;q=2" could not be parsed.'
+)
+_JSON_BODY = {"Content-Type": "application/json"}
 
 #: The answers ``backlot.routers.atlassian._confluence_plugins_answer`` gives at the plugins mount,
-#: with the admin's token (``"admin"``) and with no credential. The last two rows pin what stands
-#: around the mount: a version that is no mount is the product's page, and two segments below a
-#: mount is JAX-RS's 404.
+#: with the admin's token (``"admin"``) and with no credential. The two rows after the mount's own
+#: answers pin what stands around it: a version that is no mount is the product's page, and two
+#: segments below a mount is JAX-RS's 404.
 _PLUGINS_MOUNT = [
     ("GET", "/wiki/rest/plugins/latest/", None, 403, "application/json")
     + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
@@ -15131,6 +15142,45 @@ _PLUGINS_MOUNT = [
     ("GET", "/wiki/rest/plugins/1/x", None, 404, errors_atlassian.HTML_MEDIA_TYPE)
     + (errors_atlassian.HTML_NOT_FOUND.encode(),),
     ("GET", "/wiki/rest/plugins/1.0/nope/deeper", "admin", 404, "application/xml", None),
+    # an `Accept` Jersey refuses, and one it cannot parse, ahead of each answer above
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 406, None, b"", _FOO_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", "admin", 406, None, b"", _FOO_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x-key", None, 406, None, b"", _FOO_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x-key", "admin", 406, None, b"", _FOO_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", "admin", 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
+    # writes with no credential
+    ("POST", "/wiki/rest/plugins/1.0/x", None, 405, None, b"", _JSON_BODY)
+    + ("HEAD,DELETE,GET,OPTIONS,PUT",),
+    ("PUT", "/wiki/rest/plugins/1.0/x-key", None, 415, None, b"", _JSON_BODY),
+    ("DELETE", "/wiki/rest/plugins/1.0/x-key", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    # the mount spelt in another case: the spellings real answered as the plugins API, and the
+    # ones it answered with JAX-RS's 404
+    ("GET", "/wiki/rest/PLUGINS/1.0/x", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/Plugins/1.0/x", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/PLUGINS/1.0/x", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/Plugins/1.0/x", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/PLUGINS/1.0/x-key", "admin", 404)
+    + (errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE, b""),
+    ("GET", "/wiki/rest/PLUGINS/latest/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/plugins/LATEST/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/PLUGINS/latest/", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/PLUGINS/latest/x", None, 404, "application/xml", None),
+    ("GET", "/wiki/rest/PLUGINS/latest/x", "admin", 404, "application/xml", None),
+    ("GET", "/wiki/rest/plugins/LATEST/x", None, 404, "application/xml", None),
+    ("GET", "/wiki/rest/plugins/LATEST/x", "admin", 404, "application/xml", None),
+    ("GET", "/wiki/rest/PLUGINS/latest/x-key", "admin", 404, "application/xml", None),
+    ("GET", "/wiki/rest/Plugins/latest/x", "admin", 404, "application/xml", None),
+    ("GET", "/wiki/rest/PLUGINS/1.0", None, 404, errors_atlassian.HTML_MEDIA_TYPE)
+    + (errors_atlassian.HTML_NOT_FOUND.encode(),),
 ]
 
 

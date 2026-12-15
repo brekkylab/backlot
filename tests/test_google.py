@@ -16542,13 +16542,32 @@ _GMAIL_WORDLESS_VALUE_ROWS = [
     ('has:"the', ["phrase"]),
     ('-has:"the', ["plain", "other"]),
     ('NOT has:"the', ["plain", "other"]),
+    ('from:"" . the', []),
+    ('from:"()" the', []),
+    ('from:"" . ava', ["plain"]),
+    ('to:"" . the', []),
+    ('to:"" . ava', ["phrase", "other"]),
+    ('cc:"()" the', []),
+    ('has:"" . the', ["phrase", "plain"]),
+    ("has the", ["phrase"]),
+    ('"has the label:inbox"', ["phrase"]),
+    ('"has the LABEL:inbox"', ["phrase"]),
+    ('has:"the label:inbox', ["phrase"]),
+    ('"has the label:sent"', []),
+    ('"has the -label:inbox"', ["phrase"]),
+    ('"has the" -label:inbox', []),
+    ('"has the label inbox"', []),
+    ('has:"(', []),
+    ('has:"("', ["phrase"]),
+    ("has:(", ["phrase"]),
 ]
 
 
 def test_gmail_a_wordless_quoted_value_reads_the_next_word(tmp_path):
     """Each row is how the comments in `_parse_gmail_q`, at the normalization of a wordless
-    quoted `in:`, `label:` or `subject:` value and at `_GMAIL_HAS_UNCLOSED_QUOTE`, read its
-    query, over both listings. `phrase` holds `has the` in its body, `plain` holds `the` in
+    quoted `in:`, `label:`, `subject:`, `from:`, `to:`, `cc:` or `has:` value and at
+    `_GMAIL_HAS_UNCLOSED_QUOTE`, and the comment at `_GMAIL_RUN_LABEL`, read its query, over both
+    listings. `phrase` holds `has the` in its body, `plain` holds `the` in
     its title and body but never after `has`, and `other` holds neither."""
     records = [
         {

@@ -1927,6 +1927,20 @@ def _gmail_long_runs(q: str) -> str:
 #: the search.
 _GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.IGNORECASE)
 
+#: A quoted run of words, or a quoted `has:` value, whose last term is a `label:` operator, with or
+#: without a `-` in front of it. The run is read as the phrase of the words before the operator,
+#: and the operator as a `label:` beside it, the `-` left out. Measured against
+#: gmail.googleapis.com on 2026-11-25: `"has the label:inbox"` and `has:"the label:inbox` answered
+#: the ids of `"has the" label:inbox`, `"has the label:sent"` nothing, as `"has the" label:sent`
+#: did, and `"has the -label:inbox"` the ids of `"has the"`, where `"has the" -label:inbox`
+#: answered nothing; `"has the label inbox"` answered nothing. No other operator was measured inside
+#: a run on that day (the comment in `_take` has `from:me` from 2026-10-25), nor a `label:` before
+#: the run's last term or a run with a `-` in front.
+_GMAIL_RUN_LABEL = re.compile(
+    r'(?<![^ \t\n\r\f\v(])(has:)?"([^"]*?[\w&][^"]*?)[ \t]+-?(label:[^\s"]*[\w&][^\s"]*)"',
+    re.IGNORECASE,
+)
+
 
 def _gmail_size_words(q: str) -> str:
     """``q`` with a space after the size `_GMAIL_SIZE` reads at the front of a `larger:` or
@@ -2000,8 +2014,21 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # `subject:"()" the` the ids of `subject:the`, where `. the` answered the ids of `the`.
     # Measured on 2026-12-03: `is: . unread` and `is: - unread` answered the ids of
     # `label:unread`, and `category: . promotions` those of `category:promotions`.
+    #
+    # A `from:`, `to:` or `cc:` value is read the same way. Measured on 2026-11-25:
+    # `from:"" . the` and `from:"()" the` answered the ids of `from:the`, and `to:"" . the` and
+    # `cc:"()" the` nothing, as `to:the` and `cc:the` did, where `the` answered 316 messages. A
+    # `bcc:` value was not measured, and neither was one with no quotes, as in `from: . the`. With
+    # no word after it, such a value is still no term (the comment in `_take` on a quoted value
+    # holding no letter, digit, `_` or `&`).
     q = re.sub(
         r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject):)"[^"\w&\xa0]*"',
+        r'\1""',
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(
+        r'(?<![^ \t\n\r\f\v(-])((?:from|to|cc):)"[^"\w&\xa0]*"(?=[ \t]+[^ \t\n\r\f\v])',
         r'\1""',
         q,
         flags=re.IGNORECASE,
@@ -2010,8 +2037,18 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # A no-break space is no punctuation here: an `in:` value holding one matches nothing
     # (`_GMAIL_SPACED_NBSP`).
     q = re.sub(
-        r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject|is|category):(?:"")?)(?:[ \t]+[^\w&"() \t\n\r\f\v\xa0]+)+(?=[ \t\n\r\f\v]|\Z)',
+        r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject|is|category):(?:"")?|(?:from|to|cc):"")(?:[ \t]+[^\w&"() \t\n\r\f\v\xa0]+)+(?=[ \t\n\r\f\v]|\Z)',
         lambda m: m.group(0) if m.string.count('"', 0, m.start()) % 2 else m.group(1),
+        q,
+        flags=re.IGNORECASE,
+    )
+    # A `has:""` that a word of punctuation alone and then a word follow is left out, with the
+    # punctuation. Measured on 2026-11-25: `has:"" . attachment` answered the ids of `attachment`,
+    # and not those of `has:attachment` or of `has attachment`. Only `has:""` was measured there,
+    # not `has:"()"`, `-has:""` or `has:""` with the word right after it.
+    q = re.sub(
+        r'(?<![^ \t\n\r\f\v(])has:""(?:[ \t]+[^\w&"() \t\n\r\f\v\xa0]+)+(?=[ \t]+[^ \t\n\r\f\v])',
+        lambda m: m.group(0) if m.string.count('"', 0, m.start()) % 2 else " ",
         q,
         flags=re.IGNORECASE,
     )
@@ -2024,11 +2061,32 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # it at the end of the search. Measured on 2026-11-25: `has:"the`, `-has:"the`,
     # `NOT has:"the`, `has:"the the`, `has:"attachment` and `-has:"attachment` each answered the
     # ids of the same search with the closing quote, `has:"the` those of `"has the"` and
-    # `-has:"the` those of `-"has the"`.
-    q = _GMAIL_HAS_UNCLOSED_QUOTE.sub(
-        lambda m: m.group(0) if m.string.count('"', 0, m.start()) % 2 else m.group(0) + '"', q
+    # `-has:"the` those of `-"has the"`. A text after the quote that holds no letter, digit, `_`
+    # or `&` is no phrase: on 2026-11-25 `has:"(` answered nothing, where `has:"("` and `has:(`
+    # answered the ids of `has`. Only `has:"(` was measured, not `-has:"(` or `NOT has:"(`, which
+    # are read as before.
+    unread_has = []
+
+    def _close_has(m):
+        if m.string.count('"', 0, m.start()) % 2:
+            return m.group(0)
+        text = m.group(0).split('"', 1)[1]
+        negated = m.group(0).startswith("-") or re.search(r"\bNOT\s+\Z", m.string[: m.start()])
+        if text.strip() and not re.search(r"[\w&]", text) and not negated:
+            unread_has.append(m.group(0))
+            return " "
+        return m.group(0) + '"'
+
+    q = _GMAIL_HAS_UNCLOSED_QUOTE.sub(_close_has, q)
+    q = _GMAIL_RUN_LABEL.sub(
+        lambda m: (
+            m.group(0) if m.string.count('"', 0, m.start()) % 2 else f'{m[1] or ""}"{m[2]}" {m[3]}'
+        ),
+        q,
     )
     ops: dict[str, list[str]] = {}
+    if unread_has:
+        ops[_GMAIL_NOTHING] = unread_has
 
     def _take(m):
         # An operator inside a quoted run is no operator: the run is the phrase. Measured

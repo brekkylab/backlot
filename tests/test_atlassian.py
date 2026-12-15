@@ -20179,3 +20179,96 @@ def test_confluence_reads_conversion_tasks_that_do_not_exist(client, admin_h):
         )
     assert len(answered) == len(rows)
     assert answered == dict(rows)
+
+
+def test_jira_search_orders_by_priority_people_type_dates_and_status_category(tmp_path):
+    """Each row appends a clause to 'project = PAY' and lists the keys in page order. What each
+    field was measured to sort by is at store._jira_order_by."""
+    corpus = [
+        {
+            "source_type": "jira",
+            "key": f"PAY-{number}",
+            "project": "pay",
+            "title": f"Payment {number}",
+            "content": "Relevant payment work",
+            "author_email": author,
+            "reporter": reporter,
+            "status": status,
+            "issuetype": issuetype,
+            "created": f"2026-02-{created:02}T00:00:00Z",
+            **({"priority": priority} if priority else {}),
+            **({"assignee": assignee} if assignee else {}),
+            **({"duedate": due} if due else {}),
+            **({"resolution": "Done", "resolutiondate": resolved} if resolved else {}),
+        }
+        for number, priority, assignee, reporter, author, issuetype, due, resolved, status, created in (
+            (
+                1,
+                "Low",
+                "cara@example.com",
+                "cara@example.com",
+                "ann@example.com",
+                "Task",
+                "2026-04-10",
+                None,
+                "To Do",
+                2,
+            ),
+            (
+                2,
+                "Highest",
+                None,
+                "bo@example.com",
+                "cara@example.com",
+                "Bug",
+                None,
+                "2026-03-05T00:00:00Z",
+                "Done",
+                3,
+            ),
+            (
+                10,
+                None,
+                "ann@example.com",
+                "ann@example.com",
+                "bo@example.com",
+                "Story",
+                "2026-04-01",
+                "2026-03-01T00:00:00Z",
+                "In Progress",
+                1,
+            ),
+        )
+    ]
+    rows = [
+        ("", [2, 1, 10]),
+        (" ORDER BY priority", [2, 10, 1]),
+        (" ORDER BY priority ASC", [1, 10, 2]),
+        (" ORDER BY assignee", [10, 1, 2]),
+        (" ORDER BY assignee DESC", [2, 1, 10]),
+        (" ORDER BY reporter", [10, 2, 1]),
+        (" ORDER BY creator", [2, 10, 1]),
+        (" ORDER BY issuetype", [1, 10, 2]),
+        (" ORDER BY type ASC", [2, 10, 1]),
+        (" ORDER BY duedate ASC", [10, 1, 2]),
+        (" ORDER BY due DESC", [2, 1, 10]),
+        (" ORDER BY resolved ASC", [10, 2, 1]),
+        (" ORDER BY resolutiondate", [1, 2, 10]),
+        (" ORDER BY statusCategory", [1, 10, 2]),
+        (" ORDER BY statusCategory DESC", [2, 10, 1]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        answers = {
+            suffix: [
+                issue["key"]
+                for issue in client.get(
+                    "/atlassian/rest/api/3/search/jql",
+                    headers=headers,
+                    params={"jql": f"project = PAY{suffix}", "fields": "summary"},
+                ).json()["issues"]
+            ]
+            for suffix, _ in rows
+        }
+    assert answers == {suffix: [f"PAY-{n}" for n in keys] for suffix, keys in rows}

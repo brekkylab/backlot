@@ -3475,32 +3475,93 @@ def _repo_visibility_keeps(value: str | None) -> Callable[[bool], bool] | None:
 # the line :func:`odata.is_blank` draws. Every run collapses to one space, so the ends are
 # stripped of spaces only and a separator at an end stays free text.
 _GH_Q_WS = re.compile(r"[^\S\x1c-\x1f]+")
-_GH_OP = re.compile(r'(\w+):("[^"]*"|\S+)')
+# A qualifier, with the `-` that negates it when one starts its term.
+_GH_OP = re.compile(r'(?:(?<!\S)(-))?(\w+):("[^"]*"|\S+)')
 # The qualifiers each search endpoint honors. They differ because the resources do: an issue has a
 # state and an author, a file has a path and an extension. A key absent from the set stays as free
 # text, which is also what real does with a qualifier it does not know.
 _GH_ISSUE_QUALS = {"repo", "is", "state", "type", "label", "author", "in", "org", "user"}
 _GH_CODE_QUALS = {"repo", "path", "filename", "extension", "in"}
+# The issue-search qualifiers whose negation is read as one (see :func:`_issue_negations`).
+_GH_ISSUE_NEGATABLE = {"is", "state", "type", "label", "author", "in"}
+# The negated qualifiers an issue search applies, each with how a value is compared with another:
+# in any case, or as written.
+_GH_ISSUE_NEGATION_FOLDS = {"label": str.lower, "author": str.lower, "state": str, "is": str.lower}
 
 
-def _parse_q(q: str, keys: set[str]) -> tuple[str, dict]:
+def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple[str, dict]:
     """Split a GitHub search `q` into (free_text, qualifiers), honoring the keys in `keys`.
     Everything else is free text, matched full-text, a separator U+001C-U+001F among it: real
-    searches for one beside a qualifier (see :func:`search_issues` and :func:`search_code`)."""
+    searches for one beside a qualifier (see :func:`search_issues` and :func:`search_code`).
+
+    A `-` starting a qualifier whose key is in `negatable` negates it, and the value is kept
+    under the key with a `-` before it (`-label:bug` as ``{"-label": ["bug"]}``). Under a key
+    outside `negatable` the `-` stays as free text and the qualifier is read as written."""
     quals: dict[str, list[str]] = {}
 
     def _take(m):
-        key = m.group(1).lower()
+        key = m.group(2).lower()
         if key in keys:
-            quals.setdefault(key, []).append(m.group(2).strip('"'))
-            return " "
+            negated = m.group(1) is not None
+            name = "-" + key if negated and key in negatable else key
+            quals.setdefault(name, []).append(m.group(3).strip('"'))
+            return "- " if negated and key not in negatable else " "
         return m.group(0)
 
     free = _GH_Q_WS.sub(" ", _GH_OP.sub(_take, q)).strip(" ")
     return free, quals
 
 
+def _issue_negations(quals: dict) -> dict:
+    """The qualifiers an issue search applies once its negated ones are read as real reads them.
+
+    Measured against api.github.com on 2026-12-14, one `GET /search/issues` per `q` beside
+    `repo:psf/requests timeout`, which alone answered 843:
+
+    - `-label:Bug` answered 818, the 843 less the 25 of `label:Bug`, and `-label:bug` the same;
+      `-author:kennethreitz` and `-author:KENNETHREITZ` 835, less the 8 of `author:kennethreitz`;
+      `-is:merged` and `-is:MERGED` 789, less the 54 of `is:merged`; `-state:open` 803 and
+      `-state:closed` 40
+    - `-state:OPEN` answered 843, as `state:OPEN` answers 0, and `state:closed -state:CLOSED` the
+      803 of `state:closed`: a negated state is matched as written
+    - `-is:pr`, `-is:issue`, `-is:open`, `-is:closed`, `-type:pr`, `-type:issue` and
+      `-in:title` each answered 843, as if they were not there, and `is:issue -is:issue` the 718
+      of `is:issue`
+    - beside a negation, the same qualifier with the same value is dropped: `label:Bug -label:Bug`
+      and `-label:bug label:Bug` answered the 818 of `-label:Bug`,
+      `author:kennethreitz -author:KENNETHREITZ` 835, `is:merged -is:merged` 789 and
+      `state:closed -state:closed` 40, where `label:Bug -label:Planned` answered 20 of the 25
+
+    So `-is:` keeps only `merged`, and `-type:` and `-in:` keep nothing."""
+    out = {k: v for k, v in quals.items() if not k.startswith("-")}
+    for key, fold in _GH_ISSUE_NEGATION_FOLDS.items():
+        negated = quals.get("-" + key, [])
+        if key == "is":
+            negated = [v for v in negated if v.lower() == "merged"]
+        if negated:
+            dropped = {fold(v) for v in negated}
+            out[key] = [v for v in out.get(key, []) if fold(v) not in dropped]
+            out["-" + key] = negated
+    return out
+
+
+def _issue_author_is(row, value: str) -> bool:
+    """Whether `author:value` names the row's author: its login, or a part of its email."""
+    login = synth.github_login(row["author_email"]).lower()
+    return value.lower() == login or value.lower() in (row["author_email"] or "").lower()
+
+
 def _issue_qual_match(row, quals: dict) -> bool:
+    """Whether the row is kept by `quals`, as :func:`_issue_negations` leaves them."""
+    labels = [x.lower() for x in store.jcol(row, "labels")]
+    if quals.get("-is") and row["merged_at"]:
+        return False
+    if row["state"] in quals.get("-state", []):
+        return False
+    if any(v.lower() in labels for v in quals.get("-label", [])):
+        return False
+    if any(_issue_author_is(row, v) for v in quals.get("-author", [])):
+        return False
     for v in quals.get("is", []) + quals.get("type", []):
         v = v.lower()
         if v == "issue" and row["kind"] == "pull_request":
@@ -3515,11 +3576,10 @@ def _issue_qual_match(row, quals: dict) -> bool:
         if row["state"] != v.lower():
             return False
     for v in quals.get("label", []):
-        if v.lower() not in [x.lower() for x in store.jcol(row, "labels")]:
+        if v.lower() not in labels:
             return False
     for v in quals.get("author", []):
-        login = synth.github_login(row["author_email"]).lower()
-        if v.lower() != login and v.lower() not in (row["author_email"] or "").lower():
+        if not _issue_author_is(row, v):
             return False
     return True
 
@@ -3533,13 +3593,15 @@ def _lexical_fallback_reason(free: str, quals: dict) -> list[str]:
     """Why real answers a `semantic` or `hybrid` search of this `q` with a lexical one, in the
     order it lists the reasons, or nothing where it runs the search it was asked for.
 
-    Measured against api.github.com on 2026-10-10 and 2026-12-13 on `repo:psf/requests` beside each
-    `q` below, `hybrid` falling back wherever both were asked:
+    Measured against api.github.com on 2026-10-10, 2026-12-13 and 2026-12-14 on `repo:psf/requests`
+    beside each `q` below, `hybrid` falling back wherever both were asked:
 
     - no free text (`is:issue`, `is:issue label:bug`, `is:issue in:title`) is `no_text_terms`
     - a `"` in the free text, closed or not, is `quoted_text`; one around a qualifier's value is not
     - a `q` not limited to issues is `non_issue_target`: neither `is:issue` nor `type:issue`, or
-      `is:pr` or `type:pr` beside it. The value is matched as written, so `is:ISSUE` is one too
+      `is:pr` or `type:pr` beside it. The value is matched as written, so `is:ISSUE` is one too. A
+      negated one counts for neither: `is:issue -is:pr timeout` and `is:issue -type:pr timeout` ran
+      the semantic search, and `-is:issue timeout` fell back as `timeout` does
     - an upper-case `OR` is `or_boolean_not_supported`, where `or`, `AND` and `NOT` are searched
 
     `is:pr "timeout"` answers the second and third together and `is:pr timeout OR connection` the
@@ -3633,7 +3695,8 @@ async def search_issues(
         raise _search_validation_failed("q")
     conn = auth.conn(request)
     ids = auth.visible_ids(request, caller)
-    free, quals = _parse_q(q, _GH_ISSUE_QUALS)
+    free, quals = _parse_q(q, _GH_ISSUE_QUALS, _GH_ISSUE_NEGATABLE)
+    quals = _issue_negations(quals)
     # _org, not the setting directly: the owner a `repo:` is compared against, and the one in the
     # URLs these items carry, has to be the one the repo routes accept, or every link a client
     # follows out of a search hit 404s
@@ -6930,14 +6993,19 @@ def _pr_diff(files: list[dict], base_sha: str) -> str:
         # Each name goes through `_git_quoted` with its `a/` or `b/` inside the quotes, as real
         # wrote every name but `README.md` in the diff and the patch of commit ea12e107 of
         # labuladong/fucking-algorithm on 2026-12-11 and in the diff of that repository's pull 2654
-        # on 2026-12-12.
+        # on 2026-12-12. A `---` or `+++` name holding a space is followed by a tab, quoted or not,
+        # where `/dev/null` and the `diff --git` line are not: real in the diff of commit 855a4079
+        # of phw198/OutlookGoogleCalendarSync on 2026-12-12, and git 2.54 on 2026-12-14.
         a, b = _git_quoted(f"a/{f['filename']}"), _git_quoted(f"b/{f['filename']}")
+        tab = "\t" if " " in f["filename"] else ""
         out.append(f"diff --git {a} {b}\n")
         short = f["sha"][:7]
         if f["status"] == "added":
-            out.append(f"new file mode 100644\nindex 0000000..{short}\n--- /dev/null\n+++ {b}\n")
+            out.append(
+                f"new file mode 100644\nindex 0000000..{short}\n--- /dev/null\n+++ {b}{tab}\n"
+            )
         else:  # `removed` is never synthesized — see the changeset note above
-            out.append(f"index {base_sha[:7]}..{short} 100644\n--- {a}\n+++ {b}\n")
+            out.append(f"index {base_sha[:7]}..{short} 100644\n--- {a}{tab}\n+++ {b}{tab}\n")
         out.append(f["patch"] if f["patch"].endswith("\n") else f["patch"] + "\n")
     return "".join(out)
 

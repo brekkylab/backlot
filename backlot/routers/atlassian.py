@@ -4844,16 +4844,6 @@ async def confluence_content_get(content_id: str, request: Request):
     expand = _str_param(request, "expand", None)
     if not expand:
         expand = "space,history,version"
-    if _expands_content_in_restrictions(
-        _restriction_items(
-            [
-                term.removeprefix("restrictions.")
-                for term in expand.split(",")
-                if term.startswith("restrictions.")
-            ]
-        )
-    ):
-        raise errors_atlassian.cannot_recursively_expand()
     return _confluence_page(conn, request, row, expand, single=True)
 
 
@@ -5053,14 +5043,7 @@ async def confluence_restrictions(content_id: str, request: Request):
     site = _site(request)
     named = _restriction_expansions(request)
     if named is not None and _expands_content_in_restrictions(
-        _restriction_items(
-            [
-                ".".join(p[2:])
-                for paths in named.values()
-                for p in paths
-                if p[:2] == ["content", "restrictions"]
-            ]
-        )
+        [".".join(p[1:]) for paths in named.values() for p in paths if p[:1] == ["content"]]
     ):
         raise errors_atlassian.cannot_recursively_expand()
     answer = _restriction_operations(conn, request, content_id, ids, named)
@@ -5240,18 +5223,26 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
     return _restriction_items(items)
 
 
-def _expands_content_in_restrictions(named: dict[str, list[list[str]]]) -> bool:
-    """Whether ``named``, the items a page's `restrictions` is expanded with (see
-    :func:`_restriction_items`), names an operation's `content`, which is the page itself again.
+def _expands_content_in_restrictions(items: list[str]) -> bool:
+    """Whether one of ``items``, the `expand` items of a page, names `content` at any depth after
+    the page's `restrictions`.
 
-    Measured on Confluence Cloud, 2026-12-13: `restriction/byOperation` with
-    `expand=read.content.restrictions.read.content`, and the same item with `.space` after it, and a
-    content read with `expand=restrictions.read.content` each answered a 400, `Cannot recursively
-    expand : content` (:func:`errors_atlassian.cannot_recursively_expand`), where
-    `read.content.restrictions.read`, `read.content.restrictions.update` and
-    `restrictions.read.restrictions.user` were each a 200. `content` under `update` was not
-    measured; it is refused the same, as the message names `content` and no operation."""
-    return any(p[:1] == ["content"] for paths in named.values() for p in paths)
+    Measured on Confluence Cloud, 2026-12-13 and 2026-12-15 (UTC): a content read answered a 400,
+    `Cannot recursively expand : content` (:func:`errors_atlassian.cannot_recursively_expand`), to
+    `restrictions.content`, `restrictions.read.content`, `restrictions.update.content`,
+    `restrictions.bogus.content`, `restrictions.read.restrictions.content` and
+    `restrictions.a.b.c.d.content`. `.space`, `.bogus` or a `.` after `restrictions.read.content`
+    changed nothing, nor did another item beside it, and `restrictions.contents` and
+    ` restrictions.read.content` were each a 200. `restriction/byOperation` answered the same to the
+    first five after `read.content.`, and a 200 to `read.content.restrictions.read.CONTENT`. On both
+    an id naming no page got its 404 instead.
+
+    On 2026-12-15 (UTC) a `content` listing, `child/page`, a `children.page` expansion and a CQL
+    search (`content.restrictions.read.content`) answered that 400 for a page they held, and a 200
+    when they held none, so :func:`_confluence_page` asks this of each page it builds."""
+    return any(
+        item.startswith("restrictions.") and "content" in item.split(".")[1:] for item in items
+    )
 
 
 def _restriction_items(items: list[str]) -> dict[str, list[list[str]]]:
@@ -5542,6 +5533,8 @@ def _confluence_page(
         head, _, sub = term.partition(".")
         if head:
             wanted.setdefault(head, set()).update([sub.partition(".")[0]] if sub else [])
+    if _expands_content_in_restrictions((expand or "").split(",")):
+        raise errors_atlassian.cannot_recursively_expand()
     # The three members a content read serves beside the nine below, as `expand` names them.
     extra = {
         "operations": not search and ctype == "page" and "operations" in wanted,

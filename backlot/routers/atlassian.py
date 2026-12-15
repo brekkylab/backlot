@@ -3912,6 +3912,107 @@ def _space_description(container: str, subs: set[str]) -> dict:
     return out
 
 
+# The operations `expand=operations` serves on a space, in real's order. Measured on Confluence
+# Cloud on 2026-11-28 on `space/{key}`, as the site's admin: six entries of `operation` and
+# `targetType`. They are what that account could do there, and a corpus says nothing about who may
+# create or analyse, so every caller is served the six.
+_SPACE_OPERATIONS = (
+    ("create", "attachment"),
+    ("create", "blogpost"),
+    ("create", "comment"),
+    ("create", "page"),
+    ("read", "space"),
+    ("view_analytics", "space"),
+)
+
+
+def _space_members(request: Request, container: str, key: str, space_id: int, home_row, wanted):
+    """The members `history`, `icon`, `identifiers`, `operations`, `settings`, `metadata.labels`
+    and `theme` add to a space, as ``(name, member)`` pairs in that order, each named by ``wanted``.
+    A member of ``None`` is served as no member; its name still leaves `_expandable`.
+
+    Measured on Confluence Cloud on 2026-11-28 on `space/{key}`, each expansion alone: each one
+    took its name off the thirteen in `_expandable`, leaving twelve, and each but `theme` added a
+    member:
+
+    - `history`: `createdBy`, the user object of :func:`_conf_user`, and `createdDate`. A corpus
+      dates no space, so they are those of the space's home page (:func:`_space_homepage`), which
+      is made with the space; with no home page the caller can see, the creator is unknown and
+      the date is seeded from the space's name.
+    - `icon`: `path`, `width` 48, `height` 48 and `isDefault` false. The path real served was not
+      recorded, so it is this space's own address under `/download/attachments/`.
+    - `identifiers`: `spaceIdentifier`. Its value was not recorded, so it is a UUID seeded from the
+      space's name.
+    - `operations`: :data:`_SPACE_OPERATIONS`.
+    - `settings`: `_links.self`, `editor` (`page`, `blogpost` and `default`, each `v2`),
+      `isPdfExportNoCodeStylingOptedIn` true, `routeOverrideEnabled` true and `spaceKey`, in the
+      order the measurement listed them.
+    - `metadata.labels`: `metadata` of `_expandable` (`recentCommenterConnection` and
+      `recentWatcherConnection`, each empty) and `labels` (`results`, `start` 0, `limit` 200 and
+      `size`). Backlot serves no labelled spaces (:func:`confluence_spaces`' `label`), so
+      `results` is empty. A bare `metadata` was not measured and adds nothing here.
+    - `theme`: no member.
+
+    Where each member stands among the space's keys was not measured; they follow `_expandable`,
+    as `description` and `permissions` do. The same nine expansions together (these seven,
+    `lookAndFeel` and `roles`) left four names in `_expandable` on real; here they leave six, since
+    `lookAndFeel` and `roles` are not served."""
+    site = _site(request)
+    if "history" in wanted:
+        if home_row is not None:
+            created = home_row["created_ts"]
+            if created is None:
+                created = synth.epoch(str(home_row["id"]))
+            author = home_row["author_email"]
+        else:
+            created, author = synth.epoch(f"space:{container}"), None
+        yield (
+            "history",
+            {
+                "createdBy": _conf_user(author, site),
+                "createdDate": synth.rfc3339_millis(created),
+            },
+        )
+    if "icon" in wanted:
+        yield (
+            "icon",
+            {
+                "path": f"/download/attachments/{space_id}/{key}",
+                "width": 48,
+                "height": 48,
+                "isDefault": False,
+            },
+        )
+    if "identifiers" in wanted:
+        yield "identifiers", {"spaceIdentifier": synth._uuid_from(f"space:{container}")}
+    if "operations" in wanted:
+        yield (
+            "operations",
+            [{"operation": op, "targetType": target} for op, target in _SPACE_OPERATIONS],
+        )
+    if "settings" in wanted:
+        yield (
+            "settings",
+            {
+                "_links": {"self": f"{site}/wiki/rest/api/space/{key}/settings"},
+                "editor": {"page": "v2", "blogpost": "v2", "default": "v2"},
+                "isPdfExportNoCodeStylingOptedIn": True,
+                "routeOverrideEnabled": True,
+                "spaceKey": key,
+            },
+        )
+    if "labels" in wanted.get("metadata", set()):
+        yield (
+            "metadata",
+            {
+                "_expandable": {"recentCommenterConnection": "", "recentWatcherConnection": ""},
+                "labels": {"results": [], "start": 0, "limit": 200, "size": 0},
+            },
+        )
+    if "theme" in wanted:
+        yield "theme", None
+
+
 def _space(request: Request, conn, container: str, expand: str, *, listed: bool) -> dict:
     """One space, as both reads render it.
 
@@ -3969,6 +4070,10 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
     if "permissions" in wanted:
         space["permissions"] = _space_permissions(request, conn, container)
         space["_expandable"].pop("permissions", None)
+    for name, member in _space_members(request, container, key, space["id"], home_row, wanted):
+        if member is not None:
+            space[name] = member
+        space["_expandable"].pop(name, None)
     links = {"webui": f"/spaces/{key}", "self": f"{site}/wiki/rest/api/space/{key}"}
     if not listed:
         links = {

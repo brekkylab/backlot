@@ -11851,6 +11851,87 @@ def test_confluence_space_expand_homepage_serves_the_page_in_reals_order(client,
     assert nested_space["homepage"]["id"] == cid
 
 
+_SPACE_MEMBER_ROWS = [
+    ("history", "history", ["createdBy", "createdDate"]),
+    ("icon", "icon", ["path", "width", "height", "isDefault"]),
+    ("identifiers", "identifiers", ["spaceIdentifier"]),
+    ("operations", "operations", None),
+    (
+        "settings",
+        "settings",
+        ["_links", "editor", "isPdfExportNoCodeStylingOptedIn", "routeOverrideEnabled", "spaceKey"],
+    ),
+    ("metadata.labels", "metadata", ["_expandable", "labels"]),
+    ("theme", None, None),
+]
+
+
+def test_confluence_space_expansions_add_their_member_and_leave_expandable(client, admin_h):
+    """Each row is an `expand` the docstring of `_space_members` records real answering on
+    `space/{key}`: the member it adds (none for `theme`), with its keys, and its name off
+    `_expandable`, on the single read and inside the listing."""
+    key = client.get("/atlassian/wiki/rest/api/space", headers=admin_h).json()["results"][0]["key"]
+    bare = client.get(f"/atlassian/wiki/rest/api/space/{key}", headers=admin_h).json()
+    assert len(bare["_expandable"]) == 13
+    for expand, member, keys in _SPACE_MEMBER_ROWS:
+        single = client.get(
+            f"/atlassian/wiki/rest/api/space/{key}", params={"expand": expand}, headers=admin_h
+        ).json()
+        listed = client.get(
+            "/atlassian/wiki/rest/api/space",
+            params={"spaceKey": key, "expand": expand},
+            headers=admin_h,
+        ).json()["results"][0]
+        for space in (single, listed):
+            name = expand.split(".")[0]
+            assert list(space["_expandable"]) == [n for n in bare["_expandable"] if n != name]
+            added = set(space) - set(bare)
+            assert added == ({member} if member else set()), expand
+            if keys is not None:
+                assert list(space[member]) == keys, expand
+
+    one = lambda expand: client.get(  # noqa: E731
+        f"/atlassian/wiki/rest/api/space/{key}", params={"expand": expand}, headers=admin_h
+    ).json()
+    assert one("icon")["icon"] == {
+        "path": one("icon")["icon"]["path"],
+        "width": 48,
+        "height": 48,
+        "isDefault": False,
+    }
+    assert one("operations")["operations"] == [
+        {"operation": "create", "targetType": "attachment"},
+        {"operation": "create", "targetType": "blogpost"},
+        {"operation": "create", "targetType": "comment"},
+        {"operation": "create", "targetType": "page"},
+        {"operation": "read", "targetType": "space"},
+        {"operation": "view_analytics", "targetType": "space"},
+    ]
+    settings = one("settings")["settings"]
+    assert settings["editor"] == {"page": "v2", "blogpost": "v2", "default": "v2"}
+    assert settings["isPdfExportNoCodeStylingOptedIn"] is True
+    assert settings["routeOverrideEnabled"] is True
+    assert settings["spaceKey"] == key
+    assert settings["_links"]["self"].endswith(f"/wiki/rest/api/space/{key}/settings")
+    metadata = one("metadata.labels")["metadata"]
+    assert metadata == {
+        "_expandable": {"recentCommenterConnection": "", "recentWatcherConnection": ""},
+        "labels": {"results": [], "start": 0, "limit": 200, "size": 0},
+    }
+    history = one("history")["history"]
+    assert len(history["createdBy"]) == 13
+    assert history["createdDate"].endswith("Z")
+    nine = "icon,metadata.labels,history,settings,theme,lookAndFeel,operations,identifiers,roles"
+    assert set(one(nine)["_expandable"]) == {
+        "description",
+        "homepage",
+        "lookAndFeel",
+        "permissions",
+        "roles",
+        "typeSettings",
+    }
+
+
 def test_confluence_refuses_the_permission_read_before_it_resolves_the_key(client, admin_h):
     """`GET space/NOSUCHSPACE/permission` is the same 405 as the key that names a space, measured
     2026-09-16 — the method is refused ahead of the lookup, so this route never reports whether a

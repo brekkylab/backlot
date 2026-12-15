@@ -3586,6 +3586,11 @@ _GH_Q_WS = re.compile(r"[^\S\x1c-\x1f]+")
 # is free text, and the last alternative keeps a quoted run, with what looks like a qualifier
 # inside it, as free text too (see :func:`search_issues`).
 _GH_OP = re.compile(r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?(\w+):("[^"]*"|\S+)|"[^"]*"')
+# A quoted run, or a bare run of non-space. Same quoting `_GH_OP` already honours on a qualifier's
+# value, applied to what is left over as free text: code search reads its terms through it, and
+# issue search the characters it counts against the 256-character bound (the count is
+# :func:`_search_counted_chars`').
+_GH_TERM = re.compile(r'"([^"]*)"|(\S+)')
 # The qualifiers each search endpoint honors. They differ because the resources do: an issue has a
 # state and an author, a file has a path and an extension. A key absent from the set stays as free
 # text, which is also what real does with a qualifier it does not know.
@@ -3620,6 +3625,27 @@ def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple
 
     free = _GH_Q_WS.sub(" ", _GH_OP.sub(_take, q)).strip(" ")
     return free, quals
+
+
+def _search_counted_chars(free: str) -> int:
+    """The characters an issue search's free text counts as against real's 256-character bound.
+
+    Measured against api.github.com on 2026-12-15, one `GET /search/issues` per `q` beside
+    `repo:psf/requests`: what is counted is the free text and not `q`, so a `q` of 497 characters
+    that was forty `-label:` qualifiers was served. One run counts as it is spelt, quotes and all,
+    each character of it one — a word of 256 was served and of 257 refused, as a word of 가 was
+    by the character rather than by its 3 bytes. From two runs on each counts without its
+    quotes and the count is `len(" & ".join(runs)) + 2`: a gap adds 3 where the space in `q` adds
+    1, and the two ends 2, so `a*100 b*151` counted 256 and `b*152` 257, four words of 50, 50, 50
+    and 95 256 and the last of 96 257, and `"a*50 b*47" c*153` 256.
+
+    So the split `_GH_TERM` makes is what is counted, over the free text :func:`_parse_q` returns:
+    an untested corner is a `"` nothing closes and a second run after it, counted as if it were a
+    term of its own."""
+    runs = [m.group(1) if m.group(1) is not None else m.group(2) for m in _GH_TERM.finditer(free)]
+    if len(runs) < 2:
+        return len(free)
+    return len(" ".join(runs)) + 2 * len(runs)
 
 
 def _issue_negations(quals: dict) -> dict:
@@ -3812,6 +3838,12 @@ async def search_issues(
     answered 0, and so did `-label:Bug` after a space and U+001C, after a space and U+00A0, and
     after U+00A0 alone (measured 2026-12-14, UTC).
 
+    The free text is bounded at 256 characters, and `q` is not: a `q` with forty `-label:`
+    qualifiers was 497 characters long and served, where a word of 257 was refused and of 256
+    served (measured 2026-12-15, UTC — what the count includes is in
+    :func:`_search_counted_chars`). A blank `q` is refused first, and this 422 before the
+    unsearchable `repo:`'s and the depth's.
+
     A `"` changes that (measured 2026-12-15, UTC). One that opens a term and that no later `"`
     closes is dropped: `"label:Bug` and `"timeout label:Bug` answered the 25 of `label:Bug` beside
     `timeout`, and `"-label:Bug` the 818. A closed run is a phrase and holds no qualifier:
@@ -3821,9 +3853,13 @@ async def search_issues(
     caller = _require(request)
     if not odata.strip_blanks(q):
         raise _search_validation_failed("q")
+    # The 256-character bound is answered before the unsearchable `repo:` and the depth 422s, and
+    # after the blank-`q` one (see :func:`search_issues`).
+    free, quals = _parse_q(q, _GH_ISSUE_QUALS, _GH_ISSUE_NEGATABLE)
+    if _search_counted_chars(free) > 256:
+        raise _search_too_long()
     conn = auth.conn(request)
     ids = auth.visible_ids(request, caller)
-    free, quals = _parse_q(q, _GH_ISSUE_QUALS, _GH_ISSUE_NEGATABLE)
     quals = _issue_negations(quals)
     # _org, not the setting directly: the owner a `repo:` is compared against, and the one in the
     # URLs these items carry, has to be the one the repo routes accept, or every link a client
@@ -3909,11 +3945,6 @@ def _code_extension_match(path: str, value: str) -> bool:
     """`extension:` — the path's last extension. A leading dot is accepted; real's own docs spell
     the qualifier both ways."""
     return path.lower().endswith("." + value.lower().lstrip("."))
-
-
-# A quoted run, or a bare run of non-space. Same quoting `_GH_OP` already honours on a qualifier's
-# value, applied to what is left over as free text.
-_GH_TERM = re.compile(r'"([^"]*)"|(\S+)')
 
 
 def _code_terms(free: str) -> list[str]:
@@ -4074,6 +4105,18 @@ def _search_validation_failed(field: str) -> HTTPException:
     return exc
 
 
+def _search_invalid_q(message: str) -> dict:
+    """Real's 422 envelope for a `q` it will not search, `code` `invalid`. One shape for the
+    unsearchable `repo:` and for free text past 256 characters, which differ by `message` alone
+    (measured against api.github.com on 2026-09-04 and 2026-12-15)."""
+    return {
+        "message": "Validation Failed",
+        "errors": [{"message": message, "resource": "Search", "field": "q", "code": "invalid"}],
+        "documentation_url": "https://docs.github.com/v3/search/",
+        "status": "422",
+    }
+
+
 def _search_unsearchable_repo() -> HTTPException:
     """Real's 422 for a `repo:` qualifier that names no repository it can search.
 
@@ -4085,22 +4128,22 @@ def _search_unsearchable_repo() -> HTTPException:
     trailing slash — real's, not a typo.
     """
     exc = HTTPException(status_code=422, detail="Validation Failed")
-    exc.github_body = {
-        "message": "Validation Failed",
-        "errors": [
-            {
-                "message": (
-                    "The listed users and repositories cannot be searched either because the "
-                    "resources do not exist or you do not have permission to view them."
-                ),
-                "resource": "Search",
-                "field": "q",
-                "code": "invalid",
-            }
-        ],
-        "documentation_url": "https://docs.github.com/v3/search/",
-        "status": "422",
-    }
+    exc.github_body = _search_invalid_q(
+        "The listed users and repositories cannot be searched either because the resources do "
+        "not exist or you do not have permission to view them."
+    )
+    return exc
+
+
+def _search_too_long() -> HTTPException:
+    """Real's 422 when an issue search's free text runs past 256 characters.
+
+    Measured on api.github.com on 2026-12-15, with a token and without: the same Validation Failed
+    envelope as the unsearchable `repo:`'s, with a `message` of its own. `/search/code` has no such
+    bound — it served one word of 257 characters and two of 100 and 156 — so it does not raise this.
+    """
+    exc = HTTPException(status_code=422, detail="Validation Failed")
+    exc.github_body = _search_invalid_q("The search is longer than 256 characters.")
     return exc
 
 

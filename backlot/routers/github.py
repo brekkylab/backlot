@@ -3519,14 +3519,17 @@ def _issue_negations(quals: dict) -> dict:
     `repo:psf/requests timeout`, which alone answered 843:
 
     - `-label:Bug` answered 818, the 843 less the 25 of `label:Bug`, and `-label:bug` the same;
-      `-author:kennethreitz` 835, less the 8 of `author:kennethreitz`; `-is:merged` and
-      `-is:MERGED` 789, less the 54 of `is:merged`; `-state:open` 803 and `-state:closed` 40
-    - `-state:OPEN` answered 843, as `state:OPEN` answers 0: a negated state is matched as written
+      `-author:kennethreitz` and `-author:KENNETHREITZ` 835, less the 8 of `author:kennethreitz`;
+      `-is:merged` and `-is:MERGED` 789, less the 54 of `is:merged`; `-state:open` 803 and
+      `-state:closed` 40
+    - `-state:OPEN` answered 843, as `state:OPEN` answers 0, and `state:closed -state:CLOSED` the
+      803 of `state:closed`: a negated state is matched as written
     - `-is:pr`, `-is:issue`, `-is:open`, `-is:closed`, `-type:pr`, `-type:issue` and
       `-in:title` each answered 843, as if they were not there, and `is:issue -is:issue` the 718
       of `is:issue`
     - beside a negation, the same qualifier with the same value is dropped: `label:Bug -label:Bug`
-      and `-label:bug label:Bug` answered the 818 of `-label:Bug`, `is:merged -is:merged` 789 and
+      and `-label:bug label:Bug` answered the 818 of `-label:Bug`,
+      `author:kennethreitz -author:KENNETHREITZ` 835, `is:merged -is:merged` 789 and
       `state:closed -state:closed` 40, where `label:Bug -label:Planned` answered 20 of the 25
 
     So `-is:` keeps only `merged`, and `-type:` and `-in:` keep nothing."""
@@ -3590,13 +3593,15 @@ def _lexical_fallback_reason(free: str, quals: dict) -> list[str]:
     """Why real answers a `semantic` or `hybrid` search of this `q` with a lexical one, in the
     order it lists the reasons, or nothing where it runs the search it was asked for.
 
-    Measured against api.github.com on 2026-10-10 and 2026-12-13 on `repo:psf/requests` beside each
-    `q` below, `hybrid` falling back wherever both were asked:
+    Measured against api.github.com on 2026-10-10, 2026-12-13 and 2026-12-14 on `repo:psf/requests`
+    beside each `q` below, `hybrid` falling back wherever both were asked:
 
     - no free text (`is:issue`, `is:issue label:bug`, `is:issue in:title`) is `no_text_terms`
     - a `"` in the free text, closed or not, is `quoted_text`; one around a qualifier's value is not
     - a `q` not limited to issues is `non_issue_target`: neither `is:issue` nor `type:issue`, or
-      `is:pr` or `type:pr` beside it. The value is matched as written, so `is:ISSUE` is one too
+      `is:pr` or `type:pr` beside it. The value is matched as written, so `is:ISSUE` is one too. A
+      negated one counts for neither: `is:issue -is:pr timeout` and `is:issue -type:pr timeout` ran
+      the semantic search, and `-is:issue timeout` fell back as `timeout` does
     - an upper-case `OR` is `or_boolean_not_supported`, where `or`, `AND` and `NOT` are searched
 
     `is:pr "timeout"` answers the second and third together and `is:pr timeout OR connection` the

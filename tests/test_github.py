@@ -3087,14 +3087,18 @@ _ISSUE_SEARCH_NEGATIONS = {
     "-label:BUG": 9,
     "label:bug -label:gateway": 1,
     "-author:bob": 6,
+    "-author:BOB": 6,
     "-state:closed": 10,
     "-is:merged": 10,
+    "-is:MERGED": 10,
     "is:pr -is:merged": 8,
     # a negated state is matched as written
     "-state:CLOSED": 11,
+    "state:closed -state:CLOSED": 1,
     # and the same qualifier with the same value beside it is dropped
     "label:bug -label:bug": 9,
     "-label:BUG label:bug": 9,
+    "author:bob -author:BOB": 6,
     "is:merged -is:merged": 10,
     "state:closed -state:closed": 10,
     # a negated `is:` other than `merged`, `type:` and `in:` are not applied
@@ -9248,6 +9252,8 @@ _SEARCH_ENVELOPES = [
     ("issues", "type:issue timeout", "hybrid", ["hybrid"]),
     ("issues", 'is:issue label:"Feature Request" timeout', "semantic", ["semantic"]),
     ("issues", "is:issue timeout or connection", "semantic", ["semantic"]),
+    ("issues", "is:issue -is:pr timeout", "semantic", ["semantic"]),
+    ("issues", "is:issue -type:pr timeout", "semantic", ["semantic"]),
     # a value real does not know, or knows in another case, asks for nothing
     ("issues", "is:issue timeout", "lexical", ["lexical"]),
     ("issues", "is:issue timeout", "SEMANTIC", ["lexical"]),
@@ -9260,6 +9266,7 @@ _SEARCH_ENVELOPES = [
     ("issues", "timeout", "hybrid", ["lexical", ["non_issue_target"]]),
     ("issues", "is:ISSUE timeout", "semantic", ["lexical", ["non_issue_target"]]),
     ("issues", "is:issue type:pr timeout", "hybrid", ["lexical", ["non_issue_target"]]),
+    ("issues", "-is:issue timeout", "semantic", ["lexical", ["non_issue_target"]]),
     ("issues", 'is:issue "timeout"', "hybrid", ["lexical", ["quoted_text"]]),
     ("issues", 'is:issue "timeout', "semantic", ["lexical", ["quoted_text"]]),
     ("issues", 'is:pr "timeout"', "hybrid", ["lexical", ["quoted_text", "non_issue_target"]]),

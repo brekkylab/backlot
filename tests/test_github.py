@@ -5525,7 +5525,7 @@ def test_github_issue_search_refuses_a_query_longer_than_256_characters(
         "response while a streamed upload with chunked transfer encoding is still being sent and "
         "the retry adapter mounted on the session"
     )
-    q = chr(34)
+    q = '"'
     table = {
         # one run counts as spelt: its quotes, and a 가 by the character rather than its 3 bytes
         "a" * 256: None,
@@ -5537,8 +5537,9 @@ def test_github_issue_search_refuses_a_query_longer_than_256_characters(
         # ends 2: a*100 b*151 counts 256 and b*152 257
         "a" * 100 + " " + "b" * 151: None,
         "a" * 100 + " " + "b" * 152: _SEARCH_TOO_LONG,
-        # ...and from two runs on the quotes are not counted, so this one is 256 and not 262
-        q + "a" * 50 + " " + "b" * 47 + q + " " + "c" * 153: None,
+        # ...and from two runs on the quotes are not counted: 257 by the rule above, 255 as spelt,
+        # so the refusal is what says they are left out
+        q + "a" * 50 + " " + "b" * 47 + q + " " + "c" * 154: _SEARCH_TOO_LONG,
         # a qualifier is not counted, and the length is answered ahead of the unsearchable repo's
         f"repo:{gh_org}/ghost-zz-9876 " + "a" * 257: _SEARCH_TOO_LONG,
         # the sentence the measurement above is about: 34 words, 216 characters that count 284

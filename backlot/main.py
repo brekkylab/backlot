@@ -641,11 +641,12 @@ async def report_github_validators(request: Request, call_next):
             if name not in github.NOT_MODIFIED_DROPS
         ]
     else:
-        # Real gzips the 200 of the repository and its issue and tag listings under an
-        # `Accept-Encoding` that takes gzip (`github.accepts_gzip`), sends it with no
-        # `content-length` and puts its `etag` behind `W/`, where the 304 above keeps it strong;
-        # a contents file it does not gzip (api.github.com, 2026-12-07 and 2026-12-09), nor an
-        # empty list, which it sends plain (measured 2026-12-14).
+        # Real gzips the 200 of a route ``github.validators`` marks under an `Accept-Encoding`
+        # that takes gzip (`github.accepts_gzip`), sends it with no `content-length` and puts its
+        # `etag` behind `W/`, where the 304 above keeps it strong (api.github.com, 2026-12-07 and
+        # 2026-12-09). On 2026-12-14 (UTC) it left a 2-byte `[]` plain on `branches`,
+        # `statuses/{sha}` and the comments of an issue and a pull request, and gzipped a 33-byte
+        # answer.
         compressed = found.gzips and github.accepts_gzip(request) and body != b"[]"
         tagged = _rebuilt(response, gzip.compress(body, mtime=0) if compressed else body)
         if compressed:

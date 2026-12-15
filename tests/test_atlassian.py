@@ -5058,7 +5058,8 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
         child_j = c.get(f"{api}/content/{cid}", headers=h, params={"expand": "ancestors"}).json()
         assert [a["title"] for a in child_j["ancestors"]] == ["probe"]
         assert "ancestors" not in child_j["_expandable"]
-        # Each ancestor carries real's members in real's order, and the five `_links` of a page.
+        # Each ancestor carries real's members in real's order, its `_expandable` the one its own
+        # read gives with nothing expanded, and real's five `_links`, `editui` equal to `edituiv2`.
         (ancestor,) = child_j["ancestors"]
         assert list(ancestor) == [
             "id",
@@ -5068,31 +5069,22 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
             "status",
             "title",
             "macroRenderedOutput",
+            "extensions",
             "_expandable",
             "_links",
         ]
-        assert ancestor["ari"].endswith(f":page/{pid}")
-        assert ancestor["macroRenderedOutput"] == {}
-        assert list(ancestor["_expandable"]) == [
-            "container",
-            "metadata",
-            "restrictions",
-            "history",
-            "body",
-            "version",
-            "descendants",
-            "space",
-            "childTypes",
-            "schedulePublishInfo",
-            "operations",
-            "schedulePublishDate",
-            "children",
-            "ancestors",
-            "draftVersion",
+        own = c.get(f"{api}/content/{pid}", headers=h, params={"expand": "bogus"}).json()
+        assert ancestor["ari"] == own["ari"]
+        assert (ancestor["macroRenderedOutput"], ancestor["extensions"]) == ({}, {})
+        assert list(ancestor["_expandable"].items()) == list(own["_expandable"].items())
+        edit = f"/spaces/{own['_expandable']['space'].rpartition('/')[2]}/pages/edit-v2/{pid}"
+        assert list(ancestor["_links"].items()) == [
+            ("self", own["_links"]["self"]),
+            ("tinyui", own["_links"]["tinyui"]),
+            ("editui", edit),
+            ("webui", own["_links"]["webui"]),
+            ("edituiv2", edit),
         ]
-        assert ancestor["_expandable"]["history"] == f"/rest/api/content/{pid}/history"
-        assert list(ancestor["_links"]) == ["self", "tinyui", "editui", "webui", "edituiv2"]
-        assert ancestor["_links"]["self"].endswith(f"/wiki/rest/api/content/{pid}")
         # `_expandable`'s names, links and order: the bare read's twelve, a listing row's fifteen
         # in the order real gives thirteen or more, and a search row's set, with `extensions` and
         # empty `container`, `children` and `descendants`.

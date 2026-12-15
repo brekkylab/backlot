@@ -5948,13 +5948,14 @@ def _confluence_page(
         else:
             page["metadata"] = {"_expandable": dict.fromkeys(metadata_expandable_names, "")}
         expandable.pop("metadata")
-    # Each ancestor carries `id`, `type`, `ari`, `base64EncodedAri`, `status`, `title`,
-    # `macroRenderedOutput` (empty), `extensions`, `_expandable` (a content read's fifteen names,
-    # in `many`'s order) and `_links` (`self`, `tinyui`, `editui`, `webui`, `edituiv2`), measured on
-    # Confluence Cloud's `content/{id}?expand=ancestors` and `restriction/byOperation?expand=
-    # read.content.ancestors` on 2026-12-13. The `_expandable` values were not measured on an
-    # ancestor: they are the links a content read gives the same names. `extensions` holds the
-    # page's `position`, which this server does not model (#985), so it is left out.
+    # Each ancestor carries these members in this order, `macroRenderedOutput` empty, the fifteen
+    # `_expandable` names and values its own content read gives with none of them expanded, and an
+    # `editui` equal to its `edituiv2`. Measured on Confluence Cloud on 2026-12-13 and 2026-12-15
+    # (UTC), on ancestors that are a space's home page and on two that are not, in
+    # `content/{id}?expand=ancestors`, and on a home page in `restriction/byOperation`
+    # (`read.content.ancestors`), a `content` and a `child/page` row and a search row
+    # (`content.ancestors`). Real's `extensions` held the page's `position`, which a corpus does not
+    # give, so it is empty here, and `tinyui` and `webui` take the forms a content read has here.
     if "ancestors" in wanted:
         ancestors, pid = [], row["parent_id"]
         while pid:
@@ -5980,13 +5981,14 @@ def _confluence_page(
                     "status": "current",
                     "title": prow["title"],
                     "macroRenderedOutput": {},
+                    "extensions": {},
                     "_expandable": {name: ancestor_links.get(name, "") for name in many},
                     "_links": {
                         "self": f"{site}/wiki/rest/api/content/{pcid}",
                         "tinyui": f"/x/{pcid}",
-                        "editui": f"/pages/resumedraft.action?draftId={pcid}",
+                        "editui": f"/spaces/{key}/pages/edit-v2/{pcid}",
                         "webui": f"/spaces/{key}/pages/{pcid}",
-                        "edituiv2": f"/spaces/{key}/{ptype}s/edit-v2/{pcid}",
+                        "edituiv2": f"/spaces/{key}/pages/edit-v2/{pcid}",
                     },
                 },
             )

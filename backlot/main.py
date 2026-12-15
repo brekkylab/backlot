@@ -595,19 +595,14 @@ async def put_a_correlation_id_on_hubspot_answers(request: Request, call_next):
 
 
 def _github_validated_route(scope: Scope) -> tuple[Callable, dict] | None:
-    """The route and path parameters of a `GET` that ``github.validators`` serves an `etag` for, or
-    None: the repository, its issue and tag listings and a contents file."""
+    """The route and path parameters of a `GET` that ``github.validators`` serves an `etag` for
+    (``github.validates``), or None."""
     if scope["method"] != "GET":
         return None
     for route in github.router.routes:
         match, child = route.matches(scope)
         if match is Match.FULL:
-            if route.endpoint in (
-                github.get_repo,
-                github.list_issues,
-                github.list_tags,
-                github.get_contents,
-            ):
+            if github.validates(route.endpoint):
                 return route.endpoint, child["path_params"]
             return None
     return None
@@ -616,17 +611,20 @@ def _github_validated_route(scope: Scope) -> tuple[Callable, dict] | None:
 @_middleware(lambda scope: _github_validated_route(scope) is not None)
 async def report_github_validators(request: Request, call_next):
     """Put an `etag`, a `vary` and, where real has one, a `last-modified` on the 200 of the
-    repository, its issue and tag listings and a contents file (``github.validators``), and answer
-    a request ``github.is_not_modified`` finds matched with a 304 that carries those and the
-    answer's other headers but its body and those ``github.NOT_MODIFIED_DROPS`` names.
+    routes ``github.validates`` names (``github.validators``), and answer a request
+    ``github.is_not_modified`` finds matched with a 304 that carries those and the answer's other
+    headers but its body and those ``github.NOT_MODIFIED_DROPS`` names.
 
     Registered before ``echo_github_api_version`` and ``report_github_rate_limit``, which makes it
-    the inner of them: the 304 carries their headers as the 200 does. A status other than 200 and
-    an answer that is not a JSON body go by untouched.
+    the inner of them: the 304 carries their headers as the 200 does. A status other than 200, an
+    answer that is not a JSON body and one whose route put its own `etag` on it (a commit's `sha`
+    representation, which real tags with the commit's sha) go by untouched.
     """
     response = await call_next(request)
-    if response.status_code != 200 or not response.headers.get("content-type", "").startswith(
-        "application/json"
+    if (
+        response.status_code != 200
+        or not response.headers.get("content-type", "").startswith("application/json")
+        or "etag" in response.headers
     ):
         return response
     endpoint, path_params = _github_validated_route(request.scope)
@@ -634,8 +632,8 @@ async def report_github_validators(request: Request, call_next):
     found = github.validators(endpoint, path_params, body)
     if found is None:
         return _rebuilt(response, body)
-    etag, last_modified = found
-    if github.is_not_modified(request, endpoint, etag, last_modified):
+    etag = found.etag
+    if github.is_not_modified(request, endpoint, etag, found.last_modified):
         tagged = Response(status_code=304)
         tagged.raw_headers = [
             (name, value)
@@ -643,11 +641,13 @@ async def report_github_validators(request: Request, call_next):
             if name not in github.NOT_MODIFIED_DROPS
         ]
     else:
-        # Real gzips the 200 of the repository and its issue and tag listings under an
-        # `Accept-Encoding` that takes gzip (`github.accepts_gzip`), sends it with no
-        # `content-length` and puts its `etag` behind `W/`, where the 304 above keeps it strong;
-        # a contents file it does not gzip (api.github.com, 2026-12-07 and 2026-12-09).
-        compressed = endpoint is not github.get_contents and github.accepts_gzip(request)
+        # Real gzips the 200 of a route ``github.validators`` marks under an `Accept-Encoding`
+        # that takes gzip (`github.accepts_gzip`), sends it with no `content-length` and puts its
+        # `etag` behind `W/`, where the 304 above keeps it strong (api.github.com, 2026-12-07 and
+        # 2026-12-09). On 2026-12-14 (UTC) it left a 2-byte `[]` plain on `branches`,
+        # `statuses/{sha}` and the comments of an issue and a pull request, and gzipped a 33-byte
+        # answer.
+        compressed = found.gzips and github.accepts_gzip(request) and body != b"[]"
         tagged = _rebuilt(response, gzip.compress(body, mtime=0) if compressed else body)
         if compressed:
             tagged.headers["content-encoding"] = "gzip"
@@ -655,11 +655,9 @@ async def report_github_validators(request: Request, call_next):
             request.state.github_gzipped = True
             etag = f"W/{etag}"
     tagged.headers["etag"] = etag
-    tagged.headers["vary"] = (
-        github.CONTENTS_VARY if endpoint is github.get_contents else github.VALIDATED_VARY
-    )
-    if last_modified is not None:
-        tagged.headers["last-modified"] = last_modified
+    tagged.headers["vary"] = found.vary
+    if found.last_modified is not None:
+        tagged.headers["last-modified"] = found.last_modified
     return tagged
 
 

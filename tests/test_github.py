@@ -11884,6 +11884,98 @@ def test_github_a_matching_conditional_request_is_an_empty_304(
     assert answered == expected
 
 
+def test_github_21_more_routes_carry_an_etag_and_a_matching_if_none_match_is_an_empty_304(
+    gh_client, gh_admin_h, gh_org
+):
+    """The measurement of 21 more routes `backlot.routers.github.validators` and
+    `is_not_modified` record, a row per route: the hex length of the strong `etag` of the 200,
+    whether a `last-modified` is on it, its `vary`, whether `Accept-Encoding: gzip` gzips it,
+    whether `W/` and the tag match it, and what an empty `If-None-Match` beside an
+    `If-Modified-Since` of 2099 draws. An `If-None-Match` of `*` or of the answer's own `etag` is
+    an empty 304 that keeps the `etag` and the `last-modified`, and a tag the answer does not
+    carry draws the 200. A directory listing's `etag` is the tree `sha` of the commit."""
+    c, _ = gh_client
+    h = {**gh_admin_h, "Accept-Encoding": "identity"}
+    repo = f"/github/repos/{gh_org}"
+    pull = c.get(f"{repo}/gateway/pulls?state=all", headers=h).json()[0]
+    number, head = pull["number"], pull["head"]["sha"]
+    comment = c.get(f"{repo}/gateway/issues/{number}/comments", headers=h).json()[0]["id"]
+    blob = next(
+        e["sha"]
+        for e in c.get(f"{repo}/codebase/git/trees/main", headers=h).json()["tree"]
+        if e["type"] == "blob"
+    )
+    tree = c.get(f"{repo}/codebase/commits/main", headers=h).json()["commit"]["tree"]["sha"]
+    v, cv = _VALIDATED_VARY, _CONTENTS_VARY
+    # The comments of this pull request and the statuses of its head are a `[]`, which real does
+    # not gzip (`backlot.main.report_github_validators`).
+    rows = {
+        f"/github/orgs/{gh_org}": (64, True, v, True, True, 200),
+        f"/github/orgs/{gh_org}/repos": (64, False, v, True, True, 200),
+        "/github/user/repos": (64, False, v, True, True, 200),
+        f"{repo}/gateway/issues/{number}": (64, True, v, True, True, 200),
+        f"{repo}/gateway/issues/{number}/comments": (64, False, v, True, True, 200),
+        f"{repo}/gateway/issues/comments/{comment}": (64, False, v, True, True, 200),
+        f"{repo}/gateway/pulls?state=all": (64, False, v, True, True, 200),
+        f"{repo}/gateway/pulls/{number}": (64, True, cv, False, False, 304),
+        f"{repo}/gateway/pulls/{number}/reviews": (64, False, v, True, True, 200),
+        f"{repo}/gateway/pulls/{number}/comments": (64, False, v, False, True, 200),
+        f"{repo}/gateway/pulls/{number}/commits": (64, True, v, True, True, 200),
+        f"{repo}/gateway/pulls/{number}/files": (64, True, v, True, True, 200),
+        f"{repo}/gateway/statuses/{head}": (64, False, v, False, True, 200),
+        f"{repo}/codebase/git/ref/heads/main": (64, True, v, True, True, 200),
+        f"{repo}/codebase/git/trees/main": (64, True, v, True, True, 200),
+        f"{repo}/codebase/contents": (40, True, cv, False, True, 304),
+        f"{repo}/codebase/contents/src": (40, True, cv, False, True, 304),
+        f"{repo}/codebase/git/blobs/{blob}": (64, False, v, True, True, 200),
+        f"{repo}/codebase/branches": (64, False, v, True, True, 200),
+        f"{repo}/codebase/branches/main": (64, False, v, True, True, 200),
+        f"{repo}/codebase/commits/main": (64, True, v, True, True, 200),
+        f"{repo}/codebase/readme": (40, True, v, True, True, 200),
+    }
+    late = {"If-None-Match": "", "If-Modified-Since": "Sat, 03 Oct 2099 00:00:00 GMT"}
+    answered, expected = {}, {}
+    for url, (hex_length, has_last_modified, vary, gzips, weak, late_status) in rows.items():
+        answer = c.get(url, headers=h)
+        etag = answer.headers.get("etag", "")
+        last_modified = answer.headers.get("last-modified")
+        answered[url] = (
+            answer.status_code,
+            re.fullmatch(f'"[0-9a-f]{{{hex_length}}}"', etag) is not None,
+            last_modified is not None,
+            answer.headers.get("vary"),
+            c.get(url, headers=h).headers.get("etag"),
+        )
+        expected[url] = (200, True, has_last_modified, vary, etag)
+        r = c.get(url, headers={**h, "Accept-Encoding": "gzip"})
+        answered[(url, "gzip")] = (r.headers.get("content-encoding"), r.headers.get("etag"))
+        expected[(url, "gzip")] = ("gzip", f"W/{etag}") if gzips else (None, etag)
+        for sent in ("*", etag, f"W/{etag}"):
+            r = c.get(url, headers={**h, "If-None-Match": sent})
+            answered[(url, sent)] = (
+                r.status_code,
+                r.content,
+                r.headers.get("etag"),
+                r.headers.get("last-modified"),
+                "content-type" in r.headers,
+            )
+            matched = sent != f"W/{etag}" or weak
+            expected[(url, sent)] = (
+                (304, b"", etag, last_modified, False)
+                if matched
+                else (200, answer.content, etag, last_modified, True)
+            )
+        r = c.get(url, headers={**h, "If-None-Match": '"bogus"'})
+        answered[(url, "bogus")] = (r.status_code, r.content == answer.content)
+        expected[(url, "bogus")] = (200, True)
+        answered[(url, "late")] = c.get(url, headers={**h, **late}).status_code
+        expected[(url, "late")] = late_status
+    for path in ("contents", "contents/src"):
+        answered[path] = c.get(f"{repo}/codebase/{path}", headers=h).headers["etag"]
+        expected[path] = f'"{tree}"'
+    assert answered == expected
+
+
 def test_github_a_conditional_request_on_a_404_and_a_401_is_answered_as_without_it(
     gh_client, gh_admin_h, gh_org
 ):

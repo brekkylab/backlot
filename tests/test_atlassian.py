@@ -11541,6 +11541,64 @@ def test_confluence_space_reads_carry_the_identifiers_and_links_real_sends(clien
     assert single["_links"]["webui"] == f"/spaces/{key}"
 
 
+def test_confluence_blog_post_links_take_the_forms_real_sends(tmp_path):
+    """A blog post's `editui`, `edituiv2` and `webui`, on the content read, a listing row and a
+    search row; `_confluence_page` records the measurement."""
+    from backlot import synth
+
+    post = {
+        "source_type": "confluence",
+        "space": "eng",
+        "subtype": "blogpost",
+        "content": "Body.",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    rows = [
+        # title, created, the date and the title's segment in `webui`
+        ("Post", "2026-12-15T05:59:55Z", "2026/12/15", "Post"),
+        ("Q3: roadmap & plans", "2024-03-06T01:34:10Z", "2024/03/06", "Q3+roadmap+plans"),
+        ("  v1.2_rc-1 (draft)! ", "2024-05-12T23:59:59Z", "2024/05/12", "v1.2_rc-1+draft"),
+        ("Caf\u00e9\u2014menu + prices", "2025-01-01T00:00:00Z", "2025/01/01", "Caf+menu+prices"),
+    ]
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {**post, "doc_id": f"b-{i}", "title": title, "created": created, "updated": created}
+            for i, (title, created, _, _) in enumerate(rows)
+        ],
+    )
+    key = synth.confluence_space_key("eng")
+    answered, expected = [], []
+    with client_for(settings, reload=True) as c:
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        api = "/atlassian/wiki/rest/api"
+        listed = c.get(f"{api}/content", headers=headers, params={"type": "blogpost"}).json()
+        by_title = {r["title"]: r for r in listed["results"]}
+        for title, _, day, segment in rows:
+            row = by_title[title]
+            cid = row["id"]
+            read = c.get(f"{api}/content/{cid}", headers=headers).json()["_links"]
+            found = c.get(
+                f"{api}/search",
+                headers=headers,
+                params={"cql": f"id={cid}", "expand": "content.space"},
+            ).json()["results"][0]
+            answered.append(
+                (
+                    [read[name] for name in ("editui", "edituiv2", "webui")],
+                    [row["_links"][name] for name in ("editui", "webui")],
+                    [found["content"]["_links"][n] for n in ("editui", "webui")],
+                    found["url"],
+                )
+            )
+            edit = f"/spaces/{key}/blog/edit-v2/{cid}"
+            webui = f"/spaces/{key}/blog/{day}/{cid}/{segment}"
+            expected.append(([edit, edit, webui], [edit, webui], [edit, webui], webui))
+    assert answered == expected
+
+
 def test_confluence_content_read_carries_the_links_and_history_real_sends(client, admin_h):
     """A content read's `_links`, and the `history` a read, a listing row and a search row serve,
     carry the members real sends in real's order; `_confluence_page` records the measurement."""
@@ -11565,7 +11623,7 @@ def test_confluence_content_read_carries_the_links_and_history_real_sends(client
     assert [
         links[name] for name in ("editui", "edituiv2", "context", "self", "collection", "base")
     ] == [
-        f"/pages/resumedraft.action?draftId={cid}",
+        f"/spaces/{key}/pages/edit-v2/{cid}",
         f"/spaces/{key}/pages/edit-v2/{cid}",
         "/wiki",
         f"http://testserver/wiki/rest/api/content/{cid}",
@@ -11582,6 +11640,8 @@ def test_confluence_content_read_carries_the_links_and_history_real_sends(client
         params={"cql": f"id={cid}", "expand": "content.history"},
     ).json()["results"][0]["content"]
     assert listed["id"] == found["id"] == cid
+    edit = f"/spaces/{key}/pages/edit-v2/{cid}"
+    assert [listed["_links"]["editui"], found["_links"]["editui"]] == [edit, edit]
     got = [
         (list(history), list(history["_expandable"].items()), history["_links"])
         for history in (

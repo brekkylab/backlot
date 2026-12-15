@@ -5134,6 +5134,10 @@ async def confluence_restrictions(content_id: str, request: Request):
         raise errors_atlassian.content_not_found("restriction/byOperation", content_id)
     site = _site(request)
     named = _restriction_expansions(request)
+    if named is not None and _expands_content_in_restrictions(
+        [".".join(p[1:]) for paths in named.values() for p in paths if p[:1] == ["content"]]
+    ):
+        raise errors_atlassian.cannot_recursively_expand()
     answer = _restriction_operations(conn, request, content_id, ids, named)
     # The answer's own `self` names the id as read, after `att` when it was sent with one, where the
     # operations' links and `content` name it alone (Confluence Cloud, 2026-10-21 and 2026-11-12).
@@ -5211,10 +5215,9 @@ def _restriction_operations(
         # this answer for the items past `restrictions`, with `_links` naming only `self`:
         # `restrictions` alone serves no operation and lists both under its `_expandable`,
         # `restrictions.read` serves `read` without its lists, and
-        # `restrictions.read.restrictions.user` serves `read` with the user list (2026-12-13). Real
-        # refuses an item naming `content` again past `restrictions`
-        # (`read.content.restrictions.read.content`) with a 400, `Cannot recursively expand :
-        # content`, and this server serves that operation without the page. On the nine pages
+        # `restrictions.read.restrictions.user` serves `read` with the user list (2026-12-13). An
+        # item naming `content` again past `restrictions` (`read.content.restrictions.read.content`)
+        # is refused before this, by :func:`_expands_content_in_restrictions`. On the nine pages
         # measured, `subType` and `subtype` were on the two live docs, not the rest.
         if not nested and paths is not None and any(p[:1] == ["content"] for p in paths):
             page_row = store.confluence_by_id(conn, content_id, visible_ids=ids)
@@ -5310,6 +5313,28 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
     if not items:
         return None
     return _restriction_items(items)
+
+
+def _expands_content_in_restrictions(items: list[str]) -> bool:
+    """Whether one of ``items``, the `expand` items of a page, names `content` at any depth after
+    the page's `restrictions`.
+
+    Measured on Confluence Cloud, 2026-12-13 and 2026-12-15 (UTC): a content read answered a 400,
+    `Cannot recursively expand : content` (:func:`errors_atlassian.cannot_recursively_expand`), to
+    `restrictions.content`, `restrictions.read.content`, `restrictions.update.content`,
+    `restrictions.bogus.content`, `restrictions.read.restrictions.content` and
+    `restrictions.a.b.c.d.content`. `.space`, `.bogus` or a `.` after `restrictions.read.content`
+    changed nothing, nor did another item beside it, and `restrictions.contents` and
+    ` restrictions.read.content` were each a 200. `restriction/byOperation` answered the same to the
+    first five after `read.content.`, and a 200 to `read.content.restrictions.read.CONTENT`. On both
+    an id naming no page got its 404 instead.
+
+    On 2026-12-15 (UTC) a `content` listing, `child/page`, a `children.page` expansion and a CQL
+    search (`content.restrictions.read.content`) answered that 400 for a page they held, and a 200
+    when they held none, so :func:`_confluence_page` asks this of each page it builds."""
+    return any(
+        item.startswith("restrictions.") and "content" in item.split(".")[1:] for item in items
+    )
 
 
 def _restriction_items(items: list[str]) -> dict[str, list[list[str]]]:
@@ -5600,6 +5625,8 @@ def _confluence_page(
         head, _, sub = term.partition(".")
         if head:
             wanted.setdefault(head, set()).update([sub.partition(".")[0]] if sub else [])
+    if _expands_content_in_restrictions((expand or "").split(",")):
+        raise errors_atlassian.cannot_recursively_expand()
     # The three members a content read serves beside the nine below, as `expand` names them.
     extra = {
         "operations": not search and ctype == "page" and "operations" in wanted,
@@ -6040,6 +6067,14 @@ def _confluence_page(
         else:
             page["metadata"] = {"_expandable": dict.fromkeys(metadata_expandable_names, "")}
         expandable.pop("metadata")
+    # Each ancestor carries these members in this order, `macroRenderedOutput` empty, the fifteen
+    # `_expandable` names and values its own content read gives with none of them expanded, and an
+    # `editui` equal to its `edituiv2`. Measured on Confluence Cloud on 2026-12-13 and 2026-12-15
+    # (UTC), on ancestors that are a space's home page and on two that are not, in
+    # `content/{id}?expand=ancestors`, and on a home page in `restriction/byOperation`
+    # (`read.content.ancestors`), a `content` and a `child/page` row and a search row
+    # (`content.ancestors`). Real's `extensions` held the page's `position`, which a corpus does not
+    # give, so it is empty here, and `tinyui` and `webui` take the forms a content read has here.
     if "ancestors" in wanted:
         ancestors, pid = [], row["parent_id"]
         while pid:
@@ -6047,14 +6082,33 @@ def _confluence_page(
             if prow is None:
                 break
             pcid = prow["id"]
+            ptype = prow["subtype"] or "page"
+            ancestor_links = {
+                "container": f"/rest/api/space/{key}",
+                "children": f"/rest/api/content/{pcid}/child",
+                "restrictions": f"/rest/api/content/{pcid}/restriction/byOperation",
+                "history": f"/rest/api/content/{pcid}/history",
+                "descendants": f"/rest/api/content/{pcid}/descendant",
+                "space": f"/rest/api/space/{key}",
+            }
             ancestors.insert(
                 0,
                 {
                     "id": str(pcid),
-                    "type": prow["subtype"] or "page",
+                    "type": ptype,
+                    **(_confluence_content_aris(pcid, "page") if ptype == "page" else {}),
                     "status": "current",
                     "title": prow["title"],
-                    "_links": {"webui": f"/spaces/{key}/pages/{pcid}"},
+                    "macroRenderedOutput": {},
+                    "extensions": {},
+                    "_expandable": {name: ancestor_links.get(name, "") for name in many},
+                    "_links": {
+                        "self": f"{site}/wiki/rest/api/content/{pcid}",
+                        "tinyui": f"/x/{pcid}",
+                        "editui": f"/spaces/{key}/pages/edit-v2/{pcid}",
+                        "webui": f"/spaces/{key}/pages/{pcid}",
+                        "edituiv2": f"/spaces/{key}/pages/edit-v2/{pcid}",
+                    },
                 },
             )
             pid = prow["parent_id"]

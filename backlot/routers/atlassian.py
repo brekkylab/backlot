@@ -5948,6 +5948,13 @@ def _confluence_page(
         else:
             page["metadata"] = {"_expandable": dict.fromkeys(metadata_expandable_names, "")}
         expandable.pop("metadata")
+    # Each ancestor carries `id`, `type`, `ari`, `base64EncodedAri`, `status`, `title`,
+    # `macroRenderedOutput` (empty), `extensions`, `_expandable` (a content read's fifteen names,
+    # in `many`'s order) and `_links` (`self`, `tinyui`, `editui`, `webui`, `edituiv2`), measured on
+    # Confluence Cloud's `content/{id}?expand=ancestors` and `restriction/byOperation?expand=
+    # read.content.ancestors` on 2026-12-13. The `_expandable` values were not measured on an
+    # ancestor: they are the links a content read gives the same names. `extensions` holds the
+    # page's `position`, which this server does not model (#985), so it is left out.
     if "ancestors" in wanted:
         ancestors, pid = [], row["parent_id"]
         while pid:
@@ -5955,14 +5962,32 @@ def _confluence_page(
             if prow is None:
                 break
             pcid = prow["id"]
+            ptype = prow["subtype"] or "page"
+            ancestor_links = {
+                "container": f"/rest/api/space/{key}",
+                "children": f"/rest/api/content/{pcid}/child",
+                "restrictions": f"/rest/api/content/{pcid}/restriction/byOperation",
+                "history": f"/rest/api/content/{pcid}/history",
+                "descendants": f"/rest/api/content/{pcid}/descendant",
+                "space": f"/rest/api/space/{key}",
+            }
             ancestors.insert(
                 0,
                 {
                     "id": str(pcid),
-                    "type": prow["subtype"] or "page",
+                    "type": ptype,
+                    **(_confluence_content_aris(pcid, "page") if ptype == "page" else {}),
                     "status": "current",
                     "title": prow["title"],
-                    "_links": {"webui": f"/spaces/{key}/pages/{pcid}"},
+                    "macroRenderedOutput": {},
+                    "_expandable": {name: ancestor_links.get(name, "") for name in many},
+                    "_links": {
+                        "self": f"{site}/wiki/rest/api/content/{pcid}",
+                        "tinyui": f"/x/{pcid}",
+                        "editui": f"/pages/resumedraft.action?draftId={pcid}",
+                        "webui": f"/spaces/{key}/pages/{pcid}",
+                        "edituiv2": f"/spaces/{key}/{ptype}s/edit-v2/{pcid}",
+                    },
                 },
             )
             pid = prow["parent_id"]

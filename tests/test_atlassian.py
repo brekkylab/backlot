@@ -11851,85 +11851,144 @@ def test_confluence_space_expand_homepage_serves_the_page_in_reals_order(client,
     assert nested_space["homepage"]["id"] == cid
 
 
+# (`expand`, the member it adds or None, where it stands among a bare space's keys)
 _SPACE_MEMBER_ROWS = [
-    ("history", "history", ["createdBy", "createdDate"]),
-    ("icon", "icon", ["path", "width", "height", "isDefault"]),
-    ("identifiers", "identifiers", ["spaceIdentifier"]),
-    ("operations", "operations", None),
-    (
-        "settings",
-        "settings",
-        ["_links", "editor", "isPdfExportNoCodeStylingOptedIn", "routeOverrideEnabled", "spaceKey"],
-    ),
-    ("metadata.labels", "metadata", ["_expandable", "labels"]),
+    ("identifiers", "identifiers", "name"),
+    ("icon", "icon", "type"),
+    ("description", "description", "type"),
+    ("homepage", "homepage", "type"),
+    ("metadata", "metadata", "status"),
+    ("metadata.labels", "metadata", "status"),
+    ("metadata.labels.bogus", "metadata", "status"),
+    ("metadata.bogus", "metadata", "status"),
+    ("operations", "operations", "status"),
+    ("permissions", "permissions", "status"),
+    ("settings", "settings", "_expandable"),
+    ("history", "history", "_expandable"),
     ("theme", None, None),
 ]
 
 
 def test_confluence_space_expansions_add_their_member_and_leave_expandable(client, admin_h):
-    """Each row is an `expand` the docstring of `_space_members` records real answering on
-    `space/{key}`: the member it adds (none for `theme`), with its keys, and its name off
-    `_expandable`, on the single read and inside the listing."""
-    key = client.get("/atlassian/wiki/rest/api/space", headers=admin_h).json()["results"][0]["key"]
-    bare = client.get(f"/atlassian/wiki/rest/api/space/{key}", headers=admin_h).json()
-    assert len(bare["_expandable"]) == 13
-    for expand, member, keys in _SPACE_MEMBER_ROWS:
-        single = client.get(
-            f"/atlassian/wiki/rest/api/space/{key}", params={"expand": expand}, headers=admin_h
-        ).json()
-        listed = client.get(
-            "/atlassian/wiki/rest/api/space",
-            params={"spaceKey": key, "expand": expand},
-            headers=admin_h,
-        ).json()["results"][0]
-        for space in (single, listed):
-            name = expand.split(".")[0]
-            assert list(space["_expandable"]) == [n for n in bare["_expandable"] if n != name]
-            added = set(space) - set(bare)
-            assert added == ({member} if member else set()), expand
-            if keys is not None:
-                assert list(space[member]) == keys, expand
+    """Each row is an `expand` of a space: the member it adds and the key it stands ahead of, and
+    its name off `_expandable`, whose other names take real's second order. The single read, the
+    listing and `restriction/byOperation`'s nested space agree. `_SPACE_KEYS`, `_space_expandable`
+    and `_space_members` record the measurement."""
+    from backlot import synth
+    from backlot.config import get_settings
 
-    one = lambda expand: client.get(  # noqa: E731
-        f"/atlassian/wiki/rest/api/space/{key}", params={"expand": expand}, headers=admin_h
-    ).json()
-    assert one("icon")["icon"] == {
-        "path": one("icon")["icon"]["path"],
-        "width": 48,
-        "height": 48,
-        "isDefault": False,
-    }
-    assert one("operations")["operations"] == [
-        {"operation": "create", "targetType": "attachment"},
-        {"operation": "create", "targetType": "blogpost"},
-        {"operation": "create", "targetType": "comment"},
-        {"operation": "create", "targetType": "page"},
-        {"operation": "read", "targetType": "space"},
-        {"operation": "view_analytics", "targetType": "space"},
-    ]
-    settings = one("settings")["settings"]
-    assert settings["editor"] == {"page": "v2", "blogpost": "v2", "default": "v2"}
-    assert settings["isPdfExportNoCodeStylingOptedIn"] is True
-    assert settings["routeOverrideEnabled"] is True
-    assert settings["spaceKey"] == key
-    assert settings["_links"]["self"].endswith(f"/wiki/rest/api/space/{key}/settings")
-    metadata = one("metadata.labels")["metadata"]
-    assert metadata == {
-        "_expandable": {"recentCommenterConnection": "", "recentWatcherConnection": ""},
-        "labels": {"results": [], "start": 0, "limit": 200, "size": 0},
-    }
-    history = one("history")["history"]
-    assert len(history["createdBy"]) == 13
-    assert history["createdDate"].endswith("Z")
-    nine = "icon,metadata.labels,history,settings,theme,lookAndFeel,operations,identifiers,roles"
-    assert set(one(nine)["_expandable"]) == {
+    wiki = "/atlassian/wiki/rest/api"
+
+    def read(path, **params):
+        r = client.get(f"{wiki}/{path}", params=params, headers=admin_h)
+        assert r.status_code == 200, (path, params)
+        return r.json()
+
+    bare = read("space")["results"][0]
+    key, space_id = bare["key"], bare["id"]
+    home_id = bare["_expandable"]["homepage"].rsplit("/", 1)[1]
+    left = [
+        "settings",
+        "metadata",
+        "operations",
+        "lookAndFeel",
+        "identifiers",
+        "permissions",
+        "roles",
+        "icon",
+        "typeSettings",
         "description",
+        "theme",
+        "history",
         "homepage",
+    ]
+    for expand, member, ahead_of in _SPACE_MEMBER_ROWS:
+        keys = list(bare)
+        if member:
+            keys.insert(keys.index(ahead_of), member)
+        nested = read(
+            f"content/{home_id}/restriction/byOperation", expand=f"read.content.space.{expand}"
+        )
+        for space in (
+            read(f"space/{key}", expand=expand),
+            read("space", spaceKey=key, expand=expand)["results"][0],
+            nested["read"]["content"]["space"],
+        ):
+            assert list(space) == keys, expand
+            assert list(space["_expandable"]) == [n for n in left if n != expand.split(".")[0]]
+
+    # Nine together, and the values each member serves.
+    nine = "icon,metadata.labels,history,settings,theme,lookAndFeel,operations,identifiers,roles"
+    space = read(f"space/{key}", expand=nine)
+    assert list(space) == [
+        "id",
+        "ari",
+        "key",
+        "alias",
+        "identifiers",
+        "name",
+        "icon",
+        "type",
+        "metadata",
+        "operations",
+        "status",
+        "settings",
+        "history",
+        "_expandable",
+        "_links",
+    ]
+    # `lookAndFeel` and `roles` are not served, so they stay beside the four real leaves.
+    assert list(space["_expandable"]) == [
         "lookAndFeel",
         "permissions",
         "roles",
         "typeSettings",
-    }
+        "description",
+        "homepage",
+    ]
+    cloud_id = synth.atlassian_cloud_id(get_settings().org_name)
+    assert space["identifiers"] == {"spaceIdentifier": f"{cloud_id}_{space_id}"}
+    assert list(space["icon"]) == ["path", "width", "height", "isDefault"]
+    assert re.fullmatch(
+        rf"/download/attachments/{space_id - 1}/{key}-default"
+        r"\?version=1&modificationDate=\d+&cacheVersion=1&api=v2",
+        space["icon"]["path"],
+    )
+    assert (space["icon"]["width"], space["icon"]["height"]) == (48, 48)
+    assert space["icon"]["isDefault"] is False
+    assert list(space["metadata"].items()) == [
+        ("labels", {"results": [], "start": 0, "limit": 200, "size": 0}),
+        ("_expandable", {"recentWatcherConnection": "", "recentCommenterConnection": ""}),
+    ]
+    for expand in ("metadata", "metadata.bogus"):
+        assert read(f"space/{key}", expand=expand)["metadata"] == {
+            "_expandable": {
+                "recentWatcherConnection": "",
+                "recentCommenterConnection": "",
+                "labels": "",
+            }
+        }
+    assert [(o["operation"], o["targetType"]) for o in space["operations"]] == [
+        ("read", "space"),
+        ("view_analytics", "space"),
+        ("create", "page"),
+        ("create", "blogpost"),
+        ("create", "comment"),
+        ("create", "attachment"),
+    ]
+    settings = space["settings"]
+    assert settings["_links"]["self"].endswith(f"/wiki/rest/api/space/{key}/settings")
+    assert list(settings.items())[:-1] == [
+        ("routeOverrideEnabled", True),
+        ("isPdfExportNoCodeStylingOptedIn", True),
+        ("editor", {"page": "v2", "blogpost": "v2", "default": "v2"}),
+        ("spaceKey", key),
+    ]
+    home = read(f"content/{home_id}", expand="history")["history"]
+    assert list(space["history"].items()) == [
+        ("createdBy", home["createdBy"]),
+        ("createdDate", home["createdDate"]),
+    ]
 
 
 def test_confluence_refuses_the_permission_read_before_it_resolves_the_key(client, admin_h):

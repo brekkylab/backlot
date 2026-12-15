@@ -3754,20 +3754,17 @@ def _require_space(request: Request, conn, key: str) -> str:
 # The thirteen keys real names under `_expandable` on a space, in real's own order. Measured on
 # Confluence Cloud, 2026-09-16, on a global space and two personal ones, which agreed: four of the
 # keys carry a path (`settings`, `lookAndFeel`, `theme`, `homepage`) and nine are the empty string.
-# Measured again on 2026-12-13 on one personal and one global space: when `expand=homepage` removes
-# `homepage`, real lists the twelve remaining names in the second order below (`operations`,
-# `lookAndFeel` and `permissions` moving ahead of `identifiers`, `roles`, `icon`, `typeSettings`,
-# `description`, `theme` and `history`).
-def _space_expandable(
-    key: str, *, homepage_id: int | None = None, homepage_expanded: bool = False
-) -> dict:
+# A read that expands any of the thirteen lists the others in the second order below, measured on
+# 2026-12-15 on one personal and one global space with each of the thirteen alone, with four of them
+# and with nine.
+def _space_expandable(key: str, expanded: set[str], *, homepage_id: int | None = None) -> dict:
     paths = {
         "settings": f"/rest/api/space/{key}/settings",
         "lookAndFeel": f"/rest/api/settings/lookandfeel?spaceKey={key}",
         "theme": f"/rest/api/space/{key}/theme",
         "homepage": f"/rest/api/content/{homepage_id}" if homepage_id is not None else "",
     }
-    if homepage_expanded:
+    if expanded:
         order = (
             "settings",
             "metadata",
@@ -3781,6 +3778,7 @@ def _space_expandable(
             "description",
             "theme",
             "history",
+            "homepage",
         )
     else:
         order = (
@@ -3798,7 +3796,7 @@ def _space_expandable(
             "theme",
             "homepage",
         )
-    return {name: paths.get(name, "") for name in order}
+    return {name: paths.get(name, "") for name in order if name not in expanded}
 
 
 def _space_homepage(request: Request, conn, row, expand: str) -> dict:
@@ -3912,105 +3910,128 @@ def _space_description(container: str, subs: set[str]) -> dict:
     return out
 
 
+# The expansions a space serves here. Real serves three more, `lookAndFeel`, `roles` and
+# `typeSettings`; they add no member here and stay in `_expandable`.
+_SPACE_EXPANSIONS = frozenset(
+    (
+        "description",
+        "history",
+        "homepage",
+        "icon",
+        "identifiers",
+        "metadata",
+        "operations",
+        "permissions",
+        "settings",
+        "theme",
+    )
+)
+
+# The keys of a space in real's order, measured on Confluence Cloud on 2026-12-15 on one personal
+# and one global space, in the single read and in the listing, with every expansion together. Each
+# expansion alone put its member at the same place. The three members not served here stand after
+# `permissions` (`roles`), `settings` (`lookAndFeel`) and `history` (`typeSettings`).
+_SPACE_KEYS = (
+    "id",
+    "ari",
+    "key",
+    "alias",
+    "identifiers",
+    "name",
+    "icon",
+    "description",
+    "homepage",
+    "type",
+    "metadata",
+    "operations",
+    "permissions",
+    "status",
+    "settings",
+    "history",
+    "_expandable",
+    "_links",
+)
+
 # The operations `expand=operations` serves on a space, in real's order. Measured on Confluence
-# Cloud on 2026-11-28 on `space/{key}`, as the site's admin: six entries of `operation` and
-# `targetType`. They are what that account could do there, and a corpus says nothing about who may
-# create or analyse, so every caller is served the six.
+# Cloud on 2026-12-15 on a global space. They are what the caller may do there: on a personal space
+# of its own the same account was served nineteen. A corpus says nothing about who may create or
+# administer, so every caller is served these six.
 _SPACE_OPERATIONS = (
-    ("create", "attachment"),
-    ("create", "blogpost"),
-    ("create", "comment"),
-    ("create", "page"),
     ("read", "space"),
     ("view_analytics", "space"),
+    ("create", "page"),
+    ("create", "blogpost"),
+    ("create", "comment"),
+    ("create", "attachment"),
 )
 
 
-def _space_members(request: Request, container: str, key: str, space_id: int, home_row, wanted):
-    """The members `history`, `icon`, `identifiers`, `operations`, `settings`, `metadata.labels`
-    and `theme` add to a space, as ``(name, member)`` pairs in that order, each named by ``wanted``.
-    A member of ``None`` is served as no member; its name still leaves `_expandable`.
+def _space_members(
+    request: Request, container: str, key: str, space_id: int, home_row, wanted
+) -> dict:
+    """The members `identifiers`, `icon`, `metadata`, `operations`, `settings` and `history` add to
+    a space, each named by ``wanted``. `theme` adds none, on real too.
 
-    Measured on Confluence Cloud on 2026-11-28 on `space/{key}`, each expansion alone: each one
-    took its name off the thirteen in `_expandable`, leaving twelve, and each but `theme` added a
-    member:
+    Measured on Confluence Cloud on 2026-12-15 on `space/{key}`, on one personal and one global
+    space:
 
-    - `history`: `createdBy`, the user object of :func:`_conf_user`, and `createdDate`. A corpus
-      dates no space, so they are those of the space's home page (:func:`_space_homepage`), which
-      is made with the space; with no home page the caller can see, the creator is unknown and
-      the date is seeded from the space's name.
-    - `icon`: `path`, `width` 48, `height` 48 and `isDefault` false. The path real served was not
-      recorded, so it is this space's own address under `/download/attachments/`.
-    - `identifiers`: `spaceIdentifier`. Its value was not recorded, so it is a UUID seeded from the
-      space's name.
-    - `operations`: :data:`_SPACE_OPERATIONS`.
-    - `settings`: `_links.self`, `editor` (`page`, `blogpost` and `default`, each `v2`),
-      `isPdfExportNoCodeStylingOptedIn` true, `routeOverrideEnabled` true and `spaceKey`, in the
-      order the measurement listed them.
-    - `metadata.labels`: `metadata` of `_expandable` (`recentCommenterConnection` and
-      `recentWatcherConnection`, each empty) and `labels` (`results`, `start` 0, `limit` 200 and
-      `size`). Backlot serves no labelled spaces (:func:`confluence_spaces`' `label`), so
-      `results` is empty. A bare `metadata` was not measured and adds nothing here.
-    - `theme`: no member.
-
-    Where each member stands among the space's keys was not measured; they follow `_expandable`,
-    as `description` and `permissions` do. The same nine expansions together (these seven,
-    `lookAndFeel` and `roles`) left four names in `_expandable` on real; here they leave six, since
-    `lookAndFeel` and `roles` are not served."""
+    - `identifiers`: `spaceIdentifier`, the site's cloud id and the space's id joined by `_`.
+    - `icon`: on the global space, a download path whose number is one below the space's id and
+      whose `modificationDate` is in the second the space was created.
+    - `metadata`: an `_expandable` of `recentWatcherConnection`, `recentCommenterConnection` and
+      `labels`. `metadata.labels` serves `labels` ahead of it and takes its name off it. Backlot
+      serves no labelled spaces (:func:`confluence_spaces`' `label`), so `results` is empty. Real
+      serves the other two to an `expand` that names them, and this server does not.
+    - `history`: `createdBy` and `createdDate`. A corpus dates no space, so they are those of the
+      home page the caller is served (:func:`_space_homepage`): on the three spaces of the site the
+      two had one creator and were created within two seconds. With no home page the caller can see,
+      the creator is unknown and the date is seeded from the space's name."""
     site = _site(request)
-    if "history" in wanted:
-        if home_row is not None:
-            created = home_row["created_ts"]
-            if created is None:
-                created = synth.epoch(str(home_row["id"]))
-            author = home_row["author_email"]
-        else:
-            created, author = synth.epoch(f"space:{container}"), None
-        yield (
-            "history",
-            {
-                "createdBy": _conf_user(author, site),
-                "createdDate": synth.rfc3339_millis(created),
-            },
-        )
-    if "icon" in wanted:
-        yield (
-            "icon",
-            {
-                "path": f"/download/attachments/{space_id}/{key}",
-                "width": 48,
-                "height": 48,
-                "isDefault": False,
-            },
-        )
+    if home_row is None:
+        created, author = synth.epoch(f"space:{container}"), None
+    else:
+        created, author = home_row["created_ts"], home_row["author_email"]
+        if created is None:
+            created = synth.epoch(str(home_row["id"]))
+    out: dict = {}
     if "identifiers" in wanted:
-        yield "identifiers", {"spaceIdentifier": synth._uuid_from(f"space:{container}")}
+        cloud_id = synth.atlassian_cloud_id(get_settings().org_name)
+        out["identifiers"] = {"spaceIdentifier": f"{cloud_id}_{space_id}"}
+    if "icon" in wanted:
+        out["icon"] = {
+            "path": (
+                f"/download/attachments/{space_id - 1}/{key}-default"
+                f"?version=1&modificationDate={created * 1000}&cacheVersion=1&api=v2"
+            ),
+            "width": 48,
+            "height": 48,
+            "isDefault": False,
+        }
+    if "metadata" in wanted:
+        names = ["recentWatcherConnection", "recentCommenterConnection", "labels"]
+        out["metadata"] = {}
+        if any(sub.partition(".")[0] == "labels" for sub in wanted["metadata"]):
+            out["metadata"]["labels"] = {"results": [], "start": 0, "limit": 200, "size": 0}
+            names.remove("labels")
+        out["metadata"]["_expandable"] = dict.fromkeys(names, "")
     if "operations" in wanted:
-        yield (
-            "operations",
-            [{"operation": op, "targetType": target} for op, target in _SPACE_OPERATIONS],
-        )
+        out["operations"] = [
+            {"operation": op, "targetType": target} for op, target in _SPACE_OPERATIONS
+        ]
     if "settings" in wanted:
-        yield (
-            "settings",
-            {
-                "_links": {"self": f"{site}/wiki/rest/api/space/{key}/settings"},
-                "editor": {"page": "v2", "blogpost": "v2", "default": "v2"},
-                "isPdfExportNoCodeStylingOptedIn": True,
-                "routeOverrideEnabled": True,
-                "spaceKey": key,
-            },
-        )
-    if "labels" in wanted.get("metadata", set()):
-        yield (
-            "metadata",
-            {
-                "_expandable": {"recentCommenterConnection": "", "recentWatcherConnection": ""},
-                "labels": {"results": [], "start": 0, "limit": 200, "size": 0},
-            },
-        )
-    if "theme" in wanted:
-        yield "theme", None
+        out["settings"] = {
+            "routeOverrideEnabled": True,
+            "isPdfExportNoCodeStylingOptedIn": True,
+            "editor": {"page": "v2", "blogpost": "v2", "default": "v2"},
+            "spaceKey": key,
+            "_links": {"self": f"{site}/wiki/rest/api/space/{key}/settings"},
+        }
+    if "history" in wanted:
+        out["history"] = {
+            "createdBy": _conf_user(author, site),
+            "createdDate": synth.rfc3339_millis(created),
+        }
+    return out
 
 
 def _space(request: Request, conn, container: str, expand: str, *, listed: bool) -> dict:
@@ -4039,7 +4060,9 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
                 homepage_subs.append(sub)
     ids = auth.visible_ids(request, _confluence_caller(request))
     home_row = store.confluence_space_homepage(conn, container, visible_ids=ids)
-    expand_homepage = "homepage" in wanted and home_row is not None
+    expanded = _SPACE_EXPANSIONS & wanted.keys()
+    if home_row is None:
+        expanded -= {"homepage"}
     space = {
         "id": synth.github_user_id(container),
         "ari": (
@@ -4050,30 +4073,20 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
         "alias": key,
         "name": container,
     }
-    # Measured on Confluence Cloud, 2026-12-13, on a personal space and a global space:
-    # `expand=homepage` places `homepage` between `name` and `type` and drops `homepage` from
-    # `_expandable`.
-    if expand_homepage:
+    if "homepage" in expanded:
         space["homepage"] = _space_homepage(
             request, conn, home_row, ",".join(dict.fromkeys(homepage_subs))
         )
     space["type"] = "global"
     space["status"] = "current"
     space["_expandable"] = _space_expandable(
-        key,
-        homepage_id=home_row["id"] if home_row is not None else None,
-        homepage_expanded=expand_homepage,
+        key, expanded, homepage_id=home_row["id"] if home_row is not None else None
     )
     if "description" in wanted:
         space["description"] = _space_description(container, wanted["description"])
-        space["_expandable"].pop("description", None)
     if "permissions" in wanted:
         space["permissions"] = _space_permissions(request, conn, container)
-        space["_expandable"].pop("permissions", None)
-    for name, member in _space_members(request, container, key, space["id"], home_row, wanted):
-        if member is not None:
-            space[name] = member
-        space["_expandable"].pop(name, None)
+    space.update(_space_members(request, container, key, space["id"], home_row, wanted))
     links = {"webui": f"/spaces/{key}", "self": f"{site}/wiki/rest/api/space/{key}"}
     if not listed:
         links = {
@@ -4084,7 +4097,7 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
             "base": f"{site}/wiki",
         }
     space["_links"] = links
-    return space
+    return {name: space[name] for name in _SPACE_KEYS if name in space}
 
 
 def _favourite(request: Request) -> bool | None:

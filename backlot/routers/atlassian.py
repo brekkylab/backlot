@@ -3138,8 +3138,8 @@ _JQL_NAME_FIELD = {
 
 
 def _name_from_jql(jql: str):
-    """A test of a row for the status and issue-type clauses in ``jql``, or ``None``
-    when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+    """A test of a row for the status and issue-type clauses in ``jql``, or ``None`` when it carries
+    none, joins its clauses with `OR` or negates one with `NOT`.
 
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, four `To Do` and
     two `In Progress`: `status = "To Do"` and `status = "to do"` kept the four `To Do` issues,

@@ -1907,6 +1907,7 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
             "labels": {"j1": ["v2", "security"], "j3": ["status"]}.get(doc_id, []),
             **({"assignee": assignee} if assignee else {}),
             **({"reporter": "cy.ray@x.com"} if doc_id == "j2" else {}),
+            **({"content": "the creator is null"} if doc_id == "j1" else {}),
         }
         for doc_id, title, assignee, status, issuetype in (
             ("j1", "ann's", "ann.lee@x.com", "To Do", "Task"),
@@ -1992,6 +1993,13 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         ("creator != currentUser()", ["ann's", "nobody's"]),
         ("creator not in (currentUser())", ["ann's", "nobody's"]),
         ('"creator" = "Bo Kim"', ["bo's"]),
+        (f"reporter != {ann} AND reporter != {cy}", []),
+        ("creator is not EMPTY AND creator = currentUser()", ["bo's"]),
+        (f"assignee is not EMPTY AND assignee = {ann}", ["ann's"]),
+        # a clause beside a `NOT` is not read, and the words `text ~` searches for are no clause
+        ("NOT (reporter = nobody)", ["ann's", "bo's", "nobody's"]),
+        ("NOT creator = nobody", ["ann's", "bo's", "nobody's"]),
+        ('text ~ "creator is null"', ["ann's"]),
         ("key = {ann_key}", ["ann's"]),
         ("key = {ann_key_lower}", ["ann's"]),
         ("issuekey = {ann_key}", ["ann's"]),

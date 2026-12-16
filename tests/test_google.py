@@ -10854,26 +10854,27 @@ def test_sheets_values_get_clamps_a_range_that_overflows_the_grid(base, admin_h,
 
 
 @pytest.mark.parametrize(
-    "rng",
+    ("rng", "named"),
     [
-        "AA1:AB5",
-        "ZZ1:ZZ5",
-        "A1001:B1002",
-        "AA1001:AB1002",
-        "A1001:A",
-        "A:A1001",
-        "AA1:1",
-        "1:AA1",
-        "$AA$1",
+        ("AA1:AB5", "AA1:AB5"),
+        ("ZZ1:ZZ5", "ZZ1:ZZ5"),
+        ("A1001:B1002", "A1001:B1002"),
+        ("AA1001:AB1002", "AA1001:AB1002"),
+        ("A1001:A", "A1001:A"),
+        ("A:A1001", "A1001:A"),
+        ("C:A1001", "A1001:C"),
+        ("AA1:1", "AA1:1"),
+        ("1:AA1", "AA1:1"),
+        ("AA1:3", "AA1:3"),
+        ("$AA$1", "AA1"),
     ],
 )
-def test_sheets_values_get_rejects_a_start_outside_the_grid(base, admin_h, sheet_id, rng):
+def test_sheets_values_get_rejects_a_start_outside_the_grid(base, admin_h, sheet_id, rng, named):
     """Measured: the START must sit inside the grid. Overflowing the end clamps; starting outside
-    is an error naming the limits."""
+    is an error naming the range and the limits."""
     r = _values(base, admin_h, sheet_id, rng)
     assert r.status_code == 400
-    named = {"A:A1001": "A1001:A", "1:AA1": "AA1:1", "$AA$1": "AA1"}.get(rng, rng)
-    assert r.json()["error"]["message"].startswith(f"Range (Sheet1!{named})")
+    assert r.json()["error"]["message"].startswith(f"Range (Sheet1!{named}) ")
     assert r.json()["error"]["message"].startswith("Range (Sheet1!")
     assert r.json()["error"]["message"].endswith(
         "exceeds grid limits. Max rows: 1000, max columns: 26"

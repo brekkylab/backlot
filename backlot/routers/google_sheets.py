@@ -472,9 +472,8 @@ _PJ_DATETIME = _pj_enum("DateTimeRenderOption", "SERIAL_NUMBER", "FORMATTED_STRI
 # One endpoint of an A1 range: a full cell (`B2`), a bare column (`B`) or a bare row (`2`). A bare
 # column or row is an endpoint only INSIDE a range — measured 2026-09-12, `Sheet1!B`, `Sheet1!2` and
 # a bang-less `Z` are all "Unable to parse range" while `A:A` and `1:1` answer — and row 0 is not
-# one at all (`A0`, `A1:A0` are unparseable too).
-# Google Sheets values.get accepts one $ before either A1 coordinate (measured 2026-12-15).
-# The markers affect neither the resolved cells nor the echoed range.
+# one at all (`A0`, `A1:A0` are unparseable too). One `$` may stand before the column and one before
+# the row, and the echoed range has neither: measured 2026-12-15, `$A$1:$B$2` is `A1:B2`.
 _A1_END = re.compile(r"(?:\$?(?P<col>[A-Za-z]{1,3})(?:\$?(?P<row>\d+))?|\$?(?P<rowonly>\d+))\Z")
 # One endpoint in R1C1 notation, which the discovery document names beside A1 for `values.get`'s
 # `range` ("The A1 notation or R1C1 notation of the range to retrieve values from"), and which
@@ -591,6 +590,7 @@ def _a1_classify(body: str) -> tuple[str, list[_End]] | None:
         return None
     a1 = [_a1_end(h) for h in halves]
     if all(a1) and (len(a1) == 2 or (a1[0].row is not None and a1[0].col is not None)):
+        # A bare column beside a bare row is unparseable: `A:1`, measured 2026-12-15.
         if len(a1) == 2 and (
             (a1[0].row is None and a1[1].col is None) or (a1[0].col is None and a1[1].row is None)
         ):
@@ -710,9 +710,9 @@ def _a1_range(
                 if a is not None and b is not None and a[1] == b[1] and a[0] == b[0] + 1:
                     raise gerr.invalid_argument(f"Unable to parse range: {spec}")
         if notation == "a1":
-            # On either side, an omitted coordinate leaves that axis open to the grid edge.
-            # The Google Sheets values.get measurement above found C:B3 == B3:C1000,
-            # and 3:B2 == B2:Z3, without including the rows or columns before the cell.
+            # The ends may come in either order. A row or a column only one end names is where the
+            # range starts on that axis, which runs to the grid's edge: measured 2026-12-15, `C:B3`
+            # is `B3:C1000` and `3:B2` is `B2:Z3`.
             rows = [e.row for e in ends if e.row is not None]
             cols = [e.col for e in ends if e.col is not None]
             r0f, c0f = min(rows, default=0), min(cols, default=0)
@@ -723,9 +723,7 @@ def _a1_range(
             c0f = 0 if start.col is None else start.col
             r1 = nrows if end.row is None else end.row + 1
             c1 = ncols if end.col is None else end.col + 1
-        # Ranges are inclusive and may be written in either order (`B2:A1` == `A1:B2`), in R1C1
-        # as in A1 (`R3C3:R1C1` == `A1:C3`), once past the rule above.
-        if notation == "r1c1":
+            # Either order here too (`R3C3:R1C1` == `A1:C3`), once past the rule above.
             if r1 < r0f + 1:
                 r0f, r1 = r1 - 1, r0f + 1
             if c1 < c0f + 1:
@@ -737,11 +735,8 @@ def _a1_range(
             named = _a1_axis_name(sheet, _a1_col_letters(c0f), _a1_col_letters(c1 - 1))
         elif all(e.col is None for e in ends):
             named = _a1_axis_name(sheet, str(r0f + 1), str(r1))
-        elif (
-            notation == "a1"
-            and len(ends) == 2
-            and any(e.row is None or e.col is None for e in ends)
-        ):
+        elif notation == "a1" and any(e.row is None or e.col is None for e in ends):
+            # An open axis is left out of the end: `C:A1001` is refused as `A1001:C`.
             first = f"{_a1_col_letters(c0f)}{r0f + 1}"
             last = (_a1_col_letters(c1 - 1) if all(e.col is not None for e in ends) else "") + (
                 str(r1) if all(e.row is not None for e in ends) else ""

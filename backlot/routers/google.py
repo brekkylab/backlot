@@ -2815,9 +2815,21 @@ def _gmail_label_test(key: str, value: str, negated: bool) -> tuple[str, str]:
     value = value.strip('"')
     if key == "category":
         return ("-category" if negated else "category"), value
-    if value.lower() == "read":
-        value, negated = "unread", not negated
     return ("-in" if negated else "in"), value
+
+
+# Values that name no label, read the same after `in:`, `is:` and `label:`. `all` and `anywhere`
+# match every message, spam and trash included, of which Backlot holds none; `read` matches every
+# message without `UNREAD`; `drafts` reads as `draft` and `star` as `starred`. Measured against
+# gmail.googleapis.com on 2026-12-15 and 2026-12-16: after each of the three operators on
+# `messages.list`, and after `in:` on `threads.list`, they answered the ids of `in:anywhere`,
+# `-in:unread`, `in:draft` and `is:starred`, and with a `-` in front of the operator none, those of
+# `in:unread`, of `-in:draft` and of `-is:starred`. `in:ALL`, `in:"read"` and `label:(drafts)`
+# answered as the bare lower-case value does. `archive` is not read here: `in:archive`,
+# `in:archived` and `label:archive` answered 31 messages, 30 of them sent ones, and left out 50
+# other sent messages outside the inbox, by a rule not found.
+_GMAIL_EVERYWHERE_LABELS = frozenset({"all", "anywhere"})
+_GMAIL_LABEL_ALIASES = {"drafts": "draft", "star": "starred"}
 
 
 def _gmail_op_match(row, ops: dict) -> bool:
@@ -2857,9 +2869,8 @@ def _gmail_op_match(row, ops: dict) -> bool:
         if _gmail_msgid_value(v) == _gmail_msgid_value(_gmail_message_id(row)):
             return False
     # `in:` and `label:` ask the same question of a message — Gmail's folders ARE labels — and both
-    # have to see the label a message is served under rather than only a stated one. `in:anywhere`
-    # is the exception: it widens the search to spam and trash, which Backlot holds none of, so
-    # it restricts nothing.
+    # have to see the label a message is served under rather than only a stated one. The values
+    # read otherwise are described at `_GMAIL_EVERYWHERE_LABELS`.
     labels = [x.lower() for x in store.jcol(row, "label_ids")] or [_GMAIL_DEFAULT_LABEL.lower()]
     # `label:` and `in:` read a `CATEGORY_` label as the word after that prefix, not as its id.
     # Measured against gmail.googleapis.com on 2026-12-02 on messages.list and threads.list:
@@ -2869,20 +2880,28 @@ def _gmail_op_match(row, ops: dict) -> bool:
     # `-in:promotions` left out the `labelIds=CATEGORY_PROMOTIONS` ids, and
     # `-label:category_promotions` and `-in:category_promotions` left out none.
     named = [x.removeprefix("category_") for x in labels]
-    for v in ops.get("label", []) + [x for x in ops.get("in", []) if x.lower() != "anywhere"]:
-        if v.lower() not in named:
-            return False
-    for v in ops.get("-label", []) + ops.get("-in", []):
-        if v.lower() in named:
-            return False
+    for negated, values in (
+        (False, ops.get("label", []) + ops.get("in", [])),
+        (True, ops.get("-label", []) + ops.get("-in", [])),
+    ):
+        for v in values:
+            low = v.lower()
+            if low in _GMAIL_EVERYWHERE_LABELS:
+                if negated:
+                    return False
+                continue
+            if low == "read":
+                has = "unread" not in named
+            else:
+                has = _GMAIL_LABEL_ALIASES.get(low, low) in named
+            if has == negated:
+                return False
     for v in ops.get("category", []):
         if f"category_{v.lower()}" not in labels:
             return False
     for v in ops.get("-category", []):
         if f"category_{v.lower()}" in labels:
             return False
-    if any(v.lower() == "anywhere" for v in ops.get("-in", [])):
-        return False
     if any(v == "attachment" for v in ops.get("has", [])) and not store.jcol(row, "attachments"):
         return False
     if any(v == "attachment" for v in ops.get("-has", [])) and store.jcol(row, "attachments"):

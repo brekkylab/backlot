@@ -20319,3 +20319,82 @@ def test_confluence_reads_conversion_tasks_that_do_not_exist(client, admin_h):
         )
     assert len(answered) == len(rows)
     assert answered == dict(rows)
+
+
+def test_jira_search_orders_by_priority_people_type_dates_and_status_category(tmp_path):
+    """Each row appends a clause to 'project = PAY' and lists the issues in page order, which is 6
+    to 1 without one. What each field was measured to sort by is at store._jira_order_by. Project
+    CAT has an issue in each status `_STATUS_CATEGORY` names and in one it does not, and sorts by
+    the category each is served with."""
+    from backlot.routers.atlassian import _STATUS_CATEGORY
+
+    # fmt: off
+    issues = (
+        {"priority": "Low", "assignee": "ann.lee@example.com", "author_email": "cy@example.com",
+         "issuetype": "Task", "duedate": "2026-04-10", "status": "Done"},
+        {"priority": "Highest", "author_email": "bo.kim@example.com", "reporter": "dee@example.com",
+         "issuetype": "bug", "resolutiondate": "2026-03-05T00:00:00Z", "status": "In Review"},
+        {"assignee": "ann_b@example.com", "author_email": "bo_a@example.com", "issuetype": "Story",
+         "duedate": "2026-04-01", "resolutiondate": "2026-03-01T00:00:00Z", "status": "To Do"},
+        {"priority": "Urgent", "assignee": "bo@example.com", "author_email": "cy@example.com",
+         "issuetype": "Bug", "status": "Closed"},
+        {"priority": "Lowest", "assignee": "ann.lee@example.com", "author_email": "ann@example.com",
+         "issuetype": "Task", "duedate": "2026-04-10", "status": "Triage"},
+        {"priority": "", "author_email": "bo.kim@example.com", "issuetype": "Epic",
+         "resolutiondate": "2026-03-05T00:00:00Z", "status": "In Progress"},
+    )
+    # fmt: on
+    base = {"source_type": "jira", "content": "Relevant payment work", "issuetype": "Task"}
+    corpus = [
+        {**base, "key": f"{project}-{n}", "project": project.lower(), "title": f"{project} {n}"}
+        | {"created": f"2026-02-{n:02}T00:00:00Z", "author_email": "cy@example.com", **issue}
+        for project, records in (
+            ("PAY", issues),
+            ("CAT", [{"status": status} for status in (*_STATUS_CATEGORY, "Triage")]),
+        )
+        for n, issue in enumerate(records, 1)
+    ]
+    rows = [
+        ("", [6, 5, 4, 3, 2, 1]),
+        (" ORDER BY priority", [2, 6, 3, 1, 5, 4]),
+        (" ORDER BY priority DESC", [2, 6, 3, 1, 5, 4]),
+        (" ORDER BY priority ASC", [4, 5, 1, 6, 3, 2]),
+        (" ORDER BY assignee", [3, 5, 1, 4, 6, 2]),
+        (" ORDER BY assignee DESC", [6, 2, 4, 5, 1, 3]),
+        (" ORDER BY reporter", [5, 3, 6, 4, 1, 2]),
+        (" ORDER BY reporter DESC", [2, 4, 1, 6, 3, 5]),
+        (" ORDER BY creator", [4, 1, 6, 2, 3, 5]),
+        (" ORDER BY creator ASC", [5, 3, 6, 2, 4, 1]),
+        (" ORDER BY issuetype", [5, 1, 3, 6, 4, 2]),
+        (" ORDER BY type ASC", [4, 2, 6, 3, 5, 1]),
+        (" ORDER BY workType ASC", [4, 2, 6, 3, 5, 1]),
+        (" ORDER BY duedate", [6, 4, 2, 5, 1, 3]),
+        (" ORDER BY duedate ASC", [3, 5, 1, 6, 4, 2]),
+        (" ORDER BY due DESC", [6, 4, 2, 5, 1, 3]),
+        (" ORDER BY resolved ASC", [3, 6, 2, 5, 4, 1]),
+        (" ORDER BY resolutiondate", [5, 4, 1, 6, 2, 3]),
+        (" ORDER BY statusCategory", [5, 3, 6, 2, 4, 1]),
+        (" ORDER BY statusCategory DESC", [4, 1, 6, 2, 5, 3]),
+        (" ORDER BY assignee, priority DESC", [3, 1, 5, 4, 2, 6]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+
+        def search(jql):
+            response = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"jql": jql, "maxResults": 50, "fields": "status"},
+            )
+            return response.json()["issues"]
+
+        answers = {
+            suffix: [i["key"] for i in search(f"project = PAY{suffix}")] for suffix, _ in rows
+        }
+        served = [
+            issue["fields"]["status"]["statusCategory"]["name"]
+            for issue in search("project = CAT ORDER BY statusCategory")
+        ]
+    assert answers == {suffix: [f"PAY-{n}" for n in keys] for suffix, keys in rows}
+    assert len(served) == len(_STATUS_CATEGORY) + 1
+    assert served == sorted(served, key=("To Do", "In Progress", "Done").index)

@@ -1887,11 +1887,13 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
 
 def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
-    each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql`, `_name_from_jql`
-    and `_labels_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the
-    served keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
-    `{ann_key_zero}` the same key with a zero before its number, `{todo_id}` and `{task_id}` are the
-    ids of the status and the type ann's issue serves, and `{ann}` is ann's account id."""
+    each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`
+    and `_labels_from_jql`. Ann created two issues and bo one; cy reported bo's, and the other
+    two name no reporter, so they are served with their creator. In a row, `{ann_key}`, `{bo_key}`,
+    `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's issues,
+    `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a zero
+    before its number, `{todo_id}` and `{task_id}` are the ids of the status and the type ann's
+    issue serves, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1904,6 +1906,8 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
             "issuetype": issuetype,
             "labels": {"j1": ["v2", "security"], "j3": ["status"]}.get(doc_id, []),
             **({"assignee": assignee} if assignee else {}),
+            **({"reporter": "cy.ray@x.com"} if doc_id == "j2" else {}),
+            **({"content": "the creator is null"} if doc_id == "j1" else {}),
         }
         for doc_id, title, assignee, status, issuetype in (
             ("j1", "ann's", "ann.lee@x.com", "To Do", "Task"),
@@ -1913,6 +1917,7 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
     ]
     ann = synth.atlassian_account_id("ann.lee@x.com")
     bo = synth.atlassian_account_id("bo.kim@x.com")
+    cy = synth.atlassian_account_id("cy.ray@x.com")
     rows = [
         (f"assignee = {ann}", ["ann's"]),
         (f'assignee = "{ann}"', ["ann's"]),
@@ -1936,6 +1941,65 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         ("(assignee is EMPTY OR assignee is not EMPTY)", ["ann's", "bo's", "nobody's"]),
         (f"assignee = {ann} AND summary ~ ann", ["ann's"]),
         ("assignee = currentUser()", ["bo's"]),
+        (f"reporter = {cy}", ["bo's"]),
+        (f'reporter = "{cy}"', ["bo's"]),
+        (f"reporter = {cy.upper()}", []),
+        (f"reporter = {ann}", ["ann's", "nobody's"]),
+        (f"reporter = {bo}", []),
+        ('reporter = "CY.RAY@x.com"', ["bo's"]),
+        ('reporter = "Cy Ray"', ["bo's"]),
+        ('reporter = "cy ray"', ["bo's"]),
+        ('reporter = "Cy"', []),
+        ("reporter = nosuchuser", []),
+        (f"reporter in ({cy}, {ann})", ["ann's", "bo's", "nobody's"]),
+        ('reporter in ("Cy Ray", nosuchuser)', ["bo's"]),
+        (f"reporter != {ann}", ["bo's"]),
+        (f"reporter != {cy}", ["ann's", "nobody's"]),
+        (f"reporter not in ({cy})", ["ann's", "nobody's"]),
+        ("reporter != nobody", ["ann's", "bo's", "nobody's"]),
+        ("reporter = nobody", []),
+        ("reporter is EMPTY", []),
+        ("reporter = EMPTY", []),
+        ("reporter in (EMPTY)", []),
+        ("reporter is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("reporter = currentUser()", []),
+        ("reporter != currentUser()", ["ann's", "bo's", "nobody's"]),
+        ("reporter in (currentUser(), nosuchuser)", []),
+        (f"reporter = {cy} AND creator = {bo}", ["bo's"]),
+        (f"reporter = {cy} AND creator = {ann}", []),
+        (f"(reporter = {cy} OR reporter != {cy})", ["ann's", "bo's", "nobody's"]),
+        ('"reporter" = "Cy Ray"', ["bo's"]),
+        (f"creator = {bo}", ["bo's"]),
+        (f'creator = "{bo}"', ["bo's"]),
+        (f"creator = {bo.upper()}", []),
+        (f"creator = {ann}", ["ann's", "nobody's"]),
+        (f"creator = {cy}", []),
+        ('creator = "BO.KIM@x.com"', ["bo's"]),
+        ('creator = "Bo Kim"', ["bo's"]),
+        ('creator = "bo kim"', ["bo's"]),
+        ('creator = "Bo"', []),
+        ("creator = nosuchuser", []),
+        (f"creator in ({bo}, {ann})", ["ann's", "bo's", "nobody's"]),
+        ('creator in ("Bo Kim", nosuchuser)', ["bo's"]),
+        (f"creator != {ann}", ["bo's"]),
+        (f"creator not in ({bo})", ["ann's", "nobody's"]),
+        ("creator != nobody", ["ann's", "bo's", "nobody's"]),
+        ("creator = nobody", []),
+        ("creator is EMPTY", []),
+        ("creator = EMPTY", []),
+        ("creator is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("creator = currentUser()", ["bo's"]),
+        ("creator in (currentUser())", ["bo's"]),
+        ("creator != currentUser()", ["ann's", "nobody's"]),
+        ("creator not in (currentUser())", ["ann's", "nobody's"]),
+        ('"creator" = "Bo Kim"', ["bo's"]),
+        (f"reporter != {ann} AND reporter != {cy}", []),
+        ("creator is not EMPTY AND creator = currentUser()", ["bo's"]),
+        (f"assignee is not EMPTY AND assignee = {ann}", ["ann's"]),
+        # a clause beside a `NOT` is not read, and the words `text ~` searches for are no clause
+        ("NOT (reporter = nobody)", ["ann's", "bo's", "nobody's"]),
+        ("NOT creator = nobody", ["ann's", "bo's", "nobody's"]),
+        ('text ~ "creator is null"', ["ann's"]),
         ("key = {ann_key}", ["ann's"]),
         ("key = {ann_key_lower}", ["ann's"]),
         ("issuekey = {ann_key}", ["ann's"]),
@@ -6856,6 +6920,154 @@ def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_p
         }
 
 
+def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tmp_path):
+    """What an item names past `ancestors.` is served as the ancestor's own read expands it, and
+    one naming `ancestors` again is real's 400, on each answer that serves a page's `ancestors`."""
+    home = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "home",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    child = {**home, "doc_id": "c", "title": "child", "parent": "p"}
+    settings = tiny_corpus(tmp_path, [home, child])
+    after_title = (
+        "space",
+        "history",
+        "version",
+        "operations",
+        "children",
+        "childTypes",
+        "descendants",
+        "container",
+    )
+    names = (*after_title, "body", "metadata", "restrictions")
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid, cid = served_id("confluence", "p"), served_id("confluence", "c")
+
+        def get(url):
+            r = c.get(f"{api}/{url}", headers=h)
+            return r.status_code, r.json()
+
+        bare = get(f"content/{cid}?expand=ancestors")[1]["ancestors"][0]
+
+        def ancestor_with(*items):
+            own = get(f"content/{pid}?expand={','.join(items)}")[1]
+            named = {item.partition(".")[0] for item in items}
+            out = {k: bare[k] for k in list(bare)[: list(bare).index("macroRenderedOutput")]}
+            out.update({n: own[n] for n in after_title if n in named})
+            out["macroRenderedOutput"] = {}
+            out.update({n: own[n] for n in ("body", "metadata") if n in named})
+            out["extensions"] = {}
+            out.update({n: own[n] for n in ("restrictions",) if n in named})
+            out["_expandable"] = own["_expandable"]
+            out["_links"] = bare["_links"]
+            return out
+
+        def without(name):
+            listed = {k: v for k, v in bare["_expandable"].items() if k != name}
+            return {**bare, "_expandable": listed}
+
+        rows = {name: ancestor_with(name) for name in names}
+        rows["all"] = ancestor_with(*names)
+        for item in (
+            "version.by",
+            "version.Ancestors",
+            "body.storage",
+            "history.lastUpdated",
+            "space.homepage",
+            "children.page",
+            "metadata.labels",
+            "restrictions.read",
+        ):
+            rows[item] = ancestor_with(item)
+        for name in ("schedulePublishInfo", "schedulePublishDate", "draftVersion"):
+            rows[name] = without(name)
+        rows["draftVersion.bogus"] = without("draftVersion")
+        rows["bogus"] = bare
+        got, want = {}, {}
+        for name, ancestor in rows.items():
+            named = names if name == "all" else (name,)
+            expand = ",".join(f"ancestors.{n}" for n in named)
+            served = get(f"content/{cid}?expand={expand}")[1]["ancestors"][0]
+            # compared with their order, which `==` on two dicts leaves out
+            got[name] = json.dumps(served)
+            want[name] = json.dumps(ancestor)
+        assert got == want
+
+        versioned = ancestor_with("version")
+        search = "search?cql=title=child&expand=content."
+        by_operation = f"content/{cid}/restriction/byOperation?expand=read.content."
+        answers = {
+            "content/{}?expand=".format(cid): lambda j: j,
+            "content?title=child&expand=": lambda j: j["results"][0],
+            f"content/{pid}/child/page?expand=": lambda j: j["results"][0],
+            search: lambda j: j["results"][0]["content"],
+            by_operation: lambda j: j["read"]["content"],
+        }
+        refused = _bare(
+            400, "java.lang.IllegalArgumentException: Cannot recursively expand : ancestors"
+        )
+        got, want = {}, {}
+        for url, page_of in answers.items():
+            status, j = get(f"{url}ancestors.version")
+            got[url] = (status, page_of(j)["ancestors"], get(f"{url}ancestors.ancestors"))
+            want[url] = (200, [versioned], refused)
+        for url in (
+            f"content/{pid}?expand=ancestors.ancestors",
+            f"content/{pid}/restriction/byOperation?expand=read.content.ancestors.ancestors",
+            f"content/{cid}?expand=space,ancestors.ancestors",
+            f"content/{cid}?expand=restrictions.read.content,ancestors.ancestors",
+            f"content/{cid}?expand=ancestors.ancestors.version",
+            f"content/{pid}?expand=ancestors.version.ancestors",
+            f"content/{cid}?expand=ancestors.bogus.ancestors",
+        ):
+            got[url], want[url] = get(url), refused
+        assert got == want
+
+
+@pytest.mark.parametrize("caller, sees", [("admin", True), ("ava@acme.com", False)])
+def test_confluence_an_ancestor_the_caller_cannot_read_is_not_expanded(tmp_path, caller, sees):
+    shut = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "shut",
+        "content": "for bob alone",
+        "author_email": "bob@acme.com",
+        "visibility": "private",
+    }
+    child = {
+        **shut,
+        "doc_id": "c",
+        "title": "child",
+        "parent": "p",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    settings = tiny_corpus(tmp_path, [shut, child])
+    with client_for(settings, reload=True) as c:
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        tokens = {u["email"]: u["token"] for u in written["users"]}
+        token = written["admin_token"] if caller == "admin" else tokens[caller]
+        r = c.get(
+            f"/atlassian/wiki/rest/api/content/{served_id('confluence', 'c')}",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"expand": "ancestors.body,ancestors.history,ancestors.restrictions"},
+        )
+        assert r.status_code == 200
+        (ancestor,) = r.json()["ancestors"]
+        named = {"body", "history", "restrictions"}
+        assert named & ancestor.keys() == (named if sees else set())
+        assert named & ancestor["_expandable"].keys() == (set() if sees else named)
+
+
 def test_confluence_restrictions_serve_the_members_an_item_names_past_content(private_page):
     """Each row is a page under `read` with the members its items name, as the comment in
     `_restriction_operations` records them, and the loop after the rows holds a page's
@@ -11541,6 +11753,65 @@ def test_confluence_space_reads_carry_the_identifiers_and_links_real_sends(clien
     assert single["_links"]["webui"] == f"/spaces/{key}"
 
 
+def test_confluence_blog_post_links_take_the_forms_real_sends(tmp_path):
+    """A blog post's `editui`, `edituiv2` and `webui`, on the content read, a listing row and a
+    search row; `_confluence_page` records the measurement."""
+    from backlot import synth
+
+    post = {
+        "source_type": "confluence",
+        "space": "eng",
+        "subtype": "blogpost",
+        "content": "Body.",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    rows = [
+        # title, created, what follows `/blog/` in `webui`
+        ("Post", "2026-12-15T05:59:55Z", "2026/12/15/{id}/Post"),
+        ("Q3: roadmap & plans", "2024-03-06T01:34:10Z", "2024/03/06/{id}/Q3+roadmap+plans"),
+        ("  v1.2_rc-1 (draft)! ", "2024-05-12T23:59:59Z", "2024/05/12/{id}/v1.2_rc-1+draft"),
+        ("Caf\u00e9\u2014menu + prices", "2025-01-01T00:00:00Z", "2025/01/01/{id}/Caf+menu+prices"),
+        ("\uc124\uce58 \uc548\ub0b4", "2019-01-14T09:00:00Z", "2019/01/14/{id}"),
+    ]
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {**post, "doc_id": f"b-{i}", "title": title, "created": created, "updated": created}
+            for i, (title, created, _) in enumerate(rows)
+        ],
+    )
+    key = synth.confluence_space_key("eng")
+    answered, expected = [], []
+    with client_for(settings, reload=True) as c:
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        api = "/atlassian/wiki/rest/api"
+        listed = c.get(f"{api}/content", headers=headers, params={"type": "blogpost"}).json()
+        by_title = {r["title"]: r for r in listed["results"]}
+        for title, _, dated in rows:
+            row = by_title[title]
+            cid = row["id"]
+            read = c.get(f"{api}/content/{cid}", headers=headers).json()["_links"]
+            found = c.get(
+                f"{api}/search",
+                headers=headers,
+                params={"cql": f"id={cid}", "expand": "content.space"},
+            ).json()["results"][0]
+            answered.append(
+                (
+                    [read[name] for name in ("editui", "edituiv2", "webui")],
+                    [row["_links"][name] for name in ("editui", "webui")],
+                    [found["content"]["_links"][n] for n in ("editui", "webui")],
+                    found["url"],
+                )
+            )
+            edit = f"/spaces/{key}/blog/edit-v2/{cid}"
+            webui = f"/spaces/{key}/blog/" + dated.format(id=cid)
+            expected.append(([edit, edit, webui], [edit, webui], [edit, webui], webui))
+    assert answered == expected
+
+
 def test_confluence_content_read_carries_the_links_and_history_real_sends(client, admin_h):
     """A content read's `_links`, and the `history` a read, a listing row and a search row serve,
     carry the members real sends in real's order; `_confluence_page` records the measurement."""
@@ -11565,7 +11836,7 @@ def test_confluence_content_read_carries_the_links_and_history_real_sends(client
     assert [
         links[name] for name in ("editui", "edituiv2", "context", "self", "collection", "base")
     ] == [
-        f"/pages/resumedraft.action?draftId={cid}",
+        f"/spaces/{key}/pages/edit-v2/{cid}",
         f"/spaces/{key}/pages/edit-v2/{cid}",
         "/wiki",
         f"http://testserver/wiki/rest/api/content/{cid}",
@@ -11582,6 +11853,8 @@ def test_confluence_content_read_carries_the_links_and_history_real_sends(client
         params={"cql": f"id={cid}", "expand": "content.history"},
     ).json()["results"][0]["content"]
     assert listed["id"] == found["id"] == cid
+    edit = f"/spaces/{key}/pages/edit-v2/{cid}"
+    assert [listed["_links"]["editui"], found["_links"]["editui"]] == [edit, edit]
     got = [
         (list(history), list(history["_expandable"].items()), history["_links"])
         for history in (

@@ -20,7 +20,7 @@ Generated from `backlot/schemas/*.schema.json` and the app's own `/openapi.json`
 | `github` | GitHub | `/github` | 35 | [`github.schema.json`](../backlot/schemas/github.schema.json) | A GitHub issue, pull request, file, or the repository itself. |
 | `gmail` | Gmail | `/gmail/v1` | 8 | [`gmail.schema.json`](../backlot/schemas/gmail.schema.json) | A Gmail message. |
 | `google_drive` | Google Drive, Docs, Sheets, Slides | `/drive/v3` `/docs/v1` `/sheets/v4` `/slides/v1` | 23 | [`google_drive.schema.json`](../backlot/schemas/google_drive.schema.json) | A Google Drive file. |
-| `hubspot` | HubSpot | `/hubspot` | 10 | [`hubspot.schema.json`](../backlot/schemas/hubspot.schema.json) | A HubSpot CRM record (contact, company, deal, ticket, note, …). |
+| `hubspot` | HubSpot | `/hubspot` | 12 | [`hubspot.schema.json`](../backlot/schemas/hubspot.schema.json) | A HubSpot CRM record (contact, company, deal, ticket, note, …). |
 | `jira` | Jira | `/atlassian/rest/api` | 17 | [`jira.schema.json`](../backlot/schemas/jira.schema.json) | A Jira issue. |
 | `linear` | Linear | `/linear/graphql` | GraphQL (one endpoint, `POST` or `GET`) | [`linear.schema.json`](../backlot/schemas/linear.schema.json) | A Linear issue. |
 | `msteams` | Microsoft Teams | `/msgraph/v1.0` | 13 | [`msteams.schema.json`](../backlot/schemas/msteams.schema.json) | A Microsoft Teams channel message. |
@@ -207,7 +207,8 @@ the version first; the token then reaches the 404 or 405 of an operation Backlot
 `Basic` value is the 401 a served route gives a caller with no credential, with the version echo and
 the five `x-ratelimit-*`, except on the operations of
 `backlot.routers.github._BASIC_NO_TOKEN_NOT_FOUND`, where it is answered as real answers it on a
-repository the caller cannot see, measured on 2026-11-18: the 404 with the operation's own
+repository the caller cannot see, measured on 2026-11-18 and, for the pull-request artifact,
+agentic-autofix and Dependabot update operations, on 2026-12-16: the 404 with the operation's own
 `documentation_url`, after the 400 for a `PATCH /repos/{owner}/{repo}` body that is not a JSON
 object. The operations are those the GitHub baseline marks `missing`, but
 `POST …/releases/{id}/assets`, which api.github.com does not route, and with
@@ -587,6 +588,7 @@ the live Drive, Gmail, Sheets, Docs and Slides APIs on 2026-10-11.
 | `POST v3/objects/{objectType}/batch/read` | |
 | `v4/objects/{type}/{id}/associations/{toType}` | |
 | `v3/owners` | `limit` max 500, `after`, `email`, `archived` |
+| `v3/owners/{ownerId}` | `idProperty` selects `id` or `userId`; `archived` |
 | `v3/properties/{objectType}` | `properties`, `archived`, `dataSensitivity` |
 | `POST v3/lists/search` | `query`, `processingTypes`, `listIds`, `objectTypeId`, `count` max 500, `offset` |
 | `v3/lists/{listId}/memberships` | `limit` max 250, `after`, `before` |

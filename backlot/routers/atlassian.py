@@ -1332,7 +1332,9 @@ async def jira_search(request: Request):
     container = next(iter(projects)) if projects and len(projects) == 1 else None
     project_match = projects if projects and len(projects) > 1 else None
     term = _text_from_jql(jql)
-    assignee_match = _assignee_from_jql(jql, caller)
+    assignee_match = _person_from_jql(jql, caller, "assignee")
+    reporter_match = _person_from_jql(jql, caller, "reporter")
+    creator_match = _person_from_jql(jql, caller, "creator")
     history_match = _assignee_history_from_jql(jql, caller, lambda: _jira_known_users(conn, caller))
     key_match = _key_from_jql(jql)
     name_match = _name_from_jql(jql)
@@ -1341,6 +1343,8 @@ async def jira_search(request: Request):
     matches = (
         project_match,
         assignee_match,
+        reporter_match,
+        creator_match,
         history_match,
         key_match,
         name_match,
@@ -1363,6 +1367,8 @@ async def jira_search(request: Request):
             for r in matched
             if (project_match is None or r["project"] in project_match)
             and (assignee_match is None or assignee_match(r["assignee_email"]))
+            and (reporter_match is None or reporter_match(r["reporter_email"] or r["author_email"]))
+            and (creator_match is None or creator_match(r["author_email"]))
             and (history_match is None or history_match(r))
             and (key_match is None or key_match(r))
             and (name_match is None or name_match(r))
@@ -2651,19 +2657,27 @@ def _text_from_jql(jql: str) -> str | None:
 
 
 _JQL_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s,()"']+(?:\s*\(\s*\))?)"""
-_JQL_ASSIGNEE_CLAUSE = re.compile(
-    rf"""{_jql_field("assignee")}\s*(?:
-        (?P<cmp>!?=)\s*(?P<one>{_JQL_VALUE})
-        | (?P<in>not\s+in|in)\s*\((?P<many>(?:[^()]|\(\s*\))*)\)
-        | is\s+(?P<neg>not\s+)?(?:empty|null)\b
-    )""",
-    re.IGNORECASE | re.VERBOSE,
-)
+_JQL_PERSON_CLAUSES = {
+    field: re.compile(
+        rf"""{_jql_field(field)}\s*(?:
+            (?P<cmp>!?=)\s*(?P<one>{_JQL_VALUE})
+            | (?P<in>not\s+in|in)\s*\((?P<many>(?:[^()]|\(\s*\))*)\)
+            | is\s+(?P<neg>not\s+)?(?:empty|null)\b
+        )""",
+        re.IGNORECASE | re.VERBOSE,
+    )
+    for field in ("assignee", "reporter", "creator")
+}
 
 
-def _assignee_from_jql(jql: str, caller: Caller):
-    """A test of a row's `assignee_email` for an `assignee` clause in ``jql``, or ``None`` when it
-    carries none or joins its clauses with `OR`.
+def _person_from_jql(jql: str, caller: Caller, field: str):
+    """A test of a row's email for a ``field`` clause in ``jql`` (`assignee`, `reporter` or
+    `creator`), or ``None`` when it carries none, joins its clauses with `OR` or negates one with
+    `NOT`.
+
+    The email is the row's `assignee_email` for `assignee`, its `reporter_email` or else its
+    `author_email` for `reporter`, and its `author_email` for `creator`: the three people
+    `_jira_issue` serves.
 
     Measured on Jira Cloud on 2026-11-28: `assignee = X` and `assignee in (X, Y)` keep the issues
     whose assignee is named by X, where X is the account id (case-sensitive: the id in upper case
@@ -2673,14 +2687,25 @@ def _assignee_from_jql(jql: str, caller: Caller):
     unassigned issues and `is not EMPTY` the assigned ones. On 2026-11-30 `= EMPTY`, `= null`,
     `= NULL` and `in (EMPTY)` kept the unassigned issues too, and `= "EMPTY"` none. Under an `OR`
     the clause does not bound the answer (`assignee = currentUser() OR assignee is EMPTY` kept the
-    unassigned issues, 2026-11-30), so it is not read there."""
-    m = _JQL_ASSIGNEE_CLAUSE.search(jql)
-    if m is None:
+    unassigned issues, 2026-11-30), so it is not read there.
+
+    `reporter` and `creator` answered as `assignee` does on two Jira Cloud sites on 2026-12-15. The
+    account id in upper case kept the person's issues on one of them and none on the other, so its
+    case is read as `assignee` reads it. On 2026-12-16, for each of the three fields, two clauses
+    joined by `AND` each narrowed the answer and a `NOT` ahead of a clause kept the issues of the
+    people it does not name, and `text ~ "creator is null"` searched for the words. So a clause is
+    read where the query begins one, each narrows the answer, and none is read beside a `NOT`."""
+    found = _jql_clause_starts(jql, (field,))
+    if found is None:
         return None
-    parser = _JqlParser(jql)
-    parser.parse()
-    if any(text.lower() in ("or", "||", "|") for text, _, _ in parser.tokens):
-        return None
+    tokens, starts = found
+    clauses = [_JQL_PERSON_CLAUSES[field].match(jql, tokens[i][1]) for i, _ in starts]
+    tests = [_person_test(m, caller) for m in clauses if m]
+    return (lambda email: all(test(email) for test in tests)) if tests else None
+
+
+def _person_test(m: re.Match, caller: Caller):
+    """The test of a row's email made by one clause that :func:`_person_from_jql` reads."""
     if m["cmp"] is None and m["in"] is None:
         want_empty = m["neg"] is None
         return lambda email: (not email) == want_empty
@@ -5732,7 +5757,23 @@ def _confluence_page(
     author = row["author_email"]
     ctype = row["subtype"] or "page"  # page | blogpost
     vnum = _confluence_version(row)
-    webui = f"/spaces/{key}/{ctype}s/{cid}"
+    # On Confluence Cloud on 2026-12-15, `editui` and `edituiv2` were both the content's `edit-v2`
+    # path, under `pages` on seven pages and under `blog` on a blog post read by `content/{id}`,
+    # and a `content?type=blogpost` listing gave 30 blog posts on public sites the same forms. A
+    # blog post's `webui` holds a date and its title's segment: each run of characters other than
+    # ASCII letters, digits, `-`, `_` and `.` as one space, the ends dropped, each space left
+    # written `+`. A title with none of those characters has no segment, and its `webui` ends at the
+    # id with no slash (2026-12-16, on one blog post). The date was the UTC date of
+    # `history.createdDate` on 28 of the 30 and the day before it on two; a corpus gives no time
+    # zone, so this server takes the UTC date.
+    if ctype == "blogpost":
+        day = synth.utc_datetime(created).strftime("%Y/%m/%d")
+        segment = "+".join(re.sub(r"[^A-Za-z0-9_.-]+", " ", row["title"]).split())
+        webui = f"/spaces/{key}/blog/{day}/{cid}" + (f"/{segment}" if segment else "")
+        editui = f"/spaces/{key}/blog/edit-v2/{cid}"
+    else:
+        webui = f"/spaces/{key}/{ctype}s/{cid}"
+        editui = f"/spaces/{key}/{ctype}s/edit-v2/{cid}"
     # The properties `expand` names, read up to the first dot: the part before it is the
     # property, and what follows names something inside that property — so `body.storage`
     # expands `body`'s storage representation and `history.lastUpdated` expands `history`.
@@ -5743,6 +5784,14 @@ def _confluence_page(
         head, _, sub = term.partition(".")
         if head:
             wanted.setdefault(head, set()).update([sub.partition(".")[0]] if sub else [])
+    # What each item names past `ancestors.`, read below as an `expand` item of the ancestor's own.
+    past_ancestors = [
+        term.removeprefix("ancestors.")
+        for term in (expand or "").split(",")
+        if term.startswith("ancestors.")
+    ]
+    if any("ancestors" in item.split(".") for item in past_ancestors):
+        raise errors_atlassian.cannot_recursively_expand("ancestors")
     if _expands_content_in_restrictions((expand or "").split(",")):
         raise errors_atlassian.cannot_recursively_expand()
     # The three members a content read serves beside the nine below, as `expand` names them.
@@ -5890,18 +5939,17 @@ def _confluence_page(
     links = {
         "webui": webui,
         "tinyui": f"/x/{cid}",
-        "editui": f"/pages/resumedraft.action?draftId={cid}",
+        "editui": editui,
         "self": f"{site}/wiki/rest/api/content/{cid}",
     }
     # The read of one content carries eight `_links` in this order, measured on a Confluence Cloud
     # site's `/wiki/rest/api/content/{id}` on 2026-12-07 over seven pages, each of which gave
-    # `editui`, `edituiv2`, `context`, `self`, `collection` and `base` in the form served here. The
-    # site held no blog post: a blog post's `edituiv2` is this server's reading.
+    # `edituiv2`, `context`, `self`, `collection` and `base` in the form served here.
     if single:
         links = {
             "editui": links["editui"],
             "webui": webui,
-            "edituiv2": f"/spaces/{key}/{ctype}s/edit-v2/{cid}",
+            "edituiv2": editui,
             "context": "/wiki",
             "self": links["self"],
             "tinyui": links["tinyui"],
@@ -6193,7 +6241,29 @@ def _confluence_page(
     # (`read.content.ancestors`), a `content` and a `child/page` row and a search row
     # (`content.ancestors`). Real's `extensions` held the page's `position`, which a corpus does not
     # give, so it is empty here, and `tinyui` and `webui` take the forms a content read has here.
+    #
+    # What an item names past `ancestors.` is expanded on each ancestor: the eleven names below in
+    # these places, the member and the ancestor's `_expandable` equal to those of the ancestor's own
+    # read with that item, `version.by` and `body.storage` as `version`; the three after them leave
+    # `_expandable` and add nothing; and an item naming `ancestors` again at any depth
+    # (`ancestors.ancestors`, `ancestors.version.ancestors`) is a 400, on a page with no ancestor
+    # too. Measured on Confluence Cloud on 2026-12-15 and 2026-12-16 (UTC), on two pages whose one
+    # ancestor was their space's home page. An ancestor the caller cannot read is served with none
+    # of them.
     if "ancestors" in wanted:
+        after_title = (
+            "space",
+            "history",
+            "version",
+            "operations",
+            "children",
+            "childTypes",
+            "descendants",
+            "container",
+        )
+        named = {item.partition(".")[0] for item in past_ancestors}
+        unserved = named & {"schedulePublishInfo", "schedulePublishDate", "draftVersion"}
+        readable = auth.visible_ids(request, auth.atlassian_caller(request)) if named else None
         ancestors, pid = [], row["parent_id"]
         while pid:
             prow = store.get_document(conn, "confluence", pid)
@@ -6209,6 +6279,15 @@ def _confluence_page(
                 "descendants": f"/rest/api/content/{pcid}/descendant",
                 "space": f"/rest/api/space/{key}",
             }
+            own: dict = {}
+            if named and store.get_document(conn, "confluence", pid, visible_ids=readable):
+                own = _confluence_page(conn, request, prow, ",".join(past_ancestors))
+                for name in unserved:
+                    own["_expandable"].pop(name)
+
+            def members(names, own=own):
+                return {name: own[name] for name in names if name in named and name in own}
+
             ancestors.insert(
                 0,
                 {
@@ -6217,9 +6296,13 @@ def _confluence_page(
                     **(_confluence_content_aris(pcid, "page") if ptype == "page" else {}),
                     "status": "current",
                     "title": prow["title"],
+                    **members(after_title),
                     "macroRenderedOutput": {},
+                    **members(("body", "metadata")),
                     "extensions": {},
-                    "_expandable": {name: ancestor_links.get(name, "") for name in many},
+                    **members(("restrictions",)),
+                    "_expandable": own.get("_expandable")
+                    or {name: ancestor_links.get(name, "") for name in many},
                     "_links": {
                         "self": f"{site}/wiki/rest/api/content/{pcid}",
                         "tinyui": f"/x/{pcid}",

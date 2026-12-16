@@ -1925,7 +1925,56 @@ def _gmail_long_runs(q: str) -> str:
 
 #: A `has:` at a term's start or after a `-`, a quote after it, and no second quote to the end of
 #: the search.
-_GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.IGNORECASE)
+_GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])(-?)has:"([^"]*)$', re.IGNORECASE)
+
+#: A quoted run, with the `-` in front of it or the `has:` it is the value of, and an operator
+#: inside one that filters beside the phrase, with the signs and brackets around it.
+_GMAIL_RUN = re.compile(r'(?<![^ \t\n\r\f\v(])(-?)(has:)?"([^"]+)"', re.IGNORECASE)
+_GMAIL_RUN_FILTER = re.compile(
+    r"(?:^(-+)|(?:^|(?<=[ \t]))[-+({]*)"
+    r"((?:label|in|is|category|has|larger|smaller|size|after|before|newer|older|newer_than"
+    r'|older_than):[^ \t"(){}]+)[)}]*',
+    re.IGNORECASE,
+)
+
+
+def _gmail_run_filters(m) -> str:
+    """A quoted run as `_parse_gmail_q` reads on: the operators of `_GMAIL_RUN_FILTER` in it as
+    terms of their own, then the phrase of the words left, if any.
+
+    Measured against gmail.googleapis.com, comparing `messages.list` id sets. On 2026-11-25
+    `"has the label:inbox"` and `has:"the label:inbox` answered the ids of `"has the" label:inbox`,
+    and `"has the label:sent"` nothing, as `"has the" label:sent` did. On 2026-12-15:
+
+    - `"in the label:unread"`, `"in label:unread the"`, `"label:unread in the"` and
+      `"in the (label:unread)"` answered the ids of `"in the" label:unread`, and each other
+      operator of `_GMAIL_RUN_FILTER` at the end of the run those of the operator beside the
+      phrase; `"in the label:unread category:updates"` applied both
+    - `from:`, `to:`, `cc:`, `subject:` and `filename:` there, `"in the [label:unread]"` and
+      `"in the label:unread."` answered nothing
+    - a `-` or a `+` in front of the operator is left out, as in `"in the -label:unread"` and
+      `" -label:unread the"`, but a `-` that starts the run negates it: `"-label:unread the"`
+      answered the ids of `the -label:unread`
+    - with no word beside them the operators are all the run is: `". label:unread"` and
+      `"is:unread"` answered the ids of `label:unread`, and `has:"label:unread"` those of
+      `has label:unread`
+    - `-"in the label:unread"` answered every message but those of the run, and
+      `NOT "in the label:unread"` the ids of `"in the" -label:unread`, the `NOT` being the
+      operator's"""
+    minus, has, run = m.groups()
+    filters = []
+
+    def _take(f):
+        filters.append(("-" if f[1] else "") + f[2])
+        return " "
+
+    words = _GMAIL_RUN_FILTER.sub(_take, run).strip()
+    if m.string.count('"', 0, m.start()) % 2 or not filters:
+        return m.group(0)
+    if has or re.search(r"[\w&]", words):
+        filters.append(f'{has or ""}"{words}"')
+    read = " ".join(filters)
+    return f"-({read})" if minus else read
 
 
 def _gmail_size_words(q: str) -> str:
@@ -2000,9 +2049,24 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # `subject:"()" the` the ids of `subject:the`, where `. the` answered the ids of `the`.
     # Measured on 2026-12-03: `is: . unread` and `is: - unread` answered the ids of
     # `label:unread`, and `category: . promotions` those of `category:promotions`.
+    #
+    # A `from:`, `to:`, `cc:` or `bcc:` value is read the same way, with or without the quotes.
+    # Measured on 2026-11-25 and 2026-12-15: `from:"" . the`, `from:"()" the` and `from: . the`
+    # answered the ids of `from:the`, and `to:"" . the`, `to: . the`, `cc:"()" the`, `cc: . the`,
+    # `bcc:"" . the`, `bcc:"()" the` and `bcc: . the` nothing, as `to:the`, `cc:the` and `bcc:the`
+    # did, where `the` answered many, and `-from:"" . the` the ids of `-from:the`. With no word
+    # after it, such a value is still no term (the comment in `_take` on a quoted value holding no
+    # letter, digit, `_` or `&`): `from:"" .`, `from:"()" .`, `from: .` and `bcc: .` answered every
+    # message.
     q = re.sub(
         r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject):)"[^"\w&\xa0]*"',
         r'\1""',
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(
+        r'(?<![^ \t\n\r\f\v(-])((?:from|to|cc|bcc):)"[^"\w&\xa0]*"(?=[ \t]+[^ \t\n\r\f\v])',
+        r"\1",
         q,
         flags=re.IGNORECASE,
     )
@@ -2010,7 +2074,7 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # A no-break space is no punctuation here: an `in:` value holding one matches nothing
     # (`_GMAIL_SPACED_NBSP`).
     q = re.sub(
-        r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject|is|category):(?:"")?)(?:[ \t]+[^\w&"() \t\n\r\f\v\xa0]+)+(?=[ \t\n\r\f\v]|\Z)',
+        r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject|is|category|from|to|cc|bcc):(?:"")?)(?:[ \t]+[^\w&"() \t\n\r\f\v\xa0]+)+(?=[ \t\n\r\f\v]|\Z)',
         lambda m: m.group(0) if m.string.count('"', 0, m.start()) % 2 else m.group(1),
         q,
         flags=re.IGNORECASE,
@@ -2024,11 +2088,30 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # it at the end of the search. Measured on 2026-11-25: `has:"the`, `-has:"the`,
     # `NOT has:"the`, `has:"the the`, `has:"attachment` and `-has:"attachment` each answered the
     # ids of the same search with the closing quote, `has:"the` those of `"has the"` and
-    # `-has:"the` those of `-"has the"`.
-    q = _GMAIL_HAS_UNCLOSED_QUOTE.sub(
-        lambda m: m.group(0) if m.string.count('"', 0, m.start()) % 2 else m.group(0) + '"', q
-    )
+    # `-has:"the` those of `-"has the"`. With a `(` after the quote that no `)` closes, it answers
+    # nothing, and with a `-` in front it is left out: on 2026-12-15 `has:"(`, `has:"(the`,
+    # `has:"the (` and `has:"(()` answered nothing, `-has:"(` and `-has:"(the` every message and
+    # `the -has:"(` the ids of `the`, where `has:"()`, `has:")(`, `has:")`, `has:".` and `has:"-`
+    # answered those of `has`, and `has:"(the)` those of `"has the"`. `NOT has:"(` answered the ids
+    # of `has` that day, and is read here as `NOT has:"("`.
+    unread_has = []
+
+    def _close_has(m):
+        minus, text = m.groups()
+        before = m.string[: m.start()]
+        if before.count('"') % 2:
+            return m.group(0)
+        if text.count("(") <= text.count(")") or re.search(r"\bNOT\s+\Z", before):
+            return m.group(0) + '"'
+        if not minus:
+            unread_has.append(m.group(0))
+        return " "
+
+    q = _GMAIL_HAS_UNCLOSED_QUOTE.sub(_close_has, q)
+    q = _GMAIL_RUN.sub(_gmail_run_filters, q)
     ops: dict[str, list[str]] = {}
+    if unread_has:
+        ops[_GMAIL_NOTHING] = unread_has
 
     def _take(m):
         # An operator inside a quoted run is no operator: the run is the phrase. Measured
@@ -3141,8 +3224,10 @@ _UINT32 = re.compile(r"\+?[0-9]+")
 
 
 def _gmail_uint32(raw: str) -> int:
-    if _UINT32.fullmatch(raw) and int(raw) < 2**32:
-        return int(raw)
+    if _UINT32.fullmatch(raw):
+        number = protojson._bounded_int(raw, (0, 2**32 - 1))
+        if number is not None:
+            return number
     raise gerr.invalid_field_value(
         "max_results", f"Invalid value at 'max_results' (TYPE_UINT32), \"{raw}\""
     )
@@ -7054,8 +7139,10 @@ _INT32 = re.compile(r"[+-]?[0-9]+")
 
 
 def _drive_int32(raw: str) -> int:
-    if _INT32.fullmatch(raw) and -(2**31) <= int(raw) < 2**31:
-        return int(raw)
+    if _INT32.fullmatch(raw):
+        number = protojson._bounded_int(raw, (-(2**31), 2**31 - 1))
+        if number is not None:
+            return number
     raise gerr.invalid_field_value(
         "page_size", f"Invalid value at 'page_size' (TYPE_INT32), \"{raw}\""
     )

@@ -176,9 +176,7 @@
     {
       "operation": "GET /crm/v3/owners/{}",
       "id": "get-/crm/v3/owners/{ownerId}_getById",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented"
     },
     {
       "operation": "GET /crm/v3/properties/{}",
@@ -209,9 +207,14 @@
     {
       "operation": "GET /crm/v3/properties/{}/{}",
       "id": "get-/crm/v3/properties/{objectType}/{propertyName}_getByName",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented",
+      "params": {
+        "locale": {
+          "kind": "missing_param",
+          "severity": "gap",
+          "note": "A property's label is its name, which has no translation to choose between."
+        }
+      }
     },
     {
       "operation": "GET /crm/v4/objects/{}/{}/associations/{}",

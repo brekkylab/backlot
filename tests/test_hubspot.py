@@ -4813,6 +4813,9 @@ def test_hubspot_lists_the_portals_owners(client, admin_h, tokens_yaml):
         ("+0" + first["id"] + "/", ava_h),
         (first["id"] + "?idProperty=ID&idProperty=bogus", ava_h),
         (str(first["userId"]) + "?idProperty=USERID", admin_h),
+        (first["id"] + "?idProperty=%C4%B1d", admin_h),
+        (first["id"] + "?idProperty=%C4%B0D", ava_h),
+        (str(first["userId"]) + "?idProperty=u%C5%BFerId", admin_h),
     ]:
         response = client.get(root + suffix, headers=headers, follow_redirects=False)
         assert response.status_code == 200
@@ -4826,6 +4829,8 @@ def test_hubspot_lists_the_portals_owners(client, admin_h, tokens_yaml):
         ("abc?idProperty=bogus", "Unable to parse value for path parameter: ownerId"),
         ("2147483648", "Unable to parse value for path parameter: ownerId"),
         ("1?idProperty=email", "Invalid enum constant 'email' for class IdProperty"),
+        ("1?idProperty=%20id", "Invalid enum constant ' id' for class IdProperty"),
+        ("1?idProperty=user_id", "Invalid enum constant 'user_id' for class IdProperty"),
     ]:
         response = client.get(root + suffix, headers=admin_h)
         assert response.status_code == 400
@@ -4901,6 +4906,7 @@ def test_hubspot_an_owner_is_the_id_its_records_state(tmp_path):
                 ("Cy", "tom@acme.com", "Tom van Alvarez", {"firstname": "Cy"}),
                 ("Di", "dana@acme.com", "Dana Whitfield", {"hubspot_owner_id": ""}),
                 ("Ed", "dana@acme.com", "Dana Whitfield", {"hubspot_owner_id": "10000"}),
+                ("Fay", "fay@acme.com", "Fay Ng", {"hubspot_owner_id": "0077"}),
             ],
             start=1,
         )
@@ -4908,8 +4914,13 @@ def test_hubspot_an_owner_is_the_id_its_records_state(tmp_path):
     with corpus_client(tmp_path, records) as (owner_client, settings):
         admin = {"Authorization": f"Bearer {settings.admin_token}"}
         owners = owner_client.get("/hubspot/crm/v3/owners", headers=admin).json()["results"]
+        read = [
+            owner_client.get(f"/hubspot/crm/v3/owners/{n}", headers=admin) for n in ("77", "0077")
+        ]
     named = {o["email"]: (o["id"], o["firstName"], o["lastName"]) for o in owners}
     assert named["dana@acme.com"] == ("4242", "Dana", "Whitfield")
+    assert named["fay@acme.com"] == ("0077", "Fay", "Ng")
+    assert [(r.status_code, r.json()["email"]) for r in read] == [(200, "fay@acme.com")] * 2
     tom_id, *tom_name = named["tom@acme.com"]
     assert tom_name == ["Tom", "van Alvarez"]
     assert re.fullmatch(r"[1-9][0-9]{8}", tom_id)

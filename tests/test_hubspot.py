@@ -668,7 +668,6 @@ def test_hubspot_refuses_an_unserved_operation_for_its_credential(client, author
         ("POST", "/hubspot/crm/v4/associations/usage/high-usage-report/abc"),
         ("PATCH", "/hubspot/crm/v3/objects/zzz/1"),
         ("DELETE", "/hubspot/crm/v3/objects/2-999/1"),
-        ("GET", "/hubspot/crm/v3/owners/1"),
         ("POST", "/hubspot/crm/v3/properties/contacts"),
         ("GET", "/hubspot/crm/v3/lists/1"),
         ("PUT", "/hubspot/crm/v3/lists/1/memberships/add"),
@@ -4796,6 +4795,35 @@ def test_hubspot_lists_the_portals_owners(client, admin_h, tokens_yaml):
     ]
     assert (first["type"], first["archived"]) == ("PERSON", False)
     assert first["userId"] == first["userIdIncludingInactive"]
+
+    root = "/hubspot/crm/v3/owners/"
+    for suffix, headers in [
+        (first["id"], admin_h),
+        ("+0" + first["id"] + "/", ava_h),
+        (first["id"] + "?idProperty=ID&idProperty=bogus", ava_h),
+        (str(first["userId"]) + "?idProperty=USERID", admin_h),
+    ]:
+        response = client.get(root + suffix, headers=headers, follow_redirects=False)
+        assert response.status_code == 200
+        assert response.json() == first
+    missing = client.get(root + "0", headers=admin_h)
+    assert missing.status_code == 404
+    assert missing.headers["x-hubspot-notfound"] == "true"
+    archived = client.get(root + first["id"] + "?archived=TRUE&archived=false", headers=ava_h)
+    assert (archived.status_code, archived.content) == (404, missing.content)
+    for suffix, message in [
+        ("abc?idProperty=bogus", "Unable to parse value for path parameter: ownerId"),
+        ("2147483648", "Unable to parse value for path parameter: ownerId"),
+        ("1?idProperty=email", "Invalid enum constant 'email' for class IdProperty"),
+    ]:
+        response = client.get(root + suffix, headers=admin_h)
+        assert response.status_code == 400
+        assert response.json() == {
+            "status": "error",
+            "message": message,
+            "correlationId": response.headers["x-hubspot-correlation-id"],
+        }
+    assert client.get(root + first["id"]).status_code == 401
 
     rows = [
         ({}, ava_h, 200, owners, None),

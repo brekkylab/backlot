@@ -3132,6 +3132,32 @@ async def list_owners(request: Request):
     return out
 
 
+@router.get("/crm/v3/owners/{ownerId}/", include_in_schema=False)
+@router.get(
+    "/crm/v3/owners/{ownerId}",
+    openapi_extra={"parameters": [qp("idProperty"), qp("archived", "boolean")]},
+)
+async def get_owner(ownerId: str, request: Request):
+    """HubSpot reads an owner by id or userId, parsing the path before the query enum
+    (measured 2026-12-15). Owners are portal-wide, as on the list route."""
+    if _caller(request) is None:
+        return _unauthenticated()
+    number = _java_int(ownerId)
+    prop = _first_query(request.query_params, "idProperty") or "id"
+    if number is None:
+        message = "Unable to parse value for path parameter: ownerId"
+    elif prop.lower() not in ("id", "userid"):
+        message = f"Invalid enum constant '{prop}' for class IdProperty"
+    else:
+        if not _flag(_first_query(request.query_params, "archived")):
+            key = "id" if prop.lower() == "id" else "userId"
+            for owner in _owners(auth.conn(request)):
+                if str(owner[key]) == str(number):
+                    return owner
+        return _missing_record()
+    return _EscapedJSONResponse(status_code=400, content={"status": "error", "message": message})
+
+
 _P_PROPERTIES = [qp("archived", "boolean"), qp("dataSensitivity"), qp("properties")]
 _DATA_SENSITIVITIES = ("highly_sensitive", "non_sensitive", "sensitive")
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")

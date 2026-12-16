@@ -39,8 +39,8 @@ from pydantic import BaseModel, ConfigDict
 from backlot import ascii_folding, auth, published, store, synth
 from backlot.acl import Caller
 from backlot.config import get_settings
+from backlot.errors.atlassian import _JAVA_TRIMMED, strip_java_whitespace, uppercase_control_escapes
 from backlot.errors.atlassian import _java_double as _parse_java_double
-from backlot.errors.atlassian import strip_java_whitespace, uppercase_control_escapes
 from backlot.openapi import qp
 from backlot.routers import json_body
 
@@ -720,6 +720,19 @@ def _first_query(qp, name: str):
     `archived=&archived=true` and `archived=yes&archived=true` like `archived=false`."""
     values = qp.getlist(name)
     return values[0] if values else None
+
+
+def _java_case_key(value: str) -> str:
+    """``value`` with each character upper-cased and then lower-cased, keeping a character whose
+    mapping is longer than one, so two strings share a key when Java's `equalsIgnoreCase` calls
+    them equal. Java lower-cases U+0130 to `i`, where Python's lower case of it is two
+    characters."""
+    out = []
+    for c in value:
+        upper = c.upper() if len(c.upper()) == 1 else c
+        lower = "i" if upper == "\u0130" else upper.lower()
+        out.append(lower if len(lower) == 1 else upper)
+    return "".join(out)
 
 
 def _props(row) -> dict:
@@ -2666,6 +2679,31 @@ async def list_objects(object_type: str, request: Request):
     )
 
 
+def _contact_by_email(conn, spellings, value: str, visible):
+    """The first contact the caller may read, in id order, whose address matches ``value`` as
+    api.hubapi.com matched an address sent as the record's id on 2026-12-16. ``value``
+    loses the characters :data:`_JAVA_TRIMMED` holds at both ends, so a tab, a line feed, U+001F
+    and spaces around the address went, while a U+00A0 or a U+2003 before it matched nothing. The
+    two are then compared by :func:`_java_case_key`, under which the address with `ſ` for an `s`,
+    `ı` or U+0130 for an `i`, or in upper case matched."""
+    key = _java_case_key(value.strip(_JAVA_TRIMMED))
+    after = None
+    while batch := store.list_hubspot_objects(
+        conn,
+        spellings,
+        after_id=after,
+        visible_ids=visible,
+        limit=2000,
+        prefilter=("length(json_extract(properties, '$.email')) = ?", [len(key)]),
+    ):
+        after = batch[-1]["id"]
+        for row in batch:
+            email = _props(row).get("email")
+            if isinstance(email, str) and _java_case_key(email) == key:
+                return row
+    return None
+
+
 @router.get(
     "/crm/v3/objects/{object_type}/{record_id}",
     response_model=HubspotObject,
@@ -2685,26 +2723,18 @@ async def get_object(object_type: str, record_id: str, request: Request):
     visible = auth.visible_ids(request, caller)
     prop = _first_query(request.query_params, "idProperty")
     if prop is not None:
-        # HubSpot contact reads match email in either case and trim surrounding spaces
-        # (measured 2026-12-15); archived unique-property reads are refused first.
+        # Real refused `archived=true` beside each `idProperty` it was sent with (`email`,
+        # `domain`, `bogus`, an empty one) on contacts, companies and deals, whether the value
+        # named a record or not (2026-12-15, 2026-12-16).
         if _flag(_first_query(request.query_params, "archived")):
             return _error(
                 400,
-                "Cannot fetch deleted objects by unique property. More than one deleted object may have the same unique property",
+                "Cannot fetch deleted objects by unique property. "
+                "More than one deleted object may have the same unique property",
             )
         if _canonical(object_type) != "contacts" or prop not in ("email", "hs_additional_emails"):
             return _missing_record()
-        rows = store.list_hubspot_objects(
-            auth.conn(request),
-            _aliases(object_type),
-            visible_ids=visible,
-            limit=1,
-            prefilter=(
-                "lower(json_extract(properties, '$.email')) = ?",
-                [record_id.strip().lower()],
-            ),
-        )
-        row = rows[0] if rows else None
+        row = _contact_by_email(auth.conn(request), _aliases(object_type), record_id, visible)
     else:
         record_id = _record_id(record_id)
         if isinstance(record_id, JSONResponse):

@@ -3075,13 +3075,41 @@ def test_github_issue_search_refuses_a_query_less_search(gh_client, gh_admin_h):
 
 # An issue search's `q`, and the `total_count` it answers over the `gh_client` corpus: 11 issues
 # and pull requests, of them 2 issues, 1 pull request merged and closed, 2 labelled `bug`, one of
-# those also `gateway`, and 5 by bob.
-_ISSUE_SEARCH_NEGATIONS = {
+# those also `gateway`, 5 by bob, and 10 holding the word `the`, one of those labelled `bug`.
+_ISSUE_SEARCH_QUALIFIERS = {
     "is:issue": 2,
     "is:merged": 1,
     "label:bug": 2,
     "author:bob": 5,
     "state:closed": 1,
+    "state:open": 10,
+    # a state is matched as written, and an `is:` or `type:` value in any case
+    "state:CLOSED": 0,
+    "state:Open": 0,
+    "is:CLOSED": 1,
+    "type:ISSUE": 2,
+    # a qualifier follows a space, a tab, LF, CR, FF or VT, and nothing else
+    "the": 10,
+    "the label:bug": 1,
+    "the -label:bug": 9,
+    "the\t-label:bug": 9,
+    "the\n-label:bug": 9,
+    "the\r-label:bug": 9,
+    "the\f-label:bug": 9,
+    "the\v-label:bug": 9,
+    "the \x1clabel:bug": 0,
+    "the \x1c-label:bug": 0,
+    "the \xa0-label:bug": 0,
+    "the\xa0-label:bug": 0,
+    # a `"` nothing closes is dropped, and a qualifier is read after a quoted run and not inside one
+    'the "label:bug': 1,
+    'the "-label:bug': 9,
+    '"the label:bug': 1,
+    '"the"label:bug': 1,
+    'the "label:bug"': 0,
+    'the "-label:bug"': 0,
+    '"the label:bug"': 0,
+    'the"label:bug': 0,
     # a negated label, author, state or `is:merged` leaves out what the qualifier keeps
     "-label:bug": 9,
     "-label:BUG": 9,
@@ -3111,21 +3139,21 @@ _ISSUE_SEARCH_NEGATIONS = {
 }
 
 
-def test_github_issue_search_reads_a_negated_qualifier_as_real_does(
-    gh_client, gh_admin_h, monkeypatch
-):
-    """Each `q` answered as :func:`backlot.routers.github._issue_negations` records real
-    answering it beside `repo:psf/requests`."""
+def test_github_issue_search_reads_a_qualifier_as_real_does(gh_client, gh_admin_h, monkeypatch):
+    """Each `q` answered as :func:`backlot.routers.github._issue_negations`,
+    :func:`backlot.routers.github._issue_qual_match` and
+    :func:`backlot.routers.github.search_issues` record real answering it beside
+    `repo:psf/requests`."""
     from backlot.routers import github as gh
 
     # one search per entry, past real's 30-a-minute cap
     monkeypatch.setattr(gh.get_settings(), "github_enforce_rate_limits", False)
     c, _ = gh_client
     answered = {}
-    for q in _ISSUE_SEARCH_NEGATIONS:
+    for q in _ISSUE_SEARCH_QUALIFIERS:
         r = c.get("/github/search/issues", headers=gh_admin_h, params={"q": q})
         answered[q] = r.json()["total_count"]
-    assert answered == _ISSUE_SEARCH_NEGATIONS
+    assert answered == _ISSUE_SEARCH_QUALIFIERS
 
 
 def test_github_errors_answer_githubs_envelope(gh_client, gh_admin_h, gh_org):
@@ -3920,7 +3948,7 @@ _COUNTED_TOKEN_SHAPED = [
 
 
 #: (method, path, whether it is refused, the status a caller it does not refuse gets). The first
-#: fifty-five are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
+#: sixty-four are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
 #: `/orgs/{}` path `/organizations/{id}` is rewritten to, the fourteenth on a path whose
 #: slash-terminated spelling a route matches, and the thirty-seven after the two custom-pattern dry
 #: runs on `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`,
@@ -3951,6 +3979,15 @@ _UNSERVED_ROWS = [
     ("GET", "/github/organizations/1/settings/billing/usage", True, 404),
     ("POST", "/github/repos/{org}/codebase/git/trees", True, 404),
     ("POST", "/github/repos/{org}/codebase/issues/1/artifacts", True, 404),
+    ("GET", "/github/repos/{org}/codebase/pulls/1/artifacts", True, 404),
+    *(
+        (method, "/github/repos/{org}/codebase/pulls/1/artifacts/1", True, 404)
+        for method in ("GET", "PUT", "PATCH", "DELETE")
+    ),
+    ("POST", "/github/repos/{org}/codebase/code-scanning/agentic-autofixes", True, 404),
+    ("GET", "/github/repos/{org}/codebase/dependabot/updates/1", True, 404),
+    ("POST", "/github/repos/{org}/codebase/dependabot/updates", True, 404),
+    ("POST", "/github/repos/{org}/codebase/dependabot/updates/multi-ecosystem-groups/x", True, 404),
     (
         "POST",
         "/github/repos/{org}/codebase/security-advisories/GHSA-gc5v-m9x4-r6x2/comments",
@@ -4031,6 +4068,15 @@ _BASIC_NO_TOKEN_STATUS = {
     ("POST", "/github/repos/{org}/codebase/git/trees"): 404,
     ("GET", "/github/repos/{org}/codebase/actions/artifacts/1/zip"): 404,
     ("GET", "/github/organizations/1/settings/billing/usage"): 404,
+    ("GET", "/github/repos/{org}/codebase/pulls/1/artifacts"): 404,
+    ("GET", "/github/repos/{org}/codebase/pulls/1/artifacts/1"): 404,
+    ("PUT", "/github/repos/{org}/codebase/pulls/1/artifacts/1"): 404,
+    ("PATCH", "/github/repos/{org}/codebase/pulls/1/artifacts/1"): 404,
+    ("DELETE", "/github/repos/{org}/codebase/pulls/1/artifacts/1"): 404,
+    ("POST", "/github/repos/{org}/codebase/code-scanning/agentic-autofixes"): 404,
+    ("GET", "/github/repos/{org}/codebase/dependabot/updates/1"): 404,
+    ("POST", "/github/repos/{org}/codebase/dependabot/updates"): 404,
+    ("POST", "/github/repos/{org}/codebase/dependabot/updates/multi-ecosystem-groups/x"): 404,
 }
 
 
@@ -4045,25 +4091,26 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     value that names no token, each carrying the version echo. A row not refused is the router's
     answer for any caller. Real was measured on each row but the last and the two custom-pattern dry
     runs with a bad bearer, an unknown scheme and a bearer after a tab, with each header below on
-    each refused row before the dry runs, and with no header on the first eleven. The two dry runs
-    were measured with no header, unpinned and pinned to `1999-01-01`, `Bearer nope`, `Digest x`,
-    and `Basic Zm9vOmJhcg==`, unpinned and pinned (their baseline note). Real answered the unpinned
-    `Basic` value there with the feature 404 a token gets, `Feature not available…`, where this test
-    asserts the 401 every baseline gap gives, and a token's 404 there carries that message too,
-    where the admin token here gets the router's 404. On the two refused rows between `git/trees`
-    and the dry runs and the two under `/agents/automations`, two of those headers have no answer of
-    real's: a bearer after a tab that resolves was not sent on the two writes, and
-    `Basic Zm9vOmJhcg==` on the two under `/agents/automations` was answered 403 "API rate limit
-    exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
-    `rules/branches` real answered `Digest x` with the public repository's 200 list of refs, 302 to
-    the archive, 404 for the comparison or 200 `[]` of rules, and a bearer after a tab with 401 "Bad
-    credentials"; here `Digest x` is 401 "Requires authentication", and a bearer after a tab on a
-    row of `_TAB_BEARER_ROWS` is asserted there. On `planning-statuses` real asked for no
-    credential: no header, `Basic Zm9vOmJhcg==` and each header below that carries none but
-    `Bearer<TAB>nope` were its 404 with the echo, or the version's 400 when pinned to `1999-01-01`,
-    and `Bearer<TAB>nope` was 401 "Bad credentials"; here each of those but the pinned `Basic` value
-    is 401 "Requires authentication", and a bearer after a tab on a row of `_COUNTED_APART_ROWS` is
-    asserted there.
+    each refused row before the dry runs, and with no header on the first eleven and on the nine
+    from `pulls/1/artifacts` to `dependabot/updates/multi-ecosystem-groups/x`, those nine on a
+    repository that does not exist. The two dry runs were measured with no header, unpinned and
+    pinned to `1999-01-01`, `Bearer nope`, `Digest x`, and `Basic Zm9vOmJhcg==`, unpinned and pinned
+    (their baseline note). Real answered the unpinned `Basic` value there with the feature 404 a
+    token gets, `Feature not available…`, where this test asserts the 401 Backlot gives them, and a
+    token's 404 there carries that message too, where the admin token here gets the router's 404.
+    On `issues/1/artifacts`, the `security-advisories` comments and the two under
+    `/agents/automations`, two of those headers have no answer of real's: a bearer after a tab that
+    resolves was not sent on those two writes, and `Basic Zm9vOmJhcg==` on the two under
+    `/agents/automations` was answered 403 "API rate limit exceeded" with no `x-ratelimit-*`. On
+    `git/matching-refs`, `tarball`, `zipball`, `compare` and `rules/branches` real answered
+    `Digest x` with the public repository's 200 list of refs, 302 to the archive, 404 for the
+    comparison or 200 `[]` of rules, and a bearer after a tab with 401 "Bad credentials"; here
+    `Digest x` is 401 "Requires authentication", and a bearer after a tab on a row of
+    `_TAB_BEARER_ROWS` is asserted there. On `planning-statuses` real asked for no credential: no
+    header, `Basic Zm9vOmJhcg==` and each header below that carries none but `Bearer<TAB>nope` were
+    its 404 with the echo, or the version's 400 when pinned to `1999-01-01`, and `Bearer<TAB>nope`
+    was 401 "Bad credentials"; here each of those but the pinned `Basic` value is 401 "Requires
+    authentication", and a bearer after a tab on a row of `_COUNTED_APART_ROWS` is asserted there.
 
     On the two refused rows under `/agents` no version is read
     (`backlot.routers.github.honours_api_version`): their answers carry no echo, and a pinned
@@ -4172,6 +4219,60 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
             "GET",
             "/github/orgs/{org}/settings/billing/usage",
             "https://docs.github.com/rest/billing/usage#get-billing-usage-report-for-an-organization",
+            None,
+        ),
+        (
+            "GET",
+            "/github/repos/{org}/codebase/pulls/1/artifacts",
+            "https://docs.github.com/rest/pulls/artifacts#list-pull-request-artifacts",
+            None,
+        ),
+        (
+            "GET",
+            "/github/repos/{org}/codebase/pulls/1/artifacts/1",
+            "https://docs.github.com/rest/pulls/artifacts#get-a-pull-request-artifact",
+            None,
+        ),
+        (
+            "PUT",
+            "/github/repos/{org}/codebase/pulls/1/artifacts/1",
+            "https://docs.github.com/rest/pulls/artifacts#create-or-update-a-pull-request-artifact",
+            None,
+        ),
+        (
+            "PATCH",
+            "/github/repos/{org}/codebase/pulls/1/artifacts/1",
+            "https://docs.github.com/rest/pulls/artifacts#update-a-pull-request-artifact",
+            None,
+        ),
+        (
+            "DELETE",
+            "/github/repos/{org}/codebase/pulls/1/artifacts/1",
+            "https://docs.github.com/rest/pulls/artifacts#delete-a-pull-request-artifact",
+            None,
+        ),
+        (
+            "POST",
+            "/github/repos/{org}/codebase/code-scanning/agentic-autofixes",
+            "https://docs.github.com/rest/code-scanning/code-scanning#send-code-scanning-alerts-to-agentic-autofix",
+            None,
+        ),
+        (
+            "GET",
+            "/github/repos/{org}/codebase/dependabot/updates/1",
+            "https://docs.github.com/rest/dependabot/updates#get-a-dependabot-version-update-job",
+            None,
+        ),
+        (
+            "POST",
+            "/github/repos/{org}/codebase/dependabot/updates",
+            "https://docs.github.com/rest/dependabot/updates#trigger-a-dependabot-version-update",
+            None,
+        ),
+        (
+            "POST",
+            "/github/repos/{org}/codebase/dependabot/updates/multi-ecosystem-groups/x",
+            "https://docs.github.com/rest/dependabot/updates#trigger-dependabot-version-updates-for-a-multi-ecosystem-group",
             None,
         ),
     ],

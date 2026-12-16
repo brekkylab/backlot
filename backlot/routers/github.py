@@ -1106,7 +1106,45 @@ _BASIC_NO_TOKEN_NOT_FOUND = (
         published.operations(("GET /orgs/{}/settings/billing/usage",)),
         "https://docs.github.com/rest/billing/usage#get-billing-usage-report-for-an-organization",
     ),
+    (
+        published.operations(("GET /repos/{}/{}/pulls/{}/artifacts",)),
+        "https://docs.github.com/rest/pulls/artifacts#list-pull-request-artifacts",
+    ),
+    (
+        published.operations(("GET /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#get-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("PUT /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#create-or-update-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("PATCH /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#update-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("DELETE /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#delete-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/code-scanning/agentic-autofixes",)),
+        "https://docs.github.com/rest/code-scanning/code-scanning#send-code-scanning-alerts-to-agentic-autofix",
+    ),
+    (
+        published.operations(("GET /repos/{}/{}/dependabot/updates/{}",)),
+        "https://docs.github.com/rest/dependabot/updates#get-a-dependabot-version-update-job",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/dependabot/updates",)),
+        "https://docs.github.com/rest/dependabot/updates#trigger-a-dependabot-version-update",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/dependabot/updates/multi-ecosystem-groups/{}",)),
+        "https://docs.github.com/rest/dependabot/updates#trigger-dependabot-version-updates-for-a-multi-ecosystem-group",
+    ),
 )
+#: The one of those whose body real reads ahead of the 404 (:func:`_a_repository_update_refusal`).
+_REPOSITORY_UPDATE = published.operations(("PATCH /repos/{}/{}",))
 #: The operations real answers a caller who sends no credential with the operation's own refusal,
 #: its status and `documentation_url`, when the last segment of the path is spelled with an escape
 #: (:func:`_an_escaped_operation_refusal`).
@@ -1465,17 +1503,20 @@ async def refuse_an_unserved_operation(request: Request) -> None:
     `Authorization`.
 
     A `Basic` value that names no token, on a repository or organization that does not exist (which
-    real answers as one the caller cannot see), was answered on the seven operations of
+    real answers as one the caller cannot see), was answered on the first seven operations of
     :data:`_BASIC_NO_TOKEN_NOT_FOUND` with the 404 "Not Found" and the operation's own
     `documentation_url`, and on `PATCH /repos/{owner}/{repo}` with the 400 of
     :func:`_a_repository_update_refusal` ahead of it, each with the echo and the five and each
-    moving `x-ratelimit-used` by one (api.github.com, `Basic eDp5`, 2026-11-18 UTC). On a public
+    moving `x-ratelimit-used` by one (api.github.com, `Basic eDp5`, 2026-11-18 UTC). The other nine
+    answered `Basic Zm9vOmJhcg==` there with the same 404, the writes among them with no body, `[]`
+    and `x` alike, each with the echo and the five and each counted (2026-12-16). On a public
     repository real answered `DELETE /repos/{owner}/{repo}` with the 403 "Must have admin rights to
     Repository.", `POST …/forks` with the 401 "You must be logged in to do that." and
     `GET …/actions/artifacts/{artifact_id}/zip` with the 403 "You must have the actions scope to
-    download artifacts." (2026-10-26); here every repository is answered as one the caller cannot
-    see, as the served routes answer this caller as if every repository needed a credential. On
-    `DELETE /user/keys/1`, `POST /user/gpg_keys`, `GET /user/packages` and `GET /gists/starred`
+    download artifacts." (2026-10-26), and `GET …/dependabot/updates/{update_job_id}` with the 401
+    "Requires authentication" (2026-12-16); here every repository is answered as one the caller
+    cannot see, as the served routes answer this caller as if every repository needed a credential.
+    On `DELETE /user/keys/1`, `POST /user/gpg_keys`, `GET /user/packages` and `GET /gists/starred`
     real's answer was the 401 "Requires authentication" (2026-10-26); on those four and on each
     operation not measured, it is :func:`_require`'s 401 after the version, carrying both.
 
@@ -1544,7 +1585,7 @@ async def refuse_an_unserved_operation(request: Request) -> None:
         )
         if documentation_url is not None:
             message = None
-            if request.method == "PATCH":
+            if published.includes(_REPOSITORY_UPDATE, request.method, path):
                 message = _a_repository_update_refusal(await request.body())
             status, message = (404, "Not Found") if message is None else (400, message)
             exc = HTTPException(status_code=status, detail=message)
@@ -3580,8 +3621,12 @@ def _repo_visibility_keeps(value: str | None) -> Callable[[bool], bool] | None:
 # the line :func:`odata.is_blank` draws. Every run collapses to one space, so the ends are
 # stripped of spaces only and a separator at an end stays free text.
 _GH_Q_WS = re.compile(r"[^\S\x1c-\x1f]+")
-# A qualifier, with the `-` that negates it when one starts its term.
-_GH_OP = re.compile(r'(?:(?<!\S)(-))?(\w+):("[^"]*"|\S+)')
+# A qualifier as an issue search reads one, with the `-` that negates it, and what it follows in
+# the first group: the start of `q` or a space, a tab, LF, CR, FF or VT, with the `"` between them
+# when no later `"` closes it, or a quoted run. After U+00A0, U+001C, `-`, `.`, `,`, `(` or `)` it
+# is free text, and the last alternative keeps a quoted run, with what looks like a qualifier
+# inside it, as free text too (see :func:`search_issues`).
+_GH_OP = re.compile(r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?(\w+):("[^"]*"|\S+)|"[^"]*"')
 # The qualifiers each search endpoint honors. They differ because the resources do: an issue has a
 # state and an author, a file has a path and an extension. A key absent from the set stays as free
 # text, which is also what real does with a qualifier it does not know.
@@ -3605,12 +3650,13 @@ def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple
     quals: dict[str, list[str]] = {}
 
     def _take(m):
-        key = m.group(2).lower()
-        if key in keys:
-            negated = m.group(1) is not None
+        before, minus, key, value = m.groups()
+        if key is not None and key.lower() in keys:
+            key = key.lower()
+            negated = minus is not None
             name = "-" + key if negated and key in negatable else key
-            quals.setdefault(name, []).append(m.group(3).strip('"'))
-            return "- " if negated and key not in negatable else " "
+            quals.setdefault(name, []).append(value.strip('"'))
+            return before + ("- " if negated and key not in negatable else " ")
         return m.group(0)
 
     free = _GH_Q_WS.sub(" ", _GH_OP.sub(_take, q)).strip(" ")
@@ -3677,8 +3723,13 @@ def _issue_qual_match(row, quals: dict) -> bool:
             return False
         if v == "merged" and not row["merged_at"]:
             return False
+    # A state is matched as written, as a negated one is (see :func:`_issue_negations`):
+    # `state:closed timeout` answered 803 beside `repo:psf/requests`, where `state:CLOSED timeout`
+    # and `state:Open timeout` answered 0 (measured against api.github.com on 2026-12-14). An `is:`
+    # or `type:` value is matched in any case: `is:CLOSED timeout` answered that 803 too, and
+    # `is:PR timeout` and `type:PR timeout` the 125 of `is:pr timeout` (measured 2026-12-15).
     for v in quals.get("state", []):
-        if row["state"] != v.lower():
+        if row["state"] != v:
             return False
     for v in quals.get("label", []):
         if v.lower() not in labels:
@@ -3794,7 +3845,20 @@ async def search_issues(
     U+200B were each the search's 200 with `total_count` 0 (measured against api.github.com on
     2026-11-21 and 2026-11-24, UTC). So was each of U+001C to U+001F followed by a space and
     `is:issue`, and `is:issue` followed by U+001C with or without a space between (measured
-    2026-11-26, UTC)."""
+    2026-11-26, UTC).
+
+    A qualifier is one only at the start of `q` or after a space, a tab, LF, CR, FF or VT. Beside
+    `repo:psf/requests`, `timeout` and one of those six before `-label:Bug` answered 818, the 843
+    of `timeout` less the 25 of `label:Bug`, where `timeout`, a space, U+001C and `label:Bug`
+    answered 0, and so did `-label:Bug` after a space and U+001C, after a space and U+00A0, and
+    after U+00A0 alone (measured 2026-12-14, UTC).
+
+    A `"` changes that (measured 2026-12-15, UTC). One that opens a term and that no later `"`
+    closes is dropped: `"label:Bug` and `"timeout label:Bug` answered the 25 of `label:Bug` beside
+    `timeout`, and `"-label:Bug` the 818. A closed run is a phrase and holds no qualifier:
+    `"label:Bug"`, `"-label:Bug"` and `"timeout label:Bug"` answered 0. A qualifier right after a
+    closed run is read, `"x"label:Bug` answering the 7 of `"x" label:Bug`, and one after a `"`
+    inside a term, `x"label:Bug`, is not, at 0."""
     caller = _require(request)
     if not odata.strip_blanks(q):
         raise _search_validation_failed("q")

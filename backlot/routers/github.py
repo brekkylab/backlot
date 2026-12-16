@@ -6846,7 +6846,6 @@ def _pr_obj(
     api_base: str = "",
     ids=None,
     files=None,
-    repo_files=None,
     version: str = DEFAULT_API_VERSION,
     listing: bool = False,
 ) -> dict:
@@ -6878,13 +6877,13 @@ def _pr_obj(
     if not listing:
         # one _RepoFiles for both the changeset and the review-comment resolution below, so a file
         # either of them touches is read once
-        src = repo_files if repo_files is not None else _RepoFiles(conn, repo, ids)
+        src = _RepoFiles(conn, repo, ids)
         if files is None:
             files = _pr_files(conn, owner, repo, row, api_base, ids, src)
         counts = {
             "commits": 1,
             # Summed over the synthesized changeset rather than guessed from the body length, so
-            # these agree with what /pulls/{n}/files reports. They used to contradict it.
+            # these agree with what /pulls/{n}/files reports.
             "additions": sum(f["additions"] for f in files),
             "deletions": sum(f["deletions"] for f in files),
             "changed_files": len(files),

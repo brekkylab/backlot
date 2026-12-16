@@ -10875,7 +10875,6 @@ def test_sheets_values_get_rejects_a_start_outside_the_grid(base, admin_h, sheet
     r = _values(base, admin_h, sheet_id, rng)
     assert r.status_code == 400
     assert r.json()["error"]["message"].startswith(f"Range (Sheet1!{named}) ")
-    assert r.json()["error"]["message"].startswith("Range (Sheet1!")
     assert r.json()["error"]["message"].endswith(
         "exceeds grid limits. Max rows: 1000, max columns: 26"
     )

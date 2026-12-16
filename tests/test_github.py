@@ -3948,7 +3948,7 @@ _COUNTED_TOKEN_SHAPED = [
 
 
 #: (method, path, whether it is refused, the status a caller it does not refuse gets). The first
-#: fifty-five are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
+#: sixty-four are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
 #: `/orgs/{}` path `/organizations/{id}` is rewritten to, the fourteenth on a path whose
 #: slash-terminated spelling a route matches, and the thirty-seven after the two custom-pattern dry
 #: runs on `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`,
@@ -3979,6 +3979,15 @@ _UNSERVED_ROWS = [
     ("GET", "/github/organizations/1/settings/billing/usage", True, 404),
     ("POST", "/github/repos/{org}/codebase/git/trees", True, 404),
     ("POST", "/github/repos/{org}/codebase/issues/1/artifacts", True, 404),
+    ("GET", "/github/repos/{org}/codebase/pulls/1/artifacts", True, 404),
+    *(
+        (method, "/github/repos/{org}/codebase/pulls/1/artifacts/1", True, 404)
+        for method in ("GET", "PUT", "PATCH", "DELETE")
+    ),
+    ("POST", "/github/repos/{org}/codebase/code-scanning/agentic-autofixes", True, 404),
+    ("GET", "/github/repos/{org}/codebase/dependabot/updates/1", True, 404),
+    ("POST", "/github/repos/{org}/codebase/dependabot/updates", True, 404),
+    ("POST", "/github/repos/{org}/codebase/dependabot/updates/multi-ecosystem-groups/x", True, 404),
     (
         "POST",
         "/github/repos/{org}/codebase/security-advisories/GHSA-gc5v-m9x4-r6x2/comments",
@@ -4092,6 +4101,14 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     and `Bearer<TAB>nope` was 401 "Bad credentials"; here each of those but the pinned `Basic` value
     is 401 "Requires authentication", and a bearer after a tab on a row of `_COUNTED_APART_ROWS` is
     asserted there.
+
+    The nine rows from `pulls/1/artifacts` to `dependabot/updates/multi-ecosystem-groups/x` were
+    measured on 2026-12-16 (their baseline notes). `Digest x`, `nope`, an empty `Authorization`,
+    `Bearer<TAB>nope`, `Basic<TAB>!!!!` and a token after a tab were each 401 "Requires
+    authentication" with none of the five on the seven they were sent to, all but `PATCH` and
+    `DELETE` of one artifact. `Basic Zm9vOmJhcg==` is where real differs from the 401 asserted here:
+    it answered 404 "Not Found" with the operation's own `documentation_url` on six of those seven,
+    and on `GET …/dependabot/updates/1` the 401 with its own `documentation_url`.
 
     On the two refused rows under `/agents` no version is read
     (`backlot.routers.github.honours_api_version`): their answers carry no echo, and a pinned

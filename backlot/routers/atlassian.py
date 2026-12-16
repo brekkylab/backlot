@@ -5619,12 +5619,14 @@ def _confluence_page(
     # and a `content?type=blogpost` listing gave 30 blog posts on public sites the same forms. A
     # blog post's `webui` holds a date and its title's segment: each run of characters other than
     # ASCII letters, digits, `-`, `_` and `.` as one space, the ends dropped, each space left
-    # written `+`. The date was the UTC date of `history.createdDate` on 28 of the 30 and the day
-    # before it on two; a corpus gives no time zone, so this server takes the UTC date.
+    # written `+`. A title with none of those characters has no segment, and its `webui` ends at the
+    # id with no slash (2026-12-16, on one blog post). The date was the UTC date of
+    # `history.createdDate` on 28 of the 30 and the day before it on two; a corpus gives no time
+    # zone, so this server takes the UTC date.
     if ctype == "blogpost":
         day = synth.utc_datetime(created).strftime("%Y/%m/%d")
         segment = "+".join(re.sub(r"[^A-Za-z0-9_.-]+", " ", row["title"]).split())
-        webui = f"/spaces/{key}/blog/{day}/{cid}/{segment}"
+        webui = f"/spaces/{key}/blog/{day}/{cid}" + (f"/{segment}" if segment else "")
         editui = f"/spaces/{key}/blog/edit-v2/{cid}"
     else:
         webui = f"/spaces/{key}/{ctype}s/{cid}"
@@ -5791,9 +5793,7 @@ def _confluence_page(
     }
     # The read of one content carries eight `_links` in this order, measured on a Confluence Cloud
     # site's `/wiki/rest/api/content/{id}` on 2026-12-07 over seven pages, each of which gave
-    # `edituiv2`, `context`, `self`, `collection` and `base` in the form served here, and an
-    # `editui` of `/pages/resumedraft.action?draftId={id}`, which the same pages no longer gave on
-    # 2026-12-15.
+    # `edituiv2`, `context`, `self`, `collection` and `base` in the form served here.
     if single:
         links = {
             "editui": links["editui"],

@@ -11555,17 +11555,18 @@ def test_confluence_blog_post_links_take_the_forms_real_sends(tmp_path):
         "visibility": "public",
     }
     rows = [
-        # title, created, the date and the title's segment in `webui`
-        ("Post", "2026-12-15T05:59:55Z", "2026/12/15", "Post"),
-        ("Q3: roadmap & plans", "2024-03-06T01:34:10Z", "2024/03/06", "Q3+roadmap+plans"),
-        ("  v1.2_rc-1 (draft)! ", "2024-05-12T23:59:59Z", "2024/05/12", "v1.2_rc-1+draft"),
-        ("Caf\u00e9\u2014menu + prices", "2025-01-01T00:00:00Z", "2025/01/01", "Caf+menu+prices"),
+        # title, created, what follows `/blog/` in `webui`
+        ("Post", "2026-12-15T05:59:55Z", "2026/12/15/{id}/Post"),
+        ("Q3: roadmap & plans", "2024-03-06T01:34:10Z", "2024/03/06/{id}/Q3+roadmap+plans"),
+        ("  v1.2_rc-1 (draft)! ", "2024-05-12T23:59:59Z", "2024/05/12/{id}/v1.2_rc-1+draft"),
+        ("Caf\u00e9\u2014menu + prices", "2025-01-01T00:00:00Z", "2025/01/01/{id}/Caf+menu+prices"),
+        ("\uc124\uce58 \uc548\ub0b4", "2019-01-14T09:00:00Z", "2019/01/14/{id}"),
     ]
     settings = tiny_corpus(
         tmp_path,
         [
             {**post, "doc_id": f"b-{i}", "title": title, "created": created, "updated": created}
-            for i, (title, created, _, _) in enumerate(rows)
+            for i, (title, created, _) in enumerate(rows)
         ],
     )
     key = synth.confluence_space_key("eng")
@@ -11576,7 +11577,7 @@ def test_confluence_blog_post_links_take_the_forms_real_sends(tmp_path):
         api = "/atlassian/wiki/rest/api"
         listed = c.get(f"{api}/content", headers=headers, params={"type": "blogpost"}).json()
         by_title = {r["title"]: r for r in listed["results"]}
-        for title, _, day, segment in rows:
+        for title, _, dated in rows:
             row = by_title[title]
             cid = row["id"]
             read = c.get(f"{api}/content/{cid}", headers=headers).json()["_links"]
@@ -11594,7 +11595,7 @@ def test_confluence_blog_post_links_take_the_forms_real_sends(tmp_path):
                 )
             )
             edit = f"/spaces/{key}/blog/edit-v2/{cid}"
-            webui = f"/spaces/{key}/blog/{day}/{cid}/{segment}"
+            webui = f"/spaces/{key}/blog/" + dated.format(id=cid)
             expected.append(([edit, edit, webui], [edit, webui], [edit, webui], webui))
     assert answered == expected
 

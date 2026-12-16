@@ -6091,6 +6091,49 @@ async def drive_files_permissions(file_id: str, request: Request):
     return body if projected is None else JSONResponse(projected)
 
 
+@router.get(
+    "/drive/v3/files/{file_id}/permissions/{permission_id}",
+    openapi_extra={"parameters": [qp("fields")]},
+)
+async def drive_files_permission_get(file_id: str, permission_id: str, request: Request):
+    conn = auth.conn(request)
+    caller = _require(request)
+    _drive_typed(request, "supportsAllDrives", "supportsTeamDrives", "useDomainAdminAccess")
+    _refuse_an_undecodable_path(request)
+    _drive_refuse_a_trailing_comma(request)
+    _drive_refuse_a_permissions_view(request)
+    if _drive_true(request, "useDomainAdminAccess"):
+        raise gerr.not_found_file(file_id)
+    ids = auth.visible_ids(request, caller)
+    row = store.gdrive_by_id(conn, file_id, visible_ids=ids)
+    if row is None:
+        name = _drive_folder_name_by_id(conn, file_id)
+        if name is None or not store.drive_folder_has_visible(conn, name, ids):
+            raise gerr.not_found_file(file_id)
+        permissions = _drive_permissions(conn, file_id, folder=name)
+    else:
+        permissions = _drive_permissions(conn, row["id"])
+    if (
+        not caller.is_admin
+        and not _drive_file_capabilities(
+            row is None or row["subtype"] == "folder",
+            row is not None and _drive_owned_by(row["author_email"], caller.email),
+        )["canEdit"]
+    ):
+        raise gerr.insufficient_file_permissions()
+    perm = next((p for p in permissions if p.get("id") == permission_id), None)
+    if perm is None:
+        raise gerr.not_found_permission(permission_id)
+    mask = gerr.first_repeat(request.query_params, "fields")
+    if mask is None:
+        return _drive_permission_view(perm)
+    paths = _drive_mask(mask)
+    if paths is None:
+        return _drive_permission_view(perm)
+    _check_mask(paths, _DRIVE_PERMISSION_FIELDS)
+    return _drive_trim_object(perm, paths, None, _DRIVE_PERMISSION_DEFAULT)
+
+
 # --- Google Workspace editors read APIs (Docs / Sheets / Slides) ------------------
 #
 # Drive `files.export` renders a native editor file to text, but editor-aware clients (mirage)
@@ -6967,8 +7010,12 @@ def _drive_permissions(conn, file_id: str, *, folder: str | None = None) -> list
 
 def _drive_permission_view(p: dict) -> dict:
     """The default `permissions.list` projection: real answers id, type, kind and role with no
-    mask; emailAddress, displayName and the rest appear only under an explicit mask (`*`)."""
-    return {k: p[k] for k in ("id", "type", "kind", "role") if k in p}
+    mask (plus allowFileDiscovery on anyone/domain permissions); emailAddress, displayName and
+    the rest appear only under an explicit mask (`*`)."""
+    keys = ("id", "type", "kind", "role")
+    if p.get("type") in ("anyone", "domain"):
+        keys = ("id", "type", "kind", "role", "allowFileDiscovery")
+    return {k: p[k] for k in keys if k in p}
 
 
 def _typed_query(request: Request, readers: dict) -> dict[str, list]:

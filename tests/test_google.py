@@ -8543,7 +8543,12 @@ def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, a
     doc = _drive_find(client, admin_h, name)["id"]
     url = f"/drive/v3/files/{doc}/permissions"
     bare = client.get(url, headers=admin_h).json()["permissions"]
-    assert bare and all(set(x) == {"id", "type", "kind", "role"} for x in bare)
+    assert bare and all(
+        set(x)
+        == {"id", "type", "kind", "role"}
+        | ({"allowFileDiscovery"} if x["type"] in ("anyone", "domain") else set())
+        for x in bare
+    )
     whole = client.get(url, headers=admin_h, params={"fields": "permissions"}).json()["permissions"]
     assert [x["id"] for x in whole] == [x["id"] for x in bare]
     for x in whole:
@@ -8561,6 +8566,68 @@ def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, a
         )
         assert x.get("deleted", False) is False and x.get("pendingOwner", False) is False
     assert {x["type"] for x in whole} == {"user", "anyone" if name == "Brand" else "group"}
+
+
+def test_drive_permissions_get_reads_single_permission_and_masks(client, admin_h):
+    doc = _drive_find(client, admin_h, "Brand")["id"]
+    listed = client.get(f"/drive/v3/files/{doc}/permissions", headers=admin_h).json()["permissions"]
+    anyone = next(p for p in listed if p["type"] == "anyone")
+    user = next(p for p in listed if p["type"] == "user")
+
+    got_anyone = client.get(
+        f"/drive/v3/files/{doc}/permissions/{anyone['id']}", headers=admin_h
+    )
+    assert got_anyone.status_code == 200
+    assert got_anyone.json() == anyone
+
+    got_star = client.get(
+        f"/drive/v3/files/{doc}/permissions/{user['id']}",
+        headers=admin_h,
+        params={"fields": "*"},
+    )
+    assert got_star.status_code == 200
+    assert "emailAddress" in got_star.json()
+
+    got_empty = client.get(
+        f"/drive/v3/files/{doc}/permissions/{user['id']}",
+        headers=admin_h,
+        params={"fields": ""},
+    )
+    assert got_empty.status_code == 200
+    assert got_empty.json() == {}
+
+    assert (
+        client.get(f"/drive/v3/files/{doc}/permissions/zzz", headers=admin_h).status_code == 404
+    )
+    assert (
+        client.get(f"/drive/v3/files/nosuchfile/permissions/{user['id']}", headers=admin_h).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"/drive/v3/files/{doc}/permissions/{user['id']}",
+            headers=admin_h,
+            params={"useDomainAdminAccess": "true"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"/drive/v3/files/{doc}/permissions/{user['id']}",
+            headers=admin_h,
+            params={"fields": "zzz"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.get(
+            f"/drive/v3/files/{doc}/permissions/{user['id']}",
+            headers=admin_h,
+            params={"supportsAllDrives": "zzz"},
+        ).status_code
+        == 400
+    )
+    assert client.get(f"/drive/v3/files/{doc}/permissions/{user['id']}").status_code == 401
 
 
 # --- Drive about.get -----------------------------------------------------------------------

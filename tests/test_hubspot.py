@@ -5038,6 +5038,123 @@ def _properties(r) -> list[tuple[str, str, str]]:
     return [(p["name"], p["type"], p["fieldType"]) for p in r.json()["results"]]
 
 
+_BASE_URL = "/hubspot/crm/v3/properties/contacts"
+
+
+def _getter(client, headers):
+    def fetch(path="", status=200):
+        response = client.get(f"{_BASE_URL}{path}", headers=headers)
+        assert response.status_code == status
+        return response.json()
+
+    return fetch
+
+
+def _project(item, fields):
+    return item if fields is None else {field: item[field] for field in fields}
+
+
+def test_hubspot_properties_sensitivity(client, admin_h):
+    fetch = _getter(client, admin_h)
+    param = "dataSensitivity"
+    results = fetch()["results"]
+    assert results
+    valid = (
+        (
+            results,
+            (
+                "",
+                "%20",
+                "%09",
+                "%20%09%20",
+                "%C2%85",
+                "%C2%A0",
+                "%E2%80%83",
+                "%E2%80%AF",
+                "%E3%80%80",
+                f"&{param}=bogus",
+                f"non_sensitive&{param}=bogus",
+                f"non_sensitive&{param}=sensitive",
+            ),
+        ),
+        (
+            [],
+            (
+                "SeNsItIvE",
+                f"sensitive&{param}=non_sensitive",
+                f"sensitive&{param}=bogus",
+            ),
+        ),
+    )
+    for expected, queries in valid:
+        for query in queries:
+            assert fetch(f"?{param}={query}")["results"] == expected
+    invalid = (
+        (f"bogus&{param}=non_sensitive", "bogus"),
+        ("%20non_sensitive", " non_sensitive"),
+        ("non_sensitive%20", "non_sensitive "),
+        ("%20sensitive", " sensitive"),
+        ("%1F", "\x1f"),
+        ("%E2%80%8B", "\u200b"),
+        ("%07", "\x07"),
+        ("%00", "\x00"),
+    )
+    for query, expected in invalid:
+        assert expected in fetch(f"?{param}={query}", 400)["message"]
+    repeated = fetch(f"?{param}=BaD1&{param}=bad2", 400)["message"]
+    assert "BaD1" in repeated
+    assert "bad2" not in repeated
+
+
+def test_hubspot_properties_projections(client, admin_h):
+    fetch = _getter(client, admin_h)
+    results = fetch()["results"]
+    assert results
+    item_path = f"/{results[0]['name']}"
+    single = fetch(item_path)
+    cases = (
+        (
+            ("name",),
+            (
+                "name%20",
+                "%20name",
+                "name%09",
+                "name%0A",
+                "name%0B",
+                "%1Fname",
+                "%00name",
+            ),
+        ),
+        (
+            ("name", "type"),
+            (
+                "name,%20type",
+                "name&properties=type",
+                ",name,,%20,%00&properties=%1Ftype%20,",
+            ),
+        ),
+        (None, ("", "%20", ",", "%20,%09&properties=%00,%1F")),
+        (
+            (),
+            (
+                "name%C2%A0",
+                "%C2%A0",
+                "name%E2%80%83",
+                "na%20me",
+                "NAME",
+                "%20,bogus",
+            ),
+        ),
+    )
+    for fields, queries in cases:
+        expected_list = [_project(item, fields) for item in results]
+        expected_item = _project(single, fields)
+        for query in queries:
+            suffix = f"?properties={query}"
+            assert fetch(suffix)["results"] == expected_list
+            assert fetch(f"{item_path}{suffix}") == expected_item
+
+
 def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
     """One definition per property the type's records hold, archived records' among them, by name,
     each a custom property labelled by its name, in real's members and order. `properties` names

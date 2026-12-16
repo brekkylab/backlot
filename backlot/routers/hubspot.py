@@ -3259,9 +3259,11 @@ def _property_not_found(name: str) -> JSONResponse:
 
 def _asked_properties(request: Request, object_type: str) -> list[dict] | Response:
     """The definitions :func:`list_properties` and :func:`get_property` serve from, by name, or the
-    answer that refuses the read. `archived` and `dataSensitivity` are read as the list records, and
-    either can leave none. An `Accept` that does not :func:`_admits_json` is the 406
-    :func:`_error_page` writes, ahead of the credential (api.hubapi.com, 2026-12-16, both reads)."""
+    answer that refuses the read. `archived` and `dataSensitivity` take the first value, and either
+    can leave none; a missing or blank-only `dataSensitivity` defaults to ``non_sensitive`` while
+    nonblank values match untrimmed (HubSpot, 2026-12-16, #1962). An `Accept` that does not
+    :func:`_admits_json` is the 406 :func:`_error_page` writes, ahead of the credential
+    (api.hubapi.com, 2026-12-16, both reads)."""
     if not _admits_json(request.headers.get("accept") or "*/*"):
         return _error_page(request, 406, "Not Acceptable", {})
     caller = _caller(request)
@@ -3271,15 +3273,17 @@ def _asked_properties(request: Request, object_type: str) -> list[dict] | Respon
     if spellings is None:
         return _unknown_type(object_type)
     qp = request.query_params
-    sensitivity = (qp.get("dataSensitivity") or "non_sensitive").lower()
+    raw_sensitivity = _first_query(qp, "dataSensitivity")
+    if raw_sensitivity is None or not raw_sensitivity.strip(_WHITE_SPACE):
+        sensitivity = "non_sensitive"
+    else:
+        sensitivity = raw_sensitivity.lower()
     if sensitivity not in _DATA_SENSITIVITIES:
         return _EscapedJSONResponse(
             status_code=400,
             content={
                 "status": "error",
-                "message": (
-                    f"Invalid enum constant '{qp['dataSensitivity']}' for class DataSensitivity"
-                ),
+                "message": (f"Invalid enum constant '{raw_sensitivity}' for class DataSensitivity"),
             },
         )
     if _flag(_first_query(qp, "archived")) or sensitivity != "non_sensitive":
@@ -3322,9 +3326,10 @@ def _type_property_definitions(
 
 
 def _named_members(request: Request, definition: dict) -> dict:
-    """The members of ``definition`` that `properties` names, or all of them where it names none."""
+    """The members of ``definition`` named across `properties` (comma-split, trimmed with
+    ``_TRIM``, empties dropped), or all of them where none remain (HubSpot, 2026-12-16, #1962)."""
     sent = request.query_params.getlist("properties")
-    members = [m for value in sent for m in value.split(",") if m]
+    members = {m for value in sent for part in value.split(",") if (m := part.strip(_TRIM))}
     return {k: v for k, v in definition.items() if k in members} if members else definition
 
 

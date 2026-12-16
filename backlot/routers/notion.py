@@ -783,11 +783,12 @@ def _prop_value(name: str, value) -> dict:
 def _archived_member(version: str | None, archived: bool = False) -> dict:
     """The archive flag retained only before Notion-Version 2026-03-11.
 
-    api.notion.com measurements supplied on 2026-12-15: `GET /v1/pages/{id}`, databases,
-    data sources, blocks, `GET /v1/blocks/{id}/children`, `POST /v1/data_sources/{id}/query`
-    and `POST /v1/search` keep `in_trash` but omit `archived` under 2026-03-11. Reads under
-    2022-06-28 and 2025-09-03 keep both in the same member order.
-    """
+    Measured on api.notion.com on 2026-12-15, the same reads under 2022-06-28, 2025-09-03 and
+    2026-03-11: under 2026-03-11, `GET /v1/pages/{id}`, `GET /v1/databases/{id}`,
+    `GET /v1/data_sources/{id}`, `GET /v1/blocks/{id}`, `GET /v1/blocks/{id}/children`,
+    `POST /v1/data_sources/{id}/query` and `POST /v1/search` answered `in_trash` and no `archived`,
+    the other members in the order they have under 2025-09-03. Under the two earlier versions each
+    read that answered a 200 carried both."""
     return {"archived": archived} if version is None or version < "2026-03-11" else {}
 
 

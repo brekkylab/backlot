@@ -780,6 +780,17 @@ def _prop_value(name: str, value) -> dict:
     return {"id": name, "type": "rich_text", "rich_text": synth.notion_rich_text(str(value))}
 
 
+def _archived_member(version: str | None, archived: bool = False) -> dict:
+    """The archive flag retained only before Notion-Version 2026-03-11.
+
+    api.notion.com measurements supplied on 2026-12-15: `GET /v1/pages/{id}`, databases,
+    data sources, blocks, `GET /v1/blocks/{id}/children`, `POST /v1/data_sources/{id}/query`
+    and `POST /v1/search` keep `in_trash` but omit `archived` under 2026-03-11. Reads under
+    2022-06-28 and 2025-09-03 keep both in the same member order.
+    """
+    return {"archived": archived} if version is None or version < "2026-03-11" else {}
+
+
 def _page_obj(conn, row, version: str | None = None) -> dict:
     pid = row["id"]
     created = row["created_ts"]
@@ -804,7 +815,7 @@ def _page_obj(conn, row, version: str | None = None) -> dict:
         "properties": props,
         "url": _object_url(pid),
         "public_url": None,
-        "archived": False,
+        **_archived_member(version),
     }
 
 
@@ -895,7 +906,7 @@ def _database_obj(conn, row, version: str) -> dict:
             "cover": _cover(row["cover"]),
             "url": _object_url(did),
             "public_url": None,
-            "archived": False,
+            **_archived_member(version),
         }
     return {
         "object": "database",
@@ -915,11 +926,11 @@ def _database_obj(conn, row, version: str) -> dict:
         "url": _object_url(did),
         "public_url": None,
         "in_trash": False,
-        "archived": False,
+        **_archived_member(version),
     }
 
 
-def _data_source_obj(conn, row) -> dict:
+def _data_source_obj(conn, row, version: str = DATA_SOURCES_VERSION) -> dict:
     """The data source `GET /v1/data_sources/{id}` answers: the database as `parent`, the
     database's own parent as `database_parent`, the database's URL as `url`, and the title as
     `title`, with no `name`."""
@@ -944,17 +955,17 @@ def _data_source_obj(conn, row) -> dict:
         "url": _object_url(row["id"]),
         "public_url": None,
         "in_trash": False,
-        "archived": False,
+        **_archived_member(version),
     }
 
 
 # --------------------------------------------------------------------------- pages / blocks
 
 
-def _block_child(conn, page_row, block: dict) -> dict:
+def _block_child(conn, page_row, block: dict, version: str = DATA_SOURCES_VERSION) -> dict:
     """A block of `blocks.children` in the twelve members real serves (measured 2026-09-30): the
     seven `synth.notion_blocks` emits plus the page parent, both timestamps in the minute form
-    and the two partial authors."""
+    and the two partial authors. `_archived_member` omits the last member under 2026-03-11."""
     created = page_row["created_ts"]
     updated = page_row["updated_ts"] or created
     kind = block["type"]
@@ -981,7 +992,7 @@ def _block_child(conn, page_row, block: dict) -> dict:
         "in_trash": block["in_trash"],
         "type": kind,
         kind: value,
-        "archived": block["archived"],
+        **_archived_member(version, block["archived"]),
     }
 
 
@@ -1032,13 +1043,14 @@ async def get_block(block_id: str, request: Request):
             request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
         )
     bid = row["id"]
+    version = _version(request)
     kind = "child_database" if row["subtype"] == "database" else "child_page"
     return _answer(
         request,
         {
             "object": "block",
             "id": bid,
-            "parent": _parent_field(conn, row, _version(request)),
+            "parent": _parent_field(conn, row, version),
             "created_time": synth.rfc3339_minute(row["created_ts"]),
             "last_edited_time": synth.rfc3339_minute(row["updated_ts"] or row["created_ts"]),
             "created_by": _partial_user(row["author_email"]),
@@ -1047,7 +1059,7 @@ async def get_block(block_id: str, request: Request):
             "in_trash": False,
             "type": kind,
             kind: {"title": row["title"]},
-            "archived": False,
+            **_archived_member(version),
         },
     )
 
@@ -1083,7 +1095,10 @@ async def get_block_children(block_id: str, request: Request):
     if start is None:
         return _cursor_refusal(request, query["start_cursor"])
     page, after = _paged(blocks, ids, start, _size(query.get("page_size")))
-    return _answer(request, _list_obj([_block_child(conn, row, b) for b in page], after, "block"))
+    return _answer(
+        request,
+        _list_obj([_block_child(conn, row, b, _version(request)) for b in page], after, "block"),
+    )
 
 
 # --------------------------------------------------------------------------- databases / data sources
@@ -1131,7 +1146,7 @@ async def get_data_source(data_source_id: str, request: Request):
             "object_not_found",
             f"Could not find data source with ID: {data_source_id}.",
         )
-    return _answer(request, _data_source_obj(conn, row))
+    return _answer(request, _data_source_obj(conn, row, _version(request)))
 
 
 def _query_session(db) -> str:
@@ -1395,7 +1410,7 @@ async def search(request: Request):
     # A database row is narrowed under every Notion-Version, its parent typed `database_id` or
     # `data_source_id`; a page outside a database keeps its title whatever is listed.
     results = [
-        _data_source_obj(conn, r)
+        _data_source_obj(conn, r, version)
         if r["subtype"] == "database" and render_data_source
         else _database_obj(conn, r, version)
         if r["subtype"] == "database"

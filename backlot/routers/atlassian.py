@@ -5757,7 +5757,23 @@ def _confluence_page(
     author = row["author_email"]
     ctype = row["subtype"] or "page"  # page | blogpost
     vnum = _confluence_version(row)
-    webui = f"/spaces/{key}/{ctype}s/{cid}"
+    # On Confluence Cloud on 2026-12-15, `editui` and `edituiv2` were both the content's `edit-v2`
+    # path, under `pages` on seven pages and under `blog` on a blog post read by `content/{id}`,
+    # and a `content?type=blogpost` listing gave 30 blog posts on public sites the same forms. A
+    # blog post's `webui` holds a date and its title's segment: each run of characters other than
+    # ASCII letters, digits, `-`, `_` and `.` as one space, the ends dropped, each space left
+    # written `+`. A title with none of those characters has no segment, and its `webui` ends at the
+    # id with no slash (2026-12-16, on one blog post). The date was the UTC date of
+    # `history.createdDate` on 28 of the 30 and the day before it on two; a corpus gives no time
+    # zone, so this server takes the UTC date.
+    if ctype == "blogpost":
+        day = synth.utc_datetime(created).strftime("%Y/%m/%d")
+        segment = "+".join(re.sub(r"[^A-Za-z0-9_.-]+", " ", row["title"]).split())
+        webui = f"/spaces/{key}/blog/{day}/{cid}" + (f"/{segment}" if segment else "")
+        editui = f"/spaces/{key}/blog/edit-v2/{cid}"
+    else:
+        webui = f"/spaces/{key}/{ctype}s/{cid}"
+        editui = f"/spaces/{key}/{ctype}s/edit-v2/{cid}"
     # The properties `expand` names, read up to the first dot: the part before it is the
     # property, and what follows names something inside that property — so `body.storage`
     # expands `body`'s storage representation and `history.lastUpdated` expands `history`.
@@ -5923,18 +5939,17 @@ def _confluence_page(
     links = {
         "webui": webui,
         "tinyui": f"/x/{cid}",
-        "editui": f"/pages/resumedraft.action?draftId={cid}",
+        "editui": editui,
         "self": f"{site}/wiki/rest/api/content/{cid}",
     }
     # The read of one content carries eight `_links` in this order, measured on a Confluence Cloud
     # site's `/wiki/rest/api/content/{id}` on 2026-12-07 over seven pages, each of which gave
-    # `editui`, `edituiv2`, `context`, `self`, `collection` and `base` in the form served here. The
-    # site held no blog post: a blog post's `edituiv2` is this server's reading.
+    # `edituiv2`, `context`, `self`, `collection` and `base` in the form served here.
     if single:
         links = {
             "editui": links["editui"],
             "webui": webui,
-            "edituiv2": f"/spaces/{key}/{ctype}s/edit-v2/{cid}",
+            "edituiv2": editui,
             "context": "/wiki",
             "self": links["self"],
             "tinyui": links["tinyui"],

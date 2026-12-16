@@ -587,6 +587,7 @@ the live Drive, Gmail, Sheets, Docs and Slides APIs on 2026-10-11.
 | `POST v3/objects/{objectType}/batch/read` | |
 | `v4/objects/{type}/{id}/associations/{toType}` | |
 | `v3/owners` | `limit` max 500, `after`, `email`, `archived` |
+| `v3/owners/{ownerId}` | `idProperty` selects `id` or `userId`; `archived` |
 | `v3/properties/{objectType}` | `properties`, `archived`, `dataSensitivity` |
 | `POST v3/lists/search` | `query`, `processingTypes`, `listIds`, `objectTypeId`, `count` max 500, `offset` |
 | `v3/lists/{listId}/memberships` | `limit` max 250, `after`, `before` |

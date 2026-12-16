@@ -5315,9 +5315,10 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
     return _restriction_items(items)
 
 
-def _expands_content_in_restrictions(items: list[str]) -> bool:
+def _expands_content_in_restrictions(items: list[str], *, has_parent: bool = False) -> bool:
     """Whether one of ``items``, the `expand` items of a page, names `content` at any depth after
-    the page's `restrictions`.
+    the page's `restrictions`, or after `restrictions` of a nested page (`version.content`,
+    `history.lastUpdated.content`, `space.homepage`, and `ancestors` when ``has_parent`` is true).
 
     Measured on Confluence Cloud, 2026-12-13 and 2026-12-15 (UTC): a content read answered a 400,
     `Cannot recursively expand : content` (:func:`errors_atlassian.cannot_recursively_expand`), to
@@ -5331,10 +5332,28 @@ def _expands_content_in_restrictions(items: list[str]) -> bool:
 
     On 2026-12-15 (UTC) a `content` listing, `child/page`, a `children.page` expansion and a CQL
     search (`content.restrictions.read.content`) answered that 400 for a page they held, and a 200
-    when they held none, so :func:`_confluence_page` asks this of each page it builds."""
-    return any(
-        item.startswith("restrictions.") and "content" in item.split(".")[1:] for item in items
-    )
+    when they held none, so :func:`_confluence_page` asks this of each page it builds. The same day
+    on two pages with a parent, `restrictions.read.content` after `ancestors`, `version.content`,
+    `history.lastUpdated.content` and `space.homepage` answered that 400 in all five answers, and on
+    a page with no parent `ancestors.restrictions.read.content` answered 200 while the other three
+    still answered 400."""
+    prefixes: list[tuple[str, ...]] = [
+        ("version", "content"),
+        ("history", "lastUpdated", "content"),
+        ("space", "homepage"),
+    ]
+    if has_parent:
+        prefixes.append(("ancestors",))
+    for item in items:
+        parts = item.split(".")
+        if parts[0] == "restrictions" and "content" in parts[1:]:
+            return True
+        for prefix in prefixes:
+            n = len(prefix)
+            if tuple(parts[:n]) == prefix and len(parts) > n + 1 and parts[n] == "restrictions":
+                if "content" in parts[n + 1 :]:
+                    return True
+    return False
 
 
 def _restriction_items(items: list[str]) -> dict[str, list[list[str]]]:
@@ -5625,7 +5644,9 @@ def _confluence_page(
         head, _, sub = term.partition(".")
         if head:
             wanted.setdefault(head, set()).update([sub.partition(".")[0]] if sub else [])
-    if _expands_content_in_restrictions((expand or "").split(",")):
+    if _expands_content_in_restrictions(
+        (expand or "").split(","), has_parent=row["parent_id"] is not None
+    ):
         raise errors_atlassian.cannot_recursively_expand()
     # The three members a content read serves beside the nine below, as `expand` names them.
     extra = {

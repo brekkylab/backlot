@@ -1703,6 +1703,16 @@ def _cannot_infer(name):
     return {"status": "error", "message": f"Unable to infer object type from: {name}"}
 
 
+def _no_property(name):
+    return {
+        "status": "error",
+        "message": f"No property named '{name}' exists.",
+        "context": {"name": [name]},
+        "category": "OBJECT_NOT_FOUND",
+        "subCategory": "Properties.PROPERTY_NOT_FOUND",
+    }
+
+
 _EMPTY = {"results": []}
 
 
@@ -4957,6 +4967,114 @@ def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
         answered.append((object_type, params, r.status_code, got))
         expected.append((object_type, params, status, served))
     assert answered == expected
+
+
+def test_hubspot_serves_one_property_definition_by_its_name(client, admin_h):
+    """One definition, the list's entry for that name, matched in any letter case and served under
+    the spelling sent. `properties` narrows its members as it narrows the list's, `archived=true`
+    and a sensitive `dataSensitivity` are the 404 that names it, a `dataSensitivity` outside its
+    enum is the list's 400, and `groups` keeps the 404 a path no route serves gets."""
+    contacts = client.get("/hubspot/crm/v3/properties/contacts", headers=admin_h).json()
+    firstname = next(d for d in contacts["results"] if d["name"] == "firstname")
+    companies = client.get("/hubspot/crm/v3/properties/companies", headers=admin_h).json()
+    name = next(d for d in companies["results"] if d["name"] == "name")
+    rows = [
+        ("contacts/firstname", {}, 200, firstname),
+        ("contacts/FIRSTNAME", {}, 200, firstname),
+        ("contact/firstname", {}, 200, firstname),
+        ("contacts/firstname/", {}, 200, firstname),
+        ("companies/name", {}, 200, name),
+        ("companies/firstname", {}, 404, _no_property("firstname")),
+        ("contacts/bogus", {}, 404, _no_property("bogus")),
+        ("contacts/Bogus", {}, 404, _no_property("Bogus")),
+        ("contacts/%20firstname", {}, 404, _no_property(" firstname")),
+        ("bogus/firstname", {}, 400, _cannot_infer("bogus")),
+        (
+            "contacts/firstname",
+            {"properties": "name,type"},
+            200,
+            {"name": "firstname", "type": firstname["type"]},
+        ),
+        ("contacts/firstname", {"properties": "bogus"}, 200, {}),
+        ("contacts/firstname", {"properties": ""}, 200, firstname),
+        ("contacts/firstname", {"archived": "true"}, 404, _no_property("firstname")),
+        ("contacts/firstname", {"archived": "TRUE"}, 404, _no_property("firstname")),
+        ("contacts/firstname", {"archived": "bogus"}, 200, firstname),
+        ("contacts/firstname", {"dataSensitivity": "sensitive"}, 404, _no_property("firstname")),
+        (
+            "contacts/firstname",
+            {"dataSensitivity": "highly_sensitive"},
+            404,
+            _no_property("firstname"),
+        ),
+        ("contacts/firstname", {"dataSensitivity": "NON_SENSITIVE"}, 200, firstname),
+        ("contacts/firstname", {"dataSensitivity": ""}, 200, firstname),
+        (
+            "contacts/firstname",
+            {"dataSensitivity": "bogus"},
+            400,
+            {
+                "status": "error",
+                "message": "Invalid enum constant 'bogus' for class DataSensitivity",
+            },
+        ),
+        ("contacts/groups", {}, 404, {"detail": "Not Found"}),
+    ]
+    answered, expected = [], []
+    for path, params, status, served in rows:
+        r = client.get(f"/hubspot/crm/v3/properties/{path}", headers=admin_h, params=params)
+        got = r.json() if status == 200 else _body(r)
+        answered.append((path, params, r.status_code, got))
+        expected.append((path, params, status, served))
+    assert answered == expected
+
+
+@pytest.mark.parametrize(
+    ("who", "status"),
+    [
+        ("admin", 200),
+        ("hana@acme.com", 200),
+        ("rep@acme.com", 404),
+    ],
+)
+def test_hubspot_one_property_reads_only_what_the_keys_records_hold(tmp_path, who, status):
+    """A property held only by a record the key cannot read is a 404 to it, and the same definition
+    to every key that reads that record."""
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "hs-one-open",
+            "object_type": "companies",
+            "title": "Open Co",
+            "content": "Open Co",
+            "author_email": "rep@acme.com",
+            "visibility": "public",
+            "properties": {"name": "Open Co"},
+            "created": "2026-03-01T09:00:00Z",
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "hs-one-closed",
+            "object_type": "companies",
+            "title": "Closed Co",
+            "content": "Closed Co",
+            "author_email": "hana@acme.com",
+            "readers": ["hana@acme.com"],
+            "properties": {"name": "Closed Co", "nda_terms": "five years"},
+            "created": "2026-03-02T09:00:00Z",
+        },
+    ]
+    with corpus_client(tmp_path, records) as (acl_client, settings):
+        users = {u["email"]: u["token"] for u in acl_client.get("/_meta/users").json()["users"]}
+        token = settings.admin_token if who == "admin" else users[who]
+        headers = {"Authorization": f"Bearer {token}"}
+        r = acl_client.get("/hubspot/crm/v3/properties/companies/nda_terms", headers=headers)
+        served = r.json() if r.status_code == 200 else _body(r)
+    assert r.status_code == status
+    if status == 200:
+        assert served["name"] == "nda_terms" and served["groupName"] == "companyinformation"
+    else:
+        assert served == _no_property("nda_terms")
 
 
 def test_hubspot_a_propertys_type_is_read_off_its_values(tmp_path):

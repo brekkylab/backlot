@@ -3158,6 +3158,57 @@ def _property_type(values: list) -> tuple[str, str]:
     return "string", "text"
 
 
+def _property_not_found(name: str) -> JSONResponse:
+    """Real's 404 for a property name the type does not have, written as sent: the name in the
+    message and in `context`, `OBJECT_NOT_FOUND` as the category and `Properties.PROPERTY_NOT_FOUND`
+    as the sub-category (api.hubapi.com, 2026-12-15). :func:`correlate` adds the `correlationId`."""
+    return _EscapedJSONResponse(
+        status_code=404,
+        content={
+            "status": "error",
+            "message": f"No property named '{name}' exists.",
+            "context": {"name": [name]},
+            "category": "OBJECT_NOT_FOUND",
+            "subCategory": "Properties.PROPERTY_NOT_FOUND",
+        },
+        headers=_NOT_FOUND,
+    )
+
+
+def _type_property_definitions(
+    request: Request, caller: Caller, spellings: list[str], object_type: str
+) -> list[dict]:
+    """Every property definition the caller's records of the type hold, by name, each built the way
+    :func:`_property_definition` reads one. The list and the single-property read both come through
+    here, so the two cannot disagree about a definition."""
+    seen: dict[str, dict] = {}
+    rows = store.hubspot_property_rows(
+        auth.conn(request), spellings, auth.visible_ids(request, caller)
+    )
+    for row in rows:
+        updated = row["created_ts"] if row["updated_ts"] is None else row["updated_ts"]
+        for name, value in _props(row).items():
+            entry = seen.setdefault(
+                name,
+                {
+                    "values": [],
+                    "created": row["created_ts"],
+                    "creator": row["author_email"],
+                    "updated": updated,
+                    "updater": row["author_email"],
+                },
+            )
+            if value is not None:
+                entry["values"].append(value)
+            if row["created_ts"] < entry["created"]:
+                entry["created"], entry["creator"] = row["created_ts"], row["author_email"]
+            if updated > entry["updated"]:
+                entry["updated"], entry["updater"] = updated, row["author_email"]
+    canonical = _canonical(object_type) or object_type
+    group = f"{_PLURAL.get(canonical, canonical)}information"
+    return [_property_definition(name, group, seen[name]) for name in sorted(seen)]
+
+
 def _property_definition(name: str, group: str, seen: dict) -> dict:
     """One property definition, read off the values the caller's records hold for it, in the
     members and order real served a custom contact property in (api.hubapi.com, 2026-12-14). The
@@ -3235,36 +3286,60 @@ async def list_properties(object_type: str, request: Request):
         )
     if _flag(_first_query(qp, "archived")) or sensitivity != "non_sensitive":
         return {"results": []}
-    seen: dict[str, dict] = {}
-    rows = store.hubspot_property_rows(
-        auth.conn(request), spellings, auth.visible_ids(request, caller)
-    )
-    for row in rows:
-        updated = row["created_ts"] if row["updated_ts"] is None else row["updated_ts"]
-        for name, value in _props(row).items():
-            entry = seen.setdefault(
-                name,
-                {
-                    "values": [],
-                    "created": row["created_ts"],
-                    "creator": row["author_email"],
-                    "updated": updated,
-                    "updater": row["author_email"],
-                },
-            )
-            if value is not None:
-                entry["values"].append(value)
-            if row["created_ts"] < entry["created"]:
-                entry["created"], entry["creator"] = row["created_ts"], row["author_email"]
-            if updated > entry["updated"]:
-                entry["updated"], entry["updater"] = updated, row["author_email"]
-    canonical = _canonical(object_type) or object_type
-    group = f"{_PLURAL.get(canonical, canonical)}information"
     members = [m for value in qp.getlist("properties") for m in value.split(",") if m]
-    definitions = [_property_definition(name, group, seen[name]) for name in sorted(seen)]
+    definitions = _type_property_definitions(request, caller, spellings, object_type)
     if members:
         definitions = [{k: v for k, v in d.items() if k in members} for d in definitions]
     return {"results": definitions}
+
+
+@router.get(
+    "/crm/v3/properties/{object_type}/{property_name}",
+    openapi_extra={"parameters": _P_PROPERTIES},
+)
+async def get_property(object_type: str, property_name: str, request: Request):
+    """One property definition, the list's entry for that name, matched in any letter case and
+    served under the spelling sent when a type holds two names that differ only in case.
+    `properties` narrows its members as the list narrows each definition's, `archived=true` and a
+    sensitive `dataSensitivity` name it in the 404 as a name the type does not have, and a
+    `dataSensitivity` outside its enum is the list's 400. `groups` is another read of the type's
+    property groups, which this route does not serve, so it keeps the 404 a path no route serves
+    gets.
+
+    Measured against api.hubapi.com on 2026-12-15: the definition one by one was each the entry
+    `GET /crm/v3/properties/contacts` listed under that name, member order included; `contacts/groups`
+    answered the type's groups, and stays unserved here by decision."""
+    caller = _caller(request)
+    if caller is None:
+        return _unauthenticated()
+    spellings = _resolve_type(request, object_type)
+    if spellings is None:
+        return _unknown_type(object_type)
+    qp = request.query_params
+    sensitivity = (qp.get("dataSensitivity") or "non_sensitive").lower()
+    if sensitivity not in _DATA_SENSITIVITIES:
+        return _EscapedJSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "message": (
+                    f"Invalid enum constant '{qp['dataSensitivity']}' for class DataSensitivity"
+                ),
+            },
+        )
+    if property_name.lower() == "groups":
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    definitions = _type_property_definitions(request, caller, spellings, object_type)
+    served = next((d for d in definitions if d["name"] == property_name), None)
+    if served is None:
+        wanted = property_name.lower()
+        served = next((d for d in definitions if d["name"].lower() == wanted), None)
+    if served is None or _flag(_first_query(qp, "archived")) or sensitivity != "non_sensitive":
+        return _property_not_found(property_name)
+    members = [m for value in qp.getlist("properties") for m in value.split(",") if m]
+    if members:
+        served = {k: v for k, v in served.items() if k in members}
+    return served
 
 
 _LISTS_COUNT_MAX = 500

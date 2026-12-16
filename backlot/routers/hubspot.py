@@ -722,6 +722,19 @@ def _first_query(qp, name: str):
     return values[0] if values else None
 
 
+def _java_case_key(value: str) -> str:
+    """``value`` with each character upper-cased and then lower-cased, keeping a character whose
+    mapping is longer than one, so two strings share a key when Java's `equalsIgnoreCase` calls
+    them equal. Java lower-cases U+0130 to `i`, where Python's lower case of it is two
+    characters."""
+    out = []
+    for c in value:
+        upper = c.upper() if len(c.upper()) == 1 else c
+        lower = "i" if upper == "\u0130" else upper.lower()
+        out.append(lower if len(lower) == 1 else upper)
+    return "".join(out)
+
+
 def _props(row) -> dict:
     return store.jcol(row, "properties", {}) or {}
 
@@ -3130,6 +3143,36 @@ async def list_owners(request: Request):
         last = owners[limit - 1]["id"]
         out["paging"] = {"next": {"after": last, "link": f"?after={last}"}}
     return out
+
+
+@router.get("/crm/v3/owners/{ownerId}/", include_in_schema=False)
+@router.get(
+    "/crm/v3/owners/{ownerId}",
+    openapi_extra={"parameters": [qp("idProperty"), qp("archived", "boolean")]},
+)
+async def get_owner(ownerId: str, request: Request):
+    """HubSpot reads an owner by id or userId, parsing the path before the query enum
+    (measured 2026-12-15). Owners are portal-wide, as on the list route. The enum is matched the
+    way Java's `equalsIgnoreCase` matches (:func:`_java_case_key`): `ıd`, `İD` and `uſerId` were
+    read as `id` and `userId`, and ` id` and `user_id` named in the 400 (2026-12-16). The path's
+    number is compared with each owner's, so an id a corpus states with leading zeros is read by
+    its number, as real reads the path."""
+    if _caller(request) is None:
+        return _unauthenticated()
+    number = _java_int(ownerId)
+    prop = _first_query(request.query_params, "idProperty") or "id"
+    key = {"id": "id", "userid": "userId"}.get(_java_case_key(prop))
+    if number is None:
+        message = "Unable to parse value for path parameter: ownerId"
+    elif key is None:
+        message = f"Invalid enum constant '{prop}' for class IdProperty"
+    else:
+        if not _flag(_first_query(request.query_params, "archived")):
+            for owner in _owners(auth.conn(request)):
+                if _java_int(str(owner[key])) == number:
+                    return owner
+        return _missing_record()
+    return _EscapedJSONResponse(status_code=400, content={"status": "error", "message": message})
 
 
 _P_PROPERTIES = [qp("archived", "boolean"), qp("dataSensitivity"), qp("properties")]

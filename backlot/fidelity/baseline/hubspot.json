@@ -180,9 +180,7 @@
     {
       "operation": "GET /crm/v3/owners/{}",
       "id": "get-/crm/v3/owners/{ownerId}_getById",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented"
     },
     {
       "operation": "GET /crm/v3/properties/{}",

@@ -5997,8 +5997,9 @@ async def drive_files_permissions(file_id: str, request: Request):
     _drive_refuse_a_permissions_view(request)
     # Refused in real's order, measured by sending two bad values at once: the `pageToken`
     # refusals, a repeated `pageSize`'s 500, the domain-administrator refusal and the file lookup
-    # below, and a token issued for another file after those, in `_drive_permission_page`. The
-    # places of the 500 and of the other-file token were measured 2026-10-08.
+    # below, and a token issued for another file after those, in `_drive_permission_page`. A
+    # read-only caller's `canEdit` refusal follows that token check and precedes the unknown `fields`
+    # mask, measured 2026-12-15. The places of the 500 and other-file token were measured 2026-10-08.
     token = _drive_permissions_page_token(request)
     size = _drive_permissions_page_size(sizes)
     # No caller here is a domain administrator: 404 for the file, even one the caller owns,
@@ -6023,6 +6024,14 @@ async def drive_files_permissions(file_id: str, request: Request):
     if mask is None:
         permissions = [_drive_permission_view(p) for p in permissions]
     body = _drive_permission_page(permissions, file_id, size, token)
+    if (
+        not caller.is_admin
+        and not _drive_file_capabilities(
+            row is None or row["subtype"] == "folder",
+            row is not None and _drive_owned_by(row["author_email"], caller.email),
+        )["canEdit"]
+    ):
+        raise gerr.insufficient_file_permissions()
     # Real answered a name the list does not have after the `pageToken` refusals, the
     # domain-administrator 404 and the file lookup, each sent beside it, measured 2026-10-20.
     projected = _drive_project_listing(

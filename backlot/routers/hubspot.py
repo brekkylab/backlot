@@ -2682,14 +2682,34 @@ async def get_object(object_type: str, record_id: str, request: Request):
         return _unknown_type(object_type)
     if (err := _validate_associations(request)) is not None:
         return err
-    record_id = _record_id(record_id)
-    if isinstance(record_id, JSONResponse):
-        return record_id
     visible = auth.visible_ids(request, caller)
-    # One ACL-scoped query, not a resolve followed by a get_document refetch of the same row:
-    # `id` is the PRIMARY KEY, so the ACL clause can only narrow "found" to "not found", never
-    # redirect to a different row (see store.hubspot_by_id).
-    row = store.hubspot_by_id(auth.conn(request), record_id, visible)
+    prop = _first_query(request.query_params, "idProperty")
+    if prop is not None:
+        # HubSpot contact reads match email in either case and trim surrounding spaces
+        # (measured 2026-12-15); archived unique-property reads are refused first.
+        if _flag(_first_query(request.query_params, "archived")):
+            return _error(
+                400,
+                "Cannot fetch deleted objects by unique property. More than one deleted object may have the same unique property",
+            )
+        if _canonical(object_type) != "contacts" or prop not in ("email", "hs_additional_emails"):
+            return _missing_record()
+        rows = store.list_hubspot_objects(
+            auth.conn(request),
+            _aliases(object_type),
+            visible_ids=visible,
+            limit=1,
+            prefilter=(
+                "lower(json_extract(properties, '$.email')) = ?",
+                [record_id.strip().lower()],
+            ),
+        )
+        row = rows[0] if rows else None
+    else:
+        record_id = _record_id(record_id)
+        if isinstance(record_id, JSONResponse):
+            return record_id
+        row = store.hubspot_by_id(auth.conn(request), record_id, visible)
     if (
         row is None
         or row["object_type"] not in _aliases(object_type)
@@ -2697,6 +2717,8 @@ async def get_object(object_type: str, record_id: str, request: Request):
     ):
         return _missing_record()
     out = _record(row, _keep(request.query_params.get("properties")))
+    if prop is not None:
+        out["properties"]["email"] = _served_property(_props(row)["email"])
     asked = _asked_associations(request)
     if asked:
         member = _association_member(request, row, asked, visible)

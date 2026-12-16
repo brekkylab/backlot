@@ -281,7 +281,7 @@ def test_hubspot_last_page_omits_paging_next(client, admin_h):
     assert "next" not in (j.get("paging") or {})
 
 
-def test_hubspot_read_one_record(client, admin_h):
+def test_hubspot_read_one_record(client, admin_h, monkeypatch):
     listed = client.get(
         "/hubspot/crm/v3/objects/companies", headers=admin_h, params={"limit": 100}
     ).json()["results"]
@@ -294,6 +294,59 @@ def test_hubspot_read_one_record(client, admin_h):
     # HubSpot ids are numeric strings, and createdAt/updatedAt are ISO 8601
     assert got["id"].isdigit()
     assert got["createdAt"].endswith("Z")
+
+    contact = client.get("/hubspot/crm/v3/objects/contacts", headers=admin_h).json()["results"][0]
+    email = contact["properties"]["email"]
+    for prop in ("email", "hs_additional_emails"):
+        response = client.get(
+            f"/hubspot/crm/v3/objects/contacts/{email.upper()}",
+            headers=admin_h,
+            params={"idProperty": prop, "properties": "firstname"},
+        )
+        assert response.status_code == 200
+        assert response.json()["id"] == contact["id"]
+        assert response.json()["properties"]["email"] == email
+
+    root = "/hubspot/crm/v3/objects/contacts/"
+    for value, query in [
+        (contact["id"], {"idProperty": "email"}),
+        (email, {"idProperty": "EMAIL"}),
+        (email, {"idProperty": ""}),
+        (email, [("idProperty", "bogus"), ("idProperty", "email")]),
+    ]:
+        response = client.get(root + value, headers=admin_h, params=query)
+        assert (response.status_code, response.content) == (404, _MISSING_RECORD_PAGE)
+    for value in (email, "nobody@example.com", contact["id"]):
+        response = client.get(
+            root + value,
+            headers=admin_h,
+            params={"idProperty": "email", "archived": "true"},
+        )
+        assert response.status_code == 400
+        assert response.json()["message"] == (
+            "Cannot fetch deleted objects by unique property. "
+            "More than one deleted object may have the same unique property"
+        )
+        assert response.json()["category"] == "VALIDATION_ERROR"
+    response = client.get(
+        root + email,
+        headers=admin_h,
+        params=[("idProperty", "email"), ("idProperty", "bogus")],
+    )
+    assert response.status_code == 200
+    response = client.get(
+        root + "nobody@example.com",
+        headers=admin_h,
+        params={"idProperty": "email", "associations": "bogus"},
+    )
+    assert response.status_code == 400
+    assert response.json()["message"] == "Unable to infer object type from: bogus"
+
+    from backlot import auth
+
+    monkeypatch.setattr(auth, "visible_ids", lambda request, caller: set())
+    hidden = client.get(root + email, headers=admin_h, params={"idProperty": "email"})
+    assert (hidden.status_code, hidden.content) == (404, _MISSING_RECORD_PAGE)
 
 
 def _each_route(client, company: str, headers: dict) -> list:

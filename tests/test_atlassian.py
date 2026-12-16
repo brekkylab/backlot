@@ -1887,11 +1887,13 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
 
 def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
-    each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql`, `_name_from_jql`
-    and `_labels_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the
-    served keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
-    `{ann_key_zero}` the same key with a zero before its number, `{todo_id}` and `{task_id}` are the
-    ids of the status and the type ann's issue serves, and `{ann}` is ann's account id."""
+    each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`
+    and `_labels_from_jql`. Ann created two issues and bo one; cy reported bo's, and the other
+    two name no reporter, so they are served with their creator. In a row, `{ann_key}`, `{bo_key}`,
+    `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's issues,
+    `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a zero
+    before its number, `{todo_id}` and `{task_id}` are the ids of the status and the type ann's
+    issue serves, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1904,6 +1906,8 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
             "issuetype": issuetype,
             "labels": {"j1": ["v2", "security"], "j3": ["status"]}.get(doc_id, []),
             **({"assignee": assignee} if assignee else {}),
+            **({"reporter": "cy.ray@x.com"} if doc_id == "j2" else {}),
+            **({"content": "the creator is null"} if doc_id == "j1" else {}),
         }
         for doc_id, title, assignee, status, issuetype in (
             ("j1", "ann's", "ann.lee@x.com", "To Do", "Task"),
@@ -1913,6 +1917,7 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
     ]
     ann = synth.atlassian_account_id("ann.lee@x.com")
     bo = synth.atlassian_account_id("bo.kim@x.com")
+    cy = synth.atlassian_account_id("cy.ray@x.com")
     rows = [
         (f"assignee = {ann}", ["ann's"]),
         (f'assignee = "{ann}"', ["ann's"]),
@@ -1936,6 +1941,65 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         ("(assignee is EMPTY OR assignee is not EMPTY)", ["ann's", "bo's", "nobody's"]),
         (f"assignee = {ann} AND summary ~ ann", ["ann's"]),
         ("assignee = currentUser()", ["bo's"]),
+        (f"reporter = {cy}", ["bo's"]),
+        (f'reporter = "{cy}"', ["bo's"]),
+        (f"reporter = {cy.upper()}", []),
+        (f"reporter = {ann}", ["ann's", "nobody's"]),
+        (f"reporter = {bo}", []),
+        ('reporter = "CY.RAY@x.com"', ["bo's"]),
+        ('reporter = "Cy Ray"', ["bo's"]),
+        ('reporter = "cy ray"', ["bo's"]),
+        ('reporter = "Cy"', []),
+        ("reporter = nosuchuser", []),
+        (f"reporter in ({cy}, {ann})", ["ann's", "bo's", "nobody's"]),
+        ('reporter in ("Cy Ray", nosuchuser)', ["bo's"]),
+        (f"reporter != {ann}", ["bo's"]),
+        (f"reporter != {cy}", ["ann's", "nobody's"]),
+        (f"reporter not in ({cy})", ["ann's", "nobody's"]),
+        ("reporter != nobody", ["ann's", "bo's", "nobody's"]),
+        ("reporter = nobody", []),
+        ("reporter is EMPTY", []),
+        ("reporter = EMPTY", []),
+        ("reporter in (EMPTY)", []),
+        ("reporter is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("reporter = currentUser()", []),
+        ("reporter != currentUser()", ["ann's", "bo's", "nobody's"]),
+        ("reporter in (currentUser(), nosuchuser)", []),
+        (f"reporter = {cy} AND creator = {bo}", ["bo's"]),
+        (f"reporter = {cy} AND creator = {ann}", []),
+        (f"(reporter = {cy} OR reporter != {cy})", ["ann's", "bo's", "nobody's"]),
+        ('"reporter" = "Cy Ray"', ["bo's"]),
+        (f"creator = {bo}", ["bo's"]),
+        (f'creator = "{bo}"', ["bo's"]),
+        (f"creator = {bo.upper()}", []),
+        (f"creator = {ann}", ["ann's", "nobody's"]),
+        (f"creator = {cy}", []),
+        ('creator = "BO.KIM@x.com"', ["bo's"]),
+        ('creator = "Bo Kim"', ["bo's"]),
+        ('creator = "bo kim"', ["bo's"]),
+        ('creator = "Bo"', []),
+        ("creator = nosuchuser", []),
+        (f"creator in ({bo}, {ann})", ["ann's", "bo's", "nobody's"]),
+        ('creator in ("Bo Kim", nosuchuser)', ["bo's"]),
+        (f"creator != {ann}", ["bo's"]),
+        (f"creator not in ({bo})", ["ann's", "nobody's"]),
+        ("creator != nobody", ["ann's", "bo's", "nobody's"]),
+        ("creator = nobody", []),
+        ("creator is EMPTY", []),
+        ("creator = EMPTY", []),
+        ("creator is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("creator = currentUser()", ["bo's"]),
+        ("creator in (currentUser())", ["bo's"]),
+        ("creator != currentUser()", ["ann's", "nobody's"]),
+        ("creator not in (currentUser())", ["ann's", "nobody's"]),
+        ('"creator" = "Bo Kim"', ["bo's"]),
+        (f"reporter != {ann} AND reporter != {cy}", []),
+        ("creator is not EMPTY AND creator = currentUser()", ["bo's"]),
+        (f"assignee is not EMPTY AND assignee = {ann}", ["ann's"]),
+        # a clause beside a `NOT` is not read, and the words `text ~` searches for are no clause
+        ("NOT (reporter = nobody)", ["ann's", "bo's", "nobody's"]),
+        ("NOT creator = nobody", ["ann's", "bo's", "nobody's"]),
+        ('text ~ "creator is null"', ["ann's"]),
         ("key = {ann_key}", ["ann's"]),
         ("key = {ann_key_lower}", ["ann's"]),
         ("issuekey = {ann_key}", ["ann's"]),

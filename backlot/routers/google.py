@@ -6021,9 +6021,7 @@ async def drive_files_permissions(file_id: str, request: Request):
     else:
         permissions = _drive_permissions(conn, row["id"])
     mask = gerr.first_repeat(request.query_params, "fields")
-    if mask is None:
-        permissions = [_drive_permission_view(p) for p in permissions]
-    body = _drive_permission_page(permissions, file_id, size, token)
+    # The admin token stands for no user and keeps the list.
     if (
         not caller.is_admin
         and not _drive_file_capabilities(
@@ -6032,6 +6030,9 @@ async def drive_files_permissions(file_id: str, request: Request):
         )["canEdit"]
     ):
         raise gerr.insufficient_file_permissions()
+    if mask is None:
+        permissions = [_drive_permission_view(p) for p in permissions]
+    body = _drive_permission_page(permissions, file_id, size, token)
     # Real answered a name the list does not have after the `pageToken` refusals, the
     # domain-administrator 404 and the file lookup, each sent beside it, measured 2026-10-20.
     projected = _drive_project_listing(

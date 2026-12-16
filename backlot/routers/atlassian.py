@@ -3133,11 +3133,12 @@ _JQL_NAME_FIELD = {
     "status": lambda row: _jira_status(row["status"]),
     "issuetype": lambda row: _issuetype(row["issuetype"], row["key"]),
     "type": lambda row: _issuetype(row["issuetype"], row["key"]),
+    "worktype": lambda row: _issuetype(row["issuetype"], row["key"]),
 }
 
 
 def _name_from_jql(jql: str):
-    """A test of a row for the `status`, `issuetype` and `type` clauses in ``jql``, or ``None``
+    """A test of a row for the status and issue-type clauses in ``jql``, or ``None``
     when it carries none, joins its clauses with `OR` or negates one with `NOT`.
 
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, four `To Do` and
@@ -3155,6 +3156,10 @@ def _name_from_jql(jql: str):
     six. `"TO DO"` kept the `To Do` issues and `Tas` with a Kelvin sign (U+212A) after it the four
     tasks, where `" To Do"`, `"To  Do"`, `"To Do "`, `"İn Progress"` (U+0130), `"ın progress"`
     (U+0131) and `"In Progreſs"` (U+017F) kept none.
+
+    Jira Cloud GET /rest/api/3/search/jql measured on 2026-12-16 kept the same keys for `workType`,
+    `WORKTYPE` and `worktype` as for `issuetype` under `=`, `!=`, `in`, `not in`, `is EMPTY` and
+    `is not EMPTY`, including a quoted field name and `ORDER BY` in either direction.
 
     So a value is compared with the name the issue serves, both in lower case, or with its id, and
     each clause narrows the answer, as `AND` does. `EMPTY` and `null` name no issue, as every issue

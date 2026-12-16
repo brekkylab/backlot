@@ -19,6 +19,7 @@ import io
 import json
 import re
 import unicodedata
+import xml.parsers.expat
 import zlib
 from unittest.mock import ANY
 from urllib.parse import parse_qsl, quote, urlencode
@@ -4374,10 +4375,18 @@ def test_drive_answers_each_check_with_reals_status_and_reason(
     assert _drive_check(client, headers, drive_check_ids, path, query, expected) == expected
 
 
+class _TakesEveryName:
+    def Parse(self, data, isfinal=False):  # noqa: N802
+        return 1
+
+
 def test_drive_answers_every_other_check_with_reals_status_and_reason(
-    client, admin_h, drive_check_ids
+    client, admin_h, drive_check_ids, monkeypatch
 ):
-    """The rest of `_DRIVE_CHECK_ROWS`, each sent by the admin token, as ``{row: answer}``."""
+    """The rest of `_DRIVE_CHECK_ROWS`, each sent by the admin token, as ``{row: answer}``, with
+    an XML parser that takes every character in a name: what a `fields` name may hold past ASCII
+    is `_MASK_NAME_PAST_ASCII`, whatever the expat of the Python running it takes."""
+    monkeypatch.setattr(xml.parsers.expat, "ParserCreate", lambda *a, **k: _TakesEveryName())
     rows = [row for row in _DRIVE_CHECK_ROWS if "{hidden}" not in row[0]]
     answers = {
         row[:2]: _drive_check(client, admin_h, drive_check_ids, *row[:2], row[3]) for row in rows

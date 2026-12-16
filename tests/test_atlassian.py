@@ -6920,6 +6920,154 @@ def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_p
         }
 
 
+def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tmp_path):
+    """What an item names past `ancestors.` is served as the ancestor's own read expands it, and
+    one naming `ancestors` again is real's 400, on each answer that serves a page's `ancestors`."""
+    home = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "home",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    child = {**home, "doc_id": "c", "title": "child", "parent": "p"}
+    settings = tiny_corpus(tmp_path, [home, child])
+    after_title = (
+        "space",
+        "history",
+        "version",
+        "operations",
+        "children",
+        "childTypes",
+        "descendants",
+        "container",
+    )
+    names = (*after_title, "body", "metadata", "restrictions")
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid, cid = served_id("confluence", "p"), served_id("confluence", "c")
+
+        def get(url):
+            r = c.get(f"{api}/{url}", headers=h)
+            return r.status_code, r.json()
+
+        bare = get(f"content/{cid}?expand=ancestors")[1]["ancestors"][0]
+
+        def ancestor_with(*items):
+            own = get(f"content/{pid}?expand={','.join(items)}")[1]
+            named = {item.partition(".")[0] for item in items}
+            out = {k: bare[k] for k in list(bare)[: list(bare).index("macroRenderedOutput")]}
+            out.update({n: own[n] for n in after_title if n in named})
+            out["macroRenderedOutput"] = {}
+            out.update({n: own[n] for n in ("body", "metadata") if n in named})
+            out["extensions"] = {}
+            out.update({n: own[n] for n in ("restrictions",) if n in named})
+            out["_expandable"] = own["_expandable"]
+            out["_links"] = bare["_links"]
+            return out
+
+        def without(name):
+            listed = {k: v for k, v in bare["_expandable"].items() if k != name}
+            return {**bare, "_expandable": listed}
+
+        rows = {name: ancestor_with(name) for name in names}
+        rows["all"] = ancestor_with(*names)
+        for item in (
+            "version.by",
+            "version.Ancestors",
+            "body.storage",
+            "history.lastUpdated",
+            "space.homepage",
+            "children.page",
+            "metadata.labels",
+            "restrictions.read",
+        ):
+            rows[item] = ancestor_with(item)
+        for name in ("schedulePublishInfo", "schedulePublishDate", "draftVersion"):
+            rows[name] = without(name)
+        rows["draftVersion.bogus"] = without("draftVersion")
+        rows["bogus"] = bare
+        got, want = {}, {}
+        for name, ancestor in rows.items():
+            named = names if name == "all" else (name,)
+            expand = ",".join(f"ancestors.{n}" for n in named)
+            served = get(f"content/{cid}?expand={expand}")[1]["ancestors"][0]
+            # compared with their order, which `==` on two dicts leaves out
+            got[name] = json.dumps(served)
+            want[name] = json.dumps(ancestor)
+        assert got == want
+
+        versioned = ancestor_with("version")
+        search = "search?cql=title=child&expand=content."
+        by_operation = f"content/{cid}/restriction/byOperation?expand=read.content."
+        answers = {
+            "content/{}?expand=".format(cid): lambda j: j,
+            "content?title=child&expand=": lambda j: j["results"][0],
+            f"content/{pid}/child/page?expand=": lambda j: j["results"][0],
+            search: lambda j: j["results"][0]["content"],
+            by_operation: lambda j: j["read"]["content"],
+        }
+        refused = _bare(
+            400, "java.lang.IllegalArgumentException: Cannot recursively expand : ancestors"
+        )
+        got, want = {}, {}
+        for url, page_of in answers.items():
+            status, j = get(f"{url}ancestors.version")
+            got[url] = (status, page_of(j)["ancestors"], get(f"{url}ancestors.ancestors"))
+            want[url] = (200, [versioned], refused)
+        for url in (
+            f"content/{pid}?expand=ancestors.ancestors",
+            f"content/{pid}/restriction/byOperation?expand=read.content.ancestors.ancestors",
+            f"content/{cid}?expand=space,ancestors.ancestors",
+            f"content/{cid}?expand=restrictions.read.content,ancestors.ancestors",
+            f"content/{cid}?expand=ancestors.ancestors.version",
+            f"content/{pid}?expand=ancestors.version.ancestors",
+            f"content/{cid}?expand=ancestors.bogus.ancestors",
+        ):
+            got[url], want[url] = get(url), refused
+        assert got == want
+
+
+@pytest.mark.parametrize("caller, sees", [("admin", True), ("ava@acme.com", False)])
+def test_confluence_an_ancestor_the_caller_cannot_read_is_not_expanded(tmp_path, caller, sees):
+    shut = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "shut",
+        "content": "for bob alone",
+        "author_email": "bob@acme.com",
+        "visibility": "private",
+    }
+    child = {
+        **shut,
+        "doc_id": "c",
+        "title": "child",
+        "parent": "p",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    settings = tiny_corpus(tmp_path, [shut, child])
+    with client_for(settings, reload=True) as c:
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        tokens = {u["email"]: u["token"] for u in written["users"]}
+        token = written["admin_token"] if caller == "admin" else tokens[caller]
+        r = c.get(
+            f"/atlassian/wiki/rest/api/content/{served_id('confluence', 'c')}",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"expand": "ancestors.body,ancestors.history,ancestors.restrictions"},
+        )
+        assert r.status_code == 200
+        (ancestor,) = r.json()["ancestors"]
+        named = {"body", "history", "restrictions"}
+        assert named & ancestor.keys() == (named if sees else set())
+        assert named & ancestor["_expandable"].keys() == (set() if sees else named)
+
+
 def test_confluence_restrictions_serve_the_members_an_item_names_past_content(private_page):
     """Each row is a page under `read` with the members its items name, as the comment in
     `_restriction_operations` records them, and the loop after the rows holds a page's

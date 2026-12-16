@@ -230,6 +230,16 @@ def permission_denied() -> GoogleError:
     )
 
 
+def insufficient_file_permissions() -> GoogleError:
+    """Drive's `GET /drive/v3/files/{fileId}/permissions` refusal for a caller without edit access,
+    measured 2026-12-15."""
+    return GoogleError(
+        403,
+        "The user does not have sufficient permissions for this file.",
+        reason="insufficientFilePermissions",
+    )
+
+
 def bad_request() -> GoogleError:
     """Drive's 400 for a path it cannot read, which names nothing and carries no `status`: measured
     on 2026-10-30, 199 bytes indented."""

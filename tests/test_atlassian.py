@@ -15108,6 +15108,9 @@ def _plugins_mount(
 
 
 _FOO_ACCEPT = {"Accept": "foo"}
+_JSON_ACCEPT = {"Accept": "application/json"}
+_INSTALLED_ACCEPT = {"Accept": "application/vnd.atl.plugins.installed+json"}
+_PLUGIN_ACCEPT = {"Accept": errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE}
 _Q2_ACCEPT = {"Accept": "application/json;q=2"}
 _Q2_REFUSAL = (
     b'The HTTP header field "Accept" with value "application/json;q=2" could not be parsed.'
@@ -15149,6 +15152,18 @@ _PLUGINS_MOUNT = [
     ("GET", "/wiki/rest/plugins/1.0/x-key", "admin", 406, None, b"", _FOO_ACCEPT),
     ("GET", "/wiki/rest/plugins/1.0/x", None, 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
     ("GET", "/wiki/rest/plugins/1.0/x", "admin", 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", "admin", 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
+    # the one type each path produces, where `application/json` is neither
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 406, None, b"", _JSON_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x-key", "admin", 406, None, b"", _JSON_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", None, 406, None, b"", _JSON_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", "admin", 406, None, b"", _JSON_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED, _PLUGIN_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 406, None, b"", _INSTALLED_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED, _INSTALLED_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", None, 406, None, b"", _PLUGIN_ACCEPT),
     # writes with no credential
     ("POST", "/wiki/rest/plugins/1.0/x", None, 405, None, b"", _JSON_BODY)
     + ("HEAD,DELETE,GET,OPTIONS,PUT",),
@@ -15173,6 +15188,12 @@ _PLUGINS_MOUNT = [
     + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
     ("GET", "/wiki/rest/PLUGINS/latest/", "admin", 400)
     + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/Plugins/latest/", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/PLUGINS/LATEST/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/pLuGiNs/1.0/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
     ("GET", "/wiki/rest/PLUGINS/latest/x", None, 404, "application/xml", None),
     ("GET", "/wiki/rest/PLUGINS/latest/x", "admin", 404, "application/xml", None),
     ("GET", "/wiki/rest/plugins/LATEST/x", None, 404, "application/xml", None),

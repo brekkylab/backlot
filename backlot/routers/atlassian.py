@@ -9545,30 +9545,10 @@ def _confluence_serves_html(vendor_path: str) -> bool:
 
 
 #: The versions Confluence's plugins REST API is mounted at under `/wiki/rest/plugins/`, the two
-#: measured as mounts on 2026-11-10 (`plugins/1/x` is the product's page), and the `1.0` mount spelt
-#: `PLUGINS` or `Plugins`, which Confluence Cloud answered as the mount on 2026-11-15
-#: (`PLUGINS/1.0/x` and `Plugins/1.0/x` with a credential and without one, `PLUGINS/1.0/x-key` with
-#: one). Those rows are not the mount matched in any case: a spelling not named here, such as
-#: `Plugins/latest/x`, stays JAX-RS's 404.
+#: measured as mounts on 2026-11-10 (`plugins/1/x` is the product's page), in any ASCII case
+#: (:func:`_confluence_plugins_answer` says where `latest` in another case stands).
 _CONFLUENCE_PLUGINS_MOUNT = re.compile(
-    r"^/wiki/rest/(?:plugins/(?:1\.0|latest)|PLUGINS/1\.0|Plugins/1\.0)/(?:([^/]+)/?)?$"
-)
-
-#: The `latest` mount spelt `PLUGINS/latest/` or `plugins/LATEST/`, which Confluence Cloud answered
-#: on 2026-11-15 as one segment below the mount that does not end in `-key`: the 403 with no
-#: credential at both, and the task error with one at `PLUGINS/latest/`. A segment below either
-#: spelling (`PLUGINS/latest/x`, `plugins/LATEST/x`, `PLUGINS/latest/x-key`) was JAX-RS's 404, with a
-#: credential and without one.
-_CONFLUENCE_PLUGINS_LATEST_AS_SEGMENT = re.compile(
-    r"^/wiki/rest/(?:PLUGINS/latest|plugins/LATEST)/$"
-)
-
-#: The types the plugins REST API answers in at its mount, which `Accept` is checked against
-#: (``errors.atlassian.not_acceptable``).
-_CONFLUENCE_PLUGINS_PRODUCES = (
-    "application/json",
-    errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE,
-    errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE,
+    r"^/wiki/rest/((?ai:plugins/(?:1\.0|latest)))/(?:([^/]+)/?)?$"
 )
 
 #: The methods the plugins REST API names in `Allow` on its 405 one segment below the mount,
@@ -9589,22 +9569,31 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
     where it does and names no app (`-key` alone among them), with a slash after the segment or
     none.
 
-    Ahead of all three, `Accept` is read as Jersey reads it, measured 2026-11-15 on `x` and `x-key`
-    with a credential and without one: `foo` is an empty 406 with no `content-type`, and
-    `application/json;q=2` the 400 saying it could not be parsed
-    (``errors.atlassian.not_acceptable``). A write one segment below the mount with no credential
-    is answered before any of that, measured the same day: `POST` on `x` is an empty 405 naming
-    :data:`_CONFLUENCE_PLUGINS_ALLOW`, `PUT` on `x-key` with `Content-Type: application/json` an
-    empty 415, and `DELETE` on `x-key` the 403. A write with a credential was not measured, since
-    `x-key` would name an app, and stays JAX-RS's 404.
+    `plugins/1.0/` is the mount in any case, and `plugins/latest/` in this case alone: in another
+    (`PLUGINS/latest/`, `plugins/Latest/`) `latest` is the one segment itself, and a segment below
+    it is JAX-RS's 404. Measured 2026-11-15 and 2026-12-16 on four spellings of the first and eight
+    of the second.
+
+    Ahead of all three, `Accept` is read as Jersey reads it, against the one type the path produces:
+    `application/vnd.atl.plugins.installed+json` at the mount, the plugin type one segment below it.
+    `application/json`, `text/html` and `foo` are an empty 406 with no `content-type`, and
+    `application/json;q=2`, which Jersey cannot parse, is the 400 of
+    ``errors.atlassian.not_acceptable``. Measured 2026-11-15 and 2026-12-16 with a credential and
+    without one.
+
+    A write one segment below the mount with no credential, measured 2026-11-15: `POST` on `x` is an
+    empty 405 naming :data:`_CONFLUENCE_PLUGINS_ALLOW`, `PUT` on `x-key` with
+    `Content-Type: application/json` an empty 415, and `DELETE` on `x-key` the 403. A write with a
+    credential was not measured, since `x-key` would name an app, and stays JAX-RS's 404.
     """
     match = _CONFLUENCE_PLUGINS_MOUNT.match(vendor_path)
-    if match is not None:
-        segment = match.group(1)
-    elif _CONFLUENCE_PLUGINS_LATEST_AS_SEGMENT.match(vendor_path):
-        segment = "latest"
-    else:
+    if match is None:
         return None
+    mount, segment = match.groups()
+    if mount != "plugins/latest" and mount.lower() == "plugins/latest":
+        if segment is not None:
+            return None
+        segment = "latest"
     anonymous = auth.atlassian_caller(request).is_anonymous
     accept = request.headers.get("accept")
     if request.method != "GET":
@@ -9621,10 +9610,13 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
                 media_type="application/json",
             )
         return None
-    if segment is None and not anonymous:
-        return None
+    produces = (
+        "application/vnd.atl.plugins.installed+json"
+        if segment is None
+        else errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE
+    )
     refused = errors_atlassian.not_acceptable(
-        request.url.path, accept, jaxrs=True, produces=_CONFLUENCE_PLUGINS_PRODUCES
+        request.url.path, accept, jaxrs=True, produces=(produces,)
     )
     if refused is not None:
         if refused.status_code == 500:
@@ -9634,6 +9626,8 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
         return Response(
             errors_atlassian.PLUGINS_NOT_PERMITTED, status_code=403, media_type="application/json"
         )
+    if segment is None:
+        return None
     if segment.endswith("-key"):
         return Response(b"", status_code=404, media_type=errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE)
     return Response(

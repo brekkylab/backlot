@@ -96,7 +96,7 @@ _P_LIST = [
     qp("archived", "boolean"),
     qp("associations"),
 ]
-_P_READ = [qp("properties"), qp("archived", "boolean"), qp("associations")]
+_P_READ = [qp("properties"), qp("archived", "boolean"), qp("associations"), qp("idProperty")]
 _P_ASSOC = [qp("limit", "integer"), qp("after")]
 
 _FILTER_SCHEMA = {

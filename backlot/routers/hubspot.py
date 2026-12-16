@@ -3175,6 +3175,36 @@ def _property_not_found(name: str) -> JSONResponse:
     )
 
 
+def _asked_properties(request: Request, object_type: str) -> list[dict] | Response:
+    """The definitions :func:`list_properties` and :func:`get_property` serve from, by name, or the
+    answer that refuses the read. `archived` and `dataSensitivity` are read as the list records, and
+    either can leave none. An `Accept` that does not :func:`_admits_json` is the 406
+    :func:`_error_page` writes, ahead of the credential (api.hubapi.com, 2026-12-16, both reads)."""
+    if not _admits_json(request.headers.get("accept") or "*/*"):
+        return _error_page(request, 406, "Not Acceptable", {})
+    caller = _caller(request)
+    if caller is None:
+        return _unauthenticated()
+    spellings = _resolve_type(request, object_type)
+    if spellings is None:
+        return _unknown_type(object_type)
+    qp = request.query_params
+    sensitivity = (qp.get("dataSensitivity") or "non_sensitive").lower()
+    if sensitivity not in _DATA_SENSITIVITIES:
+        return _EscapedJSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "message": (
+                    f"Invalid enum constant '{qp['dataSensitivity']}' for class DataSensitivity"
+                ),
+            },
+        )
+    if _flag(_first_query(qp, "archived")) or sensitivity != "non_sensitive":
+        return []
+    return _type_property_definitions(request, caller, spellings, object_type)
+
+
 def _type_property_definitions(
     request: Request, caller: Caller, spellings: list[str], object_type: str
 ) -> list[dict]:
@@ -3207,6 +3237,13 @@ def _type_property_definitions(
     canonical = _canonical(object_type) or object_type
     group = f"{_PLURAL.get(canonical, canonical)}information"
     return [_property_definition(name, group, seen[name]) for name in sorted(seen)]
+
+
+def _named_members(request: Request, definition: dict) -> dict:
+    """The members of ``definition`` that `properties` names, or all of them where it names none."""
+    sent = request.query_params.getlist("properties")
+    members = [m for value in sent for m in value.split(",") if m]
+    return {k: v for k, v in definition.items() if k in members} if members else definition
 
 
 def _property_definition(name: str, group: str, seen: dict) -> dict:
@@ -3266,31 +3303,10 @@ async def list_properties(object_type: str, request: Request):
     comma-separated or repeated, names the members each definition keeps, so a name no definition
     has leaves each `{}` and an empty one keeps them whole; `dataSensitivity` is read in any case,
     and a value outside its enum is a 400 with no `category`."""
-    caller = _caller(request)
-    if caller is None:
-        return _unauthenticated()
-    spellings = _resolve_type(request, object_type)
-    if spellings is None:
-        return _unknown_type(object_type)
-    qp = request.query_params
-    sensitivity = (qp.get("dataSensitivity") or "non_sensitive").lower()
-    if sensitivity not in _DATA_SENSITIVITIES:
-        return _EscapedJSONResponse(
-            status_code=400,
-            content={
-                "status": "error",
-                "message": (
-                    f"Invalid enum constant '{qp['dataSensitivity']}' for class DataSensitivity"
-                ),
-            },
-        )
-    if _flag(_first_query(qp, "archived")) or sensitivity != "non_sensitive":
-        return {"results": []}
-    members = [m for value in qp.getlist("properties") for m in value.split(",") if m]
-    definitions = _type_property_definitions(request, caller, spellings, object_type)
-    if members:
-        definitions = [{k: v for k, v in d.items() if k in members} for d in definitions]
-    return {"results": definitions}
+    definitions = _asked_properties(request, object_type)
+    if isinstance(definitions, Response):
+        return definitions
+    return {"results": [_named_members(request, d) for d in definitions]}
 
 
 @router.get(
@@ -3298,48 +3314,25 @@ async def list_properties(object_type: str, request: Request):
     openapi_extra={"parameters": _P_PROPERTIES},
 )
 async def get_property(object_type: str, property_name: str, request: Request):
-    """One property definition, the list's entry for that name, matched in any letter case and
-    served under the spelling sent when a type holds two names that differ only in case.
-    `properties` narrows its members as the list narrows each definition's, `archived=true` and a
-    sensitive `dataSensitivity` name it in the 404 as a name the type does not have, and a
-    `dataSensitivity` outside its enum is the list's 400. `groups` is another read of the type's
-    property groups, which this route does not serve, so it keeps the 404 a path no route serves
-    gets.
+    """The definition the list holds under that name, matched in any letter case, and where a type
+    holds two names that differ only in case, the one spelt as sent. A name the list does not hold
+    for the same `archived` and `dataSensitivity` is the 404 that names it.
 
-    Measured against api.hubapi.com on 2026-12-15: the definition one by one was each the entry
-    `GET /crm/v3/properties/contacts` listed under that name, member order included; `contacts/groups`
-    answered the type's groups, and stays unserved here by decision."""
-    caller = _caller(request)
-    if caller is None:
-        return _unauthenticated()
-    spellings = _resolve_type(request, object_type)
-    if spellings is None:
-        return _unknown_type(object_type)
-    qp = request.query_params
-    sensitivity = (qp.get("dataSensitivity") or "non_sensitive").lower()
-    if sensitivity not in _DATA_SENSITIVITIES:
-        return _EscapedJSONResponse(
-            status_code=400,
-            content={
-                "status": "error",
-                "message": (
-                    f"Invalid enum constant '{qp['dataSensitivity']}' for class DataSensitivity"
-                ),
-            },
-        )
-    if property_name.lower() == "groups":
+    Measured against api.hubapi.com on 2026-12-15: each of 40 contact properties was the entry
+    `GET /crm/v3/properties/contacts` listed under that name, member order included. `groups` is
+    another read, of the type's property groups, which no route here serves, so it keeps the 404 an
+    unserved path gets. In any other case it is a property's name: `GROUPS` and `Groups` were each
+    the 404 that names them (2026-12-16)."""
+    definitions = _asked_properties(request, object_type)
+    if isinstance(definitions, Response):
+        return definitions
+    if property_name == "groups":
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
-    definitions = _type_property_definitions(request, caller, spellings, object_type)
-    served = next((d for d in definitions if d["name"] == property_name), None)
-    if served is None:
-        wanted = property_name.lower()
-        served = next((d for d in definitions if d["name"].lower() == wanted), None)
-    if served is None or _flag(_first_query(qp, "archived")) or sensitivity != "non_sensitive":
+    named = [d for d in definitions if d["name"].lower() == property_name.lower()]
+    if not named:
         return _property_not_found(property_name)
-    members = [m for value in qp.getlist("properties") for m in value.split(",") if m]
-    if members:
-        served = {k: v for k, v in served.items() if k in members}
-    return served
+    served = next((d for d in named if d["name"] == property_name), named[0])
+    return _named_members(request, served)
 
 
 _LISTS_COUNT_MAX = 500

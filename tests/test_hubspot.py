@@ -4735,6 +4735,7 @@ _ACCOUNT_AND_LIST_READS = [
     ("GET", "/hubspot/account-info/v3/details", None),
     ("GET", "/hubspot/crm/v3/owners", None),
     ("GET", "/hubspot/crm/v3/properties/contacts", None),
+    ("GET", "/hubspot/crm/v3/properties/contacts/firstname", None),
     ("POST", "/hubspot/crm/v3/lists/search", {}),
     ("GET", "/hubspot/crm/v3/lists/1/memberships", None),
 ]
@@ -4973,7 +4974,8 @@ def test_hubspot_serves_one_property_definition_by_its_name(client, admin_h):
     """One definition, the list's entry for that name, matched in any letter case and served under
     the spelling sent. `properties` narrows its members as it narrows the list's, `archived=true`
     and a sensitive `dataSensitivity` are the 404 that names it, a `dataSensitivity` outside its
-    enum is the list's 400, and `groups` keeps the 404 a path no route serves gets."""
+    enum is the list's 400, and `groups` keeps the 404 a path no route serves gets. Both reads
+    refuse an `Accept` that takes no JSON ahead of the credential."""
     contacts = client.get("/hubspot/crm/v3/properties/contacts", headers=admin_h).json()
     firstname = next(d for d in contacts["results"] if d["name"] == "firstname")
     companies = client.get("/hubspot/crm/v3/properties/companies", headers=admin_h).json()
@@ -5019,6 +5021,7 @@ def test_hubspot_serves_one_property_definition_by_its_name(client, admin_h):
             },
         ),
         ("contacts/groups", {}, 404, {"detail": "Not Found"}),
+        ("contacts/GROUPS", {}, 404, _no_property("GROUPS")),
     ]
     answered, expected = [], []
     for path, params, status, served in rows:
@@ -5027,6 +5030,9 @@ def test_hubspot_serves_one_property_definition_by_its_name(client, admin_h):
         answered.append((path, params, r.status_code, got))
         expected.append((path, params, status, served))
     assert answered == expected
+    for path in ("contacts", "contacts/firstname"):
+        r = client.get(f"/hubspot/crm/v3/properties/{path}", headers={"Accept": "text/html"})
+        assert r.status_code == 406, path
 
 
 @pytest.mark.parametrize(
@@ -5039,7 +5045,8 @@ def test_hubspot_serves_one_property_definition_by_its_name(client, admin_h):
 )
 def test_hubspot_one_property_reads_only_what_the_keys_records_hold(tmp_path, who, status):
     """A property held only by a record the key cannot read is a 404 to it, and the same definition
-    to every key that reads that record."""
+    to every key that reads that record. Of two names that differ only in case, the one spelt as
+    sent is served."""
     records = [
         {
             "source_type": "hubspot",
@@ -5060,7 +5067,7 @@ def test_hubspot_one_property_reads_only_what_the_keys_records_hold(tmp_path, wh
             "content": "Closed Co",
             "author_email": "hana@acme.com",
             "readers": ["hana@acme.com"],
-            "properties": {"name": "Closed Co", "nda_terms": "five years"},
+            "properties": {"name": "Closed Co", "nda_terms": "five years", "NDA_Terms": "none"},
             "created": "2026-03-02T09:00:00Z",
         },
     ]
@@ -5068,13 +5075,14 @@ def test_hubspot_one_property_reads_only_what_the_keys_records_hold(tmp_path, wh
         users = {u["email"]: u["token"] for u in acl_client.get("/_meta/users").json()["users"]}
         token = settings.admin_token if who == "admin" else users[who]
         headers = {"Authorization": f"Bearer {token}"}
-        r = acl_client.get("/hubspot/crm/v3/properties/companies/nda_terms", headers=headers)
-        served = r.json() if r.status_code == 200 else _body(r)
-    assert r.status_code == status
-    if status == 200:
-        assert served["name"] == "nda_terms" and served["groupName"] == "companyinformation"
-    else:
-        assert served == _no_property("nda_terms")
+        for name in ("nda_terms", "NDA_Terms"):
+            r = acl_client.get(f"/hubspot/crm/v3/properties/companies/{name}", headers=headers)
+            assert r.status_code == status
+            if status == 200:
+                assert (r.json()["name"], r.json()["groupName"]) == (name, "companyinformation")
+            else:
+                assert _body(r) == _no_property(name)
+                assert r.headers[_NOT_FOUND] == "true"
 
 
 def test_hubspot_a_propertys_type_is_read_off_its_values(tmp_path):

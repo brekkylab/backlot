@@ -3399,7 +3399,7 @@ def test_drive_permissions_list_refuses_a_read_only_caller(three_readers):
             params={"pageSize": 1, "pageToken": issued},
         )
         assert r.status_code == 403
-        assert _gerr(r)["errors"][0]["reason"] == "pageTokenExpired"
+        assert _gerr(r)["errors"][0]["reason"] == "insufficientFilePermissions"
 
 
 @pytest.mark.parametrize("size, lengths", [(1, [1, 1, 1]), (2, [2, 1])])

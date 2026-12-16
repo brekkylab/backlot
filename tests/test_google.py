@@ -28,7 +28,7 @@ import jwt
 import pytest
 import yaml
 
-from backlot import gdocs, gsheets, oauth, request_target, store, synth
+from backlot import gdocs, gsheets, oauth, protojson, request_target, store, synth
 from backlot.config import Settings
 from backlot.errors import google as gerr
 from tests._helpers import (
@@ -44,6 +44,12 @@ from tests._helpers import (
     tiny_corpus,
     tok,
 )
+
+# Longer than Python's `int()` accepts as a decimal string (4300 digits on 3.11+): a query
+# value at this length must still answer Google's 400, while an in-range value padded with
+# that many zeros still parses.
+_LONG_NINES = "9" * 4301
+_LONG_ZERO_PADDED_ONE = "0" * 4300 + "1"
 
 
 def test_google_serves_a_corpus_declared_epoch_zero(tmp_path):
@@ -653,6 +659,8 @@ _GMAIL_FORMAT_ROWS = [
     ("msg", "messages/{mid}", {"format": "1"}, ("shape", "minimal")),
     ("msg", "messages/{mid}", {"format": "4"}, ("shape", "metadata")),
     ("msg", "messages/{mid}", {"format": "6"}, ("error", _gmail_format_refusal("messages", "6"))),
+    ("msg", "messages/{mid}", {"format": _LONG_NINES}, ("error", _gmail_format_refusal("messages", _LONG_NINES))),
+    ("msg", "messages/{mid}", {"format": _LONG_ZERO_PADDED_ONE}, ("shape", "minimal")),
     ("msg", "messages/{mid}?format=bogus&format=full", {}, ("error", _gmail_format_refusal("messages", "bogus"))),
     ("msg", "messages/{mid}?format=full&format=bogus", {}, ("error", _gmail_format_refusal("messages", "bogus"))),
     ("msg", "messages/{mid}?format=minimal&format=full", {}, ("shape", "full")),
@@ -892,6 +900,8 @@ _GMAIL_MAX_RESULTS = [
     (["4294967295"], "maxResults", None),
     (["3", "0"], "maxResults", None),
     (["3", "2147483648"], "maxResults", None),
+    ([_LONG_NINES], "uint32", (_LONG_NINES,)),
+    ([_LONG_ZERO_PADDED_ONE], "size", 1),
 ]
 
 
@@ -3038,6 +3048,8 @@ _PAGE_SIZES = [
     (["02"], "size", "2"),
     (["1"], "size", "1"),
     (["{top}"], "size", "{top}"),
+    ([_LONG_NINES], "int32", _LONG_NINES),
+    ([_LONG_ZERO_PADDED_ONE], "size", "1"),
 ]
 
 
@@ -10282,6 +10294,7 @@ def test_sheets_values_get_rejects_an_unusable_range(base, admin_h, sheet_id, rn
         # A letter outside ASCII keeps its case (`protojson.enum_from_string`).
         ({"majorDimension": "rowſ"}, "major_dimension", "Dimension"),
         ({"majorDimension": "ROWſ"}, "major_dimension", "Dimension"),
+        ({"majorDimension": _LONG_NINES}, "major_dimension", "Dimension"),
     ],
 )
 def test_sheets_values_get_rejects_a_bad_enum(base, admin_h, sheet_id, params, field, enum):
@@ -10748,6 +10761,7 @@ def test_every_typed_value_is_parsed_and_every_one_refused_is_named(
         # each enum by the number its name has, a sign and a leading zero allowed
         {"majorDimension": "0"},
         {"majorDimension": "+2"},
+        {"majorDimension": _LONG_ZERO_PADDED_ONE},
         {"valueRenderOption": "1"},
         {"valueRenderOption": "01"},
         {"dateTimeRenderOption": "1"},
@@ -10759,6 +10773,26 @@ def test_sheets_read_enums_take_a_name_in_any_case_or_its_number(base, admin_h, 
     enum at all (`test_sheets_values_get_rejects_a_bad_enum`), by `protojson.enum_from_string`'s
     rule."""
     assert _values(base, admin_h, sheet_id, "Sheet1!A1:A2", **params).status_code == 200
+
+
+def test_protojson_reads_long_integers_without_raising_value_error():
+    """Python's `int()` refuses a decimal string longer than 4300 digits with a `ValueError`;
+    `_str_to_int32` must still return the in-range value spelled with leading zeros, and raise
+    `ConversionError` for an overlong out-of-range value on int32 and int64 bounds."""
+    assert protojson._str_to_int32(_LONG_ZERO_PADDED_ONE) == 1
+    assert protojson._str_to_int32("-" + "0" * 4300 + "2") == -2
+    assert protojson._str_to_int32("0" * 4300) == 0
+    for text in (_LONG_NINES, "-" + _LONG_NINES, "+" + _LONG_NINES):
+        with pytest.raises(protojson.ConversionError):
+            protojson._str_to_int32(text)
+        with pytest.raises(protojson.ConversionError):
+            protojson._str_to_int32(text, protojson._INT64)
+        with pytest.raises(protojson.ConversionError):
+            protojson.to_int32(("string", text))
+    enum = protojson.Enum("type.googleapis.com/backlot.test.Enum", ("ZERO", "ONE"))
+    assert protojson.enum_from_string(_LONG_ZERO_PADDED_ONE, enum) == 1
+    with pytest.raises(protojson.ConversionError):
+        protojson.enum_from_string(_LONG_NINES, enum)
 
 
 @pytest.mark.parametrize("read", ["values", "batchGet"])

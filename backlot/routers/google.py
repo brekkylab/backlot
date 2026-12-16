@@ -3141,8 +3141,10 @@ _UINT32 = re.compile(r"\+?[0-9]+")
 
 
 def _gmail_uint32(raw: str) -> int:
-    if _UINT32.fullmatch(raw) and int(raw) < 2**32:
-        return int(raw)
+    if _UINT32.fullmatch(raw):
+        number = protojson._bounded_int(raw, (0, 2**32 - 1))
+        if number is not None:
+            return number
     raise gerr.invalid_field_value(
         "max_results", f"Invalid value at 'max_results' (TYPE_UINT32), \"{raw}\""
     )
@@ -7054,8 +7056,10 @@ _INT32 = re.compile(r"[+-]?[0-9]+")
 
 
 def _drive_int32(raw: str) -> int:
-    if _INT32.fullmatch(raw) and -(2**31) <= int(raw) < 2**31:
-        return int(raw)
+    if _INT32.fullmatch(raw):
+        number = protojson._bounded_int(raw, (-(2**31), 2**31 - 1))
+        if number is not None:
+            return number
     raise gerr.invalid_field_value(
         "page_size", f"Invalid value at 'page_size' (TYPE_INT32), \"{raw}\""
     )

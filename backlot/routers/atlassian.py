@@ -5768,6 +5768,14 @@ def _confluence_page(
         head, _, sub = term.partition(".")
         if head:
             wanted.setdefault(head, set()).update([sub.partition(".")[0]] if sub else [])
+    # What each item names past `ancestors.`, read below as an `expand` item of the ancestor's own.
+    past_ancestors = [
+        term.removeprefix("ancestors.")
+        for term in (expand or "").split(",")
+        if term.startswith("ancestors.")
+    ]
+    if any("ancestors" in item.split(".") for item in past_ancestors):
+        raise errors_atlassian.cannot_recursively_expand("ancestors")
     if _expands_content_in_restrictions((expand or "").split(",")):
         raise errors_atlassian.cannot_recursively_expand()
     # The three members a content read serves beside the nine below, as `expand` names them.
@@ -6218,7 +6226,29 @@ def _confluence_page(
     # (`read.content.ancestors`), a `content` and a `child/page` row and a search row
     # (`content.ancestors`). Real's `extensions` held the page's `position`, which a corpus does not
     # give, so it is empty here, and `tinyui` and `webui` take the forms a content read has here.
+    #
+    # What an item names past `ancestors.` is expanded on each ancestor: the eleven names below in
+    # these places, the member and the ancestor's `_expandable` equal to those of the ancestor's own
+    # read with that item, `version.by` and `body.storage` as `version`; the three after them leave
+    # `_expandable` and add nothing; and an item naming `ancestors` again at any depth
+    # (`ancestors.ancestors`, `ancestors.version.ancestors`) is a 400, on a page with no ancestor
+    # too. Measured on Confluence Cloud on 2026-12-15 and 2026-12-16 (UTC), on two pages whose one
+    # ancestor was their space's home page. An ancestor the caller cannot read is served with none
+    # of them.
     if "ancestors" in wanted:
+        after_title = (
+            "space",
+            "history",
+            "version",
+            "operations",
+            "children",
+            "childTypes",
+            "descendants",
+            "container",
+        )
+        named = {item.partition(".")[0] for item in past_ancestors}
+        unserved = named & {"schedulePublishInfo", "schedulePublishDate", "draftVersion"}
+        readable = auth.visible_ids(request, auth.atlassian_caller(request)) if named else None
         ancestors, pid = [], row["parent_id"]
         while pid:
             prow = store.get_document(conn, "confluence", pid)
@@ -6234,6 +6264,15 @@ def _confluence_page(
                 "descendants": f"/rest/api/content/{pcid}/descendant",
                 "space": f"/rest/api/space/{key}",
             }
+            own: dict = {}
+            if named and store.get_document(conn, "confluence", pid, visible_ids=readable):
+                own = _confluence_page(conn, request, prow, ",".join(past_ancestors))
+                for name in unserved:
+                    own["_expandable"].pop(name)
+
+            def members(names, own=own):
+                return {name: own[name] for name in names if name in named and name in own}
+
             ancestors.insert(
                 0,
                 {
@@ -6242,9 +6281,13 @@ def _confluence_page(
                     **(_confluence_content_aris(pcid, "page") if ptype == "page" else {}),
                     "status": "current",
                     "title": prow["title"],
+                    **members(after_title),
                     "macroRenderedOutput": {},
+                    **members(("body", "metadata")),
                     "extensions": {},
-                    "_expandable": {name: ancestor_links.get(name, "") for name in many},
+                    **members(("restrictions",)),
+                    "_expandable": own.get("_expandable")
+                    or {name: ancestor_links.get(name, "") for name in many},
                     "_links": {
                         "self": f"{site}/wiki/rest/api/content/{pcid}",
                         "tinyui": f"/x/{pcid}",

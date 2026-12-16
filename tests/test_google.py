@@ -19,6 +19,7 @@ import io
 import json
 import re
 import unicodedata
+import xml.parsers.expat
 import zlib
 from unittest.mock import ANY
 from urllib.parse import parse_qsl, quote, urlencode
@@ -3362,6 +3363,46 @@ def three_readers(tmp_path_factory):
     )
 
 
+def test_drive_permissions_list_refuses_a_read_only_caller(three_readers):
+    settings = three_readers
+    tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+    headers = {"Authorization": f"Bearer {tok(tokens, 'b@x.com')}"}
+    with client_for(settings) as client:
+        files = client.get(
+            "/drive/v3/files",
+            headers=headers,
+            params={"q": "name = 'Three readers'", "fields": "files(id,capabilities(canEdit))"},
+        ).json()["files"]
+        assert len(files) == 1
+        assert files[0]["capabilities"]["canEdit"] is False
+        url = f"/drive/v3/files/{files[0]['id']}/permissions"
+        for params in ({}, {"fields": "unknownField"}):
+            r = client.get(url, headers=headers, params=params)
+            assert r.status_code == 403
+            error = _gerr(r)
+            assert error["message"] == (
+                "The user does not have sufficient permissions for this file."
+            )
+            assert error["errors"][0]["reason"] == "insufficientFilePermissions"
+        admin_headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        issued = client.get(url, headers=admin_headers, params={"pageSize": 1}).json()[
+            "nextPageToken"
+        ]
+        folders = client.get(
+            "/drive/v3/files",
+            headers=headers,
+            params={"q": f"mimeType='{FOLDER_MIME}'", "fields": "files(id,name)"},
+        ).json()["files"]
+        folder_id = next(folder["id"] for folder in folders if folder["name"] == "mk")
+        r = client.get(
+            f"/drive/v3/files/{folder_id}/permissions",
+            headers=headers,
+            params={"pageSize": 1, "pageToken": issued},
+        )
+        assert r.status_code == 403
+        assert _gerr(r)["errors"][0]["reason"] == "insufficientFilePermissions"
+
+
 @pytest.mark.parametrize("size, lengths", [(1, [1, 1, 1]), (2, [2, 1])])
 def test_drive_permissions_list_pages_a_file_with_three_permissions(three_readers, size, lengths):
     """`_drive_permission_page` past the second page: at `pageSize=1` the page a token serves
@@ -4334,10 +4375,18 @@ def test_drive_answers_each_check_with_reals_status_and_reason(
     assert _drive_check(client, headers, drive_check_ids, path, query, expected) == expected
 
 
+class _TakesEveryName:
+    def Parse(self, data, isfinal=False):  # noqa: N802
+        return 1
+
+
 def test_drive_answers_every_other_check_with_reals_status_and_reason(
-    client, admin_h, drive_check_ids
+    client, admin_h, drive_check_ids, monkeypatch
 ):
-    """The rest of `_DRIVE_CHECK_ROWS`, each sent by the admin token, as ``{row: answer}``."""
+    """The rest of `_DRIVE_CHECK_ROWS`, each sent by the admin token, as ``{row: answer}``, with
+    an XML parser that takes every character in a name: what a `fields` name may hold past ASCII
+    is `_MASK_NAME_PAST_ASCII`, whatever the expat of the Python running it takes."""
+    monkeypatch.setattr(xml.parsers.expat, "ParserCreate", lambda *a, **k: _TakesEveryName())
     rows = [row for row in _DRIVE_CHECK_ROWS if "{hidden}" not in row[0]]
     answers = {
         row[:2]: _drive_check(client, admin_h, drive_check_ids, *row[:2], row[3]) for row in rows
@@ -4412,9 +4461,9 @@ def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
             (files, {"alt": "MEDIA"}, "mia", "Shared", 403, "fileNotDownloadable"),
             (files, {"alt": "media"}, "admin", "Private", 403, "fileNotDownloadable"),
             (perms, {}, "admin", "Private", 200, None),
-            (perms, {}, "ava", "Private", 200, None),
+            (perms, {}, "ava", "Private", 403, "insufficientFilePermissions"),
             (perms, {}, "mia", "Private", 404, "notFound"),
-            (perms, {}, "mia", "Shared", 200, None),
+            (perms, {}, "mia", "Shared", 403, "insufficientFilePermissions"),
             (perms, {}, "mia", "nope", 404, "notFound"),
             (perms, {"pageSize": "0"}, "mia", "Private", 400, "invalidParameter"),
             (perms, {"pageToken": "bad"}, "mia", "Private", 400, "invalid"),
@@ -27328,6 +27377,69 @@ def test_gmail_is_and_category_search_test_labels(tmp_path):
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_LABEL_TEST_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+_GMAIL_LABEL_ALIAS_RECORDS = [
+    {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD"]},
+    {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT"]},
+    {"doc_id": "lunch", "title": "Lunch on Friday", "label_ids": ["INBOX", "STARRED"]},
+    {"doc_id": "notes", "title": "Draft notes", "label_ids": ["DRAFT", "UNREAD"]},
+]
+_GMAIL_LABEL_ALIAS_ROWS = [
+    ("in:all", ["plan", "reply", "lunch", "notes"]),
+    ("in:ALL", ["plan", "reply", "lunch", "notes"]),
+    ('in:"all"', ["plan", "reply", "lunch", "notes"]),
+    ("in:(all)", ["plan", "reply", "lunch", "notes"]),
+    ("is:all", ["plan", "reply", "lunch", "notes"]),
+    ("label:all", ["plan", "reply", "lunch", "notes"]),
+    ("label:anywhere", ["plan", "reply", "lunch", "notes"]),
+    ("{in:all from:nobodyxq}", ["plan", "reply", "lunch", "notes"]),
+    ("-in:all", []),
+    ("-is:all", []),
+    ("-label:all", []),
+    ("-label:anywhere", []),
+    ("in:read", ["reply", "lunch"]),
+    ("in:READ", ["reply", "lunch"]),
+    ('in:"read"', ["reply", "lunch"]),
+    ("label:read", ["reply", "lunch"]),
+    ("-in:read", ["plan", "notes"]),
+    ("-label:read", ["plan", "notes"]),
+    ("in:drafts", ["notes"]),
+    ('in:"drafts"', ["notes"]),
+    ("is:drafts", ["notes"]),
+    ("label:drafts", ["notes"]),
+    ("in:draft", ["notes"]),
+    ("-in:drafts", ["plan", "reply", "lunch"]),
+    ("-is:drafts", ["plan", "reply", "lunch"]),
+    ("-label:drafts", ["plan", "reply", "lunch"]),
+    ("{in:drafts in:unread}", ["plan", "notes"]),
+    ("in:star", ["lunch"]),
+    ("is:star", ["lunch"]),
+    ("label:star", ["lunch"]),
+    ("-in:star", ["plan", "reply", "notes"]),
+    ("-is:star", ["plan", "reply", "notes"]),
+    ("-label:star", ["plan", "reply", "notes"]),
+]
+
+
+def test_gmail_in_is_and_label_search_aliases(tmp_path):
+    """The values `_GMAIL_EVERYWHERE_LABELS`'s comment describes, on both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_LABEL_ALIAS_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_LABEL_ALIAS_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 

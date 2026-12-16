@@ -27380,6 +27380,69 @@ def test_gmail_is_and_category_search_test_labels(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_LABEL_ALIAS_RECORDS = [
+    {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD"]},
+    {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT"]},
+    {"doc_id": "lunch", "title": "Lunch on Friday", "label_ids": ["INBOX", "STARRED"]},
+    {"doc_id": "notes", "title": "Draft notes", "label_ids": ["DRAFT", "UNREAD"]},
+]
+_GMAIL_LABEL_ALIAS_ROWS = [
+    ("in:all", ["plan", "reply", "lunch", "notes"]),
+    ("in:ALL", ["plan", "reply", "lunch", "notes"]),
+    ('in:"all"', ["plan", "reply", "lunch", "notes"]),
+    ("in:(all)", ["plan", "reply", "lunch", "notes"]),
+    ("is:all", ["plan", "reply", "lunch", "notes"]),
+    ("label:all", ["plan", "reply", "lunch", "notes"]),
+    ("label:anywhere", ["plan", "reply", "lunch", "notes"]),
+    ("{in:all from:nobodyxq}", ["plan", "reply", "lunch", "notes"]),
+    ("-in:all", []),
+    ("-is:all", []),
+    ("-label:all", []),
+    ("-label:anywhere", []),
+    ("in:read", ["reply", "lunch"]),
+    ("in:READ", ["reply", "lunch"]),
+    ('in:"read"', ["reply", "lunch"]),
+    ("label:read", ["reply", "lunch"]),
+    ("-in:read", ["plan", "notes"]),
+    ("-label:read", ["plan", "notes"]),
+    ("in:drafts", ["notes"]),
+    ('in:"drafts"', ["notes"]),
+    ("is:drafts", ["notes"]),
+    ("label:drafts", ["notes"]),
+    ("in:draft", ["notes"]),
+    ("-in:drafts", ["plan", "reply", "lunch"]),
+    ("-is:drafts", ["plan", "reply", "lunch"]),
+    ("-label:drafts", ["plan", "reply", "lunch"]),
+    ("{in:drafts in:unread}", ["plan", "notes"]),
+    ("in:star", ["lunch"]),
+    ("is:star", ["lunch"]),
+    ("label:star", ["lunch"]),
+    ("-in:star", ["plan", "reply", "notes"]),
+    ("-is:star", ["plan", "reply", "notes"]),
+    ("-label:star", ["plan", "reply", "notes"]),
+]
+
+
+def test_gmail_in_is_and_label_search_aliases(tmp_path):
+    """The values `_GMAIL_EVERYWHERE_LABELS`'s comment describes, on both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_LABEL_ALIAS_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_LABEL_ALIAS_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 #: Attachment names made up in the shapes Gmail answered `filename:` for, and a message with no
 #: attachment whose subject holds the five names.
 _GMAIL_FILENAME_ROWS = [

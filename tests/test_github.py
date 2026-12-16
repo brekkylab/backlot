@@ -4088,15 +4088,16 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     value that names no token, each carrying the version echo. A row not refused is the router's
     answer for any caller. Real was measured on each row but the last and the two custom-pattern dry
     runs with a bad bearer, an unknown scheme and a bearer after a tab, with each header below on
-    each refused row before the dry runs, and with no header on the first eleven. The two dry runs
+    each refused row before the dry runs but `PATCH` and `DELETE` of one pull-request artifact, and
+    with no header on the first eleven. The two dry runs
     were measured with no header, unpinned and pinned to `1999-01-01`, `Bearer nope`, `Digest x`,
     and `Basic Zm9vOmJhcg==`, unpinned and pinned (their baseline note). Real answered the unpinned
     `Basic` value there with the feature 404 a token gets, `Feature not available…`, where this test
     asserts the 401 every baseline gap gives, and a token's 404 there carries that message too,
-    where the admin token here gets the router's 404. On the two refused rows between `git/trees`
-    and the dry runs and the two under `/agents/automations`, two of those headers have no answer of
-    real's: a bearer after a tab that resolves was not sent on the two writes, and
-    `Basic Zm9vOmJhcg==` on the two under `/agents/automations` was answered 403 "API rate limit
+    where the admin token here gets the router's 404. On `issues/1/artifacts`, the
+    `security-advisories` comments and the two under `/agents/automations`, two of those headers
+    have no answer of real's: a bearer after a tab that resolves was not sent on those two writes,
+    and `Basic Zm9vOmJhcg==` on the two under `/agents/automations` was answered 403 "API rate limit
     exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
     `rules/branches` real answered `Digest x` with the public repository's 200 list of refs, 302 to
     the archive, 404 for the comparison or 200 `[]` of rules, and a bearer after a tab with 401 "Bad
@@ -4111,8 +4112,8 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     The nine rows from `pulls/1/artifacts` to `dependabot/updates/multi-ecosystem-groups/x` were
     measured on 2026-12-16 (their baseline notes). `Digest x`, `nope`, an empty `Authorization`,
     `Bearer<TAB>nope`, `Basic<TAB>!!!!` and a token after a tab were each 401 "Requires
-    authentication" with none of the five on the seven they were sent to, all but `PATCH` and
-    `DELETE` of one artifact. `Basic Zm9vOmJhcg==` was answered 404 "Not Found" with the operation's
+    authentication" with none of the five `x-ratelimit-*` on the seven they were sent to, all but
+    `PATCH` and `DELETE` of one artifact. `Basic Zm9vOmJhcg==` was answered 404 "Not Found" with the operation's
     own `documentation_url` on six of those seven (`_BASIC_NO_TOKEN_STATUS`), and 401 on
     `GET …/dependabot/updates/1`.
 

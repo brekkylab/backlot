@@ -2726,10 +2726,6 @@ def _gmail_subject_has(title: object, value: str) -> bool:
 # 2026-12-03, on the same mailbox, `category:inbox`, `category:unread`, `category:starred`,
 # `category:sent`, `category:important` and `category:category_promotions` answered no message on
 # either listing, where `label:` with each of the first five answered 831, 202, 3, 88 and 611.
-_GMAIL_EVERYWHERE_LABELS = frozenset({"all", "anywhere"})
-_GMAIL_LABEL_ALIASES = {"drafts": "draft", "star": "starred"}
-
-
 def _gmail_label_test(key: str, value: str, negated: bool) -> tuple[str, str]:
     """The `ops` key and the value an `is:` or `category:` value is read as, ``negated`` for a
     `-` in front of the operator."""
@@ -2737,6 +2733,20 @@ def _gmail_label_test(key: str, value: str, negated: bool) -> tuple[str, str]:
     if key == "category":
         return ("-category" if negated else "category"), value
     return ("-in" if negated else "in"), value
+
+
+# Values that name no label, read the same after `in:`, `is:` and `label:`. `all` and `anywhere`
+# match every message, spam and trash included, of which Backlot holds none; `read` matches every
+# message without `UNREAD`; `drafts` reads as `draft` and `star` as `starred`. Measured against
+# gmail.googleapis.com on 2026-12-15 and 2026-12-16: after each of the three operators on
+# `messages.list`, and after `in:` on `threads.list`, they answered the ids of `in:anywhere`,
+# `-in:unread`, `in:draft` and `is:starred`, and with a `-` in front of the operator none, those of
+# `in:unread`, of `-in:draft` and of `-is:starred`. `in:ALL`, `in:"read"` and `label:(drafts)`
+# answered as the bare lower-case value does. `archive` is not read here: `in:archive`,
+# `in:archived` and `label:archive` answered 31 messages, 30 of them sent ones, and left out 50
+# other sent messages outside the inbox, by a rule not found.
+_GMAIL_EVERYWHERE_LABELS = frozenset({"all", "anywhere"})
+_GMAIL_LABEL_ALIASES = {"drafts": "draft", "star": "starred"}
 
 
 def _gmail_op_match(row, ops: dict) -> bool:
@@ -2776,19 +2786,8 @@ def _gmail_op_match(row, ops: dict) -> bool:
         if _gmail_msgid_value(v) == _gmail_msgid_value(_gmail_message_id(row)):
             return False
     # `in:` and `label:` ask the same question of a message — Gmail's folders ARE labels — and both
-    # have to see the label a message is served under rather than only a stated one. `all` and
-    # `anywhere` (after `in:`, `is:` or `label:`) match every message, and with a `-` in front
-    # match none; `read` matches every message without `UNREAD`; `drafts` reads as `draft` and
-    # `star` as `starred`. Measured against gmail.googleapis.com on 2026-12-15: `in:all`,
-    # `in:ALL`, `in:"all"`, `in:(all)`, `is:all`, `label:all`, `label:anywhere` and
-    # `{in:all from:nobodyxq}` answered the ids of `in:anywhere`; `-in:all`, `-is:all`,
-    # `-label:all` and `-label:anywhere` answered none; `in:read`, `in:READ`, `in:"read"` and
-    # `label:read` answered `-in:unread`, and `-in:read` and `-label:read` answered `in:unread`;
-    # `in:drafts`, `in:"drafts"`, `is:drafts` and `label:drafts` answered `in:draft`, and
-    # `-in:drafts`, `-is:drafts` and `-label:drafts` answered `-in:draft`; `in:star`, `is:star` and
-    # `label:star` answered `is:starred`, and `-in:star` answered `-is:starred`. `archive` is left
-    # out: `in:archive`, `in:archived` and `label:archive` left out 50 sent messages outside the
-    # inbox by a rule not yet known.
+    # have to see the label a message is served under rather than only a stated one. The values
+    # read otherwise are described at `_GMAIL_EVERYWHERE_LABELS`.
     labels = [x.lower() for x in store.jcol(row, "label_ids")] or [_GMAIL_DEFAULT_LABEL.lower()]
     # `label:` and `in:` read a `CATEGORY_` label as the word after that prefix, not as its id.
     # Measured against gmail.googleapis.com on 2026-12-02 on messages.list and threads.list:

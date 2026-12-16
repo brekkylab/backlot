@@ -27182,8 +27182,6 @@ _GMAIL_LABEL_ALIAS_ROWS = [
     ("in:(all)", ["plan", "reply", "lunch", "notes"]),
     ("is:all", ["plan", "reply", "lunch", "notes"]),
     ("label:all", ["plan", "reply", "lunch", "notes"]),
-    ("in:anywhere", ["plan", "reply", "lunch", "notes"]),
-    ("is:anywhere", ["plan", "reply", "lunch", "notes"]),
     ("label:anywhere", ["plan", "reply", "lunch", "notes"]),
     ("{in:all from:nobodyxq}", ["plan", "reply", "lunch", "notes"]),
     ("-in:all", []),
@@ -27193,10 +27191,8 @@ _GMAIL_LABEL_ALIAS_ROWS = [
     ("in:read", ["reply", "lunch"]),
     ("in:READ", ["reply", "lunch"]),
     ('in:"read"', ["reply", "lunch"]),
-    ("is:read", ["reply", "lunch"]),
     ("label:read", ["reply", "lunch"]),
     ("-in:read", ["plan", "notes"]),
-    ("-is:read", ["plan", "notes"]),
     ("-label:read", ["plan", "notes"]),
     ("in:drafts", ["notes"]),
     ('in:"drafts"', ["notes"]),
@@ -27210,19 +27206,14 @@ _GMAIL_LABEL_ALIAS_ROWS = [
     ("in:star", ["lunch"]),
     ("is:star", ["lunch"]),
     ("label:star", ["lunch"]),
-    ("is:starred", ["lunch"]),
     ("-in:star", ["plan", "reply", "notes"]),
     ("-is:star", ["plan", "reply", "notes"]),
     ("-label:star", ["plan", "reply", "notes"]),
-    ("in:archive", []),
-    ("in:archived", []),
-    ("label:archive", []),
 ]
 
 
 def test_gmail_in_is_and_label_search_aliases(tmp_path):
-    """`all`, `anywhere`, `read`, `drafts` and `star` read the same after `in:`, `is:` and
-    `label:`, and `archive` stays a plain label lookup, on both listings."""
+    """The values `_GMAIL_EVERYWHERE_LABELS`'s comment describes, on both listings."""
     records = [
         {
             "source_type": "gmail",

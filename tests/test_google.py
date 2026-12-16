@@ -3362,6 +3362,46 @@ def three_readers(tmp_path_factory):
     )
 
 
+def test_drive_permissions_list_refuses_a_read_only_caller(three_readers):
+    settings = three_readers
+    tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+    headers = {"Authorization": f"Bearer {tok(tokens, 'b@x.com')}"}
+    with client_for(settings) as client:
+        files = client.get(
+            "/drive/v3/files",
+            headers=headers,
+            params={"q": "name = 'Three readers'", "fields": "files(id,capabilities(canEdit))"},
+        ).json()["files"]
+        assert len(files) == 1
+        assert files[0]["capabilities"]["canEdit"] is False
+        url = f"/drive/v3/files/{files[0]['id']}/permissions"
+        for params in ({}, {"fields": "unknownField"}):
+            r = client.get(url, headers=headers, params=params)
+            assert r.status_code == 403
+            error = _gerr(r)
+            assert error["message"] == (
+                "The user does not have sufficient permissions for this file."
+            )
+            assert error["errors"][0]["reason"] == "insufficientFilePermissions"
+        admin_headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        issued = client.get(url, headers=admin_headers, params={"pageSize": 1}).json()[
+            "nextPageToken"
+        ]
+        folders = client.get(
+            "/drive/v3/files",
+            headers=headers,
+            params={"q": f"mimeType='{FOLDER_MIME}'", "fields": "files(id,name)"},
+        ).json()["files"]
+        folder_id = next(folder["id"] for folder in folders if folder["name"] == "mk")
+        r = client.get(
+            f"/drive/v3/files/{folder_id}/permissions",
+            headers=headers,
+            params={"pageSize": 1, "pageToken": issued},
+        )
+        assert r.status_code == 403
+        assert _gerr(r)["errors"][0]["reason"] == "insufficientFilePermissions"
+
+
 @pytest.mark.parametrize("size, lengths", [(1, [1, 1, 1]), (2, [2, 1])])
 def test_drive_permissions_list_pages_a_file_with_three_permissions(three_readers, size, lengths):
     """`_drive_permission_page` past the second page: at `pageSize=1` the page a token serves
@@ -4412,9 +4452,9 @@ def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
             (files, {"alt": "MEDIA"}, "mia", "Shared", 403, "fileNotDownloadable"),
             (files, {"alt": "media"}, "admin", "Private", 403, "fileNotDownloadable"),
             (perms, {}, "admin", "Private", 200, None),
-            (perms, {}, "ava", "Private", 200, None),
+            (perms, {}, "ava", "Private", 403, "insufficientFilePermissions"),
             (perms, {}, "mia", "Private", 404, "notFound"),
-            (perms, {}, "mia", "Shared", 200, None),
+            (perms, {}, "mia", "Shared", 403, "insufficientFilePermissions"),
             (perms, {}, "mia", "nope", 404, "notFound"),
             (perms, {"pageSize": "0"}, "mia", "Private", 400, "invalidParameter"),
             (perms, {"pageToken": "bad"}, "mia", "Private", 400, "invalid"),

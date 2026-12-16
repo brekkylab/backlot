@@ -5996,9 +5996,11 @@ async def drive_files_permissions(file_id: str, request: Request):
     _drive_refuse_a_trailing_comma(request)
     _drive_refuse_a_permissions_view(request)
     # Refused in real's order, measured by sending two bad values at once: the `pageToken`
-    # refusals, a repeated `pageSize`'s 500, the domain-administrator refusal and the file lookup
-    # below, and a token issued for another file after those, in `_drive_permission_page`. The
-    # places of the 500 and of the other-file token were measured 2026-10-08.
+    # refusals, a repeated `pageSize`'s 500, the domain-administrator refusal, the file lookup and
+    # the refusal of a user who cannot edit the file below, then a token issued for another file,
+    # in `_drive_permission_page`, and a mask naming a field the list does not have. The places of
+    # the 500 and of the other-file token were measured 2026-10-08, and that of the refusal
+    # 2026-12-15 and 2026-12-16.
     token = _drive_permissions_page_token(request)
     size = _drive_permissions_page_size(sizes)
     # No caller here is a domain administrator: 404 for the file, even one the caller owns,
@@ -6020,6 +6022,15 @@ async def drive_files_permissions(file_id: str, request: Request):
     else:
         permissions = _drive_permissions(conn, row["id"])
     mask = gerr.first_repeat(request.query_params, "fields")
+    # The admin token stands for no user and keeps the list.
+    if (
+        not caller.is_admin
+        and not _drive_file_capabilities(
+            row is None or row["subtype"] == "folder",
+            row is not None and _drive_owned_by(row["author_email"], caller.email),
+        )["canEdit"]
+    ):
+        raise gerr.insufficient_file_permissions()
     if mask is None:
         permissions = [_drive_permission_view(p) for p in permissions]
     body = _drive_permission_page(permissions, file_id, size, token)

@@ -27599,11 +27599,15 @@ _GMAIL_HAS_ROWS = [
     ("has:pdf -has:image", ["pdf"]),
     ("has:pdf -filename:pdf", ["pdf", "mixed"]),
     ("filename:pdf -has:pdf", ["image", "octet"]),
+    ("has:document -has:drive", ["document"]),
+    ("has:pdf -has:youtube", ["pdf", "mixed"]),
+    ("has:image NOT has:video", ["image", "mixed"]),
 ]
 
 
 def test_gmail_search_reads_attachment_names_types_and_user_labels(tmp_path):
-    """The filename rule and measured `has:` types, on messages and threads."""
+    """The rules `_gmail_filename_match` and `_gmail_has` record, and what `_gmail_long_runs`
+    leaves of a run of 522 letters beside a `filename:` or in its value, on both listings."""
     answered, expected = {}, {}
     for name, corpus, rows in [
         ("filename", _GMAIL_FILENAME_RECORDS, _GMAIL_FILENAME_ROWS),

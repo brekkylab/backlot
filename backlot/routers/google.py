@@ -2842,17 +2842,18 @@ _GMAIL_HAS_MIME = {
 def _gmail_has(row, value: str) -> bool:
     """A known `has:` value matched against a message's attachment types or labels.
 
-    gmail.googleapis.com `messages.list` measurements supplied on 2026-12-15, with part types
-    from `messages.get`: `pdf`, `image`, `photo` and the Office kinds match MIME types, not
-    filenames. The Office kinds here cover the measured docx, xlsx and pptx attachments;
-    linked Google files are outside attachment metadata. `drive`, `youtube` and `video` keep
-    their unevaluated link predicates.
+    Measured on gmail.googleapis.com on 2026-12-15, `messages.list` ids against the type of each
+    attachment part `messages.get` served: `pdf` answered the messages with an `application/pdf`
+    part, `image` and `photo` those with an `image/` one, and `document`, `spreadsheet` and
+    `presentation` those with a docx, an xlsx or a pptx part, of the types `_GMAIL_HAS_MIME` names,
+    and the messages linking a Google file of that kind, which the corpus does not record. A `.pdf`
+    part of type `application/octet-stream` was not one of `pdf`, and an `image/png` part whose
+    name did not end in `.png` was one of `image`.
 
-    The same mailbox had no user labels and answered only `nouserlabels`; a user label here
-    is one absent from `_SYSTEM_LABELS`, the issue's chosen definition. All twelve star kinds
-    answered no messages, including `yellow-star` beside four carrying `YELLOW_STAR`. The
-    corpus holds no star-kind fact, so those predicates match nothing.
-    """
+    The mailbox had no label of its own: `userlabels` answered no message and `nouserlabels` every
+    one. A user label here is one `_SYSTEM_LABELS` does not name, the definition Gmail's help
+    gives. The twelve star kinds answered no message, `yellow-star` none of the four carrying
+    `YELLOW_STAR`."""
     if value in ("userlabels", "nouserlabels"):
         userlabels = any(label not in _SYSTEM_LABELS for label in store.jcol(row, "label_ids"))
         return userlabels if value == "userlabels" else not userlabels
@@ -2865,7 +2866,7 @@ def _gmail_has(row, value: str) -> bool:
         return any(
             (attachment.get("mime") or "").startswith("image/") for attachment in attachments
         )
-    return value in ("drive", "youtube", "video")
+    return False
 
 
 def _gmail_op_match(row, ops: dict) -> bool:
@@ -2938,14 +2939,17 @@ def _gmail_op_match(row, ops: dict) -> bool:
     for v in ops.get("-category", []):
         if f"category_{v.lower()}" in labels:
             return False
-    # A `has:` value Gmail does not know matches nothing: `has:x` and `has:zzzq` each
-    # answered no messages on a Workspace mailbox on 2026-11-22, where `-has:x` answered
-    # every message, and on 2026-11-23 so did a value in another case: `has:Attachment` and
-    # `has:Drive` answered no messages, and `-has:Attachment` every message.
+    # A `has:` value Gmail does not know matches nothing: `has:x` and `has:zzzq` each answered no
+    # messages on a Workspace mailbox on 2026-11-22, where `-has:x` answered every message, and on
+    # 2026-11-23 so did a value in another case: `has:Attachment` and `has:Drive` answered no
+    # messages, and `-has:Attachment` every message. `drive`, `youtube` and `video` are left
+    # unread: on 2026-12-15, 44 of the 50 messages `has:drive` answered and two of the three
+    # `has:video` answered had no attachment, so no attachment type answers them.
     for negated, key in ((False, "has"), (True, "-has")):
         for value in ops.get(key, []):
-            matches = value in _GMAIL_HAS_VALUES and _gmail_has(row, value)
-            if matches == negated:
+            if value in ("drive", "youtube", "video"):
+                continue
+            if (value in _GMAIL_HAS_VALUES and _gmail_has(row, value)) == negated:
                 return False
     if "filename" in ops or "-filename" in ops:
         filenames = [attachment.get("filename") for attachment in store.jcol(row, "attachments")]

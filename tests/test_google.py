@@ -16545,10 +16545,15 @@ _GMAIL_WORDLESS_VALUE_ROWS = [
     ('from:"" . the', []),
     ('from:"()" the', []),
     ('from:"" . ava', ["plain"]),
+    ("from: . ava", ["plain"]),
+    ('-from:"" . ava', ["phrase", "other"]),
+    ('from:"" .', ["phrase", "plain", "other"]),
     ('to:"" . the', []),
     ('to:"" . ava', ["phrase", "other"]),
     ('cc:"()" the', []),
-    ('has:"" . the', ["phrase", "plain"]),
+    ('bcc:"" . the', []),
+    ("bcc: . the", []),
+    ('has:"" . the', ["phrase"]),
     ("has the", ["phrase"]),
     ('"has the label:inbox"', ["phrase"]),
     ('"has the LABEL:inbox"', ["phrase"]),
@@ -16557,7 +16562,30 @@ _GMAIL_WORDLESS_VALUE_ROWS = [
     ('"has the -label:inbox"', ["phrase"]),
     ('"has the" -label:inbox', []),
     ('"has the label inbox"', []),
+    ('"has label:inbox the"', ["phrase"]),
+    ('"label:inbox has the"', ["phrase"]),
+    ('"has the (label:inbox)"', ["phrase"]),
+    ('"has the in:inbox after:2026/01/01"', ["phrase"]),
+    ('"has the before:2026/01/01"', []),
+    ('"has the larger:1"', ["phrase"]),
+    ('"has the from:bob"', []),
+    ('"has the [label:inbox]"', []),
+    ('"has the label:inbox."', []),
+    ('"-label:inbox the"', ["plain"]),
+    ('" -label:inbox the"', ["phrase"]),
+    ('". label:inbox"', ["phrase", "other"]),
+    ('has:"label:inbox"', ["phrase"]),
+    ('-"has the label:inbox"', ["plain", "other"]),
+    ('-"has the label:sent"', ["phrase", "plain", "other"]),
+    ('NOT "has the label:sent"', ["phrase"]),
     ('has:"(', []),
+    ('has:"(the', []),
+    ('has:"the (', []),
+    ('-has:"(the', ["phrase", "plain", "other"]),
+    ('the -has:"(', ["phrase", "plain"]),
+    ('has:"(the)', ["phrase"]),
+    ('has:")', ["phrase"]),
+    ('has:".', ["phrase"]),
     ('has:"("', ["phrase"]),
     ("has:(", ["phrase"]),
 ]
@@ -16565,10 +16593,10 @@ _GMAIL_WORDLESS_VALUE_ROWS = [
 
 def test_gmail_a_wordless_quoted_value_reads_the_next_word(tmp_path):
     """Each row is how the comments in `_parse_gmail_q`, at the normalization of a wordless
-    quoted `in:`, `label:`, `subject:`, `from:`, `to:`, `cc:` or `has:` value and at
-    `_GMAIL_HAS_UNCLOSED_QUOTE`, and the comment at `_GMAIL_RUN_LABEL`, read its query, over both
-    listings. `phrase` holds `has the` in its body, `plain` holds `the` in
-    its title and body but never after `has`, and `other` holds neither."""
+    quoted `in:`, `label:`, `subject:`, `from:`, `to:`, `cc:` or `bcc:` value and at
+    `_GMAIL_HAS_UNCLOSED_QUOTE`, and `_gmail_run_filters` read its query, over both listings.
+    `phrase` holds `has the` in its body, `plain` holds `the` in its title and body but never after
+    `has`, and `other` holds neither."""
     records = [
         {
             "source_type": "gmail",

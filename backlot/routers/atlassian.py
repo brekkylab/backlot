@@ -3129,16 +3129,20 @@ def _labels_from_jql(jql: str):
 
 
 #: The status or the issue type each field's clause is compared with: the one the issue serves.
+#: `worktype` is the issue type's third clause name, as `/field` lists it beside `issuetype` and
+#: `type`; measured on Jira Cloud on 2026-12-16, over a project of 73 issues, it kept what
+#: `issuetype` keeps under every form below.
 _JQL_NAME_FIELD = {
     "status": lambda row: _jira_status(row["status"]),
     "issuetype": lambda row: _issuetype(row["issuetype"], row["key"]),
     "type": lambda row: _issuetype(row["issuetype"], row["key"]),
+    "worktype": lambda row: _issuetype(row["issuetype"], row["key"]),
 }
 
 
 def _name_from_jql(jql: str):
-    """A test of a row for the `status`, `issuetype` and `type` clauses in ``jql``, or ``None``
-    when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+    """A test of a row for the `status`, `issuetype`, `type` and `workType` clauses in ``jql``, or
+    ``None`` when it carries none, joins its clauses with `OR` or negates one with `NOT`.
 
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, four `To Do` and
     two `In Progress`: `status = "To Do"` and `status = "to do"` kept the four `To Do` issues,
@@ -3155,6 +3159,10 @@ def _name_from_jql(jql: str):
     six. `"TO DO"` kept the `To Do` issues and `Tas` with a Kelvin sign (U+212A) after it the four
     tasks, where `" To Do"`, `"To  Do"`, `"To Do "`, `"İn Progress"` (U+0130), `"ın progress"`
     (U+0131) and `"In Progreſs"` (U+017F) kept none.
+
+    On a site of 73 issues on 2026-12-16, `workType`, `WORKTYPE` and `worktype` kept what
+    `issuetype` keeps under `=`, `!=`, `in`, `not in`, `is EMPTY` and `is not EMPTY`, and under
+    `ORDER BY` in both directions. `workItemType`, `"Work Type"` and `"Issue Type"` kept none.
 
     So a value is compared with the name the issue serves, both in lower case, or with its id, and
     each clause narrows the answer, as `AND` does. `EMPTY` and `null` name no issue, as every issue

@@ -463,6 +463,23 @@ ISSUE_ONLY_FIELDS = frozenset(
         "timeline_url",
     }
 )
+# the members a pull has and a row of the pulls listing does not
+LISTING_OMITS = frozenset(
+    {
+        "additions",
+        "changed_files",
+        "comments",
+        "commits",
+        "deletions",
+        "maintainer_can_modify",
+        "mergeable",
+        "mergeable_state",
+        "merged",
+        "merged_by",
+        "rebaseable",
+        "review_comments",
+    }
+)
 PULL_ONLY_FIELDS = frozenset(
     {
         "_links",
@@ -2419,7 +2436,7 @@ def test_github_branch_listing_omits_a_merged_pulls_head_ref(client, admin_h, or
     pulls = client.get(
         f"/github/repos/{org}/gateway/pulls", headers=admin_h, params={"state": "all"}
     ).json()
-    merged = [p for p in pulls if p["merged"]]
+    merged = [p for p in pulls if p["merged_at"]]
     assert merged, "gateway's pull is merged; without one this asserts nothing"
     listing = client.get(f"/github/repos/{org}/gateway/branches", headers=admin_h).json()
     names = [b["name"] for b in listing]
@@ -2630,7 +2647,7 @@ def test_github_git_ref_resolves_a_pulls_own_ref(gh_client, gh_admin_h, gh_org):
     # merged one below has to be asked separately.
     merged = f"/github/repos/{gh_org}/gateway"
     n = c.get(merged + "/pulls", headers=gh_admin_h, params={"state": "all"}).json()[0]
-    assert n["merged"], "gateway's pull is merged; without one this asserts nothing"
+    assert n["merged_at"], "gateway's pull is merged; without one this asserts nothing"
     assert c.get(f"{merged}/git/ref/pull/{n['number']}/head", headers=gh_admin_h).status_code == 200
     assert (
         c.get(f"{merged}/git/ref/pull/{n['number']}/merge", headers=gh_admin_h).status_code == 404
@@ -6555,9 +6572,13 @@ def test_github_api_version_selects_the_payload(
         assert r.headers["X-GitHub-Api-Version-Selected"] == (pinned or "2022-11-28")
         for field in removed:
             assert (field in r.json()) is serves_removed_fields, f"{path}: {field}"
-    # the listings serve the same shape as the single-object routes they page over
+    # the listings serve the same shape as the single-object routes they page over, bar the twelve
+    # members a pull has and a listing row does not, under both versions (see _PULL_ONLY_MEMBERS)
     listing = c.get(f"{base}/pulls", headers=h, params={"state": "all"}).json()
     assert listing and all(("assignee" in p) is serves_removed_fields for p in listing)
+    pull = c.get(f"{base}/pulls/{listing[0]['number']}", headers=h).json()
+    assert LISTING_OMITS <= set(pull)
+    assert all(LISTING_OMITS.isdisjoint(p) for p in listing)
 
 
 def test_github_json_carries_the_charset_real_sends_except_on_code_search(
@@ -7506,11 +7527,13 @@ def test_github_pull_and_issue_views_are_distinct_objects(gh_client, gh_admin_h,
     assert ISSUE_ONLY_FIELDS <= set(issue), sorted(ISSUE_ONLY_FIELDS - set(issue))
     assert PULL_ONLY_FIELDS <= set(pull), sorted(PULL_ONLY_FIELDS - set(pull))
     assert PULL_ONLY_FIELDS.isdisjoint(issue), sorted(PULL_ONLY_FIELDS & set(issue))
-    # ...and the listing serves the same object the single-pull route does
+    # ...and the listing serves the same object the single-pull route does, less the members only
+    # the single pull carries
     listed = c.get(
         f"/github/repos/{gh_org}/gateway/pulls", headers=gh_admin_h, params={"state": "all"}
     ).json()
-    assert set(listed[0]) == set(pull)
+    assert set(pull) - set(listed[0]) == LISTING_OMITS
+    assert set(listed[0]) <= set(pull)
 
     # `_links` is the hypermedia the field set exists for: every href is one of the pull's own
     # sub-resources, and `review_comment` stays the template real serves.

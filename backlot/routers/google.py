@@ -2831,6 +2831,43 @@ _GMAIL_EVERYWHERE_LABELS = frozenset({"all", "anywhere"})
 _GMAIL_LABEL_ALIASES = {"drafts": "draft", "star": "starred"}
 
 
+_GMAIL_HAS_MIME = {
+    "pdf": "application/pdf",
+    "document": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "spreadsheet": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "presentation": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
+
+
+def _gmail_has(row, value: str) -> bool:
+    """A known `has:` value matched against a message's attachment types or labels.
+
+    gmail.googleapis.com `messages.list` measurements supplied on 2026-12-15, with part types
+    from `messages.get`: `pdf`, `image`, `photo` and the Office kinds match MIME types, not
+    filenames. The Office kinds here cover the measured docx, xlsx and pptx attachments;
+    linked Google files are outside attachment metadata. `drive`, `youtube` and `video` keep
+    their unevaluated link predicates.
+
+    The same mailbox had no user labels and answered only `nouserlabels`; a user label here
+    is one absent from `_SYSTEM_LABELS`, the issue's chosen definition. All twelve star kinds
+    answered no messages, including `yellow-star` beside four carrying `YELLOW_STAR`. The
+    corpus holds no star-kind fact, so those predicates match nothing.
+    """
+    if value in ("userlabels", "nouserlabels"):
+        userlabels = any(label not in _SYSTEM_LABELS for label in store.jcol(row, "label_ids"))
+        return userlabels if value == "userlabels" else not userlabels
+    attachments = store.jcol(row, "attachments")
+    if value == "attachment":
+        return bool(attachments)
+    if value in _GMAIL_HAS_MIME:
+        return any(attachment.get("mime") == _GMAIL_HAS_MIME[value] for attachment in attachments)
+    if value in ("image", "photo"):
+        return any(
+            (attachment.get("mime") or "").startswith("image/") for attachment in attachments
+        )
+    return value in ("drive", "youtube", "video")
+
+
 def _gmail_op_match(row, ops: dict) -> bool:
     if _GMAIL_NOTHING in ops:
         return False
@@ -2901,10 +2938,15 @@ def _gmail_op_match(row, ops: dict) -> bool:
     for v in ops.get("-category", []):
         if f"category_{v.lower()}" in labels:
             return False
-    if any(v == "attachment" for v in ops.get("has", [])) and not store.jcol(row, "attachments"):
-        return False
-    if any(v == "attachment" for v in ops.get("-has", [])) and store.jcol(row, "attachments"):
-        return False
+    # A `has:` value Gmail does not know matches nothing: `has:x` and `has:zzzq` each
+    # answered no messages on a Workspace mailbox on 2026-11-22, where `-has:x` answered
+    # every message, and on 2026-11-23 so did a value in another case: `has:Attachment` and
+    # `has:Drive` answered no messages, and `-has:Attachment` every message.
+    for negated, key in ((False, "has"), (True, "-has")):
+        for value in ops.get(key, []):
+            matches = value in _GMAIL_HAS_VALUES and _gmail_has(row, value)
+            if matches == negated:
+                return False
     if "filename" in ops or "-filename" in ops:
         filenames = [attachment.get("filename") for attachment in store.jcol(row, "attachments")]
         for value in ops.get("filename", []):
@@ -2913,12 +2955,6 @@ def _gmail_op_match(row, ops: dict) -> bool:
         for value in ops.get("-filename", []):
             if any(_gmail_filename_match(name, value) for name in filenames):
                 return False
-    # A `has:` value Gmail does not know matches nothing: `has:x` and `has:zzzq` each
-    # answered no messages on a Workspace mailbox on 2026-11-22, where `-has:x` answered
-    # every message, and on 2026-11-23 so did a value in another case: `has:Attachment` and
-    # `has:Drive` answered no messages, and `-has:Attachment` every message.
-    if any(v not in _GMAIL_HAS_VALUES for v in ops.get("has", [])):
-        return False
     ts = _gmail_ts(row)
     for v in ops.get("after", []):
         d = _gmail_date(v)

@@ -27513,25 +27513,122 @@ _GMAIL_FILENAME_RECORDS = [
 ]
 
 
-def test_gmail_filename_search_matches_the_words_of_an_attachment_name(tmp_path):
-    """The rule `_gmail_filename_match` records, and what `_gmail_long_runs` leaves of a run of 522
-    letters beside a `filename:` or in its value, on both listings."""
-    records = [
-        {
-            "source_type": "gmail",
-            "mailbox": "ava",
-            "content": "body",
-            "author_email": "bob@acme.com",
-            "readers": ["ava@acme.com"],
-            "created": "2026-03-01T09:00:00Z",
-            **r,
-        }
-        for r in _GMAIL_FILENAME_RECORDS
-    ]
-    settings = tiny_corpus(tmp_path, records)
-    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
-    rows = _GMAIL_FILENAME_ROWS
-    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+_GMAIL_HAS_RECORDS = [
+    {"doc_id": "pdf", "attachments": [{"filename": "report.bin", "mime": "application/pdf"}]},
+    {"doc_id": "image", "attachments": [{"filename": "photo.pdf", "mime": "image/png"}]},
+    {
+        "doc_id": "document",
+        "attachments": [
+            {
+                "filename": "letter.bin",
+                "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            }
+        ],
+    },
+    {
+        "doc_id": "spreadsheet",
+        "attachments": [
+            {
+                "filename": "grid.bin",
+                "mime": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            }
+        ],
+    },
+    {
+        "doc_id": "presentation",
+        "attachments": [
+            {
+                "filename": "slides.bin",
+                "mime": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            }
+        ],
+    },
+    {
+        "doc_id": "octet",
+        "attachments": [{"filename": "fake.pdf", "mime": "application/octet-stream"}],
+    },
+    {
+        "doc_id": "mixed",
+        "attachments": [
+            {"filename": "one.bin", "mime": "application/pdf"},
+            {"filename": "two.bin", "mime": "image/jpeg"},
+        ],
+    },
+    {"doc_id": "custom", "label_ids": ["INBOX", "Label_work"]},
+    {"doc_id": "system", "label_ids": ["INBOX", "STARRED", "YELLOW_STAR", "CATEGORY_SOCIAL"]},
+    {"doc_id": "plain", "label_ids": []},
+]
+_GMAIL_HAS_MATCHES = [
+    ("attachment", ["pdf", "image", "document", "spreadsheet", "presentation", "octet", "mixed"]),
+    ("pdf", ["pdf", "mixed"]),
+    ("image", ["image", "mixed"]),
+    ("photo", ["image", "mixed"]),
+    ("document", ["document"]),
+    ("spreadsheet", ["spreadsheet"]),
+    ("presentation", ["presentation"]),
+    ("userlabels", ["custom"]),
+    ("nouserlabels", [r["doc_id"] for r in _GMAIL_HAS_RECORDS if r["doc_id"] != "custom"]),
+    *[
+        (kind, [])
+        for kind in (
+            "yellow-star",
+            "red-star",
+            "orange-star",
+            "green-star",
+            "blue-star",
+            "purple-star",
+            "yellow-bang",
+            "red-bang",
+            "orange-guillemet",
+            "green-check",
+            "blue-info",
+            "purple-question",
+        )
+    ],
+]
+_GMAIL_HAS_ROWS = [
+    (
+        prefix + "has:" + kind,
+        [r["doc_id"] for r in _GMAIL_HAS_RECORDS if (r["doc_id"] in matches) != bool(prefix)],
+    )
+    for kind, matches in _GMAIL_HAS_MATCHES
+    for prefix in ("", "-", "NOT ")
+] + [
+    ("has:pdf has:image", ["mixed"]),
+    ("{has:pdf has:document}", ["pdf", "mixed", "document"]),
+    ("has:pdf -has:image", ["pdf"]),
+    ("has:pdf -filename:pdf", ["pdf", "mixed"]),
+    ("filename:pdf -has:pdf", ["image", "octet"]),
+]
+
+
+def test_gmail_search_reads_attachment_names_types_and_user_labels(tmp_path):
+    """The filename rule and measured `has:` types, on messages and threads."""
+    answered, expected = {}, {}
+    for name, corpus, rows in [
+        ("filename", _GMAIL_FILENAME_RECORDS, _GMAIL_FILENAME_ROWS),
+        ("has", _GMAIL_HAS_RECORDS, _GMAIL_HAS_ROWS),
+    ]:
+        records = [
+            {
+                "source_type": "gmail",
+                "mailbox": "ava",
+                "title": "Message",
+                "content": "body",
+                "author_email": "bob@acme.com",
+                "readers": ["ava@acme.com"],
+                "created": "2026-03-01T09:00:00Z",
+                **r,
+            }
+            for r in corpus
+        ]
+        settings = tiny_corpus(tmp_path / name, records)
+        token = tok(
+            yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com"
+        )
+        answered[name] = _gmail_searched(settings, token, records, rows)
+        expected[name] = _gmail_listed(rows)
+    assert answered == expected
 
 
 #: A message whose attachment of 1.5 MB is served base64-encoded, at a `sizeEstimate` that rounds

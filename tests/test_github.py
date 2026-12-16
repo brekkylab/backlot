@@ -5514,12 +5514,10 @@ def test_github_issue_search_refuses_the_query_before_the_depth(gh_client, gh_ad
 def test_github_issue_search_refuses_a_query_longer_than_256_characters(
     gh_client, gh_admin_h, gh_org
 ):
-    """A search's free text is bounded at 256 characters and `q` is not, and what the count
-    includes is :func:`backlot.routers.github._search_counted_chars`', with the measurement behind
-    it: a word of 257 refused where one of 256 was served, a 가 by the character rather than by its
-    3 bytes, `a*100 b*151` served where `b*152` was not, and a `q` of forty `-label:` qualifiers 497
-    characters long served. The refusal is real's Validation Failed, `field` `q`, `code` `invalid`,
-    and it comes before the unsearchable-`repo:` and the depth 422s."""
+    """The free text of an issue search is bounded at 256 characters, counted as
+    :func:`backlot.routers.github._search_counted_chars` records. The refusal is real's Validation
+    Failed, `field` `q`, `code` `invalid`, and it comes before the unsearchable-`repo:` and the
+    depth 422s. A semantic or hybrid search is bounded where it falls back to the lexical one."""
     sentence = (
         "ConnectionError raised by requests when the remote host closes the connection without a "
         "response while a streamed upload with chunked transfer encoding is still being sent and "
@@ -5537,10 +5535,24 @@ def test_github_issue_search_refuses_a_query_longer_than_256_characters(
         # ends 2: a*100 b*151 counts 256 and b*152 257
         "a" * 100 + " " + "b" * 151: None,
         "a" * 100 + " " + "b" * 152: _SEARCH_TOO_LONG,
-        # ...and from two runs on the quotes are not counted: 257 by the rule above, 255 as spelt,
-        # so the refusal is what says they are left out
+        # ...and from two runs on the quotes are not counted
+        q + "a" * 50 + " " + "b" * 47 + q + " " + "c" * 153: None,
         q + "a" * 50 + " " + "b" * 47 + q + " " + "c" * 154: _SEARCH_TOO_LONG,
-        # a qualifier is not counted, and the length is answered ahead of the unsearchable repo's
+        # nor is a quote nothing closes
+        q + "a" * 256: None,
+        q + "a" * 257: _SEARCH_TOO_LONG,
+        "a" * 100 + " " + q + "b" * 151: None,
+        # beside an upper-case operator the text counts as it is spelt
+        "a" * 100 + " OR " + "b" * 152: None,
+        "a" * 100 + " OR " + "b" * 153: _SEARCH_TOO_LONG,
+        "NOT " + "a" * 252: None,
+        # a qualifier is not counted, applied here or not
+        "a" * 256 + " label:bug": None,
+        "a" * 256 + " created:>2001-01-01": None,
+        "a" * 256 + " -review-requested:octocat": None,
+        "a" * 256 + ' milestone:"next big one"': None,
+        "a" * 256 + " title:x": _SEARCH_TOO_LONG,
+        # the length is answered ahead of the unsearchable repo's
         f"repo:{gh_org}/ghost-zz-9876 " + "a" * 257: _SEARCH_TOO_LONG,
         # the sentence the measurement above is about: 34 words, 216 characters that count 284
         sentence: _SEARCH_TOO_LONG,
@@ -5553,6 +5565,11 @@ def test_github_issue_search_refuses_a_query_longer_than_256_characters(
     assert answered == {
         query: (200, None) if want is None else (422, want) for query, want in table.items()
     }
+    for search_type in ("semantic", "hybrid"):
+        for query, status in (("is:issue " + "a" * 257, 200), ("a" * 257, 422)):
+            params = {"q": query, "search_type": search_type}
+            r = c.get("/github/search/issues", headers=gh_admin_h, params=params)
+            assert r.status_code == status, params
     # and ahead of the depth's 422, which a page past the first 1000 results is
     r = c.get(
         "/github/search/issues",

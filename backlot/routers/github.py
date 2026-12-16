@@ -3584,12 +3584,15 @@ _GH_Q_WS = re.compile(r"[^\S\x1c-\x1f]+")
 # the first group: the start of `q` or a space, a tab, LF, CR, FF or VT, with the `"` between them
 # when no later `"` closes it, or a quoted run. After U+00A0, U+001C, `-`, `.`, `,`, `(` or `)` it
 # is free text, and the last alternative keeps a quoted run, with what looks like a qualifier
-# inside it, as free text too (see :func:`search_issues`).
-_GH_OP = re.compile(r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?(\w+):("[^"]*"|\S+)|"[^"]*"')
+# inside it, as free text too (see :func:`search_issues`). The key may hold a `-`, so
+# `review-requested:` is read as one qualifier: no key either search applies has one, which is what
+# lets the count leave those qualifiers out (see :func:`_search_counted_chars`).
+_GH_OP = re.compile(
+    r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?([\w-]+):("[^"]*"|\S+)|"[^"]*"'
+)
 # A quoted run, or a bare run of non-space. Same quoting `_GH_OP` already honours on a qualifier's
 # value, applied to what is left over as free text: code search reads its terms through it, and
-# issue search the characters it counts against the 256-character bound (the count is
-# :func:`_search_counted_chars`').
+# :func:`_search_counted_chars` the runs it counts.
 _GH_TERM = re.compile(r'"([^"]*)"|(\S+)')
 # The qualifiers each search endpoint honors. They differ because the resources do: an issue has a
 # state and an author, a file has a path and an extension. A key absent from the set stays as free
@@ -3627,25 +3630,40 @@ def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple
     return free, quals
 
 
+# The other qualifiers real reads in an issue search, which stay free text here. Each was served
+# beside a word of 256 `a` (measured against api.github.com on 2026-12-16), so the count below
+# leaves them out. `field.priority:`, `blocked-by:`, `hash:`, `visibility:`, `locked:`, `app:`,
+# `title:` and `body:` were refused there, and are counted.
+_GH_ISSUE_UNAPPLIED: set[str] = set(
+    """archived assignee base closed commenter comments created draft has head interactions
+    involves language linked mentions merged milestone no parent-issue project reactions reason
+    review review-involves review-requested reviewed-by sort status sub-issue
+    team-review-requested-user updated user-review-requested""".split()
+)
+
+
 def _search_counted_chars(free: str) -> int:
-    """The characters an issue search's free text counts as against real's 256-character bound.
+    """The characters of ``free``, the free text :func:`_parse_q` returns, that count against an
+    issue search's bound of 256.
 
-    Measured against api.github.com on 2026-12-15, one `GET /search/issues` per `q` beside
-    `repo:psf/requests`: what is counted is the free text and not `q`, so a `q` of 497 characters
-    that was forty `-label:` qualifiers was served. One run counts as it is spelt, quotes and all,
-    each character of it one — a word of 256 was served and of 257 refused, as a word of 가 was
-    by the character rather than by its 3 bytes. From two runs on each counts without its
-    quotes and the count is `len(" & ".join(runs)) + 2`: a gap adds 3 where the space in `q` adds
-    1, and the two ends 2, so `a*100 b*151` counted 256 and `b*152` 257, four words of 50, 50, 50
-    and 95 256 and the last of 96 257, and `"a*50 b*47" c*153` 256.
+    Measured against api.github.com on 2026-12-15 and 2026-12-16, beside `repo:psf/requests`, each
+    length below the longest served:
 
-    So the split `_GH_TERM` makes is what is counted, over the free text :func:`_parse_q` returns:
-    an untested corner is a `"` nothing closes and a second run after it, counted as if it were a
-    term of its own."""
-    runs = [m.group(1) if m.group(1) is not None else m.group(2) for m in _GH_TERM.finditer(free)]
-    if len(runs) < 2:
+    - one run counts as it is spelt, its quotes included, and by the character: 256 `a`, 가 or
+      U+1F600, and 254 `a` in quotes
+    - from two runs on the count is the length of `(a & b & c)`, the quotes left out: `a*100 b*151`,
+      `"a*50 b*47" c*153`, and four words of 50, 50, 50 and 95
+    - with an upper-case `AND`, `OR` or `NOT` among the words the text counts as it is spelt:
+      `a*100 OR b*152`, `NOT a*252`
+    - a qualifier is not counted, one that stays free text here among them
+      (`_GH_ISSUE_UNAPPLIED`), nor is a `"` that nothing closes: `"a*256`, `a*100 "b*151`"""
+    free, _ = _parse_q(free, _GH_ISSUE_UNAPPLIED, _GH_ISSUE_UNAPPLIED)
+    if free.count('"') % 2:
+        free = "".join(free.rsplit('"', 1))
+    runs = [quoted or bare for quoted, bare in _GH_TERM.findall(free)]
+    if len(runs) < 2 or not {"AND", "OR", "NOT"}.isdisjoint(free.split()):
         return len(free)
-    return len(" ".join(runs)) + 2 * len(runs)
+    return len(" & ".join(runs)) + 2
 
 
 def _issue_negations(quals: dict) -> dict:
@@ -3838,12 +3856,6 @@ async def search_issues(
     answered 0, and so did `-label:Bug` after a space and U+001C, after a space and U+00A0, and
     after U+00A0 alone (measured 2026-12-14, UTC).
 
-    The free text is bounded at 256 characters, and `q` is not: a `q` with forty `-label:`
-    qualifiers was 497 characters long and served, where a word of 257 was refused and of 256
-    served (measured 2026-12-15, UTC — what the count includes is in
-    :func:`_search_counted_chars`). A blank `q` is refused first, and this 422 before the
-    unsearchable `repo:`'s and the depth's.
-
     A `"` changes that (measured 2026-12-15, UTC). One that opens a term and that no later `"`
     closes is dropped: `"label:Bug` and `"timeout label:Bug` answered the 25 of `label:Bug` beside
     `timeout`, and `"-label:Bug` the 818. A closed run is a phrase and holds no qualifier:
@@ -3853,14 +3865,18 @@ async def search_issues(
     caller = _require(request)
     if not odata.strip_blanks(q):
         raise _search_validation_failed("q")
-    # The 256-character bound is answered before the unsearchable `repo:` and the depth 422s, and
-    # after the blank-`q` one (see :func:`search_issues`).
     free, quals = _parse_q(q, _GH_ISSUE_QUALS, _GH_ISSUE_NEGATABLE)
-    if _search_counted_chars(free) > 256:
+    quals = _issue_negations(quals)
+    # The bound is the lexical search's. Where real runs the semantic search it was asked for, 250
+    # words in 1,999 characters were served, and where it falls back a word of 257 was refused
+    # (measured 2026-12-16). Answered after the blank-`q` 422 and before the unsearchable `repo:`
+    # and the depth ones.
+    reasons = _lexical_fallback_reason(free, quals) if search_type in _ISSUE_SEARCH_TYPES else []
+    lexical = search_type not in _ISSUE_SEARCH_TYPES or bool(reasons)
+    if lexical and _search_counted_chars(free) > 256:
         raise _search_too_long()
     conn = auth.conn(request)
     ids = auth.visible_ids(request, caller)
-    quals = _issue_negations(quals)
     # _org, not the setting directly: the owner a `repo:` is compared against, and the one in the
     # URLs these items carry, has to be the one the repo routes accept, or every link a client
     # follows out of a search hit 404s
@@ -3905,7 +3921,7 @@ async def search_issues(
     # an empty one included (measured 2026-10-10), and to one that does where it falls back. The
     # matches are lexical here whichever is answered: for `semantic` real's are fewer and others.
     if search_type in _ISSUE_SEARCH_TYPES:
-        if reasons := _lexical_fallback_reason(free, quals):
+        if reasons:
             answer["lexical_fallback_reason"] = reasons
         else:
             answer["search_type"] = search_type

@@ -12009,6 +12009,146 @@ def test_confluence_space_expand_homepage_serves_the_page_in_reals_order(client,
     assert nested_space["homepage"]["id"] == cid
 
 
+# (`expand`, the member it adds or None, where it stands among a bare space's keys)
+_SPACE_MEMBER_ROWS = [
+    ("identifiers", "identifiers", "name"),
+    ("icon", "icon", "type"),
+    ("description", "description", "type"),
+    ("homepage", "homepage", "type"),
+    ("metadata", "metadata", "status"),
+    ("metadata.labels", "metadata", "status"),
+    ("metadata.labels.bogus", "metadata", "status"),
+    ("metadata.bogus", "metadata", "status"),
+    ("operations", "operations", "status"),
+    ("permissions", "permissions", "status"),
+    ("settings", "settings", "_expandable"),
+    ("history", "history", "_expandable"),
+    ("theme", None, None),
+]
+
+
+def test_confluence_space_expansions_add_their_member_and_leave_expandable(client, admin_h):
+    """Each row is an `expand` of a space: the member it adds and the key it stands ahead of, and
+    its name off `_expandable`, whose other names take real's second order. The single read, the
+    listing and `restriction/byOperation`'s nested space agree. `_SPACE_KEYS`, `_space_expandable`
+    and `_space_members` record the measurement."""
+    from backlot import synth
+    from backlot.config import get_settings
+
+    wiki = "/atlassian/wiki/rest/api"
+
+    def read(path, **params):
+        r = client.get(f"{wiki}/{path}", params=params, headers=admin_h)
+        assert r.status_code == 200, (path, params)
+        return r.json()
+
+    bare = read("space")["results"][0]
+    key, space_id = bare["key"], bare["id"]
+    home_id = bare["_expandable"]["homepage"].rsplit("/", 1)[1]
+    left = [
+        "settings",
+        "metadata",
+        "operations",
+        "lookAndFeel",
+        "identifiers",
+        "permissions",
+        "roles",
+        "icon",
+        "typeSettings",
+        "description",
+        "theme",
+        "history",
+        "homepage",
+    ]
+    for expand, member, ahead_of in _SPACE_MEMBER_ROWS:
+        keys = list(bare)
+        if member:
+            keys.insert(keys.index(ahead_of), member)
+        nested = read(
+            f"content/{home_id}/restriction/byOperation", expand=f"read.content.space.{expand}"
+        )
+        for space in (
+            read(f"space/{key}", expand=expand),
+            read("space", spaceKey=key, expand=expand)["results"][0],
+            nested["read"]["content"]["space"],
+        ):
+            assert list(space) == keys, expand
+            assert list(space["_expandable"]) == [n for n in left if n != expand.split(".")[0]]
+
+    # Nine together, and the values each member serves.
+    nine = "icon,metadata.labels,history,settings,theme,lookAndFeel,operations,identifiers,roles"
+    space = read(f"space/{key}", expand=nine)
+    assert list(space) == [
+        "id",
+        "ari",
+        "key",
+        "alias",
+        "identifiers",
+        "name",
+        "icon",
+        "type",
+        "metadata",
+        "operations",
+        "status",
+        "settings",
+        "history",
+        "_expandable",
+        "_links",
+    ]
+    # `lookAndFeel` and `roles` are not served, so they stay beside the four real leaves.
+    assert list(space["_expandable"]) == [
+        "lookAndFeel",
+        "permissions",
+        "roles",
+        "typeSettings",
+        "description",
+        "homepage",
+    ]
+    cloud_id = synth.atlassian_cloud_id(get_settings().org_name)
+    assert space["identifiers"] == {"spaceIdentifier": f"{cloud_id}_{space_id}"}
+    assert list(space["icon"]) == ["path", "width", "height", "isDefault"]
+    assert re.fullmatch(
+        rf"/download/attachments/{space_id - 1}/{key}-default"
+        r"\?version=1&modificationDate=\d+&cacheVersion=1&api=v2",
+        space["icon"]["path"],
+    )
+    assert (space["icon"]["width"], space["icon"]["height"]) == (48, 48)
+    assert space["icon"]["isDefault"] is False
+    assert list(space["metadata"].items()) == [
+        ("labels", {"results": [], "start": 0, "limit": 200, "size": 0}),
+        ("_expandable", {"recentWatcherConnection": "", "recentCommenterConnection": ""}),
+    ]
+    for expand in ("metadata", "metadata.bogus"):
+        assert read(f"space/{key}", expand=expand)["metadata"] == {
+            "_expandable": {
+                "recentWatcherConnection": "",
+                "recentCommenterConnection": "",
+                "labels": "",
+            }
+        }
+    assert [(o["operation"], o["targetType"]) for o in space["operations"]] == [
+        ("read", "space"),
+        ("view_analytics", "space"),
+        ("create", "page"),
+        ("create", "blogpost"),
+        ("create", "comment"),
+        ("create", "attachment"),
+    ]
+    settings = space["settings"]
+    assert settings["_links"]["self"].endswith(f"/wiki/rest/api/space/{key}/settings")
+    assert list(settings.items())[:-1] == [
+        ("routeOverrideEnabled", True),
+        ("isPdfExportNoCodeStylingOptedIn", True),
+        ("editor", {"page": "v2", "blogpost": "v2", "default": "v2"}),
+        ("spaceKey", key),
+    ]
+    home = read(f"content/{home_id}", expand="history")["history"]
+    assert list(space["history"].items()) == [
+        ("createdBy", home["createdBy"]),
+        ("createdDate", home["createdDate"]),
+    ]
+
+
 def test_confluence_refuses_the_permission_read_before_it_resolves_the_key(client, admin_h):
     """`GET space/NOSUCHSPACE/permission` is the same 405 as the key that names a space, measured
     2026-09-16 — the method is refused ahead of the lookup, so this route never reports whether a
@@ -20243,3 +20383,82 @@ def test_confluence_reads_conversion_tasks_that_do_not_exist(client, admin_h):
         )
     assert len(answered) == len(rows)
     assert answered == dict(rows)
+
+
+def test_jira_search_orders_by_priority_people_type_dates_and_status_category(tmp_path):
+    """Each row appends a clause to 'project = PAY' and lists the issues in page order, which is 6
+    to 1 without one. What each field was measured to sort by is at store._jira_order_by. Project
+    CAT has an issue in each status `_STATUS_CATEGORY` names and in one it does not, and sorts by
+    the category each is served with."""
+    from backlot.routers.atlassian import _STATUS_CATEGORY
+
+    # fmt: off
+    issues = (
+        {"priority": "Low", "assignee": "ann.lee@example.com", "author_email": "cy@example.com",
+         "issuetype": "Task", "duedate": "2026-04-10", "status": "Done"},
+        {"priority": "Highest", "author_email": "bo.kim@example.com", "reporter": "dee@example.com",
+         "issuetype": "bug", "resolutiondate": "2026-03-05T00:00:00Z", "status": "In Review"},
+        {"assignee": "ann_b@example.com", "author_email": "bo_a@example.com", "issuetype": "Story",
+         "duedate": "2026-04-01", "resolutiondate": "2026-03-01T00:00:00Z", "status": "To Do"},
+        {"priority": "Urgent", "assignee": "bo@example.com", "author_email": "cy@example.com",
+         "issuetype": "Bug", "status": "Closed"},
+        {"priority": "Lowest", "assignee": "ann.lee@example.com", "author_email": "ann@example.com",
+         "issuetype": "Task", "duedate": "2026-04-10", "status": "Triage"},
+        {"priority": "", "author_email": "bo.kim@example.com", "issuetype": "Epic",
+         "resolutiondate": "2026-03-05T00:00:00Z", "status": "In Progress"},
+    )
+    # fmt: on
+    base = {"source_type": "jira", "content": "Relevant payment work", "issuetype": "Task"}
+    corpus = [
+        {**base, "key": f"{project}-{n}", "project": project.lower(), "title": f"{project} {n}"}
+        | {"created": f"2026-02-{n:02}T00:00:00Z", "author_email": "cy@example.com", **issue}
+        for project, records in (
+            ("PAY", issues),
+            ("CAT", [{"status": status} for status in (*_STATUS_CATEGORY, "Triage")]),
+        )
+        for n, issue in enumerate(records, 1)
+    ]
+    rows = [
+        ("", [6, 5, 4, 3, 2, 1]),
+        (" ORDER BY priority", [2, 6, 3, 1, 5, 4]),
+        (" ORDER BY priority DESC", [2, 6, 3, 1, 5, 4]),
+        (" ORDER BY priority ASC", [4, 5, 1, 6, 3, 2]),
+        (" ORDER BY assignee", [3, 5, 1, 4, 6, 2]),
+        (" ORDER BY assignee DESC", [6, 2, 4, 5, 1, 3]),
+        (" ORDER BY reporter", [5, 3, 6, 4, 1, 2]),
+        (" ORDER BY reporter DESC", [2, 4, 1, 6, 3, 5]),
+        (" ORDER BY creator", [4, 1, 6, 2, 3, 5]),
+        (" ORDER BY creator ASC", [5, 3, 6, 2, 4, 1]),
+        (" ORDER BY issuetype", [5, 1, 3, 6, 4, 2]),
+        (" ORDER BY type ASC", [4, 2, 6, 3, 5, 1]),
+        (" ORDER BY workType ASC", [4, 2, 6, 3, 5, 1]),
+        (" ORDER BY duedate", [6, 4, 2, 5, 1, 3]),
+        (" ORDER BY duedate ASC", [3, 5, 1, 6, 4, 2]),
+        (" ORDER BY due DESC", [6, 4, 2, 5, 1, 3]),
+        (" ORDER BY resolved ASC", [3, 6, 2, 5, 4, 1]),
+        (" ORDER BY resolutiondate", [5, 4, 1, 6, 2, 3]),
+        (" ORDER BY statusCategory", [5, 3, 6, 2, 4, 1]),
+        (" ORDER BY statusCategory DESC", [4, 1, 6, 2, 5, 3]),
+        (" ORDER BY assignee, priority DESC", [3, 1, 5, 4, 2, 6]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+
+        def search(jql):
+            response = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"jql": jql, "maxResults": 50, "fields": "status"},
+            )
+            return response.json()["issues"]
+
+        answers = {
+            suffix: [i["key"] for i in search(f"project = PAY{suffix}")] for suffix, _ in rows
+        }
+        served = [
+            issue["fields"]["status"]["statusCategory"]["name"]
+            for issue in search("project = CAT ORDER BY statusCategory")
+        ]
+    assert answers == {suffix: [f"PAY-{n}" for n in keys] for suffix, keys in rows}
+    assert len(served) == len(_STATUS_CATEGORY) + 1
+    assert served == sorted(served, key=("To Do", "In Progress", "Done").index)

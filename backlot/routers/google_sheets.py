@@ -473,7 +473,9 @@ _PJ_DATETIME = _pj_enum("DateTimeRenderOption", "SERIAL_NUMBER", "FORMATTED_STRI
 # column or row is an endpoint only INSIDE a range — measured 2026-09-12, `Sheet1!B`, `Sheet1!2` and
 # a bang-less `Z` are all "Unable to parse range" while `A:A` and `1:1` answer — and row 0 is not
 # one at all (`A0`, `A1:A0` are unparseable too).
-_A1_END = re.compile(r"(?:(?P<col>[A-Za-z]{1,3})(?P<row>\d+)?|(?P<rowonly>\d+))\Z")
+# Google Sheets values.get accepts one $ before either A1 coordinate (measured 2026-12-15).
+# The markers affect neither the resolved cells nor the echoed range.
+_A1_END = re.compile(r"(?:\$?(?P<col>[A-Za-z]{1,3})(?:\$?(?P<row>\d+))?|\$?(?P<rowonly>\d+))\Z")
 # One endpoint in R1C1 notation, which the discovery document names beside A1 for `values.get`'s
 # `range` ("The A1 notation or R1C1 notation of the range to retrieve values from"), and which
 # the LlamaIndex `GoogleSheetsReader` sends for every sheet as `R1C1:R{rowCount}C{columnCount}`.
@@ -589,6 +591,10 @@ def _a1_classify(body: str) -> tuple[str, list[_End]] | None:
         return None
     a1 = [_a1_end(h) for h in halves]
     if all(a1) and (len(a1) == 2 or (a1[0].row is not None and a1[0].col is not None)):
+        if len(a1) == 2 and (
+            (a1[0].row is None and a1[1].col is None) or (a1[0].col is None and a1[1].row is None)
+        ):
+            return None
         return "a1", a1  # type: ignore[return-value]
     r1c1 = [_r1c1_end(h) for h in halves]
     if all(r1c1):
@@ -703,16 +709,27 @@ def _a1_range(
             for a, b in ((start.raw_row, end.raw_row), (start.raw_col, end.raw_col)):
                 if a is not None and b is not None and a[1] == b[1] and a[0] == b[0] + 1:
                     raise gerr.invalid_argument(f"Unable to parse range: {spec}")
-        r0f = 0 if start.row is None else start.row
-        c0f = 0 if start.col is None else start.col
-        r1 = nrows if end.row is None else end.row + 1
-        c1 = ncols if end.col is None else end.col + 1
+        if notation == "a1":
+            # On either side, an omitted coordinate leaves that axis open to the grid edge.
+            # The Google Sheets values.get measurement above found C:B3 == B3:C1000,
+            # and 3:B2 == B2:Z3, without including the rows or columns before the cell.
+            rows = [e.row for e in ends if e.row is not None]
+            cols = [e.col for e in ends if e.col is not None]
+            r0f, c0f = min(rows, default=0), min(cols, default=0)
+            r1 = max(rows) + 1 if len(rows) == 2 else nrows
+            c1 = max(cols) + 1 if len(cols) == 2 else ncols
+        else:
+            r0f = 0 if start.row is None else start.row
+            c0f = 0 if start.col is None else start.col
+            r1 = nrows if end.row is None else end.row + 1
+            c1 = ncols if end.col is None else end.col + 1
         # Ranges are inclusive and may be written in either order (`B2:A1` == `A1:B2`), in R1C1
         # as in A1 (`R3C3:R1C1` == `A1:C3`), once past the rule above.
-        if r1 < r0f + 1:
-            r0f, r1 = r1 - 1, r0f + 1
-        if c1 < c0f + 1:
-            c0f, c1 = c1 - 1, c0f + 1
+        if notation == "r1c1":
+            if r1 < r0f + 1:
+                r0f, r1 = r1 - 1, r0f + 1
+            if c1 < c0f + 1:
+                c0f, c1 = c1 - 1, c0f + 1
     if r0f >= nrows or c0f >= ncols or r0f < 0 or c0f < 0:
         # The START is outside the grid — refused, with the range echoed back unclamped; whole
         # columns by their letters alone and whole rows by their numbers alone (`_a1_axis_name`).
@@ -720,6 +737,16 @@ def _a1_range(
             named = _a1_axis_name(sheet, _a1_col_letters(c0f), _a1_col_letters(c1 - 1))
         elif all(e.col is None for e in ends):
             named = _a1_axis_name(sheet, str(r0f + 1), str(r1))
+        elif (
+            notation == "a1"
+            and len(ends) == 2
+            and any(e.row is None or e.col is None for e in ends)
+        ):
+            first = f"{_a1_col_letters(c0f)}{r0f + 1}"
+            last = (_a1_col_letters(c1 - 1) if all(e.col is not None for e in ends) else "") + (
+                str(r1) if all(e.row is not None for e in ends) else ""
+            )
+            named = _a1_axis_name(sheet, first, last)
         else:
             named = _a1_name(sheet, r0f, c0f, r1, c1)
         raise gerr.invalid_argument(

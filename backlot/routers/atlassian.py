@@ -2672,7 +2672,8 @@ _JQL_PERSON_CLAUSES = {
 
 def _person_from_jql(jql: str, caller: Caller, field: str):
     """A test of a row's email for a ``field`` clause in ``jql`` (`assignee`, `reporter` or
-    `creator`), or ``None`` when it carries none or joins its clauses with `OR`.
+    `creator`), or ``None`` when it carries none, joins its clauses with `OR` or negates one with
+    `NOT`.
 
     The email is the row's `assignee_email` for `assignee`, its `reporter_email` or else its
     `author_email` for `reporter`, and its `author_email` for `creator`: the three people
@@ -2688,20 +2689,23 @@ def _person_from_jql(jql: str, caller: Caller, field: str):
     the clause does not bound the answer (`assignee = currentUser() OR assignee is EMPTY` kept the
     unassigned issues, 2026-11-30), so it is not read there.
 
-    `reporter` and `creator` were measured on 2026-12-15 on two Jira Cloud sites and answered as
-    `assignee` does for `=`, `!=`, `in`, `not in`, an account id, an email or a display name (the
-    last two in any case), `currentUser()`, `nobody`, `is EMPTY` and `= EMPTY`: over a project of
-    73 issues, `reporter = <account id>` and the display name kept 45, the first name alone none,
-    `in (<a>, <b>)` 71, `!=` and `not in` 28, `= nobody` and `is EMPTY` none, and `!= nobody` and
-    `is not EMPTY` all 73. The account id in upper case kept those 45 on one site and none on the
-    other, so its case is read as `assignee` reads it."""
-    m = _JQL_PERSON_CLAUSES[field].search(jql)
-    if m is None:
+    `reporter` and `creator` answered as `assignee` does on two Jira Cloud sites on 2026-12-15. The
+    account id in upper case kept the person's issues on one of them and none on the other, so its
+    case is read as `assignee` reads it. On 2026-12-16, for each of the three fields, two clauses
+    joined by `AND` each narrowed the answer and a `NOT` ahead of a clause kept the issues of the
+    people it does not name, and `text ~ "creator is null"` searched for the words. So a clause is
+    read where the query begins one, each narrows the answer, and none is read beside a `NOT`."""
+    found = _jql_clause_starts(jql, (field,))
+    if found is None:
         return None
-    parser = _JqlParser(jql)
-    parser.parse()
-    if any(text.lower() in ("or", "||", "|") for text, _, _ in parser.tokens):
-        return None
+    tokens, starts = found
+    clauses = [_JQL_PERSON_CLAUSES[field].match(jql, tokens[i][1]) for i, _ in starts]
+    tests = [_person_test(m, caller) for m in clauses if m]
+    return (lambda email: all(test(email) for test in tests)) if tests else None
+
+
+def _person_test(m: re.Match, caller: Caller):
+    """The test of a row's email made by one clause that :func:`_person_from_jql` reads."""
     if m["cmp"] is None and m["in"] is None:
         want_empty = m["neg"] is None
         return lambda email: (not email) == want_empty

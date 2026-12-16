@@ -1489,11 +1489,14 @@ async def refuse_an_unserved_operation(request: Request) -> None:
     `Authorization`.
 
     A `Basic` value that names no token, on a repository or organization that does not exist (which
-    real answers as one the caller cannot see), was answered on the seven operations of
+    real answers as one the caller cannot see), was answered on the first seven operations of
     :data:`_BASIC_NO_TOKEN_NOT_FOUND` with the 404 "Not Found" and the operation's own
     `documentation_url`, and on `PATCH /repos/{owner}/{repo}` with the 400 of
     :func:`_a_repository_update_refusal` ahead of it, each with the echo and the five and each
-    moving `x-ratelimit-used` by one (api.github.com, `Basic eDp5`, 2026-11-18 UTC). On a public
+    moving `x-ratelimit-used` by one (api.github.com, `Basic eDp5`, 2026-11-18 UTC). The other six,
+    the pull-request artifact list, get and `PUT`, the agentic-autofix `POST` and the two Dependabot
+    update `POST`s, answered `Basic Zm9vOmJhcg==` with the same 404 and their own
+    `documentation_url` (api.github.com, 2026-12-16). On a public
     repository real answered `DELETE /repos/{owner}/{repo}` with the 403 "Must have admin rights to
     Repository.", `POST …/forks` with the 401 "You must be logged in to do that." and
     `GET …/actions/artifacts/{artifact_id}/zip` with the 403 "You must have the actions scope to

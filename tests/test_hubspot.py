@@ -10,6 +10,7 @@ import json
 import re
 import uuid
 from datetime import datetime
+from urllib.parse import quote
 
 import pytest
 
@@ -294,6 +295,113 @@ def test_hubspot_read_one_record(client, admin_h):
     # HubSpot ids are numeric strings, and createdAt/updatedAt are ISO 8601
     assert got["id"].isdigit()
     assert got["createdAt"].endswith("Z")
+
+    contact = client.get("/hubspot/crm/v3/objects/contacts", headers=admin_h).json()["results"][0]
+    email = contact["properties"]["email"]
+    for prop in ("email", "hs_additional_emails"):
+        response = client.get(
+            f"/hubspot/crm/v3/objects/contacts/{email.upper()}",
+            headers=admin_h,
+            params={"idProperty": prop, "properties": "firstname"},
+        )
+        assert response.status_code == 200
+        assert response.json()["id"] == contact["id"]
+        assert response.json()["properties"]["email"] == email
+
+    root = "/hubspot/crm/v3/objects/contacts/"
+    for value, query in [
+        (contact["id"], {"idProperty": "email"}),
+        (email, {"idProperty": "EMAIL"}),
+        (email, {"idProperty": ""}),
+        (email, [("idProperty", "bogus"), ("idProperty", "email")]),
+    ]:
+        response = client.get(root + value, headers=admin_h, params=query)
+        assert (response.status_code, response.content) == (404, _MISSING_RECORD_PAGE)
+    for value in (email, "nobody@example.com", contact["id"]):
+        response = client.get(
+            root + value,
+            headers=admin_h,
+            params={"idProperty": "email", "archived": "true"},
+        )
+        assert response.status_code == 400
+        assert response.json()["message"] == (
+            "Cannot fetch deleted objects by unique property. "
+            "More than one deleted object may have the same unique property"
+        )
+        assert response.json()["category"] == "VALIDATION_ERROR"
+    response = client.get(
+        root + email,
+        headers=admin_h,
+        params=[("idProperty", "email"), ("idProperty", "bogus")],
+    )
+    assert response.status_code == 200
+    response = client.get(
+        root + "nobody@example.com",
+        headers=admin_h,
+        params={"idProperty": "email", "associations": "bogus"},
+    )
+    assert response.status_code == 400
+    assert response.json()["message"] == "Unable to infer object type from: bogus"
+
+
+def test_hubspot_reads_a_contact_by_its_email_for_a_caller_who_may_read_it(tmp_path):
+    """A contact one user may read is found by its address for that user and for the admin, in
+    each spelling real matched, and is the missing-record page for another user and for the
+    spellings real did not match."""
+    stored = "S\u0131a@EX\u00c4MPLE.com"
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "em-sealed",
+            "object_type": "contacts",
+            "title": "Sia",
+            "content": "Readers only.",
+            "author_email": "rep@acme.com",
+            "readers": ["bo@acme.com"],
+            "properties": {"email": stored},
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "em-open",
+            "object_type": "contacts",
+            "title": "Mia",
+            "content": "Public contact.",
+            "author_email": "mia@acme.com",
+            "visibility": "public",
+            "properties": {"email": "mia@acme.com"},
+        },
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        users = {u["email"]: u["token"] for u in client.get("/_meta/users").json()["users"]}
+        admin, bo, mia = (
+            {"Authorization": f"Bearer {token}"}
+            for token in (settings.admin_token, users["bo@acme.com"], users["mia@acme.com"])
+        )
+
+        def read(value, headers):
+            return client.get(
+                f"/hubspot/crm/v3/objects/contacts/{quote(value, safe='')}",
+                headers=headers,
+                params={"idProperty": "email"},
+            )
+
+        for value in (
+            stored,
+            "sia@ex\u00e4mple.com",
+            "\t\u017fia@EX\u00c4MPLE.COM\n",
+            "\u001fS\u0130A@ex\u00e4mple.com  ",
+            "s\u0131a@ex\u00e4mple.com",
+        ):
+            for headers in (admin, bo):
+                served = read(value, headers)
+                assert (served.status_code, served.json()["properties"]["email"]) == (200, stored)
+        for value, headers in (
+            (stored, mia),
+            ("\u00a0" + stored, admin),
+            ("\u2003" + stored, admin),
+        ):
+            missing = read(value, headers)
+            assert (missing.status_code, missing.content) == (404, _MISSING_RECORD_PAGE)
 
 
 def _each_route(client, company: str, headers: dict) -> list:

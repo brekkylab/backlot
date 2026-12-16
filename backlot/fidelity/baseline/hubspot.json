@@ -162,10 +162,6 @@
       "id": "get-/crm/v3/objects/{objectType}/{objectId}_getById",
       "status": "implemented",
       "params": {
-        "idProperty": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "propertiesWithHistory": {
           "kind": "missing_param",
           "severity": "gap"

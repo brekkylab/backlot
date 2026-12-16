@@ -39,8 +39,8 @@ from pydantic import BaseModel, ConfigDict
 from backlot import ascii_folding, auth, published, store, synth
 from backlot.acl import Caller
 from backlot.config import get_settings
+from backlot.errors.atlassian import _JAVA_TRIMMED, strip_java_whitespace, uppercase_control_escapes
 from backlot.errors.atlassian import _java_double as _parse_java_double
-from backlot.errors.atlassian import strip_java_whitespace, uppercase_control_escapes
 from backlot.openapi import qp
 from backlot.routers import json_body
 
@@ -96,7 +96,7 @@ _P_LIST = [
     qp("archived", "boolean"),
     qp("associations"),
 ]
-_P_READ = [qp("properties"), qp("archived", "boolean"), qp("associations")]
+_P_READ = [qp("properties"), qp("archived", "boolean"), qp("associations"), qp("idProperty")]
 _P_ASSOC = [qp("limit", "integer"), qp("after")]
 
 _FILTER_SCHEMA = {
@@ -2679,6 +2679,31 @@ async def list_objects(object_type: str, request: Request):
     )
 
 
+def _contact_by_email(conn, spellings, value: str, visible):
+    """The first contact the caller may read, in id order, whose address matches ``value`` as
+    api.hubapi.com matched an address sent as the record's id on 2026-12-16. ``value``
+    loses the characters :data:`_JAVA_TRIMMED` holds at both ends, so a tab, a line feed, U+001F
+    and spaces around the address went, while a U+00A0 or a U+2003 before it matched nothing. The
+    two are then compared by :func:`_java_case_key`, under which the address with `ſ` for an `s`,
+    `ı` or U+0130 for an `i`, or in upper case matched."""
+    key = _java_case_key(value.strip(_JAVA_TRIMMED))
+    after = None
+    while batch := store.list_hubspot_objects(
+        conn,
+        spellings,
+        after_id=after,
+        visible_ids=visible,
+        limit=2000,
+        prefilter=("length(json_extract(properties, '$.email')) = ?", [len(key)]),
+    ):
+        after = batch[-1]["id"]
+        for row in batch:
+            email = _props(row).get("email")
+            if isinstance(email, str) and _java_case_key(email) == key:
+                return row
+    return None
+
+
 @router.get(
     "/crm/v3/objects/{object_type}/{record_id}",
     response_model=HubspotObject,
@@ -2695,14 +2720,26 @@ async def get_object(object_type: str, record_id: str, request: Request):
         return _unknown_type(object_type)
     if (err := _validate_associations(request)) is not None:
         return err
-    record_id = _record_id(record_id)
-    if isinstance(record_id, JSONResponse):
-        return record_id
     visible = auth.visible_ids(request, caller)
-    # One ACL-scoped query, not a resolve followed by a get_document refetch of the same row:
-    # `id` is the PRIMARY KEY, so the ACL clause can only narrow "found" to "not found", never
-    # redirect to a different row (see store.hubspot_by_id).
-    row = store.hubspot_by_id(auth.conn(request), record_id, visible)
+    prop = _first_query(request.query_params, "idProperty")
+    if prop is not None:
+        # Real refused `archived=true` beside each `idProperty` it was sent with (`email`,
+        # `domain`, `bogus`, an empty one) on contacts, companies and deals, whether the value
+        # named a record or not (2026-12-15, 2026-12-16).
+        if _flag(_first_query(request.query_params, "archived")):
+            return _error(
+                400,
+                "Cannot fetch deleted objects by unique property. "
+                "More than one deleted object may have the same unique property",
+            )
+        if _canonical(object_type) != "contacts" or prop not in ("email", "hs_additional_emails"):
+            return _missing_record()
+        row = _contact_by_email(auth.conn(request), _aliases(object_type), record_id, visible)
+    else:
+        record_id = _record_id(record_id)
+        if isinstance(record_id, JSONResponse):
+            return record_id
+        row = store.hubspot_by_id(auth.conn(request), record_id, visible)
     if (
         row is None
         or row["object_type"] not in _aliases(object_type)
@@ -2710,6 +2747,8 @@ async def get_object(object_type: str, record_id: str, request: Request):
     ):
         return _missing_record()
     out = _record(row, _keep(request.query_params.get("properties")))
+    if prop is not None:
+        out["properties"]["email"] = _served_property(_props(row)["email"])
     asked = _asked_associations(request)
     if asked:
         member = _association_member(request, row, asked, visible)

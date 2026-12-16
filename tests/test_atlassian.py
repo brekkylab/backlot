@@ -6857,8 +6857,8 @@ def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_p
 
 
 def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tmp_path):
-    """Each name real adds to an ancestor is served as the ancestor's own read expands it, and
-    `ancestors.ancestors` is real's 400, on each answer that serves a page's `ancestors`."""
+    """What an item names past `ancestors.` is served as the ancestor's own read expands it, and
+    one naming `ancestors` again is real's 400, on each answer that serves a page's `ancestors`."""
     home = {
         "source_type": "confluence",
         "doc_id": "p",
@@ -6893,8 +6893,9 @@ def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tm
 
         bare = get(f"content/{cid}?expand=ancestors")[1]["ancestors"][0]
 
-        def ancestor_with(*named):
-            own = get(f"content/{pid}?expand={','.join(named)}")[1]
+        def ancestor_with(*items):
+            own = get(f"content/{pid}?expand={','.join(items)}")[1]
+            named = {item.partition(".")[0] for item in items}
             out = {k: bare[k] for k in list(bare)[: list(bare).index("macroRenderedOutput")]}
             out.update({n: own[n] for n in after_title if n in named})
             out["macroRenderedOutput"] = {}
@@ -6911,8 +6912,20 @@ def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tm
 
         rows = {name: ancestor_with(name) for name in names}
         rows["all"] = ancestor_with(*names)
+        for item in (
+            "version.by",
+            "version.Ancestors",
+            "body.storage",
+            "history.lastUpdated",
+            "space.homepage",
+            "children.page",
+            "metadata.labels",
+            "restrictions.read",
+        ):
+            rows[item] = ancestor_with(item)
         for name in ("schedulePublishInfo", "schedulePublishDate", "draftVersion"):
             rows[name] = without(name)
+        rows["draftVersion.bogus"] = without("draftVersion")
         rows["bogus"] = bare
         got, want = {}, {}
         for name, ancestor in rows.items():
@@ -6946,6 +6959,10 @@ def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tm
             f"content/{pid}?expand=ancestors.ancestors",
             f"content/{pid}/restriction/byOperation?expand=read.content.ancestors.ancestors",
             f"content/{cid}?expand=space,ancestors.ancestors",
+            f"content/{cid}?expand=restrictions.read.content,ancestors.ancestors",
+            f"content/{cid}?expand=ancestors.ancestors.version",
+            f"content/{pid}?expand=ancestors.version.ancestors",
+            f"content/{cid}?expand=ancestors.bogus.ancestors",
         ):
             got[url], want[url] = get(url), refused
         assert got == want

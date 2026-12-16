@@ -5625,10 +5625,16 @@ def _confluence_page(
         head, _, sub = term.partition(".")
         if head:
             wanted.setdefault(head, set()).update([sub.partition(".")[0]] if sub else [])
+    # What each item names past `ancestors.`, read below as an `expand` item of the ancestor's own.
+    past_ancestors = [
+        term.removeprefix("ancestors.")
+        for term in (expand or "").split(",")
+        if term.startswith("ancestors.")
+    ]
+    if any("ancestors" in item.split(".") for item in past_ancestors):
+        raise errors_atlassian.cannot_recursively_expand("ancestors")
     if _expands_content_in_restrictions((expand or "").split(",")):
         raise errors_atlassian.cannot_recursively_expand()
-    if "ancestors.ancestors" in (expand or "").split(","):
-        raise errors_atlassian.cannot_recursively_expand("ancestors")
     # The three members a content read serves beside the nine below, as `expand` names them.
     extra = {
         "operations": not search and ctype == "page" and "operations" in wanted,
@@ -6078,12 +6084,14 @@ def _confluence_page(
     # (`content.ancestors`). Real's `extensions` held the page's `position`, which a corpus does not
     # give, so it is empty here, and `tinyui` and `webui` take the forms a content read has here.
     #
-    # An item `ancestors.<name>` adds `<name>` to each ancestor for the eleven names below, in
-    # these places, the member and the ancestor's `_expandable` equal to those of the ancestor's
-    # own read with `expand=<name>`; the three after them leave `_expandable` and add nothing;
-    # and `ancestors.ancestors` is a 400, on a page with no ancestor too. Measured on Confluence
-    # Cloud on 2026-12-15, on two pages whose one ancestor was their space's home page. An
-    # ancestor the caller cannot read is served with none of them.
+    # What an item names past `ancestors.` is expanded on each ancestor: the eleven names below in
+    # these places, the member and the ancestor's `_expandable` equal to those of the ancestor's own
+    # read with that item, `version.by` and `body.storage` as `version`; the three after them leave
+    # `_expandable` and add nothing; and an item naming `ancestors` again at any depth
+    # (`ancestors.ancestors`, `ancestors.version.ancestors`) is a 400, on a page with no ancestor
+    # too. Measured on Confluence Cloud on 2026-12-15 and 2026-12-16 (UTC), on two pages whose one
+    # ancestor was their space's home page. An ancestor the caller cannot read is served with none
+    # of them.
     if "ancestors" in wanted:
         after_title = (
             "space",
@@ -6095,20 +6103,9 @@ def _confluence_page(
             "descendants",
             "container",
         )
-        terms = (expand or "").split(",")
-        named = [
-            name
-            for name in (*after_title, "body", "metadata", "restrictions")
-            if f"ancestors.{name}" in terms
-        ]
-        unserved = [
-            name
-            for name in ("schedulePublishInfo", "schedulePublishDate", "draftVersion")
-            if f"ancestors.{name}" in terms
-        ]
-        readable = (
-            auth.visible_ids(request, auth.atlassian_caller(request)) if named or unserved else None
-        )
+        named = {item.partition(".")[0] for item in past_ancestors}
+        unserved = named & {"schedulePublishInfo", "schedulePublishDate", "draftVersion"}
+        readable = auth.visible_ids(request, auth.atlassian_caller(request)) if named else None
         ancestors, pid = [], row["parent_id"]
         while pid:
             prow = store.get_document(conn, "confluence", pid)
@@ -6125,10 +6122,8 @@ def _confluence_page(
                 "space": f"/rest/api/space/{key}",
             }
             own: dict = {}
-            if (named or unserved) and store.get_document(
-                conn, "confluence", pid, visible_ids=readable
-            ):
-                own = _confluence_page(conn, request, prow, ",".join(named))
+            if named and store.get_document(conn, "confluence", pid, visible_ids=readable):
+                own = _confluence_page(conn, request, prow, ",".join(past_ancestors))
                 for name in unserved:
                     own["_expandable"].pop(name)
 

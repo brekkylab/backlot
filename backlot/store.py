@@ -1734,6 +1734,12 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
     # DESC or without a direction (2026-11-28 and 2026-12-01). The corpus has no site status
     # order, so any other name takes the rank after In Progress and sorts by its lowercased name.
     status = f"lower({prefix}status)"
+    priority = f"lower(COALESCE(NULLIF({prefix}priority, ''), 'Medium'))"
+
+    def _display(email: str) -> str:
+        name = f"substr({email}, 1, instr({email} || '@', '@') - 1)"
+        return f"lower(replace(replace({name}, '.', ' '), '_', ' '))"
+
     columns = {
         "created": (created,),
         "updated": (f"COALESCE({prefix}updated_ts, {created} + 3600)",),
@@ -1750,6 +1756,32 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
         # reverse order for `summary DESC`; two equal summaries came newest first in all three
         # (2026-12-02).
         "summary": (f"lower({prefix}title)",),
+        # Jira Cloud's issue search (2026-12-15): `priority` puts the highest priority first
+        # with no direction and for DESC, and the lowest first for ASC. An issue with no priority is
+        # served as Medium. The corpus has no site priority order, so a priority outside the five
+        # ranks below them, by name.
+        "priority": (
+            f"CASE {priority} WHEN 'highest' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2"
+            " WHEN 'low' THEN 1 WHEN 'lowest' THEN 0 ELSE -1 END",
+            priority,
+        ),
+        # `assignee`, `reporter` and `creator` sort by display name, which
+        # routers.atlassian._jira_actor makes from the email's part before the `@`. An issue
+        # with no assignee or no date comes last for ASC and first for DESC.
+        "assignee": (f"{prefix}assignee_email IS NULL", _display(f"{prefix}assignee_email")),
+        "reporter": (_display(f"COALESCE({prefix}reporter_email, {prefix}author_email)"),),
+        "creator": (_display(f"{prefix}author_email"),),
+        "issuetype": (f"lower({prefix}issuetype)",),
+        "duedate": (f"{prefix}duedate IS NULL", f"{prefix}duedate"),
+        "resolved": (f"{prefix}resolution_ts IS NULL", f"{prefix}resolution_ts"),
+        # To Do, In Progress, Done for ASC: the categories routers.atlassian._STATUS_CATEGORY
+        # gives, where a status it does not name is To Do.
+        "statuscategory": (
+            f"CASE lower(trim({prefix}status))"
+            " WHEN 'in progress' THEN 1 WHEN 'in review' THEN 1 WHEN 'in development' THEN 1"
+            " WHEN 'blocked' THEN 1 WHEN 'done' THEN 2 WHEN 'closed' THEN 2"
+            " WHEN 'resolved' THEN 2 WHEN 'complete' THEN 2 ELSE 0 END",
+        ),
     }
     # These aliases sorted as their mapped fields in Jira Cloud issue search on 2026-12-01.
     # On that site, issue IDs rose with the issue keys.
@@ -1761,12 +1793,18 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
         "id": "key",
         "workitemkey": "key",
         "workitem": "key",
+        # And these as theirs on 2026-12-15, and `workType` on 2026-12-16.
+        "type": "issuetype",
+        "worktype": "issuetype",
+        "due": "duedate",
+        "resolutiondate": "resolved",
     }
+    ascending = ("key", "summary", "assignee", "reporter", "statuscategory")
     terms = []
     for field, direction in fields:
         field = aliases.get(field, field)
         if field in columns:
-            asc = direction == "asc" or (direction is None and field in ("key", "summary"))
+            asc = direction == "asc" or (direction is None and field in ascending)
             terms.extend(f"{column} {'ASC' if asc else 'DESC'}" for column in columns[field])
     # Jira Cloud GET /rest/api/3/search/jql used created DESC without a recognized sort field
     # (2026-11-28). On 2026-12-01, issues tied on status kept that order under both directions.

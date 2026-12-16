@@ -10887,13 +10887,28 @@ def test_sheets_values_get_clamps_a_range_that_overflows_the_grid(base, admin_h,
     assert _values(base, admin_h, sheet_id, "Z1:AA5").json()["range"] == "Sheet1!Z1:Z5"
 
 
-@pytest.mark.parametrize("rng", ["AA1:AB5", "ZZ1:ZZ5", "A1001:B1002", "AA1001:AB1002"])
-def test_sheets_values_get_rejects_a_start_outside_the_grid(base, admin_h, sheet_id, rng):
+@pytest.mark.parametrize(
+    ("rng", "named"),
+    [
+        ("AA1:AB5", "AA1:AB5"),
+        ("ZZ1:ZZ5", "ZZ1:ZZ5"),
+        ("A1001:B1002", "A1001:B1002"),
+        ("AA1001:AB1002", "AA1001:AB1002"),
+        ("A1001:A", "A1001:A"),
+        ("A:A1001", "A1001:A"),
+        ("C:A1001", "A1001:C"),
+        ("AA1:1", "AA1:1"),
+        ("1:AA1", "AA1:1"),
+        ("AA1:3", "AA1:3"),
+        ("$AA$1", "AA1"),
+    ],
+)
+def test_sheets_values_get_rejects_a_start_outside_the_grid(base, admin_h, sheet_id, rng, named):
     """Measured: the START must sit inside the grid. Overflowing the end clamps; starting outside
-    is an error naming the limits."""
+    is an error naming the range and the limits."""
     r = _values(base, admin_h, sheet_id, rng)
     assert r.status_code == 400
-    assert r.json()["error"]["message"].startswith("Range (Sheet1!")
+    assert r.json()["error"]["message"].startswith(f"Range (Sheet1!{named}) ")
     assert r.json()["error"]["message"].endswith(
         "exceeds grid limits. Max rows: 1000, max columns: 26"
     )
@@ -13394,6 +13409,27 @@ _A1_ECHOES = [
     ("Summary!1:2", "Summary!A1:Z2"),
     ("Summary!B2:B1", "Summary!B1:B2"),  # reversed normalises ascending
     ("Summary!A999:B1002", "Summary!A999:B1000"),  # the END clamps to the grid
+    # The Google Sheets values.get A1 measurement is recorded beside _A1_END.
+    ("$A$1", "Summary!A1"),
+    ("$A1", "Summary!A1"),
+    ("A$1", "Summary!A1"),
+    ("$a$1", "Summary!A1"),
+    ("$A$01", "Summary!A1"),
+    ("$A$1:$B$2", "Summary!A1:B2"),
+    ("$B$2:$A$1", "Summary!A1:B2"),
+    ("$A:$B", "Summary!A1:B1000"),
+    ("$1:$2", "Summary!A1:Z2"),
+    ("$A$1:B", "Summary!A1:B1000"),
+    ("$A$1:2", "Summary!A1:Z2"),
+    ("A2:C", "Summary!A2:C1000"),
+    ("C:A2", "Summary!A2:C1000"),
+    ("B3:D", "Summary!B3:D1000"),
+    ("D:B3", "Summary!B3:D1000"),
+    ("A:Z3", "Summary!A3:Z1000"),
+    ("B2:3", "Summary!B2:Z3"),
+    ("3:B2", "Summary!B2:Z3"),
+    ("C5:2", "Summary!C2:Z5"),
+    ("2:C5", "Summary!C2:Z5"),
 ]
 
 
@@ -13403,9 +13439,54 @@ def test_an_a1_range_resolves_and_echoes_the_way_the_real_api_does(gc, gh, book)
         r = _gvalues(gc, gh, book, spec)
         answered[spec] = (r.status_code, r.json()["range"] if r.status_code == 200 else r.text)
     assert answered == {spec: (200, echo) for spec, echo in _A1_ECHOES}
+    batch = gc.get(
+        f"/sheets/v4/spreadsheets/{book}/values:batchGet",
+        headers=gh,
+        params=[("ranges", spec) for spec, _ in _A1_ECHOES],
+    )
+    assert batch.status_code == 200, batch.text
+    ranges = batch.json()["valueRanges"]
+    assert [r["range"] for r in ranges] == [e for _, e in _A1_ECHOES]
+    # Reversing a half-open range keeps the cells, not just its echo.
+    by_spec = {spec: r.get("values") for (spec, _), r in zip(_A1_ECHOES, ranges)}
+    for left, right in [("A2:C", "C:A2"), ("B3:D", "D:B3"), ("B2:3", "3:B2"), ("C5:2", "2:C5")]:
+        assert by_spec[left] == by_spec[right]
+    grid = gc.get(
+        f"/sheets/v4/spreadsheets/{book}",
+        headers=gh,
+        params=[("ranges", "$B$2:$B$3"), ("includeGridData", "true")],
+    )
+    assert grid.status_code == 200, grid.text
+    assert grid.json()["sheets"][0]["data"][0]["startRow"] == 1
+    assert grid.json()["sheets"][0]["data"][0]["startColumn"] == 1
 
 
-@pytest.mark.parametrize("spec", ["Nope!A1:B2", "Nope", "!!!", "Summary!"])
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "Nope!A1:B2",
+        "Nope",
+        "!!!",
+        "Summary!",
+        "A:1",
+        "1:A",
+        "$A:$1",
+        "$1:$A",
+        "$$A1",
+        "A$$1",
+        "A1$",
+        "$A$",
+        "A$:B",
+        "A:$B$",
+        "$",
+        "$A$0",
+        "$0:$1",
+        "$ A1",
+        "$AAAA1",
+        "$R1C1",
+        "R$1C1",
+    ],
+)
 def test_an_unknown_sheet_gets_the_same_message_unparseable_garbage_gets(gc, gh, book, spec):
     """Measured: the real API answers `Unable to parse range: <the range verbatim>` for a sheet it
     does not have, which is the same message it gives genuine garbage. Not localised."""

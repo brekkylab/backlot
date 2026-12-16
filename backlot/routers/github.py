@@ -1106,6 +1106,30 @@ _BASIC_NO_TOKEN_NOT_FOUND = (
         published.operations(("GET /orgs/{}/settings/billing/usage",)),
         "https://docs.github.com/rest/billing/usage#get-billing-usage-report-for-an-organization",
     ),
+    (
+        published.operations(("GET /repos/{}/{}/pulls/{}/artifacts",)),
+        "https://docs.github.com/rest/pulls/artifacts#list-pull-request-artifacts",
+    ),
+    (
+        published.operations(("GET /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#get-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("PUT /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#create-or-update-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/code-scanning/agentic-autofixes",)),
+        "https://docs.github.com/rest/code-scanning/code-scanning#send-code-scanning-alerts-to-agentic-autofix",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/dependabot/updates",)),
+        "https://docs.github.com/rest/dependabot/updates#trigger-a-dependabot-version-update",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/dependabot/updates/multi-ecosystem-groups/{}",)),
+        "https://docs.github.com/rest/dependabot/updates#trigger-dependabot-version-updates-for-a-multi-ecosystem-group",
+    ),
 )
 #: The operations real answers a caller who sends no credential with the operation's own refusal,
 #: its status and `documentation_url`, when the last segment of the path is spelled with an escape

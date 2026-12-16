@@ -4068,6 +4068,12 @@ _BASIC_NO_TOKEN_STATUS = {
     ("POST", "/github/repos/{org}/codebase/git/trees"): 404,
     ("GET", "/github/repos/{org}/codebase/actions/artifacts/1/zip"): 404,
     ("GET", "/github/organizations/1/settings/billing/usage"): 404,
+    ("GET", "/github/repos/{org}/codebase/pulls/1/artifacts"): 404,
+    ("GET", "/github/repos/{org}/codebase/pulls/1/artifacts/1"): 404,
+    ("PUT", "/github/repos/{org}/codebase/pulls/1/artifacts/1"): 404,
+    ("POST", "/github/repos/{org}/codebase/code-scanning/agentic-autofixes"): 404,
+    ("POST", "/github/repos/{org}/codebase/dependabot/updates"): 404,
+    ("POST", "/github/repos/{org}/codebase/dependabot/updates/multi-ecosystem-groups/x"): 404,
 }
 
 
@@ -4106,9 +4112,9 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     measured on 2026-12-16 (their baseline notes). `Digest x`, `nope`, an empty `Authorization`,
     `Bearer<TAB>nope`, `Basic<TAB>!!!!` and a token after a tab were each 401 "Requires
     authentication" with none of the five on the seven they were sent to, all but `PATCH` and
-    `DELETE` of one artifact. `Basic Zm9vOmJhcg==` is where real differs from the 401 asserted here:
-    it answered 404 "Not Found" with the operation's own `documentation_url` on six of those seven,
-    and on `GET …/dependabot/updates/1` the 401 with its own `documentation_url`.
+    `DELETE` of one artifact. `Basic Zm9vOmJhcg==` was answered 404 "Not Found" with the operation's
+    own `documentation_url` on six of those seven (`_BASIC_NO_TOKEN_STATUS`), and 401 on
+    `GET …/dependabot/updates/1`.
 
     On the two refused rows under `/agents` no version is read
     (`backlot.routers.github.honours_api_version`): their answers carry no echo, and a pinned
@@ -4217,6 +4223,42 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
             "GET",
             "/github/orgs/{org}/settings/billing/usage",
             "https://docs.github.com/rest/billing/usage#get-billing-usage-report-for-an-organization",
+            None,
+        ),
+        (
+            "GET",
+            "/github/repos/{org}/codebase/pulls/1/artifacts",
+            "https://docs.github.com/rest/pulls/artifacts#list-pull-request-artifacts",
+            None,
+        ),
+        (
+            "GET",
+            "/github/repos/{org}/codebase/pulls/1/artifacts/1",
+            "https://docs.github.com/rest/pulls/artifacts#get-a-pull-request-artifact",
+            None,
+        ),
+        (
+            "PUT",
+            "/github/repos/{org}/codebase/pulls/1/artifacts/1",
+            "https://docs.github.com/rest/pulls/artifacts#create-or-update-a-pull-request-artifact",
+            None,
+        ),
+        (
+            "POST",
+            "/github/repos/{org}/codebase/code-scanning/agentic-autofixes",
+            "https://docs.github.com/rest/code-scanning/code-scanning#send-code-scanning-alerts-to-agentic-autofix",
+            None,
+        ),
+        (
+            "POST",
+            "/github/repos/{org}/codebase/dependabot/updates",
+            "https://docs.github.com/rest/dependabot/updates#trigger-a-dependabot-version-update",
+            None,
+        ),
+        (
+            "POST",
+            "/github/repos/{org}/codebase/dependabot/updates/multi-ecosystem-groups/x",
+            "https://docs.github.com/rest/dependabot/updates#trigger-dependabot-version-updates-for-a-multi-ecosystem-group",
             None,
         ),
     ],

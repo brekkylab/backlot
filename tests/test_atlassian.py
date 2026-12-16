@@ -5058,6 +5058,33 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
         child_j = c.get(f"{api}/content/{cid}", headers=h, params={"expand": "ancestors"}).json()
         assert [a["title"] for a in child_j["ancestors"]] == ["probe"]
         assert "ancestors" not in child_j["_expandable"]
+        # Each ancestor carries real's members in real's order, its `_expandable` the one its own
+        # read gives with nothing expanded, and real's five `_links`, `editui` equal to `edituiv2`.
+        (ancestor,) = child_j["ancestors"]
+        assert list(ancestor) == [
+            "id",
+            "type",
+            "ari",
+            "base64EncodedAri",
+            "status",
+            "title",
+            "macroRenderedOutput",
+            "extensions",
+            "_expandable",
+            "_links",
+        ]
+        own = c.get(f"{api}/content/{pid}", headers=h, params={"expand": "bogus"}).json()
+        assert ancestor["ari"] == own["ari"]
+        assert (ancestor["macroRenderedOutput"], ancestor["extensions"]) == ({}, {})
+        assert list(ancestor["_expandable"].items()) == list(own["_expandable"].items())
+        edit = f"/spaces/{own['_expandable']['space'].rpartition('/')[2]}/pages/edit-v2/{pid}"
+        assert list(ancestor["_links"].items()) == [
+            ("self", own["_links"]["self"]),
+            ("tinyui", own["_links"]["tinyui"]),
+            ("editui", edit),
+            ("webui", own["_links"]["webui"]),
+            ("edituiv2", edit),
+        ]
         # `_expandable`'s names, links and order: the bare read's twelve, a listing row's fifteen
         # in the order real gives thirteen or more, and a search row's set, with `extensions` and
         # empty `container`, `children` and `descendants`.
@@ -6760,6 +6787,73 @@ def test_confluence_restrictions_answer_what_expand_names_in_real_shape(private_
         actual.append((query, _members(result)))
         expected.append((query, members))
     assert actual == expected
+
+
+def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_path):
+    """An `expand` item naming `content` after a page's `restrictions` is real's 400, and the items
+    beside it that real serves are served, as `_expands_content_in_restrictions` records them."""
+    page = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "probe",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    child = {**page, "doc_id": "c", "title": "child", "parent": "p"}
+    settings = tiny_corpus(tmp_path, [page, child])
+    refused = _bare(400, "java.lang.IllegalArgumentException: Cannot recursively expand : content")
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid, cid = served_id("confluence", "p"), served_id("confluence", "c")
+        content = f"{api}/content/{pid}"
+        by_operation = f"{content}/restriction/byOperation"
+        rows = {
+            f"{by_operation}?expand=read.content.restrictions.read.content": 400,
+            f"{by_operation}?expand=read.content.restrictions.read.content.space": 400,
+            f"{by_operation}?expand=read.content.restrictions.update.content": 400,
+            f"{by_operation}?expand=update.content.restrictions.read.content": 400,
+            f"{by_operation}?expand=update,read.content.restrictions.read.content": 400,
+            f"{by_operation}?expand=read.content.restrictions.content": 400,
+            f"{by_operation}?expand=read.content.restrictions.read.restrictions.content": 400,
+            f"{by_operation}?expand=read.content.restrictions.read": 200,
+            f"{by_operation}?expand=read.content.restrictions.update": 200,
+            f"{by_operation}?expand=read.content.restrictions.read.restrictions.user": 200,
+            f"{by_operation}?expand=read.content.restrictions.read.CONTENT": 200,
+            f"{by_operation}?expand=read.content.content": 200,
+            f"{by_operation}?expand=read.restrictions.content": 200,
+            f"{content}?expand=restrictions.read.content": 400,
+            f"{content}?expand=space,restrictions.read.content.space": 400,
+            f"{content}?expand=space&expand=restrictions.read.content": 400,
+            f"{content}?expand=restrictions.content": 400,
+            f"{content}?expand=restrictions.bogus.content": 400,
+            f"{content}?expand=restrictions.a.b.c.d.content": 400,
+            f"{content}?expand=restrictions.contents": 200,
+            f"{content}?expand=%20restrictions.read.content": 200,
+            f"{content}?expand=restrictions.read.restrictions.user": 200,
+            f"{content}?expand=restrictions.read": 200,
+            # an id naming no page is its 404 first
+            f"{api}/content/1/restriction/byOperation?expand=read.content.restrictions.content": 404,
+            f"{api}/content/1?expand=restrictions.read.content": 404,
+            # an answer that lists pages is refused for a page it holds, and served holding none
+            f"{content}?expand=children.page.restrictions.read.content": 400,
+            f"{api}/content/{cid}?expand=children.page.restrictions.read.content": 200,
+            f"{api}/content?expand=restrictions.read.content": 400,
+            f"{content}/child/page?expand=restrictions.read.content": 400,
+            f"{api}/content/{cid}/child/page?expand=restrictions.read.content": 200,
+            f"{api}/search?cql=type=page&expand=content.restrictions.read.content": 400,
+            f"{api}/search?cql=title=zzq&expand=content.restrictions.read.content": 200,
+        }
+        got = {}
+        for url in rows:
+            r = c.get(url, headers=h)
+            got[url] = (r.status_code, r.json() if r.status_code == 400 else None)
+        assert got == {
+            url: refused if status == 400 else (status, None) for url, status in rows.items()
+        }
 
 
 def test_confluence_restrictions_serve_the_members_an_item_names_past_content(private_page):

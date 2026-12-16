@@ -1734,7 +1734,7 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
     # DESC or without a direction (2026-11-28 and 2026-12-01). The corpus has no site status
     # order, so any other name takes the rank after In Progress and sorts by its lowercased name.
     status = f"lower({prefix}status)"
-    priority = f"lower(COALESCE({prefix}priority, 'Medium'))"
+    priority = f"lower(COALESCE(NULLIF({prefix}priority, ''), 'Medium'))"
 
     def _display(email: str) -> str:
         name = f"substr({email}, 1, instr({email} || '@', '@') - 1)"
@@ -1757,8 +1757,9 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
         # (2026-12-02).
         "summary": (f"lower({prefix}title)",),
         # Jira Cloud's issue search (2026-12-15): `priority` puts the highest priority first
-        # with no direction and for DESC, and the lowest first for ASC. A priority outside the
-        # five ranks below them, by name; an issue with no priority is served as Medium.
+        # with no direction and for DESC, and the lowest first for ASC. An issue with no priority is
+        # served as Medium. The corpus has no site priority order, so a priority outside the five
+        # ranks below them, by name.
         "priority": (
             f"CASE {priority} WHEN 'highest' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2"
             " WHEN 'low' THEN 1 WHEN 'lowest' THEN 0 ELSE -1 END",
@@ -1792,8 +1793,9 @@ def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str
         "id": "key",
         "workitemkey": "key",
         "workitem": "key",
-        # And these as theirs on 2026-12-15.
+        # And these as theirs on 2026-12-15, and `workType` on 2026-12-16.
         "type": "issuetype",
+        "worktype": "issuetype",
         "due": "duedate",
         "resolutiondate": "resolved",
     }

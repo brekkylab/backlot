@@ -709,13 +709,16 @@ def _answer(request: Request, payload: dict) -> JSONResponse:
     return JSONResponse(content=body, headers={"x-notion-request-id": request_id})
 
 
-def _user_obj(conn, email: str) -> dict:
+def _user_name(conn, email: str) -> str:
     u = store.get_user(conn, email)
-    name = u["display_name"] if u else (email.split("@")[0] if email else "Unknown")
+    return u["display_name"] if u else (email.split("@")[0] if email else "Unknown")
+
+
+def _user_obj(conn, email: str) -> dict:
     return {
         "object": "user",
         "id": synth.notion_user_id(email or ""),
-        "name": name,
+        "name": _user_name(conn, email),
         "avatar_url": None,
         "type": "person",
         # Real's person member is `email` then `email_verified` under each Notion-Version, the
@@ -1565,8 +1568,15 @@ async def list_comments(request: Request):
             "discussion_id": synth.notion_id(f"disc:{row['id']}"),
             "created_time": synth.rfc3339_minute(c["created_ts"]),
             "last_edited_time": synth.rfc3339_minute(c["created_ts"]),
-            "created_by": _user_obj(conn, c["author_email"]),
+            # Measured against api.notion.com on 2026-12-15 (and Notion's published comment
+            # schema): `created_by` is the two-member partial user, followed by `display_name`,
+            # `original_content_deleted` and `has_pending_attachments`; corpus comments are written
+            # by people (`type: "user"`).
+            "created_by": _partial_user(c["author_email"]),
             "rich_text": synth.notion_rich_text(c["body"]),
+            "display_name": {"type": "user", "resolved_name": _user_name(conn, c["author_email"])},
+            "original_content_deleted": False,
+            "has_pending_attachments": False,
         }
         for c in page
     ]

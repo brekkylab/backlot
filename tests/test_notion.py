@@ -2414,6 +2414,19 @@ _TASKS_DB = synth.notion_id("nt-tasks-db")
 _TASKS_DS = synth.notion_data_source_id("nt-tasks-db")
 
 _PERSON_MEMBERS = ["object", "id", "name", "avatar_url", "type", "person"]
+_COMMENT_MEMBERS = [
+    "object",
+    "id",
+    "parent",
+    "discussion_id",
+    "created_time",
+    "last_edited_time",
+    "created_by",
+    "rich_text",
+    "display_name",
+    "original_content_deleted",
+    "has_pending_attachments",
+]
 
 _MEMBER_ROWS = [
     # label, method, path, version, the object read off the body, real's members in real's order;
@@ -2475,6 +2488,14 @@ _MEMBER_ROWS = [
     ),
     ("listed person", "GET", "users", "2025-09-03", "results", _PERSON_MEMBERS),
     ("me as a person", "GET", "users/me", "2025-09-03", None, _PERSON_MEMBERS),
+    (
+        "comment",
+        "GET",
+        f"comments?block_id={_RUNBOOK_ID}",
+        "2025-09-03",
+        "results",
+        _COMMENT_MEMBERS,
+    ),
 ]
 
 
@@ -2626,6 +2647,28 @@ def test_notion_an_author_is_the_partial_user(client, notion_h):
     ]
     for author, obj in answers:
         assert obj["created_by"] == author and obj["last_edited_by"] == author, obj["object"]
+    comment = client.get(
+        "/notion/v1/comments", params={"block_id": _RUNBOOK_ID}, headers=notion_h
+    ).json()["results"][0]
+    assert comment["created_by"] == bob
+
+
+def test_notion_a_comment_carries_partial_author_and_display_name(client, notion_h):
+    bob = client.get(
+        f"/notion/v1/users/{synth.notion_user_id('bob@acme.com')}", headers=notion_h
+    ).json()
+    for version in ("2022-06-28", "2025-09-03", "2026-03-11"):
+        listed = client.get(
+            "/notion/v1/comments",
+            params={"block_id": _RUNBOOK_ID},
+            headers={**notion_h, "Notion-Version": version},
+        ).json()
+        (comment,) = listed["results"]
+        assert list(comment) == _COMMENT_MEMBERS
+        assert comment["created_by"] == {"object": "user", "id": bob["id"]}
+        assert comment["display_name"] == {"type": "user", "resolved_name": bob["name"]}
+        assert comment["original_content_deleted"] is False
+        assert comment["has_pending_attachments"] is False
 
 
 def test_notion_url_is_the_app_host_and_a_data_source_names_its_databases(client, notion_h):

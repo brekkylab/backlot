@@ -660,8 +660,6 @@ enum DocumentShareRole { edit comment view }
 
 type DocumentContent {
   content: String
-  """The headings in the document's content, in document order."""
-  headings: [DocumentHeading!]!
   contentState: String
   updatedAt: DateTime!
   restoredAt: DateTime

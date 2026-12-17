@@ -11,8 +11,8 @@ All authenticate with ``Authorization: Bearer <token>``.
 from __future__ import annotations
 
 import base64
+import bisect
 import datetime
-import functools
 import hashlib
 import html
 import json
@@ -22,7 +22,6 @@ import secrets
 import string
 import time
 import unicodedata
-import xml.parsers.expat
 import zlib
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -223,9 +222,7 @@ def _drive_batch_cut_path(target: str) -> str:
     A request sent on its own is not cut: each of those paths was a 404 there on 2026-10-22, that
     same ``files/{id};x`` naming a file that does not exist."""
     path, sep, query = target.partition("?")
-    cut = path.find(";")
-    if cut != -1:
-        path = path[:cut]
+    path = path.split(";", 1)[0]
     return f"{path}?{query}" if sep else path
 
 
@@ -1925,7 +1922,56 @@ def _gmail_long_runs(q: str) -> str:
 
 #: A `has:` at a term's start or after a `-`, a quote after it, and no second quote to the end of
 #: the search.
-_GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])has:"[^"]*$', re.IGNORECASE)
+_GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])(-?)has:"([^"]*)$', re.IGNORECASE)
+
+#: A quoted run, with the `-` in front of it or the `has:` it is the value of, and an operator
+#: inside one that filters beside the phrase, with the signs and brackets around it.
+_GMAIL_RUN = re.compile(r'(?<![^ \t\n\r\f\v(])(-?)(has:)?"([^"]+)"', re.IGNORECASE)
+_GMAIL_RUN_FILTER = re.compile(
+    r"(?:^(-+)|(?:^|(?<=[ \t]))[-+({]*)"
+    r"((?:label|in|is|category|has|larger|smaller|size|after|before|newer|older|newer_than"
+    r'|older_than):[^ \t"(){}]+)[)}]*',
+    re.IGNORECASE,
+)
+
+
+def _gmail_run_filters(m) -> str:
+    """A quoted run as `_parse_gmail_q` reads on: the operators of `_GMAIL_RUN_FILTER` in it as
+    terms of their own, then the phrase of the words left, if any.
+
+    Measured against gmail.googleapis.com, comparing `messages.list` id sets. On 2026-11-25
+    `"has the label:inbox"` and `has:"the label:inbox` answered the ids of `"has the" label:inbox`,
+    and `"has the label:sent"` nothing, as `"has the" label:sent` did. On 2026-12-15:
+
+    - `"in the label:unread"`, `"in label:unread the"`, `"label:unread in the"` and
+      `"in the (label:unread)"` answered the ids of `"in the" label:unread`, and each other
+      operator of `_GMAIL_RUN_FILTER` at the end of the run those of the operator beside the
+      phrase; `"in the label:unread category:updates"` applied both
+    - `from:`, `to:`, `cc:`, `subject:` and `filename:` there, `"in the [label:unread]"` and
+      `"in the label:unread."` answered nothing
+    - a `-` or a `+` in front of the operator is left out, as in `"in the -label:unread"` and
+      `" -label:unread the"`, but a `-` that starts the run negates it: `"-label:unread the"`
+      answered the ids of `the -label:unread`
+    - with no word beside them the operators are all the run is: `". label:unread"` and
+      `"is:unread"` answered the ids of `label:unread`, and `has:"label:unread"` those of
+      `has label:unread`
+    - `-"in the label:unread"` answered every message but those of the run, and
+      `NOT "in the label:unread"` the ids of `"in the" -label:unread`, the `NOT` being the
+      operator's"""
+    minus, has, run = m.groups()
+    filters = []
+
+    def _take(f):
+        filters.append(("-" if f[1] else "") + f[2])
+        return " "
+
+    words = _GMAIL_RUN_FILTER.sub(_take, run).strip()
+    if m.string.count('"', 0, m.start()) % 2 or not filters:
+        return m.group(0)
+    if has or re.search(r"[\w&]", words):
+        filters.append(f'{has or ""}"{words}"')
+    read = " ".join(filters)
+    return f"-({read})" if minus else read
 
 
 def _gmail_size_words(q: str) -> str:
@@ -2000,9 +2046,24 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # `subject:"()" the` the ids of `subject:the`, where `. the` answered the ids of `the`.
     # Measured on 2026-12-03: `is: . unread` and `is: - unread` answered the ids of
     # `label:unread`, and `category: . promotions` those of `category:promotions`.
+    #
+    # A `from:`, `to:`, `cc:` or `bcc:` value is read the same way, with or without the quotes.
+    # Measured on 2026-11-25 and 2026-12-15: `from:"" . the`, `from:"()" the` and `from: . the`
+    # answered the ids of `from:the`, and `to:"" . the`, `to: . the`, `cc:"()" the`, `cc: . the`,
+    # `bcc:"" . the`, `bcc:"()" the` and `bcc: . the` nothing, as `to:the`, `cc:the` and `bcc:the`
+    # did, where `the` answered many, and `-from:"" . the` the ids of `-from:the`. With no word
+    # after it, such a value is still no term (the comment in `_take` on a quoted value holding no
+    # letter, digit, `_` or `&`): `from:"" .`, `from:"()" .`, `from: .` and `bcc: .` answered every
+    # message.
     q = re.sub(
         r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject):)"[^"\w&\xa0]*"',
         r'\1""',
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(
+        r'(?<![^ \t\n\r\f\v(-])((?:from|to|cc|bcc):)"[^"\w&\xa0]*"(?=[ \t]+[^ \t\n\r\f\v])',
+        r"\1",
         q,
         flags=re.IGNORECASE,
     )
@@ -2010,7 +2071,7 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # A no-break space is no punctuation here: an `in:` value holding one matches nothing
     # (`_GMAIL_SPACED_NBSP`).
     q = re.sub(
-        r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject|is|category):(?:"")?)(?:[ \t]+[^\w&"() \t\n\r\f\v\xa0]+)+(?=[ \t\n\r\f\v]|\Z)',
+        r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject|is|category|from|to|cc|bcc):(?:"")?)(?:[ \t]+[^\w&"() \t\n\r\f\v\xa0]+)+(?=[ \t\n\r\f\v]|\Z)',
         lambda m: m.group(0) if m.string.count('"', 0, m.start()) % 2 else m.group(1),
         q,
         flags=re.IGNORECASE,
@@ -2024,11 +2085,30 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     # it at the end of the search. Measured on 2026-11-25: `has:"the`, `-has:"the`,
     # `NOT has:"the`, `has:"the the`, `has:"attachment` and `-has:"attachment` each answered the
     # ids of the same search with the closing quote, `has:"the` those of `"has the"` and
-    # `-has:"the` those of `-"has the"`.
-    q = _GMAIL_HAS_UNCLOSED_QUOTE.sub(
-        lambda m: m.group(0) if m.string.count('"', 0, m.start()) % 2 else m.group(0) + '"', q
-    )
+    # `-has:"the` those of `-"has the"`. With a `(` after the quote that no `)` closes, it answers
+    # nothing, and with a `-` in front it is left out: on 2026-12-15 `has:"(`, `has:"(the`,
+    # `has:"the (` and `has:"(()` answered nothing, `-has:"(` and `-has:"(the` every message and
+    # `the -has:"(` the ids of `the`, where `has:"()`, `has:")(`, `has:")`, `has:".` and `has:"-`
+    # answered those of `has`, and `has:"(the)` those of `"has the"`. `NOT has:"(` answered the ids
+    # of `has` that day, and is read here as `NOT has:"("`.
+    unread_has = []
+
+    def _close_has(m):
+        minus, text = m.groups()
+        before = m.string[: m.start()]
+        if before.count('"') % 2:
+            return m.group(0)
+        if text.count("(") <= text.count(")") or re.search(r"\bNOT\s+\Z", before):
+            return m.group(0) + '"'
+        if not minus:
+            unread_has.append(m.group(0))
+        return " "
+
+    q = _GMAIL_HAS_UNCLOSED_QUOTE.sub(_close_has, q)
+    q = _GMAIL_RUN.sub(_gmail_run_filters, q)
     ops: dict[str, list[str]] = {}
+    if unread_has:
+        ops[_GMAIL_NOTHING] = unread_has
 
     def _take(m):
         # An operator inside a quoted run is no operator: the run is the phrase. Measured
@@ -2286,20 +2366,6 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     return free, ops
 
 
-def _gmail_date(v: str) -> int | None:
-    for fmt in ("%Y/%m/%d", "%Y-%m-%d"):
-        try:
-            return int(
-                datetime.datetime.strptime(v, fmt).replace(tzinfo=datetime.timezone.utc).timestamp()
-            )
-        except ValueError:
-            continue
-    try:
-        return int(v)  # epoch seconds
-    except ValueError:
-        return None
-
-
 # Gmail relative-age units for newer_than:/older_than:, in hours. Real Gmail counts calendar
 # months/years, which we can't reproduce without the query's wall-clock calendar; 30 and 365 days
 # are a faithful-enough approximation here (the operators are otherwise honored exactly). An hour
@@ -2330,7 +2396,8 @@ def _resolve_relative_dates(ops: dict) -> dict:
     ops = {k: list(vs) for k, vs in ops.items()}
     ops.pop("newer_than", None)
     ops.pop("older_than", None)
-    # as epoch-second strings: both the SQL push-down and _gmail_op_match parse these via _gmail_date
+    # as epoch-second strings, the form `_gmail_q_date` gives every other bound, which the SQL
+    # push-down and _gmail_op_match read with `int`
     ops.setdefault("after", []).extend(str(now - s) for s in new_secs)
     ops.setdefault("before", []).extend(str(now - s) for s in old_secs)
     return ops
@@ -2401,6 +2468,14 @@ def _gmail_address_match(header: str | None, value: str) -> bool:
         for option in alternatives
         for i in range(len(have) - len(option) + 1)
     )
+
+
+_GMAIL_ADDRESS_COLUMNS = {
+    "from": ("author_email",),
+    "to": ("to_addr", "cc", "bcc"),
+    "cc": ("cc",),
+    "bcc": ("bcc",),
+}
 
 
 #: The `has:` values real reads, as spelt: the document kinds, the label pair and the starred kinds
@@ -2732,33 +2807,70 @@ def _gmail_label_test(key: str, value: str, negated: bool) -> tuple[str, str]:
     value = value.strip('"')
     if key == "category":
         return ("-category" if negated else "category"), value
-    if value.lower() == "read":
-        value, negated = "unread", not negated
     return ("-in" if negated else "in"), value
+
+
+# Values that name no label, read the same after `in:`, `is:` and `label:`. `all` and `anywhere`
+# match every message, spam and trash included, of which Backlot holds none; `read` matches every
+# message without `UNREAD`; `drafts` reads as `draft` and `star` as `starred`. Measured against
+# gmail.googleapis.com on 2026-12-15 and 2026-12-16: after each of the three operators on
+# `messages.list`, and after `in:` on `threads.list`, they answered the ids of `in:anywhere`,
+# `-in:unread`, `in:draft` and `is:starred`, and with a `-` in front of the operator none, those of
+# `in:unread`, of `-in:draft` and of `-is:starred`. `in:ALL`, `in:"read"` and `label:(drafts)`
+# answered as the bare lower-case value does. `archive` is not read here: `in:archive`,
+# `in:archived` and `label:archive` answered 31 messages, 30 of them sent ones, and left out 50
+# other sent messages outside the inbox, by a rule not found.
+_GMAIL_EVERYWHERE_LABELS = frozenset({"all", "anywhere"})
+_GMAIL_LABEL_ALIASES = {"drafts": "draft", "star": "starred"}
+
+
+_GMAIL_HAS_MIME = {
+    "pdf": "application/pdf",
+    "document": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "spreadsheet": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "presentation": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
+
+
+def _gmail_has(row, value: str) -> bool:
+    """A known `has:` value matched against a message's attachment types or labels.
+
+    Measured on gmail.googleapis.com on 2026-12-15, `messages.list` ids against the type of each
+    attachment part `messages.get` served: `pdf` answered the messages with an `application/pdf`
+    part, `image` and `photo` those with an `image/` one, and `document`, `spreadsheet` and
+    `presentation` those with a docx, an xlsx or a pptx part, of the types `_GMAIL_HAS_MIME` names,
+    and the messages linking a Google file of that kind, which the corpus does not record. A `.pdf`
+    part of type `application/octet-stream` was not one of `pdf`, and an `image/png` part whose
+    name did not end in `.png` was one of `image`.
+
+    The mailbox had no label of its own: `userlabels` answered no message and `nouserlabels` every
+    one. A user label here is one `_SYSTEM_LABELS` does not name, the definition Gmail's help
+    gives. The twelve star kinds answered no message, `yellow-star` none of the four carrying
+    `YELLOW_STAR`."""
+    if value in ("userlabels", "nouserlabels"):
+        userlabels = any(label not in _SYSTEM_LABELS for label in store.jcol(row, "label_ids"))
+        return userlabels if value == "userlabels" else not userlabels
+    attachments = store.jcol(row, "attachments")
+    if value == "attachment":
+        return bool(attachments)
+    if value in _GMAIL_HAS_MIME:
+        return any(attachment.get("mime") == _GMAIL_HAS_MIME[value] for attachment in attachments)
+    if value in ("image", "photo"):
+        return any(
+            (attachment.get("mime") or "").startswith("image/") for attachment in attachments
+        )
+    return False
 
 
 def _gmail_op_match(row, ops: dict) -> bool:
     if _GMAIL_NOTHING in ops:
         return False
-    for v in ops.get("from", []):
-        if not _gmail_address_match(row["author_email"], v):
-            return False
-    for v in ops.get("to", []):
-        if not any(_gmail_address_match(row[k], v) for k in ("to_addr", "cc", "bcc")):
-            return False
-    for key in ("cc", "bcc"):
+    for key, columns in _GMAIL_ADDRESS_COLUMNS.items():
         for v in ops.get(key, []):
-            if not _gmail_address_match(row[key], v):
+            if not any(_gmail_address_match(row[c], v) for c in columns):
                 return False
-    for v in ops.get("-from", []):
-        if _gmail_address_match(row["author_email"], v):
-            return False
-    for v in ops.get("-to", []):
-        if any(_gmail_address_match(row[k], v) for k in ("to_addr", "cc", "bcc")):
-            return False
-    for key in ("cc", "bcc"):
         for v in ops.get(f"-{key}", []):
-            if _gmail_address_match(row[key], v):
+            if any(_gmail_address_match(row[c], v) for c in columns):
                 return False
     for v in ops.get("subject", []):
         if not _gmail_subject_has(row["title"], _gmail_subject_value(v)):
@@ -2774,9 +2886,8 @@ def _gmail_op_match(row, ops: dict) -> bool:
         if _gmail_msgid_value(v) == _gmail_msgid_value(_gmail_message_id(row)):
             return False
     # `in:` and `label:` ask the same question of a message — Gmail's folders ARE labels — and both
-    # have to see the label a message is served under rather than only a stated one. `in:anywhere`
-    # is the exception: it widens the search to spam and trash, which Backlot holds none of, so
-    # it restricts nothing.
+    # have to see the label a message is served under rather than only a stated one. The values
+    # read otherwise are described at `_GMAIL_EVERYWHERE_LABELS`.
     labels = [x.lower() for x in store.jcol(row, "label_ids")] or [_GMAIL_DEFAULT_LABEL.lower()]
     # `label:` and `in:` read a `CATEGORY_` label as the word after that prefix, not as its id.
     # Measured against gmail.googleapis.com on 2026-12-02 on messages.list and threads.list:
@@ -2786,24 +2897,40 @@ def _gmail_op_match(row, ops: dict) -> bool:
     # `-in:promotions` left out the `labelIds=CATEGORY_PROMOTIONS` ids, and
     # `-label:category_promotions` and `-in:category_promotions` left out none.
     named = [x.removeprefix("category_") for x in labels]
-    for v in ops.get("label", []) + [x for x in ops.get("in", []) if x.lower() != "anywhere"]:
-        if v.lower() not in named:
-            return False
-    for v in ops.get("-label", []) + ops.get("-in", []):
-        if v.lower() in named:
-            return False
+    for negated, values in (
+        (False, ops.get("label", []) + ops.get("in", [])),
+        (True, ops.get("-label", []) + ops.get("-in", [])),
+    ):
+        for v in values:
+            low = v.lower()
+            if low in _GMAIL_EVERYWHERE_LABELS:
+                if negated:
+                    return False
+                continue
+            if low == "read":
+                has = "unread" not in named
+            else:
+                has = _GMAIL_LABEL_ALIASES.get(low, low) in named
+            if has == negated:
+                return False
     for v in ops.get("category", []):
         if f"category_{v.lower()}" not in labels:
             return False
     for v in ops.get("-category", []):
         if f"category_{v.lower()}" in labels:
             return False
-    if any(v.lower() == "anywhere" for v in ops.get("-in", [])):
-        return False
-    if any(v == "attachment" for v in ops.get("has", [])) and not store.jcol(row, "attachments"):
-        return False
-    if any(v == "attachment" for v in ops.get("-has", [])) and store.jcol(row, "attachments"):
-        return False
+    # A `has:` value Gmail does not know matches nothing: `has:x` and `has:zzzq` each answered no
+    # messages on a Workspace mailbox on 2026-11-22, where `-has:x` answered every message, and on
+    # 2026-11-23 so did a value in another case: `has:Attachment` and `has:Drive` answered no
+    # messages, and `-has:Attachment` every message. `drive`, `youtube` and `video` are left
+    # unread: on 2026-12-15, 44 of the 50 messages `has:drive` answered and two of the three
+    # `has:video` answered had no attachment, so no attachment type answers them.
+    for negated, key in ((False, "has"), (True, "-has")):
+        for value in ops.get(key, []):
+            if value in ("drive", "youtube", "video"):
+                continue
+            if (value in _GMAIL_HAS_VALUES and _gmail_has(row, value)) == negated:
+                return False
     if "filename" in ops or "-filename" in ops:
         filenames = [attachment.get("filename") for attachment in store.jcol(row, "attachments")]
         for value in ops.get("filename", []):
@@ -2812,20 +2939,12 @@ def _gmail_op_match(row, ops: dict) -> bool:
         for value in ops.get("-filename", []):
             if any(_gmail_filename_match(name, value) for name in filenames):
                 return False
-    # A `has:` value Gmail does not know matches nothing: `has:x` and `has:zzzq` each
-    # answered no messages on a Workspace mailbox on 2026-11-22, where `-has:x` answered
-    # every message, and on 2026-11-23 so did a value in another case: `has:Attachment` and
-    # `has:Drive` answered no messages, and `-has:Attachment` every message.
-    if any(v not in _GMAIL_HAS_VALUES for v in ops.get("has", [])):
-        return False
     ts = _gmail_ts(row)
     for v in ops.get("after", []):
-        d = _gmail_date(v)
-        if d is not None and ts < d:
+        if ts < int(v):
             return False
     for v in ops.get("before", []):
-        d = _gmail_date(v)
-        if d is not None and ts >= d:
+        if ts >= int(v):
             return False
     return True
 
@@ -2925,16 +3044,11 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
             conn, term, "gmail", ids, limit=10_000, offset=0, container=mailbox, phrase=phrase
         )
     else:
-        # No free text. If the query pins a date range (after:/before:), filter created_ts in SQL —
-        # a date-dir listing otherwise materialized the whole mailbox (~100k rows) then date-filtered
-        # in Python. after: -> ts >= d (inclusive lo), before: -> ts < d (exclusive hi), matching
-        # _gmail_op_match; the remaining ops still filter the (now small) candidate set below.
-        lo = max(
-            (d for v in ops.get("after", []) if (d := _gmail_date(v)) is not None), default=None
-        )
-        hi = min(
-            (d for v in ops.get("before", []) if (d := _gmail_date(v)) is not None), default=None
-        )
+        # No free text. If the query pins a date range (after:/before:), filter created_ts in SQL:
+        # after: -> ts >= lo (inclusive), before: -> ts < hi (exclusive), matching _gmail_op_match;
+        # the remaining ops still filter the candidate set below.
+        lo = max((int(v) for v in ops.get("after", [])), default=None)
+        hi = min((int(v) for v in ops.get("before", [])), default=None)
         # list_gmail_in_range for BOTH the date-pinned and the open-ended case (lo=hi=None): its
         # created_ts DESC, id order is the newest-first listing real Gmail returns — the plain
         # list_documents path ordered by id (a hash), scattering the listing by date.
@@ -2946,20 +3060,10 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
     for word in negated_words:
         # The same search the word alone runs, so `-probe` leaves out what `probe` answers.
         # A quoted phrase of several words is matched adjacently, as a quoted free-text term is.
-        phrase = " " in word
-        excluded = {
-            row["id"]
-            for row in store.search_documents(
-                conn,
-                word,
-                "gmail",
-                ids,
-                limit=100_000,
-                offset=0,
-                container=mailbox,
-                phrase=phrase,
-            )
-        }
+        hits = store.search_documents(
+            conn, word, "gmail", ids, limit=100_000, offset=0, container=mailbox, phrase=" " in word
+        )
+        excluded = {row["id"] for row in hits}
         rows = [row for row in rows if row["id"] not in excluded]
     for group in groups:
         # A `-(…)` group's `OR`s join its terms as a top-level `OR` does (`_gmail_or_groups`).
@@ -3141,8 +3245,10 @@ _UINT32 = re.compile(r"\+?[0-9]+")
 
 
 def _gmail_uint32(raw: str) -> int:
-    if _UINT32.fullmatch(raw) and int(raw) < 2**32:
-        return int(raw)
+    if _UINT32.fullmatch(raw):
+        number = protojson._bounded_int(raw, (0, 2**32 - 1))
+        if number is not None:
+            return number
     raise gerr.invalid_field_value(
         "max_results", f"Invalid value at 'max_results' (TYPE_UINT32), \"{raw}\""
     )
@@ -3467,9 +3573,7 @@ def _raw_header_value(name: str, value: str) -> str:
 
         def quoted(match: re.Match) -> str:
             inner = match.group(1)
-            if inner.isascii():
-                return match.group(0)
-            return f'"{_encoded_words(inner)}"'
+            return match.group(0) if inner.isascii() else f'"{_encoded_words(inner)}"'
 
         return re.sub(r'"([^"]*)"', quoted, value)
     if name.lower() in {"from", "to", "cc", "bcc", "reply-to", "delivered-to"}:
@@ -3645,22 +3749,19 @@ def _gmail_message(
     display = author.split("@")[0].replace(".", " ").title()
     msg_id = _gmail_message_id(row)
     headers = [
-        {
-            "name": "Delivered-To",
-            "value": row["to_addr"] or _mailbox_address(row["mailbox"]),
-        },
-        {"name": "MIME-Version", "value": "1.0"},
+        _header("Delivered-To", row["to_addr"] or _mailbox_address(row["mailbox"])),
+        _header("MIME-Version", "1.0"),
     ]
     # `Subject` sits with `To`, not with the mandatory headers: RFC 5322 §3.6 gives both 0..1, and
     # this corpus format says an empty subject IS the absence of one ("a message with no Subject
     # header is legal"). Emitting `Subject: ""` served a header real Gmail would have left out.
     # Placed here rather than appended with the others so the header order stays as it was.
     if row["title"]:
-        headers.append({"name": "Subject", "value": row["title"]})
+        headers.append(_header("Subject", row["title"]))
     headers += [
-        {"name": "From", "value": f"{display} <{author}>"},
-        {"name": "Date", "value": synth.rfc2822(ts)},
-        {"name": "Message-ID", "value": msg_id},
+        _header("From", f"{display} <{author}>"),
+        _header("Date", synth.rfc2822(ts)),
+        _header("Message-ID", msg_id),
     ]
     optional = [
         # `To` among them: RFC 5322 allows a message with no destination field, and real Gmail
@@ -3676,11 +3777,11 @@ def _gmail_message(
         optional.insert(1, ("Bcc", "bcc"))
     for hname, col in optional:
         if row[col]:
-            headers.append({"name": hname, "value": row[col]})
+            headers.append(_header(hname, row[col]))
     attachments = store.jcol(row, "attachments")
     top_mime = "multipart/mixed" if attachments else "multipart/alternative"
     boundary = f"b_{row['id'][:12]}"
-    headers.append({"name": "Content-Type", "value": f'{top_mime}; boundary="{boundary}"'})
+    headers.append(_header("Content-Type", f'{top_mime}; boundary="{boundary}"'))
 
     msg = {
         "id": _gmail_ids(row)[0],
@@ -4544,12 +4645,48 @@ _DRIVE_FILE_UNSERVED = frozenset(
 )
 # What a name in a `fields` mask is made of, as real read each character between `id,b` and `x` on
 # 2026-10-20: the ASCII below, and past ASCII the name characters of XML 1.0's fourth edition
-# (Appendix B), whose table expat's is. None of the 1,345 code points past ASCII it was sent, every
-# one from U+0080 to U+02FF and the rest chosen by category, was read otherwise. Every other
+# (Appendix B), `_MASK_NAME_PAST_ASCII`. None of the 1,345 code points past ASCII it was sent,
+# every one from U+0080 to U+02FF and the rest chosen by category, was read otherwise. Every other
 # character it was sent, white space other than a space or a tab among them, made the whole mask the
 # 400's subject, and so did a name ending in `-` or holding `:` other than once between two other
 # characters (`x-`, `:x`, `x:`, `x::y`, `x:y:z`), where `-x`, `x--y` and `x:y` were names.
 _MASK_NAME = frozenset("$+-.:_" + string.ascii_letters + string.digits)
+# The characters past ASCII that XML 1.0's fourth edition lets a name hold (NameChar), as code
+# points and inclusive ranges, read off expat 2.6.3 and 2.7.4, which agree. A table rather than
+# a question to expat: the answer would follow the expat a Python is built with, and the CPython
+# 3.15.3 of GitHub's ubuntu-26.04 runners took U+FEFF, U+9FA6 and U+21030 in a name on
+# 2026-12-16.
+_MASK_NAME_PAST_ASCII = """
+00B7 00C0-00D6 00D8-00F6 00F8-0131 0134-013E 0141-0148 014A-017E 0180-01C3 01CD-01F0 01F4-01F5
+01FA-0217 0250-02A8 02BB-02C1 02D0-02D1 0300-0345 0360-0361 0386-038A 038C 038E-03A1 03A3-03CE
+03D0-03D6 03DA 03DC 03DE 03E0 03E2-03F3 0401-040C 040E-044F 0451-045C 045E-0481 0483-0486
+0490-04C4 04C7-04C8 04CB-04CC 04D0-04EB 04EE-04F5 04F8-04F9 0531-0556 0559 0561-0586 0591-05A1
+05A3-05B9 05BB-05BD 05BF 05C1-05C2 05C4 05D0-05EA 05F0-05F2 0621-063A 0640-0652 0660-0669
+0670-06B7 06BA-06BE 06C0-06CE 06D0-06D3 06D5-06E8 06EA-06ED 06F0-06F9 0901-0903 0905-0939
+093C-094D 0951-0954 0958-0963 0966-096F 0981-0983 0985-098C 098F-0990 0993-09A8 09AA-09B0 09B2
+09B6-09B9 09BC 09BE-09C4 09C7-09C8 09CB-09CD 09D7 09DC-09DD 09DF-09E3 09E6-09F1 0A02 0A05-0A0A
+0A0F-0A10 0A13-0A28 0A2A-0A30 0A32-0A33 0A35-0A36 0A38-0A39 0A3C 0A3E-0A42 0A47-0A48 0A4B-0A4D
+0A59-0A5C 0A5E 0A66-0A74 0A81-0A83 0A85-0A8B 0A8D 0A8F-0A91 0A93-0AA8 0AAA-0AB0 0AB2-0AB3
+0AB5-0AB9 0ABC-0AC5 0AC7-0AC9 0ACB-0ACD 0AE0 0AE6-0AEF 0B01-0B03 0B05-0B0C 0B0F-0B10 0B13-0B28
+0B2A-0B30 0B32-0B33 0B36-0B39 0B3C-0B43 0B47-0B48 0B4B-0B4D 0B56-0B57 0B5C-0B5D 0B5F-0B61
+0B66-0B6F 0B82-0B83 0B85-0B8A 0B8E-0B90 0B92-0B95 0B99-0B9A 0B9C 0B9E-0B9F 0BA3-0BA4 0BA8-0BAA
+0BAE-0BB5 0BB7-0BB9 0BBE-0BC2 0BC6-0BC8 0BCA-0BCD 0BD7 0BE7-0BEF 0C01-0C03 0C05-0C0C 0C0E-0C10
+0C12-0C28 0C2A-0C33 0C35-0C39 0C3E-0C44 0C46-0C48 0C4A-0C4D 0C55-0C56 0C60-0C61 0C66-0C6F
+0C82-0C83 0C85-0C8C 0C8E-0C90 0C92-0CA8 0CAA-0CB3 0CB5-0CB9 0CBE-0CC4 0CC6-0CC8 0CCA-0CCD
+0CD5-0CD6 0CDE 0CE0-0CE1 0CE6-0CEF 0D02-0D03 0D05-0D0C 0D0E-0D10 0D12-0D28 0D2A-0D39 0D3E-0D43
+0D46-0D48 0D4A-0D4D 0D57 0D60-0D61 0D66-0D6F 0E01-0E2E 0E30-0E3A 0E40-0E4E 0E50-0E59 0E81-0E82
+0E84 0E87-0E88 0E8A 0E8D 0E94-0E97 0E99-0E9F 0EA1-0EA3 0EA5 0EA7 0EAA-0EAB 0EAD-0EAE 0EB0-0EB9
+0EBB-0EBD 0EC0-0EC4 0EC6 0EC8-0ECD 0ED0-0ED9 0F18-0F19 0F20-0F29 0F35 0F37 0F39 0F3E-0F47
+0F49-0F69 0F71-0F84 0F86-0F8B 0F90-0F95 0F97 0F99-0FAD 0FB1-0FB7 0FB9 10A0-10C5 10D0-10F6 1100
+1102-1103 1105-1107 1109 110B-110C 110E-1112 113C 113E 1140 114C 114E 1150 1154-1155 1159
+115F-1161 1163 1165 1167 1169 116D-116E 1172-1173 1175 119E 11A8 11AB 11AE-11AF 11B7-11B8 11BA
+11BC-11C2 11EB 11F0 11F9 1E00-1E9B 1EA0-1EF9 1F00-1F15 1F18-1F1D 1F20-1F45 1F48-1F4D 1F50-1F57
+1F59 1F5B 1F5D 1F5F-1F7D 1F80-1FB4 1FB6-1FBC 1FBE 1FC2-1FC4 1FC6-1FCC 1FD0-1FD3 1FD6-1FDB
+1FE0-1FEC 1FF2-1FF4 1FF6-1FFC 20D0-20DC 20E1 2126 212A-212B 212E 2180-2182 3005 3007 3021-302F
+3031-3035 3041-3094 3099-309A 309D-309E 30A1-30FA 30FC-30FE 3105-312C 4E00-9FA5 AC00-D7A3
+""".split()
+_MASK_NAME_FIRSTS = [int(r.partition("-")[0], 16) for r in _MASK_NAME_PAST_ASCII]
+_MASK_NAME_LASTS = [int(r.rpartition("-")[2], 16) for r in _MASK_NAME_PAST_ASCII]
 # The last name of a path an empty group, `owners()`, ends.
 _MASK_EMPTY = "()"
 # How many names of a path `_mask_paths` keeps: a listing, an entry's field, the two levels the
@@ -4635,16 +4772,11 @@ def _mask_name(text: str) -> bool:
     return not colons or (text[0] != ":" and text[-1] != ":")
 
 
-@functools.lru_cache(maxsize=4096)
 def _mask_name_char(ch: str) -> bool:
     if ch.isascii():
         return ch in _MASK_NAME
-    parser = xml.parsers.expat.ParserCreate()
-    try:
-        parser.Parse(f"<a{ch}/>", True)
-    except (xml.parsers.expat.ExpatError, ValueError):
-        return False
-    return True
+    i = bisect.bisect_right(_MASK_NAME_FIRSTS, ord(ch)) - 1
+    return i >= 0 and ord(ch) <= _MASK_NAME_LASTS[i]
 
 
 def _check_mask(
@@ -4814,8 +4946,6 @@ def _drive_entry_keys(paths, under: str, defaults: frozenset) -> set[str] | None
     a projection, and an empty set when the wrapper is not named at all. A bare wrapper, an empty
     group on a default key, a `*` at entry level, or a top-level `*` that reaches in each answer
     the whole entry."""
-    if paths is None:
-        return None
     if any(len(p) == 1 and p[0] == "*" for p in paths):
         return None
     under_paths = [p[1:] for p in paths if p[0] == under]
@@ -4823,10 +4953,7 @@ def _drive_entry_keys(paths, under: str, defaults: frozenset) -> set[str] | None
         return set()
     if any(not p for p in under_paths):
         return None
-    keys = {
-        p[0] for p in under_paths if not (len(p) > 1 and p[1] == _MASK_EMPTY) or p[0] in defaults
-    }
-    return None if "*" in keys else keys
+    return _mask_keys(under_paths, defaults)
 
 
 def _drive_trim_object(obj, paths, under: str | None, defaults: frozenset):
@@ -5087,9 +5214,7 @@ def _drive_order_specs(order_by: str | None) -> list[tuple]:
     seen: set[str] = set()
     for parts in _drive_order_words(order_by):
         key = parts[0]
-        if parts[1:] not in ([], ["asc"], ["desc"]):
-            raise gerr.invalid_value("orderBy")
-        if key not in _DRIVE_ORDER_KEYS:
+        if parts[1:] not in ([], ["asc"], ["desc"]) or key not in _DRIVE_ORDER_KEYS:
             raise gerr.invalid_value("orderBy")
         # Real Drive (measured 2026-10-04) 403s a key named twice whatever either direction is, and
         # reads `name_natural` as `name` but `recency` and `modifiedTime` as two keys — so this
@@ -5306,18 +5431,13 @@ def _drive_about_field_keys(fields: str | None) -> set[str] | None:
     the 29 code points `str.isspace` takes, and to `user()`, `user( )` and `kind()`, measured
     2026-10-20, and to an empty group beside another key, `user(),kind` and `kind,user()`, on
     2026-10-25. So does each mask `_drive_about_mask_is_required` takes."""
-    if fields is None:
-        raise gerr.required("fields", "The 'fields' parameter is required for this method.")
-    if _drive_about_mask_is_required(fields):
+    if fields is None or _drive_about_mask_is_required(fields):
         raise gerr.required("fields", "The 'fields' parameter is required for this method.")
     paths = _mask_paths(fields)
     _check_mask(paths, _DRIVE_ABOUT_FIELDS, subfields=_DRIVE_ABOUT_SUBFIELDS)
     if any(len(p) > 1 and p[-1] == _MASK_EMPTY for p in paths):
         raise gerr.required("fields", "The 'fields' parameter is required for this method.")
-    keys = _mask_keys(paths)
-    if keys is not None and not keys:
-        raise gerr.required("fields", "The 'fields' parameter is required for this method.")
-    return keys
+    return _mask_keys(paths)
 
 
 # The conversion tables below describe the *API's* capabilities, not this account's, so they carry
@@ -5654,18 +5774,19 @@ async def drive_files_list(request: Request):
         if app_data_parent or scoped or spaces == frozenset()
         else _drive_folder_candidates(conn, ids, query, me, _drive_q_fulltext_ids(hits))
     )
+    # The files at the root are the ones a write created there (`_DRIVE_ROOT_FOLDER`): every corpus
+    # file lives in a folder.
+    folder = _DRIVE_ROOT_FOLDER if in_root else container
 
     # The row stream as (count, fetch) so the SQL paths stay SQL-paginated: a crawl costs one page
     # of rows per request, not a full-corpus scan re-run for every page.
     if spaces == frozenset() or app_data_parent or (in_root and scoped):
         total_rows, fetch = 0, lambda o, n: []  # a file is at the root or in a folder, not both
-    elif in_root and (scope := _drive_q_plain_folder(query)):
-        # The files at the root are the ones a write created there (`_DRIVE_ROOT_FOLDER`): every
-        # corpus file lives in a folder.
+    elif folder is not None and (scope := _drive_q_plain_folder(query)):
         trash = _drive_listed_trash(ids, me) if scope == "all" else False
-        total_rows = store.count_drive_folder(conn, _DRIVE_ROOT_FOLDER, ids, trash)
+        total_rows = store.count_drive_folder(conn, folder, ids, trash)
         fetch = lambda o, n: store.list_drive_folder(  # noqa: E731
-            conn, _DRIVE_ROOT_FOLDER, ids, limit=n, offset=o, trash=trash
+            conn, folder, ids, limit=n, offset=o, trash=trash
         )
     elif in_root:
         matched = _drive_q_rows(conn, query, _DRIVE_ROOT_FOLDER, ids, me, hits)
@@ -5673,13 +5794,6 @@ async def drive_files_list(request: Request):
             matched.sort(key=lambda r: r["id"])
             matched.sort(key=_drive_modified, reverse=True)
         total_rows, fetch = len(matched), lambda o, n: matched[o : o + n]  # noqa: E731
-    elif container is not None and (scope := _drive_q_plain_folder(query)):
-        # The common case: a client walking the tree wants just this folder's files.
-        trash = _drive_listed_trash(ids, me) if scope == "all" else False
-        total_rows = store.count_drive_folder(conn, container, ids, trash)
-        fetch = lambda o, n: store.list_drive_folder(  # noqa: E731
-            conn, container, ids, limit=n, offset=o, trash=trash
-        )
     elif query is not None:  # filter the visible set by the query, then paginate
         matched = _drive_q_rows(conn, query, container, ids, me, hits)
         if not fulltext:  # in the order `_drive_newest_first` reads rows in
@@ -5920,9 +6034,11 @@ async def drive_files_permissions(file_id: str, request: Request):
     _drive_refuse_a_trailing_comma(request)
     _drive_refuse_a_permissions_view(request)
     # Refused in real's order, measured by sending two bad values at once: the `pageToken`
-    # refusals, a repeated `pageSize`'s 500, the domain-administrator refusal and the file lookup
-    # below, and a token issued for another file after those, in `_drive_permission_page`. The
-    # places of the 500 and of the other-file token were measured 2026-10-08.
+    # refusals, a repeated `pageSize`'s 500, the domain-administrator refusal, the file lookup and
+    # the refusal of a user who cannot edit the file below, then a token issued for another file,
+    # in `_drive_permission_page`, and a mask naming a field the list does not have. The places of
+    # the 500 and of the other-file token were measured 2026-10-08, and that of the refusal
+    # 2026-12-15 and 2026-12-16.
     token = _drive_permissions_page_token(request)
     size = _drive_permissions_page_size(sizes)
     # No caller here is a domain administrator: 404 for the file, even one the caller owns,
@@ -5944,6 +6060,15 @@ async def drive_files_permissions(file_id: str, request: Request):
     else:
         permissions = _drive_permissions(conn, row["id"])
     mask = gerr.first_repeat(request.query_params, "fields")
+    # The admin token stands for no user and keeps the list.
+    if (
+        not caller.is_admin
+        and not _drive_file_capabilities(
+            row is None or row["subtype"] == "folder",
+            row is not None and _drive_owned_by(row["author_email"], caller.email),
+        )["canEdit"]
+    ):
+        raise gerr.insufficient_file_permissions()
     if mask is None:
         permissions = [_drive_permission_view(p) for p in permissions]
     body = _drive_permission_page(permissions, file_id, size, token)
@@ -5981,7 +6106,6 @@ async def drive_files_permissions(file_id: str, request: Request):
 # suggest — they only ever show the family that matches. Measured both ways: .xlsx -> Sheets and
 # .docx -> Docs give the Office message, while .xlsx -> Docs and .docx -> Sheets give the plain
 # invalid-argument one. `.pptx -> Slides` gives the Office message too, measured on 2026-10-10.
-EDITOR_NOT_FOUND = "Requested entity was not found."
 EDITOR_INVALID_ARG = "Request contains an invalid argument."
 EDITOR_OFFICE = (
     "This operation is not supported for this document. The document must not be an Office file."
@@ -6497,27 +6621,24 @@ async def slides_get(presentation_id: str, request: Request):
     chunks = [c for c in (row["content"] or "").split("\n\n") if c.strip()] or [
         row["content"] or ""
     ]
-    slides = []
-    for i, chunk in enumerate(chunks):
-        slides.append(
-            {
-                "objectId": f"p{i}",
-                "pageType": "SLIDE",
-                "pageElements": [
-                    {
-                        "objectId": f"p{i}_t",
-                        "shape": {
-                            "shapeType": "TEXT_BOX",
-                            "text": {
-                                "textElements": [
-                                    {"textRun": {"content": chunk + "\n", "style": {}}}
-                                ]
-                            },
+    slides = [
+        {
+            "objectId": f"p{i}",
+            "pageType": "SLIDE",
+            "pageElements": [
+                {
+                    "objectId": f"p{i}_t",
+                    "shape": {
+                        "shapeType": "TEXT_BOX",
+                        "text": {
+                            "textElements": [{"textRun": {"content": chunk + "\n", "style": {}}}]
                         },
-                    }
-                ],
-            }
-        )
+                    },
+                }
+            ],
+        }
+        for i, chunk in enumerate(chunks)
+    ]
     return {
         "presentationId": presentation_id,
         "title": row["title"],
@@ -6590,9 +6711,7 @@ _DRIVE_EXPORT_NAME = {
 def _drive_export_links(file_id: str, mime: str) -> dict[str, str]:
     """The `exportLinks` a native Docs Editors file carries, one per MIME `about.exportFormats`
     gives its type, in that order, at the address real's use with the format's short name."""
-    base = _DRIVE_EXPORT_LINK.get(mime)
-    if base is None:
-        return {}
+    base = _DRIVE_EXPORT_LINK[mime]
     return {
         out: f"{base}?id={file_id}&exportFormat={_DRIVE_EXPORT_NAME[out]}"
         for out in _DRIVE_EXPORT_FORMATS[mime]
@@ -6865,10 +6984,7 @@ def _typed_query(request: Request, readers: dict) -> dict[str, list]:
         try:
             parsed[name].append(readers[name](raw))
         except gerr.GoogleError as exc:
-            violations = gerr.field_violations(exc)
-            if not violations:
-                raise
-            refused.setdefault(name, []).extend(violations)
+            refused.setdefault(name, []).extend(gerr.field_violations(exc))
     if refused:
         raise gerr.invalid_field_values([v for group in refused.values() for v in group])
     return parsed
@@ -7086,8 +7202,10 @@ _INT32 = re.compile(r"[+-]?[0-9]+")
 
 
 def _drive_int32(raw: str) -> int:
-    if _INT32.fullmatch(raw) and -(2**31) <= int(raw) < 2**31:
-        return int(raw)
+    if _INT32.fullmatch(raw):
+        number = protojson._bounded_int(raw, (-(2**31), 2**31 - 1))
+        if number is not None:
+            return number
     raise gerr.invalid_field_value(
         "page_size", f"Invalid value at 'page_size' (TYPE_INT32), \"{raw}\""
     )

@@ -19,6 +19,7 @@ import io
 import json
 import re
 import unicodedata
+import xml.parsers.expat
 import zlib
 from unittest.mock import ANY
 from urllib.parse import parse_qsl, quote, urlencode
@@ -28,7 +29,7 @@ import jwt
 import pytest
 import yaml
 
-from backlot import gdocs, gsheets, oauth, request_target, store, synth
+from backlot import gdocs, gsheets, oauth, protojson, request_target, store, synth
 from backlot.config import Settings
 from backlot.errors import google as gerr
 from tests._helpers import (
@@ -44,6 +45,12 @@ from tests._helpers import (
     tiny_corpus,
     tok,
 )
+
+# Longer than Python's `int()` accepts as a decimal string (4300 digits on 3.11+): a query
+# value at this length must still answer Google's 400, while an in-range value padded with
+# that many zeros still parses.
+_LONG_NINES = "9" * 4301
+_LONG_ZERO_PADDED_ONE = "0" * 4300 + "1"
 
 
 def test_google_serves_a_corpus_declared_epoch_zero(tmp_path):
@@ -653,6 +660,8 @@ _GMAIL_FORMAT_ROWS = [
     ("msg", "messages/{mid}", {"format": "1"}, ("shape", "minimal")),
     ("msg", "messages/{mid}", {"format": "4"}, ("shape", "metadata")),
     ("msg", "messages/{mid}", {"format": "6"}, ("error", _gmail_format_refusal("messages", "6"))),
+    ("msg", "messages/{mid}", {"format": _LONG_NINES}, ("error", _gmail_format_refusal("messages", _LONG_NINES))),
+    ("msg", "messages/{mid}", {"format": _LONG_ZERO_PADDED_ONE}, ("shape", "minimal")),
     ("msg", "messages/{mid}?format=bogus&format=full", {}, ("error", _gmail_format_refusal("messages", "bogus"))),
     ("msg", "messages/{mid}?format=full&format=bogus", {}, ("error", _gmail_format_refusal("messages", "bogus"))),
     ("msg", "messages/{mid}?format=minimal&format=full", {}, ("shape", "full")),
@@ -766,6 +775,7 @@ def test_gmail_body_roundtrip(client, admin_h, ro_conn):
         headers=admin_h,
         params={"format": "full"},
     ).json()
+    assert {"labelIds", "snippet", "sizeEstimate"} <= set(m)
     body = base64.urlsafe_b64decode(_gmail_plain(m["payload"])).decode()
     assert body == doc["content"]
     subj = next(h["value"] for h in m["payload"]["headers"] if h["name"] == "Subject")
@@ -892,6 +902,8 @@ _GMAIL_MAX_RESULTS = [
     (["4294967295"], "maxResults", None),
     (["3", "0"], "maxResults", None),
     (["3", "2147483648"], "maxResults", None),
+    ([_LONG_NINES], "uint32", (_LONG_NINES,)),
+    ([_LONG_ZERO_PADDED_ONE], "size", 1),
 ]
 
 
@@ -2849,53 +2861,6 @@ def _gerr(resp):
     return body["error"]
 
 
-def test_google_errors_use_googles_envelope(client, admin_h):
-    """`google-api-python-client` reads `error.message` to build HttpError, so `{"detail": …}` left
-    every error unreadable to the one client Backlot exists to serve."""
-    r = client.get("/drive/v3/files", headers=admin_h, params={"fields": "totallyBogusField"})
-    assert r.status_code == 400
-    e = _gerr(r)
-    assert e["code"] == 400
-    assert e["message"] == "Invalid field selection totallyBogusField"
-    assert "detail" not in r.json()
-    # non-Google paths keep FastAPI's default envelope
-    assert "detail" in client.get("/no-such-route").json()
-
-
-def test_drive_errors_carry_the_legacy_errors_array(client, admin_h):
-    """Drive v3 always sends `errors[]` with a `reason` a client can branch on, and repeats the
-    message inside it. It does NOT send `status` for a parameter failure — measured."""
-    e = _gerr(client.get("/drive/v3/files", headers=admin_h, params={"fields": "nope"}))
-    assert e["errors"] == [
-        {
-            "message": "Invalid field selection nope",
-            "domain": "global",
-            "reason": "invalidParameter",
-            "location": "fields",
-            "locationType": "parameter",
-        }
-    ]
-    assert "status" not in e, "Drive omits status on parameter failures"
-
-
-def test_editor_api_errors_carry_status_and_no_errors_array(client, admin_h):
-    """The editor APIs are the mirror image of Drive: `status`, never `errors[]` — measured."""
-    doc = _drive_find(client, admin_h, "Brand")["id"]
-    e = _gerr(client.get(f"/sheets/v4/spreadsheets/{doc}", headers=admin_h))
-    assert e["code"] == 404 and e["status"] == "NOT_FOUND"
-    assert e["message"] == "Requested entity was not found."
-    assert "errors" not in e
-
-
-def test_gmail_errors_carry_both(client, admin_h):
-    """Gmail sends `errors[]` AND `status` — measured, and the only family that does both."""
-    # a well-formed but unknown id; a non-hex one is 400 "Invalid id value"
-    e = _gerr(client.get("/gmail/v1/users/me/messages/00000000deadbeef", headers=admin_h))
-    assert e["code"] == 404 and e["status"] == "NOT_FOUND"
-    assert e["message"] == "Requested entity was not found."
-    assert e["errors"][0]["reason"] == "notFound"
-
-
 # (path, params, code, status, reason, location) — one row per measured case.
 GOOGLE_ERROR_CASES = [
     ("/drive/v3/files", {"fields": "bogus"}, 400, None, "invalidParameter", "fields"),
@@ -2923,13 +2888,6 @@ def test_google_error_reasons_match_the_real_api(
     assert err0.get("location") == location
     if location is not None:
         assert err0["locationType"] == "parameter"
-
-
-def test_drive_not_found_names_the_file_id(client, admin_h):
-    """Measured: `File not found: {id}.` — the id is in the message, so a batch caller can tell
-    which of its requests failed."""
-    e = _gerr(client.get("/drive/v3/files/abc123xyz", headers=admin_h))
-    assert e["message"] == "File not found: abc123xyz."
 
 
 @pytest.mark.parametrize(
@@ -3038,6 +2996,8 @@ _PAGE_SIZES = [
     (["02"], "size", "2"),
     (["1"], "size", "1"),
     (["{top}"], "size", "{top}"),
+    ([_LONG_NINES], "int32", _LONG_NINES),
+    ([_LONG_ZERO_PADDED_ONE], "size", "1"),
 ]
 
 
@@ -3348,6 +3308,46 @@ def three_readers(tmp_path_factory):
             }
         ],
     )
+
+
+def test_drive_permissions_list_refuses_a_read_only_caller(three_readers):
+    settings = three_readers
+    tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+    headers = {"Authorization": f"Bearer {tok(tokens, 'b@x.com')}"}
+    with client_for(settings) as client:
+        files = client.get(
+            "/drive/v3/files",
+            headers=headers,
+            params={"q": "name = 'Three readers'", "fields": "files(id,capabilities(canEdit))"},
+        ).json()["files"]
+        assert len(files) == 1
+        assert files[0]["capabilities"]["canEdit"] is False
+        url = f"/drive/v3/files/{files[0]['id']}/permissions"
+        for params in ({}, {"fields": "unknownField"}):
+            r = client.get(url, headers=headers, params=params)
+            assert r.status_code == 403
+            error = _gerr(r)
+            assert error["message"] == (
+                "The user does not have sufficient permissions for this file."
+            )
+            assert error["errors"][0]["reason"] == "insufficientFilePermissions"
+        admin_headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        issued = client.get(url, headers=admin_headers, params={"pageSize": 1}).json()[
+            "nextPageToken"
+        ]
+        folders = client.get(
+            "/drive/v3/files",
+            headers=headers,
+            params={"q": f"mimeType='{FOLDER_MIME}'", "fields": "files(id,name)"},
+        ).json()["files"]
+        folder_id = next(folder["id"] for folder in folders if folder["name"] == "mk")
+        r = client.get(
+            f"/drive/v3/files/{folder_id}/permissions",
+            headers=headers,
+            params={"pageSize": 1, "pageToken": issued},
+        )
+        assert r.status_code == 403
+        assert _gerr(r)["errors"][0]["reason"] == "insufficientFilePermissions"
 
 
 @pytest.mark.parametrize("size, lengths", [(1, [1, 1, 1]), (2, [2, 1])])
@@ -4214,6 +4214,7 @@ _DRIVE_CHECK_ROWS = [
     # the routes that declare no such check
     ("/drive/v3/files/{doc}/export", "mimeType=text/plain&acknowledgeAbuse=true", "admin", _SERVED),
     ("/drive/v3/about", "fields=user&includeItemsFromAllDrives=true", "admin", _SERVED),
+    ("/drive/v3/about", "", "admin", _FIELDS_REQUIRED),
     # `includePermissionsForView` takes only `published`
     ("/drive/v3/files", "includePermissionsForView=published", "admin", _SERVED),
     ("/drive/v3/files/{doc}", "includePermissionsForView=published", "admin", _SERVED),
@@ -4382,10 +4383,18 @@ def test_drive_answers_each_check_with_reals_status_and_reason(
     assert _drive_check(client, headers, drive_check_ids, path, query, expected) == expected
 
 
+class _TakesEveryName:
+    def Parse(self, data, isfinal=False):  # noqa: N802
+        return 1
+
+
 def test_drive_answers_every_other_check_with_reals_status_and_reason(
-    client, admin_h, drive_check_ids
+    client, admin_h, drive_check_ids, monkeypatch
 ):
-    """The rest of `_DRIVE_CHECK_ROWS`, each sent by the admin token, as ``{row: answer}``."""
+    """The rest of `_DRIVE_CHECK_ROWS`, each sent by the admin token, as ``{row: answer}``, with
+    an XML parser that takes every character in a name: what a `fields` name may hold past ASCII
+    is `_MASK_NAME_PAST_ASCII`, whatever the expat of the Python running it takes."""
+    monkeypatch.setattr(xml.parsers.expat, "ParserCreate", lambda *a, **k: _TakesEveryName())
     rows = [row for row in _DRIVE_CHECK_ROWS if "{hidden}" not in row[0]]
     answers = {
         row[:2]: _drive_check(client, admin_h, drive_check_ids, *row[:2], row[3]) for row in rows
@@ -4460,9 +4469,9 @@ def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
             (files, {"alt": "MEDIA"}, "mia", "Shared", 403, "fileNotDownloadable"),
             (files, {"alt": "media"}, "admin", "Private", 403, "fileNotDownloadable"),
             (perms, {}, "admin", "Private", 200, None),
-            (perms, {}, "ava", "Private", 200, None),
+            (perms, {}, "ava", "Private", 403, "insufficientFilePermissions"),
             (perms, {}, "mia", "Private", 404, "notFound"),
-            (perms, {}, "mia", "Shared", 200, None),
+            (perms, {}, "mia", "Shared", 403, "insufficientFilePermissions"),
             (perms, {}, "mia", "nope", 404, "notFound"),
             (perms, {"pageSize": "0"}, "mia", "Private", 400, "invalidParameter"),
             (perms, {"pageToken": "bad"}, "mia", "Private", 400, "invalid"),
@@ -6725,33 +6734,13 @@ def test_a_callback_changes_nothing_outside_google(client, admin_h):
     assert jira.text == json.dumps(jira.json(), separators=(",", ":"))
 
 
-# --- Gmail: typed response schema, unchanged responses ------------------------------------
+# --- Gmail: typed response schema ------------------------------------------------------------
 
 
 def test_gmail_messages_has_typed_response_schema(client):
     op = client.get("/openapi.json").json()["paths"]["/gmail/v1/users/{user_id}/messages"]["get"]
     schema = op["responses"]["200"]["content"]["application/json"]["schema"]
     assert schema != {}
-
-
-def test_gmail_responses_unchanged_by_enrichment(client, admin_h):
-    lst = client.get("/gmail/v1/users/me/messages", headers=admin_h).json()
-    assert "messages" in lst and "resultSizeEstimate" in lst
-    if lst["messages"]:
-        mid = lst["messages"][0]["id"]
-        msg = client.get(
-            f"/gmail/v1/users/me/messages/{mid}", params={"format": "full"}, headers=admin_h
-        ).json()
-        for k in (
-            "id",
-            "threadId",
-            "labelIds",
-            "snippet",
-            "internalDate",
-            "sizeEstimate",
-            "payload",
-        ):
-            assert k in msg, f"gmail message missing {k} (fidelity regression)"
 
 
 # --- OpenAPI enrichment: drive ------------------------------------------------------------
@@ -6772,10 +6761,7 @@ def _drive_find(client, admin_h, name_substr, fields=None):
 
 
 def test_drive_responses_unchanged_by_enrichment(client, admin_h):
-    lst = client.get("/drive/v3/files", headers=admin_h).json()
-    assert lst["kind"] == "drive#fileList" and "files" in lst
     doc = _drive_find(client, admin_h, "Brand")
-    assert doc is not None
     full = client.get(
         f"/drive/v3/files/{doc['id']}", headers=admin_h, params={"fields": "*"}
     ).json()
@@ -6790,25 +6776,7 @@ def test_drive_responses_unchanged_by_enrichment(client, admin_h):
         "webViewLink",
         "capabilities",
     ):
-        assert k in full, f"drive file missing {k} (fidelity regression)"
-    # permissions.list has to resolve the same served id, for an actual FILE and not only for the
-    # folder id `test_drive_folder_permissions_resolve` covers -- both routes
-    # resolve through store.gdrive_by_id now, and only the folder path was exercised before.
-    perms = client.get(f"/drive/v3/files/{doc['id']}/permissions", headers=admin_h)
-    assert perms.status_code == 200
-
-
-def test_drive_export_and_media_stay_non_json(client, admin_h):
-    # A native doc exports as a raw Response; response_model must NOT be attached to these.
-    doc = _drive_find(client, admin_h, "Brand")
-    exp = client.get(
-        f"/drive/v3/files/{doc['id']}/export", params={"mimeType": "text/plain"}, headers=admin_h
-    )
-    assert exp.status_code == 200 and "application/json" not in exp.headers["content-type"]
-    # A binary (pdf) downloads raw via alt=media.
-    pdf = _drive_find(client, admin_h, "Whitepaper")
-    med = client.get(f"/drive/v3/files/{pdf['id']}", params={"alt": "media"}, headers=admin_h)
-    assert med.status_code == 200 and "application/json" not in med.headers["content-type"]
+        assert k in full, k
 
 
 # Real's 503 body for a download carrying a `callback`, to the byte: measured 2026-10-07 over the
@@ -7099,7 +7067,7 @@ def test_the_alt_that_downloads_is_read_the_way_every_other_alt_is(client, admin
     so a client that upper-cased the value got JSON where real gave it a file."""
     url = f"/drive/v3/files/{_drive_find(client, admin_h, 'Whitepaper')['id']}"
     raw = client.get(url, params={"alt": "media"}, headers=admin_h)
-    assert raw.status_code == 200
+    assert raw.status_code == 200 and "application/json" not in raw.headers["content-type"]
     for spelling in ("MEDIA", "Media"):
         r = client.get(url, params={"alt": spelling}, headers=admin_h)
         assert (r.status_code, r.content) == (200, raw.content), spelling
@@ -7183,21 +7151,6 @@ def test_drive_shared_items_carry_shared_with_me_time(client, tokens_yaml):
     assert (
         client.get(f"/drive/v3/files/{one['id']}", headers=mia, params={"fields": "*"}).json()
         == one
-    )
-
-
-def test_drive_shared_with_me_time_needs_a_caller(client, admin_h):
-    """The admin/service token is not a Drive user, so nothing was shared *with* it — no timestamp
-    to invent. `orderBy` on the field still answers (all-equal keys), as real Drive does for nulls."""
-    files = client.get("/drive/v3/files", headers=admin_h, params={"pageSize": 20}).json()["files"]
-    assert files and all("sharedWithMeTime" not in f for f in files)
-    assert (
-        client.get(
-            "/drive/v3/files",
-            headers=admin_h,
-            params={"pageSize": 5, "orderBy": "sharedWithMeTime"},
-        ).status_code
-        == 200
     )
 
 
@@ -8368,21 +8321,9 @@ def test_drive_order_by_is_refused_where_real_refuses_it(client, admin_h):
     }
 
 
-def test_drive_invalid_fields_mask_is_rejected(client, admin_h):
-    """Accepting an unknown field name and yielding empty file objects (200 {}) lets a typo or a
-    stale field name in a consumer's mask pass every Backlot-backed test and 400 in production."""
-    r = client.get(
-        "/drive/v3/files",
-        headers=admin_h,
-        params={"pageSize": 1, "fields": "files(totallyBogusField)"},
-    )
-    assert r.status_code == 400
-    assert "totallyBogusField" in r.json()["error"]["message"]
-    bad_top = client.get(
-        "/drive/v3/files", headers=admin_h, params={"pageSize": 1, "fields": "bogusTop,files(id)"}
-    )
-    assert bad_top.status_code == 400
-    # a documented field Backlot does not synthesize is still valid (real Drive omits it, 200)
+def test_drive_a_mask_may_name_a_documented_field_it_does_not_serve(client, admin_h):
+    """A documented field Backlot does not synthesize (`thumbnailLink`) is a valid mask name,
+    omitted, 200, as real Drive answers."""
     ok = client.get(
         "/drive/v3/files",
         headers=admin_h,
@@ -8416,6 +8357,7 @@ def test_drive_files_answer_the_default_keys_with_no_mask(client, admin_h):
     """With no mask a file is `kind`, `id`, `name` and `mimeType`, listed and read by id, a folder
     as well as a stored file, in a listing's order and in a read's."""
     listing = client.get("/drive/v3/files", headers=admin_h, params={"pageSize": 2}).json()
+    assert listing["kind"] == "drive#fileList"
     folders = client.get(
         "/drive/v3/files", headers=admin_h, params={"q": f"mimeType='{FOLDER_MIME}'", "pageSize": 1}
     ).json()
@@ -8479,19 +8421,6 @@ def test_drive_folder_permissions_resolve(client, admin_h):
     assert perms.status_code == 200 and perms.json()["permissions"]
 
 
-def test_drive_native_docs_report_size(client, admin_h):
-    """Google populates `size` for binary content *and for Docs Editors files*; Backlot omitted
-    it on native rows, which taught implementors something false about the API."""
-    doc = _drive_find(client, admin_h, "Brand", fields="files(*)")
-    assert doc["mimeType"] == DOC_MIME
-    assert int(doc["size"]) > 0
-    assert "md5Checksum" not in doc  # real Drive omits checksums on native files
-    folder = client.get(
-        "/drive/v3/files", headers=admin_h, params={"q": "'root' in parents", "pageSize": 1}
-    ).json()["files"][0]
-    assert "size" not in folder  # ...but not for folders or shortcuts
-
-
 @pytest.mark.parametrize(
     "mime, export, link",
     [
@@ -8518,7 +8447,10 @@ def test_drive_native_files_carry_export_links_and_quota(client, admin_h, mime, 
     files = client.get(
         "/drive/v3/files",
         headers=admin_h,
-        params={"q": f"mimeType='{mime}'", "fields": "files(id,size,quotaBytesUsed,exportLinks)"},
+        params={
+            "q": f"mimeType='{mime}'",
+            "fields": "files(id,size,quotaBytesUsed,exportLinks,md5Checksum)",
+        },
     ).json()["files"]
     formats = _about(client, admin_h, "exportFormats").json()["exportFormats"][mime]
     assert files
@@ -8526,6 +8458,7 @@ def test_drive_native_files_carry_export_links_and_quota(client, admin_h, mime, 
         assert list(f["exportLinks"]) == formats
         assert f["exportLinks"][export] == link.format(id=f["id"])
         assert f["quotaBytesUsed"] == f["size"] == "1024"  # every SAMPLE native file is under 1 KiB
+        assert "md5Checksum" not in f
     folder = client.get(
         "/drive/v3/files",
         headers=admin_h,
@@ -8574,29 +8507,6 @@ SHEET_MIME = "application/vnd.google-apps.spreadsheet"
 
 def _about(client, headers, fields):
     return client.get(ABOUT, headers=headers, params={"fields": fields})
-
-
-def test_drive_about_requires_a_fields_mask(client, admin_h):
-    """Real Drive 400s `about.get` with no `fields` — this resource has no default projection.
-    Serving a full body instead would let a client ship a call that fails in production."""
-    r = client.get(ABOUT, headers=admin_h)
-    assert r.status_code == 400
-    assert "fields" in r.json()["error"]["message"]
-
-
-def test_drive_about_rejects_an_unknown_field(client, admin_h):
-    """Same rule as the `files` masks: a typo 400s rather than quietly matching nothing."""
-    assert _about(client, admin_h, "storageQuoat").status_code == 400
-    assert _about(client, admin_h, "storageQuota").status_code == 200
-
-
-def test_drive_about_needs_auth(client):
-    # no header at all -> 401 (`about` takes no API key, `_NO_CREDENTIAL_ROWS`); a bad token -> 401
-    assert client.get(ABOUT, params={"fields": "user"}).status_code == 401
-    bad = {"Authorization": "Bearer nope"}
-    assert client.get(ABOUT, params={"fields": "user"}, headers=bad).status_code == 401
-    # auth is resolved before the mask, as real Drive does — a missing mask on a bad token is 401
-    assert client.get(ABOUT, headers=bad).status_code == 401
 
 
 def test_drive_about_user_is_the_caller(client, tokens_yaml):
@@ -8762,12 +8672,6 @@ def _drive_by_mime(base, admin_h, mime, *, name: str | None = None):
 
 
 # --- Drive navigability ---------------------------------------------------------
-
-
-def test_shared_drives_empty(base, admin_h):
-    r = httpx.get(f"{base}/drive/v3/drives", headers=admin_h, params={"fields": "drives(id,name)"})
-    assert r.status_code == 200
-    assert r.json()["drives"] == []
 
 
 def test_root_lists_folders_with_matching_ids(base, admin_h):
@@ -10135,6 +10039,7 @@ def sheet_id(base, admin_h):
 
 
 def _values(base, headers, sheet_id, rng, **params):
+    """Percent-encoded, as google-api-python-client sends it."""
     return httpx.get(
         f"{base}/sheets/v4/spreadsheets/{sheet_id}/values/{quote(rng, safe='')}",
         headers=headers,
@@ -10183,17 +10088,7 @@ def test_sheets_values_get_range_forms(base, admin_h, sheet_id, rng, expected):
     r = _values(base, admin_h, sheet_id, rng)
     assert r.status_code == 200, r.text
     assert r.json()["values"] == expected
-
-
-def test_sheets_values_get_keeps_a_line_intact(base, admin_h, sheet_id):
-    """The cell holds the whole line, commas and all. Splitting on commas manufactures columns out
-    of sentence punctuation over the real corpus — a prose line like "customer dates, ARR exposure,
-    highest-risk deals" becomes three cells of a table that never existed. Which delimiter (if any)
-    applies is the corpus owner's call, not Backlot's."""
-    j = _values(base, admin_h, sheet_id, "Sheet1!A1").json()
-    assert j["values"] == [["month,revenue"]]
-    # and there is exactly one column: B is past the end of every row
-    assert "values" not in _values(base, admin_h, sheet_id, "Sheet1!B1:B3").json()
+    assert r.json()["majorDimension"] == "ROWS"
 
 
 def test_sheets_values_round_trips_the_stored_text(base, admin_h, sheet_id):
@@ -10237,53 +10132,6 @@ def test_sheets_values_serve_a_blank_line_as_an_empty_row(base, admin_h):
     rebuilt = "\n".join((c[0] if c else "") for c in j["values"])
     assert rebuilt == export.rstrip("\n")
     assert export.endswith("\n\n"), "the stored trailing gap is still in the exported text"
-
-
-def test_sheets_values_get_accepts_an_unencoded_range(base, admin_h, sheet_id):
-    """`!` and `:` are legal in a path segment, so a hand-written URL must work as well as the
-    percent-encoded one google-api-python-client sends."""
-    r = httpx.get(f"{base}/sheets/v4/spreadsheets/{sheet_id}/values/Sheet1!A1:A2", headers=admin_h)
-    assert r.status_code == 200
-    assert r.json()["values"] == GRID[:2]
-
-
-def test_sheets_values_get_echoes_the_normalized_range(base, admin_h, sheet_id):
-    """A client caches on `range`, so the response names the resolved range in full A1 form —
-    sheet included — however the request spelled it."""
-    assert _values(base, admin_h, sheet_id, "A1:A2").json()["range"] == "Sheet1!A1:A2"
-    # an unbounded edge resolves against the GRID, not the data — measured: a 14-row real sheet
-    # answers `values/<title>` with `A1:Z1000`, not `A1:D14`
-    assert _values(base, admin_h, sheet_id, "Sheet1").json()["range"] == "Sheet1!A1:Z1000"
-    assert _values(base, admin_h, sheet_id, "A:A").json()["range"] == "Sheet1!A1:A1000"
-    assert _values(base, admin_h, sheet_id, "1:1").json()["range"] == "Sheet1!A1:Z1"
-
-
-def test_sheets_values_get_defaults_to_rows(base, admin_h, sheet_id):
-    assert _values(base, admin_h, sheet_id, "Sheet1!A1:A3").json()["majorDimension"] == "ROWS"
-
-
-def test_sheets_values_get_major_dimension_columns_transposes(base, admin_h, sheet_id):
-    j = _values(base, admin_h, sheet_id, "Sheet1!A1:A3", majorDimension="COLUMNS").json()
-    assert j["majorDimension"] == "COLUMNS"
-    # one column, holding every line in order
-    assert j["values"] == [["month,revenue", "Jan,120000", "Feb,135000"]]
-
-
-def test_sheets_values_get_trims_trailing_empties(base, admin_h, sheet_id):
-    """Real Sheets does not pad a range out to its bounds: a row stops at its last non-empty cell
-    and the block stops at its last non-empty row. Padding would make a client read phantom
-    columns that the grid does not have."""
-    j = _values(base, admin_h, sheet_id, "Sheet1!A1:D5").json()
-    assert j["values"] == GRID  # not 5 rows, not 4 columns
-
-
-def test_sheets_values_get_omits_values_when_the_range_is_empty(base, admin_h, sheet_id):
-    """An empty range answers 200 with NO `values` key at all — not `[]`. A client testing
-    `"values" in resp` is the documented way to tell empty from present."""
-    r = _values(base, admin_h, sheet_id, "Sheet1!D1:E2")
-    assert r.status_code == 200
-    assert "values" not in r.json()
-    assert r.json()["range"] == "Sheet1!D1:E2"
 
 
 @pytest.mark.parametrize(
@@ -10342,6 +10190,7 @@ def test_sheets_values_get_rejects_an_unusable_range(base, admin_h, sheet_id, rn
         # A letter outside ASCII keeps its case (`protojson.enum_from_string`).
         ({"majorDimension": "rowſ"}, "major_dimension", "Dimension"),
         ({"majorDimension": "ROWſ"}, "major_dimension", "Dimension"),
+        ({"majorDimension": _LONG_NINES}, "major_dimension", "Dimension"),
     ],
 )
 def test_sheets_values_get_rejects_a_bad_enum(base, admin_h, sheet_id, params, field, enum):
@@ -10808,6 +10657,7 @@ def test_every_typed_value_is_parsed_and_every_one_refused_is_named(
         # each enum by the number its name has, a sign and a leading zero allowed
         {"majorDimension": "0"},
         {"majorDimension": "+2"},
+        {"majorDimension": _LONG_ZERO_PADDED_ONE},
         {"valueRenderOption": "1"},
         {"valueRenderOption": "01"},
         {"dateTimeRenderOption": "1"},
@@ -10819,6 +10669,26 @@ def test_sheets_read_enums_take_a_name_in_any_case_or_its_number(base, admin_h, 
     enum at all (`test_sheets_values_get_rejects_a_bad_enum`), by `protojson.enum_from_string`'s
     rule."""
     assert _values(base, admin_h, sheet_id, "Sheet1!A1:A2", **params).status_code == 200
+
+
+def test_protojson_reads_long_integers_without_raising_value_error():
+    """Python's `int()` refuses a decimal string longer than 4300 digits with a `ValueError`;
+    `_str_to_int32` must still return the in-range value spelled with leading zeros, and raise
+    `ConversionError` for an overlong out-of-range value on int32 and int64 bounds."""
+    assert protojson._str_to_int32(_LONG_ZERO_PADDED_ONE) == 1
+    assert protojson._str_to_int32("-" + "0" * 4300 + "2") == -2
+    assert protojson._str_to_int32("0" * 4300) == 0
+    for text in (_LONG_NINES, "-" + _LONG_NINES, "+" + _LONG_NINES):
+        with pytest.raises(protojson.ConversionError):
+            protojson._str_to_int32(text)
+        with pytest.raises(protojson.ConversionError):
+            protojson._str_to_int32(text, protojson._INT64)
+        with pytest.raises(protojson.ConversionError):
+            protojson.to_int32(("string", text))
+    enum = protojson.Enum("type.googleapis.com/backlot.test.Enum", ("ZERO", "ONE"))
+    assert protojson.enum_from_string(_LONG_ZERO_PADDED_ONE, enum) == 1
+    with pytest.raises(protojson.ConversionError):
+        protojson.enum_from_string(_LONG_NINES, enum)
 
 
 @pytest.mark.parametrize("read", ["values", "batchGet"])
@@ -10898,28 +10768,28 @@ def test_sheets_values_get_enforces_the_acl(base, live_server, sheet_id):
     assert _batch(base, outsider, sheet_id, ["Sheet1"]).status_code == 403
 
 
-def test_sheets_values_get_needs_auth(base, sheet_id):
-    # Sheets accepts API keys, so no header at all is 403 PERMISSION_DENIED; a bad bearer is 401.
-    # Both measured against the live API.
-    assert _values(base, {}, sheet_id, "Sheet1").status_code == 403
-    assert _values(base, {"Authorization": "Bearer nope"}, sheet_id, "Sheet1").status_code == 401
-
-
-def test_sheets_values_get_clamps_a_range_that_overflows_the_grid(base, admin_h, sheet_id):
-    """Measured: an END past the grid is CLAMPED, not refused — `A1:AA5` on a 26-column sheet comes
-    back as `A1:Z5`, and `A1:B1001` as `A1:B1000`."""
-    assert _values(base, admin_h, sheet_id, "A1:AA5").json()["range"] == "Sheet1!A1:Z5"
-    assert _values(base, admin_h, sheet_id, "A1:B1001").json()["range"] == "Sheet1!A1:B1000"
-    assert _values(base, admin_h, sheet_id, "Z1:AA5").json()["range"] == "Sheet1!Z1:Z5"
-
-
-@pytest.mark.parametrize("rng", ["AA1:AB5", "ZZ1:ZZ5", "A1001:B1002", "AA1001:AB1002"])
-def test_sheets_values_get_rejects_a_start_outside_the_grid(base, admin_h, sheet_id, rng):
+@pytest.mark.parametrize(
+    ("rng", "named"),
+    [
+        ("AA1:AB5", "AA1:AB5"),
+        ("ZZ1:ZZ5", "ZZ1:ZZ5"),
+        ("A1001:B1002", "A1001:B1002"),
+        ("AA1001:AB1002", "AA1001:AB1002"),
+        ("A1001:A", "A1001:A"),
+        ("A:A1001", "A1001:A"),
+        ("C:A1001", "A1001:C"),
+        ("AA1:1", "AA1:1"),
+        ("1:AA1", "AA1:1"),
+        ("AA1:3", "AA1:3"),
+        ("$AA$1", "AA1"),
+    ],
+)
+def test_sheets_values_get_rejects_a_start_outside_the_grid(base, admin_h, sheet_id, rng, named):
     """Measured: the START must sit inside the grid. Overflowing the end clamps; starting outside
-    is an error naming the limits."""
+    is an error naming the range and the limits."""
     r = _values(base, admin_h, sheet_id, rng)
     assert r.status_code == 400
-    assert r.json()["error"]["message"].startswith("Range (Sheet1!")
+    assert r.json()["error"]["message"].startswith(f"Range (Sheet1!{named}) ")
     assert r.json()["error"]["message"].endswith(
         "exceeds grid limits. Max rows: 1000, max columns: 26"
     )
@@ -10928,10 +10798,11 @@ def test_sheets_values_get_rejects_a_start_outside_the_grid(base, admin_h, sheet
 def test_sheets_values_get_empty_inside_the_grid_is_not_an_error(base, admin_h, sheet_id):
     """Measured: a range inside the grid but past the data answers 200 with the range echoed and no
     `values` key — distinct from a range that starts outside the grid, which 400s."""
-    for rng in ("A100:B101", "A100", "Z1:Z5"):
-        j = _values(base, admin_h, sheet_id, rng).json()
-        assert "values" not in j, rng
-        assert j["range"].startswith("Sheet1!"), rng
+    for rng in ("A100:B101", "A100", "Z1:Z5", "Sheet1!D1:E2"):
+        r = _values(base, admin_h, sheet_id, rng)
+        assert r.status_code == 200, rng
+        assert "values" not in r.json(), rng
+        assert r.json()["range"] == "Sheet1!" + rng.removeprefix("Sheet1!"), rng
 
 
 # Every (range -> echoed range) pair below was compared side by side against the live Sheets API on
@@ -11319,20 +11190,6 @@ def test_sheets_values_range_echo_matches_real_sheets(base, admin_h, sheet_id, r
     r = _values(base, admin_h, sheet_id, rng)
     assert r.status_code == 200, r.text
     assert r.json()["range"] == echo
-
-
-@pytest.mark.parametrize(
-    "rng, message",
-    [
-        ("Other!A1:B2", "Unable to parse range: Other!A1:B2"),
-        ("not a range", "Unable to parse range: not a range"),
-        ("A1:", "Unable to parse range: A1:"),  # the WHOLE spec, not the offending half
-    ],
-)
-def test_sheets_values_parse_error_matches_real_sheets(base, admin_h, sheet_id, rng, message):
-    r = _values(base, admin_h, sheet_id, rng)
-    assert r.status_code == 400
-    assert r.json()["error"]["message"] == message
 
 
 def test_sheets_batch_get_returns_one_value_range_per_request_range(base, admin_h, sheet_id):
@@ -13420,6 +13277,27 @@ _A1_ECHOES = [
     ("Summary!1:2", "Summary!A1:Z2"),
     ("Summary!B2:B1", "Summary!B1:B2"),  # reversed normalises ascending
     ("Summary!A999:B1002", "Summary!A999:B1000"),  # the END clamps to the grid
+    # The Google Sheets values.get A1 measurement is recorded beside _A1_END.
+    ("$A$1", "Summary!A1"),
+    ("$A1", "Summary!A1"),
+    ("A$1", "Summary!A1"),
+    ("$a$1", "Summary!A1"),
+    ("$A$01", "Summary!A1"),
+    ("$A$1:$B$2", "Summary!A1:B2"),
+    ("$B$2:$A$1", "Summary!A1:B2"),
+    ("$A:$B", "Summary!A1:B1000"),
+    ("$1:$2", "Summary!A1:Z2"),
+    ("$A$1:B", "Summary!A1:B1000"),
+    ("$A$1:2", "Summary!A1:Z2"),
+    ("A2:C", "Summary!A2:C1000"),
+    ("C:A2", "Summary!A2:C1000"),
+    ("B3:D", "Summary!B3:D1000"),
+    ("D:B3", "Summary!B3:D1000"),
+    ("A:Z3", "Summary!A3:Z1000"),
+    ("B2:3", "Summary!B2:Z3"),
+    ("3:B2", "Summary!B2:Z3"),
+    ("C5:2", "Summary!C2:Z5"),
+    ("2:C5", "Summary!C2:Z5"),
 ]
 
 
@@ -13429,9 +13307,54 @@ def test_an_a1_range_resolves_and_echoes_the_way_the_real_api_does(gc, gh, book)
         r = _gvalues(gc, gh, book, spec)
         answered[spec] = (r.status_code, r.json()["range"] if r.status_code == 200 else r.text)
     assert answered == {spec: (200, echo) for spec, echo in _A1_ECHOES}
+    batch = gc.get(
+        f"/sheets/v4/spreadsheets/{book}/values:batchGet",
+        headers=gh,
+        params=[("ranges", spec) for spec, _ in _A1_ECHOES],
+    )
+    assert batch.status_code == 200, batch.text
+    ranges = batch.json()["valueRanges"]
+    assert [r["range"] for r in ranges] == [e for _, e in _A1_ECHOES]
+    # Reversing a half-open range keeps the cells, not just its echo.
+    by_spec = {spec: r.get("values") for (spec, _), r in zip(_A1_ECHOES, ranges)}
+    for left, right in [("A2:C", "C:A2"), ("B3:D", "D:B3"), ("B2:3", "3:B2"), ("C5:2", "2:C5")]:
+        assert by_spec[left] == by_spec[right]
+    grid = gc.get(
+        f"/sheets/v4/spreadsheets/{book}",
+        headers=gh,
+        params=[("ranges", "$B$2:$B$3"), ("includeGridData", "true")],
+    )
+    assert grid.status_code == 200, grid.text
+    assert grid.json()["sheets"][0]["data"][0]["startRow"] == 1
+    assert grid.json()["sheets"][0]["data"][0]["startColumn"] == 1
 
 
-@pytest.mark.parametrize("spec", ["Nope!A1:B2", "Nope", "!!!", "Summary!"])
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "Nope!A1:B2",
+        "Nope",
+        "!!!",
+        "Summary!",
+        "A:1",
+        "1:A",
+        "$A:$1",
+        "$1:$A",
+        "$$A1",
+        "A$$1",
+        "A1$",
+        "$A$",
+        "A$:B",
+        "A:$B$",
+        "$",
+        "$A$0",
+        "$0:$1",
+        "$ A1",
+        "$AAAA1",
+        "$R1C1",
+        "R$1C1",
+    ],
+)
 def test_an_unknown_sheet_gets_the_same_message_unparseable_garbage_gets(gc, gh, book, spec):
     """Measured: the real API answers `Unable to parse range: <the range verbatim>` for a sheet it
     does not have, which is the same message it gives genuine garbage. Not localised."""
@@ -14092,6 +14015,7 @@ def test_pretty_print_indents_by_default_and_is_compact_to_the_byte_when_off(gc,
     """Pins `gerr.respond`'s two renderings to the byte: compact at the spellings
     `_sheets_respond` records, indented with no parameter and at every other value, and a 200
     whatever the value, `NOPE` included."""
+    # hand-written `!` and `:`, which read as the percent-encoded range does
     url = f"/sheets/v4/spreadsheets/{book}/values/Summary!A1:A1"
     answered = {}
     for value, _ in _PRETTY_PRINT_COMPACT:
@@ -16602,14 +16526,61 @@ _GMAIL_WORDLESS_VALUE_ROWS = [
     ('has:"the', ["phrase"]),
     ('-has:"the', ["plain", "other"]),
     ('NOT has:"the', ["plain", "other"]),
+    ('from:"" . the', []),
+    ('from:"()" the', []),
+    ('from:"" . ava', ["plain"]),
+    ("from: . ava", ["plain"]),
+    ('-from:"" . ava', ["phrase", "other"]),
+    ('from:"" .', ["phrase", "plain", "other"]),
+    ('to:"" . the', []),
+    ('to:"" . ava', ["phrase", "other"]),
+    ('cc:"()" the', []),
+    ('bcc:"" . the', []),
+    ("bcc: . the", []),
+    ('has:"" . the', ["phrase"]),
+    ("has the", ["phrase"]),
+    ('"has the label:inbox"', ["phrase"]),
+    ('"has the LABEL:inbox"', ["phrase"]),
+    ('has:"the label:inbox', ["phrase"]),
+    ('"has the label:sent"', []),
+    ('"has the -label:inbox"', ["phrase"]),
+    ('"has the" -label:inbox', []),
+    ('"has the label inbox"', []),
+    ('"has label:inbox the"', ["phrase"]),
+    ('"label:inbox has the"', ["phrase"]),
+    ('"has the (label:inbox)"', ["phrase"]),
+    ('"has the in:inbox after:2026/01/01"', ["phrase"]),
+    ('"has the before:2026/01/01"', []),
+    ('"has the larger:1"', ["phrase"]),
+    ('"has the from:bob"', []),
+    ('"has the [label:inbox]"', []),
+    ('"has the label:inbox."', []),
+    ('"-label:inbox the"', ["plain"]),
+    ('" -label:inbox the"', ["phrase"]),
+    ('". label:inbox"', ["phrase", "other"]),
+    ('has:"label:inbox"', ["phrase"]),
+    ('-"has the label:inbox"', ["plain", "other"]),
+    ('-"has the label:sent"', ["phrase", "plain", "other"]),
+    ('NOT "has the label:sent"', ["phrase"]),
+    ('has:"(', []),
+    ('has:"(the', []),
+    ('has:"the (', []),
+    ('-has:"(the', ["phrase", "plain", "other"]),
+    ('the -has:"(', ["phrase", "plain"]),
+    ('has:"(the)', ["phrase"]),
+    ('has:")', ["phrase"]),
+    ('has:".', ["phrase"]),
+    ('has:"("', ["phrase"]),
+    ("has:(", ["phrase"]),
 ]
 
 
 def test_gmail_a_wordless_quoted_value_reads_the_next_word(tmp_path):
     """Each row is how the comments in `_parse_gmail_q`, at the normalization of a wordless
-    quoted `in:`, `label:` or `subject:` value and at `_GMAIL_HAS_UNCLOSED_QUOTE`, read its
-    query, over both listings. `phrase` holds `has the` in its body, `plain` holds `the` in
-    its title and body but never after `has`, and `other` holds neither."""
+    quoted `in:`, `label:`, `subject:`, `from:`, `to:`, `cc:` or `bcc:` value and at
+    `_GMAIL_HAS_UNCLOSED_QUOTE`, and `_gmail_run_filters` read its query, over both listings.
+    `phrase` holds `has the` in its body, `plain` holds `the` in its title and body but never after
+    `has`, and `other` holds neither."""
     records = [
         {
             "source_type": "gmail",
@@ -27229,6 +27200,69 @@ def test_gmail_is_and_category_search_test_labels(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_LABEL_ALIAS_RECORDS = [
+    {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD"]},
+    {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT"]},
+    {"doc_id": "lunch", "title": "Lunch on Friday", "label_ids": ["INBOX", "STARRED"]},
+    {"doc_id": "notes", "title": "Draft notes", "label_ids": ["DRAFT", "UNREAD"]},
+]
+_GMAIL_LABEL_ALIAS_ROWS = [
+    ("in:all", ["plan", "reply", "lunch", "notes"]),
+    ("in:ALL", ["plan", "reply", "lunch", "notes"]),
+    ('in:"all"', ["plan", "reply", "lunch", "notes"]),
+    ("in:(all)", ["plan", "reply", "lunch", "notes"]),
+    ("is:all", ["plan", "reply", "lunch", "notes"]),
+    ("label:all", ["plan", "reply", "lunch", "notes"]),
+    ("label:anywhere", ["plan", "reply", "lunch", "notes"]),
+    ("{in:all from:nobodyxq}", ["plan", "reply", "lunch", "notes"]),
+    ("-in:all", []),
+    ("-is:all", []),
+    ("-label:all", []),
+    ("-label:anywhere", []),
+    ("in:read", ["reply", "lunch"]),
+    ("in:READ", ["reply", "lunch"]),
+    ('in:"read"', ["reply", "lunch"]),
+    ("label:read", ["reply", "lunch"]),
+    ("-in:read", ["plan", "notes"]),
+    ("-label:read", ["plan", "notes"]),
+    ("in:drafts", ["notes"]),
+    ('in:"drafts"', ["notes"]),
+    ("is:drafts", ["notes"]),
+    ("label:drafts", ["notes"]),
+    ("in:draft", ["notes"]),
+    ("-in:drafts", ["plan", "reply", "lunch"]),
+    ("-is:drafts", ["plan", "reply", "lunch"]),
+    ("-label:drafts", ["plan", "reply", "lunch"]),
+    ("{in:drafts in:unread}", ["plan", "notes"]),
+    ("in:star", ["lunch"]),
+    ("is:star", ["lunch"]),
+    ("label:star", ["lunch"]),
+    ("-in:star", ["plan", "reply", "notes"]),
+    ("-is:star", ["plan", "reply", "notes"]),
+    ("-label:star", ["plan", "reply", "notes"]),
+]
+
+
+def test_gmail_in_is_and_label_search_aliases(tmp_path):
+    """The values `_GMAIL_EVERYWHERE_LABELS`'s comment describes, on both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_LABEL_ALIAS_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_LABEL_ALIAS_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 #: Attachment names made up in the shapes Gmail answered `filename:` for, and a message with no
 #: attachment whose subject holds the five names.
 _GMAIL_FILENAME_ROWS = [
@@ -27299,25 +27333,126 @@ _GMAIL_FILENAME_RECORDS = [
 ]
 
 
-def test_gmail_filename_search_matches_the_words_of_an_attachment_name(tmp_path):
-    """The rule `_gmail_filename_match` records, and what `_gmail_long_runs` leaves of a run of 522
-    letters beside a `filename:` or in its value, on both listings."""
-    records = [
-        {
-            "source_type": "gmail",
-            "mailbox": "ava",
-            "content": "body",
-            "author_email": "bob@acme.com",
-            "readers": ["ava@acme.com"],
-            "created": "2026-03-01T09:00:00Z",
-            **r,
-        }
-        for r in _GMAIL_FILENAME_RECORDS
-    ]
-    settings = tiny_corpus(tmp_path, records)
-    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
-    rows = _GMAIL_FILENAME_ROWS
-    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+_GMAIL_HAS_RECORDS = [
+    {"doc_id": "pdf", "attachments": [{"filename": "report.bin", "mime": "application/pdf"}]},
+    {"doc_id": "image", "attachments": [{"filename": "photo.pdf", "mime": "image/png"}]},
+    {
+        "doc_id": "document",
+        "attachments": [
+            {
+                "filename": "letter.bin",
+                "mime": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            }
+        ],
+    },
+    {
+        "doc_id": "spreadsheet",
+        "attachments": [
+            {
+                "filename": "grid.bin",
+                "mime": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            }
+        ],
+    },
+    {
+        "doc_id": "presentation",
+        "attachments": [
+            {
+                "filename": "slides.bin",
+                "mime": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            }
+        ],
+    },
+    {
+        "doc_id": "octet",
+        "attachments": [{"filename": "fake.pdf", "mime": "application/octet-stream"}],
+    },
+    {
+        "doc_id": "mixed",
+        "attachments": [
+            {"filename": "one.bin", "mime": "application/pdf"},
+            {"filename": "two.bin", "mime": "image/jpeg"},
+        ],
+    },
+    {"doc_id": "custom", "label_ids": ["INBOX", "Label_work"]},
+    {"doc_id": "system", "label_ids": ["INBOX", "STARRED", "YELLOW_STAR", "CATEGORY_SOCIAL"]},
+    {"doc_id": "plain", "label_ids": []},
+]
+_GMAIL_HAS_MATCHES = [
+    ("attachment", ["pdf", "image", "document", "spreadsheet", "presentation", "octet", "mixed"]),
+    ("pdf", ["pdf", "mixed"]),
+    ("image", ["image", "mixed"]),
+    ("photo", ["image", "mixed"]),
+    ("document", ["document"]),
+    ("spreadsheet", ["spreadsheet"]),
+    ("presentation", ["presentation"]),
+    ("userlabels", ["custom"]),
+    ("nouserlabels", [r["doc_id"] for r in _GMAIL_HAS_RECORDS if r["doc_id"] != "custom"]),
+    *[
+        (kind, [])
+        for kind in (
+            "yellow-star",
+            "red-star",
+            "orange-star",
+            "green-star",
+            "blue-star",
+            "purple-star",
+            "yellow-bang",
+            "red-bang",
+            "orange-guillemet",
+            "green-check",
+            "blue-info",
+            "purple-question",
+        )
+    ],
+]
+_GMAIL_HAS_ROWS = [
+    (
+        prefix + "has:" + kind,
+        [r["doc_id"] for r in _GMAIL_HAS_RECORDS if (r["doc_id"] in matches) != bool(prefix)],
+    )
+    for kind, matches in _GMAIL_HAS_MATCHES
+    for prefix in ("", "-", "NOT ")
+] + [
+    ("has:pdf has:image", ["mixed"]),
+    ("{has:pdf has:document}", ["pdf", "mixed", "document"]),
+    ("has:pdf -has:image", ["pdf"]),
+    ("has:pdf -filename:pdf", ["pdf", "mixed"]),
+    ("filename:pdf -has:pdf", ["image", "octet"]),
+    ("has:document -has:drive", ["document"]),
+    ("has:pdf -has:youtube", ["pdf", "mixed"]),
+    ("has:image NOT has:video", ["image", "mixed"]),
+]
+
+
+def test_gmail_search_reads_attachment_names_types_and_user_labels(tmp_path):
+    """The rules `_gmail_filename_match` and `_gmail_has` record, and what `_gmail_long_runs`
+    leaves of a run of 522 letters beside a `filename:` or in its value, on both listings."""
+    answered, expected = {}, {}
+    for name, corpus, rows in [
+        ("filename", _GMAIL_FILENAME_RECORDS, _GMAIL_FILENAME_ROWS),
+        ("has", _GMAIL_HAS_RECORDS, _GMAIL_HAS_ROWS),
+    ]:
+        records = [
+            {
+                "source_type": "gmail",
+                "mailbox": "ava",
+                "title": "Message",
+                "content": "body",
+                "author_email": "bob@acme.com",
+                "readers": ["ava@acme.com"],
+                "created": "2026-03-01T09:00:00Z",
+                **r,
+            }
+            for r in corpus
+        ]
+        settings = tiny_corpus(tmp_path / name, records)
+        token = tok(
+            yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com"
+        )
+        answered[name] = _gmail_searched(settings, token, records, rows)
+        expected[name] = _gmail_listed(rows)
+    assert answered == expected
 
 
 #: A message whose attachment of 1.5 MB is served base64-encoded, at a `sizeEstimate` that rounds

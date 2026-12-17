@@ -108,10 +108,7 @@ QUERY_TOKENS = ("access_token", "bearer_token", "oauth_token")
 
 def family(path: str) -> str | None:
     """Which of the three envelopes a request path takes, or ``None`` for a non-Google route."""
-    for prefix, fam in _PREFIX_FAMILY:
-        if path.startswith(prefix):
-            return fam
-    return None
+    return next((fam for prefix, fam in _PREFIX_FAMILY if path.startswith(prefix)), None)
 
 
 def owns(path: str) -> bool:
@@ -227,6 +224,16 @@ def permission_denied() -> GoogleError:
         "The caller does not have permission",
         reason="forbidden",
         status="PERMISSION_DENIED",
+    )
+
+
+def insufficient_file_permissions() -> GoogleError:
+    """Drive's `GET /drive/v3/files/{fileId}/permissions` refusal for a caller without edit access,
+    measured 2026-12-15."""
+    return GoogleError(
+        403,
+        "The user does not have sufficient permissions for this file.",
+        reason="insufficientFilePermissions",
     )
 
 
@@ -1153,8 +1160,7 @@ def http_body(path: str, exc: HTTPException, query: Mapping[str, str] | None = N
     """
     message = getattr(exc, "message", None)
     if message is None:
-        detail = exc.detail
-        message = detail if isinstance(detail, str) else str(detail)
+        message = str(exc.detail)
     err: dict = {"code": exc.status_code, "message": message}
     if has_errors_array(family(path), xgafv(query)):
         entry = {"message": getattr(exc, "short", None) or message}

@@ -2024,10 +2024,147 @@ def _gmail_size_words(q: str) -> str:
     return _GMAIL_OP.sub(split, q)
 
 
+def _gmail_bang(q: str) -> str:
+    """A `!` in front of a term, read as the `-` real Gmail reads it as.
+
+    Measured against gmail.googleapis.com on 2026-12-15, comparing `messages.list` id sets on a
+    mailbox of 996 messages: `!x`, `(!x)`, `.!x`, `-!x`, `!!x`, `!-x` and `!! x` answered the
+    ids of `-x`; `the!x`, `the!!x` and `the!-x` those of `the -x`; `!the!x` those of `-the -x`;
+    `{!x the}` those of `{-x the}`; `!from:me`, `!(from:me)` and `from:!me` those of `-from:me`,
+    and likewise `subject:!the` and `subject:(!the)` those of `-subject:the`, `to:!me`,
+    `cc:!me` and `filename:!pdf` the negated operator, and `!label:inbox`, `!in:inbox`,
+    `!is:unread`, `!has:attachment`, `!larger:100K`, `!newer_than:30d` and `!after:2026/10/01`
+    the negated operator (the last as `before:2026/10/01`). Inside a word it still negates what
+    follows: `from:me!x`, `subject:the!x`, `after:2026/10/01!x` and `larger:100K!x` answered
+    the operator and `-x`, and `the!from:me` the ids of `the -from:me`. Past other punctuation
+    too: `x !@the` and `x!.the` answered the ids of `x -the`, and a run of two or more negates
+    past a space (`x !! the` as `x -the`) where one does not (`x ! the` as `x the`).
+
+    It negates nothing in front of a quoted value, a group of two terms, a brace group or a
+    `NOT`, or where no term follows: `x!`, `! x`, `NOT !x` and `!NOT x` answered the ids of
+    `x`, `!`, `!!` and `!.` every message, `!"x"` and `"!x"` the ids of `x`, `!"the x"` those
+    of `"the x"`, `!subject:"the"` those of `subject:"the"`, `!(from:me to:me)` those of
+    `from:me to:me` and `!{x the}` those of `{x the}`. Left as they are, as that measurement
+    left them: a `!` after the `:` of `label:`, `in:`, `is:`, `has:`, `after:`, `larger:` or
+    `newer_than:`, one inside a `label:`, `in:`, `is:` or `has:` value, and `the-!x`.
+    """
+    if "!" not in q:
+        return q
+    out: list[str] = []
+    i, in_quote = 0, False
+    while i < len(q):
+        ch = q[i]
+        if ch == '"':
+            in_quote = not in_quote
+            out.append(ch)
+            i += 1
+            continue
+        if ch != "!" or in_quote:
+            out.append(ch)
+            i += 1
+            continue
+        # The run of `!`/`-` this `!` sits in, and what follows it.
+        start = i
+        while i < len(q) and q[i] in "!-":
+            i += 1
+        run = q[start:i]
+        bangs = run.count("!")
+        before = "".join(out)
+        term = re.split(r"[\s({]", before)[-1]
+        # Left as measured: inside a label/in/is/has value, after a left operator's colon,
+        # and `the-!x` (a `-` touching a word, then the `!`).
+        left_value = re.match(r"-?(?:label|in|is|has):", term, re.IGNORECASE)
+        colon_op = re.search(r"(-?)([A-Za-z_]+):(\()?$", before)
+        if left_value or (before.endswith("-") and re.search(r"\w-$", before)):
+            out.append(run)
+            continue
+        if colon_op and colon_op.group(2).lower() not in (
+            "from",
+            "to",
+            "cc",
+            "bcc",
+            "subject",
+            "filename",
+        ):
+            out.append(run)
+            continue
+        # Past other punctuation between the run and its term (`!@the`, `!.the`), but not
+        # past a quote, bracket or colon, which decide the cases below.
+        j = i
+        while j < len(q) and not q[j].isalnum() and q[j] not in ' \t\n\r\f\v"(){}:':
+            j += 1
+        nxt = q[j] if j < len(q) else ""
+        # A `NOT` on either side: the pair negates nothing, so both go.
+        not_before = re.search(r"(?:^|[\s({])NOT[ \t]+$", before)
+        if not_before:
+            out = [before[: not_before.start()] + before[not_before.start() : not_before.end() - 4]]
+            i = j if nxt and not nxt.isspace() else i
+            continue
+        if re.match(r"NOT(?![\w])", q[j:]):
+            i = j + 3
+            continue
+        if colon_op:
+            # `from:!me` and `subject:(!the)` negate the operator itself.
+            if not colon_op.group(1):
+                out = [before[: colon_op.start()] + "-" + before[colon_op.start() :]]
+            i = j
+            continue
+        if nxt in ('"', "{") or re.match(r'[A-Za-z_]+:"', q[j:]):
+            i = j
+            continue
+        if nxt == "(":
+            depth, k, terms, quoted = 0, j, 1, False
+            while k < len(q):
+                c = q[k]
+                if c == '"':
+                    quoted = not quoted
+                elif not quoted:
+                    depth += (c == "(") - (c == ")")
+                    if depth == 1 and c.isspace() and q[k + 1 :].strip(" )"):
+                        terms = 2
+                    if depth == 0:
+                        break
+                k += 1
+            if terms > 1:
+                i = j
+                continue
+        if not nxt or nxt.isspace():
+            # One `!` before a space or nothing negates nothing; a run of two or more
+            # negates the term past the space.
+            rest = q[j:].lstrip(" \t")
+            if (
+                bangs >= 2
+                and rest
+                and not rest.startswith(('"', "{"))
+                and not re.match(r"NOT(?![\w])", rest)
+            ):
+                out.append(" -" if before and not before[-1].isspace() else "-")
+                i = len(q) - len(rest)
+            else:
+                i = j
+            continue
+        if not (nxt.isalnum() or nxt == "("):
+            i = j
+            continue
+        # Negate the following term once, however long the run. A `-` already in front
+        # (from `-!x`) is that negation; punctuation in front (`.!x`) is no part of it.
+        if before.endswith("-") and not re.search(r"\w-$", before):
+            pass
+        elif before and (before[-1].isalnum() or before[-1] in '")}]'):
+            out.append(" -")
+        elif before and not before[-1].isspace() and before[-1] not in "({":
+            out[-1] = "-"
+        else:
+            out.append("-")
+        i = j
+    return "".join(out)
+
+
 def _parse_gmail_q(q: str) -> tuple[str, dict]:
     """Split a Gmail search `q` into (free_text, operators). Honors from:/to:/cc:/bcc:/subject:/
     after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename:/rfc822msgid:/
     larger:/smaller:/size: — the rest is free text matched full-text."""
+    q = _gmail_bang(q)
     q = _gmail_size_words(q)
     q = _gmail_brace_leads(q)
     q, any_groups, not_any_groups = _gmail_braces(q)

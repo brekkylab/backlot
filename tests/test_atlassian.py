@@ -7029,7 +7029,9 @@ def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_p
         api = "/atlassian/wiki/rest/api"
         pid, cid = served_id("confluence", "p"), served_id("confluence", "c")
         content = f"{api}/content/{pid}"
+        child_content = f"{api}/content/{cid}"
         by_operation = f"{content}/restriction/byOperation"
+        child_by_operation = f"{child_content}/restriction/byOperation"
         rows = {
             f"{by_operation}?expand=read.content.restrictions.read.content": 400,
             f"{by_operation}?expand=read.content.restrictions.read.content.space": 400,
@@ -7054,6 +7056,26 @@ def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_p
             f"{content}?expand=%20restrictions.read.content": 200,
             f"{content}?expand=restrictions.read.restrictions.user": 200,
             f"{content}?expand=restrictions.read": 200,
+            # nested-page expansions naming restrictions.*.content (Confluence Cloud, 2026-12-15)
+            f"{content}?expand=ancestors.restrictions.read.content": 200,
+            f"{by_operation}?expand=read.content.ancestors.restrictions.read.content": 200,
+            f"{content}?expand=version.content.restrictions.read.content": 400,
+            f"{content}?expand=history.lastUpdated.content.restrictions.read.content": 400,
+            f"{content}?expand=space.homepage.restrictions.read.content": 400,
+            f"{child_content}?expand=ancestors.restrictions.read.content": 400,
+            f"{child_content}?expand=ancestors.restrictions.read": 200,
+            f"{child_content}?expand=version.content.restrictions.read": 200,
+            f"{child_content}?expand=version.content.restrictions.read.content": 400,
+            f"{child_content}?expand=history.lastUpdated.content.restrictions.read.content": 400,
+            f"{child_content}?expand=space.homepage.restrictions.read.content": 400,
+            f"{child_by_operation}?expand=read.content.ancestors.restrictions.read.content": 400,
+            f"{child_by_operation}?expand=read.content.version.content.restrictions.read.content": 400,
+            f"{child_by_operation}?expand=read.content.history.lastUpdated.content.restrictions.read.content": 400,
+            f"{child_by_operation}?expand=read.content.space.homepage.restrictions.read.content": 400,
+            f"{content}/child/page?expand=ancestors.restrictions.read.content": 400,
+            f"{content}/child/page?expand=version.content.restrictions.read.content": 400,
+            f"{api}/content?expand=ancestors.restrictions.read.content": 400,
+            f"{api}/search?cql=title=child&expand=content.ancestors.restrictions.read.content": 400,
             # an id naming no page is its 404 first
             f"{api}/content/1/restriction/byOperation?expand=read.content.restrictions.content": 404,
             f"{api}/content/1?expand=restrictions.read.content": 404,

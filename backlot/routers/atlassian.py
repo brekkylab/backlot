@@ -5511,7 +5511,8 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
 
 def _expands_content_in_restrictions(items: list[str]) -> bool:
     """Whether one of ``items``, the `expand` items of a page, names `content` at any depth after
-    the page's `restrictions`.
+    the page's `restrictions`, or after the `restrictions` of a page nested under `version.content`,
+    `history.lastUpdated.content` or `space.homepage`.
 
     Measured on Confluence Cloud, 2026-12-13 and 2026-12-15 (UTC): a content read answered a 400,
     `Cannot recursively expand : content` (:func:`errors_atlassian.cannot_recursively_expand`), to
@@ -5525,10 +5526,26 @@ def _expands_content_in_restrictions(items: list[str]) -> bool:
 
     On 2026-12-15 (UTC) a `content` listing, `child/page`, a `children.page` expansion and a CQL
     search (`content.restrictions.read.content`) answered that 400 for a page they held, and a 200
-    when they held none, so :func:`_confluence_page` asks this of each page it builds."""
-    return any(
-        item.startswith("restrictions.") and "content" in item.split(".")[1:] for item in items
-    )
+    when they held none, so :func:`_confluence_page` asks this of each page it builds. The same day
+    `restrictions.read.content` after `version.content`, `history.lastUpdated.content` and
+    `space.homepage` answered that 400 in all five answers on two pages with a parent, and on a page
+    with no parent too. A content read here serves none of those three members, so the items are
+    refused by name."""
+    prefixes: list[tuple[str, ...]] = [
+        ("version", "content"),
+        ("history", "lastUpdated", "content"),
+        ("space", "homepage"),
+    ]
+    for item in items:
+        parts = item.split(".")
+        if parts[0] == "restrictions" and "content" in parts[1:]:
+            return True
+        for prefix in prefixes:
+            n = len(prefix)
+            if tuple(parts[:n]) == prefix and len(parts) > n + 1 and parts[n] == "restrictions":
+                if "content" in parts[n + 1 :]:
+                    return True
+    return False
 
 
 def _restriction_items(items: list[str]) -> dict[str, list[list[str]]]:

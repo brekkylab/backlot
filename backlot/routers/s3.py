@@ -64,6 +64,12 @@ router = APIRouter(prefix="/s3", tags=["s3"])
 NS = "http://s3.amazonaws.com/doc/2006-03-01/"
 _DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>'
 _MAX_KEYS = 1000
+# What ListObjects, ListObjectsV2 and ListObjectVersions name between an entry's `ETag` and `Size`:
+# the algorithm and type of the checksum a HEAD in checksum mode answers for the object, here the
+# CRC-64/NVME of ``_crc64nvme`` for every one (s3.us-east-1.amazonaws.com, measured 2026-12-15).
+_LISTED_CHECKSUM = (
+    "<ChecksumAlgorithm>CRC64NVME</ChecksumAlgorithm><ChecksumType>FULL_OBJECT</ChecksumType>"
+)
 # Only this value of `list-type` selects the V2 shape. Real S3 answers the V1 shape for the
 # parameter absent and for every other value alike — `list-type=1`, `list-type=0` and
 # `list-type=bogus` all come back with `Marker` and without `KeyCount` (measured 2026-09-14).
@@ -1721,7 +1727,7 @@ def _list_objects(
             f"<Contents><Key>{_xml_listing_text(enc(val))}</Key>"
             f"<LastModified>{synth.s3_iso(ts)}</LastModified>"
             f"<ETag>{_xml_listing_text(synth.s3_etag(r['key'], r['content']))}</ETag>"
-            f"<Size>{len(r['content'].encode())}</Size>{owner}"
+            f"{_LISTED_CHECKSUM}<Size>{len(r['content'].encode())}</Size>{owner}"
             f"<StorageClass>{escape(r['subtype'] or 'STANDARD')}</StorageClass></Contents>"
         )
     for val in [v for kind, v in entries if kind == "cp"]:
@@ -1971,7 +1977,7 @@ def _list_object_versions(request: Request, conn, bucket: str, visible, max_keys
             f"<IsLatest>true</IsLatest>"
             f"<LastModified>{synth.s3_iso(r['updated_ts'] or r['created_ts'])}</LastModified>"
             f"<ETag>{_xml_listing_text(synth.s3_etag(r['key'], r['content']))}</ETag>"
-            f"<Size>{len(r['content'].encode())}</Size>{owner}"
+            f"{_LISTED_CHECKSUM}<Size>{len(r['content'].encode())}</Size>{owner}"
             f"<StorageClass>{escape(r['subtype'] or 'STANDARD')}</StorageClass></Version>"
         )
     for val in [v for kind, v in entries if kind == "cp"]:

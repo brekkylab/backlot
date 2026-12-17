@@ -510,8 +510,8 @@ _MAX_A1_ROW = 214748354
 #   names `A1001`), and a refused whole column or row is named by its letters or numbers alone,
 #   one column or row collapsing as one cell does (`ZZ:ZZ` names `ZZ`, `AA:AB` names `AA:AB`,
 #   `C[26]` names `AA`, `R[1000]:R[1000]` names `1001`, `1001:1002` names `1001:1002`).
-# * a number takes at most NINE digits, leading zeros counted: measured on 2026-12-16, `R999999999C1`
-#   is read and then refused by the grid rule, while `R1000000000C1`, `R0000000001C1`,
+# * a number takes at most NINE digits, leading zeros counted: measured 2026-12-16, `R999999999C1`
+#   is read and then refused by the grid rule, while `R0000000001C1`, `R1C0000000001`,
 #   `R[0000000001]C1` and `R1C1:R1000000000C2` are "Unable to parse range" as sent. Nine digits
 #   with leading zeros are fine (`R000000001C1` is A1, `R[000000001]C1` is A2).
 # * whitespace is refused wherever it was tried — around the whole, around the bang, around the
@@ -538,9 +538,9 @@ class _End(NamedTuple):
 
 
 def _a1_row_number(digits: str) -> int:
-    """The row number ``digits`` names, with its leading zeros dropped first: a run longer than
-    `_MAX_A1_ROW` is read as 0, which no row is, and no integer is ever built from more than the
-    ten digits the bound has, which is what a 4301-digit run would otherwise raise on."""
+    """The row number ``digits`` names, its leading zeros dropped, or 0, which no row is, when more
+    digits are left than `_MAX_A1_ROW` has: `int` is never handed a longer run, which past 4300
+    digits raises."""
     significant = digits.lstrip("0") or "0"
     return int(significant) if len(significant) <= len(str(_MAX_A1_ROW)) else 0
 
@@ -786,8 +786,10 @@ def _a1_title(title: str) -> str:
     is not itself a cell reference. An embedded apostrophe doubles.
 
     Measured 2026-09-12 on sheets so named: `R1C1` and `RC` echo quoted (`'RC'!A1`), as `A1` does,
-    while `A`, no reference on its own, echoes bare (`A!A1:Z1000`)."""
-    if _A1_PLAIN.fullmatch(title) and _a1_classify(title) is None:
+    while `A`, no reference on its own, echoes bare (`A!A1:Z1000`). The numbers in a title do not
+    decide, its shape does: measured 2026-12-17, `A0`, `R0C1`, `A214748355`, `R1000000000` and
+    `R0000000001C1`, none of which a range can name, echo quoted too, while `AAAA1` echoes bare."""
+    if _A1_PLAIN.fullmatch(title) and _a1_classify(re.sub(r"[0-9]+", "1", title)) is None:
         return title
     return "'" + title.replace("'", "''") + "'"
 

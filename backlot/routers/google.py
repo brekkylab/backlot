@@ -3936,6 +3936,11 @@ _DRIVE_Q_TOKEN = re.compile(
     r"|(?P<str>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")"
     r"|(?P<word>[A-Za-z_][A-Za-z0-9_]*))"
 )
+#: What Java's `String.trim` takes off both ends of a string: each character up to U+0020. Drive
+#: files.list refused a `writers` or `readers` value this leaves empty with the 400 at `q`: `''`
+#: in `writers` on 2026-12-15, and `' '`, a tab, U+0001 and U+001F alone in each on 2026-12-17,
+#: where U+00A0 alone listed no file.
+_DRIVE_Q_TRIM = "".join(map(chr, range(0x21)))
 # Nesting past this is refused here and read by real: 2,000 parentheses around a term, and 400
 # groups each inside the last one's `and`, were served on 2026-10-21, where 4,000 and 800 overran
 # the URL. The parser is recursive, so an unbounded query answered 500 where this section's contract
@@ -4087,8 +4092,8 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
                 raise unmodelled(field)
             if field not in terms.collections:
                 raise _drive_q_refused()
-            if field in ("writers", "readers") and not text:
-                raise _drive_q_refused()  # `'' in writers` (Drive files.list, 2026-12-15)
+            if field in ("writers", "readers") and not (text or "").strip(_DRIVE_Q_TRIM):
+                raise _drive_q_refused()
             if field == "parents" and _ascii_lower(text or "") == "root":
                 # `ROOT`, `Root` and `rOoT` listed the files `root` lists, and ` root` and `root `
                 # were the 404 (Drive files.list, 2026-12-02), so only ASCII case is folded.
@@ -4264,7 +4269,9 @@ def _drive_q_eval(node, f: dict, me: str | None, fulltext: dict[str, set[str]]) 
         # The addresses `_drive_permission_facts` reads off the file's permissions, in any letter
         # case, and the value `me` alone is the caller `_drive_owned_by` names: in the measurement
         # that docstring cites, the member's address in upper case and `"me"` listed what
-        # `'me' in writers` lists, and `'ME'` and `' me'` listed nothing.
+        # `'me' in writers` lists, and `'ME'` and `' me'` listed nothing. A value is matched as
+        # written: the member's address with a space, a tab or U+0001 before it or U+0001 after it
+        # listed no file (Drive files.list, 2026-12-17).
         if value == "me":
             return any(_drive_owned_by(who, me) for who in f[field])
         return value.lower() in f[field]

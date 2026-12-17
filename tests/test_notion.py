@@ -1713,8 +1713,20 @@ def test_notion_search_lists_the_databases_in_the_versions_shape(client, admin_h
         # shapes.
         fetched.pop("request_id", None)
         row = (version, query, value)
-        answered[row] = ({r["object"] for r in listed}, len(listed) < len(s["results"]), got)
-        expected[row] = ({kind}, body == {"query": ""}, fetched)
+        answered[row] = (
+            {r["object"] for r in listed},
+            len(listed) < len(s["results"]),
+            got,
+            "archived" in got,
+            got.get("in_trash"),
+        )
+        expected[row] = (
+            {kind},
+            body == {"query": ""},
+            fetched,
+            version != "2026-03-11",
+            False,
+        )
     assert answered == expected
 
 
@@ -2466,25 +2478,39 @@ _MEMBER_ROWS = [
 ]
 
 
-@pytest.mark.parametrize(
-    "label, method, path, version, listed, members",
-    _MEMBER_ROWS,
-    ids=[row[0] for row in _MEMBER_ROWS],
-)
-def test_notion_an_object_carries_reals_members_in_reals_order(
-    client, admin_h, tokens_yaml, label, method, path, version, listed, members
-):
-    h = {**admin_h, "Notion-Version": version}
-    if label == "me as a person":
-        h["Authorization"] = f"Bearer {tok(tokens_yaml, 'bob@acme.com')}"
-    body = {"filter": {"property": "object", "value": "page"}} if path == "search" else {}
-    r = client.request(
-        method, f"/notion/v1/{path}", headers=h, json=body if method == "POST" else None
-    )
-    assert r.status_code == 200, r.text
-    got = r.json()[listed][0] if listed else r.json()
-    expected = [got.get("type") if m == "<type>" else m for m in members]
-    assert list(got) == (expected if listed else [*expected, "request_id"])
+def test_notion_an_object_carries_reals_members_in_reals_order(client, admin_h, tokens_yaml):
+    rows = [
+        *_MEMBER_ROWS,
+        ("database's block", "GET", f"blocks/{_TASKS_DB}", "2025-09-03", None, _BLOCK_MEMBERS),
+        ("row's block", "GET", f"blocks/{_ROW_ID}", "2025-09-03", None, _BLOCK_MEMBERS),
+    ]
+    rows += [
+        (
+            label + " 2026",
+            method,
+            path,
+            "2026-03-11",
+            listed,
+            [member for member in members if member != "archived"],
+        )
+        for label, method, path, version, listed, members in rows
+        if version == "2025-09-03" and "archived" in members
+    ]
+    answered, wanted = {}, {}
+    for label, method, path, version, listed, members in rows:
+        h = {**admin_h, "Notion-Version": version}
+        if label == "me as a person":
+            h["Authorization"] = f"Bearer {tok(tokens_yaml, 'bob@acme.com')}"
+        body = {"filter": {"property": "object", "value": "page"}} if path == "search" else {}
+        r = client.request(
+            method, f"/notion/v1/{path}", headers=h, json=body if method == "POST" else None
+        )
+        got = r.json()[listed][0] if listed else r.json()
+        expected = [got.get("type") if m == "<type>" else m for m in members]
+        flags = {key: False for key in ("in_trash", "archived") if key in members}
+        answered[label] = (r.status_code, list(got), {key: got.get(key) for key in flags})
+        wanted[label] = (200, expected if listed else [*expected, "request_id"], flags)
+    assert answered == wanted
 
 
 _PARENT_RECORDS = [

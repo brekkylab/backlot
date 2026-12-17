@@ -12223,15 +12223,12 @@ def test_drive_q_reads_what_real_reads_past_the_reference(q_corpus):
 
 
 def test_drive_q_refuses_a_documented_term_it_holds_no_fact_for(q_corpus):
-    """`writers`, `readers`, `visibility` and the two map-valued terms are the reference's, and a
-    corpus record carries nothing to answer them from, so the refusal says so."""
+    """The two map-valued terms are the reference's, and a corpus record carries nothing to answer
+    them from, so the refusal says so."""
     settings = q_corpus
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}
         for q in (
-            "'mia@x.com' in writers",
-            "'mia@x.com' in readers",
-            "visibility = 'anyoneCanFind'",
             # The reference's own spelling for the two map-valued terms: `{` is a token, so the
             # field is read and named before the brace can be refused.
             "properties has { key='x' and value='y' }",
@@ -12242,6 +12239,119 @@ def test_drive_q_refuses_a_documented_term_it_holds_no_fact_for(q_corpus):
             err = r.json()["error"]
             assert "is not evaluated by Backlot" in err["message"], q
             assert err["errors"][0]["location"] == "q"
+
+
+_PERMISSION_RECORDS = [
+    {
+        "source_type": "google_drive",
+        "doc_id": "open",
+        "folder": "shared",
+        "title": "Open plan",
+        "content": "open",
+        "author_email": "ann@x.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "google_drive",
+        "doc_id": "lent",
+        "folder": "private",
+        "title": "Lent plan",
+        "content": "lent",
+        "author_email": "ann@x.com",
+        "visibility": "private",
+        "readers": ["user:bob@x.com", "group:eng"],
+    },
+    {
+        "source_type": "google_drive",
+        "doc_id": "bobs",
+        "folder": "private",
+        "title": "Bob's plan",
+        "content": "bobs",
+        "author_email": "bob@x.com",
+        "visibility": "private",
+        "readers": ["user:bob@x.com"],
+    },
+]
+
+
+@pytest.fixture(scope="module")
+def permission_corpus(tmp_path_factory):
+    """`_PERMISSION_RECORDS` built."""
+    return tiny_corpus(tmp_path_factory.mktemp("permission_corpus"), _PERMISSION_RECORDS)
+
+
+_ALL_PLANS = {"Open plan", "Lent plan", "Bob's plan"}
+
+
+def test_drive_q_answers_writers_readers_and_visibility_from_the_permissions(permission_corpus):
+    """`in writers`, `in readers` and `visibility` over the permissions `permissions.list` serves:
+    the owner a writer, each user and group grant a reader, an organization grant `anyoneCanFind`
+    and the rest `limited`; for the admin token, then for Bob, whose `me` is his own address; and
+    an empty address or a value `visibility` does not take is the 400 at `q`. A folder's
+    permissions are its files' grants with no owner."""
+    import yaml
+
+    settings = permission_corpus
+    with client_for(settings) as client:
+        admin = {"Authorization": f"Bearer {settings.admin_token}"}
+        tokens = {
+            u["email"]: u["token"]
+            for u in yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["users"]
+        }
+        bob = {"Authorization": f"Bearer {tokens['bob@x.com']}"}
+
+        def names(h, q):
+            r = client.get("/drive/v3/files", headers=h, params={"q": q, "fields": "files(name)"})
+            assert r.status_code == 200, f"{q}: {r.text}"
+            return {f["name"] for f in r.json()["files"]}
+
+        for q, expected in (
+            ("'ann@x.com' in writers", {"Open plan", "Lent plan"}),
+            ("'ANN@X.COM' in writers", {"Open plan", "Lent plan"}),
+            ("'bob@x.com' in writers", {"Bob's plan"}),
+            ("'bob@x.com' in readers", {"Lent plan", "Bob's plan", "private"}),
+            ("'eng@x.com' in readers", {"Lent plan", "private"}),
+            ("'eng@x.com' in writers", set()),
+            ("'nobody@x.com' in readers", set()),
+            ("'zzz' in writers", set()),
+            ("not 'ann@x.com' in writers", {"Bob's plan", "shared", "private"}),
+            ("visibility = 'anyoneCanFind'", {"Open plan", "shared"}),
+            ("visibility = 'limited'", {"Lent plan", "Bob's plan", "private"}),
+            ("visibility != 'limited'", {"Open plan", "shared"}),
+            ("not visibility = 'anyoneCanFind'", {"Lent plan", "Bob's plan", "private"}),
+            ("visibility = 'anyoneWithLink'", set()),
+            ("visibility = 'domainCanFind'", set()),
+            ("'me' in writers", set()),
+        ):
+            assert names(admin, q) == expected, q
+        for q, expected in (
+            ("'me' in writers", {"Bob's plan"}),
+            ('"me" in writers', {"Bob's plan"}),
+            ("'me' in readers", {"Lent plan", "Bob's plan", "private"}),
+            ("not 'me' in writers and visibility = 'limited'", {"Lent plan", "private"}),
+            ("'ME' in writers", set()),
+            ("' me' in writers", set()),
+        ):
+            assert names(bob, q) == expected, q
+        for q in (
+            "'' in writers",
+            "'' in readers",
+            "'me' in Writers",
+            "'me' in commenters",
+            "writers = 'me'",
+            "writers in 'me'",
+            "visibility = 'LIMITED'",
+            "visibility = 'private'",
+            "visibility = ''",
+            "visibility contains 'limited'",
+            "visibility > 'limited'",
+            "visibility",
+        ):
+            r = client.get("/drive/v3/files", headers=admin, params={"q": q})
+            assert r.status_code == 400, f"{q}: {r.text}"
+            err = r.json()["error"]
+            assert err["message"] == "Invalid Value", q
+            assert (err["errors"][0]["reason"], err["errors"][0]["location"]) == ("invalid", "q")
 
 
 def test_drive_q_shapes_clients_send_still_parse(q_corpus):

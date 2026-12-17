@@ -670,15 +670,16 @@ def _paged(items: list, ids: list[str], start: int, size: int | None):
 
 # The objects below carry real's members in real's order, as api.notion.com answered one object of
 # each kind on 2026-10-20 under 2025-09-03, and under 2022-06-28 too for a page, a row, the block of
-# each and a database: a child block, a data source, the bot and a person beside those.
+# each and a database: a child block, a data source, the bot and a person beside those. A comment's
+# order was measured on 2026-12-15 under 2022-06-28, 2025-09-03 and 2026-03-11.
 
 
 def _partial_user(email: str) -> dict:
     """The user member real puts on `created_by` / `last_edited_by`: `object` and `id` only.
 
     Measured against api.notion.com on 2026-09-30: a page, a row, a block, a database and a data
-    source answer this two-member user there, while `GET /v1/users/{id}` keeps the full person
-    `_user_obj` renders.
+    source answer this two-member user there, and a comment's `created_by` is the same on
+    2026-12-15, while `GET /v1/users/{id}` keeps the full person `_user_obj` renders.
     """
     return {"object": "user", "id": synth.notion_user_id(email or "")}
 
@@ -1568,12 +1569,14 @@ async def list_comments(request: Request):
             "discussion_id": synth.notion_id(f"disc:{row['id']}"),
             "created_time": synth.rfc3339_minute(c["created_ts"]),
             "last_edited_time": synth.rfc3339_minute(c["created_ts"]),
-            # Measured against api.notion.com on 2026-12-15 (and Notion's published comment
-            # schema): `created_by` is the two-member partial user, followed by `display_name`,
-            # `original_content_deleted` and `has_pending_attachments`; corpus comments are written
-            # by people (`type: "user"`).
             "created_by": _partial_user(c["author_email"]),
             "rich_text": synth.notion_rich_text(c["body"]),
+            # Each comment real answered on 2026-12-15 was an integration's, with `display_name`
+            # `{"type": "integration", "resolved_name": <the integration's name>}` and the two flags
+            # `false`. A corpus comment's author is a person, so its type is `user`, one of the
+            # types Notion's OpenAPI document lists, and its name the one `_user_obj` serves. That
+            # value is not measured: real refuses `"type": "user"` from an internal integration
+            # (400, 2026-12-17).
             "display_name": {"type": "user", "resolved_name": _user_name(conn, c["author_email"])},
             "original_content_deleted": False,
             "has_pending_attachments": False,

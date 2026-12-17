@@ -327,18 +327,23 @@ def test_record_keeps_a_tests_exchanges_outcome_and_coverage(tmp_path, monkeypat
     not import `backlot` from its own root, so a fixture project could not stand in."""
     monkeypatch.chdir(REPO)
     test = "tests/test_cross_vendor.py::test_meta_users_directory"
+    # streams each response with `iter_raw` after the plugin has recorded its body
+    streams = "tests/test_github.py::test_github_a_head_is_the_get_with_the_body_left_off"
     out = tmp_path / "rec"
-    assert invariance.main(["record", str(out), test, "-o", "addopts=", "-p", "no:warnings"]) == 0
+    args = ["record", str(out), test, streams, "-o", "addopts=", "-p", "no:warnings"]
+    assert invariance.main(args) == 0
     traffic = invariance._traffic(out)
     # the `org` fixture's directory read, the test's own, then the two repo listings it compares
     assert [
-        (t, i, r["request"]["url"].split("?")[0], r["status"]) for (t, i), r in traffic.items()
+        (t, i, r["request"]["url"].split("?")[0], r["status"])
+        for (t, i), r in traffic.items()
+        if t == test
     ] == [
         (test, 0, "http://testserver/_meta/users", 200),
         (test, 1, "http://testserver/_meta/users", 200),
         (test, 2, "http://testserver/github/orgs/acme/repos", 200),
         (test, 3, "http://testserver/github/orgs/acme/repos", 200),
     ]
-    assert invariance._outcomes(out) == {test: "passed"}
-    assert json.loads((out / "meta.json").read_text(encoding="utf-8"))["passed"] == 1
+    assert invariance._outcomes(out) == {test: "passed", streams: "passed"}
+    assert json.loads((out / "meta.json").read_text(encoding="utf-8"))["passed"] == 2
     assert any(f.startswith("backlot/") for f in invariance._coverage(out))

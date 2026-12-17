@@ -151,7 +151,12 @@ def _patch_transport():
             raise
         record["status"] = response.status_code
         record["headers"] = response.headers.multi_items()
-        record["body"] = _body(response.read())
+        # Read a second response over the same in-memory stream, so the test's own can still be
+        # streamed (`iter_raw`), which raises once a response has been read.
+        copy = type(response)(
+            response.status_code, headers=response.headers, stream=response.stream
+        )
+        record["body"] = _body(copy.read())
         _traffic_fh.write(json.dumps(record) + "\n")
         return response
 

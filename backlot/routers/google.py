@@ -4443,8 +4443,8 @@ def _drive_q_reads_permissions(query) -> bool:
 def _drive_permission_facts(grants, owner_email: str | None) -> dict:
     """`writers`, `readers` and `visibility` read off the permissions `_drive_permissions` serves
     for these grants and this owner: the owner a writer, each user and group a reader, and a file
-    an organization grant shares, served as an `anyone` permission with `allowFileDiscovery` true,
-    `anyoneCanFind`. Real keyed the two collections on a `user` or `group` permission's address,
+    an organization grant shares, served as an `anyone` permission with `allowFileDiscovery` false,
+    `anyoneWithLink`. Real keyed the two collections on a `user` or `group` permission's address,
     `writers` on role `owner` or `writer` and `readers` on any role, and `visibility` on the file's
     `anyone` or `domain` permission and its `allowFileDiscovery`, `limited` where it had neither,
     measured on Drive files.list on 2026-12-15 over a Workspace member's 268 files."""
@@ -4454,7 +4454,7 @@ def _drive_permission_facts(grants, owner_email: str | None) -> dict:
     visibility = "limited"
     for ptype, pid in grants:
         if ptype == "org":
-            visibility = "anyoneCanFind"
+            visibility = "anyoneWithLink"
         elif ptype == "group":
             readers.add(f"{pid}@{domain}".lower())
         else:

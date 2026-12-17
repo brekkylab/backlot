@@ -39,6 +39,7 @@ from pydantic import BaseModel, ConfigDict
 from backlot import ascii_folding, auth, published, store, synth
 from backlot.acl import Caller
 from backlot.config import get_settings
+from backlot.errors.atlassian import _JAVA_TRIMMED, strip_java_whitespace, uppercase_control_escapes
 from backlot.errors.atlassian import _java_double as _parse_java_double
 from backlot.openapi import qp
 from backlot.routers import json_body
@@ -83,12 +84,19 @@ class HubspotPage(_HLoose):
     results: list[dict] = []
 
 
-# Only parameters Backlot actually honours are advertised: `propertiesWithHistory` and inline
-# `associations` expansion are not implemented, and declaring them would have clients ask for data
-# that silently never arrives (worse for `propertiesWithHistory`, which also makes the official
-# client drop its page size to 50).
-_P_LIST = [qp("limit", "integer"), qp("after"), qp("properties"), qp("archived", "boolean")]
-_P_READ = [qp("properties"), qp("archived", "boolean")]
+# Only parameters Backlot actually honours are advertised: `propertiesWithHistory` is not
+# implemented, and declaring it would have clients ask for data that silently never arrives
+# (worse there, it also makes the official client drop its page size to 50). The `associations`
+# expansion a read or a listing honours is advertised on those routes only — search and
+# batch/read still do not read it.
+_P_LIST = [
+    qp("limit", "integer"),
+    qp("after"),
+    qp("properties"),
+    qp("archived", "boolean"),
+    qp("associations"),
+]
+_P_READ = [qp("properties"), qp("archived", "boolean"), qp("associations"), qp("idProperty")]
 _P_ASSOC = [qp("limit", "integer"), qp("after")]
 
 _FILTER_SCHEMA = {
@@ -156,8 +164,34 @@ _B_BATCH = {
 # --------------------------------------------------------------------------- helpers
 
 
+# A UTF-16 surrogate, which a `\ud800` escape in a body that no low surrogate follows decodes
+# to. UTF-8 has no bytes for one, so `JSONResponse` raises on it.
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+class _EscapedJSONResponse(JSONResponse):
+    """`JSONResponse` with each surrogate written as a `\\u` escape in upper-case hex: real echoed
+    a `\\ud800` sent as a sort `direction` and as a `filterGroups` element as `\\uD800`
+    (2026-11-15)."""
+
+    def render(self, content) -> bytes:
+        text = json.dumps(content, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return _SURROGATE.sub(lambda m: f"\\u{ord(m[0]):04X}", text).encode()
+
+
+class _UppercaseEscapedJSONResponse(_EscapedJSONResponse):
+    """`_EscapedJSONResponse` with each control character's own `\\u` escape in upper-case hex
+    too, as `errors.atlassian.uppercase_control_escapes` writes it: batch/read's 207, the one
+    answer measured to take that spelling. Its 200 keeps `JSONResponse`'s own."""
+
+    def render(self, content) -> bytes:
+        text = json.dumps(content, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        text = _SURROGATE.sub(lambda m: f"\\u{ord(m[0]):04X}", text)
+        return uppercase_control_escapes(text).encode()
+
+
 def _error(status: int, message: str, category: str = "VALIDATION_ERROR") -> JSONResponse:
-    return JSONResponse(
+    return _EscapedJSONResponse(
         status_code=status, content={"status": "error", "message": message, "category": category}
     )
 
@@ -222,7 +256,7 @@ async def correlate(request: Request, response: Response) -> Response:
         members = list(content.items())
         at = list(content).index("message") + 1
         content = dict([*members[:at], ("correlationId", rid), *members[at:]])
-        body = JSONResponse(content).body
+        body = _EscapedJSONResponse(content).body
     headers = {
         k: v for k, v in response.headers.items() if k not in ("content-length", "content-type")
     }
@@ -322,6 +356,27 @@ def rate_limit_headers(request: Request, status_code: int) -> dict[str, str]:
 _HUBSPOT_BATCH_MAX = 100
 _HUBSPOT_BATCH_TOO_MANY = (
     "The maximum number of inputs supported in a batch is 100. "
+    "Please reduce the number of items and try again"
+)
+
+# A listing and a batch/read that ask for property histories take 50, not 100. Measured against
+# api.hubapi.com's contacts on 2026-11-28: `limit=51` with `propertiesWithHistory=nosuch`, and
+# `limit=100` and `limit=101` with `=email`, drew the listing's message below, where `limit=51`
+# with an empty `propertiesWithHistory=` was 200 and `limit=0` with `=email` the below-1 message.
+# A batch of 51 inputs with `["nosuch"]` and one of 101 with `["email"]` drew the batch's message,
+# where 50 with `["email"]`, and 51 with `[]` or without the member, were 207. On 2026-12-05,
+# `limit=51` was served beside a `propertiesWithHistory` of a space, a tab, `,`, `, ,`, U+001F or
+# U+3000, and refused beside one of U+0001, U+0085 or U+00A0 and beside an empty one repeated with
+# `email` before or after it. A named property drew the same 400 on companies, deals and `0-1`, and
+# on the `archived=true` listings of contacts and of meetings, the second ahead of
+# `_NO_ARCHIVED_PAGING`'s 400. A batch of 50 ids in 51 inputs with `["email"]` was 207, and 51
+# inputs with `[""]` drew the batch's message.
+_HISTORY_MAX = 50
+_HISTORY_LIMIT_TOO_HIGH = (
+    "You can only request at most 50 objects in one request for properties with history."
+)
+_HISTORY_BATCH_TOO_MANY = (
+    "The maximum number of inputs supported in a batch request for property histories is 50. "
     "Please reduce the number of items and try again"
 )
 
@@ -450,19 +505,26 @@ def blocks_a_header_value(headers: list[tuple[bytes, bytes]]) -> bool:
 
 #: The page :func:`cloudflare_block` answers, with ``{ray}`` and ``{ip}`` where it puts the
 #: request's Ray ID and the client's address, the only bytes that differed across 34 of real's
-#: answers on 2026-10-30.
+#: answers on 2026-10-30, and `hubapi.com` where it puts the ``host`` it is given.
 _BLOCK_PAGE = (Path(__file__).parent.parent / "data" / "hubspot_block.html").read_bytes()
 
 
-def cloudflare_block(request: Request) -> Response:
+def cloudflare_block(
+    request: Request, *, host: str = "hubapi.com", ray: str | None = None
+) -> Response:
     """Cloudflare's 403 block page, titled `Attention Required! | Cloudflare`, on
     `text/html; charset=UTF-8` with the headers below. Real's Ray ID was 16 lower-case hex digits in
     each of the 34 answers :data:`_BLOCK_PAGE` was read from, a different one each time, and the
-    same as the `CF-RAY` header's up to its `-`; here it is 16 random ones. The address is the
-    client's as the server saw it, where real's was the address the probe sent from."""
-    ray = secrets.token_hex(8)
+    same as the `CF-RAY` header's up to its `-`; absent a supplied ``ray``, here it is 16 random
+    ones. The address is the client's as the server saw it, where real's was the address the probe
+    sent from."""
+    ray = secrets.token_hex(8) if ray is None else ray
     address = request.client.host if request.client else ""
-    body = _BLOCK_PAGE.replace(b"{ray}", ray.encode()).replace(b"{ip}", address.encode())
+    body = (
+        _BLOCK_PAGE.replace(b"hubapi.com", host.encode("ascii"))
+        .replace(b"{ray}", ray.encode("ascii"))
+        .replace(b"{ip}", address.encode())
+    )
     return Response(
         body,
         status_code=403,
@@ -560,14 +622,20 @@ def _limit_out_of_range(message: str, n: int, category: str = "VALIDATION_ERROR"
     )
 
 
-def _listing_limit(request: Request) -> int | JSONResponse:
-    """The object listing's `limit` (`_query_limit`), or real's 400 for one below 1 or past
-    `_PAGE_MAX`."""
-    n = _query_limit(request, 10)
-    if isinstance(n, JSONResponse):
-        return n
+def _listing_limit(request: Request, n: int) -> int | JSONResponse:
+    """``n``, the object listing's `limit` as `_query_limit` reads it, or real's 400 for one below
+    1, past `_HISTORY_MAX` beside a `propertiesWithHistory` that names a property, or past
+    `_PAGE_MAX`. A `propertiesWithHistory` names one when a comma-separated piece of any of its
+    values keeps a character through `strip_java_whitespace`."""
     if n < 1:
         return _limit_out_of_range("Limit must be greater than or equal to 1.", n)
+    names = (
+        strip_java_whitespace(name)
+        for value in request.query_params.getlist("propertiesWithHistory")
+        for name in value.split(",")
+    )
+    if n > _HISTORY_MAX and any(names):
+        return _limit_out_of_range(_HISTORY_LIMIT_TOO_HIGH, n)
     if n > _PAGE_MAX:
         return _limit_out_of_range("You can only request at most 100 objects in one request.", n)
     return n
@@ -586,7 +654,7 @@ def _assoc_limit(request: Request) -> int | JSONResponse:
     return n
 
 
-def _unreadable_limit(raw: bytes, value) -> JSONResponse | None:
+def _unreadable_limit(raw: bytes, value, occurrences: dict | None = None) -> JSONResponse | None:
     """Real's 400 for a search body `limit` it cannot read as a Java `int`, or None. Measured
     against api.hubapi.com on 2026-11-13: it names a boolean, an array or an object where it
     starts; a number outside Java's int (`2147483648`, `1e10`, `-2147483649.0`) just past it, with
@@ -598,9 +666,9 @@ def _unreadable_limit(raw: bytes, value) -> JSONResponse | None:
         text = (
             f"Cannot deserialize value of type `int` from {kind} value (token `JsonToken.{token}`)"
         )
-        return _invalid_at(raw, ("limit",), text)
+        return _invalid_at(raw, ("limit",), text, occurrences)
     if isinstance(value, (int, float)) and not -(2**31) <= value <= 2**31 - 1:
-        return _past_int(raw, ("limit",))
+        return _past_int(raw, ("limit",), occurrences)
     if isinstance(value, str):
         text = value.strip(_TRIM)
         if text not in ("", "null") and _java_int(text) is None:
@@ -654,37 +722,85 @@ def _first_query(qp, name: str):
     return values[0] if values else None
 
 
+def _java_case_key(value: str) -> str:
+    """``value`` with each character upper-cased and then lower-cased, keeping a character whose
+    mapping is longer than one, so two strings share a key when Java's `equalsIgnoreCase` calls
+    them equal. Java lower-cases U+0130 to `i`, where Python's lower case of it is two
+    characters."""
+    out = []
+    for c in value:
+        upper = c.upper() if len(c.upper()) == 1 else c
+        lower = "i" if upper == "\u0130" else upper.lower()
+        out.append(lower if len(lower) == 1 else upper)
+    return "".join(out)
+
+
 def _props(row) -> dict:
     return store.jcol(row, "properties", {}) or {}
 
 
-def _record(row, keep: list[str] | None = None) -> dict:
+def _served_property(value):
+    """One CRM property as the object reads serve it. Measured against api.hubapi.com on 2026-11-28,
+    every property the listing, ``GET`` by id, search and batch/read served was a string or null: a
+    number its text (``"1.0"``, ``"1.5"``, ``"100"``, ``"-0.0"``), a bool or a booleancheckbox
+    enumeration ``"true"`` or ``"false"``, and a multi-select its options joined by ``;``. A list of
+    strings, numbers and booleans is a multi-select here, as :func:`_values_of` reads it. An object
+    and any other list are served as stored, since no property read was one.
+    """
+    # A bool is an int, and str(True) is "True". HubSpot serves "true".
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, list) and all(isinstance(v, (str, int, float)) for v in value):
+        return ";".join(_served_property(v) for v in value)
+    return value
+
+
+def _crm_time(second: int | float) -> str:
+    """HubSpot `createdAt` and `updatedAt` carry milliseconds (api.hubapi.com,
+    `POST /crm/v3/objects/{objectType}/search` on nine object types, measured 2026-11-13)."""
+    whole, millis = divmod(round(second * 1000), 1000)
+    clock = synth.utc_datetime(whole).isoformat(timespec="seconds")
+    return clock.removesuffix("+00:00") + f".{millis:03d}Z"
+
+
+def _record(row, keep: list[str] | None = None, associations: dict | None = None) -> dict:
     """One CRM record in HubSpot's object shape. ``keep`` mirrors the ``properties`` query param:
-    a projection, not a different record."""
+    a projection, not a different record. ``associations`` is the member a read carries when the
+    caller asked for links the record has (see :func:`_association_member`)."""
     props = _props(row)
     if keep:
         props = {k: v for k, v in props.items() if k in keep}
+    props = {k: _served_property(v) for k, v in props.items()}
     out = {
         # The stored column (assigned at import, see backlot.importer.byo), not a re-hash of
         # HubSpot's id space is probed on a collision, so the row's own stored value
         # with the value this very row was actually assigned and is looked up by.
         "id": row["id"],
         "properties": props,
-        "createdAt": synth.rfc3339_millis(row["created_ts"]),
-        "updatedAt": synth.rfc3339_millis(row["updated_ts"] or row["created_ts"]),
+        "createdAt": _crm_time(row["created_ts"]),
+        "updatedAt": _crm_time(
+            row["created_ts"] if row["updated_ts"] is None else row["updated_ts"]
+        ),
         "archived": bool(row["archived"]),
     }
+    if associations is not None:
+        out["associations"] = associations
     return out
 
 
-def _page(rows, limit: int, keep: list[str] | None) -> dict:
+def _page(rows, limit: int, keep: list[str] | None, associations=None) -> dict:
     """A paged listing. ``rows`` is limit+1 rows when a further page exists — the extra row is the
     only evidence needed, and it is dropped from the response. ``paging.next`` is emitted ONLY
     when it exists: the official client's fetch_all treats its absence as "done", so a server that
-    always emits it makes a real client loop forever."""
+    always emits it makes a real client loop forever. ``associations``, when given, maps a row to
+    the member its read carries (see :func:`_association_member`)."""
     has_more = len(rows) > limit
     rows = rows[:limit]
-    out: dict = {"results": [_record(r, keep) for r in rows]}
+    out: dict = {
+        "results": [_record(r, keep, associations(r) if associations else None) for r in rows]
+    }
     # This router's cursor is the last row's id, so a page of `limit` 0 has no `paging`. Real's
     # search answered `{"limit": 0}` with `paging.next.after` "0" and `{"limit": 0, "after": "2"}`
     # with "2" (2026-11-13), an offset.
@@ -701,6 +817,104 @@ def _keep(raw) -> list[str] | None:
     if isinstance(raw, list):
         return [str(p) for p in raw]
     return [p for p in str(raw).split(",") if p]
+
+
+# The pairs real answers with a second, `_unlabeled`-suffixed entry for the same link, from the
+# same measurement as the member itself (api.hubapi.com, 2026-11-28): the contact-company link
+# answered `contact_to_company` AND `contact_to_company_unlabeled` in both directions, and the
+# company-deal link `company_to_deal` and `deal_to_company` with their `_unlabeled` twins, while
+# contact-deal in both directions answered one entry and no twin. On 2026-12-07 the company-ticket
+# link answered `company_to_ticket` and `ticket_to_company` with their twins, while contact-ticket
+# and each note, task, call, email and meeting link read answered one entry. Other pairs were not
+# measured and are served as contact-deal is.
+_ASSOCIATION_TWIN_PAIRS = frozenset(
+    {
+        ("contacts", "companies"),
+        ("companies", "contacts"),
+        ("companies", "deals"),
+        ("deals", "companies"),
+        ("companies", "tickets"),
+        ("tickets", "companies"),
+    }
+)
+
+
+def _association_side(object_type: str) -> str:
+    """The name ``object_type`` takes on its side of an association type: `meeting_event` for
+    meetings, as real answered `contact_to_meeting_event` and `meeting_event_to_contact`
+    (api.hubapi.com, 2026-12-07), else its singular in :data:`_PLURAL`, or itself where that has
+    none."""
+    return "meeting_event" if object_type == "meetings" else _PLURAL.get(object_type, object_type)
+
+
+def _asked_associations(request: Request) -> list[str]:
+    """The canonical object types the `associations` parameter asks for, in order of first
+    appearance. Measured against api.hubapi.com on 2026-11-28: `company`, `0-2` and `COMPANIES`
+    each answered under the key `companies`, and a repeated parameter and a trailing comma
+    (`companies,`) as `companies` does; the keys of the member did not follow the order asked, so
+    the order here is Backlot's own. A piece that names no type — an `0-<n>` outside
+    :data:`_TYPE_IDS` — adds no key, as only the key `companies` was measured to answer."""
+    out: list[str] = []
+    for value in request.query_params.getlist("associations"):
+        pieces = value.split(",")
+        if len(pieces) > 1:
+            while pieces and not pieces[-1]:
+                pieces.pop()
+        for piece in pieces:
+            canonical = _canonical(piece)
+            if canonical is not None and canonical not in out:
+                out.append(canonical)
+    return out
+
+
+def _association_member(request: Request, row, asked: list[str], visible) -> dict | None:
+    """The `associations` member a record read carries when the caller asked for types the record
+    links to, or None. Measured against api.hubapi.com on 2026-11-28, on a portal of five
+    contacts, five companies and three deals: one key per asked type the record has a link of,
+    `results` holding `{id, type}` with the id a string and the type named `<from>_to_<to>` from
+    :func:`_association_side`, a second `_unlabeled` entry for the same link on the pairs in
+    :data:`_ASSOCIATION_TWIN_PAIRS`, and no member at all on a record with no link to the asked
+    types (2 of the 5 companies).
+
+    A link whose target the caller cannot see is not served: the same target-side ACL the v4
+    associations read applies, so a scoped token's record carries only the links it may follow.
+    Inside `results` the entries named `<from>_to_<to>` come first and the `_unlabeled` ones after
+    them, each run ordered by target id, the store's own order: real answered so on 2026-12-07 for
+    each of the three lists that held two targets and their twins (two companies' contacts and one
+    company's deals)."""
+    conn = auth.conn(request)
+    from_type = _canonical(row["object_type"]) or row["object_type"]
+    side_from = _association_side(from_type)
+    member: dict = {}
+    for to_type in asked:
+        links: list = []
+        after = None
+        # Page at 500 like the v4 read: every link is reached, and a page short of the limit is
+        # the only evidence there are no more.
+        while True:
+            page = store.hubspot_associations(
+                conn,
+                row["id"],
+                _aliases(to_type),
+                after_to_id=after,
+                visible_ids=visible,
+                limit=500,
+            )
+            links += page
+            if len(page) < 500:
+                break
+            after = page[-1]["to_id"]
+        if not links:
+            continue
+        labeled, unlabeled = [], []
+        for r in links:
+            to = _canonical(r["to_type"]) or r["to_type"]
+            name = f"{side_from}_to_{_association_side(to)}"
+            labeled.append({"id": r["to_id"], "type": name})
+            if (from_type, to) in _ASSOCIATION_TWIN_PAIRS:
+                unlabeled.append({"id": r["to_id"], "type": f"{name}_unlabeled"})
+        member[to_type] = {"results": labeled + unlabeled}
+    return member or None
 
 
 # HubSpot's standard CRM objects exist in every portal whether or not any records do, so an empty
@@ -862,13 +1076,22 @@ _TYPE_IDS = {
     "0-421": "appointments",
 }
 # The shape of an objectTypeId, for telling "an id I do not know" apart from "not a type at all":
-# HubSpot answers those two with different messages.
-_TYPE_ID = re.compile(r"\d+-\d+")
+# HubSpot answers those two with different messages. Its digits are ASCII: `٠-٩٩` and `０-９９`
+# (Arabic-Indic and fullwidth) were `Unable to infer object type from` as a path segment and in
+# `associations` on 2026-12-06.
+_TYPE_ID = re.compile(r"([0-9]+)-([0-9]+)")
 
 # Every spelling of a standard object -> the one Backlot calls canonical (the API's plural).
 _CANONICAL = {name: name for name in _STANDARD_OBJECT_TYPES}
 _CANONICAL.update(_SINGULAR)
 _CANONICAL.update(_TYPE_IDS)
+# `meeting_event`, the event-type name real's errors give `meetings`, is a spelling of that type
+# too. Measured against api.hubapi.com on 2026-12-05: `meeting_event` answered batch/read with the
+# 207 naming MEETING_EVENT, and the listing, `archived=true`, a record, search and the v4
+# associations read on either side as `meetings` did, while `meeting_events` answered 400
+# `Unable to infer object type from: meeting_events` on each. No write was sent it. It stays out
+# of `_SINGULAR`, which `_PLURAL` inverts.
+_CANONICAL["meeting_event"] = "meetings"
 
 
 # `_CANONICAL` keyed by each spelling in upper case, the form `_canonical` reads a segment in.
@@ -931,6 +1154,52 @@ def _unknown_type(object_type: str) -> JSONResponse:
         else f"Unable to infer object type from: {object_type}"
     )
     return JSONResponse(status_code=400, content={"status": "error", "message": message})
+
+
+# The 25 code points of Unicode's White_Space property. An `associations` piece of only these was
+# `Given empty object or event type id` on 2026-12-06, each alone, where U+0000, U+0001, U+001C to
+# U+001F, U+007F, U+00AD, U+180E, U+200B, U+2060 and U+FEFF were each
+# `Unable to infer object type from` the piece.
+_WHITE_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000" + "".join(
+    map(chr, range(0x2000, 0x200B))
+)
+
+
+def _validate_associations(request: Request) -> JSONResponse | None:
+    """Real's 400 for an `associations` query parameter, or None. Each value is split at its commas
+    as Java's `String.split` splits it, which drops the empty pieces at its end, and the pieces are
+    read, the values taken in order, until one is refused with no `category`: an empty piece, or
+    one of :data:`_WHITE_SPACE` only, as `Given empty object or event type id`; one that names no
+    type and is a `_TYPE_ID` whose numbers are each a Java `int`, served if its first number is 0
+    and otherwise refused as `Invalid object or event type id: <piece>`; and any other piece that
+    names no type as `Unable to infer object type from: <piece>`, the piece as sent.
+
+    Measured against api.hubapi.com on 2026-11-28 and 2026-12-06, on a contact and on the contacts
+    and companies listings: `companies,`, `companies,,`, `,` and `0-99` were served; an empty value,
+    `,companies`, `companies,,deals`, `companies, ` and an empty value beside `companies` were
+    `Given empty`; `1-99`, `2-99`, `02-99` and `10-99` were `Invalid`; ` companies`,
+    `0-2147483648` and `2147483648-1` were `Unable to infer`. `0-0`, `0-100` and `0-500` were
+    served where `0-6`, `0-250`, `0-999` and `0-2147483647` were `Invalid`: these answers do not
+    settle which `0-<n>` real knows, and here each is served. The 400 comes after a path type real
+    cannot infer and before the record id is read (`abc`, `-1`, a missing one), and on a listing
+    after a `limit` the parse refuses and before `limit`'s range and `after` are read."""
+    for value in request.query_params.getlist("associations"):
+        pieces = value.split(",")
+        if len(pieces) > 1:
+            while pieces and not pieces[-1]:
+                pieces.pop()
+        for piece in pieces:
+            m = _TYPE_ID.fullmatch(piece)
+            ids = [_java_int(n) for n in m.groups()] if m else [None]
+            if not piece.strip(_WHITE_SPACE):
+                message = "Given empty object or event type id"
+            elif _resolve_type(request, piece) is not None or ids[0] == 0 and None not in ids:
+                continue
+            elif None in ids:
+                message = f"Unable to infer object type from: {piece}"
+            else:
+                message = f"Invalid object or event type id: {piece}"
+            return JSONResponse(status_code=400, content={"status": "error", "message": message})
 
 
 def _resolve_cursor(request: Request, after: str | None):
@@ -1087,11 +1356,12 @@ def _operator(f: dict):
     return _OPERATOR_INDEXES.get(op, op)
 
 
-def _token_span(raw: bytes, path: tuple) -> tuple[str, int, int]:
+def _token_span(raw: bytes, path: tuple, occurrences: dict | None = None) -> tuple[str, int, int]:
     """The decoded body and the start/end offsets of its value at `path`.
 
     Walk parsed values, so braces in strings or nested objects do not end a value early. A key
-    repeated in an object resolves to its last occurrence, the one `json.loads` keeps.
+    repeated in an object resolves to its last occurrence, the one `json.loads` keeps, unless
+    `occurrences` maps the step's depth in `path` to the occurrence to resolve to instead.
     """
     encoding = json.detect_encoding(raw)
     if encoding == "utf-8-sig":
@@ -1099,19 +1369,23 @@ def _token_span(raw: bytes, path: tuple) -> tuple[str, int, int]:
     text = raw.decode(encoding, "surrogatepass")
     decoder = json.JSONDecoder()
     pos = _WS.match(text, 1 if text.startswith("\ufeff") else 0).end()
-    for step in path:
+    for depth, step in enumerate(path):
         pos = _WS.match(text, pos + 1).end()
         if isinstance(step, int):
             for _ in range(step):
                 pos = _WS.match(text, decoder.raw_decode(text, pos)[1]).end()
                 pos = _WS.match(text, pos + 1).end()
             continue
+        target = (occurrences or {}).get(depth)
+        seen = 0
         found = pos
         while text[pos] != "}":
             key, pos = decoder.raw_decode(text, pos)
             pos = _WS.match(text, _WS.match(text, pos).end() + 1).end()
             if key == step:
-                found = pos
+                if target is None or seen == target:
+                    found = pos
+                seen += 1
             pos = _WS.match(text, decoder.raw_decode(text, pos)[1]).end()
             if text[pos] == ",":
                 pos = _WS.match(text, pos + 1).end()
@@ -1119,20 +1393,40 @@ def _token_span(raw: bytes, path: tuple) -> tuple[str, int, int]:
     return text, pos, decoder.raw_decode(text, pos)[1]
 
 
-def _token_at(raw: bytes, path: tuple) -> tuple[int, int]:
+def _token_at(raw: bytes, path: tuple, occurrences: dict | None = None) -> tuple[int, int]:
     """Where the value at `path` starts in the JSON body `raw`, as real reports a position: a
     1-based line and a 1-based column counted in UTF-8 bytes, so `ééé` before the value moves it
     six columns and a CRLF line ending none (measured 2026-10-06), a lone CR is a line break and a
-    byte-order mark three columns of line 1 (2026-10-13). A key the body repeats resolves to its
-    last occurrence, the one `json.loads` keeps."""
-    text, pos, _ = _token_span(raw, path)
+    byte-order mark three columns of line 1 (2026-10-13). A key the body repeats resolves as in
+    `_token_span`."""
+    text, pos, _ = _token_span(raw, path, occurrences)
     return _position(text, pos)
 
 
-def _closing_at(raw: bytes, path: tuple) -> tuple[int, int]:
+def _closing_at(raw: bytes, path: tuple, occurrences: dict | None = None) -> tuple[int, int]:
     """The closing brace of the object at `path`, in the same coordinates as `_token_at`."""
-    text, _, end = _token_span(raw, path)
+    text, _, end = _token_span(raw, path, occurrences)
     return _position(text, end - 1)
+
+
+class _InOrder(dict):
+    """A JSON object as `json.loads` reads it, a key it repeats holding its last value, with
+    `members`: its members in body order, a repeated key once per occurrence with the value that
+    occurrence holds."""
+
+    def __init__(self, members: list):
+        super().__init__(members)
+        self.members = members
+
+
+def _in_order(raw: bytes) -> _InOrder:
+    """`raw` read as `json_body` reads it, with each object an `_InOrder`, and an empty one where
+    `json_body` answers `{}`."""
+    try:
+        body = json.loads(raw, object_pairs_hook=_InOrder)
+    except (ValueError, RecursionError):
+        return _InOrder([])
+    return body if isinstance(body, _InOrder) else _InOrder([])
 
 
 def _position(text: str, pos: int) -> tuple[int, int]:
@@ -1196,7 +1490,7 @@ def _ahead(raw: bytes, path: tuple, before: tuple[int, int] | None) -> bool:
 
 
 def _refuse_an_operator(
-    raw: bytes, body: dict, before: tuple[int, int] | None = None
+    raw: bytes, body: _InOrder, before: tuple[int, int] | None = None
 ) -> JSONResponse | None:
     """Real's 400 for the first filter, in body order, whose operator is a string it cannot read, or
     None.
@@ -1204,28 +1498,108 @@ def _refuse_an_operator(
     An operator that trims to nothing is named by its path in the body; one that trims to anything
     but a name in `_OPERATORS` or an index (`_OPERATOR_INDEXES`) is named by where it starts
     (`_token_at`). Real reads the body in order and stops at the first operator of either kind. It
-    stops there too when the filter repeats `operator` with a readable one after it, which this
-    router does not model. An operator that is not a string is `_unreadable_member`'s. An operator
-    from `before` on is left to what starts there: the token `_non_standard_number` found, or the
-    value `_refuse_a_search_shape` names."""
-    groups = body.get("filterGroups")
-    for i, group in enumerate(groups if isinstance(groups, list) else ()):
-        if not isinstance(group, dict):
+    stops there too when the filter repeats `operator` with a readable one after it, and when
+    `filterGroups` itself repeats with an unreadable operator in an earlier value, so each
+    occurrence of a repeated key is read in turn (measured 2026-11-10). An operator that is not a
+    string is `_unreadable_member`'s. An operator from `before` on is left to what starts there:
+    the token `_non_standard_number` found, or the value `_refuse_a_search_shape` names."""
+    seen: dict = {}
+    for key, groups in body.members:
+        occurrence = seen.get(key, 0)
+        seen[key] = occurrence + 1
+        if key != "filterGroups" or not isinstance(groups, list):
             continue
-        filters = group.get("filters")
-        for j, f in enumerate(filters if isinstance(filters, list) else ()):
-            if not isinstance(f, dict) or not isinstance(f.get("operator"), str):
+        for i, group in enumerate(groups):
+            if not isinstance(group, dict):
                 continue
-            op = f["operator"].strip(_TRIM)
-            if op in _OPERATORS or op in _OPERATOR_INDEXES:
-                continue
-            path = ("filterGroups", i, "filters", j, "operator")
-            if not _ahead(raw, path, before):
-                return None
-            if op == "":
-                return _unreadable_field(path)
-            return _invalid_at(raw, path, f"Enum type must be one of: [{', '.join(_OPERATORS)}]")
+            counted: dict = {}
+            for name, filters in group.members:
+                index = counted.get(name, 0)
+                counted[name] = index + 1
+                if name != "filters" or not isinstance(filters, list):
+                    continue
+                for j, f in enumerate(filters):
+                    if not isinstance(f, dict):
+                        continue
+                    taken: dict = {}
+                    for member, op in f.members:
+                        spot = taken.get(member, 0)
+                        taken[member] = spot + 1
+                        if member != "operator" or not isinstance(op, str):
+                            continue
+                        op = op.strip(_TRIM)
+                        if op in _OPERATORS or op in _OPERATOR_INDEXES:
+                            continue
+                        path = ("filterGroups", i, "filters", j, "operator")
+                        position = _token_at(raw, path, {0: occurrence, 2: index, 4: spot})
+                        if before is not None and position >= before:
+                            return None
+                        if op == "":
+                            return _unreadable_field(path)
+                        return _invalid(
+                            position,
+                            f"Enum type must be one of: [{', '.join(_OPERATORS)}]",
+                        )
     return None
+
+
+def _refuse_too_many_in_values(
+    raw: bytes, body: _InOrder, before: tuple[int, int] | None = None
+) -> tuple[tuple[int, int], JSONResponse] | tuple[None, None]:
+    """Where the first filter, in body order, whose `IN` or `NOT_IN` names more than 100
+    distinct values closes, and real's 400 for it, or `(None, None)`.
+
+    Measured against api.hubapi.com on 2026-11-15 and 2026-11-17, contacts search: real refuses
+    the count however the search is evaluated, one filter group or many, and reports it at the
+    filter's closing brace (101 values at column 784 and 994 at column 7928 of the bodies that
+    carried them, a `NOT_IN` of 101 at column 788). It counts the distinct values, each by the
+    text `_scalars_as_text` reads it as: 100 texts with a repeat of one, `"\\u00760"` beside
+    `"v0"`, `"1"` beside `1`, `"1.0"` beside `1.0`, `"1e1"` beside `1e1`, `"true"` beside `true`
+    and 994 copies of one text were served, while `"1"` beside `1.0`, `"10"` beside `1e1`, a
+    text in another case or after a space, `""`, and `null` beside `"null"` each counted once
+    more. The walk follows `_refuse_an_operator`'s, occurrences of a repeated key included, and of
+    a filter's repeated `values` the last is counted (2026-11-17). A filter closing at or past
+    `before` is left to what starts there.
+    """
+    seen: dict = {}
+    for key, groups in body.members:
+        occurrence = seen.get(key, 0)
+        seen[key] = occurrence + 1
+        if key != "filterGroups" or not isinstance(groups, list):
+            continue
+        for i, group in enumerate(groups):
+            if not isinstance(group, dict):
+                continue
+            counted: dict = {}
+            for name, filters in group.members:
+                index = counted.get(name, 0)
+                counted[name] = index + 1
+                if name != "filters" or not isinstance(filters, list):
+                    continue
+                for j, f in enumerate(filters):
+                    if not isinstance(f, dict):
+                        continue
+                    try:
+                        if _operator(f) not in ("IN", "NOT_IN"):
+                            continue
+                    except (IndexError, KeyError, AttributeError):
+                        # an operator `_operator` cannot read is the shape refusal's to name
+                        continue
+                    values = f.get("values")
+                    if not isinstance(values, list) or len(values) <= 100:
+                        continue
+                    path = ("filterGroups", i, "filters", j)
+                    at = {0: occurrence, 2: index}
+                    position = _closing_at(raw, path, at)
+                    if before is not None and position >= before:
+                        return None, None
+                    text, start, end = _token_span(raw, path + ("values",), at)
+                    spelt = json.loads(text[start:end], parse_int=str, parse_float=str)
+                    count = len({json.dumps(s) if isinstance(s, bool) else s for s in spelt})
+                    if count > 100:
+                        message = f"too many IN list values (count: {count}, max allowed: 100)"
+                        return position, _invalid(position, message)
+    return None, None
 
 
 def _java_double(x: float) -> str:
@@ -1298,8 +1672,10 @@ def _invalid(position: tuple[int, int], text: str) -> JSONResponse:
     return _error(400, f"Invalid input JSON on line {line}, column {column}: {text}")
 
 
-def _invalid_at(raw: bytes, path: tuple, text: str) -> JSONResponse:
-    return _invalid(_token_at(raw, path), text)
+def _invalid_at(
+    raw: bytes, path: tuple, text: str, occurrences: dict | None = None
+) -> JSONResponse:
+    return _invalid(_token_at(raw, path, occurrences), text)
 
 
 def _field(path: tuple) -> str:
@@ -1315,10 +1691,10 @@ def _unreadable_field(path: tuple, value: str = "") -> JSONResponse:
     return _error(400, "Invalid input JSON: " + text)
 
 
-def _past_int(raw: bytes, path: tuple) -> JSONResponse:
+def _past_int(raw: bytes, path: tuple, occurrences: dict | None = None) -> JSONResponse:
     """Real's 400 for an integer at `path` outside Java's int where it reads an int, named just past
     the integer, in an envelope with no `category`."""
-    text, start, end = _token_span(raw, path)
+    text, start, end = _token_span(raw, path, occurrences)
     line, column = _position(text, end)
     return JSONResponse(
         status_code=400,
@@ -1330,11 +1706,13 @@ def _past_int(raw: bytes, path: tuple) -> JSONResponse:
     )
 
 
-def _unbuildable(raw: bytes, path: tuple, item) -> tuple[tuple[int, int], JSONResponse]:
+def _unbuildable(
+    raw: bytes, path: tuple, item, occurrences: dict | None = None
+) -> tuple[tuple[int, int], JSONResponse]:
     """Where the value at `path` starts, and real's 400 for it, for a list element that is not an
     object, or for a string where real reads a list: a string that trims (`_TRIM`) to nothing is
     named by its field (`_unreadable_field`), anything else where it starts (`_not_an_object`)."""
-    position = _token_at(raw, path)
+    position = _token_at(raw, path, occurrences)
     if isinstance(item, str) and not item.strip(_TRIM):
         return position, _unreadable_field(path)
     return position, _invalid(position, _not_an_object(item))
@@ -1418,7 +1796,7 @@ _TEXT_MEMBERS = ("propertyName", "value", "highValue")
 
 
 def _unreadable_member(
-    raw: bytes, path: tuple, f: dict
+    raw: bytes, path: tuple, f: _InOrder, occurrences: dict
 ) -> tuple[tuple[int, int], JSONResponse] | tuple[None, None]:
     """Where the first member of the filter `f` at `path`, in body order, that real cannot read
     starts, and real's 400 for it, or `(None, None)`.
@@ -1431,110 +1809,185 @@ def _unreadable_member(
     operator is `_refuse_an_operator`'s. It reads a list or a null `values`, refuses a string there
     as `_unbuildable` does and any other value with `_not_a_list`, and refuses an array or object
     element of the list (`_mismatched`). A member real does not read, `"x": []` among them, is
-    passed over.
+    passed over. A member a filter repeats is read at each occurrence in turn (`occurrences` names,
+    by depth in `path`, the occurrence of each key on the way to the filter), so an unreadable first
+    value is named even with a readable one after it: the array in
+    `"operator": [], "operator": "EQ"` (2026-11-10) and in `"value": [], "value": "x"`, and the `5`
+    in `"values": 5, "values": ["x"]` (2026-11-15).
 
     Real also refuses, at the filter's closing brace, a filter with no `propertyName` or `operator`
     or a null one, one whose operator needs a `value`, `values` or `highValue` it lacks, and one
     with a `value` its operator takes none of, and it refuses a null element of `values` with a 400
     of its own. This router models none of those."""
 
-    def refused(at: tuple, text: str):
-        position = _token_at(raw, at)
+    def refused(at: tuple, text: str, at_occurrences: dict):
+        position = _token_at(raw, at, at_occurrences)
         return position, _invalid(position, text)
 
-    for name, value in f.items():
+    seen: dict = {}
+    for name, value in f.members:
+        index = seen.get(name, 0)
+        seen[name] = index + 1
         at = path + (name,)
+        at_occurrences = {**occurrences, len(path): index}
         if name in _TEXT_MEMBERS and isinstance(value, (dict, list)):
-            return refused(at, _mismatched(value))
+            return refused(at, _mismatched(value), at_occurrences)
         if name == "operator" and not isinstance(value, (str, type(None))):
             if isinstance(value, (bool, float, dict, list)):
-                return refused(at, _mismatched(value))
+                return refused(at, _mismatched(value), at_occurrences)
             if not 0 <= value < len(_OPERATORS_BY_INDEX):
                 in_int = -(2**31) <= value < 2**31
-                response = _unreadable_field(at, str(value)) if in_int else _past_int(raw, at)
-                return _token_at(raw, at), response
+                response = (
+                    _unreadable_field(at, str(value))
+                    if in_int
+                    else _past_int(raw, at, at_occurrences)
+                )
+                return _token_at(raw, at, at_occurrences), response
         if name == "values" and value is not None:
             if isinstance(value, str):
-                return _unbuildable(raw, at, value)
+                return _unbuildable(raw, at, value, at_occurrences)
             if not isinstance(value, list):
-                return refused(at, _not_a_list(value))
+                return refused(at, _not_a_list(value), at_occurrences)
             for k, item in enumerate(value):
                 if isinstance(item, (dict, list)):
-                    return refused(at + (k,), _mismatched(item))
+                    return refused(at + (k,), _mismatched(item), at_occurrences)
     return None, None
 
 
 def _refuse_a_search_shape(
-    raw: bytes, body: dict, before: tuple[int, int] | None = None
+    raw: bytes, body: _InOrder, before: tuple[int, int] | None = None
 ) -> tuple[tuple[int, int], JSONResponse] | tuple[None, None]:
     """Real's 400 for a search body it cannot read, with where the value it names starts, or
-    `(None, None)`. Measured against api.hubapi.com on 2026-10-01, 2026-11-09 and 2026-11-13: real
-    reads the body in order and stops at the first value it cannot read, naming where it starts: a
-    `filterGroups` or a group's `filters` that is neither null nor a list (`_not_a_list`), an
-    element of either that is not an object (`_unbuildable`), a filter member `_unreadable_member`
-    refuses, a `query` that is an array or an object, or a `limit` `_unreadable_limit` refuses. A
-    null element is named at the closing brace of the object holding its list, the body's for
+    `(None, None)`. Measured against api.hubapi.com on 2026-10-01, 2026-11-09, 2026-11-12,
+    2026-11-13 and 2026-11-15: real reads the body in order and stops at the first value it cannot
+    read, naming where it starts: a `sorts`, `filterGroups` or a group's `filters` that is neither
+    null nor a list (`_not_a_list`), an element of `sorts` that is neither a string nor an object
+    (`_mismatched`), an element of `filterGroups` or `filters` that is not an object
+    (`_unbuildable`), a filter member `_unreadable_member` refuses, a `query` that is an array or an
+    object, or a `limit` `_unreadable_limit` refuses. A sort object whose `direction` is a string
+    other than `ASCENDING` and `DESCENDING`, or that has no string `propertyName`, is refused at its
+    closing brace, the direction first; a `direction` the object repeats is read by its last value,
+    so `{"direction": "x", "direction": "ASCENDING"}` was served on 2026-11-16. A null element is
+    named at the closing brace of the object holding its list, the body's for `sorts` and
     `filterGroups` and the group's for `filters`: after that object's other values and ahead of a
-    later element, `query` or non-standard token. A null `filterGroups`, `filters` or `query`, and a
-    group with no `filters`, are read. With a `before` from `_non_standard_number`, a value from
-    there on is left to the token. A key the body repeats is read by its last value, the one
-    `json.loads` keeps, where real reads its values in order and names the first it cannot read
-    (`{"filterGroups": "x", "filterGroups": []}` names the `"x"`, measured 2026-11-10); this router
-    does not model that."""
+    later element, `query` or non-standard token. With a null in both `sorts` and `filterGroups`,
+    the `filterGroups` one is named, whichever comes first. A null `sorts`, `filterGroups`,
+    `filters` or `query`, and a group with no `filters`, are read. With a `before` from
+    `_non_standard_number`, a value from there on is left to the token. A key the body repeats is
+    read at each of its occurrences in order, not only by the last value, the one `json.loads`
+    keeps, so the first value real cannot read is the one named:
+    `{"filterGroups": "x", "filterGroups": []}` names the `"x"` and
+    `{"filterGroups": [], "filterGroups": "x"}` the later `"x"` (measured 2026-11-10). A null
+    element is named only in the last `sorts` or `filterGroups` the body holds and the last
+    `filters` its group holds: `{"filterGroups": [null], "filterGroups": []}` and
+    `{"filterGroups": [{"filters": [null], "filters": []}]}` were the page of the empty list on
+    2026-11-15, as `{"sorts": [null], "sorts": []}` was on 2026-11-16, and
+    `{"filterGroups": [{"filters": [null]}], "filterGroups": [{"filters": []}]}` the 400 at the
+    first group's closing brace (2026-11-15)."""
 
     def named(position, response):
         if before is not None and position >= before:
             return None, None
         return position, response
 
-    null_group = False
-    for key, value in body.items():
+    null_group = null_sort = False
+    seen: dict = {}
+    for key, value in body.members:
+        occurrence = seen.get(key, 0)
+        seen[key] = occurrence + 1
+        at = {0: occurrence}
         if key == "query":
             if isinstance(value, (dict, list)):
-                position = _token_at(raw, (key,))
+                position = _token_at(raw, (key,), at)
                 return named(position, _invalid(position, _mismatched(value)))
             continue
         if key == "limit":
-            refusal = _unreadable_limit(raw, value)
+            refusal = _unreadable_limit(raw, value, at)
             if refusal is not None:
-                return named(_token_at(raw, (key,)), refusal)
+                return named(_token_at(raw, (key,), at), refusal)
             continue
-        if key != "filterGroups" or value is None:
+        if key == "sorts":
+            null_sort = False
+            if value is None:
+                continue
+            if not isinstance(value, list):
+                position = _token_at(raw, (key,), at)
+                return named(position, _invalid(position, _not_a_list(value)))
+            for j, item in enumerate(value):
+                if item is None:
+                    null_sort = True
+                    continue
+                path = (key, j)
+                if not isinstance(item, (str, dict)):
+                    position = _token_at(raw, path, at)
+                    return named(position, _invalid(position, _mismatched(item)))
+                if isinstance(item, dict):
+                    position = _closing_at(raw, path, at)
+                    direction = item.get("direction")
+                    if isinstance(direction, str) and direction not in ("ASCENDING", "DESCENDING"):
+                        return named(
+                            position,
+                            _error(400, f"Invalid input JSON: No enum constant .{direction}"),
+                        )
+                    if not isinstance(item.get("propertyName"), str):
+                        return named(
+                            position,
+                            _bare_error(
+                                400,
+                                {
+                                    "message": (
+                                        "Invalid input JSON: Cannot build SortField, "
+                                        "some of required attributes are not set [propertyName]"
+                                    )
+                                },
+                            ),
+                        )
+            continue
+        if key != "filterGroups":
+            continue
+        null_group = False
+        if value is None:
             continue
         if not isinstance(value, list):
-            position = _token_at(raw, (key,))
+            position = _token_at(raw, (key,), at)
             return named(position, _invalid(position, _not_a_list(value)))
         for i, group in enumerate(value):
             if group is None:
                 null_group = True
                 continue
             if not isinstance(group, dict):
-                return named(*_unbuildable(raw, (key, i), group))
-            filters = group.get("filters")
-            if filters is None:
-                continue
-            if not isinstance(filters, list):
-                position = _token_at(raw, (key, i, "filters"))
-                return named(position, _invalid(position, _not_a_list(filters)))
+                return named(*_unbuildable(raw, (key, i), group, at))
+            counted: dict = {}
             null_filter = False
-            for j, f in enumerate(filters):
-                if f is None:
-                    null_filter = True
+            for name, filters in group.members:
+                index = counted.get(name, 0)
+                counted[name] = index + 1
+                if name != "filters":
                     continue
-                path = (key, i, "filters", j)
-                position, response = (
-                    _unreadable_member(raw, path, f)
-                    if isinstance(f, dict)
-                    else _unbuildable(raw, path, f)
-                )
-                if response is not None:
-                    return named(position, response)
+                null_filter = False
+                if filters is None:
+                    continue
+                filters_at = {**at, 2: index}
+                if not isinstance(filters, list):
+                    position = _token_at(raw, (key, i, "filters"), filters_at)
+                    return named(position, _invalid(position, _not_a_list(filters)))
+                for j, f in enumerate(filters):
+                    if f is None:
+                        null_filter = True
+                        continue
+                    path = (key, i, "filters", j)
+                    if not isinstance(f, dict):
+                        return named(*_unbuildable(raw, path, f, filters_at))
+                    position, response = _unreadable_member(raw, path, f, filters_at)
+                    if response is not None:
+                        return named(position, response)
             if null_filter:
-                position = _closing_at(raw, (key, i))
+                position = _closing_at(raw, (key, i), at)
                 return named(position, _invalid(position, "filters element"))
-    if null_group:
+    if null_group or null_sort:
         position = _closing_at(raw, ())
-        return named(position, _invalid(position, "filterGroups element"))
+        element = "filterGroups element" if null_group else "sorts element"
+        return named(position, _invalid(position, element))
     return None, None
 
 
@@ -1668,7 +2121,8 @@ def _sort_field(spec) -> tuple[str, bool] | None:
     """The property one element of a search's `sorts` names and whether it sorts descending, or
     None when it names none. HubSpot's contacts search read a string as the property's name,
     descending after a leading `-`, and answered it as the object naming the same property and
-    direction (2026-11-10)."""
+    direction (2026-11-10). It sorted an object whose `direction` is not a string ascending: `5`,
+    null, `0`, `1`, `true`, `1.5`, `[]` and `{}` (2026-11-15)."""
     if isinstance(spec, str):
         return spec.removeprefix("-"), spec.startswith("-")
     if isinstance(spec, dict) and isinstance(spec.get("propertyName"), str):
@@ -1712,6 +2166,24 @@ def _ascii_scalar(v) -> str | None:
     return v if '"' not in v and "\\" not in v else None
 
 
+def _join_balanced(frags: list[str], op: str) -> str:
+    """`frags` joined by `op`, paired level by level so the tree stays balanced.
+
+    A flat chain is one left-deep expression tree to SQLite, which refuses it past a depth of
+    1000 (`Expression tree is too large`), and real serves a search group of 993 filters
+    (measured 2026-11-15) and an `IN` that names one value more often than such a chain holds
+    (`_refuse_too_many_in_values`). Paired, the depth grows with the logarithm of the count
+    instead. AND and OR associate, three-valued logic included, so the pairing cannot change
+    which rows the condition holds for.
+    """
+    while len(frags) > 1:
+        frags = [
+            f"({frags[i]} {op} {frags[i + 1]})" if i + 1 < len(frags) else frags[i]
+            for i in range(0, len(frags), 2)
+        ]
+    return frags[0]
+
+
 def _sql_prefilter(body: dict):
     """A SQL condition every match must satisfy, or None.
 
@@ -1748,19 +2220,84 @@ def _sql_prefilter(body: dict):
                 "(instr(lower(properties), lower(?)) > 0 OR instr(properties, char(92) || 'u') > 0)"
             )
             if op == "IN":
-                frags.append("(" + " OR ".join([needle] * len(vals)) + ")")
+                frags.append("(" + _join_balanced([needle] * len(vals), "OR") + ")")
             else:
                 frags += [needle] * len(vals)
             params += vals
         # every other operator (NEQ/NOT_*/comparisons/BETWEEN) has no safe necessary condition here
-    return (" AND ".join(frags), params) if frags else None
+    return (_join_balanced(frags, "AND"), params) if frags else None
+
+
+# The properties a contact or company `query` is read against. HubSpot search, 2026-11-28 and
+# 2026-12-08: the record id, `lifecyclestage` and, on contacts, `city` and `jobtitle` matched no
+# record.
+_SEARCHED = {
+    "contacts": ("firstname", "lastname", "email"),
+    "companies": ("name", "domain"),
+}
+# The characters real cuts a query into chunks at. HubSpot contacts search, 2026-12-08, with one
+# character between a first name and a last name: the contact was found for a tab, a line feed, a
+# carriage return, U+0020, U+00A0, U+2000 to U+200A, U+202F, U+205F and U+3000. No record was found
+# for the other characters of U+0001 to U+0020 and U+007F to U+00A0, nor for U+00AD, U+1680,
+# U+180E, U+200B to U+200D, U+2028, U+2029, U+2060 and U+FEFF.
+_QUERY_SPACE = re.compile(r"[\t\n\r \xa0\u2000-\u200a\u202f\u205f\u3000]+")
+# A query of a single character of this class listed all five contacts, as did U+00A0 and U+3000
+# together. A single character of the other code points above listed none.
+_QUERY_BLANK = re.compile(r"[\t-\r \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*")
+
+
+def _search_words(text: str) -> list[str]:
+    """The words real's search reads in ``text``, folded by :func:`_hubspot_fold`. On HubSpot
+    contacts search, 2026-12-08, appending U+0439, U+03B1, U+3042, U+6F22, U+0661, U+02B0, U+00AA,
+    U+2160 or U+2170 to a first name left no contact, and appending U+00B2, U+00BD, U+2460,
+    U+2665, U+20AC, ``_`` or ``-`` left the contact the bare name found. So a word is a run of
+    characters of categories L, Nd and Nl. A mark joins the word before it: ``b``, U+0302 and
+    ``ob`` matched no contact where ``bob`` did, and ``a`` with U+0301 after it matched as U+00E1
+    does. U+0301 at the start of a query matched as the query without it did."""
+    runs, run = [], ""
+    for ch in text:
+        kind = unicodedata.category(ch)
+        if kind[0] == "L" or kind in ("Nd", "Nl") or (kind[0] == "M" and run):
+            run += ch
+        else:
+            runs.append(run)
+            run = ""
+    runs.append(run)
+    return [word for word in map(_hubspot_fold, runs) if word]
+
+
+def _query_hits(props: dict, fields: tuple[str, ...], query: str) -> bool:
+    """Whether a record's ``fields`` answer a free-text ``query``. HubSpot contacts and companies
+    search, 2026-12-08: a record matched when each chunk of the query, the text between spaces, had
+    its words in one property, in either order and apart, and the last word of the last chunk began
+    a word. A chunk with its words in two properties, or with a word before the last that only
+    began a word, matched no record. A chunk with no word, such as ``.``, added no condition, and a
+    query of such chunks matched no record. A query of the blank characters of ``_QUERY_BLANK``
+    matched every contact, and the empty query and spaces every company."""
+    if _QUERY_BLANK.fullmatch(query):
+        return True
+    chunks = [words for chunk in _QUERY_SPACE.split(query) if (words := _search_words(chunk))]
+    held = [set(_search_words(str(props.get(field) or ""))) for field in fields]
+    for i, words in enumerate(chunks):
+        whole, prefix = (words[:-1], words[-1]) if i == len(chunks) - 1 else (words, None)
+        if not any(
+            set(whole) <= have and (prefix is None or any(w.startswith(prefix) for w in have))
+            for have in held
+        ):
+            return False
+    return bool(chunks)
 
 
 def _matches(row, body: dict) -> bool:
     """``filterGroups`` are OR-ed; the ``filters`` inside one group are AND-ed. A free-text
     ``query`` additionally has to hit the record's text."""
-    q = (body.get("query") or "").strip().lower()
-    if q and q not in f"{row['title']} {row['content']}".lower():
+    query = body.get("query") or ""
+    fields = _SEARCHED.get(_canonical(row["object_type"]))
+    if fields is None:
+        q = query.strip().lower()
+        if q and q not in f"{row['title']} {row['content']}".lower():
+            return False
+    elif not _query_hits(_props(row), fields, query):
         return False
     groups = body.get("filterGroups") or []
     if not groups:
@@ -2106,7 +2643,12 @@ async def list_objects(object_type: str, request: Request):
     if spellings is None:
         return _unknown_type(object_type)
     qp = request.query_params
-    limit = _listing_limit(request)
+    limit = _query_limit(request, 10)
+    if isinstance(limit, JSONResponse):
+        return limit
+    if (err := _validate_associations(request)) is not None:
+        return err
+    limit = _listing_limit(request, limit)
     if isinstance(limit, JSONResponse):
         return limit
     after_doc, err = _resolve_cursor(request, qp.get("after"))
@@ -2119,15 +2661,47 @@ async def list_objects(object_type: str, request: Request):
             400,
             f"Paging through deleted objects is not yet supported for object type {type_label}",
         )
+    visible = auth.visible_ids(request, caller)
     rows = store.list_hubspot_objects(
         auth.conn(request),
         spellings,
         after_id=after_doc,
-        visible_ids=auth.visible_ids(request, caller),
+        visible_ids=visible,
         limit=limit + 1,
         archived=archived,
     )
-    return _page(rows, limit, _keep(qp.get("properties")))
+    asked = _asked_associations(request)
+    return _page(
+        rows,
+        limit,
+        _keep(qp.get("properties")),
+        (lambda row: _association_member(request, row, asked, visible)) if asked else None,
+    )
+
+
+def _contact_by_email(conn, spellings, value: str, visible):
+    """The first contact the caller may read, in id order, whose address matches ``value`` as
+    api.hubapi.com matched an address sent as the record's id on 2026-12-16. ``value``
+    loses the characters :data:`_JAVA_TRIMMED` holds at both ends, so a tab, a line feed, U+001F
+    and spaces around the address went, while a U+00A0 or a U+2003 before it matched nothing. The
+    two are then compared by :func:`_java_case_key`, under which the address with `ſ` for an `s`,
+    `ı` or U+0130 for an `i`, or in upper case matched."""
+    key = _java_case_key(value.strip(_JAVA_TRIMMED))
+    after = None
+    while batch := store.list_hubspot_objects(
+        conn,
+        spellings,
+        after_id=after,
+        visible_ids=visible,
+        limit=2000,
+        prefilter=("length(json_extract(properties, '$.email')) = ?", [len(key)]),
+    ):
+        after = batch[-1]["id"]
+        for row in batch:
+            email = _props(row).get("email")
+            if isinstance(email, str) and _java_case_key(email) == key:
+                return row
+    return None
 
 
 @router.get(
@@ -2144,20 +2718,43 @@ async def get_object(object_type: str, record_id: str, request: Request):
     # non-numeric and a negative one (2026-10-12).
     if _resolve_type(request, object_type) is None:
         return _unknown_type(object_type)
-    record_id = _record_id(record_id)
-    if isinstance(record_id, JSONResponse):
-        return record_id
-    # One ACL-scoped query, not a resolve followed by a get_document refetch of the same row:
-    # `id` is the PRIMARY KEY, so the ACL clause can only narrow "found" to "not found", never
-    # redirect to a different row (see store.hubspot_by_id).
-    row = store.hubspot_by_id(auth.conn(request), record_id, auth.visible_ids(request, caller))
+    if (err := _validate_associations(request)) is not None:
+        return err
+    visible = auth.visible_ids(request, caller)
+    prop = _first_query(request.query_params, "idProperty")
+    if prop is not None:
+        # Real refused `archived=true` beside each `idProperty` it was sent with (`email`,
+        # `domain`, `bogus`, an empty one) on contacts, companies and deals, whether the value
+        # named a record or not (2026-12-15, 2026-12-16).
+        if _flag(_first_query(request.query_params, "archived")):
+            return _error(
+                400,
+                "Cannot fetch deleted objects by unique property. "
+                "More than one deleted object may have the same unique property",
+            )
+        if _canonical(object_type) != "contacts" or prop not in ("email", "hs_additional_emails"):
+            return _missing_record()
+        row = _contact_by_email(auth.conn(request), _aliases(object_type), record_id, visible)
+    else:
+        record_id = _record_id(record_id)
+        if isinstance(record_id, JSONResponse):
+            return record_id
+        row = store.hubspot_by_id(auth.conn(request), record_id, visible)
     if (
         row is None
         or row["object_type"] not in _aliases(object_type)
         or _hidden_archived(row, request)
     ):
         return _missing_record()
-    return _record(row, _keep(request.query_params.get("properties")))
+    out = _record(row, _keep(request.query_params.get("properties")))
+    if prop is not None:
+        out["properties"]["email"] = _served_property(_props(row)["email"])
+    asked = _asked_associations(request)
+    if asked:
+        member = _association_member(request, row, asked, visible)
+        if member is not None:
+            out["associations"] = member
+    return out
 
 
 @router.post(
@@ -2173,12 +2770,22 @@ async def search_objects(object_type: str, request: Request):
     body = await json_body(request)
     raw = await request.body()
     before, refused = _non_standard_number(raw)
-    at, unreadable = _refuse_a_search_shape(raw, body, before)
+    pairs = _in_order(raw)
+    at, unreadable = _refuse_a_search_shape(raw, pairs, before)
     # Before `after`: real refuses the operator first when the cursor is one it can parse but
     # names no record (measured 2026-10-06), and a `filterGroups` or `query` it cannot read ahead of
     # such a cursor (2026-11-09). The operator is named when it starts ahead of the value the shape
-    # refusal names, that value when it starts ahead of the non-standard token.
-    refused = _refuse_an_operator(raw, body, before if at is None else at) or unreadable or refused
+    # refusal names, that value when it starts ahead of the non-standard token. A filter of more
+    # than 100 distinct values is named when it closes ahead of that value or token, and an
+    # operator when it starts ahead of that filter's closing brace (2026-11-17).
+    stop = before if at is None else at
+    counted, too_many = _refuse_too_many_in_values(raw, pairs, stop)
+    refused = (
+        _refuse_an_operator(raw, pairs, stop if counted is None else counted)
+        or too_many
+        or unreadable
+        or refused
+    )
     if refused is not None:
         return refused
     body = _scalars_as_text(raw, body)
@@ -2237,9 +2844,9 @@ async def search_objects(object_type: str, request: Request):
     elif not sorts:
         # No sort asked for — real answered `{}`, `{"sorts": []}` and `{"sorts": null}` oldest
         # `createdate` first on contacts, companies, tasks and meetings (api.hubapi.com,
-        # 2026-11-13). `created_ts` serves `createdAt` in whole seconds, and rows created in the
-        # same second keep ascending id: no two records of the portal measured share a
-        # `createdate`, so real's order for a tie is unknown.
+        # 2026-11-13). `created_ts` serves `createdAt` with its milliseconds. Rows sharing that
+        # time keep ascending id: no two records of the portal measured share a `createdate`,
+        # so real's order for a tie is unknown.
         hits.sort(key=lambda r: r["created_ts"])
 
     if after_doc is not None:
@@ -2256,6 +2863,14 @@ async def search_objects(object_type: str, request: Request):
     "/crm/v3/objects/{object_type}/batch/read", response_model=HubspotPage, openapi_extra=_B_BATCH
 )
 async def batch_read(object_type: str, request: Request):
+    """A missing id's error names the type as real named it for each standard type it answered on
+    2026-12-05 (api.hubapi.com): its singular in upper case, `LINE_ITEM` and `POSTAL_MAIL` among
+    them, and `MEETING_EVENT` for meetings, the same under each singular, upper-case and
+    objectTypeId spelling asked. The types real answered with a 403 for want of a scope
+    (appointments, courses, listings and payments among them) take their singular by inference, and
+    a custom type its corpus spelling in upper case: the same token was refused the portal's
+    schemas."""
+    started = time.time()
     caller = _caller(request)
     if caller is None:
         return _unauthenticated()
@@ -2269,13 +2884,15 @@ async def batch_read(object_type: str, request: Request):
         return refused
     inputs = body.get("inputs") or []
     raw = await request.body()
-    if len({_batch_read_id(raw, i, item) for i, item in enumerate(inputs)}) > _HUBSPOT_BATCH_MAX:
+    ids = dict.fromkeys(_batch_read_id(raw, i, item) for i, item in enumerate(inputs))
+    if body.get("propertiesWithHistory") and len(ids) > _HISTORY_MAX:
+        return _error(400, _HISTORY_BATCH_TOO_MANY)
+    if len(ids) > _HUBSPOT_BATCH_MAX:
         return _error(400, _HUBSPOT_BATCH_TOO_MANY)
     conn, visible = auth.conn(request), auth.visible_ids(request, caller)
     keep = _keep(body.get("properties"))
-    results, errors = [], []
-    for i, item in enumerate(inputs):
-        rid = _batch_read_id(raw, i, item)
+    results, missing = [], []
+    for rid in ids:
         # One ACL-scoped query, not a resolve followed by a get_document refetch of the same
         # row -- see get_object's comment for why the collapse is safe.
         row = store.hubspot_by_id(conn, rid, visible)
@@ -2284,26 +2901,39 @@ async def batch_read(object_type: str, request: Request):
             or row["object_type"] not in _aliases(object_type)
             or _hidden_archived(row, request)
         ):
-            errors.append(
-                {
-                    "status": "error",
-                    "category": "OBJECT_NOT_FOUND",
-                    "message": f"Could not get some {object_type}. Some of the ids provided "
-                    f"were not found.",
-                    "context": {"id": [rid]},
-                }
-            )
+            missing.append(rid)
             continue
         results.append(_record(row, keep))
-    # A partial batch is **207** with `numErrors` + `errors`, and `status` stays COMPLETE — its
-    # allowed values are PENDING/PROCESSING/CANCELED/COMPLETE, so inventing "PARTIAL" would make the
-    # official client deserialize into the no-errors model and drop the error detail on the floor.
-    out: dict = {"status": "COMPLETE", "results": results}
-    if not errors:
-        return out
-    out["numErrors"] = len(errors)
-    out["errors"] = errors
-    return JSONResponse(status_code=207, content=out)
+    # The keys in real's order, `startedAt` and `completedAt` in UTC with milliseconds and the first
+    # not after the second, as in every 200 and 207 batch/read answer api.hubapi.com gave on
+    # 2026-12-05.
+    out: dict = {
+        "completedAt": _crm_time(max(started, time.time())),
+        "status": "COMPLETE",
+        "startedAt": _crm_time(started),
+        "results": results,
+    }
+    if missing:
+        canonical = _canonical(object_type)
+        name = (
+            _PLURAL.get(canonical, canonical.removesuffix("s")) if canonical else object_type
+        ).upper()
+        if canonical == "meetings":
+            name = "MEETING_EVENT"
+        # Real's missing-id order varied between runs; retain first input occurrence here.
+        out["errors"] = [
+            {
+                "status": "error",
+                "category": "OBJECT_NOT_FOUND",
+                "message": f"Could not get some {name} objects, they may be deleted or not exist. "
+                "Check that ids are valid.",
+                "context": {"ids": missing},
+            }
+        ]
+        out["numErrors"] = 1
+    if missing:
+        return _UppercaseEscapedJSONResponse(status_code=207, content=out)
+    return JSONResponse(status_code=200, content=out)
 
 
 @router.get(
@@ -2379,4 +3009,600 @@ async def list_associations(
     if has_more and out["results"]:
         after = out["results"][-1]["toObjectId"]
         out["paging"] = {"next": {"after": after, "link": f"?after={after}"}}
+    return out
+
+
+# --------------------------------------------------------------------------- account, owners,
+# properties and lists
+#
+# Shapes, parameters and page sizes below follow HubSpot's published documents for Account Info v3,
+# CRM Owners v3, Properties v3 and Lists v3 as read on 2026-12-13. The account details, owners and
+# properties reads were measured against api.hubapi.com on 2026-12-14, with a private app's key on a
+# portal with one owner.
+
+_DIGITS = re.compile(r"[0-9]+")
+
+
+class HubspotAccount(_HLoose):
+    portalId: int
+    accountType: str
+    timeZone: str
+    companyCurrency: str
+    additionalCurrencies: list[str]
+    utcOffset: str
+    utcOffsetMilliseconds: int
+    uiDomain: str
+    dataHostingLocation: str
+
+
+# One portal serves every key. A corpus states no time zone, currency or hosting region, so the
+# portal is a standard one in North America on UTC and USD.
+_PORTAL_ID = 10_000_000 + synth.hnum("hubspot-portal") % 90_000_000
+
+
+@router.get("/account-info/v3/details", response_model=HubspotAccount)
+async def account_details(request: Request):
+    if _caller(request) is None:
+        return _unauthenticated()
+    return {
+        "portalId": _PORTAL_ID,
+        "accountType": "STANDARD",
+        "timeZone": "UTC",
+        "companyCurrency": "USD",
+        "additionalCurrencies": [],
+        "utcOffset": "+00:00",
+        "utcOffsetMilliseconds": 0,
+        "uiDomain": "app.hubspot.com",
+        "dataHostingLocation": "na1",
+    }
+
+
+_OWNERS_PAGE_MAX = 500
+_P_OWNERS = [qp("limit", "integer"), qp("after"), qp("email"), qp("archived", "boolean")]
+
+
+def _user_id(email: str) -> int:
+    return 1_000_000 + synth.hnum("hubspot-user:" + email) % 99_000_000
+
+
+def _id_order(oid: str) -> tuple:
+    """An id of digits ordered as a number without `int`, which refuses one of 4301 digits."""
+    return len(oid.lstrip("0")), oid.lstrip("0"), oid
+
+
+def _smallest_id(stated: str | None) -> str | None:
+    """The smallest of the comma-separated ids :func:`store.hubspot_owner_rows` gives."""
+    return min(stated.split(","), key=_id_order) if stated else None
+
+
+def _owners(conn) -> list[dict]:
+    """Every owner, in id order. An owner is an author of CRM records, and its id is the smallest
+    `hubspot_owner_id` made of digits that those records state, so a record and its owner name each
+    other. An author whose records state none gets one derived from the address, moved past any id
+    already taken. `firstName` is the stated name up to its first space and `lastName` the rest."""
+    rows = store.hubspot_owner_rows(conn)
+    stated = {r["author_email"]: _smallest_id(r["stated_ids"]) for r in rows}
+    taken = {oid for oid in stated.values() if oid}
+    used: set[str] = set()
+    owners = []
+    for r in rows:
+        oid = stated[r["author_email"]]
+        if oid not in taken or oid in used:
+            n = synth.hnum("hubspot-owner:" + r["author_email"]) % 900_000_000
+            while str(100_000_000 + n) in taken:
+                n = (n + 1) % 900_000_000
+            oid = str(100_000_000 + n)
+            taken.add(oid)
+        used.add(oid)
+        first, _, last = (r["owner_display"] or "").partition(" ")
+        user_id = _user_id(r["author_email"])
+        owners.append(
+            {
+                "id": oid,
+                "email": r["author_email"],
+                "type": "PERSON",
+                "firstName": first,
+                "lastName": last,
+                "userId": user_id,
+                "userIdIncludingInactive": user_id,
+                "createdAt": _crm_time(r["created_ts"]),
+                "updatedAt": _crm_time(r["updated_ts"]),
+                "archived": False,
+            }
+        )
+    return sorted(owners, key=lambda o: _id_order(o["id"]))
+
+
+_SQLITE_INT_MAX = 2**63 - 1
+
+
+def _numeric_cursor(request: Request, name: str) -> int | None | JSONResponse:
+    """The first ``name`` in the query as a record id, None when absent, or a 400 for one that is
+    not digits or is past the largest integer SQLite compares a record id with."""
+    raw = _first_query(request.query_params, name)
+    if raw is None or raw == "":
+        return None
+    digits = raw.lstrip("0") or "0"
+    if not _DIGITS.fullmatch(raw) or len(digits) > 19 or int(digits) > _SQLITE_INT_MAX:
+        return _error(400, f"Invalid '{name}' cursor: {raw}")
+    return int(digits)
+
+
+def _ranged_limit(request: Request, default: int, most: int) -> int | JSONResponse:
+    """`limit` as :func:`_query_limit` reads it, or a 400 for one below 1 or past ``most``, with
+    the messages the owners read answered `0`, `-1` and `501` with (api.hubapi.com, 2026-12-14)."""
+    limit = _query_limit(request, default)
+    if isinstance(limit, JSONResponse):
+        return limit
+    if limit < 1:
+        return _limit_out_of_range("Limit must be positive.", limit)
+    if limit > most:
+        return _limit_out_of_range(f"Maximum limit is {most}", limit)
+    return limit
+
+
+def _invalid_paging_token(raw: str) -> JSONResponse:
+    """Real's 400 for an owners `after` it did not issue: `abc`, `1` and an empty value each got it
+    from api.hubapi.com on 2026-12-14, naming the value as Java's `Optional` prints it."""
+    return _EscapedJSONResponse(
+        status_code=400,
+        content={
+            "status": "error",
+            "message": "Invalid paging token provided.",
+            "context": {"after": [f"Optional[{raw}]"]},
+            "category": "VALIDATION_ERROR",
+        },
+    )
+
+
+@router.get("/crm/v3/owners", response_model=HubspotPage, openapi_extra={"parameters": _P_OWNERS})
+async def list_owners(request: Request):
+    """The portal's owners, paged by id. `email` keeps the owner with that address, in any case,
+    and an empty one none, and `archived=true` lists none, since no owner is archived. `after` is
+    a paging token: one this read would not put in `paging.next.after` is refused."""
+    if _caller(request) is None:
+        return _unauthenticated()
+    limit = _ranged_limit(request, 100, _OWNERS_PAGE_MAX)
+    if isinstance(limit, JSONResponse):
+        return limit
+    owners = _owners(auth.conn(request))
+    email = request.query_params.get("email")
+    if email is not None:
+        owners = [o for o in owners if o["email"].lower() == email.lower()]
+    after = _first_query(request.query_params, "after")
+    if after is not None:
+        issued = [o["id"] for o in owners[:-1]]
+        if after not in issued:
+            return _invalid_paging_token(after)
+        owners = owners[issued.index(after) + 1 :]
+    if _flag(_first_query(request.query_params, "archived")):
+        return {"results": []}
+    out: dict = {"results": owners[:limit]}
+    if len(owners) > limit:
+        last = owners[limit - 1]["id"]
+        out["paging"] = {"next": {"after": last, "link": f"?after={last}"}}
+    return out
+
+
+@router.get("/crm/v3/owners/{ownerId}/", include_in_schema=False)
+@router.get(
+    "/crm/v3/owners/{ownerId}",
+    openapi_extra={"parameters": [qp("idProperty"), qp("archived", "boolean")]},
+)
+async def get_owner(ownerId: str, request: Request):
+    """HubSpot reads an owner by id or userId, parsing the path before the query enum
+    (measured 2026-12-15). Owners are portal-wide, as on the list route. The enum is matched the
+    way Java's `equalsIgnoreCase` matches (:func:`_java_case_key`): `ıd`, `İD` and `uſerId` were
+    read as `id` and `userId`, and ` id` and `user_id` named in the 400 (2026-12-16). The path's
+    number is compared with each owner's, so an id a corpus states with leading zeros is read by
+    its number, as real reads the path."""
+    if _caller(request) is None:
+        return _unauthenticated()
+    number = _java_int(ownerId)
+    prop = _first_query(request.query_params, "idProperty") or "id"
+    key = {"id": "id", "userid": "userId"}.get(_java_case_key(prop))
+    if number is None:
+        message = "Unable to parse value for path parameter: ownerId"
+    elif key is None:
+        message = f"Invalid enum constant '{prop}' for class IdProperty"
+    else:
+        if not _flag(_first_query(request.query_params, "archived")):
+            for owner in _owners(auth.conn(request)):
+                if _java_int(str(owner[key])) == number:
+                    return owner
+        return _missing_record()
+    return _EscapedJSONResponse(status_code=400, content={"status": "error", "message": message})
+
+
+_P_PROPERTIES = [qp("archived", "boolean"), qp("dataSensitivity"), qp("properties")]
+_DATA_SENSITIVITIES = ("highly_sensitive", "non_sensitive", "sensitive")
+_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_DATETIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9:.]+(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?")
+
+
+def _property_type(values: list) -> tuple[str, str]:
+    """The `type` and `fieldType` a property's stored values read as: `bool` where each is a
+    boolean, `number` where each is a number, `enumeration` shown as checkboxes where any is a
+    list, `date` where each is an ISO 8601 date, `datetime` where each is a date or a date and
+    time, and `string` otherwise."""
+    if not values:
+        return "string", "text"
+    if all(isinstance(v, bool) for v in values):
+        return "bool", "booleancheckbox"
+    if all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+        return "number", "number"
+    if any(isinstance(v, list) for v in values):
+        return "enumeration", "checkbox"
+    if all(isinstance(v, str) and _DATE.fullmatch(v) for v in values):
+        return "date", "date"
+    if all(isinstance(v, str) and _DATETIME.fullmatch(v) for v in values):
+        return "datetime", "date"
+    return "string", "text"
+
+
+def _property_not_found(name: str) -> JSONResponse:
+    """Real's 404 for a property name the type does not have, written as sent: the name in the
+    message and in `context`, `OBJECT_NOT_FOUND` as the category and `Properties.PROPERTY_NOT_FOUND`
+    as the sub-category (api.hubapi.com, 2026-12-15). :func:`correlate` adds the `correlationId`."""
+    return _EscapedJSONResponse(
+        status_code=404,
+        content={
+            "status": "error",
+            "message": f"No property named '{name}' exists.",
+            "context": {"name": [name]},
+            "category": "OBJECT_NOT_FOUND",
+            "subCategory": "Properties.PROPERTY_NOT_FOUND",
+        },
+        headers=_NOT_FOUND,
+    )
+
+
+def _asked_properties(request: Request, object_type: str) -> list[dict] | Response:
+    """The definitions :func:`list_properties` and :func:`get_property` serve from, by name, or the
+    answer that refuses the read. `archived` and `dataSensitivity` are read as the list records, and
+    either can leave none. An `Accept` that does not :func:`_admits_json` is the 406
+    :func:`_error_page` writes, ahead of the credential (api.hubapi.com, 2026-12-16, both reads)."""
+    if not _admits_json(request.headers.get("accept") or "*/*"):
+        return _error_page(request, 406, "Not Acceptable", {})
+    caller = _caller(request)
+    if caller is None:
+        return _unauthenticated()
+    spellings = _resolve_type(request, object_type)
+    if spellings is None:
+        return _unknown_type(object_type)
+    qp = request.query_params
+    sensitivity = (qp.get("dataSensitivity") or "non_sensitive").lower()
+    if sensitivity not in _DATA_SENSITIVITIES:
+        return _EscapedJSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "message": (
+                    f"Invalid enum constant '{qp['dataSensitivity']}' for class DataSensitivity"
+                ),
+            },
+        )
+    if _flag(_first_query(qp, "archived")) or sensitivity != "non_sensitive":
+        return []
+    return _type_property_definitions(request, caller, spellings, object_type)
+
+
+def _type_property_definitions(
+    request: Request, caller: Caller, spellings: list[str], object_type: str
+) -> list[dict]:
+    """Every property definition the caller's records of the type hold, by name, each built the way
+    :func:`_property_definition` reads one. The list and the single-property read both come through
+    here, so the two cannot disagree about a definition."""
+    seen: dict[str, dict] = {}
+    rows = store.hubspot_property_rows(
+        auth.conn(request), spellings, auth.visible_ids(request, caller)
+    )
+    for row in rows:
+        updated = row["created_ts"] if row["updated_ts"] is None else row["updated_ts"]
+        for name, value in _props(row).items():
+            entry = seen.setdefault(
+                name,
+                {
+                    "values": [],
+                    "created": row["created_ts"],
+                    "creator": row["author_email"],
+                    "updated": updated,
+                    "updater": row["author_email"],
+                },
+            )
+            if value is not None:
+                entry["values"].append(value)
+            if row["created_ts"] < entry["created"]:
+                entry["created"], entry["creator"] = row["created_ts"], row["author_email"]
+            if updated > entry["updated"]:
+                entry["updated"], entry["updater"] = updated, row["author_email"]
+    canonical = _canonical(object_type) or object_type
+    group = f"{_PLURAL.get(canonical, canonical)}information"
+    return [_property_definition(name, group, seen[name]) for name in sorted(seen)]
+
+
+def _named_members(request: Request, definition: dict) -> dict:
+    """The members of ``definition`` that `properties` names, or all of them where it names none."""
+    sent = request.query_params.getlist("properties")
+    members = [m for value in sent for m in value.split(",") if m]
+    return {k: v for k, v in definition.items() if k in members} if members else definition
+
+
+def _property_definition(name: str, group: str, seen: dict) -> dict:
+    """One property definition, read off the values the caller's records hold for it, in the
+    members and order real served a custom contact property in (api.hubapi.com, 2026-12-14). The
+    corpus does not say which properties HubSpot defines, so each reads as a custom property
+    labelled by its name, created by the author of the earliest record holding it and updated by
+    the author of the latest. An enumeration's options are the strings, numbers and booleans those
+    records hold, in sorted order."""
+    kind, field = _property_type(seen["values"])
+    options: set[str] = set()
+    if kind == "enumeration":
+        for value in seen["values"]:
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, (str, int, float)):
+                    options.add(_served_property(item))
+    return {
+        "updatedAt": _crm_time(seen["updated"]),
+        "createdAt": _crm_time(seen["created"]),
+        "name": name,
+        "label": name,
+        "type": kind,
+        "fieldType": field,
+        "description": "",
+        "groupName": group,
+        "options": [
+            {"label": value, "value": value, "displayOrder": i, "hidden": False}
+            for i, value in enumerate(sorted(options))
+        ],
+        "createdUserId": str(_user_id(seen["creator"])),
+        "updatedUserId": str(_user_id(seen["updater"])),
+        "displayOrder": -1,
+        "calculated": False,
+        "externalOptions": False,
+        "archived": False,
+        "hasUniqueValue": False,
+        "hidden": False,
+        "modificationMetadata": {
+            "archivable": True,
+            "readOnlyDefinition": False,
+            "readOnlyValue": False,
+        },
+        "formField": True,
+        "dataSensitivity": "non_sensitive",
+    }
+
+
+@router.get(
+    "/crm/v3/properties/{object_type}",
+    response_model=HubspotPage,
+    openapi_extra={"parameters": _P_PROPERTIES},
+)
+async def list_properties(object_type: str, request: Request):
+    """Every property the caller's records of the type hold, by name. `archived=true` and a
+    `dataSensitivity` of `sensitive` or `highly_sensitive` list none, since no property here is
+    archived or sensitive. Measured against api.hubapi.com on 2026-12-14: `properties`,
+    comma-separated or repeated, names the members each definition keeps, so a name no definition
+    has leaves each `{}` and an empty one keeps them whole; `dataSensitivity` is read in any case,
+    and a value outside its enum is a 400 with no `category`."""
+    definitions = _asked_properties(request, object_type)
+    if isinstance(definitions, Response):
+        return definitions
+    return {"results": [_named_members(request, d) for d in definitions]}
+
+
+@router.get(
+    "/crm/v3/properties/{object_type}/{property_name}",
+    openapi_extra={"parameters": _P_PROPERTIES},
+)
+async def get_property(object_type: str, property_name: str, request: Request):
+    """The definition the list holds under that name, matched in any letter case, and where a type
+    holds two names that differ only in case, the one spelt as sent. A name the list does not hold
+    for the same `archived` and `dataSensitivity` is the 404 that names it.
+
+    Measured against api.hubapi.com on 2026-12-15: each of 40 contact properties was the entry
+    `GET /crm/v3/properties/contacts` listed under that name, member order included. `groups` is
+    another read, of the type's property groups, which no route here serves, so it keeps the 404 an
+    unserved path gets. In any other case it is a property's name: `GROUPS` and `Groups` were each
+    the 404 that names them (2026-12-16)."""
+    definitions = _asked_properties(request, object_type)
+    if isinstance(definitions, Response):
+        return definitions
+    if property_name == "groups":
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    named = [d for d in definitions if d["name"].lower() == property_name.lower()]
+    if not named:
+        return _property_not_found(property_name)
+    served = next((d for d in named if d["name"] == property_name), named[0])
+    return _named_members(request, served)
+
+
+_LISTS_COUNT_MAX = 500
+_MEMBERS_PAGE_MAX = 250
+_B_LIST_SEARCH = {
+    "requestBody": {
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "processingTypes": {"type": "array", "items": {"type": "string"}},
+                        "listIds": {"type": "array", "items": {"type": "string"}},
+                        "objectTypeId": {"type": "string"},
+                        "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                        "count": {"type": "integer"},
+                        "offset": {"type": "integer"},
+                    },
+                }
+            }
+        }
+    }
+}
+_P_MEMBERS = [qp("limit", "integer"), qp("after"), qp("before")]
+
+
+class HubspotListSearch(_HLoose):
+    hasMore: bool
+    lists: list[dict]
+    offset: int
+    total: int
+
+
+def _object_type_id(canonical: str) -> str:
+    """The objectTypeId of a standard type, or a custom type's own name, which has none here."""
+    return next((tid for tid, name in _TYPE_IDS.items() if name == canonical), canonical)
+
+
+def _merged_lists(rows) -> dict[tuple[str, str], dict]:
+    """:func:`store.hubspot_lists` rows keyed by each type's canonical name and the list's name, so
+    a list the corpus filed under two spellings of one type is one list."""
+    merged: dict[tuple[str, str], dict] = {}
+    for r in rows:
+        key = (_canonical(r["object_type"]) or r["object_type"], r["list_name"])
+        entry = merged.setdefault(key, {"size": 0, "first": r["first_ts"], "last": r["last_ts"]})
+        entry["size"] += r["size"]
+        entry["first"] = min(entry["first"], r["first_ts"])
+        entry["last"] = max(entry["last"], r["last_ts"])
+    return merged
+
+
+def _visible_lists(request: Request, caller: Caller) -> list[dict]:
+    """The lists the caller can see a member of, in listId order. A listId is derived from the
+    list's type and name, and assigned over every list in the portal, so a caller who sees fewer
+    lists sees the same ids."""
+    conn = auth.conn(request)
+    ids: dict[tuple[str, str], str] = {}
+    taken: set[int] = set()
+    for key in sorted(_merged_lists(store.hubspot_lists(conn))):
+        n = synth.hnum(f"hubspot-list:{key[0]}:{key[1]}") % 999_999 + 1
+        while n in taken:
+            n = n % 999_999 + 1
+        taken.add(n)
+        ids[key] = str(n)
+    visible = _merged_lists(store.hubspot_lists(conn, auth.visible_ids(request, caller)))
+    out = [
+        {"listId": ids[key], "type": key[0], "name": key[1], **entry}
+        for key, entry in visible.items()
+    ]
+    return sorted(out, key=lambda entry: int(entry["listId"]))
+
+
+def _list_result(entry: dict) -> dict:
+    """One list as the search answers it: a MANUAL list, its size and its latest member's
+    addition among the default `additionalProperties`. HubSpot leaves out one that is empty, and
+    a corpus list has no folder, reference or removal to report."""
+    return {
+        "additionalProperties": {
+            "hs_last_record_added_at": str(round(entry["last"] * 1000)),
+            "hs_list_size": str(entry["size"]),
+        },
+        "createdAt": _crm_time(entry["first"]),
+        "listId": entry["listId"],
+        "listVersion": 1,
+        "name": entry["name"],
+        "objectTypeId": _object_type_id(entry["type"]),
+        "processingStatus": "COMPLETE",
+        "processingType": "MANUAL",
+        "updatedAt": _crm_time(entry["last"]),
+    }
+
+
+def _string_list(value) -> list[str] | None:
+    """A body member that must be a list of strings, or None where it is absent or is not."""
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return value
+    return None
+
+
+@router.post("/crm/v3/lists/search", response_model=HubspotListSearch, openapi_extra=_B_LIST_SEARCH)
+async def search_lists(request: Request):
+    """The lists whose name holds `query` in any case, narrowed to the `processingTypes`, `listIds`
+    and `objectTypeId` given, `count` of them (20 unless asked) from `offset` on. The `offset`
+    answered is where the next page starts. `sort` is not read."""
+    caller = _caller(request)
+    if caller is None:
+        return _unauthenticated()
+    body = await json_body(request)
+    count, offset = body.get("count", 20), body.get("offset", 0)
+    for name, value in (("count", count), ("offset", offset)):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return _error(400, f"Invalid input: {name} must be a whole number of 0 or more")
+    if count > _LISTS_COUNT_MAX:
+        return _error(400, f"Invalid input: count must be at most {_LISTS_COUNT_MAX}")
+    lists = _visible_lists(request, caller)
+    query = body.get("query")
+    if isinstance(query, str) and query:
+        lists = [entry for entry in lists if query.lower() in entry["name"].lower()]
+    if _string_list(body.get("processingTypes")):
+        lists = [entry for entry in lists if "MANUAL" in body["processingTypes"]]
+    if _string_list(body.get("listIds")):
+        lists = [entry for entry in lists if entry["listId"] in body["listIds"]]
+    if isinstance(body.get("objectTypeId"), str):
+        lists = [e for e in lists if _object_type_id(e["type"]) == body["objectTypeId"]]
+    page = lists[offset : offset + count]
+    return {
+        "hasMore": offset + len(page) < len(lists),
+        "lists": [_list_result(entry) for entry in page],
+        "offset": offset + len(page),
+        "total": len(lists),
+    }
+
+
+@router.get(
+    "/crm/v3/lists/{list_id}/memberships",
+    response_model=HubspotPage,
+    openapi_extra={"parameters": _P_MEMBERS},
+)
+async def list_memberships(list_id: str, request: Request):
+    """A list's members the caller can read, by record id: ascending past `after`, or descending
+    below `before` when only that is given, `limit` of them (100 unless asked, at most 250). Each
+    is the record's id and the time it was created, which stands for when it joined the list.
+    `total` counts every member the caller can read."""
+    caller = _caller(request)
+    if caller is None:
+        return _unauthenticated()
+    limit = _ranged_limit(request, 100, _MEMBERS_PAGE_MAX)
+    if isinstance(limit, JSONResponse):
+        return limit
+    after = _numeric_cursor(request, "after")
+    if isinstance(after, JSONResponse):
+        return after
+    before = _numeric_cursor(request, "before")
+    if isinstance(before, JSONResponse):
+        return before
+    entry = next((e for e in _visible_lists(request, caller) if e["listId"] == list_id), None)
+    if entry is None:
+        return _error(404, f"List {list_id} does not exist.", "OBJECT_NOT_FOUND")
+    rows = store.hubspot_list_members(
+        auth.conn(request),
+        _aliases(entry["type"]),
+        entry["name"],
+        after=after,
+        before=before,
+        visible_ids=auth.visible_ids(request, caller),
+        limit=limit + 1,
+    )
+    results = [
+        {"recordId": r["record_id"], "membershipTimestamp": _crm_time(r["created_ts"])}
+        for r in rows[:limit]
+    ]
+    out: dict = {"results": results}
+    paging: dict = {}
+    descending = after is None and before is not None
+    if results:
+        first, last = results[0]["recordId"], results[-1]["recordId"]
+        more = len(rows) > limit
+        if descending:
+            paging["next"] = {"after": first, "link": f"?after={first}"}
+            if more:
+                paging["prev"] = {"before": last, "link": f"?before={last}"}
+        else:
+            if more:
+                paging["next"] = {"after": last, "link": f"?after={last}"}
+            if after is not None:
+                paging["prev"] = {"before": first, "link": f"?before={first}"}
+    if paging:
+        out["paging"] = paging
+    out["total"] = entry["size"]
     return out

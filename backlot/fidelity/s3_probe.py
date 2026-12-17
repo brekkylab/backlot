@@ -65,8 +65,8 @@ _EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 # What real answers with an error for each read this probe asks, sent as ``probe`` sends it:
 # signed, the query string the selector alone, no other header, at a bucket nobody configured and
 # at an object in it. Measured 2026-09-30 against `s3.us-east-1.amazonaws.com` on a bucket this
-# account created for it: real answered the other 28 of the model's 44 reads that carry a
-# selector with a 200.
+# account created for it, and GetBucketDefaultStorageClass and GetPart the same way on 2026-11-30:
+# real answered the other 29 of the model's 46 reads that carry a selector with a 200.
 REAL_ERRORS = {
     "GetBucketCors": (404, "NoSuchCORSConfiguration"),
     "GetBucketLifecycle": (404, "NoSuchLifecycleConfiguration"),
@@ -83,6 +83,7 @@ REAL_ERRORS = {
     "GetObjectLegalHold": (400, "InvalidRequest"),
     "GetObjectRetention": (400, "InvalidRequest"),
     "GetObjectTorrent": (405, "MethodNotAllowed"),
+    "GetPart": (400, "InvalidRequest"),
     "ListParts": (404, "NoSuchUpload"),
 }
 _CODE = re.compile(r"<Code>([^<]*)</Code>")

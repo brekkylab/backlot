@@ -6,15 +6,27 @@ or call the response builder directly.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import uuid
+from datetime import datetime
+from urllib.parse import quote
 
 import pytest
 
 from backlot import store
-from tests._helpers import crawl_hubspot, db_count, outcome, sent_as, served_id, tiny_corpus
+from tests._helpers import (
+    CLOUDFLARE_BLOCK_HEADERS,
+    cloudflare_blocked,
+    corpus_client,
+    crawl_hubspot,
+    db_count,
+    epoch_of,
+    outcome,
+    sent_as,
+    served_id,
+    tiny_corpus,
+)
 
 HUBSPOT_OBJECT_TYPES = ("companies", "contacts", "notes")
 
@@ -26,6 +38,21 @@ def _body(r):
     body = r.json()
     if isinstance(body, dict) and body.get("status") == "error":
         assert body.pop("correlationId") == r.headers["x-hubspot-correlation-id"]
+    return body
+
+
+def _batch_body(r):
+    """A batch/read answer's body less its timestamps, after checking its keys and timestamps are as
+    ``backlot.routers.hubspot.batch_read`` gives them."""
+    body = r.json()
+    keys = ["completedAt", "status", "startedAt", "results"]
+    if r.status_code == 207:
+        keys += ["errors", "numErrors"]
+    assert list(body) == keys
+    started, completed = body.pop("startedAt"), body.pop("completedAt")
+    for stamp in (started, completed):
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", stamp)
+    assert datetime.fromisoformat(started) <= datetime.fromisoformat(completed)
     return body
 
 
@@ -114,13 +141,18 @@ def test_hubspot_archived_parameter_reads_its_first_value_and_only_true_as_true(
                     batch.status_code,
                     [x["id"] for x in batch.json()["results"]]
                     if batch.status_code == 200
-                    else json.loads(batch.text.replace(rid, missing)),
+                    else json.loads(json.dumps(_batch_body(batch)).replace(rid, missing)),
                 )
             )
             wanted.append(
                 (200, rid, 200, [rid])
                 if served
-                else (404, (gone.headers["content-type"], gone.content), 207, gone_batch.json())
+                else (
+                    404,
+                    (gone.headers["content-type"], gone.content),
+                    207,
+                    _batch_body(gone_batch),
+                )
             )
         answered[repr(value)] = (
             r.status_code,
@@ -142,6 +174,7 @@ def test_hubspot_archived_parameter_reads_its_first_value_and_only_true_as_true(
 _UNSUPPORTED_ARCHIVED_TYPES = [
     ("meetings", "0-47 (MEETING_EVENT)"),
     ("meeting", "0-47 (MEETING_EVENT)"),
+    ("meeting_event", "0-47 (MEETING_EVENT)"),
     ("Meetings", "0-47 (MEETING_EVENT)"),
     ("MEETING", "0-47 (MEETING_EVENT)"),
     ("0-47", "0-47 (MEETING_EVENT)"),
@@ -263,6 +296,113 @@ def test_hubspot_read_one_record(client, admin_h):
     assert got["id"].isdigit()
     assert got["createdAt"].endswith("Z")
 
+    contact = client.get("/hubspot/crm/v3/objects/contacts", headers=admin_h).json()["results"][0]
+    email = contact["properties"]["email"]
+    for prop in ("email", "hs_additional_emails"):
+        response = client.get(
+            f"/hubspot/crm/v3/objects/contacts/{email.upper()}",
+            headers=admin_h,
+            params={"idProperty": prop, "properties": "firstname"},
+        )
+        assert response.status_code == 200
+        assert response.json()["id"] == contact["id"]
+        assert response.json()["properties"]["email"] == email
+
+    root = "/hubspot/crm/v3/objects/contacts/"
+    for value, query in [
+        (contact["id"], {"idProperty": "email"}),
+        (email, {"idProperty": "EMAIL"}),
+        (email, {"idProperty": ""}),
+        (email, [("idProperty", "bogus"), ("idProperty", "email")]),
+    ]:
+        response = client.get(root + value, headers=admin_h, params=query)
+        assert (response.status_code, response.content) == (404, _MISSING_RECORD_PAGE)
+    for value in (email, "nobody@example.com", contact["id"]):
+        response = client.get(
+            root + value,
+            headers=admin_h,
+            params={"idProperty": "email", "archived": "true"},
+        )
+        assert response.status_code == 400
+        assert response.json()["message"] == (
+            "Cannot fetch deleted objects by unique property. "
+            "More than one deleted object may have the same unique property"
+        )
+        assert response.json()["category"] == "VALIDATION_ERROR"
+    response = client.get(
+        root + email,
+        headers=admin_h,
+        params=[("idProperty", "email"), ("idProperty", "bogus")],
+    )
+    assert response.status_code == 200
+    response = client.get(
+        root + "nobody@example.com",
+        headers=admin_h,
+        params={"idProperty": "email", "associations": "bogus"},
+    )
+    assert response.status_code == 400
+    assert response.json()["message"] == "Unable to infer object type from: bogus"
+
+
+def test_hubspot_reads_a_contact_by_its_email_for_a_caller_who_may_read_it(tmp_path):
+    """A contact one user may read is found by its address for that user and for the admin, in
+    each spelling real matched, and is the missing-record page for another user and for the
+    spellings real did not match."""
+    stored = "S\u0131a@EX\u00c4MPLE.com"
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "em-sealed",
+            "object_type": "contacts",
+            "title": "Sia",
+            "content": "Readers only.",
+            "author_email": "rep@acme.com",
+            "readers": ["bo@acme.com"],
+            "properties": {"email": stored},
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "em-open",
+            "object_type": "contacts",
+            "title": "Mia",
+            "content": "Public contact.",
+            "author_email": "mia@acme.com",
+            "visibility": "public",
+            "properties": {"email": "mia@acme.com"},
+        },
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        users = {u["email"]: u["token"] for u in client.get("/_meta/users").json()["users"]}
+        admin, bo, mia = (
+            {"Authorization": f"Bearer {token}"}
+            for token in (settings.admin_token, users["bo@acme.com"], users["mia@acme.com"])
+        )
+
+        def read(value, headers):
+            return client.get(
+                f"/hubspot/crm/v3/objects/contacts/{quote(value, safe='')}",
+                headers=headers,
+                params={"idProperty": "email"},
+            )
+
+        for value in (
+            stored,
+            "sia@ex\u00e4mple.com",
+            "\t\u017fia@EX\u00c4MPLE.COM\n",
+            "\u001fS\u0130A@ex\u00e4mple.com  ",
+            "s\u0131a@ex\u00e4mple.com",
+        ):
+            for headers in (admin, bo):
+                served = read(value, headers)
+                assert (served.status_code, served.json()["properties"]["email"]) == (200, stored)
+        for value, headers in (
+            (stored, mia),
+            ("\u00a0" + stored, admin),
+            ("\u2003" + stored, admin),
+        ):
+            missing = read(value, headers)
+            assert (missing.status_code, missing.content) == (404, _MISSING_RECORD_PAGE)
+
 
 def _each_route(client, company: str, headers: dict) -> list:
     """One request to each HubSpot route: the listing, a record, search, batch/read and the
@@ -350,6 +490,10 @@ def test_hubspot_unknown_object_type_is_400(client, admin_h):
     r = client.get("/hubspot/crm/v3/objects/appointment", headers=admin_h)
     assert r.status_code == 400
     assert r.json()["message"] == "Unable to infer object type from: appointment"
+    # `meeting_events` names nothing, though `meeting_event` names `meetings` (`_CANONICAL`).
+    r = client.get("/hubspot/crm/v3/objects/meeting_events", headers=admin_h)
+    assert r.status_code == 400
+    assert r.json()["message"] == "Unable to infer object type from: meeting_events"
 
 
 @pytest.mark.parametrize(
@@ -570,8 +714,10 @@ def test_hubspot_a_standard_type_answers_to_either_spelling(client, admin_h):
             plural = client.post(
                 f"/hubspot/crm/v3/objects/companies/{route}", headers=admin_h, json=body
             )
-            answered[asked].append((spelt.status_code, plural.status_code, spelt.json()))
-            expected[asked].append((200, 200, plural.json()))
+            spelt_body = _batch_body(spelt) if route == "batch/read" else spelt.json()
+            plural_body = _batch_body(plural) if route == "batch/read" else plural.json()
+            answered[asked].append((spelt.status_code, plural.status_code, spelt_body))
+            expected[asked].append((200, 200, plural_body))
     assert answered == expected
 
 
@@ -630,6 +776,10 @@ def test_hubspot_refuses_an_unserved_operation_for_its_credential(client, author
         ("POST", "/hubspot/crm/v4/associations/usage/high-usage-report/abc"),
         ("PATCH", "/hubspot/crm/v3/objects/zzz/1"),
         ("DELETE", "/hubspot/crm/v3/objects/2-999/1"),
+        ("POST", "/hubspot/crm/v3/properties/contacts"),
+        ("GET", "/hubspot/crm/v3/lists/1"),
+        ("PUT", "/hubspot/crm/v3/lists/1/memberships/add"),
+        ("GET", "/hubspot/account-info/v3/api-usage/daily/private-apps"),
     )
     answered = {}
     for method, path in operations:
@@ -1341,6 +1491,8 @@ _FORBIDDEN_ROWS = [
     ("GET", _SEARCH, True, "text/html;q=1d", 405, "POST,OPTIONS", True, True, True),
     ("GET", _SEARCH, True, "text/html;q=NaN", 405, "POST,OPTIONS", True, True, True),
     ("GET", _SEARCH, True, "text/html;q=-NaN", 405, "POST,OPTIONS", True, True, True),
+    ("GET", _SEARCH, True, "text/html;q=0x1p1024", 405, "POST,OPTIONS", True, True, True),
+    ("GET", _SEARCH, True, "text/html;q=-0x1p1024", 405, "POST,OPTIONS", False, True, True),
     ("GET", _SEARCH, True, "text/html;q=-0", 405, "POST,OPTIONS", False, True, True),
     (
         "GET",
@@ -1470,33 +1622,9 @@ def test_hubspot_leaves_a_path_no_route_serves_to_the_router(client, admin_h, me
     assert r.status_code == 404
 
 
-#: The SHA-256 of real's 403 block page with its Ray ID read as `<RAY>` and the address it named
-#: as `<IP>`, the same for each of the 34 answers ``hubspot._BLOCK_PAGE`` was read from.
+#: Real's 403 block page as ``cloudflare_blocked`` reads it, the same for each of the 34 answers
+#: ``hubspot._BLOCK_PAGE`` was read from.
 _BLOCK_PAGE_SHA256 = "65d57c8fa13d6703177fef36fb7b88e9ac8fcda0d0c97ff92a491840569515b8"
-_BLOCK_HEADERS = {
-    "content-type": "text/html; charset=UTF-8",
-    "cache-control": "private, max-age=0, no-store, no-cache, must-revalidate, post-check=0, "
-    "pre-check=0",
-    "expires": "Thu, 01 Jan 1970 00:00:01 GMT",
-    "referrer-policy": "same-origin",
-    "x-frame-options": "SAMEORIGIN",
-    "connection": None,
-}
-
-
-def _blocked(r) -> tuple:
-    """``r``'s status, the headers of :data:`_BLOCK_HEADERS` and the SHA-256 of its body read as
-    :data:`_BLOCK_PAGE_SHA256` reads real's, the address being the one `sent_as` sends from."""
-    body = re.sub(
-        rb'(Cloudflare Ray ID: <strong class="font-semibold">)[0-9a-f]{16}(</strong>)',
-        rb"\1<RAY>\2",
-        r.content,
-    )
-    body = re.sub(
-        rb'(<span class="hidden" id="cf-footer-ip">)127\.0\.0\.1(</span>)', rb"\1<IP>\2", body
-    )
-    headers = {name: r.headers.get(name) for name in _BLOCK_HEADERS}
-    return r.status_code, headers, hashlib.sha256(body).hexdigest()
 
 
 # Each `X-Probe` value sent to api.hubapi.com on 2026-10-30 (UTC) with no credential on the
@@ -1535,11 +1663,11 @@ _HEADER_VALUES = [
 def test_hubspot_answers_a_header_value_that_is_not_utf_8_with_cloudflares_block(client):
     def answered(value):
         r = sent_as(client, "GET", f"/hubspot{_LISTING}", [("X-Probe", value.decode("latin-1"))])
-        return _blocked(r) if r.status_code == 403 else r.status_code
+        return cloudflare_blocked(r) if r.status_code == 403 else r.status_code
 
     got = {value: outcome(answered, value) for value, _ in _HEADER_VALUES}
     assert got == {
-        value: (403, _BLOCK_HEADERS, _BLOCK_PAGE_SHA256) if blocked else 401
+        value: (403, CLOUDFLARE_BLOCK_HEADERS, _BLOCK_PAGE_SHA256) if blocked else 401
         for value, blocked in _HEADER_VALUES
     }
 
@@ -1575,7 +1703,7 @@ def test_hubspot_answers_cloudflares_block_after_cloudflares_own_answers(client)
         without = sent_as(client, method, f"/hubspot{path}", plain, content=body)
         if method == "HEAD":
             return r.status_code, r.headers["content-length"], without.status_code != 403
-        return (*_blocked(r), without.status_code != 403)
+        return (*cloudflare_blocked(r), without.status_code != 403)
 
     got, expected = {}, {}
     for row, method, path, sent, body, answer in _BLOCK_ROWS:
@@ -1588,7 +1716,7 @@ def test_hubspot_answers_cloudflares_block_after_cloudflares_own_answers(client)
             get = sent_as(client, "GET", f"/hubspot{path}", sent)
             expected[row] = (403, get.headers["content-length"], True)
         else:
-            expected[row] = (403, _BLOCK_HEADERS, _BLOCK_PAGE_SHA256, True)
+            expected[row] = (403, CLOUDFLARE_BLOCK_HEADERS, _BLOCK_PAGE_SHA256, True)
     assert got == expected
 
 
@@ -1615,7 +1743,10 @@ def test_hubspot_serves_a_trailing_slash_as_the_path_without_it(
         slashed = client.request(
             method, url + slashes, headers=admin_h, json=sent, follow_redirects=False
         )
-        assert (slashed.status_code, slashed.content) == (200, bare.content), slashes
+        if path.endswith("/batch/read"):
+            assert (slashed.status_code, _batch_body(slashed)) == (200, _batch_body(bare)), slashes
+        else:
+            assert (slashed.status_code, slashed.content) == (200, bare.content), slashes
 
 
 def test_hubspot_acl_hides_restricted_record(client, tokens_yaml, admin_h):
@@ -1679,6 +1810,16 @@ def _cannot_infer(name):
     return {"status": "error", "message": f"Unable to infer object type from: {name}"}
 
 
+def _no_property(name):
+    return {
+        "status": "error",
+        "message": f"No property named '{name}' exists.",
+        "context": {"name": [name]},
+        "category": "OBJECT_NOT_FOUND",
+        "subCategory": "Properties.PROPERTY_NOT_FOUND",
+    }
+
+
 _EMPTY = {"results": []}
 
 
@@ -1699,6 +1840,7 @@ def _not_looked_up(record, why):
 _OBJECT_TYPE_ROWS = [
     ("/crm/v3/objects/nosuch/{ava}", 400, _cannot_infer("nosuch")),
     ("/crm/v3/objects/tas\u212as", 400, _cannot_infer("tas\u212as")),
+    ("/crm/v3/objects/\u0660-\u0669\u0669", 400, _cannot_infer("\u0660-\u0669\u0669")),
     (_assoc("{ava}", to="company"), 200, _assoc("{ava}")),
     (_assoc("{ava}", to="0-2"), 200, _assoc("{ava}")),
     (_assoc("{ava}", to="COMPANIES", source="Contacts"), 200, _assoc("{ava}")),
@@ -1759,12 +1901,13 @@ _OBJECT_TYPE_ROWS = [
 
 
 def test_hubspot_object_types_resolve_as_real_resolves_them(client, admin_h, ava):
-    """Each row is one that `_canonical`, `_record_id`, `get_object` and `list_associations` record
-    as measured. Where `want` is a path, the row answers what that path does, here and on real: the
-    target under its plural, for another spelling of it; Ava's own associations, for a bad `after`,
-    since the cursor is refused before a missing or mismatched record is an empty page; and Ava
-    herself, or her associations, for her id with a leading zero. Where `want` is bytes, it is the
-    HTML page, under real's Latin-1 content type. A JSON answer's members come in real's order."""
+    """Each row is one that `_canonical`, `_TYPE_ID`, `_record_id`, `get_object` and
+    `list_associations` record as measured. Where `want` is a path, the row answers what that path
+    does, here and on real: the target under its plural, for another spelling of it; Ava's own
+    associations, for a bad `after`, since the cursor is refused before a missing or mismatched
+    record is an empty page; and Ava herself, or her associations, for her id with a leading zero.
+    Where `want` is bytes, it is the HTML page, under real's Latin-1 content type. A JSON answer's
+    members come in real's order."""
     answered, expected = {}, {}
     for path, status, want in _OBJECT_TYPE_ROWS:
         r = client.get("/hubspot" + path.format(ava=ava), headers=admin_h)
@@ -2052,6 +2195,83 @@ def test_hubspot_search_compares_an_enumeration_value_exactly(tmp_path, object_t
         assert (total("NOT_IN", values=[stored]), total("NOT_IN", values=[other])) == (0, 1)
 
 
+def test_hubspot_serves_a_number_a_boolean_or_a_list_property_as_its_text(tmp_path):
+    """Each object read serves the text `_served_property` describes, for the whole record and for a
+    projection of one number."""
+    from tests._helpers import client_for
+
+    typed = {
+        "name": "Typed",
+        "numberofemployees": 420,
+        "annualrevenue": 1.5,
+        "ratio": 1.0,
+        "offset": -0.0,
+        "is_public": False,
+        "hs_is_target_account": True,
+        "tags": ["machine_learning", "ai_agents"],
+        "scores": [1, 2.5, True],
+        "code": "420",
+        "flag_text": "true",
+        "closedate": None,
+        "nested": [["a"], "b"],
+        "address": {"city": "Lyon"},
+    }
+    served = {
+        "name": "Typed",
+        "numberofemployees": "420",
+        "annualrevenue": "1.5",
+        "ratio": "1.0",
+        "offset": "-0.0",
+        "is_public": "false",
+        "hs_is_target_account": "true",
+        "tags": "machine_learning;ai_agents",
+        "scores": "1;2.5;true",
+        "code": "420",
+        "flag_text": "true",
+        "closedate": None,
+        "nested": [["a"], "b"],
+        "address": {"city": "Lyon"},
+    }
+    record = {
+        "source_type": "hubspot",
+        "doc_id": "hs-typed",
+        "object_type": "companies",
+        "title": "Typed",
+        "properties": typed,
+    }
+    s = tiny_corpus(tmp_path, [record])
+    base = "/hubspot/crm/v3/objects/companies"
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        rid = c.get(base, headers=h).json()["results"][0]["id"]
+        answered = {}
+        # each projection as the query string carries it and as the body does
+        for keep, query, body in [
+            ("all", {}, {}),
+            ("one", {"properties": "numberofemployees"}, {"properties": ["numberofemployees"]}),
+        ]:
+            for route, r in [
+                ("list", c.get(base, headers=h, params=query)),
+                ("by id", c.get(f"{base}/{rid}", headers=h, params=query)),
+                ("search", c.post(f"{base}/search", headers=h, json=body)),
+                (
+                    "batch/read",
+                    c.post(f"{base}/batch/read", headers=h, json={"inputs": [{"id": rid}], **body}),
+                ),
+            ]:
+                got = r.json()
+                answered[keep, route] = (
+                    r.status_code,
+                    got.get("results", [got])[0].get("properties"),
+                )
+    expected = {"all": served, "one": {"numberofemployees": "420"}}
+    assert answered == {
+        (keep, route): (200, properties)
+        for keep, properties in expected.items()
+        for route in ("list", "by id", "search", "batch/read")
+    }
+
+
 _WILDCARD_ROWS = [
     ("name", "Clin*", {"Borealis Clinics"}),
     ("name", "*lini*", {"Borealis Clinics"}),
@@ -2123,6 +2343,28 @@ def _too_many_sorts(count: int) -> dict:
     return {
         "status": "error",
         "message": f"too many sorts (count: {count}, max allowed: 1)",
+        "category": "VALIDATION_ERROR",
+    }
+
+
+def _too_many_in_values(column: int, count: int = 101) -> dict:
+    return _json_refusal(column, f"too many IN list values (count: {count}, max allowed: 100)")
+
+
+def _sort_field_refusal() -> dict:
+    return {
+        "status": "error",
+        "message": (
+            "Invalid input JSON: Cannot build SortField, "
+            "some of required attributes are not set [propertyName]"
+        ),
+    }
+
+
+def _sort_direction_refusal(direction: str) -> dict:
+    return {
+        "status": "error",
+        "message": f"Invalid input JSON: No enum constant .{direction}",
         "category": "VALIDATION_ERROR",
     }
 
@@ -2243,6 +2485,9 @@ _OPERATOR_ROWS = [
     _op("empty-before-unknown", _jobtitle([("", "Salesperson"), ("neq", "Salesperson")]), _empty_operator_refusal(0, 0)),
     _op("unknown-before-empty", _jobtitle([("neq", "Salesperson"), ("", "Salesperson")]), _enum_refusal(1, 68)),
     _op("repeated-operator-key", '{"filterGroups":[{"filters":[{"propertyName":"jobtitle","operator":"EQ","operator":"neq","value":"Salesperson"}]}]}', _enum_refusal(1, 84)),
+    _op("repeated-operator-key-first-unreadable", '{"filterGroups":[{"filters":[{"propertyName":"jobtitle","operator":"neq","operator":"EQ","value":"Salesperson"}]}]}', _enum_refusal(1, 68)),
+    _op("repeated-operator-array-first", '{"filterGroups": [{"filters": [{"propertyName": "email", "operator": [], "operator": "EQ", "value": "x"}]}]}', _json_refusal(70, _ARRAY)),
+    _op("repeated-filtergroups-key-first-unreadable", '{"filterGroups":[{"filters":[{"propertyName":"jobtitle","operator":"neq","value":"x"}]}],"filterGroups":[{"filters":[{"propertyName":"jobtitle","operator":"EQ","value":"x"}]}]}', _enum_refusal(1, 68)),
     _op("repeated-filtergroups-key", '{"filterGroups":[{"filters":[{"propertyName":"jobtitle","operator":"EQ","value":"x"}]}],"filterGroups":[{"filters":[{"propertyName":"jobtitle","operator":"neq","value":"x"}]}]}', _enum_refusal(1, 155)),
     _op("after-an-integer-operator", '{"filterGroups":[{"filters":[{"propertyName":"jobtitle","operator":5,"value":"x"},{"propertyName":"jobtitle","operator":"neq","value":"x"}]}]}', _enum_refusal(1, 121)),
     _op("before-a-cursor-naming-no-record", _jobtitle([("neq", "x")], after="10000"), _enum_refusal(1, 68)),
@@ -2433,6 +2678,9 @@ def test_hubspot_search_sorts(client, admin_h, tmp_path):
 
     assert names("ASCENDING") == ["Acme Health", "Borealis Clinics"]  # 150 then 400
     assert names("DESCENDING") == ["Borealis Clinics", "Acme Health"]
+    assert [names(d) for d in (5, None, 0, 1, True, 1.5, [], {})] == [
+        ["Acme Health", "Borealis Clinics"]
+    ] * 8
 
     from tests._helpers import corpus_client
 
@@ -2498,11 +2746,11 @@ def test_hubspot_search_with_no_sort_answers_oldest_createdate_first(tmp_path):
             "created": created,
         }
         for doc_id, email, created in (
-            ("hs-c-maria", "emailmaria@hubspot.com", "2026-09-30T09:42:39Z"),
-            ("hs-c-ava", "ava@example.com", "2026-09-30T09:47:03Z"),
-            ("hs-c-bh", "bh@hubspot.com", "2026-09-30T09:42:40Z"),
-            ("hs-c-bob", "bob@example.com", "2026-09-30T09:47:44Z"),
-            ("hs-c-cara", "cara@example.org", "2026-09-30T09:48:26Z"),
+            ("hs-c-maria", "emailmaria@hubspot.com", "2026-09-30T09:42:39.215Z"),
+            ("hs-c-ava", "ava@example.com", "2026-09-30T09:47:03.441Z"),
+            ("hs-c-bh", "bh@hubspot.com", "2026-09-30T09:42:39.729Z"),
+            ("hs-c-bob", "bob@example.com", "2026-09-30T09:47:44.340Z"),
+            ("hs-c-cara", "cara@example.org", "2026-09-30T09:48:26.603Z"),
         )
     ]
     settings = tiny_corpus(tmp_path, records)
@@ -2533,6 +2781,12 @@ def test_hubspot_search_with_no_sort_answers_oldest_createdate_first(tmp_path):
             "bob@example.com",
             "cara@example.org",
         ]
+        # No record states `updated`, so each serves its `created` as `updatedAt` too.
+        expected_times = {r["properties"]["email"]: (r["created"], r["created"]) for r in records}
+        assert {
+            r["properties"]["email"]: (r["createdAt"], r["updatedAt"])
+            for r in search({})["results"]
+        } == expected_times
         no_sort = ({}, {"sorts": []}, {"sorts": None})
         assert [emails(body) for body in no_sort] == [oldest_first] * 3
         assert [crawl(body) for body in no_sort] == [oldest_first] * 3
@@ -2543,8 +2797,54 @@ def test_hubspot_search_with_no_sort_answers_oldest_createdate_first(tmp_path):
         assert emails({"sorts": [{"propertyName": "email"}]}) == sorted(oldest_first)
 
 
+def test_hubspot_a_record_serves_its_created_and_updated_to_the_millisecond(tmp_path):
+    from tests._helpers import client_for
+
+    # Corpus times no measurement of real's covers, among them times before the epoch, an `updated`
+    # of 0 and an `updated` earlier than `created`.
+    before_epoch = "1969-12-31T23:59:59.750Z"
+    epoch = "1970-01-01T00:00:00.000Z"
+    update_cases = (
+        ({"created": -0.25}, (before_epoch, before_epoch)),
+        ({"created": -0.25, "updated": 0}, (before_epoch, epoch)),
+        (
+            {"created": 1.215, "updated": 1.9},
+            ("1970-01-01T00:00:01.215Z", "1970-01-01T00:00:01.900Z"),
+        ),
+        (
+            {"created": 1.9, "updated": 1.215},
+            ("1970-01-01T00:00:01.900Z", "1970-01-01T00:00:01.215Z"),
+        ),
+        ({"created": 1, "updated": 1}, ("1970-01-01T00:00:01.000Z",) * 2),
+    )
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "hubspot",
+                "object_type": "contacts",
+                "doc_id": f"update-{i}",
+                "record_id": str(i + 1),
+                **times,
+            }
+            for i, (times, _expected) in enumerate(update_cases)
+        ],
+    )
+    with client_for(settings, reload=True) as client:
+        observed = []
+        for i, (_times, expected) in enumerate(update_cases):
+            response = client.get(
+                f"/hubspot/crm/v3/objects/contacts/{i + 1}",
+                headers={"Authorization": f"Bearer {settings.admin_token}"},
+            )
+            body = response.json()
+            observed.append((response.status_code, (body["createdAt"], body["updatedAt"])))
+        assert observed == [(200, expected) for _times, expected in update_cases]
+
+
 _COMPANIES = "/hubspot/crm/v3/objects/companies"
 _MEETINGS = "/hubspot/crm/v3/objects/meetings"
+_CONTACTS = "/hubspot/crm/v3/objects/contacts"
 _AVAS_COMPANIES = "/hubspot/crm/v4/objects/contacts/{ava}/associations/companies"
 _UNPARSEABLE_LIMIT = {
     "status": "error",
@@ -2553,6 +2853,9 @@ _UNPARSEABLE_LIMIT = {
 _BELOW_ONE = "Limit must be greater than or equal to 1."
 _PAST_100 = "You can only request at most 100 objects in one request."
 _PAST_500 = "Limit must be between 0 and 500."
+_PAST_50_WITH_HISTORY = (
+    "You can only request at most 50 objects in one request for properties with history."
+)
 
 
 def _lq(id, path, query, want):
@@ -2588,8 +2891,22 @@ _LIMIT_QUERY_ROWS = [
     _lq("listing-no-break-space", _COMPANIES, "limit=%C2%A0", _UNPARSEABLE_LIMIT),
     _lq("listing-abc-then-2", _COMPANIES, "limit=abc&limit=2", _UNPARSEABLE_LIMIT),
     _lq("listing-0-then-2", _COMPANIES, "limit=0&limit=2", _limit_refusal(_BELOW_ONE, "0")),
+    _lq("listing-51-with-history", _CONTACTS, "limit=51&propertiesWithHistory=nosuch", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
+    _lq("listing-100-with-history", _CONTACTS, "limit=100&propertiesWithHistory=email", _limit_refusal(_PAST_50_WITH_HISTORY, "100")),
+    _lq("listing-101-with-history", _CONTACTS, "limit=101&propertiesWithHistory=email", _limit_refusal(_PAST_50_WITH_HISTORY, "101")),
+    _lq("listing-0-with-history", _CONTACTS, "limit=0&propertiesWithHistory=email", _limit_refusal(_BELOW_ONE, "0")),
+    _lq("listing-51-with-empty-then-email-history", _CONTACTS, "limit=51&propertiesWithHistory=&propertiesWithHistory=email", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
+    _lq("listing-51-with-x01-history", _CONTACTS, "limit=51&propertiesWithHistory=%01", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
+    _lq("listing-51-with-next-line-history", _CONTACTS, "limit=51&propertiesWithHistory=%C2%85", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
+    _lq("listing-51-with-no-break-space-history", _CONTACTS, "limit=51&propertiesWithHistory=%C2%A0", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
+    _lq("listing-50-with-history", _CONTACTS, "limit=50&propertiesWithHistory=email", ("", False)),
+    _lq("listing-51-with-empty-history", _CONTACTS, "limit=51&propertiesWithHistory=", ("", False)),
+    _lq("listing-51-with-space-history", _CONTACTS, "limit=51&propertiesWithHistory=%20", ("", False)),
+    _lq("listing-51-with-commas-history", _CONTACTS, "limit=51&propertiesWithHistory=%2C%20%2C", ("", False)),
+    _lq("listing-51-with-ideographic-space-history", _CONTACTS, "limit=51&propertiesWithHistory=%E3%80%80", ("", False)),
     _lq("archived-meetings-0", _MEETINGS, "archived=true&limit=0", _limit_refusal(_BELOW_ONE, "0")),
     _lq("archived-meetings-abc", _MEETINGS, "archived=true&limit=abc", _UNPARSEABLE_LIMIT),
+    _lq("archived-meetings-51-with-history", _MEETINGS, "archived=true&limit=51&propertiesWithHistory=hs_meeting_title", _limit_refusal(_PAST_50_WITH_HISTORY, "51")),
     _lq("listing-plus-1", _COMPANIES, "limit=%2B1", ("limit=1", True)),
     _lq("listing-01", _COMPANIES, "limit=01", ("limit=1", True)),
     _lq("listing-fullwidth-1", _COMPANIES, "limit=%EF%BC%91", ("limit=1", True)),
@@ -2674,57 +2991,150 @@ def test_hubspot_associations_page_past_the_first_page(client, admin_h):
 
 
 def test_hubspot_batch_read_partial_is_207(client, admin_h):
-    """A partial batch is 207 with `numErrors` + `errors`, and `status` stays COMPLETE — its allowed
-    values are PENDING/PROCESSING/CANCELED/COMPLETE, so a made-up "PARTIAL" makes the official
-    client deserialize into the no-errors model and drop the error detail."""
-    listed = client.get(
-        "/hubspot/crm/v3/objects/companies", headers=admin_h, params={"limit": 100}
-    ).json()["results"]
-    r = client.post(
-        "/hubspot/crm/v3/objects/companies/batch/read",
-        headers=admin_h,
-        json={"inputs": [{"id": listed[0]["id"]}, {"id": "111111111111"}]},
-    )
-    assert r.status_code == 207
-    j = r.json()
-    assert j["status"] == "COMPLETE"
-    assert len(j["results"]) == 1
-    assert j["numErrors"] == 1
-    assert j["errors"][0]["context"]["id"] == ["111111111111"]
+    """batch_read's envelope and the type its missing-id error names, measured and inferred as
+    ``backlot.routers.hubspot.batch_read`` says."""
+    company = client.get("/hubspot/crm/v3/objects/companies", headers=admin_h).json()["results"][0]
+    contact = client.get("/hubspot/crm/v3/objects/contacts", headers=admin_h).json()["results"][0]
+    cid, rid = company["id"], contact["id"]
+    rows = [
+        ("companies", "COMPANY", [cid, "111111111111"], [company], ["111111111111"]),
+        ("contacts", "CONTACT", [rid, "1"], [contact], ["1"]),
+        ("contacts", "CONTACT", ["1", "2"], [], ["1", "2"]),
+        ("contacts", "CONTACT", _ONE_TO_100, [], _ONE_TO_100),
+        ("contacts", "CONTACT", ["abc"], [], ["abc"]),
+        ("contacts", "CONTACT", ["2", "1", "2", "1"], [], ["2", "1"]),
+        ("contacts", "CONTACT", [rid, "2", rid, "1", "2"], [contact], ["2", "1"]),
+        ("deals", "DEAL", [rid, "1"], [], [rid, "1"]),
+    ]
+    rows += [
+        (spelling, name, ["1", "2", "1"], [], ["1", "2"])
+        for spelling, name in [
+            ("contact", "CONTACT"),
+            ("0-1", "CONTACT"),
+            ("COMPANY", "COMPANY"),
+            ("0-2", "COMPANY"),
+            ("deal", "DEAL"),
+            ("0-3", "DEAL"),
+            ("notes", "NOTE"),
+            ("line_items", "LINE_ITEM"),
+            ("taxes", "TAX"),
+            ("meetings", "MEETING_EVENT"),
+            ("meeting", "MEETING_EVENT"),
+            ("meeting_event", "MEETING_EVENT"),
+            ("0-47", "MEETING_EVENT"),
+            ("appointments", "APPOINTMENT"),
+            ("courses", "COURSE"),
+            ("listings", "LISTING"),
+            ("payments", "PAYMENT"),
+            ("postal_mail", "POSTAL_MAIL"),
+        ]
+    ]
+    answered, expected = [], []
+    for object_type, name, ids, results, missing in rows:
+        r = client.post(
+            f"/hubspot/crm/v3/objects/{object_type}/batch/read",
+            headers=admin_h,
+            json={"inputs": [{"id": value} for value in ids]},
+        )
+        answered.append((r.status_code, _batch_body(r)))
+        expected.append(
+            (
+                207,
+                {
+                    "status": "COMPLETE",
+                    "results": results,
+                    "errors": [
+                        {
+                            "status": "error",
+                            "category": "OBJECT_NOT_FOUND",
+                            "message": f"Could not get some {name} objects, they may be deleted or "
+                            "not exist. Check that ids are valid.",
+                            "context": {"ids": missing},
+                        }
+                    ],
+                    "numErrors": 1,
+                },
+            )
+        )
+    assert answered == expected
 
 
 _ONE_TO_100 = [str(i) for i in range(1, 101)]
-
-
-@pytest.mark.parametrize(
-    "inputs, status",
-    [
-        pytest.param([{"id": str(i)} for i in range(1, 102)], 400, id="101-objects"),
-        pytest.param([*_ONE_TO_100, "101"], 400, id="101-strings"),
-        pytest.param([*_ONE_TO_100, {"id": 101}], 400, id="an-integer-101"),
-        pytest.param([*_ONE_TO_100, " 1"], 400, id="space-1"),
-        pytest.param([*_ONE_TO_100, "01"], 400, id="zero-1"),
-        pytest.param([*_ONE_TO_100, {"id": 5.0}], 400, id="5.0"),
-        pytest.param([*_ONE_TO_100, {"id": True}], 400, id="true"),
-        pytest.param([{"id": s} for s in _ONE_TO_100], 207, id="100-objects"),
-        pytest.param([{"id": "1"}] * 101, 207, id="one-id-101-times"),
-        pytest.param(_ONE_TO_100 * 2, 207, id="100-ids-twice"),
-        pytest.param([*_ONE_TO_100, {"id": 5}], 207, id="an-integer-5-beside-5"),
-    ],
+_PAST_100_IDS = (
+    "The maximum number of inputs supported in a batch is 100. "
+    "Please reduce the number of items and try again"
 )
-def test_hubspot_batch_read_refuses_more_than_100_ids(client, admin_h, inputs, status):
-    """Each row is how `_HUBSPOT_BATCH_MAX` counts its inputs."""
-    r = client.post(
-        "/hubspot/crm/v3/objects/contacts/batch/read", headers=admin_h, json={"inputs": inputs}
-    )
-    assert r.status_code == status, r.text
-    if status == 400:
-        assert _body(r) == {
-            "status": "error",
-            "message": "The maximum number of inputs supported in a batch is 100. "
-            "Please reduce the number of items and try again",
-            "category": "VALIDATION_ERROR",
-        }
+_PAST_50_HISTORIES = (
+    "The maximum number of inputs supported in a batch request for property histories is 50. "
+    "Please reduce the number of items and try again"
+)
+
+
+def _id_objects(n: int) -> list[dict]:
+    return [{"id": str(i)} for i in range(1, n + 1)]
+
+
+# What each batch/read is sent beside `inputs`, and the message that refuses it, or None where it
+# is read.
+_BATCH_CAP_ROWS = [
+    ("101-objects", _id_objects(101), {}, _PAST_100_IDS),
+    ("101-strings", [*_ONE_TO_100, "101"], {}, _PAST_100_IDS),
+    ("an-integer-101", [*_ONE_TO_100, {"id": 101}], {}, _PAST_100_IDS),
+    ("space-1", [*_ONE_TO_100, " 1"], {}, _PAST_100_IDS),
+    ("zero-1", [*_ONE_TO_100, "01"], {}, _PAST_100_IDS),
+    ("5.0", [*_ONE_TO_100, {"id": 5.0}], {}, _PAST_100_IDS),
+    ("true", [*_ONE_TO_100, {"id": True}], {}, _PAST_100_IDS),
+    ("100-objects", _id_objects(100), {}, None),
+    ("one-id-101-times", [{"id": "1"}] * 101, {}, None),
+    ("100-ids-twice", _ONE_TO_100 * 2, {}, None),
+    ("an-integer-5-beside-5", [*_ONE_TO_100, {"id": 5}], {}, None),
+    ("51-with-history", _id_objects(51), {"propertiesWithHistory": ["nosuch"]}, _PAST_50_HISTORIES),
+    (
+        "101-with-history",
+        _id_objects(101),
+        {"propertiesWithHistory": ["email"]},
+        _PAST_50_HISTORIES,
+    ),
+    ("50-with-history", _id_objects(50), {"propertiesWithHistory": ["email"]}, None),
+    (
+        "50-ids-in-51-inputs-with-history",
+        [*_id_objects(50), {"id": "1"}],
+        {"propertiesWithHistory": ["email"]},
+        None,
+    ),
+    (
+        "51-with-empty-name-history",
+        _id_objects(51),
+        {"propertiesWithHistory": [""]},
+        _PAST_50_HISTORIES,
+    ),
+    ("51-with-empty-history", _id_objects(51), {"propertiesWithHistory": []}, None),
+    ("51-without-history", _id_objects(51), {}, None),
+]
+
+
+def test_hubspot_batch_read_refuses_more_ids_than_it_takes(client, admin_h):
+    """Each row is how `_HUBSPOT_BATCH_MAX` counts its inputs, or `_HISTORY_MAX` caps them."""
+    answered, expected = {}, {}
+    for name, inputs, history, refusal in _BATCH_CAP_ROWS:
+        r = client.post(
+            "/hubspot/crm/v3/objects/contacts/batch/read",
+            headers=admin_h,
+            json={"inputs": inputs, **history},
+        )
+        if refusal is not None:
+            answered[name] = (r.status_code, _body(r))
+            expected[name] = (
+                400,
+                {"status": "error", "message": refusal, "category": "VALIDATION_ERROR"},
+            )
+            continue
+        body = _batch_body(r) if r.status_code == 207 else r.json()
+        contexts = [error["context"] for error in body.get("errors", [])]
+        answered[name] = (r.status_code, body.get("numErrors"), contexts)
+        ids = [str(item["id"]) if isinstance(item, dict) else item for item in inputs]
+        expected[name] = (207, 1, [{"ids": list(dict.fromkeys(ids))}])
+    assert answered == expected
 
 
 def test_hubspot_batch_read(client, admin_h):
@@ -2732,12 +3142,79 @@ def test_hubspot_batch_read(client, admin_h):
         "/hubspot/crm/v3/objects/companies", headers=admin_h, params={"limit": 100}
     ).json()["results"]
     ids = [r["id"] for r in listed]
-    j = client.post(
-        "/hubspot/crm/v3/objects/companies/batch/read",
-        headers=admin_h,
-        json={"inputs": [{"id": i} for i in ids], "properties": ["name"]},
-    ).json()
-    assert {r["id"] for r in j["results"]} == set(ids)
+    projected = [r | {"properties": {"name": r["properties"]["name"]}} for r in listed]
+    rows = [
+        ([{"id": i} for i in ids], projected),
+        ([{"id": ids[0]}] * 101, projected[:1]),
+        ([ids[0], {"id": ids[0]}, ids[0]], projected[:1]),
+        ([], []),
+    ]
+    answered, expected = [], []
+    for inputs, results in rows:
+        r = client.post(
+            "/hubspot/crm/v3/objects/companies/batch/read",
+            headers=admin_h,
+            json={"inputs": inputs, "properties": ["name"]},
+        )
+        answered.append((r.status_code, _batch_body(r)))
+        expected.append((200, {"status": "COMPLETE", "results": results}))
+    assert answered == expected
+
+
+def test_hubspot_batch_read_custom_type_names(tmp_path):
+    """A custom type's missing-id error names its corpus spelling in upper case, as
+    ``backlot.routers.hubspot.batch_read`` infers it."""
+    from tests._helpers import client_for
+
+    rows = [("Widgets", "WIDGETS"), ("2-12345", "2-12345")]
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "hubspot",
+                "doc_id": name,
+                "object_type": name,
+                "title": name,
+                "content": "Custom object.",
+            }
+            for name, _ in rows
+        ],
+    )
+    answered, expected = [], []
+    with client_for(settings) as client:
+        for name, label in rows:
+            rid = served_id("hubspot", name)
+            r = client.post(
+                f"/hubspot/crm/v3/objects/{name}/batch/read",
+                headers={"Authorization": f"Bearer {settings.admin_token}"},
+                json={"inputs": [rid, "1", rid, "1"]},
+            )
+            body = _batch_body(r)
+            answered.append(
+                (
+                    r.status_code,
+                    [item["id"] for item in body["results"]],
+                    body["errors"],
+                    body["numErrors"],
+                )
+            )
+            expected.append(
+                (
+                    207,
+                    [rid],
+                    [
+                        {
+                            "status": "error",
+                            "category": "OBJECT_NOT_FOUND",
+                            "message": f"Could not get some {label} objects, they may be deleted or "
+                            "not exist. Check that ids are valid.",
+                            "context": {"ids": ["1"]},
+                        }
+                    ],
+                    1,
+                )
+            )
+    assert answered == expected
 
 
 def _br(id, raw, want, object_type="companies", authed=True):
@@ -2832,6 +3309,7 @@ _BATCH_BODY_ROWS = [
     _br("after-an-unknown-type", '{"inputs":"x"}', {"status": "error", "message": "Unable to infer object type from: nosuchtype"}, object_type="nosuchtype"),
     _br("after-the-credential", '{"inputs":"x"}', 401, authed=False),
     _br("null-inputs", '{"inputs":null}', 200),
+    _br("absent-inputs", '{}', 200),
     _br("null-properties", _ONE + '"properties":null}', 207),
     _br("number-in-properties", _ONE + '"properties":[5]}', 207),
     _br("boolean-in-properties", _ONE + '"properties":[true]}', 207),
@@ -2856,6 +3334,8 @@ def test_hubspot_batch_read_refuses_a_body_real_cannot_read(client, admin_h):
             answered[row.id], expected[row.id] = (r.status_code, _body(r)), (400, want)
         else:
             answered[row.id], expected[row.id] = r.status_code, want
+            if want in (200, 207):
+                _batch_body(r)
     assert answered == expected
 
 
@@ -2872,32 +3352,58 @@ _MISSING_ID_SPELLINGS = [
     ('"missing-id"', "missing-id"),
     (r'"missing\u002did"', "missing-id"),
     (r'"missing\"\\id"', 'missing"\\id'),
+    # control characters, a literal backslash-u and a backslash beside a control character: the
+    # 207's bytes carry each genuine escape in upper-case hex and leave the rest as written
+    (r'"\u000bmissing"', "\x0bmissing"),
+    (r'"\\u000bmissing"', "\\u000bmissing"),
+    (r'"\\\u000bmissing"', "\\\x0bmissing"),
 ]
 
 
 def test_hubspot_batch_read_names_a_missing_id_as_the_body_spells_it(client, admin_h):
-    """An input naming no record is the 207's one error, its id a number or boolean as the body
-    spells it and a string as it decodes. Backlot names the member `context.id` where real's is
-    `context.ids`."""
-    answered = {}
-    for raw_id, _ in _MISSING_ID_SPELLINGS:
+    """batch_read's grouped context.ids with _batch_read_id's numeric and decoded spellings."""
+    rows = [([raw_id], [echoed]) for raw_id, echoed in _MISSING_ID_SPELLINGS]
+    rows += [
+        (
+            [raw_id for raw_id, _ in _MISSING_ID_SPELLINGS] * 2,
+            list(dict.fromkeys(echoed for _, echoed in _MISSING_ID_SPELLINGS)),
+        ),
+        (
+            ["1", '"1"', r'"\u0031"', '"01"', '" 1"', "1.0", "1e0", "1E0", "true", '"true"'],
+            ["1", "01", " 1", "1.0", "1e0", "1E0", "true"],
+        ),
+    ]
+    answered, expected = [], []
+    for raw_ids, echoed in rows:
         r = client.post(
             "/hubspot/crm/v3/objects/contacts/batch/read",
             headers={**admin_h, "Content-Type": "application/json"},
-            content=('{"inputs":[{"id":' + raw_id + "}]}").encode(),
+            content=(
+                '{"inputs":[' + ",".join('{"id":' + raw_id + "}" for raw_id in raw_ids) + "]}"
+            ).encode(),
         )
         j = r.json()
-        error = (j.get("errors") or [{}])[0]
-        answered[raw_id] = (
-            r.status_code,
-            (j.get("status"), j.get("results"), j.get("numErrors")),
-            error.get("category"),
-            error.get("context"),
+        errors = j.get("errors") or [{}]
+        answered.append(
+            (
+                r.status_code,
+                (j.get("status"), j.get("results"), j.get("numErrors"), len(errors)),
+                errors[0].get("category"),
+                errors[0].get("context"),
+            )
         )
-    assert answered == {
-        raw_id: (207, ("COMPLETE", [], 1), "OBJECT_NOT_FOUND", {"id": [echoed]})
-        for raw_id, echoed in _MISSING_ID_SPELLINGS
-    }
+        expected.append((207, ("COMPLETE", [], 1, 1), "OBJECT_NOT_FOUND", {"ids": echoed}))
+        # the rows naming a control character, a literal backslash-u or a backslash beside one:
+        # a genuine escape takes upper-case hex, the rest keep the spelling written for them
+        for decoded, written, never in (
+            ("\x0bmissing", b'"\\u000Bmissing"', b'"\\u000bmissing"'),
+            ("\\u000bmissing", b'"\\\\u000bmissing"', b'"\\\\u000Bmissing"'),
+            ("\\\x0bmissing", b'"\\\\\\u000Bmissing"', b'"\\\\\\u000bmissing"'),
+        ):
+            if decoded in echoed:
+                assert written in r.content, decoded
+                assert never not in r.content, decoded
+    assert answered == expected
 
 
 _FOUND_ID_SPELLINGS = [
@@ -2907,6 +3413,7 @@ _FOUND_ID_SPELLINGS = [
     ("escaped-string", "properties", "true"),
     ("escaped-string", "propertiesWithHistory", "5"),
     ("escaped-string", "propertiesWithHistory", "true"),
+    ("duplicates", None, None),
 ]
 
 
@@ -2922,6 +3429,8 @@ def test_hubspot_batch_read_finds_a_record_by_an_integer_or_an_escaped_id(client
             rid if spelling == "integer" else '"' + "".join(f"\\u{ord(c):04x}" for c in rid) + '"'
         )
         raw = '{"inputs":[{"id":' + raw_id + "}]"
+        if spelling == "duplicates":
+            raw = '{"inputs":["' + rid + '",{"id":' + rid + '},{"id":' + raw_id + "}]"
         if field is not None:
             raw += ',"' + field + '":[' + literal + "]"
         raw += "}"
@@ -2951,6 +3460,19 @@ def _nt(id, route, raw, want, object_type="companies", authed=True):
 
 _A_FILTER = '{"filterGroups":[{"filters":[{"propertyName":"name","operator":"EQ","value":%s}]}]}'
 _AN_OPERATOR = '"filterGroups":[{"filters":[{"propertyName":"name","operator":%s,"value":"x"}]}]'
+
+
+def _in_filter(count: int, operator: str = "IN") -> dict:
+    """A filter on `email` whose values are `"v0"` up to `"v<count - 1>"`."""
+    return {
+        "propertyName": "email",
+        "operator": operator,
+        "values": [f"v{i}" for i in range(count)],
+    }
+
+
+# A `filterGroups` member of one `IN` filter of 101 values, spaced as `json.dumps` spaces it.
+_GROUP_OF_101 = json.dumps({"filterGroups": [{"filters": [_in_filter(101)]}]})[1:-1]
 
 # fmt: off
 _TOKEN_ROWS = [
@@ -3026,10 +3548,20 @@ _TOKEN_ROWS = [
     _nt("nan-then-filterGroups-string", "search", '{"query": NaN, "filterGroups": "x"}', _token_refusal(14, "NaN"), object_type="contacts"),
     _nt("blank-string-group-then-nan", "search", '{"filterGroups": [" "], "query": NaN}', _unreadable_field("filterGroups[0]"), object_type="contacts"),
     _nt("operator-13-then-nan", "search", '{"filterGroups": [{"filters": [{"propertyName": "email", "operator": 13}]}], "x": NaN}', _unreadable_field(_OPERATOR_FIELD, "13"), object_type="contacts"),
+    _nt("values-101-then-nan", "search", "{" + _GROUP_OF_101 + ', "limit": NaN}', _too_many_in_values(784), object_type="contacts"),
+    _nt("nan-then-values-101", "search", '{"limit": NaN, ' + _GROUP_OF_101 + "}", _token_refusal(14, "NaN"), object_type="contacts"),
     # a null element and the token, named where `_refuse_a_search_shape` says
     _nt("null-group-then-nan", "search", '{"filterGroups": [null], "query": NaN}', _token_refusal(38, "NaN"), object_type="contacts"),
     _nt("null-filter-then-nan", "search", '{"filterGroups": [{"filters": [null]}], "query": NaN}', _json_refusal(37, "filters element"), object_type="contacts"),
     _nt("null-filter-then-nan-in-its-group", "search", '{"filterGroups": [{"filters": [null], "x": NaN}]}', _token_refusal(47, "NaN"), object_type="contacts"),
+    # a sort object and the token, named where `_refuse_a_search_shape` says
+    _nt("nan-sort-property", "search", '{"sorts": [{"propertyName": NaN}]}', _token_refusal(32, "NaN"), object_type="contacts"),
+    _nt("nan-in-a-sort-object", "search", '{"sorts": [{"x": NaN}]}', _token_refusal(21, "NaN"), object_type="contacts"),
+    _nt("sort-direction-then-nan-in-its-object", "search", '{"sorts": [{"direction": "DESC", "x": NaN}]}', _token_refusal(42, "NaN"), object_type="contacts"),
+    _nt("nan-then-sort-direction-in-its-object", "search", '{"sorts": [{"x": NaN, "direction": "DESC"}]}', _token_refusal(21, "NaN"), object_type="contacts"),
+    _nt("empty-sort-object-then-nan", "search", '{"sorts": [{}, NaN]}', _sort_field_refusal(), object_type="contacts"),
+    _nt("empty-sort-object-then-nan-query", "search", '{"sorts": [{}], "query": NaN}', _sort_field_refusal(), object_type="contacts"),
+    _nt("null-sort-then-nan", "search", '{"sorts": [null], "query": NaN}', _token_refusal(31, "NaN"), object_type="contacts"),
     # after the type and the credential
     _nt("after-an-unknown-type", "search", '{"limit":NaN}', {"status": "error", "message": "Unable to infer object type from: nosuchtype"}, object_type="nosuchtype"),
     _nt("after-the-credential", "batch/read", '{"inputs":[NaN]}', 401, authed=False),
@@ -3046,9 +3578,9 @@ _TOKEN_ROWS = [
 def test_hubspot_refuses_a_non_standard_number_token(client, admin_h):
     """`_non_standard_number`'s rule, one body per row: the status and body real answered,
     including which value it names when the body also holds one `_refuse_a_batch_read_shape`,
-    `_refuse_a_search_shape` or `_refuse_an_operator` refuses, and the status for the three
-    spellings inside a string, which real reads as text (a 207 for batch/read because no company
-    has those ids)."""
+    `_refuse_a_search_shape`, `_refuse_an_operator` or `_refuse_too_many_in_values` refuses, and
+    the status for the three spellings inside a string, which real reads as text (a 207 for
+    batch/read because no company has those ids)."""
     answered, expected = {}, {}
     for row in _TOKEN_ROWS:
         route, raw, want, object_type, authed = row.values
@@ -3086,6 +3618,17 @@ _WITH_VALUES = (
     '{"filterGroups": [{"filters": [{"propertyName": "email", "operator": "IN", "values": %s}]}]}'
 )
 
+
+def _in_values(count: int, *extra: str) -> str:
+    """`_WITH_VALUES` holding the values of `_in_filter(count)` and then the JSON texts `extra`,
+    spaced as `json.dumps` spaces them."""
+    values = [json.dumps(f"v{i}") for i in range(count)] + list(extra)
+    return _WITH_VALUES % f"[{', '.join(values)}]"
+
+
+_EQ_X = {"propertyName": "email", "operator": "EQ", "value": "x"}
+_EQ_AVA = {"propertyName": "email", "operator": "EQ", "value": "ava@acme-health.com"}
+
 # fmt: off
 _SEARCH_BODY_ROWS = [
     _sb("filterGroups-string", '{"filterGroups": "x"}', _json_refusal(18, _not_a_list("String", "VALUE_STRING"))),
@@ -3095,6 +3638,7 @@ _SEARCH_BODY_ROWS = [
     _sb("filterGroups-true", '{"filterGroups": true}', _json_refusal(18, _not_a_list("Boolean", "VALUE_TRUE"))),
     _sb("string-group", '{"filterGroups": ["x"]}', _json_refusal(19, _no_creator("String", "String value ('x')"))),
     _sb("padded-string-group", '{"filterGroups": [" x "]}', _json_refusal(19, _no_creator("String", "String value ('x')"))),
+    _sb("lone-surrogate-string-group", '{"filterGroups": ["\\ud800"]}', _json_refusal(19, _no_creator("String", "String value ('\ud800')"))),
     _sb("blank-string-group", '{"filterGroups": [" "]}', _unreadable_field("filterGroups[0]")),
     _sb("integer-group", '{"filterGroups": [5]}', _json_refusal(19, _no_creator("int/Int", "Number value (5)"))),
     _sb("true-group", '{"filterGroups": [true]}', _json_refusal(19, _no_creator("boolean/Boolean", "boolean value (true)"))),
@@ -3115,6 +3659,39 @@ _SEARCH_BODY_ROWS = [
     # bodies with a second value real cannot read
     _sb("query-array-then-filterGroups-string", '{"query": ["x"], "filterGroups": "x"}', _json_refusal(11, _ARRAY)),
     _sb("filterGroups-string-then-query-array", '{"filterGroups": "x", "query": ["x"]}', _json_refusal(18, _not_a_list("String", "VALUE_STRING"))),
+    # a key repeated, read at each occurrence; a null element named only in its key's last list
+    _sb("repeated-filterGroups-first-unreadable", '{"filterGroups": "x", "filterGroups": []}', _json_refusal(18, _not_a_list("String", "VALUE_STRING"))),
+    _sb("repeated-filterGroups-last-unreadable", '{"filterGroups": [], "filterGroups": "x"}', _json_refusal(38, _not_a_list("String", "VALUE_STRING"))),
+    _sb("repeated-query-first-unreadable", '{"query": ["x"], "query": "y"}', _json_refusal(11, _ARRAY)),
+    _sb("repeated-query-last-unreadable", '{"query": "y", "query": ["x"]}', _json_refusal(25, _ARRAY)),
+    _sb("repeated-limit-first-unreadable", '{"limit": "abc", "limit": 5}', _unreadable_field("limit", "abc")),
+    _sb("repeated-limit-last-unreadable", '{"limit": 5, "limit": "abc"}', _unreadable_field("limit", "abc")),
+    _sb("repeated-filterGroups-both-read", '{"filterGroups": [], "filterGroups": []}', ("{}", False)),
+    _sb("repeated-filters-first-unreadable", '{"filterGroups": [{"filters": "x", "filters": []}]}', _json_refusal(31, _not_a_list("String", "VALUE_STRING"))),
+    _sb("repeated-value-array-first", '{"filterGroups": [{"filters": [{"propertyName": "email", "operator": "EQ", "value": [], "value": "x"}]}]}', _json_refusal(85, _ARRAY)),
+    _sb("repeated-values-integer-first", '{"filterGroups": [{"filters": [{"propertyName": "email", "operator": "IN", "values": 5, "values": ["x"]}]}]}', _json_refusal(86, _not_a_list("Integer", "VALUE_NUMBER_INT"))),
+    _sb("repeated-filterGroups-null-group-first", '{"filterGroups": [null], "filterGroups": []}', ("{}", False)),
+    _sb("repeated-filters-null-filter-first", '{"filterGroups": [{"filters": [null], "filters": []}]}', ("{}", False)),
+    _sb("repeated-filterGroups-null-filter-first", '{"filterGroups": [{"filters": [null]}], "filterGroups": [{"filters": []}]}', _json_refusal(37, "filters element")),
+    _sb("repeated-filterGroups-null-group-then-null", '{"filterGroups": [null], "filterGroups": null}', ("{}", False)),
+    _sb("repeated-filters-null-filter-then-null", '{"filterGroups": [{"filters": [null], "filters": null}]}', ("{}", False)),
+    _sb("repeated-sorts-integer-first", '{"sorts": 5, "sorts": []}', _json_refusal(11, _not_a_list("Integer", "VALUE_NUMBER_INT"))),
+    _sb("repeated-sorts-integer-last", '{"sorts": [], "sorts": 5}', _json_refusal(24, _not_a_list("Integer", "VALUE_NUMBER_INT"))),
+    _sb("repeated-sorts-integer-element-first", '{"sorts": [5], "sorts": []}', _json_refusal(12, _mismatched("Integer", "VALUE_NUMBER_INT"))),
+    _sb("repeated-sorts-bad-direction-first", '{"sorts": [{"propertyName": "email", "direction": "x"}], "sorts": []}', _sort_direction_refusal("x")),
+    _sb("repeated-sorts-bad-direction-last", '{"sorts": [], "sorts": [{"propertyName": "email", "direction": "x"}]}', _sort_direction_refusal("x")),
+    _sb("repeated-sorts-no-property-first", '{"sorts": [{"direction": "ASCENDING"}], "sorts": ["email"]}', _sort_field_refusal()),
+    _sb("repeated-sorts-null-sort-first", '{"sorts": [null], "sorts": []}', ('{"sorts": []}', False)),
+    _sb("repeated-sorts-null-sort-last", '{"sorts": [], "sorts": [null]}', _json_refusal(30, "sorts element")),
+    _sb("repeated-sorts-null-sort-then-null", '{"sorts": [null], "sorts": null}', ("{}", False)),
+    _sb("repeated-sorts-null-sort-then-string", '{"sorts": [null], "sorts": ["email"]}', ('{"sorts": ["email"]}', True)),
+    _sb("null-sort-then-repeated-filterGroups-null-group-first", '{"sorts": [null], "filterGroups": [null], "filterGroups": []}', _json_refusal(61, "sorts element")),
+    _sb("null-group-then-repeated-sorts-null-sort-first", '{"filterGroups": [null], "sorts": [null], "sorts": []}', _json_refusal(54, "filterGroups element")),
+    _sb("repeated-filterGroups-null-group-first-then-null-sort", '{"filterGroups": [null], "filterGroups": [], "sorts": [null]}', _json_refusal(61, "sorts element")),
+    _sb("repeated-direction-bad-first", '{"sorts": [{"propertyName": "email", "direction": "x", "direction": "ASCENDING"}]}', ('{"sorts": [{"propertyName": "email", "direction": "ASCENDING"}]}', True)),
+    _sb("repeated-direction-bad-last", '{"sorts": [{"propertyName": "email", "direction": "ASCENDING", "direction": "x"}]}', _sort_direction_refusal("x")),
+    _sb("null-group-then-query", '{"filterGroups": [null], "query": "x"}', _json_refusal(38, "filterGroups element")),
+    _sb("null-filter-then-other-member", '{"filterGroups": [{"filters": [null], "x": []}]}', _json_refusal(46, "filters element")),
     _sb("bad-operator-then-string-group", '{"filterGroups": [' + _A_BOGUS_OPERATOR + ', "x"]}', _enum_refusal(1, 70)),
     _sb("string-group-then-bad-operator", '{"filterGroups": ["x", ' + _A_BOGUS_OPERATOR + ']}', _json_refusal(19, _no_creator("String", "String value ('x')"))),
     _sb("filter-then-string-filter", _A_GOOD_FILTER + ', "y"]}]}', _json_refusal(91, _no_creator("String", "String value ('y')"))),
@@ -3126,6 +3703,38 @@ _SEARCH_BODY_ROWS = [
     _sb("properties-then-filterGroups-string", '{"properties": ["email"], "filterGroups": "x"}', _json_refusal(43, _not_a_list("String", "VALUE_STRING"))),
     _sb("sorts-string-then-filterGroups-string", '{"sorts": ["email"], "filterGroups": "x"}', _json_refusal(38, _not_a_list("String", "VALUE_STRING"))),
     _sb("two-sorts-then-filterGroups-string", '{"sorts": ["email", "lastname"], "filterGroups": "x"}', _json_refusal(50, _not_a_list("String", "VALUE_STRING"))),
+    # sorts real refuses: not a list, an unreadable element, no propertyName, or a bad direction
+    _sb("sorts-string", '{"sorts": "email"}', _json_refusal(11, _not_a_list("String", "VALUE_STRING"))),
+    _sb("sorts-integer", '{"sorts": [5]}', _json_refusal(12, _mismatched("Integer", "VALUE_NUMBER_INT"))),
+    _sb("sorts-boolean", '{"sorts": [true]}', _json_refusal(12, _mismatched("Boolean", "VALUE_TRUE"))),
+    _sb("sorts-array", '{"sorts": [[]]}', _json_refusal(12, _ARRAY)),
+    _sb("sorts-null", '{"sorts": [null]}', _json_refusal(17, "sorts element")),
+    _sb("sorts-null-null", '{"sorts": [null, null]}', _json_refusal(23, "sorts element")),
+    _sb("sorts-null-then-string", '{"sorts": [null, "email"]}', _json_refusal(26, "sorts element")),
+    _sb("sorts-two-integers", '{"sorts": [5, 6]}', _json_refusal(12, _mismatched("Integer", "VALUE_NUMBER_INT"))),
+    _sb("sorts-integer-then-strings", '{"sorts": [5, "email", "lastname"]}', _json_refusal(12, _mismatched("Integer", "VALUE_NUMBER_INT"))),
+    _sb("sorts-strings-then-integer", '{"sorts": ["email", "lastname", 5]}', _json_refusal(33, _mismatched("Integer", "VALUE_NUMBER_INT"))),
+    _sb("sorts-empty-object", '{"sorts": [{}]}', _sort_field_refusal()),
+    _sb("sorts-two-empty-objects", '{"sorts": [{}, {}]}', _sort_field_refusal()),
+    _sb("sorts-object-integer-property", '{"sorts": [{"propertyName": 5}]}', _sort_field_refusal()),
+    _sb("sorts-direction-descending", '{"sorts": [{"propertyName": "email", "direction": "descending"}]}', _sort_direction_refusal("descending")),
+    _sb("sorts-direction-desc", '{"sorts": [{"propertyName": "email", "direction": "DESC"}]}', _sort_direction_refusal("DESC")),
+    _sb("sorts-direction-desc-no-property", '{"sorts": [{"direction": "DESC"}]}', _sort_direction_refusal("DESC")),
+    _sb("sorts-direction-up", '{"sorts": [{"propertyName": "email", "direction": "UP"}]}', _sort_direction_refusal("UP")),
+    _sb("sorts-direction-empty", '{"sorts": [{"propertyName": "email", "direction": ""}]}', _sort_direction_refusal("")),
+    _sb("sorts-direction-leading-space", '{"sorts": [{"propertyName": "email", "direction": " DESCENDING"}]}', _sort_direction_refusal(" DESCENDING")),
+    _sb("sorts-direction-lone-surrogate", '{"sorts": [{"propertyName": "email", "direction": "\\ud800"}]}', _sort_direction_refusal("\ud800")),
+    _sb("sorts-object-array-property", '{"sorts": [{"propertyName": []}]}', _sort_field_refusal()),
+    _sb("sorts-object-null-property", '{"sorts": [{"propertyName": null}]}', _sort_field_refusal()),
+    _sb("sorts-object-integer-property-then-direction-desc", '{"sorts": [{"propertyName": 5, "direction": "DESC"}]}', _sort_direction_refusal("DESC")),
+    _sb("sorts-strings-then-empty-object", '{"sorts": ["email", "lastname", {}]}', _sort_field_refusal()),
+    # ordering of sorts against other body refusals
+    _sb("sorts-integer-then-filterGroups-string", '{"sorts": [5], "filterGroups": "x"}', _json_refusal(12, _mismatched("Integer", "VALUE_NUMBER_INT"))),
+    _sb("filterGroups-string-then-sorts-integer", '{"filterGroups": "x", "sorts": [5]}', _json_refusal(18, _not_a_list("String", "VALUE_STRING"))),
+    _sb("sorts-empty-object-then-filterGroups-string", '{"sorts": [{}], "filterGroups": "x"}', _sort_field_refusal()),
+    _sb("filterGroups-string-then-sorts-empty-object", '{"filterGroups": "x", "sorts": [{}]}', _json_refusal(18, _not_a_list("String", "VALUE_STRING"))),
+    _sb("sorts-direction-desc-then-filterGroups-string", '{"sorts": [{"direction": "DESC"}], "filterGroups": "x"}', _sort_direction_refusal("DESC")),
+    _sb("filterGroups-string-then-sorts-direction-desc", '{"filterGroups": "x", "sorts": [{"direction": "DESC"}]}', _json_refusal(18, _not_a_list("String", "VALUE_STRING"))),
     # more than one sort, counted once per property and direction
     _sb("two-sorts", '{"sorts": ["email", "-email"]}', _too_many_sorts(2)),
     _sb("two-sorts-repeated", '{"sorts": ["lastname", "lastname", "lastname", "email", "email"]}', _too_many_sorts(2)),
@@ -3140,6 +3749,13 @@ _SEARCH_BODY_ROWS = [
     _sb("null-group-then-null-filter", '{"filterGroups": [null, {"filters": [null]}]}', _json_refusal(43, "filters element")),
     _sb("null-group-then-bad-operator", '{"filterGroups": [null, ' + _A_BOGUS_OPERATOR + ']}', _enum_refusal(1, 76)),
     _sb("null-filter-then-bad-operator", '{"filterGroups": [{"filters": [null, {"propertyName": "email", "operator": "BOGUS"}]}]}', _enum_refusal(1, 76)),
+    _sb("null-sort-then-integer-sort", '{"sorts": [null, 5]}', _json_refusal(18, _mismatched("Integer", "VALUE_NUMBER_INT"))),
+    _sb("null-sort-then-empty-object", '{"sorts": [null, {}]}', _sort_field_refusal()),
+    _sb("null-sort-then-query-array", '{"sorts": [null], "query": ["x"]}', _json_refusal(28, _ARRAY)),
+    _sb("null-sort-then-filterGroups-string", '{"sorts": [null], "filterGroups": "x"}', _json_refusal(35, _not_a_list("String", "VALUE_STRING"))),
+    _sb("null-sort-then-null-filter", '{"sorts": [null], "filterGroups": [{"filters": [null]}]}', _json_refusal(54, "filters element")),
+    _sb("null-sort-then-null-group", '{"sorts": [null], "filterGroups": [null]}', _json_refusal(41, "filterGroups element")),
+    _sb("null-group-then-null-sort", '{"filterGroups": [null], "sorts": [null]}', _json_refusal(41, "filterGroups element")),
     # filter members
     _sb("propertyName-empty-array", _WITH_PROPERTY_NAME % "[]", _json_refusal(49, _ARRAY)),
     _sb("propertyName-array", _WITH_PROPERTY_NAME % '["email"]', _json_refusal(49, _ARRAY)),
@@ -3160,6 +3776,31 @@ _SEARCH_BODY_ROWS = [
     _sb("values-array-element", _WITH_VALUES % "[[]]", _json_refusal(87, _ARRAY)),
     _sb("values-object-element", _WITH_VALUES % "[{}]", _json_refusal(87, _OBJECT)),
     _sb("values-string-then-array-element", _WITH_VALUES % '["x", ["y"]]', _json_refusal(92, _ARRAY)),
+    # an `IN` or `NOT_IN` of more than 100 distinct values, named at its filter's closing brace
+    _sb("values-101", _in_values(101), _too_many_in_values(784)),
+    _sb("values-994", _in_values(994), _too_many_in_values(7928, 994)),
+    _sb("not-in-values-101", json.dumps({"filterGroups": [{"filters": [_in_filter(101, "NOT_IN")]}]}), _too_many_in_values(788)),
+    _sb("values-101-and-a-repeat", _in_values(101, '"v0"'), _too_many_in_values(790)),
+    _sb("values-100-and-another-case", _in_values(100, '"V0"'), _too_many_in_values(782)),
+    _sb("values-100-and-a-space-before", _in_values(100, '" v0"'), _too_many_in_values(783)),
+    _sb("values-100-and-empty", _in_values(100, '""'), _too_many_in_values(780)),
+    _sb("values-100-and-null", _in_values(100, "null"), _too_many_in_values(782)),
+    _sb("values-100-and-true", _in_values(100, "true"), _too_many_in_values(782)),
+    _sb("values-99-and-null-as-text-and-null", _in_values(99, '"null"', "null"), _too_many_in_values(783)),
+    _sb("values-99-and-1-as-text-and-1.0", _in_values(99, '"1"', "1.0"), _too_many_in_values(779)),
+    _sb("values-99-and-10-as-text-and-1e1", _in_values(99, '"10"', "1e1"), _too_many_in_values(780)),
+    _sb("texts-1-to-100-and-101", _WITH_VALUES % json.dumps([str(i) for i in range(1, 101)] + [101]), _too_many_in_values(683)),
+    _sb("values-101-in-second-group", json.dumps({"filterGroups": [{"filters": [_EQ_X]}, {"filters": [_EQ_X, _in_filter(101)]}]}), _too_many_in_values(917)),
+    _sb("values-101-then-values-102", json.dumps({"filterGroups": [{"filters": [_in_filter(101), _in_filter(102)]}]}), _too_many_in_values(784)),
+    _sb("values-101-then-bad-operator", json.dumps({"filterGroups": [{"filters": [_in_filter(101), {**_EQ_X, "operator": "XX"}]}]}), _too_many_in_values(784)),
+    _sb("bad-operator-then-values-101", json.dumps({"filterGroups": [{"filters": [{**_EQ_X, "operator": "XX"}, _in_filter(101)]}]}), _enum_refusal(1, 70)),
+    _sb("values-101-then-query-array", "{" + _GROUP_OF_101 + ', "query": ["x"]}', _too_many_in_values(784)),
+    _sb("query-array-then-values-101", '{"query": ["x"], ' + _GROUP_OF_101 + "}", _json_refusal(11, _ARRAY)),
+    _sb("limit-201-then-values-101", '{"limit": 201, ' + _GROUP_OF_101 + "}", _too_many_in_values(798)),
+    _sb("values-101-then-limit-201", "{" + _GROUP_OF_101 + ', "limit": 201}', _too_many_in_values(784)),
+    _sb("after-then-values-101", '{"after": "10000", ' + _GROUP_OF_101 + "}", _too_many_in_values(802)),
+    _sb("two-sorts-then-values-101", '{"sorts": ["email", "lastname"], ' + _GROUP_OF_101 + "}", _too_many_in_values(816)),
+    _sb("repeated-values-1-then-101", _WITH_VALUES % ('["x"], "values": ' + json.dumps(_in_filter(101)["values"])), _too_many_in_values(801)),
     # bodies with a second member or value real cannot read
     _sb("value-array-then-bad-operator", '{"filterGroups": [{"filters": [{"propertyName": "email", "value": [], "operator": "BOGUS"}]}]}', _json_refusal(67, _ARRAY)),
     _sb("bad-operator-then-value-array", '{"filterGroups": [{"filters": [{"propertyName": "email", "operator": "BOGUS", "value": []}]}]}', _enum_refusal(1, 70)),
@@ -3219,6 +3860,18 @@ _SEARCH_BODY_ROWS = [
     _sb("values-float-element", _WITH_VALUES % "[1.5]", (_WITH_VALUES % '["1.5"]', True)),
     _sb("values-true-element", _WITH_VALUES % "[true]", (_WITH_VALUES % '["true"]', True)),
     _sb("values-float-element-1.50", '{"filterGroups": [{"filters": [{"propertyName": "firstname", "operator": "IN", "values": [1.50]}]}]}', ('{"filterGroups": [{"filters": [{"propertyName": "firstname", "operator": "IN", "values": ["1.50"]}]}]}', True)),
+    # at most 100 distinct values, each counted by the text `_scalars_as_text` reads it as
+    _sb("values-100", _in_values(100), (_in_values(1), True)),
+    _sb("values-100-and-a-repeat", _in_values(100, '"v0"'), (_in_values(1), True)),
+    _sb("values-100-and-an-escaped-repeat", _in_values(100, '"\\u00760"'), (_in_values(1), True)),
+    _sb("not-in-values-100", json.dumps({"filterGroups": [{"filters": [_in_filter(100, "NOT_IN")]}]}), ("{}", False)),
+    _sb("texts-1-to-100-and-1", _WITH_VALUES % json.dumps([str(i) for i in range(1, 101)] + [1]), (_WITH_VALUES % '["1"]', True)),
+    _sb("values-99-and-true-as-text-and-true", _in_values(99, '"true"', "true"), (_in_values(1), True)),
+    _sb("values-99-and-1.0-as-text-and-1.0", _in_values(99, '"1.0"', "1.0"), (_in_values(1), True)),
+    _sb("values-99-and-1e1-as-text-and-1e1", _in_values(99, '"1e1"', "1e1"), (_in_values(1), True)),
+    _sb("values-994-copies", _WITH_VALUES % json.dumps(["ava@acme-health.com"] * 994), (_WITH_VALUES % '["ava@acme-health.com"]', True)),
+    _sb("filters-993", json.dumps({"filterGroups": [{"filters": [_EQ_AVA] * 993}]}), (json.dumps({"filterGroups": [{"filters": [_EQ_AVA]}]}), True)),
+    _sb("repeated-values-101-then-1", _WITH_VALUES % (json.dumps(_in_filter(101)["values"]) + ', "values": ["x"]'), (_WITH_VALUES % '["x"]', True)),
     _sb("values-null", '{"filterGroups": [{"filters": [{"propertyName": "email", "operator": "HAS_PROPERTY", "values": null}]}]}', (_WITH_PROPERTY_NAME % '"email"', False)),
     _sb("member-not-read", '{"filterGroups": [{"filters": [{"propertyName": "email", "operator": "HAS_PROPERTY", "x": []}]}]}', (_WITH_PROPERTY_NAME % '"email"', False)),
     _sb("limit-null", '{"limit": null}', ('{"limit": 0}', True)),
@@ -3263,9 +3916,10 @@ _SEARCH_BODY_CONTACTS = [
 
 def test_hubspot_search_refuses_a_body_real_cannot_read(tmp_path):
     """One body per row: for a body real refuses, the status and body it answered, including which
-    value it names when a second cannot be read (`_refuse_a_search_shape`); for a body it reads, a
-    body that answers the same page, such as one with a number or boolean as its text
-    (`_scalars_as_text`), and whether that page is narrower than `{}`'s."""
+    value it names when a second cannot be read (`_refuse_a_search_shape`) or a filter names more
+    than 100 distinct values (`_refuse_too_many_in_values`); for a body it reads, a body that
+    answers the same page, such as one with a number or boolean as its text (`_scalars_as_text`),
+    and whether that page is narrower than `{}`'s."""
     from tests._helpers import client_for
 
     s = tiny_corpus(tmp_path, _SEARCH_BODY_CONTACTS)
@@ -3334,7 +3988,7 @@ def test_hubspot_batch_read_reads_a_bare_id_string_as_that_id(
     as_objects = [{"id": x} if isinstance(x, str) else x for x in bare]
     control = client.post(url, headers=headers, json={"inputs": as_objects})
     assert control.status_code == status
-    assert (r.status_code, r.json()) == (status, control.json())
+    assert (r.status_code, _batch_body(r)) == (status, _batch_body(control))
 
 
 # --- HubSpot ---------------------------------------------------------------------
@@ -3440,6 +4094,309 @@ def test_hubspot_association_shape(hubspot_conn):
     assert back[0]["assoc_type_id"] != rows[0]["assoc_type_id"]
 
 
+def test_hubspot_reads_carry_the_associations_member_when_asked(client, admin_h):
+    """A record read and a listing read asked for `associations` carry the member the measurements
+    `_association_member` records: one key per asked type the record has a link of, `results`
+    holding `{id, type}` with the id a string and the type named `<from>_to_<to>`, a second
+    `_unlabeled` entry for the same link on the contact-company pair in both directions, and no
+    member at all on a record with no link to the asked types. The note's link answers one entry,
+    as contact-deal did, as `_ASSOCIATION_TWIN_PAIRS` records."""
+    contacts = client.get(
+        "/hubspot/crm/v3/objects/contacts", headers=admin_h, params={"limit": 100}
+    ).json()["results"]
+    linked = next(
+        x
+        for x in contacts
+        if client.get(
+            f"/hubspot/crm/v4/objects/contacts/{x['id']}/associations/companies", headers=admin_h
+        ).json()["results"]
+    )
+    (company,) = client.get(
+        f"/hubspot/crm/v4/objects/contacts/{linked['id']}/associations/companies",
+        headers=admin_h,
+    ).json()["results"]
+    acme = str(company["toObjectId"])
+    (note,) = client.get(
+        f"/hubspot/crm/v4/objects/companies/{acme}/associations/notes", headers=admin_h
+    ).json()["results"]
+
+    # The record read, the reproduction's first request.
+    by_id = client.get(
+        f"/hubspot/crm/v3/objects/contacts/{linked['id']}",
+        headers=admin_h,
+        params={"associations": "companies"},
+    ).json()
+    assert by_id["associations"] == {
+        "companies": {
+            "results": [
+                {"id": acme, "type": "contact_to_company"},
+                {"id": acme, "type": "contact_to_company_unlabeled"},
+            ]
+        }
+    }
+
+    # The contacts listing carries the same member on the linked record; the corpus's one other
+    # unlinked contact would carry none, as real's unlinked records did.
+    listing = client.get(
+        "/hubspot/crm/v3/objects/contacts",
+        headers=admin_h,
+        params={"associations": "companies", "limit": 100},
+    ).json()["results"]
+    assert [r.get("associations") for r in listing] == [by_id["associations"]]
+
+    # The companies listing: Acme carries one key per asked type it links to — the reverse
+    # direction with its `_unlabeled` twin, and the note's link as one entry — while Borealis,
+    # linked to nothing, carries no member.
+    companies = client.get(
+        "/hubspot/crm/v3/objects/companies",
+        headers=admin_h,
+        params={"associations": "contacts,notes", "limit": 100},
+    ).json()["results"]
+    by_name = {r["properties"].get("name"): r for r in companies}
+    assert by_name["Acme Health"]["associations"] == {
+        "contacts": {
+            "results": [
+                {"id": linked["id"], "type": "company_to_contact"},
+                {"id": linked["id"], "type": "company_to_contact_unlabeled"},
+            ]
+        },
+        "notes": {"results": [{"id": str(note["toObjectId"]), "type": "company_to_note"}]},
+    }
+    assert "associations" not in by_name["Borealis Clinics"]
+
+
+def test_hubspot_associations_parameter_answers_under_the_canonical_key(client, admin_h):
+    """The member's key is the asked type's canonical name, by the measurements
+    `_asked_associations` records: `company`, `0-2` and `COMPANIES` each answered under the key
+    `companies` as `companies` does, a repeated parameter and a trailing comma (`companies,`) as
+    well, and a type the record has no link of adds no key. The keys of the member did not
+    follow the order asked; a client reads them by name, so the order is not asserted."""
+    contacts = client.get(
+        "/hubspot/crm/v3/objects/contacts", headers=admin_h, params={"limit": 100}
+    ).json()["results"]
+    (contact,) = contacts
+    # The member the plain spelling serves, read once; every other spelling answers it exactly.
+    plain = client.get(
+        f"/hubspot/crm/v3/objects/contacts/{contact['id']}",
+        headers=admin_h,
+        params={"associations": "companies"},
+    ).json()["associations"]
+    assert plain == {
+        "companies": {
+            "results": [
+                {"id": plain["companies"]["results"][0]["id"], "type": "contact_to_company"},
+                {
+                    "id": plain["companies"]["results"][0]["id"],
+                    "type": "contact_to_company_unlabeled",
+                },
+            ]
+        }
+    }
+    asked = plain["companies"]["results"][0]["id"]
+    for spelling in (
+        "company",
+        "0-2",
+        "COMPANIES",
+        "companies,",
+        "deals,companies",  # a type with no link adds no key
+    ):
+        body = client.get(
+            f"/hubspot/crm/v3/objects/contacts/{contact['id']}",
+            headers=admin_h,
+            params={"associations": spelling},
+        ).json()
+        assert body["associations"] == {
+            "companies": {
+                "results": [
+                    {"id": asked, "type": "contact_to_company"},
+                    {"id": asked, "type": "contact_to_company_unlabeled"},
+                ]
+            }
+        }, spelling
+    # A repeated parameter answers as one ask does.
+    body = client.get(
+        f"/hubspot/crm/v3/objects/contacts/{contact['id']}",
+        headers=admin_h,
+        params=[("associations", "companies"), ("associations", "companies")],
+    ).json()
+    assert body["associations"] == plain
+
+
+def test_hubspot_associations_member_serves_only_links_the_caller_may_follow(tmp_path):
+    """The member is target-side ACL-scoped, as the v4 associations read is: a link whose target
+    the caller cannot see is left out of the member rather than naming a record the same token's
+    own listing would refuse. Proved for an admin, who follows both links, and for the contact's
+    author, who cannot see the readers-only company: her member names exactly the targets her
+    v4 read serves, twins included once each."""
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "acl-co",
+            "object_type": "companies",
+            "title": "Visible Co",
+            "content": "Public company.",
+            "author_email": "rep@acme.com",
+            "visibility": "public",
+            "properties": {"name": "Visible Co"},
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "acl-secret",
+            "object_type": "companies",
+            "title": "Sealed Co",
+            "content": "Readers only.",
+            "author_email": "rep@acme.com",
+            "readers": ["bo@acme.com"],
+            "properties": {"name": "Sealed Co"},
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "acl-ct",
+            "object_type": "contacts",
+            "title": "Mia",
+            "content": "The contact itself is public.",
+            "author_email": "mia@acme.com",
+            "visibility": "public",
+            "properties": {"firstname": "Mia"},
+            "associations": [{"to": "acl-co"}, {"to": "acl-secret"}],
+        },
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        admin = {"Authorization": f"Bearer {settings.admin_token}"}
+        users = client.get("/_meta/users").json()["users"]
+        mia = {
+            "Authorization": f"Bearer {next(u['token'] for u in users if u['email'] == 'mia@acme.com')}"
+        }
+        (contact,) = client.get(
+            "/hubspot/crm/v3/objects/contacts", headers=admin, params={"limit": 100}
+        ).json()["results"]
+        rid = contact["id"]
+
+        both = client.get(
+            f"/hubspot/crm/v3/objects/contacts/{rid}",
+            headers=admin,
+            params={"associations": "companies"},
+        ).json()["associations"]
+        # Both targets by target id, then their `_unlabeled` twins in the same order.
+        first, second = sorted(served_id("hubspot", d) for d in ("acl-co", "acl-secret"))
+        assert both == {
+            "companies": {
+                "results": [
+                    {"id": first, "type": "contact_to_company"},
+                    {"id": second, "type": "contact_to_company"},
+                    {"id": first, "type": "contact_to_company_unlabeled"},
+                    {"id": second, "type": "contact_to_company_unlabeled"},
+                ]
+            }
+        }
+
+        mine = client.get(
+            f"/hubspot/crm/v3/objects/contacts/{rid}",
+            headers=mia,
+            params={"associations": "companies"},
+        ).json()["associations"]
+        v4 = client.get(
+            f"/hubspot/crm/v4/objects/contacts/{rid}/associations/companies", headers=mia
+        ).json()["results"]
+        # Exactly the targets the same token's v4 read serves: the sealed company is out.
+        assert {e["id"] for e in mine["companies"]["results"]} == {str(r["toObjectId"]) for r in v4}
+        assert all(
+            e["id"] != served_id("hubspot", "acl-secret") for e in mine["companies"]["results"]
+        )
+
+
+def test_hubspot_associations_member_names_tickets_and_meetings_as_real_does(tmp_path):
+    """The shared corpus holds no ticket and no meeting, so this one links a company to two
+    contacts, a ticket and a meeting, and reads the member from the company, the ticket, the meeting
+    and a contact."""
+
+    def record(doc_id, object_type, *targets):
+        return {
+            "source_type": "hubspot",
+            "doc_id": doc_id,
+            "object_type": object_type,
+            "title": doc_id,
+            "content": doc_id,
+            "author_email": "rep@acme.com",
+            "visibility": "public",
+            "properties": {},
+            "associations": [{"to": t} for t in targets],
+        }
+
+    records = [
+        record("nm-co", "companies"),
+        record("nm-c1", "contacts", "nm-co"),
+        record("nm-c2", "contacts", "nm-co"),
+        record("nm-t", "tickets", "nm-co"),
+        record("nm-m", "meetings", "nm-c1", "nm-co"),
+    ]
+    co, c1, t, m = (served_id("hubspot", d) for d in ("nm-co", "nm-c1", "nm-t", "nm-m"))
+    low, high = sorted(served_id("hubspot", d) for d in ("nm-c1", "nm-c2"))
+    rows = [
+        (
+            "companies",
+            co,
+            "contacts,tickets,meetings",
+            {
+                "contacts": {
+                    "results": [
+                        {"id": low, "type": "company_to_contact"},
+                        {"id": high, "type": "company_to_contact"},
+                        {"id": low, "type": "company_to_contact_unlabeled"},
+                        {"id": high, "type": "company_to_contact_unlabeled"},
+                    ]
+                },
+                "tickets": {
+                    "results": [
+                        {"id": t, "type": "company_to_ticket"},
+                        {"id": t, "type": "company_to_ticket_unlabeled"},
+                    ]
+                },
+                "meetings": {"results": [{"id": m, "type": "company_to_meeting_event"}]},
+            },
+        ),
+        (
+            "tickets",
+            t,
+            "companies",
+            {
+                "companies": {
+                    "results": [
+                        {"id": co, "type": "ticket_to_company"},
+                        {"id": co, "type": "ticket_to_company_unlabeled"},
+                    ]
+                }
+            },
+        ),
+        (
+            "meetings",
+            m,
+            "contacts,companies",
+            {
+                "contacts": {"results": [{"id": c1, "type": "meeting_event_to_contact"}]},
+                "companies": {"results": [{"id": co, "type": "meeting_event_to_company"}]},
+            },
+        ),
+        (
+            "contacts",
+            c1,
+            "meetings",
+            {"meetings": {"results": [{"id": m, "type": "contact_to_meeting_event"}]}},
+        ),
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        admin = {"Authorization": f"Bearer {settings.admin_token}"}
+        got = [
+            client.get(
+                f"/hubspot/crm/v3/objects/{object_type}/{rid}",
+                headers=admin,
+                params={"associations": asked},
+            ).json()["associations"]
+            for object_type, rid, asked, _ in rows
+        ]
+    assert got == [want for *_, want in rows]
+
+
 def test_hubspot_route_reads_the_stored_served_id_under_a_collision(tmp_path, monkeypatch):
     """Route-level companion to the store-layer collision tests: `_record`'s `id`, `_page`'s
     `after` cursor, and `list_associations`' `toObjectId` all have to read the row's own stored
@@ -3524,3 +4481,1011 @@ def test_hubspot_page_omits_paging_next_on_last_page(hubspot_conn):
     rows = store.list_hubspot_objects(conn, "companies", limit=3)  # 1 non-archived company
     assert "paging" not in _page(rows, 10, None)
     assert _page(rows, 1, None)["results"]  # a full page still yields rows
+
+
+def test_hubspot_associations_param_validation(client, admin_h):
+    """Each row is a request and real's status and message for it, as `_validate_associations`
+    records them."""
+    contact_id = client.get(
+        "/hubspot/crm/v3/objects/contacts", headers=admin_h, params={"limit": 1}
+    ).json()["results"][0]["id"]
+    cases = [
+        # refused
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "nosuch"},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": ""},
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "companies,nosuch"},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        (
+            "/hubspot/crm/v3/objects/contacts",
+            {"associations": "nosuch", "limit": 5},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        (
+            "/hubspot/crm/v3/objects/contacts",
+            {"associations": "", "limit": 5},
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            "/hubspot/crm/v3/objects/companies",
+            {"associations": "nosuch", "limit": 5},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": " "},
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "\u2003"},
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "\x1f"},
+            400,
+            "Unable to infer object type from: \x1f",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": ",companies"},
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "companies, "},
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            [("associations", ""), ("associations", "companies")],
+            400,
+            "Given empty object or event type id",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": " companies"},
+            400,
+            "Unable to infer object type from:  companies",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "2-99,nosuch"},
+            400,
+            "Invalid object or event type id: 2-99",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "\u0660-\u0669\u0669"},
+            400,
+            "Unable to infer object type from: \u0660-\u0669\u0669",
+        ),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "0-2147483648"},
+            400,
+            "Unable to infer object type from: 0-2147483648",
+        ),
+        # against the route's other refusals
+        (
+            "/hubspot/crm/v3/objects/contacts/999999999",
+            {"associations": "nosuch"},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        (
+            "/hubspot/crm/v3/objects/contacts",
+            {"associations": "nosuch", "limit": "abc"},
+            400,
+            "Unable to parse value for query parameter: limit",
+        ),
+        (
+            "/hubspot/crm/v3/objects/contacts",
+            {"associations": "nosuch", "limit": 500},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        (
+            "/hubspot/crm/v3/objects/contacts",
+            {"associations": "nosuch", "after": "bogus"},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        (
+            "/hubspot/crm/v3/objects/contacts/abc",
+            {"associations": "nosuch"},
+            400,
+            "Unable to infer object type from: nosuch",
+        ),
+        # served
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "companies"},
+            200,
+            None,
+        ),
+        ("/hubspot/crm/v3/objects/contacts", {"associations": "companies", "limit": 5}, 200, None),
+        (f"/hubspot/crm/v3/objects/contacts/{contact_id}", {"associations": "0-99"}, 200, None),
+        ("/hubspot/crm/v3/objects/contacts", {"associations": "0-99", "limit": 5}, 200, None),
+        (
+            f"/hubspot/crm/v3/objects/contacts/{contact_id}",
+            {"associations": "companies,"},
+            200,
+            None,
+        ),
+        ("/hubspot/crm/v3/objects/contacts", {"associations": "companies,", "limit": 5}, 200, None),
+        (f"/hubspot/crm/v3/objects/contacts/{contact_id}", {"associations": ","}, 200, None),
+        (f"/hubspot/crm/v3/objects/contacts/{contact_id}", {"associations": "contacts"}, 200, None),
+        (f"/hubspot/crm/v3/objects/contacts/{contact_id}", {}, 200, None),
+        ("/hubspot/crm/v3/objects/contacts", {"limit": 5}, 200, None),
+    ]
+    got = []
+    for path, params, _, _ in cases:
+        r = client.get(path, headers=admin_h, params=params)
+        msg = r.json().get("message") if r.status_code == 400 else None
+        got.append((path, params, r.status_code, msg))
+    assert got == cases
+
+
+def test_hubspot_query_matches_searchable_words_and_last_prefix(tmp_path):
+    """Contact and company queries read as `_query_hits` records them; other types keep the
+    substring test of the title and content."""
+    from tests._helpers import client_for
+
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "iris",
+            "object_type": "contacts",
+            "title": "Iris Bramble",
+            "content": "Unsearchable prose",
+            "properties": {
+                "firstname": "Iris",
+                "lastname": "Bramble",
+                "email": "iris.bramble@northwind.example",
+                "lifecyclestage": "lead",
+                "city": "Oslo",
+            },
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "other",
+            "object_type": "contacts",
+            "title": "Other Person",
+            "properties": {"firstname": "Other", "lastname": "Person"},
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "mae",
+            "object_type": "contacts",
+            "title": "Mae Lowe",
+            "properties": {
+                "firstname": "Mae",
+                "lastname": "Lowe (Sample Contact)",
+                "email": "ml@sample.example",
+            },
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "pro",
+            "object_type": "deals",
+            "title": "Pro plan",
+            "content": "Renewal",
+            "properties": {"dealname": "Pro plan"},
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "northwind",
+            "object_type": "companies",
+            "title": "Northwind Analytics",
+            "properties": {"name": "Northwind Analytics", "domain": "northwind.example"},
+        },
+    ]
+    corpus = tiny_corpus(tmp_path, records)
+    rows = [
+        ("contacts", "Iri", 1),
+        ("contacts", "IRI", 1),
+        ("contacts", "ris", 0),
+        ("contacts", "Iris Bra", 1),
+        ("contacts", "Bramble Iri", 1),
+        ("contacts", "Iri Bra", 0),
+        ("contacts", "Iris  Bra", 1),
+        ("contacts", "Iris Person", 0),
+        ("contacts", "Iris zzqq", 0),
+        ("contacts", "iris.bramble@northwind.example", 1),
+        ("contacts", "IRIS.BRAMBLE@NORTHWIND.EXAMPLE", 1),
+        ("contacts", "iris.bramble@", 1),
+        ("contacts", "iris.bramble@nor", 1),
+        ("contacts", "iri@nor", 0),
+        ("contacts", "iris.nor", 1),
+        ("contacts", "northwind.iris", 1),
+        ("contacts", "northwind example", 1),
+        ("contacts", "northwind.example", 1),
+        ("contacts", "example", 2),
+        ("contacts", "lead", 0),
+        ("contacts", "Oslo", 0),
+        ("contacts", "Unsearchable", 0),
+        # The words of one chunk share a property.
+        ("contacts", "Mae-Lowe", 0),
+        ("contacts", "Mae,Lowe", 0),
+        ("contacts", "Mae Lowe", 1),
+        ("contacts", "Lowe-Sample", 1),
+        ("contacts", "Contact-Lowe", 1),
+        ("contacts", "Lowe-Sam", 1),
+        ("contacts", "Low-Sample", 0),
+        ("contacts", "Mae Lowe-Sample", 1),
+        ("contacts", "Sample Contact-Mae", 0),
+        ("contacts", "Sample", 1),
+        ("contacts", "Sample Contact", 1),
+        ("contacts", "(Sample Contact)", 1),
+        # Characters that are not words: stripped from the ends, cutting inside a chunk.
+        ("contacts", "Iris!", 1),
+        ("contacts", "(Iris", 1),
+        ("contacts", "Iri*", 1),
+        ("contacts", "Iris_", 1),
+        ("contacts", "Iris ♥", 1),
+        ("contacts", "Iris²", 1),
+        ("contacts", "Iris①", 1),
+        ("contacts", "Iris ().", 1),
+        ("contacts", "(Iris) Bra", 1),
+        ("contacts", "Iris.", 1),
+        ("contacts", ".", 0),
+        ("contacts", "@", 0),
+        ("contacts", "\x1f", 0),
+        # Letters and numerals of other scripts are words.
+        ("contacts", "Irisй", 0),
+        ("contacts", "Irisあ", 0),
+        ("contacts", "Iris١", 0),
+        ("contacts", "Irisⅰ", 0),
+        # Folding: accents, fullwidth forms, letters Lucene folds, a mark that stays.
+        ("contacts", "ÍRIS", 1),
+        ("contacts", "ıris", 1),
+        ("contacts", "İris", 1),
+        ("contacts", "ＩＲＩＳ", 1),
+        ("contacts", "I\u0301ris", 1),
+        ("contacts", "Iris\u0301", 1),
+        ("contacts", "\u0301Iris", 1),
+        ("contacts", "Ir\u0332is", 0),
+        ("contacts", "Brämble", 1),
+        ("contacts", "Ƀramble", 1),
+        ("contacts", "Iris Brämble", 1),
+        # Characters that cut a chunk, and characters that make a query blank without cutting one.
+        ("contacts", "Mae\tLow", 1),
+        ("contacts", "Mae\nLow", 1),
+        ("contacts", "Mae\r\nLow", 1),
+        ("contacts", "Mae\xa0Low", 1),
+        ("contacts", "Mae\u2000Low", 1),
+        ("contacts", "Mae\u2003Low", 1),
+        ("contacts", "Mae\u200aLow", 1),
+        ("contacts", "Mae\u202fLow", 1),
+        ("contacts", "Mae\u205fLow", 1),
+        ("contacts", "Mae\u3000Low", 1),
+        ("contacts", "Mae\x0bLow", 0),
+        ("contacts", "Mae\x0cLow", 0),
+        ("contacts", "Mae\x85Low", 0),
+        ("contacts", "Mae\u1680Low", 0),
+        ("contacts", "Mae\u2028Low", 0),
+        ("contacts", "Mae\u200bLow", 0),
+        ("contacts", "\x0bMae", 1),
+        ("contacts", "\x85Mae", 1),
+        ("contacts", "\u2028Mae", 1),
+        ("contacts", "", 3),
+        ("contacts", "\t", 3),
+        ("contacts", "\x0b", 3),
+        ("contacts", "\x0c", 3),
+        ("contacts", "\x85", 3),
+        ("contacts", "\xa0", 3),
+        ("contacts", "\u1680", 3),
+        ("contacts", "\u2003", 3),
+        ("contacts", "\u2028", 3),
+        ("contacts", "\u2029", 3),
+        ("contacts", "\u3000", 3),
+        ("contacts", " \t \u3000", 3),
+        ("companies", "North", 1),
+        ("companies", "wind", 0),
+        ("companies", "Northwind Ana", 1),
+        ("companies", "Analytics Nor", 1),
+        ("companies", "Northwind zzqq", 0),
+        ("companies", "Northwind-Analytics", 1),
+        ("companies", "Analytics-Northwind", 1),
+        ("companies", "Northwind-Analyt", 1),
+        ("companies", "Northwin-Analytics", 0),
+        ("companies", "Analytics-Example", 0),
+        ("companies", "Northwind.Example", 1),
+        ("companies", "Nørthwind", 1),
+        ("companies", "example", 1),
+        ("companies", "exam", 1),
+        ("deals", "o pl", 1),
+        ("deals", "Pro  plan", 0),
+    ]
+    actual, expected = [], []
+    with client_for(corpus, reload=True) as client:
+        headers = {"Authorization": f"Bearer {corpus.admin_token}"}
+        for object_type, query, total in rows:
+            response = client.post(
+                f"/hubspot/crm/v3/objects/{object_type}/search",
+                headers=headers,
+                json={"query": query},
+            )
+            body = response.json()
+            actual.append(
+                (object_type, query, response.status_code, body["total"], len(body["results"]))
+            )
+            expected.append((object_type, query, 200, total, total))
+    assert actual == expected
+
+
+# The reads `backlot.routers.hubspot` serves from HubSpot's Account Info, Owners, Properties and
+# Lists documents.
+_ACCOUNT_AND_LIST_READS = [
+    ("GET", "/hubspot/account-info/v3/details", None),
+    ("GET", "/hubspot/crm/v3/owners", None),
+    ("GET", "/hubspot/crm/v3/properties/contacts", None),
+    ("GET", "/hubspot/crm/v3/properties/contacts/firstname", None),
+    ("POST", "/hubspot/crm/v3/lists/search", {}),
+    ("GET", "/hubspot/crm/v3/lists/1/memberships", None),
+]
+
+
+@pytest.mark.parametrize("authorization", [None, "Bearer nope", "bearer"])
+def test_hubspot_refuses_the_account_owner_property_and_list_reads_without_a_key(
+    client, admin_h, authorization
+):
+    """Each is the INVALID_AUTHENTICATION 401 the object reads answer, for no key, a key that names
+    nothing and a scheme spelled as HubSpot does not take it."""
+    if authorization == "bearer":
+        authorization = "bearer " + admin_h["Authorization"].removeprefix("Bearer ")
+    headers = {"Authorization": authorization} if authorization else {}
+    answered = {}
+    for method, path, body in _ACCOUNT_AND_LIST_READS:
+        r = client.request(method, path, headers=headers, json=body)
+        answered[path] = (r.status_code, _body(r)["category"], r.headers.get(_AUTH_FAILURE))
+    refused = (401, "INVALID_AUTHENTICATION", "401 Unauthorized")
+    assert answered == {path: refused for _, path, _ in _ACCOUNT_AND_LIST_READS}
+
+
+def test_hubspot_serves_the_accounts_details(client, admin_h):
+    """Every member the document requires, in the order of its schema, for the one portal every key
+    reads."""
+    r = client.get("/hubspot/account-info/v3/details", headers=admin_h)
+    body = r.json()
+    assert (r.status_code, r.headers["content-type"]) == (200, _JSON)
+    assert isinstance(body.pop("portalId"), int)
+    assert body == {
+        "accountType": "STANDARD",
+        "timeZone": "UTC",
+        "companyCurrency": "USD",
+        "additionalCurrencies": [],
+        "utcOffset": "+00:00",
+        "utcOffsetMilliseconds": 0,
+        "uiDomain": "app.hubspot.com",
+        "dataHostingLocation": "na1",
+    }
+
+
+def _owner_ids(r) -> list[tuple[str, str]]:
+    return [(o["id"], o["email"]) for o in r.json()["results"]]
+
+
+def test_hubspot_lists_the_portals_owners(client, admin_h, tokens_yaml):
+    """An owner is an author of CRM records, listed to every key in id order. `limit` pages them
+    and `after` resumes past an id the read issued, `email` keeps one address in any case and an
+    empty one none, and `archived=true` lists none. A `limit` outside 1 to 500 and an `after` the
+    read did not issue are 400s."""
+    users = {u["email"]: u["token"] for u in tokens_yaml["users"]}
+    ava_h = {"Authorization": f"Bearer {users['ava@acme.com']}"}
+    everyone = client.get("/hubspot/crm/v3/owners", headers=admin_h)
+    owners = _owner_ids(everyone)
+    assert sorted(email for _, email in owners) == ["hana@acme.com", "rep@acme.com"]
+    assert [int(oid) for oid, _ in owners] == sorted(int(oid) for oid, _ in owners)
+    first = everyone.json()["results"][0]
+    assert list(first) == [
+        "id",
+        "email",
+        "type",
+        "firstName",
+        "lastName",
+        "userId",
+        "userIdIncludingInactive",
+        "createdAt",
+        "updatedAt",
+        "archived",
+    ]
+    assert (first["type"], first["archived"]) == ("PERSON", False)
+    assert first["userId"] == first["userIdIncludingInactive"]
+
+    root = "/hubspot/crm/v3/owners/"
+    for suffix, headers in [
+        (first["id"], admin_h),
+        ("+0" + first["id"] + "/", ava_h),
+        (first["id"] + "?idProperty=ID&idProperty=bogus", ava_h),
+        (str(first["userId"]) + "?idProperty=USERID", admin_h),
+        (first["id"] + "?idProperty=%C4%B1d", admin_h),
+        (first["id"] + "?idProperty=%C4%B0D", ava_h),
+        (str(first["userId"]) + "?idProperty=u%C5%BFerId", admin_h),
+    ]:
+        response = client.get(root + suffix, headers=headers, follow_redirects=False)
+        assert response.status_code == 200
+        assert response.json() == first
+    missing = client.get(root + "0", headers=admin_h)
+    assert missing.status_code == 404
+    assert missing.headers["x-hubspot-notfound"] == "true"
+    archived = client.get(root + first["id"] + "?archived=TRUE&archived=false", headers=ava_h)
+    assert (archived.status_code, archived.content) == (404, missing.content)
+    for suffix, message in [
+        ("abc?idProperty=bogus", "Unable to parse value for path parameter: ownerId"),
+        ("2147483648", "Unable to parse value for path parameter: ownerId"),
+        ("1?idProperty=email", "Invalid enum constant 'email' for class IdProperty"),
+        ("1?idProperty=%20id", "Invalid enum constant ' id' for class IdProperty"),
+        ("1?idProperty=user_id", "Invalid enum constant 'user_id' for class IdProperty"),
+    ]:
+        response = client.get(root + suffix, headers=admin_h)
+        assert response.status_code == 400
+        assert response.json() == {
+            "status": "error",
+            "message": message,
+            "correlationId": response.headers["x-hubspot-correlation-id"],
+        }
+    assert client.get(root + first["id"]).status_code == 401
+
+    rows = [
+        ({}, ava_h, 200, owners, None),
+        ({"limit": 1}, admin_h, 200, owners[:1], owners[0][0]),
+        ({"limit": 1, "after": owners[0][0]}, admin_h, 200, owners[1:], None),
+        (
+            {"email": "REP@acme.com"},
+            admin_h,
+            200,
+            [o for o in owners if o[1] == "rep@acme.com"],
+            None,
+        ),
+        ({"email": ""}, admin_h, 200, [], None),
+        ({"archived": "true"}, admin_h, 200, [], None),
+        ({"limit": 0}, admin_h, 400, "Limit must be positive.", {"limit": ["0"]}),
+        ({"limit": -1}, admin_h, 400, "Limit must be positive.", {"limit": ["-1"]}),
+        ({"limit": 501}, admin_h, 400, "Maximum limit is 500", {"limit": ["501"]}),
+    ]
+    last = owners[-1][0]
+    for after in ("abc", "1", "", last, "9" * 4301):
+        rows.append(
+            (
+                {"after": after},
+                admin_h,
+                400,
+                "Invalid paging token provided.",
+                {"after": [f"Optional[{after}]"]},
+            )
+        )
+    answered, expected = [], []
+    for params, headers, status, listed, after in rows:
+        r = client.get("/hubspot/crm/v3/owners", headers=headers, params=params)
+        if r.status_code == 200:
+            nxt = r.json().get("paging", {}).get("next", {}).get("after")
+            answered.append((params, r.status_code, _owner_ids(r), nxt))
+        else:
+            body = _body(r)
+            answered.append((params, r.status_code, body["message"], body.get("context")))
+        expected.append((params, status, listed, after))
+    assert answered == expected
+
+
+def test_hubspot_an_owner_is_the_id_its_records_state(tmp_path):
+    """The smallest all-digit `hubspot_owner_id` an author's records state is that owner's id, so a
+    record names its owner, and the name the corpus gives the author is split at its first space.
+    An author whose records state none gets an id of nine digits."""
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": f"hs-own-{i}",
+            "object_type": "contacts",
+            "title": title,
+            "content": title,
+            "author_email": email,
+            "author_name": name,
+            "visibility": "public",
+            "properties": props,
+            "created": f"2026-03-0{i}T09:00:00Z",
+        }
+        for i, (title, email, name, props) in enumerate(
+            [
+                ("Ava", "dana@acme.com", "Dana Whitfield", {"hubspot_owner_id": "4242"}),
+                ("Ben", "dana@acme.com", "Dana Whitfield", {}),
+                ("Cy", "tom@acme.com", "Tom van Alvarez", {"firstname": "Cy"}),
+                ("Di", "dana@acme.com", "Dana Whitfield", {"hubspot_owner_id": ""}),
+                ("Ed", "dana@acme.com", "Dana Whitfield", {"hubspot_owner_id": "10000"}),
+                ("Fay", "fay@acme.com", "Fay Ng", {"hubspot_owner_id": "0077"}),
+            ],
+            start=1,
+        )
+    ]
+    with corpus_client(tmp_path, records) as (owner_client, settings):
+        admin = {"Authorization": f"Bearer {settings.admin_token}"}
+        owners = owner_client.get("/hubspot/crm/v3/owners", headers=admin).json()["results"]
+        read = [
+            owner_client.get(f"/hubspot/crm/v3/owners/{n}", headers=admin) for n in ("77", "0077")
+        ]
+    named = {o["email"]: (o["id"], o["firstName"], o["lastName"]) for o in owners}
+    assert named["dana@acme.com"] == ("4242", "Dana", "Whitfield")
+    assert named["fay@acme.com"] == ("0077", "Fay", "Ng")
+    assert [(r.status_code, r.json()["email"]) for r in read] == [(200, "fay@acme.com")] * 2
+    tom_id, *tom_name = named["tom@acme.com"]
+    assert tom_name == ["Tom", "van Alvarez"]
+    assert re.fullmatch(r"[1-9][0-9]{8}", tom_id)
+
+
+def _properties(r) -> list[tuple[str, str, str]]:
+    return [(p["name"], p["type"], p["fieldType"]) for p in r.json()["results"]]
+
+
+def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
+    """One definition per property the type's records hold, archived records' among them, by name,
+    each a custom property labelled by its name, in real's members and order. `properties` names
+    the members each definition keeps, `archived=true` and a sensitive `dataSensitivity` list none,
+    and a `dataSensitivity` outside its enum is a 400."""
+    url = "/hubspot/crm/v3/properties/companies"
+    r = client.get(url, headers=admin_h)
+    typed = _properties(r)
+    assert typed == [
+        ("domain", "string", "text"),
+        ("employees", "string", "text"),
+        ("founded", "date", "date"),
+        ("industry", "string", "text"),
+        ("lifecyclestage", "string", "text"),
+        ("name", "string", "text"),
+    ]
+    domain = r.json()["results"][0]
+    for stamp in (domain.pop("createdAt"), domain.pop("updatedAt")):
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z", stamp)
+    for user in (domain.pop("createdUserId"), domain.pop("updatedUserId")):
+        assert re.fullmatch(r"[1-9][0-9]*", user)
+    custom = {
+        "name": "domain",
+        "label": "domain",
+        "type": "string",
+        "fieldType": "text",
+        "description": "",
+        "groupName": "companyinformation",
+        "options": [],
+        "displayOrder": -1,
+        "calculated": False,
+        "externalOptions": False,
+        "archived": False,
+        "hasUniqueValue": False,
+        "hidden": False,
+        "modificationMetadata": {
+            "archivable": True,
+            "readOnlyDefinition": False,
+            "readOnlyValue": False,
+        },
+        "formField": True,
+        "dataSensitivity": "non_sensitive",
+    }
+    assert list(domain.items()) == list(custom.items())
+    assert client.get(url, headers=admin_h, params={"properties": ""}).json() == r.json()
+    names = [name for name, _, _ in typed]
+    rows = [
+        ("companies", {"properties": "name,label"}, 200, [{"name": n, "label": n} for n in names]),
+        ("company", {"properties": "name"}, 200, [{"name": n} for n in names]),
+        (
+            "companies",
+            [("properties", "name"), ("properties", "type")],
+            200,
+            [{"name": n, "type": t} for n, t, _ in typed],
+        ),
+        ("companies", {"properties": "domain,industry"}, 200, [{}] * len(names)),
+        ("companies", {"archived": "true"}, 200, []),
+        ("companies", {"dataSensitivity": "SENSITIVE"}, 200, []),
+        (
+            "companies",
+            {"dataSensitivity": "bogus"},
+            400,
+            {
+                "status": "error",
+                "message": "Invalid enum constant 'bogus' for class DataSensitivity",
+            },
+        ),
+        ("deals", {}, 200, []),
+        ("widgets", {}, 400, _cannot_infer("widgets")),
+    ]
+    answered, expected = [], []
+    for object_type, params, status, served in rows:
+        r = client.get(f"/hubspot/crm/v3/properties/{object_type}", headers=admin_h, params=params)
+        got = r.json()["results"] if r.status_code == 200 else _body(r)
+        answered.append((object_type, params, r.status_code, got))
+        expected.append((object_type, params, status, served))
+    assert answered == expected
+
+
+def test_hubspot_serves_one_property_definition_by_its_name(client, admin_h):
+    """One definition, the list's entry for that name, matched in any letter case and served under
+    the spelling sent. `properties` narrows its members as it narrows the list's, `archived=true`
+    and a sensitive `dataSensitivity` are the 404 that names it, a `dataSensitivity` outside its
+    enum is the list's 400, and `groups` keeps the 404 a path no route serves gets. Both reads
+    refuse an `Accept` that takes no JSON ahead of the credential."""
+    contacts = client.get("/hubspot/crm/v3/properties/contacts", headers=admin_h).json()
+    firstname = next(d for d in contacts["results"] if d["name"] == "firstname")
+    companies = client.get("/hubspot/crm/v3/properties/companies", headers=admin_h).json()
+    name = next(d for d in companies["results"] if d["name"] == "name")
+    rows = [
+        ("contacts/firstname", {}, 200, firstname),
+        ("contacts/FIRSTNAME", {}, 200, firstname),
+        ("contact/firstname", {}, 200, firstname),
+        ("contacts/firstname/", {}, 200, firstname),
+        ("companies/name", {}, 200, name),
+        ("companies/firstname", {}, 404, _no_property("firstname")),
+        ("contacts/bogus", {}, 404, _no_property("bogus")),
+        ("contacts/Bogus", {}, 404, _no_property("Bogus")),
+        ("contacts/%20firstname", {}, 404, _no_property(" firstname")),
+        ("bogus/firstname", {}, 400, _cannot_infer("bogus")),
+        (
+            "contacts/firstname",
+            {"properties": "name,type"},
+            200,
+            {"name": "firstname", "type": firstname["type"]},
+        ),
+        ("contacts/firstname", {"properties": "bogus"}, 200, {}),
+        ("contacts/firstname", {"properties": ""}, 200, firstname),
+        ("contacts/firstname", {"archived": "true"}, 404, _no_property("firstname")),
+        ("contacts/firstname", {"archived": "TRUE"}, 404, _no_property("firstname")),
+        ("contacts/firstname", {"archived": "bogus"}, 200, firstname),
+        ("contacts/firstname", {"dataSensitivity": "sensitive"}, 404, _no_property("firstname")),
+        (
+            "contacts/firstname",
+            {"dataSensitivity": "highly_sensitive"},
+            404,
+            _no_property("firstname"),
+        ),
+        ("contacts/firstname", {"dataSensitivity": "NON_SENSITIVE"}, 200, firstname),
+        ("contacts/firstname", {"dataSensitivity": ""}, 200, firstname),
+        (
+            "contacts/firstname",
+            {"dataSensitivity": "bogus"},
+            400,
+            {
+                "status": "error",
+                "message": "Invalid enum constant 'bogus' for class DataSensitivity",
+            },
+        ),
+        ("contacts/groups", {}, 404, {"detail": "Not Found"}),
+        ("contacts/GROUPS", {}, 404, _no_property("GROUPS")),
+    ]
+    answered, expected = [], []
+    for path, params, status, served in rows:
+        r = client.get(f"/hubspot/crm/v3/properties/{path}", headers=admin_h, params=params)
+        got = r.json() if status == 200 else _body(r)
+        answered.append((path, params, r.status_code, got))
+        expected.append((path, params, status, served))
+    assert answered == expected
+    for path in ("contacts", "contacts/firstname"):
+        r = client.get(f"/hubspot/crm/v3/properties/{path}", headers={"Accept": "text/html"})
+        assert r.status_code == 406, path
+
+
+@pytest.mark.parametrize(
+    ("who", "status"),
+    [
+        ("admin", 200),
+        ("hana@acme.com", 200),
+        ("rep@acme.com", 404),
+    ],
+)
+def test_hubspot_one_property_reads_only_what_the_keys_records_hold(tmp_path, who, status):
+    """A property held only by a record the key cannot read is a 404 to it, and the same definition
+    to every key that reads that record. Of two names that differ only in case, the one spelt as
+    sent is served."""
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "hs-one-open",
+            "object_type": "companies",
+            "title": "Open Co",
+            "content": "Open Co",
+            "author_email": "rep@acme.com",
+            "visibility": "public",
+            "properties": {"name": "Open Co"},
+            "created": "2026-03-01T09:00:00Z",
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "hs-one-closed",
+            "object_type": "companies",
+            "title": "Closed Co",
+            "content": "Closed Co",
+            "author_email": "hana@acme.com",
+            "readers": ["hana@acme.com"],
+            "properties": {"name": "Closed Co", "nda_terms": "five years", "NDA_Terms": "none"},
+            "created": "2026-03-02T09:00:00Z",
+        },
+    ]
+    with corpus_client(tmp_path, records) as (acl_client, settings):
+        users = {u["email"]: u["token"] for u in acl_client.get("/_meta/users").json()["users"]}
+        token = settings.admin_token if who == "admin" else users[who]
+        headers = {"Authorization": f"Bearer {token}"}
+        for name in ("nda_terms", "NDA_Terms"):
+            r = acl_client.get(f"/hubspot/crm/v3/properties/companies/{name}", headers=headers)
+            assert r.status_code == status
+            if status == 200:
+                assert (r.json()["name"], r.json()["groupName"]) == (name, "companyinformation")
+            else:
+                assert _body(r) == _no_property(name)
+                assert r.headers[_NOT_FOUND] == "true"
+
+
+def test_hubspot_a_propertys_type_is_read_off_its_values(tmp_path):
+    """A property whose values are each a boolean is a `bool`, each a number a `number`, any a list
+    an `enumeration` whose options are the strings, numbers and booleans held, each an ISO date or
+    time a `date` or `datetime`, and anything else a `string`."""
+    held = [
+        {"opted_in": True, "score": 3, "tags": ["a", "b"], "met": "2026-03-01", "seen": "x"},
+        {"opted_in": False, "score": 4.5, "tags": "c", "met": "2026-03-02T10:00:00Z", "seen": 1},
+        {"tags": ["d", None]},
+        {"tags": [{"value": "e"}]},
+    ]
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": f"hs-prop-{i}",
+            "object_type": "contacts",
+            "title": f"Contact {i}",
+            "content": f"Contact {i}",
+            "author_email": "rep@acme.com",
+            "visibility": "public",
+            "properties": props,
+            "created": f"2026-03-0{i}T09:00:00Z",
+        }
+        for i, props in enumerate(held, start=1)
+    ]
+    with corpus_client(tmp_path, records) as (prop_client, settings):
+        admin = {"Authorization": f"Bearer {settings.admin_token}"}
+        r = prop_client.get("/hubspot/crm/v3/properties/contacts", headers=admin)
+    assert _properties(r) == [
+        ("met", "datetime", "date"),
+        ("opted_in", "bool", "booleancheckbox"),
+        ("score", "number", "number"),
+        ("seen", "string", "text"),
+        ("tags", "enumeration", "checkbox"),
+    ]
+    tags = r.json()["results"][-1]["options"]
+    assert [(o["label"], o["value"], o["displayOrder"]) for o in tags] == [
+        ("a", "a", 0),
+        ("b", "b", 1),
+        ("c", "c", 2),
+        ("d", "d", 3),
+    ]
+
+
+def _list_names(r) -> list[tuple[str, str, str]]:
+    return [
+        (entry["objectTypeId"], entry["name"], entry["additionalProperties"]["hs_list_size"])
+        for entry in r.json()["lists"]
+    ]
+
+
+def _lists_by_name(client, headers) -> dict[tuple[str, str], str]:
+    r = client.post("/hubspot/crm/v3/lists/search", headers=headers, json={})
+    return {(e["objectTypeId"], e["name"]): e["listId"] for e in r.json()["lists"]}
+
+
+def test_hubspot_searches_lists_by_name_type_and_processing_type(client, admin_h):
+    """A corpus list is a MANUAL list of one object type, so `Key accounts` on contacts and on
+    companies are two lists. `query` matches part of a name in any case, `count` and `offset` page,
+    the `offset` answered is where the next page starts, and a `count` past 500 or a negative
+    `offset` is a 400."""
+    every = client.post("/hubspot/crm/v3/lists/search", headers=admin_h, json={})
+    lists = sorted(_list_names(every))
+    assert lists == [
+        ("0-1", "Key accounts", "1"),
+        ("0-2", "Key accounts", "3"),
+        ("0-2", "Under NDA", "1"),
+    ]
+    ids = [entry["listId"] for entry in every.json()["lists"]]
+    assert ids == sorted(ids, key=int)
+    nda = next(e for e in every.json()["lists"] if e["name"] == "Under NDA")
+    added = nda["additionalProperties"].pop("hs_last_record_added_at")
+    assert added == str(epoch_of("2026-03-06T09:00:00Z") * 1000)
+    assert {k: v for k, v in nda.items() if k != "listId"} == {
+        "additionalProperties": {"hs_list_size": "1"},
+        "createdAt": "2026-03-06T09:00:00.000Z",
+        "listVersion": 1,
+        "name": "Under NDA",
+        "objectTypeId": "0-2",
+        "processingStatus": "COMPLETE",
+        "processingType": "MANUAL",
+        "updatedAt": "2026-03-06T09:00:00.000Z",
+    }
+    ordered = _list_names(every)
+    rows = [
+        ({"query": "KEY"}, 200, [e for e in ordered if e[1] == "Key accounts"], False, 2, 2),
+        ({"objectTypeId": "0-1"}, 200, [e for e in ordered if e[0] == "0-1"], False, 1, 1),
+        ({"processingTypes": ["DYNAMIC"]}, 200, [], False, 0, 0),
+        ({"processingTypes": ["MANUAL", "SNAPSHOT"], "count": 1}, 200, ordered[:1], True, 1, 3),
+        ({"count": 1, "offset": 1}, 200, ordered[1:2], True, 2, 3),
+        ({"offset": 3}, 200, [], False, 3, 3),
+        ({"listIds": [nda["listId"]]}, 200, [("0-2", "Under NDA", "1")], False, 1, 1),
+        ({"count": 501}, 400, None, None, None, None),
+        ({"offset": -1}, 400, None, None, None, None),
+        ({"count": "5"}, 400, None, None, None, None),
+    ]
+    answered, expected = [], []
+    for body, status, names, more, offset, total in rows:
+        r = client.post("/hubspot/crm/v3/lists/search", headers=admin_h, json=body)
+        if r.status_code == 200:
+            j = r.json()
+            assert list(j) == ["hasMore", "lists", "offset", "total"]
+            answered.append((body, 200, _list_names(r), j["hasMore"], j["offset"], j["total"]))
+        else:
+            answered.append((body, r.status_code, None, None, None, None))
+        expected.append((body, status, names, more, offset, total))
+    assert answered == expected
+
+
+def test_hubspot_pages_a_lists_memberships(client, admin_h):
+    """Members come by record id as a number, ascending past `after` and descending below `before`,
+    each with its record's creation time, and `total` counts them all. A `limit` outside 1 to 250
+    or a cursor that is not an id up to SQLite's largest integer is a 400, and a list no one has is
+    a 404."""
+    key_accounts = _lists_by_name(client, admin_h)[("0-2", "Key accounts")]
+    url = f"/hubspot/crm/v3/lists/{key_accounts}/memberships"
+    members = sorted(
+        (served_id("hubspot", seed) for seed in ("hs-co-acme", "hs-co-secret", "hs-co-borealis")),
+        key=int,
+    )
+    whole = client.get(url, headers=admin_h).json()
+    assert [m["recordId"] for m in whole["results"]] == members
+    acme = next(m for m in whole["results"] if m["recordId"] == served_id("hubspot", "hs-co-acme"))
+    assert acme == {"recordId": acme["recordId"], "membershipTimestamp": "2026-03-01T09:00:00.000Z"}
+    low, mid, high = members
+    rows = [
+        ({}, 200, members, None, 3),
+        ({"limit": 2}, 200, [low, mid], {"next": {"after": mid, "link": f"?after={mid}"}}, 3),
+        (
+            {"limit": 2, "after": mid},
+            200,
+            [high],
+            {"prev": {"before": high, "link": f"?before={high}"}},
+            3,
+        ),
+        (
+            {"limit": 1, "before": high},
+            200,
+            [mid],
+            {
+                "next": {"after": mid, "link": f"?after={mid}"},
+                "prev": {"before": mid, "link": f"?before={mid}"},
+            },
+            3,
+        ),
+        ({"after": str(2**63 - 1)}, 200, [], None, 3),
+        ({"limit": 0}, 400, None, None, None),
+        ({"limit": 251}, 400, None, None, None),
+        ({"after": "abc"}, 400, None, None, None),
+        ({"before": "1.5"}, 400, None, None, None),
+        ({"after": str(2**63)}, 400, None, None, None),
+        ({"before": str(2**63)}, 400, None, None, None),
+        ({"after": "9" * 4301}, 400, None, None, None),
+    ]
+    answered, expected = [], []
+    for params, status, ids, paging, total in rows:
+        r = client.get(url, headers=admin_h, params=params)
+        if r.status_code == 200:
+            j = r.json()
+            got = [m["recordId"] for m in j["results"]]
+            answered.append((params, 200, got, j.get("paging"), j["total"]))
+        else:
+            answered.append((params, r.status_code, None, None, None))
+        expected.append((params, status, ids, paging, total))
+    assert answered == expected
+    taken = set(_lists_by_name(client, admin_h).values())
+    missing = next(str(n) for n in range(1, 1_000_000) if str(n) not in taken)
+    r = client.get(f"/hubspot/crm/v3/lists/{missing}/memberships", headers=admin_h)
+    assert (r.status_code, _body(r)["category"]) == (404, "OBJECT_NOT_FOUND")
+
+
+@pytest.mark.parametrize(
+    ("who", "sizes", "members"),
+    [
+        (
+            "admin",
+            {("0-1", "Key accounts"): "1", ("0-2", "Key accounts"): "3", ("0-2", "Under NDA"): "1"},
+            ["hs-co-acme", "hs-co-secret", "hs-co-borealis"],
+        ),
+        (
+            "hana@acme.com",
+            {("0-1", "Key accounts"): "1", ("0-2", "Key accounts"): "3", ("0-2", "Under NDA"): "1"},
+            ["hs-co-acme", "hs-co-secret", "hs-co-borealis"],
+        ),
+        (
+            "ava@acme.com",
+            {("0-1", "Key accounts"): "1", ("0-2", "Key accounts"): "2"},
+            ["hs-co-acme", "hs-co-borealis"],
+        ),
+    ],
+)
+def test_hubspot_a_list_shows_a_key_only_the_members_it_may_read(
+    client, admin_h, tokens_yaml, who, sizes, members
+):
+    """`Stealth Health Co` is readable by hana alone. Another key's search leaves out `Under NDA`,
+    whose one member it is, and counts `Key accounts` without it, and that key's memberships leave
+    it out and answer `Under NDA` as a list that does not exist. The list ids stay the admin's."""
+    users = {u["email"]: u["token"] for u in tokens_yaml["users"]}
+    headers = admin_h if who == "admin" else {"Authorization": f"Bearer {users[who]}"}
+    ids = _lists_by_name(client, admin_h)
+    r = client.post("/hubspot/crm/v3/lists/search", headers=headers, json={})
+    assert {(t, n): size for t, n, size in _list_names(r)} == sizes
+    assert _lists_by_name(client, headers) == {key: ids[key] for key in sizes}
+    url = f"/hubspot/crm/v3/lists/{ids[('0-2', 'Key accounts')]}/memberships"
+    listed = client.get(url, headers=headers).json()
+    assert [m["recordId"] for m in listed["results"]] == sorted(
+        (served_id("hubspot", seed) for seed in members), key=int
+    )
+    assert listed["total"] == len(members)
+    nda = client.get(
+        f"/hubspot/crm/v3/lists/{ids[('0-2', 'Under NDA')]}/memberships", headers=headers
+    )
+    assert nda.status_code == (200 if ("0-2", "Under NDA") in sizes else 404)
+
+
+@pytest.mark.parametrize(
+    ("who", "names"),
+    [
+        ("admin", ["name", "nda_terms"]),
+        ("hana@acme.com", ["name", "nda_terms"]),
+        ("rep@acme.com", ["name"]),
+    ],
+)
+def test_hubspot_a_property_shows_a_key_only_what_its_records_hold(tmp_path, who, names):
+    """A property held only by a record the key cannot read is not listed to it, and neither is a
+    value it holds, where every key reads every owner."""
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "hs-acl-open",
+            "object_type": "companies",
+            "title": "Open Co",
+            "content": "Open Co",
+            "author_email": "rep@acme.com",
+            "visibility": "public",
+            "properties": {"name": "Open Co"},
+            "created": "2026-03-01T09:00:00Z",
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "hs-acl-closed",
+            "object_type": "companies",
+            "title": "Closed Co",
+            "content": "Closed Co",
+            "author_email": "hana@acme.com",
+            "readers": ["hana@acme.com"],
+            "properties": {"name": "Closed Co", "nda_terms": "five years"},
+            "created": "2026-03-02T09:00:00Z",
+        },
+    ]
+    with corpus_client(tmp_path, records) as (acl_client, settings):
+        users = {u["email"]: u["token"] for u in acl_client.get("/_meta/users").json()["users"]}
+        token = settings.admin_token if who == "admin" else users[who]
+        headers = {"Authorization": f"Bearer {token}"}
+        listed = acl_client.get("/hubspot/crm/v3/properties/companies", headers=headers).json()
+        owners = acl_client.get("/hubspot/crm/v3/owners", headers=headers).json()["results"]
+    assert [p["name"] for p in listed["results"]] == names
+    assert sorted(o["email"] for o in owners) == ["hana@acme.com", "rep@acme.com"]

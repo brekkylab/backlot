@@ -571,9 +571,8 @@ DROP INDEX IF EXISTS idx_github_served;
 -- backlot.importer.byo's resolve_jira_keys) rather than composed at serve time from a stored
 -- suffix plus the project's prefix: that round trip is what let routers.atlassian's
 -- `_jira_container_for_key` -- whose three-way tolerance is a deliberate affordance for the JQL
--- project TOKEN -- leak into the ISSUE-KEY namespace twice (`payments-7` resolving, and
--- case-insensitivity), each time needing its own guard. `WHERE key = ?` has no seam for either to
--- enter.
+-- project TOKEN -- leak into the ISSUE-KEY namespace, `payments-7` resolving. `WHERE key = ?` has
+-- no seam for it to enter.
 --
 -- The key is GLOBAL, not per project -- a real Jira key is unique across a site. That also closes
 -- a residual a per-project index could not: a project with no provided keys is never registered
@@ -754,6 +753,13 @@ CREATE TABLE IF NOT EXISTS hubspot_associations (
     PRIMARY KEY (from_id, to_id, assoc_type_id)
 );
 CREATE INDEX IF NOT EXISTS idx_hubspot_assoc_from ON hubspot_associations(from_id, to_type);
+
+-- A static list is its object type and the name the corpus gives it; its served id is assigned by
+-- `routers.hubspot`. `record_id` is the member's served id, as an association names its target.
+CREATE TABLE IF NOT EXISTS hubspot_list_members (
+    object_type TEXT NOT NULL, list_name TEXT NOT NULL, record_id TEXT NOT NULL,
+    PRIMARY KEY (object_type, list_name, record_id)
+);
 
 -- ── Linear: issues + their comments. Columns keep LINEAR's vocabulary, not Jira's (`state` not
 -- status, `estimate` not story points, `branch_name`), so the payload cannot drift toward the wrong
@@ -1718,6 +1724,93 @@ def _scope(
 DRIVE_MODIFIED = "COALESCE(updated_ts, created_ts + 3600)"
 
 
+def _jira_order_by(fields: list[tuple[str, str | None]], alias: str = "") -> str:
+    """A total order over the fields supported by Jira issue search."""
+    prefix = f"{alias}." if alias else ""
+    key = f"{prefix}key"
+    separator = f"instr({key}, '-')"
+    created = f"{prefix}created_ts"
+    # Jira Cloud's issue search put To Do first for status ASC and In Progress first for status
+    # DESC or without a direction (2026-11-28 and 2026-12-01). The corpus has no site status
+    # order, so any other name takes the rank after In Progress and sorts by its lowercased name.
+    status = f"lower({prefix}status)"
+    priority = f"lower(COALESCE(NULLIF({prefix}priority, ''), 'Medium'))"
+
+    def _display(email: str) -> str:
+        name = f"substr({email}, 1, instr({email} || '@', '@') - 1)"
+        return f"lower(replace(replace({name}, '.', ' '), '_', ' '))"
+
+    columns = {
+        "created": (created,),
+        "updated": (f"COALESCE({prefix}updated_ts, {created} + 3600)",),
+        "key": (
+            f"substr({key}, 1, {separator} - 1)",
+            f"CAST(substr({key}, {separator} + 1) AS INTEGER)",
+        ),
+        "status": (
+            f"CASE {status} WHEN 'to do' THEN 0 WHEN 'in progress' THEN 1 ELSE 2 END",
+            status,
+        ),
+        # Jira Cloud's issue search sorted the summaries `alpha`, `Payment 10`, `Payment 2`,
+        # `payment 3` and `Zeta` in that order for `summary ASC` and without a direction, and in the
+        # reverse order for `summary DESC`; two equal summaries came newest first in all three
+        # (2026-12-02).
+        "summary": (f"lower({prefix}title)",),
+        # Jira Cloud's issue search (2026-12-15): `priority` puts the highest priority first
+        # with no direction and for DESC, and the lowest first for ASC. An issue with no priority is
+        # served as Medium. The corpus has no site priority order, so a priority outside the five
+        # ranks below them, by name.
+        "priority": (
+            f"CASE {priority} WHEN 'highest' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2"
+            " WHEN 'low' THEN 1 WHEN 'lowest' THEN 0 ELSE -1 END",
+            priority,
+        ),
+        # `assignee`, `reporter` and `creator` sort by display name, which
+        # routers.atlassian._jira_actor makes from the email's part before the `@`. An issue
+        # with no assignee or no date comes last for ASC and first for DESC.
+        "assignee": (f"{prefix}assignee_email IS NULL", _display(f"{prefix}assignee_email")),
+        "reporter": (_display(f"COALESCE({prefix}reporter_email, {prefix}author_email)"),),
+        "creator": (_display(f"{prefix}author_email"),),
+        "issuetype": (f"lower({prefix}issuetype)",),
+        "duedate": (f"{prefix}duedate IS NULL", f"{prefix}duedate"),
+        "resolved": (f"{prefix}resolution_ts IS NULL", f"{prefix}resolution_ts"),
+        # To Do, In Progress, Done for ASC: the categories routers.atlassian._STATUS_CATEGORY
+        # gives, where a status it does not name is To Do.
+        "statuscategory": (
+            f"CASE lower(trim({prefix}status))"
+            " WHEN 'in progress' THEN 1 WHEN 'in review' THEN 1 WHEN 'in development' THEN 1"
+            " WHEN 'blocked' THEN 1 WHEN 'done' THEN 2 WHEN 'closed' THEN 2"
+            " WHEN 'resolved' THEN 2 WHEN 'complete' THEN 2 ELSE 0 END",
+        ),
+    }
+    # These aliases sorted as their mapped fields in Jira Cloud issue search on 2026-12-01.
+    # On that site, issue IDs rose with the issue keys.
+    aliases = {
+        "createddate": "created",
+        "updateddate": "updated",
+        "issuekey": "key",
+        "issue": "key",
+        "id": "key",
+        "workitemkey": "key",
+        "workitem": "key",
+        # And these as theirs on 2026-12-15, and `workType` on 2026-12-16.
+        "type": "issuetype",
+        "worktype": "issuetype",
+        "due": "duedate",
+        "resolutiondate": "resolved",
+    }
+    ascending = ("key", "summary", "assignee", "reporter", "statuscategory")
+    terms = []
+    for field, direction in fields:
+        field = aliases.get(field, field)
+        if field in columns:
+            asc = direction == "asc" or (direction is None and field in ascending)
+            terms.extend(f"{column} {'ASC' if asc else 'DESC'}" for column in columns[field])
+    # Jira Cloud GET /rest/api/3/search/jql used created DESC without a recognized sort field
+    # (2026-11-28). On 2026-12-01, issues tied on status kept that order under both directions.
+    return ", ".join([*terms, f"{created} DESC", key])
+
+
 def list_documents(
     conn,
     source_type,
@@ -1732,6 +1825,7 @@ def list_documents(
     subtype=None,
     trash=True,
     newest_first=False,
+    jira_order=None,
 ) -> list[sqlite3.Row]:
     # state: only valid for source_type="github" — it's the only items table with a `state`
     # column; passing it for any other source_type raises sqlite3.OperationalError. Likewise trash
@@ -1753,7 +1847,10 @@ def list_documents(
         sql += " AND COALESCE(subtype, 'page') = ?"
         params.append(subtype)
     clause, cparams = _acl_clause(source_type, visible_ids=visible_ids)
-    order = f"{DRIVE_MODIFIED} DESC, id" if newest_first else _order_by(source_type)
+    if jira_order is not None:
+        order = _jira_order_by(jira_order)
+    else:
+        order = f"{DRIVE_MODIFIED} DESC, id" if newest_first else _order_by(source_type)
     sql += clause + f" ORDER BY {order} LIMIT ? OFFSET ?"
     params += cparams + [limit, offset]
     return conn.execute(sql, params).fetchall()
@@ -2671,6 +2768,76 @@ def hubspot_associations(
         params.append(after_to_id)
     clause, cparams = _acl_clause("hubspot", "hubspot_associations", visible_ids, cols=("to_id",))
     sql += clause + " ORDER BY to_id LIMIT ?"
+    params += cparams + [limit]
+    return conn.execute(sql, params).fetchall()
+
+
+def hubspot_owner_rows(conn) -> list[sqlite3.Row]:
+    """One row per author of a CRM record: the name the corpus gave them, the distinct
+    `hubspot_owner_id` values made of digits alone that their records state, comma-separated, and
+    the earliest and latest of their records' times. Unscoped by ACL, since HubSpot's owners are
+    the portal's users and every key reads them."""
+    return conn.execute(
+        "SELECT author_email, MAX(owner_display) AS owner_display, "
+        "GROUP_CONCAT(DISTINCT CASE WHEN sid <> '' AND sid NOT GLOB '*[^0-9]*' THEN sid END) "
+        "AS stated_ids, MIN(created_ts) AS created_ts, "
+        "MAX(COALESCE(updated_ts, created_ts)) AS updated_ts FROM ("
+        "SELECT *, CAST(json_extract(properties, '$.hubspot_owner_id') AS TEXT) AS sid "
+        "FROM hubspot_objects) GROUP BY author_email ORDER BY author_email"
+    ).fetchall()
+
+
+def hubspot_property_rows(conn, object_type, visible_ids=None) -> sqlite3.Cursor:
+    """The stored properties, times and author of every record of ``object_type`` the caller may
+    read, archived ones included, in id order. ``object_type`` may be several spellings of one
+    type."""
+    types = [object_type] if isinstance(object_type, str) else list(object_type)
+    clause, cparams = _acl_clause("hubspot", visible_ids=visible_ids)
+    return conn.execute(
+        "SELECT properties, created_ts, updated_ts, author_email FROM hubspot_objects "
+        f"WHERE object_type IN ({','.join('?' * len(types))}) AND properties IS NOT NULL"
+        f"{clause} ORDER BY id",
+        [*types, *cparams],
+    )
+
+
+def hubspot_lists(conn, visible_ids=None) -> list[sqlite3.Row]:
+    """Each static list with a live member the caller may read, by the object type and name the
+    corpus wrote: how many such members it has, and the earliest and latest of their creation
+    times."""
+    clause, cparams = _acl_clause("hubspot", "m", visible_ids, cols=("record_id",))
+    return conn.execute(
+        "SELECT m.object_type, m.list_name, COUNT(*) AS size, MIN(o.created_ts) AS first_ts, "
+        "MAX(o.created_ts) AS last_ts FROM hubspot_list_members m "
+        "JOIN hubspot_objects o ON o.id = m.record_id "
+        f"WHERE o.archived IS NULL{clause} GROUP BY m.object_type, m.list_name",
+        cparams,
+    ).fetchall()
+
+
+def hubspot_list_members(
+    conn, object_type, list_name, *, after=None, before=None, visible_ids=None, limit=100
+) -> list[sqlite3.Row]:
+    """One page of a static list's live members the caller may read, ordered by record id as a
+    number: ascending past ``after``, or descending below ``before`` when only that is given."""
+    types = [object_type] if isinstance(object_type, str) else list(object_type)
+    sql = (
+        "SELECT m.record_id, o.created_ts FROM hubspot_list_members m "
+        "JOIN hubspot_objects o ON o.id = m.record_id "
+        f"WHERE m.object_type IN ({','.join('?' * len(types))}) AND m.list_name = ? "
+        "AND o.archived IS NULL"
+    )
+    params: list = [*types, list_name]
+    descending = after is None and before is not None
+    if after is not None:
+        sql += " AND CAST(m.record_id AS INTEGER) > ?"
+        params.append(after)
+    elif before is not None:
+        sql += " AND CAST(m.record_id AS INTEGER) < ?"
+        params.append(before)
+    clause, cparams = _acl_clause("hubspot", "m", visible_ids, cols=("record_id",))
+    sql += clause + f" ORDER BY CAST(m.record_id AS INTEGER) {'DESC' if descending else 'ASC'}"
+    sql += " LIMIT ?"
     params += cparams + [limit]
     return conn.execute(sql, params).fetchall()
 
@@ -3795,6 +3962,30 @@ def _without(row: sqlite3.Row, *drop: str) -> sqlite3.Row:
     return {k: row[k] for k in row.keys() if k not in drop}
 
 
+def _title_word_prefix_tokens(query: str) -> list[str]:
+    """The query's words, lowercased. Empty when it holds no word characters."""
+    return re.findall(r"\w+", (query or "").lower())
+
+
+def _title_has_word_prefixes(title: str, tokens: list[str]) -> bool:
+    """Whether every token is a prefix of some word of ``title``.
+
+    Measured against api.notion.com ``POST /v1/search`` on 2026-11-28: body-only words returned no
+    results; capitalised Latin title-word prefixes, a two-letter Korean title-word prefix, and whole
+    Latin words in lower and upper case matched the title. Five queries of fragments that do not
+    begin one Latin title word did not match, and fragments from the middle of other Latin title
+    words and of Korean title words did, so a fragment that does not begin a title word is not
+    settled; this does not match one.
+
+    The porter index stems the title (``Running`` is stored as ``run``), so a prefix query there
+    is a different match; this reads the title text.
+    """
+    if not tokens:
+        return False
+    words = re.findall(r"\w+", (title or "").lower())
+    return all(any(word.startswith(token) for word in words) for token in tokens)
+
+
 def search_documents(
     conn,
     query,
@@ -3805,6 +3996,7 @@ def search_documents(
     container=None,
     phrase=False,
     order_by=None,
+    jira_order=None,
 ) -> list:
     """Keyword search over title + content within one source (FTS5-ranked; LIKE fallback), optionally
     scoped to one grouping unit. ``phrase=True`` matches the tokens adjacently and ranks a literal
@@ -3828,7 +4020,9 @@ def search_documents(
         on = _fts_join(source_type, "t")
         # A recency order wins outright: sort=timestamp asks for the doc's own clock, and the
         # literal-substring tier _fts_relevance_order applies would reorder by relevance under it.
-        if order_by in ("recency", "recency_asc"):
+        if jira_order is not None:
+            order_sql, order_p = _jira_order_by(jira_order, "t"), []
+        elif order_by in ("recency", "recency_asc"):
             # Slack sort=timestamp: order matches by the message's own ts, not relevance. NULL
             # created_ts (a synthesized ts) sorts last on desc / first on asc — an acceptable edge.
             direction = "ASC" if order_by == "recency_asc" else "DESC"
@@ -3889,11 +4083,15 @@ def search_documents(
     sql = f"SELECT * FROM {src} WHERE ({ttl} LIKE ? OR content LIKE ?){cont_sql.format(a=tbl)}"
     params: list = [like, like, *cont_p]
     clause, cparams = _acl_clause(source_type, visible_ids=visible_ids)
-    sql += (
-        clause + f" ORDER BY (CASE WHEN {ttl} LIKE ? THEN 0 ELSE 1 END), "
-        f"{_order_by(source_type)} LIMIT ? OFFSET ?"
-    )
-    params += cparams + [like, limit, offset]
+    if jira_order is not None:
+        sql += clause + f" ORDER BY {_jira_order_by(jira_order)} LIMIT ? OFFSET ?"
+        params += cparams + [limit, offset]
+    else:
+        sql += (
+            clause + f" ORDER BY (CASE WHEN {ttl} LIKE ? THEN 0 ELSE 1 END), "
+            f"{_order_by(source_type)} LIMIT ? OFFSET ?"
+        )
+        params += cparams + [like, limit, offset]
     return conn.execute(sql, params).fetchall()
 
 
@@ -4372,9 +4570,8 @@ def jira_by_key(conn, key, visible_ids=None) -> sqlite3.Row | None:
     composed at import (see importer.byo's ``resolve_jira_keys``) and stored, so serving it needs
     neither the project's prefix nor a suffix to recombine.
 
-    Case-SENSITIVE, deliberately: real Jira keys are uppercase and the schema enforces it, and the
-    one time this resolved case-insensitively it was an accident of reusing the JQL project
-    token's tolerance. There is no prefix resolution here for that tolerance to leak through.
+    The comparison is exact: stored keys are uppercase, as the schema enforces, and the router
+    upper-cases a request's key (routers.atlassian's `_resolve_jira_key`).
     """
     clause, cp = _acl_clause("jira", visible_ids=visible_ids)
     return conn.execute(f"SELECT * FROM jira_issues WHERE key = ?{clause}", [key, *cp]).fetchone()
@@ -4477,6 +4674,23 @@ def confluence_by_id(conn, page_id, visible_ids=None) -> sqlite3.Row | None:
     clause, cp = _acl_clause("confluence", visible_ids=visible_ids)
     return conn.execute(
         f"SELECT * FROM confluence_pages WHERE id = ?{clause}", [page_id, *cp]
+    ).fetchone()
+
+
+def confluence_space_homepage(conn, space: str, visible_ids=None) -> sqlite3.Row | None:
+    """The page Backlot serves as ``space``'s home page for a caller.
+
+    A corpus names no home page for a space, so we pick deterministically among the pages in
+    ``space`` the caller can see: a top-level one (``parent_id IS NULL``) first, breaking ties by
+    ``created_ts`` then ``id``. Real served a ``page`` as the home page of each space measured, so
+    a space whose caller can see no page has none here.
+    """
+    clause, cp = _acl_clause("confluence", visible_ids=visible_ids)
+    return conn.execute(
+        f"SELECT * FROM confluence_pages WHERE space = ? AND COALESCE(subtype, 'page') = 'page'"
+        f"{clause} ORDER BY CASE WHEN parent_id IS NULL THEN 0 ELSE 1 END, created_ts ASC, id ASC "
+        "LIMIT 1",
+        [space, *cp],
     ).fetchone()
 
 
@@ -4678,8 +4892,7 @@ def jira_project_key(conn, project: str) -> str | None:
 def jira_project_by_key(conn, key: str) -> str | None:
     """The project a key names, the reverse of :func:`jira_project_key`. Case-insensitive, because
     this answers the JQL project TOKEN (`project = pay`), which real Jira's pickers accept in any
-    case — deliberately unlike issue-key resolution, which is exact (see routers.atlassian's
-    `_resolve_jira_key` for what mixing the two cost)."""
+    case. Issue keys must not resolve through this (see routers.atlassian's `_resolve_jira_key`)."""
     row = conn.execute(
         "SELECT project FROM jira_projects WHERE UPPER(key) = ?", (key.upper(),)
     ).fetchone()
@@ -5026,6 +5239,28 @@ def count_slack_channel_members(conn, channel) -> int:
 
 def all_user_emails(conn) -> list[str]:
     return [r[0] for r in conn.execute("SELECT id FROM principals WHERE type = 'user' ORDER BY id")]
+
+
+def github_named_emails(conn, visible_ids: set[str] | None = None) -> list[str]:
+    """Every address the GitHub rows a caller can see name as a user: their authors, assignees,
+    requested reviewers, reviewers (``reviewer@x`` for a review with none, as
+    :func:`backlot.routers.github.pull_reviews` serves it), closers and mergers, and their
+    comments' authors. Not all are principals: an assignee is not registered as one."""
+    clause, params = _acl_clause("github", visible_ids=visible_ids)
+    rows = conn.execute(
+        "WITH seen AS (SELECT repo, number, author_email, closed_by, merged_by, assignees, "
+        f"requested_reviewers, reviews FROM {table('github')} WHERE 1=1{clause}) "
+        "SELECT author_email FROM seen "
+        "UNION SELECT closed_by FROM seen UNION SELECT merged_by FROM seen "
+        "UNION SELECT value FROM seen, json_each(COALESCE(assignees, '[]')) "
+        "UNION SELECT value FROM seen, json_each(COALESCE(requested_reviewers, '[]')) "
+        "UNION SELECT COALESCE(json_extract(value, '$.author_email'), 'reviewer@x') "
+        "FROM seen, json_each(COALESCE(reviews, '[]')) "
+        "UNION SELECT c.author_email FROM github_comments c JOIN seen USING (repo, number)",
+        params,
+    )
+    # the corpus schema lets a review's author be a number
+    return [r[0] for r in rows if r[0] and isinstance(r[0], str)]
 
 
 def slack_is_deactivated(conn, email) -> bool:

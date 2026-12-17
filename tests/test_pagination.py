@@ -44,6 +44,21 @@ def test_decode_cursor_is_the_or_none_variant_with_a_zero_floor():
         assert pg.decode_cursor(tok) == (0 if strict is None else strict), tok
 
 
+def test_cursor_bound_to_a_query():
+    """A token minted with a ``bind`` decodes with that ``bind`` and not with another, one with
+    its spaces doubled among them, nor without one; one minted without a ``bind`` decodes without
+    one and not with one. A lone surrogate in a ``bind`` is read as any other character."""
+    token = pg.encode_cursor(7, bind="project = payments")
+    assert pg.decode_cursor_or_none(token, bind="project = payments") == 7
+    assert pg.decode_cursor_or_none(token, bind="project is not EMPTY") is None
+    assert pg.decode_cursor_or_none(token, bind="project  =  payments") is None
+    assert pg.decode_cursor_or_none(token) is None
+    assert pg.decode_cursor_or_none(pg.encode_cursor(7)) == 7
+    assert pg.decode_cursor_or_none(pg.encode_cursor(7), bind="project = payments") is None
+    lone = "labels = " + chr(0xD800)
+    assert pg.decode_cursor_or_none(pg.encode_cursor(7, bind=lone), bind=lone) == 7
+
+
 def test_next_cursor_terminates():
     # 25 items, page of 10
     assert pg.next_cursor(0, 10, 25) != ""

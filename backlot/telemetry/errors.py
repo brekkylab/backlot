@@ -33,8 +33,8 @@ answer (Google's ``notImplemented``), so it is ``client``, and so is a 505, S3's
 to a target holding a space (``backlot.request_target._s3``), and each 5xx in ``_ANSWERED_5XX``, a
 vendor's answer to a wrong request. A route can say the same of a 5xx it answers by setting
 ``answered_5xx`` on the request's state, which the telemetry middleware reads: Atlassian's charset,
-sort and write failures, and Jersey's for a character past ASCII in ``Accept`` and for the 404 it
-cannot write.
+sort and write failures and its parser's for a multipart type naming no boundary, and Jersey's for a
+character past ASCII in ``Accept`` and for the 404 it cannot write.
 """
 
 from __future__ import annotations
@@ -68,14 +68,17 @@ _JIRA = [
     (r"^The field to order by (must|should) be one of", "invalid_order_by"),
     (r"^Unbounded JQL queries are not allowed", "unbounded_jql"),
     (r"^The maxResults parameter must be between", "invalid_max_results"),
-    (r"^The provided nextPageToken is invalid", "invalid_next_page_token"),
+    (r"^The provided next page token is invalid", "invalid_next_page_token"),
     (
         r"^(Invalid request payload|No content to map|There was an error parsing JSON)",
         "invalid_payload",
     ),
     (r"^(Failed to convert |The max number of issues to reconcile is )", "invalid_parameter"),
     (r"^No endpoint ", "no_endpoint"),
-    (r"^Content-Type '.*' is not supported", "unsupported_media_type"),
+    (
+        r"^(Content-Type '.*' is not supported|Could not parse Content-Type\.)",
+        "unsupported_media_type",
+    ),
     (r"^Acceptable representations: ", "not_acceptable"),
     (r"^Method '\w+' is not supported", "method_not_allowed"),
     (
@@ -98,7 +101,6 @@ _CONFLUENCE = [
         r"java\.lang\.ArrayIndexOutOfBoundsException: Index \d+ out of bounds for length 128",
         "jaxrs_out_of_bounds",
     ),
-    (r"^Unauthorized$", "unauthenticated"),
     (r"^null for uri: ", "no_endpoint"),
     (r"FORBIDDEN|^Current user not permitted to use Confluence", "forbidden"),
     (r"Failed to convert value|cannot be less than zero", "invalid_parameter"),
@@ -128,9 +130,13 @@ def error_code(source: str, status: int, body: bytes) -> str:
         doc = json.loads(body)
     except ValueError:
         # Jira answers a missing credential with the bare sentence as text; its HTML pages (the
-        # `(null)` 400, the dead-link 404) carry no message.
+        # `(null)` 400, the dead-link 404) carry no message. Confluence's Tomcat pages carry none
+        # either, and its 401 is the page a Basic value it cannot read gets, so the status names
+        # that one.
         text = body[:512].decode("utf-8", "replace").strip()
-        return _slug(text, _JIRA) if source == "jira" and text and not text.startswith("<") else ""
+        if source == "jira" and text and not text.startswith("<"):
+            return _slug(text, _JIRA)
+        return "unauthenticated" if source == "confluence" and status == 401 else ""
     if not isinstance(doc, dict):
         return ""
     if source == "slack":

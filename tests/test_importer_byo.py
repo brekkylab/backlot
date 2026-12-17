@@ -729,7 +729,8 @@ def test_byo_record_level_clocks_refuse_an_unreadable_value(tmp_path):
     synthesized `epoch(doc_id)` for a typo without a word, so a record whose author
     wrote a real date loaded with a hash of its id instead and read as one that had
     been left blank. Every time field whose absence gets a default in its place now
-    refuses an unreadable value, across source types."""
+    refuses an unreadable value, across source types, and so do a GitHub `closed_at`, a
+    Jira `resolutiondate` and the six Linear issue times, whose absence stores NULL."""
     base = {
         "source_type": "confluence",
         "title": "T",
@@ -738,6 +739,14 @@ def test_byo_record_level_clocks_refuse_an_unreadable_value(tmp_path):
         "author_email": "b@a.com",
         "visibility": "public",
     }
+    linear_times = (
+        "archivedAt",
+        "autoArchivedAt",
+        "autoClosedAt",
+        "canceledAt",
+        "completedAt",
+        "startedAt",
+    )
     cases = [
         ("created", {**base, "doc_id": "c1", "created": "2026-13-01T00:00:00Z"}),
         ("updated", {**base, "doc_id": "c2", "updated": "2026-05-01 03:00 PM"}),
@@ -765,6 +774,17 @@ def test_byo_record_level_clocks_refuse_an_unreadable_value(tmp_path):
         ),
         # the numeric door: json.loads reads a bare Infinity as a float
         ("created", {**base, "doc_id": "c4", "created": float("inf")}),
+        ("created", {**base, "doc_id": "c5", "created": "0001-01-01T00:00:00+01:00"}),
+        ("closed_at", {"source_type": "github", "doc_id": "g2", "closed_at": "yesterday"}),
+        (
+            "resolutiondate",
+            {"source_type": "jira", "doc_id": "j1", "resolutiondate": "9999-12-31T23:30:00-01:00"},
+        ),
+        # milliseconds where seconds belong
+        *(
+            (field, {"source_type": "linear", "doc_id": f"l-{field}", field: 1770746760000})
+            for field in linear_times
+        ),
     ]
     for field, rec in cases:
         corpus = _write(tmp_path, [rec])
@@ -780,6 +800,42 @@ def test_byo_record_level_clocks_refuse_an_unreadable_value(tmp_path):
         with pytest.raises(SystemExit, match=f"{field} is not a time this importer can read"):
             byo._epoch_field("", "a record", field)
     assert byo._epoch_field(None, "a record", "updated") is None
+
+    # Each time read through `_optional_epoch_field`, written as "" (which `_time_given` reads as
+    # unwritten) and as a readable value: "" stores NULL, and the value its second.
+    records = [
+        {
+            "source_type": src,
+            "doc_id": f"{src}-{title}",
+            "title": title,
+            **dict.fromkeys(fields, at),
+        }
+        for title, at in (("blank", ""), ("written", "2026-02-10T19:00:00Z"))
+        for src, fields in (
+            ("github", ("closed_at",)),
+            ("jira", ("resolutiondate",)),
+            ("linear", linear_times),
+        )
+    ]
+    settings = build_corpus(tmp_path / "optional", records)
+    with closing(sqlite3.connect(settings.db_path)) as conn:
+        stored = [
+            conn.execute(f"SELECT title, {columns} FROM {table} ORDER BY title").fetchall()
+            for table, columns in (
+                ("github_items", "closed_ts"),
+                ("jira_issues", "resolution_ts"),
+                (
+                    "linear_issues",
+                    "archived_ts, auto_archived_ts, auto_closed_ts, canceled_ts, completed_ts, "
+                    "started_ts",
+                ),
+            )
+        ]
+    assert stored == [
+        [("blank", None), ("written", 1770750000)],
+        [("blank", None), ("written", 1770750000)],
+        [("blank", *[None] * 6), ("written", *[1770750000] * 6)],
+    ]
 
 
 def test_byo_a_stated_epoch_zero_is_a_second_not_a_missing_value(tmp_path):
@@ -883,12 +939,20 @@ def test_byo_epoch_handles_every_number_without_raising(tmp_path):
         ("20260501", 1777593600),  # a basic-format date, no time
         ("2026-05-01T09:00:00+09:00", 1777593600),  # an offset is the offset written
         ("2026-05-01T00:00:00Z", 1777593600),
+        ("0001-01-01T00:00:00+01:00", None),
+        ("0001-01-01T00:00:00+00:00:01", None),
+        ("0001-01-01T00:00:00.999999+00:00:01", -62135596800),
+        ("9999-12-31T23:30:00-01:00", None),
+        ("0001-01-01T01:00:00+01:00", -62135596800),
+        ("9999-12-31T22:59:59.999999-01:00", 253402300799),
+        ("1969-12-31T23:59:59.500000Z", 0),
     ],
 )
 def test_byo_an_iso_time_reads_the_same_whatever_the_machines_zone(written, second, monkeypatch):
     """An ISO time is the same second on every machine: one with no offset is UTC, one with an
-    offset is that offset. Read under a UTC+9 zone where the platform can switch it
-    (`backlot.importer.byo._epoch` has the measurement)."""
+    offset is that offset. Seconds outside years 1–9999 after truncation are refused. Read under a
+    UTC+9 zone where the platform can switch it (`backlot.importer.byo._epoch` has the
+    measurement)."""
     import time
 
     from backlot.importer.byo import _epoch
@@ -1188,6 +1252,68 @@ def test_hubspot_byo_load(tmp_path):
     )
     assert store.get_container(conn, "hubspot", "contacts") is not None
     conn.close()
+
+    sample = {
+        "source_type": "hubspot",
+        "object_type": "contacts",
+        "doc_id": "clock",
+        "record_id": "77",
+        "properties": {"email": "clock@example.com"},
+    }
+    cases = (
+        (1, 1000),
+        (1.215, 1215),
+        (1, 1000),
+        ("1.215", 1215),
+        ("1970-01-01T00:00:00.215Z", 215),
+        ("1970-01-01T01:00:00.215+01:00", 215),
+        ("1970-01-01T00:00:00.215", 215),
+        ("1969-12-31T23:59:59.999Z", -1),
+        (-0.0001, -1),
+        ("1969-12-31T23:59:59.999900Z", -1),
+        (0.9999, 999),
+        (0, 0),
+        (20240101, 20240101000),
+        (20240101.0, 20240101000),
+        ("20240101", 1704067200000),
+        ("0001-01-01T00:00:00Z", -62135596800000),
+        ("0001-01-01T00:00:00.001Z", -62135596799999),
+        ("9999-12-31T23:59:59.999Z", 253402300799999),
+    )
+    observed = []
+    for created, _millis in cases:
+        # A full re-import replaces a row; --append deliberately has no update path.
+        load(_write(tmp_path, [{**sample, "created": created, "updated": created}]), settings)
+        with closing(store.connect_ro(settings.db_path)) as conn:
+            row = store.hubspot_by_id(conn, "77")
+            observed.append((round(row["created_ts"] * 1000), round(row["updated_ts"] * 1000)))
+    assert observed == [(millis, millis) for _created, millis in cases]
+
+    load(_write(tmp_path, [{**sample, "created": 1}]), settings)
+    load(
+        _write(tmp_path, [{**sample, "doc_id": "new", "record_id": "78", "created": 1.215}]),
+        settings,
+        reset=False,
+    )
+    with closing(store.connect_ro(settings.db_path)) as conn:
+        assert store.missing_schema(conn) == []
+        assert [
+            (r["id"], round(r["created_ts"] * 1000))
+            for r in store.list_hubspot_objects(conn, "contacts")
+        ] == [("77", 1000), ("78", 1215)]
+    before = _dump_tables(settings.db_path)
+    with pytest.raises(SystemExit, match="already claimed by a previous import"):
+        load(_write(tmp_path, [{**sample, "created": 1.729}]), settings, reset=False)
+    assert _dump_tables(settings.db_path) == before
+    with pytest.raises(SystemExit, match="created is not a time this importer can read"):
+        load(_write(tmp_path, [{**sample, "created": -62135596800.0001}]), settings)
+    assert _dump_tables(settings.db_path) == before
+    with pytest.raises(SystemExit, match="updated is not a time this importer can read"):
+        load(_write(tmp_path, [{**sample, "updated": -62135596800.0001}]), settings)
+    assert _dump_tables(settings.db_path) == before
+    with pytest.raises(SystemExit, match="updated.*None is not of type"):
+        load(_write(tmp_path, [{**sample, "updated": None}]), settings)
+    assert _dump_tables(settings.db_path) == before
 
 
 def test_hubspot_byo_associations_are_bidirectional(tmp_path):
@@ -1954,7 +2080,9 @@ def test_byo_provided_key_prefix_is_the_project_key(tmp_path):
         issue = c.get("/atlassian/rest/api/3/issue/PAY-7", headers=hdr).json()
         assert issue["fields"]["project"]["key"] == "PAY"
         found = c.get(
-            "/atlassian/rest/api/3/search/jql", headers=hdr, params={"jql": "project = PAY"}
+            "/atlassian/rest/api/3/search/jql",
+            headers=hdr,
+            params={"jql": "project = PAY", "fields": "summary"},
         ).json()
         assert [i["key"] for i in found["issues"]] == ["PAY-7"]
         projects = c.get("/atlassian/rest/api/3/project/search", headers=hdr).json()
@@ -1998,7 +2126,9 @@ def test_byo_one_provided_key_sets_the_prefix_for_its_keyless_siblings(tmp_path)
         assert served.json()["key"] == keyless
         assert served.json()["fields"]["project"]["key"] == "PAY"
         found = c.get(
-            "/atlassian/rest/api/3/search/jql", headers=hdr, params={"jql": "project = PAY"}
+            "/atlassian/rest/api/3/search/jql",
+            headers=hdr,
+            params={"jql": "project = PAY", "fields": "summary"},
         ).json()
         assert sorted(i["key"] for i in found["issues"]) == sorted([keyless, "PAY-7"])
         projects = c.get("/atlassian/rest/api/3/project/search", headers=hdr).json()
@@ -3708,11 +3838,8 @@ def test_byo_a_displaced_jira_key_moves_and_stays_reachable(tmp_path):
       `j-provider` even though its project's SERVED prefix is `PAY` -- two alias NAMESPACES per
       project. Both 404, same as real Jira's `/issue/PAYDF384A-101` would for a project that
       answers at `PAY`.
-    - **Any case but the stored one.** That same tolerance matches case-INSENSITIVELY
-      (`token.upper()`), which is right for the JQL token; reused for an issue key it lets
-      `pay-<n>`/`Pay-<n>` resolve `j-provider` right alongside `PAY-<n>`, even though every stated
-      key's prefix is schema-enforced uppercase (`jira.schema.json`'s `key` pattern). Matching the
-      stored key directly is exact, and that is asserted below rather than assumed.
+    A lower- or mixed-case spelling of the served key is not an alias of this kind: it reads the
+    same issue (see routers.atlassian's `_resolve_jira_key`), which is asserted below.
     """
     from backlot import synth
     from tests._helpers import build_corpus, client_for
@@ -3748,7 +3875,9 @@ def test_byo_a_displaced_jira_key_moves_and_stays_reachable(tmp_path):
     }
     with client_for(settings, reload=True) as c:
         found = c.get(
-            "/atlassian/rest/api/3/search/jql", headers=hdr, params={"jql": "project = PAY"}
+            "/atlassian/rest/api/3/search/jql",
+            headers=hdr,
+            params={"jql": "project = PAY", "fields": "summary"},
         ).json()
         served = {i["fields"]["summary"]: i["key"] for i in found["issues"]}
         assert served["provided"] == stolen
@@ -3776,14 +3905,10 @@ def test_byo_a_displaced_jira_key_moves_and_stays_reachable(tmp_path):
             resp = c.get(f"/atlassian/rest/api/3/issue/{alt_key}", headers=hdr)
             assert resp.status_code == 404, alt_key
 
-        # Review round 2: a lowercase or mixed-case spelling of the SAME served key must also
-        # 404 -- issue-key resolution is case-sensitive (real Jira's own behaviour, and this
-        # project's pre-task-8 one), even though the project TOKEN/picker `_jira_container_
-        # for_key` backs is deliberately case-insensitive.
         for cased_key in (stolen.lower(), stolen[0] + stolen[1:].lower()):
             assert cased_key != stolen  # sanity: an actually different spelling
             resp = c.get(f"/atlassian/rest/api/3/issue/{cased_key}", headers=hdr)
-            assert resp.status_code == 404, cased_key
+            assert (resp.status_code, resp.json()["key"]) == (200, stolen), cased_key
 
 
 def test_byo_a_tracker_id_is_read_from_the_field_its_schema_declares(tmp_path):

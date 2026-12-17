@@ -3,7 +3,7 @@
   "endpoints": [
     "https://api.fireflies.ai/graphql"
   ],
-  "measured": "2026-11-12",
+  "measured": "2026-12-10",
   "root": {
     "query": "Query"
   },
@@ -448,6 +448,13 @@
               "status": "implemented"
             }
           }
+        },
+        "upcoming_meetings": {
+          "status": "missing",
+          "type": "[UpcomingMeeting!]",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "The caller's calendar events that have not happened yet. A record here is a meeting already recorded, so this is live state for the same reason as active_meetings. Measured 2026-12-10: no arguments, and a workspace with no calendar events answered 200 {\"data\":{\"upcoming_meetings\":[]}}, so no populated UpcomingMeeting was seen."
         },
         "user": {
           "status": "implemented",

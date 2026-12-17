@@ -11,16 +11,17 @@ All authenticate with ``Authorization: Bearer <token>``.
 from __future__ import annotations
 
 import base64
+import bisect
 import datetime
-import functools
 import hashlib
+import html
 import json
 import quopri
 import re
+import secrets
 import string
 import time
 import unicodedata
-import xml.parsers.expat
 import zlib
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -112,7 +113,12 @@ class GmailAttachment(_GLoose):
     data: str
 
 
-_P_GMAIL_LIST = [qp("maxResults", "integer"), qp("pageToken"), qp("q")]
+_P_GMAIL_LIST = [
+    qp("maxResults", "integer"),
+    qp("pageToken"),
+    qp("q"),
+    qp("includeSpamTrash", "boolean"),
+]
 _P_GMAIL_FORMAT = [qp("format"), qp("metadataHeaders")]
 
 
@@ -474,8 +480,8 @@ _EDITOR_MOUNTS = (("/v4/", "/sheets"), ("/v1/documents", "/docs"), ("/v1/present
 
 
 def _published_not_served() -> tuple[tuple[str, re.Pattern[str]], ...]:
-    """The two Google baselines' `missing` operations as (method, path pattern), each at the
-    path Backlot mounts it on and each `{}` one path segment."""
+    """The two Google baselines' `missing` operations, and Drive v2's `about`, as (method, path
+    pattern), each at the path Backlot mounts it on and each `{}` one path segment."""
     operations = []
     for source in ("gmail", "google_drive"):
         entries = json.loads((_BASELINES / f"{source}.json").read_text(encoding="utf-8"))[
@@ -488,10 +494,94 @@ def _published_not_served() -> tuple[tuple[str, re.Pattern[str]], ...]:
             mount = next((m for spelled, m in _EDITOR_MOUNTS if path.startswith(spelled)), "")
             pattern = "[^/]+".join(re.escape(part) for part in (mount + path).split("{}"))
             operations.append((method, re.compile(pattern)))
+    # Drive v2's `about`, which no baseline lists: with no credential it answered the 401 of an
+    # operation on 2026-11-27 (UTC), where `/drive/v2/nope` was the front end's 404 page.
+    operations.append(("GET", re.compile(r"/drive/v2/about")))
     return tuple(operations)
 
 
 _PUBLISHED_NOT_SERVED = _published_not_served()
+
+
+#: The scope key the Google query is left on as it was sent, by ``backlot.main``'s
+#: ``answer_a_google_read_sent_as_a_post`` and ``read_a_drive_or_editor_query_as_google_does``
+#: ahead of their rewrites of it, for :func:`front_end_not_found` to echo.
+QUERY_AS_SENT = "google_query_as_sent"
+
+
+#: The Drive mounts of www.googleapis.com whose 404 page comes with `Server: ESF`. On a path under
+#: `/drive` beside them the front end answers the page itself, with no `Server`,
+#: `Referrer-Policy: no-referrer` and the path echoed without its query: `/drive`, `/drive/`,
+#: `/drivex`, `/drive/v1`, `/drive/v1/about`, `/drive/v3x` and `/drive/v2x/about` were, and
+#: `/drive?x=1`, `/drive/v3x?x=%80` and `/drive/v1/about?` echoed `/drive`, `/drive/v3x` and
+#: `/drive/v1/about`, where `/drive/v3`, `/drive/v3/nope?x=1` and `/drive/v2/x/y` came with ESF and
+#: their query (www.googleapis.com, 2026-11-28 (UTC), with no credential).
+_DRIVE_MOUNTS = ("/drive/v2", "/drive/v3")
+
+
+def front_end_not_found(request: Request) -> Response:
+    """Google's front end's 404 for a path and method no operation serves. Measured on Google
+    Drive, 2026-10-22, with a Workspace member's token and with none, and on Gmail, 2026-10-23,
+    with a Workspace member's token. On Drive, 2026-11-20, the echoed target decoded escapes of
+    unreserved characters in the path and query and uppercased the other escapes, kept a trailing
+    slash and an empty `?`, dropped a raw `#` and what followed it, and escaped `&` and quotes as
+    HTML. A credential, `callback` and `$.xgafv` do not change the page. On Drive, 2026-11-21,
+    `?x=%80` and `?x=%00` were echoed as sent, and on Drive and Gmail a POST read as a GET through
+    `X-HTTP-Method-Override` echoed the URL's query without its form body. A path under `/drive`
+    beside :data:`_DRIVE_MOUNTS` has the page of the front end itself.
+    """
+    from backlot import request_target
+
+    scope = request.scope
+    path = scope["path"]
+    itself = path.startswith("/drive") and not any(
+        path == mount or path.startswith(f"{mount}/") for mount in _DRIVE_MOUNTS
+    )
+    fragment = scope.get(request_target.WITH_A_FRAGMENT)
+    if fragment is not None:
+        target = fragment.partition(b"#")[0]
+    else:
+        target = scope.get("raw_path") or scope["path"].encode()
+        query = scope.get(QUERY_AS_SENT, scope["query_string"])
+        if query or scope.get(request_target.FOLLOWED):
+            target += b"?" + query
+    if itself:
+        target = target.partition(b"?")[0]
+    target = _batch_escapes(target.decode("latin-1"), "-._~")
+    echoed = html.escape(target).replace("&#x27;", "&#39;").replace("&quot;", "&#34;")
+    body = request_target.google_page(
+        404,
+        "Not Found",
+        b"The requested URL <code>"
+        + echoed.encode("utf-8")
+        + b"</code> was not found on this server.  "
+        b"<ins>That\xe2\x80\x99s all we know.</ins>\n",
+    )
+    headers = {"content-type": "text/html; charset=UTF-8"}
+    headers.update({"referrer-policy": "no-referrer"} if itself else {"server": "ESF"})
+    return Response(body, status_code=404, headers=headers)
+
+
+def upload_server_refusal() -> Response:
+    """The uploads' front end's answer to a `GET`, a `HEAD` or a `DELETE` under `/upload/drive`: a
+    405 with its own `text/plain` body, `Server` and `X-GUploader-UploadID`, a 72-character id that
+    starts with `AFy3sg` and then a digit from `0` to `3` and differs on each answer. Measured on
+    www.googleapis.com with no credential and one connection per request: on 2026-11-27 (UTC) a
+    `GET` on `/upload/drive`, `/upload/drive/v3`, `/upload/drive/v3/files`,
+    `/upload/drive/v3/files/x` and `/upload/drive/v2/files` each, and a `HEAD` on `files` with no
+    body; on 2026-11-28 a `DELETE` on `/upload/drive`, `files` and `files/x`, and the ids of 39 such
+    405s, where `/upload/`, `/upload/x` and `/upload/drivex` were a 404 of the same kind
+    (`Not Found`), which this server does not answer."""
+    upload_id = "AFy3sg" + secrets.choice("0123") + secrets.token_urlsafe(50)[:65]
+    return Response(
+        b"Method Not Allowed",
+        status_code=405,
+        headers={
+            "content-type": "text/plain; charset=utf-8",
+            "x-guploader-uploadid": upload_id,
+            "server": "UploadServer",
+        },
+    )
 
 
 def refuse_an_unserved_operation(request: Request) -> None:
@@ -749,9 +839,18 @@ async def gmail_label_get(user_id: str, label_id: str, request: Request):
 # nothing or only spaces read as whitespace after each operator `_GMAIL_SPACED` names:
 # `label:"" probe`, `subject:" " probe`, `from:"" <word>` and `cc:""<word>` answered what
 # `label: probe`, `subject: probe`, `from: <word>` and `cc: <word>` answer, and `<word> to:""` what
-# `<word>` alone answers.
+# `<word>` alone answers. On 2026-12-02, `is:` and `category:` after a space did too:
+# `is: unread` answered the ids of `label:unread`, `category: promotions` those of
+# `category:promotions`, and `is: unread probe` those of `label:unread probe`, measured against
+# gmail.googleapis.com on a mailbox holding 908 messages in 697 threads. On 2026-12-03, a tab, two
+# spaces or a pair of quotes after `is:` or `category:` read as after `label:`: `is:<tab>unread`,
+# `is:"" unread`, `is:" " unread` and `is:  unread` answered the ids of `label:unread`, and
+# `category:<tab>promotions` and `category:"" promotions` those of `category:promotions`, measured
+# against gmail.googleapis.com on a mailbox holding 918 messages; `is:<no-break space>unread` and
+# `category:<no-break space>promotions` answered nothing.
 _GMAIL_SPACED = (
     r"(?<=\bfrom:)|(?<=\bto:)|(?<=\bcc:)|(?<=\bbcc:)|(?<=\bsubject:)|(?<=\blabel:)|(?<=\bin:)"
+    r"|(?<=\bis:)|(?<=\bcategory:)"
 )
 # In the whitespace `_GMAIL_SPACED` reads after an operator, a no-break space counts only after
 # `subject:`: measured on 2026-10-22, `subject:<no-break space>probe` answered the ids of
@@ -850,16 +949,20 @@ _GMAIL_BARE_LONE_QUOTE = re.compile(
     r'^[ \t]*"[ \t]+-*(?=(?i:from|to|cc|bcc|subject|label|in|has|after|before|newer|older'
     r"|newer_than|older_than):\S+[ \t]*$)"
 )
-# A lone quote after `subject:`, `label:`, `in:` or an address operator, then whitespace and a
-# `(` that no `)` closes. On 2026-10-25 (the record at `_GMAIL_NOT`): `subject:" (from:me`,
-# `subject:" ( from:me`, `subject:" (probe`, `subject:" ((from:me)`, `subject:" (from:me) (to:me`,
-# `label:" (from:me`, `from:" (from:me`, `to:" (from:me` and `probe subject:" (from:me` answered
-# nothing, and `-subject:" (from:me`, `-subject:" (probe`, `-label:" (from:me` and
-# `NOT subject:" (from:me` every message, where `subject:" (from:me)`, with the `)`, answered the
-# ids of `from:me`. `_parse_gmail_q` reads it before `_gmail_groups` can read the group.
+# A lone quote after `subject:`, `label:`, `in:` or an address operator, then a `(` that no `)`
+# closes, with or without whitespace in between. On 2026-10-25 (the record at `_GMAIL_NOT`):
+# `subject:" (from:me`, `subject:" ( from:me`, `subject:" (probe`, `subject:" ((from:me)`,
+# `subject:" (from:me) (to:me`, `label:" (from:me`, `from:" (from:me`, `to:" (from:me`,
+# `probe subject:" (from:me` and `subject:"(from:me` answered nothing, and `-subject:" (from:me`,
+# `-subject:" (probe`, `-label:" (from:me` and `NOT subject:" (from:me` every message, where
+# `subject:" (from:me)`, with the `)`, answered the ids of `from:me`. On 2026-11-21
+# `subject:"(probe`, `subject:"((probe)`, `label:"(inbox`, `in:"(inbox`, `from:"(me`, `to:"(me`,
+# `cc:"(me`, `bcc:"(me`, `label:"(from:me` and `from:me subject:"(probe` answered nothing, and
+# `-subject:"(probe`, `-label:"(inbox` and `NOT subject:"(probe` every message. `_parse_gmail_q`
+# reads it before `_gmail_groups` can read the group.
 _GMAIL_LONE_QUOTE_UNCLOSED = re.compile(
     r'(?<!\S)((?:NOT\s+)*)(-*)(?:subject|label|in|from|to|cc|bcc):\s*(?:"[ \t]*"\s*)*'
-    r'"(?![^"]*")\s+(.*)',
+    r'"(?![^"]*")\s*(.*)',
     re.IGNORECASE,
 )
 # A quoted run holding one operator and its value, with nothing around them but whitespace,
@@ -898,9 +1001,19 @@ _GMAIL_QUOTED_OPERATOR = re.compile(
 #             `subject: from:me`, `label: label:""`, `in: label:"inbox"`, `from: label: inbox`,
 #             `subject: after:-` and `subject:<no-break space>label:inbox` answered nothing, and
 #             `_GMAIL_OP` reads the next word as the empty operator's value
+#
+# On 2026-12-03, on a mailbox of 918 messages, an empty `is:` or `category:` was dropped or kept as
+# an empty `label:` is, and `is:` and `category:` were among the operators an empty one is dropped
+# before: `is: label:inbox`, `is:"" label:inbox`, `is:<tab>label:inbox`, `category: label:inbox`,
+# `is: in:sent`, `is: has:attachment`, `is: after:2026/10/01`, `is: newer_than:30d`, `is: is:read`,
+# `is: category:promotions`, `category: is:unread`, `label: is:unread`, `subject: is:unread`,
+# `in: is:unread`, `subject:is:unread`, `from:is:unread` and `label: category:promotions` answered
+# the ids of the operator after the empty one, and `is: from:me`, `is: subject:probe`,
+# `is: label: inbox` and `is:label:inbox` nothing.
 _GMAIL_EMPTY_BEFORE = (
-    r'(?:(?:subject|from|to|cc|bcc):|(?:label|in):(?=[ \t"]))(?:[ \t]|"[ \t]*")*'
-    r'(?=(?:label|in|has|newer_than|older_than):[^\s"]|(?:after|before|newer|older): *[^\s"-])'
+    r'(?:(?:subject|from|to|cc|bcc):|(?:label|in|is|category):(?=[ \t"]))(?:[ \t]|"[ \t]*")*'
+    r"(?=(?:label|in|is|category|has|newer_than|older_than):[^\s\"]"
+    r'|(?:after|before|newer|older): *[^\s"-])'
 )
 # An operator does not start in the middle of a term: a no-break space glues the word before it
 # to what follows, so `(?<!\xa0)` keeps `probe<no-break space>from:me` one free-text term
@@ -923,17 +1036,24 @@ _GMAIL_KEYS = {
     "label",
     "in",
     "has",
+    "is",
+    "category",
+    "filename",
+    "rfc822msgid",
     "newer_than",
     "older_than",
     "newer",
     "older",
+    "larger",
+    "smaller",
+    "size",
 }
 # Real reads `newer:` as `after:` and `older:` as `before:`, so each is folded into the operator
 # it is another name for. Measured on a Workspace mailbox on 2026-10-15: messages.list and
 # threads.list answered `newer:X` with the ids `after:X` answers, and `older:X` with those of
 # `before:X`, for each value X tried, read as a date or not. An empty `newer:` is the search term
 # `newer`, as an empty `after:` is `after`, and `_GMAIL_OP` leaves both in the free text.
-_GMAIL_KEY_ALIASES = {"newer": "after", "older": "before"}
+_GMAIL_KEY_ALIASES = {"newer": "after", "older": "before", "size": "larger"}
 # The address operators. A Gmail search ignores one with no value rather than searching it as free
 # text. Measured on a Workspace mailbox: `to:`, `from:` and `bcc:` with no value answered every
 # message, as no `q` does (2026-10-14), and so did `cc:`, `from:""` and `to:""` (2026-10-16).
@@ -944,8 +1064,12 @@ _GMAIL_ADDRESS_KEYS = {"from", "to", "cc", "bcc"}
 # `subject:`, `label:` and `in:` answered every message, with a space after the colon or none,
 # where `subject`, `label` and `in` alone did not; on 2026-10-18 so did `subject:""`, `label:""`
 # and `in:""`, a tab or two spaces after the colon, and `SUBJECT:`. `probe label:` answered as
-# `probe` does, and `threads.list` answered each of the three with every thread.
-_GMAIL_DROPPED_WHEN_EMPTY = {"subject", "label", "in"}
+# `probe` does, and `threads.list` answered each of the three with every thread. An empty
+# `rfc822msgid:` is not one of them and stays in the free text: measured on 2026-12-02 on both
+# listings, it answered no message and its two negations every message. On the same day `is:`,
+# `category:`, `-is:` and `-category:` answered every message and every thread, and `probe is:` and
+# `probe category:` what `probe` answers.
+_GMAIL_DROPPED_WHEN_EMPTY = {"subject", "label", "in", "is", "category"}
 # The operators whose value a `+` ends. Measured on a Workspace mailbox on 2026-10-15:
 # `cc:<local>+<word>`, `from:<local>+update` and `to:<local>+update` answered the ids of the
 # operator with `+<word>` sent as a search term of its own; `cc:<local>+`, `cc:<local>++` and
@@ -1047,9 +1171,25 @@ _GMAIL_NEGATABLE = {"subject", "label", "in"}
 # `_gmail_not_words`): `NOT subject:"`, `NOT label:""` and `NOT -NOT label:` answered nothing, and
 # `NOT NOT subject:"`, `-NOT subject:` and `-NOT subject:"` every message. A no-break space is no
 # separator in the run: `NOT<no-break space>from:me` answered nothing, as one term no message holds.
+# On 2026-12-03, comparing `messages.list` id sets on a mailbox of 918 messages, `NOT is:unread`
+# and `NOT is: unread` answered the ids of `-label:unread`, `NOT category:promotions` and
+# `NOT category: promotions` those of `-category:promotions`, and `NOT is: -unread` those of
+# `label:unread`. On 2026-12-04, on 920 messages, `NOT -is:unread`, `NOT NOT is:unread`,
+# `NOT is:read`, `NOT -is: -unread`, `NOT is:"" -unread` and `NOT is: --unread` answered the ids
+# of `label:unread`, `NOT NOT is: -unread` and `NOT is: -read` those of `-label:unread`,
+# `NOT -category:promotions`, `NOT category: -promotions` and `NOT -category: -promotions` those
+# of `category:promotions`, and `NOT is:` and `NOT category:` nothing; `threads.list` answered
+# `NOT is:unread`, `NOT is: -unread` and `NOT category:promotions` with the threads of
+# `-label:unread`, `label:unread` and `-category:promotions`. Also on 2026-12-04, on 933 messages
+# in 713 threads, both listings answered `NOT is:"" unread` and `NOT category:"" promotions` as
+# they answered `-label:unread` and `-category:promotions`, and `NOT IS: -unread`, `NOT is:`
+# with a tab before `-unread` and `NOT CATEGORY: -promotions` as they answered `label:unread`,
+# `label:unread` and `category:promotions`.
 _GMAIL_NOT = re.compile(
     r"(?:^|(?<=[^\S\xa0]))((?:(?:-*)NOT[^\S\xa0]+(?:-+[^\S\xa0]+)*)+)(-*)"
-    r"(?=(?i:from|to|cc|bcc|subject|label|in|has|after|before|newer|older|newer_than|older_than):)"
+    r'(?:((?i:is|category):(?:[ \t]|"[ \t]*")+)(-+)(?=[^\s-])'
+    r"|(?=(?i:from|to|cc|bcc|subject|label|in|is|category|has|filename|rfc822msgid|after|before"
+    r"|newer|older|newer_than|older_than|larger|smaller|size):))"
 )
 _GMAIL_NOT_DASH = re.compile(r"-(?=NOT)")
 # A `NOT` in a run of them, with any `-` touching it.
@@ -1110,10 +1250,21 @@ _GMAIL_NOT_ALL = "-()"
 # The `ops` key holding each word a leading `-` or a capital `NOT` leaves out
 # (:func:`_gmail_take_negated_words`). No operator can be named this either.
 _GMAIL_NOT_WORD = "-w"
+# The `ops` keys holding the inner text of each `{…}` group and each `-{…}` group
+# (:func:`_gmail_braces`). No operator can be named these either.
+_GMAIL_ANY = "{}"
+_GMAIL_NOT_ANY = "-{}"
 _GMAIL_DASHED_WORD = re.compile(r'-+(?:"([^"]*)"|([^ ]+))\Z')
 # A free-text term: a quoted stretch, spaces and all, with what touches it, or a run of other
 # characters between spaces.
 _GMAIL_FREE_TERM = re.compile(r'[^ "]*"[^"]*"[^ "]*|[^ ]+')
+# A free-text term with no letter, digit, `_` or `&` is no term: `.`, `@`, `,`, `!` and `...` each
+# answered every message on a Workspace mailbox on 2026-11-22, as no `q` does, and so did `?`, `#`,
+# `}`, `;`, `/`, `$`, `'`, an ellipsis, an ideographic full stop, `€` and an emoji on 2026-11-23,
+# where `&`, `_`, `½` and `²` were searched as terms. A quote or a parenthesis is not a separator —
+# a lone `"` and the `"(` a quoted phrase leaves behind still match nothing, as the stray-quote rows
+# measure.
+_GMAIL_SEPARATOR_ONLY = re.compile(r'[^\w&"()]+')
 
 
 def _gmail_q_date(v: str) -> str | None:
@@ -1138,7 +1289,12 @@ def _gmail_q_date(v: str) -> str | None:
 
 def _gmail_negated_date(m: re.Match) -> str:
     """A negated date operator as the one it flips to, or nothing at all when its value does not
-    read (the comment at `_GMAIL_DATE_KEYS`)."""
+    read (the comment at `_GMAIL_DATE_KEYS`). With a lone quote ending the search for its value, it
+    is the word it spells, negated: measured on 2026-12-10, comparing `messages.list` id sets,
+    `-after:"`, `NOT after:"`, `-before:"`, `-older:"`, `NOT older:"`, `-newer:"` and
+    `NOT newer:"` answered what `-after`, `-before`, `-older` and `-newer` answer."""
+    if m.group(2) == '"' and not m.string[m.end() :].strip():
+        return f"-{m.group(1)}"
     if _gmail_q_date(m.group(2)) is None:
         return " "
     return f"{_GMAIL_NEGATION[m.group(1).lower()]}:{m.group(2)}"
@@ -1160,10 +1316,16 @@ def _gmail_not(m: re.Match) -> str:
     measurements at `_GMAIL_NOT`). In front of an operator with no value the run stays as it is,
     for `_gmail_not_words`: on 2026-10-25 `NOT in:` and `NOT from:` answered nothing,
     `NOT NOT from:` every message, and `NOT has:` and `NOT after:` what `-has` and `-after`
-    answer, an empty `has:` or `after:` being the word it spells."""
+    answer, an empty `has:` or `after:` being the word it spells. In front of an `is:` or
+    `category:` whose value follows spaces, tabs or `""` and starts with a `-`, the value's `-`s
+    flip it once in place of a `-` touching the operator, and the operator keeps its value without
+    them."""
+    run = m.group(1)
+    if m.group(3) is not None:
+        flips = run.count("NOT") + len(_GMAIL_NOT_DASH.findall(run)) + 1
+        return ("-" if flips % 2 else "") + m.group(3)
     if not _GMAIL_OP.match(m.string, m.end()).group(2):
         return m.group(0)
-    run = m.group(1)
     flips = run.count("NOT") + len(_GMAIL_NOT_DASH.findall(run)) + bool(m.group(2))
     return "-" if flips % 2 else ""
 
@@ -1209,10 +1371,54 @@ def _gmail_group_items(text: str) -> list:
     while i < len(pieces):
         piece = pieces[i]
         if piece == "(":
+            # A bracket glued to an operator's lone quote is no group: the quote takes the rest
+            # of the search as the operator's value, brackets and all (`_GMAIL_LONE_QUOTE`).
+            # Measured against gmail.googleapis.com: on 2026-10-25 `subject:"(from:me)`
+            # answered nothing, where `subject:" (from:me)`, with a space after the quote,
+            # answered what `from:me` answers; on 2026-11-21 `label:"(from:me)`,
+            # `in:"(from:me)`, `from:"(from:me)`, `to:"(from:me)`, `cc:"(from:me)`,
+            # `bcc:"(from:me)` and `subject:"(probe) from:me` answered nothing, and
+            # `subject:"(probe)` and `label:"(inbox)` what `subject:probe` and `label:inbox`
+            # answer.
+            if re.fullmatch(r"-*(?:subject|label|in|from|to|cc|bcc):\"", run, re.IGNORECASE):
+                run += piece
+                i += 1
+                continue
             depth, j = 1, i + 1
             while j < len(pieces) and depth:
                 depth += {"(": 1, ")": -1}.get(pieces[j], 0)
                 j += 1
+            # Brackets glued to `has:`, `newer_than:` or `older_than:` around a letter, digit, `_`
+            # or `&` are no group either: they and what they hold are the operator's value, which
+            # no message matches, and a `-` in front negates the operator. Measured against
+            # gmail.googleapis.com on 2026-11-23: `has:(x)`, `has:(attachment)`, `has:(x y)`,
+            # `has:((attachment))`, `newer_than:(30d)` and `older_than:(30d)` answered no
+            # messages, where `has:attachment`, `newer_than:30d` and `older_than:30d` answered
+            # many, and each of the six with a `-` in front every message.
+            if (
+                depth == 0
+                and re.fullmatch(r"-*(?:has|newer_than|older_than):", run, re.IGNORECASE)
+                and _GMAIL_ADDRESS_WORD.search("".join(pieces[i + 1 : j - 1]))
+            ):
+                run += re.sub(r"\s+", "", "".join(pieces[i:j]))
+                i = j
+                continue
+            # Brackets glued to `rfc822msgid:` around one word are no group: they drop and what
+            # they hold is the operator's value. Measured against gmail.googleapis.com on
+            # 2026-12-02: `rfc822msgid:(A)` answered the message A names, as `rfc822msgid:A`
+            # does, on both listings. A bracket with no `)` drops the same way: `rfc822msgid:(A`
+            # answered A's message on 2026-12-07, and `-rfc822msgid:(A` every message but A's on
+            # 2026-12-10, on both listings. `""` in the brackets is the empty value
+            # `_gmail_msgid_empty` refuses.
+            inner = pieces[i + 1 : j - 1 if depth == 0 else j]
+            if (
+                re.fullmatch(r"-*rfc822msgid:", run, re.IGNORECASE)
+                and (_GMAIL_ADDRESS_WORD.search("".join(inner)) or "".join(inner) == '""')
+                and not any(p.isspace() or p in "()" for p in inner)
+            ):
+                run += "".join(inner)
+                i = j
+                continue
             negated = bool(run) and not run.strip("-")
             if run and not negated:
                 items.append(run)
@@ -1234,15 +1440,24 @@ def _gmail_group_items(text: str) -> list:
 def _gmail_flatten(items: list, out: list, negated: list) -> None:
     """Write ``items`` into ``out`` as terms, as the comment at `_GMAIL_GROUP_PIECE` measures: a
     group's brackets drop, a `-(…)` of one term puts a `-` on that term, and one of several terms
-    goes into ``negated`` whole, each `NOT` in front of it flipping it."""
-    for item in items:
+    goes into ``negated`` whole, each `NOT` in front of it flipping it.
+
+    Read with an explicit stack, not recursion: a group nested a thousand deep is one more frame
+    on the stack, not one more call, so it answers instead of raising `RecursionError`."""
+    stack = [iter(items)]
+    while stack:
+        try:
+            item = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
         if isinstance(item, str):
             out.append(item)
             continue
         is_negated, inner = item
         sub = _gmail_group_items(inner)
         if not is_negated:
-            _gmail_flatten(sub, out, negated)
+            stack.append(iter(sub))
             continue
         # Inside `-(…)` a run of `NOT`s with no term after it is left out: `-(NOT NOT)` answered
         # every message and `-(probe NOT)` the messages `probe` does not, on 2026-10-25.
@@ -1254,7 +1469,7 @@ def _gmail_flatten(items: list, out: list, negated: list) -> None:
             out.append("-" + terms[0].lstrip("-"))
             continue
         if len(terms) == 1:  # `-((…))` and `-(-(…))` are `-(…)`
-            _gmail_flatten([(True, terms[0][1])], out, negated)
+            stack.append(iter([(True, terms[0][1])]))
             continue
         if not terms:
             continue
@@ -1263,9 +1478,308 @@ def _gmail_flatten(items: list, out: list, negated: list) -> None:
             out.pop()
             nots += 1
         if nots % 2:
-            _gmail_flatten(sub, out, negated)
+            stack.append(iter(sub))
         else:
             negated.append(inner)
+
+
+def _gmail_matching(q: str, i: int, closer: str) -> int | None:
+    """The index just past the bracket closing the one at ``i`` (`{` closed by `}` or `(` by
+    `)`), or None when no bracket closes it. Quotes inside are skipped, brackets nest."""
+    opener = {"}": "{", ")": "("}[closer]
+    depth, j, n = 1, i + 1, len(q)
+    while j < n and depth:
+        if q[j] == '"':
+            k = q.find('"', j + 1)
+            j = n if k == -1 else k + 1
+            continue
+        depth += {opener: 1, closer: -1}.get(q[j], 0)
+        j += 1
+    return j if depth == 0 else None
+
+
+# A quote that opens the value of an operator other than `subject:`, `label: " inbox` with the space
+# after the colon: the quote belongs to the operator, not to a phrase, so a `{…}` inside it is not
+# the quoted group :func:`_gmail_brace_leads` reads.
+_GMAIL_OPERATOR_VALUE_QUOTE = re.compile(
+    r"(?:^|[\s(])(?:from|to|cc|bcc|label|in|has|after|before|newer|older|newer_than|older_than):[ \t]*\Z",
+    re.IGNORECASE,
+)
+# A `subject:` whose value a `{…}` group is, with the `-` run touching it.
+_GMAIL_SUBJECT_LEAD = re.compile(r"(?:^|(?<=[ \t\n\r\f\v()]))(-*)subject:[ \t]*\Z", re.IGNORECASE)
+# A run of capital `NOT`s at the end of a search, as `_GMAIL_NOT` reads one, and a `-` run after it.
+_GMAIL_NOT_RUN_END = re.compile(
+    r"(?:^|(?<=[^\S\xa0]))((?:(?:-*)NOT[^\S\xa0]+(?:-+[^\S\xa0]+)*)+)(-*)\Z"
+)
+# The operators a term inside the braces of a `subject:` group keeps as its own. In the measurement
+# at `_gmail_subject_terms`, `to:me`, `cc:me` and `bcc:me` in place of `from:me` answered as
+# `from:me` does, and `subject:{probe subject:access}` the ids of `subject:{probe access}`.
+_GMAIL_SUBJECT_GROUP_OWN = _GMAIL_ADDRESS_KEYS | {"subject"}
+
+
+def _gmail_signed(head: str) -> str:
+    """``head`` with the run of capital `NOT`s at its end, and the `-` run after it, read as the
+    one `-` they leave or none, as :func:`_gmail_not` reads such a run in front of an operator."""
+    m = _GMAIL_NOT_RUN_END.search(head)
+    if m is None:
+        return head
+    run = m.group(1)
+    flips = run.count("NOT") + len(_GMAIL_NOT_DASH.findall(run)) + bool(m.group(2))
+    return head[: m.start()] + "-" * (flips % 2)
+
+
+def _gmail_subject_terms(inner: str) -> str:
+    """``inner``, the text in the braces of a `subject:` group, with `subject:` on each of its
+    terms, so that the group is the `OR` of them. A word, a quoted run and each term of a `(…)` or
+    `{…}` inside take `subject:` in front, after any `-` touching them; a capital `OR` is left out
+    and a capital `NOT` is a word. A term with an operator in `_GMAIL_SUBJECT_GROUP_OWN` keeps its
+    own reading unless it is the group's first; any other operator term, and the first term whatever
+    its operator, is the subject text it spells. Measured against gmail.googleapis.com, comparing
+    `messages.list` id sets on 2026-11-20 (838 messages): `subject:{probe access}` answered the ids
+    of `subject:probe OR subject:access`, `subject:{probe from:me}` those of
+    `subject:probe OR from:me`, and `subject:{probe label:inbox}` and `subject:{from:me probe}`
+    those of `subject:probe`."""
+    # A frame is [terms, next index, resolved outputs, first, group]: `first` is whether the
+    # frame's first term is the group's first, and `group` is None for ``inner``, else (sign,
+    # opener, closer) of the group term this frame's text is the inside of.
+    stack = [[_gmail_subject_terms_split(inner), 0, [], True, None]]
+    while True:
+        terms, i, out, first_flag, group = stack[-1]
+        if i == len(terms):
+            joined = " ".join(t for t in out if t)
+            stack.pop()
+            if not stack:
+                return joined
+            sign, opener, closer = group
+            # A `{…}` inside is more terms of the same `OR`.
+            stack[-1][2].append(
+                joined if opener == "{" and not sign else sign + opener + joined + closer
+            )
+            continue
+        term = terms[i]
+        is_first = first_flag and i == 0
+        stack[-1][1] += 1
+        body = term.lstrip("-")
+        sign = term[: len(term) - len(body)]
+        if (
+            body
+            and body[0] in "({"
+            and _gmail_matching(body, 0, ")" if body[0] == "(" else "}") == len(body)
+        ):
+            stack.append(
+                [_gmail_subject_terms_split(body[1:-1]), 0, [], False, (sign, body[0], body[-1])]
+            )
+            continue
+        out.append(_gmail_subject_term(term, is_first))
+
+
+def _gmail_subject_terms_split(inner: str) -> list[str]:
+    """``inner`` split into its terms: a word, a quoted run, a `(…)` or `{…}` group."""
+    terms: list[str] = []
+    i, n = 0, len(inner)
+    while i < n:
+        if inner[i] in " \t\n\r\f\v":
+            i += 1
+            continue
+        j = i
+        while j < n and inner[j] not in " \t\n\r\f\v":
+            if inner[j] == '"':
+                k = inner.find('"', j + 1)
+                j = n if k == -1 else k + 1
+            elif inner[j] in "({":
+                j = _gmail_matching(inner, j, ")" if inner[j] == "(" else "}") or n
+            else:
+                j += 1
+        terms.append(inner[i:j])
+        i = j
+    return terms
+
+
+def _gmail_subject_term(term: str, first: bool) -> str:
+    """One term of a `subject:` group as :func:`_gmail_subject_terms` reads it. A `(…)` or
+    `{…}` group term is read by `_gmail_subject_terms` itself, on its stack."""
+    if term == "OR":
+        return ""
+    body = term.lstrip("-")
+    sign = term[: len(term) - len(body)]
+    if not body:
+        return term
+    op = re.match(r"(\w+):", body)
+    if op and not first and op.group(1).lower() in _GMAIL_SUBJECT_GROUP_OWN:
+        return term
+    if op:
+        literal = body.replace('"', "")
+        return f'{sign}subject:"{literal}"'
+    return f"{sign}subject:{body}"
+
+
+def _gmail_brace_group(head: str, inner: str) -> str:
+    """``head`` with the `{…}` group of ``inner`` after it, read as :func:`_gmail_brace_leads`
+    reads a group."""
+    lead = _GMAIL_SUBJECT_LEAD.search(head)
+    if lead is None or not inner.strip():
+        return head + "{" + inner + "}"
+    head = _gmail_signed(head[: lead.start()] + lead.group(1))
+    return head + "{" + _gmail_subject_terms(inner) + "}"
+
+
+def _gmail_brace_leads(q: str) -> str:
+    """``q`` with each `{…}` group that holds a term, after a `subject:` or in quotes, read so that
+    :func:`_gmail_braces` reads it as a group: after a `subject:` as the plain group of its terms
+    with `subject:` on each (:func:`_gmail_subject_terms`), and in quotes as the group without its
+    quotes. A run of capital `NOT`s in front of either flips it, as it flips an operator
+    (:func:`_gmail_signed`). A quoted group after `_GMAIL_OPERATOR_VALUE_QUOTE` keeps its quotes; no
+    such query was measured. Measured as at `_gmail_braces`, on 2026-11-19: `subject:{probe}`
+    answered the ids of `subject:probe`, and `"{probe from:me}"` those of `probe OR from:me`, where
+    `"probe from:me"` without the braces answered nothing. In the measurement at
+    `_gmail_subject_terms`, `subject: {probe from:me}`, `(subject:{probe from:me})` and
+    `subject:"{probe from:me}"` answered the ids of `subject:{probe from:me}`;
+    `-subject:{probe from:me}` the messages `subject:{probe from:me}` does not;
+    `NOT subject:{probe}` those `subject:probe` does not; `-"{probe from:me}"` and
+    `NOT "{probe from:me}"` those `probe OR from:me` does not; `deck"{probe from:me}"` the ids of
+    `deck {probe from:me}`; and `subject:{}` every message, as `{}` does."""
+    out, i, n = "", 0, len(q)
+    while i < n:
+        c = q[i]
+        if c == '"':
+            j = q.find('"', i + 1)
+            if j == -1:
+                return out + q[i:]
+            content = q[i + 1 : j]
+            close = _gmail_matching(content, 0, "}") if content.startswith("{") else None
+            if (
+                close == len(content)
+                and content[1:-1].strip()
+                and not _GMAIL_OPERATOR_VALUE_QUOTE.search(out)
+            ):
+                out = _gmail_brace_group(_gmail_signed(out), content[1:-1])
+            else:
+                out += q[i : j + 1]
+            i = j + 1
+            continue
+        if c == "{":
+            close = _gmail_matching(q, i, "}")
+            if close is None:
+                return out + q[i:]
+            out = _gmail_brace_group(out, q[i + 1 : close - 1])
+            i = close
+            continue
+        out += c
+        i += 1
+    return out
+
+
+_GMAIL_MSGID_BEFORE_BRACE = re.compile(
+    r"(?:^|[ \t\n\r\f\v({])-*rfc822msgid:[^ \t\n\r\f\v()]+\Z", re.I | re.A
+)
+
+# A `rfc822msgid:` value with nothing after it at the end of a `{…}` group's inner text: the
+# `}` closes on an empty bare value, where the value before a space is read as one that matches
+# no message (`_gmail_group_msgid_empty`).
+_GMAIL_MSGID_BARE_EMPTY_AT_END = re.compile(r"(?:^|[ \t\n\r\f\v({])-*rfc822msgid:\Z", re.I | re.A)
+
+
+def _gmail_brace_glued(q: str, start: int, end: int) -> bool:
+    """Whether the `}` at ``q[end]`` ends the `rfc822msgid:` value right before it instead of
+    closing the `{` at ``q[start]``. Such a `}` is left out of the value, and the `{` it leaves open
+    is read as a `(` (:func:`_gmail_braces`). A group with a capital `OR` among its terms keeps its
+    `}`, since a `(…)` here does not read the `OR` and the group answers what real's `(…)` does when
+    every term is joined by one. So does a group with `rfc822msgid:""` in it: that empty value
+    matches no message here, so the `(…)` would match none. Measured against gmail.googleapis.com on
+    2026-12-07 on both listings: `rfc822msgid:B}` answered B's message, and
+    `{rfc822msgid:A rfc822msgid:B}`, `{rfc822msgid:A OR rfc822msgid:B}` and
+    `{rfc822msgid:A -rfc822msgid:B}` what each answered with no `}`: no message, both messages and
+    A's. `{rfc822msgid:A rfc822msgid:"B"}` answered no message and `{rfc822msgid:A rfc822msgid:(B)}`
+    both, and with a space before the `}`, `{rfc822msgid:A rfc822msgid:"B" }` answered both and
+    `{rfc822msgid:A -rfc822msgid:B }` every message but B's, and `-{rfc822msgid:"" rfc822msgid:A}`
+    every message but A's."""
+    inner = q[start + 1 : end]
+    if "OR" in _gmail_group_items(inner) or re.search(r'rfc822msgid:""', inner, re.I | re.A):
+        return False
+    return _GMAIL_MSGID_BEFORE_BRACE.search(q, 0, end) is not None
+
+
+def _gmail_braces(q: str) -> tuple[str, list[str], list[str]]:
+    """``q`` with each `{…}` group outside a `-(…)` taken out, and the inner texts of the plain and
+    the negated groups. A `{…}` group is an `OR` of its top-level terms, and a run of `-` touching
+    its `{` negates the whole group. Measured against gmail.googleapis.com with a Workspace member's
+    OAuth token, comparing `messages.list` id sets: on 2026-11-10 (751 messages), `{probe from:me}`
+    answered the ids of `probe OR from:me`, `{probe}` those of `probe`,
+    `{probe from:me} label:inbox` those of `(probe OR from:me) label:inbox` and `-{probe from:me}`
+    those of `-(probe OR from:me)`, and `{}`, `{ }` and `{"()"}` answered every message. On
+    2026-11-19 (834 messages), `--{probe from:me}` and `---{probe from:me}` answered every message
+    but those of `probe OR from:me`; `{probe from:me` and `-{probe from:me`, with no `}`, what
+    `(probe from:me` and `-(probe from:me` answer, so such a `{` is read as a `(`; and
+    `-(label:inbox {probe from:me})` what `-(label:inbox (probe OR from:me))` answers, so a `-(…)`
+    keeps its braces for the search of its own that reads it (:func:`_gmail_flatten`). A `subject:`
+    in front of a group, and quotes around one, are read before this (:func:`_gmail_brace_leads`).
+    A `}` with no `{` open ends the `rfc822msgid:` value right before it: `rfc822msgid:B}` answered
+    B's message (`_gmail_brace_glued`), and on 2026-12-10 `rfc822msgid:B}}`, `rfc822msgid:"B"}`,
+    `rfc822msgid:<B>}` and `(rfc822msgid:B})` did too, on both listings."""
+    if "{" not in q and "}" not in q:
+        return q, [], []
+    chars, opened, i, n = list(q), [], 0, len(q)
+    while i < n:
+        if q[i] == '"':
+            k = q.find('"', i + 1)
+            i = n if k == -1 else k + 1
+            continue
+        if q[i] == "{":
+            opened.append(i)
+        elif q[i] == "}" and opened and _gmail_brace_glued(q, opened[-1], i):
+            chars[i] = " "
+        elif q[i] == "}" and opened:
+            opened.pop()
+        elif q[i] == "}" and not opened and _GMAIL_MSGID_BEFORE_BRACE.search(q, 0, i):
+            chars[i] = " "
+        i += 1
+    for k in opened:
+        chars[k] = "("
+    q = "".join(chars)
+    out: list[str] = []
+    any_groups: list[str] = []
+    not_groups: list[str] = []
+    i = 0
+    while i < n:
+        if q[i] == '"':
+            j = q.find('"', i + 1)
+            if j == -1:
+                out.append(q[i:])
+                break
+            out.append(q[i : j + 1])
+            i = j + 1
+            continue
+        if q[i] not in "({":
+            out.append(q[i])
+            i += 1
+            continue
+        d = len(out)
+        while d and out[d - 1] == "-":
+            d -= 1
+        negated = d < len(out) and (d == 0 or out[d - 1][-1:] in ("", " ", "\t", "("))
+        if q[i] == "(" and not negated:
+            out.append("(")
+            i += 1
+            continue
+        closer = ")" if q[i] == "(" else "}"
+        depth, j = 1, i + 1
+        while j < n and depth:
+            if q[j] == '"':
+                k = q.find('"', j + 1)
+                j = n if k == -1 else k + 1
+                continue
+            depth += {q[i]: 1, closer: -1}.get(q[j], 0)
+            j += 1
+        if q[i] == "(":
+            out.append(q[i:j])
+            i = j
+            continue
+        if negated:
+            del out[d:]
+        (not_groups if negated else any_groups).append(q[i + 1 : j - 1])
+        out.append(" ")
+        i = j
+    return "".join(out), any_groups, not_groups
 
 
 def _gmail_groups(q: str) -> tuple[str, list[str]]:
@@ -1334,27 +1848,304 @@ def _gmail_closed_quote(m: re.Match) -> str:
     return f'{dashes}{key}"{_GMAIL_TRAILING_OPERATOR.sub("", content)}"'
 
 
+_GMAIL_LONG_RUN = re.compile(r"[A-Za-z0-9]{522,}")
+# The operators whose value keeps a long run, read by `_gmail_long_runs`; after `has:` only one
+# right after `has:`, its quote or its square brackets, as the comment on a quoted `has:` value in
+# `_parse_gmail_q` measures.
+_GMAIL_RUN_KEPT_IN = re.compile(
+    r'(?i:(?:label|in|is|category|newer_than|older_than):"?[()\[\]]*|has:(?:"|\[+)?)\Z'
+)
+
+
+def _gmail_long_runs(q: str) -> str:
+    """``q`` with each run of 522 or more ASCII letters and digits left out, and with it the
+    punctuation touching it other than `_`, `&`, a quote or a bracket, or a `+`, `-` or `:` in front
+    of it. A run another term follows stays, as a term that matches nothing, when nothing but `(`,
+    `{`, `+` or an opening `"` comes before it in its term and nothing but `)` or `}` after it, no
+    `{…}` group is open at the end of its term, and the next term holds a letter, digit, `_` or `&`
+    and is no `-` term, `NOT` or operator `_GMAIL_KEYS` names, a `(` or `{` in front of it aside. A
+    run in the value of an operator `_GMAIL_RUN_KEPT_IN` names stays too. An address or `subject:`
+    operator whose value was the run goes with it, and so does a run of `NOT`s in front of a term
+    left out; an `after:`, `before:`, `newer:` or `older:` one is the word it spells.
+
+    Measured against gmail.googleapis.com on 2026-11-22 between 08:52 and 09:34 UTC, comparing
+    `messages.list` id sets on a mailbox of 840 messages, with ``R`` 522 of `x` and ``S`` 522 of
+    `y`: `R`, 522 of `1`, `"R"`, `{R}`, `{R S}`, `(R)`, `-R`, `+R`, `R.`, `.R`, `R@`, `R-`, `R+`,
+    `R ""`, `NOT R`, `NOT NOT R`, `from:R`, `NOT from:R`, `from:"R"` and `subject:"R"` answered
+    every message; `R_` the ids of `_`; `R.the`, `R. the`, `"the R"`, `(the R)`, `{R the}`,
+    `R+ the`, `-R the`, `"R" the`, `NOT R the`, `from:R the`, `FROM:R the`, `-from:R the`, `the:R`
+    and `the` then 522 of `X` those of `the`; `R -the`, `R NOT the`, `R (-the)`, `R {-the}` and
+    `NOT R.the` those of `-the`; `R FROM:me` those of `from:me`; `R subject:the` and `subject:R.the`
+    those of `subject:the`; and `after:R`, `before:R`, `newer:R`, `older:R`, `AFTER:R` and
+    `-after:R` those of `after`, `before`, `newer`, `older`, `after` and `-after`. `R the`,
+    `R "the"`, `R (the)`, `R {the}`, `R +the`, `R &`, `R the:x`, `rollout R the`, `+R the`,
+    `(R) the`, `{R} the`, `"R the"`, `R.x300`, `R NOT`, `label:R`, `label:"R"`, `in:R`, `has:R` and
+    `newer_than:R` answered nothing, as `x300.x300`, `x521.`, `label:x521`, `in:x521` and `NOT` did;
+    `x600é` answered the ids of `é`, and 2000 of `é` nothing. On 2026-11-29, `R filename:pdf` and
+    `filename:pdf R` answered the ids of `filename:pdf`, and `filename:R` every message. On
+    2026-12-03, on messages.list and threads.list over a mailbox of 912 messages, `R is:unread` and
+    `R category:promotions` answered the ids of `is:unread` and `category:promotions`, and `is:R`,
+    `IS:R`, `is:"R"`, `is:(R)`, `category:R`, `category:"R"` and `category:(R)` nothing."""
+    terms = [[m.start(), m.end(), m.group()] for m in re.finditer(r"[^ \t\n\r\f\v]+", q)]
+    for i, (_, end, term) in enumerate(terms):
+        run = _GMAIL_LONG_RUN.search(term)
+        if run is None or _GMAIL_RUN_KEPT_IN.search(term[: run.start()]):
+            continue
+        head, tail = term[: run.start()], term[run.end() :]
+        after = terms[i + 1][2].lstrip("({") if i + 1 < len(terms) else ""
+        op = re.match(r"(\w+):", after)
+        if (
+            not head.strip('({+"')
+            and not tail.strip(")}")
+            and q.count("{", 0, end) == q.count("}", 0, end)
+            and re.search(r"[\w&]", after)
+            and after[0] != "-"
+            and after != "NOT"
+            and not (op and op.group(1).lower() in _GMAIL_KEYS)
+        ):
+            continue
+        term = re.sub(r'[^\w&\s"(){}+:-]+\Z', "", head) + re.sub(r'\A[^\w&\s"(){}]+', "", tail)
+        op = re.fullmatch(r"(-*)(\w+):", term)
+        if op and op.group(2).lower() in _GMAIL_KEYS:
+            dated = _GMAIL_KEY_ALIASES.get(op.group(2).lower(), op.group(2).lower())
+            term = op.group(1) + op.group(2) if dated in _GMAIL_DATE_KEYS else ""
+        terms[i][2] = term
+        j = i - 1
+        while not term and j >= 0 and _GMAIL_NOT_TERM.fullmatch(terms[j][2]):
+            terms[j][2], j = "", j - 1
+    out, at = [], 0
+    for start, end, term in terms:
+        out += [q[at:start], term]
+        at = end
+    return "".join(out) + q[at:]
+
+
+#: A `has:` at a term's start or after a `-`, a quote after it, and no second quote to the end of
+#: the search.
+_GMAIL_HAS_UNCLOSED_QUOTE = re.compile(r'(?<![^ \t\n\r\f\v(-])(-?)has:"([^"]*)$', re.IGNORECASE)
+
+#: A quoted run, with the `-` in front of it or the `has:` it is the value of, and an operator
+#: inside one that filters beside the phrase, with the signs and brackets around it.
+_GMAIL_RUN = re.compile(r'(?<![^ \t\n\r\f\v(])(-?)(has:)?"([^"]+)"', re.IGNORECASE)
+_GMAIL_RUN_FILTER = re.compile(
+    r"(?:^(-+)|(?:^|(?<=[ \t]))[-+({]*)"
+    r"((?:label|in|is|category|has|larger|smaller|size|after|before|newer|older|newer_than"
+    r'|older_than):[^ \t"(){}]+)[)}]*',
+    re.IGNORECASE,
+)
+
+
+def _gmail_run_filters(m) -> str:
+    """A quoted run as `_parse_gmail_q` reads on: the operators of `_GMAIL_RUN_FILTER` in it as
+    terms of their own, then the phrase of the words left, if any.
+
+    Measured against gmail.googleapis.com, comparing `messages.list` id sets. On 2026-11-25
+    `"has the label:inbox"` and `has:"the label:inbox` answered the ids of `"has the" label:inbox`,
+    and `"has the label:sent"` nothing, as `"has the" label:sent` did. On 2026-12-15:
+
+    - `"in the label:unread"`, `"in label:unread the"`, `"label:unread in the"` and
+      `"in the (label:unread)"` answered the ids of `"in the" label:unread`, and each other
+      operator of `_GMAIL_RUN_FILTER` at the end of the run those of the operator beside the
+      phrase; `"in the label:unread category:updates"` applied both
+    - `from:`, `to:`, `cc:`, `subject:` and `filename:` there, `"in the [label:unread]"` and
+      `"in the label:unread."` answered nothing
+    - a `-` or a `+` in front of the operator is left out, as in `"in the -label:unread"` and
+      `" -label:unread the"`, but a `-` that starts the run negates it: `"-label:unread the"`
+      answered the ids of `the -label:unread`
+    - with no word beside them the operators are all the run is: `". label:unread"` and
+      `"is:unread"` answered the ids of `label:unread`, and `has:"label:unread"` those of
+      `has label:unread`
+    - `-"in the label:unread"` answered every message but those of the run, and
+      `NOT "in the label:unread"` the ids of `"in the" -label:unread`, the `NOT` being the
+      operator's"""
+    minus, has, run = m.groups()
+    filters = []
+
+    def _take(f):
+        filters.append(("-" if f[1] else "") + f[2])
+        return " "
+
+    words = _GMAIL_RUN_FILTER.sub(_take, run).strip()
+    if m.string.count('"', 0, m.start()) % 2 or not filters:
+        return m.group(0)
+    if has or re.search(r"[\w&]", words):
+        filters.append(f'{has or ""}"{words}"')
+    read = " ".join(filters)
+    return f"-({read})" if minus else read
+
+
+def _gmail_size_words(q: str) -> str:
+    """``q`` with a space after the size `_GMAIL_SIZE` reads at the front of a `larger:` or
+    `smaller:` value, or a `size:` one, when text follows it, past any `"`, `)` and `}` at the end
+    of the value: the text is then a term of its own, a word beside the operator and, in a `(…)` or
+    `{…}` group, a term of the group. The `-`s at the front of that text are dropped, not read as
+    a negation. A `.` and a digit after a size with no unit, as in `1.5M`, keep the value whole, and
+    so does an operator inside a quoted run, as `_parse_gmail_q` reads one.
+
+    Measured against gmail.googleapis.com on 2026-12-02 and 2026-12-03: `larger:1Mx` answered the
+    ids of `larger:1M x`, `larger:1G` those of `larger:1 G`, `larger:1b` those of `larger:1 b`,
+    `larger:1,000` those of `larger:1 000`, `smaller:1Mx` those of `smaller:1M x`, `size:1Mx` those
+    of `size:1M x`, `LARGER:1Mx` those of `LARGER:1M x`, `larger:-1Mx` those of `larger:-1M x`,
+    `larger:1M회의` those of `larger:1M 회의` and `larger:1Mx"` those of `larger:1M x`, and
+    `-larger:1Mx` those of `-larger:1M x`, where the `-` negates the operator and not the word.
+    `-larger:1.5M` answered every message, the ids of `-larger:abc`, where `-larger:1 .5M` answered
+    none. `-larger:1M_x` and `-larger:1M` with U+0661 after it answered none, as their spaced forms
+    did, and `-larger:1M회의` the ids of `-larger:1M 회의`. In a group, `{larger:1Mx}` answered the ids
+    of `{larger:1M x}`, those of `larger:1M` and of `x` together; `{-larger:1Mx}` those of
+    `{-larger:1M x}`; `(larger:1Mx)` those of `larger:1Mx`; and `-(larger:1Mx)` those of
+    `-(larger:1M x)`. On 2026-12-03, `larger:1M` with each of `x`, `.x`, `'x`, `/x`, `@x`, `:x`,
+    `+x`, `#x`, `;x`, `,x`, `?x`, `$x`, `%x`, `*x`, `~x`, `=x`, `<x`, `>x`, `\\x`, `^x`, `` `x ``,
+    `[x`, `{x`, `(x`, `!x`, `|x`, `_`, `&`, `.5`, `€`, `-`, `.` and `!` after the size answered the
+    ids of the same text after a space, and `-x` those of `larger:1M x`, not of `larger:1M -x`.
+    The value of another operator keeps its text: `-from:1Mx`, `-to:1Mx`, `-cc:1Mx`, `-bcc:1Mx`
+    and `-label:1Mx` answered every message, where their spaced forms answered the ids of `x`. On
+    2026-12-04, `larger:100K--the` answered the ids of `larger:100K the`, `smaller:100K.the` those
+    of `smaller:100K the`, and `larger:100Khas:attachment`, `larger:100Kfrom:me`,
+    `larger:100K-has:attachment`, `larger:100K-label:inbox` and `larger:100K-in:inbox` those of
+    the operator after a space. Not modelled: `larger:100K-from:me` and `larger:100K-subject:the`
+    answered nothing."""
+
+    def split(m):
+        if m.string.count('"', 0, m.start()) % 2 and '"' in m.string[m.end(1) + 1 :]:
+            return m.group(0)
+        key = m.group(1).lower()
+        read = _GMAIL_SIZE.match(m.group(2))
+        if _GMAIL_KEY_ALIASES.get(key, key) not in ("larger", "smaller") or read is None:
+            return m.group(0)
+        rest = m.group(2)[read.end() :]
+        text = rest.rstrip('")}')
+        if text.startswith("-"):
+            rest = rest.lstrip("-")
+        elif not text or (read.group(2) is None and re.match(r"\.\d", text)):
+            return m.group(0)
+        cut = m.start(2) + read.end() - m.start()
+        return f"{m.group(0)[:cut]} {rest}"
+
+    return _GMAIL_OP.sub(split, q)
+
+
 def _parse_gmail_q(q: str) -> tuple[str, dict]:
     """Split a Gmail search `q` into (free_text, operators). Honors from:/to:/cc:/bcc:/subject:/
-    after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has: — the rest is free text
-    matched full-text."""
+    after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename:/rfc822msgid:/
+    larger:/smaller:/size: — the rest is free text matched full-text."""
+    q = _gmail_size_words(q)
+    q = _gmail_brace_leads(q)
+    q, any_groups, not_any_groups = _gmail_braces(q)
     q = _GMAIL_QUOTED_OPERATOR.sub(r"\1\2", q)
+    # A quoted `in:`, `label:` or `subject:` value holding no letter, digit, `_` or `&` is
+    # `in:""`, and likewise for the other two. Such an operator, and one a space follows, reads
+    # the next word as its value (`_GMAIL_SPACED`), past a word of punctuation alone
+    # (`_GMAIL_SEPARATOR_ONLY`). Measured on 2026-11-23: `in:"()"`, `in:"( )"` and `in:"."`
+    # answered every message, as `in:""` did; `in:"()" the`, `in:"." the` and `in:"()" has`
+    # nothing, as `in:"" the` and `in:"" has` did; `the in:"()"` the ids of `the`;
+    # `in:"()" label:inbox` those of `label:inbox`; `in:"" .`, `in:"()" .` and `in: .` every
+    # message; `in:"" . the`, `in:"" . . the` and `in:"" - the` nothing; and `in:"" . inbox` and
+    # `in: ? inbox` the ids of `in:inbox`. Measured on 2026-11-23 and 2026-11-25: `label:"" .`
+    # answered every message and `label:"()" . the` nothing; `label:"()" inbox` and
+    # `label:"" inbox` answered the ids of `label:inbox`, `label:"()" the` nothing, and
+    # `subject:"()" the` the ids of `subject:the`, where `. the` answered the ids of `the`.
+    # Measured on 2026-12-03: `is: . unread` and `is: - unread` answered the ids of
+    # `label:unread`, and `category: . promotions` those of `category:promotions`.
+    #
+    # A `from:`, `to:`, `cc:` or `bcc:` value is read the same way, with or without the quotes.
+    # Measured on 2026-11-25 and 2026-12-15: `from:"" . the`, `from:"()" the` and `from: . the`
+    # answered the ids of `from:the`, and `to:"" . the`, `to: . the`, `cc:"()" the`, `cc: . the`,
+    # `bcc:"" . the`, `bcc:"()" the` and `bcc: . the` nothing, as `to:the`, `cc:the` and `bcc:the`
+    # did, where `the` answered many, and `-from:"" . the` the ids of `-from:the`. With no word
+    # after it, such a value is still no term (the comment in `_take` on a quoted value holding no
+    # letter, digit, `_` or `&`): `from:"" .`, `from:"()" .`, `from: .` and `bcc: .` answered every
+    # message.
+    q = re.sub(
+        r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject):)"[^"\w&\xa0]*"',
+        r'\1""',
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(
+        r'(?<![^ \t\n\r\f\v(-])((?:from|to|cc|bcc):)"[^"\w&\xa0]*"(?=[ \t]+[^ \t\n\r\f\v])',
+        r"\1",
+        q,
+        flags=re.IGNORECASE,
+    )
+    # Only outside a quoted run: `subject:"log in: - now"` and `"sign in: . now"` keep their text.
+    # A no-break space is no punctuation here: an `in:` value holding one matches nothing
+    # (`_GMAIL_SPACED_NBSP`).
+    q = re.sub(
+        r'(?<![^ \t\n\r\f\v(-])((?:in|label|subject|is|category|from|to|cc|bcc):(?:"")?)(?:[ \t]+[^\w&"() \t\n\r\f\v\xa0]+)+(?=[ \t\n\r\f\v]|\Z)',
+        lambda m: m.group(0) if m.string.count('"', 0, m.start()) % 2 else m.group(1),
+        q,
+        flags=re.IGNORECASE,
+    )
     lone = _GMAIL_LONE_QUOTE_UNCLOSED.search(q)
     if lone and lone.group(3).count("(") > lone.group(3).count(")"):
         if (lone.group(1).count("NOT") + bool(lone.group(2))) % 2 == 0:
             return "", {_GMAIL_NOTHING: [lone.group(0)]}
         q = q[: lone.start()]
+    # A `has:` outside a quoted run whose quote no later quote closes reads as if a quote closed
+    # it at the end of the search. Measured on 2026-11-25: `has:"the`, `-has:"the`,
+    # `NOT has:"the`, `has:"the the`, `has:"attachment` and `-has:"attachment` each answered the
+    # ids of the same search with the closing quote, `has:"the` those of `"has the"` and
+    # `-has:"the` those of `-"has the"`. With a `(` after the quote that no `)` closes, it answers
+    # nothing, and with a `-` in front it is left out: on 2026-12-15 `has:"(`, `has:"(the`,
+    # `has:"the (` and `has:"(()` answered nothing, `-has:"(` and `-has:"(the` every message and
+    # `the -has:"(` the ids of `the`, where `has:"()`, `has:")(`, `has:")`, `has:".` and `has:"-`
+    # answered those of `has`, and `has:"(the)` those of `"has the"`. `NOT has:"(` answered the ids
+    # of `has` that day, and is read here as `NOT has:"("`.
+    unread_has = []
+
+    def _close_has(m):
+        minus, text = m.groups()
+        before = m.string[: m.start()]
+        if before.count('"') % 2:
+            return m.group(0)
+        if text.count("(") <= text.count(")") or re.search(r"\bNOT\s+\Z", before):
+            return m.group(0) + '"'
+        if not minus:
+            unread_has.append(m.group(0))
+        return " "
+
+    q = _GMAIL_HAS_UNCLOSED_QUOTE.sub(_close_has, q)
+    q = _GMAIL_RUN.sub(_gmail_run_filters, q)
     ops: dict[str, list[str]] = {}
+    if unread_has:
+        ops[_GMAIL_NOTHING] = unread_has
 
     def _take(m):
+        # An operator inside a quoted run is no operator: the run is the phrase. Measured
+        # against gmail.googleapis.com on 2026-10-25: `"probe from:me"`,
+        # `"from:me probe"`, `"NOT from:me"`, `"(NOT from:me)"`, `"(from:me) probe"` and
+        # `"(probe from:me)"` answered nothing, where a quoted run holding the operator
+        # alone reads as that operator (the comment at `_GMAIL_QUOTED_OPERATOR`). A lone
+        # quote with no closing quote after the operator opens no run: `"label:inbox`
+        # reads as `label:inbox`. The closing quote is looked for after the operator's
+        # colon, not after the match: the value itself can swallow it.
+        if m.string.count('"', 0, m.start()) % 2 and '"' in m.string[m.end(1) + 1 :]:
+            return m.group(0)
         key = m.group(1).lower()
         if key in _GMAIL_KEYS:
             key = _GMAIL_KEY_ALIASES.get(key, key)
             value = m.group(2)
+            # A `filename:` value with no word in it is no term (`_gmail_filename_match`).
+            if key == "filename" and not _GMAIL_FILENAME_WORD.search(value):
+                return " "
             if not value and key not in _GMAIL_ADDRESS_KEYS:
                 if key in _GMAIL_DROPPED_WHEN_EMPTY:
                     return " "
                 return m.group(0)
+            if key in ("is", "category"):
+                # A `-` in front of the value after whitespace or a pair of quotes negates the
+                # test, and one touching the colon stays in the value. Measured on 2026-12-03:
+                # `is: -unread`, `is:"" -unread`, `is: --unread` and `-is: -unread` answered the ids
+                # of `-label:unread`, `is: -read` those of `label:unread`, and
+                # `category: -promotions` and `-category: -promotions` those of
+                # `-category:promotions`, where `is:-unread` and `category:-promotions` answered
+                # nothing.
+                negated = m.group(0).startswith("-")
+                if value[:1] == "-" and m.start(2) > m.end(1) + 1:
+                    value, negated = value.lstrip("-"), True
+                stored, label = _gmail_label_test(key, value, negated)
+                ops.setdefault(stored, []).append(label)
+                return " "
             # A value is no age when it starts with a `"` or has a `"` followed by anything but
             # quotes, and with a `-` in front it is left out; quotes that end an age are left out of
             # it. Measured on a Workspace mailbox on 2026-10-21 and 2026-10-22: `newer_than:"`,
@@ -1368,9 +2159,31 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                 if not m.group(0).startswith("-"):
                     ops.setdefault(_GMAIL_NOTHING, []).append(value)
                 return " "
+            if key in _GMAIL_AGE_NEGATION and _gmail_rel_secs(value.rstrip('"')) is None:
+                # An age Gmail cannot read matches nothing — `newer_than:x`, `newer_than:5`,
+                # `older_than:x` and `older_than:5` each answered no messages on a Workspace
+                # mailbox on 2026-11-22 — and negated it matches everything: `-newer_than:x` and
+                # `-older_than:5` each answered every message on 2026-11-23. Trailing quotes do not
+                # un-read it: `newer_than:30d"` answers as `30d`.
+                if not m.group(0).startswith("-"):
+                    ops.setdefault(_GMAIL_NOTHING, []).append(value)
+                return " "
             if key in _GMAIL_DATE_KEYS:
                 if value == "-":
                     return m.group(0)
+                # A date operator whose value is a lone quote ending the search is the word it
+                # spells. Measured against gmail.googleapis.com, comparing `messages.list` id
+                # sets: on 2026-10-31 `after:"`, `before:"` and `older:"` answered what `after`,
+                # `before` and `older` answer, and on 2026-12-10 `newer:"`, `AFTER:"` and
+                # `probe after:"` what `newer`, `after` and `probe after` answer, where
+                # `after:" probe` answered nothing. With a `-` in front it is
+                # `_gmail_negated_date`'s.
+                if (
+                    value == '"'
+                    and not m.group(0).startswith("-")
+                    and not m.string[m.end() :].strip()
+                ):
+                    return m.group(1).lower()
                 read = _gmail_q_date(value)
                 ops.setdefault(_GMAIL_NOTHING if read is None else key, []).append(read or value)
                 return " "
@@ -1397,10 +2210,18 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             elif m.group(0).startswith("-"):
                 if key in _GMAIL_AGE_NEGATION:
                     stored = _GMAIL_AGE_NEGATION[key]
-                elif key == "has":
-                    stored = "-has"
+                elif key in {"has", "filename", "rfc822msgid", "larger", "smaller"}:
+                    stored = f"-{key}"
                 else:
                     return m.group(0)
+            # A quoted `larger:` or `smaller:` value names no size. Measured on 2026-12-02:
+            # `larger:"1M"`, `larger:"1M`, `larger:"5"`, `smaller:"1M"` and `size:"1M"` answered
+            # no message, and `-larger:"1M"`, `-larger:"1M`, `-smaller:"1M"` and
+            # `NOT larger:"1M"` every message, where `larger:1M"` answered what `larger:1M` does.
+            if key in ("larger", "smaller") and value.startswith('"'):
+                if not stored.startswith("-"):
+                    ops.setdefault(_GMAIL_NOTHING, []).append(value)
+                return " "
             if key in _GMAIL_PLUS_ENDS and not value.startswith('"'):
                 value = value.lstrip("+")
                 if re.search(r"[^@]@", value):
@@ -1413,6 +2234,58 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                     if plus:
                         ops.setdefault(stored, []).append(value)
                         return f" +{term} "
+            # A quoted `subject:`, `label:` or address value holding no letter, digit, `_` or `&`
+            # is no term. Measured with the queries at `_gmail_braces`: on 2026-11-10,
+            # `subject:"()"`, `subject:"( )"`, `subject:"."`, `label:"()"` and `from:"()"`
+            # answered every message, as `subject:""` did, and on 2026-11-19 `to:"()"`,
+            # `cc:"()"` and `bcc:"()"` did too, where `subject:"&"`, `subject:"_"`, `label:"&"`
+            # and `from:"&"` did not.
+            if (
+                stored in ("subject", "label", *_GMAIL_ADDRESS_KEYS)
+                and value.startswith('"')
+                and not _GMAIL_ADDRESS_WORD.search(value)
+            ):
+                return " "
+            # A quoted `has:` value holding no word character outside a long run is the word `has`,
+            # or `-has` with a `-` in front: real answers the ids of `has` for `has:""`, `has:"()"`,
+            # `has:"R"` and `has:"(R)"` with R a run of 522 letters, and for `has:"[R]"`; on
+            # 2026-11-23 the ids of `-has` for `-has:""`, `-has:"()"` and `-has:"R"`, those of `has`
+            # for `has:(R)` and nothing for `has:[R]`: `_gmail_long_runs` leaves the first run out
+            # and keeps the second. A letter or digit past ASCII is a word character: on 2026-12-14
+            # `has:"é"`, `has:"中"` and `has:"٣"` answered nothing where `has:"-"` answered the ids
+            # of `has`. A quoted `has:` value is not stripped of brackets: `has:"(attachment)"`
+            # answered nothing where `has:attachment` answered many. A run beside a word is part of
+            # the phrase below: on 2026-11-23 `has:"R the"` answered nothing, as `"has R the"` did.
+            if (
+                key == "has"
+                and value.startswith('"')
+                and not _GMAIL_ADDRESS_WORD.search(_GMAIL_LONG_RUN.sub("", value))
+            ):
+                return stored
+            # A quoted `has:` value whose only word characters are `_` and `&` matches nothing, and
+            # every message with a `-` in front: on 2026-11-23 `has:"&"` and `has:"_"` answered
+            # nothing, and on 2026-12-14 `-has:"&"` and `-has:"_"` the ids of an empty `q`.
+            if key == "has" and value.startswith('"') and not re.search(r"[^\W_]", value):
+                if not stored.startswith("-"):
+                    ops.setdefault(_GMAIL_NOTHING, []).append(value)
+                return " "
+            # Any other quoted `has:` value is the phrase of the word `has` and that value, and
+            # matches no `has:` kind: measured against gmail.googleapis.com on 2026-11-23,
+            # `has:"attachment"`, `has:"pdf"` and `has:"drive"` answered no messages, where
+            # `has:attachment`, `has:pdf` and `has:drive` answered many, and `has:"the"` answered
+            # the ids the phrase `"has the"` answers.
+            if key == "has" and len(value) > 1 and value[0] == value[-1] == '"':
+                return f'{"-" if stored == "-has" else ""}"has {value[1:-1]}"'
+            # Brackets and spaces at the ends of a quoted `subject:`, `label:` or `in:` value are
+            # no part of it. Measured against gmail.googleapis.com: `subject:"(probe"` answered
+            # what `subject:probe` answers on 2026-10-25, and `subject:"(probe)"` on 2026-11-10;
+            # on 2026-11-21 `subject:"((probe"`, `subject:"probe)"`, `subject:"( probe"`,
+            # `subject:"(probe )"`, `subject:"[probe]"` and `subject:"probe]"` did too, and
+            # `label:"(inbox)"`, `label:"(inbox"`, `label:"[inbox]"`, `label:"( inbox )"`,
+            # `label:"((inbox))"`, `in:"(inbox)"` and `in:"(sent)"` answered what `label:inbox`
+            # and `in:sent` answer.
+            if key in _GMAIL_NEGATABLE and value.startswith('"'):
+                value = '"' + value.strip('"').strip(" ()[]") + '"'
             # A quoted address value keeps its quotes, which `_gmail_address_match` reads.
             quoted = (
                 key in _GMAIL_ADDRESS_KEYS and len(value) > 1 and value[:1] == value[-1:] == '"'
@@ -1437,6 +2310,10 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     q, groups = _gmail_groups(q)
     if groups:
         ops[_GMAIL_NOT_ALL] = groups
+    if any_groups:
+        ops[_GMAIL_ANY] = any_groups
+    if not_any_groups:
+        ops[_GMAIL_NOT_ANY] = not_any_groups
     q = _GMAIL_CLOSED_QUOTE.sub(_gmail_closed_quote, q)
     q = _GMAIL_LONE_QUOTE.sub(_gmail_lone_quote, q)
     q = _GMAIL_NOT.sub(_gmail_not, q)
@@ -1462,7 +2339,12 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     )
     free = re.sub(" +", " ", free).strip(" ")
     if not (len(free) >= 2 and free[0] == free[-1] == '"'):
-        words = [t for t in free.split(" ") if t.strip("\xa0") not in ("", "+", "-", '""')]
+        words = [
+            t
+            for t in free.split(" ")
+            if t.strip("\xa0") not in ("", "+", "-", '""')
+            and not _GMAIL_SEPARATOR_ONLY.fullmatch(t)
+        ]
         words = ["not" if _GMAIL_NOT_GLUE.fullmatch(t) else t for t in words]
         words, nothing = _gmail_not_words(words)
         if nothing:
@@ -1484,18 +2366,21 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     return free, ops
 
 
-# Gmail relative-age units for newer_than:/older_than:. Real Gmail counts calendar months/years,
-# which we can't reproduce without the query's wall-clock calendar; days-per-unit is a faithful-
-# enough approximation here (the operators are otherwise honored exactly).
-_GMAIL_REL_UNIT = {"d": 1, "m": 30, "y": 365}
-_GMAIL_REL = re.compile(r"(\d+)([dmy])")
+# Gmail relative-age units for newer_than:/older_than:, in hours. Real Gmail counts calendar
+# months/years, which we can't reproduce without the query's wall-clock calendar; 30 and 365 days
+# are a faithful-enough approximation here (the operators are otherwise honored exactly). An hour
+# is a unit too: `newer_than:720h` and `older_than:720H` answered what `newer_than:30d` and
+# `older_than:30d` answer on a Workspace mailbox on 2026-11-23, where `newer_than:٣٠d` and
+# `newer_than:３０d` answered no messages.
+_GMAIL_REL_UNIT = {"h": 1, "d": 24, "m": 30 * 24, "y": 365 * 24}
+_GMAIL_REL = re.compile(r"([0-9]+)([hdmy])")
 
 
 def _gmail_rel_secs(v: str) -> int | None:
     """Seconds for a Gmail relative-age token like ``5d`` / ``2m`` / ``1y`` (newer_than:/older_than:).
     None if it isn't a recognized relative token, so callers can ignore it rather than zero out."""
     m = _GMAIL_REL.fullmatch(v.strip().lower())
-    return int(m.group(1)) * _GMAIL_REL_UNIT[m.group(2)] * 86400 if m else None
+    return int(m.group(1)) * _GMAIL_REL_UNIT[m.group(2)] * 3600 if m else None
 
 
 def _resolve_relative_dates(ops: dict) -> dict:
@@ -1593,6 +2478,352 @@ _GMAIL_ADDRESS_COLUMNS = {
 }
 
 
+#: The `has:` values real reads, as spelt: the document kinds, the label pair and the starred kinds
+#: Gmail's search operators name, and `pdf`, `image`, `photo` and `video`, which it does not name
+#: and which each answered messages on a Workspace mailbox on 2026-11-23. A value outside them is
+#: one real does not know, and matches nothing (:func:`_gmail_op_match`).
+_GMAIL_HAS_VALUES = frozenset(
+    {
+        "attachment",
+        "pdf",
+        "image",
+        "photo",
+        "video",
+        "drive",
+        "document",
+        "spreadsheet",
+        "presentation",
+        "youtube",
+        "userlabels",
+        "nouserlabels",
+        "yellow-star",
+        "red-star",
+        "orange-star",
+        "green-star",
+        "blue-star",
+        "purple-star",
+        "yellow-bang",
+        "red-bang",
+        "orange-guillemet",
+        "green-check",
+        "blue-info",
+        "purple-question",
+    }
+)
+
+
+def _gmail_subject_value(value: str) -> str:
+    """A `subject:` value read the way Gmail reads it, punctuation at either end left off:
+    `subject:.the`, `subject:the.`, `subject:the,`, `subject:,the` and `subject:...the` each
+    answered what `subject:the` answers on a Workspace mailbox on 2026-11-22, and so did
+    `subject:'the`, `subject:#the`, `subject:the?`, `subject:…the`, `subject:the。` and
+    `subject:«the»` on 2026-11-23, where `subject:_the` and `subject:&the` answered nothing. A
+    value of punctuation alone is empty here, and no term:
+    `subject:.`, `-subject:.` and `-subject:...` each answered every message (2026-11-23)."""
+    return re.sub(r"^[^\w&]+|[^\w&]+$", "", value.lower())
+
+
+def _gmail_message_id(row) -> str:
+    """The `Message-ID` header a message is served with: the corpus's, or one made from its id."""
+    return row["message_id"] or f"<{row['id']}@{get_settings().org_domain}>"
+
+
+def _gmail_msgid_value(value: str) -> str:
+    """A `Message-ID`, or an `rfc822msgid:` value with its quotes taken off, read the way Gmail
+    compares them: without one `<` in front and one `>` behind, and ignoring case. Measured against
+    gmail.googleapis.com with `messages.list` and `threads.list`. On 2026-11-28, `rfc822msgid:` with
+    a message's own Message-ID in angle brackets, without them, in upper case without them and in
+    double quotes answered that one message, and `rfc822msgid:nope@example.com` none. On 2026-12-02
+    between 04:30 and 04:36 UTC, the Message-ID with only its `<` or only its `>` answered that
+    message, and with `<<` in front, `>>` behind or the two brackets swapped none; `-rfc822msgid:`
+    and `NOT rfc822msgid:` with it answered every other message."""
+    return value.removeprefix("<").removesuffix(">").lower()
+
+
+def _gmail_msgid_empty(q: str) -> bool:
+    """Whether ``q`` holds an `rfc822msgid:""` that `messages.list` refuses and `threads.list`
+    answers with no thread: one at its top level, outside any `{…}` group in it, with or without a
+    `-` or a `NOT` in front, the empty value written as `""` or in brackets with or without their
+    `)` (`rfc822msgid:("")`, `rfc822msgid:(""`), or one with a `-` or a `NOT` in front inside a
+    `{…}`, `-{…}` or `-(…)` group, at any depth. Measured against gmail.googleapis.com on
+    2026-12-07: of the 73 `messages.list` requests real refused for `""` in an `rfc822msgid:` value,
+    62 answered 400 `FAILED_PRECONDITION` and 11 500 `INTERNAL`, and `rfc822msgid:"`, a lone quote,
+    answered 200 and no message on both listings; `rfc822msgid:("")` answered 400
+    `FAILED_PRECONDITION` on `messages.list` and 200 with no thread on `threads.list`, 4 times of 4,
+    and on 2026-12-10 `rfc822msgid:(""`, `-rfc822msgid:(""`, `-rfc822msgid:("")`,
+    `NOT rfc822msgid:("")`, `(rfc822msgid:("") subject:zzzq)` and `subject:zzzq OR rfc822msgid:("")`
+    the same, twice each. On 2026-12-08 and 2026-12-09, 16 queries with a `-`, a `--` or a `NOT` in
+    front of an empty value inside a group were refused on each of their 3 or more `messages.list`
+    requests and listed no thread on each of their 2 or more `threads.list` requests, among them
+    `-{-rfc822msgid:""}`, `{ -rfc822msgid:"" rfc822msgid:A }`,
+    `-{-rfc822msgid:"" OR rfc822msgid:A}`, `-(-rfc822msgid:"" rfc822msgid:A)` and
+    `-{NOT rfc822msgid:"" rfc822msgid:A}`. An empty value with no `-` in front inside a group is
+    :func:`_gmail_group_msgid_empty`'s."""
+    if re.search(r'rfc822msgid:\(?""', q, re.I | re.A) is None:
+        return False
+    ops = _parse_gmail_q(q)[1]
+    if "" in ops.get("rfc822msgid", []) + ops.get("-rfc822msgid", []):
+        return True
+    found = [ops]
+    while found:
+        ops = found.pop()
+        for key in (_GMAIL_ANY, _GMAIL_NOT_ANY, _GMAIL_NOT_ALL):
+            for inner in ops.get(key, []):
+                inner_ops = _parse_gmail_q(inner)[1]
+                if "" in inner_ops.get("-rfc822msgid", []):
+                    return True
+                found.append(inner_ops)
+    return False
+
+
+def _gmail_or_groups(q: str) -> str:
+    """``q`` with each run of top-level terms a capital `OR` joins written as the `{…}` group of
+    those terms, with a space inside each brace so no `}` touches a value
+    (:func:`_gmail_brace_glued`). A term is what lies between whitespace outside quotes and
+    brackets, with the `NOT`s in front of it, and it is put in brackets when
+    :func:`_gmail_group_items` would split it. `OR`s in a row join as one, an `OR` with no term on
+    one side is left out, and a lower-case `or` stays a word of the search. Measured against
+    gmail.googleapis.com on `messages.list`: on 2026-10-22 `from:me OR NOT subject:"` answered the
+    ids of `from:me`, where `NOT subject:"` alone answered none; on 2026-10-31
+    `probe from:me OR to:me`, `from:me OR to:me probe`, `probe -from:me OR to:me`,
+    `label:inbox probe OR from:me` and `from:me OR to:me OR label:inbox probe` answered, in order,
+    the ids of `probe (from:me OR to:me)`, `(from:me OR to:me) probe`, `probe (-from:me OR to:me)`,
+    `label:inbox (probe OR from:me)` and `(from:me OR to:me OR label:inbox) probe`; on 2026-11-10
+    `"()" OR probe` answered those of `probe`; and on 2026-12-08 `rfc822msgid:"" OR rfc822msgid:A`,
+    `rfc822msgid:"" OR -rfc822msgid:A` and `rfc822msgid:"" OR subject:zzzqxv` answered as each did
+    in braces (:func:`_gmail_group_msgid_empty`): A's message, every message but A's, and a refusal;
+    and on 2026-12-09 `from:me OR OR to:me` answered the ids of `from:me OR to:me`, `from:me OR` and
+    `OR from:me` those of `from:me`, `OR` every message, and `from:me or to:me` the ids of
+    `from:me "or" to:me`."""
+    words, i, n = [], 0, len(q)
+    while i < n:
+        if q[i] in " \t\n\r\f\v":
+            i += 1
+            continue
+        start, depth = i, 0
+        while i < n and (depth or q[i] not in " \t\n\r\f\v"):
+            if q[i] == '"':
+                k = q.find('"', i + 1)
+                i = n if k == -1 else k + 1
+                continue
+            depth = max(0, depth + {"(": 1, "{": 1, ")": -1, "}": -1}.get(q[i], 0))
+            i += 1
+        words.append(q[start:i])
+    units: list[tuple[str, bool]] = []
+    nots: list[str] = []
+    for word in words:
+        if word == "NOT":
+            nots.append(word)
+            continue
+        units.append((" ".join([*nots, word]), word != "OR"))
+        nots = []
+    if nots:
+        units.append((" ".join(nots), False))
+    out, changed, j = [], False, 0
+    while j < len(units):
+        text, is_term = units[j]
+        j += 1
+        if (text, is_term) == ("OR", False):
+            changed = True
+            continue
+        run = [text]
+        while is_term:
+            k = j
+            while k < len(units) and units[k] == ("OR", False):
+                k += 1
+            if k == j or k == len(units) or not units[k][1]:
+                break
+            run.append(units[k][0])
+            j = k + 1
+        if len(run) == 1:
+            out.append(text)
+            continue
+        changed = True
+        terms = [t if len(_gmail_group_items(t)) == 1 else f"({t})" for t in run]
+        out.append("{ " + " ".join(terms) + " }")
+    return " ".join(out) if changed else q
+
+
+def _gmail_group_msgid_empty(conn, mailbox, ids, q: str, caller_email: str | None) -> bool:
+    """Whether a `{…}` group in ``q`` holds `rfc822msgid:""` and is one `messages.list` refuses and
+    `threads.list` answers with no thread. A plain group is refused when its `}` touches a last
+    `rfc822msgid:` value and an empty value has a term beside it that no `OR` joins (a `}` so
+    placed is read as ending a `(…)`, `_gmail_brace_glued`), or when its terms answer no message;
+    a negated group when its terms answer none. Measured against gmail.googleapis.com on
+    2026-12-08, 3 requests of 3 on `messages.list` and 2 of 2 on `threads.list` for each query:
+    `{rfc822msgid:"" rfc822msgid:A}`, `{rfc822msgid:""}`, `{rfc822msgid:"" subject:zzzqxv}`,
+    `{rfc822msgid:"" OR subject:zzzqxv}` and `-{rfc822msgid:""}` were refused with a 400 or a
+    500 and listed no thread; `{ rfc822msgid:"" rfc822msgid:A }` and
+    `{rfc822msgid:"" OR rfc822msgid:A}` answered A's message and thread, and
+    `{rfc822msgid:"" OR -rfc822msgid:A}` and `-{rfc822msgid:"" rfc822msgid:A}` every message and
+    thread but A's. On 2026-12-10, twice on each listing, the empty value in brackets answered
+    the same: `{rfc822msgid:("")}`, `-{rfc822msgid:("")}`, `{rfc822msgid:("") subject:zzzq}` and
+    `{rfc822msgid:(""}` were refused with a 400 or a 500 and listed no thread. A group whose `}`
+    ends a bare `rfc822msgid:` value is refused too: measured against gmail.googleapis.com on
+    2026-12-08, `{rfc822msgid:}` and `{rfc822msgid:A rfc822msgid:}` were refused with 400 on
+    `messages.list` and listed no thread on `threads.list`, where `{rfc822msgid: }` answered 200
+    and no message."""
+    pending = [q]
+    while pending:
+        ops = _parse_gmail_q(pending.pop())[1]
+        groups = [(g, False) for g in ops.get(_GMAIL_ANY, [])]
+        groups += [(g, True) for g in ops.get(_GMAIL_NOT_ANY, [])]
+        for inner, negated in groups:
+            if _GMAIL_MSGID_BARE_EMPTY_AT_END.search(inner):
+                return True
+            if _gmail_msgid_empty(inner):
+                items = _gmail_group_items(inner)
+                beside = any(
+                    _gmail_msgid_empty(item if isinstance(item, str) else item[1])
+                    and any(
+                        near != "OR" for near in items[max(i - 1, 0) : i] + items[i + 1 : i + 2]
+                    )
+                    for i, item in enumerate(items)
+                )
+                glued = not negated and beside and _GMAIL_MSGID_BEFORE_BRACE.search(inner)
+                if glued or not _gmail_brace_ids(conn, mailbox, ids, inner, caller_email):
+                    return True
+            pending.append(inner)
+    return False
+
+
+_GMAIL_FILENAME_WORD = re.compile(r"\w+")
+
+
+def _gmail_filename_match(filename: object, value: str) -> bool:
+    """Whether attachment name ``filename`` holds the words of a `filename:` ``value`` in a row,
+    case folded. A word is a run of letters, digits and `_`, and a word `_` joins also reads as the
+    parts it joins: `a_b_c` holds `a_b_c`, `a`, `b` and `c`, and not `a_b` or `b_c`.
+
+    Measured against gmail.googleapis.com on 2026-11-29 between 06:36 and 06:46 UTC, comparing the
+    `messages.list` and `threads.list` id sets of a mailbox of 877 messages with the attachment
+    names of its 230 `has:attachment` messages. `filename:pdf`, `filename:.PDF`, `filename:*.pdf`
+    and `FILENAME:pdf` answered the messages with a name ending in `.pdf`, and `filename:pptx`
+    those with `.pptx` in the middle of a name as well. A whole name in another case, a word of it
+    with a `.` after it or in quotes, words in a row a `-`, a `.` or a space joins, and of a word
+    `_` joins the whole word and each part, alone or two in a row sent with a `-` or a space,
+    matched. A word's start, the digits ending a word, `jpeg` for `.jpg`, two words out of order
+    or with one between them, two words a `-` or a space joins sent with a `_`, and two of the
+    three parts of a word `_` joins sent with their `_` matched nothing. `filename:`,
+    `filename:""`, `filename:.` and `-filename:` answered every message, and `NOT filename:pdf`
+    what `-filename:pdf` answers. A run of Hangul letters between separators matched as a word,
+    and a run of two Hangul words with nothing between them matched a search for either word and
+    none for two letters inside a word or across the two; here that run is one word."""
+    if not isinstance(filename, str):
+        return False
+    wanted = _GMAIL_FILENAME_WORD.findall(value.casefold())
+    words = _GMAIL_FILENAME_WORD.findall(filename.casefold())
+    parts = [part for word in words for part in word.split("_") if part]
+    return any(
+        held[i : i + len(wanted)] == wanted
+        for held in (words, parts)
+        for i in range(len(held) - len(wanted) + 1)
+    )
+
+
+# The letters and digits of the Latin script: ASCII, the Latin-1 and Latin Extended-A and -B
+# blocks, and Latin Extended Additional.
+_GMAIL_SUBJECT_LATIN = "0-9A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff"
+# A value that starts or ends in one of those or in `&` or `_` may not meet, at that end, one of
+# those, an `&` or `_` with one of those beyond it, or, when the value's own character there is a
+# digit, a `.` or `,` with a digit beyond it (`_gmail_subject_has`).
+_GMAIL_SUBJECT_WORD_END = re.compile(f"[{_GMAIL_SUBJECT_LATIN}&_]")
+_GMAIL_SUBJECT_WORD_BEFORE = (
+    f"(?<![{_GMAIL_SUBJECT_LATIN}])(?<![{_GMAIL_SUBJECT_LATIN}][&_])(?:(?<![0-9][.,])|(?![0-9]))"
+)
+_GMAIL_SUBJECT_WORD_AFTER = (
+    f"(?![{_GMAIL_SUBJECT_LATIN}])(?![&_][{_GMAIL_SUBJECT_LATIN}])(?:(?![.,][0-9])|(?<![0-9]))"
+)
+
+
+def _gmail_subject_has(title: object, value: str) -> bool:
+    """Whether a subject holds the `subject:` ``value`` (already lowercased) without the value
+    starting or stopping inside a word: a run of Latin letters and digits, which an `&` or `_`
+    between two of them continues, as does a `.` or `,` between two digits. A `-` or space between
+    two word characters of the value matches a run of any characters but letters, digits, `&` and
+    `_` in the subject, and between two digits also but `.` and `,`, so `backlot-probe` and
+    `backlot probe` also answer `backlot.probe`, and not `backlot_probe`. Measured against
+    gmail.googleapis.com with `messages.list` and `threads.list`. On 2026-11-28 between 06:53 and
+    06:55 UTC, over a mailbox of 876 messages, `subject:probe` answered 18 messages, and
+    `subject:prob` and `subject:probes` none. On 2026-12-02 between 04:30 and 04:49 UTC,
+    `subject:robe` answered none as well and `-subject:robe` every message, and each value measured
+    that starts or stops inside a word matched no subject at that word, whether at a digit next to a
+    letter, at an `&` or `_` between two letters or digits, or at a `.` or `,` between two digits. A
+    value did match at a `.` between two letters or between a digit and a letter, at a `:`, `/` or
+    `-` between two digits and at a `'` between two letters. On the same day,
+    `subject:backlot-probe` and `subject:"backlot probe"` each answered the messages of both
+    spellings, as `subject:probe` answered. Hangul is matched as a substring is here, though a value
+    of one Hangul syllable answered fewer messages than a substring match finds (the values of two
+    syllables measured answered as many), and a value running from Hangul into Latin letters
+    answered none where its Latin part answered one. On 2026-12-06 between 18:44 and 18:45 UTC, over
+    a mailbox of 935 messages, `messages.list` answered `subject:"a b"` and `subject:a-b` with the
+    message in each of the 22 cases measured where its subject holds two words `a` and `b` joined by
+    a space, a `-`, a `.`, a `:` or `,` with a space after it, or a `-`, `|` or en dash with a space
+    either side, and in none of the three where `_` joins them."""
+    if not isinstance(title, str):
+        return not value
+    chars = []
+    for i, ch in enumerate(value):
+        if (
+            ch in "- "
+            and 0 < i < len(value) - 1
+            and _GMAIL_SUBJECT_WORD_END.match(value[i - 1])
+            and _GMAIL_SUBJECT_WORD_END.match(value[i + 1])
+        ):
+            digits = value[i - 1] in "0123456789" and value[i + 1] in "0123456789"
+            chars.append(r"[^\w&.,]+" if digits else r"[^\w&]+")
+        else:
+            chars.append(re.escape(ch))
+    pattern = "".join(chars)
+    if _GMAIL_SUBJECT_WORD_END.match(value):
+        pattern = _GMAIL_SUBJECT_WORD_BEFORE + pattern
+    if _GMAIL_SUBJECT_WORD_END.match(value[-1:]):
+        pattern += _GMAIL_SUBJECT_WORD_AFTER
+    return re.search(pattern, title.lower()) is not None
+
+
+# `is:` and `category:` read as label tests: `is:` as `in:`, with `is:read` as `-in:unread`, and
+# `category:` as a test of the `CATEGORY_` label its value names, in any letter case and with the
+# quotes around the value left out. Measured against gmail.googleapis.com on 2026-11-28: `is:unread`
+# answered the 196 messages `label:unread` answers, `is:read` and `-is:unread` the other 680,
+# `is:starred` the 3 of `label:starred`, `is:important` the 587 of `label:important`, and
+# `category:promotions` the 106 of `label:promotions`; `category:updates` answered 350, and
+# `category:social`, `category:primary` and `category:forums` none there. On 2026-12-02, on a
+# mailbox of 908 messages, `messages.list` and `threads.list` answered `IS:UNREAD`, `is:"unread"`
+# and `-is:read` with the ids of `label:unread`, `IS:READ` and `is:"read"` with those of
+# `-label:unread`, `is:Sent` with those of `in:sent` and `-is:sent` with those of `-in:sent`;
+# `is:anywhere` answered 911 messages, 3 more than no `q`, and `-is:anywhere` none;
+# `category:promotions` the 110 messages carrying `CATEGORY_PROMOTIONS`, as many as
+# `CATEGORY:PROMOTIONS` and `category:"promotions"` answered, `category:updates` the 362 carrying
+# `CATEGORY_UPDATES` and `category:personal` the 337 carrying `CATEGORY_PERSONAL`; and `is:foo`,
+# `is:unread.`, `category:foo` and `category:promotions.` none, where each with a `-` in front
+# answered every message; `is:personal` answered 337, as many as carry `CATEGORY_PERSONAL`. On
+# 2026-12-03, on the same mailbox, `category:inbox`, `category:unread`, `category:starred`,
+# `category:sent`, `category:important` and `category:category_promotions` answered no message on
+# either listing, where `label:` with each of the first five answered 831, 202, 3, 88 and 611.
+def _gmail_label_test(key: str, value: str, negated: bool) -> tuple[str, str]:
+    """The `ops` key and the value an `is:` or `category:` value is read as, ``negated`` for a
+    `-` in front of the operator."""
+    value = value.strip('"')
+    if key == "category":
+        return ("-category" if negated else "category"), value
+    return ("-in" if negated else "in"), value
+
+
+# Values that name no label, read the same after `in:`, `is:` and `label:`. `all` and `anywhere`
+# match every message, spam and trash included, of which Backlot holds none; `read` matches every
+# message without `UNREAD`; `drafts` reads as `draft` and `star` as `starred`. Measured against
+# gmail.googleapis.com on 2026-12-15 and 2026-12-16: after each of the three operators on
+# `messages.list`, and after `in:` on `threads.list`, they answered the ids of `in:anywhere`,
+# `-in:unread`, `in:draft` and `is:starred`, and with a `-` in front of the operator none, those of
+# `in:unread`, of `-in:draft` and of `-is:starred`. `in:ALL`, `in:"read"` and `label:(drafts)`
+# answered as the bare lower-case value does. `archive` is not read here: `in:archive`,
+# `in:archived` and `label:archive` answered 31 messages, 30 of them sent ones, and left out 50
+# other sent messages outside the inbox, by a rule not found.
+_GMAIL_EVERYWHERE_LABELS = frozenset({"all", "anywhere"})
+_GMAIL_LABEL_ALIASES = {"drafts": "draft", "star": "starred"}
+
+
 def _gmail_op_match(row, ops: dict) -> bool:
     if _GMAIL_NOTHING in ops:
         return False
@@ -1604,31 +2835,69 @@ def _gmail_op_match(row, ops: dict) -> bool:
             if any(_gmail_address_match(row[c], v) for c in columns):
                 return False
     for v in ops.get("subject", []):
-        if v.lower() not in (row["title"] or "").lower():
+        if not _gmail_subject_has(row["title"], _gmail_subject_value(v)):
             return False
     for v in ops.get("-subject", []):
-        if v.lower() in (row["title"] or "").lower():
+        value = _gmail_subject_value(v)
+        if value and _gmail_subject_has(row["title"], value):
+            return False
+    for v in ops.get("rfc822msgid", []):
+        if _gmail_msgid_value(v) != _gmail_msgid_value(_gmail_message_id(row)):
+            return False
+    for v in ops.get("-rfc822msgid", []):
+        if _gmail_msgid_value(v) == _gmail_msgid_value(_gmail_message_id(row)):
             return False
     # `in:` and `label:` ask the same question of a message — Gmail's folders ARE labels — and both
-    # have to see the label a message is served under rather than only a stated one. `in:anywhere`
-    # is the exception: it widens the search to spam and trash, which Backlot holds none of, so
-    # it restricts nothing.
+    # have to see the label a message is served under rather than only a stated one. The values
+    # read otherwise are described at `_GMAIL_EVERYWHERE_LABELS`.
     labels = [x.lower() for x in store.jcol(row, "label_ids")] or [_GMAIL_DEFAULT_LABEL.lower()]
-    for v in ops.get("label", []) + [x for x in ops.get("in", []) if x.lower() != "anywhere"]:
-        if v.lower() not in labels:
-            return False
-    for v in ops.get("-label", []) + ops.get("-in", []):
-        if v.lower() in labels:
-            return False
-    if any(v.lower() == "anywhere" for v in ops.get("-in", [])):
-        return False
-    if any(v.lower() == "attachment" for v in ops.get("has", [])) and not store.jcol(
-        row, "attachments"
+    # `label:` and `in:` read a `CATEGORY_` label as the word after that prefix, not as its id.
+    # Measured against gmail.googleapis.com on 2026-12-02 on messages.list and threads.list:
+    # `label:X` and `in:X` answered the ids `labelIds=CATEGORY_X` answers, X each of `promotions`,
+    # `updates` and `personal`, and `label:` and `in:` with `CATEGORY_PROMOTIONS`,
+    # `category_promotions` or `category_personal` answered none. `-label:promotions` and
+    # `-in:promotions` left out the `labelIds=CATEGORY_PROMOTIONS` ids, and
+    # `-label:category_promotions` and `-in:category_promotions` left out none.
+    named = [x.removeprefix("category_") for x in labels]
+    for negated, values in (
+        (False, ops.get("label", []) + ops.get("in", [])),
+        (True, ops.get("-label", []) + ops.get("-in", [])),
     ):
+        for v in values:
+            low = v.lower()
+            if low in _GMAIL_EVERYWHERE_LABELS:
+                if negated:
+                    return False
+                continue
+            if low == "read":
+                has = "unread" not in named
+            else:
+                has = _GMAIL_LABEL_ALIASES.get(low, low) in named
+            if has == negated:
+                return False
+    for v in ops.get("category", []):
+        if f"category_{v.lower()}" not in labels:
+            return False
+    for v in ops.get("-category", []):
+        if f"category_{v.lower()}" in labels:
+            return False
+    if any(v == "attachment" for v in ops.get("has", [])) and not store.jcol(row, "attachments"):
         return False
-    if any(v.lower() == "attachment" for v in ops.get("-has", [])) and store.jcol(
-        row, "attachments"
-    ):
+    if any(v == "attachment" for v in ops.get("-has", [])) and store.jcol(row, "attachments"):
+        return False
+    if "filename" in ops or "-filename" in ops:
+        filenames = [attachment.get("filename") for attachment in store.jcol(row, "attachments")]
+        for value in ops.get("filename", []):
+            if not any(_gmail_filename_match(name, value) for name in filenames):
+                return False
+        for value in ops.get("-filename", []):
+            if any(_gmail_filename_match(name, value) for name in filenames):
+                return False
+    # A `has:` value Gmail does not know matches nothing: `has:x` and `has:zzzq` each
+    # answered no messages on a Workspace mailbox on 2026-11-22, where `-has:x` answered
+    # every message, and on 2026-11-23 so did a value in another case: `has:Attachment` and
+    # `has:Drive` answered no messages, and `-has:Attachment` every message.
+    if any(v not in _GMAIL_HAS_VALUES for v in ops.get("has", [])):
         return False
     ts = _gmail_ts(row)
     for v in ops.get("after", []):
@@ -1640,11 +2909,82 @@ def _gmail_op_match(row, ops: dict) -> bool:
     return True
 
 
+# `larger:`, `smaller:` and `size:` compare a message's `sizeEstimate` rounded to the nearest
+# 1024 bytes: `larger:N` keeps a message whose rounded size is above N - 512, and `smaller:N` one
+# whose rounded size is below N + 512, so a rounded size within 512 bytes of N passes both. A `k`
+# or `m` after N, in either case and with a `b` after it or not, scales it by 1024 or 1024**2, and
+# a `-` before N makes it negative. Measured against gmail.googleapis.com on 2026-12-02 on a
+# Workspace mailbox: each of 82 searches with such values, alone, negated or two together,
+# answered the messages this rule keeps. Among them, the messages whose rounded size is 10240
+# were answered by both `larger:10000` and `smaller:10k`; `larger:2M` and `larger:2048k` answered
+# the same messages, fewer than `larger:2000000`; `larger:-1M` answered every message and
+# `smaller:-5` none; and `larger:1MB` answered what `larger:1M` does. `-larger:1M` and
+# `NOT larger:1M` answered the messages `larger:1M` does not, and `-smaller:1M` those
+# `smaller:1M` does not. `larger:abc`, `larger:1.5M`, `larger:+1M` and `larger:١M` (U+0661 for
+# the digit) answered none, and `-larger:abc` every message. A size halfway between two multiples
+# of 1024 is rounded up here; no message measured was one.
+_GMAIL_SIZE = re.compile(r"(-?[0-9]+)(?:([km])b?)?", re.IGNORECASE)
+_GMAIL_SIZE_SCALE = {"": 1, "k": 1024, "m": 1024**2}
+
+
+def _gmail_size(value: str) -> int | None:
+    """The bytes a `larger:` or `smaller:` value names, or ``None`` for one with no number."""
+    read = _GMAIL_SIZE.fullmatch(value.strip('"'))
+    if read is None:
+        return None
+    return int(read.group(1)) * _GMAIL_SIZE_SCALE[(read.group(2) or "").lower()]
+
+
+def _gmail_size_match(row, sizes: dict, caller_email: str | None) -> bool:
+    """Whether a message's size, as `messages.get` serves it to the caller, passes every bound in
+    *sizes* by the rule at `_GMAIL_SIZE`. A value `_gmail_size` reads no number from passes no
+    message, and its negation every message."""
+    size = _gmail_message(row, "minimal", caller_email)["sizeEstimate"]
+    rounded = (size + 512) // 1024 * 1024
+    for key, values in sizes.items():
+        for value in values:
+            bound = _gmail_size(value)
+            if bound is None:
+                if not key.startswith("-"):
+                    return False
+                continue
+            if key.endswith("larger"):
+                hit = rounded > bound - 512
+            else:
+                hit = rounded < bound + 512
+            if hit == key.startswith("-"):
+                return False
+    return True
+
+
+_GMAIL_EMPTY_MSGID_TERM = re.compile(r"-*rfc822msgid:\"\"", re.I | re.A)
+
+
+def _gmail_drop_empty_msgid(group: str) -> str:
+    """``group``, the inner text of a `-(…)` group, without its empty `rfc822msgid:` values: an
+    empty value matches no message, so inside a negated group it would leave the group answering
+    every message, where real answers every message but the ones the group's other terms name.
+    Measured against gmail.googleapis.com on 2026-12-08: `-(rfc822msgid:"" rfc822msgid:A)`
+    answered every message but A's."""
+    kept = []
+    for item in _gmail_group_items(group):
+        if isinstance(item, str):
+            if _GMAIL_EMPTY_MSGID_TERM.fullmatch(item):
+                continue
+            kept.append(item)
+        else:
+            negated, sub = item
+            kept.append(f"-({sub})" if negated else f"({sub})")
+    return " ".join(kept)
+
+
 def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) -> list:
     """Full ACL+mailbox-filtered match set for a Gmail `q` (FTS-ranked when free text is
     present; otherwise the mailbox listing). The caller paginates the returned rows."""
     free, ops = _parse_gmail_q(q)
     groups = ops.pop(_GMAIL_NOT_ALL, [])
+    any_groups = ops.pop(_GMAIL_ANY, [])
+    not_any_groups = ops.pop(_GMAIL_NOT_ANY, [])
     negated_words = ops.pop(_GMAIL_NOT_WORD, [])
     if caller_email:
         # `me` reads through quotes: on 2026-10-19, `op:"me"` and `-op:"me"` answered what `op:me`
@@ -1673,7 +3013,10 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         # created_ts DESC, id order is the newest-first listing real Gmail returns — the plain
         # list_documents path ordered by id (a hash), scattering the listing by date.
         cand = store.list_gmail_in_range(conn, mailbox, lo, hi, ids, limit=100_000)
+    sizes = {k: ops.pop(k) for k in ("larger", "smaller", "-larger", "-smaller") if k in ops}
     rows = [r for r in cand if _gmail_op_match(r, ops)]
+    if sizes:
+        rows = [r for r in rows if _gmail_size_match(r, sizes, caller_email)]
     for word in negated_words:
         # The same search the word alone runs, so `-probe` leaves out what `probe` answers.
         # A quoted phrase of several words is matched adjacently, as a quoted free-text term is.
@@ -1683,9 +3026,61 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         excluded = {row["id"] for row in hits}
         rows = [row for row in rows if row["id"] not in excluded]
     for group in groups:
-        out = {r["id"] for r in _gmail_query(conn, mailbox, ids, group, caller_email)}
+        # A `-(…)` group's `OR`s join its terms as a top-level `OR` does (`_gmail_or_groups`).
+        # Measured against gmail.googleapis.com on 2026-12-09: `-(from:me OR to:me)` answered
+        # every message neither `from:me` nor `to:me` answers, `-(probe from:me OR to:me)` every
+        # message but the ones holding `probe` that either answers, and `-(from:me OR)` every
+        # message `from:me` does not.
+        inner = _gmail_or_groups(_gmail_drop_empty_msgid(group))
+        out = {r["id"] for r in _gmail_query(conn, mailbox, ids, inner, caller_email)}
+        rows = [r for r in rows if r["id"] not in out]
+    for inner in any_groups:
+        keep = _gmail_brace_ids(conn, mailbox, ids, inner, caller_email)
+        if keep is not None:
+            rows = [r for r in rows if r["id"] in keep]
+    for inner in not_any_groups:
+        out = _gmail_brace_ids(conn, mailbox, ids, inner, caller_email) or set()
         rows = [r for r in rows if r["id"] not in out]
     return rows
+
+
+def _gmail_brace_ids(conn, mailbox, ids, inner: str, caller_email: str | None) -> set | None:
+    """The ids a `{…}` group's inner text answers: the union of what each of its top-level terms
+    answers read as a search of its own, `(…)` groups among them keeping their brackets
+    (:func:`_gmail_group_items` splits the terms), or None when none of them is a term. A term
+    `_parse_gmail_q` reads as nothing is left out of the union: on 2026-11-19 (the queries at
+    `_gmail_braces`), `{probe "()"}`, `{probe ""}`, `{probe subject:"()"}` and
+    `{probe to:"()"}` answered what `probe` answers, and `-{probe "()"}` what `-probe` answers."""
+    out: set | None = None
+    pending = [(inner, False)]
+    while pending:
+        text, nested = pending.pop()
+        read = False
+        for item in _gmail_group_items(text):
+            if isinstance(item, str):
+                term = item
+            else:
+                negated, sub = item
+                term = f"-({sub})" if negated else f"({sub})"
+            free, ops = _parse_gmail_q(term)
+            if not (free or ops):
+                continue
+            read = True
+            if not free and list(ops) == [_GMAIL_ANY] and len(ops[_GMAIL_ANY]) == 1:
+                # A term that is one `{…}` group on its own answers as the group does, so
+                # read its inner text here instead of through `_gmail_query`, which would
+                # call back here once per level of nesting.
+                pending.append((ops[_GMAIL_ANY][0], True))
+                continue
+            out = (out or set()) | {
+                r["id"] for r in _gmail_query(conn, mailbox, ids, term, caller_email)
+            }
+        if nested and not read:
+            # a `{…}` term holding no term answers what `{}` answers as a search of its own
+            out = (out or set()) | {
+                r["id"] for r in _gmail_query(conn, mailbox, ids, "{}", caller_email)
+            }
+    return out
 
 
 # --- Gmail ids ------------------------------------------------------------------------------
@@ -1747,9 +3142,16 @@ def _by_thread(rows) -> list:
 
 def _gmail_max_results(request: Request) -> list[int]:
     """Every `maxResults` the request sends, each read as Gmail's proto layer reads it, a uint32
-    (:func:`_gmail_uint32`). Where that refusal stands is :func:`_refuse_another_mailbox`'s to say.
-    What the method makes of the values is :func:`_gmail_page`'s."""
-    return _typed_query(request, {"maxResults": _gmail_uint32})["maxResults"]
+    (:func:`_gmail_uint32`), with every `includeSpamTrash` read beside them
+    (:func:`_gmail_include_spam_trash`). A bad value of either, at any repeat, is refused in one
+    400 naming each. Measured on 2026-12-10 on both listings:
+    `includeSpamTrash=abc&includeSpamTrash=true` and the same two in the other order were each
+    the 400 naming `abc`, and `maxResults=abc&includeSpamTrash=abc` the 400 naming both, on
+    `messages.list` either first from one request to the next. Where that refusal stands is
+    :func:`_refuse_another_mailbox`'s to say. What the method makes of the values is
+    :func:`_gmail_page`'s."""
+    readers = {"maxResults": _gmail_uint32, "includeSpamTrash": _gmail_include_spam_trash}
+    return _typed_query(request, readers)["maxResults"]
 
 
 def _gmail_page(request: Request, listing: str, sizes: list[int]) -> tuple[int, int]:
@@ -1803,11 +3205,63 @@ _UINT32 = re.compile(r"\+?[0-9]+")
 
 
 def _gmail_uint32(raw: str) -> int:
-    if _UINT32.fullmatch(raw) and int(raw) < 2**32:
-        return int(raw)
+    if _UINT32.fullmatch(raw):
+        number = protojson._bounded_int(raw, (0, 2**32 - 1))
+        if number is not None:
+            return number
     raise gerr.invalid_field_value(
         "max_results", f"Invalid value at 'max_results' (TYPE_UINT32), \"{raw}\""
     )
+
+
+# The `format` enums `messages.get` and `threads.get` read (`_query_enum`), each name at the
+# number real serves it for. Measured on 2026-12-10: on `messages.get`, `1` to `4` answered
+# `minimal`, `full`, `raw` and `metadata`, while `0` and `FORMAT_UNSPECIFIED` were refused, as
+# `_gmail_format` refuses the name at 0, and `5`, which answered as `2` does, is refused here, no
+# name being known for it. On `threads.get`, `0`, `1` and `2` answered `full`, `metadata` and
+# `minimal`, and `3`, `FORMAT_UNSPECIFIED` and `raw` were refused, `raw` as on 2026-09-30.
+_GMAIL_MESSAGE_FORMAT = protojson.Enum(
+    "type.googleapis.com/caribou.api.proto.GetMessageRequest.Format",
+    ("FORMAT_UNSPECIFIED", "MINIMAL", "FULL", "RAW", "METADATA"),
+)
+_GMAIL_THREAD_FORMAT = protojson.Enum(
+    "type.googleapis.com/caribou.api.proto.GetThreadRequest.Format",
+    ("FULL", "METADATA", "MINIMAL"),
+)
+
+
+def _gmail_format(request: Request, route: str) -> str:
+    """The `format` a Gmail get serves, lower-cased as :func:`_gmail_message` reads it: the last
+    one sent, or `full` when the request sends none.
+
+    Every repeat is read as the route's enum, and one real cannot read is its 400 at either end:
+    measured on 2026-12-10 on both gets, `bogus&full` and `full&bogus` were each the 400 naming
+    `bogus`, while `minimal&full` answered `full` and `full&minimal` `minimal`.
+
+    Read before the id and before the other-mailbox refusal: measured on 2026-10-01, real
+    reads `format` ahead of the id on both get routes, so a refused `format` is its 400
+    whatever the id is, and on 2026-10-13 the refusal comes ahead of the other-mailbox
+    refusal too."""
+    enum = _GMAIL_MESSAGE_FORMAT if route == "messages" else _GMAIL_THREAD_FORMAT
+
+    def read(raw: str) -> str:
+        name = _query_enum(raw, "format", enum)
+        if name == "FORMAT_UNSPECIFIED":
+            raise gerr.invalid_field_value("format", _enum_error("format", enum, raw))
+        return name
+
+    sent = _typed_query(request, {"format": read})["format"]
+    return sent[-1].lower() if sent else "full"
+
+
+def _gmail_include_spam_trash(raw: str) -> bool:
+    """One `includeSpamTrash` sent to `messages.list` or `threads.list`, read as the proto layer
+    reads a bool (:func:`_query_bool`): measured on 2026-12-10, `1`, `yes`, `t`, `Y`, `0`, `no`
+    and `TRUE` were served and an empty value, `on`, `2`, `01` and `1.0` refused.
+
+    The value changes nothing on a corpus whose messages carry no `SPAM` or `TRASH` label, so it
+    is read for the refusal alone until a corpus says otherwise."""
+    return _query_bool(raw, "include_spam_trash")
 
 
 def _gmail_ids(row) -> tuple[str, str]:
@@ -1836,7 +3290,13 @@ async def gmail_messages_list(user_id: str, request: Request):
     limit, offset = _gmail_page(request, "messages", sizes)
     q = request.query_params.get("q", "") or ""
     if q.strip():  # search: filter the ACL-visible set by the query, then paginate
-        matched = _gmail_query(conn, mailbox, ids, q, caller.email or _service_email(request))
+        searched = _gmail_or_groups(_gmail_long_runs(q))
+        reader = caller.email or _service_email(request)
+        if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(
+            conn, mailbox, ids, searched, reader
+        ):
+            raise gerr.failed_precondition("Precondition check failed.")
+        matched = _gmail_query(conn, mailbox, ids, searched, reader)
         total = len(matched)
         rows = matched[offset : offset + limit]
     else:
@@ -1863,14 +3323,16 @@ async def gmail_messages_list(user_id: str, request: Request):
 )
 async def gmail_messages_get(user_id: str, msg_id: str, request: Request):
     conn = auth.conn(request)
-    caller = _mailbox_caller(request, user_id)
+    caller = _require(request)
+    fmt = _gmail_format(request, "messages")
+    _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     row = _gmail_doc(conn, ids, msg_id)
     if row is None:
         raise gerr.not_found_entity()
     return _gmail_message(
         row,
-        request.query_params.get("format", "full"),
+        fmt,
         caller.email,
         request.query_params.getlist("metadataHeaders"),
     )
@@ -1946,8 +3408,13 @@ async def gmail_threads_list(user_id: str, request: Request):
     if q.strip():
         # A search returns the THREADS its matches are in: Gmail lists a thread whose match is in a
         # reply, and lists it once even when several of its messages match.
-        matched = _by_thread(
-            _gmail_query(conn, mailbox, ids, q, caller.email or _service_email(request))
+        searched = _gmail_or_groups(_gmail_long_runs(q))
+        reader = caller.email or _service_email(request)
+        matched = (
+            []
+            if _gmail_msgid_empty(searched)
+            or _gmail_group_msgid_empty(conn, mailbox, ids, searched, reader)
+            else _by_thread(_gmail_query(conn, mailbox, ids, searched, reader))
         )
         total = len(matched)
         rows = matched[offset : offset + limit]
@@ -1977,7 +3444,9 @@ async def gmail_threads_list(user_id: str, request: Request):
 )
 async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
     conn = auth.conn(request)
-    caller = _mailbox_caller(request, user_id)
+    caller = _require(request)
+    fmt = _gmail_format(request, "threads")
+    _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     thread_key = _gmail_resolve(thread_id)
     msgs = store.gmail_thread(conn, thread_key, visible_ids=ids)
@@ -1990,7 +3459,6 @@ async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
         if row is None or _gmail_ids(row)[0] != _gmail_ids(row)[1]:
             raise gerr.not_found_entity()
         msgs = [row]
-    fmt = request.query_params.get("format", "full")
     named = request.query_params.getlist("metadataHeaders")
     # No `snippet`: real serves one on a `threads.list` entry and not on `threads.get`, with or
     # without `format=minimal` — measured on 2026-09-30. An id in uppercase, with zeros in front, or
@@ -2239,7 +3707,7 @@ def _gmail_message(
     ts = _gmail_ts(row)
     author = row["author_email"]
     display = author.split("@")[0].replace(".", " ").title()
-    msg_id = row["message_id"] or f"<{row['id']}@{get_settings().org_domain}>"
+    msg_id = _gmail_message_id(row)
     headers = [
         _header("Delivered-To", row["to_addr"] or _mailbox_address(row["mailbox"])),
         _header("MIME-Version", "1.0"),
@@ -2576,6 +4044,10 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
                 raise unmodelled(field)
             if field not in terms.collections:
                 raise _drive_q_refused()
+            if field == "parents" and _ascii_lower(text or "") == "root":
+                # `ROOT`, `Root` and `rOoT` listed the files `root` lists, and ` root` and `root `
+                # were the 404 (Drive files.list, 2026-12-02), so only ASCII case is folded.
+                text = "root"
             return _QTerm(field, "in", text or "")
         if kind != "word" or text is None:
             raise _drive_q_refused()
@@ -3133,12 +4605,48 @@ _DRIVE_FILE_UNSERVED = frozenset(
 )
 # What a name in a `fields` mask is made of, as real read each character between `id,b` and `x` on
 # 2026-10-20: the ASCII below, and past ASCII the name characters of XML 1.0's fourth edition
-# (Appendix B), whose table expat's is. None of the 1,345 code points past ASCII it was sent, every
-# one from U+0080 to U+02FF and the rest chosen by category, was read otherwise. Every other
+# (Appendix B), `_MASK_NAME_PAST_ASCII`. None of the 1,345 code points past ASCII it was sent,
+# every one from U+0080 to U+02FF and the rest chosen by category, was read otherwise. Every other
 # character it was sent, white space other than a space or a tab among them, made the whole mask the
 # 400's subject, and so did a name ending in `-` or holding `:` other than once between two other
 # characters (`x-`, `:x`, `x:`, `x::y`, `x:y:z`), where `-x`, `x--y` and `x:y` were names.
 _MASK_NAME = frozenset("$+-.:_" + string.ascii_letters + string.digits)
+# The characters past ASCII that XML 1.0's fourth edition lets a name hold (NameChar), as code
+# points and inclusive ranges, read off expat 2.6.3 and 2.7.4, which agree. A table rather than
+# a question to expat: the answer would follow the expat a Python is built with, and the CPython
+# 3.15.3 of GitHub's ubuntu-26.04 runners took U+FEFF, U+9FA6 and U+21030 in a name on
+# 2026-12-16.
+_MASK_NAME_PAST_ASCII = """
+00B7 00C0-00D6 00D8-00F6 00F8-0131 0134-013E 0141-0148 014A-017E 0180-01C3 01CD-01F0 01F4-01F5
+01FA-0217 0250-02A8 02BB-02C1 02D0-02D1 0300-0345 0360-0361 0386-038A 038C 038E-03A1 03A3-03CE
+03D0-03D6 03DA 03DC 03DE 03E0 03E2-03F3 0401-040C 040E-044F 0451-045C 045E-0481 0483-0486
+0490-04C4 04C7-04C8 04CB-04CC 04D0-04EB 04EE-04F5 04F8-04F9 0531-0556 0559 0561-0586 0591-05A1
+05A3-05B9 05BB-05BD 05BF 05C1-05C2 05C4 05D0-05EA 05F0-05F2 0621-063A 0640-0652 0660-0669
+0670-06B7 06BA-06BE 06C0-06CE 06D0-06D3 06D5-06E8 06EA-06ED 06F0-06F9 0901-0903 0905-0939
+093C-094D 0951-0954 0958-0963 0966-096F 0981-0983 0985-098C 098F-0990 0993-09A8 09AA-09B0 09B2
+09B6-09B9 09BC 09BE-09C4 09C7-09C8 09CB-09CD 09D7 09DC-09DD 09DF-09E3 09E6-09F1 0A02 0A05-0A0A
+0A0F-0A10 0A13-0A28 0A2A-0A30 0A32-0A33 0A35-0A36 0A38-0A39 0A3C 0A3E-0A42 0A47-0A48 0A4B-0A4D
+0A59-0A5C 0A5E 0A66-0A74 0A81-0A83 0A85-0A8B 0A8D 0A8F-0A91 0A93-0AA8 0AAA-0AB0 0AB2-0AB3
+0AB5-0AB9 0ABC-0AC5 0AC7-0AC9 0ACB-0ACD 0AE0 0AE6-0AEF 0B01-0B03 0B05-0B0C 0B0F-0B10 0B13-0B28
+0B2A-0B30 0B32-0B33 0B36-0B39 0B3C-0B43 0B47-0B48 0B4B-0B4D 0B56-0B57 0B5C-0B5D 0B5F-0B61
+0B66-0B6F 0B82-0B83 0B85-0B8A 0B8E-0B90 0B92-0B95 0B99-0B9A 0B9C 0B9E-0B9F 0BA3-0BA4 0BA8-0BAA
+0BAE-0BB5 0BB7-0BB9 0BBE-0BC2 0BC6-0BC8 0BCA-0BCD 0BD7 0BE7-0BEF 0C01-0C03 0C05-0C0C 0C0E-0C10
+0C12-0C28 0C2A-0C33 0C35-0C39 0C3E-0C44 0C46-0C48 0C4A-0C4D 0C55-0C56 0C60-0C61 0C66-0C6F
+0C82-0C83 0C85-0C8C 0C8E-0C90 0C92-0CA8 0CAA-0CB3 0CB5-0CB9 0CBE-0CC4 0CC6-0CC8 0CCA-0CCD
+0CD5-0CD6 0CDE 0CE0-0CE1 0CE6-0CEF 0D02-0D03 0D05-0D0C 0D0E-0D10 0D12-0D28 0D2A-0D39 0D3E-0D43
+0D46-0D48 0D4A-0D4D 0D57 0D60-0D61 0D66-0D6F 0E01-0E2E 0E30-0E3A 0E40-0E4E 0E50-0E59 0E81-0E82
+0E84 0E87-0E88 0E8A 0E8D 0E94-0E97 0E99-0E9F 0EA1-0EA3 0EA5 0EA7 0EAA-0EAB 0EAD-0EAE 0EB0-0EB9
+0EBB-0EBD 0EC0-0EC4 0EC6 0EC8-0ECD 0ED0-0ED9 0F18-0F19 0F20-0F29 0F35 0F37 0F39 0F3E-0F47
+0F49-0F69 0F71-0F84 0F86-0F8B 0F90-0F95 0F97 0F99-0FAD 0FB1-0FB7 0FB9 10A0-10C5 10D0-10F6 1100
+1102-1103 1105-1107 1109 110B-110C 110E-1112 113C 113E 1140 114C 114E 1150 1154-1155 1159
+115F-1161 1163 1165 1167 1169 116D-116E 1172-1173 1175 119E 11A8 11AB 11AE-11AF 11B7-11B8 11BA
+11BC-11C2 11EB 11F0 11F9 1E00-1E9B 1EA0-1EF9 1F00-1F15 1F18-1F1D 1F20-1F45 1F48-1F4D 1F50-1F57
+1F59 1F5B 1F5D 1F5F-1F7D 1F80-1FB4 1FB6-1FBC 1FBE 1FC2-1FC4 1FC6-1FCC 1FD0-1FD3 1FD6-1FDB
+1FE0-1FEC 1FF2-1FF4 1FF6-1FFC 20D0-20DC 20E1 2126 212A-212B 212E 2180-2182 3005 3007 3021-302F
+3031-3035 3041-3094 3099-309A 309D-309E 30A1-30FA 30FC-30FE 3105-312C 4E00-9FA5 AC00-D7A3
+""".split()
+_MASK_NAME_FIRSTS = [int(r.partition("-")[0], 16) for r in _MASK_NAME_PAST_ASCII]
+_MASK_NAME_LASTS = [int(r.rpartition("-")[2], 16) for r in _MASK_NAME_PAST_ASCII]
 # The last name of a path an empty group, `owners()`, ends.
 _MASK_EMPTY = "()"
 # How many names of a path `_mask_paths` keeps: a listing, an entry's field, the two levels the
@@ -3224,16 +4732,11 @@ def _mask_name(text: str) -> bool:
     return not colons or (text[0] != ":" and text[-1] != ":")
 
 
-@functools.lru_cache(maxsize=4096)
 def _mask_name_char(ch: str) -> bool:
     if ch.isascii():
         return ch in _MASK_NAME
-    parser = xml.parsers.expat.ParserCreate()
-    try:
-        parser.Parse(f"<a{ch}/>", True)
-    except (xml.parsers.expat.ExpatError, ValueError):
-        return False
-    return True
+    i = bisect.bisect_right(_MASK_NAME_FIRSTS, ord(ch)) - 1
+    return i >= 0 and ord(ch) <= _MASK_NAME_LASTS[i]
 
 
 def _check_mask(
@@ -3302,6 +4805,50 @@ def _drive_refuse_a_trailing_comma(request: Request) -> None:
     mask = gerr.first_repeat(request.query_params, "fields")
     if mask is not None and mask.rstrip(string.whitespace).endswith(","):
         raise gerr.invalid_parameter("fields", f"Invalid field selection {mask}")
+
+
+# What Google trims a value or a name in one of: every character Python counts as white space but
+# U+001C to U+001F, which were refused as part of it. Measured on a Docs `fields` name on
+# 2026-11-03; files.list trimmed the ten of them sent on 2026-12-05 and refused U+001C and U+001F.
+_GOOGLE_SPACE = "".join(
+    c for c in map(chr, range(0x3001)) if c.isspace() and c not in "\x1c\x1d\x1e\x1f"
+)
+
+# The `spaces` spellings files.list took on 2026-12-05, each to the space it names.
+_DRIVE_SPACES = {
+    **dict.fromkeys(("drive", "Drive", "DRIVE"), "drive"),
+    **dict.fromkeys(
+        ("appDataFolder", "AppDataFolder", "APP_DATA_FOLDER", "app_data_folder"), "appDataFolder"
+    ),
+    **dict.fromkeys(("photos", "Photos", "PHOTOS"), "photos"),
+}
+# The `corpora` values the Drive v3 reference lists; `User`, `DOMAIN` and `AllDrives` were refused
+# on 2026-12-05.
+_DRIVE_CORPORA = frozenset({"user", "domain", "drive", "allDrives"})
+
+
+def _drive_listed_spaces(params) -> frozenset[str] | None:
+    """The spaces a files.list `spaces` names, ``None`` for an absent or empty one; a `spaces` or
+    `corpora` value files.list does not take is refused. Measured on files.list on 2026-11-28 and
+    2026-12-05 with a token carrying the `drive` scope, each value read off the first repeat:
+    `corpora` and each comma-separated item of `spaces` were read trimmed of `_GOOGLE_SPACE`, an
+    item left empty named nothing, and a `spaces` that named nothing listed no files. A `corpora`
+    outside `_DRIVE_CORPORA` was 400 `Invalid Value` with no location, ahead of a `spaces` item
+    outside `_DRIVE_SPACES`, which was 400 `Invalid Value` at location `space` beside `drive` or
+    `appDataFolder`, in either order. A space other than `drive` was the 403 of
+    `gerr.insufficient_spaces_scopes`, which `drive_files_list` raises later in its order."""
+    corpora = gerr.first_repeat(params, "corpora")
+    if corpora and corpora.strip(_GOOGLE_SPACE) not in _DRIVE_CORPORA:
+        raise gerr.GoogleError(400, "Invalid Value", reason="invalid")
+    spaces = gerr.first_repeat(params, "spaces")
+    if not spaces:
+        return None
+    try:
+        return frozenset(
+            _DRIVE_SPACES[name] for item in spaces.split(",") if (name := item.strip(_GOOGLE_SPACE))
+        )
+    except KeyError:
+        raise gerr.invalid_value("space") from None
 
 
 def _drive_mask(fields: str | None) -> list[tuple[str, ...]] | None:
@@ -3446,7 +4993,9 @@ def _drive_project_paths(entries: list[dict], paths, under: str, defaults: froze
 
 # Real Drive's key orders, measured 2026-10-27 with `fields=*` on 54 files of ten types, each
 # listed and then read by id: a listing's entries in one, a read by id in another, and a
-# listing's own top level in a third. A mask does not change them.
+# listing's own top level in a third. A mask does not change them. The members `_drive_file` sets
+# for a file of no Google-native type were placed again on 2026-12-03 with `fields=*`, on a PDF read
+# by id and on ten PDFs listed.
 _DRIVE_FILE_LIST_ORDER = (
     "kind",
     "fileExtension",
@@ -3459,6 +5008,7 @@ _DRIVE_FILE_LIST_ORDER = (
     "shared",
     "lastModifyingUser",
     "owners",
+    "headRevisionId",
     "webViewLink",
     "webContentLink",
     "size",
@@ -3474,10 +5024,13 @@ _DRIVE_FILE_LIST_ORDER = (
     "sharedWithMeTime",
     "quotaBytesUsed",
     "version",
+    "originalFilename",
     "ownedByMe",
     "fullFileExtension",
     "capabilities",
     "modifiedByMe",
+    "sha1Checksum",
+    "sha256Checksum",
 )
 _DRIVE_FILE_GET_ORDER = (
     "kind",
@@ -3504,11 +5057,15 @@ _DRIVE_FILE_GET_ORDER = (
     "shared",
     "ownedByMe",
     "capabilities",
+    "originalFilename",
     "fullFileExtension",
     "fileExtension",
     "md5Checksum",
+    "sha1Checksum",
+    "sha256Checksum",
     "size",
     "quotaBytesUsed",
+    "headRevisionId",
     "exportLinks",
 )
 _DRIVE_LIST_TOP_ORDER = ("files", "kind", "nextPageToken", "incompleteSearch")
@@ -4050,7 +5607,8 @@ async def drive_files_list(request: Request):
     # `fullText` term between `q` and `pageToken`, measured 2026-10-05 and 2026-10-07, and the 500
     # for `starred` after another key between `pageToken` and `fields`, measured 2026-10-04 and
     # 2026-10-07. A `fields` ending in a comma comes right after `pageSize`, as
-    # `_drive_refuse_a_trailing_comma` says.
+    # `_drive_refuse_a_trailing_comma` says. The 404 for an unknown parent comes between the
+    # `fullText` 403 and `pageToken`, ahead of even a blank `fields` (Drive files.list, 2026-12-02).
     params = request.query_params
     typed = _drive_typed(
         request,
@@ -4064,18 +5622,60 @@ async def drive_files_list(request: Request):
     _drive_refuse_a_trailing_comma(request)
     # 400 on an unusable key, 403 on a key named twice
     order = _drive_order_specs(gerr.first_repeat(params, "orderBy"))
+    # A `corpora` or `spaces` value it does not take comes next, ahead of a bad
+    # `includePermissionsForView` and the shared-drive 403 (Drive files.list, 2026-12-05).
+    spaces = _drive_listed_spaces(params)
+    _drive_refuse_a_permissions_view(request)
     shared_items = _drive_true(request, "includeItemsFromAllDrives") or _drive_true(
         request, "includeTeamDriveItems"
     )
+    # A shared drive is named by `driveId`, or by `teamDriveId` when `driveId` is empty, each read
+    # off the first repeat and untrimmed. Real refused a `driveId`, `corpora=drive` or
+    # `corpora=allDrives` without `includeItemsFromAllDrives`, then a `driveId` without
+    # `corpora=drive` or the reverse, then the 403 of `gerr.supports_all_drives_required`, and
+    # answered an unknown `driveId` 404 after a bad `q` and ahead of the `fullText` 403 and an
+    # unknown parent (Drive files.list, 2026-11-28 and 2026-12-06). `drive_shared_drives` lists no
+    # shared drive, so every `driveId` is unknown.
+    corpora = (gerr.first_repeat(params, "corpora") or "").strip(_GOOGLE_SPACE)
+    drive_id = (
+        gerr.first_repeat(params, "driveId") or gerr.first_repeat(params, "teamDriveId") or ""
+    )
+    if (drive_id or corpora in ("drive", "allDrives")) and not shared_items:
+        raise gerr.include_items_from_all_drives_required()
+    if bool(drive_id) != (corpora == "drive"):
+        raise gerr.drive_id_requires_drive_corpora()
     if shared_items and not (
         _drive_true(request, "supportsAllDrives") or _drive_true(request, "supportsTeamDrives")
     ):
         raise gerr.supports_all_drives_required()
     q = gerr.first_repeat(params, "q") or ""
     query = _drive_q_parse(q)  # 400 on a clause Backlot cannot evaluate; None when there is no q
+    if drive_id:
+        raise gerr.not_found_shared_drive(drive_id)
     fulltext = any(t.field == "fullText" for t in _drive_q_terms(query))
     if order and fulltext:
         raise gerr.sorting_not_supported_fulltext()
+    # A space the `drive` scope does not reach is refused next (Drive files.list, 2026-12-05).
+    if spaces and spaces != {"drive"}:
+        raise gerr.insufficient_spaces_scopes()
+    # Drive resolves every parent in a query, including one under `or` or `not`: measured on
+    # files.list on 2026-11-28, an unknown id is 404 `File not found: .`, with no id in the
+    # message, while an existing non-folder file is a readable parent with no children. A file or
+    # folder the caller cannot read is answered as an unknown id; real was not measured with one,
+    # which takes another account's file. `appDataFolder`, spelt so, listed no files, and
+    # `APPDATAFOLDER` answered as an unknown id (Drive files.list, 2026-12-02), so only that
+    # spelling is left out of the lookup.
+    roots = _drive_roots(me)
+    for parent in (
+        {t.value for t in _drive_q_terms(query) if t.field == "parents"} - roots - {"appDataFolder"}
+    ):
+        folder = _drive_folder_name_by_id(conn, parent)
+        if folder is not None:
+            exists = store.drive_folder_has_visible(conn, folder, ids)
+        else:
+            exists = store.gdrive_by_id(conn, parent, visible_ids=ids) is not None
+        if not exists:
+            raise gerr.not_found_file("")
     # Measured 2026-09-23: a token the API did not issue is 400 `Invalid Value`, where an empty one
     # is the first page.
     offset = decode_cursor_or_none(gerr.first_repeat(params, "pageToken"))
@@ -4098,20 +5698,31 @@ async def drive_files_list(request: Request):
             _DRIVE_FILE_UNSERVED,
             _DRIVE_FILE_SUBFIELDS,
         )
+    # A query naming `appDataFolder` lists no files, under `not` or `or` too, unless it names a
+    # root parent as well. Real answered 200 with empty `files`, no `nextPageToken` and
+    # `incompleteSearch: false` to `not 'appDataFolder' in parents`, alone or with
+    # `and trashed = false` (2026-12-02), and to `'appDataFolder' in parents or trashed = false`,
+    # `trashed = false or not 'appDataFolder' in parents` and
+    # `name contains 'a' and not 'appDataFolder' in parents` (Drive files.list, 2026-12-05). Real
+    # answered 400 `Bad Request` on some sends and a listing on the others to
+    # `'appDataFolder' in parents or 'root' in parents`, to the same with the clauses swapped, and
+    # to `not 'appDataFolder' in parents` after `'root' in parents and` or before
+    # `or 'root' in parents`; the first listed what `'root' in parents` lists (2026-12-05).
+    parents = {t.value for t in _drive_q_terms(query) if t.field == "parents"}
+    app_data_parent = "appDataFolder" in parents and not parents & roots
     conjuncts = _drive_q_conjuncts(query)
-    hits = _drive_q_fulltext(conn, query, ids)
+    hits = {} if app_data_parent else _drive_q_fulltext(conn, query, ids)
     # A parent every match has to be under; one under an `or` scopes nothing.
     parent_ids = [t.value for t in conjuncts if t.field == "parents"]
-    roots = _drive_roots(me)
     in_root = any(pid in roots for pid in parent_ids)
     # A folder-scoped parent resolves to one container name (for the SQL-scoped paths below).
     scoped = [pid for pid in parent_ids if pid not in roots]
     container = next((n for pid in scoped if (n := _drive_folder_name_by_id(conn, pid))), None)
     # Backlot's folders all hang directly under the root, so a query scoped inside one can only
-    # match files — no folder stream to build.
+    # match files — no folder stream to build. A `spaces` that names no space lists nothing.
     folders = (
         []
-        if scoped
+        if app_data_parent or scoped or spaces == frozenset()
         else _drive_folder_candidates(conn, ids, query, me, _drive_q_fulltext_ids(hits))
     )
     # The files at the root are the ones a write created there (`_DRIVE_ROOT_FOLDER`): every corpus
@@ -4120,7 +5731,7 @@ async def drive_files_list(request: Request):
 
     # The row stream as (count, fetch) so the SQL paths stay SQL-paginated: a crawl costs one page
     # of rows per request, not a full-corpus scan re-run for every page.
-    if in_root and scoped:
+    if spaces == frozenset() or app_data_parent or (in_root and scoped):
         total_rows, fetch = 0, lambda o, n: []  # a file is at the root or in a folder, not both
     elif folder is not None and (scope := _drive_q_plain_folder(query)):
         trash = _drive_listed_trash(ids, me) if scope == "all" else False
@@ -4248,6 +5859,7 @@ async def drive_files_get(file_id: str, request: Request):
     outer = _BATCH_OUTER.get()
     if not download and _drive_true(request, "acknowledgeAbuse") and (outer is None or outer.lone):
         raise gerr.abuse_acknowledgment_not_applicable()
+    _drive_refuse_a_permissions_view(request)
     ids = auth.visible_ids(request, caller)
     row = store.gdrive_by_id(conn, file_id, visible_ids=ids)
     if row is None:
@@ -4371,10 +5983,13 @@ async def drive_files_permissions(file_id: str, request: Request):
     _drive_page_size_in_range(sizes, 100)
     _refuse_an_undecodable_path(request)
     _drive_refuse_a_trailing_comma(request)
+    _drive_refuse_a_permissions_view(request)
     # Refused in real's order, measured by sending two bad values at once: the `pageToken`
-    # refusals, a repeated `pageSize`'s 500, the domain-administrator refusal and the file lookup
-    # below, and a token issued for another file after those, in `_drive_permission_page`. The
-    # places of the 500 and of the other-file token were measured 2026-10-08.
+    # refusals, a repeated `pageSize`'s 500, the domain-administrator refusal, the file lookup and
+    # the refusal of a user who cannot edit the file below, then a token issued for another file,
+    # in `_drive_permission_page`, and a mask naming a field the list does not have. The places of
+    # the 500 and of the other-file token were measured 2026-10-08, and that of the refusal
+    # 2026-12-15 and 2026-12-16.
     token = _drive_permissions_page_token(request)
     size = _drive_permissions_page_size(sizes)
     # No caller here is a domain administrator: 404 for the file, even one the caller owns,
@@ -4396,6 +6011,15 @@ async def drive_files_permissions(file_id: str, request: Request):
     else:
         permissions = _drive_permissions(conn, row["id"])
     mask = gerr.first_repeat(request.query_params, "fields")
+    # The admin token stands for no user and keeps the list.
+    if (
+        not caller.is_admin
+        and not _drive_file_capabilities(
+            row is None or row["subtype"] == "folder",
+            row is not None and _drive_owned_by(row["author_email"], caller.email),
+        )["canEdit"]
+    ):
+        raise gerr.insufficient_file_permissions()
     if mask is None:
         permissions = [_drive_permission_view(p) for p in permissions]
     body = _drive_permission_page(permissions, file_id, size, token)
@@ -5155,7 +6779,19 @@ def _drive_file(conn, row, shared: bool | None = None, me: str | None = None) ->
     if native is not None and not is_folder:
         f["exportLinks"] = _drive_export_links(row["id"], mime)
     if native is None:
-        f["md5Checksum"] = hashlib.md5(row["content"].encode()).hexdigest()
+        # Real Drive's `files.get` and `files.list` answered a PDF with `sha1Checksum` (40 hex
+        # characters), `sha256Checksum` (64), `headRevisionId` and `originalFilename` beside
+        # `md5Checksum`, and a Google Doc with none of them (2026-11-28). The three checksums of a
+        # PDF were those of the bytes `alt=media` served, and the `headRevisionId` of each of 91
+        # binary files was 51 characters of the base64url alphabet, starting `0B` and ending `PQ`
+        # (2026-12-03).
+        content = row["content"].encode()
+        f["md5Checksum"] = hashlib.md5(content).hexdigest()
+        f["sha1Checksum"] = hashlib.sha1(content).hexdigest()
+        f["sha256Checksum"] = hashlib.sha256(content).hexdigest()
+        digest = hashlib.sha512(row["id"].encode() + b"\0" + content).digest()
+        f["headRevisionId"] = "0B" + base64.urlsafe_b64encode(digest).decode()[:47] + "PQ"
+        f["originalFilename"] = row["title"]
         f["webContentLink"] = f"https://drive.google.com/uc?id={row['id']}&export=download"
         if ext:
             f["fileExtension"] = ext
@@ -5362,6 +6998,25 @@ def _drive_typed(request: Request, *bools: str, page_size: bool = False) -> dict
     return _typed_query(request, readers)
 
 
+def _drive_refuse_a_permissions_view(request: Request) -> None:
+    """The 400 for an `includePermissionsForView` other than `published`. Measured on `files.list`,
+    `files.get` and `permissions.list` with a Workspace member's token on 2026-11-28 and
+    2026-12-03: `published` was served, and `bogus`, an empty value and `Published` were each
+    refused with `Only a 'published' value is supported.`, reason `invalid`, at
+    `include_permissions_for_view`, as was ` published` on `files.list`. A `files.get` download
+    answered `published`, `bogus` and an empty value as a metadata read does. The first repeat is
+    read: on `files.list`, `published` then `bogus` was served, and the other order refused. Sent
+    beside another bad value on 2026-12-03, it came after the typed parameters, the `pageSize`
+    range, a `fields` ending in a comma, `orderBy` and the `acknowledgeAbuse` 403, and ahead of the
+    shared-drive 403, `q`, `pageToken`, an unknown name in `fields`, a repeated `pageSize`,
+    `useDomainAdminAccess` and a file that does not exist."""
+    view = gerr.first_repeat(request.query_params, "includePermissionsForView")
+    if view is not None and view != "published":
+        raise gerr.invalid_value(
+            "include_permissions_for_view", "Only a 'published' value is supported."
+        )
+
+
 def _drive_true(request: Request, name: str) -> bool:
     """Whether a Drive flag's first repeat is the word `true`, in any case.
 
@@ -5475,8 +7130,10 @@ _INT32 = re.compile(r"[+-]?[0-9]+")
 
 
 def _drive_int32(raw: str) -> int:
-    if _INT32.fullmatch(raw) and -(2**31) <= int(raw) < 2**31:
-        return int(raw)
+    if _INT32.fullmatch(raw):
+        number = protojson._bounded_int(raw, (-(2**31), 2**31 - 1))
+        if number is not None:
+            return number
     raise gerr.invalid_field_value(
         "page_size", f"Invalid value at 'page_size' (TYPE_INT32), \"{raw}\""
     )

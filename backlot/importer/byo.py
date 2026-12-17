@@ -260,8 +260,6 @@ def _epoch_field(v, where, field):
     previous message's second, the root's clock plus an hour. Taking that default for a
     typo means the record loads with a time nobody wrote and no way to tell it apart from
     one that was left blank on purpose, which is the whole reason a reply's clock refuses.
-    Fields whose absence stores NULL keep plain ``_epoch``: nothing is substituted there,
-    so nothing is disguised.
 
     An empty string is unreadable HERE, though ``_time_given`` calls it unwritten: a field whose
     key the schema requires cannot be left blank by writing nothing into it, and the row it would
@@ -276,18 +274,61 @@ def _epoch_field(v, where, field):
     return sec
 
 
+def _optional_epoch_field(v, where, field):
+    """None when ``_time_given`` calls ``v`` unwritten (left out, or written as ``""``), so the
+    store holds NULL; otherwise ``_epoch_field``'s second, which refuses a value this importer
+    cannot read rather than store it as the field left out."""
+    return _epoch_field(v, where, field) if _time_given(v) else None
+
+
+def _hubspot_time(v, where, field):
+    """A HubSpot time as numeric seconds, keeping whole milliseconds.
+
+    ``_epoch_field`` decides whether ``v`` is a time at all and drops its fraction of a second;
+    this keeps the milliseconds. A digit below the millisecond is floored toward the earlier time
+    for ISO and numeric input alike, so the floored second is checked against the year range
+    again: ``-62135596800.0001`` truncates to year 1's first second and floors to the one before.
+    """
+    second = _epoch_field(v, where, field)
+    if second is None:
+        return None
+    from datetime import datetime, timedelta, timezone
+    from decimal import ROUND_FLOOR, Decimal
+
+    written = None
+    if not isinstance(v, (int, float)):
+        try:
+            written = datetime.fromisoformat(str(v).strip().replace("Z", "+00:00"))
+        except ValueError:
+            pass
+    if written is None:
+        millis = int((Decimal(str(v)) * 1000).to_integral_value(rounding=ROUND_FLOOR))
+    else:
+        if written.tzinfo is None:
+            written = written.replace(tzinfo=timezone.utc)
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        millis = (written - epoch) // timedelta(milliseconds=1)
+    try:
+        synth.utc_datetime(millis // 1000)
+    except OverflowError:
+        raise SystemExit(
+            f"{where}: {field} is not a time this importer can read "
+            f"(got {v!r}; write epoch seconds or ISO 8601)"
+        ) from None
+    return millis // 1000 if millis % 1000 == 0 else millis / 1000
+
+
 def _epoch(v):
     """Parse a BYO time (epoch seconds int/float, or ISO 8601 string) -> unix seconds.
 
-    None for a value this cannot read, which the caller decides what to do about: a field whose
-    absence stores NULL takes it as absence, and ``_epoch_field`` refuses it."""
+    None for a value this cannot read, which ``_epoch_field`` refuses."""
     if not _time_given(v):
         return None
     if isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
         return _seconds(v)
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
     s = str(v).strip().replace("Z", "+00:00")
     try:
@@ -301,7 +342,11 @@ def _epoch(v):
         # [Errno 22] on Windows 11 (Python 3.14.0), and -86400 with `+00:00` on both.
         if written.tzinfo is None:
             written = written.replace(tzinfo=timezone.utc)
-        return int(written.timestamp())
+        # Count in integers: timestamp() rounds the last microsecond of year 9999 into
+        # year 10000. Truncate toward zero before the same range check as numeric inputs.
+        elapsed = written - datetime(1970, 1, 1, tzinfo=timezone.utc)
+        whole, part = divmod(elapsed, timedelta(seconds=1))
+        return _seconds(whole + 1 if whole < 0 and part else whole)
     # Epoch seconds written as a string — `"1770746760"`, or the `<sec>.<frac>` a Slack
     # ts takes, which is the form an `edited.ts` next door is already in. ISO is tried
     # first, so an 8-digit basic-format date stays a date rather than becoming a second.
@@ -402,6 +447,8 @@ def _service_columns(
     created=None,
     updated=None,
     owner_display=None,
+    *,
+    where,
 ) -> dict:
     """Map generic BYO fields to the target service table's own columns.
 
@@ -411,7 +458,8 @@ def _service_columns(
     resolving a jira parent needs keys that are only assigned once the whole corpus has been seen.
 
     ``created``/``updated`` are pre-parsed epoch seconds (or None); slack/gmail carry only
-    ``created_ts``.
+    ``created_ts``. ``where`` names the record in the refusal of an optional time this cannot read
+    (``_optional_epoch_field``).
 
     ``owner_display`` is the owner's name AS THE CORPUS WROTE IT, which the caller reads from
     whichever field the service names it in (``author_name``, gmail's ``mailbox_owner``, fireflies'
@@ -500,7 +548,7 @@ def _service_columns(
             "reactions": _j(ex.get("reactions")),
             "created_ts": created,
             "updated_ts": updated,
-            "closed_ts": _epoch(ex.get("closed_at")),
+            "closed_ts": _optional_epoch_field(ex.get("closed_at"), where, "closed_at"),
             "closed_by": ex.get("closed_by"),
             "merged_by": ex.get("merged_by"),
             "milestone": ex.get("milestone"),
@@ -523,7 +571,9 @@ def _service_columns(
             "assignee_email": ex.get("assignee"),
             "reporter_email": ex.get("reporter"),
             "resolution": ex.get("resolution"),
-            "resolution_ts": _epoch(ex.get("resolutiondate")),
+            "resolution_ts": _optional_epoch_field(
+                ex.get("resolutiondate"), where, "resolutiondate"
+            ),
             "duedate": ex.get("duedate"),
             "fix_versions": _j(ex.get("fix_versions")),
             "key": ex.get("key"),
@@ -591,12 +641,14 @@ def _service_columns(
             "due_date": ex.get("dueDate"),
             "created_ts": created,
             "updated_ts": updated,
-            "archived_ts": _epoch(ex.get("archivedAt")),
-            "auto_archived_ts": _epoch(ex.get("autoArchivedAt")),
-            "auto_closed_ts": _epoch(ex.get("autoClosedAt")),
-            "canceled_ts": _epoch(ex.get("canceledAt")),
-            "completed_ts": _epoch(ex.get("completedAt")),
-            "started_ts": _epoch(ex.get("startedAt")),
+            "archived_ts": _optional_epoch_field(ex.get("archivedAt"), where, "archivedAt"),
+            "auto_archived_ts": _optional_epoch_field(
+                ex.get("autoArchivedAt"), where, "autoArchivedAt"
+            ),
+            "auto_closed_ts": _optional_epoch_field(ex.get("autoClosedAt"), where, "autoClosedAt"),
+            "canceled_ts": _optional_epoch_field(ex.get("canceledAt"), where, "canceledAt"),
+            "completed_ts": _optional_epoch_field(ex.get("completedAt"), where, "completedAt"),
+            "started_ts": _optional_epoch_field(ex.get("startedAt"), where, "startedAt"),
             "assignee_email": ex.get("assignee"),
             "assignee_display": ex.get("assigneeName"),
             "owner_display": owner_display,
@@ -1894,6 +1946,7 @@ class _Loader:
         # object type. dataset id -> object_type, plus the declared links.
         self.hs_types = {}
         self.hs_links = []  # (from dataset id, from_type, declaration)
+        self.hs_lists = []  # (member dataset id, object_type, list name)
         # Linear relations name a target by its dataset id and are resolved after the whole corpus
         # is read, since a target may appear on a later line.
         self.lin_links = []
@@ -2185,6 +2238,9 @@ class _Loader:
         # against the API needs no renaming (the generic `author_email` still works).
         author = rec.get("author_email") or (rec.get("host_email") if src == "fireflies" else None)
         register(author, rec.get("author_name") or rec.get("host_name"))
+        if src == "fireflies":
+            # A transcript's `user` is its organizer, a principal as its host is.
+            register(rec.get("organizer_email"))
         for g in rec.get("author_groups", []):
             if not closed:
                 groups.add(g)
@@ -2326,8 +2382,12 @@ class _Loader:
                 extras[k] = rec[k]
         subtype = rec.get("subtype")
         parent_id = rec.get("parent")
-        created = _epoch_field(rec["created"], where, "created")
-        updated = _epoch_field(rec.get("updated"), where, "updated")
+        if src == "hubspot":
+            created = _hubspot_time(rec["created"], where, "created")
+            updated = _hubspot_time(rec.get("updated"), where, "updated")
+        else:
+            created = _epoch_field(rec["created"], where, "created")
+            updated = _epoch_field(rec.get("updated"), where, "updated")
         if src == "slack":
             _check_edited(where, rec.get("edited"), created, author)
 
@@ -2406,7 +2466,18 @@ class _Loader:
                 self._parent_seeds.setdefault(src, {})[did] = par
                 par = synth.notion_id(par)
             cols = _service_columns(
-                src, ex or {}, sub, par, did, gmail_thread, seq, org_domain, cts, uts, odisp
+                src,
+                ex or {},
+                sub,
+                par,
+                did,
+                gmail_thread,
+                seq,
+                org_domain,
+                cts,
+                uts,
+                odisp,
+                where=where,
             )
             cols.update(author_email=email, content=body)
             if src not in store.TITLELESS:
@@ -2773,6 +2844,8 @@ class _Loader:
             hs_types[doc_id] = container
             for a in rec.get("associations") or []:
                 hs_links.append((doc_id, container, a))
+            for name in rec.get("lists") or []:
+                self.hs_lists.append((doc_id, container, name))
 
         transcript_id = self.keys[(src, doc_id)][0] if src == "fireflies" else None
         for j, s in enumerate(sentences or [], start=1):
@@ -3168,6 +3241,15 @@ class _Loader:
                         label,
                     ),
                 )
+
+        # A list member is named by its served id, which a probed record has only once every
+        # record is written.
+        for member_doc, object_type, name in self.hs_lists:
+            conn.execute(
+                "INSERT OR IGNORE INTO hubspot_list_members(object_type, list_name, record_id) "
+                "VALUES (?,?,?)",
+                (object_type, name, resolve("hubspot", member_doc, "list", member_doc)[0]),
+            )
 
         # Linear parents: `parent` names the target by IDENTIFIER, so it can only be resolved once
         # every issue is loaded. `Issue.children` reads `parent_id`, so without this a corpus would

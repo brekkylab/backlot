@@ -1273,9 +1273,10 @@ def test_fireflies_user_root_answers_for_a_person_only(client, admin_h, tokens_y
 
 def test_fireflies_an_id_naming_nothing_answers_with_reals_error(client, admin_h, tokens_yaml):
     """Each query names nothing its caller can read and draws the bytes real answered it with:
-    `data` null beside the error ``_not_in_team``, ``_object_not_found`` or ``_channel_not_found``
-    builds, its `correlationId` eight letters and digits — but for an empty `channel_id`, which
-    real reads as none. A transcript the caller cannot see, or a channel holding only such
+    `data` null beside the error ``_not_in_team``, ``_object_not_found``, ``_user_not_found`` or
+    ``_channel_not_found`` builds, its `correlationId` eight letters and digits — but for an empty
+    `channel_id`, which real reads as none, and the caller's own `user_id`, which draws what
+    `mine: true` draws. A transcript the caller cannot see, or a channel holding only such
     transcripts, draws what one that does not exist draws, and `hana@acme.com`, who can see it,
     reads it. An id the caller can read with a lone surrogate after it, sent as a variable, names
     nothing too (`backlot.graphql.node_utf8`)."""
@@ -1305,6 +1306,14 @@ def test_fireflies_an_id_naming_nothing_answers_with_reals_error(client, admin_h
         '"locations":[{"line":1,"column":3}],"path":["transcripts"],"code":"object_not_found",'
         '"extensions":{"code":"object_not_found","correlationId":"<8>","status":404,'
         '"metadata":{"objectType":"Channel"},"helpUrls":'
+        '["https://docs.fireflies.ai/miscellaneous/error-codes#object_not_found"]}}],'
+        '"data":{"transcripts":null}}\n'
+    )
+    user_not_found = (
+        '{"errors":[{"friendly":true,"message":"User not found",'
+        '"locations":[{"line":1,"column":3}],"path":["transcripts"],"code":"object_not_found",'
+        '"extensions":{"code":"object_not_found","correlationId":"<8>","status":404,'
+        '"metadata":{"objectType":"User"},"helpUrls":'
         '["https://docs.fireflies.ai/miscellaneous/error-codes#object_not_found"]}}],'
         '"data":{"transcripts":null}}\n'
     )
@@ -1348,6 +1357,21 @@ def test_fireflies_an_id_naming_nothing_answers_with_reals_error(client, admin_h
         ("hana@acme.com", '{ transcripts(channel_id: "%s") { id } }' % channel, None): (
             '{"data":{"transcripts":[{"id":"%s"}]}}\n' % hidden
         ),
+        ("ava@acme.com", '{ transcripts(user_id: "nope") { id } }', None): user_not_found,
+        ("ava@acme.com", '{ transcripts(user_id: " ") { id } }', None): user_not_found,
+        ("ava@acme.com", '{ transcripts(user_id: "%s") { id } }' % ava_id.lower(), None): (
+            user_not_found
+        ),
+        ("ava@acme.com", '{ transcripts(user_id: "%s ") { id } }' % ava_id, None): user_not_found,
+        ("ava@acme.com", '{ transcripts(user_id: "nope", channel_id: "x") { id } }', None): (
+            user_not_found
+        ),
+        ("ava@acme.com", '{ transcripts(user_id: "nope", date: 1e15) { id } }', None): (
+            user_not_found
+        ),
+        ("ava@acme.com", '{ transcripts(user_id: "%s") { id } }' % ava_id, None): (
+            ff_gql(client, "{ transcripts(mine: true) { id } }", ava_h).text
+        ),
         ("ava@acme.com", '{ transcripts(channel_id: "") { id } }', None): (
             ff_gql(client, "{ transcripts { id } }", ava_h).text
         ),
@@ -1376,7 +1400,8 @@ def test_fireflies_introspection_describes_the_schema(client, admin_h):
     r = ff_gql(
         client,
         "{ __schema { queryType { fields { name } } } "
-        '__type(name: "Sentence") { fields { name type { name } } } }',
+        '__type(name: "Sentence") { fields { name type { name } } } '
+        'attendance: __type(name: "MeetingAttendance") { fields { name type { name kind } } } }',
         admin_h,
     )
     data = r.json()["data"]
@@ -1387,6 +1412,13 @@ def test_fireflies_introspection_describes_the_schema(client, admin_h):
     assert sentence["start_time"] == "Float" and sentence["end_time"] == "Float"
     assert sentence["speaker_id"] == "Int"
     assert sentence["ai_filters"] == "AIFilters"
+    # the three fields as the vendor's introspection described them on 2026-11-19 (UTC)
+    attendance = {f["name"]: f["type"] for f in data["attendance"]["fields"]}
+    assert attendance == {
+        "name": {"name": None, "kind": "NON_NULL"},
+        "join_time": {"name": "String", "kind": "SCALAR"},
+        "leave_time": {"name": "String", "kind": "SCALAR"},
+    }
 
 
 def test_fireflies_mcp_tools_derive_from_the_served_introspection(client, admin_h):
@@ -1690,6 +1722,108 @@ def test_fireflies_stubbed_fields_are_null_not_invented(fireflies_corpus):
         assert t["user"]["minutes_consumed"] is None and t["user"]["is_admin"] is None
 
 
+def test_fireflies_user_is_the_organizer_and_counts_organized_transcripts(tmp_path):
+    records = [
+        {**FIREFLIES_CORPUS[0], "doc_id": "ff-user-1", "title": "First"},
+        {
+            **FIREFLIES_CORPUS[0],
+            "doc_id": "ff-user-2",
+            "title": "Second",
+            "created": "2026-04-03T15:00:00Z",
+        },
+        # No distinct organizer: the host is the organizer, so this one counts for ava.
+        {k: v for k, v in FIREFLIES_CORPUS[0].items() if k != "organizer_email"}
+        | {"doc_id": "ff-user-3", "title": "Third", "created": "2026-04-04T15:00:00Z"},
+    ]
+    roster = {
+        "departments": {
+            "Sales": [
+                {"name": "Ava Chen", "email": "ava@acme.com"},
+                {"name": "Ops", "email": "ops@acme.com"},
+                {"name": "Bob", "email": "bob@acme.com"},
+            ]
+        }
+    }
+    with corpus_client(tmp_path, records, roster=roster) as (client, settings):
+        by_title = {
+            t["title"]: t
+            for t in _ff(
+                client,
+                settings,
+                "{ transcripts { id title user { email } } }",
+            )["data"]["transcripts"]
+        }
+        assert by_title["First"]["user"]["email"] == "ops@acme.com"
+        assert by_title["Second"]["user"]["email"] == "ops@acme.com"
+        assert by_title["Third"]["user"]["email"] == "ava@acme.com"
+        users = {
+            u["email"]: u
+            for u in _ff(
+                client,
+                settings,
+                "{ users { email num_transcripts recent_meeting recent_transcript } }",
+            )["data"]["users"]
+        }
+        # ops organized two; ava hosted all three but organized only the one she also hosted
+        assert users["ops@acme.com"]["num_transcripts"] == 2
+        assert users["ops@acme.com"]["recent_meeting"] == by_title["Second"]["id"]
+        assert users["ops@acme.com"]["recent_transcript"] == by_title["Second"]["id"]
+        assert users["ava@acme.com"]["num_transcripts"] == 1
+        assert users["ava@acme.com"]["recent_meeting"] == by_title["Third"]["id"]
+        assert users["ava@acme.com"]["recent_transcript"] == by_title["Third"]["id"]
+        # bob organized nothing: 0, with both recents null rather than invented
+        assert users["bob@acme.com"]["num_transcripts"] == 0
+        assert users["bob@acme.com"]["recent_meeting"] is None
+        assert users["bob@acme.com"]["recent_transcript"] is None
+
+
+def test_fireflies_user_counts_are_scoped_to_what_the_caller_may_read(tmp_path):
+    import yaml
+
+    base = {
+        **FIREFLIES_CORPUS[0],
+        "visibility": "public",
+    }
+    records = [
+        {**base, "doc_id": "ff-acl-1", "title": "Public"},
+        {
+            **base,
+            "doc_id": "ff-acl-2",
+            "title": "Eng only",
+            "created": "2026-04-03T15:00:00Z",
+            "visibility": "group",
+            "group": "engineering",
+        },
+    ]
+    roster = {
+        "departments": {
+            "Sales": [
+                {"name": "Ava Chen", "email": "ava@acme.com"},
+                {"name": "Ops", "email": "ops@acme.com"},
+            ]
+        }
+    }
+    with corpus_client(tmp_path, records, roster=roster) as (client, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        ava = next(u["token"] for u in tokens["users"] if u["email"] == "ava@acme.com")
+        query = "{ users { email num_transcripts recent_transcript } }"
+
+        def by_email(data):
+            return {u["email"]: u for u in data["users"]}
+
+        admin = by_email(_ff(client, settings, query)["data"])
+        scoped = by_email(gql(client, "/fireflies/graphql", query, f"Bearer {ava}").json()["data"])
+        public_id = next(
+            t["id"]
+            for t in _ff(client, settings, "{ transcripts { id title } }")["data"]["transcripts"]
+            if t["title"] == "Public"
+        )
+        assert admin["ops@acme.com"]["num_transcripts"] == 2
+        # ava cannot read "Eng only", so for her ops organized one and the recent is the public one
+        assert scoped["ops@acme.com"]["num_transcripts"] == 1
+        assert scoped["ops@acme.com"]["recent_transcript"] == public_id
+
+
 def test_fireflies_analytics_sentiments_sum_to_one_hundred(fireflies_corpus):
     """Synthesized, never derived from the text — but it still has to be internally coherent, or a
     consumer charting it gets nonsense."""
@@ -1760,8 +1894,8 @@ def test_fireflies_users_is_the_workspace_roster_not_every_named_person(tmp_path
     a token — so serving all of them would be wrong (they have no Fireflies account) AND a 1.6 MB
     unpaginated response. The real query takes no pagination args, so scoping is what bounds it.
 
-    `user(id:)` must still resolve a display-only principal, or a transcript whose host never had
-    an account would serve `user: null`.
+    `user(id:)` must still resolve a display-only principal, and the organizer a transcript's
+    `user` names.
     """
 
     from backlot import store, synth
@@ -1799,11 +1933,23 @@ def test_fireflies_users_is_the_workspace_roster_not_every_named_person(tmp_path
         )["data"]["user"]
         assert got["email"] == "ghost@acme.com" and got["name"] == "Ghost Person"
 
+        # ...and so is a transcript's user, its organizer, whom no record hosts
+        (t,) = _ff(client, settings, "{ transcripts { user { user_id email } } }")["data"][
+            "transcripts"
+        ]
+        assert t["user"]["email"] == "ops@acme.com"
+        got = _ff(
+            client,
+            settings,
+            "query($i:String){ user(id:$i) { email } }",
+            i=t["user"]["user_id"],
+        )["data"]["user"]
+        assert got == {"email": "ops@acme.com"}
+
     # No probe: `synth.fireflies_user_id` draws 80 bits from the digest, so the raw seed is
     # stored as-is -- a forced collision between two DIFFERENT users must fail the import loudly
     # through `idx_fireflies_user_served`, not silently let one user's row overwrite the other's.
-    # A fresh two-host corpus, not FIREFLIES_CORPUS: that fixture's only ACCOUNT is ava (organizer
-    # ops@acme.com never becomes a `type='user'` principal), so it has just one row to collide.
+    # Two hosts, so two user principals take the one patched id.
     monkeypatch.setattr(synth, "fireflies_user_id", lambda email: "dup-user-id")
     collide_docs = [
         {

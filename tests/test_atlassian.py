@@ -12,7 +12,7 @@ import hashlib
 import json
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
@@ -27,6 +27,7 @@ from backlot.routers import atlassian as routers_atlassian
 from tests._helpers import (
     bare_request,
     client_for,
+    corpus_client,
     crawl_confluence,
     crawl_jira,
     db_count,
@@ -101,32 +102,235 @@ def test_jira_processes_a_credential_it_cannot_resolve_as_anonymous(client, admi
         signed = client.get(f"/atlassian/rest/api/{ver}/serverInfo", headers=admin_h).json()
         assert info.status_code == 200
         assert list(info.json().items()) == [(k, v) for k, v in signed.items() if k != "serverTime"]
+    # `issueLinkType` lists none and finds none by id, measured with each of the three on `/2` and
+    # `/3` (see `jira_link_types` and `jira_link_type`)
+    for ver in ("2", "3"):
+        listed = client.get(f"/atlassian/rest/api/{ver}/issueLinkType", headers=headers)
+        assert (listed.status_code, listed.json()) == (200, {"issueLinkTypes": []})
+        one = client.get(f"/atlassian/rest/api/{ver}/issueLinkType/10003", headers=headers)
+        assert (one.status_code, one.json()) == (
+            404,
+            {
+                "errorMessages": [
+                    "No issue link type with id '10003' found or you do not have permission to "
+                    "view it."
+                ],
+                "errors": {},
+            },
+        )
 
 
-@pytest.mark.parametrize("path", ["/rest/api/3/field", "/rest/api/3/issueLinkType"])
-def test_jira_serves_its_field_metadata_to_an_anonymous_caller(client, path):
-    """Both answer 200 to a failed pair on the real sites, so neither is behind the credential."""
-    assert client.get(f"/atlassian{path}", headers=FAILED_PAIR).status_code == 200
+def test_jira_serves_its_field_metadata_to_an_anonymous_caller(client):
+    """`field` answers 200 to a failed pair on the real sites: it is not behind the credential."""
+    assert client.get("/atlassian/rest/api/3/field", headers=FAILED_PAIR).status_code == 200
+
+
+#: The 29 system fields a Jira Cloud site lists beside the first 15 entries of `_JIRA_FIELDS`, by
+#: id: the `name`, `navigable` and `searchable` real answered, and the `schema` without its `system`
+#: member (the id), or `None` where real's entry has no `schema`. The comment above them in
+#: `_JIRA_FIELDS` records the measurement.
+_MEASURED_OTHER_SYSTEM_FIELDS = {
+    "aggregateprogress": ("Σ Progress", True, False, {"type": "progress"}),
+    "aggregatetimeestimate": ("Σ Remaining Estimate", True, False, {"type": "number"}),
+    "aggregatetimeoriginalestimate": ("Σ Original Estimate", True, False, {"type": "number"}),
+    "aggregatetimespent": ("Σ Time Spent", True, False, {"type": "number"}),
+    "attachment": ("Attachment", False, True, {"type": "array", "items": "attachment"}),
+    "components": ("Components", True, True, {"type": "array", "items": "component"}),
+    "creator": ("Creator", True, True, {"type": "user"}),
+    "duedate": ("Due date", True, True, {"type": "date"}),
+    "environment": ("Environment", True, True, {"type": "string"}),
+    "fixVersions": ("Fix versions", True, True, {"type": "array", "items": "version"}),
+    "issuekey": ("Key", True, False, None),
+    "issuerestriction": ("Restrict to", False, True, {"type": "issuerestriction"}),
+    "lastViewed": ("Last Viewed", True, False, {"type": "datetime"}),
+    "progress": ("Progress", True, False, {"type": "progress"}),
+    "resolution": ("Resolution", True, True, {"type": "resolution"}),
+    "resolutiondate": ("Resolved", True, True, {"type": "datetime"}),
+    "security": ("Security Level", True, True, {"type": "securitylevel"}),
+    "statusCategory": ("Status category", True, True, {"type": "statusCategory"}),
+    "statuscategorychangedate": ("Status category changed", True, True, {"type": "datetime"}),
+    "thumbnail": ("Images", True, False, None),
+    "timeestimate": ("Remaining Estimate", True, False, {"type": "number"}),
+    "timeoriginalestimate": ("Original estimate", True, False, {"type": "number"}),
+    "timespent": ("Time Spent", True, False, {"type": "number"}),
+    "timetracking": ("Time tracking", False, True, {"type": "timetracking"}),
+    "versions": ("Affects versions", True, True, {"type": "array", "items": "version"}),
+    "votes": ("Votes", True, False, {"type": "votes"}),
+    "watches": ("Watchers", True, False, {"type": "watches"}),
+    "worklog": ("Log Work", False, True, {"type": "array", "items": "worklog"}),
+    "workratio": ("Work Ratio", True, True, {"type": "number"}),
+}
+
+
+#: The pair `_JIRA_FIELD_JQL` holds for each of the 44 system fields, by id, as real answered it.
+_MEASURED_FIELD_JQL = {
+    "summary": (True, ["summary"]),
+    "description": (True, ["description"]),
+    "status": (False, ["status"]),
+    "issuetype": (True, ["issuetype", "type", "worktype"]),
+    "priority": (True, ["priority"]),
+    "labels": (True, ["labels"]),
+    "assignee": (True, ["assignee"]),
+    "reporter": (True, ["reporter"]),
+    "created": (False, ["created", "createdDate"]),
+    "updated": (False, ["updated", "updatedDate"]),
+    "project": (False, ["project", "spaceJira"]),
+    "comment": (True, ["comment"]),
+    "issuelinks": (True, ["issueLink", "workItemLink"]),
+    "parent": (True, ["parent"]),
+    "subtasks": (False, ["subtasks"]),
+    "aggregateprogress": (False, []),
+    "aggregatetimeestimate": (False, []),
+    "aggregatetimeoriginalestimate": (False, []),
+    "aggregatetimespent": (False, []),
+    "attachment": (True, ["attachments"]),
+    "components": (True, ["component"]),
+    "creator": (False, ["creator"]),
+    "duedate": (True, ["due", "duedate"]),
+    "environment": (True, ["environment"]),
+    "fixVersions": (True, ["fixVersion"]),
+    "issuekey": (False, ["id", "issue", "issuekey", "key", "workItem", "workItemKey"]),
+    "issuerestriction": (True, []),
+    "lastViewed": (False, ["lastViewed"]),
+    "progress": (False, ["progress"]),
+    "resolution": (True, ["resolution"]),
+    "resolutiondate": (False, ["resolutiondate", "resolved"]),
+    "security": (True, ["level"]),
+    "statusCategory": (False, ["statusCategory"]),
+    "statuscategorychangedate": (False, ["statusCategoryChangedDate"]),
+    "thumbnail": (False, []),
+    "timeestimate": (False, ["remainingEstimate", "timeestimate"]),
+    "timeoriginalestimate": (False, ["originalEstimate", "timeoriginalestimate"]),
+    "timespent": (False, ["timespent"]),
+    "timetracking": (True, []),
+    "versions": (True, ["affectedVersion"]),
+    "votes": (False, ["votes"]),
+    "watches": (False, ["watchers"]),
+    "worklog": (True, []),
+    "workratio": (False, ["workratio"]),
+}
+
+#: The `parent` and `subtasks` entries real answered, member for member. The comment above
+#: `_JIRA_FIELD_JQL` records the measurement.
+_MEASURED_PARENT_AND_SUBTASKS = {
+    "parent": {
+        "id": "parent",
+        "key": "parent",
+        "name": "Parent",
+        "custom": False,
+        "orderable": True,
+        "navigable": True,
+        "searchable": True,
+        "clauseNames": ["parent"],
+    },
+    "subtasks": {
+        "id": "subtasks",
+        "key": "subtasks",
+        "name": "Sub-tasks",
+        "custom": False,
+        "orderable": False,
+        "navigable": True,
+        "searchable": False,
+        "clauseNames": ["subtasks"],
+        "schema": {"type": "array", "items": "issuelinks", "system": "subtasks"},
+    },
+}
+
+
+def test_jira_field_lists_the_measured_system_fields(client, admin_h):
+    """`field` lists 44 system fields under 44 distinct ids on `/2` and `/3`, each carrying its pair
+    of `_MEASURED_FIELD_JQL`, among them the entries of `_MEASURED_OTHER_SYSTEM_FIELDS` and
+    `_MEASURED_PARENT_AND_SUBTASKS`, member for member."""
+    expected = {
+        field_id: {
+            "id": field_id,
+            "key": field_id,
+            "name": name,
+            "custom": False,
+            "orderable": _MEASURED_FIELD_JQL[field_id][0],
+            "navigable": navigable,
+            "searchable": searchable,
+            "clauseNames": _MEASURED_FIELD_JQL[field_id][1],
+            **({} if schema is None else {"schema": {**schema, "system": field_id}}),
+        }
+        for field_id, (name, navigable, searchable, schema) in _MEASURED_OTHER_SYSTEM_FIELDS.items()
+    } | _MEASURED_PARENT_AND_SUBTASKS
+    rows = ["/atlassian/rest/api/3/field", "/atlassian/rest/api/2/field"]
+    answers = []
+    for path in rows:
+        fields = client.get(path, headers=admin_h).json()
+        system = [f for f in fields if not f["custom"]]
+        answers.append(
+            (
+                len(system),
+                len({f["id"] for f in system}),
+                {f["id"]: (f["orderable"], f["clauseNames"]) for f in system},
+                {f["id"]: f for f in system if f["id"] in expected},
+            )
+        )
+    assert answers == [(44, 44, _MEASURED_FIELD_JQL, expected)] * len(rows)
 
 
 @pytest.mark.parametrize("host", [None, "jira.example.test"])
 def test_jira_link_types_match_measured_metadata(client, admin_h, host):
     """The default four types and self links measured beside `jira_link_types`, members in real's
-    order, for a caller whose credential resolves."""
+    order, under the mount asked for, for a caller whose credential resolves, and one type by its
+    id with the 404 and the 400 `jira_link_type` names."""
     headers = {**admin_h, "Host": host} if host else admin_h
-    response = client.get("/atlassian/rest/api/3/issueLinkType", headers=headers)
-    assert response.status_code == 200
-    base = f"http://{host or 'testserver'}/rest/api/3/issueLinkType"
-    types = response.json()["issueLinkTypes"]
-    assert [list(item.items()) for item in types] == [
-        [("id", i), ("name", n), ("inward", a), ("outward", b), ("self", f"{base}/{i}")]
-        for i, n, a, b in [
-            ("10000", "Blocks", "is blocked by", "blocks"),
-            ("10001", "Cloners", "is cloned by", "clones"),
-            ("10002", "Duplicate", "is duplicated by", "duplicates"),
-            ("10003", "Relates", "relates to", "relates to"),
-        ]
+    site = f"http://{host or 'testserver'}"
+
+    def linked(version, i, n, a, b):
+        link = f"{site}/rest/api/{version}/issueLinkType/{i}"
+        return {"id": i, "name": n, "inward": a, "outward": b, "self": link}
+
+    types = [
+        ("10000", "Blocks", "is blocked by", "blocks"),
+        ("10001", "Cloners", "is cloned by", "clones"),
+        ("10002", "Duplicate", "is duplicated by", "duplicates"),
+        ("10003", "Relates", "relates to", "relates to"),
     ]
+
+    def refused(message):
+        return {"errorMessages": [message], "errors": {}}
+
+    def missing(i):
+        return refused(
+            f"No issue link type with id '{i}' found or you do not have permission to view it."
+        )
+
+    def invalid(i):
+        return refused(f"Invalid issue link type id '{i}' specified.")
+
+    rows = [
+        ("3", 200, {"issueLinkTypes": [linked("3", *t) for t in types]}),
+        ("2", 200, {"issueLinkTypes": [linked("2", *t) for t in types]}),
+        ("3/10003", 200, linked("3", *types[3])),
+        ("3/99999", 404, missing("99999")),
+        ("3/abc", 400, invalid("abc")),
+        # `/2`, and ids as `jira_link_type` reads them
+        ("2/10003", 200, linked("2", *types[3])),
+        ("2/010003", 200, linked("2", *types[3])),
+        ("3/+10003", 200, linked("3", *types[3])),
+        ("3/\uff11\uff10\uff10\uff10\uff13", 200, linked("3", *types[3])),
+        ("3/-1", 404, missing("-1")),
+        ("3/+99999", 404, missing("+99999")),
+        ("3/1_0003", 400, invalid("1_0003")),
+        ("3/9223372036854775808", 400, invalid("9223372036854775808")),
+    ]
+
+    def ordered(body):
+        return json.loads(json.dumps(body), object_pairs_hook=tuple)
+
+    answered = {}
+    for tail, *_ in rows:
+        version, _, type_id = tail.partition("/")
+        path = f"/atlassian/rest/api/{version}/issueLinkType" + (f"/{type_id}" if type_id else "")
+        r = client.get(path, headers=headers)
+        answered[tail] = (r.status_code, r.headers["content-type"], ordered(r.json()))
+    assert answered == {
+        tail: (status, errors_atlassian.JIRA_JSON_MEDIA_TYPE, ordered(body))
+        for tail, status, body in rows
+    }
 
 
 def test_atlassian_lists_only_the_containers_the_caller_can_open(tmp_path):
@@ -331,6 +535,286 @@ def test_jira_project_search_refuses_an_order_by_naming_no_field(
     }
 
 
+def test_jira_issue_and_search_expand_names_schema(tmp_path):
+    """GET issue and GET/POST search/jql serve `expand=names` and `expand=schema` as
+    `_jira_expand_tokens` reads them, and include `expand` on each issue."""
+    issue_record = {
+        "source_type": "jira",
+        "project": "scrum",
+        "content": "Body",
+        "author_email": "a@x.com",
+        "visibility": "public",
+    }
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {**issue_record, "doc_id": "issue-scrum-1", "title": "First issue"},
+            {
+                **issue_record,
+                "doc_id": "issue-scrum-2",
+                "title": "Child issue",
+                "parent": "issue-scrum-1",
+            },
+        ],
+    )
+    with client_for(settings, reload=True) as client:
+        admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
+        key = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": "project = SCRUM", "maxResults": 1, "fields": "summary"},
+            headers=admin_h,
+        ).json()["issues"][0]["key"]
+
+        expected_expand = (
+            "renderedFields,names,schema,operations,editmeta,changelog,versionedRepresentations"
+        )
+
+        issue = client.get(f"/atlassian/rest/api/3/issue/{key}", headers=admin_h).json()
+        assert issue["expand"] == expected_expand
+        assert "names" not in issue
+        assert "schema" not in issue
+
+        expanded = client.get(
+            f"/atlassian/rest/api/3/issue/{key}",
+            params={"expand": "names,schema"},
+            headers=admin_h,
+        ).json()
+        assert expanded["expand"] == expected_expand
+        assert expanded["names"]["issuetype"] == "Issue Type"
+        assert expanded["schema"]["issuetype"] == {"type": "issuetype", "system": "issuetype"}
+        assert list(expanded)[-3:] == ["names", "schema", "fields"]
+
+        for padded, names in ((" names", {}), ("\tnames", {}), ("names ", expanded["names"])):
+            resp = client.get(
+                f"/atlassian/rest/api/3/issue/{key}",
+                params={"expand": padded},
+                headers=admin_h,
+            ).json()
+            assert resp["names"] == names
+        spaced = client.get(
+            f"/atlassian/rest/api/3/issue/{key}",
+            params={"expand": "names, schema"},
+            headers=admin_h,
+        ).json()
+        assert spaced["names"] == expanded["names"]
+        assert spaced["schema"] == {}
+
+        for ignored in ("NAMES", "bogus"):
+            resp = client.get(
+                f"/atlassian/rest/api/3/issue/{key}",
+                params={"expand": ignored},
+                headers=admin_h,
+            ).json()
+            assert "names" not in resp
+            assert "schema" not in resp
+
+        page_names = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={
+                "jql": "project = SCRUM",
+                "maxResults": 1,
+                "expand": "names",
+                "fields": "summary",
+            },
+            headers=admin_h,
+        ).json()
+        assert page_names["names"]["summary"] == "Summary"
+        assert "schema" not in page_names
+        assert page_names["issues"][0]["expand"] == expected_expand
+
+        page_padded = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={
+                "jql": "project = SCRUM",
+                "maxResults": 1,
+                "expand": " names",
+                "fields": "summary",
+            },
+            headers=admin_h,
+        ).json()
+        assert page_padded["names"] == page_names["names"]
+
+        empty = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": 'project = SCRUM AND summary ~ "zzqq"', "expand": "names,schema"},
+            headers=admin_h,
+        )
+        assert empty.status_code == 200
+        assert list(empty.json()) == ["issues", "isLast"]
+
+        page_schema = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={
+                "jql": "project = SCRUM",
+                "maxResults": 1,
+                "expand": "schema",
+                "fields": "summary",
+            },
+            headers=admin_h,
+        ).json()
+        assert page_schema["schema"]["summary"] == {"type": "string", "system": "summary"}
+        assert "names" not in page_schema
+
+        page_changelog = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": "project = SCRUM", "maxResults": 1, "expand": "changelog"},
+            headers=admin_h,
+        ).json()
+        assert "names" not in page_changelog
+        assert "schema" not in page_changelog
+
+        post_names = client.post(
+            "/atlassian/rest/api/3/search/jql",
+            json={
+                "jql": "project = SCRUM",
+                "maxResults": 1,
+                "expand": "names",
+                "fields": ["summary"],
+            },
+            headers=admin_h,
+        ).json()
+        assert post_names["names"]["summary"] == "Summary"
+
+        child = next(
+            i["key"]
+            for i in client.get(
+                "/atlassian/rest/api/3/search/jql",
+                params={"jql": "project = SCRUM", "fields": "summary"},
+                headers=admin_h,
+            ).json()["issues"]
+            if i["fields"]["summary"] == "Child issue"
+        )
+        subtask = client.get(
+            f"/atlassian/rest/api/3/issue/{child}",
+            params={"expand": "names,schema"},
+            headers=admin_h,
+        )
+        assert subtask.status_code == 200
+        assert subtask.json()["names"]["parent"] == "Parent"
+        assert "parent" not in subtask.json()["schema"]
+
+
+def test_jira_search_and_issue_read_fields_as_real_does(client, admin_h):
+    """`search/jql` and `issue/{key}` read the `fields` parameter as Jira Cloud does (the
+    measurement is recorded at `_jira_apply_fields`): a search with no `fields` serves the id
+    alone, a name serves that field only, `*all` every field — the same fields the issue read
+    serves — `*navigable` every field the field list marks navigable, and `-name` drops a
+    name, from the navigable fields on a search and from every field on the issue read; a
+    name that matches nothing leaves the issue with no `fields` member at all.
+    """
+    key = client.get(
+        "/atlassian/rest/api/3/search/jql",
+        headers=admin_h,
+        params={"jql": "project = payments", "maxResults": 1, "fields": "summary"},
+    ).json()["issues"][0]["key"]
+    search_url = "/atlassian/rest/api/3/search/jql"
+    issue_url = f"/atlassian/rest/api/3/issue/{key}"
+
+    def search(params):
+        r = client.get(
+            search_url,
+            headers=admin_h,
+            params={"jql": "project = payments", "maxResults": 1, **params},
+        )
+        assert r.status_code == 200, r.text
+        return r.json()["issues"][0]
+
+    def issue(params):
+        r = client.get(issue_url, headers=admin_h, params=params)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    # the issue without `fields` serves every field; the counts below are relative to that
+    full = issue({})["fields"]
+
+    # a search with no `fields` serves the id alone, and an empty value is the same
+    for params in ({}, {"fields": ""}):
+        assert sorted(search(params)) == ["id"]
+    # a name serves that field only, with the issue's other members alongside
+    named = search({"fields": "summary"})
+    assert sorted(named) == ["expand", "fields", "id", "key", "self"]
+    assert list(named["fields"]) == ["summary"]
+    for params in (
+        {"fields": "summary,status"},
+        {"fields": "summary, status"},
+        {"fields": ["summary", "status"]},
+    ):
+        assert sorted(search(params)["fields"]) == ["status", "summary"]
+    # a name that matches nothing leaves no `fields` member: `nope`, a name in the wrong case,
+    # and `key`/`id`, which are members of the issue, not fields of it
+    for params in ({"fields": "nope"}, {"fields": "SUMMARY"}, {"fields": "key"}, {"fields": "id"}):
+        found = search(params)
+        assert sorted(found) == ["expand", "id", "key", "self"]
+    # `*all` serves every field the issue read serves, `*navigable` every one but the four
+    # the field list marks not navigable and this server carries
+    assert search({"fields": "*all"})["fields"] == full
+    navigable = search({"fields": "*navigable"})["fields"]
+    assert len(navigable) == len(full) - 4
+    assert not ({"attachment", "comment", "timetracking", "worklog"} & set(navigable))
+    assert "summary" in navigable
+    # a search asked for a name serves that field alone, including the ones the issue read
+    # builds only once `fields` is sent (see `_jira_issue`)
+    for name in (
+        "comment",
+        "worklog",
+        "issuelinks",
+        "subtasks",
+        "statusCategory",
+        "progress",
+        "environment",
+    ):
+        assert sorted(search({"fields": name})["fields"]) == [name]
+    # an exclusion alone drops from the navigable fields on a search, not from every field,
+    # and an exclusion beside a name that matches nothing leaves no `fields` member
+    dropped = search({"fields": "-description"})["fields"]
+    assert len(dropped) == len(navigable) - 1 and "description" not in dropped
+    assert not ({"attachment", "comment", "timetracking", "worklog"} & set(dropped))
+    assert sorted(search({"fields": "nope,-description"})) == ["expand", "id", "key", "self"]
+    # the page's `names` map covers the fields the page serves, which here are none
+    names = client.get(
+        search_url,
+        headers=admin_h,
+        params={"jql": "project = payments", "maxResults": 1, "expand": "names"},
+    ).json()
+    assert names["names"] == {}
+
+    assert sorted(issue({})) == ["expand", "fields", "id", "key", "self"]
+    assert issue({"fields": ""})["fields"] == full
+    assert sorted(issue({"fields": "summary,status"})["fields"]) == ["status", "summary"]
+    for params in ({"fields": "summary, status"}, {"fields": ["summary", "status"]}):
+        assert sorted(issue(params)["fields"]) == ["status", "summary"]
+    for params in (
+        {"fields": "nope"},
+        {"fields": "SUMMARY"},
+        {"fields": "key"},
+        {"fields": "nope,-description"},
+    ):
+        assert "fields" not in issue(params)
+    assert issue({"fields": "*all"})["fields"] == full
+    dropped = issue({"fields": "-description"})["fields"]
+    assert len(dropped) == len(full) - 1 and "description" not in dropped
+    navigable = issue({"fields": "*navigable"})["fields"]
+    assert len(navigable) == len(full) - 4
+    assert not ({"attachment", "comment", "timetracking", "worklog"} & set(navigable))
+    kept = issue({"fields": "*all,-comment"})["fields"]
+    assert len(kept) == len(full) - 1 and "comment" not in kept
+
+    # the POST form reads `fields` from the body the same way, as a list of names
+    def search_post(fields):
+        r = client.post(
+            search_url,
+            headers=admin_h,
+            json={"jql": "project = payments", "maxResults": 1, "fields": fields},
+        )
+        assert r.status_code == 200, r.text
+        return r.json()["issues"][0]
+
+    assert sorted(search_post(["summary"])["fields"]) == ["summary"]
+    assert sorted(search_post(["summary", "status"])["fields"]) == ["status", "summary"]
+    assert sorted(search_post([])) == ["id"]
+    assert "fields" not in search_post([1])
+
+
 def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
     """`project/search` applies `query`, `keys`, `typeKey` and `categoryId`, so a value that
     matches no project is an empty page (`_jira_project_kept`)."""
@@ -355,6 +839,25 @@ def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
         assert listing.status_code == 200, listing.text
         projects = listing.json()["values"]
         assert len(projects) == 2
+        for project in projects:  # the members `jira_project_search` records, in real's order
+            assert list(project) == [
+                "expand",
+                "self",
+                "id",
+                "key",
+                "name",
+                "avatarUrls",
+                "projectTypeKey",
+                "simplified",
+                "style",
+                "isPrivate",
+                "properties",
+            ]
+            assert project["expand"] == (
+                "description,lead,issueTypes,url,projectKeys,permissions,insight"
+            )
+            assert project["properties"] == {}
+            assert project["self"] == f"http://testserver/rest/api/3/project/{project['id']}"
         one, other = projects[0], projects[1]
 
         def keys_of(params):
@@ -537,25 +1040,153 @@ _CONVERSION_ROWS = [
     ([("maxResults", "0xZ")], "maxResults", "0xZ"),
     ([("categoryId", "0x8000000000000000")], "categoryId", "0x8000000000000000"),
     ([("categoryId", "#")], "categoryId", "#"),
+    ([("nullsLast", "abc")], "nullsLast", "abc"),
+    ([("nullsLast", "2")], "nullsLast", "2"),
+    ([("nullsLast", " abc ")], "nullsLast", " abc "),
+    ([("nullsLast", " ")], "nullsLast", " "),
+    ([("nullsLast", "\xa0true")], "nullsLast", "\xa0true"),
+    ([("nullsLast", "abc"), ("orderBy", "bogus")], "nullsLast", "abc"),
+    ([("nullsLast", "abc"), ("startAt", "x")], "startAt", "x"),
+    ([("nullsLast", "abc"), ("maxResults", "x")], "maxResults", "x"),
+    ([("maxResults", "x"), ("nullsLast", "abc")], "maxResults", "x"),
+    ([("nullsLast", "abc"), ("categoryId", "x")], "categoryId", "x"),
+    ([("categoryId", "x"), ("nullsLast", "abc")], "categoryId", "x"),
+    ([("nullsLast", "true")], None, None),
+    ([("nullsLast", "false")], None, None),
+    ([("nullsLast", "")], None, None),
+    ([("nullsLast", "TRUE")], None, None),
+    ([("nullsLast", "yes")], None, None),
+    ([("nullsLast", "on")], None, None),
+    ([("nullsLast", "no")], None, None),
+    ([("nullsLast", "0")], None, None),
+    ([("nullsLast", "\x01true")], None, None),
+    ([("nullsLast", "ye\u017f")], None, None),
+    ([("nullsLast", "true"), ("nullsLast", "abc")], None, None),
+    # `action` and `status` naming none of their values, alone and beside the other refusals
+    ([("status", "LIVE")], "status", "LIVE"),
+    ([("status", " bogus")], "status", " bogus"),
+    ([("status", "\xa0live")], "status", "\xa0live"),
+    ([("status", "live,bogus")], "status", "live,bogus"),
+    ([("status", "bogus,")], "status", "bogus,"),
+    ([("status", "live"), ("status", "bogus")], "status", None),
+    ([("status", "live,archived"), ("status", "live")], "status", None),
+    ([("status", ""), ("status", "bogus")], "status", None),
+    ([("action", "VIEW")], "action", "VIEW"),
+    ([("action", " bogus")], "action", " bogus"),
+    ([("action", "browse,view")], "action", "browse,view"),
+    ([("action", "bogus"), ("action", "browse")], "action", None),
+    ([("action", " "), ("action", "bogus")], "action", None),
+    ([("status", "bogus"), ("startAt", "x")], "startAt", "x"),
+    ([("categoryId", "x"), ("status", "bogus")], "categoryId", "x"),
+    ([("maxResults", "x"), ("action", "bogus")], "maxResults", "x"),
+    ([("status", "bogus"), ("action", "bogus")], "action", "bogus"),
+    ([("action", "bogus"), ("status", "bogus")], "action", "bogus"),
+    ([("status", "bogus"), ("orderBy", "bogus")], "status", "bogus"),
+    ([("action", "bogus"), ("orderBy", "bogus")], "action", "bogus"),
+    ([("status", "live,"), ("action", "bogus")], "action", "bogus"),
+    ([("status", "live,"), ("categoryId", "x")], "categoryId", "x"),
+    ([("nullsLast", "x"), ("action", "bogus")], "action", "bogus"),
+    ([("action", "bogus"), ("nullsLast", "x")], "action", "bogus"),
+    ([("nullsLast", "x"), ("status", "bogus")], "status", "bogus"),
+    ([("status", "bogus"), ("nullsLast", "x")], "status", "bogus"),
+    ([("status", "live,"), ("nullsLast", "x")], "nullsLast", "x"),
 ]
 
 
 def _conversion(client, admin_h, query, name, value):
-    """The measured integer refusal precedes orderBy validation in either URL order."""
+    """The measured 400 for a value that does not convert, ahead of any `orderBy` refusal, or the
+    listing where ``name`` is None; a ``value`` of None with a ``name`` stands for a Java array's
+    `toString`."""
     response = client.get("/atlassian/rest/api/3/project/search", params=query, headers=admin_h)
+    if name is None:
+        assert response.status_code == 200, response.text
+        listing = client.get("/atlassian/rest/api/3/project/search", headers=admin_h).json()
+        # the links carry the query as sent (`_project_search_link`), so they are left out
+        unlinked = ("self", "nextPage")
+        assert {k: v for k, v in response.json().items() if k not in unlinked} == {
+            k: v for k, v in listing.items() if k not in unlinked
+        }
+        return
     assert response.status_code == 400, response.text
     assert response.headers["content-type"] == "application/problem+json;charset=UTF-8"
-    assert response.json() == {
+    body = response.json()
+    detail = body.pop("detail")
+    if value is None:
+        assert re.fullmatch(
+            rf"Failed to convert '{name}' with value: '\[Ljava\.lang\.String;@[0-9a-f]+'", detail
+        ), detail
+    else:
+        assert detail == f"Failed to convert '{name}' with value: '{value}'"
+    assert body == {
         "type": "about:blank",
         "title": "Bad Request",
         "status": 400,
-        "detail": f"Failed to convert '{name}' with value: '{value}'",
         "instance": "/rest/api/3/project/search",
     }
 
 
-def test_jira_project_search_integer_conversion_precedes_order(client, admin_h):
+def test_jira_project_search_conversion_precedes_order(client, admin_h):
     assert _failures(_conversion, _CONVERSION_ROWS, client, admin_h) == {}
+
+
+def test_jira_project_search_reads_status_and_action(client, admin_h):
+    """The `total` `project/search` lists for each `status` and `action` that converts, and its
+    answer to a `status` member the trim leaves empty (`_jira_project_statuses`)."""
+    url = "/atlassian/rest/api/3/project/search"
+    every = client.get(url, headers=admin_h).json()["total"]
+    assert every > 0
+    failed = (500, "application/json;charset=UTF-8", {"status-code": 500, "stack-trace": ""})
+    order_refused = (
+        400,
+        "application/json;charset=UTF-8",
+        {
+            "errorMessages": [
+                "The field to order by should be one of [name, key, owner, category, issueCount, "
+                "lastIssueUpdatedTime, archivedDate, deletedDate]. Instead, it was: bogus."
+            ],
+            "errors": {},
+        },
+    )
+    rows = [
+        ([("status", "live")], every),
+        ([("status", "archived")], 0),
+        ([("status", "deleted")], 0),
+        ([("status", "archived,deleted")], 0),
+        ([("status", "live,archived")], every),
+        ([("status", "live, archived")], every),
+        ([("status", "\x01live")], every),
+        ([("status", "live\x1f")], every),
+        ([("status", "live"), ("status", " archived")], every),
+        ([("status", "")], every),
+        ([("action", "view")], every),
+        ([("action", "browse")], every),
+        ([("action", "create")], every),
+        ([("action", "\x01browse")], every),
+        ([("action", " ")], every),
+        ([("action", "")], every),
+        ([("action", "browse"), ("action", "bogus")], every),
+        ([("action", ""), ("action", "bogus")], every),
+        ([("status", "live,")], failed),
+        ([("status", ",live")], failed),
+        ([("status", " ")], failed),
+        ([("status", ",")], failed),
+        ([("status", ""), ("status", "live")], failed),
+        ([("status", "live"), ("status", " ")], failed),
+        ([("status", "live,"), ("orderBy", "name")], failed),
+        ([("status", "live,"), ("query", "zzqq")], failed),
+        ([("status", "live,"), ("startAt", "5")], failed),
+        ([("nullsLast", "true"), ("status", "live,")], failed),
+        ([("status", "live,"), ("orderBy", "bogus")], order_refused),
+        ([("status", " "), ("orderBy", "bogus")], order_refused),
+    ]
+    answers = []
+    for query, _ in rows:
+        r = client.get(url, params=query, headers=admin_h)
+        if r.status_code == 200:
+            answers.append(r.json()["total"])
+        else:
+            answers.append((r.status_code, r.headers["content-type"], r.json()))
+    assert answers == [want for _, want in rows]
 
 
 _ROLE_SEGMENTS = [
@@ -615,6 +1246,118 @@ def test_jira_role_routes_find_a_project_by_its_key_as_written_or_its_id(
         "errors": {},
     }
     assert answered == dict.fromkeys(paths, (200, None) if found else (404, refusal))
+
+
+IE11 = "Mozilla/5.0 (Windows NT 6.1; Trident/7.0; rv:11.0) like Gecko"
+
+
+@pytest.mark.parametrize(
+    "user_agent, redirected",
+    [
+        (IE11, True),
+        ("Trident/7.0; rv:11.0", True),
+        # no version is checked
+        *(
+            (ua, True)
+            for ua in ("Trident/6.0; rv:11.0", "Trident/77.77; rv:11.0", "Trident/7.0; rv:1.1")
+        ),
+        # a substring: what stands around it does not matter
+        *(
+            (ua, True)
+            for ua in (
+                "Trident/7.0; rv:11.0x",
+                "xTrident/7.0; rv:11.0",
+                "Trident/7.0; rv:11.0, curl/8",
+            )
+        ),
+        # each version is digits, a dot, digits, and exactly `; ` stands between them
+        *(
+            (ua, False)
+            for ua in (
+                *("Trident/7.0", "rv:11.0", "rv:11.0 Trident/7.0;", "Trident/7; rv:11.0"),
+                *("Trident/7.0.1; rv:11.0", "Trident/7.0; rv:11", "Trident/7.0; Rv:11.0"),
+                *("Trident/7.0;rv:11.0", "Trident/7.0;  rv:11.0", "Trident/7.0; foo; rv:11.0"),
+                *("trident/7.0; rv:11.0", "TRIDENT/7.0; rv:11.0"),
+            )
+        ),
+        # real IE11 on a touch device, IE10, Firefox and curl
+        ("Mozilla/5.0 (Windows NT 10.0; Trident/7.0; Touch; rv:11.0) like Gecko", False),
+        ("Mozilla/5.0 (compatible; MSIE 10.0; Windows NT 6.1; Trident/6.0)", False),
+        ("Mozilla/5.0 (Windows NT 6.1; rv:11.0) Gecko/20100101 Firefox/11.0", False),
+        ("curl/8", False),
+    ],
+)
+def test_jira_redirects_internet_explorer_11_by_its_user_agent(client, user_agent, redirected):
+    """Rows drawn from the 70 `User-Agent` values measured on a Jira Cloud site, each as
+    ``errors.atlassian.is_unsupported_browser`` decides it."""
+    r = client.get(
+        "/atlassian/rest/api/3/serverInfo",
+        headers={"User-Agent": user_agent},
+        follow_redirects=False,
+    )
+    assert r.status_code == (302 if redirected else 200), user_agent
+
+
+def test_jira_redirects_internet_explorer_11_ahead_of_what_it_answers(client, admin_h):
+    """Jira answers IE11 with a 302 to its unsupported-browser page in place of what each row
+    would get, a `HEAD` included, with a credential that works and with none, and on a path whose
+    slashes are doubled (``main.redirect_an_unsupported_browser_off_jira`` lists the answers)."""
+    ua = {"User-Agent": IE11}
+    unsortable = {"Accept": "application/json;Q=abc, text/plain"}
+    requests = [
+        ("GET", "/rest/api/3/serverInfo?cb=1", {}),
+        ("GET", "/rest/api/3/project/search", admin_h),
+        ("GET", "/rest/api/2/serverInfo", {"Accept": "application/xml"}),
+        ("POST", "/rest/api/3/search/jql", {**admin_h, "Content-Type": "text/plain"}),
+        ("GET", "/rest/agile/1.0/board", admin_h),
+        ("GET", "/rest/nope/thing", {}),
+        ("OPTIONS", "/rest/api/3/serverInfo", {}),
+        ("HEAD", "/rest/api/3/serverInfo", {}),
+        ("GET", "/rest/api/3/serverInfo", unsortable),
+        ("OPTIONS", "/rest/api/3/serverInfo", unsortable),
+        ("GET", "//rest/api/3/serverInfo", {}),
+    ]
+    for method, path, headers in requests:
+        r = client.request(
+            method, f"/atlassian{path}", headers={**headers, **ua}, follow_redirects=False
+        )
+        assert r.status_code == 302, (method, path)
+        assert r.headers["location"] == "http://testserver/unsupported-browser.jsp", path
+        assert r.content == b"", path
+        if method != "HEAD":
+            assert r.headers["content-length"] == "0", path
+        assert "content-type" not in r.headers, path
+        assert r.headers["timing-allow-origin"] == "*" and "x-arequestid" in r.headers, path
+        assert r.headers["x-content-type-options"] == "nosniff", path
+        for absent in ("cache-control", "x-aaccountid", "x-ratelimit-limit"):
+            assert absent not in r.headers, (path, absent)
+
+
+def test_jira_reads_only_the_first_user_agent_and_redirects_nothing_but_jira(client, admin_h):
+    """Two `User-Agent` headers: only the first decides, so IE11 then curl redirects and curl then
+    IE11 is served, as are the two halves sent apart. Confluence answers IE11 as any client, as does
+    `//atlassian/…`, a path of Backlot's own (``errors.atlassian.owns``), and the Connect-token 403
+    stands ahead of the redirect (``main.redirect_an_unsupported_browser_off_jira``)."""
+    url = "/atlassian/rest/api/3/serverInfo"
+
+    def status(*agents, extra=()):
+        headers = [*(("User-Agent", a) for a in agents), *extra]
+        return client.get(url, headers=headers, follow_redirects=False).status_code
+
+    assert status(IE11, "curl/8") == 302
+    assert status("curl/8", IE11) == 200
+    assert status("Trident/7.0;", "rv:11.0") == 200
+    assert status(IE11, extra=[("Authorization", "Bearer garbage")]) == 403
+    wiki = client.get("/atlassian/wiki/rest/api/space", headers={**admin_h, "User-Agent": IE11})
+    assert wiki.status_code == 200
+    # sent as a whole URL: httpx takes the `atlassian` of `//atlassian/…` for a host
+    doubled = {}
+    for agent in (IE11, "curl/8"):
+        r = client.get(
+            f"http://testserver/{url}", headers={"User-Agent": agent}, follow_redirects=False
+        )
+        doubled[agent] = (r.status_code, r.content)
+    assert doubled == dict.fromkeys((IE11, "curl/8"), (404, b'{"detail":"Not Found"}'))
 
 
 def test_jira_refuses_a_bearer_it_cannot_read_as_a_connect_token(client):
@@ -677,6 +1420,113 @@ def test_jira_answers_a_jwt_shaped_bearer_with_the_403_too(client):
     conf = client.get("/atlassian/wiki/rest/api/space", headers={"Authorization": f"Bearer {jws}"})
     assert conf.status_code == 403
     assert conf.json()["message"] == errors_atlassian.CONFLUENCE_FORBIDDEN
+
+
+def test_jira_refuses_a_bearer_it_cannot_read_on_rest_and_a_run_of_slashes(client):
+    refused = (403, {"error": errors_atlassian.CONNECT_TOKEN_UNREADABLE})
+    no_endpoint = (
+        404,
+        {
+            "type": "about:blank",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "No endpoint GET /rest.",
+            "instance": "/rest",
+        },
+    )
+    not_found = (404, {"detail": "Not Found"})
+    expected = {
+        # a run of slashes under the mount, which the gateway reads as one
+        # (``backlot.main.refuse_a_bearer_jira_cannot_read``), and the same paths with no credential
+        # as the control
+        ("/atlassian//rest/api/3/serverInfo", "Bearer garbage"): refused,
+        ("/atlassian///rest/api/3/serverInfo", "Bearer garbage"): refused,
+        ("/atlassian//rest/api/3/serverInfo", None): (200, None),
+        ("/atlassian///rest/api/3/serverInfo", None): (200, None),
+        # `/rest` itself, after one slash and after a run of them, with a bearer and with none
+        ("/atlassian/rest", "Bearer garbage"): refused,
+        ("/atlassian//rest", "Bearer garbage"): refused,
+        ("/atlassian///rest", "Bearer garbage"): refused,
+        ("/atlassian/rest", None): no_endpoint,
+        ("/atlassian//rest", None): no_endpoint,
+        ("/atlassian///rest", None): no_endpoint,
+        # the mount doubled, a path of Backlot's own (``errors.atlassian.owns``) with a bearer as
+        # with none, sent as a whole URL: httpx takes the `atlassian` of `//atlassian/…` for a host
+        ("http://testserver//atlassian/rest/api/3/serverInfo", "Bearer garbage"): not_found,
+        ("http://testserver//atlassian/rest/api/3/serverInfo", None): not_found,
+    }
+    answered = {}
+    for url, authorization in expected:
+        r = client.get(url, headers={"Authorization": authorization} if authorization else {})
+        answered[url, authorization] = (r.status_code, None if r.status_code == 200 else r.json())
+    assert answered == expected
+
+
+def test_jira_refuses_a_bearer_it_cannot_read_outside_rest_too(client):
+    """Each request in the table is refused with an unreadable bearer and answered as itself
+    with none, and a `GET` on each path after it is answered with the bearer exactly as with
+    none."""
+    refused = (403, errors_atlassian.connect_token_answer(None)[1])
+    expected = {
+        ("GET", "/atlassian/", "bearer"): refused,
+        ("GET", "/atlassian/", None): (302, None),
+        ("GET", "/atlassian/browse", "bearer"): refused,
+        ("GET", "/atlassian/browse", None): (200, None),
+        ("GET", "/atlassian/jira", "bearer"): refused,
+        ("GET", "/atlassian/jira", None): (404, None),
+        ("GET", "/atlassian/foo", "bearer"): refused,
+        ("GET", "/atlassian/foo", None): (404, None),
+        ("GET", "/atlassian/res", "bearer"): refused,
+        ("GET", "/atlassian/res", None): (404, None),
+        ("GET", "/atlassian/xrest", "bearer"): refused,
+        ("GET", "/atlassian/xrest", None): (404, None),
+        ("GET", "/atlassian/restx", "bearer"): refused,
+        ("GET", "/atlassian/restx", None): (404, None),
+        ("GET", "/atlassian/Rest", "bearer"): refused,
+        ("GET", "/atlassian/Rest", None): (404, None),
+        ("GET", "/atlassian/ex/jira/x", "bearer"): refused,
+        ("GET", "/atlassian/ex/jira/x", None): (404, None),
+        ("GET", "/atlassian/browse%2F", "bearer"): refused,
+        ("GET", "/atlassian/browse%2F", None): (200, None),
+        ("HEAD", "/atlassian/browse/", "bearer"): (403, b""),
+        ("HEAD", "/atlassian/browse/", None): (200, None),
+        ("POST", "/atlassian/browse/", "bearer"): refused,
+        ("POST", "/atlassian/browse/", None): (200, None),
+        ("PUT", "/atlassian/browse/", "bearer"): refused,
+        ("PUT", "/atlassian/browse/", None): (200, None),
+        ("DELETE", "/atlassian/browse/", "bearer"): refused,
+        ("DELETE", "/atlassian/browse/", None): (200, None),
+    }
+    answered = {}
+    for method, url, authorization in expected:
+        headers = {"Authorization": "Bearer usr-nope"} if authorization else {}
+        r = client.request(method, url, headers=headers, follow_redirects=False)
+        answered[method, url, authorization] = (
+            r.status_code,
+            r.content if r.status_code == 403 else None,
+        )
+    assert answered == expected
+    for path in (
+        "/browse/",
+        "/browse/x",
+        "/Browse/",
+        "/brows%65/x",
+        "/wiki",
+        "/wiki/",
+        "/wiki/nope",
+        "/wikix",
+        "/Wiki/nope",
+        "/wiki%2Fnope",
+    ):
+        url = f"/atlassian{path}"
+        with_bearer = client.get(
+            url, headers={"Authorization": "Bearer usr-nope"}, follow_redirects=False
+        )
+        without = client.get(url, follow_redirects=False)
+        assert (with_bearer.status_code, with_bearer.content) == (
+            without.status_code,
+            without.content,
+        ), path
 
 
 _SCHEMES = [
@@ -758,15 +1608,17 @@ def test_confluence_refuses_an_unresolvable_credential_with_its_own_403(client, 
 def test_confluence_answers_401_to_a_basic_credential_it_cannot_parse(client, raw):
     """Confluence's 403 is for a credential it read and rejected. A Basic value that is not one
     non-empty user and one non-empty password separated by a single colon is not one it can read,
-    and that is a 401 carrying the site's own OAuth realm — measured on both sites for each shape
-    below, and for a value that is not base64 at all. Backlot answers it in Confluence's JSON
-    envelope (`errors.atlassian.http_body`), where the real 401 is Tomcat's HTML page."""
+    and that is Tomcat's 401 page carrying the site's own OAuth realm — measured on both sites
+    for each shape below, and for a value that is not base64 at all."""
     r = client.get("/atlassian/wiki/rest/api/space", headers=_basic(raw))
     assert r.status_code == 401
-    # The literal, not the constant: comparing the body against the same constant the router
-    # emits passes whatever that constant says, and its value is the measured part — the title of
-    # the Tomcat page real answers with, kept because this envelope is JSON where that page is not.
-    assert r.json()["message"] == "Unauthorized"
+    assert r.headers["content-type"] == errors_atlassian.TOMCAT_MEDIA_TYPE
+    assert r.headers["content-language"] == "en"
+    # The literal title, not ``tomcat_page``'s output alone: comparing the body against the same
+    # template the router emits passes whatever that template says, and its title is the measured
+    # part — the page real answers with.
+    assert "<title>HTTP Status 401 – Unauthorized</title>" in r.text
+    assert r.text == errors_atlassian.tomcat_page(401)
     assert r.headers["www-authenticate"] == 'OAuth realm="http%3A%2F%2Ftestserver%2Fwiki"'
 
 
@@ -775,14 +1627,49 @@ def test_jira_reports_a_failed_credential_in_the_seraph_header(client):
     response including the 200s. The header is keyed on the username: a value carrying a non-empty
     user before its first colon gets it, and one without a colon, or with an empty user, does not
     — neither does a request that sent no credential at all."""
-    carries = client.get("/atlassian/rest/api/3/project/search", headers=FAILED_PAIR)
-    assert carries.headers["x-seraph-loginreason"] == "AUTHENTICATED_FAILED"
+    answers = {}
+    for path in ("/rest/api/3/project/search", "/rest/nope", "/rest", "//rest", "///rest"):
+        r = client.get(f"/atlassian{path}", headers=FAILED_PAIR)
+        answers[path] = (r.status_code, r.headers.get("x-seraph-loginreason"))
+    assert answers == {
+        "/rest/api/3/project/search": (200, "AUTHENTICATED_FAILED"),
+        "/rest/nope": (404, "AUTHENTICATED_FAILED"),
+        "/rest": (404, "AUTHENTICATED_FAILED"),
+        "//rest": (404, "AUTHENTICATED_FAILED"),
+        "///rest": (404, "AUTHENTICATED_FAILED"),
+    }
     for headers in ({}, _basic(":wrongtoken"), _basic("nobody@example.com")):
         answer = client.get("/atlassian/rest/api/3/project/search", headers=headers)
         assert "x-seraph-loginreason" not in answer.headers
     # Confluence carries no Seraph header on any of its answers.
     refused = client.get("/atlassian/wiki/rest/api/space", headers=FAILED_PAIR)
     assert "x-seraph-loginreason" not in refused.headers
+    # The site's web pages carry the header too, `/wikix` among them rather than Confluence's.
+    # Each row is a path and whether the failed pair was sent, with the status, media type and
+    # header real answered on Jira Cloud on 2026-11-19 (UTC).
+    page, seraph = "text/html;charset=utf-8", "AUTHENTICATED_FAILED"
+    pages = {
+        ("/atlassian/restx", True): (404, page, seraph),
+        ("/atlassian/foo", True): (404, page, seraph),
+        ("/atlassian/ex/jira/x", True): (404, page, seraph),
+        ("/atlassian/Rest", True): (404, page, seraph),
+        ("/atlassian/wikix", True): (404, page, seraph),
+        ("/atlassian/browse", True): (200, "text/html;charset=UTF-8", seraph),
+        ("/atlassian/", True): (302, None, seraph),
+        ("/atlassian/rest/nope", True): (404, "application/problem+json;charset=UTF-8", seraph),
+        ("/atlassian/wiki/nope", True): (302, None, None),
+        ("/atlassian/foo", False): (404, page, None),
+        ("/atlassian/restx", False): (404, page, None),
+    }
+    answered = {}
+    for path, failed in pages:
+        r = client.get(path, headers=FAILED_PAIR if failed else {}, follow_redirects=False)
+        answered[path, failed] = (
+            r.status_code,
+            r.headers.get("content-type"),
+            r.headers.get("x-seraph-loginreason"),
+        )
+    assert answered == pages
 
 
 def test_atlassian_error_keeps_the_atlassian_error_envelope(client):
@@ -858,7 +1745,9 @@ def test_jira_search_filtered_by_project(client, admin_h):
 
     # literal project name (a legitimate JQL project= token) narrows to that project's issues
     by_name = client.get(
-        "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project = payments"}
+        "/atlassian/rest/api/3/search/jql",
+        headers=admin_h,
+        params={"jql": "project = payments", "fields": "summary,project"},
     ).json()
     titles = {i["fields"]["summary"] for i in by_name["issues"]}
     assert titles == {
@@ -872,7 +1761,7 @@ def test_jira_search_filtered_by_project(client, admin_h):
     by_key = client.get(
         "/atlassian/rest/api/3/search/jql",
         headers=admin_h,
-        params={"jql": f"project = {synth_key}"},
+        params={"jql": f"project = {synth_key}", "fields": "summary,project"},
     ).json()
     assert {i["fields"]["summary"] for i in by_key["issues"]} == titles
 
@@ -880,9 +1769,10 @@ def test_jira_search_filtered_by_project(client, admin_h):
     # the synthesized one above -- the served spelling resolves...
     served_key = by_key["issues"][0]["key"]
     assert served_key.startswith(synth_key + "-")
-    assert (
-        client.get(f"/atlassian/rest/api/3/issue/{served_key}", headers=admin_h).status_code == 200
+    report = client.get(
+        f"/atlassian/rest/api/3/issue/{served_key}", headers=admin_h, params={"fields": "project"}
     )
+    assert report.status_code == 200, report.text
     # ...but the literal container NAME as an issue-key prefix does not, even though it resolves
     # perfectly well as a JQL project TOKEN just above: `_jira_container_for_key`'s three-way
     # tolerance (provided prefix / synthesized key / literal name) is a deliberate affordance for
@@ -894,6 +1784,16 @@ def test_jira_search_filtered_by_project(client, admin_h):
     aliased = client.get(f"/atlassian/rest/api/3/issue/payments-{suffix}", headers=admin_h)
     assert aliased.status_code == 404
 
+    # an issue's `fields.project`, from `issue/{key}` and from `search/jql` alike, lists `self`
+    # first and ends it in the project's `id`
+    project = report.json()["fields"]["project"]
+    assert project["self"] == f"http://testserver/rest/api/3/project/{project['id']}"
+    expected_fields = ["self", "id", "key", "name", "projectTypeKey", "simplified", "avatarUrls"]
+    assert list(project) == expected_fields
+    assert [list(issue["fields"]["project"].items()) for issue in by_key["issues"]] == [
+        list(project.items())
+    ] * len(by_key["issues"])
+
     # an unresolvable project is strict: zero results, not the unfiltered corpus
     bogus = client.get(
         "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project = BOGUS_NOPE"}
@@ -904,11 +1804,870 @@ def test_jira_search_filtered_by_project(client, admin_h):
     # is the only Jira project in the SAMPLE corpus -- the earlier assertions are what prove
     # filtering, not this equality). It still has to RESTRICT, or real refuses it: an empty jql,
     # and an `ORDER BY` alone, are both the unbounded refusal -- see
-    # test_jira_search_refuses_no_jql_at_all.
+    # test_jira_search_reads_a_jql_as_real_does.
     unfiltered = client.get(
-        "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project is not EMPTY"}
+        "/atlassian/rest/api/3/search/jql",
+        headers=admin_h,
+        params={"jql": "project is not EMPTY", "fields": "summary,project"},
     ).json()
     assert {i["fields"]["summary"] for i in unfiltered["issues"]} == titles
+
+
+def test_jira_search_orders_the_match_set_before_paging(tmp_path):
+    """Each row appends a clause to 'project = PAY' and lists the keys in page order.
+    See store._jira_order_by for the measurements of statuses, aliases, and tie order.
+    """
+    corpus = [
+        {
+            "source_type": "jira",
+            "key": f"PAY-{number}",
+            "project": "pay",
+            "title": title,
+            "content": "Relevant payment work",
+            "author_email": "owner@example.com",
+            "assignee": "owner@example.com",
+            "status": status,
+            "created": f"2026-02-{created:02}T00:00:00Z",
+            "updated": f"2026-03-{updated:02}T00:00:00Z",
+        }
+        for number, title, status, created, updated in (
+            (1, "Payment 1", "To Do", 2, 3),
+            (2, "Payment 2", "To Do", 3, 1),
+            (10, "payment 10", "In Progress", 1, 2),
+        )
+    ]
+    rows = [
+        ("", [2, 1, 10]),
+        (" ORDER BY created", [2, 1, 10]),
+        (" order by created asc", [10, 1, 2]),
+        (' ORDER BY "updated" ASC', [2, 10, 1]),
+        (" ORDER BY key ASC", [1, 2, 10]),
+        (" ORDER BY key DESC", [10, 2, 1]),
+        (" ORDER BY issueKey ASC", [1, 2, 10]),
+        (" ORDER BY workItemKey DESC", [10, 2, 1]),
+        (" ORDER BY createdDate ASC", [10, 1, 2]),
+        (" ORDER BY updatedDate ASC", [2, 10, 1]),
+        (" ORDER BY status ASC, key DESC", [2, 1, 10]),
+        (" ORDER BY status ASC", [2, 1, 10]),
+        (" ORDER BY status DESC", [10, 2, 1]),
+        (" ORDER BY status", [10, 2, 1]),
+        (" ORDER BY summary ASC", [1, 10, 2]),
+        (" ORDER BY summary DESC", [2, 10, 1]),
+        (" ORDER BY summary", [1, 10, 2]),
+        (" ORDER BY nosuch", [2, 1, 10]),
+        (" AND summary ~ Payment ORDER BY key DESC", [10, 2, 1]),
+        (" AND assignee is not EMPTY ORDER BY key ASC", [1, 2, 10]),
+        (" AND key != PAY-1 ORDER BY key DESC", [10, 2]),
+        (" AND summary ~ Payment AND issuekey in (PAY-1, PAY-10) ORDER BY key DESC", [10, 1]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        answers = {}
+        for suffix, _ in rows:
+            params = {"jql": f"project = PAY{suffix}", "maxResults": 1, "fields": "summary"}
+            pages = []
+            for _ in corpus:
+                response = client.get(
+                    "/atlassian/rest/api/3/search/jql", headers=headers, params=params
+                )
+                page = response.json()
+                pages.append(
+                    (response.status_code, [issue["key"] for issue in page.get("issues", [])])
+                )
+                if page.get("isLast") or "nextPageToken" not in page:
+                    break
+                params["nextPageToken"] = page["nextPageToken"]
+            answers[suffix] = (pages, page.get("isLast"))
+    expected = {
+        suffix: ([(200, [f"PAY-{number}"]) for number in keys], True) for suffix, keys in rows
+    }
+    assert answers == expected
+
+
+def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
+    each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`
+    and `_labels_from_jql`. Ann created two issues and bo one; cy reported bo's, and the other
+    two name no reporter, so they are served with their creator. In a row, `{ann_key}`, `{bo_key}`,
+    `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's issues,
+    `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a zero
+    before its number, `{todo_id}` and `{task_id}` are the ids of the status and the type ann's
+    issue serves, and `{ann}` is ann's account id."""
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": doc_id,
+            "project": "pay",
+            "title": title,
+            "content": "c",
+            "author_email": assignee or "ann.lee@x.com",
+            "status": status,
+            "issuetype": issuetype,
+            "labels": {"j1": ["v2", "security"], "j3": ["status"]}.get(doc_id, []),
+            **({"assignee": assignee} if assignee else {}),
+            **({"reporter": "cy.ray@x.com"} if doc_id == "j2" else {}),
+            **({"content": "the creator is null"} if doc_id == "j1" else {}),
+        }
+        for doc_id, title, assignee, status, issuetype in (
+            ("j1", "ann's", "ann.lee@x.com", "To Do", "Task"),
+            ("j2", "bo's", "bo.kim@x.com", "In Progress", "Bug"),
+            ("j3", "nobody's", None, "Done", "Task"),
+        )
+    ]
+    ann = synth.atlassian_account_id("ann.lee@x.com")
+    bo = synth.atlassian_account_id("bo.kim@x.com")
+    cy = synth.atlassian_account_id("cy.ray@x.com")
+    rows = [
+        (f"assignee = {ann}", ["ann's"]),
+        (f'assignee = "{ann}"', ["ann's"]),
+        (f"assignee = {ann.upper()}", []),
+        ('assignee = "ANN.LEE@x.com"', ["ann's"]),
+        ('assignee = "Ann Lee"', ["ann's"]),
+        ('assignee = "ann lee"', ["ann's"]),
+        ("assignee = nosuchuser", []),
+        (f"assignee in ({ann}, {bo})", ["ann's", "bo's"]),
+        ('assignee in ("Ann Lee", nosuchuser)', ["ann's"]),
+        (f"assignee != {ann}", ["bo's"]),
+        (f"assignee not in ({ann})", ["bo's"]),
+        ("assignee is EMPTY", ["nobody's"]),
+        ("assignee is not EMPTY", ["ann's", "bo's"]),
+        ("assignee = EMPTY", ["nobody's"]),
+        ("assignee = null", ["nobody's"]),
+        ("assignee in (EMPTY)", ["nobody's"]),
+        ('assignee = "EMPTY"', []),
+        ("assignee in (currentUser())", ["bo's"]),
+        ("assignee in (EMPTY, currentUser())", ["bo's", "nobody's"]),
+        ("(assignee is EMPTY OR assignee is not EMPTY)", ["ann's", "bo's", "nobody's"]),
+        (f"assignee = {ann} AND summary ~ ann", ["ann's"]),
+        ("assignee = currentUser()", ["bo's"]),
+        (f"reporter = {cy}", ["bo's"]),
+        (f'reporter = "{cy}"', ["bo's"]),
+        (f"reporter = {cy.upper()}", []),
+        (f"reporter = {ann}", ["ann's", "nobody's"]),
+        (f"reporter = {bo}", []),
+        ('reporter = "CY.RAY@x.com"', ["bo's"]),
+        ('reporter = "Cy Ray"', ["bo's"]),
+        ('reporter = "cy ray"', ["bo's"]),
+        ('reporter = "Cy"', []),
+        ("reporter = nosuchuser", []),
+        (f"reporter in ({cy}, {ann})", ["ann's", "bo's", "nobody's"]),
+        ('reporter in ("Cy Ray", nosuchuser)', ["bo's"]),
+        (f"reporter != {ann}", ["bo's"]),
+        (f"reporter != {cy}", ["ann's", "nobody's"]),
+        (f"reporter not in ({cy})", ["ann's", "nobody's"]),
+        ("reporter != nobody", ["ann's", "bo's", "nobody's"]),
+        ("reporter = nobody", []),
+        ("reporter is EMPTY", []),
+        ("reporter = EMPTY", []),
+        ("reporter in (EMPTY)", []),
+        ("reporter is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("reporter = currentUser()", []),
+        ("reporter != currentUser()", ["ann's", "bo's", "nobody's"]),
+        ("reporter in (currentUser(), nosuchuser)", []),
+        (f"reporter = {cy} AND creator = {bo}", ["bo's"]),
+        (f"reporter = {cy} AND creator = {ann}", []),
+        (f"(reporter = {cy} OR reporter != {cy})", ["ann's", "bo's", "nobody's"]),
+        ('"reporter" = "Cy Ray"', ["bo's"]),
+        (f"creator = {bo}", ["bo's"]),
+        (f'creator = "{bo}"', ["bo's"]),
+        (f"creator = {bo.upper()}", []),
+        (f"creator = {ann}", ["ann's", "nobody's"]),
+        (f"creator = {cy}", []),
+        ('creator = "BO.KIM@x.com"', ["bo's"]),
+        ('creator = "Bo Kim"', ["bo's"]),
+        ('creator = "bo kim"', ["bo's"]),
+        ('creator = "Bo"', []),
+        ("creator = nosuchuser", []),
+        (f"creator in ({bo}, {ann})", ["ann's", "bo's", "nobody's"]),
+        ('creator in ("Bo Kim", nosuchuser)', ["bo's"]),
+        (f"creator != {ann}", ["bo's"]),
+        (f"creator not in ({bo})", ["ann's", "nobody's"]),
+        ("creator != nobody", ["ann's", "bo's", "nobody's"]),
+        ("creator = nobody", []),
+        ("creator is EMPTY", []),
+        ("creator = EMPTY", []),
+        ("creator is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("creator = currentUser()", ["bo's"]),
+        ("creator in (currentUser())", ["bo's"]),
+        ("creator != currentUser()", ["ann's", "nobody's"]),
+        ("creator not in (currentUser())", ["ann's", "nobody's"]),
+        ('"creator" = "Bo Kim"', ["bo's"]),
+        (f"reporter != {ann} AND reporter != {cy}", []),
+        ("creator is not EMPTY AND creator = currentUser()", ["bo's"]),
+        (f"assignee is not EMPTY AND assignee = {ann}", ["ann's"]),
+        # a clause beside a `NOT` is not read, and the words `text ~` searches for are no clause
+        ("NOT (reporter = nobody)", ["ann's", "bo's", "nobody's"]),
+        ("NOT creator = nobody", ["ann's", "bo's", "nobody's"]),
+        ('text ~ "creator is null"', ["ann's"]),
+        ("key = {ann_key}", ["ann's"]),
+        ("key = {ann_key_lower}", ["ann's"]),
+        ("issuekey = {ann_key}", ["ann's"]),
+        ('key = "{ann_key}"', ["ann's"]),
+        ("id = {ann_id}", ["ann's"]),
+        ('id = "{ann_id}"', ["ann's"]),
+        ("key = {ann_key_zero}", []),
+        ("id = 0{ann_id}", []),
+        ("key in ({ann_key}, {bo_key})", ["ann's", "bo's"]),
+        ("key in ({ann_key_lower}, {bo_key})", ["ann's", "bo's"]),
+        ("id in ({ann_id}, {bo_id})", ["ann's", "bo's"]),
+        ("issuekey in ({ann_key}, {bo_key})", ["ann's", "bo's"]),
+        ("key = PAY-99999", []),
+        ("key = NOPE-1", []),
+        ("key != {ann_key}", ["bo's", "nobody's"]),
+        ("key != {ann_key_lower}", ["bo's", "nobody's"]),
+        ("issuekey != {ann_key}", ["bo's", "nobody's"]),
+        ("id != {ann_id}", ["bo's", "nobody's"]),
+        ("key is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("key not in (NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("key not in ({ann_key})", ["bo's", "nobody's"]),
+        ("key in ({ann_key}, {bo_key}) AND key != {bo_key}", ["ann's"]),
+        ("key = {bo_key} AND assignee = {ann}", []),
+        ("(key = {ann_key} OR key != {ann_key})", ["ann's", "bo's", "nobody's"]),
+        ("key != {ann_key} ORDER BY key", ["bo's", "nobody's"]),
+        ("key = {ann_key} AND key = {bo_key}", []),
+        ("key = {ann_key} && key != {ann_key}", []),
+        ("(key = {ann_key} || key != {ann_key})", ["ann's", "bo's", "nobody's"]),
+        ("NOT (key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("!(key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ('summary ~ "key = NOPE-1"', []),
+        ('status = "To Do"', ["ann's"]),
+        ('status = "to do"', ["ann's"]),
+        ('status = "In Progress"', ["bo's"]),
+        ("status = Done", ["nobody's"]),
+        ('status in ("To Do", "In Progress")', ["ann's", "bo's"]),
+        ('status != "To Do"', ["bo's", "nobody's"]),
+        ('status = "No Such Status"', []),
+        ("issuetype = Task", ["ann's", "nobody's"]),
+        ("issuetype = Nope", []),
+        ('status = "To Do" AND issuetype = Task', ["ann's"]),
+        ("status = Done AND assignee is not EMPTY", []),
+        ('status not in ("No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ('status not in ("To Do")', ["bo's", "nobody's"]),
+        ("issuetype not in (Task)", ["bo's"]),
+        ("type = Task", ["ann's", "nobody's"]),
+        ("type != Task", ["bo's"]),
+        ('STATUS = "TO DO"', ["ann's"]),
+        ('issuetype = "Tas\u212a"', ["ann's", "nobody's"]),
+        ('status = "In Progre\u017fs"', []),
+        ('status = " To Do"', []),
+        ("status = {todo_id}", ["ann's"]),
+        ('status = "{todo_id}"', ["ann's"]),
+        ("issuetype = {task_id}", ["ann's", "nobody's"]),
+        ("status = EMPTY", []),
+        ("issuetype = null", []),
+        ("status is EMPTY", []),
+        ('status in ("To Do", EMPTY)', ["ann's"]),
+        ("status != EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("status is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("status in (EMPTY)", []),
+        ('status = "EMPTY"', []),
+        ("issuetype is EMPTY", []),
+        ("status != null", ["ann's", "bo's", "nobody's"]),
+        ("status not in (EMPTY)", ["ann's", "bo's", "nobody's"]),
+        ("status = 99999", []),
+        ("status != {todo_id}", ["bo's", "nobody's"]),
+        ("status not in ({todo_id})", ["bo's", "nobody's"]),
+        ('status in ({todo_id}, "In Progress")', ["ann's", "bo's"]),
+        ("type = {task_id}", ["ann's", "nobody's"]),
+        ("type in (Bug, Nope)", ["bo's"]),
+        ("type not in (Task)", ["bo's"]),
+        ('status not in ("To Do") AND type = Task', ["nobody's"]),
+        ("(status = Done OR status != Done)", ["ann's", "bo's", "nobody's"]),
+        ('NOT (status = "No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ('"status" = "To Do"', ["ann's"]),
+        ('"Status" = "In Progress"', ["bo's"]),
+        ("'status' = \"In Progress\"", ["bo's"]),
+        ('"status" != "To Do"', ["bo's", "nobody's"]),
+        ('"issuetype" = Bug', ["bo's"]),
+        ('"type" = Bug', ["bo's"]),
+        ('"key" = {ann_key}', ["ann's"]),
+        ('"issuekey" in ({ann_key}, {bo_key})', ["ann's", "bo's"]),
+        ('"summary" ~ nobody', ["nobody's"]),
+        ('"text" ~ nobody', ["nobody's"]),
+        ('"assignee" is EMPTY', ["nobody's"]),
+        ('"assignee" is not EMPTY', ["ann's", "bo's"]),
+        ('("status" = Done OR "status" != Done)', ["ann's", "bo's", "nobody's"]),
+        ('NOT ("status" = "No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ("labels = V2", ["ann's"]),
+        ('labels = "v2"', ["ann's"]),
+        ("labels = v", []),
+        ("labels in (v2, nosuch)", ["ann's"]),
+        ("labels != v2", ["nobody's"]),
+        ("labels not in (v2, status)", []),
+        ("labels is EMPTY", ["bo's"]),
+        ("labels is not EMPTY", ["ann's", "nobody's"]),
+        ("labels = EMPTY", ["bo's"]),
+        ("labels = null", ["bo's"]),
+        ("labels = NULL", ["bo's"]),
+        ("labels in (EMPTY)", ["bo's"]),
+        ("labels in (nosuch, EMPTY)", ["bo's"]),
+        ('labels = "EMPTY"', []),
+        ("labels != EMPTY", ["ann's", "nobody's"]),
+        ("labels = v2 AND labels = security", ["ann's"]),
+        ("labels = v2 AND labels = status", []),
+        ('labels = "status" AND "status" = Done', ["nobody's"]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        tokens = {u["email"]: u["token"] for u in written["users"]}
+
+        def titles(clause, token, **params):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {token}"},
+                params={
+                    "jql": f"project = pay AND {clause}",
+                    "maxResults": 50,
+                    "fields": "summary,status,issuetype",
+                    **params,
+                },
+            )
+            assert r.status_code == 200, r.text
+            return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
+
+        admin = written["admin_token"]
+        served = {
+            i["fields"]["summary"]: i
+            for i in titles("(assignee is EMPTY OR assignee is not EMPTY)", admin)[1]["issues"]
+        }
+        names = {
+            "ann": ann,
+            "ann_key": served["ann's"]["key"],
+            "ann_key_lower": served["ann's"]["key"].lower(),
+            "ann_key_zero": served["ann's"]["key"].replace("-", "-0"),
+            "ann_id": served["ann's"]["id"],
+            "bo_key": served["bo's"]["key"],
+            "bo_id": served["bo's"]["id"],
+            "todo_id": served["ann's"]["fields"]["status"]["id"],
+            "task_id": served["ann's"]["fields"]["issuetype"]["id"],
+        }
+        answers = {
+            clause: titles(
+                clause.format(**names),
+                tokens["bo.kim@x.com"] if "currentUser" in clause else admin,
+            )[0]
+            for clause, _ in rows
+        }
+        assert answers == {clause: want for clause, want in rows}
+
+        # the page is cut from what the clause keeps, so `isLast` and `nextPageToken` agree with it
+        first, page = titles("assignee is not EMPTY", admin, maxResults=1)
+        assert len(first) == 1 and page["isLast"] is False and page["nextPageToken"]
+        token = page["nextPageToken"]
+        second, page = titles("assignee is not EMPTY", admin, maxResults=1, nextPageToken=token)
+        assert sorted(first + second) == ["ann's", "bo's"] and page["isLast"] is True
+        key_clause = "key != {ann_key}".format(**names)
+        first, page = titles(key_clause, admin, maxResults=1)
+        assert len(first) == 1 and page["isLast"] is False and page["nextPageToken"]
+        token = page["nextPageToken"]
+        second, page = titles(key_clause, admin, maxResults=1, nextPageToken=token)
+        assert sorted(first + second) == ["bo's", "nobody's"] and page["isLast"] is True
+
+
+def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypatch):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps in
+    the order of `ORDER BY summary`, as bo, with `{bo}` bo's account id; what each was measured to
+    keep is at `_assignee_history_from_jql`. `was bo's` and `never's` copy the two kinds of issue
+    the measurement's six come to: an assignee that became bo and went back to nobody, and no
+    assignee at all. The others are states the measurement did not have: `by id's` has that history
+    written as account ids with no names, `reassigned` has a move from ann to bo, `created bo's`
+    and `created ann's` were assigned when they were made and have no changelog, `ann then bo's`
+    went from nobody to ann to bo in two changes, `other id's` has ann's account id beside bo's
+    name, `unknown's` has an assignee named Unknown, `status only's` changes only its status (and
+    has an entry with no items), `wrapped's` keeps its changelog as an object with `histories` and
+    `junk's` as entries that are not changes, and `carol's` went from nobody to `{carol}`, Carol
+    Day, an account no other row of the corpus names."""
+
+    def history(*changes, field="assignee"):
+        return [
+            {
+                "id": str(n),
+                "created": f"2026-11-28T07:49:{30 + n}.222+0000",
+                "items": [{"field": field, **change}],
+            }
+            for n, change in enumerate(changes, 1)
+        ]
+
+    bo = synth.atlassian_account_id("bo.kim@x.com")
+    ann = synth.atlassian_account_id("ann.lee@x.com")
+    carol = synth.atlassian_account_id("carol.day@x.com")
+    no_one = {"from": None, "fromString": None}
+    issue = {
+        "source_type": "jira",
+        "project": "pay",
+        "content": "c",
+        "author_email": "bo.kim@x.com",
+        "issuetype": "Task",
+        "status": "To Do",
+        "created": "2026-11-28T07:40:00Z",
+    }
+    # title: its changelog, its assignee and its status
+    issues = {
+        "was bo's": (
+            history(
+                {**no_one, "toString": "Bo Kim"},
+                {"fromString": "Bo Kim", "to": None, "toString": None},
+            ),
+            None,
+            "To Do",
+        ),
+        "never's": (None, None, "To Do"),
+        "by id's": (history({**no_one, "to": bo}, {"from": bo, "to": None}), None, "To Do"),
+        "reassigned": (history({"from": ann, "to": bo}), "bo.kim@x.com", "To Do"),
+        "created bo's": (None, "bo.kim@x.com", "Done"),
+        "created ann's": (None, "ann.lee@x.com", "To Do"),
+        "ann then bo's": (
+            history(
+                {**no_one, "to": ann, "toString": "Ann Lee"},
+                {"from": ann, "fromString": "Ann Lee", "to": bo, "toString": "Bo Kim"},
+            ),
+            "bo.kim@x.com",
+            "To Do",
+        ),
+        "other id's": (
+            history({**no_one, "to": ann, "toString": "Bo Kim"}),
+            "ann.lee@x.com",
+            "To Do",
+        ),
+        "carol's": (history({**no_one, "to": carol, "toString": "Carol Day"}), None, "To Do"),
+        "unknown's": (history({**no_one, "toString": "Unknown"}), None, "To Do"),
+        "status only's": (
+            [
+                *history({"fromString": "To Do", "toString": "Done"}, field="status"),
+                {"id": "9", "created": "2026-11-28T07:50:00.000+0000"},
+            ],
+            None,
+            "To Do",
+        ),
+        "wrapped's": ({"histories": history({**no_one, "toString": "Bo Kim"})}, None, "To Do"),
+        "junk's": (
+            [
+                None,
+                {"items": None},
+                {"items": [None, "assignee"]},
+                *history({"fromString": 7, "toString": ["Bo Kim"]}),
+            ],
+            None,
+            "To Do",
+        ),
+    }
+    corpus = [
+        {
+            **issue,
+            "doc_id": f"j{n}",
+            "title": title,
+            "status": status,
+            **({"changelog": log} if log else {}),
+            **({"assignee": assignee} if assignee else {}),
+        }
+        for n, (title, (log, assignee, status)) in enumerate(issues.items(), 1)
+    ]
+
+    def order(*titles):
+        return sorted(titles, key=str.lower)
+
+    everyone = order(*issues)
+    was_bo = order(
+        "by id's", "ann then bo's", "created bo's", "reassigned", "was bo's", "wrapped's"
+    )
+    was_empty = order(
+        "by id's", "ann then bo's", "carol's", "other id's", "unknown's", "was bo's", "wrapped's"
+    )
+    never_bo = order(*set(everyone) - set(was_bo))
+    changed = order(
+        "by id's",
+        "ann then bo's",
+        "carol's",
+        "other id's",
+        "reassigned",
+        "unknown's",
+        "was bo's",
+        "wrapped's",
+    )
+    rows = [
+        # the clause as written: bo is assigned `created bo's`, `reassigned` and `ann then bo's`
+        ("assignee = currentUser()", order("ann then bo's", "created bo's", "reassigned")),
+        # the WAS family reads the changelog and the assignee an issue holds now
+        ("assignee was currentUser()", was_bo),
+        ("assignee was in (currentUser())", was_bo),
+        ("assignee was EMPTY", was_empty),
+        ("assignee was in (EMPTY)", was_empty),
+        ("assignee was not currentUser()", never_bo),
+        ("assignee was not in (currentUser())", never_bo),
+        ("assignee was not in (currentUser(), currentUser())", never_bo),
+        # each value of a list hits an issue the other does not, in either order
+        ("assignee was in (currentUser(), EMPTY)", order(*set(was_bo) | set(was_empty))),
+        ("assignee was in (EMPTY, currentUser())", order(*set(was_bo) | set(was_empty))),
+        ("assignee was in (currentUser(), currentUser())", was_bo),
+        # CHANGED reads the transitions alone, and from and to are the two sides of one change
+        ("assignee changed", changed),
+        ("assignee changed from currentUser()", ["by id's", "was bo's"]),
+        ("assignee changed to EMPTY", ["by id's", "was bo's"]),
+        ("assignee changed from EMPTY", was_empty),
+        (
+            "assignee changed to currentUser()",
+            order("by id's", "ann then bo's", "reassigned", "was bo's", "wrapped's"),
+        ),
+        ("assignee changed from EMPTY to currentUser()", ["by id's", "was bo's", "wrapped's"]),
+        # the keywords in any case, the field quoted, and tabs and newlines between the tokens
+        ("ASSIGNEE WAS currentUser ( )", was_bo),
+        ("assignee\tWAS\nIN\t(currentuser(),\nempty)", order(*set(was_bo) | set(was_empty))),
+        ('"assignee" changed', changed),
+        ("assignee changed ORDER BY summary DESC", changed[::-1]),
+        # each clause narrows the answer, with the other filters
+        ("assignee was currentUser() AND assignee was EMPTY", order(*set(was_bo) & set(was_empty))),
+        ("assignee = currentUser() AND assignee was EMPTY", ["ann then bo's"]),
+        ("status = Done AND assignee was currentUser()", ["created bo's"]),
+        ("status = Done AND assignee was not currentUser()", []),
+        ("(assignee was currentUser() AND status = Done)", ["created bo's"]),
+        # left unread, so every issue stays: an `OR` or a `NOT`, a time or an author
+        ("(assignee was currentUser() OR assignee was EMPTY)", everyone),
+        ("NOT assignee was currentUser()", everyone),
+        ("assignee was currentUser() by nosuchuser", everyone),
+        ("assignee was in (currentUser()) by nosuchuser", everyone),
+        ('assignee was currentUser() after "2026-11-29"', everyone),
+        ('assignee was currentUser() before "2026-11-27"', everyone),
+        ('assignee was currentUser() on "2026-11-27"', everyone),
+        ('assignee was currentUser() during ("2026-11-27", "2026-11-28")', everyone),
+        ("assignee changed by nosuchuser", everyone),
+        # a name nobody in the corpus has keeps no issue (measured: `was nosuchuser` and
+        # `changed from nosuchuser` answered none, with no warning), alone or as a whole list
+        ("assignee was nosuchuser", []),
+        ("assignee changed from nosuchuser", []),
+        ('assignee was "no such user"', []),
+        ("assignee was in (nosuchuser)", []),
+        ("assignee was in (nosuchuser, other)", []),
+        ("assignee changed to nosuchuser", []),
+        ("assignee changed from nosuchuser to other", []),
+        ("assignee changed from EMPTY to nosuchuser", []),
+        ('assignee was "EMPTY"', []),
+        ('assignee changed from "empty"', []),
+        # a name or an account id a user has is not measured, so it is left unread
+        ('assignee was "bo kim"', everyone),
+        ('assignee was "Ann Lee"', everyone),
+        ("assignee was {bo}", everyone),
+        ('assignee was "bo.kim@x.com"', everyone),
+        ('assignee was "BO.KIM@X.COM"', everyone),
+        ("assignee was in ({bo})", everyone),
+        ('assignee was in ("bo kim", "ann lee")', everyone),
+        ('assignee was in ("bo kim", nosuchuser)', everyone),
+        ("assignee changed to {bo}", everyone),
+        ('assignee changed to "Bo Kim"', everyone),
+        ('assignee changed from "ann lee"', everyone),
+        ("assignee changed from {bo} to nosuchuser", everyone),
+        # and so is one that only a change to an assignee has
+        ('assignee was "carol day"', everyone),
+        ("assignee was {carol}", everyone),
+        ("assignee changed to {carol}", everyone),
+        # a list that mixes names with other values, and a name under `was not`
+        ("assignee was in (currentUser(), nosuchuser)", everyone),
+        ("assignee was in (nosuchuser, EMPTY)", everyone),
+        ("assignee was not nosuchuser", everyone),
+        ("assignee was not in (nosuchuser)", everyone),
+        ("assignee was not in (currentUser(), nosuchuser)", everyone),
+        ('assignee was "currentUser"()', everyone),
+        ("assignee was nosuchuser by other", everyone),
+        # a function other than currentUser(), `null`, and `EMPTY` under `was not`
+        ("assignee was currentLogin()", everyone),
+        ("assignee was currentUser(x)", everyone),
+        ("assignee changed from currentLogin()", everyone),
+        ("assignee was null", everyone),
+        ("assignee changed to null", everyone),
+        ("assignee was not EMPTY", everyone),
+        ("assignee was not in (currentUser(), EMPTY)", everyone),
+        # a clause that is not read whole: both sides in the other order, a side twice, a `from`
+        # after `was`, and a value or a list that is a group
+        ("assignee changed to currentUser() from EMPTY", everyone),
+        ("assignee changed from EMPTY from currentUser()", everyone),
+        ("assignee changed to EMPTY to currentUser()", everyone),
+        ("assignee changed from EMPTY to currentUser() to EMPTY", everyone),
+        ("assignee was currentUser() from EMPTY", everyone),
+        ("assignee was currentUser() to EMPTY", everyone),
+        ("assignee was (currentUser())", everyone),
+        ("assignee was in ((currentUser()))", everyone),
+        ("assignee was in (EMPTY, (currentUser()))", everyone),
+        ("assignee changed from (currentUser())", everyone),
+        # a clause inside the values of another is no clause of the query
+        ('component = "x OR assignee was currentUser()"', everyone),
+        ('component = "x) AND assignee was currentUser()"', everyone),
+        ("component = f(assignee was currentUser())", everyone),
+        ("component = f(x, assignee changed to EMPTY)", everyone),
+        ("component in (assignee, x) AND assignee was currentUser()", was_bo),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        tokens = {u["email"]: u["token"] for u in written["users"]}
+        warned = {}
+
+        def search(clause, token, **params):
+            order_by = "" if "ORDER BY" in clause else " ORDER BY summary"
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {token}"},
+                params={
+                    "jql": f"project = pay AND {clause}{order_by}",
+                    "fields": "summary",
+                    **params,
+                },
+            )
+            assert r.status_code == 200, r.text
+            warned[clause] = r.json().get("warningMessages")
+            return [i["fields"]["summary"] for i in r.json()["issues"]], r.json()
+
+        answers = {
+            clause: search(clause.format(bo=bo, carol=carol), tokens["bo.kim@x.com"])[0]
+            for clause, _ in rows
+        }
+        assert answers == {clause: want for clause, want in rows}
+        # Jira's unknown-user warning is not written for these
+        assert not any(warned.values())
+        # the admin token is no one's account, so `currentUser()` names nobody there
+        admin = written["admin_token"]
+        assert search("assignee was currentUser()", admin)[0] == []
+        assert search("assignee was not currentUser()", admin)[0] == everyone
+        # the page is cut from what the clause keeps: a hit after a candidate it drops comes in
+        # the page it is, and the last page is the last
+        pages, token = [], None
+        while True:
+            titles, page = search(
+                "assignee was currentUser()",
+                tokens["bo.kim@x.com"],
+                maxResults=4,
+                **({"nextPageToken": token} if token else {}),
+            )
+            pages.append((titles, page["isLast"]))
+            token = page.get("nextPageToken")
+            if page["isLast"]:
+                break
+        assert pages == [(was_bo[:4], False), (was_bo[4:], True)]
+        # the users the corpus has are read once, and only for a clause that names one
+        looked_up = []
+        known_users = routers_atlassian._jira_known_users
+        monkeypatch.setattr(
+            routers_atlassian,
+            "_jira_known_users",
+            lambda *a: looked_up.append(a) or known_users(*a),
+        )
+        for clause in ("status = Done", 'assignee = "bo.kim@x.com"', "assignee was currentUser()"):
+            search(clause, tokens["bo.kim@x.com"])
+        assert looked_up == []
+        search("assignee was nosuchuser AND assignee changed to other", tokens["bo.kim@x.com"])
+        assert len(looked_up) == 1
+
+
+def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
+    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
+    what real was measured to keep is at `_date_from_jql` and `_jql_moment`. `recent` was created
+    ten days and updated two hours before the test ran."""
+    now = int(time.time())
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": title,
+            "project": "pay",
+            "title": title,
+            "content": "c",
+            "author_email": "ann.lee@x.com",
+            "created": created,
+            "updated": updated,
+        }
+        for title, created, updated in (
+            ("september", "2026-09-03T10:00:00Z", "2026-09-04T10:00:00Z"),
+            ("november", "2026-11-16T07:00:00Z", "2026-11-20T07:00:00Z"),
+            ("recent", now - 10 * 86400, now - 7200),
+        )
+    ]
+    every = ["november", "recent", "september"]
+    rows = [
+        ('created >= "2026-03-01"', every),
+        ('"created" >= "2026-11-01"', ["november", "recent"]),
+        ("'updated' < \"2026-11-01\"", ["september"]),
+        ('"UPDATED" >= "2026-11-18"', ["november", "recent"]),
+        ('created < "2026-02-01"', []),
+        ('created >= "2026-11-01"', ["november", "recent"]),
+        ('created < "2026-11-01"', ["september"]),
+        ('created > "2026-09-03" AND created < "2026-11-16"', ["september"]),
+        ('created = "2026-11-16"', []),
+        ('created = "2026-11-16 07:00"', ["november"]),
+        ('created <= "2026/11/16 07:00"', ["november", "september"]),
+        ('created > "2026/11/16"', ["november", "recent"]),
+        ('created >= "2026-1-5"', every),
+        ('created < "2026-1-5"', []),
+        ('created = "2026-11-16 7:00"', ["november"]),
+        ('created >= "2026-11-16 07:00:30"', ["november", "recent"]),
+        ('created >= "2026-11-16 24:00"', ["recent"]),
+        ('created >= "2026-02-30"', every),
+        ('created < "2026-02-30"', []),
+        ('created >= "0000-01-01"', []),
+        ('created < "0000-01-01"', []),
+        ('updated >= "2026-11-18"', ["november", "recent"]),
+        ('updated >= "2999-01-01"', []),
+        ('createdDate < "2026-11-01"', ["september"]),
+        ('updatedDate < "2026-11-01"', ["september"]),
+        ("created >= -2w", ["recent"]),
+        ("created >= -11d", ["recent"]),
+        ("created >= -11D", ["recent"]),
+        ('created >= "-1w 4d"', ["recent"]),
+        ('created <= "-1w 4d"', ["november", "september"]),
+        ('created >= "-1d"', []),
+        ("created < -1d", every),
+        ("updated >= -3h", ["recent"]),
+        ("updated >= -60m", []),
+        ("updated >= -60M", []),
+        ("created >= 1790812800000", ["november", "recent"]),
+        ("created < 1790812800000", ["september"]),
+        ("updated >= 1790812800000", ["november", "recent"]),
+        ("created >= 01790812800000", ["november", "recent"]),
+        ("created = 1794812400000", ["november"]),
+        ("created = 1794812400001", []),
+        ("created >= 1794812400001", ["recent"]),
+        ("created >= 1790812800", every),
+        ("created >= 0", every),
+        ("created >= -2880", every),
+        ("created < 0", []),
+        ("created >= 1790812800000.5", []),
+        ("created < 1790812800000.5", []),
+        ('created >= "-15000"', ["recent"]),
+        ('created < "-15000"', ["november", "september"]),
+        ('created >= "-1440"', []),
+        ('created >= "1"', []),
+        ('created < "1"', every),
+        ('created >= "1790812800000"', []),
+        ('created < "1790812800000"', every),
+        ("created >= 9223372036854775807", []),
+        ("created < 9223372036854775807", every),
+        ("created >= 9223372036854775808", []),
+        ("created < 9223372036854775808", []),
+        ("created >= " + "9" * 400, []),
+        ("created < -" + "9" * 400, []),
+        ('created >= "76861433640456"', []),
+        ('created >= "76861433640457"', every),
+        ('created >= "9223372036854775807"', every),
+        ('created < "9223372036854775807"', []),
+        ('created >= "' + "9" * 400 + '"', every),
+        ('created < "-' + "9" * 400 + '"', []),
+        ('created >= "-1w4d"', []),
+        ('created >= "-1w -4d"', []),
+        ("created >= -1y", []),
+        ("created < -1y", []),
+        ("created >= nope", []),
+        ('created >= "2026-13-45"', []),
+        ('created < "2026-11-16 25:00"', []),
+        ('created < "2026-11-16 11:60"', []),
+        ('created >= "2026-11-16T07:00"', []),
+        ('created >= "16/Nov/26"', []),
+        ('created < "2026-11-01" AND summary ~ september', ["september"]),
+        ('created < "2026-11-01" AND summary ~ november', []),
+        ('(created < "2026-02-01" OR updated < "2026-02-01")', every),
+        ('NOT created < "2026-02-01"', every),
+        ('summary ~ "created < 2026"', []),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+
+        def search(clause, **params):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params={
+                    "jql": f"project = pay AND {clause}",
+                    "maxResults": 50,
+                    "fields": "summary",
+                    **params,
+                },
+            )
+            assert r.status_code == 200, r.text
+            return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
+
+        answers = {clause: search(clause)[0] for clause, _ in rows}
+        assert answers == {clause: want for clause, want in rows}
+
+        # the page is cut from what the clause keeps
+        clause = 'created >= "2026-11-01"'
+        first, page = search(clause, maxResults=1)
+        assert len(first) == 1 and page["isLast"] is False
+        second, page = search(clause, maxResults=1, nextPageToken=page["nextPageToken"])
+        assert sorted(first + second) == ["november", "recent"] and page["isLast"] is True
+
+
+def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals(tmp_path):
+    """Each row is a whole `jql` and the summaries of the issues it keeps; real reads the field
+    name in quotes or in capitals as bare, as `_jql_field` records. What each operator and a
+    project's id keep is at `_project_from_jql`."""
+    pay_id, ops_id = synth.github_user_id("pay"), synth.github_user_id("ops")
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": title,
+            "project": project,
+            "title": title,
+            "content": "c",
+            "author_email": "ann.lee@x.com",
+        }
+        for project, title in (("pay", "in pay"), ("ops", "in ops"), ("misc", "in misc"))
+    ]
+    rows = [
+        ("project = pay", ["in pay"]),
+        ('"project" = pay', ["in pay"]),
+        ("'project' = pay", ["in pay"]),
+        ('"PROJECT" = "pay"', ["in pay"]),
+        ("PROJECT = pay", ["in pay"]),
+        ('"project" = ops', ["in ops"]),
+        ('"project" = nosuch', []),
+        ('"project" = pay AND "summary" ~ ops', []),
+        ("project = PAY", ["in pay"]),
+        ("project = pay OR project = nosuch", ["in pay"]),
+        ("project in (pay)", ["in pay"]),
+        ('project IN ("PAY", nosuch)', ["in pay"]),
+        ("project in (nosuch)", []),
+        ("project in (pay, ops)", ["in ops", "in pay"]),
+        ("project in (pay, ops) AND summary ~ ops", ["in ops"]),
+        ("project != pay", ["in misc", "in ops"]),
+        ("project != nosuch", ["in misc", "in ops", "in pay"]),
+        ("project != pay AND project != ops", ["in misc"]),
+        ("project not in (pay)", ["in misc", "in ops"]),
+        ("project NOT IN (nosuch)", ["in misc", "in ops", "in pay"]),
+        ("project not in (pay, ops)", ["in misc"]),
+        (f"project = {pay_id}", ["in pay"]),
+        (f'project = "{pay_id}"', ["in pay"]),
+        (f"project in ({ops_id}, nosuch)", ["in ops"]),
+        (f"project != {pay_id}", ["in misc", "in ops"]),
+        ("project = 99999", []),
+        ("project = pay AND (labels = a OR labels = b)", ["in pay"]),
+        ("project is not EMPTY", ["in misc", "in ops", "in pay"]),
+        ('summary ~ "project != pay"', []),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        answers = {}
+        for jql, _ in rows:
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params={"jql": jql, "maxResults": 50, "fields": "summary"},
+            )
+            assert r.status_code == 200, r.text
+            answers[jql] = sorted(i["fields"]["summary"] for i in r.json()["issues"])
+        assert answers == {jql: want for jql, want in rows}
+
+        # Two projects of the three are kept from the whole match set before the page is cut, so
+        # pages of one issue hold one each and the last carries no `nextPageToken`.
+        pages, token = [], None
+        for _ in range(3):
+            params = {"jql": "project in (pay, ops)", "maxResults": 1, "fields": "summary"}
+            if token:
+                params["nextPageToken"] = token
+            page = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params=params,
+            ).json()
+            pages.append([i["fields"]["summary"] for i in page["issues"]])
+            token = page.get("nextPageToken")
+            if token is None:
+                break
+        assert sorted(pages) == [["in ops"], ["in pay"]] and token is None
 
 
 def _service(status, exception, message):
@@ -930,6 +2689,10 @@ def _no_space(key):
 
 def _no_type(name):
     return _service(501, _NOT_IMPLEMENTED, f"Cannot find custom content type : {name}")
+
+
+def _number_format(rest):
+    return f'java.lang.NumberFormatException: For input string: "{rest}"'
 
 
 def _bare(status, message):
@@ -957,6 +2720,23 @@ def _not_custom(name):
     return _bare(
         400, f"java.lang.IllegalArgumentException: Type is not a custom content type : {name}"
     )
+
+
+def _not_a_number(part):
+    return _bare(400, _number_format(part))
+
+
+def _orderby(part, value):
+    return _service(400, "api.BadRequestException", f"Unsupported orderBy {part}: {value}")
+
+
+_ORDERBY_ID = _bare(400, "java.lang.IllegalArgumentException: Unknown order by field: ID")
+_ORDERBY_CUSTOM = _bare(
+    400, "java.lang.IllegalArgumentException: orderBy is not supported for custom content"
+)
+_TRASHED = _service(
+    403, "api.PermissionException", "User not permitted to read trashed or deleted content."
+)
 
 
 # The rows `_CONTENT_TYPES` records, each a request real answered with the site's space key where
@@ -1032,6 +2812,164 @@ _CONTENT_SPACE_AND_TYPE = [
     ([("spaceKey", "NOPE"), ("type", "attachment")], _no_space("NOPE")),
     ([("spaceKey", "handbook"), ("type", "attachment")], _ATTACHMENT),
     ([("title", "{title}"), ("type", "attachment")], _ATTACHMENT),
+    ([("postingDay", "nope"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    ([("postingDay", "2026"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    ([("postingDay", "nope"), ("start", "100001")], _START),
+    ([("postingDay", "nope"), ("type", "page"), ("start", "100001")], _START),
+    ([("postingDay", "nope"), ("type", "bogus"), ("start", "100001")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "page")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "bogus")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "bogus"), ("title", "x")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("title", "x")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "comment")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "folder")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "whiteboard")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("type", "attachment")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("limit", "-1")], _not_a_number("nope")),
+    ([("postingDay", "nope"), ("postingDay", "2026-01-01")], _not_a_number("nope,2026")),
+    ([("postingDay", "2026-01-01"), ("postingDay", "nope")], _not_a_number("01,nope")),
+    ([("postingDay", "2026-01-01"), ("postingDay", "2026-01-01")], _not_a_number("01,2026")),
+    # `orderby`, alone and repeated
+    *[
+        ([("orderby", value)], _orderby("field", value))
+        for value in (
+            "bogus", "created", "lastmodified", "modified", "version", "name", "type", "status",
+            "space", "creator", "history", "history.lastUpdated", "history.createddate",
+            "History.createdDate", "history.createdDate.x", "TITLE", "ID", "Id", "title:asc",
+            "-title", "title\tasc", "title,id", "id,title", "title,title", " ", "ID asc",
+            "TITLE asc", "bogus asc",
+        )
+    ],
+    *[
+        ([("orderby", value)], _orderby("direction", value))
+        for value in (
+            "title DESC", "title ASC", "history.createdDate DESC", "history.createdDate foo",
+            "bogus DESC", "id foo", "title asc desc", "title asc,history.createdDate", "title asc ",
+            "title  asc", " title", "  ",
+        )
+    ],
+    *[([("orderby", value)], _ORDERBY_ID) for value in ("id", "id asc", "id desc")],
+    *[
+        ([("orderby", value)], "listed")
+        for value in (
+            "title", "title asc", "title desc", "history.createdDate", "history.createdDate asc",
+            "history.createdDate desc", "title ", "",
+        )
+    ],
+    ([("orderby", "title"), ("orderby", "bogus")], _orderby("field", "title,bogus")),
+    ([("orderby", "bogus"), ("orderby", "title")], _orderby("field", "bogus,title")),
+    ([("orderby", "title"), ("orderby", "title")], _orderby("field", "title,title")),
+    ([("orderby", "id"), ("orderby", "title")], _orderby("field", "id,title")),
+    ([("orderby", "title"), ("orderby", "")], _orderby("field", "title,")),
+    ([("orderby", ""), ("orderby", "title")], _orderby("field", ",title")),
+    # `orderby` beside the listing's other refusals, in the order `_refuse_content_orderby` gives
+    ([("orderby", "bogus"), ("start", "100001")], _START),
+    ([("orderby", "title DESC"), ("start", "100001")], _START),
+    ([("orderby", "bogus"), ("type", "bogus"), ("start", "100001")], _orderby("field", "bogus")),
+    *[
+        ([("orderby", value), *query], _orderby(part, value))
+        for part, value in (("field", "bogus"), ("direction", "title DESC"))
+        for query in (
+            [("spaceKey", "NOPE")], [("postingDay", "nope")], [("type", "comment")],
+            [("limit", "-1")], [("type", "whiteboard")], [("type", "attachment")],
+            [("type", "bogus")], [("type", "bogus"), ("spaceKey", "handbook")],
+            [("type", "bogus"), ("title", "x")], [("spaceKey", "handbook")], [("title", "x")],
+            [("limit", "0")], [("expand", "bogus")],
+        )
+    ],
+    ([("orderby", "id"), ("start", "100001")], _START),
+    ([("orderby", "id"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    ([("orderby", "id"), ("postingDay", "nope")], _not_a_number("nope")),
+    ([("orderby", "id"), ("limit", "-1")], _NEGATIVE_LIMIT),
+    ([("orderby", "id"), ("type", "bogus"), ("start", "100001")], _no_type("bogus")),
+    *[
+        ([("orderby", value), *query], want)
+        for value in ("title", "title ", "id", "history.createdDate desc", "")
+        for query, want in (
+            ([("type", "whiteboard")], _not_custom("whiteboard")),
+            ([("type", "comment")], _COMMENTS),
+            ([("type", "attachment")], _ATTACHMENT),
+            ([("type", "bogus")], _no_type("bogus")),
+        )
+    ],
+    *[
+        ([("orderby", value), ("type", "bogus"), query], _ORDERBY_CUSTOM)
+        for value in ("title", "title ", "id", "history.createdDate desc")
+        for query in (("spaceKey", "handbook"), ("title", "x"))
+    ],
+    ([("orderby", "title"), ("type", "bogus"), ("spaceKey", "NOPE")], _no_space("NOPE")),
+    *[
+        ([("orderby", "title"), ("type", "bogus"), query, ("start", "100001")], _ORDERBY_CUSTOM)
+        for query in (("spaceKey", "handbook"), ("title", "x"))
+    ],
+    ([("orderby", ""), ("type", "bogus"), ("spaceKey", "handbook")], "empty"),
+    ([("orderby", ""), ("type", "bogus"), ("title", "x")], "empty"),
+    *[
+        ([("orderby", value), ("type", "blogpost")], "empty")
+        for value in ("title", "title ", "history.createdDate desc", "")
+    ],
+    *[
+        ([("orderby", "id"), *query], _ORDERBY_ID)
+        for query in (
+            [("type", "blogpost")], [("spaceKey", "handbook")], [("title", "x")], [("limit", "0")],
+            [("expand", "bogus")],
+        )
+    ],
+    *[
+        ([("orderby", value), ("type", "bogus"), ("spaceKey", "handbook"), query], want)
+        for value in ("title", "id")
+        for query, want in (
+            (("postingDay", "nope"), _not_a_number("nope")),
+            (("limit", "-1"), _NEGATIVE_LIMIT),
+        )
+    ],
+    ([("orderby", "title"), ("type", "whiteboard"), ("spaceKey", "handbook")], _not_custom("whiteboard")),
+    *[
+        ([("orderby", value), ("type", "attachment"), ("spaceKey", "handbook")], _ATTACHMENT)
+        for value in ("title", "id")
+    ],
+    # `status`, alone and beside a space
+    *[
+        ([("status", value)], want)
+        for value, want in (
+            ("current", "listed"), ("", "listed"), ("any", "listed"), ("current,trashed", "listed"),
+            ("trashed,current", "listed"), ("current ", "listed"), (" current", "listed"),
+            ("\tcurrent", "listed"), ("\u00a0current", "empty"),
+            ("trashed", "empty"), ("archived", "empty"), ("draft", "empty"),
+            ("historical", "empty"), ("bogus", "empty"), ("CURRENT", "empty"),
+            ("trashed,archived", "empty"),
+        )
+    ],
+    ([("status", "current"), ("status", "trashed")], "listed"),
+    ([("status", "trashed"), ("status", "current")], "listed"),
+    *[
+        ([("spaceKey", "handbook"), ("status", value)], want)
+        for value, want in (
+            ("current", "listed"), ("any", "listed"), ("current,trashed", "listed"),
+            ("any,trashed", "listed"), ("archived", "empty"), ("draft", "empty"),
+            ("historical", "empty"), ("bogus", "empty"), ("TRASHED", "empty"),
+            ("trashed,archived", "empty"), ("archived,trashed", "empty"),
+            ("trashed,draft", "empty"), ("trashed", _TRASHED), (" trashed", _TRASHED),
+            ("trashed,trashed", _TRASHED), ("\ttrashed", _TRASHED), ("\u00a0trashed", "empty"),
+        )
+    ],
+    ([("spaceKey", "handbook"), ("status", "trashed"), ("status", "trashed")], _TRASHED),
+    # `status=trashed` beside a space, and the listing's other refusals
+    ([("spaceKey", "NOSUCHKEY1820"), ("status", "trashed")], _no_space("NOSUCHKEY1820")),
+    *[
+        ([("spaceKey", "handbook"), ("status", "trashed"), query], want)
+        for query, want in (
+            (("start", "100001"), _START), (("orderby", "bogus"), _orderby("field", "bogus")),
+            (("postingDay", "bogus"), _not_a_number("bogus")),
+        )
+    ],
+    *[
+        ([("spaceKey", "handbook"), ("status", "trashed"), *query], _TRASHED)
+        for query in (
+            [("limit", "-1")], [("start", "-1")], [("type", "comment")], [("type", "whiteboard")],
+            [("type", "bogus")], [("orderby", "id")], [("type", "bogus"), ("orderby", "title")],
+        )
+    ],
 ]
 # fmt: on
 
@@ -1217,6 +3155,24 @@ def test_atlassian_comment_ids_are_numeric_on_the_wire(tmp_path):
         ]
         assert cc["id"].isdigit()
         assert cc["_links"]["webui"].endswith(f"focusedCommentId={cc['id']}")
+        space = synth.confluence_space_key("handbook")
+        prefix = c.get(f"/atlassian/wiki/rest/api/space/{space}", headers=h).json()["ari"]
+        prefix = prefix.partition(":space/")[0]
+        ari = f"{prefix}:comment/{cc['id']}"
+        assert list(cc) == [
+            "id",
+            "type",
+            "ari",
+            "base64EncodedAri",
+            "status",
+            "title",
+            "body",
+            "version",
+            "extensions",
+            "_links",
+        ]
+        assert cc["ari"] == ari
+        assert base64.b64decode(cc["base64EncodedAri"]).decode() == ari
 
 
 def test_confluence_dates_an_epoch_zero_page_on_both_routes(tmp_path):
@@ -1254,6 +3210,65 @@ def test_confluence_dates_an_epoch_zero_page_on_both_routes(tmp_path):
         assert page["history"]["createdDate"].startswith("1970-01-01T00:00:00")
 
 
+def test_confluence_cql_search_excerpt_reaches_360_characters(tmp_path):
+    body_56 = "s" * 56
+    body_253 = "a" * 253
+    body_360 = "b" * 360
+    body_500 = "c" * 500
+    s = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "confluence",
+                "doc_id": "cf-56",
+                "space": "handbook",
+                "title": "Short page",
+                "content": body_56,
+                "author_email": "a@x.com",
+                "visibility": "public",
+            },
+            {
+                "source_type": "confluence",
+                "doc_id": "cf-253",
+                "space": "handbook",
+                "title": "Mid-length page",
+                "content": body_253,
+                "author_email": "a@x.com",
+                "visibility": "public",
+            },
+            {
+                "source_type": "confluence",
+                "doc_id": "cf-360",
+                "space": "handbook",
+                "title": "Exact-limit page",
+                "content": body_360,
+                "author_email": "a@x.com",
+                "visibility": "public",
+            },
+            {
+                "source_type": "confluence",
+                "doc_id": "cf-500",
+                "space": "handbook",
+                "title": "Long page",
+                "content": body_500,
+                "author_email": "a@x.com",
+                "visibility": "public",
+            },
+        ],
+    )
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        res = c.get(
+            "/atlassian/wiki/rest/api/search", headers=h, params={"cql": "type=page", "limit": 50}
+        )
+        assert res.status_code == 200
+        by_title = {r["title"]: r["excerpt"] for r in res.json()["results"]}
+        assert by_title["Short page"] == body_56
+        assert by_title["Mid-length page"] == body_253
+        assert by_title["Exact-limit page"] == body_360
+        assert by_title["Long page"] == body_500[:360]
+
+
 def test_confluence_cql_search_filtered_by_space(client, admin_h):
     # "software" appears only in cf-handbook's body (SAMPLE), so this term narrows to one hit
     # when the space clause matches, and correctly to zero when it points elsewhere/unresolvable
@@ -1279,6 +3294,55 @@ def test_confluence_cql_search_filtered_by_space(client, admin_h):
         params={"cql": 'text~"software" and space=BOGUS_NOPE'},
     ).json()
     assert bogus["results"] == [] and bogus["totalSize"] == 0
+
+
+def test_confluence_cql_search_result_carries_the_members_real_serves(client, admin_h):
+    """Pins a page row's members in the order real wrote them, the page's `archivedResultCount`
+    after `searchDuration`, and the row's `content._links` with and without an `expand` under
+    `content.`; `confluence_cql_search` and `_confluence_page` record the measurement."""
+    search = "/atlassian/wiki/rest/api/search"
+    body = client.get(search, headers=admin_h, params={"cql": "type=page", "limit": 1}).json()
+    assert list(body) == [
+        "results",
+        "start",
+        "limit",
+        "size",
+        "totalSize",
+        "cqlQuery",
+        "searchDuration",
+        "archivedResultCount",
+        "_links",
+    ]
+    assert body["archivedResultCount"] == 0
+    (row,) = body["results"]
+    assert list(row) == [
+        "content",
+        "title",
+        "excerpt",
+        "url",
+        "resultGlobalContainer",
+        "breadcrumbs",
+        "entityType",
+        "iconCssClass",
+        "lastModified",
+        "friendlyLastModified",
+        "score",
+    ]
+    assert row["breadcrumbs"] == []
+    assert row["score"] == 0.0
+    assert row["iconCssClass"] == "aui-icon content-type-page"
+    assert (row["lastModified"], row["friendlyLastModified"]) == (
+        "2025-06-01T09:00:00.000Z",
+        "Jun 01, 2025",
+    )
+    key = row["content"]["_expandable"]["space"].rsplit("/", 1)[1]
+    assert row["resultGlobalContainer"] == {"title": "handbook", "displayUrl": f"/spaces/{key}"}
+    assert list(row["content"]["_links"]) == ["webui", "self", "tinyui"]
+    for expand in ("content.space", "content.unknown"):
+        (expanded,) = client.get(
+            search, headers=admin_h, params={"cql": "type=page", "limit": 1, "expand": expand}
+        ).json()["results"]
+        assert "editui" in expanded["content"]["_links"], expand
 
 
 def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
@@ -1464,9 +3528,8 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         (three + ' and title ~ "Gu\\"ide"', {"Guide"}),
         (three + ' and title ~ "Gu\\ide"', {"Guide"}),
         (three + ' and title ~ "Gu\\\\ide"', set()),
-        # not real's answers: real refused `type = "pa\ge"` with a 400 naming `pa\ge`, and `label`
-        # was not measured, as no content there carried one; these pin how `_cql_unquote` reads them
-        (three + ' and type = "pa\\ge"', set()),
+        # `label` was not measured, as no content there carried one: these pin how `_cql_unquote`
+        # reads its value
         (three + ' and label = "pag\\"er"', {"Child"}),
         (three + ' and label = "pag\\er"', set()),
         (three + " and id not in ({Guide})", {"Child", "Grand"}),
@@ -1488,6 +3551,7 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         ("type=page and id in recentlyViewedContent(5)", set()),
         (three + " and id in recentlyViewedContent(5)", set()),
         ("id in ({Guide}, recentlyViewedContent(5))", {"Guide"}),
+        ("id in ({Guide}, recentlyViewedContent(5, 6))", {"Guide"}),
         (three + " and not lastmodified > 2999-01-01", {"Guide", "Child", "Grand"}),
         ('id={Guide} or id={Child} and created >= now("-4w")', {"Guide"}),
         (three + ' and (created >= now("-4w") or id={Guide})', {"Guide"}),
@@ -1519,6 +3583,40 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         (three + ' and created > startOfWeek("-7w")', set()),
         (three + ' and created > endOfMonth("-1M")', set()),
         (three + ' and created > endOfMonth("-120M")', {"Guide", "Child", "Grand"}),
+        (three + " and created > endOfDay()", set()),
+        (three + " and created < endOfDay()", {"Guide", "Child", "Grand"}),
+        (three + " and created < endOfWeek()", {"Guide", "Child", "Grand"}),
+        (three + " and created < endOfYear()", {"Guide", "Child", "Grand"}),
+        (three + ' and created > endOfDay("-10y")', {"Guide", "Child", "Grand"}),
+        # relative dates real ran: spaces or a tab around one, a non-ASCII digit, a sign, a number
+        # of minutes about 4,083 years ahead, dates before year 1, searched with the year of their
+        # era as `_cql_searched_instant` in `backlot.routers.atlassian` records, and 9999-12-30
+        (three + ' and created < now("1d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now(" 1d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("1d ")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("\t1d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("\u0665d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("+1d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("100000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created > now("2147483647m")', set()),
+        (three + ' and created > now("-800000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created < now("-800000d")', set()),
+        (three + ' and created > now("-1500000d")', set()),
+        (three + ' and created < now("-1500000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created > now("-3000000d")', set()),
+        (three + ' and created >= now("-3000000d")', set()),
+        (three + ' and created < now("-3000000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created <= now("-3000000d")', {"Guide", "Child", "Grand"}),
+        (three + ' and created = now("-3000000d")', set()),
+        (three + f' and created > now("{_days_from_today(-9999, 10, 17)}d")', set()),
+        (
+            three + f' and created < now("{_days_from_today(-9999, 10, 17)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (
+            three + f' and created < now("{_days_from_today(9999, 12, 30)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
         # `title` under `=` and `in (...)`: the whole title, case aside
         (three + ' and title = "Guide"', {"Guide"}),
         (three + ' and title != "Guide"', {"Child", "Grand"}),
@@ -1542,12 +3640,6 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
             (f'id in ("{first}\\"{second}")', {"Guide"}),
             (f'ancestor = "{first}\\"{second}"', {"Child", "Grand"}),
             (f'parent = "{first}\\"{second}"', {"Child"}),
-            # not real's answers: real refused each of these with 400 `Can't parse as a ContentId`;
-            # they pin the value read with its backslash kept
-            (f'id = "{first}\\"\\"{second}"', set()),
-            (f'id = "{first}\\{second}"', set()),
-            (f'ancestor = "{first}\\{second}"', set()),
-            (f'parent = "{first}\\{second}"', set()),
         ]
         answered = {}
         for template, _ in rows:
@@ -1694,7 +3786,14 @@ def test_confluence_cql_search_reads_creator_and_contributor(tmp_path):
                 "/atlassian/wiki/rest/api/search", headers=headers[caller], params={"cql": cql}
             ).json()
             answered[(caller, template)] = ({x["title"] for x in r["results"]}, r["totalSize"])
+        refused = c.get(
+            "/atlassian/wiki/rest/api/search",
+            headers=headers["ava@acme.com"],
+            params={"cql": "filesize = currentUser()"},
+        ).json()["message"]
     assert answered == {(caller, cql): (want, len(want)) for caller, cql, want in rows}
+    # the refusal of a value names the caller's account as `currentUser()` reads it
+    assert refused == _CQL_PREFIX + _CQL_FILESIZE + accounts["ava"]
 
 
 def test_confluence_cql_search_reads_its_rows_once_in_a_needed_terms_order(tmp_path, monkeypatch):
@@ -1791,6 +3890,114 @@ def _no_first_cql(client, admin_h, query, status, body):
 
 def test_confluence_cql_search_refuses_a_request_with_no_first_cql(client, admin_h):
     assert _failures(_no_first_cql, _NO_FIRST_CQL, client, admin_h) == {}
+
+
+def test_confluence_cql_search_refuses_malformed_context(client, admin_h):
+    """A row's `cqlcontext` is refused with :func:`backlot.errors.atlassian.cql_context_not_parsed`,
+    naming the first value sent, or served the matching results; the last three
+    rows place the refusal among the route's other 400s."""
+    url = "/atlassian/wiki/rest/api/search"
+    page = [("cql", "type=page"), ("limit", "1")]
+    baseline = client.get(url, headers=admin_h, params=page).json()
+    served = (baseline["totalSize"], [row["content"]["id"] for row in baseline["results"]])
+    exception = "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
+    refused = exception + "Could not parse Search Context from cql context param "
+    invalid = (
+        "nope",
+        '{"a":',
+        "[]",
+        "1",
+        '""',
+        "true",
+        " ",
+        '{"a":NaN}',
+        '{"a":Infinity}',
+        "{'a':1}",
+        '{"a":' + "1" * 1001 + "}",
+        '{"a":' + "1" * 4301 + "}",
+        '{"a":1.' + "1" * 999 + "e1}",
+        '{"a":' + "[" * 1000 + "]" * 1000 + "}",
+        '{"spaceKey":{}}',
+        '{"spaceKey":["x"]}',
+        '{"contentId":"abc"}',
+        '{"contentId":" 1"}',
+        '{"contentId":"9223372036854775808"}',
+        '{"contentId":9223372036854775808}',
+        '{"contentId":1.0}',
+        '{"contentId":true}',
+        '{"contentStatuses":"current"}',
+        '{"contentStatuses":[1]}',
+        # real answers these two with a null-pointer 500
+        "null",
+        '{"contentStatuses":[null]}',
+    )
+    valid = (
+        "{}",
+        '{"a":1}',
+        '{"spaceKey":1}',
+        '{"spaceKey":"MFS"}',
+        '{"spaceKey":"ZZNOPE"}',
+        "",
+        " {} ",
+        '{"a":1} x',
+        '{"a":1}{"b":2}',
+        '{"a":-' + "1" * 1000 + "}",
+        '{"a":1.' + "1" * 998 + "e1}",
+        '{"a":' + "[" * 500 + "]" * 500 + "}",
+        '{"spaceKey":null}',
+        '{"spaceKey":true}',
+        '{"contentId":"+1"}',
+        '{"contentId":"\u0665"}',
+        '{"contentId":"0123"}',
+        '{"contentId":-9223372036854775808}',
+        '{"contentId":null}',
+        '{"contentStatuses":["current"]}',
+        '{"contentStatuses":["Current"]}',
+        '{"contentStatuses":["CURRENT"]}',
+        '{"contentStatuses":["trashed"]}',
+        '{"contentStatuses":["nope"]}',
+        '{"contentStatuses":["current","draft"]}',
+        '{"contentStatuses":["nope","draft"]}',
+        '{"contentStatuses":[]}',
+        '{"contentStatuses":null}',
+    )
+    # The status cases measured in confluence_cql_search, beside the parsing cases above.
+    empty = (
+        '{"contentStatuses":["draft"]}',
+        '{"contentStatuses":["archived"]}',
+        '{"contentStatuses":["draft","archived"]}',
+        '{"contentStatuses":["DRAFT"]}',
+        '{"contentStatuses":["Draft"]}',
+        '{"contentStatuses":["ARCHIVED"]}',
+        '{"contentStatuses":["draft","draft"]}',
+        '{"contentStatuses":["archived","draft"]}',
+    )
+    rows = [
+        *(([*page, ("cqlcontext", value)], 200, (0, [])) for value in empty),
+        *(([*page, ("cqlcontext", value)], 400, refused + value) for value in invalid),
+        *(([*page, ("cqlcontext", value)], 200, served) for value in valid),
+        ([*page, ("cqlcontext", ""), ("cqlcontext", "nope")], 200, served),
+        ([*page, ("cqlcontext", "nope"), ("cqlcontext", "{}")], 400, refused + "nope"),
+        (
+            [("limit", "1"), ("cqlcontext", "nope")],
+            400,
+            exception + "cql query parameter is required",
+        ),
+        ([("cql", "type=page"), ("limit", "-1"), ("cqlcontext", "nope")], 400, refused + "nope"),
+        ([("cql", "type=page and"), ("limit", "1"), ("cqlcontext", "nope")], 400, refused + "nope"),
+    ]
+    got = []
+    for query, _, _ in rows:
+        r = client.get(url, headers=admin_h, params=query)
+        body = r.json()
+        answer = (
+            body.get("message")
+            if r.status_code != 200
+            else (body["totalSize"], [row["content"]["id"] for row in body["results"]])
+        )
+        got.append((query, r.status_code, answer))
+    assert got == rows
+    assert routers_atlassian._cql_context('{"a":' + "[" * 10**6 + "]" * 10**6 + "}") is None
 
 
 def test_confluence_cql_search_reads_its_content_type_as_jaxrs_does(client, admin_h):
@@ -2000,6 +4207,353 @@ def test_atlassian_errors_use_atlassian_envelope(client, admin_h):
     assert r3.status_code == 404 and "detail" in r3.json() and "message" not in r3.json()
 
 
+def _malformed_escape(client, admin_h, path, authorization, status, body):
+    headers = {} if authorization is None else admin_h
+    r = client.get(f"/atlassian{path}", headers=headers)
+    assert r.status_code == status, r.text[:200]
+    if body is not None:
+        assert r.headers["content-type"] == "application/json"
+        assert r.json() == body
+
+
+def test_confluence_listings_refuse_a_query_holding_a_broken_escape(client, admin_h):
+    """Each row as Confluence Cloud answered it, `999999999` naming no content and an
+    ``authorization`` of None sending no credential."""
+    key = client.get("/atlassian/wiki/rest/api/space?limit=1", headers=admin_h).json()["results"][
+        0
+    ]["key"]
+
+    def broken(path, index, site=""):
+        message = f"java.lang.IllegalArgumentException: Malformed escape pair at index {index}: "
+        return path, "admin", *_bare(400, message + site + path)
+
+    content = "/wiki/rest/api/content"
+    missing = f"{content}/999999999"
+    abc = _bare(
+        400,
+        "org.springframework.web.method.annotation.MethodArgumentTypeMismatchException: "
+        "Failed to convert value of type 'java.lang.String' to required type 'int'; "
+        'nested exception is java.lang.NumberFormatException: For input string: "abc"',
+    )
+    rows = [
+        # the broken shapes, in a value and in a parameter's name
+        broken("/wiki/rest/api/space?x=%zz", 23),
+        broken("/wiki/rest/api/space?x=%", 23),
+        broken("/wiki/rest/api/space?x=%2", 23),
+        broken("/wiki/rest/api/space?%zz=1", 21),
+        broken("/wiki/rest/api/space?%u005c=1", 21),
+        # each paged listing, `child/attachment` naming the site
+        broken(f"{content}?limit=1&x=%zz", 33),
+        broken(f"{missing}/child/page?x=%zz", 46),
+        broken(f"{missing}/child/comment?x=%zz", 49),
+        broken(f"{missing}/child/attachment?x=%zz", 69, site="http://testserver"),
+        broken(f"{missing}/label?x=%zz", 41),
+        # ahead of a negative or zero page, a page past Java's `int`, a type, a `postingDay` that
+        # does not read, an `orderby` and a missing key or id
+        broken("/wiki/rest/api/space?limit=-1&x=%zz", 32),
+        broken("/wiki/rest/api/space?spaceKey=NOSUCHZZ&x=%zz", 41),
+        broken(f"{content}?start=-1&x=%zz", 34),
+        broken(f"{content}?type=comment&x=%zz", 38),
+        broken(f"{content}?type=nope&x=%zz", 35),
+        broken(f"{content}?type=attachment&x=%zz", 41),
+        broken(f"{content}?spaceKey=NOSUCHZZ&x=%zz", 43),
+        broken(f"{content}?postingDay=nope&x=%zz", 41),
+        broken(f"{content}?x=%zz&postingDay=nope", 25),
+        broken(f"{content}?orderby=bogus&x=%zz", 39),
+        broken(f"{content}?x=%zz&orderby=bogus", 25),
+        broken(f"{content}?orderby=id&x=%zz", 36),
+        broken(f"{missing}/child/page?limit=-1&x=%zz", 55),
+        broken(f"{missing}/child/comment?limit=-1&x=%zz", 58),
+        broken(
+            f"{missing}/child/attachment?start=2147482648&limit=1001&x=%zz",
+            97,
+            site="http://testserver",
+        ),
+        broken(f"{missing}/label?limit=0&x=%zz", 49),
+        # behind the conversion, the bound on `start`, the label prefix, `space`'s `status` and
+        # blank `label`, and the anonymous 403
+        ("/wiki/rest/api/space?limit=abc&x=%zz", "admin", *abc),
+        ("/wiki/rest/api/space?limit=abc&status=bogus&x=%zz", "admin", *abc),
+        (f"{missing}/child/attachment?limit=abc&x=%zz", "admin", *abc),
+        (f"{content}?start=100001&x=%zz", "admin", *_START),
+        (
+            f"{missing}/label?prefix=bogus&x=%zz",
+            "admin",
+            *_service(400, "api.BadRequestException", "Could not convert label prefixes :[bogus]"),
+        ),
+        ("/wiki/rest/api/space?status=bogus&x=%zz", "admin", *_unrecognized_status("bogus")),
+        ("/wiki/rest/api/space?label=,&x=%zz", "admin", *_BLANK_LABEL),
+        ("/wiki/rest/api/space?x=%zz&label=,", "admin", *_BLANK_LABEL),
+        (
+            "/wiki/rest/api/space?x=%zz",
+            None,
+            *_bare(
+                403,
+                "com.atlassian.confluence.mvc.rest.common.exception."
+                "StacklessResponseStatusException: 403 FORBIDDEN "
+                '"Request rejected because caller cannot access Confluence"',
+            ),
+        ),
+        # a whole escape, and a route that pages nothing
+        ("/wiki/rest/api/space?x=%20ab", "admin", 200, None),
+        (f"/wiki/rest/api/space/{key}?x=%zz", "admin", 200, None),
+    ]
+    assert _failures(_malformed_escape, rows, client, admin_h) == {}
+
+
+def test_confluence_content_refuses_a_malformed_posting_day(client, admin_h):
+    """Confluence Cloud's answers, as `_refuse_a_malformed_posting_day` records them, but for the
+    rows under the last comment: real answered those a 500, which is not copied."""
+
+    def joda(message):
+        return _bare(400, f"org.joda.time.IllegalFieldValueException: {message}")
+
+    years = "must be in the range [-292275055,292278994]"
+    # fmt: off
+    rows = [
+        # the first of the first three parts that does not read as an `int`
+        ("nope", _not_a_number("nope")),
+        ("nope-13-45", _not_a_number("nope")),
+        ("2026-13-xx", _not_a_number("xx")),
+        ("2026-13-45x", _not_a_number("45x")),
+        ("2026-01-01T00:00", _not_a_number("01T00:00")),
+        (" 2026-01-01", _not_a_number(" 2026")),
+        ("2026-01-01 ", _not_a_number("01 ")),
+        ("2026--01", _not_a_number("")),
+        ("-2026-01-01", _not_a_number("")),
+        ("3000000000-01-01", _not_a_number("3000000000")),
+        ("99999999999999999999-01-01", _not_a_number("99999999999999999999")),
+        ("2026-2147483648-01", _not_a_number("2147483648")),
+        ("2026-01-2147483648", _not_a_number("2147483648")),
+        # a year, a month or a day out of range
+        ("300000000-13-45", joda(f"Value 300000000 for year {years}")),
+        ("300000000-01-01", joda(f"Value 300000000 for year {years}")),
+        ("2147483647-01-01", joda(f"Value 2147483647 for year {years}")),
+        ("292278995-01-01", joda(f"Value 292278995 for year {years}")),
+        ("2026-13-45", joda("Value 13 for monthOfYear must be in the range [1,12]")),
+        ("2026-00-01", joda("Value 0 for monthOfYear must be in the range [1,12]")),
+        ("2026-01-45", joda("Value 45 for dayOfMonth must be in the range [1,31]: year: 2026 month: 1")),
+        ("2026-01-00", joda("Value 0 for dayOfMonth must be in the range [1,31]: year: 2026 month: 1")),
+        ("2026-02-30", joda("Value 30 for dayOfMonth must be in the range [1,28]: year: 2026 month: 2")),
+        ("2025-02-29", joda("Value 29 for dayOfMonth must be in the range [1,28]: year: 2025 month: 2")),
+        ("1900-02-29", joda("Value 29 for dayOfMonth must be in the range [1,28]: year: 1900 month: 2")),
+        ("2026-04-31", joda("Value 31 for dayOfMonth must be in the range [1,30]: year: 2026 month: 4")),
+        # a day
+        ("", (200, None)),
+        ("2026-01-01", (200, None)),
+        ("2026-1-1", (200, None)),
+        ("2026-09-03", (200, None)),
+        ("2026-12-01", (200, None)),
+        ("2026-12-31", (200, None)),
+        ("2024-02-29", (200, None)),
+        ("2000-02-29", (200, None)),
+        ("0-02-29", (200, None)),
+        ("0-01-01", (200, None)),
+        ("+2026-01-01", (200, None)),
+        ("2026-+1-01", (200, None)),
+        ("\u0662\u0660\u0662\u0666-01-01", (200, None)),
+        ("2026-\u0660\u0661-01", (200, None)),
+        ("2026-01-01-x", (200, None)),
+        ("2026-01-01-", (200, None)),
+        # real's 500s
+        ("20260101", (200, None)),
+        ("2026", (200, None)),
+        ("2026-1", (200, None)),
+        ("2026-13", (200, None)),
+        ("2026-13-", (200, None)),
+        ("-", (200, None)),
+        ("--", (200, None)),
+        ("292278993-01-01", (200, None)),
+        ("292278994-01-01", (200, None)),
+    ]
+    # fmt: on
+    got, want = {}, {}
+    for value, answer in rows:
+        for extra in ({}, {"type": "blogpost"}):
+            r = client.get(
+                "/atlassian/wiki/rest/api/content",
+                params={"postingDay": value, **extra},
+                headers=admin_h,
+            )
+            key = (value, extra.get("type"))
+            got[key] = (r.status_code, r.json() if r.status_code != 200 else None)
+            want[key] = answer
+    assert got == want
+
+
+def test_confluence_content_lists_the_pages_created_on_a_posting_day_by_title(tmp_path):
+    corpus = [
+        {
+            "source_type": "confluence",
+            "doc_id": doc_id,
+            "space": "Ops",
+            "title": title,
+            "content": "Body.",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": created,
+        }
+        for doc_id, title, created in (
+            ("a", "Runbook", "2026-09-03T05:42:10Z"),
+            ("b", "Agenda", "2026-09-03T05:42:46Z"),
+            ("c", "Minutes", "2026-09-03T05:42:37Z"),
+            ("d", "Backlog", "2026-09-04T05:42:10Z"),
+        )
+    ]
+    rows = [
+        ({"postingDay": "2026-09-03"}, ["Agenda", "Minutes", "Runbook"], set()),
+        ({"postingDay": "2026-09-03", "limit": 2}, ["Agenda", "Minutes"], {"next"}),
+        ({"postingDay": "2026-09-03", "limit": 2, "start": 2}, ["Runbook"], {"prev"}),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate"},
+            ["Runbook", "Minutes", "Agenda"],
+            set(),
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate desc"},
+            ["Agenda", "Minutes", "Runbook"],
+            set(),
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "title desc"},
+            ["Runbook", "Minutes", "Agenda"],
+            set(),
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate", "limit": 2},
+            ["Runbook", "Minutes"],
+            {"next"},
+        ),
+        (
+            {"postingDay": "2026-09-03", "orderby": "history.createdDate", "limit": 2, "start": 2},
+            ["Agenda"],
+            {"prev"},
+        ),
+        ({"postingDay": "2026-09-04"}, ["Backlog"], set()),
+        ({"postingDay": "2026-09-05"}, [], set()),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        got = {}
+        for params, _, _ in rows:
+            body = client.get(
+                "/atlassian/wiki/rest/api/content", headers=headers, params=params
+            ).json()
+            got[tuple(params.items())] = (
+                [page["title"] for page in body["results"]],
+                {"next", "prev"} & set(body["_links"]),
+            )
+    assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
+
+
+def test_confluence_content_list_orders_by_orderby(client, admin_h):
+    """`orderby` sorts the listing before pagination: `title` by title and `history.createdDate`
+    by creation time, ascending unless the value ends with ` desc`, each `desc` the reverse of
+    its ascending order. The title order pinned here is code-point order, which does not
+    reproduce locale-specific collation (see
+    :func:`backlot.routers.atlassian._sort_content_rows`)."""
+    rows = [
+        (
+            {"orderby": "title"},
+            ["Compensation Bands 2026", "Engineering Handbook", "On-call Runbook"],
+            set(),
+        ),
+        (
+            {"orderby": "title desc"},
+            ["On-call Runbook", "Engineering Handbook", "Compensation Bands 2026"],
+            set(),
+        ),
+        (
+            {"orderby": "history.createdDate"},
+            ["Engineering Handbook", "On-call Runbook", "Compensation Bands 2026"],
+            set(),
+        ),
+        (
+            {"orderby": "history.createdDate desc"},
+            ["Compensation Bands 2026", "On-call Runbook", "Engineering Handbook"],
+            set(),
+        ),
+        (
+            {"orderby": "history.createdDate", "limit": 2},
+            ["Engineering Handbook", "On-call Runbook"],
+            {"next"},
+        ),
+        (
+            {"orderby": "history.createdDate", "limit": 2, "start": 2},
+            ["Compensation Bands 2026"],
+            {"prev"},
+        ),
+        (
+            {"orderby": "title desc", "limit": 2, "start": 2},
+            ["Compensation Bands 2026"],
+            {"prev"},
+        ),
+    ]
+    got = {}
+    for params, _, _ in rows:
+        body = client.get("/atlassian/wiki/rest/api/content", headers=admin_h, params=params).json()
+        got[tuple(params.items())] = (
+            [page["title"] for page in body["results"]],
+            {"next", "prev"} & set(body["_links"]),
+        )
+    assert got == {tuple(params.items()): (titles, links) for params, titles, links in rows}
+
+
+def test_confluence_content_list_reverses_equal_titles_under_desc_and_pages_the_sorted_listing(
+    tmp_path,
+):
+    """A listing sorted by `orderby` pages as slices of one order, and `title desc` reverses pages
+    that share a title (see :func:`backlot.routers.atlassian._sort_content_rows`)."""
+    corpus = [
+        {
+            "source_type": "confluence",
+            "doc_id": doc_id,
+            "space": space,
+            "title": title,
+            "content": "Body.",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": created,
+        }
+        for doc_id, space, title, created in (
+            ("a", "One", "Overview", "2026-09-03T05:42:10Z"),
+            ("b", "Two", "Overview", "2026-09-15T06:11:52Z"),
+            ("c", "One", "Notes", "2026-09-03T05:42:20Z"),
+            ("d", "Two", "Notes", "2026-09-03T05:42:30Z"),
+            ("e", "One", "Zeta", "2026-09-03T05:42:40Z"),
+        )
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+
+        def listing(**params):
+            body = client.get(
+                "/atlassian/wiki/rest/api/content",
+                headers=headers,
+                params={"expand": "space", "limit": 50, **params},
+            ).json()
+            return [(page["title"], page["space"]["key"]) for page in body["results"]]
+
+        by_id = listing()
+        ascending = listing(orderby="title")
+        descending = listing(orderby="title desc")
+        windows = {
+            (orderby, start): listing(orderby=orderby, limit=2, start=start)
+            for orderby in ("title", "title desc")
+            for start in range(len(by_id))
+        }
+    assert len({title for title, _ in ascending}) < len(ascending)
+    assert ascending == sorted(by_id, key=lambda row: row[0])
+    assert descending == ascending[::-1]
+    assert windows == {
+        (orderby, start): full[start : start + 2]
+        for orderby, full in (("title", ascending), ("title desc", descending))
+        for start in range(len(by_id))
+    }
+
+
 def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
     """Measured against a live Confluence Cloud site on 2026-09-17: `space` reads `limit`/`start`
     and answers a page, with `_links.next`/`.prev` shaped like
@@ -2062,8 +4616,8 @@ def test_confluence_spaces_are_paged_not_served_whole(client, admin_h, tokens):
         == "/rest/api/space?expand=description&prev=true&limit=1&start=0"
     )
 
-    # a negative or unconvertible value is refused the same way `content` refuses it — shared
-    # through `_confluence_page_params` — proved once here rather than the whole matrix again.
+    # a negative value is refused the same way `content` refuses it, through the shared
+    # `_refuse_negative_page_params`, proved once here rather than the whole matrix again.
     negative = client.get("/atlassian/wiki/rest/api/space?limit=-1", headers=admin_h)
     assert negative.status_code == 400
     assert (
@@ -2086,11 +4640,30 @@ _SPACE_KEYS = {
     "po_lower": synth.confluence_space_key("people-ops").lower(),
 }
 
-# What `space?spaceKey=` lists, as `_space_keys` and `confluence_spaces` record real reading it:
-# the query, whose token asks, the spaces listed, and whether the page answers a `next`. ava
-# reaches `handbook` alone.
+
+def _unrecognized_status(value):
+    message = f"Could not fetch spaces with unrecognized status {value}"
+    return _service(400, "api.BadRequestException", message)
+
+
+_BLANK_LABEL = _bare(400, "java.lang.IllegalArgumentException: Label name cannot be blank")
+
+
+def _bad_favourite(value):
+    return _bare(
+        400,
+        "org.springframework.web.method.annotation.MethodArgumentTypeMismatchException: Failed to"
+        " convert value of type 'java.lang.String' to required type 'java.lang.Boolean'; nested"
+        f" exception is java.lang.IllegalArgumentException: Invalid boolean value [{value}]",
+    )
+
+
+# What `space?spaceKey=`, `space?type=`, `space?status=`, `space?label=` and `space?favourite=` list
+# over the bundled corpus: query, caller, expected names or refusal, and whether the result has a
+# `next`. Backlot serves no labelled or favourite spaces; ava reaches `handbook` alone, and both
+# spaces are `global` and `current`.
 # fmt: off
-_SPACE_KEY_ROWS = [
+_SPACE_FILTER_ROWS = [
     ([("spaceKey", "{po}")], "admin", ["people-ops"], False),
     ([("spaceKey", "{po_lower}")], "admin", ["people-ops"], False),
     ([("spaceKey", "NOSUCH")], "admin", [], False),
@@ -2110,12 +4683,77 @@ _SPACE_KEY_ROWS = [
     ([("spaceKey", "{po},{hb}"), ("limit", "1")], "admin", ["handbook"], True),
     ([("spaceKey", "{po}")], "ava", [], False),
     ([("spaceKey", "{po},{hb}"), ("limit", "1")], "ava", ["handbook"], False),
+    ([("type", "global")], "admin", ["handbook", "people-ops"], False),
+    ([("type", "GLOBAL")], "admin", ["handbook", "people-ops"], False),
+    ([("type", "")], "admin", ["handbook", "people-ops"], False),
+    ([("label", "nope")], "admin", [], False),
+    ([("label", "teams,nope")], "admin", [], False),
+    ([("label", "")], "admin", ["handbook", "people-ops"], False),
+    ([("label", "\u00a0")], "admin", [], False),
+    ([("label", "\u2003")], "admin", [], False),
+    ([("label", ":teams")], "admin", [], False),
+    ([("label", "a:b:teams")], "admin", [], False),
+    ([("label", "global: teams")], "admin", [], False),
+    ([("label", ",")], "admin", _BLANK_LABEL, False),
+    ([("label", ",,")], "admin", _BLANK_LABEL, False),
+    ([("label", ",teams")], "admin", _BLANK_LABEL, False),
+    ([("label", "teams,")], "admin", _BLANK_LABEL, False),
+    ([("label", " ")], "admin", _BLANK_LABEL, False),
+    ([("label", "\t")], "admin", _BLANK_LABEL, False),
+    ([("label", ":")], "admin", _BLANK_LABEL, False),
+    ([("label", "global:")], "admin", _BLANK_LABEL, False),
+    ([("label", "team:")], "admin", _BLANK_LABEL, False),
+    ([("label", "teams:")], "admin", _BLANK_LABEL, False),
+    ([("label", ""), ("label", "")], "admin", _BLANK_LABEL, False),
+    ([("label", ""), ("label", "teams")], "admin", _BLANK_LABEL, False),
+    ([("label", "nope"), ("label", "")], "admin", _BLANK_LABEL, False),
+    ([("label", ","), ("status", "bogus")], "admin", _unrecognized_status("bogus"), False),
+    ([("label", "nope"), ("status", "bogus")], "admin", _unrecognized_status("bogus"), False),
+    ([("label", ","), ("limit", "-1")], "admin", _BLANK_LABEL, False),
+    ([("label", ","), ("start", "-1")], "admin", _BLANK_LABEL, False),
+    ([("label", ","), ("spaceKey", "NOPE")], "admin", _BLANK_LABEL, False),
+    ([("label", ","), ("type", "bogus")], "admin", _BLANK_LABEL, False),
+    ([("label", "nope"), ("limit", "-1")], "admin", _NEGATIVE_LIMIT, False),
+    ([("type", " global")], "admin", [], False),
+    ([("type", "personal")], "admin", [], False),
+    ([("type", "bogus")], "admin", [], False),
+    ([("type", "global"), ("type", "global")], "admin", [], False),
+    ([("type", ""), ("type", "global")], "admin", [], False),
+    ([("status", "current")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "CURRENT")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "")], "admin", ["handbook", "people-ops"], False),
+    ([("status", "archived")], "admin", [], False),
+    ([("status", "ARCHIVED")], "admin", [], False),
+    ([("status", "bogus")], "admin", _unrecognized_status("bogus"), False),
+    ([("status", "BOGUS")], "admin", _unrecognized_status("BOGUS"), False),
+    ([("status", " current")], "admin", _unrecognized_status(" current"), False),
+    ([("status", "arch\u0131ved")], "admin", _unrecognized_status("arch\u0131ved"), False),
+    ([("status", "current,archived")], "admin", _unrecognized_status("current,archived"), False),
+    ([("status", "current"), ("status", "current")], "admin", _unrecognized_status("current,current"), False),
+    ([("status", ""), ("status", "archived")], "admin", _unrecognized_status(",archived"), False),
+    ([("status", ""), ("status", "")], "admin", _unrecognized_status(","), False),
+    ([("status", "bogus"), ("start", "-1")], "admin", _unrecognized_status("bogus"), False),
+    ([("status", "current"), ("limit", "1")], "admin", ["handbook"], True),
+    ([("status", "current"), ("limit", "1")], "ava", ["handbook"], False),
+    ([("favourite", "true")], "admin", [], False),
+    ([("favourite", "TRUE")], "admin", [], False),
+    ([("favourite", "yes")], "admin", [], False),
+    ([("favourite", " 1 ")], "admin", [], False),
+    ([("favourite", "false")], "admin", ["handbook", "people-ops"], False),
+    ([("favourite", "off")], "admin", ["handbook", "people-ops"], False),
+    ([("favourite", " ")], "admin", ["handbook", "people-ops"], False),
+    ([("favourite", ""), ("favourite", "true")], "admin", ["handbook", "people-ops"], False),
+    ([("favourite", "true"), ("favourite", "abc")], "admin", [], False),
+    ([("favourite", "abc")], "admin", _bad_favourite("abc"), False),
+    ([("favourite", " abc")], "admin", _bad_favourite(" abc"), False),
+    ([("favourite", "abc"), ("favourite", "true")], "admin", _bad_favourite("abc,true"), False),
+    ([("favourite", "abc"), ("limit", "abc")], "admin", _bad_favourite("abc"), False),
 ]
 # fmt: on
 
 
-@pytest.mark.parametrize("params, caller, names, has_next", _SPACE_KEY_ROWS)
-def test_confluence_space_listing_lists_the_spaces_space_key_names(
+@pytest.mark.parametrize("params, caller, names, has_next", _SPACE_FILTER_ROWS)
+def test_confluence_space_listing_lists_the_spaces_space_key_type_status_and_label(
     client, admin_h, tokens, params, caller, names, has_next
 ):
     """Over the bundled corpus, for an admin and for ava, the scoped token the narrowing must not
@@ -2126,6 +4764,9 @@ def test_confluence_space_listing_lists_the_spaces_space_key_names(
     )
     sent = [(name, value.format(**_SPACE_KEYS)) for name, value in params]
     r = client.get("/atlassian/wiki/rest/api/space", params=sent, headers=headers)
+    if isinstance(names, tuple):
+        assert (r.status_code, r.json()) == names
+        return
     assert r.status_code == 200, r.text
     body = r.json()
     assert [s["name"] for s in body["results"]] == names
@@ -2133,11 +4774,27 @@ def test_confluence_space_listing_lists_the_spaces_space_key_names(
     assert ("next" in body["_links"]) is has_next
 
 
-def test_confluence_space_listing_declares_the_parameters_it_reads(client):
-    """The served spec names `spaceKey` beside the page pair and `expand`, so a generated client
-    can find the narrowing."""
-    op = client.app.openapi()["paths"]["/atlassian/wiki/rest/api/space"]["get"]
-    assert {p["name"] for p in op["parameters"]} == {"expand", "spaceKey", "limit", "start"}
+def test_confluence_listings_declare_the_parameters_they_read(client):
+    """The parameters each listing reads, in the served spec and in its generated MCP tools."""
+    from backlot.openapi import build_mcp_spec
+
+    full = client.app.openapi()
+    rows = [
+        (
+            "/atlassian/wiki/rest/api/space",
+            {"expand", "spaceKey", "type", "status", "label", "favourite", "limit", "start"},
+        ),
+        (
+            "/atlassian/wiki/rest/api/content",
+            {"expand", "spaceKey", "type", "title", "postingDay", "limit", "start", "orderby"},
+        ),
+    ]
+    declared, expected = {}, {}
+    for scope, spec in (("OpenAPI", full), ("MCP", build_mcp_spec(full, "atlassian"))):
+        for path, want in rows:
+            declared[scope, path] = {p["name"] for p in spec["paths"][path]["get"]["parameters"]}
+            expected[scope, path] = want
+    assert declared == expected
 
 
 def test_confluence_single_space_get(client, admin_h):
@@ -2254,6 +4911,38 @@ def test_confluence_writes_a_character_past_the_bmp_as_surrogate_escapes(tmp_pat
         assert "é".encode() in inside.content
 
 
+def test_confluence_writes_a_control_character_escape_in_upper_case_hex(client, admin_h):
+    """Pins the bytes of a Confluence refusal naming a control character in a space key sent
+    to `GET /atlassian/wiki/rest/api/content?spaceKey=<value>` (404, the key echoed): real
+    writes the `\\u` escape's hex in upper case, where a literal backslash-u in the key and a
+    two-character escape keep the spelling `json.dumps` gives them, and U+007F stays its raw
+    byte."""
+    api = "/atlassian/wiki/rest/api"
+    rows = (
+        # (path as sent, bytes named, bytes never written)
+        (f"{api}/content?spaceKey=%0B", rb'key : \u000B"', rb"\u000b"),
+        (f"{api}/content?spaceKey=%0E", rb'key : \u000E"', rb"\u000e"),
+        (f"{api}/content?spaceKey=%0F", rb'key : \u000F"', rb"\u000f"),
+        (f"{api}/content?spaceKey=%1A", rb'key : \u001A"', rb"\u001a"),
+        (f"{api}/content?spaceKey=%1B", rb'key : \u001B"', rb"\u001b"),
+        (f"{api}/content?spaceKey=%1C", rb'key : \u001C"', rb"\u001c"),
+        (f"{api}/content?spaceKey=%1D", rb'key : \u001D"', rb"\u001d"),
+        (f"{api}/content?spaceKey=%1E", rb'key : \u001E"', rb"\u001e"),
+        (f"{api}/content?spaceKey=%1F", rb'key : \u001F"', rb"\u001f"),
+        (f"{api}/content?spaceKey=%0B%0C", rb'key : \u000B\f"', rb"\u000b"),
+        (f"{api}/content?spaceKey=%5Cu000b", rb"key : \\u000b", rb"\\u000B"),
+        (f"{api}/content?spaceKey=%5C%0B", rb"key : \\\u000B", rb"\\\u000b"),
+        (f"{api}/content?spaceKey=%09", rb'key : \t"', rb"\u0009"),
+        (f"{api}/content?spaceKey=%7F", b'key : \x7f"', rb"\u007f"),
+    )
+    for path, written, never in rows:
+        answer = client.get(path, headers=admin_h)
+        assert answer.status_code == 404, path
+        assert written in answer.content, path
+        assert never not in answer.content, path
+        assert answer.headers["content-length"] == str(len(answer.content)), path
+
+
 # --- OpenAPI enrichment: atlassian (jira + confluence) ------------------------------------
 
 
@@ -2275,7 +4964,9 @@ def test_atlassian_serverinfo_has_typed_response_schema(client):
 
 def test_atlassian_responses_unchanged_by_enrichment(client, admin_h):
     search = client.get(
-        "/atlassian/rest/api/3/search/jql", headers=admin_h, params={"jql": "project is not EMPTY"}
+        "/atlassian/rest/api/3/search/jql",
+        headers=admin_h,
+        params={"jql": "project is not EMPTY", "fields": "summary"},
     ).json()
     assert "issues" in search and "isLast" in search and search["issues"]
     key = search["issues"][0]["key"]
@@ -2299,8 +4990,9 @@ def test_atlassian_responses_unchanged_by_enrichment(client, admin_h):
 def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
     """`content/{id}` expands what `confluence_content_get` and `_confluence_page` say real
     expands for each `expand`, and the rows of `content`, `content/{id}/child/page` and the CQL
-    search carry none of the four; a search row carries `childTypes`, `macroRenderedOutput` and
-    `restrictions` right after `title`, each empty."""
+    search carry none of the four unasked; a search row carries `childTypes`, `macroRenderedOutput`
+    and `restrictions` right after `title`, each empty, unless its `expand` names anything under
+    `content.`."""
     page = {
         "source_type": "confluence",
         "doc_id": "p",
@@ -2311,7 +5003,9 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
         "visibility": "public",
         "created": "2026-10-01T09:00:00Z",
     }
-    child = {**page, "doc_id": "c", "parent": "p", "title": "probe child"}
+    # The child carries one label more than `metadata.labels` serves.
+    labels = [f"l{n:03d}" for n in range(201)]
+    child = {**page, "doc_id": "c", "parent": "p", "title": "probe child", "labels": labels}
     settings = tiny_corpus(tmp_path, [page, child])
     four = ("space", "history", "version", "body")
     # Real's ten `body` representations, in real's order (see `_confluence_page`).
@@ -2428,6 +5122,33 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
         child_j = c.get(f"{api}/content/{cid}", headers=h, params={"expand": "ancestors"}).json()
         assert [a["title"] for a in child_j["ancestors"]] == ["probe"]
         assert "ancestors" not in child_j["_expandable"]
+        # Each ancestor carries real's members in real's order, its `_expandable` the one its own
+        # read gives with nothing expanded, and real's five `_links`, `editui` equal to `edituiv2`.
+        (ancestor,) = child_j["ancestors"]
+        assert list(ancestor) == [
+            "id",
+            "type",
+            "ari",
+            "base64EncodedAri",
+            "status",
+            "title",
+            "macroRenderedOutput",
+            "extensions",
+            "_expandable",
+            "_links",
+        ]
+        own = c.get(f"{api}/content/{pid}", headers=h, params={"expand": "bogus"}).json()
+        assert ancestor["ari"] == own["ari"]
+        assert (ancestor["macroRenderedOutput"], ancestor["extensions"]) == ({}, {})
+        assert list(ancestor["_expandable"].items()) == list(own["_expandable"].items())
+        edit = f"/spaces/{own['_expandable']['space'].rpartition('/')[2]}/pages/edit-v2/{pid}"
+        assert list(ancestor["_links"].items()) == [
+            ("self", own["_links"]["self"]),
+            ("tinyui", own["_links"]["tinyui"]),
+            ("editui", edit),
+            ("webui", own["_links"]["webui"]),
+            ("edituiv2", edit),
+        ]
         # `_expandable`'s names, links and order: the bare read's twelve, a listing row's fifteen
         # in the order real gives thirteen or more, and a search row's set, with `extensions` and
         # empty `container`, `children` and `descendants`.
@@ -2507,6 +5228,376 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
             "ancestors",
             "draftVersion",
         ]
+        # (`expand`, the properties served after `title`, the names left under `_expandable`), less
+        # the members this server does not serve on a content read (`macroRenderedOutput` and
+        # `extensions`).
+        expansions = [
+            (
+                "container",
+                ["container"],
+                [
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "children",
+                ["children"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "metadata.labels",
+                ["metadata"],
+                [
+                    "container",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "children,container,space",
+                ["space", "children", "container"],
+                [
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "metadata",
+                    "operations",
+                    "schedulePublishDate",
+                    "restrictions",
+                    "history",
+                    "ancestors",
+                    "body",
+                    "version",
+                    "draftVersion",
+                    "descendants",
+                ],
+            ),
+            (
+                "version,space,metadata,history,container,children,body.storage,ancestors",
+                [
+                    "space",
+                    "history",
+                    "version",
+                    "ancestors",
+                    "children",
+                    "container",
+                    "body",
+                    "metadata",
+                ],
+                [
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "restrictions",
+                    "draftVersion",
+                    "descendants",
+                ],
+            ),
+            (
+                "body,metadata,descendants",
+                ["descendants", "body", "metadata"],
+                [
+                    "childTypes",
+                    "container",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "restrictions",
+                    "history",
+                    "ancestors",
+                    "version",
+                    "draftVersion",
+                    "space",
+                ],
+            ),
+            (
+                "childTypes",
+                ["childTypes"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "childTypes.page",
+                ["childTypes"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "childTypes.all",
+                ["childTypes"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "operations",
+                ["operations"],
+                [
+                    "container",
+                    "metadata",
+                    "restrictions",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+            (
+                "restrictions.read.restrictions.user",
+                ["restrictions"],
+                [
+                    "container",
+                    "metadata",
+                    "history",
+                    "body",
+                    "version",
+                    "descendants",
+                    "space",
+                    "childTypes",
+                    "schedulePublishInfo",
+                    "operations",
+                    "schedulePublishDate",
+                    "children",
+                    "ancestors",
+                    "draftVersion",
+                ],
+            ),
+        ]
+        reads = [
+            c.get(f"{api}/content/{pid}", headers=h, params={"expand": expand}).json()
+            for expand, _members, _names in expansions
+        ]
+        first = ["id", "type", "ari", "base64EncodedAri", "status", "title"]
+        assert [(list(j), list(j["_expandable"])) for j in reads] == [
+            ([*first, *members, "_expandable", "_links"], names)
+            for _expand, members, names in expansions
+        ]
+        # What `childTypes`, `operations` and `restrictions` hold: the page has a child page and
+        # no comment, and its `read` restrictions are what `restriction/byOperation` serves.
+        kinds = (
+            "database",
+            "folder",
+            "attachment",
+            "slide",
+            "comment",
+            "embed",
+            "page",
+            "whiteboard",
+        )
+        assert reads[-5]["childTypes"] == {"_expandable": dict.fromkeys(["all", *kinds], "")}
+        assert list(reads[-4]["childTypes"]) == ["page", "_expandable"]
+        assert list(reads[-4]["childTypes"]["_expandable"]) == [
+            "all",
+            *(k for k in kinds if k != "page"),
+        ]
+        child_types, operations, restrictions = (
+            j[m] for j, (_e, [m], _n) in zip(reads[-3:], expansions[-3:], strict=True)
+        )
+        by_operation = c.get(
+            f"{api}/content/{pid}/restriction/byOperation",
+            headers=h,
+            params={"expand": "read.restrictions.user"},
+        ).json()
+        assert [
+            list(child_types.items()),
+            [(o["operation"], o["targetType"]) for o in operations],
+            list(restrictions.items()),
+        ] == [
+            [
+                (
+                    kind,
+                    {
+                        "value": kind == "page",
+                        "_links": {
+                            "self": f"http://testserver/wiki/rest/api/content/{pid}/child/{kind}"
+                        },
+                    },
+                )
+                for kind in kinds
+            ],
+            [
+                ("read", "page"),
+                ("update", "page"),
+                ("clear_permissions", "page"),
+                ("view_analytics", "page"),
+                ("set_reaction", "page"),
+                ("view_reaction", "page"),
+                ("create_public_link", "page"),
+                ("create", "database"),
+                ("create", "folder"),
+                ("create", "attachment"),
+                ("create", "slide"),
+                ("create", "comment"),
+                ("create", "page"),
+                ("create", "embed"),
+                ("create", "whiteboard"),
+            ],
+            [
+                ("read", by_operation["read"]),
+                ("_expandable", {"update": ""}),
+                (
+                    "_links",
+                    {
+                        "self": f"http://testserver/wiki/rest/api/content/{pid}"
+                        "/restriction/byOperation"
+                    },
+                ),
+            ],
+        ]
+        assert list(by_operation["read"]["restrictions"]) == ["user", "_expandable"]
+        # What `container`, `children` and `metadata` hold.
+        both = reads[3]
+        assert both["container"] == both["space"]
+        assert list(both["children"]["_expandable"].items()) == [
+            (kind, f"/rest/api/content/{pid}/child/{kind}")
+            for kind in (
+                "database",
+                "folder",
+                "attachment",
+                "slide",
+                "comment",
+                "page",
+                "embed",
+                "whiteboard",
+            )
+        ]
+        assert both["children"]["_links"] == {
+            "self": f"http://testserver/wiki/rest/api/content/{pid}/child"
+        }
+        eleven = [
+            "lastEditedTime",
+            "currentuser",
+            "comments",
+            "createdBySpaceBlueprint",
+            "isActiveLiveEditSession",
+            "sourceTemplateEntityId",
+            "simple",
+            "properties",
+            "frontend",
+            "labels",
+            "likes",
+        ]
+        metadata = c.get(f"{api}/content/{pid}", headers=h, params={"expand": "metadata"}).json()
+        assert list(metadata["metadata"]) == ["_expandable"]
+        assert list(metadata["metadata"]["_expandable"].items()) == [(n, "") for n in eleven]
+        labelled = reads[2]["metadata"]
+        assert list(labelled) == ["labels", "_expandable"]
+        assert list(labelled["_expandable"]) == [n for n in eleven if n != "labels"]
+        assert list(labelled["labels"].items()) == [
+            ("results", []),
+            ("start", 0),
+            ("limit", 200),
+            ("size", 0),
+            (
+                "_links",
+                {
+                    "next": f"/rest/api/content/{pid}/label?next=true&limit=200&start=200",
+                    "self": f"http://testserver/wiki/rest/api/content/{pid}/label",
+                },
+            ),
+        ]
+        assert list(labelled["labels"]["_links"]) == ["next", "self"]
+        # A page with more labels than `limit` holds serves the first 200, and its `next` lists
+        # the rest.
+        child_labels = c.get(
+            f"{api}/content/{cid}", headers=h, params={"expand": "metadata.labels"}
+        ).json()["metadata"]["labels"]
+        rest = c.get("/atlassian/wiki" + child_labels["_links"]["next"], headers=h).json()[
+            "results"
+        ]
+        assert [
+            [label["name"] for label in child_labels["results"]],
+            child_labels["size"],
+            [label["name"] for label in rest],
+        ] == [labels[:200], 200, labels[200:]]
         hit = c.get(api + "/search", headers=h, params={"cql": f"id={pid}"}).json()["results"][0][
             "content"
         ]
@@ -2533,15 +5624,97 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
         spaced = c.get(f"{api}/content/{pid}", headers=h, params={"expand": "space,version"}).json()
         paged = c.get(api + "/content", headers=h, params={"type": "page"}).json()["results"]
         paged_row = next(r for r in paged if str(r["id"]) == str(pid))
+        prefix = c.get(f"{api}/space/ENG", headers=h).json()["ari"].partition(":space/")[0]
+        children = c.get(f"{api}/content/{pid}/child/page", headers=h).json()["results"]
+        for content in (bare, spaced, paged_row, *children):
+            assert content["ari"] == f"{prefix}:page/{content['id']}"
+            assert base64.b64decode(content["base64EncodedAri"]).decode() == (
+                f"{prefix}:content/{content['id']}"
+            )
         last = ["_expandable", "_links"]
         searched = ["childTypes", "macroRenderedOutput", "restrictions"]
+        aris = ["ari", "base64EncodedAri"]
         assert [list(bare), list(spaced), list(paged_row), list(hit)] == [
-            ["id", "type", "status", "title", "space", "history", "version", *last],
-            ["id", "type", "status", "title", "space", "version", *last],
-            ["id", "type", "status", "title", *last],
+            ["id", "type", *aris, "status", "title", "space", "history", "version", *last],
+            ["id", "type", *aris, "status", "title", "space", "version", *last],
+            ["id", "type", *aris, "status", "title", *last],
             ["id", "type", "status", "title", *searched, *last],
         ]
         assert hit["childTypes"] == hit["macroRenderedOutput"] == hit["restrictions"] == {}
+        # (search `expand`, the content read's `expand` it stands for in `confluence_cql_search`,
+        # the members after `title`).
+        rows = [
+            ("content.space", "space", ["space", "macroRenderedOutput"]),
+            ("content.version", "version", ["version", "macroRenderedOutput"]),
+            ("content.history", "history", ["history", "macroRenderedOutput"]),
+            ("content.ancestors", "ancestors", ["ancestors", "macroRenderedOutput"]),
+            ("content.container", "container", ["container", "macroRenderedOutput"]),
+            ("content.children", "children", ["children", "macroRenderedOutput"]),
+            ("content.metadata", "metadata", ["macroRenderedOutput", "metadata"]),
+            ("content.metadata.labels", "metadata.labels", ["macroRenderedOutput", "metadata"]),
+            ("content.body", "body", ["macroRenderedOutput", "body"]),
+            ("content.body.storage", "body.storage", ["macroRenderedOutput", "body"]),
+            (
+                "content.body.storage.embeddedContent",
+                "body.storage.embeddedContent",
+                ["macroRenderedOutput", "body"],
+            ),
+            (
+                "content.metadata,content.body.storage",
+                "metadata,body.storage",
+                ["macroRenderedOutput", "body", "metadata"],
+            ),
+            (
+                "content.space,content.version",
+                "space,version",
+                ["space", "version", "macroRenderedOutput"],
+            ),
+            (
+                "content.body.storage,content.space",
+                "body.storage,space",
+                ["space", "macroRenderedOutput", "body"],
+            ),
+            ("content.space,body.storage", "space", ["space", "macroRenderedOutput"]),
+            ("content.unknown", "unknown", ["macroRenderedOutput"]),
+            ("content.space ", "space ", ["macroRenderedOutput"]),
+        ]
+        answered, expected = [], []
+        for expansion, read, members in rows:
+            expanded = c.get(
+                api + "/search", headers=h, params={"cql": f"id={pid}", "expand": expansion}
+            ).json()["results"][0]["content"]
+            direct = c.get(f"{api}/content/{pid}", headers=h, params={"expand": read}).json()
+            answered.append(
+                (
+                    expansion,
+                    list(expanded),
+                    list(expanded["_expandable"].items()),
+                    {m: expanded[m] for m in [*aris, *members]},
+                )
+            )
+            expected.append(
+                (
+                    expansion,
+                    ["id", "type", *aris, "status", "title", *members, *last],
+                    list(direct["_expandable"].items()),
+                    {
+                        **{m: direct[m] for m in aris},
+                        "macroRenderedOutput": {},
+                        **{m: direct[m] for m in members if m != "macroRenderedOutput"},
+                    },
+                )
+            )
+        assert answered == expected
+        # A term outside `content.`, and `content.` naming nothing, leaves the bare search row.
+        bare_rows = [" content.space", "content", "content.", "body.storage", ""]
+        assert [
+            list(
+                c.get(api + "/search", headers=h, params={"cql": f"id={pid}", "expand": expansion})
+                .json()["results"][0]["content"]
+                .items()
+            )
+            for expansion in bare_rows
+        ] == [list(hit.items())] * len(bare_rows)
         # The members each served body representation carries.
         storage = c.get(
             f"{api}/content/{pid}", headers=h, params={"expand": "body.storage"}
@@ -2581,6 +5754,721 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
                 "mediaToken": "",
                 "content": f"/rest/api/content/{pid}",
             }, name
+
+
+def _page_tree():
+    """A page with a comment and two children, one of them private to its author and one with a
+    comment and a child of its own, and a page with none."""
+
+    def page(doc_id, title, parent=None, author="ava@acme.com", visibility="public", comments=()):
+        record = {
+            "source_type": "confluence",
+            "doc_id": doc_id,
+            "space": "eng",
+            "title": title,
+            "content": "body",
+            "author_email": author,
+            "visibility": visibility,
+            "created": "2026-10-01T09:00:00Z",
+            "comments": [{"content": text, "author_email": author} for text in comments],
+        }
+        return record if parent is None else {**record, "parent": parent}
+
+    return [
+        page("p", "parent", comments=["on the parent"]),
+        page("c1", "child one", parent="p", comments=["on child one"]),
+        page("c2", "child two", parent="p", author="bob@acme.com", visibility="private"),
+        page("g", "grandchild", parent="c1"),
+        page("lone", "no children"),
+    ]
+
+
+def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_path):
+    """`children` and `descendants` serve their member, and `children.page` and `descendants.page`
+    add a `page` listing to it, each result the row `child/page` serves (see `_confluence_page`)."""
+    settings = tiny_corpus(tmp_path, _page_tree())
+    pid, lone = served_id("confluence", "p"), served_id("confluence", "lone")
+    c1, g = served_id("confluence", "c1"), served_id("confluence", "g")
+    # Each row: (page, query, the members served after `title`, `children`'s and `descendants`'
+    # members, each `page`'s `limit` and `size`, the two names still under `_expandable`).
+    rows = (
+        (pid, {"expand": "children"}, ["children"], {"children": ["_expandable", "_links"]}, {}),
+        (
+            pid,
+            {"expand": "descendants"},
+            ["descendants"],
+            {"descendants": ["_expandable", "_links"]},
+            {},
+        ),
+        (
+            pid,
+            {"expand": "children.page"},
+            ["children"],
+            {"children": ["page", "_expandable", "_links"]},
+            {"children": (25, 2)},
+        ),
+        (
+            pid,
+            {"expand": "children.page", "limit": "1"},
+            ["children"],
+            {"children": ["page", "_expandable", "_links"]},
+            {"children": (25, 2)},
+        ),
+        (
+            pid,
+            {"expand": "descendants.page"},
+            ["descendants"],
+            {"descendants": ["page", "_expandable", "_links"]},
+            {"descendants": (25, 3)},
+        ),
+        (
+            pid,
+            {"expand": "descendants.page,children.page"},
+            ["children", "descendants"],
+            {
+                "children": ["page", "_expandable", "_links"],
+                "descendants": ["page", "_expandable", "_links"],
+            },
+            {"children": (25, 2), "descendants": (25, 3)},
+        ),
+        (
+            lone,
+            {"expand": "children.page,descendants.page"},
+            ["children", "descendants"],
+            {
+                "children": ["page", "_expandable", "_links"],
+                "descendants": ["page", "_expandable", "_links"],
+            },
+            {"children": (25, 0), "descendants": (25, 0)},
+        ),
+    )
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        got = []
+        for cid, query, _served, _members, _pages in rows:
+            j = c.get(f"{api}/content/{cid}", headers=h, params=query).json()
+            named = ("children", "descendants")
+            got.append(
+                (
+                    list(j)[list(j).index("title") + 1 : list(j).index("_expandable")],
+                    {k: list(j[k]) for k in named if k in j},
+                    {
+                        k: (j[k]["page"]["limit"], j[k]["page"]["size"])
+                        for k in named
+                        if "page" in j.get(k, {})
+                    },
+                    sorted(k for k in named if k in j["_expandable"]),
+                )
+            )
+        assert got == [
+            (
+                served,
+                members,
+                pages,
+                sorted(k for k in ("children", "descendants") if k not in served),
+            )
+            for _cid, _query, served, members, pages in rows
+        ]
+
+        both = c.get(
+            f"{api}/content/{pid}", headers=h, params={"expand": "children.page,descendants.page"}
+        ).json()
+        listed = c.get(f"{api}/content/{pid}/child/page", headers=h).json()["results"]
+        below = c.get(f"{api}/content/{c1}/child/page", headers=h).json()["results"]
+        # The children are the rows `child/page` lists, and the descendants those, then the level
+        # below them.
+        assert both["children"]["page"]["results"] == listed
+        assert both["descendants"]["page"]["results"] == listed + below
+        assert [r["id"] for r in below] == [str(g)]
+        assert [list(both[k]["page"]) for k in ("children", "descendants")] == [
+            ["results", "start", "limit", "size", "_links"]
+        ] * 2
+        assert both["children"]["page"]["start"] == both["descendants"]["page"]["start"] == 0
+        assert both["children"]["page"]["_links"] == {
+            "self": f"http://testserver/wiki/rest/api/content/{pid}/child/page"
+        }
+        assert both["descendants"]["page"]["_links"] == {
+            "self": f"http://testserver/wiki/rest/api/content/{pid}/descendant/page"
+        }
+        assert both["descendants"]["_links"] == {
+            "self": f"http://testserver/wiki/rest/api/content/{pid}/descendant"
+        }
+        # A served `page` leaves the member's `_expandable`; the other seven child types stay.
+        seven = ["database", "folder", "attachment", "slide", "comment", "embed", "whiteboard"]
+        assert list(both["children"]["_expandable"].items()) == [
+            (kind, f"/rest/api/content/{pid}/child/{kind}") for kind in seven
+        ]
+        assert list(both["descendants"]["_expandable"].items()) == [
+            (kind, f"/rest/api/content/{pid}/descendant/{kind}") for kind in seven
+        ]
+        # What a term names after `page.` expands each result, as `child/page` expands its rows.
+        nested = c.get(
+            f"{api}/content/{pid}",
+            headers=h,
+            params={
+                "expand": "children.page.history,children.page.children.page,descendants.page.version"
+            },
+        ).json()
+        child_rows = c.get(
+            f"{api}/content/{pid}/child/page", headers=h, params={"expand": "history,children.page"}
+        ).json()["results"]
+        version_rows = [
+            row
+            for parent in (pid, c1)
+            for row in c.get(
+                f"{api}/content/{parent}/child/page", headers=h, params={"expand": "version"}
+            ).json()["results"]
+        ]
+        assert nested["children"]["page"]["results"] == child_rows
+        assert nested["descendants"]["page"]["results"] == version_rows
+
+
+def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_path):
+    """`children.attachment`, `children.comment`, `descendants.attachment`, and
+    `descendants.comment` add their listing in place of their name under `_expandable`, with each
+    comment listing holding only the page's own comments."""
+    settings = tiny_corpus(tmp_path, _page_tree())
+    pid, c1 = served_id("confluence", "p"), served_id("confluence", "c1")
+    six = ["database", "folder", "slide", "page", "embed", "whiteboard"]
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        media = c.get(
+            f"{api}/content/{pid}",
+            headers=h,
+            params={
+                "expand": "children.attachment,children.comment,descendants.attachment,descendants.comment"
+            },
+        ).json()
+        own, under_c1 = (
+            c.get(f"{api}/content/{doc}/child/comment", headers=h).json()["results"]
+            for doc in (pid, c1)
+        )
+        assert [len(own), len(under_c1)] == [1, 1]
+        # Each member's comment listing is the page's own comment: the one on `c1` is in neither.
+        for member_name, route in (("children", "child"), ("descendants", "descendant")):
+            assert list(media[member_name]) == [
+                "attachment",
+                "comment",
+                "_expandable",
+                "_links",
+            ]
+            assert list(media[member_name]["_expandable"].items()) == [
+                (kind, f"/rest/api/content/{pid}/{route}/{kind}") for kind in six
+            ]
+            for kind, results, size in (("attachment", [], 0), ("comment", own, 1)):
+                assert media[member_name][kind] == {
+                    "results": results,
+                    "start": 0,
+                    "limit": 25,
+                    "size": size,
+                    "_links": {
+                        "self": f"http://testserver/wiki/rest/api/content/{pid}/{route}/{kind}"
+                    },
+                }
+
+        for term, member_name, route, kind in (
+            ("children.attachment", "children", "child", "attachment"),
+            ("children.comment", "children", "child", "comment"),
+            ("descendants.attachment", "descendants", "descendant", "attachment"),
+            ("descendants.comment", "descendants", "descendant", "comment"),
+        ):
+            single = c.get(f"{api}/content/{pid}", headers=h, params={"expand": term}).json()
+            assert list(single[member_name]) == [kind, "_expandable", "_links"]
+            assert kind not in single[member_name]["_expandable"]
+            other = "comment" if kind == "attachment" else "attachment"
+            assert (
+                single[member_name]["_expandable"][other]
+                == f"/rest/api/content/{pid}/{route}/{other}"
+            )
+
+
+@pytest.mark.parametrize(
+    "who, children, descendants",
+    [
+        ("admin", ["child one", "child two"], ["child one", "child two", "grandchild"]),
+        ("bob@acme.com", ["child one", "child two"], ["child one", "child two", "grandchild"]),
+        ("ava@acme.com", ["child one"], ["child one", "grandchild"]),
+    ],
+)
+def test_confluence_children_page_and_descendants_page_list_only_visible_pages(
+    tmp_path, who, children, descendants
+):
+    """The pages `children.page` and `descendants.page` list are the ones the caller may read: a
+    private child is listed for the admin token and its author, and not for another user."""
+    settings = tiny_corpus(tmp_path, _page_tree())
+    written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+    tokens = {u["email"]: u["token"] for u in written["users"]}
+    tokens["admin"] = written["admin_token"]
+    with client_for(settings, reload=True) as c:
+        j = c.get(
+            f"/atlassian/wiki/rest/api/content/{served_id('confluence', 'p')}",
+            headers={"Authorization": f"Bearer {tokens[who]}"},
+            params={"expand": "children.page,descendants.page"},
+        ).json()
+    titles = {
+        k: sorted(r["title"] for r in j[k]["page"]["results"]) for k in ("children", "descendants")
+    }
+    assert titles == {"children": children, "descendants": descendants}
+    assert [j[k]["page"]["size"] for k in ("children", "descendants")] == [
+        len(children),
+        len(descendants),
+    ]
+
+
+def test_confluence_body_representation_members_named_by_expand(tmp_path):
+    """A term naming one of a body representation's three members serves that member in place
+    of its `_expandable` name, on each of the four representations this server renders:
+    `embeddedContent` is `[]` after `representation`, `webresource` stands between `value`
+    and `representation`, and `mediaToken` stands first with its seven members (the
+    measurement `_confluence_media_token` records)."""
+    page = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "probe",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    settings = tiny_corpus(tmp_path, [page, {**page, "doc_id": "q", "title": "other"}])
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid = served_id("confluence", "p")
+        content_link = f"/rest/api/content/{pid}"
+        webresource = {
+            "superbatch": {"_expandable": {"uris": "", "metatags": "", "tags": ""}},
+            "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+        }
+
+        def read(rep_name, expand):
+            return c.get(f"{api}/content/{pid}", headers=h, params={"expand": expand}).json()[
+                "body"
+            ][rep_name]
+
+        for rep_name in ("storage", "view", "export_view", "atlas_doc_format"):
+            embedded = read(rep_name, f"body.{rep_name}.embeddedContent")
+            assert list(embedded) == [
+                "value",
+                "representation",
+                "embeddedContent",
+                "_expandable",
+            ]
+            assert embedded["embeddedContent"] == []
+            assert embedded["_expandable"] == {
+                "webresource": "",
+                "mediaToken": "",
+                "content": content_link,
+            }
+            # A name under the member names the member.
+            assert read(rep_name, f"body.{rep_name}.embeddedContent.x") == embedded
+
+            web = read(rep_name, f"body.{rep_name}.webresource")
+            assert list(web) == ["value", "webresource", "representation", "_expandable"]
+            assert web["webresource"] == webresource
+            assert web["_expandable"] == {
+                "embeddedContent": "",
+                "mediaToken": "",
+                "content": content_link,
+            }
+
+            media = read(rep_name, f"body.{rep_name}.mediaToken")
+            assert list(media) == ["mediaToken", "value", "representation", "_expandable"]
+            assert media["_expandable"] == {
+                "webresource": "",
+                "embeddedContent": "",
+                "content": content_link,
+            }
+            token = media["mediaToken"]
+            assert list(token) == [
+                "contentId",
+                "token",
+                "fileIds",
+                "collectionIds",
+                "expiryDateTime",
+                "clientId",
+                "descriptors",
+            ]
+            assert token["contentId"] == str(pid)
+            assert token["fileIds"] == [] and token["descriptors"] == []
+            assert token["collectionIds"] == [f"contentId-{pid}"]
+            segments = token["token"].split(".")
+            assert len(segments) == 3
+            header = json.loads(base64.urlsafe_b64decode(segments[0] + "=="))
+            assert header == {"alg": "HS256"}
+        media = read("storage", "body.storage.mediaToken.token")
+        assert list(media) == ["mediaToken", "value", "representation", "_expandable"]
+        # All three named together leave `content` alone under `_expandable`.
+        storage = read(
+            "storage",
+            "body.storage.embeddedContent,body.storage.webresource,body.storage.mediaToken",
+        )
+        assert list(storage) == [
+            "mediaToken",
+            "value",
+            "webresource",
+            "representation",
+            "embeddedContent",
+            "_expandable",
+        ]
+        assert storage["_expandable"] == {"content": content_link}
+        # The token's payload claims, and a `clientId` that is the same on another page.
+        token = storage["mediaToken"]
+        claims = token["token"].split(".")[1]
+        payload = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))
+        assert list(payload) == [
+            "iss",
+            "access",
+            "exp",
+            "nbf",
+            "aaId",
+            "https://id.atlassian.com/appAccredited",
+            "authType",
+            "https://atlassian.com/authProfile",
+        ]
+        assert payload["iss"] == token["clientId"]
+        assert payload["access"] == {f"urn:filestore:collection:contentId-{pid}": ["read"]}
+        assert payload["exp"] - payload["nbf"] == 48 * 60
+        other = c.get(
+            f"{api}/content/{served_id('confluence', 'q')}",
+            headers=h,
+            params={"expand": "body.storage.mediaToken"},
+        ).json()["body"]["storage"]["mediaToken"]
+        assert other["clientId"] == token["clientId"]
+
+
+def test_confluence_webresource_names_under_the_member_are_expanded_inside_it(tmp_path):
+    page = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "probe",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    settings = tiny_corpus(tmp_path, [page])
+    empty_uris = {"_expandable": {"all": "", "css": "", "js": ""}}
+    empty_tags = {"_expandable": {"all": "", "css": "", "data": "", "js": ""}}
+    empty_superbatch = {"_expandable": {"uris": "", "metatags": "", "tags": ""}}
+    empty_wr = {
+        "superbatch": empty_superbatch,
+        "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+    }
+    metatags = "<meta name='ajs-context-path' content='/wiki'>"
+    W = "body.storage.webresource"
+    rows = (
+        (
+            f"{W}.uris",
+            {
+                "uris": empty_uris,
+                "superbatch": empty_superbatch,
+                "_expandable": {"keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.tags",
+            {
+                "tags": empty_tags,
+                "superbatch": empty_superbatch,
+                "_expandable": {"uris": "", "keys": "", "contexts": ""},
+            },
+        ),
+        (
+            f"{W}.keys",
+            {
+                "keys": [],
+                "superbatch": empty_superbatch,
+                "_expandable": {"uris": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.contexts",
+            {
+                "contexts": [],
+                "superbatch": empty_superbatch,
+                "_expandable": {"uris": "", "keys": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.contexts,{W}.keys,{W}.tags,{W}.uris",
+            {
+                "keys": [],
+                "contexts": [],
+                "uris": empty_uris,
+                "tags": empty_tags,
+                "superbatch": empty_superbatch,
+            },
+        ),
+        (
+            f"{W}.uris,{W}.tags,{W}.keys,{W}.contexts",
+            {
+                "keys": [],
+                "contexts": [],
+                "uris": empty_uris,
+                "tags": empty_tags,
+                "superbatch": empty_superbatch,
+            },
+        ),
+        (
+            f"{W}.superbatch.uris",
+            {
+                "superbatch": {"uris": empty_uris, "_expandable": {"metatags": "", "tags": ""}},
+                "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.superbatch.tags",
+            {
+                "superbatch": {"tags": empty_tags, "_expandable": {"uris": "", "metatags": ""}},
+                "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.superbatch.metatags",
+            {
+                "superbatch": {"metatags": metatags, "_expandable": {"uris": "", "tags": ""}},
+                "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.superbatch.tags,{W}.superbatch.metatags,{W}.superbatch.uris",
+            {
+                "superbatch": {"uris": empty_uris, "tags": empty_tags, "metatags": metatags},
+                "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.uris.all",
+            {
+                "uris": {"all": [], "_expandable": {"css": "", "js": ""}},
+                "superbatch": empty_superbatch,
+                "_expandable": {"keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.uris.css",
+            {
+                "uris": empty_uris,
+                "superbatch": empty_superbatch,
+                "_expandable": {"keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.uris.js",
+            {
+                "uris": empty_uris,
+                "superbatch": empty_superbatch,
+                "_expandable": {"keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.uris.all,{W}.uris.css",
+            {
+                "uris": {"all": [], "_expandable": {"css": "", "js": ""}},
+                "superbatch": empty_superbatch,
+                "_expandable": {"keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.tags.all",
+            {
+                "tags": {"all": "", "_expandable": {"css": "", "data": "", "js": ""}},
+                "superbatch": empty_superbatch,
+                "_expandable": {"uris": "", "keys": "", "contexts": ""},
+            },
+        ),
+        (
+            f"{W}.tags.css",
+            {
+                "tags": {"css": "", "_expandable": {"all": "", "data": "", "js": ""}},
+                "superbatch": empty_superbatch,
+                "_expandable": {"uris": "", "keys": "", "contexts": ""},
+            },
+        ),
+        (
+            f"{W}.tags.data",
+            {
+                "tags": {"data": "", "_expandable": {"all": "", "css": "", "js": ""}},
+                "superbatch": empty_superbatch,
+                "_expandable": {"uris": "", "keys": "", "contexts": ""},
+            },
+        ),
+        (
+            f"{W}.tags.js",
+            {
+                "tags": {"js": "", "_expandable": {"all": "", "css": "", "data": ""}},
+                "superbatch": empty_superbatch,
+                "_expandable": {"uris": "", "keys": "", "contexts": ""},
+            },
+        ),
+        (
+            f"{W}.tags.all,{W}.tags.css,{W}.tags.data,{W}.tags.js",
+            {
+                "tags": {"all": "", "data": "", "css": "", "js": ""},
+                "superbatch": empty_superbatch,
+                "_expandable": {"uris": "", "keys": "", "contexts": ""},
+            },
+        ),
+        (
+            f"{W}.superbatch.uris.all",
+            {
+                "superbatch": {
+                    "uris": {"all": [], "_expandable": {"css": "", "js": ""}},
+                    "_expandable": {"metatags": "", "tags": ""},
+                },
+                "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.superbatch.uris.css",
+            {
+                "superbatch": {
+                    "uris": {"css": [], "_expandable": {"all": "", "js": ""}},
+                    "_expandable": {"metatags": "", "tags": ""},
+                },
+                "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.superbatch.uris.js",
+            {
+                "superbatch": {
+                    "uris": {"js": [], "_expandable": {"all": "", "css": ""}},
+                    "_expandable": {"metatags": "", "tags": ""},
+                },
+                "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.superbatch.tags.data",
+            {
+                "superbatch": {
+                    "tags": {"data": "", "_expandable": {"all": "", "css": "", "js": ""}},
+                    "_expandable": {"uris": "", "metatags": ""},
+                },
+                "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (f"{W}.metatags", empty_wr),
+        (f"{W}.superbatch", empty_wr),
+        (f"{W}.x", empty_wr),
+        (f"{W}.Uris", empty_wr),
+        (f"{W}.superbatch.x", empty_wr),
+        (f"{W}..uris", empty_wr),
+        (f"{W}.superbatch..uris", empty_wr),
+        (
+            f"{W}.uris.x",
+            {
+                "uris": empty_uris,
+                "superbatch": empty_superbatch,
+                "_expandable": {"keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.uris..all",
+            {
+                "uris": empty_uris,
+                "superbatch": empty_superbatch,
+                "_expandable": {"keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.keys.x",
+            {
+                "keys": [],
+                "superbatch": empty_superbatch,
+                "_expandable": {"uris": "", "contexts": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.contexts.x",
+            {
+                "contexts": [],
+                "superbatch": empty_superbatch,
+                "_expandable": {"uris": "", "keys": "", "tags": ""},
+            },
+        ),
+        (
+            f"{W}.superbatch.metatags.x",
+            {
+                "superbatch": {"metatags": metatags, "_expandable": {"uris": "", "tags": ""}},
+                "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+            },
+        ),
+    )
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid = served_id("confluence", "p")
+
+        def shape(value):
+            if isinstance(value, dict):
+                return [(key, shape(item)) for key, item in value.items()]
+            return value
+
+        got = []
+        for expand, _expected in rows:
+            web = c.get(f"{api}/content/{pid}", headers=h, params={"expand": expand}).json()[
+                "body"
+            ]["storage"]["webresource"]
+            got.append(web)
+        assert [shape(web) for web in got] == [shape(expected) for _expand, expected in rows]
+        # The other three representations this server renders serve the same values.
+        other = []
+        expected_other = []
+        for rep_name in ("view", "export_view", "atlas_doc_format"):
+            for suffix, expected in (
+                (
+                    "uris",
+                    {
+                        "uris": empty_uris,
+                        "superbatch": empty_superbatch,
+                        "_expandable": {"keys": "", "contexts": "", "tags": ""},
+                    },
+                ),
+                (
+                    "keys",
+                    {
+                        "keys": [],
+                        "superbatch": empty_superbatch,
+                        "_expandable": {"uris": "", "contexts": "", "tags": ""},
+                    },
+                ),
+                (
+                    "superbatch.metatags",
+                    {
+                        "superbatch": {
+                            "metatags": metatags,
+                            "_expandable": {"uris": "", "tags": ""},
+                        },
+                        "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+                    },
+                ),
+                (
+                    "superbatch.uris.all",
+                    {
+                        "superbatch": {
+                            "uris": {"all": [], "_expandable": {"css": "", "js": ""}},
+                            "_expandable": {"metatags": "", "tags": ""},
+                        },
+                        "_expandable": {"uris": "", "keys": "", "contexts": "", "tags": ""},
+                    },
+                ),
+            ):
+                expand = f"body.{rep_name}.webresource.{suffix}"
+                web = c.get(f"{api}/content/{pid}", headers=h, params={"expand": expand}).json()[
+                    "body"
+                ][rep_name]["webresource"]
+                other.append((rep_name, suffix, web))
+                expected_other.append((rep_name, suffix, expected))
+        assert [(rep, suffix, shape(web)) for rep, suffix, web in other] == [
+            (rep, suffix, shape(expected)) for rep, suffix, expected in expected_other
+        ]
 
 
 # --- Jira ------------------------------------------------------------------------
@@ -2650,6 +6538,8 @@ def test_jira_status_category_and_fields(tmp_path):
     d = _jira_issue(conn, bare_request(), _jira_row(conn, "D"))["fields"]
     assert d["reporter"]["emailAddress"] == "ava@acme.com"
     assert f["resolution"]["name"] == "Done" and f["resolutiondate"].startswith("2026-03-01")
+    assert f["statuscategorychangedate"] == f["resolutiondate"]
+    assert d["statuscategorychangedate"] == d["created"]
     assert f["duedate"] == "2026-04-01" and f["fixVersions"][0]["name"] == "1.2.0"
     # richer actor object
     assert "avatarUrls" in f["assignee"] and f["assignee"]["accountType"] == "atlassian"
@@ -2703,6 +6593,15 @@ def test_confluence_body_and_version(tmp_path):
     # version reflects the update + BYO message/minorEdit; history carries creation
     assert page["version"]["number"] == 2 and page["version"]["message"] == "edited"
     assert page["version"]["minorEdit"] is True
+    # and the four members real serves beside them
+    cid = page["id"]
+    assert page["version"]["friendlyWhen"] == "Feb 01, 2026"
+    assert page["version"]["contentTypeModified"] is False
+    assert page["version"]["_expandable"] == {
+        "collaborators": "",
+        "content": f"/rest/api/content/{cid}",
+    }
+    assert page["version"]["_links"]["self"].endswith(f"/wiki/rest/api/content/{cid}/version/2")
     assert page["history"]["createdDate"].startswith("2026-01-01")
     # labels reachable via expand=metadata.labels on the content object
     assert page["metadata"]["labels"]["results"][0]["name"] == "eng"
@@ -2724,13 +6623,23 @@ _NO_LISTS = "_expandable{restrictions content} _links"
 
 @pytest.fixture(scope="module")
 def private_page(tmp_path_factory):
-    """One private Confluence page, built once for every `expand` row."""
+    """One private Confluence page under a parent of its own, built once for every `expand` row."""
     return tiny_corpus(
         tmp_path_factory.mktemp("private_page"),
         [
             {
                 "source_type": "confluence",
+                "doc_id": "c1",
+                "space": "hb",
+                "title": "Parent",
+                "content": "x",
+                "author_email": "a@x.com",
+                "visibility": "private",
+            },
+            {
+                "source_type": "confluence",
                 "doc_id": "c2",
+                "parent": "c1",
                 "space": "hb",
                 "title": "P",
                 "content": "x",
@@ -2741,74 +6650,129 @@ def private_page(tmp_path_factory):
     )
 
 
-@pytest.mark.parametrize(
-    "query, members",
-    [
-        ("", f"read{{operation {_BOTH_LISTS}}} update{{operation {_BOTH_LISTS}}} _links"),
-        ("expand=", f"read{{operation {_BOTH_LISTS}}} update{{operation {_BOTH_LISTS}}} _links"),
-        ("expand=read", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
-        ("expand=update", f"update{{operation {_NO_LISTS}}} _expandable{{read}} _links"),
-        (
-            "expand=update,read",
-            f"read{{operation {_NO_LISTS}}} update{{operation {_NO_LISTS}}} _links",
-        ),
-        (
-            "expand=update&expand=read",
-            f"read{{operation {_NO_LISTS}}} update{{operation {_NO_LISTS}}} _links",
-        ),
-        ("expand=&expand=read", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
-        ("expand=,read,,", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
-        ("expand=read.bogus", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
-        (
-            "expand=read..restrictions",
-            f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links",
-        ),
-        (
-            "expand=read.restrictions.user",
-            "read{operation restrictions{user _expandable{group}} _expandable{content} _links}"
-            " _expandable{update} _links",
-        ),
-        (
-            "expand=read.restrictions.user.bogus",
-            "read{operation restrictions{user _expandable{group}} _expandable{content} _links}"
-            " _expandable{update} _links",
-        ),
-        (
-            "expand=update.restrictions.group",
-            "update{operation restrictions{group _expandable{user}} _expandable{content} _links}"
-            " _expandable{read} _links",
-        ),
-        (
-            "expand=read.restrictions",
-            "read{operation restrictions{_expandable{user group}} _expandable{content} _links}"
-            " _expandable{update} _links",
-        ),
-        (
-            "expand=read.restrictions.USER",
-            "read{operation restrictions{_expandable{user group}} _expandable{content} _links}"
-            " _expandable{update} _links",
-        ),
-        (
-            "expand=read.restrictions.group,read.restrictions.user",
-            f"read{{operation {_BOTH_LISTS}}} _expandable{{update}} _links",
-        ),
-        (
-            "expand=read.restrictions.user,update",
-            "read{operation restrictions{user _expandable{group}} _expandable{content} _links}"
-            f" update{{operation {_NO_LISTS}}} _links",
-        ),
-        ("expand=bogus", "_expandable{read update} _links"),
-        ("expand=READ", "_expandable{read update} _links"),
-        ("expand=%20read", "_expandable{read update} _links"),
-        ("expand=.read", "_expandable{read update} _links"),
-        ("expand=%20", "_expandable{read update} _links"),
-    ],
-)
-def test_confluence_restrictions_answer_what_expand_names_in_real_shape(
-    private_page, query, members
-):
+_RESTRICTION_EXPAND_ROWS = [
+    ("", f"read{{operation {_BOTH_LISTS}}} update{{operation {_BOTH_LISTS}}} _links"),
+    ("expand=", f"read{{operation {_BOTH_LISTS}}} update{{operation {_BOTH_LISTS}}} _links"),
+    (
+        "expand=read.content",
+        "read{content operation _expandable{restrictions} _links} _expandable{update} _links",
+    ),
+    (
+        "expand=read.content,update",
+        "read{content operation _expandable{restrictions} _links}"
+        f" update{{operation {_NO_LISTS}}} _links",
+    ),
+    (
+        "expand=update.content",
+        "update{content operation _expandable{restrictions} _links} _expandable{read} _links",
+    ),
+    (
+        "expand=read.content,update.content",
+        "read{content operation _expandable{restrictions} _links}"
+        " update{content operation _expandable{restrictions} _links} _links",
+    ),
+    (
+        "expand=update.content,read",
+        f"read{{operation {_NO_LISTS}}}"
+        " update{content operation _expandable{restrictions} _links} _links",
+    ),
+    (
+        "expand=read.content,read.restrictions.user",
+        "read{content operation restrictions{user _expandable{group}} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.restrictions.user,read.content",
+        "read{content operation restrictions{user _expandable{group}} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.content,read.restrictions",
+        "read{content operation restrictions{_expandable{user group}} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.content.bogus",
+        "read{content operation _expandable{restrictions} _links} _expandable{update} _links",
+    ),
+    (
+        "expand=read.content.",
+        "read{content operation _expandable{restrictions} _links} _expandable{update} _links",
+    ),
+    (
+        "expand=read.content,",
+        "read{content operation _expandable{restrictions} _links} _expandable{update} _links",
+    ),
+    ("expand=read.Content", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
+    (
+        "expand=read.restrictions.content",
+        "read{operation restrictions{_expandable{user group}} _expandable{content} _links}"
+        " _expandable{update} _links",
+    ),
+    ("expand=content", "_expandable{read update} _links"),
+    ("expand=READ.content", "_expandable{read update} _links"),
+    ("expand=read", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
+    ("expand=update", f"update{{operation {_NO_LISTS}}} _expandable{{read}} _links"),
+    (
+        "expand=update,read",
+        f"read{{operation {_NO_LISTS}}} update{{operation {_NO_LISTS}}} _links",
+    ),
+    (
+        "expand=update&expand=read",
+        f"read{{operation {_NO_LISTS}}} update{{operation {_NO_LISTS}}} _links",
+    ),
+    ("expand=&expand=read", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
+    ("expand=,read,,", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
+    ("expand=read.bogus", f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links"),
+    (
+        "expand=read..restrictions",
+        f"read{{operation {_NO_LISTS}}} _expandable{{update}} _links",
+    ),
+    (
+        "expand=read.restrictions.user",
+        "read{operation restrictions{user _expandable{group}} _expandable{content} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.restrictions.user.bogus",
+        "read{operation restrictions{user _expandable{group}} _expandable{content} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=update.restrictions.group",
+        "update{operation restrictions{group _expandable{user}} _expandable{content} _links}"
+        " _expandable{read} _links",
+    ),
+    (
+        "expand=read.restrictions",
+        "read{operation restrictions{_expandable{user group}} _expandable{content} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.restrictions.USER",
+        "read{operation restrictions{_expandable{user group}} _expandable{content} _links}"
+        " _expandable{update} _links",
+    ),
+    (
+        "expand=read.restrictions.group,read.restrictions.user",
+        f"read{{operation {_BOTH_LISTS}}} _expandable{{update}} _links",
+    ),
+    (
+        "expand=read.restrictions.user,update",
+        "read{operation restrictions{user _expandable{group}} _expandable{content} _links}"
+        f" update{{operation {_NO_LISTS}}} _links",
+    ),
+    ("expand=bogus", "_expandable{read update} _links"),
+    ("expand=READ", "_expandable{read update} _links"),
+    ("expand=%20read", "_expandable{read update} _links"),
+    ("expand=.read", "_expandable{read update} _links"),
+    ("expand=%20", "_expandable{read update} _links"),
+]
+
+
+def test_confluence_restrictions_answer_what_expand_names_in_real_shape(private_page):
     """Each row is real's answer to the same query, member names and order, as measured where
-    `_restriction_expansions` and the comment in `confluence_restrictions` say. Every operation
+    `_restriction_expansions` and the comment in `_restriction_operations` say. Every operation
     served links to itself, and the answer ends with real's links."""
     import asyncio
     import types
@@ -2830,20 +6794,465 @@ def test_confluence_restrictions_answer_what_expand_names_in_real_shape(
         "scheme": "http",
         "server": ("m", 80),
         "path": "/",
-        "query_string": query.encode(),
+        "query_string": b"",
         "app": app,
         "headers": [(b"authorization", f"Bearer {s.admin_token}".encode())],
     }
-    request = Request(scope)
-    result = asyncio.run(confluence_restrictions(str(cid), request))
-    assert _members(result) == members
-    path = f"{_site(request)}/wiki/rest/api/content/{cid}/restriction/byOperation"
-    assert result["_links"] == {"self": path, "base": f"{_site(request)}/wiki", "context": "/wiki"}
-    for op in ("read", "update"):
-        if op in result:
-            assert result[op]["_links"] == {"self": f"{path}/{op}"}
-            if "user" in result[op].get("restrictions", {}):
-                assert result[op]["restrictions"]["user"]["results"]  # the private doc's author
+    actual, expected = [], []
+    for query, members in _RESTRICTION_EXPAND_ROWS:
+        scope["query_string"] = query.encode()
+        request = Request(scope)
+        result = asyncio.run(confluence_restrictions(str(cid), request))
+        path = f"{_site(request)}/wiki/rest/api/content/{cid}/restriction/byOperation"
+        assert result["_links"] == {
+            "self": path,
+            "base": f"{_site(request)}/wiki",
+            "context": "/wiki",
+        }
+        for op in ("read", "update"):
+            if op in result:
+                assert result[op]["_links"] == {"self": f"{path}/{op}"}
+                if "user" in result[op].get("restrictions", {}):
+                    assert result[op]["restrictions"]["user"]["results"]
+                if "content" in result[op]:
+                    content = result[op]["content"]
+                    assert list(content) == [
+                        "id",
+                        "type",
+                        "ari",
+                        "base64EncodedAri",
+                        "status",
+                        "title",
+                        "macroRenderedOutput",
+                        "extensions",
+                        "_expandable",
+                        "_links",
+                    ]
+                    assert content["id"] == str(cid)
+                    assert content["title"] == "P"
+                    assert list(content["_expandable"]) == [
+                        "container",
+                        "metadata",
+                        "restrictions",
+                        "history",
+                        "body",
+                        "version",
+                        "descendants",
+                        "space",
+                        "childTypes",
+                        "schedulePublishInfo",
+                        "operations",
+                        "schedulePublishDate",
+                        "children",
+                        "ancestors",
+                        "draftVersion",
+                    ]
+                    result[op]["content"] = None  # the row names the page without descending
+        actual.append((query, _members(result)))
+        expected.append((query, members))
+    assert actual == expected
+
+
+def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_path):
+    """An `expand` item naming `content` after a page's `restrictions` is real's 400, and the items
+    beside it that real serves are served, as `_expands_content_in_restrictions` records them."""
+    page = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "probe",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    child = {**page, "doc_id": "c", "title": "child", "parent": "p"}
+    settings = tiny_corpus(tmp_path, [page, child])
+    refused = _bare(400, "java.lang.IllegalArgumentException: Cannot recursively expand : content")
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid, cid = served_id("confluence", "p"), served_id("confluence", "c")
+        content = f"{api}/content/{pid}"
+        by_operation = f"{content}/restriction/byOperation"
+        rows = {
+            f"{by_operation}?expand=read.content.restrictions.read.content": 400,
+            f"{by_operation}?expand=read.content.restrictions.read.content.space": 400,
+            f"{by_operation}?expand=read.content.restrictions.update.content": 400,
+            f"{by_operation}?expand=update.content.restrictions.read.content": 400,
+            f"{by_operation}?expand=update,read.content.restrictions.read.content": 400,
+            f"{by_operation}?expand=read.content.restrictions.content": 400,
+            f"{by_operation}?expand=read.content.restrictions.read.restrictions.content": 400,
+            f"{by_operation}?expand=read.content.restrictions.read": 200,
+            f"{by_operation}?expand=read.content.restrictions.update": 200,
+            f"{by_operation}?expand=read.content.restrictions.read.restrictions.user": 200,
+            f"{by_operation}?expand=read.content.restrictions.read.CONTENT": 200,
+            f"{by_operation}?expand=read.content.content": 200,
+            f"{by_operation}?expand=read.restrictions.content": 200,
+            f"{content}?expand=restrictions.read.content": 400,
+            f"{content}?expand=space,restrictions.read.content.space": 400,
+            f"{content}?expand=space&expand=restrictions.read.content": 400,
+            f"{content}?expand=restrictions.content": 400,
+            f"{content}?expand=restrictions.bogus.content": 400,
+            f"{content}?expand=restrictions.a.b.c.d.content": 400,
+            f"{content}?expand=restrictions.contents": 200,
+            f"{content}?expand=%20restrictions.read.content": 200,
+            f"{content}?expand=restrictions.read.restrictions.user": 200,
+            f"{content}?expand=restrictions.read": 200,
+            # an id naming no page is its 404 first
+            f"{api}/content/1/restriction/byOperation?expand=read.content.restrictions.content": 404,
+            f"{api}/content/1?expand=restrictions.read.content": 404,
+            # an answer that lists pages is refused for a page it holds, and served holding none
+            f"{content}?expand=children.page.restrictions.read.content": 400,
+            f"{api}/content/{cid}?expand=children.page.restrictions.read.content": 200,
+            f"{api}/content?expand=restrictions.read.content": 400,
+            f"{content}/child/page?expand=restrictions.read.content": 400,
+            f"{api}/content/{cid}/child/page?expand=restrictions.read.content": 200,
+            f"{api}/search?cql=type=page&expand=content.restrictions.read.content": 400,
+            f"{api}/search?cql=title=zzq&expand=content.restrictions.read.content": 200,
+        }
+        got = {}
+        for url in rows:
+            r = c.get(url, headers=h)
+            got[url] = (r.status_code, r.json() if r.status_code == 400 else None)
+        assert got == {
+            url: refused if status == 400 else (status, None) for url, status in rows.items()
+        }
+
+
+def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tmp_path):
+    """What an item names past `ancestors.` is served as the ancestor's own read expands it, and
+    one naming `ancestors` again is real's 400, on each answer that serves a page's `ancestors`."""
+    home = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "home",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    child = {**home, "doc_id": "c", "title": "child", "parent": "p"}
+    settings = tiny_corpus(tmp_path, [home, child])
+    after_title = (
+        "space",
+        "history",
+        "version",
+        "operations",
+        "children",
+        "childTypes",
+        "descendants",
+        "container",
+    )
+    names = (*after_title, "body", "metadata", "restrictions")
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid, cid = served_id("confluence", "p"), served_id("confluence", "c")
+
+        def get(url):
+            r = c.get(f"{api}/{url}", headers=h)
+            return r.status_code, r.json()
+
+        bare = get(f"content/{cid}?expand=ancestors")[1]["ancestors"][0]
+
+        def ancestor_with(*items):
+            own = get(f"content/{pid}?expand={','.join(items)}")[1]
+            named = {item.partition(".")[0] for item in items}
+            out = {k: bare[k] for k in list(bare)[: list(bare).index("macroRenderedOutput")]}
+            out.update({n: own[n] for n in after_title if n in named})
+            out["macroRenderedOutput"] = {}
+            out.update({n: own[n] for n in ("body", "metadata") if n in named})
+            out["extensions"] = {}
+            out.update({n: own[n] for n in ("restrictions",) if n in named})
+            out["_expandable"] = own["_expandable"]
+            out["_links"] = bare["_links"]
+            return out
+
+        def without(name):
+            listed = {k: v for k, v in bare["_expandable"].items() if k != name}
+            return {**bare, "_expandable": listed}
+
+        rows = {name: ancestor_with(name) for name in names}
+        rows["all"] = ancestor_with(*names)
+        for item in (
+            "version.by",
+            "version.Ancestors",
+            "body.storage",
+            "history.lastUpdated",
+            "space.homepage",
+            "children.page",
+            "metadata.labels",
+            "restrictions.read",
+        ):
+            rows[item] = ancestor_with(item)
+        for name in ("schedulePublishInfo", "schedulePublishDate", "draftVersion"):
+            rows[name] = without(name)
+        rows["draftVersion.bogus"] = without("draftVersion")
+        rows["bogus"] = bare
+        got, want = {}, {}
+        for name, ancestor in rows.items():
+            named = names if name == "all" else (name,)
+            expand = ",".join(f"ancestors.{n}" for n in named)
+            served = get(f"content/{cid}?expand={expand}")[1]["ancestors"][0]
+            # compared with their order, which `==` on two dicts leaves out
+            got[name] = json.dumps(served)
+            want[name] = json.dumps(ancestor)
+        assert got == want
+
+        versioned = ancestor_with("version")
+        search = "search?cql=title=child&expand=content."
+        by_operation = f"content/{cid}/restriction/byOperation?expand=read.content."
+        answers = {
+            "content/{}?expand=".format(cid): lambda j: j,
+            "content?title=child&expand=": lambda j: j["results"][0],
+            f"content/{pid}/child/page?expand=": lambda j: j["results"][0],
+            search: lambda j: j["results"][0]["content"],
+            by_operation: lambda j: j["read"]["content"],
+        }
+        refused = _bare(
+            400, "java.lang.IllegalArgumentException: Cannot recursively expand : ancestors"
+        )
+        got, want = {}, {}
+        for url, page_of in answers.items():
+            status, j = get(f"{url}ancestors.version")
+            got[url] = (status, page_of(j)["ancestors"], get(f"{url}ancestors.ancestors"))
+            want[url] = (200, [versioned], refused)
+        for url in (
+            f"content/{pid}?expand=ancestors.ancestors",
+            f"content/{pid}/restriction/byOperation?expand=read.content.ancestors.ancestors",
+            f"content/{cid}?expand=space,ancestors.ancestors",
+            f"content/{cid}?expand=restrictions.read.content,ancestors.ancestors",
+            f"content/{cid}?expand=ancestors.ancestors.version",
+            f"content/{pid}?expand=ancestors.version.ancestors",
+            f"content/{cid}?expand=ancestors.bogus.ancestors",
+        ):
+            got[url], want[url] = get(url), refused
+        assert got == want
+
+
+@pytest.mark.parametrize("caller, sees", [("admin", True), ("ava@acme.com", False)])
+def test_confluence_an_ancestor_the_caller_cannot_read_is_not_expanded(tmp_path, caller, sees):
+    shut = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "shut",
+        "content": "for bob alone",
+        "author_email": "bob@acme.com",
+        "visibility": "private",
+    }
+    child = {
+        **shut,
+        "doc_id": "c",
+        "title": "child",
+        "parent": "p",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    settings = tiny_corpus(tmp_path, [shut, child])
+    with client_for(settings, reload=True) as c:
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        tokens = {u["email"]: u["token"] for u in written["users"]}
+        token = written["admin_token"] if caller == "admin" else tokens[caller]
+        r = c.get(
+            f"/atlassian/wiki/rest/api/content/{served_id('confluence', 'c')}",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"expand": "ancestors.body,ancestors.history,ancestors.restrictions"},
+        )
+        assert r.status_code == 200
+        (ancestor,) = r.json()["ancestors"]
+        named = {"body", "history", "restrictions"}
+        assert named & ancestor.keys() == (named if sees else set())
+        assert named & ancestor["_expandable"].keys() == (set() if sees else named)
+
+
+def test_confluence_restrictions_serve_the_members_an_item_names_past_content(private_page):
+    """Each row is a page under `read` with the members its items name, as the comment in
+    `_restriction_operations` records them, and the loop after the rows holds a page's
+    `restrictions` to the answer the same items get on their own."""
+    import asyncio
+    import types
+
+    from starlette.requests import Request
+
+    from backlot.acl import Acl
+    from backlot.routers.atlassian import confluence_restrictions
+
+    s = private_page
+    conn = store.connect_ro(s.db_path)
+    cid = served_id("confluence", "c2")
+    parent = served_id("confluence", "c1")
+    app = types.SimpleNamespace(
+        state=types.SimpleNamespace(
+            conn=conn,
+            acl=Acl.load(s.tokens_path, s.admin_token, s.org_name),
+        )
+    )
+    scope = {
+        "type": "http",
+        "scheme": "http",
+        "server": ("m", 80),
+        "path": "/",
+        "query_string": b"",
+        "app": app,
+        "headers": [(b"authorization", f"Bearer {s.admin_token}".encode())],
+    }
+    bare = ["id", "type", "ari", "base64EncodedAri", "status", "title"]
+    tail = ["_expandable", "_links"]
+    rows = [
+        ("read.content.space", [*bare, "space", "macroRenderedOutput", "extensions", *tail]),
+        ("read.content.history", [*bare, "history", "macroRenderedOutput", "extensions", *tail]),
+        ("read.content.version", [*bare, "version", "macroRenderedOutput", "extensions", *tail]),
+        (
+            "read.content.ancestors",
+            [*bare, "ancestors", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.body.storage",
+            [*bare, "macroRenderedOutput", "body", "extensions", *tail],
+        ),
+        (
+            "read.content.restrictions",
+            [*bare, "macroRenderedOutput", "extensions", "restrictions", *tail],
+        ),
+        (
+            "read.content.operations",
+            [*bare, "operations", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.children",
+            [*bare, "children", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.childTypes",
+            [*bare, "childTypes", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.descendants",
+            [*bare, "descendants", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.container",
+            [*bare, "container", "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "read.content.metadata",
+            [*bare, "macroRenderedOutput", "metadata", "extensions", *tail],
+        ),
+        ("read.content.bogus", [*bare, "macroRenderedOutput", "extensions", *tail]),
+        (
+            "expand=read.content,read.restrictions.space,read.bogus.body.storage",
+            [*bare, "macroRenderedOutput", "extensions", *tail],
+        ),
+        (
+            "expand=read.content.restrictions,read.content.metadata,read.content.body.storage,"
+            "read.content.container,read.content.descendants,read.content.childTypes,"
+            "read.content.children,read.content.operations,read.content.ancestors,"
+            "read.content.version,read.content.history,read.content.space",
+            [
+                *bare,
+                "space",
+                "history",
+                "version",
+                "ancestors",
+                "operations",
+                "children",
+                "childTypes",
+                "descendants",
+                "container",
+                "macroRenderedOutput",
+                "body",
+                "metadata",
+                "extensions",
+                "restrictions",
+                *tail,
+            ],
+        ),
+    ]
+    named = (
+        "space",
+        "history",
+        "version",
+        "ancestors",
+        "operations",
+        "children",
+        "childTypes",
+        "descendants",
+        "container",
+        "body",
+        "metadata",
+        "restrictions",
+    )
+    for query, members in rows:
+        scope["query_string"] = (
+            query if query.startswith("expand=") else f"expand={query}"
+        ).encode()
+        request = Request(scope)
+        result = asyncio.run(confluence_restrictions(str(cid), request))
+        content = result["read"]["content"]
+        assert list(content) == members, query
+        served = [m for m in named if m in content]
+        assert served == [m for m in named if m in members], query
+        assert [m for m in served if m in content["_expandable"]] == [], query
+        assert len(content["_expandable"]) == 15 - len(served), query
+        for space in [content[m] for m in ("space", "container") if m in content]:
+            assert list(space) == [
+                "id",
+                "ari",
+                "key",
+                "alias",
+                "name",
+                "type",
+                "status",
+                "_expandable",
+                "_links",
+            ], query
+            assert space["name"] == "hb"
+        if "history" in content:
+            assert list(content["history"]) == [
+                "latest",
+                "createdBy",
+                "createdDate",
+                "_expandable",
+                "_links",
+            ], query
+        if "version" in content:
+            assert list(content["version"]) == [
+                "by",
+                "when",
+                "friendlyWhen",
+                "message",
+                "number",
+                "minorEdit",
+                "contentTypeModified",
+                "_expandable",
+                "_links",
+            ], query
+        if "ancestors" in content:
+            assert [a["title"] for a in content["ancestors"]] == ["Parent"], query
+            assert content["ancestors"][0]["id"] == str(parent), query
+        if "operations" in content:
+            assert len(content["operations"]) == 15, query
+            assert content["operations"][0] == {"operation": "read", "targetType": "page"}, query
+        if "childTypes" in content:
+            assert list(content["childTypes"]) == ["_expandable"], query
+            assert list(content["childTypes"]["_expandable"])[:2] == ["all", "database"], query
+        if "body" in content:
+            assert list(content["body"]) == ["storage", "_expandable"], query
+            assert content["body"]["storage"]["representation"] == "storage", query
+        if "restrictions" in content:
+            assert list(content["restrictions"]) == ["_expandable", "_links"], query
+            assert content["restrictions"]["_expandable"] == {"read": "", "update": ""}, query
+    for tail in ("read", "update", "read.restrictions.user", "update.restrictions"):
+        scope["query_string"] = f"expand=read.content.restrictions.{tail}".encode()
+        restrictions = asyncio.run(confluence_restrictions(str(cid), Request(scope)))["read"][
+            "content"
+        ]["restrictions"]
+        scope["query_string"] = f"expand={tail}".encode()
+        answer = asyncio.run(confluence_restrictions(str(cid), Request(scope)))
+        assert restrictions == {**answer, "_links": {"self": answer["_links"]["self"]}}, tail
 
 
 _HANDBOOK = served_id("confluence", "cf-handbook")
@@ -2937,10 +7346,6 @@ _CANNOT_PARSE = (
     "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
     "Can't parse as a ContentId"
 )
-
-
-def _number_format(rest):
-    return f'java.lang.NumberFormatException: For input string: "{rest}"'
 
 
 @pytest.mark.parametrize(
@@ -3150,6 +7555,186 @@ def test_confluence_reads_the_content_id_after_the_credential(client, path):
     assert "caller cannot access Confluence" in r.json()["message"]
 
 
+def test_confluence_content_get_reads_status_and_version_as_real_does(tmp_path):
+    """`content/{id}` answers each `status` and `version` with real's status and body: the values
+    measured on pages at version 1, on an id naming no page and on one `ContentId` cannot read,
+    and on a page at version 3, which no reading had, the versions around its own."""
+    page = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "probe",
+        "content": "body",
+        "visibility": "public",
+    }
+    third = {**page, "doc_id": "t", "title": "probe at 3", "version_number": 3}
+    settings = tiny_corpus(tmp_path, [page, third])
+    pid, tid, none = served_id("confluence", "p"), served_id("confluence", "t"), 999999999
+
+    def missing(cid):
+        sentence = f"No content found with id : {cid}"
+        return 404, {
+            "statusCode": 404,
+            "data": {
+                "authorized": False,
+                "valid": False,
+                "errors": [{"message": {"translation": sentence, "args": []}}],
+                "successful": False,
+            },
+            "message": f"com.atlassian.confluence.api.service.exceptions.api.NotFoundException: {sentence}",
+        }
+
+    def refused(statuses):
+        sentence = f"No content found with id : {pid} and status [{statuses}]"
+        return _service(404, "api.NotFoundException", sentence)
+
+    def by_version(status):
+        message = (
+            "Only historical content can be fetched by version "
+            f"('status={status}' cannot be used with 'version' parameter)"
+        )
+        return _service(400, "api.BadRequestException", message)
+
+    historical = _service(
+        400,
+        "api.BadRequestException",
+        "Cannot fetch historical content without specifying a version",
+    )
+
+    def unconverted(value, given="java.lang.String"):
+        return _bare(
+            400,
+            "org.springframework.web.method.annotation.MethodArgumentTypeMismatchException: "
+            f"Failed to convert value of type '{given}' to required type "
+            "'java.lang.Integer'; nested exception is java.lang.NumberFormatException: "
+            f'For input string: "{value}"',
+        )
+
+    unparsed = _bare(400, f"{_CONTENT_ID_400_HEAD}[abc]; nested exception is {_CANNOT_PARSE}")
+
+    # fmt: off
+    rows = [
+        (pid, "", 200),
+        # `status` alone
+        (pid, "status=", 200),
+        (pid, "status=current", 200),
+        (pid, "status=any", 200),
+        (pid, "status=%20current", 200),
+        (pid, "status=%09current", 200),
+        (pid, "status=current,trashed", 200),
+        (pid, "status=trashed,current", 200),
+        (pid, "status=current&status=trashed", 200),
+        (pid, "status=trashed&status=current", 200),
+        (pid, "status=any,bogus", 200),
+        (pid, "status=draft,any", 200),
+        (pid, "status=draft", missing(pid)),
+        (pid, "status=draft,draft", missing(pid)),
+        (pid, "status=trashed", refused("trashed")),
+        (pid, "status=bogus", refused("bogus")),
+        (pid, "status=CURRENT", refused("CURRENT")),
+        (pid, "status=archived", refused("archived")),
+        (pid, "status=deleted", refused("deleted")),
+        (pid, "status=HISTORICAL", refused("HISTORICAL")),
+        (pid, "status=%C2%A0current", refused("\u00a0current")),
+        (pid, "status=%20bogus", refused("bogus")),
+        (pid, "status=%20bogus,%20trashed%20", refused("bogus, trashed")),
+        (pid, "status=bogus&status=trashed", refused("bogus, trashed")),
+        (pid, "status=trashed,draft", refused("draft, trashed")),
+        (pid, "status=draft,bogus", refused("bogus, draft")),
+        (pid, "status=trashed,xyz", refused("xyz, trashed")),
+        (pid, "status=CURRENT,bogus", refused("bogus, CURRENT")),
+        (pid, "status=zz,aa", refused("zz, aa")),
+        (pid, "status=aa,zz", refused("aa, zz")),
+        (pid, "status=bogus,bogus", refused("bogus")),
+        (pid, "status=bogus,current&status=trashed", refused("bogus,current, trashed")),
+        (pid, "status=%20current&status=bogus", refused("bogus,  current")),
+        (pid, "status=%20trashed&status=%20bogus", refused(" trashed,  bogus")),
+        (pid, "status=historical", historical),
+        (pid, "status=%20historical", historical),
+        (pid, "status=historical,current", historical),
+        (pid, "status=bogus,historical", historical),
+        (pid, "status=historical&status=current", historical),
+        # real answered these with a 500, a `NullPointerException` on the empty member
+        (pid, "status=,", 200),
+        (pid, "status=current,", 200),
+        (pid, "status=%20", 200),
+        (pid, "status=current&status=", 200),
+        (pid, "status=bogus,", refused("bogus")),
+        # `version` alone
+        (pid, "version=", 200),
+        (pid, "version=%20", 200),
+        (pid, "version=0", 200),
+        (pid, "version=1", 200),
+        (pid, "version=-1", 200),
+        (pid, "version=%2B1", 200),
+        (pid, "version=0x1", 200),
+        (pid, "version=%D9%A1", 200),
+        (pid, "version=1&version=2", 200),
+        (pid, "version=1&version=abc", 200),
+        (pid, "version=2", missing(pid)),
+        (pid, "version=3", missing(pid)),
+        (pid, "version=999", missing(pid)),
+        (pid, "version=2147483647", missing(pid)),
+        (pid, "version=2&version=1", missing(pid)),
+        (pid, "version=abc", unconverted("abc")),
+        (pid, "version=1.0", unconverted("1.0")),
+        (pid, "version=2147483648", unconverted("2147483648")),
+        (pid, "version=%C2%A0", unconverted("\u00a0")),
+        (pid, "version=abc&version=1", unconverted("abc,1", "java.lang.String[]")),
+        # both
+        (pid, "status=current&version=1", 200),
+        (pid, "status=trashed&version=1", 200),
+        (pid, "status=archived,trashed&version=1", 200),
+        (pid, "status=historical&version=1", 200),
+        (pid, "status=any&version=0", 200),
+        (pid, "status=current&version=2", missing(pid)),
+        (pid, "status=current,trashed&version=2", missing(pid)),
+        (pid, "status=historical&version=2", missing(pid)),
+        (pid, "status=draft&version=0", missing(pid)),
+        (pid, "status=trashed&version=0", refused("trashed")),
+        (pid, "status=bogus&version=", refused("bogus")),
+        (pid, "status=historical&version=0", historical),
+        (pid, "status=historical&version=", historical),
+        (pid, "status=historical&version=abc", unconverted("abc")),
+        (pid, "status=bogus&version=1", by_version("bogus")),
+        (pid, "status=bogus&version=999", by_version("bogus")),
+        (pid, "status=draft&version=1", by_version("draft")),
+        (pid, "status=any&version=1", by_version("draft")),
+        (pid, "status=CURRENT&version=1", by_version("CURRENT")),
+        (pid, "status=deleted&version=1", by_version("deleted")),
+        (pid, "status=current,bogus&version=1", by_version("bogus")),
+        (pid, "status=zz,aa&version=1", by_version("zz")),
+        (pid, "status=xyz,nope&version=1", by_version("nope")),
+        (pid, "status=any,xyz&version=1", by_version("draft")),
+        (pid, "status=any,bogus&version=1", by_version("bogus")),
+        (pid, "status=draft,current&version=1", by_version("draft")),
+        # an id naming no page
+        (none, "status=bogus", missing(none)),
+        (none, "status=historical&version=1", missing(none)),
+        (none, "status=historical", historical),
+        (none, "status=bogus&version=1", by_version("bogus")),
+        (none, "version=abc", unconverted("abc")),
+        # an id `ContentId` cannot read
+        ("abc", "version=abc", unparsed),
+        ("abc", "status=bogus", unparsed),
+        # a page at version 3
+        (tid, "version=2", 200),
+        (tid, "version=3", 200),
+        (tid, "version=4", missing(tid)),
+    ]
+    # fmt: on
+    with client_for(settings, reload=True) as c:
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        answers = []
+        for cid, query, _ in rows:
+            r = c.get(f"/atlassian/wiki/rest/api/content/{cid}?{query}", headers=headers)
+            answers.append((cid, query, 200 if r.status_code == 200 else (r.status_code, r.json())))
+        paths = c.app.openapi()["paths"]
+    assert answers == rows
+    declared = paths["/atlassian/wiki/rest/api/content/{content_id}"]["get"]["parameters"]
+    assert {p["name"] for p in declared if p["in"] == "query"} == {"expand", "status", "version"}
+
+
 # --- Jira: a page of comments is a page -------------------------------------------------------
 #
 # Measured against Jira Cloud on an issue with no comments, which settles every one of these:
@@ -3200,6 +7785,150 @@ def _page(paged, **params):
     client, h = paged
     r = client.get("/atlassian/rest/api/3/issue/PAY-7/comment", headers=h, params=params)
     return r, r.json()
+
+
+#: Rows for ``jira_get_issue``'s boolean parameters, each as Jira Cloud answered it: the issue path,
+#: the query, whether the admin's credential goes with it, and the parameter the 400 names with the
+#: value it names as sent, or ``None`` for the value where the parameter repeats and the 400 names
+#: the array. A row without one is served.
+_ISSUE_GET_ROWS = [
+    ("/rest/api/3/issue/PAY-7", "", True, None),
+    # the first value, Java's trim off it, matched in any case
+    ("/rest/api/3/issue/PAY-7", "updateHistory=true", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=yes", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=1", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=0", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=on", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=off", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=TRUE", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=no", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=%20true", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=%01true", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=ye%C5%BF", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=true&updateHistory=abc", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=true", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=1", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=yes", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=on", True, None),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=false", True, None),
+    ("/rest/api/3/issue/PAY-7", "failFast=true", True, None),
+    ("/rest/api/2/issue/PAY-7", "updateHistory=true", True, None),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=t", True, ("updateHistory", "t")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=%20", True, ("updateHistory", " ")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=%C2%A0true", True, ("updateHistory", "\xa0true")),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=abc", True, ("fieldsByKeys", "abc")),
+    ("/rest/api/3/issue/PAY-7", "failFast=abc", True, ("failFast", "abc")),
+    (
+        "/rest/api/3/issue/PAY-7",
+        "updateHistory=abc&updateHistory=true",
+        True,
+        ("updateHistory", None),
+    ),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=&updateHistory=true", True, ("updateHistory", None)),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=&fieldsByKeys=yes", True, ("fieldsByKeys", None)),
+    # a lone empty value
+    ("/rest/api/3/issue/PAY-7", "updateHistory=", True, ("updateHistory", "")),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=", True, ("fieldsByKeys", "")),
+    ("/rest/api/3/issue/PAY-7", "failFast=", True, ("failFast", "")),
+    # two at once, and one beside another parameter
+    (
+        "/rest/api/3/issue/PAY-7",
+        "updateHistory=abc&fieldsByKeys=abc",
+        True,
+        ("fieldsByKeys", "abc"),
+    ),
+    (
+        "/rest/api/3/issue/PAY-7",
+        "fieldsByKeys=abc&updateHistory=abc",
+        True,
+        ("fieldsByKeys", "abc"),
+    ),
+    ("/rest/api/3/issue/PAY-7", "failFast=abc&updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "failFast=abc&fieldsByKeys=abc", True, ("fieldsByKeys", "abc")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=abc&expand=bogus", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=abc&fields=bogus", True, ("updateHistory", "abc")),
+    # v2 as v3
+    ("/rest/api/2/issue/PAY-7", "updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/2/issue/PAY-7", "fieldsByKeys=abc", True, ("fieldsByKeys", "abc")),
+    ("/rest/api/2/issue/PAY-7", "failFast=abc", True, ("failFast", "abc")),
+    ("/rest/api/2/issue/PAY-7", "updateHistory=", True, ("updateHistory", "")),
+    ("/rest/api/2/issue/PAY-7", "fieldsByKeys=", True, ("fieldsByKeys", "")),
+    (
+        "/rest/api/2/issue/PAY-7",
+        "updateHistory=abc&fieldsByKeys=abc",
+        True,
+        ("fieldsByKeys", "abc"),
+    ),
+    # ahead of the lookup: an issue that does not exist, and no credential
+    ("/rest/api/3/issue/PAY-99999", "updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-99999", "fieldsByKeys=abc", True, ("fieldsByKeys", "abc")),
+    ("/rest/api/3/issue/PAY-99999", "failFast=abc", True, ("failFast", "abc")),
+    ("/rest/api/3/issue/PAY-99999", "updateHistory=", True, ("updateHistory", "")),
+    ("/rest/api/3/issue/PAY-99999", "fieldsByKeys=", True, ("fieldsByKeys", "")),
+    ("/rest/api/2/issue/PAY-99999", "updateHistory=abc", True, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "updateHistory=abc", False, ("updateHistory", "abc")),
+    ("/rest/api/3/issue/PAY-7", "fieldsByKeys=", False, ("fieldsByKeys", "")),
+    ("/rest/api/3/issue/PAY-99999", "updateHistory=abc", False, ("updateHistory", "abc")),
+    ("/rest/api/2/issue/PAY-99999", "failFast=", False, ("failFast", "")),
+]
+
+
+def _issue_get(client, admin_h, path, query, signed, named):
+    url = f"/atlassian{path}?{query}" if query else f"/atlassian{path}"
+    r = client.get(url, headers=admin_h if signed else {})
+    if named is None:
+        assert r.status_code == 200, r.text
+        assert r.json()["key"] == "PAY-7"
+        return
+    param, shown = named
+    assert r.status_code == 400, r.text
+    assert r.headers["content-type"] == "application/problem+json;charset=UTF-8"
+    body = r.json()
+    detail = body.pop("detail")
+    if shown is None:
+        assert re.fullmatch(
+            rf"Failed to convert '{param}' with value: '\[Ljava\.lang\.String;@[0-9a-f]+'", detail
+        ), detail
+    else:
+        assert detail == f"Failed to convert '{param}' with value: '{shown}'"
+    assert body == {"type": "about:blank", "title": "Bad Request", "status": 400, "instance": path}
+
+
+def test_jira_get_issue_converts_its_boolean_parameters_ahead_of_the_lookup(paged):
+    client, headers = paged
+    assert _failures(_issue_get, _ISSUE_GET_ROWS, client, headers) == {}
+
+
+@pytest.mark.parametrize("version", ["2", "3"])
+def test_jira_get_issue_serves_the_progress_time_tracking_and_status_category_fields(
+    paged, version
+):
+    """The fields `_jira_issue` adds to a task with no time logged, as its comment records them."""
+    client, headers = paged
+    r = client.get(f"/atlassian/rest/api/{version}/issue/PAY-7", headers=headers)
+    assert r.status_code == 200, r.text
+    fields = r.json()["fields"]
+    empty = {"progress": 0, "total": 0}
+    assert {k: fields[k] for k in ("progress", "aggregateprogress", "workratio", "worklog")} == {
+        "progress": empty,
+        "aggregateprogress": empty,
+        "workratio": -1,
+        "worklog": {"startAt": 0, "maxResults": 20, "total": 0, "worklogs": []},
+    }
+    for name in (
+        "timespent",
+        "timeestimate",
+        "timeoriginalestimate",
+        "aggregatetimespent",
+        "aggregatetimeestimate",
+        "aggregatetimeoriginalestimate",
+        "environment",
+        "security",
+    ):
+        assert name in fields and fields[name] is None, name
+    assert fields["statusCategory"] == fields["status"]["statusCategory"]
+    assert fields["statuscategorychangedate"] == fields["created"]
 
 
 def _bodies(d):
@@ -3616,6 +8345,7 @@ _INTEGER_REFUSALS = [
     (*row, slash)
     for row in [
         ("maxResults", "abc", "PAY-7"),
+        ("maxResults", "\x0babc", "PAY-7"),
         ("startAt", "abc", "PAY-7"),
         ("maxResults", "1.5", "PAY-7"),
         # where Python's own int() reads 10
@@ -3687,6 +8417,10 @@ def test_jira_refuses_an_integer_parameter_it_cannot_convert(paged, param, value
         "detail": f"Failed to convert '{param}' with value: '{value}'",
         "instance": f"/rest/api/3/issue/{key}/comment{slash}",
     }
+    if "\x0b" in value:
+        # the row holding a control character, whose `\\u` escape real writes in upper-case hex
+        assert rb"'\u000Babc'" in r.content
+        assert rb"\u000b" not in r.content
 
 
 @pytest.mark.parametrize(
@@ -4207,7 +8941,8 @@ def test_confluence_listings_read_limit_and_start(client, admin_h, route, zero_r
 
 
 # (the request after `/wiki/rest/api`, the page link it answers, that link, the `self` after
-# `/wiki/rest/api`), with `{hb}` and `{po}` read from `_SPACE_KEYS`
+# `/wiki/rest/api`), with `{hb}` and `{po}` read from `_SPACE_KEYS`; a row whose page answers no
+# page link has `None` for both
 _CARRIED_ROWS = [
     (
         "/content?limit=1&bogus=x",
@@ -4287,6 +9022,67 @@ _CARRIED_ROWS = [
         "/rest/api/content?next=true&limit=1&start=1&bogus=a=b",
         "/content?bogus=a=b",
     ),
+    (
+        "/content?type=page&expand=history&spaceKey={po}&limit=0",
+        "next",
+        "/rest/api/content?spaceKey={po}&next=true&expand=history&limit=0&start=0&type=page",
+        "/content?spaceKey={po}&expand=history&type=page",
+    ),
+    (
+        "/content?orderby=title&postingDay=2026-01-01&type=page&expand=history&spaceKey={po}"
+        "&limit=1&start=1",
+        "prev",
+        "/rest/api/content?spaceKey={po}&expand=history&prev=true&postingDay=2026-01-01&limit=1"
+        "&start=0&orderby=title&type=page",
+        "/content?spaceKey={po}&expand=history&postingDay=2026-01-01&orderby=title&type=page",
+    ),
+    (
+        "/content?type=page&orderby=title&limit=0",
+        "next",
+        "/rest/api/content?next=true&limit=0&start=0&orderby=title&type=page",
+        "/content?orderby=title&type=page",
+    ),
+    (
+        "/content?status=current&limit=0",
+        "next",
+        "/rest/api/content?next=true&limit=0&start=0&status=current",
+        "/content?status=current",
+    ),
+    (
+        "/content?status=current&orderby=title&type=page&limit=1",
+        "next",
+        "/rest/api/content?next=true&limit=1&start=1&orderby=title&type=page&status=current",
+        "/content?orderby=title&type=page&status=current",
+    ),
+    (
+        "/content?spaceKey={po}&expand=history&orderby=title&type=page&status=current&limit=1"
+        "&start=1",
+        "prev",
+        "/rest/api/content?spaceKey={po}&expand=history&prev=true&limit=1&start=0&orderby=title"
+        "&type=page&status=current",
+        "/content?spaceKey={po}&expand=history&orderby=title&type=page&status=current",
+    ),
+    (
+        "/content?status=current&type=page&orderby=title&postingDay=2026-12-01&expand=history"
+        "&spaceKey={po}&limit=1",
+        None,
+        None,
+        "/content?spaceKey={po}&expand=history&postingDay=2026-12-01&orderby=title&type=page"
+        "&status=current",
+    ),
+    (
+        "/content?title=zzqq1820&type=page&orderby=title&status=current",
+        None,
+        None,
+        "/content?orderby=title&title=zzqq1820&type=page&status=current",
+    ),
+    (
+        "/content?title=Engineering%20Handbook&type=page&orderby=title&status=current&limit=0",
+        "next",
+        "/rest/api/content?next=true&limit=0&start=0&orderby=title&title=Engineering%20Handbook"
+        "&type=page&status=current",
+        "/content?orderby=title&title=Engineering%20Handbook&type=page&status=current",
+    ),
 ]
 
 
@@ -4298,7 +9094,10 @@ def test_confluence_a_carried_parameter_is_spelt_and_placed_as_measured(
     their parameters."""
     api = "/atlassian/wiki/rest/api"
     links = client.get(api + request_path.format(**_SPACE_KEYS), headers=admin_h).json()["_links"]
-    assert links[which] == link.format(**_SPACE_KEYS)
+    if which is None:
+        assert "next" not in links and "prev" not in links
+    else:
+        assert links[which] == link.format(**_SPACE_KEYS)
     assert links["self"] == "http://testserver/wiki/rest/api" + self_path.format(**_SPACE_KEYS)
 
 
@@ -5016,20 +9815,32 @@ def test_jira_search_post_takes_its_parameters_from_the_body_and_get_from_the_qu
     client, admin_h
 ):
     """Measured 2026-09-15 across the four placements."""
-    page1 = _search_post(client, admin_h, jql="project = payments", maxResults=1)
+    page1 = _search_post(
+        client, admin_h, jql="project = payments", maxResults=1, fields=["summary"]
+    )
     assert page1.status_code == 200, page1.text
     token = page1.json()["nextPageToken"]
     first = page1.json()["issues"][0]["key"]
 
     # the body is read
     in_body = _search_post(
-        client, admin_h, jql="project = payments", maxResults=1, nextPageToken=token
+        client,
+        admin_h,
+        jql="project = payments",
+        maxResults=1,
+        nextPageToken=token,
+        fields=["summary"],
     )
     assert in_body.json()["issues"][0]["key"] != first
 
     # the query string is not, on this method
     in_query = _search_post(
-        client, admin_h, query=f"?nextPageToken={token}", jql="project = payments", maxResults=1
+        client,
+        admin_h,
+        query=f"?nextPageToken={token}",
+        jql="project = payments",
+        maxResults=1,
+        fields=["summary"],
     )
     assert in_query.json()["issues"][0]["key"] == first
 
@@ -5039,29 +9850,1070 @@ def test_jira_search_post_takes_its_parameters_from_the_body_and_get_from_the_qu
 
     # while the GET form reads exactly the parameters the POST form ignores
     got = client.get(
-        f"/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1&nextPageToken={token}",
+        f"/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1&nextPageToken={token}&fields=summary",
         headers=admin_h,
     )
     assert got.status_code == 200, got.text
     assert got.json()["issues"][0]["key"] == in_body.json()["issues"][0]["key"]
 
 
-@pytest.mark.parametrize("method", ["get", "post"])
-def test_jira_search_refuses_no_jql_at_all(client, admin_h, method):
-    """Measured 2026-09-16, on both methods: no `jql` anywhere Backlot reads it for that method is
-    the same 400 real gives, not the unfiltered corpus. A POST's own query string carrying a `jql`
-    still draws it, because the body is the only place POST reads one."""
-    if method == "get":
-        r = client.get("/atlassian/rest/api/3/search/jql?maxResults=5", headers=admin_h)
+_UNBOUNDED_JQL = {
+    "errorMessages": [
+        "Unbounded JQL queries are not allowed here. Add a search restriction to the query."
+    ],
+    "errors": {},
+}
+
+
+def _jql_error(sentence):
+    return {"errorMessages": [sentence], "errors": {}}
+
+
+def _jql_written(sentence):
+    """The parse error's body byte for byte as real wrote it, `sentence` its message as it
+    stands between the quotes of the JSON string."""
+    return b'{"errorMessages":["' + sentence + b'"],"errors":{}}'
+
+
+# Method, API version, query string, body and what real answers on Jira Cloud, `None` for a page and
+# the 400's body otherwise, as its bytes (`_jql_written`) where real wrote `\u` escapes in it, or a
+# `(status, body)` pair where real answers another status. No `jql` where the method reads one (POST
+# reads it from the body alone, so one in its query string is none) and a `jql` with nothing before
+# its `ORDER BY` are the unbounded refusal; a `jql` the parser cannot read is the parse error, whose
+# sentence names what the parser expected and, unless it reached the end of the query, the line and
+# the character in UTF-16 units. Both refusals are on `application/json;charset=UTF-8`.
+_JQL_ROWS = [
+    ("get", 3, {"maxResults": 5}, None, _UNBOUNDED_JQL),
+    ("post", 3, {"jql": "project = payments", "maxResults": 1}, {}, _UNBOUNDED_JQL),
+    *[
+        ("post", 3, {}, {"jql": jql, "maxResults": 1}, _UNBOUNDED_JQL)
+        for jql in (
+            *("order by key", "ORDER BY created DESC", "Order By key", "order by nosuchfield"),
+            *("order  by key", "order\tby key", "order\nby key", "order\rby key"),
+            *("  order by key", "\r\norder by key", "order by\tkey"),
+            "ORDER BY key ASC, created DESC",
+        )
+    ],
+    *[
+        ("get", 3, {"jql": jql, "maxResults": 1}, None, _UNBOUNDED_JQL)
+        for jql in ("order by key", "ORDER BY created DESC", "order\tby key", "  order by key")
+    ],
+    ("post", 2, {}, {"jql": "order by key", "maxResults": 1}, _UNBOUNDED_JQL),
+    # A number of 5000 digits is a value like any other (see `_jql_operand`).
+    *[
+        ("get", 3, {"jql": f"project = payments AND {clause} {'1' * 5000}"}, None, None)
+        for clause in ("created >=", "labels =")
+    ],
+    *[
+        row
+        for jql, refused in (
+            (
+                "labels = select",
+                _jql_error(
+                    "Error in the JQL Query: 'select' is a reserved JQL word. You must surround "
+                    "it in quotation marks to use it in a query. (line 1, character 10)"
+                ),
+            ),
+            ("labels is not foo", None),
+        )
+        for row in (
+            ("post", 3, {}, {"jql": jql, "maxResults": 1}, refused),
+            ("get", 3, {"jql": jql, "maxResults": 1}, None, refused),
+        )
+    ],
+    *[
+        row
+        for jql, refused in (
+            *[
+                (
+                    jql,
+                    _jql_error(
+                        f"Error in JQL Query: The {name} operator does not support the use of the "
+                        'by "zzq" predicate.'
+                    ),
+                )
+                for jql, name in (
+                    ("labels = zzq by zzq", "EQUALS"),
+                    ("labels != zzq by zzq", "NOT_EQUALS"),
+                    ("labels < zzq by zzq", "LESS_THAN"),
+                    ("created > 2020-01-01 by zzq", "GREATER_THAN"),
+                    ("created <= -1d by zzq", "LESS_THAN_EQUALS"),
+                    ("labels >= zzq by zzq", "GREATER_THAN_EQUALS"),
+                    ("summary ~ zzq by zzq", "LIKE"),
+                    ("summary !~ zzq by zzq", "NOT_LIKE"),
+                    ("labels in (zzq) by zzq", "IN"),
+                    ("labels not in (zzq) by zzq", "NOT_IN"),
+                    ("labels is empty by zzq", "IS"),
+                    ("labels is not empty by zzq", "IS_NOT"),
+                )
+            ],
+            *[
+                (
+                    jql,
+                    _jql_error(
+                        "Error in JQL Query: The EQUALS operator does not support the use of the "
+                        f"{predicates} predicate."
+                    ),
+                )
+                for jql, predicates in (
+                    ("labels = zzq by 'zzq'", 'by "zzq"'),
+                    ("labels = zzq by currentUser()", "by currentUser()"),
+                    ("labels = zzq by membersOf(\"x\", 'y', z)", "by membersOf(x, y, z)"),
+                    ("labels = zzq by 05", "by 5"),
+                    ("labels = zzq by -0", "by 0"),
+                    ("labels = zzq by 5.5", 'by "5.5"'),
+                    ("labels = zzq by 99999999999999999999", 'by "99999999999999999999"'),
+                    ("labels = zzq by (currentUser(), 5, empty)", "by (currentUser(), 5, EMPTY)"),
+                    ("labels = zzq by ((a, b), c)", 'by (("a", "b"), "c")'),
+                    ("labels = zzq by null", "by EMPTY"),
+                    ('labels = zzq by "zz\\"q"', 'by "zz"q"'),
+                    ("labels = zzq by z\\u0061q", 'by "zaq"'),
+                    ("labels = zzq during (a, b)", 'during ("a", "b")'),
+                    ("labels = zzq BY zzq AFTER zzq", 'by "zzq" after "zzq" '),
+                    (
+                        "labels = zzq by zzq after zzq before zzq",
+                        'by "zzq" after "zzq" before "zzq" ',
+                    ),
+                    ("labels = zzq by zzq ,zzq", 'by "zzq"'),
+                    ("labels = zzq by zzq)", 'by "zzq"'),
+                    ("labels = zzq by zzq and labels != zzq by zzq", 'by "zzq"'),
+                    ("labels = zzq by zzq order bykey", 'by "zzq"'),
+                )
+            ],
+            (
+                'labels = zzq by "\\uD83D\\uDE00"',
+                _jql_written(
+                    b"Error in JQL Query: The EQUALS operator does not support the use of the by "
+                    b'\\"\\uD83D\\uDE00\\" predicate.'
+                ),
+            ),
+            (
+                'labels = zzq by "\\uD83D"',
+                _jql_written(
+                    b"Error in JQL Query: The EQUALS operator does not support the use of the by "
+                    b'\\"\\uD83D\\" predicate.'
+                ),
+            ),
+            *[
+                (
+                    jql,
+                    _jql_error(
+                        f"Error in the JQL Query: '{word}' is a reserved JQL word. You must "
+                        "surround it in quotation marks to use it in a query. (line 1, "
+                        f"character {character})"
+                    ),
+                )
+                for jql, word, character in (
+                    ("labels = sel\\u0065ct", "select", 10),
+                    ("labels = sel\\u0045ct", "selEct", 10),
+                    ("labels = \\u0061nd", "and", 10),
+                    ("\\u006frder = zzq", "order", 1),
+                    ("labels = zzq \\u0061nd labels = zzq", "and", 14),
+                    ("labels = zzq order by key \\u0061sc", "asc", 27),
+                    ("labels = zzq select", "select", 14),
+                    ("(labels = zzq select)", "select", 15),
+                    ("labels = by zzq select", "select", 17),
+                    ("labels = zzq order by key select", "select", 27),
+                    ("labels = zzq by zzq select", "select", 21),
+                    ("labels = zzq by membersOf(select)", "select", 27),
+                )
+            ],
+            (
+                "labels = zzq by",
+                _jql_error(
+                    "Error in JQL Query: Expecting either a value, list or function before the end "
+                    "of the query."
+                ),
+            ),
+            (
+                "labels = zzq by and labels = zzq",
+                _jql_error(
+                    "Error in JQL Query: Expecting either a value, list or function but got 'and'. "
+                    "You must surround 'and' in quotation marks to use it as a value. (line 1, "
+                    "character 17)"
+                ),
+            ),
+            (
+                "labels = zzq by zzq zzq",
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'zzq'. "
+                    "(line 1, character 21)"
+                ),
+            ),
+            ("labels = \\u0074he", None),
+            ("labels = \\u0064uring", None),
+        )
+        for row in (
+            ("post", 3, {}, {"jql": jql, "maxResults": 1}, refused),
+            ("get", 3, {"jql": jql, "maxResults": 1}, None, refused),
+        )
+    ],
+    *[
+        row
+        for jql, refused in (
+            (
+                'labels = zzq "x"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'x'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                "labels = zzq 'x'",
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'x'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "x y"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'x y'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq by zzq "x"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'x'. "
+                    "(line 1, character 21)"
+                ),
+            ),
+            (
+                'order by labels "x"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'ASC' or 'DESC' but got 'x'. "
+                    "(line 1, character 17)"
+                ),
+            ),
+            (
+                "order by labels 'x'",
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'ASC' or 'DESC' but got 'x'. "
+                    "(line 1, character 17)"
+                ),
+            ),
+            (
+                'labels = zzq "x\\u0079"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'xy'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                "labels = zzq x\\u0079",
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'xy'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "a\\"b"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'a\"b'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                "labels = zzq 'a\\'b'",
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'a'b'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "x\\ty"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'x\ty'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "x\\\\y"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'x\\y'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                "labels = zzq x\\ y",
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'x y'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq ""',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got ''. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "x\\ny"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'x y'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "x\\ry"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'x y'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "x\\r\\ny"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'x  y'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "x\ny"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'x y'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "x\ry"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'x y'. "
+                    "(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "\\uD83D\\uDE00"',
+                _jql_written(
+                    b"Error in the JQL Query: Expecting either 'OR' or 'AND' but got "
+                    b"'\\uD83D\\uDE00'. "
+                    b"(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "\U0001f600"',
+                _jql_written(
+                    b"Error in the JQL Query: Expecting either 'OR' or 'AND' but got "
+                    b"'\\uD83D\\uDE00'. "
+                    b"(line 1, character 14)"
+                ),
+            ),
+            (
+                "labels = zzq x\\uD83D\\uDE00",
+                _jql_written(
+                    b"Error in the JQL Query: Expecting either 'OR' or 'AND' but got "
+                    b"'x\\uD83D\\uDE00'. "
+                    b"(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "\\uD83D"',
+                _jql_written(
+                    b"Error in the JQL Query: Expecting either 'OR' or 'AND' but got '\\uD83D'. "
+                    b"(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "\\uDE00"',
+                _jql_written(
+                    b"Error in the JQL Query: Expecting either 'OR' or 'AND' but got '\\uDE00'. "
+                    b"(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "\\uDE00\\uD83D"',
+                _jql_written(
+                    b"Error in the JQL Query: Expecting either 'OR' or 'AND' but got "
+                    b"'\\uDE00\\uD83D'. "
+                    b"(line 1, character 14)"
+                ),
+            ),
+            (
+                'labels = zzq "\\uD83D\\uD83D\\uDE00"',
+                _jql_written(
+                    b"Error in the JQL Query: Expecting either 'OR' or 'AND' but got "
+                    b"'\\uD83D\\uD83D\\uDE00'. "
+                    b"(line 1, character 14)"
+                ),
+            ),
+            (
+                'order by labels "x\\u0079"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'ASC' or 'DESC' but got 'xy'. "
+                    "(line 1, character 17)"
+                ),
+            ),
+            (
+                "order by labels x\\u0079",
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'ASC' or 'DESC' but got 'xy'. "
+                    "(line 1, character 17)"
+                ),
+            ),
+            (
+                'order by labels "x\\ry"',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'ASC' or 'DESC' but got 'x y'. "
+                    "(line 1, character 17)"
+                ),
+            ),
+            (
+                'order by labels "\\uD83D\\uDE00"',
+                _jql_written(
+                    b"Error in the JQL Query: Expecting either 'ASC' or 'DESC' but got "
+                    b"'\\uD83D\\uDE00'. "
+                    b"(line 1, character 17)"
+                ),
+            ),
+            (
+                'order by labels "\\uD83D"',
+                _jql_written(
+                    b"Error in the JQL Query: Expecting either 'ASC' or 'DESC' but got '\\uD83D'. "
+                    b"(line 1, character 17)"
+                ),
+            ),
+            (
+                'order by labels ""',
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'ASC' or 'DESC' but got ''. "
+                    "(line 1, character 17)"
+                ),
+            ),
+        )
+        for row in (
+            ("post", 3, {}, {"jql": jql, "maxResults": 1}, refused),
+            ("get", 3, {"jql": jql, "maxResults": 1}, None, refused),
+        )
+    ],
+    (
+        "post",
+        3,
+        {},
+        {"jql": "(" * 7200 + "labels = zzq" + ")" * 7200 + " order bykey", "maxResults": 1},
+        _jql_error(
+            "Error in the JQL Query: Expecting 'by' but got 'bykey'. (line 1, character 14420)"
+        ),
+    ),
+    (
+        "post",
+        3,
+        {},
+        {"jql": "(" * 8000 + "labels = zzq" + ")" * 8000, "maxResults": 1},
+        (
+            500,
+            {
+                "message": "Handler dispatch failed: java.lang.StackOverflowError",
+                "status-code": 500,
+                "stack-trace": "",
+            },
+        ),
+    ),
+    ("post", 3, {}, {"jql": "project is not EMPTY order by key", "maxResults": 1}, None),
+    ("post", 3, {}, {"jql": 'summary ~ "order by" order by key', "maxResults": 1}, None),
+    ("get", 3, {"jql": "project is not EMPTY order by key", "maxResults": 1}, None, None),
+    ("post", 2, {}, {"jql": "project is not EMPTY order by key", "maxResults": 1}, None),
+    *[
+        row
+        for jql, sentence in (
+            (
+                "order by",
+                "Error in the JQL Query: Expecting a field name at the end of the query.",
+            ),
+            (
+                "order bykey",
+                "Error in the JQL Query: Expecting 'by' but got 'bykey'. (line 1, character 7)",
+            ),
+            (
+                "orderby key",
+                "Error in the JQL Query: Expecting operator but got 'key'. The valid operators "
+                "are '=', '!=', '<', '>', '<=', '>=', '~', '!~', 'IN', 'NOT IN', 'IS' and "
+                "'IS NOT'. (line 1, character 9)",
+            ),
+            (
+                "(order by key)",
+                "Error in the JQL Query: Expecting a field name but got 'order'. You must "
+                "surround 'order' in quotation marks to use it as a field name. "
+                "(line 1, character 2)",
+            ),
+            (
+                "order by key project is not EMPTY",
+                "Error in the JQL Query: Expecting either 'ASC' or 'DESC' but got 'project'. "
+                "(line 1, character 14)",
+            ),
+            (
+                "ORDER BY key DESC NULLS FIRST",
+                "Error in the JQL Query: Expecting ',' but got 'NULLS'. (line 1, character 19)",
+            ),
+        )
+        for row in (
+            ("post", 3, {}, {"jql": jql, "maxResults": 1}, _jql_error(sentence)),
+            ("get", 3, {"jql": jql, "maxResults": 1}, None, _jql_error(sentence)),
+        )
+    ],
+    *[
+        ("post", 3, {}, {"jql": jql, "maxResults": 1}, _jql_error(sentence))
+        for jql, sentence in (
+            (
+                "order\xa0by key",
+                "Error in the JQL Query: Expecting operator but got 'key'. The valid operators "
+                "are '=', '!=', '<', '>', '<=', '>=', '~', '!~', 'IN', 'NOT IN', 'IS' and "
+                "'IS NOT'. (line 1, character 10)",
+            ),
+            (
+                "order\u2003by key",
+                "Error in the JQL Query: Expecting operator but got 'key'. The valid operators "
+                "are '=', '!=', '<', '>', '<=', '>=', '~', '!~', 'IN', 'NOT IN', 'IS' and "
+                "'IS NOT'. (line 1, character 10)",
+            ),
+            (
+                "order\x0bby key",
+                "Error in the JQL Query: The character 'U+000B' on line 1 at position 6 must be "
+                "escaped. Use the escape '\\u000b' instead. (line 1, character 6)",
+            ),
+            (
+                "order\x0cby key",
+                "Error in the JQL Query: The character 'U+000C' on line 1 at position 6 must be "
+                "escaped. Use the escape '\\u000c' instead. (line 1, character 6)",
+            ),
+            (
+                "order\x1cby key",
+                "Error in the JQL Query: The character 'U+001C' on line 1 at position 6 must be "
+                "escaped. Use the escape '\\u001c' instead. (line 1, character 6)",
+            ),
+            (
+                "\xa0order by key",
+                "Error in the JQL Query: Expecting operator but got 'by'. The valid operators "
+                "are '=', '!=', '<', '>', '<=', '>=', '~', '!~', 'IN', 'NOT IN', 'IS' and "
+                "'IS NOT'. (line 1, character 8)",
+            ),
+            (
+                "labels = zzq\xa0and labels = zzq",
+                "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'labels'. "
+                "(line 1, character 18)",
+            ),
+            (
+                "labels",
+                "Error in the JQL Query: Expecting operator before the end of the query. The "
+                "valid operators are '=', '!=', '<', '>', '<=', '>=', '~', '!~', 'IN', 'NOT IN', "
+                "'IS' and 'IS NOT'.",
+            ),
+            (
+                "labels =",
+                "Error in JQL Query: Expecting either a value, list or function before "
+                "the end of the query.",
+            ),
+            (
+                "labels is",
+                "Error in JQL Query: Expecting either a value, list or function before "
+                "the end of the query.",
+            ),
+            (
+                "labels in ()",
+                "Error in JQL Query: Expecting either a value, list or function but got ')'. You "
+                "must surround ')' in quotation marks to use it as a value. "
+                "(line 1, character 12)",
+            ),
+            (
+                "labels <> zzq",
+                "Error in JQL Query: Expecting either a value, list or function but got '>'. You "
+                "must surround '>' in quotation marks to use it as a value. (line 1, character 9)",
+            ),
+            (
+                "labels = and",
+                "Error in JQL Query: Expecting either a value, list or function but got 'and'. "
+                "You must surround 'and' in quotation marks to use it as a value. "
+                "(line 1, character 10)",
+            ),
+            (
+                "labels in (zzq labels)",
+                "Error in the JQL Query: Expecting ',' or ')' but got 'labels'. "
+                "(line 1, character 16)",
+            ),
+            (
+                "labels = currentUser(",
+                "Error in the JQL Query: Expecting ')' before the end of the query.",
+            ),
+            (
+                "= zzq",
+                "Error in the JQL Query: Expecting a field name but got '='. You must surround "
+                "'=' in quotation marks to use it as a field name. (line 1, character 1)",
+            ),
+            (
+                "labels = zzq and )",
+                "Error in the JQL Query: Expecting a field name but got ')'. You must surround "
+                "')' in quotation marks to use it as a field name. (line 1, character 18)",
+            ),
+            (
+                "labels = zzq,",
+                "Error in the JQL Query: Expecting either 'OR' or 'AND' but got ','. "
+                "(line 1, character 13)",
+            ),
+            (
+                "(labels = zzq",
+                "Error in the JQL Query: Expecting ')' before the end of the query.",
+            ),
+            (
+                "(labels = zzq labels = zzq)",
+                "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'labels'. "
+                "(line 1, character 15)",
+            ),
+            (
+                "labels = zzq order",
+                "Error in the JQL Query: Expecting 'by' before the end of the query.",
+            ),
+            (
+                "labels = ava@acme.com",
+                "Error in the JQL Query: The character '@' is a reserved JQL character. You must "
+                "enclose it in a string or use the escape '\\u0040' instead. "
+                "(line 1, character 13)",
+            ),
+            (
+                "summary ~ win*",
+                "Error in the JQL Query: The character '*' is a reserved JQL character. You must "
+                "enclose it in a string or use the escape '\\u002a' instead. "
+                "(line 1, character 14)",
+            ),
+            (
+                'summary ~ "abc',
+                "Error in the JQL Query: The quoted string 'abc' has not been completed. "
+                "(line 1, character 11)",
+            ),
+            (
+                "labels = zzq\norder bykey",
+                "Error in the JQL Query: Expecting 'by' but got 'bykey'. (line 2, character 7)",
+            ),
+            (
+                'summary ~ "\U0001f600" order bykey',
+                "Error in the JQL Query: Expecting 'by' but got 'bykey'. (line 1, character 22)",
+            ),
+            (
+                "labels in (zzq",
+                "Error in the JQL Query: Expecting ')' before the end of the query.",
+            ),
+            (
+                "labels in (zzq,",
+                "Error in JQL Query: Expecting either a value, list or function before "
+                "the end of the query.",
+            ),
+            (
+                "status was",
+                "Error in JQL Query: Expecting either a value, list or function before "
+                "the end of the query.",
+            ),
+            (
+                "status changed foo",
+                "Error in JQL Query: The CHANGED operator does not support the use of values "
+                'without predicates. You must prefix the "foo" value with a suitable predicate.',
+            ),
+            ("cf", "Error in the JQL Query: Expecting '[' before the end of the query."),
+            (
+                "cf = zzq",
+                "Error in the JQL Query: Expecting '[' but got '='. (line 1, character 4)",
+            ),
+            (
+                "cf[",
+                "Error in the JQL Query: Expecting a custom field id (a positive number) before "
+                "the end of the query.",
+            ),
+            (
+                "cf[abc] is EMPTY",
+                "Error in the JQL Query: Expecting a custom field id (a positive number) but got "
+                "'abc'. (line 1, character 4)",
+            ),
+            (
+                "cf[] is EMPTY",
+                "Error in the JQL Query: Expecting a custom field id (a positive number) but got "
+                "']'. (line 1, character 4)",
+            ),
+            ("cf[10016", "Error in the JQL Query: Expecting ']' before the end of the query."),
+            (
+                "cf[10016 is EMPTY",
+                "Error in the JQL Query: Expecting ']' but got 'is'. (line 1, character 10)",
+            ),
+            (
+                "labels = true",
+                "Error in the JQL Query: 'true' is a reserved JQL word. You must surround it "
+                "in quotation marks to use it in a query. (line 1, character 10)",
+            ),
+            (
+                "select = zzq",
+                "Error in the JQL Query: 'select' is a reserved JQL word. You must surround it "
+                "in quotation marks to use it in a query. (line 1, character 1)",
+            ),
+            (
+                "labels = a\\b",
+                "Error in the JQL Query: '\\b' is an illegal JQL escape sequence. The valid "
+                "escape sequences are \\', \\\", \\t, \\n, \\r, \\\\, '\\ ' and \\uXXXX. "
+                "(line 1, character 11)",
+            ),
+            (
+                "labels = by",
+                "Error in JQL Query: Expecting either a value, list or function before "
+                "the end of the query.",
+            ),
+            (
+                "labels = SELECT",
+                "Error in the JQL Query: 'SELECT' is a reserved JQL word. You must surround it in "
+                "quotation marks to use it in a query. (line 1, character 10)",
+            ),
+            (
+                "labels = True",
+                "Error in the JQL Query: 'True' is a reserved JQL word. You must surround it in "
+                "quotation marks to use it in a query. (line 1, character 10)",
+            ),
+            (
+                "SELECT = zzq",
+                "Error in the JQL Query: 'SELECT' is a reserved JQL word. You must surround it in "
+                "quotation marks to use it in a query. (line 1, character 1)",
+            ),
+            (
+                "labels in (zzq, select)",
+                "Error in the JQL Query: 'select' is a reserved JQL word. You must surround it in "
+                "quotation marks to use it in a query. (line 1, character 17)",
+            ),
+            (
+                "labels in membersOf(select)",
+                "Error in the JQL Query: 'select' is a reserved JQL word. You must surround it in "
+                "quotation marks to use it in a query. (line 1, character 21)",
+            ),
+            (
+                "labels = zzq order by select",
+                "Error in the JQL Query: 'select' is a reserved JQL word. You must surround it in "
+                "quotation marks to use it in a query. (line 1, character 23)",
+            ),
+            (
+                "status was Open by select",
+                "Error in the JQL Query: 'select' is a reserved JQL word. You must surround it in "
+                "quotation marks to use it in a query. (line 1, character 20)",
+            ),
+            (
+                "labels is not select",
+                "Error in the JQL Query: 'select' is a reserved JQL word. You must surround it in "
+                "quotation marks to use it in a query. (line 1, character 15)",
+            ),
+            (
+                'labels = "a\\b"',
+                "Error in the JQL Query: '\\b' is an illegal JQL escape sequence. The valid "
+                "escape sequences are \\', \\\", \\t, \\n, \\r, \\\\, '\\ ' and \\uXXXX. "
+                "(line 1, character 12)",
+            ),
+            (
+                "labels = 'a\\b'",
+                "Error in the JQL Query: '\\b' is an illegal JQL escape sequence. The valid "
+                "escape sequences are \\', \\\", \\t, \\n, \\r, \\\\, '\\ ' and \\uXXXX. "
+                "(line 1, character 12)",
+            ),
+            (
+                "labels = a\\=b",
+                "Error in the JQL Query: '\\=' is an illegal JQL escape sequence. The valid "
+                "escape sequences are \\', \\\", \\t, \\n, \\r, \\\\, '\\ ' and \\uXXXX. "
+                "(line 1, character 11)",
+            ),
+            (
+                "labels = a\\@b",
+                "Error in the JQL Query: '\\@' is an illegal JQL escape sequence. The valid "
+                "escape sequences are \\', \\\", \\t, \\n, \\r, \\\\, '\\ ' and \\uXXXX. "
+                "(line 1, character 11)",
+            ),
+            (
+                "\\b = zzq",
+                "Error in the JQL Query: '\\b' is an illegal JQL escape sequence. The valid "
+                "escape sequences are \\', \\\", \\t, \\n, \\r, \\\\, '\\ ' and \\uXXXX. "
+                "(line 1, character 1)",
+            ),
+            (
+                "labels = a\\u",
+                "Error in the JQL Query: '\\u' is an illegal JQL escape sequence. The valid "
+                "escape sequences are \\', \\\", \\t, \\n, \\r, \\\\, '\\ ' and \\uXXXX. "
+                "(line 1, character 11)",
+            ),
+            (
+                "labels = a\\u12zz",
+                "Error in the JQL Query: '\\u12z' is an illegal JQL escape sequence. The valid "
+                "escape sequences are \\', \\\", \\t, \\n, \\r, \\\\, '\\ ' and \\uXXXX. "
+                "(line 1, character 11)",
+            ),
+            (
+                'labels = "a\\u12"',
+                "Error in the JQL Query: '\\u12\"' is an illegal JQL escape sequence. The valid "
+                "escape sequences are \\', \\\", \\t, \\n, \\r, \\\\, '\\ ' and \\uXXXX. "
+                "(line 1, character 12)",
+            ),
+            (
+                "labels = a\\",
+                "Error in the JQL Query: The escape sequence has not been completed. The valid "
+                "escape sequences are \\', \\\", \\t, \\n, \\r, \\\\, '\\ ' and \\uXXXX. "
+                "(line 1, character 11)",
+            ),
+            (
+                'labels = "a\\"',
+                "Error in the JQL Query: The quoted string 'a\\\"' has not been completed. "
+                "(line 1, character 10)",
+            ),
+            (
+                "labels = = a\\b",
+                "Error in JQL Query: Expecting either a value, list or function but got '='. You "
+                "must surround '=' in quotation marks to use it as a value. "
+                "(line 1, character 10)",
+            ),
+            (
+                "labels = = a@b",
+                "Error in JQL Query: Expecting either a value, list or function but got '='. You "
+                "must surround '=' in quotation marks to use it as a value. "
+                "(line 1, character 10)",
+            ),
+            (
+                "labels zzq a\\b",
+                "Error in the JQL Query: Expecting operator but got 'zzq'. The valid operators "
+                "are '=', '!=', '<', '>', '<=', '>=', '~', '!~', 'IN', 'NOT IN', 'IS' and "
+                "'IS NOT'. (line 1, character 8)",
+            ),
+            (
+                "labels = after",
+                "Error in JQL Query: Expecting either a value, list or function before the end of "
+                "the query.",
+            ),
+            (
+                "labels = by zzq",
+                "Error in JQL Query: Expecting either a value, list or function before the end of "
+                "the query.",
+            ),
+            (
+                "labels = by (zzq)",
+                "Error in JQL Query: Expecting either a value, list or function before the end of "
+                "the query.",
+            ),
+            (
+                "labels is not by",
+                "Error in JQL Query: Expecting either a value, list or function before the end of "
+                "the query.",
+            ),
+            (
+                "labels = by zzq)",
+                "Error in JQL Query: Expecting either a value, list or function but got ')'. You "
+                "must surround ')' in quotation marks to use it as a value. "
+                "(line 1, character 16)",
+            ),
+            (
+                "labels = by and labels = zzq",
+                "Error in JQL Query: Expecting either a value, list or function but got 'and'. "
+                "You must surround 'and' in quotation marks to use it as a value. "
+                "(line 1, character 13)",
+            ),
+            (
+                "labels = on order by key",
+                "Error in JQL Query: Expecting either a value, list or function but got 'order'. "
+                "You must surround 'order' in quotation marks to use it as a value. "
+                "(line 1, character 13)",
+            ),
+            (
+                "labels in (by)",
+                "Error in JQL Query: Expecting either a value, list or function but got 'by'. You "
+                "must surround 'by' in quotation marks to use it as a value. "
+                "(line 1, character 12)",
+            ),
+            (
+                "labels = cf",
+                "Error in JQL Query: Expecting either a value, list or function but got 'cf'. You "
+                "must surround 'cf' in quotation marks to use it as a value. "
+                "(line 1, character 10)",
+            ),
+            (
+                "labels = by zzq zzq",
+                "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'zzq'. "
+                "(line 1, character 17)",
+            ),
+            (
+                "status was by zzq Open",
+                "Error in the JQL Query: Expecting either 'OR' or 'AND' but got 'Open'. "
+                "(line 1, character 19)",
+            ),
+            (
+                "during = zzq",
+                "Error in the JQL Query: Expecting a field name but got 'during'. You must "
+                "surround 'during' in quotation marks to use it as a field name. "
+                "(line 1, character 1)",
+            ),
+            (
+                "labels is not foo)",
+                "Error in the JQL Query: Expecting either 'OR' or 'AND' but got ')'. "
+                "(line 1, character 18)",
+            ),
+            (
+                "labels is not foo order bykey",
+                "Error in the JQL Query: Expecting 'by' but got 'bykey'. (line 1, character 25)",
+            ),
+        )
+    ],
+    *[
+        ("post", 3, {}, {"jql": jql, "maxResults": 1}, _jql_error(sentence))
+        for jql, sentence in (
+            (
+                "(" * 100 + "labels = zzq" + ")" * 100 + " order bykey",
+                "Error in the JQL Query: Expecting 'by' but got 'bykey'. (line 1, character 220)",
+            ),
+            (
+                "(" * 101 + "labels = zzq" + ")" * 101 + " order bykey",
+                "Error in the JQL Query: Expecting 'by' but got 'bykey'. (line 1, character 222)",
+            ),
+            (
+                "(" * 1000 + "labels = zzq" + ")" * 1000 + " order bykey",
+                "Error in the JQL Query: Expecting 'by' but got 'bykey'. (line 1, character 2020)",
+            ),
+            (
+                "(" * 1001 + "labels = zzq" + ")" * 1001 + " order bykey",
+                "Error in the JQL Query: Expecting 'by' but got 'bykey'. (line 1, character 2022)",
+            ),
+            (
+                "(" * 6000 + "labels = zzq" + ")" * 6000 + " order bykey",
+                "Error in the JQL Query: Expecting 'by' but got 'bykey'. (line 1, character 12020)",
+            ),
+            (
+                "labels in " + "(" * 1001 + "zzq" + ")" * 1001 + " order bykey",
+                "Error in the JQL Query: Expecting 'by' but got 'bykey'. (line 1, character 2023)",
+            ),
+        )
+    ],
+    # `_JQL_RESERVED_WORDS` as values and as fields, then the English words of the same vendor
+    # list, which were served.
+    *[
+        ("post", 3, {}, {"jql": jql, "maxResults": 1}, refused)
+        for word in """
+        abort access add alias alter any as audit avg begin between boolean break byte catch char
+        character check checkpoint collate collation column commit connect continue count create
+        current date decimal declare decrement default defaults define delete delimiter difference
+        distinct divide do double drop else encoding end equals escape exclusive exec execute exists
+        explain false fetch field file first float for function go goto grant greater group having
+        identified if immediate increment index initial inner inout input insert int integer
+        intersect intersection into isempty isnull join last left less like limit lock long max min
+        minus mode modify modulo more multiply next noaudit notin nowait number object of option
+        outer output power previous prior privileges public raise raw remainder rename resource
+        return returns revoke right row rowid rownum rows select session set share size sqrt start
+        strict string subtract sum synonym table then trans transaction trigger true uid union
+        unique update user validate values view when whenever where while with
+        """.split()
+        for jql, refused in (
+            (
+                f"labels = {word}",
+                _jql_error(
+                    f"Error in the JQL Query: '{word}' is a reserved JQL word. You must surround "
+                    "it in quotation marks to use it in a query. (line 1, character 10)"
+                ),
+            ),
+            (
+                f"{word} = zzq",
+                _jql_error(
+                    f"Error in the JQL Query: '{word}' is a reserved JQL word. You must surround "
+                    "it in quotation marks to use it in a query. (line 1, character 1)"
+                ),
+            ),
+        )
+    ],
+    *[
+        ("post", 3, {}, {"jql": jql, "maxResults": 1}, None)
+        for word in (
+            *("a", "an", "all", "are", "at", "be", "but", "it", "no", "such", "that", "the"),
+            *("their", "there", "these", "they", "this", "will"),
+        )
+        for jql in (f"labels = {word}", f"{word} = zzq")
+    ],
+    *[
+        ("post", 3, {}, {"jql": jql, "maxResults": 1}, None)
+        for jql in (
+            "labels = zzq && summary ~ zzq",
+            "labels = zzq & summary ~ zzq",
+            "labels = zzq || summary ~ zzq",
+            "labels = zzq | summary ~ zzq",
+            "!labels = zzq",
+            "not not labels = zzq",
+            "summary ~ caf\xe9",
+            "labels = \uac00\ub098",
+            "cf[10016] is EMPTY",
+            "CF[10016] is EMPTY",
+            "cf[ 10016 ] is EMPTY",
+            "project is not EMPTY order by cf[10016]",
+            "labels is foo",
+            "labels in (zzq, (x))",
+            'labels = "select"',
+            "labels = 'true'",
+            "labels is not bar",
+            "labels is not null",
+            'labels is not "foo"',
+            "labels is not (EMPTY)",
+            "labels is not currentUser()",
+            "labels is not foo or labels = zzq",
+            "labels is not foo order by key",
+            "assignee is not foo",
+            "labels = a\\ b",
+            "labels = a\\'b",
+            "labels = a\\\\b",
+            "labels = \\u0061",
+            'labels = "a\\ b"',
+            "status was Open by zzq by zzq",
+            "status was Open",
+            "status was not in (Open)",
+            "status was Open during (startOfDay(-7d), now())",
+            "status changed from Open to Done",
+            "status CHANGED",
+            "labels not in (zzq)",
+            "labels is not EMPTY",
+            "assignee = currentUser()",
+            "created > startOfDay(-1d)",
+            "(" * 250 + "labels = zzq" + ")" * 250,
+            "(" * 1000 + "labels = zzq" + ")" * 1000,
+            "labels in " + "(" * 300 + "zzq" + ")" * 300,
+            "not " * 1000 + "labels = zzq",
+        )
+    ],
+    # A number is read as its digits, a field with no operator after it.
+    (
+        "post",
+        3,
+        {},
+        {"jql": 1, "maxResults": 1},
+        _jql_error(
+            "Error in the JQL Query: Expecting operator before the end of the query. The valid "
+            "operators are '=', '!=', '<', '>', '<=', '>=', '~', '!~', 'IN', 'NOT IN', 'IS' and "
+            "'IS NOT'."
+        ),
+    ),
+    # A repeated `jql` is read as the values joined with a comma.
+    (
+        "get",
+        3,
+        [("jql", "labels = zzq"), ("jql", "labels = zzq"), ("maxResults", 1)],
+        None,
+        _jql_error(
+            "Error in the JQL Query: Expecting either 'OR' or 'AND' but got ','. "
+            "(line 1, character 13)"
+        ),
+    ),
+]
+
+
+def _jql_search(client, admin_h, method, version, query, body, refused):
+    r = client.request(
+        method,
+        f"/atlassian/rest/api/{version}/search/jql",
+        headers=admin_h,
+        params=query,
+        json=body,
+    )
+    if refused is None:
+        assert r.status_code == 200, r.text
     else:
-        r = _search_post(client, admin_h, query="?jql=project+%3D+payments&maxResults=1")
-    assert r.status_code == 400, r.text
-    assert r.json() == {
-        "errorMessages": [
-            "Unbounded JQL queries are not allowed here. Add a search restriction to the query."
-        ],
-        "errors": {},
-    }
+        status, answer = refused if isinstance(refused, tuple) else (400, refused)
+        assert (
+            r.status_code,
+            r.headers["content-type"],
+            r.content if isinstance(answer, bytes) else r.json(),
+        ) == (status, "application/json;charset=UTF-8", answer), r.text
+
+
+def test_jira_search_reads_a_jql_as_real_does(client, admin_h):
+    assert _failures(_jql_search, _JQL_ROWS, client, admin_h) == {}
 
 
 def test_jira_search_reads_a_null_jql_as_one_that_was_not_sent(client, admin_h):
@@ -5114,7 +10966,7 @@ def test_jira_search_max_results_range_loses_to_a_bad_page_token_on_get(client, 
         params={"jql": "project = payments", "maxResults": -1, "nextPageToken": "not-a-token"},
     )
     assert r.status_code == 400, r.text
-    assert r.json()["errorMessages"] == ["The provided nextPageToken is invalid or has expired."]
+    assert r.json()["errorMessages"] == ["The provided next page token is invalid or expired."]
 
 
 def test_jira_search_max_results_range_wins_over_the_unbounded_jql_refusal_on_get(client, admin_h):
@@ -5399,10 +11251,15 @@ def test_jira_search_declares_each_placement_on_the_method_that_reads_it(client)
         "jql",
         "maxResults",
         "nextPageToken",
+        "fields",
     }
     assert "requestBody" not in paths["get"]
     assert "parameters" not in paths["post"] or paths["post"]["parameters"] == []
     assert paths["post"]["requestBody"]["required"] is True
+
+
+#: a `Content-Type` Spring cannot read, which the 415 names no type for
+_UNREAD = object()
 
 
 @pytest.mark.parametrize(
@@ -5411,6 +11268,12 @@ def test_jira_search_declares_each_placement_on_the_method_that_reads_it(client)
         (None, "null", ""),
         (None, "null", "/"),
         ("text/plain", "text/plain", ""),
+        ("TEXT/Plain;Charset=UTF-8", "text/plain;Charset=UTF-8", ""),
+        ("foo", _UNREAD, ""),
+        ("application/json;q=0x1p1024", _UNREAD, ""),
+        # measured 2026-10-16
+        ("application/json" + chr(0xA0), _UNREAD, ""),
+        (chr(0x85) + "application/json", _UNREAD, ""),
         ("application/xml", "application/xml", ""),
         ("*/*", "*/*", ""),
     ],
@@ -5418,29 +11281,40 @@ def test_jira_search_declares_each_placement_on_the_method_that_reads_it(client)
 def test_jira_search_post_refuses_a_media_type_it_does_not_read(
     client, admin_h, content_type, named, slash
 ):
-    """Measured: the header decides before the bytes are looked at, so the JSON body sent with each
-    of these is never reached."""
+    """The 415 ``routers.atlassian._refuse_a_search_media_type`` describes: the header decides
+    before the bytes are looked at, so the JSON body sent with each of these is never reached. Names
+    the type as Spring reads it, sends Accept, and carries none of the rate-limit headers."""
     headers = dict(admin_h)
     if content_type is not None:
-        headers["Content-Type"] = content_type
-    r = client.post(
+        headers["Content-Type"] = content_type.encode("latin-1")
+    request = client.build_request(
+        "POST",
         f"/atlassian/rest/api/3/search/jql{slash}",
         headers=headers,
         content=json.dumps({"jql": "project = payments"}),
     )
+    r = _send_as_latin1(client, request)
     assert r.status_code == 415, r.text
     assert r.headers["content-type"] == "application/problem+json;charset=UTF-8"
+    assert r.headers["accept"] == "application/json"
+    assert "x-aaccountid" in r.headers
+    for name in ("ratelimit", "ratelimit-policy", "x-ratelimit-limit", "x-ratelimit-remaining"):
+        assert name not in r.headers
     assert r.json() == {
         "type": "about:blank",
         "title": "Unsupported Media Type",
         "status": 415,
-        "detail": f"Content-Type '{named}' is not supported.",
+        "detail": (
+            "Could not parse Content-Type."
+            if named is _UNREAD
+            else f"Content-Type '{named}' is not supported."
+        ),
         "instance": f"/rest/api/3/search/jql{slash}",
     }
 
 
 def test_jira_search_post_reads_the_media_type_the_way_real_matches_it(client, admin_h):
-    """Case-insensitive, and parameters are ignored — all three are read on real."""
+    """Case-insensitive, and a parameter Spring can read changes nothing: real reads all four."""
     statuses = {
         content_type: client.post(
             "/atlassian/rest/api/3/search/jql",
@@ -5451,6 +11325,7 @@ def test_jira_search_post_reads_the_media_type_the_way_real_matches_it(client, a
             "application/json",
             "APPLICATION/JSON",
             "application/json; charset=utf-8",
+            "application/json;q=0.5",
         )
     }
     assert statuses == dict.fromkeys(statuses, 200)
@@ -5656,22 +11531,75 @@ def test_jira_search_refuses_a_page_token_it_cannot_decode(client, admin_h, meth
         r = _search_post(client, admin_h, jql=jql, nextPageToken="BOGUS")
     assert r.status_code == 400, r.text
     assert r.json()["errors"] == {}
-    assert "nextPageToken" in r.json()["errorMessages"][0]
+    assert r.json()["errorMessages"] == ["The provided next page token is invalid or expired."]
 
 
 def test_jira_search_still_pages_on_a_token_it_issued(client, admin_h):
     """The refusal above must not catch the tokens Backlot hands out, on either method."""
     first = client.get(
-        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1", headers=admin_h
+        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1&fields=summary",
+        headers=admin_h,
     ).json()
     assert (
         client.get(
             f"/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=1"
-            f"&nextPageToken={first['nextPageToken']}",
+            f"&nextPageToken={first['nextPageToken']}&fields=summary",
             headers=admin_h,
         ).json()["issues"][0]["key"]
         != first["issues"][0]["key"]
     )
+
+
+# Method, JQL, whether real refuses a token minted by `project = payments` for it.
+# The served rows carry another `maxResults` than the minting request, and one of them
+# arrives by POST: the binding is on the JQL alone, not on the page size or the method.
+# Without a token the last four JQLs draw another answer: a refusal, or no issues for the
+# project no one has.
+_PAGE_TOKEN_ROWS = [
+    ("get", "project is not EMPTY", True),
+    ("get", "project = payments ORDER BY created ASC", True),
+    ("get", "project  =  payments", True),
+    ("post", "project is not EMPTY", True),
+    ("get", "project = payments", False),
+    ("post", "project = payments", False),
+    ("get", "", True),
+    ("get", "ORDER BY created", True),
+    ("get", "project = = payments", True),
+    ("get", "project = ZZZNOPE999", True),
+]
+
+
+def _jql_page_token(client, admin_h, first, keys, method, jql, refused):
+    token = first["nextPageToken"]
+    if method == "get":
+        r = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            headers=admin_h,
+            params={"jql": jql, "maxResults": 3, "nextPageToken": token, "fields": "summary"},
+        )
+    else:
+        r = _search_post(
+            client, admin_h, jql=jql, maxResults=3, nextPageToken=token, fields=["summary"]
+        )
+    if refused:
+        assert r.status_code == 400, r.text
+        assert r.json() == {
+            "errorMessages": ["The provided next page token is invalid or expired."],
+            "errors": {},
+        }
+    else:
+        assert r.status_code == 200, r.text
+        assert [i["key"] for i in r.json()["issues"]] == keys[1:]
+
+
+def test_jira_search_binds_a_page_token_to_the_jql_that_minted_it(client, admin_h):
+    """A token from the first page of `project = payments` is served with that `jql` alone, at
+    the issues after the first; what real was measured to answer is at `jira_search`."""
+    url = "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&fields=summary"
+    first = client.get(f"{url}&maxResults=1", headers=admin_h).json()
+    keys = [i["key"] for i in client.get(f"{url}&maxResults=4", headers=admin_h).json()["issues"]]
+    assert len(keys) == 3
+    assert _failures(_jql_page_token, _PAGE_TOKEN_ROWS, client, admin_h, first, keys) == {}
 
 
 # --- a wrong method: two products, two shapes (#233) ---------------------------------------
@@ -5712,9 +11640,9 @@ def test_confluence_refuses_a_wrong_method_with_springs_errors_list_and_no_allow
 _WRONG_METHODS = [
     (*row, slash)
     for row in [
-        # every row measured on Jira Cloud, 2026-09-16, by sending a method the vendor defines on no
-        # route of that path; real's ORDER varies per response, so only the set is real's and the
-        # order below is `_JIRA_ALLOW`'s
+        # the rows down to `project/search` measured on Jira Cloud, 2026-09-16, by sending a method
+        # the vendor defines on no route of that path; real's ORDER varies per response, so only the
+        # set is real's and the order below is ``errors.atlassian.jira_allow``'s
         ("post", "/rest/api/3/serverInfo", "GET"),
         ("put", "/rest/api/3/field", "GET, POST"),
         ("post", "/rest/api/3/issue/PAY-1", "GET, PUT, DELETE"),
@@ -5723,10 +11651,37 @@ _WRONG_METHODS = [
         # the row the vendor's own document disagrees with: it declares GET alone on
         # `project/search`
         ("post", "/rest/api/3/project/search", "GET, PUT, DELETE"),
+        # measured on the day ``errors.atlassian._JIRA_ALLOW`` gives, the set Jira's own document
+        # declares
+        ("post", "/rest/api/3/issueLinkType/10003", "GET, PUT, DELETE"),
         # an escape in the path, echoed as ``errors.atlassian.echoed_spelling`` spells it
         ("post", "/rest/api/3/issue/A%20B", "GET, PUT, DELETE"),
         ("post", "/rest/api/3/issue/A%23B", "GET, PUT, DELETE"),
         ("post", "/rest/api/3/issue/A%3FB", "GET, PUT, DELETE"),
+        # a path Jira's documents publish at and no route serves, `Allow` naming every method they
+        # publish on a template it matches; ``errors.atlassian._JIRA_PUBLISHED_OPS`` and
+        # ``routers.atlassian.unmatched_path`` record the measurements
+        ("delete", "/rest/api/3/myself", "GET"),
+        ("put", "/rest/api/3/myself", "GET"),
+        ("post", "/rest/api/3/myself", "GET"),
+        ("delete", "/rest/api/3/instance/license", "GET"),
+        ("post", "/rest/api/3/instance/license", "GET"),
+        ("delete", "/rest/api/2/invalid-jqls-access-log", "GET"),
+        ("put", "/rest/api/2/invalid-jqls-access-log", "GET"),
+        ("post", "/rest/api/3/dashboard/search", "DELETE, GET, PUT"),
+        ("post", "/rest/api/3/filter/favourite", "DELETE, GET, PUT"),
+        ("post", "/rest/api/3/issuetype/project", "DELETE, GET, PUT"),
+        # the `/rest/api/2` spelling of an operation only the v3 document publishes, as its
+        # `/rest/api/3` one (``errors.atlassian.JIRA_V2_SPELLINGS``)
+        ("delete", "/rest/api/2/bulk/issues/watch", "POST"),
+        ("delete", "/rest/api/3/bulk/issues/watch", "POST"),
+        ("put", "/rest/api/2/bulk/issues/fields", "GET, POST"),
+        ("put", "/rest/api/3/bulk/issues/fields", "GET, POST"),
+        ("delete", "/rest/atlassian-connect/1/service-registry", "GET"),
+        ("put", "/rest/atlassian-connect/1/app/module/dynamic", "DELETE, GET, POST"),
+        ("put", "/rest/atlassian-connect/1/migration/x/y/task", "GET, POST"),
+        ("post", "/rest/forge/1/app/properties", "GET"),
+        ("get", "/rest/internal/api/latest/worklog/bulk", "POST"),
     ]
     # a trailing slash on the plain path and on each escape
     for slash in ("", "/")
@@ -5796,6 +11751,159 @@ def test_confluence_space_reads_carry_the_identifiers_and_links_real_sends(clien
     assert sorted(single["_links"]) == ["base", "collection", "context", "self", "webui"]
     assert single["_links"]["collection"] == "/rest/api/space"
     assert single["_links"]["webui"] == f"/spaces/{key}"
+
+
+def test_confluence_blog_post_links_take_the_forms_real_sends(tmp_path):
+    """A blog post's `editui`, `edituiv2` and `webui`, on the content read, a listing row and a
+    search row; `_confluence_page` records the measurement."""
+    from backlot import synth
+
+    post = {
+        "source_type": "confluence",
+        "space": "eng",
+        "subtype": "blogpost",
+        "content": "Body.",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    rows = [
+        # title, created, what follows `/blog/` in `webui`
+        ("Post", "2026-12-15T05:59:55Z", "2026/12/15/{id}/Post"),
+        ("Q3: roadmap & plans", "2024-03-06T01:34:10Z", "2024/03/06/{id}/Q3+roadmap+plans"),
+        ("  v1.2_rc-1 (draft)! ", "2024-05-12T23:59:59Z", "2024/05/12/{id}/v1.2_rc-1+draft"),
+        ("Caf\u00e9\u2014menu + prices", "2025-01-01T00:00:00Z", "2025/01/01/{id}/Caf+menu+prices"),
+        ("\uc124\uce58 \uc548\ub0b4", "2019-01-14T09:00:00Z", "2019/01/14/{id}"),
+    ]
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {**post, "doc_id": f"b-{i}", "title": title, "created": created, "updated": created}
+            for i, (title, created, _) in enumerate(rows)
+        ],
+    )
+    key = synth.confluence_space_key("eng")
+    answered, expected = [], []
+    with client_for(settings, reload=True) as c:
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        api = "/atlassian/wiki/rest/api"
+        listed = c.get(f"{api}/content", headers=headers, params={"type": "blogpost"}).json()
+        by_title = {r["title"]: r for r in listed["results"]}
+        for title, _, dated in rows:
+            row = by_title[title]
+            cid = row["id"]
+            read = c.get(f"{api}/content/{cid}", headers=headers).json()["_links"]
+            found = c.get(
+                f"{api}/search",
+                headers=headers,
+                params={"cql": f"id={cid}", "expand": "content.space"},
+            ).json()["results"][0]
+            answered.append(
+                (
+                    [read[name] for name in ("editui", "edituiv2", "webui")],
+                    [row["_links"][name] for name in ("editui", "webui")],
+                    [found["content"]["_links"][n] for n in ("editui", "webui")],
+                    found["url"],
+                )
+            )
+            edit = f"/spaces/{key}/blog/edit-v2/{cid}"
+            webui = f"/spaces/{key}/blog/" + dated.format(id=cid)
+            expected.append(([edit, edit, webui], [edit, webui], [edit, webui], webui))
+    assert answered == expected
+
+
+def test_confluence_content_read_carries_the_links_and_history_real_sends(client, admin_h):
+    """A content read's `_links`, and the `history` a read, a listing row and a search row serve,
+    carry the members real sends in real's order; `_confluence_page` records the measurement."""
+    cid = client.get("/atlassian/wiki/rest/api/content", headers=admin_h).json()["results"][0]["id"]
+
+    def read(**params):
+        return client.get(f"/atlassian/wiki/rest/api/content/{cid}", headers=admin_h, params=params)
+
+    key = read(expand="space").json()["space"]["key"]
+
+    links = read(expand="history.lastUpdated").json()["_links"]
+    assert list(links) == [
+        "editui",
+        "webui",
+        "edituiv2",
+        "context",
+        "self",
+        "tinyui",
+        "collection",
+        "base",
+    ]
+    assert [
+        links[name] for name in ("editui", "edituiv2", "context", "self", "collection", "base")
+    ] == [
+        f"/spaces/{key}/pages/edit-v2/{cid}",
+        f"/spaces/{key}/pages/edit-v2/{cid}",
+        "/wiki",
+        f"http://testserver/wiki/rest/api/content/{cid}",
+        "/rest/api/content",
+        "http://testserver/wiki",
+    ]
+
+    listed = client.get(
+        "/atlassian/wiki/rest/api/content", headers=admin_h, params={"expand": "history"}
+    ).json()["results"][0]
+    found = client.get(
+        "/atlassian/wiki/rest/api/search",
+        headers=admin_h,
+        params={"cql": f"id={cid}", "expand": "content.history"},
+    ).json()["results"][0]["content"]
+    assert listed["id"] == found["id"] == cid
+    edit = f"/spaces/{key}/pages/edit-v2/{cid}"
+    assert [listed["_links"]["editui"], found["_links"]["editui"]] == [edit, edit]
+    got = [
+        (list(history), list(history["_expandable"].items()), history["_links"])
+        for history in (
+            read(expand="history").json()["history"],
+            listed["history"],
+            found["history"],
+            read(expand="history.bogus").json()["history"],
+            read(expand="history.lastUpdated").json()["history"],
+            read(expand="history.previousVersion").json()["history"],
+        )
+    ]
+    six = [
+        ("lastUpdated", ""),
+        ("previousVersion", ""),
+        ("lastOwnedBy", ""),
+        ("contributors", ""),
+        ("nextVersion", ""),
+        ("ownedBy", ""),
+    ]
+    members = ["latest", "createdBy", "createdDate", "_expandable", "_links"]
+    to_history = {"self": f"http://testserver/wiki/rest/api/content/{cid}/history"}
+    assert got == [
+        (members, six, to_history),
+        (members, six, to_history),
+        (members, six, to_history),
+        (members, six, to_history),
+        (
+            ["lastUpdated", *members],
+            [
+                ("previousVersion", ""),
+                ("lastOwnedBy", ""),
+                ("contributors", ""),
+                ("nextVersion", ""),
+                ("ownedBy", ""),
+            ],
+            to_history,
+        ),
+        (
+            members,
+            [
+                ("lastUpdated", ""),
+                ("lastOwnedBy", ""),
+                ("contributors", ""),
+                ("nextVersion", ""),
+                ("ownedBy", ""),
+            ],
+            to_history,
+        ),
+    ]
 
 
 def test_confluence_expands_permissions_with_one_entry_per_grant(tmp_path):
@@ -5986,6 +12094,270 @@ def test_confluence_description_carries_a_value_only_for_the_rendering_asked_for
         assert got.get("_expandable") == expandable
 
 
+def test_confluence_space_expand_homepage_serves_the_page_in_reals_order(client, admin_h):
+    """Both space reads and `restriction/byOperation`'s nested space, as `_space`,
+    `_space_expandable` and `_space_homepage` record real answering them."""
+    bare_listed = client.get("/atlassian/wiki/rest/api/space", headers=admin_h).json()["results"][0]
+    key = bare_listed["key"]
+    bare_single = client.get(f"/atlassian/wiki/rest/api/space/{key}", headers=admin_h).json()
+    assert list(bare_single["_expandable"]) == [
+        "settings",
+        "metadata",
+        "identifiers",
+        "roles",
+        "icon",
+        "typeSettings",
+        "description",
+        "history",
+        "operations",
+        "lookAndFeel",
+        "permissions",
+        "theme",
+        "homepage",
+    ]
+
+    listed = client.get(
+        f"/atlassian/wiki/rest/api/space?spaceKey={key}&expand=homepage", headers=admin_h
+    ).json()["results"][0]
+    single = client.get(
+        f"/atlassian/wiki/rest/api/space/{key}?expand=homepage", headers=admin_h
+    ).json()
+    expected_expandable = [
+        "settings",
+        "metadata",
+        "operations",
+        "lookAndFeel",
+        "identifiers",
+        "permissions",
+        "roles",
+        "icon",
+        "typeSettings",
+        "description",
+        "theme",
+        "history",
+    ]
+    for space in (listed, single):
+        assert list(space) == [
+            "id",
+            "ari",
+            "key",
+            "alias",
+            "name",
+            "homepage",
+            "type",
+            "status",
+            "_expandable",
+            "_links",
+        ]
+        assert list(space["_expandable"]) == expected_expandable
+        home = space["homepage"]
+        assert list(home) == [
+            "id",
+            "type",
+            "ari",
+            "base64EncodedAri",
+            "status",
+            "title",
+            "macroRenderedOutput",
+            "extensions",
+            "_expandable",
+            "_links",
+        ]
+        assert home["type"] == "page"
+        assert list(home["_expandable"]) == [
+            "container",
+            "metadata",
+            "restrictions",
+            "history",
+            "body",
+            "version",
+            "descendants",
+            "space",
+            "childTypes",
+            "schedulePublishInfo",
+            "operations",
+            "schedulePublishDate",
+            "children",
+            "ancestors",
+            "draftVersion",
+        ]
+        assert list(home["_links"]) == ["self", "tinyui", "editui", "webui", "edituiv2"]
+        assert home["_links"]["webui"] == f"/spaces/{key}/overview"
+        assert bare_single["_expandable"]["homepage"] == f"/rest/api/content/{home['id']}"
+    assert single["homepage"] == listed["homepage"]
+
+    # Sub-expansions under `homepage.` forward to the rendered page.
+    with_body = client.get(
+        f"/atlassian/wiki/rest/api/space/{key}?expand=homepage.body.storage", headers=admin_h
+    ).json()
+    assert "storage" in with_body["homepage"]["body"]
+    assert "body" not in with_body["homepage"]["_expandable"]
+
+    # `restriction/byOperation?expand=read.content.space.homepage` renders the page's space the
+    # same way.
+    cid = single["homepage"]["id"]
+    restr = client.get(
+        f"/atlassian/wiki/rest/api/content/{cid}/restriction/byOperation"
+        "?expand=read.content.space.homepage",
+        headers=admin_h,
+    ).json()
+    nested_space = restr["read"]["content"]["space"]
+    assert list(nested_space) == [
+        "id",
+        "ari",
+        "key",
+        "alias",
+        "name",
+        "homepage",
+        "type",
+        "status",
+        "_expandable",
+        "_links",
+    ]
+    assert list(nested_space["_expandable"]) == expected_expandable
+    assert nested_space["homepage"]["id"] == cid
+
+
+# (`expand`, the member it adds or None, where it stands among a bare space's keys)
+_SPACE_MEMBER_ROWS = [
+    ("identifiers", "identifiers", "name"),
+    ("icon", "icon", "type"),
+    ("description", "description", "type"),
+    ("homepage", "homepage", "type"),
+    ("metadata", "metadata", "status"),
+    ("metadata.labels", "metadata", "status"),
+    ("metadata.labels.bogus", "metadata", "status"),
+    ("metadata.bogus", "metadata", "status"),
+    ("operations", "operations", "status"),
+    ("permissions", "permissions", "status"),
+    ("settings", "settings", "_expandable"),
+    ("history", "history", "_expandable"),
+    ("theme", None, None),
+]
+
+
+def test_confluence_space_expansions_add_their_member_and_leave_expandable(client, admin_h):
+    """Each row is an `expand` of a space: the member it adds and the key it stands ahead of, and
+    its name off `_expandable`, whose other names take real's second order. The single read, the
+    listing and `restriction/byOperation`'s nested space agree. `_SPACE_KEYS`, `_space_expandable`
+    and `_space_members` record the measurement."""
+    from backlot import synth
+    from backlot.config import get_settings
+
+    wiki = "/atlassian/wiki/rest/api"
+
+    def read(path, **params):
+        r = client.get(f"{wiki}/{path}", params=params, headers=admin_h)
+        assert r.status_code == 200, (path, params)
+        return r.json()
+
+    bare = read("space")["results"][0]
+    key, space_id = bare["key"], bare["id"]
+    home_id = bare["_expandable"]["homepage"].rsplit("/", 1)[1]
+    left = [
+        "settings",
+        "metadata",
+        "operations",
+        "lookAndFeel",
+        "identifiers",
+        "permissions",
+        "roles",
+        "icon",
+        "typeSettings",
+        "description",
+        "theme",
+        "history",
+        "homepage",
+    ]
+    for expand, member, ahead_of in _SPACE_MEMBER_ROWS:
+        keys = list(bare)
+        if member:
+            keys.insert(keys.index(ahead_of), member)
+        nested = read(
+            f"content/{home_id}/restriction/byOperation", expand=f"read.content.space.{expand}"
+        )
+        for space in (
+            read(f"space/{key}", expand=expand),
+            read("space", spaceKey=key, expand=expand)["results"][0],
+            nested["read"]["content"]["space"],
+        ):
+            assert list(space) == keys, expand
+            assert list(space["_expandable"]) == [n for n in left if n != expand.split(".")[0]]
+
+    # Nine together, and the values each member serves.
+    nine = "icon,metadata.labels,history,settings,theme,lookAndFeel,operations,identifiers,roles"
+    space = read(f"space/{key}", expand=nine)
+    assert list(space) == [
+        "id",
+        "ari",
+        "key",
+        "alias",
+        "identifiers",
+        "name",
+        "icon",
+        "type",
+        "metadata",
+        "operations",
+        "status",
+        "settings",
+        "history",
+        "_expandable",
+        "_links",
+    ]
+    # `lookAndFeel` and `roles` are not served, so they stay beside the four real leaves.
+    assert list(space["_expandable"]) == [
+        "lookAndFeel",
+        "permissions",
+        "roles",
+        "typeSettings",
+        "description",
+        "homepage",
+    ]
+    cloud_id = synth.atlassian_cloud_id(get_settings().org_name)
+    assert space["identifiers"] == {"spaceIdentifier": f"{cloud_id}_{space_id}"}
+    assert list(space["icon"]) == ["path", "width", "height", "isDefault"]
+    assert re.fullmatch(
+        rf"/download/attachments/{space_id - 1}/{key}-default"
+        r"\?version=1&modificationDate=\d+&cacheVersion=1&api=v2",
+        space["icon"]["path"],
+    )
+    assert (space["icon"]["width"], space["icon"]["height"]) == (48, 48)
+    assert space["icon"]["isDefault"] is False
+    assert list(space["metadata"].items()) == [
+        ("labels", {"results": [], "start": 0, "limit": 200, "size": 0}),
+        ("_expandable", {"recentWatcherConnection": "", "recentCommenterConnection": ""}),
+    ]
+    for expand in ("metadata", "metadata.bogus"):
+        assert read(f"space/{key}", expand=expand)["metadata"] == {
+            "_expandable": {
+                "recentWatcherConnection": "",
+                "recentCommenterConnection": "",
+                "labels": "",
+            }
+        }
+    assert [(o["operation"], o["targetType"]) for o in space["operations"]] == [
+        ("read", "space"),
+        ("view_analytics", "space"),
+        ("create", "page"),
+        ("create", "blogpost"),
+        ("create", "comment"),
+        ("create", "attachment"),
+    ]
+    settings = space["settings"]
+    assert settings["_links"]["self"].endswith(f"/wiki/rest/api/space/{key}/settings")
+    assert list(settings.items())[:-1] == [
+        ("routeOverrideEnabled", True),
+        ("isPdfExportNoCodeStylingOptedIn", True),
+        ("editor", {"page": "v2", "blogpost": "v2", "default": "v2"}),
+        ("spaceKey", key),
+    ]
+    home = read(f"content/{home_id}", expand="history")["history"]
+    assert list(space["history"].items()) == [
+        ("createdBy", home["createdBy"]),
+        ("createdDate", home["createdDate"]),
+    ]
+
+
 def test_confluence_refuses_the_permission_read_before_it_resolves_the_key(client, admin_h):
     """`GET space/NOSUCHSPACE/permission` is the same 405 as the key that names a space, measured
     2026-09-16 — the method is refused ahead of the lookup, so this route never reports whether a
@@ -6027,7 +12399,10 @@ def _routes(keys: dict[str, str]) -> list[str]:
         "/atlassian/rest/api/3/serverInfo",
         "/atlassian/rest/api/2/field",
         "/atlassian/rest/api/3/field",
+        "/atlassian/rest/api/2/issueLinkType",
         "/atlassian/rest/api/3/issueLinkType",
+        "/atlassian/rest/api/2/issueLinkType/10003",
+        "/atlassian/rest/api/3/issueLinkType/10003",
         "/atlassian/rest/api/3/project/search",
         f"/atlassian/rest/api/3/project/{p}/role",
         f"/atlassian/rest/api/3/project/{p}/role/10002",
@@ -6122,6 +12497,7 @@ _OPTIONS_ALLOW = [
     ("/atlassian/rest/api/3/issue/NOPE-1/comment", "GET,HEAD,POST,OPTIONS"),
     ("/atlassian/rest/api/2/search/jql", "GET,HEAD,POST,OPTIONS"),
     ("/atlassian/rest/api/3/issueLinkType", "POST,GET,HEAD,OPTIONS"),
+    ("/atlassian/rest/api/2/issueLinkType/10003", "PUT,GET,HEAD,DELETE,OPTIONS"),
     ("/atlassian/rest/api/3/project/NOPE/role", "GET,HEAD,OPTIONS"),
     ("/atlassian/rest/api/3/project/NOPE/role/10002", "DELETE,POST,PUT,GET,HEAD,OPTIONS"),
     # the row that parts from the 405 table (see ``errors.atlassian._JIRA_OPTIONS_ALLOW``)
@@ -6321,8 +12697,22 @@ def test_jira_answers_a_bracket_with_a_page_of_its_web_app(
     assert r.text == page
 
 
+#: The paths of the operations the v3 document publishes and the v2 document does not.
+_V3_ONLY_PATHS = (
+    "agents/bulk/invoke/batch",
+    "agents/bulk/invoke/uniform",
+    "bulk/issues/delete",
+    "bulk/issues/fields",
+    "bulk/issues/move",
+    "bulk/issues/transition",
+    "bulk/issues/unwatch",
+    "bulk/issues/watch",
+    "bulk/queue/999999999",
+)
+
 _CREDENTIALS = {
     "none": {},
+    "none-text-html": {"Accept": "text/html"},
     "failed-pair": FAILED_PAIR,
     "unknown-scheme": {"Authorization": "Bogus xyz"},
     "unreadable-bearer": {"Authorization": "Bearer nope"},
@@ -6345,6 +12735,34 @@ _CREDENTIALS = {
         ("GET", "/atlassian/rest/api/3/myself", "admin", 404),
         ("GET", "/atlassian/rest/api/2/policies/project/NOPE/rules", "admin", 404),
         ("GET", "/atlassian/rest/api/3/myself", "unreadable-bearer", 403),
+        # ahead of that 401 and of `myself`'s `Accept` 406, though not of the Connect-token 403: a
+        # method the documents do not publish on a path they do is the 405 (the measurement is
+        # ``unmatched_path``'s docstring's), the published method itself staying the baseline's 404
+        # gap above
+        ("DELETE", "/atlassian/rest/api/3/myself", "none", 405),
+        ("DELETE", "/atlassian/rest/api/3/myself", "failed-pair", 405),
+        ("DELETE", "/atlassian/rest/api/3/myself", "unknown-scheme", 405),
+        ("DELETE", "/atlassian/rest/api/3/myself", "none-text-html", 405),
+        ("DELETE", "/atlassian/rest/api/3/myself", "unreadable-bearer", 403),
+        ("POST", "/atlassian/rest/api/3/instance/license", "none", 405),
+        ("PUT", "/atlassian/rest/api/2/invalid-jqls-access-log", "none", 405),
+        # one only the v3 document publishes, which real answers under `/rest/api/2` as well
+        *(
+            ("GET", f"/atlassian/rest/api/{version}/{path}", "none", 401)
+            for version in ("2", "3")
+            for path in (
+                "bulk/issues/fields?issueIdsOrKeys=NOPE-1",
+                "bulk/issues/transition?issueIdsOrKeys=NOPE-1",
+                "bulk/queue/999999999",
+            )
+        ),
+        ("GET", "/atlassian/rest/api/2/bulk/queue/999999999", "admin", 404),
+        ("GET", "/atlassian/rest/api/3/bulk/queue/999999999", "admin", 404),
+        *(
+            ("OPTIONS", f"/atlassian/rest/api/{version}/{path}", "none", 401)
+            for version in ("2", "3")
+            for path in _V3_ONLY_PATHS
+        ),
         # an `OPTIONS` on a path Jira publishes something at, served here or not
         ("OPTIONS", "/atlassian/rest/api/3/serverInfo", "none", 401),
         ("OPTIONS", "/atlassian/rest/api/3/serverInfo", "failed-pair", 401),
@@ -6369,7 +12787,7 @@ def test_jira_refuses_what_it_will_not_run_for_a_caller_it_cannot_name(
     `text/html` it has for the test client's `Accept: */*`: on the operations
     ``backlot/data/jira_unserved.json`` refuses and on an `OPTIONS` wherever Jira publishes
     something, for each credential that comment names. Where Jira publishes nothing, the URL's 404
-    answers first."""
+    answers first, and where it publishes only other methods, the 405 answers ahead of that 401."""
     headers = admin_h if credential == "admin" else _CREDENTIALS[credential]
     r = client.request(method, path, headers=headers)
     assert r.status_code == status, r.text
@@ -6378,6 +12796,10 @@ def test_jira_refuses_what_it_will_not_run_for_a_caller_it_cannot_name(
         echoed = path.removeprefix("/atlassian")
         assert r.json()["detail"] == f"No endpoint {method} {echoed}."
         assert r.json()["instance"] == echoed
+    if status == 405:
+        # the 405 names what the documents publish at the path, GET alone on each above
+        assert r.headers["allow"] == "GET"
+        assert r.json()["detail"] == f"Method '{method}' is not supported."
     if status != 401:
         assert "www-authenticate" not in r.headers
         return
@@ -6406,9 +12828,8 @@ _AVATAR = "/atlassian/rest/api/3/issuetype/999/avatar2"
 _PREFERENCES = "/atlassian/rest/api/3/mypreferences"
 _JSON_OR_TEXT = "application/json, text/plain"
 _AGENTS = "/atlassian/rest/api/3/agents/bulk/invoke/batch"
+_SESSIONS = "/atlassian/rest/api/3/agents/sessions/search"
 _POLICIES = "/atlassian/rest/api/3/policies/project/NOPE/policies"
-#: a `Content-Type` Spring cannot read, which the 415 names no type for
-_UNREAD = object()
 _JSON = "application/json"
 
 
@@ -6450,6 +12871,38 @@ _JSON = "application/json"
         ("POST", _AGENTS, "none", None, None, 415, "null", _JSON),
         ("POST", _AGENTS, "none", _JSON, "{}", 401, None, None),
         ("POST", _AGENTS, "admin", _JSON, "{}", 404, None, None),
+        # and on each write only the v3 document publishes, under `/rest/api/2` as under
+        # `/rest/api/3`, where a path neither publishes is the URL's 404
+        *(
+            ("POST", f"/atlassian/rest/api/{version}/{path}", "none") + answer
+            for version in ("2", "3")
+            for path in _V3_ONLY_PATHS
+            if not path.startswith("bulk/queue/")
+            for answer in (
+                (_JSON, "{}", 401, None, None),
+                ("text/plain", "x", 415, "text/plain", _JSON),
+            )
+        ),
+        ("POST", _AGENTS.replace("/3/", "/2/"), "admin", _JSON, "{}", 404, None, None),
+        # the agent session search, which lets an absent body past and has no v2 spelling
+        ("POST", _SESSIONS, "none", None, None, 401, None, None),
+        ("POST", _SESSIONS, "none", _JSON, "{}", 401, None, None),
+        ("POST", _SESSIONS, "none", "text/plain", "x", 415, "text/plain", _JSON),
+        ("POST", _SESSIONS.replace("/3/", "/2/"), "none", _JSON, "{}", 404, None, None),
+        *(
+            ("POST", f"{api}/bulk/issues/nosuchthing", "none", _JSON, "{}", 404, None, None)
+            for api in ("/atlassian/rest/api/2", "/atlassian/rest/api/3")
+        ),
+        (
+            "POST",
+            "/atlassian/rest/api/3/jql/parse",
+            "admin",
+            "application/json;q=0x1p1024",
+            "{}",
+            415,
+            _UNREAD,
+            _JSON,
+        ),
         # an `OPTIONS` is not checked, and an unreadable bearer is refused before the check
         ("OPTIONS", _BANNER, "none", "text/plain", "x", 401, None, None),
         ("PUT", _BANNER, "unreadable-bearer", "text/plain", "x", 403, None, None),
@@ -7103,7 +13556,7 @@ def test_atlassian_serves_a_path_the_gateway_normalises(client, admin_h, path):
         ),
         # the controls: one real runs with no credential at all, and a caller whose credential
         # resolves (``backlot.routers.atlassian._confluence_refusal``)
-        ("GET", "/atlassian/wiki/rest/api/contentbody/convert/async/bulk/tasks", True, None),
+        ("POST", "/atlassian/wiki/rest/api/contentbody/convert/async/bulk/tasks", True, None),
         ("GET", "/atlassian/wiki/rest/api/user/current", False, None),
         ("GET", "/atlassian/wiki/rest/api/content/{content}/history", False, None),
     ],
@@ -7314,11 +13767,14 @@ def test_atlassian_answers_by_which_mount_the_path_is_under(
 
 @pytest.mark.parametrize("version", [2, 3])
 def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, tokens, version):
-    """An issue's numeric id reads as its key does, for the admin and each scoped token, and with a
-    leading zero is a 404 (see store.jira_by_numeric_id).
+    """An issue's numeric id, and its key in lower or mixed case or with its number zero-padded,
+    read as its key does, for the admin and each scoped token; the id with a leading zero is a 404
+    (see store.jira_by_numeric_id), and so is the key with a 5,000-digit number, longer than `str`
+    writes an `int` by default.
     """
     issues = client.get(
-        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=50", headers=admin_h
+        "/atlassian/rest/api/3/search/jql?jql=project+%3D+payments&maxResults=50&fields=summary",
+        headers=admin_h,
     ).json()["issues"]
     assert issues
     for issue in issues:
@@ -7329,13 +13785,95 @@ def test_jira_numeric_ids_resolve_exactly_and_preserve_acl(client, admin_h, toke
             by_id = client.get(path + numeric + suffix, headers=admin_h)
             assert by_id.status_code == by_key.status_code == 200
             assert by_id.json() == by_key.json()
+            for spelling in (key.lower(), key.capitalize(), key.replace("-", "-0")):
+                respelled = client.get(path + spelling + suffix, headers=admin_h)
+                assert (respelled.status_code, respelled.json()) == (200, by_key.json())
             assert client.get(path + "0" + numeric + suffix, headers=admin_h).status_code == 404
+            long_number = key.replace("-", "-" + "9" * 5000)
+            assert client.get(path + long_number + suffix, headers=admin_h).status_code == 404
             for token in tokens.values():
                 h = {"Authorization": "Bearer " + token}
                 keyed = client.get(path + key + suffix, headers=h)
                 numbered = client.get(path + numeric + suffix, headers=h)
                 assert numbered.status_code == keyed.status_code
                 assert numbered.json() == keyed.json()
+                for spelling in (key.lower(), key.replace("-", "-0")):
+                    respelled = client.get(path + spelling + suffix, headers=h)
+                    assert respelled.status_code == keyed.status_code
+                    assert respelled.json() == keyed.json()
+
+
+_FOUND, _MISSING = ("SCRUM-7", "scrum-7", "Scrum-7"), ("SCRUM-999", "scrum-999")
+_LONG_S = "\N{LATIN SMALL LETTER LONG S}crum-7"
+_FULLWIDTH = "".join(chr(ord(letter) + 0xFEE0) for letter in "SCRUM") + "-7"
+_SEVENS = (
+    "SCRUM-07",
+    "SCRUM-007",
+    "SCRUM-+7",
+    "SCRUM-\N{ARABIC-INDIC DIGIT SEVEN}",
+    "SCRUM-\N{FULLWIDTH DIGIT SEVEN}",
+)
+_NOT_SEVENS = (
+    "SCRUM--7",
+    "SCRUM-7x",
+    "SCRUM-9223372036854775807",
+    "SCRUM-9223372036854775808",
+    "SCRUM-\N{MATHEMATICAL BOLD DIGIT SEVEN}",
+)
+_WRITES = (("PUT", "", {"fields": {"zzqqnofield": "x"}}), ("POST", "/comment", {}))
+#: Requests measured on Jira Cloud (see `_resolve_jira_key` and `_normalize_jira_key_number`), each
+#: with the status and `key` it gets from a corpus whose one issue is `SCRUM-7`. A write that finds
+#: the issue is the 405 a route here that takes only `GET` gives, where real went on to refuse the
+#: body.
+_JIRA_KEY_SPELLING_ROWS = [
+    *(("GET", v, k, "", None, 200, "SCRUM-7") for v in "23" for k in (*_FOUND, "sCRUM-7")),
+    *(("GET", v, k, "/comment", None, 200, None) for v in "23" for k in _FOUND),
+    ("GET", "3", _LONG_S, "", None, 200, "SCRUM-7"),
+    ("GET", "3", _LONG_S, "/comment", None, 200, None),
+    ("GET", "3", _FULLWIDTH, "", None, 404, None),
+    *(("GET", "3", k, "", None, 404, None) for k in _MISSING),
+    *((m, v, k, tail, body, 405, None) for v in "23" for m, tail, body in _WRITES for k in _FOUND),
+    *(
+        (m, v, k, tail, body, 404, None)
+        for v in "23"
+        for m, tail, body in _WRITES
+        for k in _MISSING
+    ),
+    *((m, "3", _LONG_S, tail, body, 405, None) for m, tail, body in _WRITES),
+    *(("GET", "3", k, "", None, 200, "SCRUM-7") for k in _SEVENS),
+    ("GET", "2", "SCRUM-07", "", None, 200, "SCRUM-7"),
+    ("GET", "3", "SCRUM-07", "/comment", None, 200, None),
+    *(("GET", "3", k, "", None, 404, None) for k in _NOT_SEVENS),
+    *((m, "3", "SCRUM-07", tail, body, 405, None) for m, tail, body in _WRITES),
+]
+
+
+def test_jira_finds_an_issue_by_its_key_spelt_as_real_reads_it(tmp_path):
+    """A corpus of its own, since no key in SAMPLE holds an `S` for `ſ` (U+017F) to stand for."""
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "jira",
+                "doc_id": "j-scrum",
+                "project": "scrum",
+                "key": "SCRUM-7",
+                "title": "T",
+                "content": "c",
+                "author_email": "a@x.com",
+                "visibility": "public",
+            }
+        ],
+    )
+    got = {}
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        for method, version, key, tail, body, _, _ in _JIRA_KEY_SPELLING_ROWS:
+            path = f"/atlassian/rest/api/{version}/issue/{quote(key)}{tail}"
+            r = c.request(method, path, headers=h, json=body)
+            got[method, version, key, tail] = (r.status_code, r.json().get("key"))
+    assert len(got) == len(_JIRA_KEY_SPELLING_ROWS)
+    assert got == {row[:4]: row[5:] for row in _JIRA_KEY_SPELLING_ROWS}
 
 
 def test_jira_issue_ids_that_hash_alike_each_read_back_their_own_issue(tmp_path):
@@ -7432,6 +13970,7 @@ _CLOUDFRONT_400 = (915, "73a1d9f5d62fcebdc292a776e609c11154344817ddfa6d4d1fa2b75
 _CLOUDFRONT_BLOCKED = (919, "9d105cf52ff43a5280d20ee1f0fdfac202ef44d9d70b25857d2a7b6ad3a59e45")
 _NGINX_400 = (150, "487ad0d2cf075f4328a1adf57ef428759ad4e2c873a8ebd2ad9653990829c9cf")
 _OPENRESTY_405 = (154, "4a327e30d348f9975e50913c72d1bdb067f31f726722326c17c6af8d7f04b3a6")
+_OPENRESTY_404 = (150, "ee1a27178227546d3dcc49e611a6d72e4f1c30080ee4493ae4085b58a49e28e6")
 _TOMCAT_400 = (435, "141d0eee920f04eae74509434b49e8c473014166b90ec31e6f03596a782bf89f")
 _EDGE_400 = (126, "8266721d920027d1f639bfc978f9293bd845ffd458017961400c519328e2c328")
 _EDGE_PAGE = "text/html"
@@ -7488,6 +14027,26 @@ _FRONT_DOOR_ROWS = [
     ("PATCH", "/wiki", 405, _OPENRESTY_405, _EDGE_PAGE),
     ("PATCH", "//wiki/rest/api/space", 405, _OPENRESTY_405, _EDGE_PAGE),
     ("PATCH", "/wiki/rest/api/space/NO%2FSUCH", 405, _OPENRESTY_405, _EDGE_PAGE),
+    # the gateway's page under `/wiki/rest/mywork` and the layers around it
+    # (``errors.atlassian.OPENRESTY_NOT_FOUND``)
+    *[
+        (method, "/wiki/rest/mywork/latest/x", 404, _OPENRESTY_404, _EDGE_PAGE)
+        for method in ("GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS")
+    ],
+    *[
+        ("GET", path, 404, _OPENRESTY_404, _EDGE_PAGE)
+        for path in (
+            *("/wiki/rest/mywork", "/wiki/rest/myworkx", "/wiki/rest/mywork%2Fx"),
+            *("/wiki/rest/my%77ork/x", "/wiki//rest/mywork/x", "/wiki/rest//mywork/x"),
+            *("/wiki/rest/mywork/a%2Fb", "/wiki/rest/mywork/a%5Cb", "/wiki/rest/mywork/["),
+        )
+    ],
+    ("GET", "/wiki/rest/mywork/nope%00", 400, _CLOUDFRONT_400, _EDGE_PAGE),
+    ("GET", "/wiki/rest/mywork/<script>", 403, _CLOUDFRONT_BLOCKED, _EDGE_PAGE),
+    ("GET", "/wiki/rest/mywork/a;b", 400, _EDGE_400, _EDGE_PAGE),
+    ("PATCH", "/wiki/rest/mywork/latest/x", 405, _OPENRESTY_405, _EDGE_PAGE),
+    ("GET", "/wiki/rest/mywor", 404, None, "text/html;charset=UTF-8"),
+    ("GET", "/wiki/rest/MYWORK/latest/x", 404, None, "text/html;charset=UTF-8"),
     # Confluence's Tomcat: an encoded slash or backslash anywhere under `/wiki/` but `spaces/`
     ("GET", "/wiki/rest/api/space/NO%2FSUCH", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("POST", "/wiki/rest/api/space/NO%2FSUCH", 400, _TOMCAT_400, _TOMCAT_PAGE),
@@ -7656,7 +14215,7 @@ def _front_door(client, admin_h, method, vendor_path, status, page, media_type):
     assert "allow" not in r.headers
     assert ("content-language" in r.headers) == (media_type == _TOMCAT_PAGE)
     # the gateway's two ids, which the edge's 400 carries too where no `;` is bare
-    ids = page in (_NGINX_400, _OPENRESTY_405, _TOMCAT_400) or (
+    ids = page in (_NGINX_400, _OPENRESTY_405, _OPENRESTY_404, _TOMCAT_400) or (
         page == _EDGE_400 and ";" not in vendor_path
     )
     for name in ("atl-request-id", "atl-traceid"):
@@ -7966,6 +14525,7 @@ _OPERATION_REFUSALS = [
             ('application/xml;q=" 2"', _OUT_OF_RANGE.format(" 2")),
             ("application/xml;q=NaN", _OUT_OF_RANGE.format("NaN")),
             ("application/xml;q=0x1.8p0", _OUT_OF_RANGE.format("0x1.8p0")),
+            ("text/plain;q=0x1p1024", _OUT_OF_RANGE.format("0x1p1024")),
             ("application/xml;Q=0.5;q=2", _OUT_OF_RANGE.format("2")),
             ("application/xml;Charset=bogus;q=2", _OUT_OF_RANGE.format("2")),
             ("application/xml;charset=ISO_8859-1:1987;q=2", _OUT_OF_RANGE.format("2")),
@@ -8022,7 +14582,8 @@ _OPERATION_REFUSALS = [
     ("POST", "/wiki/rest/api/space/abc123/permission", None, _JSON_TYPE, 403)
     + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
     # Tomcat's 401 for a Basic value it cannot read comes before the 415
-    ("POST", "/wiki/rest/api/content/abc123/child/attachment", "Basic !!!", _JSON_TYPE, 401, None),
+    ("POST", "/wiki/rest/api/content/abc123/child/attachment", "Basic !!!", _JSON_TYPE, 401)
+    + (errors_atlassian.tomcat_page(401).encode(),),
     # a Spring write that checks nothing first refuses the caller with or without a body
     ("DELETE", "/wiki/rest/api/space/abc123", None, None, 403)
     + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
@@ -8270,11 +14831,10 @@ def _operation_refusal(client, method, vendor_path, authorization, ctype, status
     the document, before it runs, in the order and shape ``_published_answer``,
     ``_CONFLUENCE_CONSUMES``, ``_CONFLUENCE_JAXRS_WRITES``, ``_CONFLUENCE_NOT_PERMITTED_GETS`` and
     ``_CONFLUENCE_OUTSIDE_THE_DOCUMENT`` in ``backlot.routers.atlassian`` carry the measurement for.
-    A 415's ``body`` is the reason Spring gives; the 401 is asserted by status alone, its body being
-    JSON here where real's is Tomcat's page. An `OPTIONS` at a published write's path is the 404
-    real answers it, not a refusal, and `/wiki/rest/api/nosuch`, at which no operation is, the 404
-    or the 400 page ``_confluence_not_found`` gives. A ``ctype`` of two values sends the header
-    twice."""
+    A 415's ``body`` is the reason Spring gives; the 401's is Tomcat's page, as real's is. An
+    `OPTIONS` at a published write's path is the 404 real answers it, not a refusal, and
+    `/wiki/rest/api/nosuch`, at which no operation is, the 404 or the 400 page
+    ``_confluence_not_found`` gives. A ``ctype`` of two values sends the header twice."""
     ctypes = () if ctype is None else (ctype,) if isinstance(ctype, str) else ctype
     headers = [("Content-Type", value) for value in ctypes]
     if authorization is not None:
@@ -8296,13 +14856,289 @@ def _operation_refusal(client, method, vendor_path, authorization, ctype, status
             None
             if body == b""
             else errors_atlassian.TOMCAT_MEDIA_TYPE
-            if status == 400
+            if status in (400, 401)
             else _JSON_TYPE
         )
 
 
 def test_confluence_answers_an_operation_before_it_runs(client):
     assert _failures(_operation_refusal, _OPERATION_REFUSALS, client) == {}
+
+
+_UPLOAD = "/wiki/rest/api/content/abc123/child/attachment"
+_ATTACHMENT_WRITES = (("POST", _UPLOAD), ("PUT", _UPLOAD), ("POST", f"{_UPLOAD}/att1/data"))
+_PARSER_500 = (
+    b'{"errors":[{"status":500,"code":"INTERNAL_SERVER_ERROR","title":"Internal Server Error"}]}'
+)
+_UNNAMED_UPLOAD = "/wiki/rest/api/content/999999999/child/attachment"
+#: A part named `file` with a `filename`, and that part with its lines ended in LF alone, with no
+#: delimiter after it, and with its first header running into the closing delimiter
+_FILE_PART = (
+    b'--x\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n'
+    b"Content-Type: text/plain\r\n\r\nhello\r\n--x--\r\n"
+)
+_LF_PART = _FILE_PART.replace(b"\r\n", b"\n")
+_UNCLOSED_PART = _FILE_PART.removesuffix(b"--x--\r\n")
+_UNENDED_PART = _FILE_PART.replace(b"Content-Type: text/plain\r\n\r\nhello\r\n", b"")
+
+#: Rows for ``errors.atlassian.refuse_a_multipart_it_cannot_read``, each (method, path,
+#: `Authorization`, `Content-Type`, `Accept`, status, `content-type`) as real answered it with the
+#: body `x`, or with the body an eighth value names; a ninth is the reason Spring gives a 415, and
+#: ``"admin"`` is the admin's token.
+_MULTIPART_IT_CANNOT_READ = [
+    # The comma-separated boundary measured in ``errors.atlassian._multipart_boundary``:
+    # the parser finds it, then Spring refuses the media type.
+    *(
+        (method, _UNNAMED_UPLOAD, caller, f"multipart/form-data,boundary={boundary}", "*/*")
+        + (415, "application/json", _FILE_PART)
+        + (
+            f'Invalid mime type "multipart/form-data,boundary={boundary}": '
+            f"Invalid token character ',' in token \"form-data,boundary={boundary}\"",
+        )
+        for method, caller, boundary in (
+            ("PUT", None, "x"),
+            ("POST", None, "x"),
+            ("PUT", "admin", "x"),
+            ("POST", "admin", "x"),
+            ("PUT", None, "y"),
+        )
+    ),
+    # and a comma inside the quotes around a boundary is part of it
+    *(
+        (method, _UNNAMED_UPLOAD, None, 'multipart/form-data; boundary="x,y"', "*/*", status)
+        + ("application/json", body.replace(b"--x", b"--x,y"))
+        for method in ("PUT", "POST")
+        for status, body in ((403, _FILE_PART), (500, _LF_PART))
+    ),
+    *(
+        (method, path, caller, ctype, None, 500, "application/json")
+        for method, path in _ATTACHMENT_WRITES
+        for caller in (None, "admin")
+        for ctype in (
+            "multipart/form-data",
+            "multipart/form-data;charset=x-MacRoman",
+            "MULTIPART/FORM-DATA",
+            "multipart/mixed",
+            "multipart/",
+            "multipart/form-data; boundary=",
+            'multipart/form-data; boundary=""',
+            "multipart/form-data;charset=nope",
+            "multipart/form-data;q=2",
+        )
+    ),
+    *(
+        (method, path, None, "multipart/form-data", accept, 500, media_type)
+        for method, path in _ATTACHMENT_WRITES
+        for accept, media_type in (
+            ("text/html", None),
+            ("application/problem+json", "application/problem+json"),
+        )
+    ),
+    *(
+        ("POST", _UPLOAD, None, "multipart/form-data", accept, 500, media_type)
+        for accept, media_type in (
+            ("text/plain", None),
+            ("text/*", None),
+            ("nope", None),
+            ("application/hal+json", "application/hal+json"),
+            ("*/*", "application/json"),
+            ("text/html, application/json", "application/json"),
+        )
+    ),
+    *(
+        ("POST", _UPLOAD, None, ctype, None, status, "application/json")
+        for ctype, status in (
+            ("multipart/form-data; boundary=x", 403),
+            ("multipart/form-data; BOUNDARY=x", 403),
+            ('multipart/form-data; boundary=" "', 403),
+            ("multipart/form-data; boundary=;boundary=x", 403),
+            ('multipart/form-data; a"=;boundary=x', 415),
+            ("multipart/form-data; boundary=x;charset=nope", 415),
+            ("multipart/mixed; boundary=x", 415),
+            ("multipartx/form-data", 415),
+            ("multipart/form-data; boundary=x;boundary=", 500),
+            ("multipart/form-data;boundary", 500),
+            ("multipart/form-data; xboundary=x", 500),
+        )
+    ),
+    # Tomcat's 401 for a Basic value it cannot read and the empty 500 for a charset Java cannot
+    # name come first
+    ("POST", _UPLOAD, "Basic !!!", "multipart/form-data", None, 401, "text/html;charset=utf-8"),
+    ("POST", _UPLOAD, None, "multipart/form-data;charset=", None, 500, None),
+    # a body that does not split at its boundary
+    *(
+        (method, _UNNAMED_UPLOAD, caller, "multipart/form-data; boundary=x", None, 500)
+        + ("application/json", body)
+        for method, caller, body in (
+            ("PUT", "admin", _LF_PART),
+            ("PUT", "admin", _UNCLOSED_PART),
+            ("POST", "admin", _LF_PART),
+            ("PUT", None, _LF_PART),
+            ("POST", None, _LF_PART),
+            ("PUT", None, _UNCLOSED_PART),
+            ("PUT", "admin", _UNENDED_PART),
+        )
+    ),
+    *(
+        ("PUT", _UNNAMED_UPLOAD, "admin", ctype, accept, 500, media_type, _LF_PART)
+        for ctype, accept, media_type in (
+            ("multipart/form-data; boundary=x", "text/html", None),
+            ("multipart/mixed; boundary=x", None, "application/json"),
+            ("multipart/form-data; boundary=x;charset=nope", None, "application/json"),
+        )
+    ),
+    ("PUT", _UNNAMED_UPLOAD, "Basic !!!", "multipart/form-data; boundary=x", None, 401)
+    + ("text/html;charset=utf-8", _LF_PART),
+]
+
+
+def _multipart_it_cannot_read(
+    client,
+    admin_h,
+    method,
+    vendor_path,
+    authorization,
+    ctype,
+    accept,
+    status,
+    media_type,
+    body=b"x",
+    reason=None,
+):
+    headers = [("Content-Type", ctype)]
+    if authorization is not None:
+        token = admin_h["Authorization"] if authorization == "admin" else authorization
+        headers.append(("Authorization", token))
+    if accept is not None:
+        headers.append(("Accept", accept))
+    r = sent_as(client, method, f"/atlassian{vendor_path}", headers, content=body)
+    assert (r.status_code, r.headers.get("content-type")) == (status, media_type), r.text[:200]
+    if status == 500:
+        assert r.content == (_PARSER_500 if media_type else b"")
+    elif reason is not None:
+        assert r.json() == {
+            "errors": [
+                {"status": 415, "code": "UNSUPPORTED_MEDIA_TYPE", "title": _SPRING_415 + reason}
+            ]
+        }
+
+
+def test_confluence_fails_a_multipart_upload_it_cannot_read(client, admin_h):
+    assert _failures(_multipart_it_cannot_read, _MULTIPART_IT_CANNOT_READ, client, admin_h) == {}
+
+
+#: Rows for ``errors.atlassian.refuse_a_credentialled_attachment_write``, each (method, path,
+#: `Authorization`, a header it names, body, status, answer) as real answered it with the
+#: `Content-Type` `multipart/form-data; boundary=x`, the answer its JSON body or, for Tomcat's 406
+#: page, its `content-type`; ``"admin"`` is the admin's token. Where real ran the operation (its 404
+#: for the id), the answer is the one this server gives that operation, which it does not serve.
+_XSRF_403 = {
+    "statusCode": 403,
+    "message": (
+        "com.atlassian.confluence.mvc.rest.common.exception.StacklessResponseStatusException: "
+        '403 FORBIDDEN "XSRF check failed"'
+    ),
+}
+_MISSING_FILE_PART_500 = {
+    "statusCode": 500,
+    "message": (
+        "org.springframework.web.multipart.support.MissingServletRequestPartException: "
+        "Required request part 'file' is not present"
+    ),
+}
+_CALLER_403 = {"statusCode": 403, "message": errors_atlassian.CONFLUENCE_FORBIDDEN}
+_POST_405 = {
+    "errors": [
+        {
+            "status": 405,
+            "code": "METHOD_NOT_ALLOWED",
+            "title": (
+                "org.springframework.web.HttpRequestMethodNotSupportedException: "
+                "Request method 'POST' not supported"
+            ),
+        }
+    ]
+}
+_PUT_405 = {
+    "errors": [
+        {
+            "status": 405,
+            "code": "METHOD_NOT_ALLOWED",
+            "title": (
+                "org.springframework.web.HttpRequestMethodNotSupportedException: "
+                "Request method 'PUT' not supported"
+            ),
+        }
+    ]
+}
+_UNNAMED_DATA = f"{_UNNAMED_UPLOAD}/att999999999/data"
+_NOCHECK = ("X-Atlassian-Token", "nocheck")
+#: A part named `file` with no `filename`, a `file` part whose content is 1,100 `message/rfc822`
+#: headers, and the `file` part after a preamble and a CRLF and after one with nothing between
+_NAME_ONLY_PART = _FILE_PART.replace(b'; filename="a.txt"', b"")
+_NESTED_PART = (
+    _FILE_PART.replace(b'"a.txt"', b'"a.eml"')
+    .replace(b"text/plain", b"message/rfc822")
+    .replace(b"hello", b"Content-Type: message/rfc822\r\n\r\n" * 1100 + b"x")
+)
+_PREAMBLED_PARTS = (b"preamble\r\n" + _FILE_PART, b"preamble" + _FILE_PART)
+_ATTACHMENT_WRITE_WITH_BOUNDARY = [
+    ("POST", _UNNAMED_UPLOAD, "admin", None, b"x", 403, _XSRF_403),
+    ("PUT", _UNNAMED_UPLOAD, "admin", None, b"x", 500, _MISSING_FILE_PART_500),
+    ("POST", _UNNAMED_DATA, "admin", None, b"x", 403, _XSRF_403),
+    ("POST", _UNNAMED_UPLOAD, None, None, b"x", 403, _CALLER_403),
+    ("PUT", _UNNAMED_UPLOAD, None, None, b"x", 403, _CALLER_403),
+    ("POST", _UNNAMED_DATA, None, None, b"x", 403, _CALLER_403),
+    ("POST", _UNNAMED_UPLOAD, "admin", _NOCHECK, b"x", 500, _MISSING_FILE_PART_500),
+    ("POST", _UNNAMED_DATA, "admin", _NOCHECK, b"x", 500, _MISSING_FILE_PART_500),
+    ("PUT", _UNNAMED_UPLOAD, "admin", _NOCHECK, b"x", 500, _MISSING_FILE_PART_500),
+    *(
+        ("POST", _UNNAMED_UPLOAD, "admin", ("X-Atlassian-Token", token), b"x", status, answer)
+        for token, status, answer in (
+            ("NOCHECK", 500, _MISSING_FILE_PART_500),
+            ("no-check", 500, _MISSING_FILE_PART_500),
+            ("x", 403, _XSRF_403),
+            ("", 403, _XSRF_403),
+        )
+    ),
+    ("POST", _UNNAMED_UPLOAD, "admin", None, _FILE_PART, 403, _XSRF_403),
+    ("POST", _UNNAMED_UPLOAD, "admin", _NOCHECK, _FILE_PART, 405, _POST_405),
+    ("PUT", _UNNAMED_UPLOAD, "admin", None, _FILE_PART, 405, _PUT_405),
+    ("PUT", _UNNAMED_UPLOAD, "admin", None, _NESTED_PART, 405, _PUT_405),
+    *(("PUT", _UNNAMED_UPLOAD, "admin", None, body, 405, _PUT_405) for body in _PREAMBLED_PARTS),
+    ("PUT", _UNNAMED_UPLOAD, "admin", None, _NAME_ONLY_PART, 500, _MISSING_FILE_PART_500),
+    # `Accept` comes first
+    *(
+        (method, _UNNAMED_UPLOAD, "admin", ("Accept", "text/html"), b"x", 406)
+        + ("text/html;charset=utf-8",)
+        for method in ("POST", "PUT")
+    ),
+]
+
+
+def _attachment_write_with_boundary(
+    client, admin_h, method, vendor_path, authorization, header, body, status, answer
+):
+    headers = [("Content-Type", "multipart/form-data; boundary=x")]
+    if authorization is not None:
+        token = admin_h["Authorization"] if authorization == "admin" else authorization
+        headers.append(("Authorization", token))
+    if header is not None:
+        headers.append(header)
+    r = sent_as(client, method, f"/atlassian{vendor_path}", headers, content=body)
+    assert r.status_code == status, r.text[:200]
+    if isinstance(answer, str):
+        assert r.headers.get("content-type") == answer
+    else:
+        assert r.headers.get("content-type") == "application/json"
+        assert r.json() == answer
+
+
+def test_confluence_refuses_a_credentialled_attachment_write_with_a_boundary(client, admin_h):
+    assert (
+        _failures(_attachment_write_with_boundary, _ATTACHMENT_WRITE_WITH_BOUNDARY, client, admin_h)
+        == {}
+    )
 
 
 _EMPTY_CHARSET = "text/plain;charset="
@@ -8371,6 +15207,16 @@ _SPRING_CHARSET = [
     ("GET", "/wiki/rest/plugins/1.0/x", _EMPTY_CHARSET, None, 400),
     ("GET", "/wiki/rest/Prototype/LATEST/x", _EMPTY_CHARSET, None, 400),
     ("GET", "/wiki/rest/atlassian-connect/1/", _EMPTY_CHARSET, None, 400),
+    # `/wiki/rest/mywork` is the gateway's (``errors.atlassian.front_door``), ahead of the 500 and
+    # of Tomcat's 401
+    *(
+        (method, "/wiki/rest/mywork/latest/x", _EMPTY_CHARSET, None, 404)
+        for method in ("GET", "POST", "PUT", "DELETE", "OPTIONS")
+    ),
+    ("GET", "/wiki/rest/mywork/latest/x", _EMPTY_CHARSET, "admin", 404),
+    ("GET", "/wiki/rest/mywork/latest/x", _EMPTY_CHARSET, "Basic !!!", 404),
+    ("POST", "/wiki/rest/mywork/latest/x", _EMPTY_CHARSET, "Basic !!!", 404),
+    ("GET", "/wiki/rest/myworkx", _EMPTY_CHARSET, None, 404),
     # the header twice: a blank value left out, the others read joined
     ("GET", "/wiki/rest/api/space", (_EMPTY_CHARSET, ""), None, 500),
     ("GET", "/wiki/rest/api/space", ("\t", _EMPTY_CHARSET), None, 500),
@@ -8421,6 +15267,359 @@ def _spring_charset(client, admin_h, method, vendor_path, ctype, authorization, 
 
 def test_confluence_fails_a_charset_java_cannot_name_where_spring_answers(client, admin_h):
     assert _failures(_spring_charset, _SPRING_CHARSET, client, admin_h) == {}
+    # Two of the table's requests sent outside the mount, where `/wiki` is a path of Backlot's own:
+    # FastAPI's 404, where under the mount they are Tomcat's 401 and the empty 500.
+    outside = {}
+    for path, credential in (("/wiki/rest/api/nosuch", "Basic !!!"), ("/wiki/api/v2/nope", None)):
+        headers = [("Content-Type", _EMPTY_CHARSET)]
+        if credential is not None:
+            headers.append(("Authorization", credential))
+        r = sent_as(client, "GET", path, headers)
+        outside[path] = (r.status_code, r.content)
+    assert outside == {
+        "/wiki/rest/api/nosuch": (404, b'{"detail":"Not Found"}'),
+        "/wiki/api/v2/nope": (404, b'{"detail":"Not Found"}'),
+    }
+
+
+#: A `POST` or a `PUT` whose `Content-Type` is a multipart type naming no boundary, at a path
+#: Confluence's Spring application answers (``atlassian.refuse_a_spring_confluence_multipart``), and
+#: the requests beside it that get past it. ``"admin"`` is the admin's token; ``"v1"`` and ``"v2"``
+#: are the 500's JSON body in each API's shape under `application/json`, or, in a pair, under the
+#: type the pair names, a string the reason of a 415, bytes the exact body, and None the status
+#: alone. Each row is as real answered it, the admin's token sent as a non-administrator's Basic
+#: credential.
+_MULTIPART_NO_BOUNDARY = [
+    # writes each API publishes, with a credential or without one
+    ("POST", "/wiki/rest/api/space/ZZQ/permission", None, "multipart/form-data", None, 500, "v1"),
+    (
+        "POST",
+        "/wiki/rest/api/space/ZZQ/permission",
+        "admin",
+        "multipart/form-data",
+        None,
+        500,
+        "v1",
+    ),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/version",
+        None,
+        "multipart/form-data",
+        None,
+        500,
+        "v1",
+    ),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/version",
+        "admin",
+        "multipart/form-data",
+        None,
+        500,
+        "v1",
+    ),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", "admin", "multipart/form-data", None, 500, "v1"),
+    ("PUT", "/wiki/rest/api/content/999999999", None, "multipart/form-data", None, 500, "v1"),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/property",
+        None,
+        "multipart/form-data",
+        None,
+        500,
+        "v1",
+    ),
+    ("POST", "/wiki/api/v2/pages", None, "multipart/form-data", None, 500, "v2"),
+    ("POST", "/wiki/api/v2/pages", "admin", "multipart/form-data", None, 500, "v2"),
+    ("PUT", "/wiki/api/v2/pages/999999999", None, "multipart/form-data", None, 500, "v2"),
+    # a method the path does not take, a path no operation names, and the product's page
+    ("PUT", "/wiki/rest/api/content", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content/999999999", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/space/ZZQ/nope", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/nope", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/rest/api", None, "multipart/form-data", None, 500, "v1"),
+    ("POST", "/wiki/api/v2/nosuch", None, "multipart/form-data", None, 500, "v2"),
+    # any multipart type in any case, and a boundary that is empty or has no value
+    ("POST", "/wiki/rest/api/content", None, "MULTIPART/FORM-DATA", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/mixed", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; charset=utf-8", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; boundary=", None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, 'multipart/form-data; boundary=""', None, 500, "v1"),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data;boundary", None, 500, "v1"),
+    # `Accept` choosing the 500's type, or leaving it empty
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data", "*/*", 500, "v1"),
+    (
+        "POST",
+        "/wiki/rest/api/content",
+        None,
+        "multipart/form-data",
+        "application/problem+json",
+        500,
+        ("v1", "application/problem+json"),
+    ),
+    (
+        "POST",
+        "/wiki/api/v2/pages",
+        None,
+        "multipart/form-data",
+        "application/problem+json",
+        500,
+        ("v2", "application/problem+json"),
+    ),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data", "text/html", 500, b""),
+    ("POST", "/wiki/rest/api/content", "admin", "multipart/form-data", "text/html", 500, b""),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data", "application/xml", 500, b""),
+    (
+        "POST",
+        "/wiki/rest/api/space/ZZQ/permission",
+        None,
+        "multipart/form-data",
+        "text/html",
+        500,
+        b"",
+    ),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/version",
+        None,
+        "multipart/form-data",
+        "text/html",
+        500,
+        b"",
+    ),
+    ("POST", "/wiki/api/v2/pages", None, "multipart/form-data", "text/html", 500, b""),
+    # the charset's 500 and Tomcat's 401 come first
+    (
+        "POST",
+        "/wiki/rest/api/space/ZZQ/permission",
+        None,
+        "multipart/form-data; charset=",
+        None,
+        500,
+        b"",
+    ),
+    ("POST", "/wiki/rest/api/content", "Basic !!!", "multipart/form-data", None, 401)
+    + (errors_atlassian.tomcat_page(401).encode(),),
+    ("POST", "/wiki/api/v2/pages", "Basic !!!", "multipart/form-data", None, 401)
+    + (errors_atlassian.tomcat_page(401).encode(),),
+    # a boundary gets past it
+    (
+        "POST",
+        "/wiki/rest/api/space/ZZQ/permission",
+        None,
+        "multipart/form-data; boundary=x",
+        None,
+        415,
+        "'multipart/form-data;boundary=x'",
+    ),
+    (
+        "POST",
+        "/wiki/rest/api/content/999999999/version",
+        None,
+        "multipart/form-data; boundary=x",
+        None,
+        415,
+        "'multipart/form-data;boundary=x'",
+    ),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; boundary=x", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; Boundary=x", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, 'multipart/form-data; boundary="x"', None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data; boundary= x", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, "multipart/form-data,boundary=x", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    # a type that is no multipart type
+    ("POST", "/wiki/rest/api/content", None, "multipart", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("POST", "/wiki/rest/api/content", None, "multipartx/form-data", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    # Jersey's path, and a `GET` or a `DELETE`, draw no 500
+    ("POST", "/wiki/rest/api/search", None, "multipart/form-data", None, 405, b""),
+    ("GET", "/wiki/rest/api/space", None, "multipart/form-data", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    (
+        "GET",
+        "/wiki/rest/api/content/abc123/child/attachment",
+        None,
+        "multipart/form-data",
+        None,
+        403,
+    )
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+    ("DELETE", "/wiki/rest/api/content/999999999", None, "multipart/form-data", None, 403)
+    + (errors_atlassian.CONFLUENCE_FORBIDDEN_BODY,),
+]
+
+
+def _multipart_no_boundary(
+    client, admin_h, method, vendor_path, authorization, ctype, accept, status, body
+):
+    headers = [("Content-Type", ctype)]
+    if accept is not None:
+        headers.append(("Accept", accept))
+    if authorization is not None:
+        token = admin_h["Authorization"] if authorization == "admin" else authorization
+        headers.append(("Authorization", token))
+    content = b"x" if method in ("POST", "PUT", "DELETE") else None
+    r = sent_as(
+        client, method, f"/atlassian{vendor_path}", headers, content=content, bare=accept is None
+    )
+    assert r.status_code == status, r.text[:200]
+    if body in ("v1", "v2") or isinstance(body, tuple):
+        shape, media_type = body if isinstance(body, tuple) else (body, _JSON_TYPE)
+        member: dict = {
+            "status": 500,
+            "code": "INTERNAL_SERVER_ERROR",
+            "title": "Internal Server Error",
+        }
+        if shape == "v2":
+            member["detail"] = None
+        assert r.headers.get("content-type") == media_type
+        assert r.json() == {"errors": [member]}
+    elif isinstance(body, str):
+        assert r.json() == {
+            "errors": [
+                {
+                    "status": 415,
+                    "code": "UNSUPPORTED_MEDIA_TYPE",
+                    "title": _SPRING_415 + f"Content type {body} not supported",
+                }
+            ]
+        }
+    elif body is not None:
+        assert r.content == body
+        assert r.headers.get("content-type") == (
+            None
+            if body == b""
+            else errors_atlassian.TOMCAT_MEDIA_TYPE
+            if status in (400, 401)
+            else _JSON_TYPE
+        )
+
+
+def test_confluence_fails_a_multipart_write_with_no_boundary(client, admin_h):
+    assert _failures(_multipart_no_boundary, _MULTIPART_NO_BOUNDARY, client, admin_h) == {}
+
+
+def _plugins_mount(
+    client, admin_h, method, vendor_path, authorization, status, media, body, sent=None, allow=None
+):
+    headers = {**({} if authorization is None else admin_h), **(sent or {})}
+    content = b"{}" if method in ("POST", "PUT") else None
+    r = client.request(method, f"/atlassian{vendor_path}", headers=headers, content=content)
+    assert r.status_code == status, r.text[:200]
+    assert r.headers.get("content-type") == media
+    if body is not None:
+        assert r.content == body
+    assert r.headers.get("allow") == allow
+
+
+_FOO_ACCEPT = {"Accept": "foo"}
+_JSON_ACCEPT = {"Accept": "application/json"}
+_INSTALLED_ACCEPT = {"Accept": "application/vnd.atl.plugins.installed+json"}
+_PLUGIN_ACCEPT = {"Accept": errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE}
+_Q2_ACCEPT = {"Accept": "application/json;q=2"}
+_Q2_REFUSAL = (
+    b'The HTTP header field "Accept" with value "application/json;q=2" could not be parsed.'
+)
+_JSON_BODY = {"Content-Type": "application/json"}
+
+#: The answers ``backlot.routers.atlassian._confluence_plugins_answer`` gives at the plugins mount,
+#: with the admin's token (``"admin"``) and with no credential. The two rows after the mount's own
+#: answers pin what stands around it: a version that is no mount is the product's page, and two
+#: segments below a mount is JAX-RS's 404.
+_PLUGINS_MOUNT = [
+    ("GET", "/wiki/rest/plugins/latest/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/plugins/1.0/x-key", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/plugins/1.0/x", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/plugins/latest/x", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/plugins/1.0/x-KEY", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/plugins/1.0/x/", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/plugins/1.0/x-key", "admin", 404)
+    + (errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE, b""),
+    ("GET", "/wiki/rest/plugins/1.0/-key", "admin", 404)
+    + (errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE, b""),
+    ("GET", "/wiki/rest/plugins/1.0/x-key/", "admin", 404)
+    + (errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE, b""),
+    ("GET", "/wiki/rest/plugins/1/x", None, 404, errors_atlassian.HTML_MEDIA_TYPE)
+    + (errors_atlassian.HTML_NOT_FOUND.encode(),),
+    ("GET", "/wiki/rest/plugins/1.0/nope/deeper", "admin", 404, "application/xml", None),
+    # an `Accept` Jersey refuses, and one it cannot parse, ahead of each answer above
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 406, None, b"", _FOO_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", "admin", 406, None, b"", _FOO_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x-key", None, 406, None, b"", _FOO_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x-key", "admin", 406, None, b"", _FOO_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", "admin", 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", "admin", 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
+    # the one type each path produces, where `application/json` is neither
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 406, None, b"", _JSON_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x-key", "admin", 406, None, b"", _JSON_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", None, 406, None, b"", _JSON_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", "admin", 406, None, b"", _JSON_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED, _PLUGIN_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 406, None, b"", _INSTALLED_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED, _INSTALLED_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", None, 406, None, b"", _PLUGIN_ACCEPT),
+    # writes with no credential
+    ("POST", "/wiki/rest/plugins/1.0/x", None, 405, None, b"", _JSON_BODY)
+    + ("HEAD,DELETE,GET,OPTIONS,PUT",),
+    ("PUT", "/wiki/rest/plugins/1.0/x-key", None, 415, None, b"", _JSON_BODY),
+    ("DELETE", "/wiki/rest/plugins/1.0/x-key", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    # the mount spelt in another case: the spellings real answered as the plugins API, and the
+    # ones it answered with JAX-RS's 404
+    ("GET", "/wiki/rest/PLUGINS/1.0/x", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/Plugins/1.0/x", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/PLUGINS/1.0/x", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/Plugins/1.0/x", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/PLUGINS/1.0/x-key", "admin", 404)
+    + (errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE, b""),
+    ("GET", "/wiki/rest/PLUGINS/latest/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/plugins/LATEST/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/PLUGINS/latest/", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/Plugins/latest/", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/PLUGINS/LATEST/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/pLuGiNs/1.0/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/PLUGINS/latest/x", None, 404, "application/xml", None),
+    ("GET", "/wiki/rest/PLUGINS/latest/x", "admin", 404, "application/xml", None),
+    ("GET", "/wiki/rest/plugins/LATEST/x", None, 404, "application/xml", None),
+    ("GET", "/wiki/rest/plugins/LATEST/x", "admin", 404, "application/xml", None),
+    ("GET", "/wiki/rest/PLUGINS/latest/x-key", "admin", 404, "application/xml", None),
+    ("GET", "/wiki/rest/Plugins/latest/x", "admin", 404, "application/xml", None),
+    ("GET", "/wiki/rest/PLUGINS/1.0", None, 404, errors_atlassian.HTML_MEDIA_TYPE)
+    + (errors_atlassian.HTML_NOT_FOUND.encode(),),
+]
+
+
+def test_confluence_plugins_mount_answers_as_real_does(client, admin_h):
+    assert _failures(_plugins_mount, _PLUGINS_MOUNT, client, admin_h) == {}
 
 
 @pytest.mark.parametrize(
@@ -8870,10 +16069,19 @@ _ACCEPT_ROWS = [
     ("GET", _SPACES, "none", _UNREAD_BESIDE_JSON, None, 406, None, b"", {}),
     ("GET", _SPACES, "none", "application/*+json", None, 403, _JSON, None, {}),
     ("GET", _SPACES, "none", None, None, 403, _JSON, None, {}),
-    ("GET", _SPACES, "unparseable-basic", _HTML, None, 401, _JSON, None)
-    + ({"deprecation": None, "warning": None},),
-    ("GET", f"{_SPACES}/{{space}}/permission", "unparseable-basic", _HTML, None, 401, _JSON)
-    + (None, {}),
+    # Tomcat's 401 page for a Basic value it cannot read is answered on a served route too, under
+    # any `Accept`, ahead of the route's checks — the permission read's 405 included
+    ("GET", _SPACES, "unparseable-basic", _HTML, None, 401, _TOMCAT, "page")
+    + (
+        {
+            "deprecation": None,
+            "warning": None,
+            "content-language": "en",
+            "www-authenticate": 'OAuth realm="http%3A%2F%2Ftestserver%2Fwiki"',
+        },
+    ),
+    ("GET", f"{_SPACES}/{{space}}/permission", "unparseable-basic", _HTML, None, 401, _TOMCAT)
+    + ("page", {"content-language": "en", "www-authenticate": _PRESENT}),
     # -- Confluence: a Basic value Tomcat cannot read is its 401 page where no operation answers,
     # under any `Accept`, and the gateway's `PATCH` 405 comes ahead of it
     (
@@ -9002,6 +16210,14 @@ _ACCEPT_ROWS = [
     ("GET", _INFO, "none", "application/json,*.*", None, 406, _EMPTY_HTML, b"", {}),
     ("GET", _INFO, "none", "*/json", None, 406, _EMPTY_HTML, b"", {}),
     ("GET", _INFO, "none", "application/json;q=2", None, 406, _EMPTY_HTML, b"", {}),
+    *(
+        ("GET", _INFO, "admin", accept, None, 406, _EMPTY_HTML, b"", {})
+        for accept in (
+            "application/json;q=0x1p1024",
+            "text/csv;q=0x1p1024",
+            "application/json, text/plain;q=0x1p1024",
+        )
+    ),
     ("GET", _INFO, "none", "application/json;q=1e0", None, 200, _JIRA_JSON, None, {}),
     ("GET", _INFO, "none", "application/json;q=\"0.5'", None, 406, _EMPTY_HTML, b"", {}),
     ("GET", _INFO, "none", "application/json;q=10.51", None, 406, _EMPTY_HTML, b"", {}),
@@ -9365,7 +16581,10 @@ _ACCEPT_ROWS = [
     ("HEAD", f"{_SPACES}/NOPESUCH", "admin", _Q2, None, 404, errors_atlassian.HTML_MEDIA_TYPE, b"")
     + ({"content-length": None},),
     ("OPTIONS", _CQL, "admin", _Q2, None, 400, "text/plain", _unparsed(_Q2), {}),
-    ("GET", _SPACES, "unparseable-basic", _Q2, None, 401, _JSON, None, {}),
+    ("GET", _SPACES, "unparseable-basic", _Q2, None, 401, _TOMCAT, "page")
+    + ({"content-language": "en", "www-authenticate": _PRESENT},),
+    ("OPTIONS", _SPACES, "unparseable-basic", _Q2, None, 401, _TOMCAT, "page")
+    + ({"content-language": "en", "www-authenticate": _PRESENT},),
     ("OPTIONS", "/atlassian/wiki/rest/api/nope<script>", "admin", _Q2, None, 403, "text/html", None)
     + ({"content-length": "919"},),
     ("GET", _CQL, "admin", 'application/json;x="a;b"', None, 200, _JSON, None, {}),
@@ -9447,6 +16666,9 @@ _ACCEPT_ROWS = [
             ("GET", "/atlassian/wiki/rest/api/nopesuchroute", "none", _SORT_FAILS),
         )
     ),
+    # but not where the gateway answers first (``errors.atlassian.front_door``)
+    ("GET", "/atlassian/wiki/rest/mywork/latest/x", "none", _SORT_FAILS, None, 404, "text/html")
+    + (errors_atlassian.OPENRESTY_NOT_FOUND.encode(), {"x-confluence-request-time": None}),
     ("GET", f"{_SPACES}?limit=abc", "admin", _SORT_FAILS, None, 500, None, b"", {}),
     # three and four members, where which pairs Java's sort compares decides it
     *(
@@ -9499,7 +16721,8 @@ _ACCEPT_ROWS = [
     ),
     ("GET", "/atlassian/wiki/rest/api/audit", "none", _SORT_FAILS, None, 400, "text/plain")
     + (_unparsed(_SORT_FAILS), {}),
-    ("GET", _SPACES, "unparseable-basic", _SORT_FAILS, None, 401, _JSON, None, {}),
+    ("GET", _SPACES, "unparseable-basic", _SORT_FAILS, None, 401, _TOMCAT, "page")
+    + ({"content-language": "en", "www-authenticate": _PRESENT},),
 ]
 
 _ACCEPT_CREDENTIALS = {
@@ -9671,6 +16894,7 @@ _JIRA_401 = [
     ("OPTIONS", "application/json, foo", 401, _EMPTY_HTML, b"", _UNREAD_ALLOW),
     ("OPTIONS", "application/json,*.*", 401, _EMPTY_HTML, b"", _UNREAD_ALLOW),
     ("OPTIONS", "application/json;q=2", 401, _EMPTY_HTML, b"", _UNREAD_ALLOW),
+    ("OPTIONS", "application/json;q=0x1p1024", 401, _EMPTY_HTML, b"", _UNREAD_ALLOW),
     ("OPTIONS", "text/html;q=abc, application/json", 401, _EMPTY_HTML, b"", _UNREAD_ALLOW),
     ("OPTIONS", "application/json;charset=bogus", 401, _EMPTY_HTML, b"", _UNREAD_ALLOW),
     ("OPTIONS", "application/json;charset=base64", 401, _EMPTY_HTML, b"", _UNREAD_ALLOW),
@@ -9847,9 +17071,16 @@ def test_jira_operations_that_answer_an_accept_with_no_406(client):
 
 
 _CQL_PREFIX = "com.atlassian.confluence.api.service.exceptions.api.BadRequestException: "
+_CQL_FAILED_PREFIX = "com.atlassian.confluence.api.service.exceptions.ecosystem.ServiceException: "
+_CQL_DATE_FAILED = "IllegalArgumentException executing cql : "
+_CQL_EMPTY_DATE = "java.lang.StringIndexOutOfBoundsException: Index 0 out of bounds for length 0"
 _CQL_NOT_PARSED = "Could not parse cql : "
 _CQL_CURRENT_SPACE = (
     "Unable to execute function 'currentSpace', the required contexts were not present : space"
+)
+_CQL_NO_SINGLE_VALUE = (
+    "Unable to execute function 'recentlyViewedContent', "
+    "expecting a function that returns a single value"
 )
 
 
@@ -9860,9 +17091,35 @@ def _cql_reserved(word):
     )
 
 
+def _cql_unsupported_type(value):
+    """The message real answers a `type` value outside the types it lists with."""
+    return (
+        f"Unsupported value for type, got : {value}, expected one of : [space, user, page, "
+        "blogpost, comment, attachment, database, whiteboard, slide, embed, folder, "
+        "com.atlassian.confluence.extra.team-calendars:calendar-content-type, "
+        "com.atlassian.confluence.extra.team-calendars:space-calendars-view-content-type]"
+    )
+
+
+_CQL_CONTENT_ID = "Can't parse as a ContentId"
+_CQL_FILESIZE = "field filesize requires a value between 0 and 9223372036854775807 instead got "
+_CQL_USER_OPERATOR = (
+    "Operator is not supported for field 'user'. Supported operators are : =, !=, IN, NOT IN"
+)
+
+
+def _days_from_today(year, month, day):
+    """How many days from today, in UTC, ``(year, month, day)`` falls, for a year past 9999 or
+    before 1 as well."""
+    cycles, year = divmod(year - 1, 400)
+    today = datetime.now(timezone.utc).date()
+    return (datetime(year + 1, month, day).date() - today).days + cycles * 146_097
+
+
 # What real answered each `cql` with on Confluence Cloud, as `_CQL_TOKEN`, `_cql_written_back`
 # and `_cql_refusal` in `backlot.routers.atlassian` record it: the `cqlQuery` of a 200, or the
-# message of a 400 after `_CQL_PREFIX`.
+# message of a 400 after `_CQL_PREFIX`, or of a 500 after `_CQL_FAILED_PREFIX` unless it names a
+# `java.lang` exception.
 _CQL_PARSE_ROWS = [
     *[
         (cql, 200, written)
@@ -9939,7 +17196,20 @@ _CQL_PARSE_ROWS = [
             ('space = "han\\dbook"', 'space = "han\\dbook"'),
             ('space = "handbook"', 'space = "handbook"'),
             ('type = "pa\\"ge"', 'type = "pa\\"ge"'),
-            ('type = "pa\\ge"', 'type = "pa\\ge"'),
+            ("id = 05", "id = 05"),
+            ("id = 0", "id = 0"),
+            ('id = "5"', 'id = "5"'),
+            ("id = att5", "id = att5"),
+            ('id = "att5"', 'id = "att5"'),
+            ("id in (1, att5)", "id in ( 1 , att5 )"),
+            ("id != currentContent()", "id != currentContent ( )"),
+            ("filesize = 05", "filesize = 05"),
+            ("filesize = currentContent()", "filesize = currentContent ( )"),
+            ("space ~ currentContent()", "space ~ currentContent ( )"),
+            ('label = ""', 'label = ""'),
+            ("user = x", "user = x"),
+            ("user != x", "user != x"),
+            ("user in (x)", "user in ( x )"),
             ('title~"a\\b"', 'title ~ "a\\b"'),
             ("title~'a\"b'", "title ~ 'a\"b'"),
             ('created>now("-1d")', 'created > now ( "-1d" )'),
@@ -9970,6 +17240,37 @@ _CQL_PARSE_ROWS = [
             ("space.key in (x, currentUser())", "space.key in ( 'x' , currentUser() )"),
             ("id in recentlyViewedContent(5)", "id in recentlyViewedContent ( 5 )"),
             ("id in recentlyViewedContent(50)", "id in recentlyViewedContent ( 50 )"),
+            ("id in recentlyViewedContent(5, 6)", "id in recentlyViewedContent ( 5 , 6 )"),
+            ("id in recentlyViewedContent(5,6)", "id in recentlyViewedContent ( 5 , 6 )"),
+            (
+                'id in recentlyViewedContent("5", 6)',
+                'id in recentlyViewedContent ( "5" , 6 )',
+            ),
+            (
+                "id not in recentlyViewedContent(5, 6)",
+                "id not in recentlyViewedContent ( 5 , 6 )",
+            ),
+            (
+                "id in recentlyViewedContent(5, 6) and type = page",
+                "id in recentlyViewedContent ( 5 , 6 ) and type = page",
+            ),
+            (
+                "type in (recentlyViewedContent(5, 1))",
+                "type in ( recentlyViewedContent ( 5 , 1 ) )",
+            ),
+            (
+                'id in recentlyViewedContent(5, "+1")',
+                'id in recentlyViewedContent ( 5 , "+1" )',
+            ),
+            (
+                'id in recentlyViewedContent(5, "٥")',
+                'id in recentlyViewedContent ( 5 , "٥" )',
+            ),
+            ("created > endOfDay()", "created > endOfDay ( )"),
+            ("created < endOfWeek()", "created < endOfWeek ( )"),
+            ("created < endOfYear()", "created < endOfYear ( )"),
+            ('created < endOfDay("-1d")', 'created < endOfDay ( "-1d" )'),
+            ("type = page order by title", "type = page order by title"),
             (
                 "id in (1, recentlyViewedContent(5))",
                 "id in ( 1 , recentlyViewedContent ( 5 ) )",
@@ -10053,6 +17354,31 @@ _CQL_PARSE_ROWS = [
             ("label in (a b)", _CQL_NOT_PARSED),
             ("type=page order by", _CQL_NOT_PARSED),
             ("type=page order by created b", _CQL_NOT_PARSED),
+            ("type = page order by bogus", _CQL_NOT_PARSED),
+            ("label = select order by bogus", _CQL_NOT_PARSED),
+            ("bogus = x order by bogus", _CQL_NOT_PARSED),
+            ("type = recentlyViewedContent(5) order by bogus", _CQL_NOT_PARSED),
+            *[
+                (f"type = page order by {field}", _CQL_NOT_PARSED)
+                for field in (
+                    "ancestor",
+                    "container",
+                    "content.property",
+                    "hasdecision",
+                    "isverified",
+                    "label",
+                    "macro",
+                    "parent",
+                    "sitesearch",
+                    "space.key",
+                    "space.title",
+                    "space.type",
+                    "text",
+                )
+            ],
+            ("type = page order by Label", _CQL_NOT_PARSED),
+            ("type = page order by title, label desc", _CQL_NOT_PARSED),
+            ("bogus = x order by label", _CQL_NOT_PARSED),
             ("type=page b and type=page", _CQL_NOT_PARSED),
             ("type=page and label = 5b16", "Unrecognised clause at : b16"),
             ("type=page and title = 5b16", "Unrecognised clause at : b16"),
@@ -10139,6 +17465,26 @@ _CQL_PARSE_ROWS = [
             ),
             ("created > startOfMonth(-1M)", _CQL_NOT_PARSED),
             ("created > startOfMonth(-1)", _CQL_NOT_PARSED),
+            ("type = startOfDay(1)", "Invalid relative date : 1"),
+            ("type = now(1)", "Invalid relative date : 1"),
+            ("type = endOfMonth(1)", "Invalid relative date : 1"),
+            ("label = startOfMonth(1)", "Invalid relative date : 1"),
+            ("created > now(1)", "Invalid relative date : 1"),
+            ("type = now(1.5)", "Invalid relative date : 1.5"),
+            ("created > startOfDay(1.5)", "Invalid relative date : 1.5"),
+            ("type = now(0)", "Invalid relative date : 0"),
+            ("type = now(.5)", "Invalid relative date : .5"),
+            ("type = now(1.0)", "Invalid relative date : 1.0"),
+            ("type = now(01.5)", "Invalid relative date : 01.5"),
+            ("type = now(99999999999)", "Invalid relative date : 99999999999"),
+            ("type = now(9223372036854775807)", "Invalid relative date : 9223372036854775807"),
+            ("type = now(1, 2)", _CQL_NOT_PARSED),
+            ("created > now(1) and id=abc", "Invalid relative date : 1"),
+            ("id=abc and created > now(1)", _CQL_CONTENT_ID),
+            (
+                "created > now(1) and type =",
+                "Expecting a value for operator '=' after field 'type'",
+            ),
             ('created > startOfMonth("1w", "2d")', _CQL_NOT_PARSED),
             (
                 'created > startOfMonth("now()")',
@@ -10194,6 +17540,22 @@ _CQL_PARSE_ROWS = [
             ("(type = page type", "Missing closing parenthesis near field (()"),
             ("(type = page b", "Missing closing parenthesis near field (()"),
             ("(type = page) and (type = page", "Missing closing parenthesis near field (()"),
+            ("type = page and (", "Missing closing parenthesis near field (()"),
+            ("type = page or (", "Missing closing parenthesis near field (()"),
+            ("(type = page or", "Missing closing parenthesis near field (()"),
+            ("(type = page and not", "Missing closing parenthesis near field (()"),
+            ("(bogus = x and", "Missing closing parenthesis near field (()"),
+            ("bogus = x and (type = page or", "No field exists with the name: 'bogus'"),
+            ("bogus = x and (", "No field exists with the name: 'bogus'"),
+            ("label = select and (", _cql_reserved("select")),
+            (
+                "type = recentlyViewedContent(5) and (",
+                _CQL_NO_SINGLE_VALUE,
+            ),
+            (
+                "type = recentlyViewedContent(5) or (",
+                _CQL_NO_SINGLE_VALUE,
+            ),
             (
                 "((type = page) and type = page) and (type = page",
                 "Missing closing parenthesis near field (()",
@@ -10240,19 +17602,47 @@ _CQL_PARSE_ROWS = [
             ('created > now("x")', "Invalid relative date : x"),
             ('label = now("x")', "Invalid relative date : x"),
             ('created > startOfDay("x")', "Invalid relative date : x"),
+            ('created > endOfDay("x")', "Invalid relative date : x"),
+            ('type = endOfDay("x")', "Invalid relative date : x"),
             ('created > now("a\'b")', "Invalid relative date : a'b"),
             ('space.key = now("a\'b")', "Invalid relative date : a'b"),
             ('created > now("1")', "Invalid relative date : 1"),
             ('created > now("+1")', "Invalid relative date : +1"),
             ('created > startOfDay("1")', "Invalid relative date : 1"),
             ('label = now("1")', "Invalid relative date : 1"),
+            ('created > now("x1")', "Invalid relative date : x1"),
+            ('created > now("1dd")', "Invalid relative date : 1dd"),
+            ('created > now("1 d")', "Invalid relative date : 1 d"),
+            ('created > now("2147483648d")', "Invalid relative date : 2147483648d"),
+            ('created > now("9999999999d")', "Invalid relative date : 9999999999d"),
+            ('created > now("3000000d")', _REFUSED),
+            ('created > now("2147483647d")', _REFUSED),
+            ('created > now("-2147483648d")', _REFUSED),
+            ('created > now("2147483647h")', _REFUSED),
+            ('created > now("2147483647w")', _REFUSED),
+            ('created > now("2147483647M")', _REFUSED),
+            ('created > now("292276967y")', _REFUSED),
+            ('created > now("-292277080y")', _REFUSED),
+            (f'created > now("{_days_from_today(10000, 1, 2)}d")', _REFUSED),
+            (f'created > now("{_days_from_today(-9999, 10, 14)}d")', _REFUSED),
+            ('created > now("\u20031d")', "Invalid relative date : \u20031d"),
+            ('created > now("3000000d") and id = abc', _CQL_CONTENT_ID),
+            ('id = abc and created > now("1x")', _CQL_CONTENT_ID),
+            ('id = abc and created > now("")', _CQL_CONTENT_ID),
+            ('id = abc and created > now("300000000y")', _CQL_CONTENT_ID),
+            ('id = abc and created > now("2147483647y")', _CQL_CONTENT_ID),
             ('created > now("-1d", "x")', _CQL_NOT_PARSED),
             ("id in recentlyViewedContent()", _CQL_NOT_PARSED),
-            ("id in recentlyViewedContent(5, 6)", _CQL_NOT_PARSED),
             ('label = currentUser("x")', _CQL_NOT_PARSED),
             ('id in recentlyViewedContent("x")', _CQL_NOT_PARSED),
             ("id in recentlyViewedContent(x)", "Invalid size limit : x"),
             ("id in recentlyViewedContent(1.5)", "Invalid size limit : 1.5"),
+            ("id in recentlyViewedContent(5, x)", "Invalid offset : x"),
+            ("id in recentlyViewedContent(5, 1.5)", "Invalid offset : 1.5"),
+            ('id in recentlyViewedContent(5, " 6")', "Invalid offset :  6"),
+            ("id in recentlyViewedContent(5, 2147483648)", "Invalid offset : 2147483648"),
+            ('id in recentlyViewedContent(5, "-2147483649")', "Invalid offset : -2147483649"),
+            ("id in recentlyViewedContent(5, 6, 7)", _CQL_NOT_PARSED),
             ("id in recentlyViewedContent(-1)", _CQL_NOT_PARSED),
             ("id in recentlyViewedContent(-1.5)", _CQL_NOT_PARSED),
             ("id in recentlyViewedContent(a.b)", "Invalid size limit : a.b"),
@@ -10335,6 +17725,128 @@ _CQL_PARSE_ROWS = [
                 'Escaped end quote in phrase query near : "a\\"',
             ),
             ('created > now("x") and title ~ "a\\"', "Invalid relative date : x"),
+        ]
+    ],
+    # The refusals of `_cql_value_fault` in `backlot.routers.atlassian`, then a clause the search
+    # service refuses (`_CQL_SEARCH_REFUSES`), answered with `_REFUSED`. The rows of two clauses pin
+    # the order the refusals are answered in.
+    *[
+        (cql, 400, message)
+        for cql, message in [
+            *[
+                (f"type {op} {value}", _cql_unsupported_type(named))
+                for op in ("=", "!=")
+                for value, named in [
+                    ("x", "x"),
+                    ('"x"', "x"),
+                    ("1", "1"),
+                    ('"2026-01-01"', "2026-01-01"),
+                    ('""', ""),
+                ]
+            ],
+            *[
+                (f"type {op} ({value})", _cql_unsupported_type(named))
+                for op in ("in", "not in")
+                for value, named in [
+                    ("x", "x"),
+                    ('"x"', "x"),
+                    ("1", "1"),
+                    ('"2026-01-01"', "2026-01-01"),
+                ]
+            ],
+            ("Type = Page", _cql_unsupported_type("Page")),
+            ('type = "Page"', _cql_unsupported_type("Page")),
+            ("type = 1.5", _cql_unsupported_type("1.5")),
+            ("type in (page, Page, Blogpost)", _cql_unsupported_type("Page")),
+            ("type in (Page, blogpost)", _cql_unsupported_type("Page")),
+            ("type = currentContent()", _cql_unsupported_type("0")),
+            ("type in (currentContent())", _cql_unsupported_type("0")),
+            ('type = "pa\\ge"', _cql_unsupported_type("pa\\ge")),
+            ('type = "pa\\"\\"ge"', _cql_unsupported_type('pa""ge')),
+            *[
+                (f"{field} {op} {value}", _CQL_CONTENT_ID)
+                for field in ("ancestor", "container", "content", "id", "parent")
+                for op in ("=", "!=")
+                for value in ("x", '"x"', '"2026-01-01"', 'now("-1d")', "currentUser()")
+            ],
+            *[
+                (f"{field} {op} ({value})", _CQL_CONTENT_ID)
+                for field in ("ancestor", "container", "content", "id")
+                for op in ("in", "not in")
+                for value in ("x", '"x"', '"2026-01-01"', "currentUser()")
+            ],
+            ("id = 9223372036854775808", _CQL_CONTENT_ID),
+            *[
+                (f'{field} = "2294{escaped}69"', _CQL_CONTENT_ID)
+                for field in ("id", "ancestor", "parent")
+                for escaped in ('\\"\\"', "\\")
+            ],
+            ("filesize = 1.5", _CQL_FILESIZE + "1.5"),
+            ("filesize = .5", _CQL_FILESIZE + ".5"),
+            ("filesize = 9223372036854775808", _CQL_FILESIZE + "9223372036854775808"),
+            *[
+                (f"user {op} {value}", _CQL_USER_OPERATOR)
+                for op in ("~", "!~")
+                for value in ("x", '"x"', '"2026-01-01"', '""', 'now("-1d")', "currentUser()")
+            ],
+            ("USER ~ x", _CQL_USER_OPERATOR),
+            *[
+                (f'{field} != ""', _REFUSED)
+                for field in (
+                    "approvalStatus",
+                    "embeddedProduct",
+                    "fileExtension",
+                    "generatedby",
+                    "jsdCategoryId",
+                    "jsdFeaturedInCategoryId",
+                    "label",
+                    "mediaType.description",
+                    "pageStatus",
+                    "publicLinkStatus",
+                    "space.category",
+                    "subtype",
+                    "title",
+                )
+            ],
+            *[
+                (f'{field} = ""', _REFUSED)
+                for field in ("jsdCategoryId", "jsdFeaturedInCategoryId")
+            ],
+            ('title = ""', _REFUSED),
+            ("mediaType.description != 2026-01-01", _REFUSED),
+            *[
+                (f"{field} {op} {value}", _REFUSED)
+                for field in ("mediaType.description", "space", "space.title")
+                for op in ("~", "!~")
+                for value in ('now("-1d")', "currentUser()")
+            ],
+            *[
+                (f"siteSearch !~ {value}", _REFUSED)
+                for value in ("x", '"x"', '"2026-01-01"', '""', 'now("-1d")', "currentUser()")
+            ],
+            (
+                "type=Page and foo=bar",
+                "No field exists with the name: 'foo' Did you mean one of : favorite, filesize, "
+                "favourite, fileExtension",
+            ),
+            ('id=abc and created > now("x")', _CQL_CONTENT_ID),
+            ('created > now("x") and id=abc', "Invalid relative date : x"),
+            ("type=Page and id=abc", _cql_unsupported_type("Page")),
+            ("id=abc and type=Page", _CQL_CONTENT_ID),
+            ('title = "" and type=Page', _cql_unsupported_type("Page")),
+            ('type=Page and title = ""', _cql_unsupported_type("Page")),
+            ("user ~ x and type = Page", _CQL_USER_OPERATOR),
+            ("type = Page and user ~ x", _cql_unsupported_type("Page")),
+            ("id = abc and filesize = currentUser()", _CQL_CONTENT_ID),
+            ("type = Page and id = 2026-01-01", _cql_unsupported_type("Page")),
+            ('title = "" and created > now("x")', "Invalid relative date : x"),
+            ('created > now("x") and title = ""', "Invalid relative date : x"),
+            ("siteSearch !~ x and id = abc", _CQL_CONTENT_ID),
+            ("id = 1.5 and type = page", _CQL_CONTENT_ID),
+            ('id = abc and title ~ "a\\"', _CQL_CONTENT_ID),
+            ('title ~ "a\\" and id = abc', 'Escaped end quote in phrase query near : "a\\"'),
+            ('type = Page and title ~ "a\\"', _cql_unsupported_type("Page")),
+            ('title = "" or title ~ x', _REFUSED),
         ]
     ],
     # A clause real refuses for its field, its operator or the shape of its value, as
@@ -12655,6 +20167,68 @@ _CQL_PARSE_ROWS = [
             ('created > 20260910 and created > "２０２６-01-01"', _CQL_NOT_PARSED),
         ]
     ],
+    # A `recentlyViewedContent` straight after an operator, which `_cql_refusal` in
+    # `backlot.routers.atlassian` records as no single value before its arguments are read. The
+    # multi-clause rows pin the order it is answered in among the other faults.
+    *[
+        (cql, 400, message)
+        for cql, message in [
+            ("type = recentlyViewedContent(5)", _CQL_NO_SINGLE_VALUE),
+            ("type != recentlyViewedContent(5)", _CQL_NO_SINGLE_VALUE),
+            ("title ~ recentlyViewedContent(5)", _CQL_NO_SINGLE_VALUE),
+            ("created > recentlyViewedContent(5)", _CQL_NO_SINGLE_VALUE),
+            ("type = recentlyViewedContent()", _CQL_NO_SINGLE_VALUE),
+            ("type = recentlyViewedContent(5, 6)", _CQL_NO_SINGLE_VALUE),
+            ("type = recentlyViewedContent(zz)", _CQL_NO_SINGLE_VALUE),
+            ('type = recentlyViewedContent("x")', _CQL_NO_SINGLE_VALUE),
+            ("type = recentlyViewedContent(select)", _CQL_NO_SINGLE_VALUE),
+            ("type = recentlyViewedContent(5) and bogus = x", _CQL_NO_SINGLE_VALUE),
+            ("type = recentlyViewedContent(5) and type = foo()", _CQL_NO_SINGLE_VALUE),
+            ("type = recentlyViewedContent(5) and type = order", _CQL_NO_SINGLE_VALUE),
+            ("type = recentlyViewedContent(5) and (type = page", _CQL_NO_SINGLE_VALUE),
+            ("type = recentlyViewedContent(5) and type =", _CQL_NO_SINGLE_VALUE),
+            ("type = recentlyViewedContent(5) and type", _CQL_NO_SINGLE_VALUE),
+            ("type = recentlyViewedContent(5) and type = page page", _CQL_NO_SINGLE_VALUE),
+            ("type = bogus and type = recentlyViewedContent(5)", _CQL_NO_SINGLE_VALUE),
+            ("type = currentSpace() and type = recentlyViewedContent(5)", _CQL_NO_SINGLE_VALUE),
+            ("type = currentUser() and type = recentlyViewedContent(5)", _CQL_NO_SINGLE_VALUE),
+            ('created > now("x") and type = recentlyViewedContent(5)', _CQL_NO_SINGLE_VALUE),
+            ('title ~ "a\\\\" and type = recentlyViewedContent(5)', _CQL_NO_SINGLE_VALUE),
+            (
+                "id in recentlyViewedContent(zz) and type = recentlyViewedContent(5)",
+                _CQL_NO_SINGLE_VALUE,
+            ),
+            (
+                "bogus = x and type = recentlyViewedContent(5)",
+                "No field exists with the name: 'bogus'",
+            ),
+            (
+                "type = foo() and type = recentlyViewedContent(5)",
+                "Unable to find query function 'foo()'",
+            ),
+            ("type = select and type = recentlyViewedContent(5)", _cql_reserved("select")),
+            (
+                "space.key ~ x and type = recentlyViewedContent(5)",
+                "Operator '~' is not supported for field 'space.key'. Supported operators are : =, !=, IN, NOT IN",
+            ),
+            (
+                "type and type = recentlyViewedContent(5)",
+                "Expecting operator for field 'type', supported operators are : =, !=, IN, NOT IN",
+            ),
+            (
+                "title ~ 10 and type = recentlyViewedContent(5)",
+                "Expecting a value for operator '~' after field 'title' but got '10'",
+            ),
+            ("type = recentlyViewedContent(-1)", _CQL_NOT_PARSED),
+            ("type = recentlyViewedContent(5) and id in recentlyViewedContent()", _CQL_NOT_PARSED),
+            ("type = recentlyViewedContent(5) and created > 2026-02-30", _CQL_NOT_PARSED),
+            ("type = recentlyViewedContent(5) and type = page)", _CQL_NOT_PARSED),
+            (
+                "type = recentlyviewedcontent(5)",
+                "Unable to find query function 'recentlyviewedcontent(5)'",
+            ),
+        ]
+    ],
     # A reserved word where a value goes, as `cql_reserved_keyword` and `_cql_refusal` record
     # it: every one of the 43 as `label = <word>`, the word in the case it was sent, a reserved word
     # before each token that changes how `_cql_refusal` reads it, a reserved word as a field or left
@@ -12858,25 +20432,114 @@ _CQL_PARSE_ROWS = [
             ("(label = select) type", _cql_reserved("select")),
         ]
     ],
+    # A relative date real cannot apply: a unit, its last character, none of the six it takes,
+    # years that take the year past a Java `int` or past the years real's dates hold, and one
+    # empty once trimmed, each answered where it stands in the CQL, as `_cql_function_cannot_run`
+    # and `_cql_apply_offset` in `backlot.routers.atlassian` record them.
+    *[
+        (cql, 500, message)
+        for cql, message in [
+            ('created > now("12")', _CQL_DATE_FAILED),
+            ('created > now("1x")', _CQL_DATE_FAILED),
+            ('created > now("+1x")', _CQL_DATE_FAILED),
+            ('created > now("-1x")', _CQL_DATE_FAILED),
+            ('created > now("1D")', _CQL_DATE_FAILED),
+            ('created > now("1s")', _CQL_DATE_FAILED),
+            ('created > now("1.")', _CQL_DATE_FAILED),
+            ("created > now(12)", _CQL_DATE_FAILED),
+            ("created > startOfDay(01)", _CQL_DATE_FAILED),
+            ("label = endOfMonth(1.)", _CQL_DATE_FAILED),
+            ("type = now(1.)", _CQL_DATE_FAILED),
+            ("type = now(00)", _CQL_DATE_FAILED),
+            ("type = now(2147483648)", _CQL_DATE_FAILED),
+            ("type = now(9999999999)", _CQL_DATE_FAILED),
+            ('type = now("10")', _CQL_DATE_FAILED),
+            ('created > now("1x") and id = abc', _CQL_DATE_FAILED),
+            ('created > now("292276968y")', _CQL_DATE_FAILED),
+            ('created > now("-292277081y")', _CQL_DATE_FAILED),
+            ('created > now("300000000y")', _CQL_DATE_FAILED),
+            ('created > now("-2147483648y")', _CQL_DATE_FAILED),
+            ('created > now("")', _CQL_EMPTY_DATE),
+            ('created > now(" ")', _CQL_EMPTY_DATE),
+            ('created > now("") and id = abc', _CQL_EMPTY_DATE),
+            *[
+                (
+                    cql,
+                    "java.lang.ArithmeticException: The calculation caused an overflow: "
+                    f"{datetime.now(timezone.utc).year} + 2147483647",
+                )
+                for cql in (
+                    'created > now("2147483647y")',
+                    'created > now("2147483647y") and id = abc',
+                )
+            ],
+        ]
+    ],
 ]
 
 
 def test_confluence_cql_search_reads_the_query_as_real_does(client, admin_h):
-    """The rows `_CQL_PARSE_ROWS` records, each refusal with the `data` object of a service
-    refusal."""
+    """The rows `_CQL_PARSE_ROWS` records, each in JSON, and each refusal with the `data` object of
+    a service refusal but `_REFUSED`, the search service's, and a `java.lang` exception's 500, which
+    carry none."""
 
     def answer(status, written):
+        media = "application/json"
         if status == 200:
-            return (200, written)
+            return (200, media, written)
+        if written == _REFUSED or written.startswith("java.lang."):
+            return (status, media, {"statusCode": status, "message": written})
+        prefix = _CQL_PREFIX if status == 400 else _CQL_FAILED_PREFIX
         refused = {"authorized": True, "valid": True, "errors": [], "successful": True}
-        return (400, {"statusCode": 400, "data": refused, "message": _CQL_PREFIX + written})
+        return (status, media, {"statusCode": status, "data": refused, "message": prefix + written})
 
     answered = {}
     for cql, _, _ in _CQL_PARSE_ROWS:
         r = client.get("/atlassian/wiki/rest/api/search", headers=admin_h, params={"cql": cql})
-        answered[cql] = (r.status_code, r.json()["cqlQuery"] if r.status_code == 200 else r.json())
+        kind = r.headers["content-type"]
+        body = r.json() if kind == "application/json" else r.text
+        answered[cql] = (r.status_code, kind, body["cqlQuery"] if r.status_code == 200 else body)
     assert len(answered) == len(_CQL_PARSE_ROWS)
     assert answered == {cql: answer(status, written) for cql, status, written in _CQL_PARSE_ROWS}
+
+
+def test_confluence_cql_value_refusals_name_a_function_at_a_moment():
+    """The value a `type` or `filesize` refusal names for a function value
+    (:func:`backlot.routers.atlassian._cql_named_value`) for a caller and a moment. Called
+    directly: the route names the moment it answers at. A date function is named in the site's
+    time zone, Asia/Seoul on the site measured, and `endOfMonth()` is the next month's first
+    minute, as are `endOfDay()`, `endOfWeek()` and `endOfYear()` the next day's, the next Monday's
+    and the next year's, as :func:`backlot.routers.atlassian._cql_named_value` records."""
+    from backlot.routers.atlassian import _cql_cannot_run, _cql_tokens
+
+    account = "5b0123456789abcdef012345"
+    rows = [
+        ("type = currentUser()", _CQL_PREFIX + _cql_unsupported_type(account)),
+        ('type = now("-1d")', _CQL_PREFIX + _cql_unsupported_type("2026-11-24 01:15")),
+        ("type = startOfDay()", _CQL_PREFIX + _cql_unsupported_type("2026-11-25 00:00")),
+        ("type = endOfMonth()", _CQL_PREFIX + _cql_unsupported_type("2026-12-01 00:00")),
+        ("type = endOfDay()", _CQL_PREFIX + _cql_unsupported_type("2026-11-26 00:00")),
+        ("type = endOfWeek()", _CQL_PREFIX + _cql_unsupported_type("2026-11-30 00:00")),
+        ("type = endOfYear()", _CQL_PREFIX + _cql_unsupported_type("2027-01-01 00:00")),
+        ('type = endOfDay("-1d")', _CQL_PREFIX + _cql_unsupported_type("2026-11-25 00:00")),
+        ("filesize = currentUser()", _CQL_PREFIX + _CQL_FILESIZE + account),
+        ('filesize > now("-1d")', _CQL_PREFIX + _CQL_FILESIZE + "2026-11-24 01:15"),
+        ("filesize = startOfDay()", _CQL_PREFIX + _CQL_FILESIZE + "2026-11-25 00:00"),
+        # a function that cannot run answers for itself, not for the value it would be
+        ("type = currentSpace()", _CQL_PREFIX + _CQL_CURRENT_SPACE),
+        # a moment the search would refuse, named past year 9999 and before year 1
+        ('type = now("3000000d")', _CQL_PREFIX + _cql_unsupported_type("10240-08-15 01:15")),
+        ('type = now("-3000000d")', _CQL_PREFIX + _cql_unsupported_type("-6187-03-07 01:15")),
+        (
+            'created > now("2147483647y")',
+            "java.lang.ArithmeticException: The calculation caused an overflow: 2026 + 2147483647",
+        ),
+    ]
+    now = datetime(2026, 11, 24, 16, 15, tzinfo=timezone.utc)
+    answered = {
+        cql: _cql_cannot_run(_cql_tokens(cql), account, now).body["message"] for cql, _ in rows
+    }
+    assert answered == dict(rows)
 
 
 def test_confluence_child_listings_refuse_a_page_ending_past_java_int(client, admin_h):
@@ -12917,3 +20580,165 @@ def test_confluence_child_listings_refuse_a_page_ending_past_java_int(client, ad
         answered[path] = (r.status_code, r.json()["limit"] if r.status_code == 200 else r.json())
     assert len(answered) == len(rows)
     assert answered == dict(rows)
+
+
+def test_confluence_reads_conversion_tasks_that_do_not_exist(client, admin_h):
+    """Pins ``backlot.routers.atlassian.confluence_conversion_task``,
+    ``backlot.routers.atlassian.confluence_conversion_tasks`` and the 405
+    ``errors.atlassian.method_not_allowed`` answers on their paths, row by row."""
+    callers = {"none": {}, "rejected": FAILED_PAIR, "admin": admin_h}
+    json_type = "application/json"
+    realm = 'OAuth realm="http%3A%2F%2Ftestserver%2Fwiki"'
+    allow = "HEAD,POST,GET,OPTIONS"
+    pattern = (
+        rb'{"statusCode":400,"data":{"authorized":true,"valid":true,"errors":[],"successful":true},'
+        rb'"message":"com.atlassian.confluence.api.service.exceptions.api.BadRequestException: '
+        rb'ID must match pattern: ^[\\w-:]*_-{0,1}\\w*_{0,1}\\w*$"}'
+    )
+    unauthenticated = (
+        rb'{"statusCode":401,"data":{"authorized":false,"valid":true,"errors":[],'
+        rb'"successful":false},"message":"com.atlassian.confluence.api.service.exceptions.'
+        rb"AuthenticationRequiredException: User must be authenticated to get non anonymous "
+        rb'conversion job."}'
+    )
+    forbidden = (
+        rb'{"statusCode":403,"data":{"authorized":true,"valid":true,"errors":[],"successful":true},'
+        rb'"message":"com.atlassian.confluence.api.service.exceptions.api.PermissionException: '
+        rb'null"}'
+    )
+
+    def tasks(*ids):
+        task = (
+            '{{"webresource":null,"embeddedContent":[],"content":null,"mediaToken":null,'
+            '"renderTaskId":"{}","status":"FAILED","error":"ID is invalid or nonexistent"}}'
+        )
+        return ("[" + ",".join(task.format(task_id) for task_id in ids) + "]").encode()
+
+    rows = [
+        (("GET", "1", "none"), (400, json_type, pattern, None, None)),
+        (("GET", "1", "admin"), (400, json_type, pattern, None, None)),
+        (("GET", "abc", "none"), (400, json_type, pattern, None, None)),
+        (("GET", "bulk", "none"), (400, json_type, pattern, None, None)),
+        (("GET", "abc_%C3%A9", "none"), (400, json_type, pattern, None, None)),
+        (("GET", "abc_1%0A", "none"), (400, json_type, pattern, None, None)),
+        (("GET", "abc_1", "none"), (401, json_type, unauthenticated, realm, None)),
+        (("GET", "abc_1/", "none"), (401, json_type, unauthenticated, realm, None)),
+        (("GET", "a:b-c_1", "none"), (401, json_type, unauthenticated, realm, None)),
+        (("GET", "abc_1", "rejected"), (401, json_type, unauthenticated, realm, None)),
+        (("HEAD", "abc_1", "none"), (401, json_type, b"", realm, None)),
+        (("GET", "abc_1", "admin"), (403, json_type, forbidden, None, None)),
+        (("GET", "bulk/tasks", "none"), (200, json_type, b"[]", None, None)),
+        (("GET", "bulk/tasks/", "none"), (200, json_type, b"[]", None, None)),
+        (
+            ("GET", "bulk/tasks?ids=b_2&ids=a_1", "none"),
+            (200, json_type, tasks("b_2", "a_1"), None, None),
+        ),
+        (
+            ("GET", "bulk/tasks?ids=abc_1&ids=abc_1", "none"),
+            (200, json_type, tasks("abc_1", "abc_1"), None, None),
+        ),
+        (("GET", "bulk/tasks?ids=a,b", "none"), (200, json_type, tasks("a,b"), None, None)),
+        (("GET", "bulk/tasks?ids=", "none"), (200, json_type, tasks(""), None, None)),
+        (("GET", "bulk/tasks?ids", "none"), (200, json_type, tasks(""), None, None)),
+        (("GET", "bulk/tasks?ids=abc_1", "rejected"), (200, json_type, tasks("abc_1"), None, None)),
+        (("GET", "bulk/tasks?ids=abc_1", "admin"), (200, json_type, tasks("abc_1"), None, None)),
+        (("PUT", "bulk/tasks", "none"), (405, None, b"", None, allow)),
+        (("DELETE", "bulk/tasks", "admin"), (405, None, b"", None, allow)),
+        (("DELETE", "abc_1", "none"), (405, None, b"", None, allow)),
+        (("PUT", "abc_1", "admin"), (405, None, b"", None, allow)),
+    ]
+    answered = {}
+    for method, path, caller in (key for key, _ in rows):
+        r = client.request(
+            method,
+            f"/atlassian/wiki/rest/api/contentbody/convert/async/{path}",
+            headers=callers[caller],
+        )
+        answered[method, path, caller] = (
+            r.status_code,
+            r.headers.get("content-type"),
+            r.content,
+            r.headers.get("www-authenticate"),
+            r.headers.get("allow"),
+        )
+    assert len(answered) == len(rows)
+    assert answered == dict(rows)
+
+
+def test_jira_search_orders_by_priority_people_type_dates_and_status_category(tmp_path):
+    """Each row appends a clause to 'project = PAY' and lists the issues in page order, which is 6
+    to 1 without one. What each field was measured to sort by is at store._jira_order_by. Project
+    CAT has an issue in each status `_STATUS_CATEGORY` names and in one it does not, and sorts by
+    the category each is served with."""
+    from backlot.routers.atlassian import _STATUS_CATEGORY
+
+    # fmt: off
+    issues = (
+        {"priority": "Low", "assignee": "ann.lee@example.com", "author_email": "cy@example.com",
+         "issuetype": "Task", "duedate": "2026-04-10", "status": "Done"},
+        {"priority": "Highest", "author_email": "bo.kim@example.com", "reporter": "dee@example.com",
+         "issuetype": "bug", "resolutiondate": "2026-03-05T00:00:00Z", "status": "In Review"},
+        {"assignee": "ann_b@example.com", "author_email": "bo_a@example.com", "issuetype": "Story",
+         "duedate": "2026-04-01", "resolutiondate": "2026-03-01T00:00:00Z", "status": "To Do"},
+        {"priority": "Urgent", "assignee": "bo@example.com", "author_email": "cy@example.com",
+         "issuetype": "Bug", "status": "Closed"},
+        {"priority": "Lowest", "assignee": "ann.lee@example.com", "author_email": "ann@example.com",
+         "issuetype": "Task", "duedate": "2026-04-10", "status": "Triage"},
+        {"priority": "", "author_email": "bo.kim@example.com", "issuetype": "Epic",
+         "resolutiondate": "2026-03-05T00:00:00Z", "status": "In Progress"},
+    )
+    # fmt: on
+    base = {"source_type": "jira", "content": "Relevant payment work", "issuetype": "Task"}
+    corpus = [
+        {**base, "key": f"{project}-{n}", "project": project.lower(), "title": f"{project} {n}"}
+        | {"created": f"2026-02-{n:02}T00:00:00Z", "author_email": "cy@example.com", **issue}
+        for project, records in (
+            ("PAY", issues),
+            ("CAT", [{"status": status} for status in (*_STATUS_CATEGORY, "Triage")]),
+        )
+        for n, issue in enumerate(records, 1)
+    ]
+    rows = [
+        ("", [6, 5, 4, 3, 2, 1]),
+        (" ORDER BY priority", [2, 6, 3, 1, 5, 4]),
+        (" ORDER BY priority DESC", [2, 6, 3, 1, 5, 4]),
+        (" ORDER BY priority ASC", [4, 5, 1, 6, 3, 2]),
+        (" ORDER BY assignee", [3, 5, 1, 4, 6, 2]),
+        (" ORDER BY assignee DESC", [6, 2, 4, 5, 1, 3]),
+        (" ORDER BY reporter", [5, 3, 6, 4, 1, 2]),
+        (" ORDER BY reporter DESC", [2, 4, 1, 6, 3, 5]),
+        (" ORDER BY creator", [4, 1, 6, 2, 3, 5]),
+        (" ORDER BY creator ASC", [5, 3, 6, 2, 4, 1]),
+        (" ORDER BY issuetype", [5, 1, 3, 6, 4, 2]),
+        (" ORDER BY type ASC", [4, 2, 6, 3, 5, 1]),
+        (" ORDER BY workType ASC", [4, 2, 6, 3, 5, 1]),
+        (" ORDER BY duedate", [6, 4, 2, 5, 1, 3]),
+        (" ORDER BY duedate ASC", [3, 5, 1, 6, 4, 2]),
+        (" ORDER BY due DESC", [6, 4, 2, 5, 1, 3]),
+        (" ORDER BY resolved ASC", [3, 6, 2, 5, 4, 1]),
+        (" ORDER BY resolutiondate", [5, 4, 1, 6, 2, 3]),
+        (" ORDER BY statusCategory", [5, 3, 6, 2, 4, 1]),
+        (" ORDER BY statusCategory DESC", [4, 1, 6, 2, 5, 3]),
+        (" ORDER BY assignee, priority DESC", [3, 1, 5, 4, 2, 6]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+
+        def search(jql):
+            response = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"jql": jql, "maxResults": 50, "fields": "status"},
+            )
+            return response.json()["issues"]
+
+        answers = {
+            suffix: [i["key"] for i in search(f"project = PAY{suffix}")] for suffix, _ in rows
+        }
+        served = [
+            issue["fields"]["status"]["statusCategory"]["name"]
+            for issue in search("project = CAT ORDER BY statusCategory")
+        ]
+    assert answers == {suffix: [f"PAY-{n}" for n in keys] for suffix, keys in rows}
+    assert len(served) == len(_STATUS_CATEGORY) + 1
+    assert served == sorted(served, key=("To Do", "In Progress", "Done").index)

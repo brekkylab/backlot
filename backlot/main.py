@@ -7,11 +7,15 @@ see `backlot/overlay.py`.
 
 from __future__ import annotations
 
+import asyncio
+import email.utils
+import gzip
 import json
 import logging
 import re
 import sys
 import threading
+import time
 import urllib.parse
 import uuid
 from collections.abc import Callable
@@ -237,9 +241,10 @@ async def _http_exception_handler(request: Request, exc: StarletteHTTPException)
     # RFC 7807 on `application/problem+json`, where its other 400s are plain JSON. The exception
     # carries it, because the path and status this is reached by are the same for both and
     # `errors.json_media_type` sees only those two. `None` leaves `JSONResponse`'s own type alone.
-    return JSONResponse(
-        status_code=exc.status_code,
-        content=body,
+    return errors.refusal_response(
+        request.scope["path"],
+        exc.status_code,
+        body,
         headers=headers,
         media_type=getattr(exc, "media_type", None),
     )
@@ -251,7 +256,7 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
     if answer is None:
         return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})
     status_code, body = answer
-    return JSONResponse(status_code=status_code, content=body)
+    return errors.refusal_response(request.url.path, status_code, body)
 
 
 class _Layer:
@@ -327,12 +332,36 @@ def _some_github_route_matches(scope: Scope) -> bool:
     return any(route.matches(scope)[0] is not Match.NONE for route in app.router.routes)
 
 
+def _a_github_route_spelt_in_another_case(scope: Scope) -> bool:
+    """Whether a GitHub route serves this scope's method on the path as sent spelled in another
+    case, or ``backlot.routers.github.is_an_unserved_operation_spelt_in_another_case`` holds for
+    its method and path.
+
+    Real routes the path as sent — the 404 stays the one the case-sensitive route answers — but
+    the five `x-ratelimit-*` headers and the version echo ride on it as they ride on the route
+    spelled as published. Measured against api.github.com on 2026-11-21 (UTC), with a token that
+    resolves, one cache-busted request each: `GET /RATE_LIMIT`, `/Rate_Limit` and `/ZEN` were the
+    404 with the five and `x-github-api-version-selected: 2022-11-28`, as were
+    `GET /REPOS/psf/requests`, `/REPOS/PSF/REQUESTS/ISSUES` and `/REPOS/psf/requests/issues`, where
+    `GET /nosuchroute` carried neither; `POST /RATE_LIMIT`, `POST /ZEN` and `POST /rate_limit`
+    were the 404 with neither, so only a method the route or the operation serves counts. The
+    first three rows were measured the same way on 2026-11-20, with no credential beside them:
+    `GET` and `HEAD /RATE_LIMIT` carried the five and the version, `POST /RATE_LIMIT` the five
+    alone.
+    """
+    lowered = {**scope, "path": scope["path"].lower()}
+    return any(
+        route.matches(lowered)[0] is Match.FULL for route in github.router.routes
+    ) or github.is_an_unserved_operation_spelt_in_another_case(scope["method"], scope["path"])
+
+
 def _github_routes(scope: Scope) -> bool:
     """Whether real routes this scope: some mounted route matches its path, whatever the method
     (:func:`_some_github_route_matches`), its method and path are an operation GitHub publishes
-    and no route here serves (``backlot.routers.github.is_an_unserved_operation``), or its path is
+    and no route here serves (``backlot.routers.github.is_an_unserved_operation``), its path is
     under an agent family (``backlot.routers.github.under_an_agent_family``), which real's agents
-    backend answers itself.
+    backend answers itself, or a route serves its method on the path spelled in another case
+    (:func:`_a_github_route_spelt_in_another_case`).
 
     A 404 for a path real does not route carries no version echo, and carries the five
     `x-ratelimit-*` headers only for a request that sent no `Authorization` header at all — the same
@@ -351,6 +380,7 @@ def _github_routes(scope: Scope) -> bool:
         _some_github_route_matches(scope)
         or github.is_an_unserved_operation(scope["method"], scope["path"])
         or github.under_an_agent_family(scope["path"])
+        or _a_github_route_spelt_in_another_case(scope)
     )
 
 
@@ -396,6 +426,29 @@ async def refuse_a_missing_slash_on_github(request: Request, call_next):
 @_middleware(
     lambda scope: (
         scope["path"].startswith("/github/")
+        and github.is_an_automation_or_its_tasks(scope["method"], scope["path"])
+    )
+)
+async def answer_an_automation_or_its_tasks_with_an_empty_404(request: Request, call_next):
+    """One automation by id or its tasks is the 404 with an empty body and no `content-type`, not
+    the router's JSON one.
+
+    Measured against api.github.com on 2026-11-22, one `GET` each with a token that resolves:
+    `/agents/automations/1`, `/agents/automations/ABC`, `/agents/automations/available-tools`,
+    `/agents/automations/AVAILABLE-TOOLS`, `/agents/automations/1/tasks` and
+    `/agents/automations/ABC/tasks` were each a 404 with an empty body and no `content-type`, with
+    the five `x-ratelimit-*` on `core` and no version echo. Registered between
+    :func:`refuse_a_missing_slash_on_github` and :func:`refuse_an_unserved_github_operation`, so
+    it runs inside the unserved operations' refusal — a credential that does not resolve, or none
+    at all, is refused there first — and its answer leaves through the version echo and the
+    rate-limit headers as the router's 404 would.
+    """
+    return Response(status_code=404)
+
+
+@_middleware(
+    lambda scope: (
+        scope["path"].startswith("/github/")
         and not _a_github_route_serves(scope)
         and github.is_an_unserved_operation(scope["method"], scope["path"])
     )
@@ -405,15 +458,45 @@ async def refuse_an_unserved_github_operation(request: Request, call_next):
     refused as a served route refuses before it runs, ahead of the router's 404 or 405
     (``backlot.routers.github.refuse_an_unserved_operation``).
 
-    Registered second, after `refuse_a_missing_slash_on_github` and before the other GitHub
-    middlewares: it reads the path ``resolve_github_id_paths`` rewrote and a `HEAD` as the GET it is
-    rewritten to, and its refusal leaves through the version echo and the rate-limit headers as a
-    served route's 401 does.
+    Registered third, after `refuse_a_missing_slash_on_github` and
+    `answer_an_automation_or_its_tasks_with_an_empty_404`, and before the other GitHub middlewares:
+    it reads the path ``resolve_github_id_paths`` rewrote and a `HEAD` as the GET it is rewritten
+    to, and its refusal leaves through the version echo and the rate-limit headers as a served
+    route's 401 does.
     """
     try:
         await github.refuse_an_unserved_operation(request)
     except StarletteHTTPException as exc:
         return await _http_exception_handler(request, exc)
+    return await call_next(request)
+
+
+@_middleware(
+    lambda scope: (
+        scope["path"].startswith("/github/")
+        and not _a_github_route_serves(scope)
+        and not github.is_an_unserved_operation(scope["method"], scope["path"])
+        and _a_github_route_spelt_in_another_case(scope)
+    )
+)
+async def refuse_a_credential_on_a_github_route_spelt_in_another_case(request: Request, call_next):
+    """Answer with the refusal
+    ``backlot.routers.github.refuse_a_credential_on_a_github_route_spelt_in_another_case`` gives,
+    where it gives one, or with the agents backend's text 404 it answers a spelling in another
+    case of an `/agents/automations` operation with.
+
+    Registered after :func:`refuse_an_unserved_github_operation` and before
+    :func:`refuse_a_credential_on_an_agent_path`, so it runs inside the agent paths' refusal and
+    outside the unserved operations': a spelling in another case of an operation is refused here
+    rather than there, and a path under `/agents/` keeps the agents backend's answer. Its refusal
+    leaves through the version echo and the rate-limit headers as a served route's 401 does.
+    """
+    try:
+        answer = await github.refuse_a_credential_on_a_github_route_spelt_in_another_case(request)
+    except StarletteHTTPException as exc:
+        return await _http_exception_handler(request, exc)
+    if answer is not None:
+        return answer
     return await call_next(request)
 
 
@@ -429,9 +512,10 @@ async def refuse_a_credential_on_an_agent_path(request: Request, call_next):
     path, published or not; an `OPTIONS` whose credential resolves goes on to the router.
 
     Registered after `refuse_an_unserved_github_operation`, which keeps the paths an operation of
-    the baseline publishes on a family, and before the version echo and the rate-limit headers, so
-    the answers leave through them: no echo, and the five `x-ratelimit-*` as ``_github_routes``
-    and the state :func:`github.refused_an_unserved_operation_uncounted` reads give them.
+    ``backlot.routers.github._PUBLISHED_NOT_SERVED`` names on a family, and before the version echo
+    and the rate-limit headers, so the answers leave through them: no echo, and the five
+    `x-ratelimit-*` as ``_github_routes`` and the state
+    :func:`github.refused_an_unserved_operation_uncounted` reads give them.
     """
     try:
         answer = await github.refuse_a_credential_on_an_agent_path(request)
@@ -508,6 +592,80 @@ async def put_a_correlation_id_on_hubspot_answers(request: Request, call_next):
     response = await hubspot.correlate(request, response)
     response.headers.update(hubspot.rate_limit_headers(request, response.status_code))
     return response
+
+
+def _github_validated_route(scope: Scope) -> tuple[Callable, dict] | None:
+    """The route and path parameters of a `GET` that ``github.validators`` serves an `etag` for
+    (``github.validates``), or None."""
+    if scope["method"] != "GET":
+        return None
+    for route in github.router.routes:
+        match, child = route.matches(scope)
+        if match is Match.FULL:
+            if github.validates(route.endpoint):
+                return route.endpoint, child["path_params"]
+            return None
+    return None
+
+
+@_middleware(lambda scope: _github_validated_route(scope) is not None)
+async def report_github_validators(request: Request, call_next):
+    """Put an `etag`, a `vary` and, where real has one, a `last-modified` on the 200 of the
+    routes ``github.validates`` names (``github.validators``), and answer a request
+    ``github.is_not_modified`` finds matched with a 304 that carries those and the answer's other
+    headers but its body and those ``github.NOT_MODIFIED_DROPS`` names.
+
+    Registered before ``echo_github_api_version`` and ``report_github_rate_limit``, which makes it
+    the inner of them: the 304 carries their headers as the 200 does. A status other than 200, an
+    answer that is not a JSON body and one whose route put its own `etag` on it (a commit's `sha`
+    representation, which real tags with the commit's sha) go by untouched.
+    """
+    response = await call_next(request)
+    if (
+        response.status_code != 200
+        or not response.headers.get("content-type", "").startswith("application/json")
+        or "etag" in response.headers
+    ):
+        return response
+    endpoint, path_params = _github_validated_route(request.scope)
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    found = github.validators(endpoint, path_params, body)
+    if found is None:
+        return _rebuilt(response, body)
+    etag = found.etag
+    if github.is_not_modified(request, endpoint, etag, found.last_modified):
+        tagged = Response(status_code=304)
+        tagged.raw_headers = [
+            (name, value)
+            for name, value in response.raw_headers
+            if name not in github.NOT_MODIFIED_DROPS
+        ]
+    else:
+        # Real gzips the 200 of a route ``github.validators`` marks under an `Accept-Encoding`
+        # that takes gzip (`github.accepts_gzip`), sends it with no `content-length` and puts its
+        # `etag` behind `W/`, where the 304 above keeps it strong (api.github.com, 2026-12-07 and
+        # 2026-12-09). On 2026-12-14 (UTC) it left a 2-byte `[]` plain on `branches`,
+        # `statuses/{sha}` and the comments of an issue and a pull request, and gzipped a 33-byte
+        # answer.
+        compressed = found.gzips and github.accepts_gzip(request) and body != b"[]"
+        tagged = _rebuilt(response, gzip.compress(body, mtime=0) if compressed else body)
+        if compressed:
+            tagged.headers["content-encoding"] = "gzip"
+            del tagged.headers["content-length"]
+            request.state.github_gzipped = True
+            etag = f"W/{etag}"
+    tagged.headers["etag"] = etag
+    tagged.headers["vary"] = found.vary
+    if found.last_modified is not None:
+        tagged.headers["last-modified"] = found.last_modified
+    return tagged
+
+
+def _rebuilt(response: Response, body: bytes) -> Response:
+    """``response`` with its body, read out of the stream, as a ``Response`` of its own."""
+    rebuilt = Response(body, status_code=response.status_code)
+    rebuilt.raw_headers = response.raw_headers
+    return rebuilt
 
 
 @_middleware(lambda scope: _url_path(scope).startswith("/github"))
@@ -600,10 +758,9 @@ async def refuse_a_nul_in_a_name_a_github_route_reads(request: Request, call_nex
 
 @_middleware(lambda scope: errors.s3.owns(_url_path(scope)))
 async def refuse_an_s3_path_real_cannot_read(request: Request, call_next):
-    """Answer an `/s3` path whose escapes do not decode, or whose bucket holds a character no bucket
-    name holds, as real does (``s3.path_refusal``), ahead of the route and the credential.
-    Registered before ``answer_s3_with_request_ids``, which makes it the inner of the two, so the
-    refusal carries the request's ids."""
+    """Answer an `/s3` path real cannot read as real does (``s3.path_refusal``), ahead of the route
+    and the credential. Registered before ``answer_s3_with_request_ids``, which makes it the inner
+    of the two, so the refusal carries the request's ids."""
     refusal = s3.path_refusal(request.method, request.scope["raw_path"])
     return refusal if refusal is not None else await call_next(request)
 
@@ -631,8 +788,8 @@ async def answer_s3_with_request_ids(request: Request, call_next):
 async def report_github_rate_limit(request: Request, call_next):
     """Refuse a `/github` request whose window is already spent, real's 403 (see
     ``backlot.routers.github.rate_limit_refusal``), and otherwise put the five `x-ratelimit-*`
-    headers on the answer real carries them on, 200 and error alike, counting each against the
-    caller's window for the resource (``backlot.routers.github.rate_limit_headers``).
+    headers on the answer real carries them on, 200, 304 and error alike, counting each but a 304
+    against the caller's window for the resource (``backlot.routers.github.rate_limit_headers``).
 
     Middleware for the reason the version echo is: the headers ride on answers no route handler
     builds, the exception handlers' 401s and 404s and the raw and diff media types' own responses
@@ -1080,9 +1237,15 @@ def _google_route_match(scope: Scope) -> Match:
 
 def _google_path_not_routed_as_sent(scope: Scope) -> bool:
     """Whether this scope's path is a Google family path whose raw path ends in a slash, or that no
-    Google route serves under its method."""
+    Google route serves under its method. Drive's and Gmail's mounts alone and a path that runs on
+    from one (`/drive/v3x`) are family paths too, where the editor APIs' are those under their
+    mount."""
     path = scope["path"]
-    if not any(path.startswith(f"{p}/") for p in errors.google.PREFIXES):
+    family = errors.google.family(path)
+    if family is None or (
+        family == errors.google.EDITOR
+        and not any(path.startswith(f"{p}/") for p in errors.google.PREFIXES)
+    ):
         return False
     raw = scope.get("raw_path") or path.encode()
     return raw.endswith(b"/") or _google_route_match(scope) is not Match.FULL
@@ -1095,7 +1258,9 @@ async def route_a_google_path_the_way_google_does(request: Request, call_next):
     against the five hosts, on the spellings ``tests/test_google.py::_SLASHED_ROWS`` lists. And an
     operation Google publishes that no route here serves under the request's method is refused as a
     served route refuses before it runs, ahead of the router's 404 or 405
-    (``backlot.routers.google.refuse_an_unserved_operation``).
+    (``backlot.routers.google.refuse_an_unserved_operation``). A standard method no Drive or
+    Gmail operation serves is the front end's HTML 404 instead
+    (``backlot.routers.google.front_end_not_found``).
 
     An escaped slash is not one of them — `values/A1%2F` is real's 400 `Unable to parse range: A1/`
     — so the slashes counted are the raw path's. Nor is a run of slashes inside a path:
@@ -1115,6 +1280,12 @@ async def route_a_google_path_the_way_google_does(request: Request, call_next):
     request.scope["path"] = path[: len(path) - slashes]
     match = _google_route_match(request.scope)
     if match is not Match.FULL:
+        if (
+            errors.google.family(path) in (errors.google.DRIVE, errors.google.GMAIL)
+            and request.method in ("GET", "POST", "PUT", "PATCH", "DELETE")
+            and not google.is_an_unserved_operation(request)
+        ):
+            return google.front_end_not_found(request)
         try:
             google.refuse_an_unserved_operation(request)
         except StarletteHTTPException as exc:
@@ -1124,15 +1295,60 @@ async def route_a_google_path_the_way_google_does(request: Request, call_next):
     return await call_next(request)
 
 
+#: The prefixes of the Drive and Gmail batch endpoints of www.googleapis.com.
+_BATCH_ENDPOINTS = ("/batch/drive/", "/batch/gmail/")
+
+
+def _a_www_googleapis_target_the_front_end_answers(scope: Scope) -> bool:
+    """Whether this scope's path is one of www.googleapis.com that no route here serves and the
+    front end answers itself: a path under `/drive` that is no family path, a `GET`, a `PUT`, a
+    `PATCH` or a `DELETE` under a batch endpoint (:data:`_BATCH_ENDPOINTS`), and a path under
+    `/upload/drive`."""
+    path = _url_path(scope).rstrip("/")
+    method = scope["method"]
+    if errors.google.family(path) is not None:
+        return False
+    if path.startswith("/upload/drive"):
+        return path == "/upload/drive" or path.startswith("/upload/drive/")
+    if path.startswith("/drive"):
+        return True
+    return path.startswith(_BATCH_ENDPOINTS) and method in ("GET", "PUT", "PATCH", "DELETE")
+
+
+@_middleware(_a_www_googleapis_target_the_front_end_answers)
+async def answer_a_www_googleapis_target_no_route_serves_as_the_front_end_does(
+    request: Request, call_next
+):
+    """Answer a target :func:`_a_www_googleapis_target_the_front_end_answers` names: a `GET`, a
+    `HEAD` or a `DELETE` under `/upload/drive` with the uploads' 405
+    (``google.upload_server_refusal``), and a `GET`, a `POST`, a `PUT`, a `PATCH` or a `DELETE`
+    elsewhere with the 404 page (``google.front_end_not_found``); another method goes on to the
+    router. Measured on www.googleapis.com with no credential and one connection per request:
+    `GET /drive`, `/drive/v1/about`, `/batch/drive/v3` and `/batch/drive/v3/` were that page on
+    2026-11-27 (UTC), and so were a `POST`, a `PUT`, a `PATCH` and a `DELETE` on `/drive`,
+    `GET /batch/drive/v2`, `/batch/gmail/v1` and `/batch/drive/v3/x`, and a `PUT`, a `PATCH` and a
+    `DELETE` on `/batch/drive/v3` on 2026-11-28."""
+    if request.url.path.startswith("/upload/"):
+        if request.method in ("GET", "HEAD", "DELETE"):
+            return google.upload_server_refusal()
+        return await call_next(request)
+    if request.method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+        return google.front_end_not_found(request)
+    return await call_next(request)
+
+
 @_middleware(lambda scope: errors.atlassian.is_confluence(_url_path(scope)))
-async def refuse_an_illegal_confluence_charset(request: Request, call_next):
+async def refuse_a_confluence_content_type_spring_fails(request: Request, call_next):
     """Answer a Spring Confluence request whose `Content-Type` carries a charset Java cannot name
-    with the empty 500 real answers (``atlassian.refuse_a_spring_confluence_charset``), ahead of
+    with the empty 500 real answers (``atlassian.refuse_a_spring_confluence_charset``), and then one
+    its multipart parser fails (``atlassian.refuse_a_spring_confluence_multipart``), ahead of
     routing. Registered before the slash rewrite, which makes it the inner of the two, so it reads
     the path that rewrite leaves and the spelling it keeps; the front door stays outside both, so
     the gateway's `PATCH` 405 still comes first.
     """
     refused = atlassian.refuse_a_spring_confluence_charset(request)
+    if refused is None:
+        refused = atlassian.refuse_a_spring_confluence_multipart(request)
     if refused is not None:
         return refused
     return await call_next(request)
@@ -1224,8 +1440,14 @@ async def resolve_github_id_paths(request: Request, call_next):
 
 
 def _a_github_path_holding_an_escaped_slash(scope: Scope) -> bool:
+    """Whether this scope's `/github` path holds a `%2F` as sent and is not already the path as
+    sent, which :func:`route_a_github_route_spelt_with_an_escape_as_sent` makes it."""
     raw = scope.get("raw_path") or b""
-    return raw.startswith(b"/github/") and re.search(rb"%2[Ff]", raw) is not None
+    return (
+        raw.startswith(b"/github/")
+        and re.search(rb"%2[Ff]", raw) is not None
+        and scope["path"] != raw.decode("latin-1")
+    )
 
 
 def _github_path_as_real_routes_it(scope: Scope) -> str:
@@ -1283,10 +1505,107 @@ async def route_a_github_path_the_way_github_does(request: Request, call_next):
     return await call_next(request)
 
 
+def _github_path_by_login(path: str) -> str:
+    """``path`` with a `/github/repositories/{id}` or `/github/organizations/{id}` in front read as
+    the `/github/repos/{owner}/{repo}` or `/github/orgs/{org}` it stands for
+    (:func:`resolve_github_id_paths`), with `-` for the owner and the id for the name, so the
+    GitHub routes can be matched against it."""
+    for by_id, by_login in (
+        ("/github/repositories/", "/github/repos/-/"),
+        ("/github/organizations/", "/github/orgs/"),
+    ):
+        if path.startswith(by_id):
+            return by_login + path.removeprefix(by_id)
+    return path
+
+
+def _a_github_route_spelt_with_an_escape(scope: Scope) -> bool:
+    """Whether real routes this scope's `/github` path as decoded (:func:`_github_routes`) but not
+    as sent: an escape, in either case of hex, in a segment the route spells out rather than reads
+    as a parameter. A path holding a `%2F` is read as
+    :func:`route_a_github_path_the_way_github_does` routes it, and an id-keyed one as
+    :func:`_github_path_by_login` reads it."""
+    raw = scope.get("raw_path") or b""
+    if not raw.startswith(b"/github/") or b"%" not in raw:
+        return False
+    decoded = (
+        _github_path_as_real_routes_it(scope)
+        if _a_github_path_holding_an_escaped_slash(scope)
+        else scope["path"]
+    )
+    sent = raw.decode("latin-1")
+    return _github_routes({**scope, "path": _github_path_by_login(decoded)}) and not _github_routes(
+        {**scope, "path": _github_path_by_login(sent)}
+    )
+
+
+@_middleware(_a_github_route_spelt_with_an_escape)
+async def route_a_github_route_spelt_with_an_escape_as_sent(request: Request, call_next):
+    """Route a `/github` path with an escape in a segment its route spells out as real routes it:
+    as the path as sent, which no route serves, so it answers as a path real does not route
+    (:func:`_github_routes`).
+
+    Measured against api.github.com on 2026-11-20 (UTC) over raw HTTP/1.1 on TLS, each request with
+    its own cache-buster. With a token, a `GET` of `/rate%5Flimit`, `/rate%5flimit`,
+    `/%72ate_limit`, `/z%65n`, `/rep%6Fs/psf/requests`, `/repos/psf/requests/issue%73`,
+    `/repositories/1362490/issue%73`, `/re%70ositories/1362490/issues`,
+    `/organizati%6Fns/50630501/repos`, `/organizations/50630501/rep%6Fs`,
+    `/rep%6Fs/psf/requests/contents/src%2Frequests%2Fapi.py` and
+    `/repos/psf/requests/c%6Fntents/src%2Frequests%2Fapi.py` was the 404 of `/nosuchroute`, byte for
+    byte, with none of the five `x-ratelimit-*` and no `x-github-api-version-selected`, where the
+    spelling with no escape was a 200. `/rep%6Fs/psf/requests%2Fnope` was that 404 as well, where
+    `/repos/psf/requests%2Fnope` was the repository route's 404 with the five and the echo;
+    `/repos/psf/requests/c%6Fntents/src/` and `/rep%6Fs/psf/re%00quests` were that 404 too, where
+    `/repos/psf/requests/contents/src/` was a 302 and `/repos/psf/re%00quests` a 400; and
+    `/repos/ps%66/requests` and `/organizations/5063050%31/repos` were the 200 of the spelling with
+    no escape. With `Bearer nope`, `/z%65n`, `/rate%5Flimit`, `/rep%6Fs/psf/requests`,
+    `/agent%73/repos/psf/requests/nosuch` and `/agents/rep%6Fs/psf/requests/nosuch` were that 404
+    too, where `/zen` and `/agents/repos/psf/requests/nosuch` were the 401 "Bad credentials". With
+    no `Authorization`, `/rate%5Flimit`, `/rep%6Fs/psf/requests`, `/rep%6Fs/psf/re%00quests`,
+    `/repos/psf/requests/issue%73`, `/z%65n` and `/agents/rep%6Fs/psf/requests/nosuch` were the 404
+    of `/nosuchroute` with the five.
+
+    Registered after :func:`route_a_github_path_the_way_github_does` and
+    :func:`resolve_github_id_paths`, which makes it the outer of the three, so an id-keyed path is
+    rewritten before its id is resolved.
+    """
+    request.scope["path"] = request.scope["raw_path"].decode("latin-1")
+    return await call_next(request)
+
+
+@_middleware(
+    lambda scope: (
+        errors.atlassian.owns(_url_path(scope))
+        and re.sub("/{2,}", "/", _url_path(scope)).startswith("/atlassian/rest/")
+        and errors.atlassian.is_unsupported_browser(Headers(scope=scope).get("user-agent"))
+    )
+)
+async def redirect_an_unsupported_browser_off_jira(request: Request, call_next):
+    """Redirect a Jira REST request from Internet Explorer 11 to the unsupported-browser page, as
+    Jira does (``atlassian.unsupported_browser_redirect``), ahead of every route and every refusal
+    Jira itself gives: its 415, its 406, the body it cannot parse, its 404s, an `OPTIONS` and
+    Spring's 500 for an `Accept` it cannot sort alike.
+
+    Registered before :func:`refuse_a_bearer_jira_cannot_read`, so it runs inside it and inside the
+    front door: the Connect-token 403, the CDN's 400 for a `%00` and the edge's 400 for a `PATCH`
+    are answered first, as on real. Confluence is not here: both its mounts answered the same
+    `User-Agent` as `curl/8` (``errors.atlassian.is_unsupported_browser``). The path under the mount
+    is read with each run of slashes as one, as the gateway routes it, since the slash rewrite runs
+    inside this one: `//rest/api/3/serverInfo` and `///rest/api/3/serverInfo` redirected too (Jira
+    Cloud, 2026-11-17).
+    """
+    request.scope["atlassian_unsupported_browser"] = True
+    return atlassian.unsupported_browser_redirect(request)
+
+
 @_middleware(
     lambda scope: (
         scope["method"] != "OPTIONS"
-        and _url_path(scope).startswith("/atlassian/rest/")
+        and errors.atlassian.owns(_url_path(scope))
+        and errors.atlassian.jira_gateway_path(
+            (scope.get("raw_path") or scope["path"].encode()).decode("latin-1"),
+            "HEAD" if getattr(Request(scope).state, "answering_head", False) else scope["method"],
+        )
         and auth.atlassian_bearer_unreadable(Request(scope))
     )
 )
@@ -1303,11 +1622,16 @@ async def refuse_a_bearer_jira_cannot_read(request: Request, call_next):
 
     The body is spelled the way real spells it, a space after the colon (fifteen of them on
     2026-09-30), or is the XML for the `Accept` values ``errors.atlassian.connect_token_answer``
-    names, and this runs inside :func:`answer_head_as_the_get_without_its_body`: a
-    `HEAD` is refused as its GET is and so carries no `content-length`, as real's did on
+    names, and this runs inside :func:`answer_head_as_the_get_without_its_body`: a `HEAD` is read as
+    the `HEAD` it was sent as, and a refused one carries no `content-length`, as real's did on
     `serverInfo` and on `nopesuchroute` the same day. An `OPTIONS` is not refused here: real answers
     one with an unreadable bearer as it answers one with none
-    (``backlot.routers.atlassian._options_answer``).
+    (``backlot.routers.atlassian._options_answer``), and did on `/`, `/foo`, `/browse/` and
+    `/browse/x` (Jira Cloud, 2026-11-19). The path under the mount is read as sent, since the slash
+    rewrite runs inside this one, and the request is refused when
+    ``errors.atlassian.jira_gateway_path`` puts it on Jira's side of the site, `/rest` itself
+    included: `//rest/api/3/serverInfo`, `///rest/api/3/serverInfo`, `/rest`, `//rest` and `///rest`
+    were refused as `/rest/api/3/serverInfo` was (Jira Cloud, 2026-11-17).
     """
     media_type, body = errors.atlassian.connect_token_answer(request.headers.get("accept"))
     return Response(body, status_code=403, media_type=media_type)
@@ -1436,7 +1760,8 @@ app.add_middleware(_ReadAGoogleBodyUnderItsCoding)
 # 401 and `HEAD /v1/nonexistent_thing/xyz` the URL's 400 on 2026-09-22, each with the
 # `content-length` and `content-type` of the GET body beside it (178 and 145 bytes). Drive and
 # Gmail answered each route served here that way on 2026-10-11, refusals included
-# (``errors.google.head_content_length`` lists them), and the other three Google hosts refuse the
+# (``errors.google.head_content_length`` lists them), and so did Drive v2's `about` and
+# `/drive/v2/nope` on 2026-11-28 (UTC), with no credential; the other three Google hosts refuse the
 # method (``errors.google.refuses_head``, asked by the middleware above). What the vendors do NOT
 # share is the length — see ``errors.head_content_length``, asked below. `/health` and `/_meta` are
 # Backlot's own routes, with no vendor to measure against: a `HEAD /health` is the shape a liveness
@@ -1447,6 +1772,7 @@ _HEAD_IS_THE_GET_WITHOUT_ITS_BODY = (
     "/atlassian",
     "/notion",
     "/drive/v3",
+    "/drive/v2",
     "/gmail/v1",
     "/hubspot",
     "/health",
@@ -1535,7 +1861,9 @@ async def answer_an_atlassian_write_that_fails(request: Request, call_next):
 )
 async def answer_head_as_the_get_without_its_body(request: Request, call_next):
     """Answer a `HEAD` as the `GET` with the body left off, which is how real GitHub, both Atlassian
-    products, Notion, Drive, Gmail and HubSpot answer one.
+    products, Notion, Drive, Gmail and HubSpot answer one — but for a `HEAD` on one of GitHub's
+    `/agents/automations`, `/agents/repos` or `/agents/tasks` operations, which real's agents
+    backend refuses with a 405 (:func:`errors.github.head_method_not_allowed`).
 
     FastAPI's ``APIRoute`` does not add `HEAD` to a GET route the way Starlette's ``Route`` does, so
     without this a `HEAD` on a route that serves the GET is a 405, whatever the GET answers. Real
@@ -1559,10 +1887,10 @@ async def answer_head_as_the_get_without_its_body(request: Request, call_next):
     `content-length` a client reads a `HEAD` for is the GET body's length and computing the body is
     the only way to have that number; a `HEAD` costs what its GET costs, here as on real.
 
-    What the vendors do NOT share is the `content-length`: GitHub and HubSpot declare the length
-    of the body the `GET` would have carried (HubSpot's `HEAD` on `search` declared the 229 of its
-    `GET`'s 405 page, measured 2026-10-19), and Atlassian's, Google's and Notion's answers split,
-    so that header is asked for rather than assumed, through ``errors.head_content_length``. The
+    What the vendors do NOT share is the `content-length`: HubSpot declares the length of the
+    body the `GET` would have carried (its `HEAD` on `search` declared the 229 of its `GET`'s 405
+    page, measured 2026-10-19), and Atlassian's, GitHub's, Google's and Notion's answers split, so
+    that header is asked for rather than assumed, through ``errors.head_content_length``. The
     request is marked ``answering_head`` on its state for ``errors.google.jsonp_callback`` and
     ``routers.github._validate_api_version``, which read it.
 
@@ -1579,6 +1907,9 @@ async def answer_head_as_the_get_without_its_body(request: Request, call_next):
     request.state.answering_head = True
     response = await call_next(request)
     request.scope["method"] = "HEAD"
+    refusal = errors.head_method_not_allowed(request, response)
+    if refusal is not None:
+        return refusal
     length = 0
     async for chunk in response.body_iterator:
         length += len(chunk)
@@ -1608,8 +1939,10 @@ async def report_failed_jira_login(request: Request, call_next):
     a site with no public project on 2026-09-04.
     """
     response = await call_next(request)
-    # the path once the slash rewrite inside this has run
-    if request.url.path.startswith("/atlassian/rest/"):
+    # the path once the slash rewrite inside this has run, anywhere but Confluence's: real sent the
+    # header at `/rest`, `//rest` and `///rest` as at `/rest/nope` (2026-11-17), and on the site's
+    # web pages and at `/wikix` (2026-11-19), Jira Cloud both days
+    if not errors.atlassian.is_confluence(request.url.path):
         if auth.atlassian_caller(request).is_anonymous:
             response.headers["X-Seraph-LoginReason"] = "AUTHENTICATED_FAILED"
     return response
@@ -1695,8 +2028,8 @@ def _some_slack_route_matches(scope: Scope) -> bool:
 async def answer_an_unserved_slack_method(request: Request, call_next):
     """A request to a `/slack/api/` path no Slack route matches, by one of
     ``slack.UNSERVED_METHODS``, is answered as real answers it (``slack.unserved_answer``).
-    Registered before ``parse_slack_form``, which makes it the inner of the two: a body real refuses
-    is refused first, as real refuses it, and a token sent in the body is read here."""
+    Registered before ``parse_slack_form``, which makes it the inner of the two: a query or a body
+    real refuses is refused first, as real refuses it, and a token sent in the body is read here."""
     answer = slack.unserved_answer(request)
     if answer is not None:
         return answer
@@ -1705,24 +2038,53 @@ async def answer_an_unserved_slack_method(request: Request, call_next):
 
 @_middleware(
     lambda scope: (
-        scope["method"] != "GET"
-        and scope["method"] in slack.UNSERVED_METHODS
-        and slack.method_name(scope["path"]) is not None
+        scope["method"] in slack.UNSERVED_METHODS and slack.method_name(scope["path"]) is not None
     )
 )
 async def parse_slack_form(request: Request, call_next):
-    """Read the body of a Slack request with one, any of ``slack.UNSERVED_METHODS`` but `GET`, to a
-    path ``slack.method_name`` reads as a method's name, served here or not, before the method runs,
-    as real does (``slack.read_body``): answer one real refuses with its error, or stash the
-    arguments it carries for the router's param lookup and the token's (``slack._param``,
-    ``auth.slack_token``)."""
+    """Read the query string of a Slack request by any of ``slack.UNSERVED_METHODS``, and its body
+    but on a `GET`, to a path ``slack.method_name`` reads as a method's name, served here or not,
+    before the method runs, as real does (``slack.registered_query``, ``slack.read_body``): answer
+    one real refuses with its error, or stash the arguments the body carries for the router's param
+    lookup and the token's (``slack._param``, ``auth.slack_token``).
+
+    A name real does not take in the query is refused ahead of any refusal of the body, a name it
+    does not take in the body ahead of an array in the query, and that array ahead of the body's
+    other refusals. Measured against slack.com/api on 2026-12-09 on `api.test`, `auth.test`,
+    `conversations.list` and a method no route here serves: a query name real does not take was
+    refused under no token, a bogus one, a bogus `token` query parameter and a user token that
+    resolves, and ahead of an unreadable `limit`; an array was refused under a bogus token and the
+    user token."""
     method = slack.method_name(request.scope["path"])
-    content_type = slack.post_content_type(request)
-    args, error = slack.read_body(request.method, content_type, await request.body(), method)
+    _, error = slack.registered_query(request)
+    if request.method != "GET" and error != "invalid_arg_name":
+        content_type = slack.post_content_type(request)
+        args, body_error = slack.read_body(
+            request.method,
+            content_type,
+            await request.body(),
+            method,
+            bool(request.scope.get("query_string")),
+        )
+        no_credential = method == "api.test" and not slack._credential_sent(request)
+        if no_credential and content_type.split(";", 1)[0] == "application/json":
+            # With no credential `api.test` reads no member of a JSON body and refuses none.
+            args = slack.JsonArgs()
+            if body_error in slack.JSON_REFUSALS:
+                body_error = None
+        elif error is None and body_error in slack.JSON_REFUSALS:
+            # Real reads the credential ahead of these two refusals and answers its error, and an
+            # array in the query string ahead of the credential: `?a[]=1` beside `{` is
+            # `invalid_array_arg` under a bogus token and none (slack.com/api, 2026-12-12).
+            _, credential_error = slack._caller_or_error(request)
+            if credential_error is not None:
+                return credential_error
+        if error is None or body_error == "invalid_arg_name":
+            error = body_error
+        request.state._form = args
     if error is not None:
-        request.state.slack_body_refused = True
+        request.state.slack_arguments_refused = True
         return JSONResponse({"ok": False, "error": error})
-    request.state._form = args
     return await call_next(request)
 
 
@@ -1731,16 +2093,15 @@ async def warn_slack_post_charset(request: Request, call_next):
     """Add the charset warning ``slack.post_charset_warning`` decides to a Slack POST's answer.
 
     Middleware because the answers it goes on are built all over the router, the refusals of
-    ``slack._caller_or_error`` and ``slack._missing_argument`` among them. The body is rendered
-    again by ``JSONResponse``, which renders every Slack answer, so a warned answer is the unwarned
-    one's bytes with the two keys added; ``slack.attach_warning`` says where they go. A body
-    ``parse_slack_form`` refuses is answered with no warning, as real answers it.
+    ``slack._caller_or_error`` and ``slack._missing_argument`` among them. ``slack.attach_warning``
+    places the two keys before ``render_slack_callback_and_pretty`` escapes the whole answer.
+    A query or a body ``parse_slack_form`` refuses is answered with no warning, as real answers it.
     """
     warning = slack.post_charset_warning(
         slack.post_content_type(request), bool(await request.body())
     )
     response = await call_next(request)
-    refused = getattr(request.state, "slack_body_refused", False)
+    refused = getattr(request.state, "slack_arguments_refused", False)
     if warning is None or response.status_code != 200 or refused:
         return response
 
@@ -1751,6 +2112,118 @@ async def warn_slack_post_charset(request: Request, call_next):
         status_code=response.status_code,
         headers=headers,
     )
+
+
+def _registered_last(pairs, name: str) -> str | None:
+    """The value of the last of `pairs` whose name real registers as `name`, or None. A name is
+    read by ``slack._registered_name``: ` callback`, a space ahead of it, is `callback`, and
+    `callback[]` is no `callback`."""
+    found = None
+    for raw_name, raw_value in pairs:
+        if raw_value is not None and slack._registered_name(raw_name) == (name, False):
+            try:
+                found = raw_value.decode("utf-8")
+            except UnicodeDecodeError:
+                found = slack.Undecodable(raw_value)
+    return found
+
+
+def _slack_shaping_param(request: Request, sent: bytes, name: str) -> str | None:
+    """The `callback` or `pretty` that shapes a Slack answer: the body's where it sends one, else
+    the query string's, whether or not real refuses either. A multipart or form body is read as
+    ``slack.read_post_body`` reads one, on a method but `GET`, and a JSON object under
+    `application/json` on a `POST` alone.
+
+    On 2026-12-11 real answered each row of ``tests/test_slack.py::_SLACK_BODY_BEFORE_QUERY`` as
+    that table gives it. On 2026-12-10 a `text/plain` body `callback=f&pretty=1&foo=bar` and a
+    `GET`'s form body sending the same were read as no body: neither shaped the answer or put `foo`
+    in `args`."""
+    if request.method != "GET" and sent:
+        content_type = slack.post_content_type(request)
+        pairs = slack._multipart_parts(content_type, sent)
+        if pairs is None and content_type.lower().startswith(slack._FORM):
+            pairs = slack._form_pairs(sent)
+        if pairs is not None:
+            found = _registered_last(pairs, name)
+        elif request.method == "POST" and content_type.split(";", 1)[0] == "application/json":
+            found = slack.json_members(sent, raw_text=True).get(name)
+        else:
+            found = None
+        if found is not None:
+            return found
+    return _registered_last(slack._query_pairs(request.scope.get("query_string", b"")), name)
+
+
+#: The `callback` names slack.com/api wraps an answer in, as
+#: :func:`render_slack_callback_and_pretty` records.
+_SLACK_CALLBACK_NAME = re.compile(r"[A-Za-z0-9._-]+")
+
+
+@_middleware(
+    lambda scope: (
+        _url_path(scope).startswith("/slack/api/") and scope["method"] in slack.UNSERVED_METHODS
+    )
+)
+async def render_slack_callback_and_pretty(request: Request, call_next):
+    """Escape each Slack JSON answer, indenting it for `pretty` and wrapping it for `callback`.
+
+    On 2026-10-10 slack.com/api answered all twelve methods measured, `not_authed`, `invalid_auth`
+    and `unknown_method` under `application/json; charset=utf-8`. Apply that type and
+    ``slack.escape_json`` together, after any POST warning and before the callback's own slashes.
+
+    Measured against slack.com/api on 2026-10-20: `callback=f` answered `/* */ f(<JSON>);` under
+    `application/json; charset=utf-8` on `auth.test`'s `not_authed`, `api.test`,
+    `conversations.list`'s `invalid_arguments`, `emoji.list` and a name no method has
+    (`unknown_method`), and an empty `callback` answered plain. A `pretty` that is present,
+    non-empty and not `0` (`1`, `2`, `true`, `false`, `x` and `yes` among them) answers the JSON
+    at four-space indent with a trailing newline, which comes after the `;` when both are sent. A
+    `callback` UTF-8 cannot encode, a lone surrogate a JSON body carries, leaves the answer plain
+    and unindented. On 2026-12-10 `api.test` shaped its `invalid_array_arg` and `invalid_arg_name`
+    the same way, answered `?callback=f` by `PUT`, `PATCH` and `DELETE` as by `GET`, and
+    `PUT nonexistent.method?callback=f&pretty=1` answered the wrap around the indented
+    `unknown_method`. On 2026-12-11 `api.test?callback=%FF` answered unwrapped, and
+    `?callback=%FF&pretty=1` and `?pretty=%FF` indented: a `callback` whose bytes are not UTF-8
+    wraps nothing, and such a `pretty` indents. On 2026-12-13 `api.test` wrapped each `callback`
+    made of ASCII letters, digits, `.`, `_` and `-` (`a`, `A9`, `1a`, `_a`, `a-b`, `a.b`, `.a`,
+    `a.`, `a..b`, `a.b.c.d` among them) and answered as with no `callback` one holding any other
+    character: each of the other 29 ASCII punctuation characters, a space, a tab and `é` between
+    `a` and `b`, `$a` and `a[0]`; `?callback=a/b&pretty=1` answered the indented JSON unwrapped
+    (:data:`_SLACK_CALLBACK_NAME`). `<script>` is one of those. On 2026-12-14
+    `api.test?callback=q.r` answered a form or JSON body's `callback=a/b` unwrapped and wrapped a
+    JSON body's `f.g` in `f.g`: a body's `callback` is held to the same names, and the query's
+    wraps nothing when the body sends one outside them.
+
+    Only a JSON 200 is shaped. The router's 405 and the 404 pages keep their own types and
+    bodies. Registered outside :func:`parse_slack_form` and :func:`warn_slack_post_charset` so
+    their refusals and warnings get the same rendering as a method's answer.
+    """
+    sent = await request.body() if request.method != "GET" else b""
+    response = await call_next(request)
+    if response.status_code != 200 or response.headers.get("content-type") != "application/json":
+        return response
+    callback = _slack_shaping_param(request, sent, "callback")
+    pretty = _slack_shaping_param(request, sent, "pretty")
+    wrap = callback if callback and not isinstance(callback, slack.Undecodable) else None
+    indent = pretty is not None and pretty != "" and pretty != "0"
+    try:
+        wrap_bytes = wrap.encode("utf-8") if wrap is not None else None
+    except UnicodeEncodeError:
+        wrap_bytes = None
+        indent = False
+    if wrap_bytes is not None and _SLACK_CALLBACK_NAME.fullmatch(wrap) is None:
+        wrap_bytes = None
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    if indent:
+        body = json.dumps(json.loads(body), ensure_ascii=False, indent=4).encode("utf-8")
+    body = slack.escape_json(body)
+    if wrap_bytes is not None:
+        body = b"/* */ " + wrap_bytes + b"(" + body + b");"
+    if indent:
+        body += b"\n"
+    rendered = _rebuilt(response, body)
+    rendered.headers["content-type"] = "application/json; charset=utf-8"
+    rendered.headers["content-length"] = str(len(body))
+    return rendered
 
 
 #: The headers Cloudflare puts beside the `Content-Type` of its answers to a `CONNECT`, a `PURGE`
@@ -1905,6 +2378,39 @@ async def drop_what_slack_drops_off_the_end_of_a_path(request: Request, call_nex
     return await call_next(request)
 
 
+def _notion_brotli(scope: Scope) -> bool:
+    return (
+        _at_or_under(_url_path(scope), ("/notion",))
+        and scope["method"] not in _CLOUDFLARE_METHOD
+        and any(
+            coding.strip().lower() == b"br"
+            for name, value in scope["headers"]
+            if name.lower() == b"content-encoding"
+            for coding in value.split(b",")
+        )
+    )
+
+
+@_middleware(_notion_brotli)
+async def refuse_notion_brotli_with_cloudflare(request: Request, call_next):
+    """Answer a `/notion` request whose `Content-Encoding` names `br` among its codings, in any
+    case, with Cloudflare's 403 block page naming `notion.com` (``hubspot.cloudflare_block``), ahead
+    of the route, the body and the credential.
+
+    On 2026-11-15 (UTC) api.notion.com blocked `br` on `POST /v1/search` with a token, without one
+    and with a header of `identity` before it, on `/v1/search/`, `GET /v1/search`,
+    `GET /v1/users/me`, a database's query, `POST /v1/nosuch` and `GET /`, and by `HEAD`, `OPTIONS`,
+    `PATCH`, `DELETE` and `PUT`; on 2026-10-27 `br` drew it for a plain, Brotli-compressed or empty
+    body, and `BR` and `gzip, br` for a plain one. `TRACE` and `PURGE` drew the answers they draw
+    with no coding, which are left to what answers the method here. Registered inside
+    :func:`refuse_a_repeated_header_on_notion_linear_fireflies_and_hubspot`, and so inside the front
+    door's refusals of a target and a `Host`: on 2026-11-15 real answered `br` beside two
+    `Authorization` headers with that 400, and beside a bracketed `Host`, a `\\` first in the path
+    or `%zz`, `%00` or a control byte in it with its front door's 400."""
+    seed = f"{request.method} {request.url.path}?{request.url.query}"
+    return hubspot.cloudflare_block(request, host="notion.com", ray=synth.cloudflare_ray_id(seed))
+
+
 @_middleware(
     lambda scope: (
         _at_or_under(_url_path(scope), ("/hubspot",))
@@ -1924,6 +2430,46 @@ async def answer_a_header_value_cloudflare_blocks_on_hubspot(request: Request, c
     return hubspot.cloudflare_block(request)
 
 
+#: How long Cloudflare keeps reading a request body after it answers a repeated header with its
+#: 400 page, and how long a pause in the writing it tolerates before it stops.
+_CLOUDFLARE_BODY_READ_SECONDS = 30.0
+_CLOUDFLARE_BODY_PAUSE_SECONDS = 5.0
+
+
+class _CloudflarePageThenTheBody(Response):
+    """:data:`backlot.request_target.CLOUDFLARE_PAGE`'s 400, sent ahead of the request body, which
+    it then reads to its end, stopping at 30 seconds from ``head_at`` or at a 5-second pause in the
+    writing, as Cloudflare did: on 2026-10-31 (UTC) it took every byte of bodies up to 256 MiB on
+    Linear and 32 MiB on Fireflies, Notion and HubSpot, the page readable after the first 196,608
+    bytes, and closed at 29.1 to 29.7 seconds, or at a 5-second pause where a 4-second one kept the
+    connection. It reads ``receive`` itself: uvicorn's scope names ASGI 2.3, and below 2.4 a
+    ``StreamingResponse`` also listens for the disconnect on ``receive``, taking the body's chunks
+    from a reader beside it."""
+
+    def __init__(self, head_at: float) -> None:
+        super().__init__(
+            request_target.CLOUDFLARE_PAGE,
+            status_code=400,
+            headers={"Content-Type": "text/html", "Connection": "close"},
+        )
+        self.head_at = head_at
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await send({"type": "http.response.start", "status": 400, "headers": self.raw_headers})
+        await send({"type": "http.response.body", "body": self.body, "more_body": True})
+        deadline = self.head_at + _CLOUDFLARE_BODY_READ_SECONDS
+        more = True
+        while more and (left := deadline - time.monotonic()) > 0:
+            try:
+                message = await asyncio.wait_for(
+                    receive(), min(_CLOUDFLARE_BODY_PAUSE_SECONDS, left)
+                )
+            except TimeoutError:
+                break
+            more = message["type"] == "http.request" and message.get("more_body", False)
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
 @_middleware(
     lambda scope: (
         _at_or_under(_url_path(scope), ("/notion", "/linear", "/fireflies", "/hubspot"))
@@ -1935,20 +2481,16 @@ async def refuse_a_repeated_header_on_notion_linear_fireflies_and_hubspot(
 ):
     """Answer a `/notion`, `/linear`, `/fireflies` or `/hubspot` request that carries
     `Authorization` or one of the five conditional headers more than once with
-    :data:`backlot.request_target.CLOUDFLARE_PAGE`'s 400, ahead of the route, the body and the
-    credential. api.linear.app and api.fireflies.ai answered a repeated `Authorization` on
-    2026-10-19 (UTC) to two copies of a key, a key and `nope` in either order, a key and an empty
-    value, two empty values, three copies and a second header named in lower case; on
-    `POST /graphql` with a query, with no bytes, with `{` and with a body past each vendor's size
-    limit, on `GET /graphql`, on `HEAD /graphql`, which declared the 155 bytes and sent none, and
-    on `POST /nosuch` and `POST /`. Both closed the connection after it (`GET /graphql`,
-    2026-10-23). Which headers, on all four vendors, is
+    :data:`backlot.request_target.CLOUDFLARE_PAGE`'s 400, ahead of the route and the credential, and
+    read the request body after it (:class:`_CloudflarePageThenTheBody`). api.linear.app and
+    api.fireflies.ai answered a repeated `Authorization` on 2026-10-19 (UTC) to two copies of a key,
+    a key and `nope` in either order, a key and an empty value, two empty values, three copies and a
+    second header named in lower case; on `POST /graphql` with a query, with no bytes, with `{` and
+    with a body past each vendor's size limit, on `GET /graphql`, on `HEAD /graphql`, which declared
+    the 155 bytes and sent none, and on `POST /nosuch` and `POST /`. Both closed the connection
+    after it (`GET /graphql`, 2026-10-23). Which headers, on all four vendors, is
     :func:`backlot.auth.repeated_cloudflare_refused_header`'s."""
-    return Response(
-        request_target.CLOUDFLARE_PAGE,
-        status_code=400,
-        headers={"Content-Type": "text/html", "Connection": "close"},
-    )
+    return _CloudflarePageThenTheBody(time.monotonic())
 
 
 @_middleware(
@@ -2007,6 +2549,9 @@ async def refuse_a_broken_escape_in_a_github_query(request: Request, call_next):
         or (route.path == github.RATE_LIMIT_PATH and "authorization" not in request.headers)
     ):
         return await call_next(request)
+    # api.github.com, 2026-12-07: this empty query-escape 400 carries no x-github-media-type,
+    # with a token or without one.
+    request.state.github_no_media_type = True
     return Response(
         b"", status_code=400, headers={"Vary": "Accept-Encoding, Accept, X-Requested-With"}
     )
@@ -2059,6 +2604,56 @@ async def refuse_a_broken_escape_in_a_github_path(request: Request, call_next):
     )
 
 
+def _github_rate_limit_front(scope: Scope) -> bool:
+    """Whether the request is one the `fasthttp` front that serves `/rate_limit` itself answers: a
+    `GET`, a `HEAD` or a `POST` with no `Authorization` header, on a path that starts `/rate_limit`
+    as sent and is shorter than 8,192 bytes, whatever its query. A header of that name counts as a
+    credential here, an empty one included.
+
+    Measured against api.github.com over raw HTTP/1.1 on TLS, "the 414" below being the JSON one
+    :func:`answer_a_github_request_target_past_its_bound` gives. On 2026-11-10 that front served a
+    `GET /rate_limit` whose target was 8,192, 16,384 or 32,768 bytes with the 200 and a `HEAD` of
+    8,192 bytes with its 404; with an `Authorization`, a bearer, a `Digest` or an empty one, the
+    8,192-byte `GET` was the 414. On 2026-11-19, with no `Authorization`, a `HEAD` of 16,384 and of
+    32,768 bytes was that 404 as well, and bare and with a target of 8,192 bytes that front answered
+    a `POST` of `/rate_limit` and a `GET` of `/rate_limit/`, `/rate_limit/x`, `/rate_limitx`,
+    `/rate_limit.json`, `/rate_limit;x`, `/rate_limit%20`, `/rate_limit%3F`, `/rate_limit%2F`,
+    `/rate_limit%2f` and `/rate_limit%2Fx`. A path of 8,192 bytes was the 414, under a `GET` of
+    `/rate_limit/…` and of `/rate_limitx…` and under a `POST` and a `HEAD` of `/rate_limit/…`. The
+    rest of the API, with its JSON 404 bare (a 204 to the `OPTIONS`) and the 414 at 8,192 bytes,
+    answered a `GET` of `/RATE_LIMIT`, `/Rate_Limit`, `//rate_limit`, `/rate%5Flimit`,
+    `/rate%5flimit` and `/%72ate_limit`, and `/rate_limit` under `PUT`, `PATCH`, `DELETE` and
+    `OPTIONS`. With a bearer that does not resolve, a bare `HEAD` and `POST` of `/rate_limit` were
+    the rest of the API's as well, a 401 and a JSON 404."""
+    path = scope["raw_path"]
+    return (
+        scope["method"] in ("GET", "HEAD", "POST")
+        and path.startswith(b"/github/rate_limit")
+        and len(path) - len(b"/github") < 8_192
+        and not any(name == b"authorization" for name, _ in scope["headers"])
+    )
+
+
+@_middleware(
+    lambda scope: (
+        _github_rate_limit_front(scope)
+        and not (scope["method"] == "GET" and scope["raw_path"] == b"/github/rate_limit")
+    )
+)
+async def answer_a_github_rate_limit_front_404(request: Request, call_next):
+    """Answer a request :func:`_github_rate_limit_front` names, but a `GET` of `/rate_limit`
+    itself, as that front answered each one measured whose path was under 7,110 bytes:
+    `404 Not Found` in `text/plain`, 13 bytes, with an `x-github-request-id` and none of the five
+    `x-ratelimit-*`. Registered inside :func:`answer_a_github_request_target_past_its_bound`,
+    which lets such a request through, and inside :func:`put_a_request_id_on_github_answers`, so
+    the answer carries its request id, and outside :func:`report_github_rate_limit`, so it is not
+    counted. That front's 404 to a `GET` of `/rate_limit/x` and to a `HEAD` and a `POST` of
+    `/rate_limit` carried no `x-github-media-type` (api.github.com, 2026-12-07), so the request is
+    marked ``request.state.github_no_media_type``."""
+    request.state.github_no_media_type = True
+    return PlainTextResponse("404 Not Found", status_code=404)
+
+
 @_middleware(lambda scope: _url_path(scope).startswith("/github"))
 async def put_a_request_id_on_github_answers(request: Request, call_next):
     """Put an `x-github-request-id` on every `/github` answer the API gives, as real does on each
@@ -2066,6 +2661,15 @@ async def put_a_request_id_on_github_answers(request: Request, call_next):
     (:func:`answer_a_raw_byte_in_the_request_target`) and the 414 for a long one
     (:func:`answer_a_github_request_target_past_its_bound`) are outside it and carry none, as on
     real (api.github.com, 2026-10-23 and 2026-10-29).
+
+    It also puts an `x-github-media-type` on `/github` answers, except on the agents backend's
+    answers and those whose request is marked ``request.state.github_no_media_type``. A 404 for
+    a path :func:`_github_routes` does not name gets ``github.DEFAULT_MEDIA_TYPE``, independent
+    of `Accept`. Measurements reported for api.github.com on 2026-12-08:
+    `/nosuchroute`, its nested spelling, a repository's `/nosuch` and its trailing slash kept
+    `github.v3; format=json` across the Accept values sent, credentials and methods, including
+    OPTIONS. A routed missing issue or repository followed `Accept`. Any other answer keeps
+    ``github.media_type_header``'s value.
 
     Registered after the other `/github` middlewares but
     :func:`answer_a_github_request_target_past_its_bound`, so it wraps them and the refusals they
@@ -2076,6 +2680,18 @@ async def put_a_request_id_on_github_answers(request: Request, call_next):
     request.state.github_request_id = rid
     response = await call_next(request)
     response.headers.setdefault(github.REQUEST_ID_HEADER, rid)
+    if (
+        (request.url.path == "/github" or request.url.path.startswith("/github/"))
+        and not getattr(request.state, "github_no_media_type", False)
+        and not github.answered_by_the_agents_backend(request)
+    ):
+        representation = (
+            github.DEFAULT_MEDIA_TYPE
+            if response.status_code == 404 and not _github_routes(request.scope)
+            else github.media_type_header(request, response.status_code)
+        )
+        if representation is not None:
+            response.headers["x-github-media-type"] = representation
     return response
 
 
@@ -2098,7 +2714,12 @@ async def answer_a_github_request_target_past_its_bound(request: Request, call_n
     `/search/code` 8,174 was this 414 and 8,173 the 200, twice each. A bad token was this 414, and a
     raw byte in the target was the front door's 400
     (:func:`answer_a_raw_byte_in_the_request_target`) ahead of it. Real's status line reads
-    `414 Request-URI Too Large`, and the answer carries no rate limit."""
+    `414 Request-URI Too Large`, and the answer carries no rate limit.
+
+    A request :func:`_github_rate_limit_front` names is not this front door's to refuse, however
+    long its query."""
+    if _github_rate_limit_front(request.scope):
+        return await call_next(request)
     if github.target_past_its_bound(request.scope):
         return Response(
             _GITHUB_TARGET_TOO_LONG,
@@ -2116,14 +2737,16 @@ async def answer_a_github_request_target_past_its_bound(request: Request, call_n
 # `documents.get` and Sheets' `spreadsheets.get` and `values.get` read `GET` as spelt and not `get`,
 # `Get`, `HEAD` or `head`. On Drive's `about`, Gmail's `labels.list` and Sheets' `values.get`,
 # `\xa0GET`, `\x85GET` and two `X-HTTP-Method-Override` headers, `GET` both times among them, were
-# not read.
+# not read. On 2026-11-28 (UTC), with no credential, Drive v2's `about` read `GET`, `get`, `HEAD`
+# and `hEAD`.
 _GOOGLE_READ_OVERRIDES = {
     "/drive/v3": ("GET", "HEAD"),
+    "/drive/v2": ("GET", "HEAD"),
     "/gmail/v1": ("GET", "HEAD"),
     "/docs/v1": ("GET",),
     "/sheets/v4": ("GET",),
 }
-_GOOGLE_OVERRIDE_IN_ANY_CASE = "/drive/v3"
+_GOOGLE_OVERRIDE_IN_ANY_CASE = ("/drive/v3", "/drive/v2")
 _FORM_MEDIA_TYPE = "application/x-www-form-urlencoded"
 _BYTE_PAST_0X7F = re.compile(rb"[\x80-\xff]")
 
@@ -2141,6 +2764,7 @@ async def read_a_drive_or_editor_query_as_google_does(request: Request, call_nex
     router. Registered before ``answer_a_google_read_sent_as_a_post``, which makes it the inner of
     the two, so it reads the form that one adds to the query too."""
     query = request.scope["query_string"]
+    request.scope.setdefault(google.QUERY_AS_SENT, query)
     request.scope["query_string"] = utf8_escapes.google_query(query, errors.google.QUERY_TOKENS)
     return await call_next(request)
 
@@ -2193,7 +2817,7 @@ async def answer_a_google_read_sent_as_a_post(request: Request, call_next):
     prefix = next(p for p in _GOOGLE_READ_OVERRIDES if path.startswith(f"{p}/"))
     sent = request.headers.getlist("x-http-method-override")
     override = sent[0].strip(" \t") if len(sent) == 1 else ""
-    if prefix == _GOOGLE_OVERRIDE_IN_ANY_CASE:
+    if prefix in _GOOGLE_OVERRIDE_IN_ANY_CASE:
         override = override.upper()
     if override in _GOOGLE_READ_OVERRIDES[prefix]:
         form = _FORM_MEDIA_TYPE in request.headers.get("content-type", "").lower()
@@ -2203,6 +2827,7 @@ async def answer_a_google_read_sent_as_a_post(request: Request, call_next):
             request.state.form_read = body
         body = _BYTE_PAST_0X7F.sub(lambda m: b"%%%02X" % m[0][0], body or b"")
         query = request.scope.get("query_string", b"")
+        request.scope.setdefault(google.QUERY_AS_SENT, query)
         request.scope["method"] = "GET"
         request.state.sent_as_a_post = True
         request.scope["query_string"] = b"&".join(part for part in (query, body) if part)
@@ -2300,7 +2925,8 @@ async def vendor_json_media_type(request: Request, call_next):
     """Put the vendor's own `content-type` on a JSON body, where one is measured.
 
     Real GitHub answers `application/json; charset=utf-8` on every JSON response but code search's
-    (see ``backlot.errors.github.json_media_type``), Jira `application/json;charset=UTF-8` on
+    (see ``backlot.errors.github.json_media_type``) and the agents backend's
+    (``github.answered_by_the_agents_backend``), Jira `application/json;charset=UTF-8` on
     every `application/json` body but its gateway's 403
     (``backlot.errors.atlassian.json_media_type``), and Notion `application/json; charset=utf-8` on
     every JSON answer (``backlot.errors.notion.json_media_type``); FastAPI's ``JSONResponse``
@@ -2316,11 +2942,14 @@ async def vendor_json_media_type(request: Request, call_next):
     The status goes along with the path because the answer can depend on it: code search's own 200
     and 422 carry no charset where the gateway's 401 on the same path does. An answer given in front
     of Jira is not Jira's, and keeps the type its layer gives (the edge's `;` 400,
-    ``errors.atlassian.front_door``).
+    ``errors.atlassian.front_door``), and so does one the GitHub agents backend gives, whose path
+    and status do not tell it.
     """
     response = await call_next(request)
-    if response.headers.get("content-type") == "application/json" and not request.scope.get(
-        "atlassian_front_door"
+    if (
+        response.headers.get("content-type") == "application/json"
+        and not request.scope.get("atlassian_front_door")
+        and not github.answered_by_the_agents_backend(request)
     ):
         media_type = errors.json_media_type(request.url.path, response.status_code)
         if media_type is not None:
@@ -2342,9 +2971,45 @@ async def answer_a_host_in_brackets_that_holds_no_ipv6_address(request: Request,
     return await call_next(request)
 
 
-# Registered after every middleware above, which makes it the outermost: it sees every answer,
-# including one a middleware gives without reaching a route.
+# Registered after every middleware above, which makes it outside each of them: it sees every
+# answer, including one a middleware gives without reaching a route.
 app.add_middleware(TelemetryMiddleware)
+
+
+class _Dated:
+    """Put a `Date` on every answer the app gives, from the clock when the answer starts.
+
+    Written here rather than left to uvicorn, which `backlot serve` starts with its own `Date` off
+    (``backlot.cli``): uvicorn formats that header from the clock once a second and reuses it, so an
+    answer to a request that arrived early in a second could carry the second before the one its
+    `x-github-request-id` names (``backlot.routers.github.request_id``). Real's `Date` was the id's
+    second or up to two past it on all 160 answers measured on api.github.com on 2026-10-18 and
+    2026-10-19. A server started as `uvicorn backlot.main:app` sends two `Date`s unless it is also
+    given `--no-date-header`. It wraps the stack Starlette builds, outside the
+    `ServerErrorMiddleware` Starlette puts around every middleware `add_middleware` registers, whose
+    500 for an exception no handler takes goes out past them: it dates every answer, a middleware's
+    and that 500 included, and reads the clock after any route or middleware inside it has."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_dated(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                date = email.utils.formatdate(time.time(), usegmt=True)
+                headers = [*message.get("headers", []), (b"date", date.encode("latin-1"))]
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_dated)
+
+
+_build_middleware_stack = app.build_middleware_stack
+app.build_middleware_stack = lambda: _Dated(_build_middleware_stack())
 
 
 @app.get("/health")

@@ -58,6 +58,7 @@ def _patch_date(ts):
     mail = github._pr_mbox(
         {"created_ts": ts, "author_email": "ava@acme.com", "content": ""},
         {"head": {"sha": "0" * 40}, "title": "t"},
+        [],
         "",
     )
     return re.search(r"^Date: (.*)$", mail, re.M)[1]

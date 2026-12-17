@@ -8,6 +8,7 @@ offset and the vendor's token/header representation.
 from __future__ import annotations
 
 import base64
+import hashlib
 from typing import Annotated
 from urllib.parse import quote, quote_plus
 
@@ -17,8 +18,18 @@ from pydantic import BeforeValidator
 # --- opaque offset cursor (Slack next_cursor, Gmail/Drive pageToken, Jira token) ---
 
 
-def encode_cursor(offset: int) -> str:
-    return base64.urlsafe_b64encode(f"o:{offset}".encode()).decode()
+def _bind_digest(bind: str) -> str:
+    """The short digest a query-bound cursor carries: the first 16 hex characters of the
+    query's SHA-256, enough that two queries do not collide by accident and short enough
+    that the token stays one opaque string. A lone surrogate, which a JSON string can spell
+    as an escape, is encoded rather than refused."""
+    return hashlib.sha256(bind.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+def encode_cursor(offset: int, *, bind: str | None = None) -> str:
+    """The offset as an opaque token, carrying the digest of ``bind`` when one is given."""
+    raw = f"o:{offset}" if bind is None else f"o:{offset}:{_bind_digest(bind)}"
+    return base64.urlsafe_b64encode(raw.encode()).decode()
 
 
 def decode_cursor(token: str | None) -> int:
@@ -29,10 +40,13 @@ def decode_cursor(token: str | None) -> int:
     return 0 if offset is None else offset
 
 
-def decode_cursor_or_none(token: str | None) -> int | None:
+def decode_cursor_or_none(token: str | None, *, bind: str | None = None) -> int | None:
     """Like ``decode_cursor``, but ``None`` for a token that does not decode. Slack answers
     ``invalid_cursor``; silently restarting at page 0 makes a client with a corrupted cursor loop
-    on the first page instead of failing."""
+    on the first page instead of failing.
+
+    With ``bind``, ``None`` too for a token :func:`encode_cursor` minted with another ``bind`` or
+    with none; without ``bind``, ``None`` for a token minted with one."""
     if not token:
         return 0
     try:
@@ -41,8 +55,13 @@ def decode_cursor_or_none(token: str | None) -> int | None:
         return None
     if not raw.startswith("o:"):
         return None
+    offset = raw[2:]
+    if bind is not None:
+        offset, colon, digest = offset.rpartition(":")
+        if not colon or digest != _bind_digest(bind):
+            return None
     try:
-        return max(0, int(raw[2:]))
+        return max(0, int(offset))
     except ValueError:
         return None
 
@@ -53,10 +72,13 @@ def next_cursor(offset: int, page_len: int, total: int) -> str:
     return encode_cursor(nxt) if nxt < total else ""
 
 
-def next_page_token(offset: int, page_len: int, total: int) -> str | None:
-    """Google/Jira-style token: omitted (None) when exhausted."""
+def next_page_token(
+    offset: int, page_len: int, total: int, *, bind: str | None = None
+) -> str | None:
+    """Google/Jira-style token: omitted (None) when exhausted. ``bind`` is passed through
+    to :func:`encode_cursor`, so a bound token is minted for the query that asked for it."""
     nxt = offset + page_len
-    return encode_cursor(nxt) if nxt < total else None
+    return encode_cursor(nxt, bind=bind) if nxt < total else None
 
 
 # --- GraphQL sources ------------------------------------------------------------
@@ -161,7 +183,12 @@ _ASCII_DIGITS = frozenset("0123456789")
 def github_code_search_query_refusal(query_params) -> str | None:
     """The body of the 400 real's `/search/code` answers for a query string it cannot deserialize,
     or ``None`` when it would deserialize it: a `page` / `per_page` that is not an unsigned 32-bit
-    integer, or `q`, `page` or `per_page` given twice.
+    integer, `q`, `page` or `per_page` given twice, or no `q` at all.
+
+    A missing `q` is the 53-byte line ``Failed to deserialize query string: missing field `q` ``,
+    measured against api.github.com on 2026-11-21 from 19:53 to 20:02 UTC. It is reported after the
+    parse of `page` / `per_page` and a duplicate field, which still come first in query-string
+    order, so `per_page=abc` with no `q` is the invalid-digit line and not this one.
 
     Of the ten GitHub surfaces measured (see :func:`_absorb_page`) code search is the one that
     refuses a page value, and it refuses in a shape no other GitHub error has: status 400,
@@ -220,6 +247,8 @@ def github_code_search_query_refusal(query_params) -> str | None:
             return (
                 f"Failed to deserialize query string: {key}: number too large to fit in target type"
             )
+    if "q" not in seen:
+        return "Failed to deserialize query string: missing field `q`"
     return None
 
 
@@ -445,6 +474,7 @@ def confluence_page_links(
     sent_cursor: str | None = None,
     reached: int | None = None,
     head: str = "",
+    marked: str = "",
 ) -> dict:
     """The `next` and `prev` every paged Confluence listing answers, literal for literal.
 
@@ -471,7 +501,8 @@ def confluence_page_links(
     ``head``, ``before`` and ``after`` are the request's other parameters, split where
     :func:`backlot.routers.atlassian._confluence_carried` says real puts them. ``head`` leads
     `next` and `prev`, ahead of the marker; the CQL search, whose `prev` leads with
-    ``sent_cursor``, passes none.
+    ``sent_cursor``, passes none. ``marked`` rides after the marker and ahead of `limit` on both
+    links, behind ``before`` on `next` (`content`'s `postingDay`).
 
     ``cursor`` and ``sent_cursor`` are the CQL search's. ``cursor`` rides `next` alone, between the
     marker and `limit`. ``sent_cursor`` is the one the request brought, and it changes `prev`,
@@ -484,15 +515,16 @@ def confluence_page_links(
     tail = f"&{after}" if after else ""
     nxt = start + size
     if (nxt if reached is None else reached) < total:
-        links["next"] = f"{path}?{head}next=true&{lead}limit={limit}&start={nxt}{tail}"
+        links["next"] = f"{path}?{head}next=true&{lead}{marked}limit={limit}&start={nxt}{tail}"
     if sent_cursor:
         links["prev"] = (
-            f"{path}?cursor={sent_cursor}&{before}prev=true&limit={limit}"
+            f"{path}?cursor={sent_cursor}&{before}prev=true&{marked}limit={limit}"
             f"&start={max(0, start - limit)}{tail}"
         )
     elif start > 0:
         prev_start = max(0, start - limit)
         links["prev"] = (
-            f"{path}?{head}{before}prev=true&limit={start - prev_start}&start={prev_start}{tail}"
+            f"{path}?{head}{before}prev=true&{marked}limit={start - prev_start}"
+            f"&start={prev_start}{tail}"
         )
     return links

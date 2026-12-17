@@ -476,12 +476,20 @@ def test_a_google_source_is_compared_against_every_api_it_is_served_through():
     assert COMPARISONS["gmail"].batch_mount == ("/batch",)
 
 
-def test_hubspot_compares_its_v4_associations_surface_too():
-    """Associations are their own API at their own version with their own published document. The
-    CRM v3 document does not declare them, so mounting only `crm/v3` left the association read
-    compared against nothing."""
+def test_hubspot_compares_each_api_against_its_own_document():
+    """Associations, owners, properties, lists and the account's details are each their own API
+    with their own published document. The CRM objects document declares none of them, so
+    mounting all of `crm/v3` under it would report the owners, properties and lists reads as
+    invented, and mounting only `crm/v3` left the association read compared against nothing."""
     mounts = {m for s in COMPARISONS["hubspot"].specs for m in s.mount}
-    assert mounts == {"/hubspot/crm/v3", "/hubspot/crm/v4"}
+    assert mounts == {
+        "/hubspot/crm/v3/objects",
+        "/hubspot/crm/v4",
+        "/hubspot/crm/v3/owners",
+        "/hubspot/crm/v3/properties",
+        "/hubspot/crm/v3/lists",
+        "/hubspot/account-info/v3",
+    }
 
 
 def test_jira_compares_both_rest_versions_against_their_own_documents():
@@ -705,15 +713,13 @@ def test_every_comparison_ships_a_baseline(tmp_path):
         if name == "linear":
             # Measured 2026-11-10: see each entry's note.
             hidden = {
-                "Document": ["contentState", "cycle", "parentDocument", "subDocumentSortOrder"]
-                + ["summary", "team"],
+                "Document": ["contentState", "summary"],
                 "ProjectStatus": ["inheritedFrom", "team", "teamId"],
             }
             for type_name, fields in hidden.items():
                 for field in fields:
                     entry = baseline.acknowledged[f"extra_field:{type_name}.{field}"]
                     assert entry.note, (type_name, field)
-            assert baseline.acknowledged["missing_field:Document.workspaceAccess"].note
         # Written back from what it loaded, it is the same file: a spelling `--update-baseline`
         # writes differently from the shipped one would churn the next run's diff.
         out = tmp_path / f"{name}.json"
@@ -2467,6 +2473,12 @@ def test_slack_is_measured_off_the_reference_with_each_page_read_once(monkeypatc
                 {},
                 {"channels": [{"id": "C1"}], "messages": [{"ts": "1", "reply_count": 1}]},
                 {"channels": [{"id": "C1"}], "members": [{"id": "U1"}], "messages": [{"ts": "1"}]},
+                {
+                    "channels": [{"id": "C1"}],
+                    "members": [{"id": "USLACKBOT"}],
+                    "messages": [{"ts": "1", "reply_count": 1}],
+                    "response_metadata": {"next_cursor": ""},
+                },
             )
         ),
     ],
@@ -2477,6 +2489,7 @@ def test_slack_is_measured_off_the_reference_with_each_page_read_once(monkeypatc
         "corpus-serves-nothing",
         "corpus-serves-no-person",
         "corpus-serves-no-thread",
+        "corpus-serves-only-slackbot",
     ],
 )
 def test_a_slack_contract_that_cannot_be_read_is_not_a_divergence(answer, read, monkeypatch):

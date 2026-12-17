@@ -6,7 +6,7 @@
     "https://www.googleapis.com/discovery/v1/apis/sheets/v4/rest",
     "https://www.googleapis.com/discovery/v1/apis/slides/v1/rest"
   ],
-  "measured": "2026-11-03",
+  "measured": "2026-12-06",
   "operations": [
     {
       "operation": "DELETE /drive/v3/drives/{}",
@@ -7614,6 +7614,20 @@
         }
       }
     },
+    "sheets.Drawing": {
+      "type_kind": "object",
+      "status": "missing",
+      "fields": {
+        "drawingId": {
+          "status": "missing",
+          "type": "integer"
+        },
+        "position": {
+          "status": "missing",
+          "type": "sheets.EmbeddedObjectPosition"
+        }
+      }
+    },
     "sheets.Editors": {
       "type_kind": "object",
       "status": "missing",
@@ -7651,6 +7665,20 @@
         "spec": {
           "status": "missing",
           "type": "sheets.ChartSpec"
+        }
+      }
+    },
+    "sheets.EmbeddedImage": {
+      "type_kind": "object",
+      "status": "missing",
+      "fields": {
+        "embeddedImageId": {
+          "status": "missing",
+          "type": "integer"
+        },
+        "position": {
+          "status": "missing",
+          "type": "sheets.EmbeddedObjectPosition"
         }
       }
     },
@@ -8761,6 +8789,20 @@
           "type": "[sheets.DeveloperMetadata]",
           "kind": "missing_field",
           "severity": "gap"
+        },
+        "drawings": {
+          "status": "missing",
+          "type": "[sheets.Drawing]",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "The discovery document calls it read-only. Measured against sheets.googleapis.com on 2026-12-06: `spreadsheets.get` answered the masks `sheets(drawings,embeddedImages)` and `sheets.drawings.position.overlayPosition` 200 `{\"sheets\": [{}]}` on a spreadsheet holding no drawing and refused `sheets.drawings.bogus`, and `spreadsheets.create` read a sheet's `drawings`, refusing a name `sheets.Drawing` lacks, and served the sheet without them. No corpus states a drawing, so none is served."
+        },
+        "embeddedImages": {
+          "status": "missing",
+          "type": "[sheets.EmbeddedImage]",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "The discovery document calls it read-only. Measured against sheets.googleapis.com on 2026-12-06: `spreadsheets.get` answered the masks `sheets(drawings,embeddedImages)` and `sheets.embeddedImages.embeddedImageId` 200 `{\"sheets\": [{}]}` on a spreadsheet holding no embedded image and refused `sheets.embeddedImages.bogus`, and `spreadsheets.create` read a sheet's `embeddedImages`, refusing a name `sheets.EmbeddedImage` lacks, and served the sheet without them. No corpus states an embedded image, so none is served."
         },
         "filterViews": {
           "status": "missing",

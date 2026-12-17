@@ -14,10 +14,12 @@ import csv
 import datetime
 import functools
 import gzip
+import hashlib
 import io
 import json
 import re
 import unicodedata
+import xml.parsers.expat
 import zlib
 from unittest.mock import ANY
 from urllib.parse import parse_qsl, quote, urlencode
@@ -27,7 +29,7 @@ import jwt
 import pytest
 import yaml
 
-from backlot import gdocs, gsheets, oauth, request_target, store, synth
+from backlot import gdocs, gsheets, oauth, protojson, request_target, store, synth
 from backlot.config import Settings
 from backlot.errors import google as gerr
 from tests._helpers import (
@@ -43,6 +45,12 @@ from tests._helpers import (
     tiny_corpus,
     tok,
 )
+
+# Longer than Python's `int()` accepts as a decimal string (4300 digits on 3.11+): a query
+# value at this length must still answer Google's 400, while an in-range value padded with
+# that many zeros still parses.
+_LONG_NINES = "9" * 4301
+_LONG_ZERO_PADDED_ONE = "0" * 4300 + "1"
 
 
 def test_google_serves_a_corpus_declared_epoch_zero(tmp_path):
@@ -537,6 +545,208 @@ def test_gmail_an_unparsable_id_is_an_invalid_argument(client, admin_h):
     }
 
 
+def _gmail_invalid_value(*violations: tuple[str, str]) -> dict:
+    """The 400 error object a proto-layer refusal of typed values records
+    (:func:`gerr.invalid_field_values`), one ``(field, message)`` pair per refused value, as
+    :func:`_max_results_refusal` builds the uint32 one."""
+    message = "\n".join(text for _, text in violations)
+    return {
+        "code": 400,
+        "message": message,
+        "errors": [{"message": message, "reason": "invalid"}],
+        "status": "INVALID_ARGUMENT",
+        "details": [
+            {
+                "@type": "type.googleapis.com/google.rpc.BadRequest",
+                "fieldViolations": [
+                    {"field": field, "description": text} for field, text in violations
+                ],
+            }
+        ],
+    }
+
+
+def _gmail_bool_refusal(*values: str) -> dict:
+    """The 400 naming each `includeSpamTrash` in ``values`` the proto layer cannot read as a
+    bool."""
+    return _gmail_invalid_value(
+        *(
+            ("include_spam_trash", f"Invalid value at 'include_spam_trash' (TYPE_BOOL), \"{v}\"")
+            for v in values
+        )
+    )
+
+
+def _gmail_format_refusal(route: str, value: str) -> dict:
+    """The 400 a `format` the proto layer cannot read as the route's enum records."""
+    url = (
+        "type.googleapis.com/caribou.api.proto.GetMessageRequest.Format"
+        if route == "messages"
+        else "type.googleapis.com/caribou.api.proto.GetThreadRequest.Format"
+    )
+    return _gmail_invalid_value(("format", f"Invalid value at 'format' ({url}), \"{value}\""))
+
+
+_GMAIL_NOT_FOUND_ERROR = {
+    "code": 404,
+    "message": "Requested entity was not found.",
+    "errors": [
+        {
+            "message": "Requested entity was not found.",
+            "domain": "global",
+            "reason": "notFound",
+        }
+    ],
+    "status": "NOT_FOUND",
+}
+_GMAIL_INVALID_ID_ERROR = {
+    "code": 400,
+    "message": "Invalid id value",
+    "errors": [{"message": "Invalid id value", "domain": "global", "reason": "invalidArgument"}],
+    "status": "INVALID_ARGUMENT",
+}
+
+
+def _gmail_message_shape(msg: dict) -> str:
+    """The `format` a served message answers in: `raw` carries `raw`, `minimal` no payload,
+    `metadata` a payload with no parts, `full` a payload with parts."""
+    if "raw" in msg:
+        return "raw"
+    payload = msg.get("payload")
+    if payload is None:
+        return "minimal"
+    return "metadata" if "parts" not in payload else "full"
+
+
+# The rows `_gmail_format`, `_gmail_include_spam_trash` and `_gmail_max_results` record: a
+# `format` or `includeSpamTrash` real refuses, and one it serves, on each route that reads it.
+# Each row is the route's path, its query (in the path when it repeats a name), and the answer:
+# an error object, a served listing's length, or the message shape a served `format` answers in.
+# The measurements are those functions'.
+# fmt: off
+_GMAIL_FORMAT_ROWS = [
+    # includeSpamTrash on both listings: refused as a bool, served as one
+    ("list", "messages", {"includeSpamTrash": "abc"}, ("error", _gmail_bool_refusal("abc"))),
+    ("list", "messages", {"includeSpamTrash": ""}, ("error", _gmail_bool_refusal(""))),
+    ("list", "messages", {"includeSpamTrash": "on"}, ("error", _gmail_bool_refusal("on"))),
+    ("list", "messages", {"includeSpamTrash": "2"}, ("error", _gmail_bool_refusal("2"))),
+    ("list", "messages", {"includeSpamTrash": "true"}, ("count", 4)),
+    ("list", "messages", {"includeSpamTrash": "false"}, ("count", 4)),
+    ("list", "messages", {"includeSpamTrash": "1"}, ("count", 4)),
+    ("list", "messages", {"includeSpamTrash": "yes"}, ("count", 4)),
+    ("list", "threads", {"includeSpamTrash": "bogus"}, ("error", _gmail_bool_refusal("bogus"))),
+    ("list", "threads", {"includeSpamTrash": "true"}, ("count", 3)),
+    # every repeat is read, and a bad one is refused at either end and beside a bad maxResults
+    ("list", "messages?maxResults=1&includeSpamTrash=abc&includeSpamTrash=true", {}, ("error", _gmail_bool_refusal("abc"))),
+    ("list", "threads?maxResults=1&includeSpamTrash=true&includeSpamTrash=abc", {}, ("error", _gmail_bool_refusal("abc"))),
+    ("list", "messages?maxResults=1&includeSpamTrash=abc&includeSpamTrash=on", {}, ("error", _gmail_bool_refusal("abc", "on"))),
+    ("list", "messages?maxResults=abc&includeSpamTrash=abc", {}, ("error", _gmail_invalid_value(
+        ("max_results", "Invalid value at 'max_results' (TYPE_UINT32), \"abc\""),
+        ("include_spam_trash", "Invalid value at 'include_spam_trash' (TYPE_BOOL), \"abc\""),
+    ))),
+    # format on messages.get: refused, served in that shape, by name or number, the last repeat
+    ("msg", "messages/{mid}", {"format": "bogus"}, ("error", _gmail_format_refusal("messages", "bogus"))),
+    ("msg", "messages/{mid}", {"format": ""}, ("error", _gmail_format_refusal("messages", ""))),
+    ("msg", "messages/{mid}", {"format": "MINIMAL"}, ("shape", "minimal")),
+    ("msg", "messages/{mid}", {"format": "minimal"}, ("shape", "minimal")),
+    ("msg", "messages/{mid}", {"format": "FULL"}, ("shape", "full")),
+    ("msg", "messages/{mid}", {"format": "full"}, ("shape", "full")),
+    ("msg", "messages/{mid}", {"format": "raw"}, ("shape", "raw")),
+    ("msg", "messages/{mid}", {"format": "RAW"}, ("shape", "raw")),
+    ("msg", "messages/{mid}", {"format": "metadata"}, ("shape", "metadata")),
+    ("msg", "messages/{mid}", {"format": "METADATA"}, ("shape", "metadata")),
+    ("msg", "messages/{mid}", {"format": "0"}, ("error", _gmail_format_refusal("messages", "0"))),
+    ("msg", "messages/{mid}", {"format": "FORMAT_UNSPECIFIED"}, ("error", _gmail_format_refusal("messages", "FORMAT_UNSPECIFIED"))),
+    ("msg", "messages/{mid}", {"format": "1"}, ("shape", "minimal")),
+    ("msg", "messages/{mid}", {"format": "4"}, ("shape", "metadata")),
+    ("msg", "messages/{mid}", {"format": "6"}, ("error", _gmail_format_refusal("messages", "6"))),
+    ("msg", "messages/{mid}", {"format": _LONG_NINES}, ("error", _gmail_format_refusal("messages", _LONG_NINES))),
+    ("msg", "messages/{mid}", {"format": _LONG_ZERO_PADDED_ONE}, ("shape", "minimal")),
+    ("msg", "messages/{mid}?format=bogus&format=full", {}, ("error", _gmail_format_refusal("messages", "bogus"))),
+    ("msg", "messages/{mid}?format=full&format=bogus", {}, ("error", _gmail_format_refusal("messages", "bogus"))),
+    ("msg", "messages/{mid}?format=minimal&format=full", {}, ("shape", "full")),
+    ("msg", "messages/{mid}?format=full&format=minimal", {}, ("shape", "minimal")),
+    # format on threads.get: refused, raw refused, served in that shape, by name or number
+    ("thread", "threads/{tid}", {"format": "bogus"}, ("error", _gmail_format_refusal("threads", "bogus"))),
+    ("thread", "threads/{tid}", {"format": "raw"}, ("error", _gmail_format_refusal("threads", "raw"))),
+    ("thread", "threads/{tid}", {"format": "RAW"}, ("error", _gmail_format_refusal("threads", "RAW"))),
+    ("thread", "threads/{tid}", {"format": "MINIMAL"}, ("shape", "minimal")),
+    ("thread", "threads/{tid}", {"format": "metadata"}, ("shape", "metadata")),
+    ("thread", "threads/{tid}", {"format": "full"}, ("shape", "full")),
+    ("thread", "threads/{tid}", {"format": "0"}, ("shape", "full")),
+    ("thread", "threads/{tid}", {"format": "1"}, ("shape", "metadata")),
+    ("thread", "threads/{tid}", {"format": "2"}, ("shape", "minimal")),
+    ("thread", "threads/{tid}", {"format": "3"}, ("error", _gmail_format_refusal("threads", "3"))),
+    ("thread", "threads/{tid}", {"format": "FORMAT_UNSPECIFIED"}, ("error", _gmail_format_refusal("threads", "FORMAT_UNSPECIFIED"))),
+    ("thread", "threads/{tid}?format=full&format=bogus", {}, ("error", _gmail_format_refusal("threads", "bogus"))),
+    ("thread", "threads/{tid}?format=minimal&format=full", {}, ("shape", "full")),
+    # the format check runs ahead of the id check on both gets
+    ("msg", "messages/{unknown}", {"format": "bogus"}, ("error", _gmail_format_refusal("messages", "bogus"))),
+    ("msg", "messages/{unknown}", {"format": "MINIMAL"}, ("error", _GMAIL_NOT_FOUND_ERROR)),
+    ("msg", "messages/zz", {"format": "bogus"}, ("error", _gmail_format_refusal("messages", "bogus"))),
+    ("msg", "messages/zz", {"format": "MINIMAL"}, ("error", _GMAIL_INVALID_ID_ERROR)),
+    ("thread", "threads/{unknown}", {"format": "bogus"}, ("error", _gmail_format_refusal("threads", "bogus"))),
+    ("thread", "threads/{reply}", {"format": "bogus"}, ("error", _gmail_format_refusal("threads", "bogus"))),
+    ("thread", "threads/{reply}", {"format": "MINIMAL"}, ("error", _GMAIL_NOT_FOUND_ERROR)),
+    ("thread", "threads/zz", {"format": "bogus"}, ("error", _gmail_format_refusal("threads", "bogus"))),
+    ("thread", "threads/zz", {"format": "MINIMAL"}, ("error", _GMAIL_INVALID_ID_ERROR)),
+]
+# fmt: on
+
+
+def test_gmail_format_and_include_spam_trash_are_read_as_real_reads_them(client, admin_h, ro_conn):
+    """Each row of `_GMAIL_FORMAT_ROWS`, sent to the route it names over the sample corpus."""
+    row = ro_conn.execute(
+        "SELECT * FROM gmail_messages WHERE COALESCE(thread_id,'') != '' "
+        "AND thread_id != id LIMIT 1"
+    ).fetchone()
+    assert row is not None, "SAMPLE should hold a threaded reply"
+    ids = {
+        "mid": row["id"],
+        "tid": row["thread_id"],
+        "reply": row["id"],
+        "unknown": "0000000000000001",
+    }
+    # how many messages the threaded exchange holds, so a `threads.get` shape row expects
+    # that many shapes rather than assuming the exchange's size
+    thread_len = len(
+        client.get(f"/gmail/v1/users/me/threads/{ids['tid']}", headers=admin_h).json()["messages"]
+    )
+    answered = {}
+    for kind, path, params, want in _GMAIL_FORMAT_ROWS:
+        url = f"/gmail/v1/users/me/{path.format(**ids)}"
+        # `params or None`: httpx drops a query the path carries when `params` is given at all
+        r = client.get(url, headers=admin_h, params=params or None)
+        if want[0] == "error":
+            answered[kind, path, tuple(params.items())] = (r.status_code, r.json()["error"])
+        elif want[0] == "count":
+            body = r.json()
+            key = "messages" if path == "messages" else "threads"
+            answered[kind, path, tuple(params.items())] = (r.status_code, len(body[key]))
+        elif kind == "msg":
+            answered[kind, path, tuple(params.items())] = (
+                r.status_code,
+                _gmail_message_shape(r.json()),
+            )
+        else:
+            answered[kind, path, tuple(params.items())] = (
+                r.status_code,
+                tuple(_gmail_message_shape(m) for m in r.json()["messages"]),
+            )
+    assert answered == {
+        (kind, path, tuple(params.items())): (
+            (want[1]["code"], want[1])
+            if want[0] == "error"
+            else (200, want[1])
+            if want[0] == "count"
+            else (200, want[1])
+            if kind == "msg"
+            else (200, tuple(want[1] for _ in range(thread_len)))
+        )
+        for kind, path, params, want in _GMAIL_FORMAT_ROWS
+    }
+
+
 def test_gmail_hex_ids_still_enforce_the_acl(client, admin_h, tokens_yaml, ro_conn):
     """Resolving a served id must not become a way around the ACL. `id` is the primary key, not a
     per-caller view — it names the SAME row regardless of who asks — so `visible_ids` has to be
@@ -692,6 +902,8 @@ _GMAIL_MAX_RESULTS = [
     (["4294967295"], "maxResults", None),
     (["3", "0"], "maxResults", None),
     (["3", "2147483648"], "maxResults", None),
+    ([_LONG_NINES], "uint32", (_LONG_NINES,)),
+    ([_LONG_ZERO_PADDED_ONE], "size", 1),
 ]
 
 
@@ -2784,6 +2996,8 @@ _PAGE_SIZES = [
     (["02"], "size", "2"),
     (["1"], "size", "1"),
     (["{top}"], "size", "{top}"),
+    ([_LONG_NINES], "int32", _LONG_NINES),
+    ([_LONG_ZERO_PADDED_ONE], "size", "1"),
 ]
 
 
@@ -3096,6 +3310,46 @@ def three_readers(tmp_path_factory):
     )
 
 
+def test_drive_permissions_list_refuses_a_read_only_caller(three_readers):
+    settings = three_readers
+    tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+    headers = {"Authorization": f"Bearer {tok(tokens, 'b@x.com')}"}
+    with client_for(settings) as client:
+        files = client.get(
+            "/drive/v3/files",
+            headers=headers,
+            params={"q": "name = 'Three readers'", "fields": "files(id,capabilities(canEdit))"},
+        ).json()["files"]
+        assert len(files) == 1
+        assert files[0]["capabilities"]["canEdit"] is False
+        url = f"/drive/v3/files/{files[0]['id']}/permissions"
+        for params in ({}, {"fields": "unknownField"}):
+            r = client.get(url, headers=headers, params=params)
+            assert r.status_code == 403
+            error = _gerr(r)
+            assert error["message"] == (
+                "The user does not have sufficient permissions for this file."
+            )
+            assert error["errors"][0]["reason"] == "insufficientFilePermissions"
+        admin_headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        issued = client.get(url, headers=admin_headers, params={"pageSize": 1}).json()[
+            "nextPageToken"
+        ]
+        folders = client.get(
+            "/drive/v3/files",
+            headers=headers,
+            params={"q": f"mimeType='{FOLDER_MIME}'", "fields": "files(id,name)"},
+        ).json()["files"]
+        folder_id = next(folder["id"] for folder in folders if folder["name"] == "mk")
+        r = client.get(
+            f"/drive/v3/files/{folder_id}/permissions",
+            headers=headers,
+            params={"pageSize": 1, "pageToken": issued},
+        )
+        assert r.status_code == 403
+        assert _gerr(r)["errors"][0]["reason"] == "insufficientFilePermissions"
+
+
 @pytest.mark.parametrize("size, lengths", [(1, [1, 1, 1]), (2, [2, 1])])
 def test_drive_permissions_list_pages_a_file_with_three_permissions(three_readers, size, lengths):
     """`_drive_permission_page` past the second page: at `pageSize=1` the page a token serves
@@ -3136,7 +3390,26 @@ def test_a_google_route_declares_the_parameters_it_reads(client, route, method, 
     assert names <= {p["name"] for p in op["parameters"]}
 
 
+# A listing of a shared drive Backlot does not have, which real answers 404 at `driveId`.
+_UNKNOWN_SHARED_DRIVE = [
+    ("driveId", "x"),
+    ("corpora", "drive"),
+    ("includeItemsFromAllDrives", "true"),
+    ("supportsAllDrives", "true"),
+]
+
 _REFUSAL_ORDER = [
+    ([("q", "'nope' in parents"), ("pageSize", "1001")], 400, "page_size"),
+    ([("q", "'nope' in parents"), ("fields", "files(id),")], 400, "fields"),
+    ([("q", "'nope' in parents"), ("orderBy", "bogus")], 400, "orderBy"),
+    ([("q", "'nope' in parents"), ("includeItemsFromAllDrives", "true")], 403, None),
+    ([("q", "'nope' in parents and bogus")], 400, "q"),
+    ([("q", "'nope' in parents and fullText contains 'the'"), ("orderBy", "name")], 403, "orderBy"),
+    ([("q", "'nope' in parents"), ("pageToken", "garbage")], 404, "fileId"),
+    ([("q", "'nope' in parents"), ("orderBy", "name,starred")], 404, "fileId"),
+    ([("q", "'nope' in parents"), ("fields", "bogus")], 404, "fileId"),
+    ([("q", "'nope' in parents"), ("fields", "")], 404, "fileId"),
+    ([("q", "'nope' in parents"), ("fields", " ")], 404, "fileId"),
     ([("pageToken", "BOGUS"), ("pageSize", "NOPE")], 400, None),
     ([("fields", "bogus"), ("pageSize", "0")], 400, "page_size"),
     ([("fields", "bogus"), ("pageToken", "BOGUS")], 400, "pageToken"),
@@ -3197,6 +3470,38 @@ _REFUSAL_ORDER = [
     ),
     ([("q", "fullText contains 'the'"), ("orderBy", "name"), ("fields", "")], 403, "orderBy"),
     ([("fields", ""), ("q", "fullText contains 'the'"), ("orderBy", "name")], 403, "orderBy"),
+    ([("pageSize", "1001"), ("spaces", "bogus")], 400, "page_size"),
+    ([("fields", "files(id),"), ("corpora", "bogus")], 400, "fields"),
+    ([("orderBy", "bogus"), ("corpora", "bogus")], 400, "orderBy"),
+    ([("orderBy", "name,name"), ("spaces", "bogus")], 403, "orderBy"),
+    ([("spaces", "bogus"), ("corpora", "bogus")], 400, None),
+    ([("corpora", "bogus"), ("spaces", "bogus")], 400, None),
+    ([("spaces", "appDataFolder"), ("corpora", "bogus")], 400, None),
+    ([("includePermissionsForView", "bogus"), ("spaces", "bogus")], 400, "space"),
+    ([("includePermissionsForView", "bogus"), ("corpora", "bogus")], 400, None),
+    (
+        [("includePermissionsForView", "bogus"), ("spaces", "appDataFolder")],
+        400,
+        "include_permissions_for_view",
+    ),
+    ([("includeItemsFromAllDrives", "true"), ("spaces", "bogus")], 400, "space"),
+    ([("includeItemsFromAllDrives", "true"), ("spaces", "appDataFolder")], 403, None),
+    ([("q", "nosuchfield = 1"), ("spaces", "bogus")], 400, "space"),
+    ([("q", "nosuchfield = 1"), ("spaces", "appDataFolder")], 400, "q"),
+    (
+        [("q", "fullText contains 'the'"), ("orderBy", "name"), ("spaces", "appDataFolder")],
+        403,
+        "orderBy",
+    ),
+    ([("q", "'nope' in parents"), ("spaces", "appDataFolder")], 403, "spaces"),
+    ([("pageToken", "BOGUS"), ("spaces", "appDataFolder")], 403, "spaces"),
+    ([("fields", "bogus"), ("spaces", "appDataFolder")], 403, "spaces"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("orderBy", "nosuch")], 400, "orderBy"),
+    ([("corpora", "drive"), ("q", "nosuch")], 403, None),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "nosuch")], 400, "q"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "'nosuchparent' in parents")], 404, "driveId"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("q", "fullText contains 'a'"), ("orderBy", "name")], 404, "driveId"),
+    ([*_UNKNOWN_SHARED_DRIVE, ("pageToken", "bogus")], 404, "driveId"),
 ]
 
 
@@ -3209,6 +3514,145 @@ def test_drive_files_list_refuses_in_reals_order(client, admin_h):
         e = _gerr(client.get("/drive/v3/files", headers=admin_h, params=query))
         answered[urlencode(query)] = (e["code"], e["errors"][0].get("location"))
     assert answered == {urlencode(query): tuple(answer) for query, *answer in _REFUSAL_ORDER}
+
+
+_SPACES_REFUSED = "The granted scopes do not give access to all of the requested spaces."
+
+# (query, number of files listed), as `_drive_listed_spaces` records real's answers.
+_SPACES_LISTED = [
+    ([("spaces", "drive")], 1),
+    ([("spaces", "")], 1),
+    ([("spaces", "Drive")], 1),
+    ([("spaces", "DRIVE")], 1),
+    ([("spaces", " drive")], 1),
+    ([("spaces", "drive\u3000")], 1),
+    ([("spaces", "drive,")], 1),
+    ([("spaces", "drive,drive")], 1),
+    ([("spaces", "drive"), ("spaces", "bogus")], 1),
+    ([("spaces", ",")], 0),
+    ([("spaces", " ")], 0),
+    ([("spaces", ",,")], 0),
+]
+
+# `corpora` and `corpus` values files.list answered with a listing. Which files a corpus lists is
+# not compared.
+_CORPORA_TAKEN = [
+    [("corpora", "user")],
+    [("corpora", "domain")],
+    [("corpora", "")],
+    [("corpora", "\tuser")],
+    [("corpora", "user\xa0")],
+    [("corpora", "user"), ("corpora", "bogus")],
+    [("corpus", "user")],
+]
+
+# (query, code, reason, location, message), as `_drive_listed_spaces` records real's answers.
+_SPACES_AND_CORPORA = [
+    ([("spaces", "bogus")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "dRiVe")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "appdatafolder")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "drive\x1f")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "drive,bogus")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "appDataFolder,bogus")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "bogus"), ("spaces", "drive")], 400, "invalid", "space", "Invalid Value"),
+    ([("spaces", "appDataFolder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "photos")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "drive,appDataFolder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "drive, appDataFolder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "AppDataFolder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "APP_DATA_FOLDER")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "app_data_folder")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    ([("spaces", "PHOTOS")], 403, "insufficientScopes", "spaces", _SPACES_REFUSED),
+    (
+        [("spaces", "appDataFolder"), ("spaces", "drive")],
+        403,
+        "insufficientScopes",
+        "spaces",
+        _SPACES_REFUSED,
+    ),
+    ([("corpora", "bogus")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", "User")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", "user,domain")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", " ")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", "user\x00")], 400, "invalid", None, "Invalid Value"),
+    ([("corpora", "bogus"), ("corpora", "user")], 400, "invalid", None, "Invalid Value"),
+]
+
+
+def test_drive_files_list_reads_spaces_and_corpora(client, admin_h):
+    """A listing is compared by its number of files, so a `spaces` that names no space shows as
+    none where any other lists one."""
+    listed = {}
+    for query, _ in _SPACES_LISTED:
+        r = client.get("/drive/v3/files", headers=admin_h, params=[*query, ("pageSize", "1")])
+        assert r.status_code == 200, (query, r.text)
+        listed[urlencode(query)] = len(r.json()["files"])
+    assert listed == {urlencode(query): n for query, n in _SPACES_LISTED}
+    for query in _CORPORA_TAKEN:
+        r = client.get("/drive/v3/files", headers=admin_h, params=[*query, ("pageSize", "1")])
+        assert r.status_code == 200, (query, r.text)
+    refused = {}
+    for query, *_ in _SPACES_AND_CORPORA:
+        e = _gerr(
+            client.get("/drive/v3/files", headers=admin_h, params=[*query, ("pageSize", "1")])
+        )
+        err0 = e["errors"][0]
+        refused[urlencode(query)] = (e["code"], err0["reason"], err0.get("location"), e["message"])
+    assert refused == {urlencode(query): tuple(answer) for query, *answer in _SPACES_AND_CORPORA}
+
+
+_SHARED_DRIVE_FLAGS = {"includeItemsFromAllDrives": "true", "supportsAllDrives": "true"}
+
+_CORPORA_AND_DRIVE_ID = [
+    ({"corpora": "allDrives"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"corpora": "drive"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"driveId": "x"}, 403, "includeTeamDriveItemsRequired", None),
+    (
+        {"driveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    ({"corpora": "drive", **_SHARED_DRIVE_FLAGS}, 403, "teamDriveIdRequiresTeamDriveCorpora", None),
+    ({"driveId": "x", **_SHARED_DRIVE_FLAGS}, 403, "teamDriveIdRequiresTeamDriveCorpora", None),
+    ({"teamDriveId": "x"}, 403, "includeTeamDriveItemsRequired", None),
+    ({"teamDriveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS}, 404, "notFound", "driveId"),
+    (
+        {"driveId": "", "teamDriveId": "x", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    (
+        {"driveId": "x", "teamDriveId": "y", "corpora": "drive", **_SHARED_DRIVE_FLAGS},
+        404,
+        "notFound",
+        "driveId",
+    ),
+    (
+        {"corpora": "drive", "includeItemsFromAllDrives": "true"},
+        403,
+        "teamDriveIdRequiresTeamDriveCorpora",
+        None,
+    ),
+]
+
+
+def test_drive_files_list_corpora_and_drive_id(client, admin_h):
+    for params, code, reason, location in _CORPORA_AND_DRIVE_ID:
+        e = _gerr(client.get("/drive/v3/files", headers=admin_h, params={"pageSize": 1, **params}))
+        err0 = e["errors"][0]
+        assert (e["code"], err0["reason"], err0.get("location")) == (code, reason, location)
+        if code == 404:
+            assert e["message"] == "Shared drive not found: x"
+
+    r = client.get(
+        "/drive/v3/files",
+        headers=admin_h,
+        params={"pageSize": 1, "corpora": "allDrives", **_SHARED_DRIVE_FLAGS},
+    )
+    assert r.status_code == 200
+    assert "files" in r.json()
 
 
 _DRIVE_BOOL_ROUTES = [
@@ -3635,6 +4079,12 @@ _DRIVES_Q_REFUSED = [
 ]
 _PAGE_EXPIRED = (403, "pageTokenExpired", None, None)
 _UNKNOWN = (500, None, None, None)
+_PERMISSIONS_VIEW_400 = (
+    400,
+    "invalid",
+    "include_permissions_for_view",
+    "Only a 'published' value is supported.",
+)
 
 # A Drive request beside real's answer, one request per row: the route, its query and who sends it,
 # then the status and `errors[0]`'s reason, location and, for the three 403s a flag spelled `true`
@@ -3705,6 +4155,43 @@ _DRIVE_CHECK_ROWS = [
     ("/drive/v3/files/{doc}/export", "mimeType=text/plain&acknowledgeAbuse=true", "admin", _SERVED),
     ("/drive/v3/about", "fields=user&includeItemsFromAllDrives=true", "admin", _SERVED),
     ("/drive/v3/about", "", "admin", _FIELDS_REQUIRED),
+    # `includePermissionsForView` takes only `published`
+    ("/drive/v3/files", "includePermissionsForView=published", "admin", _SERVED),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=published", "admin", _SERVED),
+    (_PERMS_OF_DOC, "includePermissionsForView=published", "admin", _SERVED),
+    ("/drive/v3/files", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=Published", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=%20published", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=published&includePermissionsForView=bogus", "admin", _SERVED),
+    ("/drive/v3/files", "includePermissionsForView=bogus&includePermissionsForView=published", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{pdf}", "alt=media&includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{pdf}", "alt=media&includePermissionsForView=", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{pdf}", "alt=media&includePermissionsForView=published", "admin", _SERVED),
+    # its place among the other refusals, which `_drive_refuse_a_permissions_view` records
+    ("/drive/v3/files", "includePermissionsForView=bogus&supportsAllDrives=maybe", "admin", _TYPED),
+    ("/drive/v3/files", "includePermissionsForView=bogus&fields=files(id),", "admin", _mask_refused("files(id),")),
+    ("/drive/v3/files", "includePermissionsForView=bogus&orderBy=bogus", "admin", (400, "invalid", "orderBy", None)),
+    ("/drive/v3/files", "includePermissionsForView=bogus&includeItemsFromAllDrives=true", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=bogus&q=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=bogus&pageToken=bogus", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files", "includePermissionsForView=bogus&fields=nope", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus&supportsAllDrives=maybe", "admin", _TYPED),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus&fields=id,", "admin", _mask_refused("id,")),
+    ("/drive/v3/files/{doc}", "includePermissionsForView=bogus&acknowledgeAbuse=true", "admin", _ABUSE),
+    ("/drive/v3/files/{pdf}", "includePermissionsForView=bogus&fields=nope", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{nope}", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&pageSize=abc", "admin", _TYPED),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&pageSize=101", "admin", _RANGE),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&fields=permissions(id),", "admin", _mask_refused("permissions(id),")),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&useDomainAdminAccess=true", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&pageToken=bogus", "admin", _PERMISSIONS_VIEW_400),
+    (_PERMS_OF_DOC, "includePermissionsForView=bogus&pageSize=1&pageSize=2", "admin", _PERMISSIONS_VIEW_400),
+    ("/drive/v3/files/{nope}/permissions", "includePermissionsForView=bogus", "admin", _PERMISSIONS_VIEW_400),
     # a domain administrator's access, which no caller here has
     ("/drive/v3/files/{doc}/permissions", "useDomainAdminAccess=true", "admin", (404, "notFound", "fileId", None)),
     ("/drive/v3/files/{doc}/permissions", "useDomainAdminAccess=TRUE", "admin", (404, "notFound", "fileId", None)),
@@ -3836,10 +4323,18 @@ def test_drive_answers_each_check_with_reals_status_and_reason(
     assert _drive_check(client, headers, drive_check_ids, path, query, expected) == expected
 
 
+class _TakesEveryName:
+    def Parse(self, data, isfinal=False):  # noqa: N802
+        return 1
+
+
 def test_drive_answers_every_other_check_with_reals_status_and_reason(
-    client, admin_h, drive_check_ids
+    client, admin_h, drive_check_ids, monkeypatch
 ):
-    """The rest of `_DRIVE_CHECK_ROWS`, each sent by the admin token, as ``{row: answer}``."""
+    """The rest of `_DRIVE_CHECK_ROWS`, each sent by the admin token, as ``{row: answer}``, with
+    an XML parser that takes every character in a name: what a `fields` name may hold past ASCII
+    is `_MASK_NAME_PAST_ASCII`, whatever the expat of the Python running it takes."""
+    monkeypatch.setattr(xml.parsers.expat, "ParserCreate", lambda *a, **k: _TakesEveryName())
     rows = [row for row in _DRIVE_CHECK_ROWS if "{hidden}" not in row[0]]
     answers = {
         row[:2]: _drive_check(client, admin_h, drive_check_ids, *row[:2], row[3]) for row in rows
@@ -3914,9 +4409,9 @@ def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
             (files, {"alt": "MEDIA"}, "mia", "Shared", 403, "fileNotDownloadable"),
             (files, {"alt": "media"}, "admin", "Private", 403, "fileNotDownloadable"),
             (perms, {}, "admin", "Private", 200, None),
-            (perms, {}, "ava", "Private", 200, None),
+            (perms, {}, "ava", "Private", 403, "insufficientFilePermissions"),
             (perms, {}, "mia", "Private", 404, "notFound"),
-            (perms, {}, "mia", "Shared", 200, None),
+            (perms, {}, "mia", "Shared", 403, "insufficientFilePermissions"),
             (perms, {}, "mia", "nope", 404, "notFound"),
             (perms, {"pageSize": "0"}, "mia", "Private", 400, "invalidParameter"),
             (perms, {"pageToken": "bad"}, "mia", "Private", 400, "invalid"),
@@ -4709,6 +5204,7 @@ _NO_CREDENTIAL_ROWS = [
     ("POST", "/drive/v3/files/{doc}/download", 403, 404),
     ("GET", "/drive/v3/apps", 403, 404),
     ("GET", "/drive/v3/apps/a1", 401, 404),
+    ("GET", "/drive/v2/about", 401, 404),
     ("PATCH", "/drive/v3/files/{doc}", 401, 405),
     ("DELETE", "/drive/v3/files/{doc}", 401, 405),
     ("POST", "/drive/v3/files/{doc}/copy", 401, 404),
@@ -4722,10 +5218,9 @@ _NO_CREDENTIAL_ROWS = [
     # an escaped slash stays inside its segment (`routers.google._operation_path`)
     ("GET", "/drive/v3/files/abc%2Fpermissions", 403, 404),
     ("POST", "/drive/v3/files/{doc}%2Fcopy", 404, 404),
-    # no operation Google publishes: the router's 405 whatever the credential, where real answered
-    # its front end's HTML 404
-    ("PUT", "/gmail/v1/users/me/profile", 405, 405),
-    ("PUT", "/drive/v3/files/{doc}", 405, 405),
+    # no operation Google publishes: the front end's HTML 404 whatever the credential
+    ("PUT", "/gmail/v1/users/me/profile", 404, 404),
+    ("PUT", "/drive/v3/files/{doc}", 404, 404),
     # the path ``backlot.routers.google._refuse_an_undecodable_path`` refuses, read after the
     # credential
     ("GET", "/drive/v3/files/nope%80x", 403, 400),
@@ -4967,6 +5462,10 @@ _MAILBOX_ROWS = [
     ("mia", "someone@example.com", "messages?maxResults=abc", 400, None),
     ("mia", "someone@example.com", "messages?maxResults=-1", 400, None),
     ("mia", "someone@example.com", "threads?maxResults=abc", 400, None),
+    ("mia", "someone@example.com", "messages?maxResults=1&includeSpamTrash=abc", 400, None),
+    ("mia", "someone@example.com", "threads?maxResults=1&includeSpamTrash=bogus", 400, None),
+    ("mia", "someone@example.com", "messages/{comp}?format=bogus", 400, None),
+    ("mia", "someone@example.com", "threads/{comp}?format=bogus", 400, None),
     ("mia", "bob", "messages?maxResults=abc", 400, None),
     ("mia", "someone@example.com", "messages/zzz", 403, _DENIED),
     ("mia", "someone@example.com", "messages?maxResults=0", 403, _DENIED),
@@ -5742,7 +6241,44 @@ def test_every_google_get_refuses_a_callback_it_cannot_call_and_no_post_reads_on
     assert gets and posts, f"both halves have to have run, got {gets} GET(s) and {posts} POST(s)"
 
 
-def test_a_family_path_with_no_route_is_not_answered_by_calling_an_unchecked_name(client):
+# Requests no Google operation serves, after the trailing slashes are dropped. The callback rows
+# the test builds cover all five families; these rows pin the Drive and Gmail front end's page.
+# fmt: off
+_UNROUTED_ROWS = [
+    ("GET /drive/v3/nosuchresource", None),
+    ("GET /drive/v3/no%73uch/%3ctag%3e?x=%61&y='", "admin"),
+    ("GET /drive/v3/nosuchresource?", "admin"),
+    ("GET /drive/v3/nosuch#frag", "admin"),
+    ("GET /drive/v3/nosuch?#frag", "admin"),
+    ("GET /drive/v3/nosuch?x=1#frag", "admin"),
+    ("GET /drive/v3/nosuchresource", "admin"),
+    ("GET /drive/v3/nosuchresource?callback=a%20b&$.xgafv=9", "bad"),
+    ("GET /drive/v3/files/{doc}/nosuch", "admin"),
+    ("GET /drive/v3/about;x", None),
+    ("GET /drive/v3/drives;x", "admin"),
+    ("GET /drive/v3/files;x", None),
+    ("GET /drive/v3/files/{doc}/export;x", "admin"),
+    ("GET /drive/v3/files/{doc}/permissions;x", None),
+    ("GET /drive/v3/nosuch/?x=a%26b&x=%3Ctag%3E", "admin"),
+    ("GET /drive/v3/nosuch?x=%80", "admin"),
+    ("GET /drive/v3/nosuch?x=%00", "admin"),
+    ("GET /drive/v3/nosuch?x=%e9", "admin"),
+    ("GET /gmail/v1/users/me/nosuch?x=%80", "admin"),
+    ("POST /drive/v3/nosuch?x=1", "override"),
+    ("POST /gmail/v1/users/me/nosuch?x=1", "override"),
+    ("POST /drive/v3/about?fields=kind", None),
+    ("PUT /drive/v3/about?fields=kind", "admin"),
+    ("PATCH /drive/v3/about", "bad"),
+    ("DELETE /drive/v3/about", "admin"),
+    ("POST /drive/v3/files/{doc}", "admin"),
+    ("POST /gmail/v1/users/me/profile", "admin"),
+]
+# fmt: on
+
+
+def test_a_family_path_with_no_route_is_not_answered_by_calling_an_unchecked_name(
+    client, admin_h, drive_check_ids, base
+):
     """The sweep above reads the document, so the paths NOT in it are its blind spot — and those
     are exactly the ones ``gerr.validate_system_parameters`` never sees, because a router dependency
     runs only once a route has matched. ``gerr.rendered`` checks the name a second time for them.
@@ -5751,15 +6287,185 @@ def test_a_family_path_with_no_route_is_not_answered_by_calling_an_unchecked_nam
     five, with a `callback` and without: 400 on Sheets, Docs and Slides and 404 on Drive and Gmail.
     So JSONP is not its shape there under ANY name, and a name that can be called is dropped with
     one that cannot rather than answered at 200 as a script."""
-    for prefix in ("/sheets/v4", "/docs/v1", "/slides/v1", "/drive/v3", "/gmail/v1"):
-        plain = client.get(f"{prefix}/nope")
-        assert plain.status_code == 404, plain.text
-        for name in ("a b", "cb"):
-            r = client.get(f"{prefix}/nope", params={"callback": name})
-            assert r.status_code == 404, (prefix, name, r.text)
-            assert r.headers["content-type"] == "application/json; charset=UTF-8"
-            assert "// API callback" not in r.text, (prefix, name)
-            assert r.text == plain.text, (prefix, name)
+    from tests._helpers import raw_exchange, raw_request
+
+    rows = [
+        (f"GET {prefix}/nope{query}", None)
+        for prefix in ("/sheets/v4", "/docs/v1", "/slides/v1", "/drive/v3", "/gmail/v1")
+        for query in ("", "?callback=a+b", "?callback=cb")
+    ] + _UNROUTED_ROWS
+    override = {
+        "X-HTTP-Method-Override": "GET",
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+    headers = {None: {}, "admin": admin_h, "bad": BAD_TOKEN, "override": {**admin_h, **override}}
+    bodies = {"override": b"hidden=body"}
+    got, expected = {}, {}
+    for sent, caller in rows:
+        method, path = sent.split(" ", 1)
+        path = path.format(doc=drive_check_ids["doc"])
+        if path.endswith("?") or "#" in path:
+            code, received, content = raw_exchange(
+                base, raw_request(method, path, headers[caller].get("Authorization"))
+            )
+            response = httpx.Response(code, headers=received, content=content)
+        else:
+            response = client.request(
+                method, path, headers=headers[caller], content=bodies.get(caller)
+            )
+        key = sent, caller
+        if path.startswith(("/drive/", "/gmail/")):
+            target = (
+                path.split("#", 1)[0]
+                .replace("%73", "s")
+                .replace("%61", "a")
+                .replace("%3c", "%3C")
+                .replace("%3e", "%3E")
+                .replace("%e9", "%E9")
+            )
+            escaped = (
+                target.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+                .replace('"', "&#34;")
+                .replace("'", "&#39;")
+            )
+            got[key] = (
+                response.status_code,
+                response.headers.get("content-type"),
+                response.headers.get("server"),
+                b"<title>Error 404 (Not Found)!!1</title>" in response.content,
+                f"The requested URL <code>{escaped}</code> was not found on this server."
+                in response.text,
+                len(response.content),
+            )
+            expected[key] = (
+                404,
+                "text/html; charset=UTF-8",
+                "ESF",
+                True,
+                True,
+                1560 + len(escaped.encode()),
+            )
+        else:
+            got[key] = response.status_code, response.headers["content-type"], response.text
+            expected[key] = (
+                404,
+                "application/json; charset=UTF-8",
+                client.get(path.split("?")[0]).text,
+            )
+    assert got == expected
+
+
+# What www.googleapis.com answered, with no credential and one connection per request, to targets
+# no route here serves: (method, target, answer). A page is the 404 as (its `Server`, the echoed
+# target, its length in bytes), with no `Server` where the front end answers it itself; the
+# uploads' 405 is `upload`. The dates are where each answer is built:
+# ``routers.google._DRIVE_MOUNTS``, ``routers.google.upload_server_refusal`` and
+# ``backlot.main.answer_a_www_googleapis_target_no_route_serves_as_the_front_end_does``.
+# fmt: off
+_FRONT_END_ROWS = [
+    ("GET", "/drive", (None, "/drive", 1566)),
+    ("GET", "/drive/", (None, "/drive/", 1567)),
+    ("GET", "/drive/v3x", (None, "/drive/v3x", 1570)),
+    ("GET", "/drive?x=1", (None, "/drive", 1566)),
+    ("GET", "/drive/v3x?x=%80", (None, "/drive/v3x", 1570)),
+    ("GET", "/drive/v3", ("ESF", "/drive/v3", 1569)),
+    ("GET", "/drive/v3/nope?x=1", ("ESF", "/drive/v3/nope?x=1", 1578)),
+    ("GET", "/batch/drive/v3", ("ESF", "/batch/drive/v3", 1575)),
+    ("GET", "/batch/drive/v3/", ("ESF", "/batch/drive/v3/", 1576)),
+    ("PUT", "/batch/drive/v3", ("ESF", "/batch/drive/v3", 1575)),
+    ("PATCH", "/batch/drive/v3", ("ESF", "/batch/drive/v3", 1575)),
+    ("DELETE", "/batch/drive/v3", ("ESF", "/batch/drive/v3", 1575)),
+    ("GET", "/batch/drive/v2", ("ESF", "/batch/drive/v2", 1575)),
+    ("GET", "/batch/drive/v3/x", ("ESF", "/batch/drive/v3/x", 1577)),
+    ("GET", "/batch/gmail/v1", ("ESF", "/batch/gmail/v1", 1575)),
+    ("DELETE", "/batch/gmail/v1", ("ESF", "/batch/gmail/v1", 1575)),
+    ("GET", "/upload/drive", "upload"),
+    ("GET", "/upload/drive/v3", "upload"),
+    ("GET", "/upload/drive/v3/files", "upload"),
+    ("GET", "/upload/drive/v3/files?uploadType=media", "upload"),
+    ("GET", "/upload/drive/v3/files/x", "upload"),
+    ("HEAD", "/upload/drive/v3/files", "upload"),
+    ("DELETE", "/upload/drive", "upload"),
+    ("DELETE", "/upload/drive/v3/files", "upload"),
+    ("DELETE", "/upload/drive/v3/files/x", "upload"),
+]
+# fmt: on
+
+
+def test_a_target_the_front_end_answers_is_answered_as_it_does(client):
+    """The rows `_FRONT_END_ROWS` records, each as www.googleapis.com answered it: the 404 page for
+    `/drive`, for a path that runs on from a mount (`/drive/v3x`) and for a `GET`, a `PUT`, a
+    `PATCH` or a `DELETE` under a batch endpoint, and the uploads' own 405 under `/upload/drive`.
+    Each length is the one real sent."""
+
+    def answer(method, target):
+        r = client.request(method, target)
+        if r.status_code == 405:
+            ident = r.headers["x-guploader-uploadid"]
+            return (
+                405,
+                r.headers["content-type"],
+                r.headers["server"],
+                re.fullmatch(r"AFy3sg[0-3][A-Za-z0-9_-]{65}", ident) is not None,
+                r.content,
+            )
+        echoed = re.search(rb"<code>(.*?)</code>", r.content)
+        return (
+            r.status_code,
+            r.headers["content-type"],
+            r.headers.get("server"),
+            r.headers.get("referrer-policy"),
+            echoed.group(1).decode() if echoed else None,
+            len(r.content),
+        )
+
+    def expected(method, want):
+        if want == "upload":
+            body = b"" if method == "HEAD" else b"Method Not Allowed"
+            return 405, "text/plain; charset=utf-8", "UploadServer", True, body
+        server, *page = want
+        return 404, "text/html; charset=UTF-8", server, None if server else "no-referrer", *page
+
+    assert {(m, t): answer(m, t) for m, t, _ in _FRONT_END_ROWS} == {
+        (m, t): expected(m, want) for m, t, want in _FRONT_END_ROWS
+    }
+    # a `POST` is the batch endpoint's own
+    posted = client.post("/batch/drive/v3", content=b"x", headers={"Content-Type": "text/plain"})
+    assert (posted.status_code, posted.text) == (400, "expected multipart/mixed")
+    # the uploads' 405 has an id of its own on each answer
+    ids = {client.get("/upload/drive/v3/files").headers["x-guploader-uploadid"] for _ in range(3)}
+    assert len(ids) == 3
+
+
+def test_drive_v2_about_is_the_401_of_an_operation_with_no_credential(client, admin_h):
+    """Drive v2's `about` answered 401 with the ErrorInfo naming
+    `google.apps.drive.v2.DriveAbout.Get` on www.googleapis.com, and so did a `HEAD` with no body
+    and a `POST` naming `get` in `X-HTTP-Method-Override`, where `/drive/v2/nope` was the 404 page.
+    No route here serves it, so a credential that resolves reaches the router's 404."""
+    r = client.get("/drive/v2/about")
+    assert r.status_code == 401
+    assert r.headers["www-authenticate"] == 'Bearer realm="https://accounts.google.com/"'
+    error = r.json()["error"]
+    assert error["message"] == gerr.MISSING_CREDENTIALS_MESSAGE
+    assert error["status"] == "UNAUTHENTICATED"
+    assert error["details"] == [
+        {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "CREDENTIALS_MISSING",
+            "domain": "googleapis.com",
+            "metadata": {
+                "method": "google.apps.drive.v2.DriveAbout.Get",
+                "service": "drive.googleapis.com",
+            },
+        }
+    ]
+    head = client.head("/drive/v2/about")
+    assert (head.status_code, head.content, "content-length" in head.headers) == (401, b"", False)
+    posted = client.post("/drive/v2/about", headers={"X-HTTP-Method-Override": "get"})
+    assert (posted.status_code, posted.json()) == (401, r.json())
+    assert client.get("/drive/v2/about", headers=admin_h).status_code == 404
 
 
 def test_a_post_ignores_a_callback_the_way_real_does(base, admin_h, sheet_id):
@@ -6560,17 +7266,17 @@ def test_drive_key_order_differs_between_listing_and_read(owned_and_lent):
     PDF the keys only a binary file has."""
     list_order = (
         "kind fileExtension md5Checksum viewedByMe mimeType exportLinks parents iconLink "
-        "shared lastModifyingUser owners webViewLink webContentLink size spaces id name "
-        "starred trashed explicitlyTrashed createdTime modifiedTime modifiedByMeTime "
-        "sharedWithMeTime quotaBytesUsed version ownedByMe fullFileExtension capabilities "
-        "modifiedByMe"
+        "shared lastModifyingUser owners headRevisionId webViewLink webContentLink size spaces "
+        "id name starred trashed explicitlyTrashed createdTime modifiedTime modifiedByMeTime "
+        "sharedWithMeTime quotaBytesUsed version originalFilename ownedByMe fullFileExtension "
+        "capabilities modifiedByMe sha1Checksum sha256Checksum"
     ).split()
     get_order = (
         "kind id name mimeType starred trashed explicitlyTrashed parents spaces version "
         "webContentLink webViewLink iconLink viewedByMe createdTime modifiedTime "
         "modifiedByMeTime modifiedByMe sharedWithMeTime owners lastModifyingUser shared "
-        "ownedByMe capabilities fullFileExtension fileExtension md5Checksum size "
-        "quotaBytesUsed exportLinks"
+        "ownedByMe capabilities originalFilename fullFileExtension fileExtension md5Checksum "
+        "sha1Checksum sha256Checksum size quotaBytesUsed headRevisionId exportLinks"
     ).split()
     s = owned_and_lent
     tokens = yaml.safe_load(s.tokens_path.read_text(encoding="utf-8"))
@@ -9424,6 +10130,7 @@ def test_sheets_values_get_rejects_an_unusable_range(base, admin_h, sheet_id, rn
         # A letter outside ASCII keeps its case (`protojson.enum_from_string`).
         ({"majorDimension": "rowſ"}, "major_dimension", "Dimension"),
         ({"majorDimension": "ROWſ"}, "major_dimension", "Dimension"),
+        ({"majorDimension": _LONG_NINES}, "major_dimension", "Dimension"),
     ],
 )
 def test_sheets_values_get_rejects_a_bad_enum(base, admin_h, sheet_id, params, field, enum):
@@ -9890,6 +10597,7 @@ def test_every_typed_value_is_parsed_and_every_one_refused_is_named(
         # each enum by the number its name has, a sign and a leading zero allowed
         {"majorDimension": "0"},
         {"majorDimension": "+2"},
+        {"majorDimension": _LONG_ZERO_PADDED_ONE},
         {"valueRenderOption": "1"},
         {"valueRenderOption": "01"},
         {"dateTimeRenderOption": "1"},
@@ -9901,6 +10609,26 @@ def test_sheets_read_enums_take_a_name_in_any_case_or_its_number(base, admin_h, 
     enum at all (`test_sheets_values_get_rejects_a_bad_enum`), by `protojson.enum_from_string`'s
     rule."""
     assert _values(base, admin_h, sheet_id, "Sheet1!A1:A2", **params).status_code == 200
+
+
+def test_protojson_reads_long_integers_without_raising_value_error():
+    """Python's `int()` refuses a decimal string longer than 4300 digits with a `ValueError`;
+    `_str_to_int32` must still return the in-range value spelled with leading zeros, and raise
+    `ConversionError` for an overlong out-of-range value on int32 and int64 bounds."""
+    assert protojson._str_to_int32(_LONG_ZERO_PADDED_ONE) == 1
+    assert protojson._str_to_int32("-" + "0" * 4300 + "2") == -2
+    assert protojson._str_to_int32("0" * 4300) == 0
+    for text in (_LONG_NINES, "-" + _LONG_NINES, "+" + _LONG_NINES):
+        with pytest.raises(protojson.ConversionError):
+            protojson._str_to_int32(text)
+        with pytest.raises(protojson.ConversionError):
+            protojson._str_to_int32(text, protojson._INT64)
+        with pytest.raises(protojson.ConversionError):
+            protojson.to_int32(("string", text))
+    enum = protojson.Enum("type.googleapis.com/backlot.test.Enum", ("ZERO", "ONE"))
+    assert protojson.enum_from_string(_LONG_ZERO_PADDED_ONE, enum) == 1
+    with pytest.raises(protojson.ConversionError):
+        protojson.enum_from_string(_LONG_NINES, enum)
 
 
 @pytest.mark.parametrize("read", ["values", "batchGet"])
@@ -9980,13 +10708,28 @@ def test_sheets_values_get_enforces_the_acl(base, live_server, sheet_id):
     assert _batch(base, outsider, sheet_id, ["Sheet1"]).status_code == 403
 
 
-@pytest.mark.parametrize("rng", ["AA1:AB5", "ZZ1:ZZ5", "A1001:B1002", "AA1001:AB1002"])
-def test_sheets_values_get_rejects_a_start_outside_the_grid(base, admin_h, sheet_id, rng):
+@pytest.mark.parametrize(
+    ("rng", "named"),
+    [
+        ("AA1:AB5", "AA1:AB5"),
+        ("ZZ1:ZZ5", "ZZ1:ZZ5"),
+        ("A1001:B1002", "A1001:B1002"),
+        ("AA1001:AB1002", "AA1001:AB1002"),
+        ("A1001:A", "A1001:A"),
+        ("A:A1001", "A1001:A"),
+        ("C:A1001", "A1001:C"),
+        ("AA1:1", "AA1:1"),
+        ("1:AA1", "AA1:1"),
+        ("AA1:3", "AA1:3"),
+        ("$AA$1", "AA1"),
+    ],
+)
+def test_sheets_values_get_rejects_a_start_outside_the_grid(base, admin_h, sheet_id, rng, named):
     """Measured: the START must sit inside the grid. Overflowing the end clamps; starting outside
-    is an error naming the limits."""
+    is an error naming the range and the limits."""
     r = _values(base, admin_h, sheet_id, rng)
     assert r.status_code == 400
-    assert r.json()["error"]["message"].startswith("Range (Sheet1!")
+    assert r.json()["error"]["message"].startswith(f"Range (Sheet1!{named}) ")
     assert r.json()["error"]["message"].endswith(
         "exceeds grid limits. Max rows: 1000, max columns: 26"
     )
@@ -10993,30 +11736,141 @@ def test_drive_q_evaluates_the_operators_the_reference_lists(q_corpus):
             assert files(q) == expected, q
 
 
-def test_drive_q_or_spans_folders_and_files(q_corpus):
-    """The synthesized folders go through the same evaluator as stored rows, so a disjunction that
-    names a folder by its mimeType and a file by its name answers both. A `'root' in parents`
-    under an `or` scopes nothing — the parent shortcut reads only the terms every match must
-    satisfy — so the files still come back."""
+def test_drive_q_spans_folders_and_files_and_resolves_parents(q_corpus):
+    """Folders and files pass through one evaluator. A parent under `or` scopes nothing, but
+    Drive still resolves it (see :func:`backlot.routers.google.drive_files_list`)."""
+    from backlot import synth
+
     settings = q_corpus
+    missing = {
+        "code": 404,
+        "message": "File not found: .",
+        "errors": [
+            {
+                "message": "File not found: .",
+                "domain": "global",
+                "reason": "notFound",
+                "location": "fileId",
+                "locationType": "parameter",
+            }
+        ],
+    }
+    cases = {
+        f"mimeType = '{_FOLDER}' or name = 'Q1 Deck'": (200, {"mk", "fin", "Q1 Deck"}),
+        "'root' in parents or name contains 'Q1'": (200, {"mk", "fin", "Q1 Deck", "Q1 Revenue"}),
+        "'nope' in parents": (404, missing),
+        f"'{'a' * 33}' in parents": (404, missing),
+        "'nope' in parents or name contains 'Q1'": (404, missing),
+        "not 'nope' in parents": (404, missing),
+        "'nope' in parents and trashed = false": (404, missing),
+        f"'{served_id('google_drive', 'deck')}' in parents": (200, set()),
+        f"'{synth.drive_folder_id('fin')}' in parents": (200, {"Q1 Revenue"}),
+        "'root' in parents": (200, {"mk", "fin"}),
+        "'ROOT' in parents": (200, {"mk", "fin"}),
+        "'Root' in parents": (200, {"mk", "fin"}),
+        "'rOoT' in parents": (200, {"mk", "fin"}),
+        "not 'ROOT' in parents": (200, {row["title"] for row in _Q_RECORDS}),
+        "' root' in parents": (404, missing),
+        "'root ' in parents": (404, missing),
+        "'appDataFolder' in parents": (200, set()),
+        "not 'appDataFolder' in parents": (200, set()),
+        "not 'appDataFolder' in parents and trashed = false": (200, set()),
+        "not 'appDataFolder' in parents or trashed = false": (200, set()),
+        "trashed = false or not 'appDataFolder' in parents": (200, set()),
+        "'appDataFolder' in parents or trashed = false": (200, set()),
+        "name contains 'a' and not 'appDataFolder' in parents": (200, set()),
+        "'appDataFolder' in parents or 'root' in parents": (200, {"mk", "fin"}),
+        "'appDataFolder' in parents and 'root' in parents": (200, set()),
+        "'appDataFolder' in parents or 'nope' in parents": (404, missing),
+        "not 'appDataFolder' in parents or 'nope' in parents": (404, missing),
+        "'APPDATAFOLDER' in parents": (404, missing),
+        "'appdatafolder' in parents": (404, missing),
+    }
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}
-        r = client.get(
+        answered = {}
+        for q in cases:
+            response = client.get(
+                "/drive/v3/files", headers=h, params={"q": q, "fields": "files(name)"}
+            )
+            body = response.json()
+            answered[q] = (
+                response.status_code,
+                body["error"] if "error" in body else {row["name"] for row in body["files"]},
+            )
+        paged = client.get(
             "/drive/v3/files",
             headers=h,
             params={
-                "q": f"mimeType = '{_FOLDER}' or name = 'Q1 Deck'",
-                "fields": "files(name)",
-                "pageSize": 100,
+                "q": "not 'appDataFolder' in parents",
+                "fields": "nextPageToken,incompleteSearch,files(id)",
+                "pageSize": 1,
             },
         )
-        assert {f["name"] for f in r.json()["files"]} == {"mk", "fin", "Q1 Deck"}
-        r = client.get(
-            "/drive/v3/files",
-            headers=h,
-            params={"q": "'root' in parents or name contains 'Q1'", "fields": "files(name)"},
-        )
-        assert {f["name"] for f in r.json()["files"]} == {"mk", "fin", "Q1 Deck", "Q1 Revenue"}
+        assert paged.status_code == 200
+        assert paged.json() == {"incompleteSearch": False, "files": []}
+    assert answered == cases
+
+
+def test_drive_parent_lookup_is_scoped_to_the_caller(tmp_path):
+    """The parent lookup answers each caller from what that caller can read."""
+    records = [
+        {
+            "source_type": "google_drive",
+            "doc_id": doc,
+            "folder": folder,
+            "title": title,
+            "content": "c",
+            "author_email": author,
+            "visibility": visibility,
+        }
+        for doc, folder, title, author, visibility in [
+            ("mid", "ops", "Mid", "a@x.com", "private"),
+            ("same", "mk", "Same", "b@x.com", "public"),
+        ]
+    ]
+    missing = (404, "File not found: .")
+    cases = {
+        f"'{served_id('google_drive', 'mid')}' in parents": {
+            "admin": (200, set()),
+            "b@x.com": missing,
+        },
+        f"'{synth.drive_folder_id('ops')}' in parents": {
+            "admin": (200, {"Mid"}),
+            "b@x.com": missing,
+        },
+        f"'{served_id('google_drive', 'same')}' in parents": {
+            "admin": (200, set()),
+            "b@x.com": (200, set()),
+        },
+        f"'{synth.drive_folder_id('mk')}' in parents": {
+            "admin": (200, {"Same"}),
+            "b@x.com": (200, {"Same"}),
+        },
+    }
+    with corpus_client(tmp_path, records) as (client, settings):
+        users = client.get("/_meta/users").json()["users"]
+        tokens = {
+            "admin": settings.admin_token,
+            "b@x.com": next(row["token"] for row in users if row["email"] == "b@x.com"),
+        }
+        answered = {}
+        for q, by_caller in cases.items():
+            answered[q] = {}
+            for caller in by_caller:
+                response = client.get(
+                    "/drive/v3/files",
+                    headers={"Authorization": f"Bearer {tokens[caller]}"},
+                    params={"q": q, "fields": "files(name)"},
+                )
+                body = response.json()
+                answered[q][caller] = (
+                    response.status_code,
+                    body["error"]["message"]
+                    if "error" in body
+                    else {row["name"] for row in body["files"]},
+                )
+    assert answered == cases
 
 
 def test_drive_q_refuses_a_clause_it_cannot_parse(q_corpus):
@@ -11318,11 +12172,26 @@ def test_drive_size_is_populated_for_docs_editors_files(tmp_path):
     native = served("n1")
     assert (native["size"], native["quotaBytesUsed"]) == ("1024", "1024")  # 11 bytes of text
     # checksums and a download link stay binary-only, as they are on real Drive
-    assert "md5Checksum" not in native and "webContentLink" not in native
+    binary_only = (
+        "md5Checksum",
+        "sha1Checksum",
+        "sha256Checksum",
+        "headRevisionId",
+        "originalFilename",
+        "webContentLink",
+    )
+    assert not set(binary_only) & set(native)
     for doc_id, size in [("edge", "1024"), ("big", "1500"), ("wide", "1200")]:
         assert served(doc_id)["size"] == size, doc_id
     binary = served("b1")
-    assert binary["size"] == str(len("%PDF-1.7")) and binary["md5Checksum"]
+    assert binary["size"] == str(len("%PDF-1.7"))
+    assert set(binary_only) <= set(binary)
+    content = b"%PDF-1.7"
+    assert binary["md5Checksum"] == hashlib.md5(content).hexdigest()
+    assert binary["sha1Checksum"] == hashlib.sha1(content).hexdigest()
+    assert binary["sha256Checksum"] == hashlib.sha256(content).hexdigest()
+    assert re.fullmatch(r"0B[A-Za-z0-9_-]{47}PQ", binary["headRevisionId"])
+    assert binary["originalFilename"] == "b1"
 
 
 # --- Gmail -----------------------------------------------------------------------
@@ -12348,6 +13217,27 @@ _A1_ECHOES = [
     ("Summary!1:2", "Summary!A1:Z2"),
     ("Summary!B2:B1", "Summary!B1:B2"),  # reversed normalises ascending
     ("Summary!A999:B1002", "Summary!A999:B1000"),  # the END clamps to the grid
+    # The Google Sheets values.get A1 measurement is recorded beside _A1_END.
+    ("$A$1", "Summary!A1"),
+    ("$A1", "Summary!A1"),
+    ("A$1", "Summary!A1"),
+    ("$a$1", "Summary!A1"),
+    ("$A$01", "Summary!A1"),
+    ("$A$1:$B$2", "Summary!A1:B2"),
+    ("$B$2:$A$1", "Summary!A1:B2"),
+    ("$A:$B", "Summary!A1:B1000"),
+    ("$1:$2", "Summary!A1:Z2"),
+    ("$A$1:B", "Summary!A1:B1000"),
+    ("$A$1:2", "Summary!A1:Z2"),
+    ("A2:C", "Summary!A2:C1000"),
+    ("C:A2", "Summary!A2:C1000"),
+    ("B3:D", "Summary!B3:D1000"),
+    ("D:B3", "Summary!B3:D1000"),
+    ("A:Z3", "Summary!A3:Z1000"),
+    ("B2:3", "Summary!B2:Z3"),
+    ("3:B2", "Summary!B2:Z3"),
+    ("C5:2", "Summary!C2:Z5"),
+    ("2:C5", "Summary!C2:Z5"),
 ]
 
 
@@ -12357,9 +13247,54 @@ def test_an_a1_range_resolves_and_echoes_the_way_the_real_api_does(gc, gh, book)
         r = _gvalues(gc, gh, book, spec)
         answered[spec] = (r.status_code, r.json()["range"] if r.status_code == 200 else r.text)
     assert answered == {spec: (200, echo) for spec, echo in _A1_ECHOES}
+    batch = gc.get(
+        f"/sheets/v4/spreadsheets/{book}/values:batchGet",
+        headers=gh,
+        params=[("ranges", spec) for spec, _ in _A1_ECHOES],
+    )
+    assert batch.status_code == 200, batch.text
+    ranges = batch.json()["valueRanges"]
+    assert [r["range"] for r in ranges] == [e for _, e in _A1_ECHOES]
+    # Reversing a half-open range keeps the cells, not just its echo.
+    by_spec = {spec: r.get("values") for (spec, _), r in zip(_A1_ECHOES, ranges)}
+    for left, right in [("A2:C", "C:A2"), ("B3:D", "D:B3"), ("B2:3", "3:B2"), ("C5:2", "2:C5")]:
+        assert by_spec[left] == by_spec[right]
+    grid = gc.get(
+        f"/sheets/v4/spreadsheets/{book}",
+        headers=gh,
+        params=[("ranges", "$B$2:$B$3"), ("includeGridData", "true")],
+    )
+    assert grid.status_code == 200, grid.text
+    assert grid.json()["sheets"][0]["data"][0]["startRow"] == 1
+    assert grid.json()["sheets"][0]["data"][0]["startColumn"] == 1
 
 
-@pytest.mark.parametrize("spec", ["Nope!A1:B2", "Nope", "!!!", "Summary!"])
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "Nope!A1:B2",
+        "Nope",
+        "!!!",
+        "Summary!",
+        "A:1",
+        "1:A",
+        "$A:$1",
+        "$1:$A",
+        "$$A1",
+        "A$$1",
+        "A1$",
+        "$A$",
+        "A$:B",
+        "A:$B$",
+        "$",
+        "$A$0",
+        "$0:$1",
+        "$ A1",
+        "$AAAA1",
+        "$R1C1",
+        "R$1C1",
+    ],
+)
 def test_an_unknown_sheet_gets_the_same_message_unparseable_garbage_gets(gc, gh, book, spec):
     """Measured: the real API answers `Unable to parse range: <the range verbatim>` for a sheet it
     does not have, which is the same message it gives genuine garbage. Not localised."""
@@ -12773,6 +13708,10 @@ _SPREADSHEET_MASKS = [
     ("a()", _BOOK_KEYS),
     ("spreadsheetId,sheets()", ["spreadsheetId"]),
     ("sheets(merges,conditionalFormats)", {"sheets": [{}]}),
+    ("sheets(drawings,embeddedImages)", {"sheets": [{}]}),
+    ("sheets.drawings.position.overlayPosition", {"sheets": [{}]}),
+    ("sheets.embeddedImages.embeddedImageId", {"sheets": [{}]}),
+    ("sheets.embeddedImages.position", {"sheets": [{}]}),
     ("sheets.properties.hidden", {"sheets": [{"properties": {}}]}),
     ("sheets.*.title", {"sheets": [{"properties": {"title": "Ragged"}}]}),
     # a narrower path wins over a wider one and over `*`
@@ -12905,6 +13844,13 @@ def test_fields_reaches_through_the_sheets_list(gc, gh, book):
         ("{book}", "sheets.properties.title,bogus2,sheets.bogus3", None, "bogus2"),
         ("{book}", "bogus.x", "bogus.x", "bogus.x"),
         ("{book}", "namedRanges.bogus", "namedRanges.bogus", "namedRanges.bogus"),
+        ("{book}", "sheets.drawings.bogus", "sheets.drawings.bogus", "sheets.drawings.bogus"),
+        (
+            "{book}",
+            "sheets.embeddedImages.bogus",
+            "sheets.embeddedImages.bogus",
+            "sheets.embeddedImages.bogus",
+        ),
         # a map's keys are not names
         ("{book}", "sheets.filterViews.criteria.foo", None, "sheets.filterViews.criteria.foo"),
         ("{book}", "sheets.*.bogus", "sheets.*.bogus", "sheets.*.bogus"),
@@ -13120,9 +14066,10 @@ def test_a_data_filter_may_name_a_grid_range_instead_of_an_a1_string(gc, gh, boo
     assert got["dataFilters"] == [{"gridRange": {k: v for k, v in grid.items() if k != "sheetId"}}]
 
 
-def test_the_answers_come_back_sorted_by_where_each_range_starts(gc, gh, book):
-    """NOT the order the filters arrived in. Measured: column before row, so `A2` precedes `B1`,
-    and a row number sorts numerically, so `B9` precedes `B10`."""
+def test_backlot_orders_data_filter_ranges_by_column_then_row(gc, gh, book):
+    """Backlot's own order, which real's is not (see `where` in
+    `sheets_values_batch_get_by_data_filter`): column before row, so `A2` precedes `B1`, and a row
+    number sorts numerically, so `B9` precedes `B10`."""
     r = _by_filter(
         gc,
         gh,
@@ -14506,7 +15453,7 @@ def test_gmail_size_estimate_matches_raw_bytes_in_every_format(tmp_path, title, 
 
 def _gmail_searched(settings, token, records, rows):
     """Each row's query sent on both listings, as ``{(listing, query): (status, the doc_ids it
-    listed)}``."""
+    listed, or the error body it answered)}``."""
     doc_id = {served_id("gmail", r["doc_id"]): r["doc_id"] for r in records}
     answered = {}
     with client_for(settings, reload=True) as c:
@@ -14520,19 +15467,22 @@ def _gmail_searched(settings, token, records, rows):
                 listed = {doc_id[m["id"]] for m in r.json().get(listing, [])}
                 answered[listing, query] = (
                     r.status_code,
-                    listed if r.status_code == 200 else r.text,
+                    listed if r.status_code == 200 else r.json(),
                 )
     return answered
 
 
 def _gmail_listed(rows):
     """What `_gmail_searched` should answer for ``rows``: a 200 and each row's doc_ids on both
-    listings."""
-    return {
-        (listing, query): (200, set(expected))
-        for listing in ("messages", "threads")
-        for query, expected in rows
-    }
+    listings, or, for a row whose expected answer is a ``{"messages": ..., "threads": ...}``
+    mapping, each listing's own answer: a list of doc_ids for a 200, or a ``(status, body)``
+    pair for an error."""
+    answered = {}
+    for listing in ("messages", "threads"):
+        for query, expected in rows:
+            want = expected[listing] if isinstance(expected, dict) else expected
+            answered[listing, query] = want if isinstance(want, tuple) else (200, set(want))
+    return answered
 
 
 _GMAIL_CC_BCC_ROWS = [
@@ -14818,6 +15768,230 @@ def test_gmail_a_negated_word_leaves_out_the_messages_holding_it(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_CATEGORY_LABEL_ROWS = [
+    ("label:promotions", ["lunch"]),
+    ("label:PROMOTIONS", ["lunch"]),
+    ("label:CATEGORY_PROMOTIONS", []),
+    ("label:category_promotions", []),
+    ("-label:promotions", ["plan", "reply"]),
+    ("-label:category_promotions", ["plan", "lunch", "reply"]),
+    ("in:promotions", ["lunch"]),
+    ("in:CATEGORY_PROMOTIONS", []),
+    ("in:category_promotions", []),
+    ("-in:promotions", ["plan", "reply"]),
+    ("-in:category_promotions", ["plan", "lunch", "reply"]),
+    ("label:personal", ["plan"]),
+    ("in:personal", ["plan"]),
+    ("label:primary", []),
+    ("label:category_personal", []),
+    ("label:inbox", ["plan", "lunch"]),
+    ("in:inbox", ["plan", "lunch"]),
+    ("label:sent", ["reply"]),
+    ("in:sent", ["reply"]),
+]
+
+
+def test_gmail_label_and_in_read_a_category_by_the_word_after_its_prefix(tmp_path):
+    """Each row is how `_gmail_op_match` reads a `CATEGORY_` label, over both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "to": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "visibility": "public",
+            "author_email": "bob@acme.com",
+            **r,
+        }
+        for r in [
+            {
+                "doc_id": "plan",
+                "title": "Rollout plan",
+                "content": "attached",
+                "label_ids": ["INBOX", "UNREAD", "CATEGORY_PERSONAL"],
+                "created": "2026-03-01T09:00:00Z",
+            },
+            {
+                "doc_id": "lunch",
+                "title": "Lunch",
+                "content": "Friday?",
+                "label_ids": ["INBOX", "CATEGORY_PROMOTIONS"],
+                "created": "2026-03-02T09:00:00Z",
+            },
+            {
+                "doc_id": "reply",
+                "title": "Re: Rollout plan",
+                "content": "ok",
+                "label_ids": ["SENT"],
+                "created": "2026-03-03T09:00:00Z",
+            },
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_CATEGORY_LABEL_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+_GMAIL_LONG_RUN_ROWS = [
+    ("x" * 522, ["plan", "lunch", "reply"]),
+    ("1" * 522, ["plan", "lunch", "reply"]),
+    ('"' + "x" * 522 + '"', ["plan", "lunch", "reply"]),
+    ("{" + "x" * 522 + "}", ["plan", "lunch", "reply"]),
+    ("{" + "x" * 522 + " " + "y" * 522 + "}", ["plan", "lunch", "reply"]),
+    ("(" + "x" * 522 + ")", ["plan", "lunch", "reply"]),
+    ("-" + "x" * 522, ["plan", "lunch", "reply"]),
+    ("+" + "x" * 522, ["plan", "lunch", "reply"]),
+    ("x" * 522 + ".", ["plan", "lunch", "reply"]),
+    ("." + "x" * 522, ["plan", "lunch", "reply"]),
+    ("x" * 522 + "+", ["plan", "lunch", "reply"]),
+    ("x" * 522 + ' ""', ["plan", "lunch", "reply"]),
+    ("NOT " + "x" * 522, ["plan", "lunch", "reply"]),
+    ("NOT NOT " + "x" * 522, ["plan", "lunch", "reply"]),
+    ("subject:" + "x" * 522, ["plan", "lunch", "reply"]),
+    ('subject:"' + "x" * 522 + '"', ["plan", "lunch", "reply"]),
+    ("from:" + "x" * 522, ["plan", "lunch", "reply"]),
+    ("NOT from:" + "x" * 522, ["plan", "lunch", "reply"]),
+    ("rollout " + "x" * 522, ["plan", "reply"]),
+    ("rollout " + "X" * 522, ["plan", "reply"]),
+    ('"rollout ' + "x" * 522 + '"', ["plan", "reply"]),
+    ("(rollout " + "x" * 522 + ")", ["plan", "reply"]),
+    ("{" + "x" * 522 + " rollout}", ["plan", "reply"]),
+    ("x" * 522 + ".rollout", ["plan", "reply"]),
+    ("x" * 522 + ". rollout", ["plan", "reply"]),
+    ("x" * 522 + "+ rollout", ["plan", "reply"]),
+    ("-" + "x" * 522 + " rollout", ["plan", "reply"]),
+    ('"' + "x" * 522 + '" rollout', ["plan", "reply"]),
+    ("NOT " + "x" * 522 + " rollout", ["plan", "reply"]),
+    ("from:" + "x" * 522 + " rollout", ["plan", "reply"]),
+    ("FROM:" + "x" * 522 + " rollout", ["plan", "reply"]),
+    ("-from:" + "x" * 522 + " rollout", ["plan", "reply"]),
+    ("rollout:" + "x" * 522, ["plan", "reply"]),
+    ("x" * 522 + " subject:rollout", ["plan", "reply"]),
+    ("subject:" + "x" * 522 + ".rollout", ["plan", "reply"]),
+    ("x" * 522 + " -rollout", ["lunch"]),
+    ("x" * 522 + " NOT rollout", ["lunch"]),
+    ("x" * 522 + " (-rollout)", ["lunch"]),
+    ("x" * 522 + " {-rollout}", ["lunch"]),
+    ("NOT " + "x" * 522 + ".rollout", ["lunch"]),
+    ("after:" + "x" * 522, ["lunch"]),
+    ("-after:" + "x" * 522, ["plan", "reply"]),
+    ("x" * 522 + " FROM:me", ["reply"]),
+    ("newer:" + "x" * 522, []),
+    ("x" * 521, []),
+    ("x" * 522 + " rollout", []),
+    ("x" * 522 + ' "rollout"', []),
+    ("x" * 522 + " (rollout)", []),
+    ("x" * 522 + " {rollout}", []),
+    ("x" * 522 + " +rollout", []),
+    ("x" * 522 + " rollout:plan", []),
+    ("rollout " + "x" * 522 + " plan", []),
+    ("+" + "x" * 522 + " rollout", []),
+    ("(" + "x" * 522 + ") rollout", []),
+    ("{" + "x" * 522 + "} rollout", []),
+    ('"' + "x" * 522 + ' rollout"', []),
+    ("x" * 522 + "." + "x" * 300, []),
+    ("x" * 522 + " NOT", []),
+    ("x" * 300 + "." + "x" * 300, []),
+    ("x" * 521 + ".", []),
+    ("label:" + "x" * 522, []),
+    ('label:"' + "x" * 522 + '"', []),
+    ('label:"(' + "x" * 522 + ')"', []),
+    ('label:"[' + "x" * 522 + ']"', []),
+    ('label:"((' + "x" * 522 + '))"', []),
+    ("label:(" + "x" * 522 + ")", []),
+    ("label:[" + "x" * 522 + "]", []),
+    ("in:(" + "x" * 522 + ")", []),
+    ('label:"(' + "x" * 522 + ')" the', []),
+    ('has:"' + "x" * 522 + '"', ["reply"]),
+    ('has:"(' + "x" * 522 + ')"', ["reply"]),
+    ('has:"[' + "x" * 522 + ']"', ["reply"]),
+    ('has:""', ["reply"]),
+    ('has:"()"', ["reply"]),
+    ('-has:"' + "x" * 522 + '"', ["plan", "lunch"]),
+    ('-has:""', ["plan", "lunch"]),
+    ('-has:"()"', ["plan", "lunch"]),
+    ('has:"it"', ["reply"]),
+    ('has:"' + "x" * 522 + ' it"', []),
+    ('has:"it ' + "x" * 522 + '"', ["reply"]),
+    ('has:"&"', []),
+    ('has:"_"', []),
+    ('-has:"&"', ["plan", "lunch", "reply"]),
+    ('-has:"_"', ["plan", "lunch", "reply"]),
+    ('has:"é"', []),
+    ("has:(" + "x" * 522 + ")", ["reply"]),
+    ("has:[" + "x" * 522 + "]", []),
+    ("older_than:[" + "x" * 522 + "]", []),
+    ('in:"()"', ["plan", "lunch", "reply"]),
+    ('in:"()" has', []),
+    ('in:"." has', []),
+    ('has in:"()"', ["reply"]),
+    ('in:"()" label:inbox', ["plan"]),
+    ('label:"()"', ["plan", "lunch", "reply"]),
+    ("in:()", ["plan", "lunch", "reply"]),
+    ('label:"(inbox)"', ["plan"]),
+    ("in:(inbox)", ["plan"]),
+    ("in:" + "x" * 522, []),
+    ("is:" + "x" * 522, []),
+    ("IS:" + "x" * 522, []),
+    ('is:"' + "x" * 522 + '"', []),
+    ("is:(" + "x" * 522 + ")", []),
+    ("category:" + "x" * 522, []),
+    ('category:"' + "x" * 522 + '"', []),
+    ("category:(" + "x" * 522 + ")", []),
+    ("x" * 522 + " is:unread", ["plan"]),
+    ("x" * 522 + " category:promotions", ["lunch"]),
+    ("subject:" + "x" * 521, []),
+    ("é" * 600, []),
+]
+
+
+def test_gmail_a_run_of_522_letters_and_digits(tmp_path):
+    """Each row is how `_gmail_long_runs` reads its query, over both listings; the corpus holds the
+    words `after` and `has` so that an `after:` left with no value, or a `has:` read as the word,
+    can be told from one that reads nothing."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "to": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "visibility": "public",
+            **r,
+        }
+        for r in [
+            {
+                "doc_id": "plan",
+                "title": "Rollout plan",
+                "content": "attached",
+                "label_ids": ["INBOX", "UNREAD"],
+                "author_email": "bob@acme.com",
+                "created": "2026-03-01T09:00:00Z",
+            },
+            {
+                "doc_id": "lunch",
+                "title": "Lunch",
+                "content": "Friday after standup?",
+                "label_ids": ["SENT", "CATEGORY_PROMOTIONS"],
+                "author_email": "mia@acme.com",
+                "created": "2026-03-02T09:00:00Z",
+            },
+            {
+                "doc_id": "reply",
+                "title": "Re: Rollout plan",
+                "content": "ok, has it",
+                "label_ids": ["SENT"],
+                "author_email": "ava@acme.com",
+                "created": "2026-03-03T09:00:00Z",
+            },
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_LONG_RUN_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 _GMAIL_EMPTY_OPERATOR_ROWS = [
     ("subject:", ["plan", "lunch", "after"]),
     ("subject: ", ["plan", "lunch", "after"]),
@@ -14832,6 +16006,17 @@ _GMAIL_EMPTY_OPERATOR_ROWS = [
     ('subject:" " lunch', ["lunch"]),
     ('label:"" lunch', []),
     ("after:", ["after"]),
+    ('after:"', ["after"]),
+    ('before:"', ["after"]),
+    ('older:"', ["after"]),
+    ('newer:"', ["after"]),
+    ('AFTER:"', ["after"]),
+    ('has:"', ["after"]),
+    ('friday after:"', ["after"]),
+    ('after:" meeting', []),
+    ('-after:"', ["plan", "lunch"]),
+    ('NOT older:"', ["plan", "lunch"]),
+    ('-newer:"', ["plan", "lunch"]),
     ('label:"', ["plan", "lunch", "after"]),
     ('in:"', ["plan", "lunch", "after"]),
     ('subject:"', ["plan", "lunch", "after"]),
@@ -14857,14 +16042,19 @@ _GMAIL_EMPTY_OPERATOR_ROWS = [
     ('-subject:" from:me', []),
     ('-subject:" from:bob', ["plan", "lunch", "after"]),
     ('in:" subject:lunch', ["lunch"]),
+    ("rfc822msgid:", []),
+    ("-rfc822msgid:", ["plan", "lunch", "after"]),
+    ("NOT rfc822msgid:", ["plan", "lunch", "after"]),
 ]
 
 
 def test_gmail_an_empty_or_lone_quoted_operator(tmp_path):
     """Each row is how the comments on `_GMAIL_DROPPED_WHEN_EMPTY`, `_GMAIL_SPACED` and
-    `_GMAIL_LONE_QUOTE` read its query, over both listings; the corpus holds the word `after` so
-    that a bare `after:` can be told from a dropped one, and `subject:" after` from a search
-    term."""
+    `_GMAIL_LONE_QUOTE`, the one on a date operator's lone quote in `_parse_gmail_q`, and
+    `_gmail_negated_date` read its query, over both listings. One message holds `after`, `before`,
+    `older`, `newer` and `has`, so that a bare or lone-quoted operator can be told from a dropped
+    one and `subject:" after` from a search term, and `friday`, as `lunch` does, so that
+    `friday after:"` can be told from `friday` alone."""
     records = [
         {
             "source_type": "gmail",
@@ -14879,12 +16069,168 @@ def test_gmail_an_empty_or_lone_quoted_operator(tmp_path):
         for doc_id, title, content in [
             ("plan", "Rollout plan", "attached"),
             ("lunch", "Lunch", "Friday?"),
-            ("after", "Later", "see after the meeting"),
+            ("after", "Later", "after the meeting on Friday, before the older and newer one has"),
         ]
     ]
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_EMPTY_OPERATOR_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+#: A `has:`, `newer_than:` or `older_than:` with a value Gmail does not know, an age in hours, a
+#: `has:` value in another case or in quotes, a value of the three in brackets, a `q` of separators
+#: alone, a `subject:` value with punctuation at an end or of punctuation alone, a `subject:` value
+#: that starts or stops inside a subject word, and an empty `in:` with punctuation alone after it.
+#: The corpus holds `the` in two messages, an attachment on one, a subject with a digit next to a
+#: letter, an `&` and an `_` inside words and a `.` between digits, three older than 30 days and one
+#: within them, so the controls tell the new rows from the old ones: the one within 30 days is what
+#: `newer_than:30d` answers, and what an age in non-ASCII digits does not.
+_GMAIL_UNKNOWN_VALUE_ROWS = [
+    ("has:x", []),
+    ("has:zzzq", []),
+    ("newer_than:x", []),
+    ("newer_than:5", []),
+    ("older_than:x", []),
+    ("older_than:5", []),
+    ("the has:x", []),
+    ("-has:x", ["plan", "lunch", "after", "recent"]),
+    ("-newer_than:x", ["plan", "lunch", "after", "recent"]),
+    ("-older_than:5", ["plan", "lunch", "after", "recent"]),
+    ("has:attachment", ["plan"]),
+    ("-has:attachment", ["lunch", "after", "recent"]),
+    ("has:Attachment", []),
+    ("-has:Attachment", ["plan", "lunch", "after", "recent"]),
+    ("has:Drive", []),
+    ("has:orange-gbang", []),
+    ("newer_than:30d", ["recent"]),
+    ("older_than:30d", ["plan", "lunch", "after"]),
+    ("older_than:720h", ["plan", "lunch", "after"]),
+    ("older_than:720H", ["plan", "lunch", "after"]),
+    ("newer_than:720h", ["recent"]),
+    ("newer_than:720H", ["recent"]),
+    ("newer_than:\u0663\u0660d", []),
+    ("newer_than:\uff13\uff10d", []),
+    ("older_than:\u0663\u0660d", []),
+    ("older_than:\uff13\uff10d", []),
+    (".", ["plan", "lunch", "after", "recent"]),
+    ("@", ["plan", "lunch", "after", "recent"]),
+    (",", ["plan", "lunch", "after", "recent"]),
+    ("!", ["plan", "lunch", "after", "recent"]),
+    ("...", ["plan", "lunch", "after", "recent"]),
+    ("?", ["plan", "lunch", "after", "recent"]),
+    ("#", ["plan", "lunch", "after", "recent"]),
+    ("}", ["plan", "lunch", "after", "recent"]),
+    ("\u2026", ["plan", "lunch", "after", "recent"]),
+    ("\u3002", ["plan", "lunch", "after", "recent"]),
+    ("\U0001f600", ["plan", "lunch", "after", "recent"]),
+    ("&", []),
+    ("_", []),
+    ("the .", ["plan", "after"]),
+    ("the ?", ["plan", "after"]),
+    ("subject:plan", ["plan"]),
+    ("subject:rollout", ["plan"]),
+    ("subject:roll", []),
+    ("subject:rollouts", []),
+    ("subject:lun", []),
+    ("subject:soon", ["recent"]),
+    ("-subject:roll", ["plan", "lunch", "after", "recent"]),
+    ("-subject:lun", ["plan", "lunch", "after", "recent"]),
+    ("subject:lan", []),
+    ("-subject:lan", ["plan", "lunch", "after", "recent"]),
+    ("subject:3pm", ["after"]),
+    ("subject:pm", []),
+    ("subject:r&d", ["after"]),
+    ("subject:r", []),
+    ("subject:r&", []),
+    ("subject:&d", []),
+    ("subject:sync_up", ["after"]),
+    ("subject:sync", []),
+    ("subject:up", []),
+    ("-subject:sync", ["plan", "lunch", "after", "recent"]),
+    ("subject:2.5", ["after"]),
+    ("subject:2", []),
+    ("subject:5", []),
+    ("subject:.plan", ["plan"]),
+    ("subject:plan.", ["plan"]),
+    ("subject:plan,", ["plan"]),
+    ("subject:,plan", ["plan"]),
+    ("subject:...plan", ["plan"]),
+    ("-subject:.plan", ["lunch", "after", "recent"]),
+    ("subject:.", ["plan", "lunch", "after", "recent"]),
+    ("-subject:.", ["plan", "lunch", "after", "recent"]),
+    ("-subject:...", ["plan", "lunch", "after", "recent"]),
+    ('has:"attachment"', []),
+    ('has:"pdf"', []),
+    ('has:"drive"', []),
+    ("has:(x)", []),
+    ("has:(attachment)", []),
+    ("has:(x y)", []),
+    ("-has:(x)", ["plan", "lunch", "after", "recent"]),
+    ("-has:(attachment)", ["plan", "lunch", "after", "recent"]),
+    ("-has:(x y)", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:(x)", []),
+    ("newer_than:(30d)", []),
+    ("-newer_than:(x)", ["plan", "lunch", "after", "recent"]),
+    ("-newer_than:(30d)", ["plan", "lunch", "after", "recent"]),
+    ("older_than:(30d)", []),
+    ("-older_than:(30d)", ["plan", "lunch", "after", "recent"]),
+    ('in:"" .', ["plan", "lunch", "after", "recent"]),
+    ('in:"()" .', ["plan", "lunch", "after", "recent"]),
+    ("in: .", ["plan", "lunch", "after", "recent"]),
+    ('in:"" . the', []),
+    ('-in:"" . the', ["plan", "lunch", "after", "recent"]),
+    ('label:"()" .', ["plan", "lunch", "after", "recent"]),
+    ('in:"()" subject:the', []),
+]
+
+
+def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
+    """Each row is how the comments at `_GMAIL_SEPARATOR_ONLY`, `_GMAIL_REL_UNIT` and
+    `_GMAIL_HAS_VALUES`, those in `_gmail_group_items`, `_parse_gmail_q` and `_gmail_op_match`, and
+    the docstrings of `_gmail_subject_value` and `_gmail_subject_has` read its query, over both
+    listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": content,
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **({"attachments": attachments} if attachments else {}),
+        }
+        for doc_id, title, content, attachments in [
+            (
+                "plan",
+                "Rollout plan",
+                "the rollout is attached",
+                [{"filename": "deck.pdf", "mime": "application/pdf", "content": "deck"}],
+            ),
+            ("lunch", "Lunch", "Friday?", None),
+            ("after", "R&D sync_up at 3pm, 2.5 hours", "see after the meeting", None),
+        ]
+    ]
+    # The message within 30 days, dated from now so the row never goes stale.
+    records.append(
+        {
+            "source_type": "gmail",
+            "doc_id": "recent",
+            "mailbox": "ava",
+            "title": "Soon",
+            "content": "bring snacks",
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": (
+                datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    )
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_UNKNOWN_VALUE_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
@@ -15020,6 +16366,265 @@ def test_gmail_a_stray_quote_beside_an_operator(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_BRACE_ROWS = [
+    ("{Rollout from:me}", ["plan", "lunch"]),
+    ("{Rollout}", ["plan"]),
+    ("{Q4 Rollout}", ["plan", "deck"]),
+    ("{Rollout from:me} label:inbox", ["plan"]),
+    ("-{Rollout from:me}", ["deck"]),
+    ("{}", ["plan", "deck", "lunch"]),
+    ("{ }", ["plan", "deck", "lunch"]),
+    ('{"()"}', ["plan", "deck", "lunch"]),
+    ('subject:"()"', ["plan", "deck", "lunch"]),
+    ('subject:"( )"', ["plan", "deck", "lunch"]),
+    ('subject:"."', ["plan", "deck", "lunch"]),
+    ('label:"()"', ["plan", "deck", "lunch"]),
+    ('subject:"()" label:inbox', ["plan", "deck"]),
+    ("--{Rollout from:me}", ["deck"]),
+    ("{probe from:me", ["lunch"]),
+    ("-{probe from:me", ["plan", "deck"]),
+    ("-(label:inbox {Rollout from:me})", ["deck", "lunch"]),
+    ("NOT -(from:me to:me)", []),
+    ('{Rollout "()"}', ["plan"]),
+    ('{Rollout subject:"()"}', ["plan"]),
+    ('{Rollout to:"()"}', ["plan"]),
+    ('-{Rollout "()"}', ["deck", "lunch"]),
+    ("{Rollout {}}", ["plan", "deck", "lunch"]),
+    ('{Rollout {"()"}}', ["plan", "deck", "lunch"]),
+    ("-{Rollout {}}", []),
+    ("-{{}}", []),
+    # a top-level `OR`, as `_gmail_or_groups` reads it
+    ('from:me OR NOT subject:"', ["lunch"]),
+    ("probe OR NOT from:me", ["plan", "deck", "lunch"]),
+    ("probe from:me OR to:me", ["plan", "lunch"]),
+    ("from:me OR to:me probe", ["plan", "lunch"]),
+    ("probe -from:me OR to:me", ["plan"]),
+    ("label:inbox probe OR from:me", ["plan"]),
+    ("from:me OR to:me OR label:inbox probe", ["plan", "lunch"]),
+    ('"()" OR probe', ["plan", "lunch"]),
+    ("from:me OR OR to:me", ["plan", "deck", "lunch"]),
+    ("from:me OR", ["lunch"]),
+    ("OR from:me", ["lunch"]),
+    ("OR", ["plan", "deck", "lunch"]),
+    # an `OR` inside a `-(…)` group, as `_gmail_query` reads it through `_gmail_or_groups`
+    ("-(from:me OR to:me)", []),
+    ("-(probe from:me OR to:me)", ["deck"]),
+    ("-(from:me OR)", ["plan", "deck"]),
+    # On 2026-11-21 (three times each) real answered `the` and `the probe` inside 500 braces as
+    # `{the}` and `{the probe}`, inside 950 parentheses as `the` and `the probe`, `the` inside 400
+    # `({` pairs as `the`, and `-` before 500 braces or 950 parentheses around `the` as `-the`.
+    ("{" * 500 + "Rollout" + "}" * 500, ["plan"]),
+    ("{" * 500 + "Rollout probe" + "}" * 500, ["plan", "lunch"]),
+    ("(" * 950 + "probe" + ")" * 950, ["plan", "lunch"]),
+    ("(" * 950 + "Rollout probe" + ")" * 950, ["plan"]),
+    ("({" * 400 + "probe" + "})" * 400, ["plan", "lunch"]),
+    ("-" + "{" * 500 + "probe" + "}" * 500, ["deck"]),
+    ("-" + "(" * 950 + "probe" + ")" * 950, ["deck"]),
+]
+
+
+def test_gmail_brace_groups_and_quoted_punctuation_values(tmp_path):
+    """Each row is how the comments on `_gmail_or_groups`, `_gmail_braces` and `_gmail_brace_ids`,
+    at `_GMAIL_GROUP_PIECE` and in `_parse_gmail_q` read its query, over both listings. `plan` and
+    `deck` are from bob to the caller in the inbox, `lunch` from the caller to bob in sent;
+    `Rollout` is in `plan`'s title alone, `Q4` in `deck`'s, and `probe` in `plan`'s body and
+    `lunch`'s title."""
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": content,
+            "author_email": author,
+            "to": to,
+            "label_ids": [label],
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for doc_id, title, content, author, to, label in [
+            ("plan", "Rollout plan", "probe attached", "bob@acme.com", "ava@acme.com", "INBOX"),
+            ("deck", "Q4 deck", "final numbers", "bob@acme.com", "ava@acme.com", "INBOX"),
+            ("lunch", "Lunch probe", "Friday?", "ava@acme.com", "bob@acme.com", "SENT"),
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_BRACE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+_GMAIL_WORDLESS_VALUE_ROWS = [
+    ("the", ["phrase", "plain"]),
+    ('"has the"', ["phrase"]),
+    ('label:"" .', ["phrase", "plain", "other"]),
+    ('label:"()" . the', []),
+    ('label:"()" the', []),
+    ('label:"()" inbox', ["phrase", "other"]),
+    ('label:"" inbox', ["phrase", "other"]),
+    ('subject:"()" the', ["plain"]),
+    ('has:"the', ["phrase"]),
+    ('-has:"the', ["plain", "other"]),
+    ('NOT has:"the', ["plain", "other"]),
+    ('from:"" . the', []),
+    ('from:"()" the', []),
+    ('from:"" . ava', ["plain"]),
+    ("from: . ava", ["plain"]),
+    ('-from:"" . ava', ["phrase", "other"]),
+    ('from:"" .', ["phrase", "plain", "other"]),
+    ('to:"" . the', []),
+    ('to:"" . ava', ["phrase", "other"]),
+    ('cc:"()" the', []),
+    ('bcc:"" . the', []),
+    ("bcc: . the", []),
+    ('has:"" . the', ["phrase"]),
+    ("has the", ["phrase"]),
+    ('"has the label:inbox"', ["phrase"]),
+    ('"has the LABEL:inbox"', ["phrase"]),
+    ('has:"the label:inbox', ["phrase"]),
+    ('"has the label:sent"', []),
+    ('"has the -label:inbox"', ["phrase"]),
+    ('"has the" -label:inbox', []),
+    ('"has the label inbox"', []),
+    ('"has label:inbox the"', ["phrase"]),
+    ('"label:inbox has the"', ["phrase"]),
+    ('"has the (label:inbox)"', ["phrase"]),
+    ('"has the in:inbox after:2026/01/01"', ["phrase"]),
+    ('"has the before:2026/01/01"', []),
+    ('"has the larger:1"', ["phrase"]),
+    ('"has the from:bob"', []),
+    ('"has the [label:inbox]"', []),
+    ('"has the label:inbox."', []),
+    ('"-label:inbox the"', ["plain"]),
+    ('" -label:inbox the"', ["phrase"]),
+    ('". label:inbox"', ["phrase", "other"]),
+    ('has:"label:inbox"', ["phrase"]),
+    ('-"has the label:inbox"', ["plain", "other"]),
+    ('-"has the label:sent"', ["phrase", "plain", "other"]),
+    ('NOT "has the label:sent"', ["phrase"]),
+    ('has:"(', []),
+    ('has:"(the', []),
+    ('has:"the (', []),
+    ('-has:"(the', ["phrase", "plain", "other"]),
+    ('the -has:"(', ["phrase", "plain"]),
+    ('has:"(the)', ["phrase"]),
+    ('has:")', ["phrase"]),
+    ('has:".', ["phrase"]),
+    ('has:"("', ["phrase"]),
+    ("has:(", ["phrase"]),
+]
+
+
+def test_gmail_a_wordless_quoted_value_reads_the_next_word(tmp_path):
+    """Each row is how the comments in `_parse_gmail_q`, at the normalization of a wordless
+    quoted `in:`, `label:`, `subject:`, `from:`, `to:`, `cc:` or `bcc:` value and at
+    `_GMAIL_HAS_UNCLOSED_QUOTE`, and `_gmail_run_filters` read its query, over both listings.
+    `phrase` holds `has the` in its body, `plain` holds `the` in its title and body but never after
+    `has`, and `other` holds neither."""
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": content,
+            "author_email": author,
+            "to": to,
+            "label_ids": [label],
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for doc_id, title, content, author, to, label in [
+            (
+                "phrase",
+                "Rollout notes",
+                "the rollout has the final numbers",
+                "bob@acme.com",
+                "ava@acme.com",
+                "INBOX",
+            ),
+            (
+                "plain",
+                "The cafe",
+                "the cafe moved to Friday",
+                "ava@acme.com",
+                "bob@acme.com",
+                "SENT",
+            ),
+            ("other", "Q4 deck", "slides and charts", "bob@acme.com", "ava@acme.com", "INBOX"),
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_WORDLESS_VALUE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+_GMAIL_SUBJECT_BRACE_ROWS = [
+    ("Rollout", ["plan", "decoy"]),
+    ("subject:Rollout", ["plan"]),
+    ("subject:{Rollout}", ["plan"]),
+    ("subject:{Rollout from:me}", ["plan", "lunch"]),
+    ("subject:{Rollout} label:inbox", ["plan"]),
+    ('"{Rollout from:me}"', ["plan", "lunch", "decoy"]),
+    ('"{Rollout}"', ["plan", "decoy"]),
+    ("{Rollout from:me}", ["plan", "lunch", "decoy"]),
+    ("subject:{Rollout numbers}", ["plan", "decoy"]),
+    ("subject:{Rollout OR numbers}", ["plan", "decoy"]),
+    ('subject:{Rollout "numbers"}', ["plan", "decoy"]),
+    ("subject:{Rollout NOT numbers}", ["plan", "decoy"]),
+    ("subject:{Rollout -numbers}", ["plan", "deck", "lunch"]),
+    ("subject:{Rollout {numbers Lunch}}", ["plan", "lunch", "decoy"]),
+    ("subject:{Rollout (Q4 numbers)}", ["plan", "decoy"]),
+    ("subject:{from:me Rollout}", ["plan"]),
+    ("subject:{Rollout label:inbox}", ["plan"]),
+    ("subject:{Rollout -from:me}", ["plan", "deck", "decoy"]),
+    ("subject: {Rollout from:me}", ["plan", "lunch"]),
+    ("-subject:{Rollout from:me}", ["deck", "decoy"]),
+    ("NOT subject:{Rollout}", ["deck", "lunch", "decoy"]),
+    ("(subject:{Rollout from:me})", ["plan", "lunch"]),
+    ('subject:"{Rollout from:me}"', ["plan", "lunch"]),
+    ('-"{Rollout from:me}"', ["deck"]),
+    ('NOT "{Rollout from:me}"', ["deck"]),
+    ('numbers"{Rollout from:me}"', ["decoy"]),
+    ("subject:{}", ["plan", "deck", "lunch", "decoy"]),
+    # Measured with the deep rows of `_GMAIL_BRACE_ROWS`: real answered `subject:` before `the`
+    # nested as deep as each of these as it answered `subject:the`.
+    ("subject:" + "{" * 500 + "Rollout" + "}" * 500, ["plan"]),
+    ("subject:" + "(" * 950 + "Rollout" + ")" * 950, ["plan"]),
+]
+
+
+def test_gmail_subject_and_quoted_brace_groups(tmp_path):
+    """Each row is how the comments on `_gmail_brace_leads` and `_gmail_subject_terms` read its
+    query, over both listings. `decoy` holds `Rollout` in its body but not its subject, so it
+    tells a subject search from a free-text one."""
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": content,
+            "author_email": author,
+            "to": to,
+            "label_ids": [label],
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for doc_id, title, content, author, to, label in [
+            ("plan", "Rollout plan", "probe attached", "bob@acme.com", "ava@acme.com", "INBOX"),
+            ("deck", "Q4 deck", "final numbers", "bob@acme.com", "ava@acme.com", "INBOX"),
+            ("lunch", "Lunch probe", "Friday?", "ava@acme.com", "bob@acme.com", "SENT"),
+            ("decoy", "Q4 numbers", "Rollout delayed", "bob@acme.com", "ava@acme.com", "INBOX"),
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_SUBJECT_BRACE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 def test_gmail_empty_address_tokens_preserve_quoted_subjects(tmp_path):
     """Ignoring an empty address operator must not edit a quoted value or change empty subjects."""
     records = [
@@ -15038,6 +16643,50 @@ def test_gmail_empty_address_tokens_preserve_quoted_subjects(tmp_path):
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = [('subject:"from: foo"', ["literal"]), ('subject:""', ["literal", "other"])]
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+#: Rows for how `_gmail_subject_has` reads a `-` or space between two words of a value.
+#: `underscore` holds `backlot_probe`, one word, and `number` holds `12.06`, one number, so a value
+#: that splits them finds neither.
+_GMAIL_SUBJECT_HYPHEN_SPACE_ROWS = [
+    ("subject:backlot-probe", ["hyphen", "space", "dot", "spaced"]),
+    ('subject:"backlot probe"', ["hyphen", "space", "dot", "spaced"]),
+    ("subject:probe", ["hyphen", "space", "dot", "spaced"]),
+    ("subject:backlot", ["hyphen", "space", "dot", "spaced"]),
+    ("-subject:backlot-probe", ["underscore", "number"]),
+    ('-subject:"backlot probe"', ["underscore", "number"]),
+    ('subject:"backlot-probe 1"', ["hyphen"]),
+    ('subject:"probe 1"', ["hyphen"]),
+    ('subject:"probe 2"', ["space"]),
+    ("subject:12-06", []),
+]
+
+
+def test_gmail_subject_hyphen_and_space_answer_alike(tmp_path):
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": "probe",
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for doc_id, title in [
+            ("hyphen", "backlot-probe 1"),
+            ("space", "backlot probe 2"),
+            ("dot", "backlot.probe 3"),
+            ("spaced", "backlot - probe 4"),
+            ("underscore", "backlot_probe 5"),
+            ("number", "release 12.06"),
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_SUBJECT_HYPHEN_SPACE_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
@@ -17228,6 +18877,31 @@ _SHEETS_CREATE_REFUSALS = [
     (
         {"bogus": 1},
         "Invalid JSON payload received. Unknown name \"bogus\" at 'spreadsheet': Cannot find field.",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"drawings": [{"drawingId": 1}]}]},
+        "Invalid properties: Unsupported locale: xx_BOGUS",
+    ),
+    (
+        {
+            "properties": {"locale": "xx_BOGUS"},
+            "sheets": [{"embeddedImages": [{"embeddedImageId": 1}]}],
+        },
+        "Invalid properties: Unsupported locale: xx_BOGUS",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"drawings": [{"bogus": 1}]}]},
+        "Invalid JSON payload received. Unknown name \"bogus\" at 'spreadsheet.sheets[0].drawings[0]': "
+        "Cannot find field.",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"embeddedImages": [{"bogus": 1}]}]},
+        'Invalid JSON payload received. Unknown name "bogus" at '
+        "'spreadsheet.sheets[0].embedded_images[0]': Cannot find field.",
+    ),
+    (
+        {"properties": {"locale": "xx_BOGUS"}, "sheets": [{"drawings": [{"drawingId": "x"}]}]},
+        "Invalid value at 'spreadsheet.sheets[0].drawings[0].drawing_id' (TYPE_INT32), \"x\"",
     ),
     ({"properties": {"locale": "xx_YY"}}, "Invalid properties: Unsupported locale: xx_YY"),
     ({"properties": {"locale": "en_us"}}, "Invalid properties: Unsupported locale: en_us"),
@@ -19750,6 +21424,118 @@ _STYLE_DOC_ROWS = [
             }
         },
     ),
+    # a first line indented 72 PT is two levels, as two tabs are
+    (
+        "wr-text",
+        [
+            _ps(13, 14, "indentFirstLine", indentFirstLine={"magnitude": 72, "unit": "PT"}),
+            _bullets(1, 14),
+        ],
+        "paragraphs",
+        [
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$1.0", "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 90, "unit": "PT"},
+                    "indentStart": {"magnitude": 108, "unit": "PT"},
+                },
+                {"listId": "$1.0", "nestingLevel": 2, "textStyle": {"underline": False}},
+            ),
+        ],
+    ),
+    # a first line at 54 PT is one whole stop in, and its list a tab further in
+    (
+        "wr-text",
+        [
+            _ps(1, 2, "indentFirstLine", indentFirstLine={"magnitude": 54, "unit": "PT"}),
+            _bullets(1, 2),
+        ],
+        "paragraphs",
+        [
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 54, "unit": "PT"},
+                    "indentStart": {"magnitude": 72, "unit": "PT"},
+                },
+                {"listId": "$1.0", "textStyle": {"underline": False}},
+            ),
+            "$REST",
+        ],
+    ),
+    # a first line at -36 PT is no level: the list is the preset's
+    (
+        "wr-text",
+        [
+            _ps(1, 2, "indentFirstLine", indentFirstLine={"magnitude": -36, "unit": "PT"}),
+            _bullets(1, 2),
+        ],
+        "paragraphs",
+        [
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$1.0", "textStyle": {"underline": False}},
+            ),
+            "$REST",
+        ],
+    ),
+    # a first line at 35.99 PT is short of a whole stop: the list is the preset's
+    (
+        "wr-text",
+        [
+            _ps(1, 2, "indentFirstLine", indentFirstLine={"magnitude": 35.99, "unit": "PT"}),
+            _bullets(1, 2),
+        ],
+        "paragraphs",
+        [
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$1.0", "textStyle": {"underline": False}},
+            ),
+            "$REST",
+        ],
+    ),
+    # a tab before a first line at 288 PT is nine, and the list is eight tabs in, the deepest
+    (
+        "wr-text",
+        [
+            {"insertText": {"location": {"index": 1}, "text": "\t"}},
+            _ps(1, 2, "indentFirstLine", indentFirstLine={"magnitude": 288, "unit": "PT"}),
+            _bullets(1, 2),
+        ],
+        "paragraphs",
+        [
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 306, "unit": "PT"},
+                    "indentStart": {"magnitude": 324, "unit": "PT"},
+                },
+                {"listId": "$1.0", "textStyle": {"underline": False}},
+            ),
+            "$REST",
+        ],
+    ),
+    # a start indented 36 PT, its first line not, leaves the list at the preset's indent
+    (
+        "wr-text",
+        [_ps(1, 2, "indentStart", indentStart={"magnitude": 36, "unit": "PT"}), _bullets(1, 2)],
+        "paragraphs",
+        [
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$1.0", "textStyle": {"underline": False}},
+            ),
+            "$REST",
+        ],
+    ),
     # the next paragraph joins a list of its preset, another preset starts a list, and a preset
     # over a list item gives the whole list its glyphs
     (
@@ -20625,8 +22411,8 @@ def _in_segment(segment, request):
     return {kind: body | {where: {"segmentId": segment, **body[where]}}}
 
 
-# Paragraphs in no list after list items (`gdocs._Nesting`), each row's Doc read back as the
-# `text/markdown` export (`markdown`) real gave of it
+# Paragraphs in no list after list items (`gdocs._Nesting`), and a list item's lines after its
+# first, each row's Doc read back as the `text/markdown` export (`markdown`) real gave of it
 _NESTED_MARKDOWN_ROWS = [
     # a paragraph in no list 36 PT in, one step, after an item goes under the item and joins it, and
     # a paragraph at no indent after it stands apart
@@ -20895,8 +22681,15 @@ _NESTED_MARKDOWN_ROWS = [
             [_ins(8, "cc")],
             [_bullets(8, 10)],
         ],
-        "markdown",
-        "* aa  \n  bb\n\n* cc",
+        "paragraphs-and-markdown",
+        {
+            "paragraphs": [
+                ["aa\n", _PT(36), _PT(18), True, None],
+                ["bb\n", _PT(36), _PT(36), False, None],
+                ["cc\n", _PT(72), _PT(54), True, None],
+            ],
+            "markdown": "* aa  \n  bb\n\n* cc",
+        },
     ),
     # an empty paragraph after an item does not stop the next going under it
     (
@@ -21060,6 +22853,48 @@ _NESTED_MARKDOWN_ROWS = [
         ],
         "markdown",
         "* aa  \n* bb[^1]\n\n[^1]: yy",
+    ),
+    # a numbered item, a checkbox item and an item under another, each with a vertical tab
+    (
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "aa\x0bz\nbb")],
+            [_bullets(1, 7, "NUMBERED_DECIMAL_ALPHA_ROMAN")],
+        ],
+        "markdown",
+        "1. aa  \n   z  \n2. bb",
+    ),
+    (
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "aa\x0bz\nbb")],
+            [_bullets(1, 8, "BULLET_CHECKBOX")],
+        ],
+        "markdown",
+        "- [ ] aa  \n  z  \n- [ ] bb",
+    ),
+    (
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "aa\n\tbb\x0bz")],
+            [_bullets(1, 9, "NUMBERED_DECIMAL_ALPHA_ROMAN")],
+        ],
+        "markdown",
+        "1. aa  \n   1. bb  \n      z",
+    ),
+    # a numbered item with an empty line between two vertical tabs
+    (
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "aa\x0b\x0bz\nbb")],
+            [_bullets(1, 9, "NUMBERED_DECIMAL_ALPHA_ROMAN")],
+        ],
+        "markdown",
+        "1. aa\n\n   z  \n2. bb",
     ),
     # `cc`, 36 PT in, goes under no item after `> bb`, a quote under none; the line after the
     # vertical tab in `gg`, a quote under `* dd`, starts with its `> ` and the width of `* dd` and
@@ -21281,6 +23116,23 @@ def _docs_served(wc, h, doc: str, part: str):
             wc.get(f"/drive/v3/files/{did}/export", headers=h, params={"mimeType": m}).text
             for m in ("text/plain", "text/markdown")
         ]
+    if part == "paragraphs-and-markdown":
+        read = wc.get(f"/docs/v1/documents/{did}", headers=h).json()
+        return {
+            "paragraphs": [
+                [
+                    "".join(pe.get("textRun", {}).get("content", "") for pe in para["elements"]),
+                    para["paragraphStyle"].get("indentStart"),
+                    para["paragraphStyle"].get("indentFirstLine"),
+                    "bullet" in para,
+                    para.get("bullet", {}).get("nestingLevel"),
+                ]
+                for para in gdocs.paragraphs_of(read["body"]["content"])
+            ],
+            "markdown": wc.get(
+                f"/drive/v3/files/{did}/export", headers=h, params={"mimeType": "text/markdown"}
+            ).text,
+        }
     if part == "markdown":
         return wc.get(
             f"/drive/v3/files/{did}/export", headers=h, params={"mimeType": "text/markdown"}
@@ -25168,3 +27020,623 @@ def test_a_file_shared_with_no_one_but_its_owner_is_not_shared(wc, wh):
     }
     perms = wc.get(f"/drive/v3/files/{fid}/permissions", headers=h).json()["permissions"]
     assert [p["role"] for p in perms] == ["owner"]
+
+
+#: Messages carrying the labels `is:` and `category:` test, one of them holding words some of the
+#: rows spell so that a value searched as text is told from a label test, and the rows read as Gmail
+#: answered them (the comments at `_gmail_label_test`, `_GMAIL_DROPPED_WHEN_EMPTY`, `_GMAIL_SPACED`,
+#: `_GMAIL_EMPTY_BEFORE`, `_GMAIL_NOT` and `_parse_gmail_q`).
+_GMAIL_LABEL_TEST_RECORDS = [
+    {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD", "IMPORTANT"]},
+    {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT", "CATEGORY_PERSONAL"]},
+    {
+        "doc_id": "lunch",
+        "title": "Lunch on Friday",
+        "content": "Pizza is foo, category promotions, unread.",
+        "label_ids": ["INBOX", "STARRED", "CATEGORY_PROMOTIONS"],
+    },
+]
+_GMAIL_LABEL_TEST_ROWS = [
+    ("is:unread", ["plan"]),
+    ("is: unread", ["plan"]),
+    ("is: unread rollout", ["plan"]),
+    ("is: unread probe", []),
+    ("-is:unread", ["reply", "lunch"]),
+    ("is:read", ["reply", "lunch"]),
+    ("-is:read", ["plan"]),
+    ("IS:UNREAD", ["plan"]),
+    ("is:starred", ["lunch"]),
+    ("is:important", ["plan"]),
+    ("-is:important", ["reply", "lunch"]),
+    ("category:promotions", ["lunch"]),
+    ("category: promotions", ["lunch"]),
+    ("category:Promotions", ["lunch"]),
+    ("-category:promotions", ["plan", "reply"]),
+    ("category:primary", []),
+    ("category:personal", ["reply"]),
+    ("is:personal", ["reply"]),
+    ("category:inbox", []),
+    ("category:unread", []),
+    ("category:starred", []),
+    ("category:sent", []),
+    ("category:important", []),
+    ("category:category_promotions", []),
+    ("is:unread is:important", ["plan"]),
+    ("{is:unread is:starred}", ["plan", "lunch"]),
+    ("-{is:unread is:starred}", ["reply"]),
+    ("{category:promotions category:updates}", ["lunch"]),
+    ("is:Sent", ["reply"]),
+    ("-is:sent", ["plan", "lunch"]),
+    ("is:anywhere", ["plan", "reply", "lunch"]),
+    ("-is:anywhere", []),
+    ("is:foo", []),
+    ("-is:foo", ["plan", "reply", "lunch"]),
+    ("is:unread.", []),
+    ("category:promotions.", []),
+    ("-category:promotions.", ["plan", "reply", "lunch"]),
+    ("is:", ["plan", "reply", "lunch"]),
+    ("-is:", ["plan", "reply", "lunch"]),
+    ("category:", ["plan", "reply", "lunch"]),
+    ("is: label:inbox", ["plan", "lunch"]),
+    ("is:\tlabel:inbox", ["plan", "lunch"]),
+    ("category: label:inbox", ["plan", "lunch"]),
+    ("is: in:sent", ["reply"]),
+    ("is: is:read", ["reply", "lunch"]),
+    ("is: category:promotions", ["lunch"]),
+    ("label: is:unread", ["plan"]),
+    ("is: -unread", ["reply", "lunch"]),
+    ("is: -read", ["plan"]),
+    ("category: -promotions", ["plan", "reply"]),
+    ("is: . unread", ["plan"]),
+    ("category: . promotions", ["lunch"]),
+    ("is:\tunread", ["plan"]),
+    ('is:"" unread', ["plan"]),
+    ("is: from:me", []),
+    ("is:-unread", []),
+    ("NOT is:unread", ["reply", "lunch"]),
+    ("NOT is: unread", ["reply", "lunch"]),
+    ("NOT is: -unread", ["plan"]),
+    ("NOT IS: -unread", ["plan"]),
+    ("NOT is:\t-unread", ["plan"]),
+    ("NOT -is: -unread", ["plan"]),
+    ('NOT is:"" -unread', ["plan"]),
+    ('NOT is:"" unread', ["reply", "lunch"]),
+    ("NOT is: --unread", ["plan"]),
+    ("NOT -is:unread", ["plan"]),
+    ("NOT NOT is:unread", ["plan"]),
+    ("NOT NOT is: -unread", ["reply", "lunch"]),
+    ("NOT is:read", ["plan"]),
+    ("NOT is: -read", ["reply", "lunch"]),
+    ("NOT category:promotions", ["plan", "reply"]),
+    ("NOT category: promotions", ["plan", "reply"]),
+    ('NOT category:"" promotions', ["plan", "reply"]),
+    ("NOT category: -promotions", ["lunch"]),
+    ("NOT CATEGORY: -promotions", ["lunch"]),
+    ("NOT -category:promotions", ["lunch"]),
+    ("NOT -category: -promotions", ["lunch"]),
+    ("NOT is:", []),
+    ("NOT category:", []),
+]
+
+
+def test_gmail_is_and_category_search_test_labels(tmp_path):
+    """`is:` and `category:` read as the label tests `_gmail_label_test` names, and with no value
+    as no test at all, on both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_LABEL_TEST_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_LABEL_TEST_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+_GMAIL_LABEL_ALIAS_RECORDS = [
+    {"doc_id": "plan", "title": "Rollout plan", "label_ids": ["INBOX", "UNREAD"]},
+    {"doc_id": "reply", "title": "Re: Rollout plan", "label_ids": ["SENT"]},
+    {"doc_id": "lunch", "title": "Lunch on Friday", "label_ids": ["INBOX", "STARRED"]},
+    {"doc_id": "notes", "title": "Draft notes", "label_ids": ["DRAFT", "UNREAD"]},
+]
+_GMAIL_LABEL_ALIAS_ROWS = [
+    ("in:all", ["plan", "reply", "lunch", "notes"]),
+    ("in:ALL", ["plan", "reply", "lunch", "notes"]),
+    ('in:"all"', ["plan", "reply", "lunch", "notes"]),
+    ("in:(all)", ["plan", "reply", "lunch", "notes"]),
+    ("is:all", ["plan", "reply", "lunch", "notes"]),
+    ("label:all", ["plan", "reply", "lunch", "notes"]),
+    ("label:anywhere", ["plan", "reply", "lunch", "notes"]),
+    ("{in:all from:nobodyxq}", ["plan", "reply", "lunch", "notes"]),
+    ("-in:all", []),
+    ("-is:all", []),
+    ("-label:all", []),
+    ("-label:anywhere", []),
+    ("in:read", ["reply", "lunch"]),
+    ("in:READ", ["reply", "lunch"]),
+    ('in:"read"', ["reply", "lunch"]),
+    ("label:read", ["reply", "lunch"]),
+    ("-in:read", ["plan", "notes"]),
+    ("-label:read", ["plan", "notes"]),
+    ("in:drafts", ["notes"]),
+    ('in:"drafts"', ["notes"]),
+    ("is:drafts", ["notes"]),
+    ("label:drafts", ["notes"]),
+    ("in:draft", ["notes"]),
+    ("-in:drafts", ["plan", "reply", "lunch"]),
+    ("-is:drafts", ["plan", "reply", "lunch"]),
+    ("-label:drafts", ["plan", "reply", "lunch"]),
+    ("{in:drafts in:unread}", ["plan", "notes"]),
+    ("in:star", ["lunch"]),
+    ("is:star", ["lunch"]),
+    ("label:star", ["lunch"]),
+    ("-in:star", ["plan", "reply", "notes"]),
+    ("-is:star", ["plan", "reply", "notes"]),
+    ("-label:star", ["plan", "reply", "notes"]),
+]
+
+
+def test_gmail_in_is_and_label_search_aliases(tmp_path):
+    """The values `_GMAIL_EVERYWHERE_LABELS`'s comment describes, on both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_LABEL_ALIAS_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_LABEL_ALIAS_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+#: Attachment names made up in the shapes Gmail answered `filename:` for, and a message with no
+#: attachment whose subject holds the five names.
+_GMAIL_FILENAME_ROWS = [
+    ("filename:pdf", ["plan", "deck"]),
+    ("filename:PDF", ["plan", "deck"]),
+    ("filename:.PDF", ["plan", "deck"]),
+    ("filename:*.pdf", ["plan", "deck"]),
+    ("FILENAME:pdf", ["plan", "deck"]),
+    ("filename:txt", ["notes", "log"]),
+    ("filename:.txt", ["notes", "log"]),
+    ("filename:rollout.pdf", ["plan"]),
+    ("filename:ROLLOUT.PDF", ["plan"]),
+    ("filename:rollout", ["plan"]),
+    ("filename:rollout.", ["plan"]),
+    ('filename:"rollout"', ["plan"]),
+    ("filename:roll", []),
+    ("filename:pd", []),
+    ("filename:pptx", ["deck"]),
+    ('filename:"board deck"', ["deck"]),
+    ("filename:deck.pdf", []),
+    ("filename:log", ["log"]),
+    ("filename:build-log", ["log"]),
+    ("filename:build-v2", []),
+    ("filename:log-build", []),
+    ("filename:build_log", []),
+    ("filename:notes_v2_final", ["notes"]),
+    ("filename:notes", ["notes"]),
+    ("filename:v2", ["notes", "log"]),
+    ("filename:final", ["notes"]),
+    ("filename:notes_v2", []),
+    ("filename:v2_final", []),
+    ("filename:notes-v2", ["notes"]),
+    ('filename:"meeting notes"', ["notes"]),
+    ("filename:image001", ["photo"]),
+    ("filename:image", []),
+    ("filename:001", []),
+    ("filename:jpg", ["photo"]),
+    ("filename:jpeg", []),
+    ("filename:", ["plan", "deck", "notes", "log", "photo", "reply"]),
+    ('filename:""', ["plan", "deck", "notes", "log", "photo", "reply"]),
+    ("filename:.", ["plan", "deck", "notes", "log", "photo", "reply"]),
+    ("-filename:", ["plan", "deck", "notes", "log", "photo", "reply"]),
+    ("-filename:pdf", ["notes", "log", "photo", "reply"]),
+    ("NOT filename:pdf", ["notes", "log", "photo", "reply"]),
+    ('-filename:"board deck"', ["plan", "notes", "log", "photo", "reply"]),
+    ("has:attachment -filename:pdf", ["notes", "log", "photo"]),
+    ("x" * 522 + " filename:pdf", ["plan", "deck"]),
+    ("filename:pdf " + "x" * 522, ["plan", "deck"]),
+    ("filename:" + "x" * 522, ["plan", "deck", "notes", "log", "photo", "reply"]),
+]
+
+
+_GMAIL_FILENAME_RECORDS = [
+    {"doc_id": doc_id, "title": title, **({"attachments": [attachment]} if attachment else {})}
+    for doc_id, title, attachment in [
+        ("plan", "Plan", {"filename": "rollout.pdf", "mime": "application/pdf"}),
+        ("deck", "Slides", {"filename": "board deck.pptx.pdf", "mime": "application/pdf"}),
+        ("notes", "Minutes", {"filename": "meeting notes_v2_final.txt", "mime": "text/plain"}),
+        ("log", "CI output", {"filename": "build-log-v2.TXT", "mime": "text/plain"}),
+        ("photo", "Snapshot", {"filename": "image001.jpg", "mime": "image/jpeg"}),
+        (
+            "reply",
+            "rollout.pdf board deck.pptx.pdf meeting notes_v2_final.txt build-log-v2.TXT"
+            " image001.jpg",
+            None,
+        ),
+    ]
+]
+
+
+def test_gmail_filename_search_matches_the_words_of_an_attachment_name(tmp_path):
+    """The rule `_gmail_filename_match` records, and what `_gmail_long_runs` leaves of a run of 522
+    letters beside a `filename:` or in its value, on both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_FILENAME_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_FILENAME_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+#: A message whose attachment of 1.5 MB is served base64-encoded, at a `sizeEstimate` that rounds
+#: to 1954 KiB, and one of a few hundred bytes.
+_GMAIL_SIZE_RECORDS = [
+    {
+        "doc_id": "plan",
+        "title": "Rollout plan",
+        "attachments": [
+            {"filename": "rollout.pdf", "mime": "application/pdf", "content": "x" * 1_500_000}
+        ],
+    },
+    {"doc_id": "lunch", "title": "Lunch on Friday"},
+]
+_GMAIL_SIZE_ROWS = [
+    ("larger:1M", ["plan"]),
+    ("larger:1m", ["plan"]),
+    ("size:1M", ["plan"]),
+    ("smaller:1000000", ["lunch"]),
+    ("larger:abc", []),
+    ("-larger:abc", ["plan", "lunch"]),
+    ("larger:1k", ["plan"]),
+    ("smaller:1K", ["lunch"]),
+    ("larger:100 smaller:1M", ["lunch"]),
+    ("-larger:1M", ["lunch"]),
+    ("-smaller:1M", ["plan"]),
+    ("larger:2M", []),
+    ("smaller:2M", ["plan", "lunch"]),
+    ("larger:1954k", ["plan"]),
+    ("smaller:1954k", ["plan", "lunch"]),
+    ("larger:-1M", ["plan", "lunch"]),
+    ("-larger:-5", []),
+    ("NOT larger:1M", ["lunch"]),
+    ('larger:"1M"', []),
+    ('-larger:"1M"', ["plan", "lunch"]),
+    ('larger:1M"', ["plan"]),
+    ("larger:1MB", ["plan"]),
+    ("larger:\u0661M", []),
+    ("larger:1Mrollout", ["plan"]),
+    ("smaller:1Mfriday", ["lunch"]),
+    ("size:1Mrollout", ["plan"]),
+    ("LARGER:1Mrollout", ["plan"]),
+    ("larger:1Mfriday", []),
+    ("-larger:1Mfriday", ["lunch"]),
+    ("-larger:1Mrollout", []),
+    ("larger:1M/rollout", ["plan"]),
+    ("larger:1M@rollout", ["plan"]),
+    ("larger:1M'rollout", ["plan"]),
+    ("larger:1M:rollout", ["plan"]),
+    ("larger:1M=rollout", ["plan"]),
+    ("larger:1M/friday", []),
+    ("-larger:1M/friday", ["lunch"]),
+    ("larger:1M-rollout", ["plan"]),
+    ("larger:1M-friday", []),
+    ("larger:1M-", ["plan"]),
+    ("-larger:1M-", ["lunch"]),
+    ("larger:1M--rollout", ["plan"]),
+    ("larger:100has:attachment", ["plan"]),
+    ("larger:100-has:attachment", ["plan"]),
+    ("larger:1.5M", []),
+    ("-larger:1.5M", ["plan", "lunch"]),
+    ("larger:1,000", []),
+    ("-larger:1,000", []),
+    ("larger:-1Mrollout", ["plan"]),
+    ('larger:1Mrollout"', ["plan"]),
+    ("-larger:1M_x", []),
+    ("-larger:1M\u0661", []),
+    ("-larger:1M회의", []),
+    ("{larger:1Mfriday}", ["plan", "lunch"]),
+    ("{-larger:1Mrollout}", ["plan", "lunch"]),
+    ("(larger:1Mrollout)", ["plan"]),
+    ("-(larger:1Mrollout)", ["lunch"]),
+    ("-from:1Mrollout", ["plan", "lunch"]),
+    ("-to:1Mrollout", ["plan", "lunch"]),
+    ("-cc:1Mrollout", ["plan", "lunch"]),
+    ("-bcc:1Mrollout", ["plan", "lunch"]),
+    ("-label:1Mrollout", ["plan", "lunch"]),
+]
+
+
+def test_gmail_size_search_compares_the_size_estimate(tmp_path):
+    """Each row is how the comment on `_GMAIL_SIZE`, the one in `_parse_gmail_q` on a quoted value
+    and the docstring of `_gmail_size_words` read its query, over both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_SIZE_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_SIZE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+_GMAIL_RFC822MSGID_RECORDS = [
+    {"doc_id": "plan", "title": "Rollout plan", "message_id": "<plan-2026-02-01@acme.com>"},
+    {"doc_id": "lunch", "title": "Lunch on Friday", "message_id": "<lunch-2026-02-02@acme.com>"},
+    {"doc_id": "bare", "title": "No Message-ID of its own"},
+]
+
+
+_GMAIL_FAILED_PRECONDITION = {
+    "error": {
+        "code": 400,
+        "message": "Precondition check failed.",
+        "errors": [
+            {
+                "message": "Precondition check failed.",
+                "domain": "global",
+                "reason": "failedPrecondition",
+            }
+        ],
+        "status": "FAILED_PRECONDITION",
+    }
+}
+_GMAIL_RFC822MSGID_ROWS = [
+    ("rfc822msgid:<plan-2026-02-01@acme.com>", ["plan"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com", ["plan"]),
+    ("rfc822msgid:PLAN-2026-02-01@ACME.COM", ["plan"]),
+    ('rfc822msgid:"plan-2026-02-01@acme.com"', ["plan"]),
+    ("rfc822msgid:lunch-2026-02-02@acme.com", ["lunch"]),
+    ("rfc822msgid:nope@example.com", []),
+    # the Message-ID a message with none in the corpus is served with
+    (f"rfc822msgid:{served_id('gmail', 'bare')}@acme.com", ["bare"]),
+    ("rfc822msgid:<plan-2026-02-01@acme.com", ["plan"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com>", ["plan"]),
+    ("rfc822msgid:<<plan-2026-02-01@acme.com>>", []),
+    ("rfc822msgid:<plan-2026-02-01@acme.com>>", []),
+    ("rfc822msgid:>plan-2026-02-01@acme.com<", []),
+    ("-rfc822msgid:plan-2026-02-01@acme.com", ["lunch", "bare"]),
+    ("NOT rfc822msgid:<plan-2026-02-01@acme.com>", ["lunch", "bare"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:plan-2026-02-01@acme.com", []),
+    # a Message-ID in parentheses reads as the value, as the comment at `_gmail_group_items`
+    # reads it
+    ("rfc822msgid:(plan-2026-02-01@acme.com)", ["plan"]),
+    # a value after a `(` with no `)`, with or without a `-` or a `NOT` in front, as the comment
+    # at `_gmail_group_items` reads it
+    ("rfc822msgid:(plan-2026-02-01@acme.com", ["plan"]),
+    ("-rfc822msgid:(plan-2026-02-01@acme.com", ["lunch", "bare"]),
+    ("NOT rfc822msgid:(plan-2026-02-01@acme.com", ["lunch", "bare"]),
+    ("(rfc822msgid:(plan-2026-02-01@acme.com", ["plan"]),
+    ("{subject:zzzq rfc822msgid:(plan-2026-02-01@acme.com}", ["plan"]),
+    # a value before a `}` with no `{`, as `_gmail_braces` reads it, so what follows the `}` is a
+    # second term
+    ("rfc822msgid:plan-2026-02-01@acme.com}", ["plan"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com}}", ["plan"]),
+    ('rfc822msgid:"plan-2026-02-01@acme.com"}', ["plan"]),
+    ("rfc822msgid:<plan-2026-02-01@acme.com>}", ["plan"]),
+    ("(rfc822msgid:plan-2026-02-01@acme.com})", ["plan"]),
+    ("rfc822msgid:plan-2026-02-01@acme.com}lunch-2026-02-02@acme.com", []),
+    (
+        "rfc822msgid:plan-2026-02-01@acme.com} rfc822msgid:lunch-2026-02-02@acme.com",
+        [],
+    ),
+    # braces around `rfc822msgid:` values, as `_gmail_brace_glued` reads them
+    ("{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com}", []),
+    ("{rfc822msgid:lunch-2026-02-02@acme.com rfc822msgid:plan-2026-02-01@acme.com}", []),
+    ("{subject:zzzq rfc822msgid:plan-2026-02-01@acme.com}", []),
+    ("{rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:lunch-2026-02-02@acme.com}", ["plan"]),
+    ("{subject:rollout rfc822msgid:lunch-2026-02-02@acme.com}", []),
+    (
+        "{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com }",
+        ["plan", "lunch"],
+    ),
+    ("{rfc822msgid:lunch-2026-02-02@acme.com}", ["lunch"]),
+    ("{rfc822msgid:plan-2026-02-01@acme.com subject:zzzq}", ["plan"]),
+    ('{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:"lunch-2026-02-02@acme.com"}', []),
+    ("{-rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com}", ["lunch"]),
+    (
+        "-{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["plan", "lunch", "bare"],
+    ),
+    (
+        "-{rfc822msgid:plan-2026-02-01@acme.com -rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["lunch", "bare"],
+    ),
+    (
+        "{rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["plan", "lunch"],
+    ),
+    (
+        "-{rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["bare"],
+    ),
+    ("{subject:zzzq OR rfc822msgid:plan-2026-02-01@acme.com}", ["plan"]),
+    # a `{…}` group holding an empty quoted value, as `_gmail_group_msgid_empty` reads it
+    ('{ rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com }', ["plan"]),
+    ('{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com }', ["plan"]),
+    ('{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:"" }', ["plan"]),
+    ('{rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com}', ["plan"]),
+    ('{rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:""}', ["plan"]),
+    ('{rfc822msgid:"" OR -rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
+    (
+        '{rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com OR '
+        "rfc822msgid:lunch-2026-02-02@acme.com}",
+        ["plan", "lunch"],
+    ),
+    ('-{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
+    ('-{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:""}', ["lunch", "bare"]),
+    ('-{rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
+    # an empty quoted value beside a top-level `OR`, as `_gmail_or_groups` reads it
+    ('rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com', ["plan"]),
+    ('rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:""', ["plan"]),
+    ('rfc822msgid:"" OR -rfc822msgid:plan-2026-02-01@acme.com', ["lunch", "bare"]),
+    ('-rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:""', ["lunch", "bare"]),
+    (
+        'rfc822msgid:"" OR subject:zzzq',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    # a negated parenthesis group holding an empty value answers every message but the ones its
+    # other terms name, as `_gmail_drop_empty_msgid` reads it
+    ('-(rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com)', ["lunch", "bare"]),
+    # an `rfc822msgid:` with an empty quoted value is refused with 400 on `messages.list` and
+    # answered with 200 and no threads on `threads.list`, as `_gmail_msgid_empty` reads it
+    ('rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('rfc822msgid:("")', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('-rfc822msgid:("")', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('rfc822msgid:(""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('-rfc822msgid:(""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('NOT rfc822msgid:("")', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('-rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('NOT rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('probe rfc822msgid:""', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    (
+        '{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:""}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    ('{rfc822msgid:""}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('-{rfc822msgid:("")}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    (
+        '{rfc822msgid:("") subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    ('{rfc822msgid:(""}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    (
+        '(rfc822msgid:("") subject:zzzq)',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        'subject:zzzq OR rfc822msgid:("")',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    ('{rfc822msgid:("")}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('{ rfc822msgid:"" }', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    (
+        '{rfc822msgid:"" subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{rfc822msgid:"" OR subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com OR '
+        "rfc822msgid:lunch-2026-02-02@acme.com}",
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{(rfc822msgid:"") rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com} '
+        "rfc822msgid:lunch-2026-02-02@acme.com}",
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    ('-{rfc822msgid:""}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    ('-{ rfc822msgid:"" }', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    (
+        '-{rfc822msgid:"" subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-{rfc822msgid:"" rfc822msgid:""}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    # a `}` ending a bare `rfc822msgid:` value is refused, as `_gmail_group_msgid_empty` reads it
+    (
+        "{rfc822msgid:}",
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        "{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:}",
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    # a negated empty value inside a group, as `_gmail_msgid_empty` reads it
+    ('-{-rfc822msgid:""}', {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []}),
+    (
+        '-{-rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{ -rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com }',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-{-rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-(-rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com)',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-{NOT rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    # a lone quote is no refusal: 200 and no message on both listings
+    ('rfc822msgid:"', []),
+    # a bare empty value with a space before the `}` is no refusal either
+    ("{rfc822msgid: }", []),
+]
+
+
+def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
+    """The rules `_gmail_msgid_value`, `_gmail_brace_glued`, `_gmail_msgid_empty`,
+    `_gmail_group_msgid_empty`, `_gmail_or_groups` and `_gmail_drop_empty_msgid` record, on both
+    listings: the message whose `Message-ID` the value names, and with `-` or `NOT` in front every
+    other message; a `}` glued to a value ends the value, and an empty quoted value is a 400 on
+    `messages.list` and no thread on `threads.list` as `_gmail_msgid_empty` and
+    `_gmail_group_msgid_empty` read it."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-02-01T09:00:00Z",
+            **r,
+        }
+        for r in _GMAIL_RFC822MSGID_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_RFC822MSGID_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)

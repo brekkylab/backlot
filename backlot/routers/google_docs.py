@@ -33,6 +33,7 @@ from backlot.routers.google import (
     _BATCH_OUTER,
     _GOOGLE_FIELDS,
     _GOOGLE_RECORDED,
+    _GOOGLE_SPACE,
     _drive_owned_by,
     _drive_version,
     _editor_batch,
@@ -1341,7 +1342,7 @@ def _docs_update_document_style(doc: gdocs.Document, req: dict) -> tuple[dict, b
         size = read.get("page_size", {})
         named = [_docs_camel(p) for p in fields.split(",")]
         paths = {p.removeprefix("pageSize.") for p in named if p.startswith("pageSize.")}
-        whole = fields.strip(_DOCS_SPACE) == "*" or "pageSize" in named
+        whole = fields.strip(_GOOGLE_SPACE) == "*" or "pageSize" in named
         current = doc.document_style(tab)["pageSize"]
         made = dict(current)
         for key, refusal in (("height", "page height"), ("width", "page width")):
@@ -1485,11 +1486,11 @@ def _docs_update_named_style(doc: gdocs.Document, req: dict) -> tuple[dict, bool
     every = ("namedStyleType", "textStyle", "paragraphStyle")
     if _docs_fields(fields, _PJ_NAMED_STYLE, every, unallowed=_DOCS_NAMED_UNALLOWED) is None:
         raise gerr.internal_error()
-    star = fields.strip(_DOCS_SPACE) == "*"
+    star = fields.strip(_GOOGLE_SPACE) == "*"
     paths = (
         ["namedStyleType", "textStyle", "paragraphStyle"]
         if star
-        else [_docs_camel(p) for p in fields.split(",") if p.strip(_DOCS_SPACE)]
+        else [_docs_camel(p) for p in fields.split(",") if p.strip(_GOOGLE_SPACE)]
     )
     read = req.get("named_style", {})
     if "namedStyleType" not in paths or not read.get("named_style_type"):
@@ -1705,13 +1706,6 @@ def _docs_delete_tab(doc: gdocs.Document, req: dict) -> tuple[dict, bool]:
 _DOCS_TAB_FIELDS = ("tabId", "title", "parentTabId", "index", "nestingLevel", "iconEmoji")
 
 
-# What a `fields` name is trimmed of: measured 2026-11-03, every character Python counts as white
-# space but U+001C to U+001F, which were refused as part of the name.
-_DOCS_SPACE = "".join(
-    c for c in map(chr, range(0x3001)) if c.isspace() and c not in "\x1c\x1d\x1e\x1f"
-)
-
-
 def _docs_fields(
     fields: str,
     message: protojson.Message,
@@ -1751,7 +1745,7 @@ def _docs_fields(
         )
     paths = [
         [_docs_snake(n) for n in p.split(".") if n]
-        for p in (p.strip(_DOCS_SPACE) for p in parts)
+        for p in (p.strip(_GOOGLE_SPACE) for p in parts)
         if p
     ]
     if not all(paths):
@@ -1787,7 +1781,7 @@ def _docs_fields(
 
 def _docs_camel(path: str) -> str:
     """A `fields` path as the JSON names it spells, its empty parts dropped (`_docs_fields`)."""
-    parts = [_docs_snake(n) for n in path.strip(_DOCS_SPACE).split(".") if n]
+    parts = [_docs_snake(n) for n in path.strip(_GOOGLE_SPACE).split(".") if n]
     return ".".join(re.sub(r"_([a-z0-9])", lambda m: m[1].upper(), p) for p in parts)
 
 
@@ -2184,15 +2178,16 @@ def _docs_create_bullets(doc: gdocs.Document, req: dict) -> tuple[dict, bool]:
     the paragraph it falls in.
 
     Measured too: each paragraph not in a list loses the tabs it opens with, its level being how
-    many it had, at most 8, less the fewest any such paragraph of the request had, and a list the
-    request makes indents each level that many tabs further (paragraphs of seven tabs made a list
-    indented 252 PT more than its preset). The paragraphs join the list of the paragraph right
-    before them (`gdocs.Body.follows_paragraph`; measured 2026-11-03, two cells listed one after
-    the other in one preset made two lists) when that list's glyphs are the preset's, else the
-    list of the first of them already in one, which takes the preset whole, else one new list. A
-    paragraph is indented as its list's level is. Measured 2026-11-04, a paragraph already in a
-    list keeps its level and its tabs: one of another list joined the first one's list, and that
-    other list kept its glyphs."""
+    many it had and the stops its first line is indented past (`_docs_stops`), at most 8, less the
+    fewest any such paragraph of the request had, and a list the request makes indents each level
+    that many tabs further (paragraphs of seven tabs made a list indented 252 PT more than its
+    preset). The paragraphs join the list of the paragraph right before them
+    (`gdocs.Body.follows_paragraph`; measured 2026-11-03, two cells listed one after the other in
+    one preset made two lists) when that list's glyphs are the preset's, else the list of the first
+    of them already in one, which takes the preset whole, else one new list. A paragraph is indented
+    as its list's level is. Measured 2026-11-04, a paragraph already in a list keeps its level and
+    its tabs: one of another list joined the first one's list, and that other list kept its
+    glyphs."""
     tab, _, body, start, end = _docs_range(doc, req.get("range"), _DOCS_NO_INDEX)
     preset = req.get("bullet_preset", 0)
     if not 0 < preset < len(_DOCS_BULLET_PRESET.names):
@@ -2203,7 +2198,7 @@ def _docs_create_bullets(doc: gdocs.Document, req: dict) -> tuple[dict, bool]:
     paragraphs = body.uncovered_paragraphs(body.paragraphs_in(start, end))
     owns = [body.bullet(p) for p in paragraphs]
     tabs = [
-        0 if own is not None else min(body.leading_tabs(p), _DOCS_LIST_DEPTH)
+        0 if own is not None else min(body.leading_tabs(p) + _docs_stops(body, p), _DOCS_LIST_DEPTH)
         for p, own in zip(paragraphs, owns)
     ]
     fewest = min((n for n, own in zip(tabs, owns) if own is None), default=0)
@@ -2226,6 +2221,18 @@ def _docs_create_bullets(doc: gdocs.Document, req: dict) -> tuple[dict, bool]:
 
 def _docs_levels(tab: dict, list_id: str) -> list[dict]:
     return tab["lists"][list_id]["listProperties"]["nestingLevels"]
+
+
+def _docs_stops(body: gdocs.Body, p: int) -> int:
+    """How many whole tab stops of 36 PT paragraph ``p``'s first line is indented past, none when it
+    is indented less than one or outdented. Measured 2026-11-16 on a paragraph bulleted alone: a
+    first line at -36, 18, 27 or 35 PT made a list at the preset's indent, one at 36, 45 or 54 PT a
+    list one tab further in, one at 72 or 90 PT two tabs, and one at 360 PT eight, the deepest. A
+    tab before the text added one tab, and a start indented 36 PT, the first line not, none.
+    Measured 2026-11-17, a first line at 35.99 PT made a list at the preset's indent, and one at
+    36.01 or 71.5 PT a list one tab further in."""
+    first = body.paragraphs[p]["paragraphStyle"].get("indentFirstLine", {})
+    return max(int(first.get("magnitude", 0) // 36), 0)
 
 
 def _docs_shifted(levels: list[dict], tabs: int) -> list[dict]:

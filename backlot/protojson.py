@@ -110,6 +110,22 @@ _INT64 = (-(2**63), 2**63 - 1)
 _EPOCH_DAY = datetime.date(1970, 1, 1).toordinal()
 
 
+def _bounded_int(body: str, bounds: tuple[int, int]) -> int | None:
+    """An already grammar-checked ``[+-]?[0-9]+`` body as an int within ``bounds``, or ``None``
+    when it falls outside them or has more significant digits than the bounds can hold. Leading
+    zeros are not significant, so an in-range value spelled with thousands of them still reads,
+    while `int()` is never called on an unbounded run of digits (Python refuses more than 4300
+    with a `ValueError`)."""
+    negative = body[:1] == "-"
+    digits = body.lstrip("+-").lstrip("0") or "0"
+    if len(digits) > len(str(max(abs(bounds[0]), abs(bounds[1])))):
+        return None
+    number = int(digits)
+    if negative:
+        number = -number
+    return number if bounds[0] <= number <= bounds[1] else None
+
+
 def _str_to_int32(text: str, bounds: tuple[int, int] = _INT32) -> int:
     """``DataPiece::StringToNumber`` over ``safe_strto32``: a leading or trailing SPACE is refused
     outright, while any other ASCII whitespace around the digits is stripped; a sign and leading
@@ -119,8 +135,8 @@ def _str_to_int32(text: str, bounds: tuple[int, int] = _INT32) -> int:
     body = text.strip(_ASCII_SPACE)
     if not re.fullmatch(r"[+-]?[0-9]+", body):
         raise ConversionError(f'"{text}"')
-    number = int(body, 10)
-    if not bounds[0] <= number <= bounds[1]:
+    number = _bounded_int(body, bounds)
+    if number is None:
         raise ConversionError(f'"{text}"')
     return number
 

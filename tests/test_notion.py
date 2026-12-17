@@ -9,16 +9,28 @@ from __future__ import annotations
 import gzip
 import json
 import re
+import time
 import zlib
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import pytest
+import yaml
 
 from backlot import store, synth
 from backlot.express_http import weak_etag
 from backlot.routers.notion import DATA_SOURCES_VERSION, PUBLISHED_VERSIONS
 from backlot.routers.notion import router as notion_router
-from tests._helpers import client_for, sent_as, served_id, tiny_corpus, tok
+from tests._helpers import (
+    CLOUDFLARE_BLOCK_HEADERS,
+    client_for,
+    cloudflare_blocked,
+    outcome,
+    sent_as,
+    served_id,
+    tiny_corpus,
+    tok,
+)
 
 
 @pytest.fixture
@@ -169,6 +181,8 @@ _UNPUBLISHED_ROWS = [
     ("GET", "/notion/v1/oauth/token"),
     ("POST", "/notion/v1/oauth/other"),
     ("GET", f"/notion/v1/ai/skills/{_ID}/upload"),
+    ("GET", "/notion/v1/meeting_notes"),
+    ("DELETE", f"/notion/v1/meeting_notes/{_ID}"),
     ("GET", "/notion/v1/user%73/me"),
     ("GET", "/notion/v1%2Fusers/me"),
     ("GET", "/notion/v1/users%2Fme"),
@@ -202,6 +216,10 @@ _PUBLISHED_NOT_SERVED_ROWS = [
     ("PATCH", "/notion/v1/pages/abc"),
     ("PATCH", f"/notion/v1/pages/{_ID}/"),
     ("POST", f"/notion/v1/ai/skills/{_ID}/upload"),
+    ("POST", "/notion/v1/meeting_notes"),
+    ("PATCH", f"/notion/v1/meeting_notes/{_ID}"),
+    ("GET", f"/notion/v1/custom_block_definitions/{_ID}"),
+    ("PATCH", f"/notion/v1/custom_block_definitions/{_ID}"),
 ]
 
 
@@ -638,13 +656,14 @@ def test_notion_answers_an_if_none_match_of_a_star_as_real_does(client, notion_h
     """Each request below is answered as ``backlot.routers.notion.not_modified`` records real
     answering it: with the 304 ``backlot.main.report_notion_etag`` makes of the answer it stands
     for, under the `vary` ``backlot.main.report_notion_cors`` gives an answer with no
-    `content-type`, or with the status it gets without `If-None-Match`."""
+    `content-type` and the `date` ``backlot.main._Dated`` gives it, or with the status it gets
+    without `If-None-Match`."""
     me, page = "/notion/v1/users/me", f"/notion/v1/pages/{synth.notion_id('nt-runbook')}"
     stands_for = {}
     for path in (me, page):
         headers = dict(client.get(path, headers=notion_h).headers)
         del headers["content-type"], headers["content-length"]
-        stands_for[path] = (304, b"", {**headers, "vary": "Origin"})
+        stands_for[path] = (304, b"", {**headers, "vary": "Origin", "date": True})
     star = ("If-None-Match", "*")
     wanted = {
         ("GET", me, (star,)): stands_for[me],
@@ -675,8 +694,12 @@ def test_notion_answers_an_if_none_match_of_a_star_as_real_does(client, notion_h
     answered = {}
     for method, path, sent in wanted:
         body = b"{}" if method == "POST" else None
+        sent_at = int(time.time())
         r = sent_as(client, method, path, [*notion_h.items(), *sent], content=body)
-        answer = (304, r.content, dict(r.headers)) if r.status_code == 304 else r.status_code
+        answer = r.status_code
+        if r.status_code == 304:
+            second = parsedate_to_datetime(r.headers["date"]).timestamp()
+            answer = (304, r.content, {**r.headers, "date": sent_at <= second <= time.time()})
         answered[method, path, sent] = answer
     assert answered == wanted
 
@@ -796,15 +819,69 @@ def test_notion_cors_headers_preflight_and_vary_are_reals(client, notion_h):
 
 def test_notion_page_retrieve_and_blocks(client, notion_h):
     pid = synth.notion_id("nt-runbook")
-    r = client.get(f"/notion/v1/pages/{pid}", headers=notion_h)
-    assert r.status_code == 200
-    body = r.json()
+    row_id = synth.notion_id("nt-task-1")
+    invalid = (
+        "The schema for the data source with the following ID is malformed: "
+        f"{synth.notion_data_source_id('nt-tasks-db')}. The provided `filter_properties` "
+        "contains an invalid attribute: {}."
+    )
+    rows = [
+        (pid, "", ["title"]),
+        (row_id, "", ["title", "Priority", "Status"]),
+        (row_id, "?filter_properties=title", ["title"]),
+        (row_id, "?filter_properties=Name", ["title"]),
+        (row_id, "?filter_properties=title&filter_properties=Name", ["title"]),
+        (row_id, "?filter_properties=Status", ["Status"]),
+        (row_id, "?filter_properties=%50riority", ["Priority"]),
+        (row_id, "?filter_properties=Status&filter_properties=Status", ["Status"]),
+        (row_id, "?filter_properties=Status&filter_properties=title", ["Status", "title"]),
+        (row_id, "?filter_properties=Status&filter_properties=Priority", ["Status", "Priority"]),
+        (row_id, "?filter_properties=", []),
+        (row_id, "?filter_properties[]=", ""),
+        (row_id, "?filter_properties[0]=", ""),
+        (row_id, "?filter_properties=&filter_properties=", ""),
+        (row_id, "?filter_properties=title&filter_properties=", ""),
+        (row_id, "?filter_properties[]=&filter_properties[]=title", ""),
+        (row_id, "?filter_properties=&filter_properties=title", ""),
+        (row_id, "?filter_properties=nope", "nope"),
+        (row_id, "?filter_properties=TITLE", "TITLE"),
+        (pid, "?filter_properties=title", ["title"]),
+        (pid, "?filter_properties=", ["title"]),
+        (pid, "?filter_properties=nope", ["title"]),
+    ]
+    answered, expected = {}, {}
+    for target, query, want in rows:
+        r = client.get(f"/notion/v1/pages/{target}{query}", headers=notion_h)
+        page = r.json()
+        if (target, query) == (pid, ""):
+            body = page
+        answered[target, query] = (
+            r.status_code,
+            list(page["properties"]) if r.status_code == 200 else (page["code"], page["message"]),
+        )
+        expected[target, query] = (
+            (400, ("validation_error", invalid.format(want)))
+            if isinstance(want, str)
+            else (200, want)
+        )
+    assert answered == expected
+    op = client.get("/openapi.json").json()["paths"]["/notion/v1/pages/{page_id}"]["get"]
+    assert [p["name"] for p in op["parameters"] if p["in"] == "query"] == ["filter_properties"]
     assert body["object"] == "page" and body["id"] == pid
     assert body["properties"]["title"]["title"][0]["plain_text"] == "Notion On-call Runbook"
     assert body["icon"] == {"type": "emoji", "emoji": "📟"}
     ch = client.get(f"/notion/v1/blocks/{pid}/children", headers=notion_h).json()
     text = synth.notion_blocks_to_text(ch["results"])
     assert text == "# On-call\n\nCheck dashboards, roll back, page on-call."
+    payloads = [
+        ("heading_1", "On-call", [("is_toggleable", False)]),
+        ("paragraph", "", [("icon", None)]),
+        ("paragraph", "Check dashboards, roll back, page on-call.", [("icon", None)]),
+    ]
+    assert [(block["type"], list(block[block["type"]].items())) for block in ch["results"]] == [
+        (kind, [("rich_text", synth.notion_rich_text(text)), *extra, ("color", "default")])
+        for kind, text, extra in payloads
+    ]
 
 
 def test_notion_dashless_id_resolves(client, notion_h):
@@ -1502,6 +1579,108 @@ def test_notion_search_reads_its_body_as_real_does(client, admin_h, monkeypatch)
     assert answered == wanted
 
 
+#: What ``cloudflare_blocked`` reads api.notion.com's page as, the same in each of the ten answers
+#: it was read from.
+_BLOCK_PAGE_SHA256 = "0659ebaab8237c07bac1df78436cd51d056d2ea308545d421b8279a54ad0eaf3"
+_KEY = ("Authorization", "{key}")
+_VERSION = ("Notion-Version", DATA_SOURCES_VERSION)
+_TYPE = ("Content-Type", "application/json")
+_BR = ("Content-Encoding", "br")
+
+# Requests with a Brotli coding, each sent as it was to api.notion.com, beside what real answered:
+# its block, or (`without`) what it answers with no coding, here this server's answer to the request
+# with none. `{key}` is a token that resolves, and `{rand}` an id no object has.
+_BROTLI_ROWS = [
+    ("br", "POST", "/v1/search", [_KEY, _VERSION, _TYPE, _BR], b'{"foo":1}', "block"),
+    (
+        "BR",
+        "POST",
+        "/v1/search",
+        [_KEY, _VERSION, _TYPE, ("Content-Encoding", "BR")],
+        b'{"foo":1}',
+        "block",
+    ),
+    (
+        "gzip, br",
+        "POST",
+        "/v1/search",
+        [_KEY, _VERSION, _TYPE, ("Content-Encoding", "gzip, br")],
+        b'{"foo":1}',
+        "block",
+    ),
+    ("no body", "POST", "/v1/search", [_KEY, _VERSION, _TYPE, _BR], b"", "block"),
+    (
+        "identity, then br",
+        "POST",
+        "/v1/search",
+        [_KEY, _VERSION, _TYPE, ("Content-Encoding", "identity"), _BR],
+        b'{"page_size":1}',
+        "block",
+    ),
+    ("no token", "POST", "/v1/search", [_VERSION, _TYPE, _BR], b'{"page_size":1}', "block"),
+    (
+        "a trailing slash",
+        "POST",
+        "/v1/search/",
+        [_KEY, _VERSION, _TYPE, _BR],
+        b'{"page_size":1}',
+        "block",
+    ),
+    ("GET", "GET", "/v1/search", [_KEY, _VERSION, _BR], None, "block"),
+    ("the token's user", "GET", "/v1/users/me", [_KEY, _VERSION, _BR], None, "block"),
+    (
+        "a database query",
+        "POST",
+        "/v1/databases/{rand}/query",
+        [_KEY, _VERSION, _TYPE, _BR],
+        b"{}",
+        "block",
+    ),
+    ("no route", "POST", "/v1/nosuch", [_KEY, _VERSION, _TYPE, _BR], b"{}", "block"),
+    ("root", "GET", "", [_BR], None, "block"),
+    ("HEAD", "HEAD", "/v1/users/me", [_VERSION, _BR], None, "block"),
+    ("OPTIONS", "OPTIONS", "/v1/search", [_VERSION, _BR], None, "block"),
+    ("PATCH", "PATCH", "/v1/pages/{rand}", [_VERSION, _TYPE, _BR], b"{}", "block"),
+    ("DELETE", "DELETE", "/v1/blocks/{rand}", [_VERSION, _BR], None, "block"),
+    ("PUT", "PUT", "/v1/search", [_VERSION, _TYPE, _BR], b"{}", "block"),
+    (
+        "Authorization twice",
+        "POST",
+        "/v1/search",
+        [_KEY, _KEY, _VERSION, _TYPE, _BR],
+        b'{"page_size":1}',
+        "without",
+    ),
+    ("TRACE", "TRACE", "/v1/search", [_VERSION, _BR], None, "without"),
+    ("PURGE", "PURGE", "/v1/search", [_VERSION, _BR], None, "without"),
+]
+
+
+def test_notion_answers_a_brotli_coding_with_cloudflares_block(client, admin_h):
+    def answered(method, url, sent, body, answer):
+        r = sent_as(client, method, url, sent, content=body)
+        if answer == "without":
+            return r.status_code, r.content
+        if method == "HEAD":
+            return r.status_code, r.headers["content-type"]
+        return cloudflare_blocked(r)
+
+    got, expected = {}, {}
+    for row, method, path, sent, body, answer in _BROTLI_ROWS:
+        url = "/notion" + path.format(rand=_RAND)
+        sent = [(name, value.format(key=admin_h["Authorization"])) for name, value in sent]
+        got[row] = outcome(answered, method, url, sent, body, answer)
+        if answer == "without":
+            plain = [(name, value) for name, value in sent if name != "Content-Encoding"]
+            without = sent_as(client, method, url, plain, content=body)
+            expected[row] = (without.status_code, without.content)
+        elif method == "HEAD":
+            expected[row] = (403, "text/html; charset=UTF-8")
+        else:
+            expected[row] = (403, CLOUDFLARE_BLOCK_HEADERS, _BLOCK_PAGE_SHA256)
+    assert got == expected
+
+
 _SEARCHED_DATABASES = [
     ("2025-09-03", "", "data_source", "data_source"),
     ("2026-03-11", "", "data_source", "data_source"),
@@ -1542,11 +1721,16 @@ def test_notion_search_lists_the_databases_in_the_versions_shape(client, admin_h
 @pytest.mark.parametrize(
     "route, query, row_keys",
     [
-        ("query", "", {"title", "Status", "Priority"}),
-        ("query", "?filter_properties=Status", {"Status"}),
-        ("query", "?filter_properties=title", {"title"}),
-        ("query", "?filter_properties[]=Status&filter_properties[]=title", {"Status", "title"}),
-        ("query", "?filter_properties=", set()),
+        ("query", "", ["title", "Priority", "Status"]),
+        ("query", "?filter_properties=Status", ["Status"]),
+        ("query", "?filter_properties=title", ["title"]),
+        ("query", "?filter_properties[]=Status&filter_properties[]=title", ["Status", "title"]),
+        ("query", "?filter_properties=", []),
+        ("query", "?filter_properties=Name&filter_properties=Status", ["title", "Status"]),
+        ("query", "?filter_properties=title&filter_properties=Name", ["title"]),
+        ("database", "?filter_properties=Name&filter_properties=Status", ["title", "Status"]),
+        ("database", "?filter_properties=Status&filter_properties=title", ["Status", "title"]),
+        ("database", "?filter_properties=", []),
         ("search", "", {"title", "Status", "Priority"}),
         ("search", "?filter_properties=Status", {"Status"}),
         ("search", "?filter_properties=title", {"title"}),
@@ -1578,12 +1762,15 @@ def test_notion_filter_properties_keeps_only_the_named_row_properties(
     ``None`` is real's 400, answered ahead of the body's own error."""
     if route == "search":
         path, body = "search", {"query": "", "filter": {"property": "object", "value": "page"}}
+    elif route == "database":
+        path, body = f"databases/{synth.notion_id('nt-tasks-db')}/query", {}
     else:
         path, body = f"data_sources/{synth.notion_data_source_id('nt-tasks-db')}/query", {}
+    headers = {**notion_h, **({"Notion-Version": "2022-06-28"} if route == "database" else {})}
     r = client.post(
         f"/notion/v1/{path}{query}",
         json=body if row_keys is not None else {**body, "query": 5},
-        headers=notion_h,
+        headers=headers,
     )
     if row_keys is None:
         assert (r.status_code, r.json()["code"], r.json()["message"]) == (
@@ -1602,7 +1789,7 @@ def test_notion_filter_properties_keeps_only_the_named_row_properties(
         return
     results = r.json()["results"]
     row = next(r for r in results if r["id"] == synth.notion_id("nt-task-1"))
-    assert set(row["properties"]) == row_keys
+    assert (set if route == "search" else list)(row["properties"]) == row_keys
     if route == "search":
         # A row outside a database is the workspace page and keeps its title.
         outside = next(r for r in results if r["parent"]["type"] == "workspace")
@@ -1641,6 +1828,52 @@ def test_notion_acl_hides_group_doc_from_outsider(client, tokens_yaml):
         ).status_code
         == 200
     )
+
+
+@pytest.mark.parametrize("principal", ["admin", "ava@acme.com"])
+def test_notion_page_projection_keeps_private_rows_behind_their_acl(tmp_path, principal):
+    """Property validation follows the page's scoped lookup, so an unknown name cannot reveal
+    that a private row or its schema exists."""
+    records = [
+        {
+            "source_type": "notion",
+            "doc_id": "db",
+            "subtype": "database",
+            "title": "Tasks",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        },
+        {
+            "source_type": "notion",
+            "doc_id": "private-row",
+            "parent": "db",
+            "title": "Private",
+            "author_email": "hana@acme.com",
+            "visibility": "private",
+        },
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+    token = settings.admin_token if principal == "admin" else tok(tokens, principal)
+    headers = {"Authorization": f"Bearer {token}", "Notion-Version": DATA_SOURCES_VERSION}
+    page_id = synth.notion_id("private-row")
+    answered = {}
+    with client_for(settings) as c:
+        for name in ("title", "nope"):
+            r = c.get(
+                f"/notion/v1/pages/{page_id}", headers=headers, params={"filter_properties": name}
+            )
+            page = r.json()
+            answered[name] = (
+                r.status_code,
+                list(page["properties"]) if r.status_code == 200 else page["code"],
+            )
+    expected = (
+        {"title": (200, ["title"]), "nope": (400, "validation_error")}
+        if principal == "admin"
+        else {name: (404, "object_not_found") for name in ("title", "nope")}
+    )
+    assert answered == expected
 
 
 def test_notion_database_new_vs_legacy_shape(client, notion_h):
@@ -1912,8 +2145,14 @@ def test_notion_query_routes_name_the_versions_they_serve(client):
 
 
 def test_notion_page_has_typed_response_schema(client):
-    op = client.get("/openapi.json").json()["paths"]["/notion/v1/pages/{page_id}"]["get"]
+    from backlot.openapi import build_mcp_spec
+
+    spec = client.get("/openapi.json").json()
+    op = spec["paths"]["/notion/v1/pages/{page_id}"]["get"]
     assert op["responses"]["200"]["content"]["application/json"]["schema"] != {}
+
+    page = build_mcp_spec(spec, "notion")["paths"]["/notion/v1/pages/{page_id}"]["get"]
+    assert [p["name"] for p in page["parameters"] if p["in"] == "query"] == ["filter_properties"]
 
 
 def test_notion_responses_unchanged_by_enrichment(client, notion_h):
@@ -2025,7 +2264,7 @@ def test_notion_database_and_data_source_shape(notion_conn):
 
 
 def test_notion_user_and_block_shape(notion_conn):
-    from backlot.routers.notion import _user_obj
+    from backlot.routers.notion import _block_child, _user_obj
 
     conn = notion_conn
     u = _user_obj(conn, "ava@acme.com")
@@ -2037,6 +2276,20 @@ def test_notion_user_and_block_shape(notion_conn):
     b = blocks[0]
     assert b["object"] == "block" and b["type"] == "heading_1"
     assert b["heading_1"]["rich_text"][0]["plain_text"] == "On-call"
+    page = store.get_document(conn, "notion", served_id("notion", "nf-page"))
+    served = [
+        _block_child(conn, page, x)
+        for x in synth.notion_blocks("nf-page", "## a\n### b\n- c\n1. d")
+    ]
+    assert [(x["type"], list(x[x["type"]].items())) for x in served] == [
+        (kind, [("rich_text", synth.notion_rich_text(text)), *extra, ("color", "default")])
+        for kind, text, extra in [
+            ("heading_2", "a", [("is_toggleable", False)]),
+            ("heading_3", "b", [("is_toggleable", False)]),
+            ("bulleted_list_item", "c", []),
+            ("numbered_list_item", "d", []),
+        ]
+    ]
 
 
 @pytest.mark.parametrize("version", ["2022-06-28", "2025-09-03"])
@@ -3738,12 +3991,22 @@ _REQUEST_ROWS = [
         _UNKNOWN_API,
     ),
     (
-        "br, which this parser does not read",
+        "a coding that ends in br",
         "POST",
         "/search",
         "",
-        b'{"foo":1}',
-        {**_JSON, "Content-Encoding": "br"},
+        b'{"page_size":1}',
+        {**_JSON, "Content-Encoding": "not-br"},
+        415,
+        _UNKNOWN_API,
+    ),
+    (
+        "a coding that starts with br",
+        "POST",
+        "/search",
+        "",
+        b'{"page_size":1}',
+        {**_JSON, "Content-Encoding": "brotli"},
         415,
         _UNKNOWN_API,
     ),
@@ -4605,6 +4868,16 @@ _REQUEST_ROWS = [
         400,
         _INVALID + "bogus",
     ),
+    (
+        "query: an empty filter_properties beside a name",
+        "POST",
+        _Q,
+        "filter_properties=&filter_properties=title",
+        {},
+        _JSON,
+        400,
+        "The schema for the data source with the following ID is malformed: {ds}. The provided `filter_properties` contains an invalid attribute: .",
+    ),
     # 2022-06-28's database query reads the same body
     (
         "database query: page size 1.5",
@@ -4635,6 +4908,16 @@ _REQUEST_ROWS = [
         {**_JSON, "Notion-Version": "2022-06-28"},
         400,
         "The schema for the data source with the following ID is malformed: {ds}. The provided `filter_properties` contains an invalid attribute: x.",
+    ),
+    (
+        "database query: an empty filter_properties beside a name",
+        "POST",
+        "/databases/{db}/query",
+        "filter_properties=&filter_properties=title",
+        {},
+        {**_JSON, "Notion-Version": "2022-06-28"},
+        400,
+        "The schema for the data source with the following ID is malformed: {ds}. The provided `filter_properties` contains an invalid attribute: .",
     ),
 ]
 
@@ -4998,3 +5281,148 @@ def test_notion_search_trims_its_query_as_javascript_does(client, notion_h):
         r = client.post("/notion/v1/search", json={"query": text}, headers=notion_h)
         answered[text] = (r.status_code, r.json().get("results"))
     assert answered == {text: (200, everything if every else []) for text, every in _JS_TRIMMED}
+
+
+# Pages and one database whose bodies hold words no title holds, and a page only its author can
+# see. `title` is what search reads; `content` is what it must not.
+_TITLE_SEARCH_RECORDS = [
+    {
+        "source_type": "notion",
+        "doc_id": "ns-payroll",
+        "title": "Payroll notes",
+        "content": "rollout",
+        "author_email": "hana@acme.com",
+        "visibility": "private",
+    },
+    {
+        "source_type": "notion",
+        "doc_id": "ns-sprint",
+        "title": "Sprint Board",
+        "content": "rollout notes and the Runbooks index",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "notion",
+        "doc_id": "ns-home",
+        "title": "Platform Team Home",
+        "content": "the current sprint",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "notion",
+        "doc_id": "ns-oncall",
+        "title": "Notion On-call Runbook",
+        "content": "Check dashboards, roll back, page on-call.",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "notion",
+        "doc_id": "ns-running",
+        "title": "Running notes",
+        "content": "unrelated",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "notion",
+        "doc_id": "ns-ko",
+        "title": "스프린트 계획",
+        "content": "rollout",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "notion",
+        "doc_id": "ns-tasks",
+        "subtype": "database",
+        "title": "Eng Tasks",
+        "content": "Team task tracker.",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "properties": {"Status": {"type": "select"}},
+    },
+]
+
+
+def test_notion_search_matches_a_prefix_of_a_title_word(tmp_path):
+    """What `POST /v1/search` lists for each query, in its order. The rule is
+    ``store._title_has_word_prefixes``."""
+    page, source = synth.notion_id, synth.notion_data_source_id
+    sprint, oncall, running, ko, payroll = (
+        page("ns-sprint"),
+        page("ns-oncall"),
+        page("ns-running"),
+        page("ns-ko"),
+        page("ns-payroll"),
+    )
+    tasks = source("ns-tasks")
+    # query, object filter or none, the ids search lists
+    rows = [
+        ("rollout", None, []),
+        ("Runbooks", None, []),
+        ("dashboards", None, []),
+        ("tracker", None, []),
+        ("Spri", None, [sprint]),
+        ("spri", None, [sprint]),
+        ("SPRINT", None, [sprint]),
+        ("Spri Boa", None, [sprint]),
+        ("on-call", None, [oncall]),
+        ("runn", None, [running]),
+        ("running", None, [running]),
+        ("runbook", None, [oncall]),
+        ("run", None, [oncall, running]),
+        ("Pay", None, [payroll]),
+        ("스프", None, [ko]),
+        ("스프린", None, [ko]),
+        ("계획", None, [ko]),
+        ("스프 계", None, [ko]),
+        ("Tas", None, [tasks]),
+        ("Eng Tasks", None, [tasks]),
+        ("Tas", "page", []),
+        ("Tas", "data_source", [tasks]),
+        ("Spri", "page", [sprint]),
+        ("Spri", "data_source", []),
+    ]
+    settings = tiny_corpus(tmp_path, _TITLE_SEARCH_RECORDS)
+    with client_for(settings) as client:
+        headers = {
+            "Authorization": f"Bearer {settings.admin_token}",
+            "Notion-Version": DATA_SOURCES_VERSION,
+        }
+        answered = {}
+        for query, kind, _ids in rows:
+            body = {"query": query}
+            if kind:
+                body["filter"] = {"property": "object", "value": kind}
+            r = client.post("/notion/v1/search", json=body, headers=headers)
+            answered[(query, kind)] = (
+                r.status_code,
+                [hit["id"] for hit in r.json()["results"]],
+            )
+        cursor = client.post(
+            "/notion/v1/search",
+            json={"query": "Spri", "start_cursor": sprint, "page_size": 1},
+            headers=headers,
+        )
+        answered["cursor"] = (
+            cursor.status_code,
+            [hit["id"] for hit in cursor.json().get("results", [])],
+        )
+        ava = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+        scoped = client.post(
+            "/notion/v1/search",
+            json={"query": "Pay"},
+            headers={**headers, "Authorization": f"Bearer {ava}"},
+        )
+        answered["Pay for ava"] = (
+            scoped.status_code,
+            [hit["id"] for hit in scoped.json()["results"]],
+        )
+    assert answered == {
+        **{(query, kind): (200, ids) for query, kind, ids in rows},
+        "cursor": (200, [sprint]),
+        "Pay for ava": (200, []),
+    }

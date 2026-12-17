@@ -27,6 +27,8 @@ import json
 import math
 import re
 import struct
+from email.message import Message
+from email.parser import BytesHeaderParser
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import unquote
@@ -34,7 +36,7 @@ from xml.sax.saxutils import escape
 
 from fastapi import HTTPException, Request, Response
 
-from backlot import java_timsort, utf8_escapes
+from backlot import java_timsort, published, utf8_escapes
 
 PREFIX = "/atlassian"
 WIKI = f"{PREFIX}/wiki"
@@ -48,14 +50,13 @@ PROBLEM_JSON = "application/problem+json;charset=UTF-8"
 # sites on 2026-09-04. A credential it read and rejected, and a request that carried none, get the
 # 403 below verbatim on every served route but `search` (:data:`CONFLUENCE_NOT_PERMITTED_BODY`) —
 # the vendor reports its own exception class in the message, and a client that logs the body logs
-# that. A Basic value it could not read gets a 401 instead, whose real body is Tomcat's HTML page
-# titled "HTTP Status 401 - Unauthorized"; that title is the message here, because the envelope this
-# module exists to emit is JSON and a client parsing `message` out of the page would find nothing.
+# that. A Basic value it could not read gets a 401 instead, Tomcat's HTML page
+# (:func:`tomcat_page`), which ``backlot.routers.atlassian._confluence_caller`` raises; its
+# docstring has the measurement.
 CONFLUENCE_FORBIDDEN = (
     "com.atlassian.confluence.mvc.rest.common.exception.StacklessResponseStatusException: "
     '403 FORBIDDEN "Request rejected because caller cannot access Confluence"'
 )
-CONFLUENCE_UNAUTHORIZED = "Unauthorized"
 #: That 403 as real sends it, byte for byte: two members, 190 bytes on 2026-09-30, the same two a
 #: served route's refusal carries (:func:`http_body`).
 CONFLUENCE_FORBIDDEN_BODY = json.dumps(
@@ -151,6 +152,11 @@ def owns(path: str) -> bool:
     return path == PREFIX or path.startswith(f"{PREFIX}/")
 
 
+#: Read by `backlot.errors.refusal_response`: on this envelope's paths, a refusal body that is a
+#: JSON object goes out through :func:`uppercase_control_escapes`.
+uppercase_control_hex = True
+
+
 #: The one segment under the site that is Jira's REST API. Everything that is neither this nor
 #: :data:`WIKI` is the product's own web surface, which answers the HTML page rather than either
 #: API's 404: measured 2026-09-22, `/foo`, `/ex/jira/x`, `/restx/api/3/serverInfo` and `/browse/…`
@@ -164,11 +170,56 @@ def serves_the_jira_api(path: str) -> bool:
     return vendor_path == JIRA_REST or vendor_path.startswith(f"{JIRA_REST}/")
 
 
+def jira_gateway_path(raw_path: str, method: str) -> bool:
+    """Whether the site's gateway puts ``raw_path``, as sent, on Jira's side for the Connect-token
+    refusal under ``method``, which reaches past the REST mount to the product's own web surface:
+    every path but one beginning `/wiki` in any case, under any method, and one beginning
+    `/browse/` in any case under a `GET`. The path is read with each run of slashes as one and each
+    escape decoded but an escaped `/`, which separates no segment.
+
+    Measured on a Jira Cloud site with an unreadable bearer beside no credential. On 2026-11-17,
+    `/`, `/browse`, `/jira`, `/foo`, `/res`, `/xrest`, `/restx`, `/Rest` and `/ex/jira/x` were
+    refused with the 403, where `/browse/`, `/wiki`, `/wiki/`, `/wiki/nope`, `/wikix`, `/Wiki/nope`
+    and `/wiki%2Fnope` were answered as with no credential. On 2026-11-19, a `GET` on
+    `/browse/NOPE-1`, `/browse/x`, `/browse/x/y`, `/Browse/`, `/BROWSE/`, `/browse//`, `/brows%65/`
+    and `/brows%65/x` was answered as with no credential, as `/WIKI`, `/wIkI/nope`, `/WIKIX` and
+    `/%77iki/nope` were, and `/wiki/nope` and `/WIKI` were under `HEAD`, `POST`, `PUT`, `DELETE`
+    and `OPTIONS`; a `HEAD`, `POST`, `PUT` or `DELETE` on `/browse/` or `/browse/x` was refused, as
+    a `GET` on `/browsex/`, `/browse%2F` and `/browse%2Fx` was."""
+    vendor_path = _instance(re.sub("/{2,}", "/", unquote(re.sub("%2[Ff]", "%252F", raw_path))))
+    lowered = vendor_path.lower()
+    return not lowered.startswith("/wiki") and not (
+        method == "GET" and lowered.startswith("/browse/")
+    )
+
+
+#: What Jira takes for Internet Explorer 11 in the first `User-Agent`, searched anywhere in it and
+#: case-sensitive. Measured on a Jira Cloud site on 2026-11-16 over 70 values on
+#: `GET /rest/api/3/issue/{key}`: `Trident/7.0; rv:11.0` redirects with any digits on either
+#: side and any tokens around it, and `Trident/7; rv:11.0`, `Trident/7.0;rv:11.0`,
+#: `Trident/7.0; Touch; rv:11.0`, `trident/7.0; rv:11.0` and every other browser are served.
+_UNSUPPORTED_BROWSER = re.compile(r"Trident/\d+\.\d+; rv:\d+\.\d+", re.ASCII)
+
+#: Where Jira sends the browser :data:`_UNSUPPORTED_BROWSER` matches. Backlot does not serve the
+#: page itself, so a client that follows the redirect gets the site's not-found page.
+UNSUPPORTED_BROWSER_PAGE = "/unsupported-browser.jsp"
+
+
+def is_unsupported_browser(user_agent: str | None) -> bool:
+    """Whether Jira redirects a request whose first `User-Agent` is ``user_agent`` to
+    :data:`UNSUPPORTED_BROWSER_PAGE`. Only the first header counts: `Trident/7.0; rv:11.0` then
+    `curl/8` redirected, and `curl/8` then `Trident/7.0; rv:11.0` was served."""
+    return user_agent is not None and _UNSUPPORTED_BROWSER.search(user_agent) is not None
+
+
 def is_confluence(path: str) -> bool:
     """Which of the two products serves ``path``. They answer several things differently — the
     refusal envelope below, and how a query parameter is read — and one predicate keeps the
-    callers from drifting apart on what counts as Confluence."""
-    return path.startswith(WIKI)
+    callers from drifting apart on what counts as Confluence. The segment has to end at `wiki`:
+    real answers `/wikix` as Jira answers `/foo`, a `404` on `text/html;charset=utf-8` with
+    `X-Seraph-LoginReason` for a failed Basic pair (Jira Cloud, 2026-11-19). A `/wiki` path
+    outside the mount is one of Backlot's own."""
+    return path == WIKI or path.startswith(f"{WIKI}/")
 
 
 #: What real Jira puts on a JSON body. Measured on a live Jira Cloud site, 2026-09-15 and
@@ -303,10 +354,14 @@ def _spring_number_failure(text: str) -> str:
     return f'For input string: "{text[:index]}{digits}" under radix 16'
 
 
-def integer_conversion_failure(path: str, name: str, values: list[str]) -> AtlassianError:
+def integer_conversion_failure(
+    path: str, name: str, values: list[str], *, confluence_type: str = "int"
+) -> AtlassianError:
     """The 400 either product answers for a query parameter it cannot read as an ``int``, which
-    Jira also answers for one it cannot read as a boolean and for a path variable it cannot read as
-    a `long` (``backlot.routers.atlassian._role_id``).
+    Jira also answers for one it cannot read as a boolean, for a path variable it cannot read as a
+    `long` (``backlot.routers.atlassian._role_id``) and for a `project/search` `status` or `action`
+    naming none of its values (``backlot.routers.atlassian._jira_project_statuses`` and
+    ``_jira_project_action``).
 
     Measured on Jira Cloud and Confluence Cloud, 2026-09-14, on
     `GET /rest/api/3/issue/{key}/comment` and `GET /wiki/rest/api/space`. The two bodies share no
@@ -325,6 +380,10 @@ def integer_conversion_failure(path: str, name: str, values: list[str]) -> Atlas
     whitespace-only value names `""`. The cleaning is per value and the join comes after, which is
     the only order that matches all three of `?limit=%20abc%20&limit=2` naming `"abc,2"`,
     `?limit=abc&limit=%202%20` naming `"abc,2"` and `?limit=%20&limit=2` naming `",2"`.
+
+    ``confluence_type`` is the type Confluence's message says it could not reach: `int` for most
+    parameters, and `java.lang.Integer` for `content/{id}`'s `version`, measured on Confluence
+    Cloud with `version=abc` on 2026-11-28.
     """
     if is_confluence(path):
         shown = ",".join(strip_java_whitespace(v) for v in values)
@@ -336,7 +395,7 @@ def integer_conversion_failure(path: str, name: str, values: list[str]) -> Atlas
                 "message": (
                     "org.springframework.web.method.annotation."
                     "MethodArgumentTypeMismatchException: Failed to convert value of type "
-                    f"'{java_type}' to required type 'int'; nested exception is "
+                    f"'{java_type}' to required type '{confluence_type}'; nested exception is "
                     f"java.lang.NumberFormatException: {_spring_number_failure(shown)}"
                 ),
             },
@@ -414,6 +473,17 @@ def _service_refusal(status: int, exception: str, message: str) -> AtlassianErro
             "data": {"authorized": True, "valid": True, "errors": [], "successful": True},
             "message": f"com.atlassian.confluence.api.service.exceptions.{exception}: {message}",
         },
+    )
+
+
+def cql_context_not_parsed(value: str) -> AtlassianError:
+    """Confluence Cloud `/wiki/rest/api/search` refuses a `cqlcontext` it does not read as a
+    search context (`_cql_context` in `backlot.routers.atlassian`) with this message,
+    naming the value as sent (measured 2026-11-28)."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        f"Could not parse Search Context from cql context param {value}",
     )
 
 
@@ -541,12 +611,76 @@ def cql_invalid_relative_date(value: str) -> AtlassianError:
     return _service_refusal(400, "api.BadRequestException", f"Invalid relative date : {value}")
 
 
+def cql_relative_date_failed() -> AtlassianError:
+    """The 500, naming no value, of a CQL search with a relative date real cannot apply: one whose
+    unit, its last character, is none of the six it takes, and years that reach a year outside the
+    ones real's dates hold. `created > now("1x")`, `created > now("12")` and `type = now(1.)`
+    (Confluence Cloud, 2026-12-01) and `created > now("300000000y")` (2026-12-13) each answered
+    it. Which values reach it is ``routers.atlassian._cql_relative_date``'s and
+    ``_cql_apply_offset``'s."""
+    return _service_refusal(
+        500, "ecosystem.ServiceException", "IllegalArgumentException executing cql : "
+    )
+
+
+def cql_relative_date_empty() -> AtlassianError:
+    """The 500, with no `data`, of a CQL search with an empty relative date, once trimmed:
+    `created > now("")` and `created > now(" ")` each answered it (Confluence Cloud, 2026-12-13)."""
+    return AtlassianError(
+        500,
+        {
+            "statusCode": 500,
+            "message": (
+                "java.lang.StringIndexOutOfBoundsException: Index 0 out of bounds for length 0"
+            ),
+        },
+    )
+
+
+def cql_date_overflow(year: int, years: int) -> AtlassianError:
+    """The CQL search's 500 for a relative date in years that takes the year past a Java `int`,
+    naming the year and the years added: `created > now("2147483647y")` answered
+    `java.lang.ArithmeticException: The calculation caused an overflow: 2026 + 2147483647`, with no
+    `data` (Confluence Cloud, 2026-12-01). When it is answered is
+    ``routers.atlassian._cql_apply_offset``'s."""
+    return AtlassianError(
+        500,
+        {
+            "statusCode": 500,
+            "message": (
+                "java.lang.ArithmeticException: The calculation caused an overflow: "
+                f"{year} + {years}"
+            ),
+        },
+    )
+
+
 def cql_invalid_size_limit(value: str) -> AtlassianError:
     """The CQL search's refusal of a `recentlyViewedContent` count real cannot read as a size limit,
     the count as sent: `id in recentlyViewedContent(x)` answered `Invalid size limit : x`, and
     `id in recentlyViewedContent(1.5)` the same with `1.5` (Confluence Cloud, 2026-11-05). Where it
     falls among the search's other refusals is ``routers.atlassian._cql_cannot_run``'s."""
     return _service_refusal(400, "api.BadRequestException", f"Invalid size limit : {value}")
+
+
+def cql_invalid_offset(value: str) -> AtlassianError:
+    """The CQL search's refusal of a `recentlyViewedContent` offset real cannot read as an offset,
+    the offset as sent: `id in recentlyViewedContent(5, x)` answered `Invalid offset : x`
+    (Confluence Cloud, 2026-11-25 and 2026-11-26). Where it falls among the search's other
+    refusals is ``routers.atlassian._cql_cannot_run``'s."""
+    return _service_refusal(400, "api.BadRequestException", f"Invalid offset : {value}")
+
+
+def cql_function_returns_no_single_value(name: str) -> AtlassianError:
+    """The CQL search's refusal of a function that returns more than one value where a single
+    value goes, worded as real answered `type = recentlyViewedContent(5)` (Confluence Cloud,
+    2026-11-24). Where it falls among the search's other refusals is
+    ``routers.atlassian._cql_refusal``'s."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        f"Unable to execute function '{name}', expecting a function that returns a single value",
+    )
 
 
 def cql_escaped_end_quote(text: str) -> AtlassianError:
@@ -559,6 +693,114 @@ def cql_escaped_end_quote(text: str) -> AtlassianError:
     search's other refusals is ``routers.atlassian._cql_cannot_run``'s."""
     return _service_refusal(
         400, "api.BadRequestException", f"Escaped end quote in phrase query near : {text}"
+    )
+
+
+#: The values real lists for `type` in its refusal of a value outside them (Confluence Cloud,
+#: 2026-10-31).
+CQL_TYPE_VALUES = (
+    "space",
+    "user",
+    "page",
+    "blogpost",
+    "comment",
+    "attachment",
+    "database",
+    "whiteboard",
+    "slide",
+    "embed",
+    "folder",
+    "com.atlassian.confluence.extra.team-calendars:calendar-content-type",
+    "com.atlassian.confluence.extra.team-calendars:space-calendars-view-content-type",
+)
+
+
+def cql_unsupported_type_value(value: str) -> AtlassianError:
+    """The CQL search's refusal of a `type` value outside :data:`CQL_TYPE_VALUES`, naming the value
+    and that list. Where it falls among the search's other refusals is
+    ``routers.atlassian._cql_value_fault``'s."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        f"Unsupported value for type, got : {value}, expected one of : "
+        f"[{', '.join(CQL_TYPE_VALUES)}]",
+    )
+
+
+def cql_content_id_not_parsed() -> AtlassianError:
+    """The CQL search's refusal of a content id it cannot read, which names no value. Which fields
+    and values it refuses is ``routers.atlassian._cql_value_fault``'s."""
+    return _service_refusal(400, "api.BadRequestException", "Can't parse as a ContentId")
+
+
+def cql_filesize_out_of_range(value: str) -> AtlassianError:
+    """The CQL search's refusal of a `filesize` value, naming the value. Which values it refuses is
+    ``routers.atlassian._cql_value_fault``'s."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        f"field filesize requires a value between 0 and 9223372036854775807 instead got {value}",
+    )
+
+
+def cql_user_operator_not_supported() -> AtlassianError:
+    """The CQL search's refusal of `user ~` and `user !~`, which names no operator, where
+    :func:`cql_operator_not_supported` names the one sent."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        "Operator is not supported for field 'user'. Supported operators are : =, !=, IN, NOT IN",
+    )
+
+
+def unrecognized_space_status(status: str) -> AtlassianError:
+    """The space listing's refusal of a `status` naming no space status, the value as the route
+    reads it. Which values it refuses, and the measurement, are
+    ``routers.atlassian.confluence_spaces``'s."""
+    return _service_refusal(
+        400, "api.BadRequestException", f"Could not fetch spaces with unrecognized status {status}"
+    )
+
+
+def cannot_recursively_expand(member: str = "content") -> AtlassianError:
+    """The 400 for an `expand` item naming a page's `content` again inside its own `restrictions`,
+    or its `ancestors` again inside its `ancestors`: the bare exception string. Which items they
+    are, and the measurements, are ``routers.atlassian._expands_content_in_restrictions``'s and
+    the comment on a page's `ancestors` in ``routers.atlassian._confluence_page``."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: Cannot recursively expand : " + member,
+        },
+    )
+
+
+def blank_label_name() -> AtlassianError:
+    """The space listing's 400 for a `label` naming a blank label: the bare exception string.
+    Which values are blank, and the measurement, are ``routers.atlassian.confluence_spaces``'s."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: Label name cannot be blank",
+        },
+    )
+
+
+def invalid_boolean(values: list[str]) -> AtlassianError:
+    """The space listing's 400 for a `favourite` that is not a boolean, naming every value sent,
+    joined with `,` (Confluence Cloud, 2026-11-28 and 2026-12-13)."""
+    value = ",".join(values)
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "org.springframework.web.method.annotation."
+            "MethodArgumentTypeMismatchException: Failed to convert value of type "
+            "'java.lang.String' to required type 'java.lang.Boolean'; nested exception is "
+            f"java.lang.IllegalArgumentException: Invalid boolean value [{value}]",
+        },
     )
 
 
@@ -584,6 +826,40 @@ def space_not_found(space_key: str) -> AtlassianError:
                 "org.springframework.web.server.ResponseStatusException: "
                 f'404 NOT_FOUND "No space found with key : {space_key}"'
             ),
+        },
+    )
+
+
+def unsupported_content_orderby(value: str, component: str) -> AtlassianError:
+    """`content`'s refusal of an `orderby` whose field or direction, ``component``, it does not
+    take, naming the whole value (``routers.atlassian._refuse_content_orderby``)."""
+    return _service_refusal(
+        400, "api.BadRequestException", f"Unsupported orderBy {component}: {value}"
+    )
+
+
+def unknown_content_orderby_id() -> AtlassianError:
+    """`content`'s refusal of an `orderby` whose field is `id`, alone or with a direction: Java's
+    bare exception, the field in upper case (``routers.atlassian.confluence_content_list``)."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: Unknown order by field: ID",
+        },
+    )
+
+
+def custom_content_orderby() -> AtlassianError:
+    """`content`'s refusal of an `orderby` it takes beside a type Confluence does not have, which
+    it reads as a custom content type: Java's bare exception
+    (``routers.atlassian.confluence_content_list``)."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": "java.lang.IllegalArgumentException: orderBy is not supported for custom "
+            "content",
         },
     )
 
@@ -634,7 +910,9 @@ _CONTENT_NOT_FOUND = {
 }
 
 
-def content_not_found(route: str, content_id: int, *, attachment: bool = False) -> AtlassianError:
+def content_not_found(
+    route: str, content_id: int, *, attachment: bool = False, status: str | None = None
+) -> AtlassianError:
     """Confluence's 404 for a content id naming no page, in the three members and the two `data`
     shapes :data:`_CONTENT_NOT_FOUND` records.
 
@@ -649,13 +927,20 @@ def content_not_found(route: str, content_id: int, *, attachment: bool = False) 
     `content/att229469` and `content/att229469/label` (229469 a page that serves) and
     `att999999999` on both are `NotFoundException: null` beside `authorized` false and `valid`
     true. The other four routes read the number alone and answer as for the bare id.
+
+    ``status`` is the set of statuses `content/{id}` refused a readable page under, as
+    ``routers.atlassian._content_statuses`` names it. The sentence then names it, and the `data` is
+    the service layer's: `No content found with id : 327804 and status [bogus, trashed]` beside
+    `authorized` true, measured on Confluence Cloud on 2026-12-05.
     """
     sentence_of, readable = _CONTENT_NOT_FOUND[route]
     if attachment:
         sentence = "null"
         data = {"authorized": False, "valid": True, "errors": [], "successful": False}
-    elif readable:
+    elif readable or status is not None:
         sentence = sentence_of(content_id)
+        if status is not None:
+            sentence = f"{sentence} and status [{status}]"
         data = {"authorized": True, "valid": True, "errors": [], "successful": True}
     else:
         sentence = sentence_of(content_id)
@@ -674,6 +959,28 @@ def content_not_found(route: str, content_id: int, *, attachment: bool = False) 
                 f"com.atlassian.confluence.api.service.exceptions.api.NotFoundException: {sentence}"
             ),
         },
+    )
+
+
+def historical_content_without_a_version() -> AtlassianError:
+    """`content/{id}`'s refusal of a `status` holding `historical` with no `version` to fetch.
+    Where it comes among the route's refusals is ``routers.atlassian.confluence_content_get``'s."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        "Cannot fetch historical content without specifying a version",
+    )
+
+
+def status_beside_a_version(status: str) -> AtlassianError:
+    """`content/{id}`'s refusal of a `status` member it does not fetch by `version`, named as
+    ``routers.atlassian._content_statuses`` reads it. Which members, and the measurement, are
+    ``routers.atlassian.confluence_content_get``'s."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        "Only historical content can be fetched by version "
+        f"('status={status}' cannot be used with 'version' parameter)",
     )
 
 
@@ -759,10 +1066,22 @@ def start_too_large() -> AtlassianError:
     )
 
 
+def trashed_content_in_space() -> AtlassianError:
+    """`content`'s 403 (``backlot.routers.atlassian.confluence_content_list`` says when), the body
+    as Confluence Cloud answered it on 2026-12-09."""
+    return _service_refusal(
+        403,
+        "api.PermissionException",
+        "User not permitted to read trashed or deleted content.",
+    )
+
+
 def search_cursor_refused(*, failed: bool = False) -> AtlassianError:
     """The CQL search's refusal of a `cursor` it cannot page by
     (``backlot.routers.atlassian._cql_search_after`` says which): a 400, or with ``failed`` a 500.
-    Both bodies name the search service behind the route, which is where the token is read."""
+    Both bodies name the search service behind the route, which is where the token is read. The
+    400 is also the refusal of a clause that service refuses
+    (``backlot.routers.atlassian._CQL_SEARCH_REFUSES``)."""
     status = 500 if failed else 400
     failure = (
         "There was an error returned from XP-Search Aggregator API: HTTP/1.1 500 Internal Server "
@@ -803,6 +1122,35 @@ def search_next_out_of_range() -> AtlassianError:
                 "parsed but the search manager was unable to execute the search. Error message: "
                 "java.lang.IllegalArgumentException"
             ),
+        },
+    )
+
+
+def posting_day_not_a_number(part: str) -> AtlassianError:
+    """`content`'s 400 for a `postingDay` holding a part that does not read as a Java `int`: the
+    bare exception string. The measurement, and which part is named, are
+    ``backlot.routers.atlassian._refuse_a_malformed_posting_day``'s."""
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": f'java.lang.NumberFormatException: For input string: "{part}"',
+        },
+    )
+
+
+def posting_day_out_of_range(
+    field: str, value: int, low: int, high: int, explain: str = ""
+) -> AtlassianError:
+    """`content`'s 400 for a `postingDay` whose ``field`` (`year`, `monthOfYear` or `dayOfMonth`)
+    is outside ``low`` to ``high``, with ``explain`` after the range where real adds one. The
+    measurement is ``backlot.routers.atlassian._refuse_a_malformed_posting_day``'s."""
+    message = f"Value {value} for {field} must be in the range [{low},{high}]"
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": f"org.joda.time.IllegalFieldValueException: {message}{explain}",
         },
     )
 
@@ -850,27 +1198,6 @@ def zero_limit_not_allowed() -> AtlassianError:
     """
     return AtlassianError(
         400, {"statusCode": 400, "message": "java.lang.IllegalArgumentException: null"}
-    )
-
-
-def unsupported_media_type(path: str, content_type: str | None) -> AtlassianError:
-    """Jira's 415 for a POST body it will not read, measured 2026-09-15 on `POST search/jql`.
-
-    RFC 7807 again, the same five keys and the same media type as
-    :func:`integer_conversion_failure`. The ``detail`` names the type that arrived, and a request
-    carrying no ``Content-Type`` at all is named ``'null'`` — the literal string, which is the
-    header's absence rendered by a Java formatter rather than a JSON null.
-    """
-    return AtlassianError(
-        415,
-        {
-            "type": "about:blank",
-            "title": "Unsupported Media Type",
-            "status": 415,
-            "detail": f"Content-Type '{content_type or 'null'}' is not supported.",
-            "instance": _instance(path),
-        },
-        media_type=PROBLEM_JSON,
     )
 
 
@@ -1296,6 +1623,190 @@ def refuse_a_confluence_media_type(headers, consumes: tuple[str, ...]) -> Atlass
     )
 
 
+def _multipart_boundary(value: str) -> str:
+    """The boundary the `Content-Type` ``value`` names: the last parameter named `boundary` in any
+    case, its value trimmed of :data:`_JAVA_WHITESPACE` and of one pair of quotes around it, and
+    empty where there is none. A comma outside double quotes separates parameters as a `;` does,
+    and one inside them is part of the value. Measured on Confluence Cloud at `POST` and
+    `PUT content/{id}/child/attachment`, where a body delimited by `--x` under
+    `multipart/form-data,boundary=x` was the media-type check's 415 rather than the parser's 500
+    (2026-11-28), and under `multipart/form-data; boundary="x,y"` a body delimited by `--x,y` was
+    the caller's 403 with no credential and the parser's 500 with its lines ended in LF alone
+    (2026-11-30)."""
+    boundary = ""
+    parameters = ";".join(_spring_members(value)).split(";")
+    for parameter in parameters[1:]:
+        name, _, given = parameter.partition("=")
+        if name.strip(_JAVA_WHITESPACE).lower() == "boundary":
+            given = given.strip(_JAVA_WHITESPACE)
+            boundary = given[1:-1] if len(given) >= 2 and given[0] == given[-1] == '"' else given
+    return boundary
+
+
+def _multipart_parts(boundary: str, body: bytes) -> list[Message] | None:
+    """The header block of each part of ``body`` split at ``boundary``, or None where it does not
+    split: a delimiter is `--` and the boundary, the first one anywhere in the body and each later
+    one after a CRLF; after a delimiter, `--` ends the body and a CRLF opens a part, whose headers
+    end at an empty line and whose content, which is not read, at the next CRLF and delimiter. A
+    body holding no delimiter has no part. Measured on Confluence Cloud on 2026-11-27 at
+    `PUT content/{id}/child/attachment`: a `file` part reached the operation after `preamble` and a
+    CRLF, after `preamble` with nothing between, and with 1,100 `message/rfc822` headers as its
+    content, and a part whose lines ended in LF alone, one with no delimiter after it and one whose
+    headers ran into the closing delimiter were the parser's 500."""
+    delimiter = b"--" + boundary.encode("latin-1")
+    at = body.find(delimiter)
+    if at < 0:
+        return []
+    parts = []
+    while True:
+        at += len(delimiter)
+        if body[at : at + 2] == b"--":
+            return parts
+        if body[at : at + 2] != b"\r\n":
+            return None
+        end = body.find(b"\r\n\r\n", at)
+        if end < 0:
+            return None
+        parts.append(BytesHeaderParser().parsebytes(body[at + 2 : end + 4]))
+        at = body.find(b"\r\n" + delimiter, end + 4)
+        if at < 0:
+            return None
+        at += 2
+
+
+def refuse_a_multipart_it_cannot_read(headers, body: bytes) -> AtlassianError | None:
+    """The 500 Confluence answers an attachment write, with a credential or without one, whose
+    `Content-Type` starts `multipart/` in any case where its parser cannot read the request, or None
+    where it can or the type is no multipart type: the type holds no boundary
+    (:func:`_multipart_boundary`, an empty one being none), or the body does not split at it
+    (:func:`_multipart_parts`). The 500 is :func:`_multipart_failure`'s. Measured on Confluence
+    Cloud on 2026-10-16 at `POST content/{id}/child/attachment`, on 2026-11-26 at each of the
+    attachment writes, and with a body that does not split on 2026-11-27 at both writes to
+    `content/{id}/child/attachment`. Which refusals come before it and after it is
+    ``backlot.routers.atlassian._published_answer``'s to say."""
+    value = (headers.get("content-type") or "").strip(" \t")
+    if value[:10].lower() != "multipart/":
+        return None
+    boundary = _multipart_boundary(value)
+    if boundary and _multipart_parts(boundary, body) is not None:
+        return None
+    return _multipart_failure(headers.get("accept"))
+
+
+def refuse_a_credentialled_attachment_write(
+    method: str, headers, body: bytes
+) -> AtlassianError | None:
+    """The answer Confluence gives a credentialled attachment write whose multipart body its parser
+    read (:func:`refuse_a_multipart_it_cannot_read`), or None where the operation runs: a `POST` is
+    the XSRF check's 403 unless its `X-Atlassian-Token`, lower-cased, is `nocheck` or `no-check`,
+    and a `PUT`, or a `POST` let past the check, is the 500 for a missing `file` part unless a part
+    is named `file` and has a `filename`, each `application/json` in the shape below. With no
+    credential the three are the caller's 403, which stands.
+
+    Measured on Confluence Cloud on 2026-11-26 and 2026-11-27 at `POST` and
+    `PUT content/{id}/child/attachment` and `POST content/{id}/child/attachment/{id}/data`,
+    `999999999` for every id, which names nothing on that site, and no `Accept`: with the body `x`,
+    each `POST` was the 403 and the `PUT` the 500, and each `POST` with an `X-Atlassian-Token` of
+    `nocheck` the 500; at `child/attachment`, a `POST` was the 500 with `NOCHECK` and `no-check` and
+    the 403 with `x` and an empty value, a `POST` with a `file` part was the 403 and with `nocheck`
+    reached the operation, as a `PUT` with one did, and a `PUT` whose `file` part had no `filename`
+    was the 500.
+    """
+    token = (headers.get("x-atlassian-token") or "").lower()
+    if method == "POST" and token not in ("nocheck", "no-check"):
+        return AtlassianError(
+            403,
+            {
+                "statusCode": 403,
+                "message": (
+                    "com.atlassian.confluence.mvc.rest.common.exception."
+                    'StacklessResponseStatusException: 403 FORBIDDEN "XSRF check failed"'
+                ),
+            },
+        )
+    boundary = _multipart_boundary(headers.get("content-type") or "")
+    if any(
+        part.get_param("name", header="content-disposition") == "file"
+        and part.get_param("filename", header="content-disposition") is not None
+        for part in _multipart_parts(boundary, body) or []
+    ):
+        return None
+    return AtlassianError(
+        500,
+        {
+            "statusCode": 500,
+            "message": (
+                "org.springframework.web.multipart.support."
+                "MissingServletRequestPartException: "
+                "Required request part 'file' is not present"
+            ),
+        },
+    )
+
+
+def malformed_escape_pair(uri: str) -> AtlassianError | None:
+    """The 400 a paged Confluence listing answers a query holding a `%` no two hex digits follow,
+    or None where every escape is whole. `uri` is the URI the message names: the vendor's path and
+    the query as sent, after the site on `child/attachment`.
+
+    Measured on Confluence Cloud on 2026-10-13 over `space`, `content` and
+    `content/{id}/child/page`, and on 2026-11-27 over those, `child/comment`, `child/attachment`
+    and `label`: `x=%zz` in the query was a 400 in `application/json`, its body `statusCode` and a
+    `message` of `java.lang.IllegalArgumentException: Malformed escape pair at index <i>: <uri>`,
+    `<i>` the index in `<uri>` of the first `%` no two hex digits follow. On `space`, `x=%`,
+    `x=%2`, and `%zz` or `%u005c` as a parameter's name were the same. `space/{key}` and
+    `content/{id}` answer as they would without the escape. A broken escape in the path is the
+    CDN's 400, which `backlot.routers.atlassian` answers before routing."""
+    broken = re.search(r"%(?![0-9A-Fa-f]{2})", uri)
+    if broken is None:
+        return None
+    return AtlassianError(
+        400,
+        {
+            "statusCode": 400,
+            "message": (
+                "java.lang.IllegalArgumentException: Malformed escape pair at index "
+                f"{broken.start()}: {uri}"
+            ),
+        },
+    )
+
+
+def _multipart_failure(accept: str | None, *, v2: bool = False) -> AtlassianError:
+    """The 500 Confluence's multipart parser fails a request with: Spring's `errors` list, under
+    `application/json` where ``accept`` admits JSON (:func:`accepts`), under the first `+json` type
+    it names where it admits none but names one, and empty under no `content-type` where it names
+    neither or cannot be read. ``v2`` adds the v2 API's `"detail":null` to its member."""
+    takes = accepts(accept, reader="spring")
+    media_type = "application/json" if takes else _json_family(accept) if takes is False else None
+    if media_type is None:
+        return AtlassianError(500, b"")
+    member: dict = {
+        "status": 500,
+        "code": "INTERNAL_SERVER_ERROR",
+        "title": "Internal Server Error",
+    }
+    if v2:
+        member["detail"] = None
+    encoded = json.dumps({"errors": [member]}, separators=(",", ":")).encode()
+    return AtlassianError(500, encoded, headers={"Content-Type": media_type})
+
+
+def refuse_a_multipart_write_with_no_boundary(
+    headers, *, v2: bool = False
+) -> AtlassianError | None:
+    """Confluence's multipart failure (:func:`_multipart_failure`, ``v2`` choosing the v2 API's
+    member) where the `Content-Type` starts `multipart/` in any case and names no boundary, or None.
+    The boundary is read as :func:`_multipart_boundary` reads it.
+    ``tests/test_atlassian.py::_MULTIPART_NO_BOUNDARY`` holds the types and the `Accept` values
+    measured on Confluence Cloud on 2026-11-28 at `POST content` and `POST /wiki/api/v2/pages`.
+    """
+    value = (headers.get("content-type") or "").strip(" \t")
+    if value[:10].lower() != "multipart/" or _multipart_boundary(value):
+        return None
+    return _multipart_failure(headers.get("accept"), v2=v2)
+
+
 #: The one `Accept` holding a member Jira cannot read that it reads all the same, as
 #: `application/json`, byte for byte but for trailing whitespace: measured 2026-10-13 on
 #: `serverInfo` and its 401, where the same value respelled (upper-cased, `q=0.90`, `Q=0.9`, a space
@@ -1314,13 +1825,21 @@ _JAVA_TRIMMED = "".join(chr(code) for code in range(0x21))
 
 def _java_double(text: str) -> float | None:
     """``text`` as Java's `Double.parseDouble` reads it, or None where it throws; the hexadecimal
-    `0x1p-1` is 0.5."""
+    `0x1p-1` is 0.5. A hexadecimal value past a double's range, `0x1p1024`, is infinity here, where
+    `float.fromhex` raises: as a `q`, Confluence's 415 calls it a quality outside 0.0 to 1.0 and
+    HubSpot's 405 serves its page for it, where a number Java cannot read draws neither
+    (2026-11-21)."""
     text = text.strip(_JAVA_TRIMMED)
     if not _JAVA_DOUBLE.fullmatch(text):
         return None
     sign = -1.0 if text.startswith("-") else 1.0
     body = text.lstrip("+-").rstrip("fFdD")
-    return sign * (float.fromhex(body) if body[:2] in ("0x", "0X") else float(body))
+    if body[:2] not in ("0x", "0X"):
+        return sign * float(body)
+    try:
+        return sign * float.fromhex(body)
+    except OverflowError:
+        return sign * math.inf
 
 
 def _java_number_format(text: str) -> str:
@@ -1912,6 +2431,30 @@ def escape_past_bmp(written: str) -> str:
     return _PAST_BMP.sub(escapes, written)
 
 
+#: A `\\u00XX` escape, or any other escape: alternatives in one pass, so each escape is consumed
+#: whole and what follows it is read afresh.
+_CONTROL_ESCAPE = re.compile(r"\\(?:u00([0-9a-fA-F]{2})|.)", re.DOTALL)
+
+
+def uppercase_control_escapes(written: str) -> str:
+    """JSON text with each genuine `\\u00XX` escape's hex in upper case: `\\u000B`, where
+    `json.dumps` writes `\\u000b`, as Confluence, Jira and GitHub refusals and HubSpot's batch/read
+    207 wrote an echoed control character on 2026-10-12.
+
+    Escapes are consumed one at a time, so only an escape the JSON text itself holds is
+    upper-cased: a literal `\\u000b` in a string, which the text writes as `\\\\u000b`, keeps its
+    lower-case hex, and a backslash beside a control character, written `\\\\\\u000b`, keeps
+    the escaped backslash and upper-cases the control character's escape. A two-character
+    escape (`\\n`, `\\t`) is not a `\\u` escape and is left alone, as is a raw DEL, which
+    `json.dumps` does not escape."""
+
+    def upper(match: re.Match[str]) -> str:
+        hex_digits = match.group(1)
+        return match.group() if hex_digits is None else f"\\u00{hex_digits.upper()}"
+
+    return _CONTROL_ESCAPE.sub(upper, written)
+
+
 def rendered(request, status_code: int, body, headers=None) -> Response | None:
     """The response for a refusal whose bytes are not its JSON, or None for the ``JSONResponse``
     around ``body`` every other one gets (``backlot.errors.rendered`` asks).
@@ -1921,7 +2464,9 @@ def rendered(request, status_code: int, body, headers=None) -> Response | None:
     Jira cannot read (:func:`accepts`): `foo` on a 405, the search's 415, the no-endpoint 404 and
     the 406, measured 2026-10-13, which are the ones such a header reaches. Confluence's `errors`
     list, on its 405, 406 and 415, is :func:`confluence_refusal`'s, and its other refusals are
-    written by :func:`_confluence_json`, whose escapes past U+FFFF are real's own.
+    :func:`_confluence_json`'s, whose escapes past U+FFFF are real's own, with each control
+    character's escape upper-cased by :func:`uppercase_control_escapes`. The CQL search's 200,
+    which :func:`_confluence_json` writes too, keeps `json.dumps`' lower-case hex.
     """
     if isinstance(body, bytes):
         return Response(body, status_code=status_code, headers=headers)
@@ -1932,7 +2477,7 @@ def rendered(request, status_code: int, body, headers=None) -> Response | None:
             encoded = json.dumps(body, separators=(",", ":")).encode()
             return confluence_refusal(status_code, encoded, accept, headers)
         return Response(
-            _confluence_json(body),
+            uppercase_control_escapes(_confluence_json(body).decode()),
             status_code=status_code,
             headers=headers,
             media_type="application/json",
@@ -2210,9 +2755,9 @@ def failed_to_read_request(path: str) -> AtlassianError:
 
 
 def unbounded_jql() -> AtlassianError:
-    """Jira's 400 for `search/jql` given no `jql` at all — on GET or POST, measured 2026-09-16
-    on Jira Cloud. The sentence is Backlot's own: real answers in the account's language, as it does
-    the `nextPageToken` and `orderBy` refusals.
+    """Jira's 400 for `search/jql` given no `jql` at all or one with nothing before its
+    `ORDER BY`, on GET or POST. The sentence is Backlot's own: real answers in the account's
+    language, as it does the `nextPageToken` and `orderBy` refusals.
     """
     return AtlassianError(
         400,
@@ -2222,6 +2767,64 @@ def unbounded_jql() -> AtlassianError:
             ],
             "errors": {},
         },
+    )
+
+
+#: A character :func:`jql_parse_error` writes as `\u` escapes of its UTF-16 code units in
+#: upper-case hex: a surrogate, paired or alone, and a character past U+FFFF.
+_JIRA_ESCAPED = re.compile(r"[\ud800-\udfff\U00010000-\U0010FFFF]")
+
+
+def jql_parse_error(sentence: str) -> AtlassianError:
+    """Jira's 400 for a `search/jql` whose `jql` its parser cannot parse, on GET or POST:
+    `sentence` is the `errorMessages` entry the router's JQL parser writes, on
+    `application/json;charset=UTF-8` with an empty `errors` (Jira Cloud, 2026-11-22).
+
+    The body is the compact JSON ``JSONResponse`` writes, its `Content-Length` ahead of its
+    `Content-Type` as there, but for each character :data:`_JIRA_ESCAPED` matches, which goes out
+    escaped: real's sentence named `"\\uD83D\\uDE00"` and a raw U+1F600 alike as `\\uD83D\\uDE00`,
+    and `"\\uD83D"` as `\\uD83D` (Jira Cloud, 2026-11-27). A surrogate has no UTF-8 encoding, so
+    ``JSONResponse`` cannot write one.
+    """
+    written = json.dumps(
+        {"errorMessages": [sentence], "errors": {}}, ensure_ascii=False, separators=(",", ":")
+    )
+
+    def escapes(match: re.Match[str]) -> str:
+        units = match.group().encode("utf-16-be", "surrogatepass").hex().upper()
+        return "".join(f"\\u{units[i : i + 4]}" for i in range(0, len(units), 4))
+
+    body = _JIRA_ESCAPED.sub(escapes, written).encode()
+    return AtlassianError(
+        400,
+        body,
+        headers={"Content-Length": str(len(body)), "Content-Type": JIRA_JSON_MEDIA_TYPE},
+    )
+
+
+def jql_stack_overflow() -> AtlassianError:
+    """Jira's 500 for a `search/jql` whose `jql` nests clause parentheses past
+    ``backlot.routers.atlassian._JQL_MAX_PARENS``, on the same `application/json;charset=UTF-8`
+    as the 400s (POST, 2026-11-24 and 2026-11-25).
+    """
+    return AtlassianError(
+        500,
+        {
+            "message": "Handler dispatch failed: java.lang.StackOverflowError",
+            "status-code": 500,
+            "stack-trace": "",
+        },
+        media_type=JIRA_JSON_MEDIA_TYPE,
+    )
+
+
+def project_search_empty_status() -> AtlassianError:
+    """Jira's 500 for a `project/search` `status` holding a member that is empty once trimmed
+    (``backlot.routers.atlassian._jira_project_statuses``), measured 2026-12-02: the status and an
+    empty stack trace with no `message`, on `application/json;charset=UTF-8`.
+    """
+    return AtlassianError(
+        500, {"status-code": 500, "stack-trace": ""}, media_type=JIRA_JSON_MEDIA_TYPE
     )
 
 
@@ -2283,17 +2886,18 @@ def max_results_out_of_range() -> AtlassianError:
 
 
 def bad_page_token() -> AtlassianError:
-    """Jira's 400 for a ``nextPageToken`` it cannot decode, measured 2026-09-16 on both methods —
-    the query string's token and the body's are refused alike.
+    """Jira's 400 for a ``nextPageToken`` it will not read: one it cannot decode, measured
+    2026-09-16 on both methods (the query string's token and the body's are refused alike), and
+    one minted by another `jql` (see ``routers.atlassian.jira_search``).
 
-    The sentence is Backlot's own, not a transcription: real localises this one to the account's
-    language, as it does the ``orderBy`` refusal (see ``routers.atlassian._jira_order_desc``,
-    measured against the same account). The envelope is reproduced, the wording is not.
+    Real localises the sentence to the account's language (2026-09-16), as it does the
+    ``orderBy`` refusal (see ``routers.atlassian._jira_order_desc``); this is the English one,
+    which Jira Cloud gave for `BOGUS` on both methods on 2026-12-01.
     """
     return AtlassianError(
         400,
         {
-            "errorMessages": ["The provided nextPageToken is invalid or has expired."],
+            "errorMessages": ["The provided next page token is invalid or expired."],
             "errors": {},
         },
     )
@@ -2316,7 +2920,8 @@ def bad_page_token() -> AtlassianError:
 # the three methods `/rest/api/3/project/{projectIdOrKey}` takes, so `search` binds as a project key
 # there and the measurement is what the row states. `project/{key}/role/{id}`: a `POST` with an
 # unknown key is that route's 404 rather than a 405, so no 405 could be measured and its row is the
-# document's four methods alone.
+# document's four methods alone. `issueLinkType/{id}`, measured on 2026-11-23 on both mounts,
+# answers the document's three.
 _JIRA_ALLOW = (
     ("/rest/api/{version}/serverInfo", ("GET",)),
     ("/rest/api/{version}/field", ("GET", "POST")),
@@ -2324,6 +2929,7 @@ _JIRA_ALLOW = (
     ("/rest/api/{version}/issue/{key}/comment", ("GET", "POST")),
     ("/rest/api/{version}/search/jql", ("GET", "POST")),
     ("/rest/api/{version}/issueLinkType", ("GET", "POST")),
+    ("/rest/api/{version}/issueLinkType/{id}", ("GET", "PUT", "DELETE")),
     ("/rest/api/{version}/project/search", ("GET", "PUT", "DELETE")),
     ("/rest/api/{version}/project/{key}/role", ("GET",)),
     ("/rest/api/{version}/project/{key}/role/{id}", ("GET", "POST", "PUT", "DELETE")),
@@ -2344,16 +2950,66 @@ def route_regex(template: str) -> re.Pattern[str]:
 _JIRA_ALLOW_PATTERNS = tuple((route_regex(t), methods) for t, methods in _JIRA_ALLOW)
 
 
+_JIRA_BASELINE = json.loads(
+    (_PACKAGE / "fidelity" / "baseline" / "jira.json").read_text(encoding="utf-8")
+)["operations"]
+
+
+def _jira_v2_spellings() -> dict[str, str]:
+    """The `/rest/api/2` spelling of each operation the Jira baseline acknowledges ``missing``
+    under `/rest/api/3` and lists under `/rest/api/2` not at all, the `/rest/api/3` row it spells.
+
+    Jira serves under `/rest/api/2` the eleven operations its v3 document alone publishes under
+    `bulk/` and `agents/bulk/invoke/`, and answers each there as under `/rest/api/3`. Measured
+    on Jira Cloud 2026-10-13 under both versions: with no credential, the three `GET`s, the eight
+    `POST`s with `{}` as `application/json` and an `OPTIONS` on each path were the 401, and each
+    `POST` with a `text/plain` body the 415; with a non-administrator's credential,
+    `bulk/queue/999999999` was its 404, `bulk/issues/fields?issueIdsOrKeys=NOPE-1` its 400 and the
+    two agent invocations their 400, while `POST bulk/issues/nosuchthing` was the 404 of a path
+    neither document publishes. The baseline lists what each document publishes, so these spellings
+    are read here rather than written there.
+
+    `agents/sessions/search` has none: on 2026-12-10, with no credential and with a
+    non-administrator's, every `POST` to `/rest/api/2/agents/sessions/search` drew 404 "No endpoint
+    POST /rest/api/2/agents/sessions/search."
+    """
+    listed = {e["operation"] for e in _JIRA_BASELINE} | {"POST /rest/api/2/agents/sessions/search"}
+    spellings = {}
+    for e in _JIRA_BASELINE:
+        method, path = e["operation"].split(" ", 1)
+        if e["status"] == "missing" and path.startswith("/rest/api/3/"):
+            spelling = f"{method} /rest/api/2/{path.removeprefix('/rest/api/3/')}"
+            if spelling not in listed:
+                spellings[spelling] = e["operation"]
+    return spellings
+
+
+JIRA_V2_SPELLINGS = _jira_v2_spellings()
+#: (method, path pattern) for each operation Jira's documents publish, served here or not, and for
+#: each `/rest/api/2` spelling of :data:`JIRA_V2_SPELLINGS`. Real's `Allow` names every method
+#: published on each template the path matches, measured on Jira Cloud 2026-11-24 under
+#: `/rest/api/3` and on the Connect, Forge and internal mounts: a `POST` on `dashboard/search`,
+#: `filter/favourite` and `issuetype/project` named the `GET` published there with the `PUT` and
+#: `DELETE` published where that segment is an id. The rows above claim every served path first, so
+#: what this adds are the baseline's `missing` operations and those spellings.
+_JIRA_PUBLISHED_OPS = published.operations(
+    [*(entry["operation"] for entry in _JIRA_BASELINE), *JIRA_V2_SPELLINGS]
+)
+
+
 def jira_allow(path: str) -> str | None:
-    """The `Allow` real sends on a 405 at ``path``, or ``None`` for a Jira route no row above
-    covers. ``path`` is Backlot's, prefix and all, and a trailing slash on it is dropped before
-    matching: it is the path a refusal echoes (``backlot.routers.atlassian._echoed_path``), and
-    no row above has one."""
+    """The `Allow` real sends on a 405 at ``path``: the methods of the row above that covers it,
+    else every method :data:`_JIRA_PUBLISHED_OPS` holds for a template it matches, else ``None``.
+    ``path`` is Backlot's, prefix and all, and a trailing slash on it is dropped before matching: it
+    is the path a refusal echoes (``backlot.routers.atlassian._echoed_path``), and no template above
+    has one. A path no route serves gets its 405 from
+    ``backlot.routers.atlassian.unmatched_path``."""
     vendor_path = _instance(path).rstrip("/")
     for pattern, methods in _JIRA_ALLOW_PATTERNS:
         if pattern.fullmatch(vendor_path):
             return ", ".join(methods)
-    return None
+    verbs = [verb for verb, pattern in _JIRA_PUBLISHED_OPS if pattern.fullmatch(vendor_path)]
+    return ", ".join(dict.fromkeys(verbs)) if verbs else None
 
 
 #: The methods each Confluence route here takes, as the `Allow` on its 405's page spells them
@@ -2379,6 +3035,13 @@ _CONFLUENCE_ALLOW_PATTERNS = tuple((route_regex(t), allow) for t, allow in _CONF
 #: 2026-10-13, `POST search` under `text/html` and under `application/json`.
 _CONFLUENCE_SEARCH = "/wiki/rest/api/search"
 _CONFLUENCE_SEARCH_ALLOW = "HEAD,GET,OPTIONS"
+#: The conversion-task reads are JAX-RS services: a method they do not take is a 405 with no body
+#: under no `content-type`, and an `Allow` of the methods their paths take. Measured 2026-11-17
+#: with `PUT` and `DELETE` on both paths, with a credential and without.
+_CONFLUENCE_CONVERSION_TASK = re.compile(
+    r"/wiki/rest/api/contentbody/convert/async/(?:bulk/tasks|[^/]+)"
+)
+_CONFLUENCE_CONVERSION_TASK_ALLOW = "HEAD,POST,GET,OPTIONS"
 
 
 def method_not_allowed(path: str, method: str) -> AtlassianError:
@@ -2396,7 +3059,8 @@ def method_not_allowed(path: str, method: str) -> AtlassianError:
     A Jira path carrying a bracket is Tomcat's 405 page instead (:func:`_jira_tomcat_refusal`).
     A client reading `errors[0]["code"]` is the one Confluence's 405 serves; Confluence's
     served-route envelope (:func:`_confluence_envelope`) has no `errors` at all. Confluence's
-    `search` is neither (:data:`_CONFLUENCE_SEARCH_ALLOW`).
+    `search` and conversion-task reads are neither (:data:`_CONFLUENCE_SEARCH_ALLOW`,
+    :data:`_CONFLUENCE_CONVERSION_TASK_ALLOW`).
 
     ``headers`` of ``{}`` is the empty header set, not "no opinion": real sends no `Allow` on a path
     no row names. Starlette would compute one there from the catch-all
@@ -2409,6 +3073,8 @@ def method_not_allowed(path: str, method: str) -> AtlassianError:
         vendor_path = _instance(path).rstrip("/")
         if vendor_path == _CONFLUENCE_SEARCH:
             return AtlassianError(405, b"", headers={"Allow": _CONFLUENCE_SEARCH_ALLOW})
+        if _CONFLUENCE_CONVERSION_TASK.fullmatch(vendor_path):
+            return AtlassianError(405, b"", headers={"Allow": _CONFLUENCE_CONVERSION_TASK_ALLOW})
         allow = next(
             (
                 allow
@@ -2457,6 +3123,8 @@ def method_not_allowed(path: str, method: str) -> AtlassianError:
 # search route itself and names three methods rather than five. Real spells the list without spaces
 # after the commas, where its 405 `Allow` has them, and the order of the set varied between two
 # requests, so the order below is one measured spelling and not a sequence a client can rely on.
+# `issueLinkType/{id}` is its 405 set plus `HEAD` and `OPTIONS`, measured on 2026-11-23: five
+# requests on both mounts answered five orders of that set, the first of them the order below.
 _JIRA_OPTIONS_ALLOW = (
     ("/rest/api/{version}/serverInfo", "GET,HEAD,OPTIONS"),
     ("/rest/api/{version}/field", "POST,GET,HEAD,OPTIONS"),
@@ -2464,6 +3132,7 @@ _JIRA_OPTIONS_ALLOW = (
     ("/rest/api/{version}/issue/{key}/comment", "GET,HEAD,POST,OPTIONS"),
     ("/rest/api/{version}/search/jql", "GET,HEAD,POST,OPTIONS"),
     ("/rest/api/{version}/issueLinkType", "POST,GET,HEAD,OPTIONS"),
+    ("/rest/api/{version}/issueLinkType/{id}", "PUT,GET,HEAD,DELETE,OPTIONS"),
     ("/rest/api/{version}/project/search", "GET,HEAD,OPTIONS"),
     ("/rest/api/{version}/project/{key}/role", "GET,HEAD,OPTIONS"),
     ("/rest/api/{version}/project/{key}/role/{id}", "DELETE,POST,PUT,GET,HEAD,OPTIONS"),
@@ -2570,6 +3239,31 @@ _GATEWAY_PATCH_PAGE = (
     "<center><h1>{status} {phrase}</h1></center>\r\n<hr><center>{server}</center>\r\n"
     "</body>\r\n</html>\r\n"
 )
+
+#: The 404 page Confluence's openresty gateway answers a path under `/wiki/rest/mywork` with
+#: (:func:`front_door`): the gateway's own page (:data:`_GATEWAY_PATCH_PAGE`) at 404, 150 bytes on
+#: `text/html` with no charset. Measured on Confluence Cloud on 2026-11-10 and 2026-11-15 for `GET`,
+#: `HEAD`, `POST`, `PUT`, `DELETE` and `OPTIONS`, with a credential, with none and with a Basic
+#: value Tomcat cannot read, under `Content-Type: text/plain;charset=` and under an `Accept` Spring
+#: cannot sort, whatever follows `mywork` (`/wiki/rest/myworkx`), with the path's escapes decoded
+#: (`my%77ork`, `mywork%2Fx`) and each run of slashes read as one, behind the CDN's 400, the
+#: firewall's 403 and the edge's `;` and ahead of Tomcat's 400 for an encoded slash, an encoded
+#: backslash or a `[`; a `PATCH` there is the gateway's 405, and `/wiki/rest/MYWORK/latest/x` the
+#: product's page.
+OPENRESTY_NOT_FOUND = _GATEWAY_PATCH_PAGE.format(status=404, phrase="Not Found", server="openresty")
+
+#: The bodies and media types Confluence's plugins REST API refuses with at its mount
+#: (``backlot.routers.atlassian._confluence_plugins_answer``, which says where each answers): the
+#: 403 for a caller with no credential, 75 bytes on `application/json`, the task error, 87 bytes,
+#: and the empty 404's type.
+PLUGINS_NOT_PERMITTED = (
+    b'{"message":"Current user not permitted to use Confluence","statusCode":403}'
+)
+PLUGINS_TASK_ERROR = (
+    b'{"errorMessage":"Cannot unescape the given app key. It must end in a \\"-key\\" suffix."}'
+)
+PLUGINS_TASK_ERROR_MEDIA_TYPE = "application/vnd.atl.plugins.task.error+json"
+PLUGINS_PLUGIN_MEDIA_TYPE = "application/vnd.atl.plugins.plugin+json"
 
 #: The page Confluence's Tomcat answers a refusal with where `Accept` takes no JSON and names no
 #: `+json` type (:func:`confluence_refusal`), and an encoded slash's or backslash's 400 whatever it
@@ -2805,6 +3499,9 @@ def front_door(
     ``tests/test_atlassian.py::_FRONT_DOOR_ROWS`` holds. This server does not serve the web app's
     pages, and answers a `[` on one as it answers that path with no `[`.
 
+    Under `/wiki/rest/mywork` the gateway answers its own 404 (:data:`OPENRESTY_NOT_FOUND`, which
+    says where it stands among these).
+
     An `Accept` naming `text/html` first draws the edge's own "Page Unavailable" page in place of
     Tomcat's, which is not copied. ``raw_path`` is the path as sent, prefix included, which is
     where an encoded slash and `%00` can still be told from a decoded one.
@@ -2828,6 +3525,8 @@ def front_door(
         )
         page = _GATEWAY_PATCH_PAGE.format(status=status, phrase=phrase, server=server)
         return FrontDoor(status, "gateway", "text/html", page, {})
+    if unquote(collapsed).startswith(f"{WIKI}/rest/mywork"):
+        return FrontDoor(404, "gateway", "text/html", OPENRESTY_NOT_FOUND, {})
     tomcat = collapsed.startswith(f"{WIKI}/") and not encoded.startswith(f"{WIKI}/spaces/")
     if (
         (tomcat and ("%2f" in encoded or "%5c" in encoded))
@@ -2855,6 +3554,29 @@ def no_such_role() -> AtlassianError:
     read the project's roles, for `-1`, `-0x1`, `11` and a `1` on either side of an em space, each
     read as ``backlot.routers.atlassian._java_long`` reads it."""
     return AtlassianError(404, {"errorMessages": [], "errors": {}}, media_type=JIRA_JSON_MEDIA_TYPE)
+
+
+def no_such_link_type(raw: str) -> AtlassianError:
+    """Jira's 404 for `issueLinkType/{id}` with an id that names no link type, and for one that
+    does to a caller with no credential on a site whose anonymous caller sees no project. Measured
+    on Jira Cloud 2026-10-15 for `99999` with a credential and `10003` with none."""
+    return AtlassianError(
+        404,
+        _jira_envelope(
+            f"No issue link type with id '{raw}' found or you do not have permission to view it."
+        ),
+        media_type=JIRA_JSON_MEDIA_TYPE,
+    )
+
+
+def invalid_link_type_id(raw: str) -> AtlassianError:
+    """Jira's 400 for `issueLinkType/{id}` with an id ``backlot.routers.atlassian._parse_long``
+    does not read, measured on Jira Cloud 2026-10-15 for `abc` with a credential."""
+    return AtlassianError(
+        400,
+        _jira_envelope(f"Invalid issue link type id '{raw}' specified."),
+        media_type=JIRA_JSON_MEDIA_TYPE,
+    )
 
 
 def not_a_project_admin(realm: str) -> AtlassianError:

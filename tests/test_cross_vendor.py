@@ -12,7 +12,9 @@ these share are in ``tests/_helpers.py``.
 from __future__ import annotations
 
 import asyncio
+import http.client
 import sqlite3
+import time
 import urllib.parse
 
 import pytest
@@ -116,7 +118,7 @@ def test_unauthenticated_is_rejected(client):
 
 
 _ADVERTISED_PARAMS = [
-    ("/github/search/issues", {"q", "page", "per_page"}),
+    ("/github/search/issues", {"q", "search_type", "page", "per_page"}),
     ("/slack/api/search.messages", {"query", "count", "page"}),
     ("/slack/api/conversations.history", {"channel", "limit", "cursor"}),
     (
@@ -129,6 +131,7 @@ _ADVERTISED_PARAMS = [
     ("/notion/v1/users", {"start_cursor", "page_size"}),
     ("/atlassian/rest/api/3/search/jql", {"jql", "maxResults", "nextPageToken"}),
     ("/atlassian/wiki/rest/api/search", {"cql"}),
+    ("/atlassian/wiki/rest/api/content", {"spaceKey", "type", "title", "postingDay"}),
 ]
 
 
@@ -575,6 +578,75 @@ def test_cloudflare_refuses_a_repeated_header(client, tokens_yaml):
     assert answered == expected
 
 
+def test_cloudflare_reads_a_large_body_after_its_repeated_header_page():
+    """Over a live server: the in-process client hands the app the whole body whether or not it is
+    read, so it cannot show where :class:`backlot.main._CloudflarePageThenTheBody` stops reading."""
+    import backlot
+
+    paths = {
+        "linear": "/linear/graphql",
+        "fireflies": "/fireflies/graphql",
+        "notion": "/notion/v1/search",
+        "hubspot": "/hubspot/crm/v3/objects/contacts/search",
+    }
+    mib = 1024 * 1024
+
+    def _pieces(body, rate, pause):
+        for at in range(0, len(body), 65536):
+            if at == mib:
+                time.sleep(pause)
+            yield body[at : at + 65536]
+            if rate:
+                time.sleep(65536 / rate)
+
+    page = (400, "text/html", "155", 155)
+    # The vendor, the header sent twice, the body's size, whether it is chunked, the bytes written a
+    # second (None: all at once), the seconds paused after the first MiB, and the answer.
+    rows = [
+        ("linear", "Authorization", 64 * 1024, False, None, 0, page),
+        ("linear", "Authorization", 4 * mib, False, None, 0, page),
+        ("linear", "Authorization", 4 * mib, True, None, 0, page),
+        ("linear", "Authorization", 6 * mib, False, mib, 0, page),
+        ("linear", "Authorization", 4 * mib, False, None, 6, "cut off"),
+        ("fireflies", "Authorization", 64 * 1024, False, None, 0, page),
+        ("fireflies", "Authorization", 4 * mib, False, None, 0, page),
+        ("notion", "If-None-Match", 4 * mib, False, None, 0, page),
+        ("hubspot", "If-None-Match", 4 * mib, False, None, 0, page),
+    ]
+    answered, expected = {}, {}
+    with backlot.serve() as s:
+        url = urllib.parse.urlsplit(s.base_url)
+        for *row, answer in rows:
+            vendor, name, size, chunked, rate, pause = row
+            key = s.token if vendor == "linear" else f"Bearer {s.token}"
+            body = b'{"query":"' + b"x" * size + b'"}'
+            c = http.client.HTTPConnection(url.hostname, url.port)
+            c.putrequest("POST", paths[vendor])
+            for header, value in [(name, key if name == "Authorization" else '"x"')] * 2:
+                c.putheader(header, value)
+            if name != "Authorization":
+                c.putheader("Authorization", key)
+            c.putheader("Content-Type", "application/json")
+            if chunked:
+                c.putheader("Transfer-Encoding", "chunked")
+            else:
+                c.putheader("Content-Length", str(len(body)))
+            try:
+                c.endheaders(_pieces(body, rate, pause), encode_chunked=chunked)
+                r = c.getresponse()
+                answered[tuple(row)] = (
+                    r.status,
+                    r.getheader("content-type"),
+                    r.getheader("content-length"),
+                    len(r.read()),
+                )
+            except OSError:
+                answered[tuple(row)] = "cut off"
+            c.close()
+            expected[tuple(row)] = answer
+    assert answered == expected
+
+
 @pytest.mark.parametrize(
     "vendor, reader, body",
     [
@@ -688,12 +760,18 @@ def test_a_graphql_vendor_writes_a_lone_surrogate_as_an_escape(
 # the middlewares only that method runs.
 _ADMIN = "Bearer {admin}"
 _RUNS = [
-    pytest.param("GET", "/slack/api/auth.test", {}, [], id="slack"),
+    pytest.param(
+        "GET",
+        "/slack/api/auth.test",
+        {},
+        ["render_slack_callback_and_pretty", "parse_slack_form"],
+        id="slack",
+    ),
     pytest.param(
         "POST",
         "/slack/api/auth.test",
         {"Content-Type": "application/x-www-form-urlencoded"},
-        ["warn_slack_post_charset", "parse_slack_form"],
+        ["render_slack_callback_and_pretty", "warn_slack_post_charset", "parse_slack_form"],
         id="slack POST",
     ),
     pytest.param(

@@ -2,13 +2,59 @@
   "source": "hubspot",
   "endpoints": [
     "https://api.hubspot.com/public/api/spec/v1/specs#Custom Objects/3",
-    "https://api.hubspot.com/public/api/spec/v1/specs#Associations/4"
+    "https://api.hubspot.com/public/api/spec/v1/specs#Associations/4",
+    "https://api.hubspot.com/public/api/spec/v1/specs#Crm Owners/3",
+    "https://api.hubspot.com/public/api/spec/v1/specs#Properties/3",
+    "https://api.hubspot.com/public/api/spec/v1/specs#Lists/3",
+    "https://api.hubspot.com/public/api/spec/v1/specs#Account Info/3"
   ],
-  "measured": "2026-10-14",
+  "measured": "2026-12-16",
   "operations": [
+    {
+      "operation": "DELETE /crm/v3/lists/folders/{}",
+      "id": "delete-/crm/v3/lists/folders/{folderId}_/crm/v3/lists/folders/{folderId}",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /crm/v3/lists/{}",
+      "id": "delete-/crm/v3/lists/{listId}_/crm/v3/lists/{listId}",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /crm/v3/lists/{}/memberships",
+      "id": "delete-/crm/v3/lists/{listId}/memberships_/crm/v3/lists/{listId}/memberships",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /crm/v3/lists/{}/schedule-conversion",
+      "id": "delete-/crm/v3/lists/{listId}/schedule-conversion_/crm/v3/lists/{listId}/schedule-conversion",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
     {
       "operation": "DELETE /crm/v3/objects/{}/{}",
       "id": "delete-/crm/v3/objects/{objectType}/{objectId}_archive",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /crm/v3/properties/{}/groups/{}",
+      "id": "delete-/crm/v3/properties/{objectType}/groups/{groupName}_archive",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /crm/v3/properties/{}/{}",
+      "id": "delete-/crm/v3/properties/{objectType}/{propertyName}_archive",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
@@ -21,14 +67,90 @@
       "severity": "gap"
     },
     {
+      "operation": "GET /account-info/v3/api-usage/daily/private-apps",
+      "id": "get-/account-info/v3/api-usage/daily/private-apps",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /account-info/v3/details",
+      "id": "get-/account-info/v3/details",
+      "status": "implemented"
+    },
+    {
+      "operation": "GET /crm/v3/lists",
+      "id": "get-/crm/v3/lists_/crm/v3/lists",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /crm/v3/lists/folders",
+      "id": "get-/crm/v3/lists/folders_/crm/v3/lists/folders",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /crm/v3/lists/idmapping",
+      "id": "get-/crm/v3/lists/idmapping_/crm/v3/lists/idmapping",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /crm/v3/lists/object-type-id/{}/name/{}",
+      "id": "get-/crm/v3/lists/object-type-id/{objectTypeId}/name/{listName}_/crm/v3/lists/object-type-id/{objectTypeId}/name/{listName}",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /crm/v3/lists/records/{}/{}/memberships",
+      "id": "get-/crm/v3/lists/records/{objectTypeId}/{recordId}/memberships_/crm/v3/lists/records/{objectTypeId}/{recordId}/memberships",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /crm/v3/lists/{}",
+      "id": "get-/crm/v3/lists/{listId}_/crm/v3/lists/{listId}",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /crm/v3/lists/{}/memberships",
+      "id": "get-/crm/v3/lists/{listId}/memberships_/crm/v3/lists/{listId}/memberships",
+      "status": "implemented"
+    },
+    {
+      "operation": "GET /crm/v3/lists/{}/memberships/join-order",
+      "id": "get-/crm/v3/lists/{listId}/memberships/join-order_/crm/v3/lists/{listId}/memberships/join-order",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /crm/v3/lists/{}/schedule-conversion",
+      "id": "get-/crm/v3/lists/{listId}/schedule-conversion_/crm/v3/lists/{listId}/schedule-conversion",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /crm/v3/lists/{}/size-and-edits-history/between",
+      "id": "get-/crm/v3/lists/{listId}/size-and-edits-history/between_/crm/v3/lists/{listId}/size-and-edits-history/between",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
       "operation": "GET /crm/v3/objects/{}",
       "id": "get-/crm/v3/objects/{objectType}_getPage",
       "status": "implemented",
       "params": {
-        "associations": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "propertiesWithHistory": {
           "kind": "missing_param",
           "severity": "gap"
@@ -40,17 +162,57 @@
       "id": "get-/crm/v3/objects/{objectType}/{objectId}_getById",
       "status": "implemented",
       "params": {
-        "associations": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "idProperty": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "propertiesWithHistory": {
           "kind": "missing_param",
           "severity": "gap"
+        }
+      }
+    },
+    {
+      "operation": "GET /crm/v3/owners",
+      "id": "get-/crm/v3/owners_/crm/v3/owners",
+      "status": "implemented"
+    },
+    {
+      "operation": "GET /crm/v3/owners/{}",
+      "id": "get-/crm/v3/owners/{ownerId}_getById",
+      "status": "implemented"
+    },
+    {
+      "operation": "GET /crm/v3/properties/{}",
+      "id": "get-/crm/v3/properties/{objectType}_getAll",
+      "status": "implemented",
+      "params": {
+        "locale": {
+          "kind": "missing_param",
+          "severity": "gap",
+          "note": "A property's label is its name, which has no translation to choose between."
+        }
+      }
+    },
+    {
+      "operation": "GET /crm/v3/properties/{}/groups",
+      "id": "get-/crm/v3/properties/{objectType}/groups_getAll",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /crm/v3/properties/{}/groups/{}",
+      "id": "get-/crm/v3/properties/{objectType}/groups/{groupName}_getByName",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /crm/v3/properties/{}/{}",
+      "id": "get-/crm/v3/properties/{objectType}/{propertyName}_getByName",
+      "status": "implemented",
+      "params": {
+        "locale": {
+          "kind": "missing_param",
+          "severity": "gap",
+          "note": "A property's label is its name, which has no translation to choose between."
         }
       }
     },
@@ -65,6 +227,53 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "PATCH /crm/v3/properties/{}/groups/{}",
+      "id": "patch-/crm/v3/properties/{objectType}/groups/{groupName}_update",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PATCH /crm/v3/properties/{}/{}",
+      "id": "patch-/crm/v3/properties/{objectType}/{propertyName}_update",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /crm/v3/lists",
+      "id": "post-/crm/v3/lists_/crm/v3/lists",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /crm/v3/lists/folders",
+      "id": "post-/crm/v3/lists/folders_/crm/v3/lists/folders",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /crm/v3/lists/idmapping",
+      "id": "post-/crm/v3/lists/idmapping_/crm/v3/lists/idmapping",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /crm/v3/lists/records/memberships/batch/read",
+      "id": "post-/crm/v3/lists/records/memberships/batch/read_/crm/v3/lists/records/memberships/batch/read",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /crm/v3/lists/search",
+      "id": "post-/crm/v3/lists/search_/crm/v3/lists/search",
+      "status": "implemented"
     },
     {
       "operation": "POST /crm/v3/objects/{}",
@@ -119,6 +328,41 @@
       "status": "implemented"
     },
     {
+      "operation": "POST /crm/v3/properties/{}",
+      "id": "post-/crm/v3/properties/{objectType}_create",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /crm/v3/properties/{}/batch/archive",
+      "id": "post-/crm/v3/properties/{objectType}/batch/archive_archive",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /crm/v3/properties/{}/batch/create",
+      "id": "post-/crm/v3/properties/{objectType}/batch/create_create",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /crm/v3/properties/{}/batch/read",
+      "id": "post-/crm/v3/properties/{objectType}/batch/read_read",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /crm/v3/properties/{}/groups",
+      "id": "post-/crm/v3/properties/{objectType}/groups_create",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
       "operation": "POST /crm/v4/associations/usage/high-usage-report/{}",
       "id": "post-/crm/v4/associations/usage/high-usage-report/{userId}_request",
       "status": "missing",
@@ -156,6 +400,83 @@
     {
       "operation": "POST /crm/v4/associations/{}/{}/batch/read",
       "id": "post-/crm/v4/associations/{fromObjectType}/{toObjectType}/batch/read_getPage",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /crm/v3/lists/folders/move-list",
+      "id": "put-/crm/v3/lists/folders/move-list_/crm/v3/lists/folders/move-list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /crm/v3/lists/folders/{}/move/{}",
+      "id": "put-/crm/v3/lists/folders/{folderId}/move/{newParentFolderId}_/crm/v3/lists/folders/{folderId}/move/{newParentFolderId}",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /crm/v3/lists/folders/{}/rename",
+      "id": "put-/crm/v3/lists/folders/{folderId}/rename_/crm/v3/lists/folders/{folderId}/rename",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /crm/v3/lists/{}/memberships/add",
+      "id": "put-/crm/v3/lists/{listId}/memberships/add_/crm/v3/lists/{listId}/memberships/add",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /crm/v3/lists/{}/memberships/add-and-remove",
+      "id": "put-/crm/v3/lists/{listId}/memberships/add-and-remove_/crm/v3/lists/{listId}/memberships/add-and-remove",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /crm/v3/lists/{}/memberships/add-from/{}",
+      "id": "put-/crm/v3/lists/{listId}/memberships/add-from/{sourceListId}_/crm/v3/lists/{listId}/memberships/add-from/{sourceListId}",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /crm/v3/lists/{}/memberships/remove",
+      "id": "put-/crm/v3/lists/{listId}/memberships/remove_/crm/v3/lists/{listId}/memberships/remove",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /crm/v3/lists/{}/restore",
+      "id": "put-/crm/v3/lists/{listId}/restore_/crm/v3/lists/{listId}/restore",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /crm/v3/lists/{}/schedule-conversion",
+      "id": "put-/crm/v3/lists/{listId}/schedule-conversion_/crm/v3/lists/{listId}/schedule-conversion",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /crm/v3/lists/{}/update-list-filters",
+      "id": "put-/crm/v3/lists/{listId}/update-list-filters_/crm/v3/lists/{listId}/update-list-filters",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /crm/v3/lists/{}/update-list-name",
+      "id": "put-/crm/v3/lists/{listId}/update-list-name_/crm/v3/lists/{listId}/update-list-name",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"

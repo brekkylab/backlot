@@ -861,6 +861,12 @@
         "application/json"
       ]
     },
+    "POST /rest/api/3/agents/sessions/search": {
+      "consumes": [
+        "application/json"
+      ],
+      "body": "optional"
+    },
     "POST /rest/api/3/app/field/context/configuration/list": {
       "consumes": [
         "application/json"
@@ -2271,8 +2277,6 @@
     "GET /rest/api/2/issue/{}/worklog/{}/properties": {},
     "GET /rest/api/2/issue/{}/worklog/{}/properties/{}": {},
     "GET /rest/api/2/issueLink/{}": {},
-    "GET /rest/api/2/issueLinkType": {},
-    "GET /rest/api/2/issueLinkType/{}": {},
     "GET /rest/api/2/issuetype": {},
     "GET /rest/api/2/issuetype/project": {},
     "GET /rest/api/2/issuetype/{}": {},
@@ -2392,7 +2396,6 @@
     "GET /rest/api/3/issue/{}/worklog/{}/properties": {},
     "GET /rest/api/3/issue/{}/worklog/{}/properties/{}": {},
     "GET /rest/api/3/issueLink/{}": {},
-    "GET /rest/api/3/issueLinkType/{}": {},
     "GET /rest/api/3/issuetype": {},
     "GET /rest/api/3/issuetype/project": {},
     "GET /rest/api/3/issuetype/{}": {},

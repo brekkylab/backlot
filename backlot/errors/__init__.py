@@ -26,17 +26,27 @@ A module in ``_ENVELOPES`` provides:
   (:func:`backlot.errors.s3.method_not_allowed`). A vendor without it keeps the shared envelope.
 - ``head_content_length(request, status_code)``, optional — whether a `HEAD` declares the length
   of the body its `GET` would have carried. The whole REQUEST, because Google's answer turns on
-  whether the GET was a download and Notion's on the `Accept` the root was asked with, neither of
-  which the path says. A vendor without it declares the length, as GitHub is measured to;
-  Atlassian, Google and Notion implement it, and which of their answers declare one is
-  :func:`backlot.errors.atlassian.head_content_length`,
+  whether the GET was a download, Notion's on the `Accept` the root was asked with and GitHub's
+  on whether its GET was gzipped, none of which the path says. A vendor without it declares the
+  length; Atlassian, GitHub, Google and Notion implement it, and which of their answers declare
+  one is :func:`backlot.errors.atlassian.head_content_length`,
+  :func:`backlot.errors.github.head_content_length`,
   :func:`backlot.errors.google.head_content_length` and
   :func:`backlot.errors.notion.head_content_length`.
+- ``head_method_not_allowed(request, response)``, optional — the answer to a `HEAD` the vendor's
+  backend refuses rather than answering as the `GET`, given the `GET`'s ``response``, or ``None``
+  where the `HEAD` is that answer with the body left off. GitHub implements it, for the agents
+  backend's 405 (:func:`backlot.errors.github.head_method_not_allowed`).
 - ``json_media_type(path, status_code)``, optional — the `content-type` the vendor puts on a JSON
   body answered at that path with that status, when it is measured to differ from FastAPI's bare
   `application/json`. GitHub, Atlassian and Notion implement it — Atlassian's names Jira's charset
   and keeps Confluence on the bare type, Notion's names its charset on every JSON answer; a vendor
   without it keeps the default, which is not a claim about what real sends.
+- ``uppercase_control_hex``, optional — whether the vendor writes a control character's
+  `\\u` escape in upper-case hex, where ``json.dumps`` writes it lower-case. The dispatch's
+  :func:`refusal_response` reads it off the envelope that owns the path, so a handler here
+  names no vendor: Atlassian and GitHub set it, every other vendor keeps ``JSONResponse``'s
+  own spelling, Notion included.
 - ``rendered(request, status_code, body, headers)``, optional — the whole ``Response``, for a
   vendor whose error bodies are measured to the byte or whose status the body does not decide.
   Google has one: its errors are indented, its `content-type` carries a charset, and a `callback`
@@ -60,7 +70,10 @@ Adding a vendor is a module plus one entry below — not an edit to the handler.
 
 from __future__ import annotations
 
+import json
+
 from fastapi import Request, Response
+from fastapi.responses import JSONResponse
 
 from backlot.errors import atlassian, github, google, msgraph, notion, s3
 
@@ -101,6 +114,16 @@ def head_content_length(request: Request, status_code: int) -> bool | None:
     return None
 
 
+def head_method_not_allowed(request: Request, response) -> Response | None:
+    """The answer of the hook the module docstring describes, for the vendor this request's path
+    belongs to, or ``None`` for a vendor without it."""
+    for envelope in _ENVELOPES:
+        if envelope.owns(request.url.path):
+            answer = getattr(envelope, "head_method_not_allowed", None)
+            return answer(request, response) if answer is not None else None
+    return None
+
+
 def json_media_type(path: str, status_code: int) -> str | None:
     """The vendor's measured `content-type` for a JSON body answered on ``path`` with
     ``status_code``, or ``None`` for FastAPI's."""
@@ -138,6 +161,34 @@ def rendered(request: Request, status_code: int, body: dict, headers=None) -> Re
     return None
 
 
+class _UppercaseControlJSONResponse(JSONResponse):
+    """`JSONResponse` with each control character's `\\u` escape in upper-case hex, as the
+    writers behind :func:`refusal_response`'s opt-in write one and `json.dumps` does not."""
+
+    def render(self, content) -> bytes:
+        text = json.dumps(content, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return atlassian.uppercase_control_escapes(text).encode()
+
+
+def refusal_response(path: str, status_code: int, body, headers=None, media_type=None):
+    """The handler's answer around `body`: the class the envelope owning `path` opts into
+    with `uppercase_control_hex`, and `JSONResponse` where it does not — so `backlot.main`'s
+    handlers ask here rather than naming the vendor whose spelling a refusal takes. A body
+    that is not a dict keeps `JSONResponse`, which renders the rest as it always has."""
+    for envelope in _ENVELOPES:
+        if envelope.owns(path):
+            if isinstance(body, dict) and getattr(envelope, "uppercase_control_hex", False):
+                return _UppercaseControlJSONResponse(
+                    status_code=status_code, content=body, headers=headers, media_type=media_type
+                )
+            return JSONResponse(
+                status_code=status_code, content=body, headers=headers, media_type=media_type
+            )
+    return JSONResponse(
+        status_code=status_code, content=body, headers=headers, media_type=media_type
+    )
+
+
 def validation_body(path: str, errors) -> tuple[int, dict] | None:
     """The status and vendor-shaped body for a request-validation failure on ``path``, or ``None``
     to keep FastAPI's own 422.
@@ -160,6 +211,7 @@ __all__ = [
     "http_body",
     "json_media_type",
     "method_not_allowed",
+    "refusal_response",
     "rendered",
     "validation_body",
 ]

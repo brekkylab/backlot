@@ -3,14 +3,46 @@
   "endpoints": [
     "https://docs.slack.dev/reference/methods.md"
   ],
-  "measured": "2026-11-10",
+  "measured": "2026-12-14",
   "operations": [
+    {
+      "operation": "admin.analytics.channels.activity",
+      "id": "admin.analytics.channels.activity",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `admin.analytics:read` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `admin.analytics.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `admin.analytics:read` for a user token only and says the method is only available on an Enterprise plan, and no credential in the environment holds that scope or belongs to an Enterprise organization (`auth.test` names no `enterprise_id`), so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "admin.analytics.channels.metadata",
+      "id": "admin.analytics.channels.metadata",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `admin.analytics:read` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `admin.analytics.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `admin.analytics:read` for a user token only and says the method is only available on an Enterprise plan, and no credential in the environment holds that scope or belongs to an Enterprise organization (`auth.test` names no `enterprise_id`), so a successful response shape rests on the reference alone."
+    },
     {
       "operation": "admin.analytics.getFile",
       "id": "admin.analytics.getFile",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "admin.analytics.members.activity",
+      "id": "admin.analytics.members.activity",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-11-19 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `admin.analytics:read` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `admin.analytics.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Slack's reference says the method is only available on an Enterprise plan, and no credential in the environment holds that scope or belongs to an Enterprise organization (`auth.test` names no `enterprise_id`), so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "admin.analytics.members.metadata",
+      "id": "admin.analytics.members.metadata",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-11-19 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `admin.analytics:read` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `admin.analytics.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Slack's reference says the method is only available on an Enterprise plan, and no credential in the environment holds that scope or belongs to an Enterprise organization (`auth.test` names no `enterprise_id`), so a successful response shape rests on the reference alone."
     },
     {
       "operation": "admin.analytics.messages.activity",
@@ -356,7 +388,7 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap",
-      "note": "Slack's reference marks it \"only available to Slack workspaces on an Enterprise plan\" and says it removes \"multiple users from a conversation\", with a user token carrying `admin.conversations:write` (read 2026-11-05). No corpus record states an Enterprise organization, so this is a gap rather than an answer about an organization the corpus does not have. Measured against slack.com on 2026-11-05 by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `admin.conversations:write` to a user token whose scopes do not include it, where `admin.conversations.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those three credentials."
+      "note": "Slack's reference marks it \"only available to Slack workspaces on an Enterprise plan\" and says it removes \"multiple users from a conversation\", with a user token carrying `admin.conversations:write` (read 2026-11-05). No corpus record states an Enterprise organization, so this is a gap rather than an answer about an organization the corpus does not have. Measured against slack.com on 2026-11-05 by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `admin.conversations:write` to a user token whose scopes do not include it, where `admin.conversations.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those three credentials. Measured against slack.com on 2026-11-19 by `GET`: it answers `not_authed` with no token and `invalid_auth` with a bogus one."
     },
     {
       "operation": "admin.conversations.linkObjects",
@@ -1050,6 +1082,38 @@
       "severity": "gap"
     },
     {
+      "operation": "apps.collaborators.add",
+      "id": "apps.collaborators.add",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `app_configurations:write` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `apps.collaborators.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `app_configurations:write` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "apps.collaborators.list",
+      "id": "apps.collaborators.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `app_configurations:read` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `apps.collaborators.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `app_configurations:read` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "apps.collaborators.remove",
+      "id": "apps.collaborators.remove",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `app_configurations:write` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `apps.collaborators.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `app_configurations:write` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "apps.connectManager",
+      "id": "apps.connectManager",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `app_configurations:write` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `apps.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `app_configurations:write` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
       "operation": "apps.connections.open",
       "id": "apps.connections.open",
       "status": "missing",
@@ -1120,6 +1184,14 @@
       "severity": "gap"
     },
     {
+      "operation": "apps.disconnectManager",
+      "id": "apps.disconnectManager",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `app_configurations:write` to a user token without that scope, and `missing_scope` naming `app_configurations:write` to a bot token too, where `apps.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Slack's reference lists `app_configurations:write` for a user token and for a bot token, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
       "operation": "apps.event.authorizations.list",
       "id": "apps.event.authorizations.list",
       "status": "missing",
@@ -1139,6 +1211,22 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "apps.managed.teamAccess.revoke",
+      "id": "apps.managed.teamAccess.revoke",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `not_an_enterprise` to a user token whose `auth.test` names no `enterprise_id` and to a bot token, where `apps.managed.teamAccess.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Slack's reference asks for an org-level token, and no credential in the environment belongs to an Enterprise organization, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "apps.managedInstall",
+      "id": "apps.managedInstall",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-14 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `managed_apps:install` to a user token without that scope, and `missing_scope` naming `managed_apps:install` to a bot token too, where `apps.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials (to the bot token by `GET`). Slack's reference lists `managed_apps:install` for a user token and for a bot token, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
     },
     {
       "operation": "apps.manifest.create",
@@ -1181,6 +1269,22 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "apps.user.connection.bulkUpdate",
+      "id": "apps.user.connection.bulkUpdate",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `no_user_ids` to a user token and to a bot token, where `apps.user.connection.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Slack's reference describes it as \"Updates the connection status between an app and many users in one call\"; no corpus record states a user's connection to an app, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "apps.user.connection.requestAuth",
+      "id": "apps.user.connection.requestAuth",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `invalid_arguments` with the message `[ERROR] missing required field: primary_provider` to a user token and to a bot token, where `apps.user.connection.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Slack's reference describes it as \"Opens or updates a standardized authentication modal for the calling app\", which takes the `trigger_id` of a `user_connection` event or the `user_id` of a user whose modal is already open; no corpus record states either, so a successful response shape rests on the reference alone."
     },
     {
       "operation": "apps.user.connection.update",
@@ -1958,10 +2062,6 @@
       "id": "conversations.info",
       "status": "implemented",
       "params": {
-        "include_locale": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "token": {
           "kind": "missing_param",
           "severity": "gap",
@@ -2042,10 +2142,6 @@
           "severity": "gap"
         },
         "channel.latest": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "channel.locale": {
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -3133,10 +3229,6 @@
       "id": "search.all",
       "status": "implemented",
       "params": {
-        "highlight": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "team_id": {
           "kind": "missing_param",
           "severity": "gap"
@@ -3148,43 +3240,53 @@
         }
       },
       "fields": {
-        "messages.matches[].channel.is_ext_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].blocks": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: a match carried `blocks` when `conversations.history` or `conversations.replies` served the message with them, the same blocks on the ten compared, and none for a `bot_add` or a `channel_purpose` message, which those serve with none. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
-        "messages.matches[].channel.is_mpim": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_archived": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.is_org_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_channel": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.is_pending_ext_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_group": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.is_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_im": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.all` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.pending_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "messages.matches[].iid": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].db_message": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: each of the 80 matches found for two words carried `db_message`, an empty object. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
         "messages.matches[].next": {
           "kind": "missing_field",
           "severity": "gap"
         },
-        "messages.matches[].previous": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].no_reactions": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: a match carried `no_reactions` `true` when `conversations.history` served the message with no reactions and no `no_reactions` member when it served some, on the ten compared. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
-        "posts": {
+        "messages.matches[].previous": {
           "kind": "missing_field",
           "severity": "gap"
         }
@@ -3231,10 +3333,6 @@
           "kind": "missing_param",
           "severity": "gap"
         },
-        "highlight": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "team_id": {
           "kind": "missing_param",
           "severity": "gap"
@@ -3246,33 +3344,47 @@
         }
       },
       "fields": {
-        "messages.matches[].channel.is_ext_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].blocks": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: a match carried `blocks` when `conversations.history` or `conversations.replies` served the message with them, the same blocks on the ten compared, and none for a `bot_add` or a `channel_purpose` message, which those serve with none. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
-        "messages.matches[].channel.is_mpim": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_archived": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.is_org_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_channel": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.is_pending_ext_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_group": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.is_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].channel.is_im": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 over a user token: `search.messages` hits in public and private channels carried `is_channel`, `is_group`, `is_im` and `is_archived` beside the members the reference's example shows, `is_channel` true, `is_group` and `is_im` false, and `is_archived` true only on a hit in an archived channel. The reference's example leaves the four out."
         },
-        "messages.matches[].channel.pending_shared": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].db_message": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: each of the 80 matches found for two words carried `db_message`, an empty object. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
-        "messages.matches[].iid": {
-          "kind": "missing_field",
-          "severity": "gap"
+        "messages.matches[].no_reactions": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-06 with `search.messages` and `search.all`: a match carried `no_reactions` `true` when `conversations.history` served the message with no reactions and no `no_reactions` member when it served some, on the ten compared. The reference's example for this method leaves the key out of its matches, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         }
       }
     },
@@ -3361,6 +3473,86 @@
       "severity": "gap"
     },
     {
+      "operation": "slackbot.feedback.list",
+      "id": "slackbot.feedback.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-10 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `not_an_enterprise` to a user token whose `auth.test` names no `enterprise_id`, where `slackbot.feedback.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those three credentials. No credential in the environment belongs to an Enterprise organization, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.create",
+      "id": "slackbot.skillSets.create",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.delete",
+      "id": "slackbot.skillSets.delete",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.info",
+      "id": "slackbot.skillSets.info",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:read` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.items.add",
+      "id": "slackbot.skillSets.items.add",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.items.remove",
+      "id": "slackbot.skillSets.items.remove",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.library.add",
+      "id": "slackbot.skillSets.library.add",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.library.remove",
+      "id": "slackbot.skillSets.library.remove",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.list",
+      "id": "slackbot.skillSets.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:read` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.skillSets.update",
+      "id": "slackbot.skillSets.update",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-02 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token and to a bot token whose scopes do not include it, where `slackbot.skillSets.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
       "operation": "slackbot.skills.create",
       "id": "slackbot.skills.create",
       "status": "missing",
@@ -3415,6 +3607,14 @@
       "kind": "missing_operation",
       "severity": "gap",
       "note": "Measured against slack.com on 2026-10-29 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `missing_scope` with `needed` `skills:write` to a user token whose scopes do not include it, where `slackbot.skills.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those three credentials. No credential in the environment carries that scope, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "slackbot.traces.list",
+      "id": "slackbot.traces.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-10 by `GET` and by `POST` with no arguments: it answers `not_authed` with no token, `invalid_auth` with a bogus one, and `not_an_enterprise` to a user token whose `auth.test` names no `enterprise_id`, where `slackbot.feedback.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those three credentials. No credential in the environment belongs to an Enterprise organization, so a successful response shape rests on the reference alone."
     },
     {
       "operation": "stars.add",
@@ -3499,6 +3699,30 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "todos.create",
+      "id": "todos.create",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-08 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `todos:write` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `todos.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `todos:write` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "todos.list",
+      "id": "todos.list",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-08 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `todos:read` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `todos.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `todos:read` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
+    },
+    {
+      "operation": "todos.update",
+      "id": "todos.update",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Measured against slack.com on 2026-12-08 by `GET` and by `POST`: it answers `not_authed` with no token, `invalid_auth` with a bogus one, `missing_scope` naming `todos:write` to a user token without that scope, and `not_allowed_token_type` to a bot token, where `todos.nosuchthing`, a name Slack does not have, answers `unknown_method` with each of those four credentials. Backlot answers the first three; a Backlot token is a user token, so it is never refused for its type. Slack's reference lists `todos:write` for a user token only, and no credential in the environment holds it, so a successful response shape rests on the reference alone."
     },
     {
       "operation": "tooling.tokens.rotate",
@@ -3596,10 +3820,6 @@
       "id": "users.info",
       "status": "implemented",
       "params": {
-        "include_locale": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "token": {
           "kind": "missing_param",
           "severity": "gap",
@@ -3656,10 +3876,6 @@
           "severity": "gap"
         },
         "user.is_workflow_bot": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.locale": {
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -3862,10 +4078,6 @@
       "id": "users.list",
       "status": "implemented",
       "params": {
-        "include_locale": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "team_id": {
           "kind": "missing_param",
           "severity": "gap"
@@ -3877,10 +4089,6 @@
         }
       },
       "fields": {
-        "cache_ts": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
         "members[].always_active": {
           "kind": "missing_field",
           "severity": "gap"
@@ -3930,10 +4138,6 @@
           "severity": "gap"
         },
         "members[].is_workflow_bot": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].locale": {
           "kind": "missing_field",
           "severity": "gap"
         },

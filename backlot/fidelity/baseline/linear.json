@@ -3,7 +3,7 @@
   "endpoints": [
     "https://api.linear.app/graphql"
   ],
-  "measured": "2026-11-12",
+  "measured": "2026-12-16",
   "root": {
     "query": "Query"
   },
@@ -62,7 +62,7 @@
         },
         "context": {
           "status": "missing",
-          "type": "JSON!",
+          "type": "JSONObject!",
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -125,7 +125,7 @@
         },
         "plan": {
           "status": "missing",
-          "type": "JSON",
+          "type": "JSONObject",
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -143,7 +143,7 @@
         },
         "sourceMetadata": {
           "status": "missing",
-          "type": "JSON",
+          "type": "JSONObject",
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -713,6 +713,20 @@
         },
         "nin": {
           "status": "implemented"
+        },
+        "timezone": {
+          "status": "missing",
+          "type": "String",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear describes it as \"Timezone for calendar dates. Saved views use one timezone for all date filters.\" `DateComparator` does not declare it, so a filter naming it is refused with `GRAPHQL_VALIDATION_FAILED`; a date operand without an offset is read in UTC (`backlot.graphql.linear_filters.parse_datetime_or_duration`). Measured against api.linear.app on 2026-11-19: `issues(first: 1, filter: {createdAt: {timezone: \"Not/AZone\"}})` answers 200 with one `Argument Validation Error` (`INVALID_INPUT`), `{createdAt: {today: false, timezone: \"Asia/Seoul\"}}` answers 200 with no error, and `{createdAt: {zzBogus: true}}` answers 400 `GRAPHQL_VALIDATION_FAILED`."
+        },
+        "today": {
+          "status": "missing",
+          "type": "Boolean",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear describes it as \"Matches today's calendar day, or its complement when false. Uses timezone, defaulting to UTC.\" `backlot.graphql.linear_filters` compiles no calendar-day match, so `DateComparator` does not declare it and a filter naming it is refused with `GRAPHQL_VALIDATION_FAILED` rather than dropped. Measured against api.linear.app on 2026-11-19: `issues(first: 1, filter: {createdAt: {today: true}})` answers 200 with an empty `nodes`, `{createdAt: {today: false, timezone: \"Asia/Seoul\"}}` answers 200 with a node, and `{createdAt: {zzBogus: true}}` answers 400 `GRAPHQL_VALIDATION_FAILED`. No issue the key reads matched `today: true`, so where the day starts and ends under a `timezone` is not measured."
         }
       }
     },
@@ -822,13 +836,12 @@
           "status": "implemented"
         },
         "cycle": {
-          "status": "extra",
-          "kind": "extra_field",
-          "severity": "breaking",
-          "detail": "Backlot serves cycle: Cycle; the vendor has no such field",
-          "note": "Answered by api.linear.app but absent from introspection: measured 2026-11-10, `__type(name:\"Document\")` lists no `cycle`, and a query selecting it answers 200 without a validation error, while an unknown field answers 400 `GRAPHQL_VALIDATION_FAILED`. Backlot keeps serving it."
+          "status": "implemented"
         },
         "documentContentId": {
+          "status": "implemented"
+        },
+        "generalAccess": {
           "status": "implemented"
         },
         "hiddenAt": {
@@ -843,6 +856,9 @@
         "initiative": {
           "status": "implemented"
         },
+        "isWorkspaceLevel": {
+          "status": "implemented"
+        },
         "issue": {
           "status": "implemented"
         },
@@ -853,17 +869,23 @@
           "status": "implemented"
         },
         "parentDocument": {
-          "status": "extra",
-          "kind": "extra_field",
-          "severity": "breaking",
-          "detail": "Backlot serves parentDocument: Document; the vendor has no such field",
-          "note": "Answered by api.linear.app but absent from introspection: measured 2026-11-10, `__type(name:\"Document\")` lists no `parentDocument`, and a query selecting it answers 200 without a validation error, while an unknown field answers 400 `GRAPHQL_VALIDATION_FAILED`. Backlot keeps serving it."
+          "status": "implemented"
+        },
+        "personalUser": {
+          "status": "implemented"
         },
         "project": {
           "status": "implemented"
         },
         "release": {
           "status": "implemented"
+        },
+        "sharedWith": {
+          "status": "missing",
+          "type": "[DocumentSharedUser!]!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description begins: \"The users the document is shared with and their roles.\" No corpus states a document or whom one is shared with: a Linear record here is an issue with its team, its comments and the people on it. `documents` answers an empty page for every corpus (`resolve_documents`), and this schema declares no `DocumentSharedUser`. Measured against api.linear.app on 2026-12-11: `documents(first: 2, includeArchived: true){nodes{id sharedWith{role user{id}}}}` answers an empty list in the workspace measured."
         },
         "slugId": {
           "status": "implemented"
@@ -872,11 +894,7 @@
           "status": "implemented"
         },
         "subDocumentSortOrder": {
-          "status": "extra",
-          "kind": "extra_field",
-          "severity": "breaking",
-          "detail": "Backlot serves subDocumentSortOrder: Float; the vendor has no such field",
-          "note": "Answered by api.linear.app but absent from introspection: measured 2026-11-10, `__type(name:\"Document\")` lists no `subDocumentSortOrder`, and a query selecting it answers 200 without a validation error, while an unknown field answers 400 `GRAPHQL_VALIDATION_FAILED`. Backlot keeps serving it."
+          "status": "implemented"
         },
         "subscribers": {
           "status": "implemented",
@@ -915,11 +933,10 @@
           "note": "Answered by api.linear.app but absent from introspection: measured 2026-11-10, `__type(name:\"Document\")` lists no `summary`, and a query selecting it answers 200 without a validation error, while an unknown field answers 400 `GRAPHQL_VALIDATION_FAILED`. Backlot keeps serving it."
         },
         "team": {
-          "status": "extra",
-          "kind": "extra_field",
-          "severity": "breaking",
-          "detail": "Backlot serves team: Team; the vendor has no such field",
-          "note": "Answered by api.linear.app but absent from introspection: measured 2026-11-10, `__type(name:\"Document\")` lists no `team`, and a query selecting it answers 200 without a validation error, while an unknown field answers 400 `GRAPHQL_VALIDATION_FAILED`. Backlot keeps serving it."
+          "status": "implemented"
+        },
+        "teamPinnedResources": {
+          "status": "implemented"
         },
         "title": {
           "status": "implemented"
@@ -937,11 +954,7 @@
           "status": "implemented"
         },
         "workspaceAccess": {
-          "status": "missing",
-          "type": "DocumentShareRole",
-          "kind": "missing_field",
-          "severity": "gap",
-          "note": "The vendor lists `workspaceAccess: DocumentShareRole` on `Document`; Backlot does not serve it. Measured 2026-11-10 against api.linear.app: introspection lists it. A corpus carries no Linear documents, so `documents` answers an empty page and nothing reads the field."
+          "status": "implemented"
         }
       }
     },
@@ -1041,6 +1054,13 @@
           "severity": "gap",
           "note": "`InitiativeFilter` is not declared. `documents` answers an empty connection, so no filter key narrows anything."
         },
+        "isWorkspaceLevel": {
+          "status": "missing",
+          "type": "BooleanComparator",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "`BooleanComparator` is not declared. `documents` answers an empty connection, so no filter key narrows anything."
+        },
         "issue": {
           "status": "implemented"
         },
@@ -1077,6 +1097,13 @@
           "severity": "gap",
           "note": "`ContentComparator` is not declared. `documents` answers an empty connection, so no filter key narrows anything."
         },
+        "sharedWith": {
+          "status": "missing",
+          "type": "UserCollectionFilter",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "`UserCollectionFilter` is not declared. `documents` answers an empty connection, so no filter key narrows anything. Measured against api.linear.app on 2026-12-11: `documents(first: 2, filter: {sharedWith: {some: {isMe: {eq: true}}}})` and `documents(first: 2, filter: {sharedWith: {length: {eq: 0}}})` each answer an empty list."
+        },
         "slugId": {
           "status": "implemented"
         },
@@ -1087,6 +1114,57 @@
           "status": "implemented"
         },
         "updatedAt": {
+          "status": "implemented"
+        }
+      }
+    },
+    "DocumentShareRole": {
+      "type_kind": "ENUM",
+      "status": "implemented",
+      "values": {
+        "comment": {
+          "status": "implemented"
+        },
+        "edit": {
+          "status": "implemented"
+        },
+        "view": {
+          "status": "implemented"
+        }
+      }
+    },
+    "EntityExternalLink": {
+      "type_kind": "OBJECT",
+      "status": "implemented",
+      "fields": {
+        "archivedAt": {
+          "status": "implemented"
+        },
+        "createdAt": {
+          "status": "implemented"
+        },
+        "creator": {
+          "status": "implemented"
+        },
+        "id": {
+          "status": "implemented"
+        },
+        "initiative": {
+          "status": "implemented"
+        },
+        "label": {
+          "status": "implemented"
+        },
+        "project": {
+          "status": "implemented"
+        },
+        "sortOrder": {
+          "status": "implemented"
+        },
+        "updatedAt": {
+          "status": "implemented"
+        },
+        "url": {
           "status": "implemented"
         }
       }
@@ -2695,6 +2773,13 @@
           "kind": "missing_field",
           "severity": "gap"
         },
+        "addedToProjectAt": {
+          "status": "missing",
+          "type": "NullableDateComparator",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear describes it as \"Conditions on when the issue joined its current project. Changing projects resets this time; removing the project clears it. Issues added to a project before this time was recorded have none.\" Backlot answers `Issue.addedToProjectAt` null on every issue, one in a project included, so `IssueFilter` does not declare it and a filter naming it is refused with `GRAPHQL_VALIDATION_FAILED` rather than matched against that null. Measured against api.linear.app on 2026-11-25, with a key that reads eight issues, none in a project: `issues(first: 50, filter: {addedToProjectAt: {null: true}})` answers 200 with all eight, `{addedToProjectAt: {null: false}}` and `{addedToProjectAt: {gt: \"2000-01-01T00:00:00.000Z\"}}` answer 200 with an empty `nodes`, and `{zzBogus: {null: true}}` answers 400 `GRAPHQL_VALIDATION_FAILED`."
+        },
         "ageTime": {
           "status": "missing",
           "type": "NullableDurationComparator",
@@ -3030,6 +3115,13 @@
           "type": "NullableDateComparator",
           "kind": "missing_field",
           "severity": "gap"
+        },
+        "triagedFromTeam": {
+          "status": "missing",
+          "type": "NullableTeamFilter",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear describes it as \"Conditions on the team whose triage the issue last left. It stays set when the issue later moves to another team. Use null: true for issues without a recorded team, including issues triaged before the team was recorded.\" No corpus record states which team an issue left triage from: `_issue` in `backlot.graphql.linear_resolvers` sets `triagedAt` and `startedTriageAt` to `None` on every issue, and `IssueFilter.triagedAt` and `IssueFilter.triageTime` are gaps for the same reason, so serving the field would filter on a value Backlot never records. No SDK call sends it: `@linear/sdk` 104.2.0, npm's latest on 2026-12-16, has no `triagedFromTeam` in its package. Measured against api.linear.app on 2026-12-16: `issues(first: 50, filter: {triagedFromTeam: {null: true}})` answers 200 with all 8 issues the key reads and `{null: false}` with none; Backlot refuses the field with 400 `GRAPHQL_VALIDATION_FAILED`."
         },
         "updatedAt": {
           "status": "implemented"
@@ -3993,6 +4085,20 @@
         },
         "null": {
           "status": "implemented"
+        },
+        "timezone": {
+          "status": "missing",
+          "type": "String",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear describes it as \"Timezone for calendar dates. Saved views use one timezone for all date filters.\" `NullableDateComparator` does not declare it, so a filter naming it is refused with `GRAPHQL_VALIDATION_FAILED`; a date operand without an offset is read in UTC (`backlot.graphql.linear_filters.parse_datetime_or_duration`). Measured against api.linear.app on 2026-11-19: `issues(first: 1, filter: {completedAt: {timezone: \"Not/AZone\"}})` answers 200 with one `Argument Validation Error` (`INVALID_INPUT`), `{completedAt: {today: false, timezone: \"Asia/Seoul\"}}` answers 200 with no error, and `{completedAt: {zzBogus: true}}` answers 400 `GRAPHQL_VALIDATION_FAILED`."
+        },
+        "today": {
+          "status": "missing",
+          "type": "Boolean",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear describes it as \"Matches today's calendar day, or its complement when false. Uses timezone, defaulting to UTC.\" `backlot.graphql.linear_filters` compiles no calendar-day match, so `NullableDateComparator` does not declare it and a filter naming it is refused with `GRAPHQL_VALIDATION_FAILED` rather than dropped. Measured against api.linear.app on 2026-11-19: `issues(first: 1, filter: {completedAt: {today: true}})` answers 200 with an empty `nodes`, `{completedAt: {today: false, timezone: \"Asia/Seoul\"}}` answers 200 with a node, and `{completedAt: {zzBogus: true}}` answers 400 `GRAPHQL_VALIDATION_FAILED`. No issue the key reads matched `today: true`, so where the day starts and ends under a `timezone` is not measured."
         }
       }
     },
@@ -4487,6 +4593,20 @@
         },
         "null": {
           "status": "implemented"
+        },
+        "timezone": {
+          "status": "missing",
+          "type": "String",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear describes it as \"Timezone for calendar dates. Saved views use one timezone for all date filters.\" `NullableTimelessDateComparator` does not declare it, so a filter naming it is refused with `GRAPHQL_VALIDATION_FAILED`; a date operand without an offset is read in UTC (`backlot.graphql.linear_filters.parse_datetime_or_duration`). Measured against api.linear.app on 2026-11-19: `issues(first: 1, filter: {dueDate: {timezone: \"Not/AZone\"}})` answers 200 with one `Argument Validation Error` (`INVALID_INPUT`), `{dueDate: {today: false, timezone: \"Asia/Seoul\"}}` answers 200 with no error, and `{dueDate: {zzBogus: true}}` answers 400 `GRAPHQL_VALIDATION_FAILED`."
+        },
+        "today": {
+          "status": "missing",
+          "type": "Boolean",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear describes it as \"Matches today's calendar day, or its complement when false. Uses timezone, defaulting to UTC.\" `backlot.graphql.linear_filters` compiles no calendar-day match, so `NullableTimelessDateComparator` does not declare it and a filter naming it is refused with `GRAPHQL_VALIDATION_FAILED` rather than dropped. Measured against api.linear.app on 2026-11-19: `issues(first: 1, filter: {dueDate: {today: true}})` answers 200 with an empty `nodes`, `{dueDate: {today: false, timezone: \"Asia/Seoul\"}}` answers 200 with a node, and `{dueDate: {zzBogus: true}}` answers 400 `GRAPHQL_VALIDATION_FAILED`. No issue the key reads matched `today: true`, so where the day starts and ends under a `timezone` is not measured."
         }
       }
     },
@@ -5517,7 +5637,7 @@
           "type": "Document!",
           "kind": "missing_field",
           "severity": "gap",
-          "note": "No corpus states a document. Linear's own description of `Document`: \"A rich-text document that lives within a project, initiative, team, issue, release, or cycle.\" A Linear record here is an issue with its team, its comments and the people on it, and nothing in it is a document, so `Document` is one of the id-only stubs at the top of `backlot/graphql/linear.graphql`, and this root, `documents` and the `Document.*` entries here, its fields beyond `id`, are gaps. The one field in this schema that answers a `Document`, `DocumentContent.document`, is never reached: `Comment.documentContent` and `Project.documentContent` resolve to null and `Release.releaseNotes` is an empty list. Measured against api.linear.app on 2026-10-07: none of the vendor's `Document` fields is deprecated, and the workspace measured has no document, `documents(first: 50, includeArchived: true)` answering an empty list."
+          "note": "No corpus states a document: a Linear record here is an issue with its team, its comments and the people on it. `Document` is declared in `backlot/graphql/linear.graphql` with every vendor field except the `Document.*` gaps in this file, and `documents` answers an empty page for every corpus (`resolve_documents`), so there is no id this root could answer. The one field in this schema that answers a `Document`, `DocumentContent.document`, is never reached: `Comment.documentContent` and `Project.documentContent` resolve to null and `Release.releaseNotes` is an empty list. Measured against api.linear.app on 2026-10-07: none of the vendor's `Document` fields is deprecated, and the workspace measured has no document, `documents(first: 50, includeArchived: true)` answering an empty list."
         },
         "documentContentHistory": {
           "status": "missing",
@@ -6249,6 +6369,20 @@
             }
           }
         },
+        "teamPinnedResources": {
+          "status": "missing",
+          "type": "[TeamPinnedResource!]!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description: \"Returns the resources pinned on a team home.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. `TeamPinnedResource` is declared, since `Team.pinnedResources` and `Document.teamPinnedResources` list it, and is never reached. Measured against api.linear.app on 2026-12-04: `teamPinnedResources(teamId:)` for a team of the workspace measured answers `[]`."
+        },
+        "teamResourceSections": {
+          "status": "missing",
+          "type": "[TeamResourceSection!]!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description: \"Returns the sections shown on a team home.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. `TeamResourceSection` is declared, since `Team.resourceSections` lists it, and is never reached. Measured against api.linear.app on 2026-12-04: `teamResourceSections(teamId:)` for a team of the workspace measured answers `[]`."
+        },
         "teams": {
           "status": "implemented",
           "args": {
@@ -6334,6 +6468,27 @@
           "type": "UsageAlertConnection!",
           "kind": "missing_field",
           "severity": "gap"
+        },
+        "usageCreditBalance": {
+          "status": "missing",
+          "type": "UsageCreditBalance!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description opens \"[ALPHA] The workspace's AI credit balance and the credit grants it is made of.\" and says it requires the workspace billing permission and, for an API key, the `admin` scope. No corpus states a workspace's billing: a Linear record here is an issue with its team, its comments and the people on it, and `Query.organization` is a gap in this file as well. Serving one workspace's measured spend or balance would present it as every corpus's. Measured against api.linear.app on 2026-12-04: it takes no arguments and answers a non-null `UsageCreditBalance`, whose fields are `balanceUsd` and `grants`. This schema declares no `UsageCreditBalance`."
+        },
+        "usageSessions": {
+          "status": "missing",
+          "type": "UsageSessionSpendConnection!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description opens \"[ALPHA] Usage sessions with billed AI spend in a period, ordered by start time ascending, then ID ascending.\" and says it requires the workspace billing permission. No corpus states a workspace's billing: a Linear record here is an issue with its team, its comments and the people on it, and `Query.organization` is a gap in this file as well. Serving one workspace's measured spend or balance would present it as every corpus's. Measured against api.linear.app on 2026-12-04: it takes `startsAt`, `endsAt`, `filter` and `before`, `after`, `first` and `last`, and answers a `UsageSessionSpendConnection!`, which this schema does not declare."
+        },
+        "usageSpend": {
+          "status": "missing",
+          "type": "UsageSpendConnection!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description opens \"[ALPHA] Billed AI spend in a period, with one row for each time bucket and group that has spend.\" and says it requires the workspace billing permission. No corpus states a workspace's billing: a Linear record here is an issue with its team, its comments and the people on it, and `Query.organization` is a gap in this file as well. Serving one workspace's measured spend or balance would present it as every corpus's. Measured against api.linear.app on 2026-12-04: it takes `startsAt`, `endsAt`, `groupBy`, `interval`, `timeZone`, `filter` and `before`, `after`, `first` and `last`, and answers a `UsageSpendConnection!`, which this schema does not declare."
         },
         "user": {
           "status": "implemented",
@@ -6428,6 +6583,20 @@
           "type": "WorkflowStateConnection!",
           "kind": "missing_field",
           "severity": "gap"
+        },
+        "workspacePinnedResources": {
+          "status": "missing",
+          "type": "[WorkspacePinnedResource!]!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description: \"Returns the resources pinned on the workspace home.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. This schema declares no `WorkspacePinnedResource`. Measured against api.linear.app on 2026-12-04: it answers `[]` in the workspace measured."
+        },
+        "workspaceResourceSections": {
+          "status": "missing",
+          "type": "[WorkspaceResourceSection!]!",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear's own description: \"Returns the sections shown on the workspace home.\" No corpus states a pinned resource or a resource section: a Linear record here is an issue with its team, its comments and the people on it. This schema declares no `WorkspaceResourceSection`. Measured against api.linear.app on 2026-12-04: it answers `[]` in the workspace measured."
         }
       }
     },
@@ -7398,6 +7567,9 @@
         "parent": {
           "status": "implemented"
         },
+        "pinnedResources": {
+          "status": "implemented"
+        },
         "private": {
           "status": "implemented"
         },
@@ -7448,6 +7620,9 @@
           "severity": "gap"
         },
         "requirePriorityToLeaveTriage": {
+          "status": "implemented"
+        },
+        "resourceSections": {
           "status": "implemented"
         },
         "retiredAt": {
@@ -7717,6 +7892,87 @@
           "status": "implemented"
         },
         "pageInfo": {
+          "status": "implemented"
+        }
+      }
+    },
+    "TeamPinnedResource": {
+      "type_kind": "OBJECT",
+      "status": "implemented",
+      "fields": {
+        "archivedAt": {
+          "status": "implemented"
+        },
+        "cardSortOrder": {
+          "status": "implemented"
+        },
+        "createdAt": {
+          "status": "implemented"
+        },
+        "creator": {
+          "status": "implemented"
+        },
+        "document": {
+          "status": "implemented"
+        },
+        "entityExternalLink": {
+          "status": "implemented"
+        },
+        "id": {
+          "status": "implemented"
+        },
+        "section": {
+          "status": "implemented"
+        },
+        "showAsCard": {
+          "status": "implemented"
+        },
+        "sortOrder": {
+          "status": "implemented"
+        },
+        "team": {
+          "status": "implemented"
+        },
+        "updatedAt": {
+          "status": "implemented"
+        },
+        "updatedBy": {
+          "status": "implemented"
+        }
+      }
+    },
+    "TeamResourceSection": {
+      "type_kind": "OBJECT",
+      "status": "implemented",
+      "fields": {
+        "archivedAt": {
+          "status": "implemented"
+        },
+        "createdAt": {
+          "status": "implemented"
+        },
+        "creator": {
+          "status": "implemented"
+        },
+        "id": {
+          "status": "implemented"
+        },
+        "isDefault": {
+          "status": "implemented"
+        },
+        "sortOrder": {
+          "status": "implemented"
+        },
+        "team": {
+          "status": "implemented"
+        },
+        "title": {
+          "status": "implemented"
+        },
+        "updatedAt": {
+          "status": "implemented"
+        },
+        "updatedBy": {
           "status": "implemented"
         }
       }

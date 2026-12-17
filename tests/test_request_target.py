@@ -155,7 +155,7 @@ _TARGETS = [
     ("/msgraph/v1.0/", b"nope\x09y\x01x", "graph badly formed"),
     ("/msgraph/v1.0/", b"nope\x80x?b=\x01x", "graph invalid url"),
     ("/github", b"?b=\x80x", "github"),
-    ("/s3/", b"no-such-bucket\xc3\xa9x/nope", "?"),
+    ("/s3/", b"no-such-bucket\xc3\xa9x/nope", "? closed"),
     ("/s3/", b"no-such-bucket\xc3\xa9\x01x/nope", "? closed"),
     ("/s3/", b"no-such-bucket\x01\xc3\xa9x/nope", "? closed"),
     ("/s3/", b"no-such-bucket\x01\x80x/nope", "? closed"),
@@ -204,6 +204,13 @@ _BACKSLASH_FIRST_METHODS = [
     (b"POST", "/s3", b"\\nope", "s3 InvalidBucketName \\nope"),
     (b"POST", "", b"\\drive/v3/about", "google 1555 kept"),
     (b"HEAD", "", b"\\drive/v3/about", "google 1555 kept"),
+    (b"POST", "", b"\\batch/gmail/v1", "google 1555 kept"),
+    (b"POST", "", b"\\batch/calendar/v3", "google 1555 kept"),
+    (b"POST", "", b"\\batch/tasks/v1", "google 1555 kept"),
+    (b"POST", "", b"\\batch", "google batch kept"),
+    (b"POST", "", b"\\batch/", "google batch kept"),
+    (b"POST", "", b"\\batch/drive/v3", "as /batch/drive/v3"),
+    (b"POST", "", b"\\drive/v3x", "as /drive/v3x"),
 ]
 
 
@@ -874,6 +881,15 @@ _PRINTABLE = [
     ),
     # and S3's empty 400 for a `%00` or a broken escape, which comes ahead of the `\`'s
     *(("/s3", b"\\" + rest, "s3 empty") for rest in (b"nope%00x", b"nope%zzx")),
+    # a raw byte after the `\`: the front door's page for the `\`, and on S3 the bucket named with
+    # the byte read as it reads one, or its 505 for a space
+    ("/github", b"\\rate_limit\x80", "github"),
+    ("/slack", b"\\api/auth.test\x80", "slack"),
+    ("/notion", b"\\v1/users\x80", "cloudflare page"),
+    ("/msgraph", b"\\v1.0/me\x80", "graph invalid url"),
+    ("/s3", b"\\nope\x80", "s3 InvalidBucketName \\nope?"),
+    ("/s3", b"\\nope\x01", "s3 InvalidBucketName \\nope&#1;"),
+    ("/s3", b"\\nope x", "s3 505"),
     # Drive and Gmail, which are served at their own paths, so that nothing but the `\` is ahead of
     # the path real is sent: the paths ``request_target._backslash_first_at_google`` takes, and a
     # raw byte beside one; a path of Backlot's own is left to uvicorn
@@ -885,6 +901,10 @@ _PRINTABLE = [
             b"drive/v3/about",
             b"drive/v3/files",
             b"drive/v3/nope",
+            b"drive/v2",
+            b"drive/v2/",
+            b"drive/v2/about",
+            b"drive/v2/nope",
             b"%64rive/v3/about",
             b"gmail",
             b"gmail/v1x",
@@ -903,6 +923,62 @@ _PRINTABLE = [
             (b"gmail/v1/users/me/profile\x01", "google 54"),
             (b"drive/v3/about\tx", "google 1555"),
             (b"drive/v3/about x", "google 1555"),
+        )
+    ),
+    # the batch endpoint, which is served at its own path: the paths under it
+    # ``request_target._backslash_first_at_google`` takes, and a raw byte beside one
+    *(
+        ("", b"\\" + rest, "google 1555 kept")
+        for rest in (
+            b"batch/gmail",
+            b"batch/gmail/",
+            b"batch/gmail/v1",
+            b"batch/gmail/v1/",
+            b"batch/gmail/v1/x",
+            b"batch/gmail/v1x",
+            b"batch/gmail/v2",
+            b"batch/%67mail/v1",
+            b"batch/calendar",
+            b"batch/calendar/",
+            b"batch/calendar/v2",
+            b"batch/calendar/v3",
+            b"batch/tasks/v1",
+            b"batch/tasks/v1/",
+            b"batch/tasks/v1/x",
+            b"batch/gmail/v1\x80x",
+        )
+    ),
+    *(("", b"\\" + rest, "google batch kept") for rest in (b"batch", b"batch/", b"%62atch")),
+    *(
+        ("", b"\\" + rest, answer)
+        for rest, answer in ((b"batch/gmail/v1\x01x", "google 54"), (b"batch?b=\tx", "google 1555"))
+    ),
+    # past those, under the prefixes of ``request_target._WWW_GOOGLEAPIS`` the `\` is read as a `/`
+    *(
+        ("", b"\\" + rest, "as /" + rest.decode())
+        for rest in (
+            b"drive/v3x",
+            b"drive",
+            b"drivex",
+            b"drive%2Fv3/about",
+            b"drive/v3%2Fabout",
+            b"drive/v2x",
+            b"drive/v1/about",
+            b"upload",
+            b"upload/drive/v3/files",
+            b"batch/x",
+            b"batch/gmailx",
+            b"batch/gmail%2Fv1",
+            b"batch/calendarx",
+            b"batch/tasks",
+            b"batch/tasks/",
+            b"batch/tasks/v1x",
+            b"batch/tasks/v2",
+            b"batch/drive/v3",
+            b"batch/drive/v3x",
+            b"batch/docs/v1",
+            b"batch/sheets/v4",
+            b"batch/slides/v1",
         )
     ),
     ("", b"\\_meta/overlay", "uvicorn"),
@@ -1285,6 +1361,7 @@ _KEEPS_THE_CONNECTION = {
     "cloudflare empty",
     "graph empty",
     "google 1555 kept",
+    "google batch kept",
     "slack 404 empty",
     "cloudfront 403",
     "cloudflare forbidden",
@@ -1319,6 +1396,7 @@ _PAGES = {
     "slack 404 empty": (404, None, b""),
     "google 54": (400, "text/html; charset=UTF-8", request_target.GOOGLE_PAGE_54),
     "google 1555": (400, "text/html; charset=UTF-8", request_target.GOOGLE_PAGE_1555),
+    "google batch": (400, "text/plain; charset=utf-8", b"400 Bad Request"),
     "cloudflare page": (400, "text/html", request_target.CLOUDFLARE_PAGE),
     "cloudflare empty": (400, None, b""),
     "cloudflare forbidden": (403, "text/html", bracketed_host.CLOUDFLARE_FORBIDDEN),
@@ -1688,3 +1766,38 @@ def test_a_request_line_with_multiple_spaces_after_the_method(live_server):
         resets = zip(_RESET.findall(one_body), _RESET.findall(multi_body))
         assert {int(second) - int(first) for first, second in resets} <= apart
         assert one_status.startswith("HTTP/1.1 200")
+
+
+def test_github_rate_limit_a_long_target_and_a_head_over_a_socket(live_server):
+    """Rows of the `fasthttp` front (``backlot.main._github_rate_limit_front``) over a socket, a
+    length being the target's from after `/github`."""
+    base_url, _settings = live_server
+
+    def target(path: bytes, length: int) -> bytes:
+        return b"/github" + path + b"?a=" + b"x" * (length - len(path + b"?a="))
+
+    served = (200, "application/json; charset=utf-8", None, None)
+    front = (404, "text/plain; charset=utf-8", "13", b"404 Not Found")
+    head = (404, "text/plain; charset=utf-8", "13", b"")
+    rows = [
+        (b"GET", target(b"/rate_limit", 8_192), served),
+        (b"GET", target(b"/rate_limit", 32_768), served),
+        (b"HEAD", b"/github/rate_limit", head),
+        (b"HEAD", target(b"/rate_limit", 8_192), head),
+        (b"POST", b"/github/rate_limit", front),
+        (b"GET", b"/github/rate_limitx", front),
+        (b"GET", target(b"/rate_limit/", 8_192), front),
+    ]
+    got, expected = {}, {}
+    for method, sent, answer in rows:
+        status, headers, body = _send(base_url, method, sent, None)
+        key = (method, sent[: len(b"/github/rate_limit") + 1], len(sent) - len(b"/github"))
+        length = None if answer[2] is None else headers.get("content-length")
+        got[key] = (
+            status,
+            headers.get("content-type"),
+            length,
+            None if answer[3] is None else body,
+        )
+        expected[key] = answer
+    assert got == expected

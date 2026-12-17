@@ -71,6 +71,7 @@ DRIVE, GMAIL, EDITOR = "drive", "gmail", "editor"
 # condition.
 _PREFIX_FAMILY = (
     ("/drive/v3", DRIVE),
+    ("/drive/v2", DRIVE),
     ("/gmail/v1", GMAIL),
     ("/docs/v1", EDITOR),
     ("/sheets/v4", EDITOR),
@@ -210,7 +211,8 @@ def sorting_not_supported_fulltext() -> GoogleError:
 
 
 def not_found_file(file_id: str) -> GoogleError:
-    """Drive's not-found, which names the id so a batch caller can tell which request failed."""
+    """Drive's not-found, which names the id so a batch caller can tell which request failed.
+    files.list names none for a parent it cannot find: `File not found: .` (2026-11-28)."""
     return GoogleError(404, f"File not found: {file_id}.", reason="notFound", location="fileId")
 
 
@@ -222,6 +224,16 @@ def permission_denied() -> GoogleError:
         "The caller does not have permission",
         reason="forbidden",
         status="PERMISSION_DENIED",
+    )
+
+
+def insufficient_file_permissions() -> GoogleError:
+    """Drive's `GET /drive/v3/files/{fileId}/permissions` refusal for a caller without edit access,
+    measured 2026-12-15."""
+    return GoogleError(
+        403,
+        "The user does not have sufficient permissions for this file.",
+        reason="insufficientFilePermissions",
     )
 
 
@@ -261,6 +273,32 @@ def supports_all_drives_required() -> GoogleError:
     )
 
 
+def include_items_from_all_drives_required() -> GoogleError:
+    return GoogleError(
+        403,
+        "The includeItemsFromAllDrives parameter must be set to true when driveId is specified "
+        "or corpora contains drive or allDrives.",
+        reason="includeTeamDriveItemsRequired",
+    )
+
+
+def drive_id_requires_drive_corpora() -> GoogleError:
+    return GoogleError(
+        403,
+        "The driveId parameter must be specified if and only if corpora is set to drive.",
+        reason="teamDriveIdRequiresTeamDriveCorpora",
+    )
+
+
+def not_found_shared_drive(drive_id: str) -> GoogleError:
+    return GoogleError(
+        404,
+        f"Shared drive not found: {drive_id}",
+        reason="notFound",
+        location="driveId",
+    )
+
+
 def domain_admin_privilege_required() -> GoogleError:
     """`drives.list` asked for a domain administrator's access, from a Workspace member who is not
     one. No `location` and no `status`, measured 2026-10-06."""
@@ -269,6 +307,17 @@ def domain_admin_privilege_required() -> GoogleError:
         "The requesting user does not have the administrator privilege required to list or manage "
         "all shared drives.",
         reason="noListTeamDrivesAdministratorPrivilege",
+    )
+
+
+def insufficient_spaces_scopes() -> GoogleError:
+    """`files.list` asked for a space other than `drive`, from a token with the `drive` scope. No
+    `status`. The measurement is ``routers.google._drive_listed_spaces``'s."""
+    return GoogleError(
+        403,
+        "The granted scopes do not give access to all of the requested spaces.",
+        reason="insufficientScopes",
+        location="spaces",
     )
 
 
@@ -487,7 +536,8 @@ def invalid_max_results() -> GoogleError:
 
 
 def failed_precondition(message: str) -> GoogleError:
-    """The editor APIs' "right shape, wrong state" 400 — an Office file read as a native doc."""
+    """The editor APIs' "right shape, wrong state" 400 — an Office file read as a native doc — and
+    Gmail's ``Precondition check failed.`` (``routers.google.gmail_messages_list``)."""
     return GoogleError(400, message, reason="failedPrecondition", status="FAILED_PRECONDITION")
 
 
@@ -611,10 +661,16 @@ _UNREGISTERED_CALLER_OPERATIONS = tuple(
 
 # The RPC each operation's missing-credential 401 names, by its HTTP method and path, measured
 # 2026-10-26 on `sheets.googleapis.com`, on 2026-10-27 for the last three, which are not served
-# and answer this 401 all the same, and on 2026-10-28 and 2026-10-29 on `docs.googleapis.com`.
+# and answer this 401 all the same, and on 2026-10-28 and 2026-10-29 on `docs.googleapis.com`; on
+# 2026-11-27 (UTC) on `www.googleapis.com` for Drive v2's `about`, which is not served either.
 _SHEETS_RPC = "google.apps.sheets.v4.SpreadsheetsService"
 _DOCS_RPC = "google.apps.docs.v1.DocumentsService"
 _RPC_METHODS = (
+    (
+        "GET",
+        re.compile(r"/drive/v2/about"),
+        ("google.apps.drive.v2.DriveAbout.Get", "drive.googleapis.com"),
+    ),
     (
         "POST",
         re.compile(r"/docs/v1/documents"),

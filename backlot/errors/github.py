@@ -51,6 +51,8 @@ ROUTE_DOCS: dict[str, str] = {
     "/github/orgs/{org}/repos": _DOCS + "repos/repos#list-organization-repositories",
     "/github/user/repos": _DOCS + "repos/repos#list-repositories-for-the-authenticated-user",
     "/github/repos/{owner}/{repo}": _DOCS + "repos/repos#get-a-repository",
+    # the agents backend's own 404 names the root (`automation_configuration`)
+    "/github/agents/repos/{owner}/{repo}/automations/configuration": DOCS_ROOT,
     "/github/repos/{owner}/{repo}/issues": _DOCS + "issues/issues#list-repository-issues",
     "/github/repos/{owner}/{repo}/issues/comments/{comment_id}": (
         _DOCS + "issues/comments#get-an-issue-comment"
@@ -110,6 +112,11 @@ def owns(path: str) -> bool:
     return path.startswith(PREFIX)
 
 
+#: Read by `backlot.errors.refusal_response`: on this envelope's paths, a refusal body that is a
+#: JSON object goes out through `backlot.errors.atlassian.uppercase_control_escapes`.
+uppercase_control_hex = True
+
+
 #: What real's JSON responses declare, 200 and error alike, on every GitHub route measured but one.
 JSON_MEDIA_TYPE = "application/json; charset=utf-8"
 
@@ -145,6 +152,10 @@ def json_media_type(path: str, status_code: int) -> str:
     2026-09-07), so on this path only the statuses the backend answers, 200 and 422, go without it.
     A wrong method on the path is Starlette's 405 here, the gateway's 404 on real, and both are
     the gateway's shape, charset included.
+
+    The agents backend's own answers go without the charset too, but its 403 has the path and the
+    status of the spent-window 403, which carries it, so they are told apart where they are made
+    (:func:`backlot.routers.github.answered_by_the_agents_backend`) rather than here.
 
     The parameter changes no byte of the body, JSON being UTF-8 by definition; what it changes is
     the header a client or a recorded fixture compares as a string. Imported lazily, as
@@ -307,3 +318,59 @@ def validation_body(path: str, errors) -> tuple[int, dict]:
         "errors": entries,
         "status": "422",
     }
+
+
+def head_content_length(request: Request, status_code: int) -> bool:
+    """Whether a `HEAD` declares the length of the body its `GET` would have carried: it does, but
+    for a 200 that ``backlot.main.report_github_validators`` gzipped, whose `HEAD` declares none
+    as its `GET` declares none (api.github.com, 2026-12-09 (UTC), a `HEAD` with
+    `Accept-Encoding: gzip` of `/repos/psf/requests` and of its issue and tag listings).
+    """
+    return not getattr(request.state, "github_gzipped", False)
+
+
+def head_method_not_allowed(request: Request, response: Response) -> Response | None:
+    """The 405 for a `HEAD` on an `/agents/automations` operation, or on an `/agents/repos` or
+    `/agents/tasks` one, or ``None`` where the `HEAD` stays the GET's answer.
+
+    Real's agents backend serves no `HEAD` on the operations it publishes there: with a token that
+    resolves, `HEAD /agents/automations`, `/agents/automations/2`, `/agents/automations/1/tasks`
+    and `/agents/automations/available-tools` were each the 405 with `Allow: GET` and no
+    `content-type` and no `content-length`, on `core` (measured against api.github.com on
+    2026-11-22), counted as the GET is and with no version echo, an unknown version pinned or not
+    (2026-11-23). On an `/agents/repos` or `/agents/tasks` operation the 405 names the methods of
+    :data:`backlot.routers.github._AGENT_HEAD_ALLOW`, one `Allow` line each. The credential is read
+    before the 405 — with no `Authorization` or a bad bearer each was the 401 — so the GET's answer
+    decides: its answers a token that resolves gets are refused this way — the 404 the automation
+    reads give, the 200, the 422s and the 404s of :data:`backlot.routers.github._AGENT_TASK_READS`,
+    measured on api.github.com on 2026-11-25, each an answer the backend gives a token alone; the
+    200 of a repository's automation configuration (2026-12-14); and the 405 of a tag membership,
+    which gets its `Allow` lines once. A `HEAD` on a path no operation names keeps the GET's answer:
+    the JSON 404 on `/agents/automations/1/nosuch` and `/agents/automations/`, and the text 404 on
+    `/agents/repos/{o}/{r}/nosuch` and `/agents/tasks/1/nosuch` (2026-11-24). One on an operation
+    spelt in another case keeps the GET's text 404 (`/AGENTS/automations`, 2026-11-23;
+    `/AGENTS/repos/{o}/{r}/tasks`, 2026-11-24). Imported lazily, as :func:`_routes` is, so the
+    dependency between this package and the router stays one-way.
+    """
+    from backlot.routers.github import agent_head_allow, is_an_automations_operation
+
+    if response.status_code not in (200, 404, 405, 422):
+        return None
+    if is_an_automations_operation("GET", request.scope["path"]):
+        allow = ("GET",)
+    else:
+        allow = agent_head_allow("GET", request.scope["path"])
+        if allow is None:
+            return None
+    headers = {
+        name: value
+        for name, value in response.headers.items()
+        if name.lower() not in ("content-type", "content-length", "allow")
+    }
+    refusal = Response(status_code=405, headers=headers)
+    for method in allow:
+        refusal.headers.append("allow", method)
+    # Starlette adds a `content-length` of the empty body at construction; real sends none.
+    if "content-length" in refusal.headers:
+        del refusal.headers["content-length"]
+    return refusal

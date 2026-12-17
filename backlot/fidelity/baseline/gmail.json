@@ -197,10 +197,6 @@
           "kind": "missing_param",
           "severity": "gap"
         },
-        "includeSpamTrash": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "key": {
           "kind": "missing_param",
           "severity": "gap"
@@ -514,10 +510,6 @@
           "severity": "gap"
         },
         "fields": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "includeSpamTrash": {
           "kind": "missing_param",
           "severity": "gap"
         },

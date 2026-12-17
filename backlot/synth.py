@@ -49,6 +49,11 @@ def hnum(seed: str, start: int = 0, length: int = 8, salt: str = "") -> int:
     return int(h[start : start + length] or h[:length], 16)
 
 
+def cloudflare_ray_id(seed: str) -> str:
+    """A stable 16-character lower-case hex id for a synthesized Cloudflare response."""
+    return _digest("cloudflare-ray:" + seed)[:16]
+
+
 def pick(seed: str, seq, salt: str = ""):
     """Deterministically choose one element of ``seq`` for this doc."""
     seq = list(seq)
@@ -536,6 +541,16 @@ def atlassian_cloud_id(org: str) -> str:
     Through :func:`_uuid_from` because real's is a v4 UUID, which a raw digest slice is not.
     """
     return _uuid_from("cloudid:" + org)
+
+
+def confluence_media_client_id(org: str) -> str:
+    """The `clientId` of a body representation's `mediaToken` member, and its token's `iss`.
+
+    Real's was one v4 UUID on two pages read by one account (Confluence Cloud, 2026-11-17), and
+    nothing in a corpus derives it, so it is seeded from the org name, as
+    :func:`atlassian_cloud_id` is.
+    """
+    return _uuid_from("confluence-media-client:" + org)
 
 
 def github_login(email: str) -> str:

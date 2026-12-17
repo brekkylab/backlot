@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -543,6 +544,34 @@ def outcome(call, *args, **kwargs):
         return f"raised {type(e).__name__}"
 
 
+#: The headers api.hubapi.com and api.notion.com sent with Cloudflare's 403 block page, and
+#: `Connection` absent: neither closed the connection.
+CLOUDFLARE_BLOCK_HEADERS = {
+    "content-type": "text/html; charset=UTF-8",
+    "cache-control": "private, max-age=0, no-store, no-cache, must-revalidate, post-check=0, "
+    "pre-check=0",
+    "expires": "Thu, 01 Jan 1970 00:00:01 GMT",
+    "referrer-policy": "same-origin",
+    "x-frame-options": "SAMEORIGIN",
+    "connection": None,
+}
+
+
+def cloudflare_blocked(r) -> tuple:
+    """``r``'s status, the headers of :data:`CLOUDFLARE_BLOCK_HEADERS` and the SHA-256 of its body
+    with its Ray ID read as `<RAY>` and the address `sent_as` sends from as `<IP>`."""
+    body = re.sub(
+        rb'(Cloudflare Ray ID: <strong class="font-semibold">)[0-9a-f]{16}(</strong>)',
+        rb"\1<RAY>\2",
+        r.content,
+    )
+    body = re.sub(
+        rb'(<span class="hidden" id="cf-footer-ip">)127\.0\.0\.1(</span>)', rb"\1<IP>\2", body
+    )
+    headers = {name: r.headers.get(name) for name in CLOUDFLARE_BLOCK_HEADERS}
+    return r.status_code, headers, hashlib.sha256(body).hexdigest()
+
+
 def http_row(method, target, sent, body, credential, status, media_type, answer, id, answered=None):
     """A row of an HTTP layer's table: the request, the credential, and the answer, ``answered``
     naming headers on it. ``target`` is a path after the vendor's prefix where it starts with a
@@ -745,9 +774,12 @@ def crawl_jira(client, headers):
     while True:
         # real refuses an empty `jql` outright, and an `ORDER BY` is not a search restriction:
         # `order by created` draws the same refusal (measured 2026-09-16). `project is not EMPTY`
-        # is a 200 there and restricts nothing here either, since `_project_from_jql` filters on a
-        # `project =`.
-        p = {"maxResults": 6, "jql": "project is not EMPTY"}
+        # is a 200 there and restricts nothing here either, since `_project_from_jql` leaves an
+        # `is` clause unread.
+        #
+        # The crawl reads each issue's key, so it asks for a field: with no `fields` a search
+        # issue is the id alone (see `_jira_issue`).
+        p = {"maxResults": 6, "jql": "project is not EMPTY", "fields": "summary"}
         if token:
             p["nextPageToken"] = token
         j = client.get("/atlassian/rest/api/3/search/jql", headers=headers, params=p).json()

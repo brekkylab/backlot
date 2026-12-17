@@ -266,6 +266,10 @@ def test_gmail_q_parse_and_match():
         ("after:\t2026/10/01", "after: 2026/10/01", {}),
         ("has: attachment", "has: attachment", {}),
         ("newer_than: 7d", "newer_than: 7d", {}),
+        ('subject:"log in: - now"', "", {"subject": ["log in: - now"]}),
+        ('"sign in: . now"', '"sign in: . now"', {}),
+        ("in: \xa0 inbox", "inbox", {"": ["\xa0"]}),
+        ('-has:("a b")', "", {"-has": ['("ab")']}),
     ],
 )
 def test_gmail_operators_read_across_whitespace(q, free, ops):
@@ -798,6 +802,24 @@ def test_gmail_empty_operator_over_the_wire(tmp_path):
         ('subject:" (from:bob', ("", {"": ['subject:" (from:bob']})),
         ('probe subject:" (from:bob', ("", {"": ['subject:" (from:bob']})),
         ('-subject:" (from:bob', ("", {})),
+        # The measurements in `_parse_gmail_q`'s `_take`, at `_GMAIL_LONE_QUOTE_UNCLOSED` and in
+        # `_gmail_group_items`.
+        ('"probe from:me"', ('"probe from:me"', {})),
+        ('"from:me probe"', ('"from:me probe"', {})),
+        ('"NOT from:me"', ('"NOT from:me"', {})),
+        ('"(NOT from:me)"', ('"(NOT from:me)"', {})),
+        ('"(from:me) probe"', ('"(from:me) probe"', {})),
+        ('"(probe from:me)"', ('"(probe from:me)"', {})),
+        ('""', ("", {})),
+        ('"()"', ("", {})),
+        ('"( )"', ("", {})),
+        ('subject:"(from:me', ("", {"": ['subject:"(from:me']})),
+        ('-subject:"(probe', ("", {})),
+        ('subject:"(from:me)', ("", {"subject": ["from:me"]})),
+        ('subject:"(probe"', ("", {"subject": ["probe"]})),
+        ('subject:"(probe)"', ("", {"subject": ["probe"]})),
+        ('subject:"[probe]"', ("", {"subject": ["probe"]})),
+        ('label:"(inbox)', ("", {"label": ["inbox"]})),
         ("-(probe NOT)", ("", {"-w": ["probe"]})),
         ('NOT "" probe', ("", {"-w": ["probe"]})),
         ("-\u00a0probe", ("", {"-w": ["\u00a0probe"]})),
@@ -918,6 +940,29 @@ def test_gmail_bare_not_and_no_break_space_over_the_wire(tmp_path):
         assert ids('-"(from:bob)"') == not_from_bob
         assert ids('"(from:bob to:ava)"') == set()
         assert ids('-subject:" (from:bob') == every
+        for q in (
+            '"probe from:ava"',
+            '"NOT from:ava"',
+            '"(from:ava) probe"',
+            'subject:"(from:ava',
+            'subject:"(from:ava)',
+            'subject:"(rollout',
+            'from:"(bob',
+            'subject:"(rollout) from:bob',
+        ):
+            assert ids(q) == set(), q
+        assert ids('""') == ids('"()"') == ids('-subject:"(rollout') == every
+        rollout = ids("subject:rollout")
+        assert rollout and rollout != every
+        for q in (
+            'subject:"(rollout"',
+            'subject:"(rollout)"',
+            'subject:"[rollout]"',
+            'subject:"(rollout)',
+        ):
+            assert ids(q) == rollout, q
+        assert ids('label:"(inbox)"') == ids('label:"(inbox)') == ids("label:inbox")
+        assert ids('-label:"(inbox)') == every - ids("label:inbox")
 
 
 def test_github_search_q_parse():
@@ -936,6 +981,17 @@ def test_github_search_q_parse():
 
     # `state:` says nothing about a file, so code search leaves it as text rather than swallowing it
     assert _parse_q("state:closed thing", _GH_CODE_QUALS) == ("state:closed thing", {})
+
+    # A separator U+001C-U+001F stays free text on either side of a qualifier. Written as escapes,
+    # never as literal control characters in the source.
+    for sep in ("\u001c", "\u001d", "\u001e", "\u001f"):
+        assert _parse_q(f"{sep} is:issue", _GH_ISSUE_QUALS) == (sep, {"is": ["issue"]})
+        assert _parse_q(f"is:issue{sep}", _GH_ISSUE_QUALS) == (sep, {"is": ["issue"]})
+    # Other whitespace collapses to one space and is stripped from the ends.
+    assert _parse_q("  repo:acme/gateway\tis:pr   refill\t bug  ", _GH_ISSUE_QUALS) == (
+        "refill bug",
+        {"repo": ["acme/gateway"], "is": ["pr"]},
+    )
 
 
 def test_fts_notion_search(db):

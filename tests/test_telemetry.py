@@ -23,6 +23,7 @@ import pytest
 import backlot
 from backlot import store, telemetry
 from backlot.config import get_settings
+from backlot.errors.atlassian import tomcat_page
 from backlot.server import HELLO_CORPUS
 from backlot.telemetry import clients, enabled, errors, naming, notice, recorder
 from backlot.telemetry.errors import error_class
@@ -191,14 +192,14 @@ def test_each_way_to_start_a_server_can_turn_it_off(monkeypatch, hello, capsys, 
             os.environ.pop("BACKLOT_TELEMETRY", None)
             get_settings.cache_clear()
             assert isinstance(runner.invoke(backlot.cli.app, argv).exception, _Started)
-        for telemetry in (True, False):
+        for telemetry_on in (True, False):
             os.environ.pop("BACKLOT_TELEMETRY", None)
             capsys.readouterr()
             # serve()'s notice names the endpoint the child sends to, `ENDPOINT` as the recorder
             # module writes it, however this process's exporter is pointed.
             with _ExportTo(UNREACHABLE):
                 with pytest.raises(_Started):
-                    with backlot.server.serve(data_dir=hello.data_dir, telemetry=telemetry):
+                    with backlot.server.serve(data_dir=hello.data_dir, telemetry=telemetry_on):
                         pass
                 seen.append(notice(ENDPOINT) in capsys.readouterr().err)
     assert seen == [True, False, True, False, None, True, "0", False]
@@ -359,6 +360,7 @@ def test_jerseys_out_of_bounds_500_carries_its_own_code():
             b'{"message":"No content found with id: ContentId{id=1}"}',
             "content_not_found",
         ),
+        ("confluence", 406, tomcat_page(406).encode(), ""),
         (
             "fireflies",
             200,
@@ -504,6 +506,20 @@ TEAM = "/msgraph/v1.0/teams/778451ab-3734-4e45-beba-caf1bd343541"
                 "not_found",
                 "unsupported",
             ),
+        ),
+        # The empty 404 of `answer_an_automation_or_its_tasks_with_an_empty_404` in `backlot.main`
+        # and the agents backend's text 404 carry no JSON `message`, so no error code.
+        (
+            "GET",
+            "/github/agents/automations/1",
+            {},
+            ("github", "unmatched", "unknown", 404, None, "client"),
+        ),
+        (
+            "GET",
+            "/github/AGENTS/automations",
+            {},
+            ("github", "unmatched", "unknown", 404, None, "client"),
         ),
         (
             "POST",
@@ -1037,6 +1053,12 @@ OLD_VERSION = {"X-GitHub-Api-Version": "1999-01-01"}
             {"headers": {"Content-Type": "text/plain"}, "content": b"x"},
             "unsupported_media_type",
         ),
+        (
+            "POST",
+            f"{J}/search/jql",
+            {"headers": {"Content-Type": "foo"}, "content": b"x"},
+            "unsupported_media_type",
+        ),
         ("GET", f"{J}/serverInfo", {"headers": {"Accept": "text/csv"}}, "not_acceptable"),
         ("DELETE", f"{J}/serverInfo", {}, "method_not_allowed"),
         ("OPTIONS", f"{J}/serverInfo", {"headers": {}}, "unauthenticated"),
@@ -1229,6 +1251,7 @@ def test_a_spent_github_window_is_a_rate_limit(hello):
 # no credential, so that each place that marks one ``answered_5xx`` is reached.
 _VENDOR_5XX = [
     ("GET", f"{W}/space", "Content-Type", "text/plain;charset=", 500, None),
+    ("POST", f"{W}/content", "Content-Type", "multipart/form-data", 500, None),
     ("OPTIONS", f"{W}/space", "Content-Type", "text/plain;charset=", 500, None),
     ("GET", f"{W}/space", "Accept", "application/json;Q=abc, text/plain", 500, None),
     ("GET", f"{W}/nopesuchroute", "Accept", "application/json;q=2", 500, None),

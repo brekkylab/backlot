@@ -222,11 +222,40 @@ UUID_SHAPE = re.compile(
 )
 _UUID_LIKE = re.compile(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 
+# A team id as `searchIssues`' `teamId` and `TeamFilter.id` take it: a UUID of version 1-8 and
+# variant 8-b, the nil UUID and the all-`f` one, in either case. Measured 2026-10-22 on `teamId`,
+# where version 0 or 9, variant c, no dashes and a trailing space were refused, and on 2026-12-07
+# and 2026-12-08 on `team: {id: {eq: …}}`, where version 0 or 9, variant 1 or c, no dashes, braces,
+# a letter past `f`, a last group of 11 digits, `"not-a-uuid"` and `""` were refused. The issue id's
+# comparator refuses the nil UUID (`UUID_SHAPE`), so the two shapes differ.
+TEAM_UUID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+    r"|0{8}-0{4}-0{4}-0{4}-0{12}|f{8}-f{4}-f{4}-f{4}-f{12}",
+    re.IGNORECASE,
+)
+
 
 def argument_validation_error() -> GraphQLError:
     """The error Linear's id comparators answer for a value they refuse: a 200 whose `errors` carry
     `Argument Validation Error` with code INVALID_INPUT (measured 2026-09-03)."""
     return GraphQLError("Argument Validation Error", extensions={"code": "INVALID_INPUT"})
+
+
+def as_served_id(value: str) -> str:
+    """``value``, an id as a client sent it, in lower case, the case ``synth._uuid_from`` writes
+    every Linear id Backlot serves in.
+
+    Measured against Linear POST /graphql on 2026-11-28: `issue`, `team` and `workflowState`
+    given an id upper-cased answered with the entity, as did `user` given the viewer's id
+    upper-cased; `issues` filtered on `id: {eq}` or `id: {in}` with an issue's id upper-cased
+    answered with that issue, and on `team: {id: {eq}}` with the team's id upper-cased with an
+    issue of the team. On 2026-12-06, in a workspace of one team and 8 issues,
+    `team: {id: {in: [<UPPER>]}}` kept every issue and `team: {id: {neq: <UPPER>}}` and
+    `{nin: [<UPPER>]}` none, as `neq` with the id as served did, and `id: {neq: <UPPER>}` and
+    `{nin: [<UPPER>]}` kept every issue but the one it names. A lookup by identifier or by team
+    key is handed the value as sent.
+    """
+    return value.lower()
 
 
 def _refuse_malformed_uuids(spec: dict | None) -> None:
@@ -246,6 +275,78 @@ def _refuse_malformed_project_ids(spec: dict | None) -> None:
     ``_resolve_issue_ids``, already recurses this way."""
     for sub in _through_and_or(spec):
         _refuse_malformed_uuids(sub.get("id"))
+
+
+def _team_id_validation_error(op: str, raw) -> GraphQLError:
+    """The refusal itself, as api.linear.app answered `team: {id: {eq: "not-a-uuid"}}`, `{eq: ""}`,
+    `{neq: ""}` and `{in: [""]}` on 2026-12-07: `Argument Validation Error` with code
+    `INVALID_INPUT` and a `validationErrors` tree nested down `team`, `id`, then the operator, whose
+    leaf holds the `isUuid` constraint, `{op} must be a UUID` or, on a list,
+    `each value in {op} must be a UUID`. Beside the tree are `type` and `userError`, and no
+    `userPresentableMessage`."""
+    comparator = {op: raw}
+    message = (
+        f"each value in {op} must be a UUID" if op in ("in", "nin") else f"{op} must be a UUID"
+    )
+    return GraphQLError(
+        "Argument Validation Error",
+        extensions={
+            "code": "INVALID_INPUT",
+            "validationErrors": [
+                {
+                    "target": {"team": {"id": comparator}},
+                    "value": {"id": comparator},
+                    "property": "team",
+                    "children": [
+                        {
+                            "target": {"id": comparator},
+                            "value": comparator,
+                            "property": "id",
+                            "children": [
+                                {
+                                    "target": comparator,
+                                    "value": raw,
+                                    "property": op,
+                                    "children": [],
+                                    "constraints": {"isUuid": message},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+            "type": "invalid input",
+            "userError": True,
+        },
+    )
+
+
+def _refuse_non_uuid_team_ids(spec: dict | None) -> None:
+    """The `isUuid` gate over every ``id`` a ``TeamFilter`` reaches, the nested ones included
+    (``_through_and_or``, as ``_refuse_malformed_project_ids`` reads a ``ProjectFilter``). A value
+    :data:`TEAM_UUID` does not take is refused with :func:`_team_id_validation_error`, so an id of
+    that shape no team has stays an empty page. ``eq: null`` and ``neq: null`` are conditions like
+    any comparator's null operand (``_Comparator.render``), but ``in: null`` and ``nin: null`` are
+    api.linear.app's `Internal server error` (measured 2026-12-07), not a condition at all."""
+    for sub in _through_and_or(spec):
+        id_spec = sub.get("id") if isinstance(sub, dict) else None
+        if not isinstance(id_spec, dict):
+            continue
+        for op, raw in id_spec.items():
+            if raw is None:
+                if op in ("in", "nin"):
+                    raise GraphQLError(
+                        "Internal server error",
+                        extensions={
+                            "code": "INTERNAL_SERVER_ERROR",
+                            "type": "internal error",
+                            "userError": False,
+                        },
+                    )
+                continue
+            values = raw if isinstance(raw, list) else [raw]
+            if any(v is None or not TEAM_UUID.fullmatch(str(v)) for v in values):
+                raise _team_id_validation_error(op, raw)
 
 
 def _through_and_or(spec):
@@ -399,19 +500,25 @@ class _Comparator:
                     parts.append(f"({self.col} IS NULL OR {self.col} NOT IN ({marks}))")
                 params += vals
             elif op == "contains":
-                parts.append(f"{self.col} LIKE ? ESCAPE '\\'")
-                params.append(f"%{_like(v)}%")
+                # api.linear.app/graphql matched `contains`, `startsWith` and `endsWith` in the case
+                # written on an issue's title and state name (2026-11-28) and on its description,
+                # comment body, team name and creator's name, display name and email (2026-12-02),
+                # and `containsIgnoreCase` on the title, state name, description and comment body
+                # with the case folded. instr() and substr() compare the text as stored, where LIKE
+                # folds ASCII case.
+                parts.append(f"instr({self.col}, ?) > 0")
+                params.append(v)
             elif op == "containsIgnoreCase":
                 # SQLite LIKE is already ASCII case-insensitive; lower() on both sides keeps it
                 # correct for non-ASCII too, at the cost of the index (a contains scan anyway).
                 parts.append(f"lower({self.col}) LIKE lower(?) ESCAPE '\\'")
                 params.append(f"%{_like(v)}%")
             elif op == "startsWith":
-                parts.append(f"{self.col} LIKE ? ESCAPE '\\'")
-                params.append(f"{_like(v)}%")
+                parts.append(f"substr({self.col}, 1, length(?)) = ?")
+                params.extend((v, v))
             elif op == "endsWith":
-                parts.append(f"{self.col} LIKE ? ESCAPE '\\'")
-                params.append(f"%{_like(v)}")
+                parts.append(f"substr({self.col}, length({self.col}) - length(?) + 1) = ?")
+                params.extend((v, v))
             elif op == "eqIgnoreCase":
                 parts.append(f"lower({self.col}) = lower(?)")
                 params.append(v)
@@ -453,6 +560,13 @@ def _derived_in(conn, column: str, derive, spec: dict) -> tuple[str, list]:
     """Compile a comparator over a *derived* value (``state.type``, ``team.key``) by evaluating
     the derivation over the column's distinct values and emitting an ``IN`` over the names that
     match. Exact, because the derivation is a pure function of the column."""
+    if derive is synth.linear_team_id:  # an id in either case names its team, see `as_served_id`
+        spec = {
+            op: [as_served_id(v) for v in raw]
+            if isinstance(raw, list)
+            else raw and as_served_id(raw)
+            for op, raw in spec.items()
+        }
     names = _distinct(conn, column)
     # Reuse the comparator machinery by testing each derived value against it in Python.
     matched = [n for n in names if _matches(derive(n), spec)]
@@ -926,6 +1040,7 @@ def _issue_parts(conn, flt: dict, team_keys: dict | None) -> tuple[str, list, bo
                 )
             )
         elif key == "team":
+            _refuse_non_uuid_team_ids(spec)
             add(
                 *_sub_filter(
                     conn,

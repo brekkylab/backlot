@@ -20,12 +20,12 @@ caller. Which is which is read off each operation's ``security`` in the document
 ``backlot.fidelity.comparisons.COMPARISONS["jira"]`` names: one whose requirements do not include
 the empty one, ``{}``, is refused, and so is one the documents give no ``security`` at all. Measured
 on Jira Cloud with no credential, over every operation the baseline lists, on 2026-09-30, the
-`agents` and `policies` ones on 2026-10-13 and the `invalid-jqls-access-log` ones on 2026-10-19: all
-308 GETs without ``{}`` answered that 401, as did the two with no ``security`` (`service-registry`
-once its `Content-Type` passed, see below), and all 226 with it reached the operation (a 200, a 404
-for the key or id that names nothing, a 400, a 403, a 410, or a 401 of the operation's own); all 447
-DELETEs, PUTs and POSTs without it answered the 401 when they carried a body of a type the operation
-takes, and none of the 232 with it did.
+`agents` and `policies` ones on 2026-10-13, the `invalid-jqls-access-log` ones on 2026-10-19 and
+`agents/sessions/search` on 2026-12-10: all 308 GETs without ``{}`` answered that 401, as did the
+two with no ``security`` (`service-registry` once its `Content-Type` passed, see below), and all 226
+with it reached the operation (a 200, a 404 for the key or id that names nothing, a 400, a 403, a
+410, or a 401 of the operation's own); all 448 DELETEs, PUTs and POSTs without it answered the 401
+when they carried a body of a type the operation takes, and none of the 232 with it did.
 
 Each entry, in both, says what the operation takes, which it checks first, for any caller the
 gateway lets through: ``consumes`` lists the media types, concrete ones before a wildcard, the order
@@ -95,7 +95,8 @@ CHECKED_PAST_THE_401 = _both(
     "PUT /rest/api/{v}/policies/project/{}/policies",
 )
 # Answered with no body what they answer with a body of a type they take, the 401 where the
-# operation is refused and its own answer where it runs, and a 415 for a `text/plain` one.
+# operation is refused and its own answer where it runs, and a 415 for a `text/plain` one;
+# `agents/sessions/search`, which only v3 publishes, measured with no credential 2026-12-10.
 BODY_OPTIONAL = _both(
     "POST /rest/api/{v}/uiModifications",
     "PUT /rest/api/{v}/uiModifications/{}",
@@ -106,7 +107,7 @@ BODY_OPTIONAL = _both(
     "PUT /rest/api/{v}/issue/{}/assignee",
     "PUT /rest/api/{v}/filter/{}/columns",
     "PUT /rest/api/{v}/user/columns",
-)
+) | {"POST /rest/api/3/agents/sessions/search"}
 # Documented with no body, and answered a 415 naming `'null'` with no Content-Type:
 # `remove-template` and `service-registry` the 401 with `application/json`, and `remotelink`, which
 # runs, a 415 for a `text/plain` body too.

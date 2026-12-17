@@ -3,14 +3,30 @@
   "endpoints": [
     "https://raw.githubusercontent.com/github/rest-api-description/main/descriptions/api.github.com/api.github.com.json"
   ],
-  "measured": "2026-11-15",
+  "measured": "2026-12-16",
   "operations": [
+    {
+      "operation": "DELETE /agents/repos/{}/{}/automation-tags/{}",
+      "id": "agent-automations/delete-repo-automation-tag",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
+    },
     {
       "operation": "DELETE /agents/repos/{}/{}/automations/{}",
       "id": "agent-automations/delete-repo-automation",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "DELETE /agents/repos/{}/{}/automations/{}/tags/{}",
+      "id": "agent-automations/detach-automation-tag",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
     },
     {
       "operation": "DELETE /agents/repos/{}/{}/pulls/{}/agent-merge",
@@ -559,6 +575,14 @@
       "severity": "gap"
     },
     {
+      "operation": "DELETE /orgs/{}/secret-scanning/custom-patterns/dry-runs/{}",
+      "id": "secret-scanning/cancel-bulk-dry-run-org-custom-patterns",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a secret-scanning custom pattern or a dry run of one, so these six (start, get and cancel a dry run, each for a repository and an organization) are not served, beside the eight custom-pattern operations this baseline already lists (list, bulk create, bulk delete and update, each for a repository and an organization). Read from the vendor's published OpenAPI document (github/rest-api-description, `secret-scanning`) on 2026-12-10. Measured against api.github.com on 2026-12-10 on a public repository and its organization, each request on its own cache-busted URL: with a token carrying `repo` and `read:org`, a `GET` of dry run 1 answered 404 `Feature not available in this repository.` on the repository and 404 `Feature not available in this organization.` on the organization, each with its own operation's `documentation_url`, as the repository's custom-pattern list did, where `\u2026/secret-scanning/custom-patternz` answered 404 `Not Found`; a `POST` of the repository's dry runs and a `GET` of the organization's dry run 1 answered 401 `Requires authentication` with no `Authorization` header, and so did the same with `X-GitHub-Api-Version: 1999-01-01`, with the five `x-ratelimit-*` and no version echo, and `Digest x`, with neither; `Bearer nope` answered 401 `Bad credentials`; `Basic Zm9vOmJhcg==` pinned to `1999-01-01` answered the version's 400 with the five; and `Basic Zm9vOmJhcg==` unpinned answered the feature 404 a token gets, with its operation's `documentation_url`, the echo `2022-11-28` and the five, as the repository's custom-pattern list did. Backlot answers that `Basic` value 401 `Requires authentication` with the echo and the five, here as on the custom-pattern list. No populated answer was seen, so its shape is not known."
+    },
+    {
       "operation": "DELETE /orgs/{}/security-managers/teams/{}",
       "id": "orgs/remove-security-manager-team",
       "status": "missing",
@@ -1078,6 +1102,13 @@
       "severity": "gap"
     },
     {
+      "operation": "DELETE /repos/{}/{}/pulls/{}/artifacts/{}",
+      "id": "pulls/delete-pull-request-artifact",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
       "operation": "DELETE /repos/{}/{}/pulls/{}/requested_reviewers",
       "id": "pulls/remove-requested-reviewers",
       "status": "missing",
@@ -1125,6 +1156,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "DELETE /repos/{}/{}/secret-scanning/custom-patterns/dry-runs/{}",
+      "id": "secret-scanning/cancel-bulk-dry-run-repo-custom-patterns",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a secret-scanning custom pattern or a dry run of one, so these six (start, get and cancel a dry run, each for a repository and an organization) are not served, beside the eight custom-pattern operations this baseline already lists (list, bulk create, bulk delete and update, each for a repository and an organization). Read from the vendor's published OpenAPI document (github/rest-api-description, `secret-scanning`) on 2026-12-10. Measured against api.github.com on 2026-12-10 on a public repository and its organization, each request on its own cache-busted URL: with a token carrying `repo` and `read:org`, a `GET` of dry run 1 answered 404 `Feature not available in this repository.` on the repository and 404 `Feature not available in this organization.` on the organization, each with its own operation's `documentation_url`, as the repository's custom-pattern list did, where `\u2026/secret-scanning/custom-patternz` answered 404 `Not Found`; a `POST` of the repository's dry runs and a `GET` of the organization's dry run 1 answered 401 `Requires authentication` with no `Authorization` header, and so did the same with `X-GitHub-Api-Version: 1999-01-01`, with the five `x-ratelimit-*` and no version echo, and `Digest x`, with neither; `Bearer nope` answered 401 `Bad credentials`; `Basic Zm9vOmJhcg==` pinned to `1999-01-01` answered the version's 400 with the five; and `Basic Zm9vOmJhcg==` unpinned answered the feature 404 a token gets, with its operation's `documentation_url`, the echo `2022-11-28` and the five, as the repository's custom-pattern list did. Backlot answers that `Basic` value 401 `Requires authentication` with the echo and the five, here as on the custom-pattern list. No populated answer was seen, so its shape is not known."
     },
     {
       "operation": "DELETE /repos/{}/{}/subscription",
@@ -1396,6 +1435,22 @@
       "note": "No corpus record states a Copilot agent automation, so this family of ten routes (the caller's automations, and per repository the list and create, one by id with its edit and delete, its tasks and a run of it, and the tools and triggers available to the repository's automations) 404 rather than answer a list or an automation the corpus cannot vouch for, and four of the ten are writes besides. Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-10-28. Measured against api.github.com the same day: with no credential all ten answer 401 `Requires authentication`, where `GET /agents/nosuchthing` answers 404 `Not Found`; with a token, `GET /agents/automations` answered 200 `[]`, the repository's list, one by id and the available tools and triggers 404 `not found`, and the tasks of an automation that does not exist 404 with `error_code` `automation_not_found`, the same with no `X-GitHub-Api-Version` and with `2026-03-10`."
     },
     {
+      "operation": "GET /agents/repos/{}/{}/automation-tags",
+      "id": "agent-automations/list-repo-automation-tags",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
+    },
+    {
+      "operation": "GET /agents/repos/{}/{}/automation-tags/{}",
+      "id": "agent-automations/get-repo-automation-tag",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
+    },
+    {
       "operation": "GET /agents/repos/{}/{}/automations",
       "id": "agent-automations/list-repo-automations",
       "status": "missing",
@@ -1415,6 +1470,11 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "GET /agents/repos/{}/{}/automations/configuration",
+      "id": "agent-automations/get-repo-automation-configuration",
+      "status": "implemented"
     },
     {
       "operation": "GET /agents/repos/{}/{}/automations/{}",
@@ -3179,6 +3239,14 @@
       "severity": "gap"
     },
     {
+      "operation": "GET /orgs/{}/secret-scanning/custom-patterns/dry-runs/{}",
+      "id": "secret-scanning/get-bulk-dry-run-org-custom-patterns",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a secret-scanning custom pattern or a dry run of one, so these six (start, get and cancel a dry run, each for a repository and an organization) are not served, beside the eight custom-pattern operations this baseline already lists (list, bulk create, bulk delete and update, each for a repository and an organization). Read from the vendor's published OpenAPI document (github/rest-api-description, `secret-scanning`) on 2026-12-10. Measured against api.github.com on 2026-12-10 on a public repository and its organization, each request on its own cache-busted URL: with a token carrying `repo` and `read:org`, a `GET` of dry run 1 answered 404 `Feature not available in this repository.` on the repository and 404 `Feature not available in this organization.` on the organization, each with its own operation's `documentation_url`, as the repository's custom-pattern list did, where `\u2026/secret-scanning/custom-patternz` answered 404 `Not Found`; a `POST` of the repository's dry runs and a `GET` of the organization's dry run 1 answered 401 `Requires authentication` with no `Authorization` header, and so did the same with `X-GitHub-Api-Version: 1999-01-01`, with the five `x-ratelimit-*` and no version echo, and `Digest x`, with neither; `Bearer nope` answered 401 `Bad credentials`; `Basic Zm9vOmJhcg==` pinned to `1999-01-01` answered the version's 400 with the five; and `Basic Zm9vOmJhcg==` unpinned answered the feature 404 a token gets, with its operation's `documentation_url`, the echo `2022-11-28` and the five, as the repository's custom-pattern list did. Backlot answers that `Basic` value 401 `Requires authentication` with the echo and the five, here as on the custom-pattern list. No populated answer was seen, so its shape is not known."
+    },
+    {
       "operation": "GET /orgs/{}/secret-scanning/pattern-configurations",
       "id": "secret-scanning/list-org-pattern-configs",
       "status": "missing",
@@ -4264,6 +4332,14 @@
       "severity": "gap"
     },
     {
+      "operation": "GET /repos/{}/{}/dependabot/updates/{}",
+      "id": "dependabot/get-update-job",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a Dependabot version update job, and Backlot cannot run one, so nothing is served for these three (start a job for one entry or for a multi-ecosystem group, and get a job by id). Read from the vendor's published OpenAPI document (`dependabot/get-update-job` and its two siblings) on 2026-12-16. Measured against api.github.com the same day: with a token, the get of job 1 answered 404 `Not Found` on a repository the token can write, and the two `POST`s 404 `Not Found` on a repository that does not exist; with no credential all three answered 401 `Requires authentication`."
+    },
+    {
       "operation": "GET /repos/{}/{}/dependency-graph/compare/{}",
       "id": "dependency-graph/diff-range",
       "status": "missing",
@@ -4570,27 +4646,11 @@
       "id": "issues/list-for-repo",
       "status": "implemented",
       "params": {
-        "assignee": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "creator": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "issue_field_values": {
           "kind": "missing_param",
           "severity": "gap"
         },
         "mentioned": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "milestone": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "since": {
           "kind": "missing_param",
           "severity": "gap"
         },
@@ -4663,13 +4723,7 @@
     {
       "operation": "GET /repos/{}/{}/issues/{}/comments",
       "id": "issues/list-comments",
-      "status": "implemented",
-      "params": {
-        "since": {
-          "kind": "missing_param",
-          "severity": "gap"
-        }
-      }
+      "status": "implemented"
     },
     {
       "operation": "GET /repos/{}/{}/issues/{}/dependencies/blocked_by",
@@ -4886,17 +4940,7 @@
     {
       "operation": "GET /repos/{}/{}/pulls",
       "id": "pulls/list",
-      "status": "implemented",
-      "params": {
-        "base": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "head": {
-          "kind": "missing_param",
-          "severity": "gap"
-        }
-      }
+      "status": "implemented"
     },
     {
       "operation": "GET /repos/{}/{}/pulls/comments",
@@ -4921,6 +4965,21 @@
       "operation": "GET /repos/{}/{}/pulls/{}",
       "id": "pulls/get",
       "status": "implemented"
+    },
+    {
+      "operation": "GET /repos/{}/{}/pulls/{}/artifacts",
+      "id": "pulls/list-pull-request-artifacts",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a pull request's artifacts, so these five (the list per pull request, and get, create or replace, update and delete one) 404 rather than answer a list the corpus cannot vouch for, as the five on an issue do, and three of the five are writes besides. Read from the vendor's published OpenAPI document (`pulls/list-pull-request-artifacts` and its four siblings, in public preview) on 2026-12-16. Measured against api.github.com the same day: with a token, the list answered 200 `[]` on a pull request of a repository the token can write and on one of a repository it cannot, and 404 `Not Found` for an issue's number and for a number that does not exist, the get of artifact 1 answered 404 `Not Found`, and so did the three writes, sent only to a pull request that does not exist; with no credential all five answered 401 `Requires authentication`."
+    },
+    {
+      "operation": "GET /repos/{}/{}/pulls/{}/artifacts/{}",
+      "id": "pulls/get-pull-request-artifact",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
     },
     {
       "operation": "GET /repos/{}/{}/pulls/{}/comments",
@@ -5126,6 +5185,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "GET /repos/{}/{}/secret-scanning/custom-patterns/dry-runs/{}",
+      "id": "secret-scanning/get-bulk-dry-run-repo-custom-patterns",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a secret-scanning custom pattern or a dry run of one, so these six (start, get and cancel a dry run, each for a repository and an organization) are not served, beside the eight custom-pattern operations this baseline already lists (list, bulk create, bulk delete and update, each for a repository and an organization). Read from the vendor's published OpenAPI document (github/rest-api-description, `secret-scanning`) on 2026-12-10. Measured against api.github.com on 2026-12-10 on a public repository and its organization, each request on its own cache-busted URL: with a token carrying `repo` and `read:org`, a `GET` of dry run 1 answered 404 `Feature not available in this repository.` on the repository and 404 `Feature not available in this organization.` on the organization, each with its own operation's `documentation_url`, as the repository's custom-pattern list did, where `\u2026/secret-scanning/custom-patternz` answered 404 `Not Found`; a `POST` of the repository's dry runs and a `GET` of the organization's dry run 1 answered 401 `Requires authentication` with no `Authorization` header, and so did the same with `X-GitHub-Api-Version: 1999-01-01`, with the five `x-ratelimit-*` and no version echo, and `Digest x`, with neither; `Bearer nope` answered 401 `Bad credentials`; `Basic Zm9vOmJhcg==` pinned to `1999-01-01` answered the version's 400 with the five; and `Basic Zm9vOmJhcg==` unpinned answered the feature 404 a token gets, with its operation's `documentation_url`, the echo `2022-11-28` and the five, as the repository's custom-pattern list did. Backlot answers that `Basic` value 401 `Requires authentication` with the echo and the five, here as on the custom-pattern list. No populated answer was seen, so its shape is not known."
     },
     {
       "operation": "GET /repos/{}/{}/secret-scanning/scan-history",
@@ -5362,10 +5429,6 @@
           "severity": "gap"
         },
         "order": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "search_type": {
           "kind": "missing_param",
           "severity": "gap"
         },
@@ -6143,6 +6206,14 @@
       "severity": "gap"
     },
     {
+      "operation": "PATCH /agents/repos/{}/{}/automation-tags/{}",
+      "id": "agent-automations/update-repo-automation-tag",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
+    },
+    {
       "operation": "PATCH /agents/repos/{}/{}/automations/{}",
       "id": "agent-automations/edit-repo-automation",
       "status": "missing",
@@ -6602,6 +6673,13 @@
       "severity": "gap"
     },
     {
+      "operation": "PATCH /repos/{}/{}/pulls/{}/artifacts/{}",
+      "id": "pulls/update-pull-request-artifact",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
       "operation": "PATCH /repos/{}/{}/releases/assets/{}",
       "id": "repos/update-release-asset",
       "status": "missing",
@@ -6699,6 +6777,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "POST /agents/repos/{}/{}/automation-tags",
+      "id": "agent-automations/create-repo-automation-tag",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
     },
     {
       "operation": "POST /agents/repos/{}/{}/automations",
@@ -7170,6 +7256,14 @@
       "severity": "gap"
     },
     {
+      "operation": "POST /orgs/{}/secret-scanning/custom-patterns/dry-runs",
+      "id": "secret-scanning/bulk-dry-run-org-custom-patterns",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a secret-scanning custom pattern or a dry run of one, so these six (start, get and cancel a dry run, each for a repository and an organization) are not served, beside the eight custom-pattern operations this baseline already lists (list, bulk create, bulk delete and update, each for a repository and an organization). Read from the vendor's published OpenAPI document (github/rest-api-description, `secret-scanning`) on 2026-12-10. Measured against api.github.com on 2026-12-10 on a public repository and its organization, each request on its own cache-busted URL: with a token carrying `repo` and `read:org`, a `GET` of dry run 1 answered 404 `Feature not available in this repository.` on the repository and 404 `Feature not available in this organization.` on the organization, each with its own operation's `documentation_url`, as the repository's custom-pattern list did, where `\u2026/secret-scanning/custom-patternz` answered 404 `Not Found`; a `POST` of the repository's dry runs and a `GET` of the organization's dry run 1 answered 401 `Requires authentication` with no `Authorization` header, and so did the same with `X-GitHub-Api-Version: 1999-01-01`, with the five `x-ratelimit-*` and no version echo, and `Digest x`, with neither; `Bearer nope` answered 401 `Bad credentials`; `Basic Zm9vOmJhcg==` pinned to `1999-01-01` answered the version's 400 with the five; and `Basic Zm9vOmJhcg==` unpinned answered the feature 404 a token gets, with its operation's `documentation_url`, the echo `2022-11-28` and the five, as the repository's custom-pattern list did. Backlot answers that `Basic` value 401 `Requires authentication` with the echo and the five, here as on the custom-pattern list. No populated answer was seen, so its shape is not known."
+    },
+    {
       "operation": "POST /orgs/{}/settings/network-configurations",
       "id": "hosted-compute/create-network-configuration-for-org",
       "status": "missing",
@@ -7394,6 +7488,14 @@
       "severity": "gap"
     },
     {
+      "operation": "POST /repos/{}/{}/code-scanning/agentic-autofixes",
+      "id": "code-scanning/create-agentic-autofix",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "This asks GitHub to start an autofix session on code scanning alerts, which Backlot cannot run and no corpus record states, so nothing is served. Read from the vendor's published OpenAPI document (`code-scanning/create-agentic-autofix`) on 2026-12-16. Measured against api.github.com the same day on a repository that does not exist: 404 `Not Found` with a token and 401 `Requires authentication` with no credential."
+    },
+    {
       "operation": "POST /repos/{}/{}/code-scanning/alerts/{}/autofix",
       "id": "code-scanning/create-autofix",
       "status": "missing",
@@ -7438,6 +7540,20 @@
     {
       "operation": "POST /repos/{}/{}/commits/{}/comments",
       "id": "repos/create-commit-comment",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /repos/{}/{}/dependabot/updates",
+      "id": "dependabot/trigger-version-update",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /repos/{}/{}/dependabot/updates/multi-ecosystem-groups/{}",
+      "id": "dependabot/trigger-multi-ecosystem-group-update",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
@@ -7837,6 +7953,14 @@
       "severity": "gap"
     },
     {
+      "operation": "POST /repos/{}/{}/secret-scanning/custom-patterns/dry-runs",
+      "id": "secret-scanning/bulk-dry-run-repo-custom-patterns",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a secret-scanning custom pattern or a dry run of one, so these six (start, get and cancel a dry run, each for a repository and an organization) are not served, beside the eight custom-pattern operations this baseline already lists (list, bulk create, bulk delete and update, each for a repository and an organization). Read from the vendor's published OpenAPI document (github/rest-api-description, `secret-scanning`) on 2026-12-10. Measured against api.github.com on 2026-12-10 on a public repository and its organization, each request on its own cache-busted URL: with a token carrying `repo` and `read:org`, a `GET` of dry run 1 answered 404 `Feature not available in this repository.` on the repository and 404 `Feature not available in this organization.` on the organization, each with its own operation's `documentation_url`, as the repository's custom-pattern list did, where `\u2026/secret-scanning/custom-patternz` answered 404 `Not Found`; a `POST` of the repository's dry runs and a `GET` of the organization's dry run 1 answered 401 `Requires authentication` with no `Authorization` header, and so did the same with `X-GitHub-Api-Version: 1999-01-01`, with the five `x-ratelimit-*` and no version echo, and `Digest x`, with neither; `Bearer nope` answered 401 `Bad credentials`; `Basic Zm9vOmJhcg==` pinned to `1999-01-01` answered the version's 400 with the five; and `Basic Zm9vOmJhcg==` unpinned answered the feature 404 a token gets, with its operation's `documentation_url`, the echo `2022-11-28` and the five, as the repository's custom-pattern list did. Backlot answers that `Basic` value 401 `Requires authentication` with the echo and the five, here as on the custom-pattern list. No populated answer was seen, so its shape is not known."
+    },
+    {
       "operation": "POST /repos/{}/{}/secret-scanning/push-protection-bypasses",
       "id": "secret-scanning/create-push-protection-bypass",
       "status": "missing",
@@ -8103,6 +8227,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "PUT /agents/repos/{}/{}/automations/{}/tags/{}",
+      "id": "agent-automations/attach-automation-tag",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an automation tag, so Backlot serves none of these seven (a repository's tag list and create, one tag by id with its edit and delete, and the attach and detach of a tag on an automation). Read from the vendor's published OpenAPI document (github/rest-api-description, `agent-automations`) on 2026-12-02. `_AGENT_TAG_OPERATIONS` in `backlot.routers.github` records how api.github.com refused them: a token with no Copilot license got no tag list and no tag, so the shape of an answer is not known."
     },
     {
       "operation": "PUT /agents/repos/{}/{}/pulls/{}/agent-merge",
@@ -8924,6 +9056,13 @@
     {
       "operation": "PUT /repos/{}/{}/private-vulnerability-reporting",
       "id": "repos/enable-private-vulnerability-reporting",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /repos/{}/{}/pulls/{}/artifacts/{}",
+      "id": "pulls/create-or-update-pull-request-artifact",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"

@@ -26,6 +26,7 @@ from backlot import synth
 from backlot.fidelity.graphql_diff import backlot_schema
 from backlot.graphql import linear_filters, mcp_tools
 from backlot.graphql.body import node_json
+from backlot.routers import linear
 from tests._helpers import (
     SWEPT_BYTES,
     Chunked,
@@ -749,6 +750,47 @@ def test_mirage_linear_documents_are_answered(client, admin_h, name):
         assert [node["identifier"] for node in nodes] == _MIRAGE_TEAM_ISSUES[name]
     if name == "IssueLookup":
         assert r.json()["data"]["issues"]["nodes"][0]["identifier"] == "ENG-101"
+
+
+def test_linear_document_headings(client, admin_h, monkeypatch):
+    query = "{ documents(first: 3) { nodes { id headings { title level url } } } }"
+    response = gql(client, query, admin_h)
+    assert response.status_code == 200
+    assert response.json() == {"data": {"documents": {"nodes": []}}}
+
+    url = "https://linear.app/acme/document/guide-abc"
+    nodes = [
+        {
+            "id": "guide",
+            "url": url,
+            "content": "# **Start Here**\n\n```md\n## Example\n```\n\n###### Details ##\n\nNext\n----",
+        },
+        {"id": "plain", "url": url, "content": "A paragraph with # no heading."},
+        {"id": "empty", "url": url, "content": None},
+    ]
+    documents = linear.ENGINE.schema.query_type.fields["documents"]
+    monkeypatch.setattr(documents, "resolve", lambda _root, _info, **_args: {"nodes": nodes})
+
+    response = gql(client, query, admin_h)
+    assert response.status_code == 200
+    assert response.json() == {
+        "data": {
+            "documents": {
+                "nodes": [
+                    {
+                        "id": "guide",
+                        "headings": [
+                            {"title": "Start Here", "level": 1, "url": f"{url}#start-here"},
+                            {"title": "Details", "level": 6, "url": f"{url}#details"},
+                            {"title": "Next", "level": 2, "url": f"{url}#next"},
+                        ],
+                    },
+                    {"id": "plain", "headings": []},
+                    {"id": "empty", "headings": []},
+                ]
+            }
+        }
+    }
 
 
 def test_linear_priority_is_linears_numeric_scale(client, admin_h):

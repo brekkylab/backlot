@@ -636,6 +636,8 @@ type Document {
   comments(filter: CommentFilter, before: String, after: String, first: Int, last: Int, includeArchived: Boolean, orderBy: PaginationOrderBy): CommentConnection!
   subscribers(filter: UserFilter, includeDisabled: Boolean, before: String, after: String, first: Int, last: Int, includeArchived: Boolean, orderBy: PaginationOrderBy): UserConnection!
   content: String
+  """The headings in the document's content, in document order."""
+  headings: [DocumentHeading!]!
   contentState: String
   documentContentId: String
   url: String!
@@ -646,11 +648,20 @@ type Document {
   teamPinnedResources: [TeamPinnedResource!]!
 }
 
+type DocumentHeading {
+  title: String!
+  """The heading level, from 1 to 6."""
+  level: Int!
+  url: String!
+}
+
 """Linear's `DocumentShareRole`, its full member list as introspected on 2026-11-25."""
 enum DocumentShareRole { edit comment view }
 
 type DocumentContent {
   content: String
+  """The headings in the document's content, in document order."""
+  headings: [DocumentHeading!]!
   contentState: String
   updatedAt: DateTime!
   restoredAt: DateTime

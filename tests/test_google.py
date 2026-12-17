@@ -3397,6 +3397,7 @@ _UNKNOWN_SHARED_DRIVE = [
     ("includeItemsFromAllDrives", "true"),
     ("supportsAllDrives", "true"),
 ]
+_CORPUS_AND_CORPORA = [("corpus", "user"), ("corpora", "user")]
 
 _REFUSAL_ORDER = [
     ([("q", "'nope' in parents"), ("pageSize", "1001")], 400, "page_size"),
@@ -3502,13 +3503,26 @@ _REFUSAL_ORDER = [
     ([*_UNKNOWN_SHARED_DRIVE, ("q", "'nosuchparent' in parents")], 404, "driveId"),
     ([*_UNKNOWN_SHARED_DRIVE, ("q", "fullText contains 'a'"), ("orderBy", "name")], 404, "driveId"),
     ([*_UNKNOWN_SHARED_DRIVE, ("pageToken", "bogus")], 404, "driveId"),
+    ([("corpus", "bogus"), ("pageSize", "1001")], 400, None),
+    ([("corpus", "bogus"), ("fields", "files(id),")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("pageSize", "1001")], 400, "page_size"),
+    ([*_CORPUS_AND_CORPORA, ("fields", "files(id),")], 400, "fields"),
+    ([*_CORPUS_AND_CORPORA, ("orderBy", "zzz")], 400, "orderBy"),
+    ([*_CORPUS_AND_CORPORA, ("orderBy", "name,name")], 403, "orderBy"),
+    ([*_CORPUS_AND_CORPORA, ("spaces", "bogus")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("includePermissionsForView", "bogus")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("includeItemsFromAllDrives", "true")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("q", "nosuch")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("pageToken", "BOGUS")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("fields", "bogus")], 400, None),
 ]
 
 
 def test_drive_files_list_refuses_in_reals_order(client, admin_h):
     """Two values at once, refused in the order `drive_files_list`'s comment records, where a `q`
-    with a `fullText` term and an `orderBy` count as one, the 403. A `pageSize` the proto layer
-    cannot read has no `location`."""
+    with a `fullText` term and an `orderBy` count as one, the 403, and a `corpus` and a `corpora`
+    as one, the 400. Neither that 400 nor the one for a `pageSize` or `corpus` the proto layer
+    cannot read has a `location`."""
     answered = {}
     for query, *_ in _REFUSAL_ORDER:
         e = _gerr(client.get("/drive/v3/files", headers=admin_h, params=query))
@@ -3544,9 +3558,28 @@ _CORPORA_TAKEN = [
     [("corpora", "user\xa0")],
     [("corpora", "user"), ("corpora", "bogus")],
     [("corpus", "user")],
+    [("corpus", "User")],
+    [("corpus", "DOMAIN")],
+    [("corpus", "1")],
+    [("corpus", "2")],
+    [("corpus", "user"), ("corpus", "domain")],
+    [("corpus", "user"), ("corpora", "")],
+    [("corpus", "user"), ("corpora", ""), ("corpora", "user")],
 ]
 
-# (query, code, reason, location, message), as `_drive_listed_spaces` records real's answers.
+_CORPUS_REFUSED = (
+    "Invalid value at 'corpus' "
+    '(type.googleapis.com/google.apps.drive.v3.DriveFilesListRequest.CorpusWrapper.Corpus), "%s"'
+)
+_EXCLUSIVE = (
+    400,
+    "corpusCorporaMutuallyExclusive",
+    None,
+    "Corpus and corpora are mutually exclusive options.",
+)
+
+# (query, code, reason, location, message), as `_drive_listed_spaces` and `_drive_corpus` record
+# real's answers.
 _SPACES_AND_CORPORA = [
     ([("spaces", "bogus")], 400, "invalid", "space", "Invalid Value"),
     ([("spaces", "dRiVe")], 400, "invalid", "space", "Invalid Value"),
@@ -3576,6 +3609,33 @@ _SPACES_AND_CORPORA = [
     ([("corpora", " ")], 400, "invalid", None, "Invalid Value"),
     ([("corpora", "user\x00")], 400, "invalid", None, "Invalid Value"),
     ([("corpora", "bogus"), ("corpora", "user")], 400, "invalid", None, "Invalid Value"),
+    ([("corpus", "bogus")], 400, "invalid", None, _CORPUS_REFUSED % "bogus"),
+    ([("corpus", "")], 400, "invalid", None, _CORPUS_REFUSED % ""),
+    ([("corpus", "user ")], 400, "invalid", None, _CORPUS_REFUSED % "user "),
+    ([("corpus", "0")], 400, "invalid", None, _CORPUS_REFUSED % "0"),
+    ([("corpus", "3")], 400, "invalid", None, _CORPUS_REFUSED % "3"),
+    (
+        [("corpus", "CORPUS_UNSPECIFIED")],
+        400,
+        "invalid",
+        None,
+        _CORPUS_REFUSED % "CORPUS_UNSPECIFIED",
+    ),
+    ([("corpus", "allDrives")], 400, "invalid", None, _CORPUS_REFUSED % "allDrives"),
+    ([("corpus", "user"), ("corpus", "bogus")], 400, "invalid", None, _CORPUS_REFUSED % "bogus"),
+    ([("corpus", "bogus"), ("corpora", "user")], 400, "invalid", None, _CORPUS_REFUSED % "bogus"),
+    (
+        [("corpus", "bogus"), ("supportsAllDrives", "zzz")],
+        400,
+        "invalid",
+        None,
+        _CORPUS_REFUSED % "bogus" + "\nInvalid value at 'supports_all_drives' (TYPE_BOOL), \"zzz\"",
+    ),
+    ([("corpus", "user"), ("corpora", "user")], *_EXCLUSIVE),
+    ([("corpus", "domain"), ("corpora", "bogus")], *_EXCLUSIVE),
+    ([("corpus", "user"), ("corpora", " ")], *_EXCLUSIVE),
+    ([("corpus", "user"), ("corpora", "user"), ("corpora", "")], *_EXCLUSIVE),
+    ([("corpus", "user"), ("corpora", "drive"), ("driveId", "x")], *_EXCLUSIVE),
 ]
 
 
@@ -3789,9 +3849,10 @@ _VALUE_ESCAPES = [
     ("a%C3%A9b", "a\u00e9b"),
 ]
 _PERMS_OF_DOC = "/drive/v3/files/{doc}/permissions"
+_ANYONE_ON_DOC = _PERMS_OF_DOC + "/anyoneWithLink"
 # Masks real refused on a Google Workspace member's `files.get`, `files.list`, `permissions.list`,
-# `drives.list` and `about`: a mask that is not one is named whole, an unknown name alone, the first
-# in the mask's order.
+# `permissions.get`, `drives.list` and `about`: a mask that is not one is named whole, an unknown
+# name alone, the first in the mask's order.
 _MASKS_REFUSED = (
     [
         (_DOC, mask, mask)
@@ -3854,6 +3915,10 @@ _MASKS_REFUSED = (
     + [
         (_PERMS_OF_DOC, "permissions(permissionDetails(zzz))", "zzz"),
         ("/drive/v3/drives", "drives(capabilities/zzz)", "zzz"),
+    ]
+    + [
+        (_ANYONE_ON_DOC, mask, subject)
+        for mask, subject in [("zzz", "zzz"), ("permissions(role)", "permissions"), ("id,", "id,")]
     ]
     + [
         ("/drive/v3/about", mask, subject)
@@ -4212,6 +4277,18 @@ _DRIVE_CHECK_ROWS = [
     ("/drive/v3/files/{doc}/permissions", "pageSize=0&pageSize=2&useDomainAdminAccess=true", "admin", _UNKNOWN),
     ("/drive/v3/files/{nope}/permissions", "pageSize=0&pageSize=2", "admin", _UNKNOWN),
     ("/drive/v3/files/{hidden}/permissions", "pageSize=0&pageSize=2", "mia", _UNKNOWN),
+    # `permissions.get`: the checks `permissions.list` makes ahead of its file lookup but the page's
+    # and `includePermissionsForView`'s, then the permission
+    (_ANYONE_ON_DOC, "", "admin", _SERVED),
+    (_ANYONE_ON_DOC, "supportsAllDrives=zzz", "admin", _TYPED),
+    (_ANYONE_ON_DOC, "useDomainAdminAccess=true", "admin", _NOT_FOUND),
+    *[(_ANYONE_ON_DOC, query, "admin", _SERVED) for query in ("includePermissionsForView=bogus", "pageSize=x", "pageToken=zzz")],
+    (_PERMS_OF_DOC + "/zzz", "", "admin", (404, "notFound", "permissionId", "Permission not found: zzz.")),
+    (_PERMS_OF_DOC + "/zzz", "fields=zzz", "admin", (404, "notFound", "permissionId", None)),
+    (_PERMS_OF_DOC + "/zzz", "fields=id%2C", "admin", _mask_refused("id,")),
+    (_PERMS_OF_DOC + "/zzz", "includePermissionsForView=bogus", "admin", (404, "notFound", "permissionId", None)),
+    ("/drive/v3/files/{nope}/permissions/zzz", "", "admin", _NOT_FOUND),
+    ("/drive/v3/files/{hidden}/permissions/zzz", "", "mia", _NOT_FOUND),
     ("/drive/v3/drives", "useDomainAdminAccess=true", "admin", _ADMIN_ONLY),
     ("/drive/v3/drives", "useDomainAdminAccess=TRUE", "admin", _ADMIN_ONLY),
     ("/drive/v3/drives", "useDomainAdminAccess=true&useDomainAdminAccess=false", "admin", _ADMIN_ONLY),
@@ -4343,9 +4420,9 @@ def test_drive_answers_every_other_check_with_reals_status_and_reason(
 
 
 def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
-    """The answers `files.export`, `files.get` and `permissions.list` record for a folder, for each
-    caller, and the ones Docs and Sheets record for mia: `Private` holds only a file mia cannot
-    read, so it is the folder she cannot see."""
+    """The answers `files.export`, `files.get`, `permissions.list` and `permissions.get` record for
+    a folder, for each caller, and the ones Docs and Sheets record for mia: `Private` holds only a
+    file mia cannot read, so it is the folder she cannot see."""
     s = tiny_corpus(
         tmp_path,
         [
@@ -4395,6 +4472,7 @@ def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
                 name,
             )
         files, perms = "/drive/v3/files/{}", "/drive/v3/files/{}/permissions"
+        perm = perms + "/zzz"
         docs, sheets = "/docs/v1/documents/{}", "/sheets/v4/spreadsheets/{}"
         for route, query, caller, name, status, answer in [
             (files, {}, "admin", "Private", 200, None),
@@ -4415,6 +4493,11 @@ def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
             (perms, {}, "mia", "nope", 404, "notFound"),
             (perms, {"pageSize": "0"}, "mia", "Private", 400, "invalidParameter"),
             (perms, {"pageToken": "bad"}, "mia", "Private", 400, "invalid"),
+            (perm, {}, "admin", "Private", 404, "notFound"),
+            (perm, {}, "ava", "Private", 403, "insufficientFilePermissions"),
+            (perm, {"fields": "zzz"}, "ava", "Private", 403, "insufficientFilePermissions"),
+            (perm, {}, "mia", "Private", 404, "notFound"),
+            (perm, {}, "mia", "Shared", 403, "insufficientFilePermissions"),
             (docs, {}, "mia", "Private", 400, "INVALID_ARGUMENT"),
             (docs, {}, "mia", "nope", 404, "NOT_FOUND"),
             (sheets, {}, "mia", "Private", 400, "INVALID_ARGUMENT"),
@@ -4497,15 +4580,21 @@ def test_a_typed_refusal_comes_after_the_credential_and_before_the_lookup(
 
 
 def test_drive_a_blank_fields_mask_selects_nothing(client, admin_h):
-    """The blank mask `_drive_project_one` describes, on a listing, a file and a folder, and
-    `about`'s missing-mask 400 for the same mask. An absent mask is the default object."""
+    """The blank mask `_drive_project_one` describes, on a listing, a file, a folder and a
+    permission, and `about`'s missing-mask 400 for the same mask. An absent mask is the default
+    object."""
     doc = _drive_find(client, admin_h, "Brand")["id"]
     folder = client.get(
         "/drive/v3/files",
         headers=admin_h,
         params={"q": "mimeType='application/vnd.google-apps.folder'"},
     ).json()["files"][0]["id"]
-    paths = ("/drive/v3/files", f"/drive/v3/files/{doc}", f"/drive/v3/files/{folder}")
+    paths = (
+        "/drive/v3/files",
+        f"/drive/v3/files/{doc}",
+        f"/drive/v3/files/{folder}",
+        f"/drive/v3/files/{doc}/permissions/anyoneWithLink",
+    )
     assert {
         path: bool(client.get(path, headers=admin_h).json()) for path in paths
     } == dict.fromkeys(paths, True)
@@ -4595,6 +4684,10 @@ _MASKS_SERVED = [
     (_PERMS_OF_DOC, "permissions(role())", {"permissions"}, {"role"}),
     (_PERMS_OF_DOC, "permissions(type())", {"permissions"}, {"type"}),
     (_PERMS_OF_DOC, "permissions(kind())", {"permissions"}, {"kind"}),
+    (_PERMS_OF_DOC, "permissions(allowFileDiscovery())", {"permissions"}, {"allowFileDiscovery"}),
+    (_ANYONE_ON_DOC, "role()", {"role"}, None),
+    (_ANYONE_ON_DOC, "allowFileDiscovery()", {"allowFileDiscovery"}, None),
+    (_ANYONE_ON_DOC, "allowFileDiscovery(),role", {"allowFileDiscovery", "role"}, None),
     (_PERMS_OF_DOC + "?pageSize=1", "nextPageToken()", {"nextPageToken"}, None),
     (_PERMS_OF_DOC, "permissions(emailAddress())", {"permissions"}, set()),
     (_PERMS_OF_DOC, "permissions( )", {"permissions"}, set()),
@@ -4719,6 +4812,12 @@ _MASKS_TRIMMED = [
     ("/drive/v3/files", "files(owners(*),owners(kind))", {f"files/owners/{k}" for k in _USER}),
     ("/drive/v3/files", "files(owners(),owners(kind))", {"files"}),
     (_PERMS_OF_DOC, "permissions(permissionDetails(role))", {"permissions/permissionDetails/role"}),
+    (_ANYONE_ON_DOC, "permissionDetails(role)", {"permissionDetails/role"}),
+    (
+        _ANYONE_ON_DOC,
+        "role, emailAddress,displayName, permissionDetails(role)",
+        {"role", "permissionDetails/role"},
+    ),
     (_PERMS_OF_DOC, "permissions(permissionDetails/role)", {"permissions/permissionDetails/role"}),
     (_PERMS_OF_DOC, "permissions/permissionDetails/role", {"permissions/permissionDetails/role"}),
     (
@@ -8409,16 +8508,22 @@ def test_drive_native_files_carry_export_links_and_quota(client, admin_h, mime, 
 
 @pytest.mark.parametrize("name", ["Brand", "Q1 Revenue"])
 def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, admin_h, name):
-    """With no mask a permission is `id`, `type`, `kind` and `role`; under `permissions` it is the
-    whole object `_drive_permissions` describes, on a file shared with anyone and on one shared with
-    a group."""
+    """With no mask a permission is what `_drive_permission_view` gives; under `permissions` it is
+    the whole object `_drive_permissions` describes, on a file shared with anyone and on one shared
+    with a group. `permissions.get` reads each one as the list answers it, with no mask and under
+    `*`."""
     doc = _drive_find(client, admin_h, name)["id"]
     url = f"/drive/v3/files/{doc}/permissions"
     bare = client.get(url, headers=admin_h).json()["permissions"]
-    assert bare and all(set(x) == {"id", "type", "kind", "role"} for x in bare)
+    assert bare and all(
+        set(x)
+        == {"id", "type", "kind", "role"}
+        | ({"allowFileDiscovery"} if x["type"] in ("anyone", "domain") else set())
+        for x in bare
+    )
     whole = client.get(url, headers=admin_h, params={"fields": "permissions"}).json()["permissions"]
     assert [x["id"] for x in whole] == [x["id"] for x in bare]
-    for x in whole:
+    for x, row in zip(whole, bare):
         direct = {"permissionType": "file", "role": x["role"], "inherited": False}
         inherited = [{"permissionType": "file", "role": "writer", "inherited": True}]
         assert x["permissionDetails"] == (inherited if x["role"] == "owner" else []) + [direct]
@@ -8432,7 +8537,12 @@ def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, a
             }[x["type"]]
         )
         assert x.get("deleted", False) is False and x.get("pendingOwner", False) is False
+        assert x.get("allowFileDiscovery", False) is False
+        assert client.get(f"{url}/{x['id']}", headers=admin_h).json() == row
+        whole_one = client.get(f"{url}/{x['id']}", headers=admin_h, params={"fields": "*"})
+        assert whole_one.json() == x
     assert {x["type"] for x in whole} == {"user", "anyone" if name == "Brand" else "group"}
+    assert client.get(f"{url}/{bare[0]['id']}").status_code == 401
 
 
 # --- Drive about.get -----------------------------------------------------------------------
@@ -10817,6 +10927,46 @@ MEASURED_R1C1 = [
         400,
         "Range (Sheet1!A1001) exceeds grid limits. Max rows: 1000, max columns: 26",
     ),
+    # The bounds in `_MAX_A1_ROW` and `_R1C1_MAX_DIGITS`: a row past 214748354 and an R1C1 number of
+    # more than nine digits are unparseable. Leading zeros count toward the nine digits and not
+    # toward the row.
+    ("A" + "9" * 4301, 400, "Unable to parse range: A" + "9" * 4301),
+    ("A" + "0" * 4300 + "1", 200, "Sheet1!A1"),
+    ("A1:B" + "9" * 4301, 400, "Unable to parse range: A1:B" + "9" * 4301),
+    ("A" + "0" * 4300 + "1:" + "0" * 4300 + "2", 200, "Sheet1!A1:Z2"),
+    ("A1:B" + "0" * 4300 + "2", 200, "Sheet1!A1:B2"),
+    ("0" * 4300 + "1:" + "0" * 4300 + "2", 200, "Sheet1!A1:Z2"),
+    (
+        "A214748354",
+        400,
+        "Range (Sheet1!A214748354) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
+    ("A214748355", 400, "Unable to parse range: A214748355"),
+    ("A1:B214748354", 200, "Sheet1!A1:B1000"),
+    ("A1:B214748355", 400, "Unable to parse range: A1:B214748355"),
+    ("1:214748354", 200, "Sheet1!A1:Z1000"),
+    ("1:214748355", 400, "Unable to parse range: 1:214748355"),
+    ("R000000001C1", 200, "Sheet1!A1"),
+    ("R1C000000001", 200, "Sheet1!A1"),
+    ("R[000000001]C1", 200, "Sheet1!A2"),
+    (
+        "R999999999C1",
+        400,
+        "Range (Sheet1!A999999999) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
+    ("R0000000001C1", 400, "Unable to parse range: R0000000001C1"),
+    ("R1C0000000001", 400, "Unable to parse range: R1C0000000001"),
+    ("R[0000000001]C1", 400, "Unable to parse range: R[0000000001]C1"),
+    ("R1C1:R1000000000C2", 400, "Unable to parse range: R1C1:R1000000000C2"),
+    # A token whose A1 row is past that bound is read as R1C1, the order `_R1C1_END`'s comment
+    # states: measured 2026-12-17.
+    (
+        "R214748355",
+        400,
+        "Range (Sheet1!214748355) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
+    ("R1:R214748355", 200, "Sheet1!A1:Z1000"),
+    ("A1:R214748355", 400, "Unable to parse range: A1:R214748355"),
     ("R[1]C[1]:R[3]C[1]", 200, "Sheet1!B2:B4"),
     ("R[2]C[2]:R1C1", 200, "Sheet1!A1:C3"),
     ("R2C2:R1C1", 400, "Unable to parse range: R2C2:R1C1"),
@@ -11092,6 +11242,9 @@ def test_sheets_a_title_spelt_as_a_reference_is_quoted_in_either_notation():
     assert _a1_title("RC") == "'RC'"
     assert _a1_title("A") == "A"
     assert _a1_title("Data") == "Data"
+    for title in ("A0", "R0C1", "A214748355", "R1000000000", "R0000000001C1"):
+        assert _a1_title(title) == f"'{title}'", title
+    assert _a1_title("AAAA1") == "AAAA1"
     assert _a1_classify("R1")[0] == "a1" and _a1_classify("RC")[0] == "r1c1"
     assert _a1_classify("A") is None and _a1_classify("A1:R2C2") is None
 
@@ -11622,10 +11775,10 @@ def q_corpus(tmp_path_factory):
 def test_drive_q_evaluates_the_operators_the_reference_lists(q_corpus):
     """Every operator the reference lists for `name`, `mimeType`, `modifiedTime`, `createdTime`,
     `viewedByMeTime`, `trashed` and `starred`, over a corpus small enough to name the answer;
-    `sharedWithMe`, `fullText` and the two collections are in the client-shapes test that closes
-    this group. Folders are dropped here (their `createdTime` is seeded, so a time clause's answer
-    for them is not this test's to state); the test below is where they go through the same
-    evaluator."""
+    `sharedWithMe`, `fullText`, `in parents` and `in owners` are in the client-shapes test that
+    closes this group, and `in writers`, `in readers` and `visibility` in `_Q_PERMISSION_ROWS`.
+    Folders are dropped here (their `createdTime` is seeded, so a time clause's answer for them is
+    not this test's to state); the test below is where they go through the same evaluator."""
     settings = q_corpus
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}
@@ -11928,6 +12081,22 @@ def test_drive_q_refuses_a_clause_it_cannot_parse(q_corpus):
             *("trashed" + chr(cp) + "= false" for cp in (0x0B, 0x1C, 0x85, 0xA0, 0x2003, 0x3000)),
             chr(0xA0) + "trashed = false",
             *("trashed = false" + chr(cp) for cp in (0x0B, 0xA0, 0x3000)),
+            # refused beside the `writers`, `readers` and `visibility` terms `_Q_PERMISSION_ROWS`
+            # reads
+            "'' in writers",
+            "'' in readers",
+            "' ' in readers",
+            *("'" + chr(cp) + "' in writers" for cp in (0x01, 0x09, 0x1F)),
+            "'me' in Writers",
+            "'me' in commenters",
+            "writers = 'me'",
+            "writers in 'me'",
+            "visibility = 'LIMITED'",
+            "visibility = 'private'",
+            "visibility = ''",
+            "visibility contains 'limited'",
+            "visibility > 'limited'",
+            "visibility",
             " and ",
             " ",
             "\t",
@@ -11982,15 +12151,12 @@ def test_drive_q_reads_what_real_reads_past_the_reference(q_corpus):
 
 
 def test_drive_q_refuses_a_documented_term_it_holds_no_fact_for(q_corpus):
-    """`writers`, `readers`, `visibility` and the two map-valued terms are the reference's, and a
-    corpus record carries nothing to answer them from, so the refusal says so."""
+    """The two map-valued terms are the reference's, and a corpus record carries nothing to answer
+    them from, so the refusal says so."""
     settings = q_corpus
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}
         for q in (
-            "'mia@x.com' in writers",
-            "'mia@x.com' in readers",
-            "visibility = 'anyoneCanFind'",
             # The reference's own spelling for the two map-valued terms: `{` is a token, so the
             # field is read and named before the brace can be refused.
             "properties has { key='x' and value='y' }",
@@ -12001,6 +12167,96 @@ def test_drive_q_refuses_a_documented_term_it_holds_no_fact_for(q_corpus):
             err = r.json()["error"]
             assert "is not evaluated by Backlot" in err["message"], q
             assert err["errors"][0]["location"] == "q"
+
+
+_PERMISSION_RECORDS = [
+    {
+        "source_type": "google_drive",
+        "doc_id": "open",
+        "folder": "shared",
+        "title": "Open plan",
+        "content": "open",
+        "author_email": "ann@x.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "google_drive",
+        "doc_id": "lent",
+        "folder": "private",
+        "title": "Lent plan",
+        "content": "lent",
+        "author_email": "ann@x.com",
+        "visibility": "private",
+        "readers": ["user:bob@x.com", "group:eng"],
+    },
+    {
+        "source_type": "google_drive",
+        "doc_id": "bobs",
+        "folder": "private",
+        "title": "Bob's plan",
+        "content": "bobs",
+        "author_email": "bob@x.com",
+        "visibility": "private",
+        "readers": ["user:bob@x.com"],
+    },
+]
+
+
+@pytest.fixture(scope="module")
+def permission_corpus(tmp_path_factory):
+    """`_PERMISSION_RECORDS` built."""
+    return tiny_corpus(tmp_path_factory.mktemp("permission_corpus"), _PERMISSION_RECORDS)
+
+
+# Each `q` with the files it lists for its caller: the admin token, or Bob, whose `me` is his own
+# address.
+_Q_PERMISSION_ROWS = [
+    ("admin", "'ann@x.com' in writers", {"Open plan", "Lent plan"}),
+    ("admin", "'ANN@X.COM' in writers", {"Open plan", "Lent plan"}),
+    ("admin", "'bob@x.com' in writers", {"Bob's plan"}),
+    ("admin", "'bob@x.com' in readers", {"Lent plan", "Bob's plan", "private"}),
+    ("admin", "'eng@x.com' in readers", {"Lent plan", "private"}),
+    ("admin", "'eng@x.com' in writers", set()),
+    ("admin", "'nobody@x.com' in readers", set()),
+    ("admin", "'zzz' in writers", set()),
+    ("admin", "'\xa0' in writers", set()),
+    ("admin", "'\x01ann@x.com' in writers", set()),
+    ("admin", "'ann@x.com\x01' in writers", set()),
+    ("admin", "'\tann@x.com' in readers", set()),
+    ("admin", "' ann@x.com' in readers", set()),
+    ("admin", "not 'ann@x.com' in writers", {"Bob's plan", "shared", "private"}),
+    ("admin", "visibility = 'anyoneWithLink'", {"Open plan", "shared"}),
+    ("admin", "visibility = 'limited'", {"Lent plan", "Bob's plan", "private"}),
+    ("admin", "visibility != 'limited'", {"Open plan", "shared"}),
+    ("admin", "not visibility = 'anyoneWithLink'", {"Lent plan", "Bob's plan", "private"}),
+    ("admin", "visibility = 'anyoneCanFind'", set()),
+    ("admin", "visibility = 'domainCanFind'", set()),
+    ("admin", "visibility = 'domainWithLink'", set()),
+    ("admin", "'me' in writers", set()),
+    ("bob@x.com", "'me' in writers", {"Bob's plan"}),
+    ("bob@x.com", '"me" in writers', {"Bob's plan"}),
+    ("bob@x.com", "'me' in readers", {"Lent plan", "Bob's plan", "private"}),
+    ("bob@x.com", "not 'me' in writers and visibility = 'limited'", {"Lent plan", "private"}),
+    ("bob@x.com", "'ME' in writers", set()),
+    ("bob@x.com", "' me' in writers", set()),
+]
+
+
+def test_drive_q_answers_writers_readers_and_visibility_from_the_permissions(permission_corpus):
+    """Each row of `_Q_PERMISSION_ROWS`, sent as its caller."""
+    settings = permission_corpus
+    users = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["users"]
+    tokens = {u["email"]: u["token"] for u in users} | {"admin": settings.admin_token}
+    answered = {}
+    with client_for(settings) as client:
+        for who, q, _ in _Q_PERMISSION_ROWS:
+            r = client.get(
+                "/drive/v3/files",
+                headers={"Authorization": f"Bearer {tokens[who]}"},
+                params={"q": q, "fields": "files(name)"},
+            )
+            answered[who, q] = (r.status_code, {f["name"] for f in r.json().get("files", [])})
+    assert answered == {(who, q): (200, names) for who, q, names in _Q_PERMISSION_ROWS}
 
 
 def test_drive_q_shapes_clients_send_still_parse(q_corpus):

@@ -9829,7 +9829,7 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
     """What Confluence's plugins REST API answers at its mount and one segment below it, or None
     where it does not answer (two segments below the mount is JAX-RS's 404, and the installed
     apps a caller with a credential reads at the mount itself are not copied, since no corpus
-    holds apps).
+    holds apps, though a `HEAD` there is refused).
 
     Measured on Confluence Cloud on 2026-11-10 and 2026-11-15: a caller with no credential is the
     403 (``errors.atlassian.PLUGINS_NOT_PERMITTED``) at the mount and one segment below it; a caller
@@ -9854,6 +9854,14 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
     empty 405 naming :data:`_CONFLUENCE_PLUGINS_ALLOW`, `PUT` on `x-key` with
     `Content-Type: application/json` an empty 415, and `DELETE` on `x-key` the 403. A write with a
     credential was not measured, since `x-key` would name an app, and stays JAX-RS's 404.
+
+    A `HEAD` at the mount itself with a credential, measured 2026-12-16 at `plugins/1.0/` and
+    `plugins/latest/` with `Accept: */*`, is a 403 on `application/vnd.atl.plugins.error+json` with
+    no body, where the `GET` beside it lists the installed apps. `Accept` is read ahead of it as it
+    is ahead of the three above: on 2026-12-16 and 2026-12-17 a `HEAD` there with a credential was
+    the 406 under `application/json`, `text/html` and `foo`, and the 400 under
+    `application/json;q=2`. One segment below the mount, and with no credential, a `HEAD` answered
+    what the `GET` does.
     """
     match = _CONFLUENCE_PLUGINS_MOUNT.match(vendor_path)
     if match is None:
@@ -9896,6 +9904,10 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
             errors_atlassian.PLUGINS_NOT_PERMITTED, status_code=403, media_type="application/json"
         )
     if segment is None:
+        if getattr(request.state, "answering_head", False):
+            return Response(
+                b"", status_code=403, media_type=errors_atlassian.PLUGINS_ERROR_MEDIA_TYPE
+            )
         return None
     if segment.endswith("-key"):
         return Response(b"", status_code=404, media_type=errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE)

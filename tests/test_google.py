@@ -3849,9 +3849,10 @@ _VALUE_ESCAPES = [
     ("a%C3%A9b", "a\u00e9b"),
 ]
 _PERMS_OF_DOC = "/drive/v3/files/{doc}/permissions"
+_ANYONE_ON_DOC = _PERMS_OF_DOC + "/anyoneWithLink"
 # Masks real refused on a Google Workspace member's `files.get`, `files.list`, `permissions.list`,
-# `drives.list` and `about`: a mask that is not one is named whole, an unknown name alone, the first
-# in the mask's order.
+# `permissions.get`, `drives.list` and `about`: a mask that is not one is named whole, an unknown
+# name alone, the first in the mask's order.
 _MASKS_REFUSED = (
     [
         (_DOC, mask, mask)
@@ -3914,6 +3915,10 @@ _MASKS_REFUSED = (
     + [
         (_PERMS_OF_DOC, "permissions(permissionDetails(zzz))", "zzz"),
         ("/drive/v3/drives", "drives(capabilities/zzz)", "zzz"),
+    ]
+    + [
+        (_ANYONE_ON_DOC, mask, subject)
+        for mask, subject in [("zzz", "zzz"), ("permissions(role)", "permissions"), ("id,", "id,")]
     ]
     + [
         ("/drive/v3/about", mask, subject)
@@ -4272,6 +4277,18 @@ _DRIVE_CHECK_ROWS = [
     ("/drive/v3/files/{doc}/permissions", "pageSize=0&pageSize=2&useDomainAdminAccess=true", "admin", _UNKNOWN),
     ("/drive/v3/files/{nope}/permissions", "pageSize=0&pageSize=2", "admin", _UNKNOWN),
     ("/drive/v3/files/{hidden}/permissions", "pageSize=0&pageSize=2", "mia", _UNKNOWN),
+    # `permissions.get`: the checks `permissions.list` makes ahead of its file lookup but the page's
+    # and `includePermissionsForView`'s, then the permission
+    (_ANYONE_ON_DOC, "", "admin", _SERVED),
+    (_ANYONE_ON_DOC, "supportsAllDrives=zzz", "admin", _TYPED),
+    (_ANYONE_ON_DOC, "useDomainAdminAccess=true", "admin", _NOT_FOUND),
+    *[(_ANYONE_ON_DOC, query, "admin", _SERVED) for query in ("includePermissionsForView=bogus", "pageSize=x", "pageToken=zzz")],
+    (_PERMS_OF_DOC + "/zzz", "", "admin", (404, "notFound", "permissionId", "Permission not found: zzz.")),
+    (_PERMS_OF_DOC + "/zzz", "fields=zzz", "admin", (404, "notFound", "permissionId", None)),
+    (_PERMS_OF_DOC + "/zzz", "fields=id%2C", "admin", _mask_refused("id,")),
+    (_PERMS_OF_DOC + "/zzz", "includePermissionsForView=bogus", "admin", (404, "notFound", "permissionId", None)),
+    ("/drive/v3/files/{nope}/permissions/zzz", "", "admin", _NOT_FOUND),
+    ("/drive/v3/files/{hidden}/permissions/zzz", "", "mia", _NOT_FOUND),
     ("/drive/v3/drives", "useDomainAdminAccess=true", "admin", _ADMIN_ONLY),
     ("/drive/v3/drives", "useDomainAdminAccess=TRUE", "admin", _ADMIN_ONLY),
     ("/drive/v3/drives", "useDomainAdminAccess=true&useDomainAdminAccess=false", "admin", _ADMIN_ONLY),
@@ -4403,9 +4420,9 @@ def test_drive_answers_every_other_check_with_reals_status_and_reason(
 
 
 def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
-    """The answers `files.export`, `files.get` and `permissions.list` record for a folder, for each
-    caller, and the ones Docs and Sheets record for mia: `Private` holds only a file mia cannot
-    read, so it is the folder she cannot see."""
+    """The answers `files.export`, `files.get`, `permissions.list` and `permissions.get` record for
+    a folder, for each caller, and the ones Docs and Sheets record for mia: `Private` holds only a
+    file mia cannot read, so it is the folder she cannot see."""
     s = tiny_corpus(
         tmp_path,
         [
@@ -4455,6 +4472,7 @@ def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
                 name,
             )
         files, perms = "/drive/v3/files/{}", "/drive/v3/files/{}/permissions"
+        perm = perms + "/zzz"
         docs, sheets = "/docs/v1/documents/{}", "/sheets/v4/spreadsheets/{}"
         for route, query, caller, name, status, answer in [
             (files, {}, "admin", "Private", 200, None),
@@ -4475,6 +4493,11 @@ def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
             (perms, {}, "mia", "nope", 404, "notFound"),
             (perms, {"pageSize": "0"}, "mia", "Private", 400, "invalidParameter"),
             (perms, {"pageToken": "bad"}, "mia", "Private", 400, "invalid"),
+            (perm, {}, "admin", "Private", 404, "notFound"),
+            (perm, {}, "ava", "Private", 403, "insufficientFilePermissions"),
+            (perm, {"fields": "zzz"}, "ava", "Private", 403, "insufficientFilePermissions"),
+            (perm, {}, "mia", "Private", 404, "notFound"),
+            (perm, {}, "mia", "Shared", 403, "insufficientFilePermissions"),
             (docs, {}, "mia", "Private", 400, "INVALID_ARGUMENT"),
             (docs, {}, "mia", "nope", 404, "NOT_FOUND"),
             (sheets, {}, "mia", "Private", 400, "INVALID_ARGUMENT"),
@@ -4557,15 +4580,21 @@ def test_a_typed_refusal_comes_after_the_credential_and_before_the_lookup(
 
 
 def test_drive_a_blank_fields_mask_selects_nothing(client, admin_h):
-    """The blank mask `_drive_project_one` describes, on a listing, a file and a folder, and
-    `about`'s missing-mask 400 for the same mask. An absent mask is the default object."""
+    """The blank mask `_drive_project_one` describes, on a listing, a file, a folder and a
+    permission, and `about`'s missing-mask 400 for the same mask. An absent mask is the default
+    object."""
     doc = _drive_find(client, admin_h, "Brand")["id"]
     folder = client.get(
         "/drive/v3/files",
         headers=admin_h,
         params={"q": "mimeType='application/vnd.google-apps.folder'"},
     ).json()["files"][0]["id"]
-    paths = ("/drive/v3/files", f"/drive/v3/files/{doc}", f"/drive/v3/files/{folder}")
+    paths = (
+        "/drive/v3/files",
+        f"/drive/v3/files/{doc}",
+        f"/drive/v3/files/{folder}",
+        f"/drive/v3/files/{doc}/permissions/anyoneWithLink",
+    )
     assert {
         path: bool(client.get(path, headers=admin_h).json()) for path in paths
     } == dict.fromkeys(paths, True)
@@ -4655,6 +4684,10 @@ _MASKS_SERVED = [
     (_PERMS_OF_DOC, "permissions(role())", {"permissions"}, {"role"}),
     (_PERMS_OF_DOC, "permissions(type())", {"permissions"}, {"type"}),
     (_PERMS_OF_DOC, "permissions(kind())", {"permissions"}, {"kind"}),
+    (_PERMS_OF_DOC, "permissions(allowFileDiscovery())", {"permissions"}, {"allowFileDiscovery"}),
+    (_ANYONE_ON_DOC, "role()", {"role"}, None),
+    (_ANYONE_ON_DOC, "allowFileDiscovery()", {"allowFileDiscovery"}, None),
+    (_ANYONE_ON_DOC, "allowFileDiscovery(),role", {"allowFileDiscovery", "role"}, None),
     (_PERMS_OF_DOC + "?pageSize=1", "nextPageToken()", {"nextPageToken"}, None),
     (_PERMS_OF_DOC, "permissions(emailAddress())", {"permissions"}, set()),
     (_PERMS_OF_DOC, "permissions( )", {"permissions"}, set()),
@@ -4779,6 +4812,12 @@ _MASKS_TRIMMED = [
     ("/drive/v3/files", "files(owners(*),owners(kind))", {f"files/owners/{k}" for k in _USER}),
     ("/drive/v3/files", "files(owners(),owners(kind))", {"files"}),
     (_PERMS_OF_DOC, "permissions(permissionDetails(role))", {"permissions/permissionDetails/role"}),
+    (_ANYONE_ON_DOC, "permissionDetails(role)", {"permissionDetails/role"}),
+    (
+        _ANYONE_ON_DOC,
+        "role, emailAddress,displayName, permissionDetails(role)",
+        {"role", "permissionDetails/role"},
+    ),
     (_PERMS_OF_DOC, "permissions(permissionDetails/role)", {"permissions/permissionDetails/role"}),
     (_PERMS_OF_DOC, "permissions/permissionDetails/role", {"permissions/permissionDetails/role"}),
     (
@@ -8469,16 +8508,22 @@ def test_drive_native_files_carry_export_links_and_quota(client, admin_h, mime, 
 
 @pytest.mark.parametrize("name", ["Brand", "Q1 Revenue"])
 def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, admin_h, name):
-    """With no mask a permission is `id`, `type`, `kind` and `role`; under `permissions` it is the
-    whole object `_drive_permissions` describes, on a file shared with anyone and on one shared with
-    a group."""
+    """With no mask a permission is what `_drive_permission_view` gives; under `permissions` it is
+    the whole object `_drive_permissions` describes, on a file shared with anyone and on one shared
+    with a group. `permissions.get` reads each one as the list answers it, with no mask and under
+    `*`."""
     doc = _drive_find(client, admin_h, name)["id"]
     url = f"/drive/v3/files/{doc}/permissions"
     bare = client.get(url, headers=admin_h).json()["permissions"]
-    assert bare and all(set(x) == {"id", "type", "kind", "role"} for x in bare)
+    assert bare and all(
+        set(x)
+        == {"id", "type", "kind", "role"}
+        | ({"allowFileDiscovery"} if x["type"] in ("anyone", "domain") else set())
+        for x in bare
+    )
     whole = client.get(url, headers=admin_h, params={"fields": "permissions"}).json()["permissions"]
     assert [x["id"] for x in whole] == [x["id"] for x in bare]
-    for x in whole:
+    for x, row in zip(whole, bare):
         direct = {"permissionType": "file", "role": x["role"], "inherited": False}
         inherited = [{"permissionType": "file", "role": "writer", "inherited": True}]
         assert x["permissionDetails"] == (inherited if x["role"] == "owner" else []) + [direct]
@@ -8492,7 +8537,12 @@ def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, a
             }[x["type"]]
         )
         assert x.get("deleted", False) is False and x.get("pendingOwner", False) is False
+        assert x.get("allowFileDiscovery", False) is False
+        assert client.get(f"{url}/{x['id']}", headers=admin_h).json() == row
+        whole_one = client.get(f"{url}/{x['id']}", headers=admin_h, params={"fields": "*"})
+        assert whole_one.json() == x
     assert {x["type"] for x in whole} == {"user", "anyone" if name == "Brand" else "group"}
+    assert client.get(f"{url}/{bare[0]['id']}").status_code == 401
 
 
 # --- Drive about.get -----------------------------------------------------------------------

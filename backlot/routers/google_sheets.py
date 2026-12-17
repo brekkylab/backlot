@@ -474,6 +474,11 @@ _PJ_DATETIME = _pj_enum("DateTimeRenderOption", "SERIAL_NUMBER", "FORMATTED_STRI
 # one at all (`A0`, `A1:A0` are unparseable too). One `$` may stand before the column and one before
 # the row, and the echoed range has neither: measured 2026-12-15, `$A$1:$B$2` is `A1:B2`.
 _A1_END = re.compile(r"(?:\$?(?P<col>[A-Za-z]{1,3})(?:\$?(?P<row>\d+))?|\$?(?P<rowonly>\d+))\Z")
+#: The largest row number a range can name: measured on Sheets on 2026-12-16, `A214748354` is read
+#: and then refused by the grid rule (`Range (A214748354) exceeds grid limits`), while
+#: `A214748355`, `A1:B214748355` and `1:214748355` are "Unable to parse range" as sent. Leading
+#: zeros do not count toward it: `A` + 4300 zeros + `1` is `A1`, and 4301 nines is unparseable.
+_MAX_A1_ROW = 214748354
 # One endpoint in R1C1 notation, which the discovery document names beside A1 for `values.get`'s
 # `range` ("The A1 notation or R1C1 notation of the range to retrieve values from"), and which
 # the LlamaIndex `GoogleSheetsReader` sends for every sheet as `R1C1:R{rowCount}C{columnCount}`.
@@ -504,10 +509,15 @@ _A1_END = re.compile(r"(?:\$?(?P<col>[A-Za-z]{1,3})(?:\$?(?P<row>\d+))?|\$?(?P<r
 #   names `A1001`), and a refused whole column or row is named by its letters or numbers alone,
 #   one column or row collapsing as one cell does (`ZZ:ZZ` names `ZZ`, `AA:AB` names `AA:AB`,
 #   `C[26]` names `AA`, `R[1000]:R[1000]` names `1001`, `1001:1002` names `1001:1002`).
+# * a number takes at most NINE digits, leading zeros counted: measured 2026-12-16, `R999999999C1`
+#   is read and then refused by the grid rule, while `R0000000001C1`, `R1C0000000001`,
+#   `R[0000000001]C1` and `R1C1:R1000000000C2` are "Unable to parse range" as sent. Nine digits
+#   with leading zeros are fine (`R000000001C1` is A1, `R[000000001]C1` is A2).
 # * whitespace is refused wherever it was tried — around the whole, around the bang, around the
 #   colon, inside a token, inside a quoted title, a tab as much as a space: ` A1`, `Sheet1! A1`,
 #   `A1: B2`, `R1 C1`, `R[ 1]C[1]`, `'Sheet1 '!A1` — all 36 forms sent — are unparseable. An EMPTY title
 #   before the bang is the first sheet (`!A1`, `''!A1`, `!R[1]C[1]`), a whitespace one is not.
+_R1C1_MAX_DIGITS = 9
 _R1C1_END = re.compile(
     r"(?P<r>R(?:(?P<rabs>\d+)|\[(?P<rrel>\d+)\])?)?(?P<c>C(?:(?P<cabs>\d+)|\[(?P<crel>\d+)\])?)?\Z",
     re.IGNORECASE,
@@ -526,18 +536,26 @@ class _End(NamedTuple):
     raw_col: tuple[int, str] | None = None
 
 
+def _a1_row_number(digits: str) -> int:
+    """The row number ``digits`` names, its leading zeros dropped, or 0, which no row is, when more
+    digits are left than `_MAX_A1_ROW` has: `int` is never handed a longer run, which past 4300
+    digits raises."""
+    significant = digits.lstrip("0") or "0"
+    return int(significant) if len(significant) <= len(str(_MAX_A1_ROW)) else 0
+
+
 def _a1_end(part: str) -> _End | None:
     """An A1 endpoint, or ``None`` when the string is not one."""
     m = _A1_END.fullmatch(part)
     if not m:
         return None
     if m.group("rowonly"):
-        n = int(m.group("rowonly"))
-        return _End(n - 1, None) if n else None
+        n = _a1_row_number(m.group("rowonly"))
+        return _End(n - 1, None) if 0 < n <= _MAX_A1_ROW else None
     row = m.group("row")
-    if row is not None and int(row) == 0:
+    if row is not None and not 0 < _a1_row_number(row) <= _MAX_A1_ROW:
         return None
-    return _End(int(row) - 1 if row else None, _a1_col(m.group("col")))
+    return _End(_a1_row_number(row) - 1 if row else None, _a1_col(m.group("col")))
 
 
 def _r1c1_end(part: str) -> _End | None:
@@ -551,11 +569,15 @@ def _r1c1_end(part: str) -> _End | None:
         not."""
         absolute, relative = m.group(letter + "abs"), m.group(letter + "rel")
         if absolute is not None:
+            if len(absolute) > _R1C1_MAX_DIGITS:
+                raise ValueError(part)
             n = int(absolute)
             if n == 0:
                 raise ValueError(part)
             return n - 1, (n, "abs")
         if relative is not None:
+            if len(relative) > _R1C1_MAX_DIGITS:
+                raise ValueError(part)
             n = int(relative)
             return n, (n, "rel")
         return None
@@ -753,8 +775,10 @@ def _a1_title(title: str) -> str:
     is not itself a cell reference. An embedded apostrophe doubles.
 
     Measured 2026-09-12 on sheets so named: `R1C1` and `RC` echo quoted (`'RC'!A1`), as `A1` does,
-    while `A`, no reference on its own, echoes bare (`A!A1:Z1000`)."""
-    if _A1_PLAIN.fullmatch(title) and _a1_classify(title) is None:
+    while `A`, no reference on its own, echoes bare (`A!A1:Z1000`). The numbers in a title do not
+    decide, its shape does: measured 2026-12-17, `A0`, `R0C1`, `A214748355`, `R1000000000` and
+    `R0000000001C1`, none of which a range can name, echo quoted too, while `AAAA1` echoes bare."""
+    if _A1_PLAIN.fullmatch(title) and _a1_classify(re.sub(r"[0-9]+", "1", title)) is None:
         return title
     return "'" + title.replace("'", "''") + "'"
 

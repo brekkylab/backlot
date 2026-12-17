@@ -8574,9 +8574,7 @@ def test_drive_permissions_get_reads_single_permission_and_masks(client, admin_h
     anyone = next(p for p in listed if p["type"] == "anyone")
     user = next(p for p in listed if p["type"] == "user")
 
-    got_anyone = client.get(
-        f"/drive/v3/files/{doc}/permissions/{anyone['id']}", headers=admin_h
-    )
+    got_anyone = client.get(f"/drive/v3/files/{doc}/permissions/{anyone['id']}", headers=admin_h)
     assert got_anyone.status_code == 200
     assert got_anyone.json() == anyone
 
@@ -8596,11 +8594,11 @@ def test_drive_permissions_get_reads_single_permission_and_masks(client, admin_h
     assert got_empty.status_code == 200
     assert got_empty.json() == {}
 
+    assert client.get(f"/drive/v3/files/{doc}/permissions/zzz", headers=admin_h).status_code == 404
     assert (
-        client.get(f"/drive/v3/files/{doc}/permissions/zzz", headers=admin_h).status_code == 404
-    )
-    assert (
-        client.get(f"/drive/v3/files/nosuchfile/permissions/{user['id']}", headers=admin_h).status_code
+        client.get(
+            f"/drive/v3/files/nosuchfile/permissions/{user['id']}", headers=admin_h
+        ).status_code
         == 404
     )
     assert (

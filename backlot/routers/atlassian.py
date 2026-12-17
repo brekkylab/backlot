@@ -9789,8 +9789,11 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
 
     A `HEAD` at the mount itself with a credential, measured 2026-12-16 at `plugins/1.0/` and
     `plugins/latest/` with `Accept: */*`, is a 403 on `application/vnd.atl.plugins.error+json` with
-    no body, where the `GET` beside it lists the installed apps. One segment below the mount, and
-    with no credential, a `HEAD` answered what the `GET` does.
+    no body, where the `GET` beside it lists the installed apps. `Accept` is read ahead of it as it
+    is ahead of the three above: on 2026-12-16 and 2026-12-17 a `HEAD` there with a credential was
+    the 406 under `application/json`, `text/html` and `foo`, and the 400 under
+    `application/json;q=2`. One segment below the mount, and with no credential, a `HEAD` answered
+    what the `GET` does.
     """
     match = _CONFLUENCE_PLUGINS_MOUNT.match(vendor_path)
     if match is None:

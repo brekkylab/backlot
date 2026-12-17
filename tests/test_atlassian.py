@@ -15584,6 +15584,8 @@ _PLUGINS_MOUNT = [
     ("HEAD", "/wiki/rest/plugins/latest/", "admin", 403)
     + (errors_atlassian.PLUGINS_ERROR_MEDIA_TYPE, b""),
     ("GET", "/wiki/rest/plugins/1.0/", "admin", 404, "application/xml", None),
+    ("HEAD", "/wiki/rest/plugins/1.0/", "admin", 406, None, b"", _JSON_ACCEPT),
+    ("HEAD", "/wiki/rest/plugins/1.0/", "admin", 400, "text/plain", b"", _Q2_ACCEPT),
     ("HEAD", "/wiki/rest/plugins/1.0/x", "admin", 400)
     + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, b""),
     ("HEAD", "/wiki/rest/plugins/1.0/x-key", "admin", 404)

@@ -3259,10 +3259,12 @@ def _property_not_found(name: str) -> JSONResponse:
 
 def _asked_properties(request: Request, object_type: str) -> list[dict] | Response:
     """The definitions :func:`list_properties` and :func:`get_property` serve from, by name, or the
-    answer that refuses the read. `archived` and `dataSensitivity` take the first value, and either
-    can leave none; a missing or blank-only `dataSensitivity` defaults to ``non_sensitive`` while
-    nonblank values match untrimmed (HubSpot, 2026-12-16, #1962). An `Accept` that does not
-    :func:`_admits_json` is the 406 :func:`_error_page` writes, ahead of the credential
+    answer that refuses the read. `archived` and `dataSensitivity` are each read from their first
+    value, and either can leave none. A `dataSensitivity` of :data:`_WHITE_SPACE` alone is read as
+    none sent, and any other is read untrimmed: on both reads, `%20` and `%C2%A0` were served as
+    `non_sensitive`, and `%E2%80%8B` and `%20non_sensitive` were the 400 that names the value
+    (api.hubapi.com, the list on 2026-12-16 and one property on 2026-12-17). An `Accept` that does
+    not :func:`_admits_json` is the 406 :func:`_error_page` writes, ahead of the credential
     (api.hubapi.com, 2026-12-16, both reads)."""
     if not _admits_json(request.headers.get("accept") or "*/*"):
         return _error_page(request, 406, "Not Acceptable", {})
@@ -3326,8 +3328,11 @@ def _type_property_definitions(
 
 
 def _named_members(request: Request, definition: dict) -> dict:
-    """The members of ``definition`` named across `properties` (comma-split, trimmed with
-    ``_TRIM``, empties dropped), or all of them where none remain (HubSpot, 2026-12-16, #1962)."""
+    """The members of ``definition`` that `properties` names, or all of them where it names none.
+    Each value is split at its commas and each name trimmed (`_TRIM`), and a name with nothing left
+    names none: on both reads, `name%20` and `%1Fname` kept `name`, `%20` and `,` kept every
+    member, and `name%C2%A0` kept none (api.hubapi.com, the list on 2026-12-16 and one property on
+    2026-12-17)."""
     sent = request.query_params.getlist("properties")
     members = {m for value in sent for part in value.split(",") if (m := part.strip(_TRIM))}
     return {k: v for k, v in definition.items() if k in members} if members else definition

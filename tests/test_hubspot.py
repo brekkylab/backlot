@@ -5038,128 +5038,12 @@ def _properties(r) -> list[tuple[str, str, str]]:
     return [(p["name"], p["type"], p["fieldType"]) for p in r.json()["results"]]
 
 
-_BASE_URL = "/hubspot/crm/v3/properties/contacts"
-
-
-def _getter(client, headers):
-    def fetch(path="", status=200):
-        response = client.get(f"{_BASE_URL}{path}", headers=headers)
-        assert response.status_code == status
-        return response.json()
-
-    return fetch
-
-
-def _project(item, fields):
-    return item if fields is None else {field: item[field] for field in fields}
-
-
-def test_hubspot_properties_sensitivity(client, admin_h):
-    fetch = _getter(client, admin_h)
-    param = "dataSensitivity"
-    results = fetch()["results"]
-    assert results
-    valid = (
-        (
-            results,
-            (
-                "",
-                "%20",
-                "%09",
-                "%20%09%20",
-                "%C2%85",
-                "%C2%A0",
-                "%E2%80%83",
-                "%E2%80%AF",
-                "%E3%80%80",
-                f"&{param}=bogus",
-                f"non_sensitive&{param}=bogus",
-                f"non_sensitive&{param}=sensitive",
-            ),
-        ),
-        (
-            [],
-            (
-                "SeNsItIvE",
-                f"sensitive&{param}=non_sensitive",
-                f"sensitive&{param}=bogus",
-            ),
-        ),
-    )
-    for expected, queries in valid:
-        for query in queries:
-            assert fetch(f"?{param}={query}")["results"] == expected
-    invalid = (
-        (f"bogus&{param}=non_sensitive", "bogus"),
-        ("%20non_sensitive", " non_sensitive"),
-        ("non_sensitive%20", "non_sensitive "),
-        ("%20sensitive", " sensitive"),
-        ("%1F", "\x1f"),
-        ("%E2%80%8B", "\u200b"),
-        ("%07", "\x07"),
-        ("%00", "\x00"),
-    )
-    for query, expected in invalid:
-        assert expected in fetch(f"?{param}={query}", 400)["message"]
-    repeated = fetch(f"?{param}=BaD1&{param}=bad2", 400)["message"]
-    assert "BaD1" in repeated
-    assert "bad2" not in repeated
-
-
-def test_hubspot_properties_projections(client, admin_h):
-    fetch = _getter(client, admin_h)
-    results = fetch()["results"]
-    assert results
-    item_path = f"/{results[0]['name']}"
-    single = fetch(item_path)
-    cases = (
-        (
-            ("name",),
-            (
-                "name%20",
-                "%20name",
-                "name%09",
-                "name%0A",
-                "name%0B",
-                "%1Fname",
-                "%00name",
-            ),
-        ),
-        (
-            ("name", "type"),
-            (
-                "name,%20type",
-                "name&properties=type",
-                ",name,,%20,%00&properties=%1Ftype%20,",
-            ),
-        ),
-        (None, ("", "%20", ",", "%20,%09&properties=%00,%1F")),
-        (
-            (),
-            (
-                "name%C2%A0",
-                "%C2%A0",
-                "name%E2%80%83",
-                "na%20me",
-                "NAME",
-                "%20,bogus",
-            ),
-        ),
-    )
-    for fields, queries in cases:
-        expected_list = [_project(item, fields) for item in results]
-        expected_item = _project(single, fields)
-        for query in queries:
-            suffix = f"?properties={query}"
-            assert fetch(suffix)["results"] == expected_list
-            assert fetch(f"{item_path}{suffix}") == expected_item
-
-
 def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
     """One definition per property the type's records hold, archived records' among them, by name,
     each a custom property labelled by its name, in real's members and order. `properties` names
-    the members each definition keeps, `archived=true` and a sensitive `dataSensitivity` list none,
-    and a `dataSensitivity` outside its enum is a 400."""
+    the members each definition keeps, each name trimmed of U+0000 to U+0020, `archived=true` and a
+    sensitive `dataSensitivity` list none, and a `dataSensitivity` outside its enum is a 400. A
+    repeated `dataSensitivity` is read from its first value, one of white space alone as none."""
     url = "/hubspot/crm/v3/properties/companies"
     r = client.get(url, headers=admin_h)
     typed = _properties(r)
@@ -5201,6 +5085,7 @@ def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
     assert list(domain.items()) == list(custom.items())
     assert client.get(url, headers=admin_h, params={"properties": ""}).json() == r.json()
     names = [name for name, _, _ in typed]
+    whole = r.json()["results"]
     rows = [
         ("companies", {"properties": "name,label"}, 200, [{"name": n, "label": n} for n in names]),
         ("company", {"properties": "name"}, 200, [{"name": n} for n in names]),
@@ -5222,6 +5107,91 @@ def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
                 "message": "Invalid enum constant 'bogus' for class DataSensitivity",
             },
         ),
+        (
+            "companies",
+            [("dataSensitivity", "sensitive"), ("dataSensitivity", "non_sensitive")],
+            200,
+            [],
+        ),
+        (
+            "companies",
+            [("dataSensitivity", "non_sensitive"), ("dataSensitivity", "sensitive")],
+            200,
+            whole,
+        ),
+        ("companies", [("dataSensitivity", ""), ("dataSensitivity", "bogus")], 200, whole),
+        (
+            "companies",
+            [("dataSensitivity", "non_sensitive"), ("dataSensitivity", "bogus")],
+            200,
+            whole,
+        ),
+        ("companies", [("dataSensitivity", "sensitive"), ("dataSensitivity", "bogus")], 200, []),
+        ("companies", {"dataSensitivity": "SeNsItIvE"}, 200, []),
+        (
+            "companies",
+            [("dataSensitivity", "bogus"), ("dataSensitivity", "non_sensitive")],
+            400,
+            {
+                "status": "error",
+                "message": "Invalid enum constant 'bogus' for class DataSensitivity",
+            },
+        ),
+        (
+            "companies",
+            [("dataSensitivity", "BaD1"), ("dataSensitivity", "bad2")],
+            400,
+            {
+                "status": "error",
+                "message": "Invalid enum constant 'BaD1' for class DataSensitivity",
+            },
+        ),
+        *[
+            ("companies", {"dataSensitivity": blank}, 200, whole)
+            for blank in ("", " ", "\t", " \t ", "\x85", "\xa0", "\u2003", "\u202f", "\u3000")
+        ],
+        *[
+            (
+                "companies",
+                {"dataSensitivity": sent},
+                400,
+                {
+                    "status": "error",
+                    "message": f"Invalid enum constant '{sent}' for class DataSensitivity",
+                },
+            )
+            for sent in (
+                " non_sensitive",
+                "non_sensitive ",
+                " sensitive",
+                "\u200b",
+                "\x1f",
+                "\x07",
+                "\x00",
+            )
+        ],
+        *[
+            ("companies", {"properties": sent}, 200, [{"name": n} for n in names])
+            for sent in ("name ", " name", "name\t", "name\n", "name\x0b", "\x1fname", "\x00name")
+        ],
+        (
+            "companies",
+            {"properties": "name, type"},
+            200,
+            [{"name": n, "type": t} for n, t, _ in typed],
+        ),
+        (
+            "companies",
+            [("properties", ",name,, ,\x00"), ("properties", "\x1ftype ,")],
+            200,
+            [{"name": n, "type": t} for n, t, _ in typed],
+        ),
+        *[("companies", {"properties": sent}, 200, whole) for sent in (" ", ",")],
+        ("companies", [("properties", " ,\t"), ("properties", "\x00,\x1f")], 200, whole),
+        *[
+            ("companies", {"properties": sent}, 200, [{}] * len(names))
+            for sent in ("name\xa0", "\xa0", "name\u2003", "na me", "NAME", " ,bogus")
+        ],
         ("deals", {}, 200, []),
         ("widgets", {}, 400, _cannot_infer("widgets")),
     ]
@@ -5238,8 +5208,9 @@ def test_hubspot_serves_one_property_definition_by_its_name(client, admin_h):
     """One definition, the list's entry for that name, matched in any letter case and served under
     the spelling sent. `properties` narrows its members as it narrows the list's, `archived=true`
     and a sensitive `dataSensitivity` are the 404 that names it, a `dataSensitivity` outside its
-    enum is the list's 400, and `groups` keeps the 404 a path no route serves gets. Both reads
-    refuse an `Accept` that takes no JSON ahead of the credential."""
+    enum is the list's 400, a repeated or blank one reads as it does on the list, and `groups`
+    keeps the 404 a path no route serves gets. Both reads refuse an `Accept` that takes no JSON
+    ahead of the credential."""
     contacts = client.get("/hubspot/crm/v3/properties/contacts", headers=admin_h).json()
     firstname = next(d for d in contacts["results"] if d["name"] == "firstname")
     companies = client.get("/hubspot/crm/v3/properties/companies", headers=admin_h).json()
@@ -5263,6 +5234,17 @@ def test_hubspot_serves_one_property_definition_by_its_name(client, admin_h):
         ),
         ("contacts/firstname", {"properties": "bogus"}, 200, {}),
         ("contacts/firstname", {"properties": ""}, 200, firstname),
+        ("contacts/firstname", {"properties": "name "}, 200, {"name": "firstname"}),
+        ("contacts/firstname", {"properties": "\x1fname"}, 200, {"name": "firstname"}),
+        (
+            "contacts/firstname",
+            {"properties": "name, type"},
+            200,
+            {"name": "firstname", "type": firstname["type"]},
+        ),
+        ("contacts/firstname", {"properties": " "}, 200, firstname),
+        ("contacts/firstname", {"properties": ","}, 200, firstname),
+        ("contacts/firstname", {"properties": "name\xa0"}, 200, {}),
         ("contacts/firstname", {"archived": "true"}, 404, _no_property("firstname")),
         ("contacts/firstname", {"archived": "TRUE"}, 404, _no_property("firstname")),
         ("contacts/firstname", {"archived": "bogus"}, 200, firstname),
@@ -5275,6 +5257,26 @@ def test_hubspot_serves_one_property_definition_by_its_name(client, admin_h):
         ),
         ("contacts/firstname", {"dataSensitivity": "NON_SENSITIVE"}, 200, firstname),
         ("contacts/firstname", {"dataSensitivity": ""}, 200, firstname),
+        ("contacts/firstname", {"dataSensitivity": " "}, 200, firstname),
+        ("contacts/firstname", {"dataSensitivity": "\xa0"}, 200, firstname),
+        (
+            "contacts/firstname",
+            [("dataSensitivity", "sensitive"), ("dataSensitivity", "non_sensitive")],
+            404,
+            _no_property("firstname"),
+        ),
+        (
+            "contacts/firstname",
+            [("dataSensitivity", "non_sensitive"), ("dataSensitivity", "sensitive")],
+            200,
+            firstname,
+        ),
+        (
+            "contacts/firstname",
+            [("dataSensitivity", ""), ("dataSensitivity", "bogus")],
+            200,
+            firstname,
+        ),
         (
             "contacts/firstname",
             {"dataSensitivity": "bogus"},
@@ -5282,6 +5284,33 @@ def test_hubspot_serves_one_property_definition_by_its_name(client, admin_h):
             {
                 "status": "error",
                 "message": "Invalid enum constant 'bogus' for class DataSensitivity",
+            },
+        ),
+        (
+            "contacts/firstname",
+            [("dataSensitivity", "bogus"), ("dataSensitivity", "non_sensitive")],
+            400,
+            {
+                "status": "error",
+                "message": "Invalid enum constant 'bogus' for class DataSensitivity",
+            },
+        ),
+        (
+            "contacts/firstname",
+            {"dataSensitivity": " non_sensitive"},
+            400,
+            {
+                "status": "error",
+                "message": "Invalid enum constant ' non_sensitive' for class DataSensitivity",
+            },
+        ),
+        (
+            "contacts/firstname",
+            {"dataSensitivity": "\u200b"},
+            400,
+            {
+                "status": "error",
+                "message": "Invalid enum constant '\u200b' for class DataSensitivity",
             },
         ),
         ("contacts/groups", {}, 404, {"detail": "Not Found"}),

@@ -101,8 +101,6 @@ def value_text(piece: tuple[str, object]) -> str:
         return _dtoa(value)  # type: ignore[arg-type]
     if kind == "bool":
         return "true" if value else "false"
-    if kind == "null":
-        return "null"
     return str(value)
 
 
@@ -110,6 +108,22 @@ _ASCII_SPACE = " \t\n\v\f\r"
 _INT32 = (-(2**31), 2**31 - 1)
 _INT64 = (-(2**63), 2**63 - 1)
 _EPOCH_DAY = datetime.date(1970, 1, 1).toordinal()
+
+
+def _bounded_int(body: str, bounds: tuple[int, int]) -> int | None:
+    """An already grammar-checked ``[+-]?[0-9]+`` body as an int within ``bounds``, or ``None``
+    when it falls outside them or has more significant digits than the bounds can hold. Leading
+    zeros are not significant, so an in-range value spelled with thousands of them still reads,
+    while `int()` is never called on an unbounded run of digits (Python refuses more than 4300
+    with a `ValueError`)."""
+    negative = body[:1] == "-"
+    digits = body.lstrip("+-").lstrip("0") or "0"
+    if len(digits) > len(str(max(abs(bounds[0]), abs(bounds[1])))):
+        return None
+    number = int(digits)
+    if negative:
+        number = -number
+    return number if bounds[0] <= number <= bounds[1] else None
 
 
 def _str_to_int32(text: str, bounds: tuple[int, int] = _INT32) -> int:
@@ -121,8 +135,8 @@ def _str_to_int32(text: str, bounds: tuple[int, int] = _INT32) -> int:
     body = text.strip(_ASCII_SPACE)
     if not re.fullmatch(r"[+-]?[0-9]+", body):
         raise ConversionError(f'"{text}"')
-    number = int(body, 10)
-    if not bounds[0] <= number <= bounds[1]:
+    number = _bounded_int(body, bounds)
+    if number is None:
         raise ConversionError(f'"{text}"')
     return number
 
@@ -357,12 +371,8 @@ class _Writer:
 
     def _invalid_name(self, location: str, name: str, message: str) -> None:
         at = f" at '{location}'" if location else ""
-        self.errors.append(
-            (
-                location or None,
-                f'Invalid JSON payload received. Unknown name "{name}"{at}: {message}',
-            )
-        )
+        text = f'Invalid JSON payload received. Unknown name "{name}"{at}: {message}'
+        self.errors.append((location or None, text))
 
     def _invalid_value(self, location: str, type_name: str, value: str) -> None:
         at = f" at '{location}'" if location else ""
@@ -547,9 +557,6 @@ class _Writer:
             return
         out = top.out.setdefault(field.name, [])
         self.stack.append(_Frame(top, None, field, out, is_list=True))
-
-    def end_list(self) -> None:
-        self.end_object()
 
     def render(self, name: str, piece: tuple[str, object]) -> None:
         if self.invalid_depth:
@@ -849,7 +856,7 @@ def _walk(writer: _Writer, tree) -> None:
             pending.append((((_text(k), v) for k, v in value), writer.end_object))
         elif isinstance(value, list):
             writer.start_list(name)
-            pending.append(((("", v) for v in value), writer.end_list))
+            pending.append(((("", v) for v in value), writer.end_object))
         else:
             writer.render(name, _piece(value))
 

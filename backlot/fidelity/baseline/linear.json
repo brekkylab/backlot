@@ -3,7 +3,7 @@
   "endpoints": [
     "https://api.linear.app/graphql"
   ],
-  "measured": "2026-12-11",
+  "measured": "2026-12-16",
   "root": {
     "query": "Query"
   },
@@ -3115,6 +3115,13 @@
           "type": "NullableDateComparator",
           "kind": "missing_field",
           "severity": "gap"
+        },
+        "triagedFromTeam": {
+          "status": "missing",
+          "type": "NullableTeamFilter",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear describes it as \"Conditions on the team whose triage the issue last left. It stays set when the issue later moves to another team. Use null: true for issues without a recorded team, including issues triaged before the team was recorded.\" No corpus record states which team an issue left triage from: `_issue` in `backlot.graphql.linear_resolvers` sets `triagedAt` and `startedTriageAt` to `None` on every issue, and `IssueFilter.triagedAt` and `IssueFilter.triageTime` are gaps for the same reason, so serving the field would filter on a value Backlot never records. No SDK call sends it: `@linear/sdk` 104.2.0, npm's latest on 2026-12-16, has no `triagedFromTeam` in its package. Measured against api.linear.app on 2026-12-16: `issues(first: 50, filter: {triagedFromTeam: {null: true}})` answers 200 with all 8 issues the key reads and `{null: false}` with none; Backlot refuses the field with 400 `GRAPHQL_VALIDATION_FAILED`."
         },
         "updatedAt": {
           "status": "implemented"

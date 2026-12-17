@@ -3881,10 +3881,11 @@ _FILES_Q = _DriveQTerms(
         "trashed": frozenset({"=", "!=", "<", "<=", ">", ">="}),
         "starred": frozenset({"=", "!="}),
         "sharedWithMe": frozenset({"="}),
+        "visibility": frozenset({"=", "!="}),
     },
     boolean=frozenset({"trashed", "starred", "sharedWithMe"}),
-    collections=frozenset({"parents", "owners"}),
-    unmodelled=frozenset({"writers", "readers", "properties", "appProperties", "visibility"}),
+    collections=frozenset({"parents", "owners", "writers", "readers"}),
+    unmodelled=frozenset({"properties", "appProperties"}),
     # Real answered `sharedWithMe`, `= true`, `= TRUE` and `(sharedWithMe)`, and refused with the
     # 400 at `q` `= false`, `!= true`, `not sharedWithMe` and
     # `not (name contains 'a' and sharedWithMe)`, measured 2026-10-20.
@@ -3933,6 +3934,11 @@ _DRIVE_Q_TOKEN = re.compile(
     r"|(?P<str>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")"
     r"|(?P<word>[A-Za-z_][A-Za-z0-9_]*))"
 )
+#: What Java's `String.trim` takes off both ends of a string: each character up to U+0020. Drive
+#: files.list refused a `writers` or `readers` value this leaves empty with the 400 at `q`: `''`
+#: in `writers` on 2026-12-15, and `' '`, a tab, U+0001 and U+001F alone in each on 2026-12-17,
+#: where U+00A0 alone listed no file.
+_DRIVE_Q_TRIM = "".join(map(chr, range(0x21)))
 # Nesting past this is refused here and read by real: 2,000 parentheses around a term, and 400
 # groups each inside the last one's `and`, were served on 2026-10-21, where 4,000 and 800 overran
 # the URL. The parser is recursive, so an unbounded query answered 500 where this section's contract
@@ -4068,7 +4074,7 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
         evaluated = ", ".join(sorted(terms.operators))
         return _drive_q_refused(
             f"'{field}' is not evaluated by Backlot: a corpus record carries nothing to answer it "
-            f"from. Terms it evaluates: {evaluated}, and 'x' in parents / owners."
+            f"from. Terms it evaluates: {evaluated}, and 'x' in owners / parents / readers / writers."
         )
 
     def term():
@@ -4083,6 +4089,8 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
             if field in terms.unmodelled:
                 raise unmodelled(field)
             if field not in terms.collections:
+                raise _drive_q_refused()
+            if field in ("writers", "readers") and not (text or "").strip(_DRIVE_Q_TRIM):
                 raise _drive_q_refused()
             if field == "parents" and _ascii_lower(text or "") == "root":
                 # `ROOT`, `Root` and `rOoT` listed the files `root` lists, and ` root` and `root `
@@ -4125,6 +4133,8 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
             # as a string against the file's timestamp and answer something for every file; real
             # answered `modifiedTime < 'yesterday'`, `createdTime < 'yesterday'` and
             # `viewedByMeTime > 'garbage'` with this 400, measured 2026-10-20.
+            raise _drive_q_refused()
+        if field == "visibility" and value not in _DRIVE_VISIBILITIES:
             raise _drive_q_refused()
         return _QTerm(field, op or "", value or "")
 
@@ -4253,6 +4263,18 @@ def _drive_q_eval(node, f: dict, me: str | None, fulltext: dict[str, set[str]]) 
         if who == "me":
             return any(_drive_owned_by(owner, me) for owner in f["owners"])
         return who in f["owners"]
+    if field in ("writers", "readers"):
+        # The addresses `_drive_permission_facts` reads off the file's permissions, in any letter
+        # case, and the value `me` alone is the caller `_drive_owned_by` names: in the measurement
+        # that docstring cites, the member's address in upper case and `"me"` listed what
+        # `'me' in writers` lists, and `'ME'` and `' me'` listed nothing. A value is matched as
+        # written: the member's address with a space, a tab or U+0001 before it or U+0001 after it
+        # listed no file (Drive files.list, 2026-12-17).
+        if value == "me":
+            return any(_drive_owned_by(who, me) for who in f[field])
+        return value.lower() in f[field]
+    if field == "visibility":
+        return (f["visibility"] == value) == (op == "=")
     raise AssertionError(f"unevaluated q term {field!r}")  # every field the parser admits is above
 
 
@@ -4398,6 +4420,44 @@ def _drive_facts(row, viewed: bool = False) -> dict:
         # display name, since that's the only owner identifier some callers have.
         "owners": {(row["author_email"] or "").lower(), (row["owner_display"] or "").lower()},
     }
+
+
+#: The values `visibility` takes, in this letter case: in the measurement `_drive_permission_facts`
+#: cites, these five between them listed each of the member's files once, and `'LIMITED'`,
+#: `'private'`, `'unknown'`, `'bogus'` and `''` were the 400 at `q`.
+_DRIVE_VISIBILITIES = frozenset(
+    {"limited", "anyoneWithLink", "domainWithLink", "anyoneCanFind", "domainCanFind"}
+)
+#: The terms answered from a file's permissions, as `_drive_permission_facts` reads them.
+_DRIVE_Q_PERMISSION_FIELDS = frozenset({"writers", "readers", "visibility"})
+
+
+def _drive_q_reads_permissions(query) -> bool:
+    """Whether the query has a term `_drive_permission_facts` answers, so a listing fetches the
+    grants only when one is asked for."""
+    return any(t.field in _DRIVE_Q_PERMISSION_FIELDS for t in _drive_q_terms(query))
+
+
+def _drive_permission_facts(grants, owner_email: str | None) -> dict:
+    """`writers`, `readers` and `visibility` read off the permissions `_drive_permissions` serves
+    for these grants and this owner: the owner a writer, each user and group a reader, and a file
+    an organization grant shares, served as an `anyone` permission with `allowFileDiscovery` false,
+    `anyoneWithLink`. Real keyed the two collections on a `user` or `group` permission's address,
+    `writers` on role `owner` or `writer` and `readers` on any role, and `visibility` on the file's
+    `anyone` or `domain` permission and its `allowFileDiscovery`, `limited` where it had neither,
+    measured on Drive files.list on 2026-12-15 over a Workspace member's 268 files."""
+    domain = get_settings().org_domain
+    writers = {owner_email.lower()} if owner_email else set()
+    readers = set(writers)
+    visibility = "limited"
+    for ptype, pid in grants:
+        if ptype == "org":
+            visibility = "anyoneWithLink"
+        elif ptype == "group":
+            readers.add(f"{pid}@{domain}".lower())
+        else:
+            readers.add(pid.lower())
+    return {"writers": writers, "readers": readers, "visibility": visibility}
 
 
 def _drive_obj_facts(obj: dict) -> dict:
@@ -5312,11 +5372,21 @@ def _drive_folder_candidates(conn, ids, query, me: str | None, fulltext: dict) -
     answers."""
     if _drive_q_excludes_folders(_drive_q_conjuncts(query)):
         return []
-    return [
-        f
-        for f in (_drive_folder_obj(conn, n, me) for n in _visible_drive_folders(conn, ids))
-        if query is None or _drive_q_eval(query, _drive_obj_facts(f), me, fulltext)
-    ]
+    permissions = _drive_q_reads_permissions(query)
+    out = []
+    for name in _visible_drive_folders(conn, ids):
+        f = _drive_folder_obj(conn, name, me)
+        if query is not None:
+            facts = _drive_obj_facts(f)
+            if permissions:  # a folder's permissions are its files' grants and no owner's
+                grants = store.container_grants(conn, "google_drive", name)
+                facts |= _drive_permission_facts(
+                    [(g["principal_type"], g["principal_id"]) for g in grants], None
+                )
+            if not _drive_q_eval(query, facts, me, fulltext):
+                continue
+        out.append(f)
+    return out
 
 
 def _drive_shared_with_me_scope(
@@ -5370,16 +5440,19 @@ def _drive_q_rows(conn, query, container: str | None, ids, me: str | None, hits:
         )
     ids_by_value = _drive_q_fulltext_ids(hits)
     created = store.gdrive_created_ids(conn)
-    return [
-        r
-        for r in candidates
-        if _drive_q_eval(
-            query,
-            _drive_facts(r, r["id"] in created and _drive_owned_by(r["author_email"], me)),
-            me,
-            ids_by_value,
-        )
-    ]
+    grants = (
+        store.gdrive_grants(conn, [r["id"] for r in candidates])
+        if _drive_q_reads_permissions(query)
+        else None
+    )
+
+    def facts(r) -> dict:
+        f = _drive_facts(r, r["id"] in created and _drive_owned_by(r["author_email"], me))
+        if grants is not None:
+            f |= _drive_permission_facts(grants.get(r["id"], ()), r["author_email"])
+        return f
+
+    return [r for r in candidates if _drive_q_eval(query, facts(r), me, ids_by_value)]
 
 
 # --- about ---------------------------------------------------------------------------------

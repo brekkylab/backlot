@@ -2985,15 +2985,29 @@ def _jira_v2_spellings() -> dict[str, str]:
 
 
 JIRA_V2_SPELLINGS = _jira_v2_spellings()
+#: The operations Jira serves that neither of its documents publishes, each spelt as a baseline row
+#: is. ``backlot.routers.atlassian._JIRA_OUTSIDE_THE_DOCUMENT`` answers them and carries the
+#: measurement; they are listed here because a 405 at their path names them (:func:`jira_allow`).
+JIRA_OUTSIDE_THE_DOCUMENT = tuple(
+    f"{method} /rest/api/{version}/policies/{{}}"
+    for version in ("2", "3")
+    for method in ("PUT", "DELETE")
+)
 #: (method, path pattern) for each operation Jira's documents publish, served here or not, and for
-#: each `/rest/api/2` spelling of :data:`JIRA_V2_SPELLINGS`. Real's `Allow` names every method
-#: published on each template the path matches, measured on Jira Cloud 2026-11-24 under
-#: `/rest/api/3` and on the Connect, Forge and internal mounts: a `POST` on `dashboard/search`,
-#: `filter/favourite` and `issuetype/project` named the `GET` published there with the `PUT` and
-#: `DELETE` published where that segment is an id. The rows above claim every served path first, so
-#: what this adds are the baseline's `missing` operations and those spellings.
+#: each `/rest/api/2` spelling of :data:`JIRA_V2_SPELLINGS`, and for each operation of
+#: :data:`JIRA_OUTSIDE_THE_DOCUMENT`, which real serves though neither document publishes it. Real's
+#: `Allow` names every method published on each template the path matches, measured on Jira Cloud
+#: 2026-11-24 under `/rest/api/3` and on the Connect, Forge and internal mounts: a `POST` on
+#: `dashboard/search`, `filter/favourite` and `issuetype/project` named the `GET` published there
+#: with the `PUT` and `DELETE` published where that segment is an id. The rows above claim every
+#: served path first, so what this adds are the baseline's `missing` operations, those spellings and
+#: those operations.
 _JIRA_PUBLISHED_OPS = published.operations(
-    [*(entry["operation"] for entry in _JIRA_BASELINE), *JIRA_V2_SPELLINGS]
+    [
+        *(entry["operation"] for entry in _JIRA_BASELINE),
+        *JIRA_V2_SPELLINGS,
+        *JIRA_OUTSIDE_THE_DOCUMENT,
+    ]
 )
 
 

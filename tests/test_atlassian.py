@@ -12833,6 +12833,74 @@ _POLICIES = "/atlassian/rest/api/3/policies/project/NOPE/policies"
 _JSON = "application/json"
 
 
+#: Rows for the operation Jira serves at `policies/{id}` that neither of its documents publishes,
+#: each (method, path, credential, `Content-Type`, body, status), as
+#: ``_JIRA_OUTSIDE_THE_DOCUMENT`` in ``backlot.routers.atlassian`` carries the measurement for.
+_POLICY = "/atlassian/rest/api/{version}/policies/999999999"
+_POLICY_ROWS = [
+    *(
+        (method, _POLICY.format(version=version), credential) + sent
+        for version in ("2", "3")
+        for method, credential, sent in (
+            # a method real does not serve there is its 405, with a credential and without
+            ("GET", "none", (None, None, 405)),
+            ("GET", "admin", (None, None, 405)),
+            ("POST", "none", (_JSON, "{}", 405)),
+            ("POST", "admin", (_JSON, "{}", 405)),
+            # with no credential, the two it serves and an `OPTIONS` are the 401, whatever the type
+            ("PUT", "none", (_JSON, "{}", 401)),
+            ("PUT", "none", ("text/plain", "x", 401)),
+            ("DELETE", "none", (None, None, 401)),
+            ("OPTIONS", "none", (None, None, 401)),
+            # with one, a write is the gap, as on the published Policies writes, and the `OPTIONS`
+            # real's 200
+            ("PUT", "admin", (_JSON, "{}", 404)),
+            ("DELETE", "admin", (None, None, 404)),
+            ("OPTIONS", "admin", (None, None, 200)),
+        )
+    ),
+    # the controls: the published write beside it, the gap for a credential, and a path below it
+    # that real serves nothing at
+    ("POST", "/atlassian/rest/api/3/policies/999999999/apply", "admin", _JSON, "{}", 404),
+    *(
+        ("GET", f"{_POLICY.format(version=version)}/nosuchthing", credential, None, None, 404)
+        for version in ("2", "3")
+        for credential in ("none", "admin")
+    ),
+]
+
+
+def _policy_answer(client, admin_h, method, path, credential, content_type, body, status):
+    headers = dict(admin_h) if credential == "admin" else {}
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    r = client.request(method, path, headers=headers, content=body)
+    assert r.status_code == status, r.text
+    echoed = path.removeprefix("/atlassian")
+    if status == 405:
+        assert r.headers["content-type"] == errors_atlassian.PROBLEM_JSON
+        assert r.json()["detail"] == f"Method '{method}' is not supported."
+        assert r.json()["instance"] == echoed
+        assert sorted(r.headers["allow"].split(", ")) == ["DELETE", "PUT"]
+    elif status == 401:
+        assert r.content == b"Client must be authenticated to access this resource."
+        assert r.headers["www-authenticate"] == 'OAuth realm="http%3A%2F%2Ftestserver"'
+    elif status == 404:
+        assert r.json()["detail"] == f"No endpoint {method} {echoed}."
+    else:
+        assert r.content == b""
+        assert r.headers["allow"] == "PUT,DELETE,OPTIONS"
+        assert r.headers["content-type"] == errors_atlassian.JIRA_OPTIONS_MEDIA_TYPE
+
+
+def test_jira_answers_the_policy_writes_its_documents_do_not_publish(client, admin_h):
+    """Pins what real answers at `policies/{id}` on both mounts, an operation no row of the
+    baseline names: the 405 naming `PUT` and `DELETE` to `GET` and `POST`, the 401 to those two
+    and an `OPTIONS` with no credential, and with one the gap's 404 to the writes and real's 200
+    to the `OPTIONS`."""
+    assert _failures(_policy_answer, _POLICY_ROWS, client, admin_h) == {}
+
+
 @pytest.mark.parametrize(
     "method,path,credential,content_type,body,status,named,accept",
     [

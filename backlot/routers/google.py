@@ -4088,6 +4088,10 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
                 # `ROOT`, `Root` and `rOoT` listed the files `root` lists, and ` root` and `root `
                 # were the 404 (Drive files.list, 2026-12-02), so only ASCII case is folded.
                 text = "root"
+            if field == "owners" and not (text or "").strip():
+                # Real Drive files.list answered `'' in owners` and `' ' in owners` with 400 Invalid
+                # Value (`reason`: `invalid`, `location`: `q`), measured 2026-12-17.
+                raise _drive_q_refused()
             return _QTerm(field, "in", text or "")
         if kind != "word" or text is None:
             raise _drive_q_refused()
@@ -4247,12 +4251,13 @@ def _drive_q_eval(node, f: dict, me: str | None, fulltext: dict[str, set[str]]) 
             return any(p in roots for p in f["parents"])
         return value in f["parents"]
     if field == "owners":
-        # `me` is the reference's alias for the caller (`'me' in owners`), resolved through the
-        # identity `sharedWithMe` reads (`_drive_owned_by`).
-        who = value.strip().lower()
-        if who == "me":
+        # Only exact `'me'` aliases the caller (via `_drive_owned_by`), where `'ME'`, `'Me'`,
+        # `' me'` and `'me '` look up that literal owner and list nothing; real Drive files.list
+        # answered `'me'` and the caller's address (upper case, U+212A and padded with a space)
+        # with the caller's files and the four variants with no file, measured 2026-12-17.
+        if value == "me":
             return any(_drive_owned_by(owner, me) for owner in f["owners"])
-        return who in f["owners"]
+        return value.strip().lower() in f["owners"]
     raise AssertionError(f"unevaluated q term {field!r}")  # every field the parser admits is above
 
 

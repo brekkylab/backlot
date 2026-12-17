@@ -4436,6 +4436,18 @@ _PARAMETER_ROWS = [
 # fmt: on
 
 
+def test_s3_a_parameter_real_refuses_is_refused_with_reals_message_and_members(live_server):
+    base_url, settings = live_server
+    answers, expected = {}, {}
+    for method, path, *answer in _PARAMETER_ROWS:
+        r = _signed(base_url, path, settings.admin_token, method=method)
+        named = re.search(r"<Message>([^<]*)</Message>(.*)<RequestId>", r.text)
+        answers[method, path] = (r.status_code, *(named.groups() if named else (r.text,)))
+        expected[method, path] = tuple(answer)
+    assert len(answers) == len(_PARAMETER_ROWS)
+    assert answers == expected
+
+
 def test_s3_listings_read_optional_object_attributes(live_server):
     """The optional attributes and refusal order measured in
     ``backlot.routers.s3._optional_object_attributes_refusal``.
@@ -4535,9 +4547,24 @@ def test_s3_listings_read_optional_object_attributes(live_server):
         OBJECT_PATH,
     ):
         rows.append(("GET", path, "bogus", True, (200, None, None, None, None)))
+    # The header on two lines, unsigned, at a bucket nobody has: real reads the second line as well
+    # as the first.
+    for sent, invalid in (
+        (("RestoreStatus", "bogus"), "bogus"),
+        (("RestoreStatus", ""), ""),
+        (("RestoreStatus", "zzz,bogus"), "zzz"),
+        (("RestoreStatus,", "RestoreStatus"), None),
+    ):
+        answer = (
+            (404, "NoSuchBucket", _NO_BUCKET, None, None)
+            if invalid is None
+            else (400, "InvalidArgument", message, header, invalid)
+        )
+        rows.append(("GET", "/s3/no-such-bucket?list-type=2", sent, False, answer))
     answers, expected = {}, {}
     for i, (method, path, sent, signed, answer) in enumerate(rows):
-        headers = {} if sent is None else {header: sent}
+        lines = () if sent is None else sent if isinstance(sent, tuple) else (sent,)
+        headers = [(header, line) for line in lines]
         if signed:
             r = _signed(base_url, path, settings.admin_token, method=method, extra_headers=headers)
         else:
@@ -4557,18 +4584,6 @@ def test_s3_listings_read_optional_object_attributes(live_server):
             )
         answers[i, method, path, sent] = actual
         expected[i, method, path, sent] = answer
-    assert answers == expected
-
-
-def test_s3_a_parameter_real_refuses_is_refused_with_reals_message_and_members(live_server):
-    base_url, settings = live_server
-    answers, expected = {}, {}
-    for method, path, *answer in _PARAMETER_ROWS:
-        r = _signed(base_url, path, settings.admin_token, method=method)
-        named = re.search(r"<Message>([^<]*)</Message>(.*)<RequestId>", r.text)
-        answers[method, path] = (r.status_code, *(named.groups() if named else (r.text,)))
-        expected[method, path] = tuple(answer)
-    assert len(answers) == len(_PARAMETER_ROWS)
     assert answers == expected
 
 

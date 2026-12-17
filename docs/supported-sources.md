@@ -20,7 +20,7 @@ Generated from `backlot/schemas/*.schema.json` and the app's own `/openapi.json`
 | `github` | GitHub | `/github` | 35 | [`github.schema.json`](../backlot/schemas/github.schema.json) | A GitHub issue, pull request, file, or the repository itself. |
 | `gmail` | Gmail | `/gmail/v1` | 8 | [`gmail.schema.json`](../backlot/schemas/gmail.schema.json) | A Gmail message. |
 | `google_drive` | Google Drive, Docs, Sheets, Slides | `/drive/v3` `/docs/v1` `/sheets/v4` `/slides/v1` | 23 | [`google_drive.schema.json`](../backlot/schemas/google_drive.schema.json) | A Google Drive file. |
-| `hubspot` | HubSpot | `/hubspot` | 10 | [`hubspot.schema.json`](../backlot/schemas/hubspot.schema.json) | A HubSpot CRM record (contact, company, deal, ticket, note, …). |
+| `hubspot` | HubSpot | `/hubspot` | 12 | [`hubspot.schema.json`](../backlot/schemas/hubspot.schema.json) | A HubSpot CRM record (contact, company, deal, ticket, note, …). |
 | `jira` | Jira | `/atlassian/rest/api` | 17 | [`jira.schema.json`](../backlot/schemas/jira.schema.json) | A Jira issue. |
 | `linear` | Linear | `/linear/graphql` | GraphQL (one endpoint, `POST` or `GET`) | [`linear.schema.json`](../backlot/schemas/linear.schema.json) | A Linear issue. |
 | `msteams` | Microsoft Teams | `/msgraph/v1.0` | 13 | [`msteams.schema.json`](../backlot/schemas/msteams.schema.json) | A Microsoft Teams channel message. |
@@ -157,7 +157,7 @@ Field names are snake_case, as Fireflies' own schema has them. Full introspectio
 | `repos/{o}/{r}/issues[/{n}]` | `state` on the listing: `open`\|`closed`\|`all`; any other value is real's 422, and the repository is checked first, so an unknown repo is the 404 instead. `sort`, `direction`: real's enums and defaults, each order as measured. `labels`: comma-separated names, all required, matched without case; the last repeated parameter is read, and commas alone or whitespace alone filter nothing. `since`: rows updated at or after the given ISO 8601 time, which is US Pacific time when it names no zone, with fractional cutoffs read as whole seconds; malformed text and an empty value are a 422, with different messages |
 | `repos/{o}/{r}/issues/{n}/comments` | `since`: read as on `repos/{o}/{r}/issues`, but retaining the cutoff's fractional seconds; an empty value filters nothing, and malformed text is a 422 |
 | `repos/{o}/{r}/issues/comments/{id}` | |
-| `repos/{o}/{r}/pulls[/{n}]` | `state` on the listing: `open`\|`closed`\|`all`; any other value is served as `open`, which is what real does here where the issue listing refuses it. `sort`, `direction` as on issues; `long-running` orders by creation and filters nothing, as it does on the wire |
+| `repos/{o}/{r}/pulls[/{n}]` | `state` on the listing: `open`\|`closed`\|`all`; any other value is served as `open`, which is what real does here where the issue listing refuses it. `sort`, `direction` as on issues; `long-running` orders by creation and filters nothing, as it does on the wire. A listing row omits `merged`, `mergeable`, `rebaseable`, `mergeable_state`, `merged_by`, `comments`, `review_comments`, `maintainer_can_modify`, `commits`, `additions`, `deletions` and `changed_files`, which only `pulls/{n}` carries (measured 2026-12-15, under both API versions) |
 | `repos/{o}/{r}/pulls/{n}/reviews` | |
 | `repos/{o}/{r}/pulls/{n}/comments` | |
 | `repos/{o}/{r}/pulls/{n}/files` | |
@@ -207,7 +207,8 @@ the version first; the token then reaches the 404 or 405 of an operation Backlot
 `Basic` value is the 401 a served route gives a caller with no credential, with the version echo and
 the five `x-ratelimit-*`, except on the operations of
 `backlot.routers.github._BASIC_NO_TOKEN_NOT_FOUND`, where it is answered as real answers it on a
-repository the caller cannot see, measured on 2026-11-18: the 404 with the operation's own
+repository the caller cannot see, measured on 2026-11-18 and, for the pull-request artifact,
+agentic-autofix and Dependabot update operations, on 2026-12-16: the 404 with the operation's own
 `documentation_url`, after the 400 for a `PATCH /repos/{owner}/{repo}` body that is not a JSON
 object. The operations are those the GitHub baseline marks `missing`, but
 `POST …/releases/{id}/assets`, which api.github.com does not route, and with
@@ -582,11 +583,12 @@ the live Drive, Gmail, Sheets, Docs and Slides APIs on 2026-10-11.
 | Endpoint | Notes |
 |---|---|
 | `v3/objects/{objectType}` | `limit` max 100, `after`, `properties`, `archived` |
-| `v3/objects/{objectType}/{id}` | |
+| `v3/objects/{objectType}/{id}` | Contacts also accept `idProperty=email` or `hs_additional_emails` to read by email |
 | `POST v3/objects/{objectType}/search` | `filterGroups` OR-ed, `filters` AND-ed, 13 operators over any property |
 | `POST v3/objects/{objectType}/batch/read` | |
 | `v4/objects/{type}/{id}/associations/{toType}` | |
 | `v3/owners` | `limit` max 500, `after`, `email`, `archived` |
+| `v3/owners/{ownerId}` | `idProperty` selects `id` or `userId`; `archived` |
 | `v3/properties/{objectType}` | `properties`, `archived`, `dataSensitivity` |
 | `POST v3/lists/search` | `query`, `processingTypes`, `listIds`, `objectTypeId`, `count` max 500, `offset` |
 | `v3/lists/{listId}/memberships` | `limit` max 250, `after`, `before` |

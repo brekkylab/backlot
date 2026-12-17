@@ -8,7 +8,7 @@
     "https://api.hubspot.com/public/api/spec/v1/specs#Lists/3",
     "https://api.hubspot.com/public/api/spec/v1/specs#Account Info/3"
   ],
-  "measured": "2026-12-13",
+  "measured": "2026-12-16",
   "operations": [
     {
       "operation": "DELETE /crm/v3/lists/folders/{}",
@@ -162,10 +162,6 @@
       "id": "get-/crm/v3/objects/{objectType}/{objectId}_getById",
       "status": "implemented",
       "params": {
-        "idProperty": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "propertiesWithHistory": {
           "kind": "missing_param",
           "severity": "gap"
@@ -180,9 +176,7 @@
     {
       "operation": "GET /crm/v3/owners/{}",
       "id": "get-/crm/v3/owners/{ownerId}_getById",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented"
     },
     {
       "operation": "GET /crm/v3/properties/{}",
@@ -213,9 +207,14 @@
     {
       "operation": "GET /crm/v3/properties/{}/{}",
       "id": "get-/crm/v3/properties/{objectType}/{propertyName}_getByName",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented",
+      "params": {
+        "locale": {
+          "kind": "missing_param",
+          "severity": "gap",
+          "note": "A property's label is its name, which has no translation to choose between."
+        }
+      }
     },
     {
       "operation": "GET /crm/v4/objects/{}/{}/associations/{}",

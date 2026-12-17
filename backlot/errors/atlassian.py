@@ -3255,7 +3255,7 @@ OPENRESTY_NOT_FOUND = _GATEWAY_PATCH_PAGE.format(status=404, phrase="Not Found",
 #: The bodies and media types Confluence's plugins REST API refuses with at its mount
 #: (``backlot.routers.atlassian._confluence_plugins_answer``, which says where each answers): the
 #: 403 for a caller with no credential, 75 bytes on `application/json`, the task error, 87 bytes,
-#: and the empty 404's type.
+#: the empty 404's type, and the type of the bodiless 403 a `HEAD` at the mount itself is.
 PLUGINS_NOT_PERMITTED = (
     b'{"message":"Current user not permitted to use Confluence","statusCode":403}'
 )
@@ -3264,6 +3264,7 @@ PLUGINS_TASK_ERROR = (
 )
 PLUGINS_TASK_ERROR_MEDIA_TYPE = "application/vnd.atl.plugins.task.error+json"
 PLUGINS_PLUGIN_MEDIA_TYPE = "application/vnd.atl.plugins.plugin+json"
+PLUGINS_ERROR_MEDIA_TYPE = "application/vnd.atl.plugins.error+json"
 
 #: The page Confluence's Tomcat answers a refusal with where `Accept` takes no JSON and names no
 #: `+json` type (:func:`confluence_refusal`), and an encoded slash's or backslash's 400 whatever it

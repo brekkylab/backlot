@@ -15577,6 +15577,18 @@ _PLUGINS_MOUNT = [
     ("GET", "/wiki/rest/plugins/1.0/", None, 403, "application/json")
     + (errors_atlassian.PLUGINS_NOT_PERMITTED, _INSTALLED_ACCEPT),
     ("GET", "/wiki/rest/plugins/1.0/", None, 406, None, b"", _PLUGIN_ACCEPT),
+    # a `HEAD` at the mount itself with a credential is refused, where the `GET` beside it is left
+    # to JAX-RS's 404 here; below the mount and with no credential it answers what the `GET` does
+    ("HEAD", "/wiki/rest/plugins/1.0/", "admin", 403)
+    + (errors_atlassian.PLUGINS_ERROR_MEDIA_TYPE, b""),
+    ("HEAD", "/wiki/rest/plugins/latest/", "admin", 403)
+    + (errors_atlassian.PLUGINS_ERROR_MEDIA_TYPE, b""),
+    ("GET", "/wiki/rest/plugins/1.0/", "admin", 404, "application/xml", None),
+    ("HEAD", "/wiki/rest/plugins/1.0/x", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, b""),
+    ("HEAD", "/wiki/rest/plugins/1.0/x-key", "admin", 404)
+    + (errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE, b""),
+    ("HEAD", "/wiki/rest/plugins/1.0/", None, 403, "application/json", b""),
     # writes with no credential
     ("POST", "/wiki/rest/plugins/1.0/x", None, 405, None, b"", _JSON_BODY)
     + ("HEAD,DELETE,GET,OPTIONS,PUT",),

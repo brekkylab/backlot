@@ -4630,9 +4630,10 @@ _DRIVE_DRIVE_SUBFIELDS = {
 # `id()`, `name()`, `kind()` and `mimeType()` on a file, `id()`, `type()`, `kind()` and `role()` on
 # a permission, `id()`, `name()` and `kind()` on a drive, and a listing's `kind()` and
 # `nextPageToken()` with those keys, and `createdTime()`, `owners()`, `trashed()`,
-# `permissions(emailAddress())` and `drives(hidden())` with nothing, measured 2026-10-20.
+# `permissions(emailAddress())` and `drives(hidden())` with nothing, measured 2026-10-20. An
+# `anyone` permission answered `allowFileDiscovery()` with its key on 2026-12-17.
 _DRIVE_FILE_DEFAULT = frozenset({"kind", "id", "name", "mimeType"})
-_DRIVE_PERMISSION_DEFAULT = frozenset({"id", "type", "kind", "role"})
+_DRIVE_PERMISSION_DEFAULT = frozenset({"id", "type", "kind", "role", "allowFileDiscovery"})
 _DRIVE_DRIVE_DEFAULT = frozenset({"id", "name", "kind"})
 _DRIVE_LIST_DEFAULT = frozenset({"kind", "nextPageToken", "incompleteSearch"})
 # Documented fields real gave each of a Google Workspace member's 228 files, measured 2026-10-20,
@@ -6098,10 +6099,14 @@ async def drive_files_permissions(file_id: str, request: Request):
 async def drive_files_permission_get(file_id: str, permission_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
+    # Refused in real's order, measured by sending two bad values at once: the typed parameters, a
+    # mask ending in a comma, the domain-administrator 404, the file lookup, the refusal of a user
+    # who cannot edit the file, the permission, and then a mask naming a field a permission does
+    # not have. Measured 2026-12-15, and the place of the refusal 2026-12-17; that day real answered
+    # `includePermissionsForView=bogus`, `pageSize=x` and `pageToken=zzz` as it answered no query.
     _drive_typed(request, "supportsAllDrives", "supportsTeamDrives", "useDomainAdminAccess")
     _refuse_an_undecodable_path(request)
     _drive_refuse_a_trailing_comma(request)
-    _drive_refuse_a_permissions_view(request)
     if _drive_true(request, "useDomainAdminAccess"):
         raise gerr.not_found_file(file_id)
     ids = auth.visible_ids(request, caller)
@@ -6128,9 +6133,7 @@ async def drive_files_permission_get(file_id: str, permission_id: str, request: 
     if mask is None:
         return _drive_permission_view(perm)
     paths = _drive_mask(mask)
-    if paths is None:
-        return _drive_permission_view(perm)
-    _check_mask(paths, _DRIVE_PERMISSION_FIELDS)
+    _check_mask(paths, _DRIVE_PERMISSION_FIELDS, subfields=_DRIVE_PERMISSION_SUBFIELDS)
     return _drive_trim_object(perm, paths, None, _DRIVE_PERMISSION_DEFAULT)
 
 
@@ -6936,7 +6939,8 @@ def _drive_permissions(conn, file_id: str, *, folder: str | None = None) -> list
         permissions of a Workspace member's 193 files: 192 owners', 45 writers', a user commenter's,
         two groups' and two `anyone` permissions, where one owner's and nine writers' carried a
         single inherited entry instead. No user reader's was among them; a reader here takes the
-        commenter's shape."""
+        commenter's shape. `allowFileDiscovery` was false on each of the 17 `anyoneWithLink`
+        permissions of that member's files on 2026-12-17."""
         details = [{"permissionType": "file", "role": role, "inherited": False}]
         if role == "owner":
             details.insert(0, {"permissionType": "file", "role": "writer", "inherited": True})
@@ -6948,7 +6952,7 @@ def _drive_permissions(conn, file_id: str, *, folder: str | None = None) -> list
             "permissionDetails": details,
         }
         if anyone:
-            p["allowFileDiscovery"] = True
+            p["allowFileDiscovery"] = False
         else:
             p["deleted"] = False
         if ptype == "user":
@@ -7009,9 +7013,10 @@ def _drive_permissions(conn, file_id: str, *, folder: str | None = None) -> list
 
 
 def _drive_permission_view(p: dict) -> dict:
-    """The default `permissions.list` projection: real answers id, type, kind and role with no
-    mask (plus allowFileDiscovery on anyone/domain permissions); emailAddress, displayName and
-    the rest appear only under an explicit mask (`*`)."""
+    """A permission as `permissions.list` and `permissions.get` answer it with no mask: `id`,
+    `type`, `kind` and `role`, and `allowFileDiscovery` on an `anyone` or a `domain` permission,
+    measured on the list on 2026-12-15 and on a read on 2026-12-17. `emailAddress`, `displayName`
+    and the rest appear only under a mask that names them (`*`)."""
     keys = ("id", "type", "kind", "role")
     if p.get("type") in ("anyone", "domain"):
         keys = ("id", "type", "kind", "role", "allowFileDiscovery")

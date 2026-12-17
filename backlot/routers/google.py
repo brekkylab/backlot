@@ -3897,14 +3897,6 @@ _FILES_Q = _DriveQTerms(
 #: (None). No order of `false` and `true` gives all eight. Measured on Drive v3 on 2026-10-21 over
 #: a Workspace member's files with two trashed ones among them; `sharedWithMe` with any of the four
 #: is the 400.
-#: The values `visibility` takes, in this letter case: real answered `visibility = 'LIMITED'`,
-#: `'private'`, `'unknown'`, `'bogus'` and `''` with the 400 at `q`, and the five below between them
-#: listed each of a Workspace member's 268 files once (Drive files.list, 2026-12-15).
-_DRIVE_VISIBILITIES = frozenset(
-    {"limited", "anyoneWithLink", "domainWithLink", "anyoneCanFind", "domainCanFind"}
-)
-#: The terms answered from a file's permissions, as `_drive_permission_facts` reads them.
-_DRIVE_Q_PERMISSION_FIELDS = frozenset({"writers", "readers", "visibility"})
 _DRIVE_Q_TRASHED_ORDERED = {
     ("<", "true"): None,
     ("<", "false"): None,
@@ -4269,12 +4261,10 @@ def _drive_q_eval(node, f: dict, me: str | None, fulltext: dict[str, set[str]]) 
             return any(_drive_owned_by(owner, me) for owner in f["owners"])
         return who in f["owners"]
     if field in ("writers", "readers"):
-        # The addresses of the file's `user` and `group` permissions (`_drive_permission_facts`),
-        # in any letter case, and `me` as `'me' in owners` resolves it. Measured on Drive
-        # files.list on 2026-12-15 over a Workspace member's 268 files: an address in upper case
-        # and `"me"` listed what `'me' in writers` lists, `'ME'` and `' me'` listed nothing, and
-        # each of the 20 addresses the files' permissions name, two of them groups, listed in
-        # both terms the files whose permissions give that address a role the term takes.
+        # The addresses `_drive_permission_facts` reads off the file's permissions, in any letter
+        # case, and the value `me` alone is the caller `_drive_owned_by` names: in the measurement
+        # that docstring cites, the member's address in upper case and `"me"` listed what
+        # `'me' in writers` lists, and `'ME'` and `' me'` listed nothing.
         if value == "me":
             return any(_drive_owned_by(who, me) for who in f[field])
         return value.lower() in f[field]
@@ -4425,6 +4415,16 @@ def _drive_facts(row, viewed: bool = False) -> dict:
         # display name, since that's the only owner identifier some callers have.
         "owners": {(row["author_email"] or "").lower(), (row["owner_display"] or "").lower()},
     }
+
+
+#: The values `visibility` takes, in this letter case: in the measurement `_drive_permission_facts`
+#: cites, these five between them listed each of the member's files once, and `'LIMITED'`,
+#: `'private'`, `'unknown'`, `'bogus'` and `''` were the 400 at `q`.
+_DRIVE_VISIBILITIES = frozenset(
+    {"limited", "anyoneWithLink", "domainWithLink", "anyoneCanFind", "domainCanFind"}
+)
+#: The terms answered from a file's permissions, as `_drive_permission_facts` reads them.
+_DRIVE_Q_PERMISSION_FIELDS = frozenset({"writers", "readers", "visibility"})
 
 
 def _drive_q_reads_permissions(query) -> bool:

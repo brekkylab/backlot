@@ -531,6 +531,50 @@ _DIRECTORY_EXPRESSION = "Invalid expression caused by operator '{}'."
             "Request_BadRequest",
             "Unrecognized query argument specified: 'select'.",
         ),
+        # Every other `$`-less name too: all of them in one message, each once, as sent, in the
+        # order first sent, and before any option is read.
+        ("bogus=", {}, "Request_BadRequest", "Unrecognized query argument specified: 'bogus'."),
+        ("BOGUS=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'BOGUS'."),
+        ("x%20y=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'x y'."),
+        ("%C3%A9=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'é'."),
+        ("__=1", {}, "Request_BadRequest", "Unrecognized query argument specified: '__'."),
+        (
+            "bogus=1&bogus=2",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'bogus'.",
+        ),
+        (
+            "zzz=1&bogus=2&zzz=3",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'zzz,bogus'.",
+        ),
+        (
+            "bogus=1&top=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'bogus,top'.",
+        ),
+        (
+            "top=1&bogus=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'top,bogus'.",
+        ),
+        (
+            "$top=0&bogus=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'bogus'.",
+        ),
+        (
+            "$orderby=bogus&bogus=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'bogus'.",
+        ),
+        ("api-version=1", {}, "BadRequest", "Query parameter api-version not allowed"),
         (
             "$top=1&$top=2",
             {},
@@ -857,6 +901,26 @@ def test_the_directory_refuses_a_query_it_cannot_run(
 ):
     err = _error(client.get(f"{V1}/users?{query}", headers={**admin_h, **headers}), 400)
     assert (err["code"], err["message"]) == (code, message)
+
+
+@pytest.mark.parametrize("path", ["/me", "/users/ava@acme.com", "/users/nobody@acme.com"])
+def test_the_directory_refuses_a_name_it_does_not_know_on_every_route(client, admin_h, path):
+    """`bogus` is refused on a single person as on the list, before the person is looked up."""
+    err = _error(client.get(f"{V1}{path}?bogus=1", headers=admin_h), 400)
+    assert (err["code"], err["message"]) == (
+        "Request_BadRequest",
+        "Unrecognized query argument specified: 'bogus'.",
+    )
+
+
+@pytest.mark.parametrize("query", ["_=1", "client-request-id=1", "=1", "$bogus=1"])
+def test_the_directory_passes_over_some_names(client, admin_h, query):
+    assert client.get(f"{V1}/users?{query}", headers=admin_h).status_code == 200
+    assert client.get(f"{V1}/me?{query}", headers=admin_h).status_code == 200
+
+
+def test_the_directory_answers_no_credential_before_a_name_it_does_not_know(client):
+    assert client.get(f"{V1}/users?bogus=1").status_code == 401
 
 
 @pytest.mark.parametrize(

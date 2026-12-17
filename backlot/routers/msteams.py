@@ -264,6 +264,11 @@ def _caller(request: Request) -> Caller:
 # refuses one given twice.
 _OPTIONS = frozenset("select filter top skip skiptoken count orderby expand search format".split())
 
+# The `$`-less names the directory's routes pass over; every other one, an option's name among
+# them, is refused, and `api-version` with a message of its own. Measured on Graph's `/v1.0/users`
+# on 2026-12-15.
+_DIRECTORY_PASSED = frozenset(["", "_", "client-request-id"])
+
 
 @dataclass(frozen=True)
 class _Option:
@@ -275,6 +280,8 @@ class _Option:
 def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]:
     """The request's query options, keyed by lowercase name without the `$`. A Teams route refuses
     an empty `$skiptoken` before it reads anything else."""
+    if directory:
+        _directory_names(request)
     out: dict[str, _Option] = {}
     for key, value in request.query_params.multi_items():
         name = ascii_lower(key)
@@ -282,8 +289,6 @@ def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]
         base = name[1:] if dollar else name
         if base not in _OPTIONS:
             continue
-        if directory and not dollar:
-            raise msgraph.request_bad_request(f"Unrecognized query argument specified: '{key}'.")
         if base in out:
             if out[base].dollar != dollar:
                 raise msgraph.bad_request(
@@ -297,6 +302,28 @@ def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]
     if not directory and (token := out.get("skiptoken")) is not None and token.value == "":
         raise msgraph.empty_option_value()
     return out
+
+
+def _directory_names(request: Request) -> None:
+    """The directory's refusal of a `$`-less name, before any option is read. Measured on Graph's
+    `/v1.0/users`, `/v1.0/users/{id}` and `/v1.0/me` (2026-12-15): every name it does not pass is
+    named in one message, each once, as sent and in the order first sent, joined by a bare comma
+    (`zzz=1&bogus=2&zzz=3` is `'zzz,bogus'`, `bogus=1&top=1` is `'bogus,top'`); `api-version`
+    alone has its own message. A name with a `$` is left to the options."""
+    unknown: list[str] = []
+    version = False
+    for key, _ in request.query_params.multi_items():
+        if key.startswith("$") or key in _DIRECTORY_PASSED:
+            continue
+        if key == "api-version":
+            version = True
+        elif key not in unknown:
+            unknown.append(key)
+    if unknown:
+        joined = ",".join(unknown)
+        raise msgraph.request_bad_request(f"Unrecognized query argument specified: '{joined}'.")
+    if version:
+        raise msgraph.bad_request("Query parameter api-version not allowed")
 
 
 def _value(opts: dict[str, _Option], name: str) -> str | None:

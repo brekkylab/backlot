@@ -108,10 +108,7 @@ QUERY_TOKENS = ("access_token", "bearer_token", "oauth_token")
 
 def family(path: str) -> str | None:
     """Which of the three envelopes a request path takes, or ``None`` for a non-Google route."""
-    for prefix, fam in _PREFIX_FAMILY:
-        if path.startswith(prefix):
-            return fam
-    return None
+    return next((fam for prefix, fam in _PREFIX_FAMILY if path.startswith(prefix)), None)
 
 
 def owns(path: str) -> bool:
@@ -217,6 +214,12 @@ def not_found_file(file_id: str) -> GoogleError:
     """Drive's not-found, which names the id so a batch caller can tell which request failed.
     files.list names none for a parent it cannot find: `File not found: .` (2026-11-28)."""
     return GoogleError(404, f"File not found: {file_id}.", reason="notFound", location="fileId")
+
+
+def not_found_permission(permission_id: str) -> GoogleError:
+    return GoogleError(
+        404, f"Permission not found: {permission_id}.", reason="notFound", location="permissionId"
+    )
 
 
 def permission_denied() -> GoogleError:
@@ -1163,8 +1166,7 @@ def http_body(path: str, exc: HTTPException, query: Mapping[str, str] | None = N
     """
     message = getattr(exc, "message", None)
     if message is None:
-        detail = exc.detail
-        message = detail if isinstance(detail, str) else str(detail)
+        message = str(exc.detail)
     err: dict = {"code": exc.status_code, "message": message}
     if has_errors_array(family(path), xgafv(query)):
         entry = {"message": getattr(exc, "short", None) or message}

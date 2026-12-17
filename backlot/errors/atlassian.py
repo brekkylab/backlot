@@ -962,6 +962,16 @@ def content_not_found(
     )
 
 
+def parent_content_version_not_found(content_id: int, version: int) -> AtlassianError:
+    """Confluence Cloud's child/page and child/comment 404 for a readable parent without the
+    requested version, measured 2026-12-15."""
+    return _service_refusal(
+        404,
+        "api.NotFoundException",
+        f"No parent content with id : ContentId{{id={content_id}}} and version : {version}",
+    )
+
+
 def historical_content_without_a_version() -> AtlassianError:
     """`content/{id}`'s refusal of a `status` holding `historical` with no `version` to fetch.
     Where it comes among the route's refusals is ``routers.atlassian.confluence_content_get``'s."""

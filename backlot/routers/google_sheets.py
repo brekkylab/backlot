@@ -327,7 +327,6 @@ SHEETS_SHEET_TITLE = "Sheet1"  # Backlot shapes every spreadsheet as one sheet w
 # So Backlot declares the same grid. This is API scaffolding, like the synthesized `sheetId` and
 # sheet title beside it — not invented cell data, which `_sheets_grid` still refuses to manufacture.
 SHEETS_GRID_ROWS = gsheets.GRID_ROWS
-SHEETS_GRID_COLS = gsheets.GRID_COLS
 
 # A cell's `effectiveFormat`, in the order real emits it. Measured: across every cell type a
 # corpus can state it varies in ONE field, `horizontalAlignment` -- a string sits left, a number
@@ -475,6 +474,11 @@ _PJ_DATETIME = _pj_enum("DateTimeRenderOption", "SERIAL_NUMBER", "FORMATTED_STRI
 # one at all (`A0`, `A1:A0` are unparseable too). One `$` may stand before the column and one before
 # the row, and the echoed range has neither: measured 2026-12-15, `$A$1:$B$2` is `A1:B2`.
 _A1_END = re.compile(r"(?:\$?(?P<col>[A-Za-z]{1,3})(?:\$?(?P<row>\d+))?|\$?(?P<rowonly>\d+))\Z")
+#: The largest row number a range can name: measured on Sheets on 2026-12-16, `A214748354` is read
+#: and then refused by the grid rule (`Range (A214748354) exceeds grid limits`), while
+#: `A214748355`, `A1:B214748355` and `1:214748355` are "Unable to parse range" as sent. Leading
+#: zeros do not count toward it: `A` + 4300 zeros + `1` is `A1`, and 4301 nines is unparseable.
+_MAX_A1_ROW = 214748354
 # One endpoint in R1C1 notation, which the discovery document names beside A1 for `values.get`'s
 # `range` ("The A1 notation or R1C1 notation of the range to retrieve values from"), and which
 # the LlamaIndex `GoogleSheetsReader` sends for every sheet as `R1C1:R{rowCount}C{columnCount}`.
@@ -505,10 +509,15 @@ _A1_END = re.compile(r"(?:\$?(?P<col>[A-Za-z]{1,3})(?:\$?(?P<row>\d+))?|\$?(?P<r
 #   names `A1001`), and a refused whole column or row is named by its letters or numbers alone,
 #   one column or row collapsing as one cell does (`ZZ:ZZ` names `ZZ`, `AA:AB` names `AA:AB`,
 #   `C[26]` names `AA`, `R[1000]:R[1000]` names `1001`, `1001:1002` names `1001:1002`).
+# * a number takes at most NINE digits, leading zeros counted: measured 2026-12-16, `R999999999C1`
+#   is read and then refused by the grid rule, while `R0000000001C1`, `R1C0000000001`,
+#   `R[0000000001]C1` and `R1C1:R1000000000C2` are "Unable to parse range" as sent. Nine digits
+#   with leading zeros are fine (`R000000001C1` is A1, `R[000000001]C1` is A2).
 # * whitespace is refused wherever it was tried — around the whole, around the bang, around the
 #   colon, inside a token, inside a quoted title, a tab as much as a space: ` A1`, `Sheet1! A1`,
 #   `A1: B2`, `R1 C1`, `R[ 1]C[1]`, `'Sheet1 '!A1` — all 36 forms sent — are unparseable. An EMPTY title
 #   before the bang is the first sheet (`!A1`, `''!A1`, `!R[1]C[1]`), a whitespace one is not.
+_R1C1_MAX_DIGITS = 9
 _R1C1_END = re.compile(
     r"(?P<r>R(?:(?P<rabs>\d+)|\[(?P<rrel>\d+)\])?)?(?P<c>C(?:(?P<cabs>\d+)|\[(?P<crel>\d+)\])?)?\Z",
     re.IGNORECASE,
@@ -527,18 +536,26 @@ class _End(NamedTuple):
     raw_col: tuple[int, str] | None = None
 
 
+def _a1_row_number(digits: str) -> int:
+    """The row number ``digits`` names, its leading zeros dropped, or 0, which no row is, when more
+    digits are left than `_MAX_A1_ROW` has: `int` is never handed a longer run, which past 4300
+    digits raises."""
+    significant = digits.lstrip("0") or "0"
+    return int(significant) if len(significant) <= len(str(_MAX_A1_ROW)) else 0
+
+
 def _a1_end(part: str) -> _End | None:
     """An A1 endpoint, or ``None`` when the string is not one."""
     m = _A1_END.fullmatch(part)
     if not m:
         return None
     if m.group("rowonly"):
-        n = int(m.group("rowonly"))
-        return _End(n - 1, None) if n else None
+        n = _a1_row_number(m.group("rowonly"))
+        return _End(n - 1, None) if 0 < n <= _MAX_A1_ROW else None
     row = m.group("row")
-    if row is not None and int(row) == 0:
+    if row is not None and not 0 < _a1_row_number(row) <= _MAX_A1_ROW:
         return None
-    return _End(int(row) - 1 if row else None, _a1_col(m.group("col")))
+    return _End(_a1_row_number(row) - 1 if row else None, _a1_col(m.group("col")))
 
 
 def _r1c1_end(part: str) -> _End | None:
@@ -552,11 +569,15 @@ def _r1c1_end(part: str) -> _End | None:
         not."""
         absolute, relative = m.group(letter + "abs"), m.group(letter + "rel")
         if absolute is not None:
+            if len(absolute) > _R1C1_MAX_DIGITS:
+                raise ValueError(part)
             n = int(absolute)
             if n == 0:
                 raise ValueError(part)
             return n - 1, (n, "abs")
         if relative is not None:
+            if len(relative) > _R1C1_MAX_DIGITS:
+                raise ValueError(part)
             n = int(relative)
             return n, (n, "rel")
         return None
@@ -627,10 +648,6 @@ def _a1_find(title: str, sheets: list[_Sheet]) -> _Sheet | None:
     return next((s for s in sheets if gsheets.same_title(s.title, title)), None)
 
 
-def _a1_looks_like_a_range(body: str) -> bool:
-    return _a1_classify(body) is not None
-
-
 def _a1_sheet(spec: str, sheets: list[_Sheet]) -> tuple[_Sheet, str]:
     """``(sheet, body)`` — which sheet a spec addresses, and the cell part left over (``""`` for a
     bare sheet name, meaning the whole grid).
@@ -648,10 +665,9 @@ def _a1_sheet(spec: str, sheets: list[_Sheet]) -> tuple[_Sheet, str]:
       gets — resolving to an empty grid instead would be indistinguishable from an empty range
     """
     # Not stripped anywhere — the whitespace rule in `_R1C1_END`'s comment.
-    bare = spec
-    if "!" in bare:
-        title, _, body = bare.rpartition("!")
-        if title in ("", "''") and _a1_looks_like_a_range(body):
+    if "!" in spec:
+        title, _, body = spec.rpartition("!")
+        if title in ("", "''") and _a1_classify(body) is not None:
             # An EMPTY title is the first sheet (the rule in `_R1C1_END`'s comment), and only
             # before a range: `!Data` and a bare `!` are unparseable.
             return sheets[0], body
@@ -661,13 +677,13 @@ def _a1_sheet(spec: str, sheets: list[_Sheet]) -> tuple[_Sheet, str]:
         # A title that itself holds a bang, named bare: `has!bang` is the WHOLE sheet, so the
         # split above leaves `has` (no such sheet) over `bang` (no such range). Measured.
         # `Sheet1!` with nothing after it falls here too, and is malformed either way.
-        whole = _a1_find(bare, sheets)
+        whole = _a1_find(spec, sheets)
         if whole is None:
             raise gerr.invalid_argument(f"Unable to parse range: {spec}")
         return whole, ""
-    if _a1_looks_like_a_range(bare):
-        return sheets[0], bare
-    found = _a1_find(bare, sheets)
+    if _a1_classify(spec) is not None:
+        return sheets[0], spec
+    found = _a1_find(spec, sheets)
     if found is None:
         raise gerr.invalid_argument(f"Unable to parse range: {spec}")
     return found, ""
@@ -697,37 +713,32 @@ def _a1_range(
     if classified is None:
         raise gerr.invalid_argument(f"Unable to parse range: {spec}")
     notation, ends = classified
-    if len(ends) == 1:  # a single reference: one cell, one whole row, one column
-        (start,) = ends
-        r0f, c0f = (0 if start.row is None else start.row), (0 if start.col is None else start.col)
-        r1 = nrows if start.row is None else start.row + 1
-        c1 = ncols if start.col is None else start.col + 1
+    # A single reference (one cell, one whole row, one column) is its own start and end.
+    start, end = ends[0], ends[-1]
+    if notation == "r1c1":
+        # Real's reversed-range rule, on the numbers as written — see `_R1C1_END`.
+        for a, b in ((start.raw_row, end.raw_row), (start.raw_col, end.raw_col)):
+            if a is not None and b is not None and a[1] == b[1] and a[0] == b[0] + 1:
+                raise gerr.invalid_argument(f"Unable to parse range: {spec}")
+    if notation == "a1" and len(ends) == 2:
+        # The ends may come in either order. A row or a column only one end names is where the
+        # range starts on that axis, which runs to the grid's edge: measured 2026-12-15, `C:B3`
+        # is `B3:C1000` and `3:B2` is `B2:Z3`.
+        rows = [e.row for e in ends if e.row is not None]
+        cols = [e.col for e in ends if e.col is not None]
+        r0f, c0f = min(rows, default=0), min(cols, default=0)
+        r1 = max(rows) + 1 if len(rows) == 2 else nrows
+        c1 = max(cols) + 1 if len(cols) == 2 else ncols
     else:
-        start, end = ends
-        if notation == "r1c1":
-            # Real's reversed-range rule, on the numbers as written — see `_R1C1_END`.
-            for a, b in ((start.raw_row, end.raw_row), (start.raw_col, end.raw_col)):
-                if a is not None and b is not None and a[1] == b[1] and a[0] == b[0] + 1:
-                    raise gerr.invalid_argument(f"Unable to parse range: {spec}")
-        if notation == "a1":
-            # The ends may come in either order. A row or a column only one end names is where the
-            # range starts on that axis, which runs to the grid's edge: measured 2026-12-15, `C:B3`
-            # is `B3:C1000` and `3:B2` is `B2:Z3`.
-            rows = [e.row for e in ends if e.row is not None]
-            cols = [e.col for e in ends if e.col is not None]
-            r0f, c0f = min(rows, default=0), min(cols, default=0)
-            r1 = max(rows) + 1 if len(rows) == 2 else nrows
-            c1 = max(cols) + 1 if len(cols) == 2 else ncols
-        else:
-            r0f = 0 if start.row is None else start.row
-            c0f = 0 if start.col is None else start.col
-            r1 = nrows if end.row is None else end.row + 1
-            c1 = ncols if end.col is None else end.col + 1
-            # Either order here too (`R3C3:R1C1` == `A1:C3`), once past the rule above.
-            if r1 < r0f + 1:
-                r0f, r1 = r1 - 1, r0f + 1
-            if c1 < c0f + 1:
-                c0f, c1 = c1 - 1, c0f + 1
+        r0f = 0 if start.row is None else start.row
+        c0f = 0 if start.col is None else start.col
+        r1 = nrows if end.row is None else end.row + 1
+        c1 = ncols if end.col is None else end.col + 1
+        # Either order in R1C1 too (`R3C3:R1C1` == `A1:C3`), once past the rule above.
+        if r1 < r0f + 1:
+            r0f, r1 = r1 - 1, r0f + 1
+        if c1 < c0f + 1:
+            c0f, c1 = c1 - 1, c0f + 1
     if r0f >= nrows or c0f >= ncols or r0f < 0 or c0f < 0:
         # The START is outside the grid — refused, with the range echoed back unclamped; whole
         # columns by their letters alone and whole rows by their numbers alone (`_a1_axis_name`).
@@ -764,8 +775,10 @@ def _a1_title(title: str) -> str:
     is not itself a cell reference. An embedded apostrophe doubles.
 
     Measured 2026-09-12 on sheets so named: `R1C1` and `RC` echo quoted (`'RC'!A1`), as `A1` does,
-    while `A`, no reference on its own, echoes bare (`A!A1:Z1000`)."""
-    if _A1_PLAIN.fullmatch(title) and _a1_classify(title) is None:
+    while `A`, no reference on its own, echoes bare (`A!A1:Z1000`). The numbers in a title do not
+    decide, its shape does: measured 2026-12-17, `A0`, `R0C1`, `A214748355`, `R1000000000` and
+    `R0000000001C1`, none of which a range can name, echo quoted too, while `AAAA1` echoes bare."""
+    if _A1_PLAIN.fullmatch(title) and _a1_classify(re.sub(r"[0-9]+", "1", title)) is None:
         return title
     return "'" + title.replace("'", "''") + "'"
 
@@ -1060,29 +1073,27 @@ def _sheets_url(spreadsheet_id: str, caller: Caller) -> str:
     return f"{url}?ouid={synth.google_user_id(caller.email)}" if caller.email else url
 
 
+# The typed query values `values.get`, `values:batchGet` and `values:batchGetByDataFilter` read.
+_SHEETS_VALUES_FLAGS = {
+    "majorDimension": lambda raw: _query_enum(raw, "major_dimension", _PJ_DIMENSION),
+    # Measured over typed cells: FORMATTED_VALUE gives the display string "12", UNFORMATTED_VALUE
+    # the JSON number 12, and FORMULA the same raw value as UNFORMATTED_VALUE for every cell that is
+    # not a formula. A spreadsheet whose cells are lines of stored text has only strings, so all
+    # three agree on one; a spreadsheet that STATES its grid does not.
+    "valueRenderOption": lambda raw: _query_enum(raw, "value_render_option", _PJ_RENDER),
+    # A date, time or date-time cell's serial number or its display string. Only a written cell can
+    # be one: a corpus states no number formats.
+    "dateTimeRenderOption": lambda raw: _query_enum(raw, "date_time_render_option", _PJ_DATETIME),
+}
+
+
 def _sheets_options(request: Request) -> tuple[str, str, str]:
     """Validate the read enums and return ``(majorDimension, valueRenderOption,
     dateTimeRenderOption)``. Real Sheets 400s
     on an unknown value; accepting one silently would hand back ROWS-shaped data to a client that
     asked for columns, and a silently unapplied option is worse than a refusal.
     """
-    enums = _typed_query(
-        request,
-        {
-            "majorDimension": lambda raw: _query_enum(raw, "major_dimension", _PJ_DIMENSION),
-            # Measured over typed cells: FORMATTED_VALUE gives the display string "12",
-            # UNFORMATTED_VALUE the JSON number 12, and FORMULA the same raw value as
-            # UNFORMATTED_VALUE for every cell that is not a formula. A spreadsheet whose cells are
-            # lines of stored text has only strings, so all three agree on one; a spreadsheet that
-            # STATES its grid does not.
-            "valueRenderOption": lambda raw: _query_enum(raw, "value_render_option", _PJ_RENDER),
-            # A date, time or date-time cell's serial number or its display string. Only a written
-            # cell can be one: a corpus states no number formats.
-            "dateTimeRenderOption": lambda raw: _query_enum(
-                raw, "date_time_render_option", _PJ_DATETIME
-            ),
-        },
-    )
+    enums = _typed_query(request, _SHEETS_VALUES_FLAGS)
     major = (enums["majorDimension"] or ["ROWS"])[-1]
     render = (enums["valueRenderOption"] or ["FORMATTED_VALUE"])[-1]
     date_time = (enums["dateTimeRenderOption"] or ["SERIAL_NUMBER"])[-1]
@@ -1581,17 +1592,7 @@ async def sheets_values_batch_get_by_data_filter(spreadsheet_id: str, request: R
     `dateTimeRenderOption` number it does not declare reads as `SERIAL_NUMBER`."""
     _sheets_alt(request)
     _require(request)
-    query, body = await _query_and_body(
-        request,
-        {
-            "majorDimension": lambda raw: _query_enum(raw, "major_dimension", _PJ_DIMENSION),
-            "valueRenderOption": lambda raw: _query_enum(raw, "value_render_option", _PJ_RENDER),
-            "dateTimeRenderOption": lambda raw: _query_enum(
-                raw, "date_time_render_option", _PJ_DATETIME
-            ),
-        },
-        _PJ_BATCH_GET_BY_FILTER,
-    )
+    query, body = await _query_and_body(request, _SHEETS_VALUES_FLAGS, _PJ_BATCH_GET_BY_FILTER)
     tree, _ = _sheets_mask(request, "sheets.BatchGetValuesByDataFilterResponse")
     _row, sheets = _workbook(request, spreadsheet_id)
     render = query["valueRenderOption"]
@@ -2111,19 +2112,10 @@ async def sheets_values_batch_update(spreadsheet_id: str, request: Request):
                 f"Invalid data[{i}]: ValueRange.range is required but not specified"
             )
         major = _sheets_major(_PJ_DIMENSION.names[entry.get("major_dimension", 0)])
-        writings.append(
-            (
-                _sheets_writing(
-                    entry["range"],
-                    sheets,
-                    entry.get("values", []),
-                    major,
-                    prefix=f"Invalid data[{i}]: ",
-                ),
-                entry["range"],
-                major,
-            )
+        writing = _sheets_writing(
+            entry["range"], sheets, entry.get("values", []), major, prefix=f"Invalid data[{i}]: "
         )
+        writings.append((writing, entry["range"], major))
     out: dict = {"spreadsheetId": spreadsheet_id}
     if not writings:
         return _sheets_respond(request, out, tree)
@@ -2590,17 +2582,6 @@ def _sheets_tab_color(props: dict) -> dict:
         rgb = _sheets_rgb(style.get("rgb_color") or props.get("tab_color") or {})
         kept = {"rgbColor": rgb}
     return {**({"tabColor": rgb} if rgb else {}), "tabColorStyle": kept}
-
-
-def _sheets_json(message: dict) -> dict:
-    """A message `protojson` read, back as the JSON real echoes: camelCase names, and a whole
-    double without its decimal point (`"red": 1`), as proto3 JSON prints one."""
-    return {
-        re.sub(r"_([a-z])", lambda m: m.group(1).upper(), k): (
-            _sheets_json(v) if isinstance(v, dict) else gsheets.collapse(v)
-        )
-        for k, v in message.items()
-    }
 
 
 # What `sheets_create` keeps of a `Spreadsheet`; the rest it reads and drops

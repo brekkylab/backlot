@@ -2115,9 +2115,10 @@ _PAGED_SLACK = [
 ]
 
 
-@pytest.fixture(scope="module")
-def paged_slack(tmp_path_factory):
-    s = tiny_corpus(tmp_path_factory.mktemp("paged-slack"), _PAGED_SLACK)
+@pytest.fixture
+def paged_slack(tmp_path):
+    # Close this client before another test reads the sample workspace from get_settings().
+    s = tiny_corpus(tmp_path, _PAGED_SLACK)
     with client_for(s, reload=True) as c:
         yield c, {"Authorization": f"Bearer {s.admin_token}"}
 

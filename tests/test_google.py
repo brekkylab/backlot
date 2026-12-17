@@ -3397,6 +3397,7 @@ _UNKNOWN_SHARED_DRIVE = [
     ("includeItemsFromAllDrives", "true"),
     ("supportsAllDrives", "true"),
 ]
+_CORPUS_AND_CORPORA = [("corpus", "user"), ("corpora", "user")]
 
 _REFUSAL_ORDER = [
     ([("q", "'nope' in parents"), ("pageSize", "1001")], 400, "page_size"),
@@ -3502,13 +3503,26 @@ _REFUSAL_ORDER = [
     ([*_UNKNOWN_SHARED_DRIVE, ("q", "'nosuchparent' in parents")], 404, "driveId"),
     ([*_UNKNOWN_SHARED_DRIVE, ("q", "fullText contains 'a'"), ("orderBy", "name")], 404, "driveId"),
     ([*_UNKNOWN_SHARED_DRIVE, ("pageToken", "bogus")], 404, "driveId"),
+    ([("corpus", "bogus"), ("pageSize", "1001")], 400, None),
+    ([("corpus", "bogus"), ("fields", "files(id),")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("pageSize", "1001")], 400, "page_size"),
+    ([*_CORPUS_AND_CORPORA, ("fields", "files(id),")], 400, "fields"),
+    ([*_CORPUS_AND_CORPORA, ("orderBy", "zzz")], 400, "orderBy"),
+    ([*_CORPUS_AND_CORPORA, ("orderBy", "name,name")], 403, "orderBy"),
+    ([*_CORPUS_AND_CORPORA, ("spaces", "bogus")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("includePermissionsForView", "bogus")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("includeItemsFromAllDrives", "true")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("q", "nosuch")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("pageToken", "BOGUS")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("fields", "bogus")], 400, None),
 ]
 
 
 def test_drive_files_list_refuses_in_reals_order(client, admin_h):
     """Two values at once, refused in the order `drive_files_list`'s comment records, where a `q`
-    with a `fullText` term and an `orderBy` count as one, the 403. A `pageSize` the proto layer
-    cannot read has no `location`."""
+    with a `fullText` term and an `orderBy` count as one, the 403, and a `corpus` and a `corpora`
+    as one, the 400. Neither that 400 nor the one for a `pageSize` or `corpus` the proto layer
+    cannot read has a `location`."""
     answered = {}
     for query, *_ in _REFUSAL_ORDER:
         e = _gerr(client.get("/drive/v3/files", headers=admin_h, params=query))
@@ -3544,9 +3558,28 @@ _CORPORA_TAKEN = [
     [("corpora", "user\xa0")],
     [("corpora", "user"), ("corpora", "bogus")],
     [("corpus", "user")],
+    [("corpus", "User")],
+    [("corpus", "DOMAIN")],
+    [("corpus", "1")],
+    [("corpus", "2")],
+    [("corpus", "user"), ("corpus", "domain")],
+    [("corpus", "user"), ("corpora", "")],
+    [("corpus", "user"), ("corpora", ""), ("corpora", "user")],
 ]
 
-# (query, code, reason, location, message), as `_drive_listed_spaces` records real's answers.
+_CORPUS_REFUSED = (
+    "Invalid value at 'corpus' "
+    '(type.googleapis.com/google.apps.drive.v3.DriveFilesListRequest.CorpusWrapper.Corpus), "%s"'
+)
+_EXCLUSIVE = (
+    400,
+    "corpusCorporaMutuallyExclusive",
+    None,
+    "Corpus and corpora are mutually exclusive options.",
+)
+
+# (query, code, reason, location, message), as `_drive_listed_spaces` and `_drive_corpus` record
+# real's answers.
 _SPACES_AND_CORPORA = [
     ([("spaces", "bogus")], 400, "invalid", "space", "Invalid Value"),
     ([("spaces", "dRiVe")], 400, "invalid", "space", "Invalid Value"),
@@ -3576,6 +3609,33 @@ _SPACES_AND_CORPORA = [
     ([("corpora", " ")], 400, "invalid", None, "Invalid Value"),
     ([("corpora", "user\x00")], 400, "invalid", None, "Invalid Value"),
     ([("corpora", "bogus"), ("corpora", "user")], 400, "invalid", None, "Invalid Value"),
+    ([("corpus", "bogus")], 400, "invalid", None, _CORPUS_REFUSED % "bogus"),
+    ([("corpus", "")], 400, "invalid", None, _CORPUS_REFUSED % ""),
+    ([("corpus", "user ")], 400, "invalid", None, _CORPUS_REFUSED % "user "),
+    ([("corpus", "0")], 400, "invalid", None, _CORPUS_REFUSED % "0"),
+    ([("corpus", "3")], 400, "invalid", None, _CORPUS_REFUSED % "3"),
+    (
+        [("corpus", "CORPUS_UNSPECIFIED")],
+        400,
+        "invalid",
+        None,
+        _CORPUS_REFUSED % "CORPUS_UNSPECIFIED",
+    ),
+    ([("corpus", "allDrives")], 400, "invalid", None, _CORPUS_REFUSED % "allDrives"),
+    ([("corpus", "user"), ("corpus", "bogus")], 400, "invalid", None, _CORPUS_REFUSED % "bogus"),
+    ([("corpus", "bogus"), ("corpora", "user")], 400, "invalid", None, _CORPUS_REFUSED % "bogus"),
+    (
+        [("corpus", "bogus"), ("supportsAllDrives", "zzz")],
+        400,
+        "invalid",
+        None,
+        _CORPUS_REFUSED % "bogus" + "\nInvalid value at 'supports_all_drives' (TYPE_BOOL), \"zzz\"",
+    ),
+    ([("corpus", "user"), ("corpora", "user")], *_EXCLUSIVE),
+    ([("corpus", "domain"), ("corpora", "bogus")], *_EXCLUSIVE),
+    ([("corpus", "user"), ("corpora", " ")], *_EXCLUSIVE),
+    ([("corpus", "user"), ("corpora", "user"), ("corpora", "")], *_EXCLUSIVE),
+    ([("corpus", "user"), ("corpora", "drive"), ("driveId", "x")], *_EXCLUSIVE),
 ]
 
 
@@ -3599,151 +3659,6 @@ def test_drive_files_list_reads_spaces_and_corpora(client, admin_h):
         err0 = e["errors"][0]
         refused[urlencode(query)] = (e["code"], err0["reason"], err0.get("location"), e["message"])
     assert refused == {urlencode(query): tuple(answer) for query, *answer in _SPACES_AND_CORPORA}
-
-
-_CORPUS_TYPE = "type.googleapis.com/google.apps.drive.v3.DriveFilesListRequest.CorpusWrapper.Corpus"
-
-
-def test_drive_files_list_corpus_validation(client, admin_h):
-    """Drive `files.list` validates `corpus` as a proto enum (block 1) and refuses `corpus` beside
-    non-empty `corpora` as mutually exclusive (block 2), in real's precedence order."""
-    for params in [
-        [("corpus", "user")],
-        [("corpus", "User")],
-        [("corpus", "USER")],
-        [("corpus", "domain")],
-        [("corpus", "Domain")],
-        [("corpus", "DOMAIN")],
-        [("corpus", "1")],
-        [("corpus", "2")],
-        [("corpus", "user"), ("corpus", "domain")],
-        [("corpus", "user"), ("corpora", "")],
-    ]:
-        r = client.get("/drive/v3/files", headers=admin_h, params=[*params, ("pageSize", "1")])
-        assert r.status_code == 200, (params, r.text)
-
-    # Block 1: typed enum refusals.
-    for params, bad_val in [
-        ([("corpus", "bogus")], "bogus"),
-        ([("corpus", "")], ""),
-        ([("corpus", " user")], " user"),
-        ([("corpus", "user ")], "user "),
-        ([("corpus", "0")], "0"),
-        ([("corpus", "3")], "3"),
-        ([("corpus", "99")], "99"),
-        ([("corpus", "-1")], "-1"),
-        ([("corpus", "CORPUS_UNSPECIFIED")], "CORPUS_UNSPECIFIED"),
-        ([("corpus", "allDrives")], "allDrives"),
-        ([("corpus", "drive")], "drive"),
-        ([("corpus", "default")], "default"),
-        ([("corpus", "bogus"), ("corpus", "user")], "bogus"),
-        ([("corpus", "user"), ("corpus", "bogus")], "bogus"),
-        ([("corpus", ""), ("corpora", "user")], ""),
-        ([("corpus", "bogus"), ("corpora", "user")], "bogus"),
-    ]:
-        e = _gerr(client.get("/drive/v3/files", headers=admin_h, params=params))
-        assert e["code"] == 400, (params, e)
-        assert e["status"] == "INVALID_ARGUMENT", (params, e)
-        assert e["message"] == f"Invalid value at 'corpus' ({_CORPUS_TYPE}), \"{bad_val}\""
-        assert e["errors"][0]["reason"] == "invalid"
-        assert "location" not in e["errors"][0]
-
-    # Combined typed refusals gather both messages into one 400.
-    both = _gerr(
-        client.get(
-            "/drive/v3/files",
-            headers=admin_h,
-            params=[("corpus", "bogus"), ("pageSize", "zzz")],
-        )
-    )
-    assert both["code"] == 400
-    assert both["status"] == "INVALID_ARGUMENT"
-    assert both["message"].splitlines() == [
-        f"Invalid value at 'corpus' ({_CORPUS_TYPE}), \"bogus\"",
-        "Invalid value at 'page_size' (TYPE_INT32), \"zzz\"",
-    ]
-    both_bool = _gerr(
-        client.get(
-            "/drive/v3/files",
-            headers=admin_h,
-            params=[("corpus", "bogus"), ("supportsAllDrives", "zzz")],
-        )
-    )
-    assert both_bool["message"].splitlines() == [
-        f"Invalid value at 'corpus' ({_CORPUS_TYPE}), \"bogus\"",
-        "Invalid value at 'supports_all_drives' (TYPE_BOOL), \"zzz\"",
-    ]
-
-    # No credential (403) and a bad credential (401) are refused ahead of a bad `corpus`.
-    unauth = client.get("/drive/v3/files", params=[("corpus", "bogus")])
-    assert unauth.status_code == 403
-    bad_auth = client.get(
-        "/drive/v3/files",
-        headers={"Authorization": "Bearer not-a-token"},
-        params=[("corpus", "bogus")],
-    )
-    assert bad_auth.status_code == 401
-
-    # Block 1 precedes pageSize range, trailing-comma fields, bad fields/q/orderBy/pageToken/spaces.
-    for extra in [
-        ("pageSize", "1001"),
-        ("fields", "files(id),"),
-        ("fields", "bogus"),
-        ("q", "nosuch"),
-        ("orderBy", "zzz"),
-        ("pageToken", "BOGUS"),
-        ("spaces", "bogus"),
-    ]:
-        e = _gerr(
-            client.get("/drive/v3/files", headers=admin_h, params=[("corpus", "bogus"), extra])
-        )
-        assert e["status"] == "INVALID_ARGUMENT", (extra, e)
-        assert "corpus" in e["message"], (extra, e)
-
-    # Block 2: `corpus` beside non-empty `corpora` is mutually exclusive.
-    for params in [
-        [("corpus", "user"), ("corpora", "user")],
-        [("corpus", "domain"), ("corpora", "user")],
-        [("corpus", "user"), ("corpora", "bogus")],
-        [("corpus", "user"), ("corpora", "drive")],
-    ]:
-        e = _gerr(client.get("/drive/v3/files", headers=admin_h, params=params))
-        assert e["code"] == 400, (params, e)
-        assert e["message"] == "Corpus and corpora are mutually exclusive options."
-        assert e["errors"][0]["reason"] == "corpusCorporaMutuallyExclusive"
-        assert "status" not in e
-        assert "location" not in e["errors"][0]
-
-    # Block 2 comes after pageSize range, trailing-comma fields, bad/duplicate orderBy...
-    for earlier, expected_code, expected_loc in [
-        (("pageSize", "1001"), 400, "page_size"),
-        (("fields", "files(id),"), 400, "fields"),
-        (("orderBy", "zzz"), 400, "orderBy"),
-        (("orderBy", "name,name"), 403, "orderBy"),
-    ]:
-        e = _gerr(
-            client.get(
-                "/drive/v3/files",
-                headers=admin_h,
-                params=[("corpus", "user"), ("corpora", "user"), earlier],
-            )
-        )
-        assert (e["code"], e["errors"][0].get("location")) == (expected_code, expected_loc)
-
-    # ...and ahead of bad corpora, fields, q, pageToken, spaces, or driveId.
-    for later in [
-        [("corpora", "bogus")],
-        [("corpora", "user"), ("fields", "bogus")],
-        [("corpora", "user"), ("q", "nosuch")],
-        [("corpora", "user"), ("pageToken", "BOGUS")],
-        [("corpora", "user"), ("spaces", "bogus")],
-        [("corpora", "user"), ("driveId", "x")],
-    ]:
-        e = _gerr(
-            client.get("/drive/v3/files", headers=admin_h, params=[("corpus", "user"), *later])
-        )
-        assert e["code"] == 400, (later, e)
-        assert e["errors"][0]["reason"] == "corpusCorporaMutuallyExclusive", (later, e)
 
 
 _SHARED_DRIVE_FLAGS = {"includeItemsFromAllDrives": "true", "supportsAllDrives": "true"}

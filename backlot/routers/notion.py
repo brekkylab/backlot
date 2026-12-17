@@ -1571,12 +1571,10 @@ async def list_comments(request: Request):
             "last_edited_time": synth.rfc3339_minute(c["created_ts"]),
             "created_by": _partial_user(c["author_email"]),
             "rich_text": synth.notion_rich_text(c["body"]),
-            # Each comment real answered on 2026-12-15 was an integration's, with `display_name`
-            # `{"type": "integration", "resolved_name": <the integration's name>}` and the two flags
-            # `false`. A corpus comment's author is a person, so its type is `user`, one of the
-            # types Notion's OpenAPI document lists, and its name the one `_user_obj` serves. That
-            # value is not measured: real refuses `"type": "user"` from an internal integration
-            # (400, 2026-12-17).
+            # A comment a person wrote in the app answered `display_name` typed `user`, with
+            # `resolved_name` the `name` `GET /v1/users/{id}` gives that person, and both flags
+            # `false`, under the three versions on 2026-12-17. A corpus comment's author is a
+            # person.
             "display_name": {"type": "user", "resolved_name": _user_name(conn, c["author_email"])},
             "original_content_deleted": False,
             "has_pending_attachments": False,

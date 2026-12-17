@@ -4724,6 +4724,14 @@ def test_confluence_listings_declare_the_parameters_they_read(client):
             "/atlassian/wiki/rest/api/content",
             {"expand", "spaceKey", "type", "title", "postingDay", "limit", "start", "orderby"},
         ),
+        (
+            "/atlassian/wiki/rest/api/content/{content_id}/child/page",
+            {"content_id", "expand", "parentVersion", "limit", "start"},
+        ),
+        (
+            "/atlassian/wiki/rest/api/content/{content_id}/child/comment",
+            {"content_id", "location", "parentVersion", "limit", "start"},
+        ),
     ]
     declared, expected = {}, {}
     for scope, spec in (("OpenAPI", full), ("MCP", build_mcp_spec(full, "atlassian"))):
@@ -5923,6 +5931,18 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
                 400,
                 "java.lang.IllegalArgumentException: start cannot be less than zero",
             ),
+            (
+                pid,
+                "parentVersion=3&start=2147483647&limit=1",
+                404,
+                f"{not_found}No parent content with id : ContentId{{id={pid}}} and version : 3",
+            ),
+            (
+                pid,
+                "parentVersion=1&start=2147483647&limit=1",
+                400,
+                "java.lang.IllegalArgumentException: limit cannot be less than zero",
+            ),
             (999999999, "parentVersion=abc", 400, version_conversion + 'For input string: "abc"'),
             (
                 999999999,
@@ -5982,8 +6002,10 @@ def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_p
             (pid, "?location=footer", 1),
             (pid, "?location=%20footer", 1),
             (pid, "?location=footer,bogus", 1),
-            (pid, "?location=inline&location=bogus,footer", 1),
             (pid, "?location=inline&location=footer", 1),
+            (pid, "?location=inline&location=bogus,footer", 0),
+            (pid, "?location=bogus&location=%20footer", 0),
+            (pid, "?location=%20", 0),
             (pid, "?location=inline", 0),
             (pid, "?location=FOOTER", 0),
             (pid, "?location=bogus", 0),

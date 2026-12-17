@@ -4951,7 +4951,8 @@ async def confluence_content_get(content_id: str, request: Request):
 def _confluence_children_at_current_version(parent, version: int | None) -> bool:
     """On Confluence Cloud child/page and child/comment (measured 2026-12-15), 0 and the current
     parentVersion list the children. Earlier positive versions have none. Negative and future
-    versions give a 404 after pagination validation and after resolving the parent."""
+    versions give a 404 after a `limit` or `start` that does not convert or is negative and after
+    resolving the parent, and ahead of :func:`_refuse_a_start_past_java_int` (2026-12-16)."""
     if not version:
         return True
     current = _confluence_version(parent)
@@ -4976,12 +4977,11 @@ async def confluence_child_pages(content_id: str, request: Request):
     parent = store.get_document(conn, "confluence", content_id, visible_ids=ids)
     if parent is None:
         raise errors_atlassian.content_not_found("child/page", content_id)
+    current_version = _confluence_children_at_current_version(parent, parent_version)
     _refuse_a_start_past_java_int(limit, start)
     expand = _str_param(request, "expand", "") or ""
     kids = (
-        store.children(conn, "confluence", content_id, visible_ids=ids)
-        if _confluence_children_at_current_version(parent, parent_version)
-        else []
+        store.children(conn, "confluence", content_id, visible_ids=ids) if current_version else []
     )
     page = kids[start : start + limit]
     results = [_confluence_page(conn, request, k, expand) for k in page]
@@ -5046,16 +5046,17 @@ async def confluence_comments(content_id: str, request: Request):
     parent = store.get_document(conn, "confluence", content_id, visible_ids=ids)
     if parent is None:
         raise errors_atlassian.content_not_found("child/comment", content_id)
-    _refuse_a_start_past_java_int(limit, start)
     current_version = _confluence_children_at_current_version(parent, parent_version)
-    # Confluence Cloud child/comment on 2026-12-15 read location across commas and repeated
-    # values, trimmed members, and treated a lone empty value as unsent.
+    _refuse_a_start_past_java_int(limit, start)
+    # Confluence Cloud child/comment on 2026-12-16 split a lone `location` at its commas and trimmed
+    # each member, and took the values of a repeated one whole and untrimmed: `inline` beside
+    # `bogus,footer` kept the inline comments alone, and `bogus` beside ` footer` none. A lone empty
+    # value listed every comment, and a lone space none.
     locations = request.query_params.getlist("location")
-    include_footer = locations in ([], [""]) or any(
-        part.strip(_JAVA_TRIMMED) == _CONFLUENCE_COMMENT_LOCATION
-        for value in locations
-        for part in value.split(",")
-    )
+    unsent = locations in ([], [""])
+    if len(locations) == 1:
+        locations = [member.strip(_JAVA_TRIMMED) for member in locations[0].split(",")]
+    include_footer = unsent or _CONFLUENCE_COMMENT_LOCATION in locations
     comments = (
         store.doc_comments(conn, "confluence", content_id)
         if current_version and include_footer

@@ -5658,11 +5658,20 @@ async def drive_files_list(request: Request):
         "includeItemsFromAllDrives",
         "includeTeamDriveItems",
         page_size=True,
+        corpus=True,
     )
     limit = _drive_page_size(typed["pageSize"])
     _drive_refuse_a_trailing_comma(request)
     # 400 on an unusable key, 403 on a key named twice
     order = _drive_order_specs(gerr.first_repeat(params, "orderBy"))
+    # `corpus` beside a non-empty `corpora` is mutually exclusive (400), after `orderBy` and ahead
+    # of `_drive_listed_spaces`'s bad `corpora` / `spaces` check (Drive files.list, 2026-12-15).
+    if typed["corpus"] and gerr.first_repeat(params, "corpora"):
+        raise gerr.GoogleError(
+            400,
+            "Corpus and corpora are mutually exclusive options.",
+            reason="corpusCorporaMutuallyExclusive",
+        )
     # A `corpora` or `spaces` value it does not take comes next, ahead of a bad
     # `includePermissionsForView` and the shared-drive 403 (Drive files.list, 2026-12-05).
     spaces = _drive_listed_spaces(params)
@@ -7079,14 +7088,37 @@ _DRIVE_BOOLS = {
 }
 
 
-def _drive_typed(request: Request, *bools: str, page_size: bool = False) -> dict[str, list]:
-    """`_typed_query` over the booleans a Drive method declares, and its `pageSize` if it has
-    one."""
+_DRIVE_CORPUS = protojson.Enum(
+    "type.googleapis.com/google.apps.drive.v3.DriveFilesListRequest.CorpusWrapper.Corpus",
+    ("CORPUS_UNSPECIFIED", "DOMAIN", "USER"),
+)
+
+
+def _drive_corpus(raw: str) -> str:
+    """One `corpus` query value on Drive `files.list`, as its proto enum.
+
+    Measured on 2026-12-15: `user`/`User`/`USER`, `domain`/`Domain`/`DOMAIN`, `1` and `2` answer
+    200; `0`, `CORPUS_UNSPECIFIED`, `3`, `99`, `-1`, empty, space-padded `user`, `allDrives`,
+    `drive`, `default` and `bogus` are refused in the typed-parameter block.
+    """
+    name = _query_enum(raw, "corpus", _DRIVE_CORPUS)
+    if name == "CORPUS_UNSPECIFIED":
+        raise gerr.invalid_field_value("corpus", _enum_error("corpus", _DRIVE_CORPUS, raw))
+    return name
+
+
+def _drive_typed(
+    request: Request, *bools: str, page_size: bool = False, corpus: bool = False
+) -> dict[str, list]:
+    """`_typed_query` over the booleans a Drive method declares, plus `pageSize` and `corpus` when
+    the method declares them."""
     readers = {
         name: (lambda raw, field=_DRIVE_BOOLS[name]: _query_bool(raw, field)) for name in bools
     }
     if page_size:
         readers["pageSize"] = _drive_int32
+    if corpus:
+        readers["corpus"] = _drive_corpus
     return _typed_query(request, readers)
 
 

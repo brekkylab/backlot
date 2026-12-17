@@ -3397,6 +3397,7 @@ _UNKNOWN_SHARED_DRIVE = [
     ("includeItemsFromAllDrives", "true"),
     ("supportsAllDrives", "true"),
 ]
+_CORPUS_AND_CORPORA = [("corpus", "user"), ("corpora", "user")]
 
 _REFUSAL_ORDER = [
     ([("q", "'nope' in parents"), ("pageSize", "1001")], 400, "page_size"),
@@ -3502,13 +3503,26 @@ _REFUSAL_ORDER = [
     ([*_UNKNOWN_SHARED_DRIVE, ("q", "'nosuchparent' in parents")], 404, "driveId"),
     ([*_UNKNOWN_SHARED_DRIVE, ("q", "fullText contains 'a'"), ("orderBy", "name")], 404, "driveId"),
     ([*_UNKNOWN_SHARED_DRIVE, ("pageToken", "bogus")], 404, "driveId"),
+    ([("corpus", "bogus"), ("pageSize", "1001")], 400, None),
+    ([("corpus", "bogus"), ("fields", "files(id),")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("pageSize", "1001")], 400, "page_size"),
+    ([*_CORPUS_AND_CORPORA, ("fields", "files(id),")], 400, "fields"),
+    ([*_CORPUS_AND_CORPORA, ("orderBy", "zzz")], 400, "orderBy"),
+    ([*_CORPUS_AND_CORPORA, ("orderBy", "name,name")], 403, "orderBy"),
+    ([*_CORPUS_AND_CORPORA, ("spaces", "bogus")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("includePermissionsForView", "bogus")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("includeItemsFromAllDrives", "true")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("q", "nosuch")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("pageToken", "BOGUS")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("fields", "bogus")], 400, None),
 ]
 
 
 def test_drive_files_list_refuses_in_reals_order(client, admin_h):
     """Two values at once, refused in the order `drive_files_list`'s comment records, where a `q`
-    with a `fullText` term and an `orderBy` count as one, the 403. A `pageSize` the proto layer
-    cannot read has no `location`."""
+    with a `fullText` term and an `orderBy` count as one, the 403, and a `corpus` and a `corpora`
+    as one, the 400. Neither that 400 nor the one for a `pageSize` or `corpus` the proto layer
+    cannot read has a `location`."""
     answered = {}
     for query, *_ in _REFUSAL_ORDER:
         e = _gerr(client.get("/drive/v3/files", headers=admin_h, params=query))
@@ -3544,9 +3558,28 @@ _CORPORA_TAKEN = [
     [("corpora", "user\xa0")],
     [("corpora", "user"), ("corpora", "bogus")],
     [("corpus", "user")],
+    [("corpus", "User")],
+    [("corpus", "DOMAIN")],
+    [("corpus", "1")],
+    [("corpus", "2")],
+    [("corpus", "user"), ("corpus", "domain")],
+    [("corpus", "user"), ("corpora", "")],
+    [("corpus", "user"), ("corpora", ""), ("corpora", "user")],
 ]
 
-# (query, code, reason, location, message), as `_drive_listed_spaces` records real's answers.
+_CORPUS_REFUSED = (
+    "Invalid value at 'corpus' "
+    '(type.googleapis.com/google.apps.drive.v3.DriveFilesListRequest.CorpusWrapper.Corpus), "%s"'
+)
+_EXCLUSIVE = (
+    400,
+    "corpusCorporaMutuallyExclusive",
+    None,
+    "Corpus and corpora are mutually exclusive options.",
+)
+
+# (query, code, reason, location, message), as `_drive_listed_spaces` and `_drive_corpus` record
+# real's answers.
 _SPACES_AND_CORPORA = [
     ([("spaces", "bogus")], 400, "invalid", "space", "Invalid Value"),
     ([("spaces", "dRiVe")], 400, "invalid", "space", "Invalid Value"),
@@ -3576,6 +3609,33 @@ _SPACES_AND_CORPORA = [
     ([("corpora", " ")], 400, "invalid", None, "Invalid Value"),
     ([("corpora", "user\x00")], 400, "invalid", None, "Invalid Value"),
     ([("corpora", "bogus"), ("corpora", "user")], 400, "invalid", None, "Invalid Value"),
+    ([("corpus", "bogus")], 400, "invalid", None, _CORPUS_REFUSED % "bogus"),
+    ([("corpus", "")], 400, "invalid", None, _CORPUS_REFUSED % ""),
+    ([("corpus", "user ")], 400, "invalid", None, _CORPUS_REFUSED % "user "),
+    ([("corpus", "0")], 400, "invalid", None, _CORPUS_REFUSED % "0"),
+    ([("corpus", "3")], 400, "invalid", None, _CORPUS_REFUSED % "3"),
+    (
+        [("corpus", "CORPUS_UNSPECIFIED")],
+        400,
+        "invalid",
+        None,
+        _CORPUS_REFUSED % "CORPUS_UNSPECIFIED",
+    ),
+    ([("corpus", "allDrives")], 400, "invalid", None, _CORPUS_REFUSED % "allDrives"),
+    ([("corpus", "user"), ("corpus", "bogus")], 400, "invalid", None, _CORPUS_REFUSED % "bogus"),
+    ([("corpus", "bogus"), ("corpora", "user")], 400, "invalid", None, _CORPUS_REFUSED % "bogus"),
+    (
+        [("corpus", "bogus"), ("supportsAllDrives", "zzz")],
+        400,
+        "invalid",
+        None,
+        _CORPUS_REFUSED % "bogus" + "\nInvalid value at 'supports_all_drives' (TYPE_BOOL), \"zzz\"",
+    ),
+    ([("corpus", "user"), ("corpora", "user")], *_EXCLUSIVE),
+    ([("corpus", "domain"), ("corpora", "bogus")], *_EXCLUSIVE),
+    ([("corpus", "user"), ("corpora", " ")], *_EXCLUSIVE),
+    ([("corpus", "user"), ("corpora", "user"), ("corpora", "")], *_EXCLUSIVE),
+    ([("corpus", "user"), ("corpora", "drive"), ("driveId", "x")], *_EXCLUSIVE),
 ]
 
 

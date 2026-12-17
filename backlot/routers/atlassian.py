@@ -246,8 +246,17 @@ _P_SPACE = {
 }
 # The four listings under `content/{id}`, which read the same pair with their own defaults and
 # caps. `child/page` is the one of them this router also reads an `expand` on.
-_P_CHILD_PAGE = {"parameters": [qp("expand"), qp("limit", "integer"), qp("start", "integer")]}
 _P_CONTENT_CHILD = {"parameters": [qp("limit", "integer"), qp("start", "integer")]}
+_P_CHILD_PAGE = {
+    "parameters": [qp("expand"), qp("parentVersion", "integer"), *_P_CONTENT_CHILD["parameters"]]
+}
+_P_CHILD_COMMENT = {
+    "parameters": [
+        qp("parentVersion", "integer"),
+        qp("location", description="Comma-separated comment locations."),
+        *_P_CONTENT_CHILD["parameters"],
+    ]
+}
 
 # The page a comment read serves. Measured against Jira Cloud (2026-09-09) on a real issue,
 # which settles what no document states: `maxResults` is CAPPED at 100 as well as defaulted
@@ -5087,6 +5096,19 @@ async def confluence_content_get(content_id: str, request: Request):
     return _confluence_page(conn, request, row, expand, single=True)
 
 
+def _confluence_children_at_current_version(parent, version: int | None) -> bool:
+    """On Confluence Cloud child/page and child/comment (measured 2026-12-15), 0 and the current
+    parentVersion list the children. Earlier positive versions have none. Negative and future
+    versions give a 404 after a `limit` or `start` that does not convert or is negative and after
+    resolving the parent, and ahead of :func:`_refuse_a_start_past_java_int` (2026-12-16)."""
+    if not version:
+        return True
+    current = _confluence_version(parent)
+    if version < 0 or version > current:
+        raise errors_atlassian.parent_content_version_not_found(parent["id"], version)
+    return version == current
+
+
 @router.get(
     "/wiki/rest/api/content/{content_id}/child/page",
     response_model=ConfluenceResults,
@@ -5097,13 +5119,18 @@ async def confluence_child_pages(content_id: str, request: Request):
     caller = _confluence_caller(request)
     requested_id = content_id
     content_id, _ = _content_id(content_id)
+    parent_version = _int_param(request, "parentVersion", None, confluence_type="java.lang.Integer")
     limit, start = _confluence_page_params(request)
     ids = auth.visible_ids(request, caller)
-    if store.get_document(conn, "confluence", content_id, visible_ids=ids) is None:
+    parent = store.get_document(conn, "confluence", content_id, visible_ids=ids)
+    if parent is None:
         raise errors_atlassian.content_not_found("child/page", content_id)
+    current_version = _confluence_children_at_current_version(parent, parent_version)
     _refuse_a_start_past_java_int(limit, start)
     expand = _str_param(request, "expand", "") or ""
-    kids = store.children(conn, "confluence", content_id, visible_ids=ids)
+    kids = (
+        store.children(conn, "confluence", content_id, visible_ids=ids) if current_version else []
+    )
     page = kids[start : start + limit]
     results = [_confluence_page(conn, request, k, expand) for k in page]
     return {
@@ -5120,6 +5147,9 @@ async def confluence_child_pages(content_id: str, request: Request):
             total=len(kids),
         ),
     }
+
+
+_CONFLUENCE_COMMENT_LOCATION = "footer"
 
 
 def _confluence_comment(request: Request, content_id: str, comment) -> dict:
@@ -5147,23 +5177,39 @@ def _confluence_comment(request: Request, content_id: str, comment) -> dict:
             "minorEdit": False,
             "message": "",
         },
-        "extensions": {"location": "footer"},
+        "extensions": {"location": _CONFLUENCE_COMMENT_LOCATION},
         "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
     }
 
 
-@router.get("/wiki/rest/api/content/{content_id}/child/comment", openapi_extra=_P_CONTENT_CHILD)
+@router.get("/wiki/rest/api/content/{content_id}/child/comment", openapi_extra=_P_CHILD_COMMENT)
 async def confluence_comments(content_id: str, request: Request):
     conn = auth.conn(request)
     caller = _confluence_caller(request)
     requested_id = content_id
     content_id, _ = _content_id(content_id)
+    parent_version = _int_param(request, "parentVersion", None, confluence_type="java.lang.Integer")
     limit, start = _confluence_page_params(request, cap=1000)
     ids = auth.visible_ids(request, caller)
-    if store.get_document(conn, "confluence", content_id, visible_ids=ids) is None:
+    parent = store.get_document(conn, "confluence", content_id, visible_ids=ids)
+    if parent is None:
         raise errors_atlassian.content_not_found("child/comment", content_id)
+    current_version = _confluence_children_at_current_version(parent, parent_version)
     _refuse_a_start_past_java_int(limit, start)
-    comments = store.doc_comments(conn, "confluence", content_id)
+    # Confluence Cloud child/comment on 2026-12-16 split a lone `location` at its commas and trimmed
+    # each member, and took the values of a repeated one whole and untrimmed: `inline` beside
+    # `bogus,footer` kept the inline comments alone, and `bogus` beside ` footer` none. A lone empty
+    # value listed every comment, and a lone space none.
+    locations = request.query_params.getlist("location")
+    unsent = locations in ([], [""])
+    if len(locations) == 1:
+        locations = [member.strip(_JAVA_TRIMMED) for member in locations[0].split(",")]
+    include_footer = unsent or _CONFLUENCE_COMMENT_LOCATION in locations
+    comments = (
+        store.doc_comments(conn, "confluence", content_id)
+        if current_version and include_footer
+        else []
+    )
     results = [_confluence_comment(request, content_id, c) for c in comments[start : start + limit]]
     return {
         "results": results,

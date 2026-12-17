@@ -4802,6 +4802,14 @@ def test_confluence_listings_declare_the_parameters_they_read(client):
             "/atlassian/wiki/rest/api/content",
             {"expand", "spaceKey", "type", "title", "postingDay", "limit", "start", "orderby"},
         ),
+        (
+            "/atlassian/wiki/rest/api/content/{content_id}/child/page",
+            {"content_id", "expand", "parentVersion", "limit", "start"},
+        ),
+        (
+            "/atlassian/wiki/rest/api/content/{content_id}/child/comment",
+            {"content_id", "location", "parentVersion", "limit", "start"},
+        ),
     ]
     declared, expected = {}, {}
     for scope, spec in (("OpenAPI", full), ("MCP", build_mcp_spec(full, "atlassian"))):
@@ -5800,7 +5808,9 @@ def _page_tree():
 def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_path):
     """`children` and `descendants` serve their member, and `children.page` and `descendants.page`
     add a `page` listing to it, each result the row `child/page` serves (see `_confluence_page`)."""
-    settings = tiny_corpus(tmp_path, _page_tree())
+    records = _page_tree()
+    records[0]["version_number"] = 2
+    settings = tiny_corpus(tmp_path, records)
     pid, lone = served_id("confluence", "p"), served_id("confluence", "lone")
     c1, g = served_id("confluence", "c1"), served_id("confluence", "g")
     # Each row: (page, query, the members served after `title`, `children`'s and `descendants`'
@@ -5888,7 +5898,19 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
         both = c.get(
             f"{api}/content/{pid}", headers=h, params={"expand": "children.page,descendants.page"}
         ).json()
-        listed = c.get(f"{api}/content/{pid}/child/page", headers=h).json()["results"]
+        # The parentVersion cases measured in _confluence_children_at_current_version.
+        pages = []
+        for query in (
+            "",
+            "?parentVersion=",
+            "?parentVersion=0",
+            "?parentVersion=2",
+            "?parentVersion=1",
+        ):
+            r = c.get(f"{api}/content/{pid}/child/page{query}", headers=h)
+            pages.append((r.status_code, r.json()["size"], r.json()["results"]))
+        listed = pages[0][2]
+        assert pages == [(200, 2, listed)] * 4 + [(200, 0, [])]
         below = c.get(f"{api}/content/{c1}/child/page", headers=h).json()["results"]
         # The children are the rows `child/page` lists, and the descendants those, then the level
         # below them.
@@ -5937,12 +5959,107 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
         assert nested["children"]["page"]["results"] == child_rows
         assert nested["descendants"]["page"]["results"] == version_rows
 
+        not_found = "com.atlassian.confluence.api.service.exceptions.api.NotFoundException: "
+        version_conversion = (
+            "org.springframework.web.method.annotation.MethodArgumentTypeMismatchException: "
+            "Failed to convert value of type 'java.lang.String' to required type "
+            "'java.lang.Integer'; nested exception is java.lang.NumberFormatException: "
+        )
+        refusal_rows = (
+            *(
+                (
+                    pid,
+                    f"parentVersion={version}",
+                    404,
+                    f"{not_found}No parent content with id : ContentId{{id={pid}}}"
+                    f" and version : {version}",
+                )
+                for version in (-1, 3)
+            ),
+            *(
+                (
+                    pid,
+                    f"parentVersion={value}",
+                    400,
+                    f'{version_conversion}For input string: "{value}"',
+                )
+                for value in ("abc", "1.0", "2147483648")
+            ),
+            (
+                pid,
+                "limit=abc&parentVersion=abc",
+                400,
+                version_conversion + 'For input string: "abc"',
+            ),
+            (
+                pid,
+                "parentVersion=abc&start=abc",
+                400,
+                version_conversion + 'For input string: "abc"',
+            ),
+            (
+                pid,
+                "parentVersion=3&limit=-1",
+                400,
+                "java.lang.IllegalArgumentException: limit cannot be less than zero",
+            ),
+            (
+                pid,
+                "parentVersion=3&start=-1",
+                400,
+                "java.lang.IllegalArgumentException: start cannot be less than zero",
+            ),
+            (
+                pid,
+                "parentVersion=3&start=2147483647&limit=1",
+                404,
+                f"{not_found}No parent content with id : ContentId{{id={pid}}} and version : 3",
+            ),
+            (
+                pid,
+                "parentVersion=1&start=2147483647&limit=1",
+                400,
+                "java.lang.IllegalArgumentException: limit cannot be less than zero",
+            ),
+            (999999999, "parentVersion=abc", 400, version_conversion + 'For input string: "abc"'),
+            (
+                999999999,
+                "parentVersion=1",
+                404,
+                not_found
+                + "No parent or not permitted to view content with id : ContentId{id=999999999}",
+            ),
+        )
+        refused = []
+        for kind in ("page", "comment"):
+            for doc, query, _status, _message in refusal_rows:
+                r = c.get(f"{api}/content/{doc}/child/{kind}?{query}", headers=h)
+                refused.append((r.status_code, r.json()))
+        readable = {"authorized": True, "valid": True, "errors": [], "successful": True}
+        assert (
+            refused
+            == [
+                (
+                    status,
+                    {
+                        "statusCode": status,
+                        "message": message,
+                        **({"data": readable} if status == 404 else {}),
+                    },
+                )
+                for _, _, status, message in refusal_rows
+            ]
+            * 2
+        )
+
 
 def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_path):
     """`children.attachment`, `children.comment`, `descendants.attachment`, and
     `descendants.comment` add their listing in place of their name under `_expandable`, with each
     comment listing holding only the page's own comments."""
-    settings = tiny_corpus(tmp_path, _page_tree())
+    records = _page_tree()
+    records[0]["version_number"] = 2
+    settings = tiny_corpus(tmp_path, records)
     pid, c1 = served_id("confluence", "p"), served_id("confluence", "c1")
     six = ["database", "folder", "slide", "page", "embed", "whiteboard"]
     with client_for(settings, reload=True) as c:
@@ -5955,11 +6072,35 @@ def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_p
                 "expand": "children.attachment,children.comment,descendants.attachment,descendants.comment"
             },
         ).json()
-        own, under_c1 = (
-            c.get(f"{api}/content/{doc}/child/comment", headers=h).json()["results"]
-            for doc in (pid, c1)
+        # The location and parentVersion cases measured in confluence_comments.
+        rows = (
+            (pid, "", 1),
+            (c1, "", 1),
+            (pid, "?location=", 1),
+            (pid, "?location=footer", 1),
+            (pid, "?location=%20footer", 1),
+            (pid, "?location=footer,bogus", 1),
+            (pid, "?location=inline&location=footer", 1),
+            (pid, "?location=inline&location=bogus,footer", 0),
+            (pid, "?location=bogus&location=%20footer", 0),
+            (pid, "?location=%20", 0),
+            (pid, "?location=inline", 0),
+            (pid, "?location=FOOTER", 0),
+            (pid, "?location=bogus", 0),
+            (pid, "?parentVersion=", 1),
+            (pid, "?parentVersion=0", 1),
+            (pid, "?parentVersion=2", 1),
+            (pid, "?parentVersion=1", 0),
+            (pid, "?parentVersion=2&location=inline", 0),
         )
-        assert [len(own), len(under_c1)] == [1, 1]
+        comments = []
+        for doc, query, _size in rows:
+            r = c.get(f"{api}/content/{doc}/child/comment{query}", headers=h)
+            comments.append((r.status_code, r.json()["size"], r.json()["results"]))
+        own, under_c1 = comments[0][2], comments[1][2]
+        assert comments == [
+            (200, size, (own if doc == pid else under_c1) if size else []) for doc, _, size in rows
+        ]
         # Each member's comment listing is the page's own comment: the one on `c1` is in neither.
         for member_name, route in (("children", "child"), ("descendants", "descendant")):
             assert list(media[member_name]) == [

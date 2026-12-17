@@ -246,8 +246,17 @@ _P_SPACE = {
 }
 # The four listings under `content/{id}`, which read the same pair with their own defaults and
 # caps. `child/page` is the one of them this router also reads an `expand` on.
-_P_CHILD_PAGE = {"parameters": [qp("expand"), qp("limit", "integer"), qp("start", "integer")]}
 _P_CONTENT_CHILD = {"parameters": [qp("limit", "integer"), qp("start", "integer")]}
+_P_CHILD_PAGE = {
+    "parameters": [qp("expand"), qp("parentVersion", "integer"), *_P_CONTENT_CHILD["parameters"]]
+}
+_P_CHILD_COMMENT = {
+    "parameters": [
+        qp("parentVersion", "integer"),
+        qp("location", description="Comma-separated comment locations."),
+        *_P_CONTENT_CHILD["parameters"],
+    ]
+}
 
 # The page a comment read serves. Measured against Jira Cloud (2026-09-09) on a real issue,
 # which settles what no document states: `maxResults` is CAPPED at 100 as well as defaulted
@@ -1332,7 +1341,9 @@ async def jira_search(request: Request):
     container = next(iter(projects)) if projects and len(projects) == 1 else None
     project_match = projects if projects and len(projects) > 1 else None
     term = _text_from_jql(jql)
-    assignee_match = _assignee_from_jql(jql, caller)
+    assignee_match = _person_from_jql(jql, caller, "assignee")
+    reporter_match = _person_from_jql(jql, caller, "reporter")
+    creator_match = _person_from_jql(jql, caller, "creator")
     history_match = _assignee_history_from_jql(jql, caller, lambda: _jira_known_users(conn, caller))
     key_match = _key_from_jql(jql)
     name_match = _name_from_jql(jql)
@@ -1341,6 +1352,8 @@ async def jira_search(request: Request):
     matches = (
         project_match,
         assignee_match,
+        reporter_match,
+        creator_match,
         history_match,
         key_match,
         name_match,
@@ -1363,6 +1376,8 @@ async def jira_search(request: Request):
             for r in matched
             if (project_match is None or r["project"] in project_match)
             and (assignee_match is None or assignee_match(r["assignee_email"]))
+            and (reporter_match is None or reporter_match(r["reporter_email"] or r["author_email"]))
+            and (creator_match is None or creator_match(r["author_email"]))
             and (history_match is None or history_match(r))
             and (key_match is None or key_match(r))
             and (name_match is None or name_match(r))
@@ -2651,19 +2666,27 @@ def _text_from_jql(jql: str) -> str | None:
 
 
 _JQL_VALUE = r"""(?:"[^"]*"|'[^']*'|[^\s,()"']+(?:\s*\(\s*\))?)"""
-_JQL_ASSIGNEE_CLAUSE = re.compile(
-    rf"""{_jql_field("assignee")}\s*(?:
-        (?P<cmp>!?=)\s*(?P<one>{_JQL_VALUE})
-        | (?P<in>not\s+in|in)\s*\((?P<many>(?:[^()]|\(\s*\))*)\)
-        | is\s+(?P<neg>not\s+)?(?:empty|null)\b
-    )""",
-    re.IGNORECASE | re.VERBOSE,
-)
+_JQL_PERSON_CLAUSES = {
+    field: re.compile(
+        rf"""{_jql_field(field)}\s*(?:
+            (?P<cmp>!?=)\s*(?P<one>{_JQL_VALUE})
+            | (?P<in>not\s+in|in)\s*\((?P<many>(?:[^()]|\(\s*\))*)\)
+            | is\s+(?P<neg>not\s+)?(?:empty|null)\b
+        )""",
+        re.IGNORECASE | re.VERBOSE,
+    )
+    for field in ("assignee", "reporter", "creator")
+}
 
 
-def _assignee_from_jql(jql: str, caller: Caller):
-    """A test of a row's `assignee_email` for an `assignee` clause in ``jql``, or ``None`` when it
-    carries none or joins its clauses with `OR`.
+def _person_from_jql(jql: str, caller: Caller, field: str):
+    """A test of a row's email for a ``field`` clause in ``jql`` (`assignee`, `reporter` or
+    `creator`), or ``None`` when it carries none, joins its clauses with `OR` or negates one with
+    `NOT`.
+
+    The email is the row's `assignee_email` for `assignee`, its `reporter_email` or else its
+    `author_email` for `reporter`, and its `author_email` for `creator`: the three people
+    `_jira_issue` serves.
 
     Measured on Jira Cloud on 2026-11-28: `assignee = X` and `assignee in (X, Y)` keep the issues
     whose assignee is named by X, where X is the account id (case-sensitive: the id in upper case
@@ -2673,14 +2696,25 @@ def _assignee_from_jql(jql: str, caller: Caller):
     unassigned issues and `is not EMPTY` the assigned ones. On 2026-11-30 `= EMPTY`, `= null`,
     `= NULL` and `in (EMPTY)` kept the unassigned issues too, and `= "EMPTY"` none. Under an `OR`
     the clause does not bound the answer (`assignee = currentUser() OR assignee is EMPTY` kept the
-    unassigned issues, 2026-11-30), so it is not read there."""
-    m = _JQL_ASSIGNEE_CLAUSE.search(jql)
-    if m is None:
+    unassigned issues, 2026-11-30), so it is not read there.
+
+    `reporter` and `creator` answered as `assignee` does on two Jira Cloud sites on 2026-12-15. The
+    account id in upper case kept the person's issues on one of them and none on the other, so its
+    case is read as `assignee` reads it. On 2026-12-16, for each of the three fields, two clauses
+    joined by `AND` each narrowed the answer and a `NOT` ahead of a clause kept the issues of the
+    people it does not name, and `text ~ "creator is null"` searched for the words. So a clause is
+    read where the query begins one, each narrows the answer, and none is read beside a `NOT`."""
+    found = _jql_clause_starts(jql, (field,))
+    if found is None:
         return None
-    parser = _JqlParser(jql)
-    parser.parse()
-    if any(text.lower() in ("or", "||", "|") for text, _, _ in parser.tokens):
-        return None
+    tokens, starts = found
+    clauses = [_JQL_PERSON_CLAUSES[field].match(jql, tokens[i][1]) for i, _ in starts]
+    tests = [_person_test(m, caller) for m in clauses if m]
+    return (lambda email: all(test(email) for test in tests)) if tests else None
+
+
+def _person_test(m: re.Match, caller: Caller):
+    """The test of a row's email made by one clause that :func:`_person_from_jql` reads."""
     if m["cmp"] is None and m["in"] is None:
         want_empty = m["neg"] is None
         return lambda email: (not email) == want_empty
@@ -3108,12 +3142,13 @@ _JQL_NAME_FIELD = {
     "status": lambda row: _jira_status(row["status"]),
     "issuetype": lambda row: _issuetype(row["issuetype"], row["key"]),
     "type": lambda row: _issuetype(row["issuetype"], row["key"]),
+    "worktype": lambda row: _issuetype(row["issuetype"], row["key"]),
 }
 
 
 def _name_from_jql(jql: str):
-    """A test of a row for the `status`, `issuetype` and `type` clauses in ``jql``, or ``None``
-    when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+    """A test of a row for the status and issue-type clauses in ``jql``, or ``None`` when it carries
+    none, joins its clauses with `OR` or negates one with `NOT`.
 
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, four `To Do` and
     two `In Progress`: `status = "To Do"` and `status = "to do"` kept the four `To Do` issues,
@@ -3130,6 +3165,10 @@ def _name_from_jql(jql: str):
     six. `"TO DO"` kept the `To Do` issues and `Tas` with a Kelvin sign (U+212A) after it the four
     tasks, where `" To Do"`, `"To  Do"`, `"To Do "`, `"İn Progress"` (U+0130), `"ın progress"`
     (U+0131) and `"In Progreſs"` (U+017F) kept none.
+
+    Jira Cloud GET /rest/api/3/search/jql measured on 2026-12-16 kept the same keys for `workType`,
+    `WORKTYPE` and `worktype` as for `issuetype` under `=`, `!=`, `in`, `not in`, `is EMPTY` and
+    `is not EMPTY`, including a quoted field name and `ORDER BY` in either direction.
 
     So a value is compared with the name the issue serves, both in lower case, or with its id, and
     each clause narrows the answer, as `AND` does. `EMPTY` and `null` name no issue, as every issue
@@ -3754,20 +3793,17 @@ def _require_space(request: Request, conn, key: str) -> str:
 # The thirteen keys real names under `_expandable` on a space, in real's own order. Measured on
 # Confluence Cloud, 2026-09-16, on a global space and two personal ones, which agreed: four of the
 # keys carry a path (`settings`, `lookAndFeel`, `theme`, `homepage`) and nine are the empty string.
-# Measured again on 2026-12-13 on one personal and one global space: when `expand=homepage` removes
-# `homepage`, real lists the twelve remaining names in the second order below (`operations`,
-# `lookAndFeel` and `permissions` moving ahead of `identifiers`, `roles`, `icon`, `typeSettings`,
-# `description`, `theme` and `history`).
-def _space_expandable(
-    key: str, *, homepage_id: int | None = None, homepage_expanded: bool = False
-) -> dict:
+# A read that expands any of the thirteen lists the others in the second order below, measured on
+# 2026-12-15 on one personal and one global space with each of the thirteen alone, with four of them
+# and with nine.
+def _space_expandable(key: str, expanded: set[str], *, homepage_id: int | None = None) -> dict:
     paths = {
         "settings": f"/rest/api/space/{key}/settings",
         "lookAndFeel": f"/rest/api/settings/lookandfeel?spaceKey={key}",
         "theme": f"/rest/api/space/{key}/theme",
         "homepage": f"/rest/api/content/{homepage_id}" if homepage_id is not None else "",
     }
-    if homepage_expanded:
+    if expanded:
         order = (
             "settings",
             "metadata",
@@ -3781,6 +3817,7 @@ def _space_expandable(
             "description",
             "theme",
             "history",
+            "homepage",
         )
     else:
         order = (
@@ -3798,7 +3835,7 @@ def _space_expandable(
             "theme",
             "homepage",
         )
-    return {name: paths.get(name, "") for name in order}
+    return {name: paths.get(name, "") for name in order if name not in expanded}
 
 
 def _space_homepage(request: Request, conn, row, expand: str) -> dict:
@@ -3912,6 +3949,130 @@ def _space_description(container: str, subs: set[str]) -> dict:
     return out
 
 
+# The expansions a space serves here. Real serves three more, `lookAndFeel`, `roles` and
+# `typeSettings`; they add no member here and stay in `_expandable`.
+_SPACE_EXPANSIONS = frozenset(
+    (
+        "description",
+        "history",
+        "homepage",
+        "icon",
+        "identifiers",
+        "metadata",
+        "operations",
+        "permissions",
+        "settings",
+        "theme",
+    )
+)
+
+# The keys of a space in real's order, measured on Confluence Cloud on 2026-12-15 on one personal
+# and one global space, in the single read and in the listing, with every expansion together. Each
+# expansion alone put its member at the same place. The three members not served here stand after
+# `permissions` (`roles`), `settings` (`lookAndFeel`) and `history` (`typeSettings`).
+_SPACE_KEYS = (
+    "id",
+    "ari",
+    "key",
+    "alias",
+    "identifiers",
+    "name",
+    "icon",
+    "description",
+    "homepage",
+    "type",
+    "metadata",
+    "operations",
+    "permissions",
+    "status",
+    "settings",
+    "history",
+    "_expandable",
+    "_links",
+)
+
+# The operations `expand=operations` serves on a space, in real's order. Measured on Confluence
+# Cloud on 2026-12-15 on a global space. They are what the caller may do there: on a personal space
+# of its own the same account was served nineteen. A corpus says nothing about who may create or
+# administer, so every caller is served these six.
+_SPACE_OPERATIONS = (
+    ("read", "space"),
+    ("view_analytics", "space"),
+    ("create", "page"),
+    ("create", "blogpost"),
+    ("create", "comment"),
+    ("create", "attachment"),
+)
+
+
+def _space_members(
+    request: Request, container: str, key: str, space_id: int, home_row, wanted
+) -> dict:
+    """The members `identifiers`, `icon`, `metadata`, `operations`, `settings` and `history` add to
+    a space, each named by ``wanted``. `theme` adds none, on real too.
+
+    Measured on Confluence Cloud on 2026-12-15 on `space/{key}`, on one personal and one global
+    space:
+
+    - `identifiers`: `spaceIdentifier`, the site's cloud id and the space's id joined by `_`.
+    - `icon`: on the global space, a download path whose number is one below the space's id and
+      whose `modificationDate` is in the second the space was created.
+    - `metadata`: an `_expandable` of `recentWatcherConnection`, `recentCommenterConnection` and
+      `labels`. `metadata.labels` serves `labels` ahead of it and takes its name off it. Backlot
+      serves no labelled spaces (:func:`confluence_spaces`' `label`), so `results` is empty. Real
+      serves the other two to an `expand` that names them, and this server does not.
+    - `history`: `createdBy` and `createdDate`. A corpus dates no space, so they are those of the
+      home page the caller is served (:func:`_space_homepage`): on the three spaces of the site the
+      two had one creator and were created within two seconds. With no home page the caller can see,
+      the creator is unknown and the date is seeded from the space's name."""
+    site = _site(request)
+    if home_row is None:
+        created, author = synth.epoch(f"space:{container}"), None
+    else:
+        created, author = home_row["created_ts"], home_row["author_email"]
+        if created is None:
+            created = synth.epoch(str(home_row["id"]))
+    out: dict = {}
+    if "identifiers" in wanted:
+        cloud_id = synth.atlassian_cloud_id(get_settings().org_name)
+        out["identifiers"] = {"spaceIdentifier": f"{cloud_id}_{space_id}"}
+    if "icon" in wanted:
+        out["icon"] = {
+            "path": (
+                f"/download/attachments/{space_id - 1}/{key}-default"
+                f"?version=1&modificationDate={created * 1000}&cacheVersion=1&api=v2"
+            ),
+            "width": 48,
+            "height": 48,
+            "isDefault": False,
+        }
+    if "metadata" in wanted:
+        names = ["recentWatcherConnection", "recentCommenterConnection", "labels"]
+        out["metadata"] = {}
+        if any(sub.partition(".")[0] == "labels" for sub in wanted["metadata"]):
+            out["metadata"]["labels"] = {"results": [], "start": 0, "limit": 200, "size": 0}
+            names.remove("labels")
+        out["metadata"]["_expandable"] = dict.fromkeys(names, "")
+    if "operations" in wanted:
+        out["operations"] = [
+            {"operation": op, "targetType": target} for op, target in _SPACE_OPERATIONS
+        ]
+    if "settings" in wanted:
+        out["settings"] = {
+            "routeOverrideEnabled": True,
+            "isPdfExportNoCodeStylingOptedIn": True,
+            "editor": {"page": "v2", "blogpost": "v2", "default": "v2"},
+            "spaceKey": key,
+            "_links": {"self": f"{site}/wiki/rest/api/space/{key}/settings"},
+        }
+    if "history" in wanted:
+        out["history"] = {
+            "createdBy": _conf_user(author, site),
+            "createdDate": synth.rfc3339_millis(created),
+        }
+    return out
+
+
 def _space(request: Request, conn, container: str, expand: str, *, listed: bool) -> dict:
     """One space, as both reads render it.
 
@@ -3938,7 +4099,9 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
                 homepage_subs.append(sub)
     ids = auth.visible_ids(request, _confluence_caller(request))
     home_row = store.confluence_space_homepage(conn, container, visible_ids=ids)
-    expand_homepage = "homepage" in wanted and home_row is not None
+    expanded = _SPACE_EXPANSIONS & wanted.keys()
+    if home_row is None:
+        expanded -= {"homepage"}
     space = {
         "id": synth.github_user_id(container),
         "ari": (
@@ -3949,26 +4112,20 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
         "alias": key,
         "name": container,
     }
-    # Measured on Confluence Cloud, 2026-12-13, on a personal space and a global space:
-    # `expand=homepage` places `homepage` between `name` and `type` and drops `homepage` from
-    # `_expandable`.
-    if expand_homepage:
+    if "homepage" in expanded:
         space["homepage"] = _space_homepage(
             request, conn, home_row, ",".join(dict.fromkeys(homepage_subs))
         )
     space["type"] = "global"
     space["status"] = "current"
     space["_expandable"] = _space_expandable(
-        key,
-        homepage_id=home_row["id"] if home_row is not None else None,
-        homepage_expanded=expand_homepage,
+        key, expanded, homepage_id=home_row["id"] if home_row is not None else None
     )
     if "description" in wanted:
         space["description"] = _space_description(container, wanted["description"])
-        space["_expandable"].pop("description", None)
     if "permissions" in wanted:
         space["permissions"] = _space_permissions(request, conn, container)
-        space["_expandable"].pop("permissions", None)
+    space.update(_space_members(request, container, key, space["id"], home_row, wanted))
     links = {"webui": f"/spaces/{key}", "self": f"{site}/wiki/rest/api/space/{key}"}
     if not listed:
         links = {
@@ -3979,7 +4136,7 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
             "base": f"{site}/wiki",
         }
     space["_links"] = links
-    return space
+    return {name: space[name] for name in _SPACE_KEYS if name in space}
 
 
 def _favourite(request: Request) -> bool | None:
@@ -4939,6 +5096,19 @@ async def confluence_content_get(content_id: str, request: Request):
     return _confluence_page(conn, request, row, expand, single=True)
 
 
+def _confluence_children_at_current_version(parent, version: int | None) -> bool:
+    """On Confluence Cloud child/page and child/comment (measured 2026-12-15), 0 and the current
+    parentVersion list the children. Earlier positive versions have none. Negative and future
+    versions give a 404 after a `limit` or `start` that does not convert or is negative and after
+    resolving the parent, and ahead of :func:`_refuse_a_start_past_java_int` (2026-12-16)."""
+    if not version:
+        return True
+    current = _confluence_version(parent)
+    if version < 0 or version > current:
+        raise errors_atlassian.parent_content_version_not_found(parent["id"], version)
+    return version == current
+
+
 @router.get(
     "/wiki/rest/api/content/{content_id}/child/page",
     response_model=ConfluenceResults,
@@ -4949,13 +5119,18 @@ async def confluence_child_pages(content_id: str, request: Request):
     caller = _confluence_caller(request)
     requested_id = content_id
     content_id, _ = _content_id(content_id)
+    parent_version = _int_param(request, "parentVersion", None, confluence_type="java.lang.Integer")
     limit, start = _confluence_page_params(request)
     ids = auth.visible_ids(request, caller)
-    if store.get_document(conn, "confluence", content_id, visible_ids=ids) is None:
+    parent = store.get_document(conn, "confluence", content_id, visible_ids=ids)
+    if parent is None:
         raise errors_atlassian.content_not_found("child/page", content_id)
+    current_version = _confluence_children_at_current_version(parent, parent_version)
     _refuse_a_start_past_java_int(limit, start)
     expand = _str_param(request, "expand", "") or ""
-    kids = store.children(conn, "confluence", content_id, visible_ids=ids)
+    kids = (
+        store.children(conn, "confluence", content_id, visible_ids=ids) if current_version else []
+    )
     page = kids[start : start + limit]
     results = [_confluence_page(conn, request, k, expand) for k in page]
     return {
@@ -4972,6 +5147,9 @@ async def confluence_child_pages(content_id: str, request: Request):
             total=len(kids),
         ),
     }
+
+
+_CONFLUENCE_COMMENT_LOCATION = "footer"
 
 
 def _confluence_comment(request: Request, content_id: str, comment) -> dict:
@@ -4999,23 +5177,39 @@ def _confluence_comment(request: Request, content_id: str, comment) -> dict:
             "minorEdit": False,
             "message": "",
         },
-        "extensions": {"location": "footer"},
+        "extensions": {"location": _CONFLUENCE_COMMENT_LOCATION},
         "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
     }
 
 
-@router.get("/wiki/rest/api/content/{content_id}/child/comment", openapi_extra=_P_CONTENT_CHILD)
+@router.get("/wiki/rest/api/content/{content_id}/child/comment", openapi_extra=_P_CHILD_COMMENT)
 async def confluence_comments(content_id: str, request: Request):
     conn = auth.conn(request)
     caller = _confluence_caller(request)
     requested_id = content_id
     content_id, _ = _content_id(content_id)
+    parent_version = _int_param(request, "parentVersion", None, confluence_type="java.lang.Integer")
     limit, start = _confluence_page_params(request, cap=1000)
     ids = auth.visible_ids(request, caller)
-    if store.get_document(conn, "confluence", content_id, visible_ids=ids) is None:
+    parent = store.get_document(conn, "confluence", content_id, visible_ids=ids)
+    if parent is None:
         raise errors_atlassian.content_not_found("child/comment", content_id)
+    current_version = _confluence_children_at_current_version(parent, parent_version)
     _refuse_a_start_past_java_int(limit, start)
-    comments = store.doc_comments(conn, "confluence", content_id)
+    # Confluence Cloud child/comment on 2026-12-16 split a lone `location` at its commas and trimmed
+    # each member, and took the values of a repeated one whole and untrimmed: `inline` beside
+    # `bogus,footer` kept the inline comments alone, and `bogus` beside ` footer` none. A lone empty
+    # value listed every comment, and a lone space none.
+    locations = request.query_params.getlist("location")
+    unsent = locations in ([], [""])
+    if len(locations) == 1:
+        locations = [member.strip(_JAVA_TRIMMED) for member in locations[0].split(",")]
+    include_footer = unsent or _CONFLUENCE_COMMENT_LOCATION in locations
+    comments = (
+        store.doc_comments(conn, "confluence", content_id)
+        if current_version and include_footer
+        else []
+    )
     results = [_confluence_comment(request, content_id, c) for c in comments[start : start + limit]]
     return {
         "results": results,
@@ -5317,7 +5511,8 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
 
 def _expands_content_in_restrictions(items: list[str]) -> bool:
     """Whether one of ``items``, the `expand` items of a page, names `content` at any depth after
-    the page's `restrictions`.
+    the page's `restrictions`, or after the `restrictions` of a page nested under `version.content`,
+    `history.lastUpdated.content` or `space.homepage`.
 
     Measured on Confluence Cloud, 2026-12-13 and 2026-12-15 (UTC): a content read answered a 400,
     `Cannot recursively expand : content` (:func:`errors_atlassian.cannot_recursively_expand`), to
@@ -5331,10 +5526,26 @@ def _expands_content_in_restrictions(items: list[str]) -> bool:
 
     On 2026-12-15 (UTC) a `content` listing, `child/page`, a `children.page` expansion and a CQL
     search (`content.restrictions.read.content`) answered that 400 for a page they held, and a 200
-    when they held none, so :func:`_confluence_page` asks this of each page it builds."""
-    return any(
-        item.startswith("restrictions.") and "content" in item.split(".")[1:] for item in items
-    )
+    when they held none, so :func:`_confluence_page` asks this of each page it builds. The same day
+    `restrictions.read.content` after `version.content`, `history.lastUpdated.content` and
+    `space.homepage` answered that 400 in all five answers on two pages with a parent, and on a page
+    with no parent too. A content read here serves none of those three members, so the items are
+    refused by name."""
+    prefixes: list[tuple[str, ...]] = [
+        ("version", "content"),
+        ("history", "lastUpdated", "content"),
+        ("space", "homepage"),
+    ]
+    for item in items:
+        parts = item.split(".")
+        if parts[0] == "restrictions" and "content" in parts[1:]:
+            return True
+        for prefix in prefixes:
+            n = len(prefix)
+            if tuple(parts[:n]) == prefix and len(parts) > n + 1 and parts[n] == "restrictions":
+                if "content" in parts[n + 1 :]:
+                    return True
+    return False
 
 
 def _restriction_items(items: list[str]) -> dict[str, list[list[str]]]:
@@ -5614,7 +5825,23 @@ def _confluence_page(
     author = row["author_email"]
     ctype = row["subtype"] or "page"  # page | blogpost
     vnum = _confluence_version(row)
-    webui = f"/spaces/{key}/{ctype}s/{cid}"
+    # On Confluence Cloud on 2026-12-15, `editui` and `edituiv2` were both the content's `edit-v2`
+    # path, under `pages` on seven pages and under `blog` on a blog post read by `content/{id}`,
+    # and a `content?type=blogpost` listing gave 30 blog posts on public sites the same forms. A
+    # blog post's `webui` holds a date and its title's segment: each run of characters other than
+    # ASCII letters, digits, `-`, `_` and `.` as one space, the ends dropped, each space left
+    # written `+`. A title with none of those characters has no segment, and its `webui` ends at the
+    # id with no slash (2026-12-16, on one blog post). The date was the UTC date of
+    # `history.createdDate` on 28 of the 30 and the day before it on two; a corpus gives no time
+    # zone, so this server takes the UTC date.
+    if ctype == "blogpost":
+        day = synth.utc_datetime(created).strftime("%Y/%m/%d")
+        segment = "+".join(re.sub(r"[^A-Za-z0-9_.-]+", " ", row["title"]).split())
+        webui = f"/spaces/{key}/blog/{day}/{cid}" + (f"/{segment}" if segment else "")
+        editui = f"/spaces/{key}/blog/edit-v2/{cid}"
+    else:
+        webui = f"/spaces/{key}/{ctype}s/{cid}"
+        editui = f"/spaces/{key}/{ctype}s/edit-v2/{cid}"
     # The properties `expand` names, read up to the first dot: the part before it is the
     # property, and what follows names something inside that property — so `body.storage`
     # expands `body`'s storage representation and `history.lastUpdated` expands `history`.
@@ -5625,6 +5852,14 @@ def _confluence_page(
         head, _, sub = term.partition(".")
         if head:
             wanted.setdefault(head, set()).update([sub.partition(".")[0]] if sub else [])
+    # What each item names past `ancestors.`, read below as an `expand` item of the ancestor's own.
+    past_ancestors = [
+        term.removeprefix("ancestors.")
+        for term in (expand or "").split(",")
+        if term.startswith("ancestors.")
+    ]
+    if any("ancestors" in item.split(".") for item in past_ancestors):
+        raise errors_atlassian.cannot_recursively_expand("ancestors")
     if _expands_content_in_restrictions((expand or "").split(",")):
         raise errors_atlassian.cannot_recursively_expand()
     # The three members a content read serves beside the nine below, as `expand` names them.
@@ -5772,18 +6007,17 @@ def _confluence_page(
     links = {
         "webui": webui,
         "tinyui": f"/x/{cid}",
-        "editui": f"/pages/resumedraft.action?draftId={cid}",
+        "editui": editui,
         "self": f"{site}/wiki/rest/api/content/{cid}",
     }
     # The read of one content carries eight `_links` in this order, measured on a Confluence Cloud
     # site's `/wiki/rest/api/content/{id}` on 2026-12-07 over seven pages, each of which gave
-    # `editui`, `edituiv2`, `context`, `self`, `collection` and `base` in the form served here. The
-    # site held no blog post: a blog post's `edituiv2` is this server's reading.
+    # `edituiv2`, `context`, `self`, `collection` and `base` in the form served here.
     if single:
         links = {
             "editui": links["editui"],
             "webui": webui,
-            "edituiv2": f"/spaces/{key}/{ctype}s/edit-v2/{cid}",
+            "edituiv2": editui,
             "context": "/wiki",
             "self": links["self"],
             "tinyui": links["tinyui"],
@@ -6075,7 +6309,29 @@ def _confluence_page(
     # (`read.content.ancestors`), a `content` and a `child/page` row and a search row
     # (`content.ancestors`). Real's `extensions` held the page's `position`, which a corpus does not
     # give, so it is empty here, and `tinyui` and `webui` take the forms a content read has here.
+    #
+    # What an item names past `ancestors.` is expanded on each ancestor: the eleven names below in
+    # these places, the member and the ancestor's `_expandable` equal to those of the ancestor's own
+    # read with that item, `version.by` and `body.storage` as `version`; the three after them leave
+    # `_expandable` and add nothing; and an item naming `ancestors` again at any depth
+    # (`ancestors.ancestors`, `ancestors.version.ancestors`) is a 400, on a page with no ancestor
+    # too. Measured on Confluence Cloud on 2026-12-15 and 2026-12-16 (UTC), on two pages whose one
+    # ancestor was their space's home page. An ancestor the caller cannot read is served with none
+    # of them.
     if "ancestors" in wanted:
+        after_title = (
+            "space",
+            "history",
+            "version",
+            "operations",
+            "children",
+            "childTypes",
+            "descendants",
+            "container",
+        )
+        named = {item.partition(".")[0] for item in past_ancestors}
+        unserved = named & {"schedulePublishInfo", "schedulePublishDate", "draftVersion"}
+        readable = auth.visible_ids(request, auth.atlassian_caller(request)) if named else None
         ancestors, pid = [], row["parent_id"]
         while pid:
             prow = store.get_document(conn, "confluence", pid)
@@ -6091,6 +6347,15 @@ def _confluence_page(
                 "descendants": f"/rest/api/content/{pcid}/descendant",
                 "space": f"/rest/api/space/{key}",
             }
+            own: dict = {}
+            if named and store.get_document(conn, "confluence", pid, visible_ids=readable):
+                own = _confluence_page(conn, request, prow, ",".join(past_ancestors))
+                for name in unserved:
+                    own["_expandable"].pop(name)
+
+            def members(names, own=own):
+                return {name: own[name] for name in names if name in named and name in own}
+
             ancestors.insert(
                 0,
                 {
@@ -6099,9 +6364,13 @@ def _confluence_page(
                     **(_confluence_content_aris(pcid, "page") if ptype == "page" else {}),
                     "status": "current",
                     "title": prow["title"],
+                    **members(after_title),
                     "macroRenderedOutput": {},
+                    **members(("body", "metadata")),
                     "extensions": {},
-                    "_expandable": {name: ancestor_links.get(name, "") for name in many},
+                    **members(("restrictions",)),
+                    "_expandable": own.get("_expandable")
+                    or {name: ancestor_links.get(name, "") for name in many},
                     "_links": {
                         "self": f"{site}/wiki/rest/api/content/{pcid}",
                         "tinyui": f"/x/{pcid}",
@@ -9545,8 +9814,15 @@ def _confluence_serves_html(vendor_path: str) -> bool:
 
 
 #: The versions Confluence's plugins REST API is mounted at under `/wiki/rest/plugins/`, the two
-#: measured as mounts on 2026-11-10 (`plugins/1/x` is the product's page).
-_CONFLUENCE_PLUGINS_MOUNT = re.compile(r"^/wiki/rest/plugins/(?:1\.0|latest)/(?:([^/]+)/?)?$")
+#: measured as mounts on 2026-11-10 (`plugins/1/x` is the product's page), in any ASCII case
+#: (:func:`_confluence_plugins_answer` says where `latest` in another case stands).
+_CONFLUENCE_PLUGINS_MOUNT = re.compile(
+    r"^/wiki/rest/((?ai:plugins/(?:1\.0|latest)))/(?:([^/]+)/?)?$"
+)
+
+#: The methods the plugins REST API names in `Allow` on its 405 one segment below the mount,
+#: measured 2026-11-15 on `POST plugins/1.0/x` with no credential.
+_CONFLUENCE_PLUGINS_ALLOW = "HEAD,DELETE,GET,OPTIONS,PUT"
 
 
 def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response | None:
@@ -9561,12 +9837,61 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
     where it does not end in `-key` (`x-KEY` among them) and as an empty 404 under the plugin type
     where it does and names no app (`-key` alone among them), with a slash after the segment or
     none.
+
+    `plugins/1.0/` is the mount in any case, and `plugins/latest/` in this case alone: in another
+    (`PLUGINS/latest/`, `plugins/Latest/`) `latest` is the one segment itself, and a segment below
+    it is JAX-RS's 404. Measured 2026-11-15 and 2026-12-16 on four spellings of the first and eight
+    of the second.
+
+    Ahead of all three, `Accept` is read as Jersey reads it, against the one type the path produces:
+    `application/vnd.atl.plugins.installed+json` at the mount, the plugin type one segment below it.
+    `application/json`, `text/html` and `foo` are an empty 406 with no `content-type`, and
+    `application/json;q=2`, which Jersey cannot parse, is the 400 of
+    ``errors.atlassian.not_acceptable``. Measured 2026-11-15 and 2026-12-16 with a credential and
+    without one.
+
+    A write one segment below the mount with no credential, measured 2026-11-15: `POST` on `x` is an
+    empty 405 naming :data:`_CONFLUENCE_PLUGINS_ALLOW`, `PUT` on `x-key` with
+    `Content-Type: application/json` an empty 415, and `DELETE` on `x-key` the 403. A write with a
+    credential was not measured, since `x-key` would name an app, and stays JAX-RS's 404.
     """
     match = _CONFLUENCE_PLUGINS_MOUNT.match(vendor_path)
     if match is None:
         return None
-    segment = match.group(1)
-    if auth.atlassian_caller(request).is_anonymous:
+    mount, segment = match.groups()
+    if mount != "plugins/latest" and mount.lower() == "plugins/latest":
+        if segment is not None:
+            return None
+        segment = "latest"
+    anonymous = auth.atlassian_caller(request).is_anonymous
+    accept = request.headers.get("accept")
+    if request.method != "GET":
+        if not anonymous or segment is None or errors_atlassian.jaxrs_cannot_parse(accept):
+            return None
+        if request.method == "POST":
+            return Response(status_code=405, headers={"Allow": _CONFLUENCE_PLUGINS_ALLOW})
+        if request.method == "PUT":
+            return Response(status_code=415)
+        if request.method == "DELETE":
+            return Response(
+                errors_atlassian.PLUGINS_NOT_PERMITTED,
+                status_code=403,
+                media_type="application/json",
+            )
+        return None
+    produces = (
+        "application/vnd.atl.plugins.installed+json"
+        if segment is None
+        else errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE
+    )
+    refused = errors_atlassian.not_acceptable(
+        request.url.path, accept, jaxrs=True, produces=(produces,)
+    )
+    if refused is not None:
+        if refused.status_code == 500:
+            request.state.answered_5xx = True  # Jersey's, not this server's
+        return Response(refused.body, status_code=refused.status_code, headers=refused.headers)
+    if anonymous:
         return Response(
             errors_atlassian.PLUGINS_NOT_PERMITTED, status_code=403, media_type="application/json"
         )
@@ -9600,16 +9925,15 @@ def _confluence_not_found(request: Request) -> Response:
         # `Accept: application/json;q=2`, where a type Jersey reads leaves both alone; the page
         # above answered `foo` as it answers no type
         return refused
+    plugins = _confluence_plugins_answer(request, vendor_path)
+    if plugins is not None:
+        return plugins
     if errors_atlassian.jaxrs_cannot_parse(request.headers.get("accept")):
         # Jersey fails to write its 404 under an `Accept` it cannot parse: an empty 500 with no
         # `content-type`, measured 2026-10-14 on `nopesuchroute` and `nope/deeper` with `q=2`, a
         # blank member and `;foo`, with a credential and without one, and 2026-10-16 with U+00A0
         request.state.answered_5xx = True  # the vendor's own answer, not this server's
         return Response(b"", status_code=500)
-    if request.method == "GET":
-        plugins = _confluence_plugins_answer(request, vendor_path)
-        if plugins is not None:
-            return plugins
     url = f"{_site(request)}{vendor_path}"
     # the query as it arrived, for the reason `normalise_the_slashes_in_an_atlassian_path` reads
     # the path from the scope

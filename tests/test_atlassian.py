@@ -1887,11 +1887,13 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
 
 def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
-    each clause was measured to keep is at `_assignee_from_jql`, `_key_from_jql`, `_name_from_jql`
-    and `_labels_from_jql`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the
-    served keys and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
-    `{ann_key_zero}` the same key with a zero before its number, `{todo_id}` and `{task_id}` are the
-    ids of the status and the type ann's issue serves, and `{ann}` is ann's account id."""
+    each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`
+    and `_labels_from_jql`. Ann created two issues and bo one; cy reported bo's, and the other
+    two name no reporter, so they are served with their creator. In a row, `{ann_key}`, `{bo_key}`,
+    `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's issues,
+    `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a zero
+    before its number, `{todo_id}` and `{task_id}` are the ids of the status and the type ann's
+    issue serves, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1904,6 +1906,8 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
             "issuetype": issuetype,
             "labels": {"j1": ["v2", "security"], "j3": ["status"]}.get(doc_id, []),
             **({"assignee": assignee} if assignee else {}),
+            **({"reporter": "cy.ray@x.com"} if doc_id == "j2" else {}),
+            **({"content": "the creator is null"} if doc_id == "j1" else {}),
         }
         for doc_id, title, assignee, status, issuetype in (
             ("j1", "ann's", "ann.lee@x.com", "To Do", "Task"),
@@ -1913,6 +1917,7 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
     ]
     ann = synth.atlassian_account_id("ann.lee@x.com")
     bo = synth.atlassian_account_id("bo.kim@x.com")
+    cy = synth.atlassian_account_id("cy.ray@x.com")
     rows = [
         (f"assignee = {ann}", ["ann's"]),
         (f'assignee = "{ann}"', ["ann's"]),
@@ -1936,6 +1941,65 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         ("(assignee is EMPTY OR assignee is not EMPTY)", ["ann's", "bo's", "nobody's"]),
         (f"assignee = {ann} AND summary ~ ann", ["ann's"]),
         ("assignee = currentUser()", ["bo's"]),
+        (f"reporter = {cy}", ["bo's"]),
+        (f'reporter = "{cy}"', ["bo's"]),
+        (f"reporter = {cy.upper()}", []),
+        (f"reporter = {ann}", ["ann's", "nobody's"]),
+        (f"reporter = {bo}", []),
+        ('reporter = "CY.RAY@x.com"', ["bo's"]),
+        ('reporter = "Cy Ray"', ["bo's"]),
+        ('reporter = "cy ray"', ["bo's"]),
+        ('reporter = "Cy"', []),
+        ("reporter = nosuchuser", []),
+        (f"reporter in ({cy}, {ann})", ["ann's", "bo's", "nobody's"]),
+        ('reporter in ("Cy Ray", nosuchuser)', ["bo's"]),
+        (f"reporter != {ann}", ["bo's"]),
+        (f"reporter != {cy}", ["ann's", "nobody's"]),
+        (f"reporter not in ({cy})", ["ann's", "nobody's"]),
+        ("reporter != nobody", ["ann's", "bo's", "nobody's"]),
+        ("reporter = nobody", []),
+        ("reporter is EMPTY", []),
+        ("reporter = EMPTY", []),
+        ("reporter in (EMPTY)", []),
+        ("reporter is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("reporter = currentUser()", []),
+        ("reporter != currentUser()", ["ann's", "bo's", "nobody's"]),
+        ("reporter in (currentUser(), nosuchuser)", []),
+        (f"reporter = {cy} AND creator = {bo}", ["bo's"]),
+        (f"reporter = {cy} AND creator = {ann}", []),
+        (f"(reporter = {cy} OR reporter != {cy})", ["ann's", "bo's", "nobody's"]),
+        ('"reporter" = "Cy Ray"', ["bo's"]),
+        (f"creator = {bo}", ["bo's"]),
+        (f'creator = "{bo}"', ["bo's"]),
+        (f"creator = {bo.upper()}", []),
+        (f"creator = {ann}", ["ann's", "nobody's"]),
+        (f"creator = {cy}", []),
+        ('creator = "BO.KIM@x.com"', ["bo's"]),
+        ('creator = "Bo Kim"', ["bo's"]),
+        ('creator = "bo kim"', ["bo's"]),
+        ('creator = "Bo"', []),
+        ("creator = nosuchuser", []),
+        (f"creator in ({bo}, {ann})", ["ann's", "bo's", "nobody's"]),
+        ('creator in ("Bo Kim", nosuchuser)', ["bo's"]),
+        (f"creator != {ann}", ["bo's"]),
+        (f"creator not in ({bo})", ["ann's", "nobody's"]),
+        ("creator != nobody", ["ann's", "bo's", "nobody's"]),
+        ("creator = nobody", []),
+        ("creator is EMPTY", []),
+        ("creator = EMPTY", []),
+        ("creator is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("creator = currentUser()", ["bo's"]),
+        ("creator in (currentUser())", ["bo's"]),
+        ("creator != currentUser()", ["ann's", "nobody's"]),
+        ("creator not in (currentUser())", ["ann's", "nobody's"]),
+        ('"creator" = "Bo Kim"', ["bo's"]),
+        (f"reporter != {ann} AND reporter != {cy}", []),
+        ("creator is not EMPTY AND creator = currentUser()", ["bo's"]),
+        (f"assignee is not EMPTY AND assignee = {ann}", ["ann's"]),
+        # a clause beside a `NOT` is not read, and the words `text ~` searches for are no clause
+        ("NOT (reporter = nobody)", ["ann's", "bo's", "nobody's"]),
+        ("NOT creator = nobody", ["ann's", "bo's", "nobody's"]),
+        ('text ~ "creator is null"', ["ann's"]),
         ("key = {ann_key}", ["ann's"]),
         ("key = {ann_key_lower}", ["ann's"]),
         ("issuekey = {ann_key}", ["ann's"]),
@@ -1983,6 +2047,20 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         ("issuetype not in (Task)", ["bo's"]),
         ("type = Task", ["ann's", "nobody's"]),
         ("type != Task", ["bo's"]),
+        ("workType = Task", ["ann's", "nobody's"]),
+        ("WORKTYPE = task", ["ann's", "nobody's"]),
+        ("worktype != Task", ["bo's"]),
+        ('"workType" = Task', ["ann's", "nobody's"]),
+        ("workType in (Task, Bug)", ["ann's", "bo's", "nobody's"]),
+        ("workType not in (Task, Bug)", []),
+        ("workType = Nope", []),
+        ("workType = null", []),
+        ("workType is EMPTY", []),
+        ("workType is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ('status = "To Do" AND workType = Task', ["ann's"]),
+        ("workType = Task AND type = Bug", []),
+        ("workType = Task ORDER BY workType", ["ann's", "nobody's"]),
+        ("workType = Task ORDER BY workType DESC", ["ann's", "nobody's"]),
         ('STATUS = "TO DO"', ["ann's"]),
         ('issuetype = "Tas\u212a"', ["ann's", "nobody's"]),
         ('status = "In Progre\u017fs"', []),
@@ -4724,6 +4802,14 @@ def test_confluence_listings_declare_the_parameters_they_read(client):
             "/atlassian/wiki/rest/api/content",
             {"expand", "spaceKey", "type", "title", "postingDay", "limit", "start", "orderby"},
         ),
+        (
+            "/atlassian/wiki/rest/api/content/{content_id}/child/page",
+            {"content_id", "expand", "parentVersion", "limit", "start"},
+        ),
+        (
+            "/atlassian/wiki/rest/api/content/{content_id}/child/comment",
+            {"content_id", "location", "parentVersion", "limit", "start"},
+        ),
     ]
     declared, expected = {}, {}
     for scope, spec in (("OpenAPI", full), ("MCP", build_mcp_spec(full, "atlassian"))):
@@ -5722,7 +5808,9 @@ def _page_tree():
 def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_path):
     """`children` and `descendants` serve their member, and `children.page` and `descendants.page`
     add a `page` listing to it, each result the row `child/page` serves (see `_confluence_page`)."""
-    settings = tiny_corpus(tmp_path, _page_tree())
+    records = _page_tree()
+    records[0]["version_number"] = 2
+    settings = tiny_corpus(tmp_path, records)
     pid, lone = served_id("confluence", "p"), served_id("confluence", "lone")
     c1, g = served_id("confluence", "c1"), served_id("confluence", "g")
     # Each row: (page, query, the members served after `title`, `children`'s and `descendants`'
@@ -5810,7 +5898,19 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
         both = c.get(
             f"{api}/content/{pid}", headers=h, params={"expand": "children.page,descendants.page"}
         ).json()
-        listed = c.get(f"{api}/content/{pid}/child/page", headers=h).json()["results"]
+        # The parentVersion cases measured in _confluence_children_at_current_version.
+        pages = []
+        for query in (
+            "",
+            "?parentVersion=",
+            "?parentVersion=0",
+            "?parentVersion=2",
+            "?parentVersion=1",
+        ):
+            r = c.get(f"{api}/content/{pid}/child/page{query}", headers=h)
+            pages.append((r.status_code, r.json()["size"], r.json()["results"]))
+        listed = pages[0][2]
+        assert pages == [(200, 2, listed)] * 4 + [(200, 0, [])]
         below = c.get(f"{api}/content/{c1}/child/page", headers=h).json()["results"]
         # The children are the rows `child/page` lists, and the descendants those, then the level
         # below them.
@@ -5859,12 +5959,107 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
         assert nested["children"]["page"]["results"] == child_rows
         assert nested["descendants"]["page"]["results"] == version_rows
 
+        not_found = "com.atlassian.confluence.api.service.exceptions.api.NotFoundException: "
+        version_conversion = (
+            "org.springframework.web.method.annotation.MethodArgumentTypeMismatchException: "
+            "Failed to convert value of type 'java.lang.String' to required type "
+            "'java.lang.Integer'; nested exception is java.lang.NumberFormatException: "
+        )
+        refusal_rows = (
+            *(
+                (
+                    pid,
+                    f"parentVersion={version}",
+                    404,
+                    f"{not_found}No parent content with id : ContentId{{id={pid}}}"
+                    f" and version : {version}",
+                )
+                for version in (-1, 3)
+            ),
+            *(
+                (
+                    pid,
+                    f"parentVersion={value}",
+                    400,
+                    f'{version_conversion}For input string: "{value}"',
+                )
+                for value in ("abc", "1.0", "2147483648")
+            ),
+            (
+                pid,
+                "limit=abc&parentVersion=abc",
+                400,
+                version_conversion + 'For input string: "abc"',
+            ),
+            (
+                pid,
+                "parentVersion=abc&start=abc",
+                400,
+                version_conversion + 'For input string: "abc"',
+            ),
+            (
+                pid,
+                "parentVersion=3&limit=-1",
+                400,
+                "java.lang.IllegalArgumentException: limit cannot be less than zero",
+            ),
+            (
+                pid,
+                "parentVersion=3&start=-1",
+                400,
+                "java.lang.IllegalArgumentException: start cannot be less than zero",
+            ),
+            (
+                pid,
+                "parentVersion=3&start=2147483647&limit=1",
+                404,
+                f"{not_found}No parent content with id : ContentId{{id={pid}}} and version : 3",
+            ),
+            (
+                pid,
+                "parentVersion=1&start=2147483647&limit=1",
+                400,
+                "java.lang.IllegalArgumentException: limit cannot be less than zero",
+            ),
+            (999999999, "parentVersion=abc", 400, version_conversion + 'For input string: "abc"'),
+            (
+                999999999,
+                "parentVersion=1",
+                404,
+                not_found
+                + "No parent or not permitted to view content with id : ContentId{id=999999999}",
+            ),
+        )
+        refused = []
+        for kind in ("page", "comment"):
+            for doc, query, _status, _message in refusal_rows:
+                r = c.get(f"{api}/content/{doc}/child/{kind}?{query}", headers=h)
+                refused.append((r.status_code, r.json()))
+        readable = {"authorized": True, "valid": True, "errors": [], "successful": True}
+        assert (
+            refused
+            == [
+                (
+                    status,
+                    {
+                        "statusCode": status,
+                        "message": message,
+                        **({"data": readable} if status == 404 else {}),
+                    },
+                )
+                for _, _, status, message in refusal_rows
+            ]
+            * 2
+        )
+
 
 def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_path):
     """`children.attachment`, `children.comment`, `descendants.attachment`, and
     `descendants.comment` add their listing in place of their name under `_expandable`, with each
     comment listing holding only the page's own comments."""
-    settings = tiny_corpus(tmp_path, _page_tree())
+    records = _page_tree()
+    records[0]["version_number"] = 2
+    settings = tiny_corpus(tmp_path, records)
     pid, c1 = served_id("confluence", "p"), served_id("confluence", "c1")
     six = ["database", "folder", "slide", "page", "embed", "whiteboard"]
     with client_for(settings, reload=True) as c:
@@ -5877,11 +6072,35 @@ def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_p
                 "expand": "children.attachment,children.comment,descendants.attachment,descendants.comment"
             },
         ).json()
-        own, under_c1 = (
-            c.get(f"{api}/content/{doc}/child/comment", headers=h).json()["results"]
-            for doc in (pid, c1)
+        # The location and parentVersion cases measured in confluence_comments.
+        rows = (
+            (pid, "", 1),
+            (c1, "", 1),
+            (pid, "?location=", 1),
+            (pid, "?location=footer", 1),
+            (pid, "?location=%20footer", 1),
+            (pid, "?location=footer,bogus", 1),
+            (pid, "?location=inline&location=footer", 1),
+            (pid, "?location=inline&location=bogus,footer", 0),
+            (pid, "?location=bogus&location=%20footer", 0),
+            (pid, "?location=%20", 0),
+            (pid, "?location=inline", 0),
+            (pid, "?location=FOOTER", 0),
+            (pid, "?location=bogus", 0),
+            (pid, "?parentVersion=", 1),
+            (pid, "?parentVersion=0", 1),
+            (pid, "?parentVersion=2", 1),
+            (pid, "?parentVersion=1", 0),
+            (pid, "?parentVersion=2&location=inline", 0),
         )
-        assert [len(own), len(under_c1)] == [1, 1]
+        comments = []
+        for doc, query, _size in rows:
+            r = c.get(f"{api}/content/{doc}/child/comment{query}", headers=h)
+            comments.append((r.status_code, r.json()["size"], r.json()["results"]))
+        own, under_c1 = comments[0][2], comments[1][2]
+        assert comments == [
+            (200, size, (own if doc == pid else under_c1) if size else []) for doc, _, size in rows
+        ]
         # Each member's comment listing is the page's own comment: the one on `c1` is in neither.
         for member_name, route in (("children", "child"), ("descendants", "descendant")):
             assert list(media[member_name]) == [
@@ -6810,7 +7029,9 @@ def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_p
         api = "/atlassian/wiki/rest/api"
         pid, cid = served_id("confluence", "p"), served_id("confluence", "c")
         content = f"{api}/content/{pid}"
+        child_content = f"{api}/content/{cid}"
         by_operation = f"{content}/restriction/byOperation"
+        child_by_operation = f"{child_content}/restriction/byOperation"
         rows = {
             f"{by_operation}?expand=read.content.restrictions.read.content": 400,
             f"{by_operation}?expand=read.content.restrictions.read.content.space": 400,
@@ -6835,6 +7056,26 @@ def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_p
             f"{content}?expand=%20restrictions.read.content": 200,
             f"{content}?expand=restrictions.read.restrictions.user": 200,
             f"{content}?expand=restrictions.read": 200,
+            # nested-page expansions naming restrictions.*.content (Confluence Cloud, 2026-12-15)
+            f"{content}?expand=ancestors.restrictions.read.content": 200,
+            f"{by_operation}?expand=read.content.ancestors.restrictions.read.content": 200,
+            f"{content}?expand=version.content.restrictions.read.content": 400,
+            f"{content}?expand=history.lastUpdated.content.restrictions.read.content": 400,
+            f"{content}?expand=space.homepage.restrictions.read.content": 400,
+            f"{child_content}?expand=ancestors.restrictions.read.content": 400,
+            f"{child_content}?expand=ancestors.restrictions.read": 200,
+            f"{child_content}?expand=version.content.restrictions.read": 200,
+            f"{child_content}?expand=version.content.restrictions.read.content": 400,
+            f"{child_content}?expand=history.lastUpdated.content.restrictions.read.content": 400,
+            f"{child_content}?expand=space.homepage.restrictions.read.content": 400,
+            f"{child_by_operation}?expand=read.content.ancestors.restrictions.read.content": 400,
+            f"{child_by_operation}?expand=read.content.version.content.restrictions.read.content": 400,
+            f"{child_by_operation}?expand=read.content.history.lastUpdated.content.restrictions.read.content": 400,
+            f"{child_by_operation}?expand=read.content.space.homepage.restrictions.read.content": 400,
+            f"{content}/child/page?expand=ancestors.restrictions.read.content": 400,
+            f"{content}/child/page?expand=version.content.restrictions.read.content": 400,
+            f"{api}/content?expand=ancestors.restrictions.read.content": 400,
+            f"{api}/search?cql=title=child&expand=content.ancestors.restrictions.read.content": 400,
             # an id naming no page is its 404 first
             f"{api}/content/1/restriction/byOperation?expand=read.content.restrictions.content": 404,
             f"{api}/content/1?expand=restrictions.read.content": 404,
@@ -6854,6 +7095,154 @@ def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_p
         assert got == {
             url: refused if status == 400 else (status, None) for url, status in rows.items()
         }
+
+
+def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tmp_path):
+    """What an item names past `ancestors.` is served as the ancestor's own read expands it, and
+    one naming `ancestors` again is real's 400, on each answer that serves a page's `ancestors`."""
+    home = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "home",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    child = {**home, "doc_id": "c", "title": "child", "parent": "p"}
+    settings = tiny_corpus(tmp_path, [home, child])
+    after_title = (
+        "space",
+        "history",
+        "version",
+        "operations",
+        "children",
+        "childTypes",
+        "descendants",
+        "container",
+    )
+    names = (*after_title, "body", "metadata", "restrictions")
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid, cid = served_id("confluence", "p"), served_id("confluence", "c")
+
+        def get(url):
+            r = c.get(f"{api}/{url}", headers=h)
+            return r.status_code, r.json()
+
+        bare = get(f"content/{cid}?expand=ancestors")[1]["ancestors"][0]
+
+        def ancestor_with(*items):
+            own = get(f"content/{pid}?expand={','.join(items)}")[1]
+            named = {item.partition(".")[0] for item in items}
+            out = {k: bare[k] for k in list(bare)[: list(bare).index("macroRenderedOutput")]}
+            out.update({n: own[n] for n in after_title if n in named})
+            out["macroRenderedOutput"] = {}
+            out.update({n: own[n] for n in ("body", "metadata") if n in named})
+            out["extensions"] = {}
+            out.update({n: own[n] for n in ("restrictions",) if n in named})
+            out["_expandable"] = own["_expandable"]
+            out["_links"] = bare["_links"]
+            return out
+
+        def without(name):
+            listed = {k: v for k, v in bare["_expandable"].items() if k != name}
+            return {**bare, "_expandable": listed}
+
+        rows = {name: ancestor_with(name) for name in names}
+        rows["all"] = ancestor_with(*names)
+        for item in (
+            "version.by",
+            "version.Ancestors",
+            "body.storage",
+            "history.lastUpdated",
+            "space.homepage",
+            "children.page",
+            "metadata.labels",
+            "restrictions.read",
+        ):
+            rows[item] = ancestor_with(item)
+        for name in ("schedulePublishInfo", "schedulePublishDate", "draftVersion"):
+            rows[name] = without(name)
+        rows["draftVersion.bogus"] = without("draftVersion")
+        rows["bogus"] = bare
+        got, want = {}, {}
+        for name, ancestor in rows.items():
+            named = names if name == "all" else (name,)
+            expand = ",".join(f"ancestors.{n}" for n in named)
+            served = get(f"content/{cid}?expand={expand}")[1]["ancestors"][0]
+            # compared with their order, which `==` on two dicts leaves out
+            got[name] = json.dumps(served)
+            want[name] = json.dumps(ancestor)
+        assert got == want
+
+        versioned = ancestor_with("version")
+        search = "search?cql=title=child&expand=content."
+        by_operation = f"content/{cid}/restriction/byOperation?expand=read.content."
+        answers = {
+            "content/{}?expand=".format(cid): lambda j: j,
+            "content?title=child&expand=": lambda j: j["results"][0],
+            f"content/{pid}/child/page?expand=": lambda j: j["results"][0],
+            search: lambda j: j["results"][0]["content"],
+            by_operation: lambda j: j["read"]["content"],
+        }
+        refused = _bare(
+            400, "java.lang.IllegalArgumentException: Cannot recursively expand : ancestors"
+        )
+        got, want = {}, {}
+        for url, page_of in answers.items():
+            status, j = get(f"{url}ancestors.version")
+            got[url] = (status, page_of(j)["ancestors"], get(f"{url}ancestors.ancestors"))
+            want[url] = (200, [versioned], refused)
+        for url in (
+            f"content/{pid}?expand=ancestors.ancestors",
+            f"content/{pid}/restriction/byOperation?expand=read.content.ancestors.ancestors",
+            f"content/{cid}?expand=space,ancestors.ancestors",
+            f"content/{cid}?expand=restrictions.read.content,ancestors.ancestors",
+            f"content/{cid}?expand=ancestors.ancestors.version",
+            f"content/{pid}?expand=ancestors.version.ancestors",
+            f"content/{cid}?expand=ancestors.bogus.ancestors",
+        ):
+            got[url], want[url] = get(url), refused
+        assert got == want
+
+
+@pytest.mark.parametrize("caller, sees", [("admin", True), ("ava@acme.com", False)])
+def test_confluence_an_ancestor_the_caller_cannot_read_is_not_expanded(tmp_path, caller, sees):
+    shut = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "shut",
+        "content": "for bob alone",
+        "author_email": "bob@acme.com",
+        "visibility": "private",
+    }
+    child = {
+        **shut,
+        "doc_id": "c",
+        "title": "child",
+        "parent": "p",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    settings = tiny_corpus(tmp_path, [shut, child])
+    with client_for(settings, reload=True) as c:
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        tokens = {u["email"]: u["token"] for u in written["users"]}
+        token = written["admin_token"] if caller == "admin" else tokens[caller]
+        r = c.get(
+            f"/atlassian/wiki/rest/api/content/{served_id('confluence', 'c')}",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"expand": "ancestors.body,ancestors.history,ancestors.restrictions"},
+        )
+        assert r.status_code == 200
+        (ancestor,) = r.json()["ancestors"]
+        named = {"body", "history", "restrictions"}
+        assert named & ancestor.keys() == (named if sees else set())
+        assert named & ancestor["_expandable"].keys() == (set() if sees else named)
 
 
 def test_confluence_restrictions_serve_the_members_an_item_names_past_content(private_page):
@@ -11541,6 +11930,65 @@ def test_confluence_space_reads_carry_the_identifiers_and_links_real_sends(clien
     assert single["_links"]["webui"] == f"/spaces/{key}"
 
 
+def test_confluence_blog_post_links_take_the_forms_real_sends(tmp_path):
+    """A blog post's `editui`, `edituiv2` and `webui`, on the content read, a listing row and a
+    search row; `_confluence_page` records the measurement."""
+    from backlot import synth
+
+    post = {
+        "source_type": "confluence",
+        "space": "eng",
+        "subtype": "blogpost",
+        "content": "Body.",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    rows = [
+        # title, created, what follows `/blog/` in `webui`
+        ("Post", "2026-12-15T05:59:55Z", "2026/12/15/{id}/Post"),
+        ("Q3: roadmap & plans", "2024-03-06T01:34:10Z", "2024/03/06/{id}/Q3+roadmap+plans"),
+        ("  v1.2_rc-1 (draft)! ", "2024-05-12T23:59:59Z", "2024/05/12/{id}/v1.2_rc-1+draft"),
+        ("Caf\u00e9\u2014menu + prices", "2025-01-01T00:00:00Z", "2025/01/01/{id}/Caf+menu+prices"),
+        ("\uc124\uce58 \uc548\ub0b4", "2019-01-14T09:00:00Z", "2019/01/14/{id}"),
+    ]
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {**post, "doc_id": f"b-{i}", "title": title, "created": created, "updated": created}
+            for i, (title, created, _) in enumerate(rows)
+        ],
+    )
+    key = synth.confluence_space_key("eng")
+    answered, expected = [], []
+    with client_for(settings, reload=True) as c:
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        api = "/atlassian/wiki/rest/api"
+        listed = c.get(f"{api}/content", headers=headers, params={"type": "blogpost"}).json()
+        by_title = {r["title"]: r for r in listed["results"]}
+        for title, _, dated in rows:
+            row = by_title[title]
+            cid = row["id"]
+            read = c.get(f"{api}/content/{cid}", headers=headers).json()["_links"]
+            found = c.get(
+                f"{api}/search",
+                headers=headers,
+                params={"cql": f"id={cid}", "expand": "content.space"},
+            ).json()["results"][0]
+            answered.append(
+                (
+                    [read[name] for name in ("editui", "edituiv2", "webui")],
+                    [row["_links"][name] for name in ("editui", "webui")],
+                    [found["content"]["_links"][n] for n in ("editui", "webui")],
+                    found["url"],
+                )
+            )
+            edit = f"/spaces/{key}/blog/edit-v2/{cid}"
+            webui = f"/spaces/{key}/blog/" + dated.format(id=cid)
+            expected.append(([edit, edit, webui], [edit, webui], [edit, webui], webui))
+    assert answered == expected
+
+
 def test_confluence_content_read_carries_the_links_and_history_real_sends(client, admin_h):
     """A content read's `_links`, and the `history` a read, a listing row and a search row serve,
     carry the members real sends in real's order; `_confluence_page` records the measurement."""
@@ -11565,7 +12013,7 @@ def test_confluence_content_read_carries_the_links_and_history_real_sends(client
     assert [
         links[name] for name in ("editui", "edituiv2", "context", "self", "collection", "base")
     ] == [
-        f"/pages/resumedraft.action?draftId={cid}",
+        f"/spaces/{key}/pages/edit-v2/{cid}",
         f"/spaces/{key}/pages/edit-v2/{cid}",
         "/wiki",
         f"http://testserver/wiki/rest/api/content/{cid}",
@@ -11582,6 +12030,8 @@ def test_confluence_content_read_carries_the_links_and_history_real_sends(client
         params={"cql": f"id={cid}", "expand": "content.history"},
     ).json()["results"][0]["content"]
     assert listed["id"] == found["id"] == cid
+    edit = f"/spaces/{key}/pages/edit-v2/{cid}"
+    assert [listed["_links"]["editui"], found["_links"]["editui"]] == [edit, edit]
     got = [
         (list(history), list(history["_expandable"].items()), history["_links"])
         for history in (
@@ -11943,6 +12393,146 @@ def test_confluence_space_expand_homepage_serves_the_page_in_reals_order(client,
     ]
     assert list(nested_space["_expandable"]) == expected_expandable
     assert nested_space["homepage"]["id"] == cid
+
+
+# (`expand`, the member it adds or None, where it stands among a bare space's keys)
+_SPACE_MEMBER_ROWS = [
+    ("identifiers", "identifiers", "name"),
+    ("icon", "icon", "type"),
+    ("description", "description", "type"),
+    ("homepage", "homepage", "type"),
+    ("metadata", "metadata", "status"),
+    ("metadata.labels", "metadata", "status"),
+    ("metadata.labels.bogus", "metadata", "status"),
+    ("metadata.bogus", "metadata", "status"),
+    ("operations", "operations", "status"),
+    ("permissions", "permissions", "status"),
+    ("settings", "settings", "_expandable"),
+    ("history", "history", "_expandable"),
+    ("theme", None, None),
+]
+
+
+def test_confluence_space_expansions_add_their_member_and_leave_expandable(client, admin_h):
+    """Each row is an `expand` of a space: the member it adds and the key it stands ahead of, and
+    its name off `_expandable`, whose other names take real's second order. The single read, the
+    listing and `restriction/byOperation`'s nested space agree. `_SPACE_KEYS`, `_space_expandable`
+    and `_space_members` record the measurement."""
+    from backlot import synth
+    from backlot.config import get_settings
+
+    wiki = "/atlassian/wiki/rest/api"
+
+    def read(path, **params):
+        r = client.get(f"{wiki}/{path}", params=params, headers=admin_h)
+        assert r.status_code == 200, (path, params)
+        return r.json()
+
+    bare = read("space")["results"][0]
+    key, space_id = bare["key"], bare["id"]
+    home_id = bare["_expandable"]["homepage"].rsplit("/", 1)[1]
+    left = [
+        "settings",
+        "metadata",
+        "operations",
+        "lookAndFeel",
+        "identifiers",
+        "permissions",
+        "roles",
+        "icon",
+        "typeSettings",
+        "description",
+        "theme",
+        "history",
+        "homepage",
+    ]
+    for expand, member, ahead_of in _SPACE_MEMBER_ROWS:
+        keys = list(bare)
+        if member:
+            keys.insert(keys.index(ahead_of), member)
+        nested = read(
+            f"content/{home_id}/restriction/byOperation", expand=f"read.content.space.{expand}"
+        )
+        for space in (
+            read(f"space/{key}", expand=expand),
+            read("space", spaceKey=key, expand=expand)["results"][0],
+            nested["read"]["content"]["space"],
+        ):
+            assert list(space) == keys, expand
+            assert list(space["_expandable"]) == [n for n in left if n != expand.split(".")[0]]
+
+    # Nine together, and the values each member serves.
+    nine = "icon,metadata.labels,history,settings,theme,lookAndFeel,operations,identifiers,roles"
+    space = read(f"space/{key}", expand=nine)
+    assert list(space) == [
+        "id",
+        "ari",
+        "key",
+        "alias",
+        "identifiers",
+        "name",
+        "icon",
+        "type",
+        "metadata",
+        "operations",
+        "status",
+        "settings",
+        "history",
+        "_expandable",
+        "_links",
+    ]
+    # `lookAndFeel` and `roles` are not served, so they stay beside the four real leaves.
+    assert list(space["_expandable"]) == [
+        "lookAndFeel",
+        "permissions",
+        "roles",
+        "typeSettings",
+        "description",
+        "homepage",
+    ]
+    cloud_id = synth.atlassian_cloud_id(get_settings().org_name)
+    assert space["identifiers"] == {"spaceIdentifier": f"{cloud_id}_{space_id}"}
+    assert list(space["icon"]) == ["path", "width", "height", "isDefault"]
+    assert re.fullmatch(
+        rf"/download/attachments/{space_id - 1}/{key}-default"
+        r"\?version=1&modificationDate=\d+&cacheVersion=1&api=v2",
+        space["icon"]["path"],
+    )
+    assert (space["icon"]["width"], space["icon"]["height"]) == (48, 48)
+    assert space["icon"]["isDefault"] is False
+    assert list(space["metadata"].items()) == [
+        ("labels", {"results": [], "start": 0, "limit": 200, "size": 0}),
+        ("_expandable", {"recentWatcherConnection": "", "recentCommenterConnection": ""}),
+    ]
+    for expand in ("metadata", "metadata.bogus"):
+        assert read(f"space/{key}", expand=expand)["metadata"] == {
+            "_expandable": {
+                "recentWatcherConnection": "",
+                "recentCommenterConnection": "",
+                "labels": "",
+            }
+        }
+    assert [(o["operation"], o["targetType"]) for o in space["operations"]] == [
+        ("read", "space"),
+        ("view_analytics", "space"),
+        ("create", "page"),
+        ("create", "blogpost"),
+        ("create", "comment"),
+        ("create", "attachment"),
+    ]
+    settings = space["settings"]
+    assert settings["_links"]["self"].endswith(f"/wiki/rest/api/space/{key}/settings")
+    assert list(settings.items())[:-1] == [
+        ("routeOverrideEnabled", True),
+        ("isPdfExportNoCodeStylingOptedIn", True),
+        ("editor", {"page": "v2", "blogpost": "v2", "default": "v2"}),
+        ("spaceKey", key),
+    ]
+    home = read(f"content/{home_id}", expand="history")["history"]
+    assert list(space["history"].items()) == [
+        ("createdBy", home["createdBy"]),
+        ("createdDate", home["createdDate"]),
+    ]
 
 
 def test_confluence_refuses_the_permission_read_before_it_resolves_the_key(client, admin_h):
@@ -15094,19 +15684,33 @@ def test_confluence_fails_a_multipart_write_with_no_boundary(client, admin_h):
     assert _failures(_multipart_no_boundary, _MULTIPART_NO_BOUNDARY, client, admin_h) == {}
 
 
-def _plugins_mount(client, admin_h, method, vendor_path, authorization, status, media, body):
-    headers = {} if authorization is None else admin_h
-    r = client.request(method, f"/atlassian{vendor_path}", headers=headers)
+def _plugins_mount(
+    client, admin_h, method, vendor_path, authorization, status, media, body, sent=None, allow=None
+):
+    headers = {**({} if authorization is None else admin_h), **(sent or {})}
+    content = b"{}" if method in ("POST", "PUT") else None
+    r = client.request(method, f"/atlassian{vendor_path}", headers=headers, content=content)
     assert r.status_code == status, r.text[:200]
     assert r.headers.get("content-type") == media
     if body is not None:
         assert r.content == body
+    assert r.headers.get("allow") == allow
 
+
+_FOO_ACCEPT = {"Accept": "foo"}
+_JSON_ACCEPT = {"Accept": "application/json"}
+_INSTALLED_ACCEPT = {"Accept": "application/vnd.atl.plugins.installed+json"}
+_PLUGIN_ACCEPT = {"Accept": errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE}
+_Q2_ACCEPT = {"Accept": "application/json;q=2"}
+_Q2_REFUSAL = (
+    b'The HTTP header field "Accept" with value "application/json;q=2" could not be parsed.'
+)
+_JSON_BODY = {"Content-Type": "application/json"}
 
 #: The answers ``backlot.routers.atlassian._confluence_plugins_answer`` gives at the plugins mount,
-#: with the admin's token (``"admin"``) and with no credential. The last two rows pin what stands
-#: around the mount: a version that is no mount is the product's page, and two segments below a
-#: mount is JAX-RS's 404.
+#: with the admin's token (``"admin"``) and with no credential. The two rows after the mount's own
+#: answers pin what stands around it: a version that is no mount is the product's page, and two
+#: segments below a mount is JAX-RS's 404.
 _PLUGINS_MOUNT = [
     ("GET", "/wiki/rest/plugins/latest/", None, 403, "application/json")
     + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
@@ -15131,6 +15735,63 @@ _PLUGINS_MOUNT = [
     ("GET", "/wiki/rest/plugins/1/x", None, 404, errors_atlassian.HTML_MEDIA_TYPE)
     + (errors_atlassian.HTML_NOT_FOUND.encode(),),
     ("GET", "/wiki/rest/plugins/1.0/nope/deeper", "admin", 404, "application/xml", None),
+    # an `Accept` Jersey refuses, and one it cannot parse, ahead of each answer above
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 406, None, b"", _FOO_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", "admin", 406, None, b"", _FOO_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x-key", None, 406, None, b"", _FOO_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x-key", "admin", 406, None, b"", _FOO_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", "admin", 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", "admin", 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
+    # the one type each path produces, where `application/json` is neither
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 406, None, b"", _JSON_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x-key", "admin", 406, None, b"", _JSON_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", None, 406, None, b"", _JSON_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", "admin", 406, None, b"", _JSON_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED, _PLUGIN_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 406, None, b"", _INSTALLED_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED, _INSTALLED_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", None, 406, None, b"", _PLUGIN_ACCEPT),
+    # writes with no credential
+    ("POST", "/wiki/rest/plugins/1.0/x", None, 405, None, b"", _JSON_BODY)
+    + ("HEAD,DELETE,GET,OPTIONS,PUT",),
+    ("PUT", "/wiki/rest/plugins/1.0/x-key", None, 415, None, b"", _JSON_BODY),
+    ("DELETE", "/wiki/rest/plugins/1.0/x-key", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    # the mount spelt in another case: the spellings real answered as the plugins API, and the
+    # ones it answered with JAX-RS's 404
+    ("GET", "/wiki/rest/PLUGINS/1.0/x", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/Plugins/1.0/x", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/PLUGINS/1.0/x", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/Plugins/1.0/x", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/PLUGINS/1.0/x-key", "admin", 404)
+    + (errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE, b""),
+    ("GET", "/wiki/rest/PLUGINS/latest/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/plugins/LATEST/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/PLUGINS/latest/", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/Plugins/latest/", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, errors_atlassian.PLUGINS_TASK_ERROR),
+    ("GET", "/wiki/rest/PLUGINS/LATEST/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/pLuGiNs/1.0/", None, 403, "application/json")
+    + (errors_atlassian.PLUGINS_NOT_PERMITTED,),
+    ("GET", "/wiki/rest/PLUGINS/latest/x", None, 404, "application/xml", None),
+    ("GET", "/wiki/rest/PLUGINS/latest/x", "admin", 404, "application/xml", None),
+    ("GET", "/wiki/rest/plugins/LATEST/x", None, 404, "application/xml", None),
+    ("GET", "/wiki/rest/plugins/LATEST/x", "admin", 404, "application/xml", None),
+    ("GET", "/wiki/rest/PLUGINS/latest/x-key", "admin", 404, "application/xml", None),
+    ("GET", "/wiki/rest/Plugins/latest/x", "admin", 404, "application/xml", None),
+    ("GET", "/wiki/rest/PLUGINS/1.0", None, 404, errors_atlassian.HTML_MEDIA_TYPE)
+    + (errors_atlassian.HTML_NOT_FOUND.encode(),),
 ]
 
 
@@ -20179,3 +20840,84 @@ def test_confluence_reads_conversion_tasks_that_do_not_exist(client, admin_h):
         )
     assert len(answered) == len(rows)
     assert answered == dict(rows)
+
+
+def test_jira_search_orders_by_priority_people_type_dates_and_status_category(tmp_path):
+    """Each row appends a clause to 'project = PAY' and lists the issues in page order, which is 6
+    to 1 without one. What each field was measured to sort by is at store._jira_order_by. Project
+    CAT has an issue in each status `_STATUS_CATEGORY` names and in one it does not, and sorts by
+    the category each is served with."""
+    from backlot.routers.atlassian import _STATUS_CATEGORY
+
+    # fmt: off
+    issues = (
+        {"priority": "Low", "assignee": "ann.lee@example.com", "author_email": "cy@example.com",
+         "issuetype": "Task", "duedate": "2026-04-10", "status": "Done"},
+        {"priority": "Highest", "author_email": "bo.kim@example.com", "reporter": "dee@example.com",
+         "issuetype": "bug", "resolutiondate": "2026-03-05T00:00:00Z", "status": "In Review"},
+        {"assignee": "ann_b@example.com", "author_email": "bo_a@example.com", "issuetype": "Story",
+         "duedate": "2026-04-01", "resolutiondate": "2026-03-01T00:00:00Z", "status": "To Do"},
+        {"priority": "Urgent", "assignee": "bo@example.com", "author_email": "cy@example.com",
+         "issuetype": "Bug", "status": "Closed"},
+        {"priority": "Lowest", "assignee": "ann.lee@example.com", "author_email": "ann@example.com",
+         "issuetype": "Task", "duedate": "2026-04-10", "status": "Triage"},
+        {"priority": "", "author_email": "bo.kim@example.com", "issuetype": "Epic",
+         "resolutiondate": "2026-03-05T00:00:00Z", "status": "In Progress"},
+    )
+    # fmt: on
+    base = {"source_type": "jira", "content": "Relevant payment work", "issuetype": "Task"}
+    corpus = [
+        {**base, "key": f"{project}-{n}", "project": project.lower(), "title": f"{project} {n}"}
+        | {"created": f"2026-02-{n:02}T00:00:00Z", "author_email": "cy@example.com", **issue}
+        for project, records in (
+            ("PAY", issues),
+            ("CAT", [{"status": status} for status in (*_STATUS_CATEGORY, "Triage")]),
+        )
+        for n, issue in enumerate(records, 1)
+    ]
+    rows = [
+        ("", [6, 5, 4, 3, 2, 1]),
+        (" ORDER BY priority", [2, 6, 3, 1, 5, 4]),
+        (" ORDER BY priority DESC", [2, 6, 3, 1, 5, 4]),
+        (" ORDER BY priority ASC", [4, 5, 1, 6, 3, 2]),
+        (" ORDER BY assignee", [3, 5, 1, 4, 6, 2]),
+        (" ORDER BY assignee DESC", [6, 2, 4, 5, 1, 3]),
+        (" ORDER BY reporter", [5, 3, 6, 4, 1, 2]),
+        (" ORDER BY reporter DESC", [2, 4, 1, 6, 3, 5]),
+        (" ORDER BY creator", [4, 1, 6, 2, 3, 5]),
+        (" ORDER BY creator ASC", [5, 3, 6, 2, 4, 1]),
+        (" ORDER BY issuetype", [5, 1, 3, 6, 4, 2]),
+        (" ORDER BY type ASC", [4, 2, 6, 3, 5, 1]),
+        (" ORDER BY workType ASC", [4, 2, 6, 3, 5, 1]),
+        (" AND workType in (Task, Bug) ORDER BY workType ASC", [4, 2, 5, 1]),
+        (" AND workType in (Task, Bug) ORDER BY workType DESC", [5, 1, 4, 2]),
+        (" ORDER BY duedate", [6, 4, 2, 5, 1, 3]),
+        (" ORDER BY duedate ASC", [3, 5, 1, 6, 4, 2]),
+        (" ORDER BY due DESC", [6, 4, 2, 5, 1, 3]),
+        (" ORDER BY resolved ASC", [3, 6, 2, 5, 4, 1]),
+        (" ORDER BY resolutiondate", [5, 4, 1, 6, 2, 3]),
+        (" ORDER BY statusCategory", [5, 3, 6, 2, 4, 1]),
+        (" ORDER BY statusCategory DESC", [4, 1, 6, 2, 5, 3]),
+        (" ORDER BY assignee, priority DESC", [3, 1, 5, 4, 2, 6]),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+
+        def search(jql):
+            response = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"jql": jql, "maxResults": 50, "fields": "status"},
+            )
+            return response.json()["issues"]
+
+        answers = {
+            suffix: [i["key"] for i in search(f"project = PAY{suffix}")] for suffix, _ in rows
+        }
+        served = [
+            issue["fields"]["status"]["statusCategory"]["name"]
+            for issue in search("project = CAT ORDER BY statusCategory")
+        ]
+    assert answers == {suffix: [f"PAY-{n}" for n in keys] for suffix, keys in rows}
+    assert len(served) == len(_STATUS_CATEGORY) + 1
+    assert served == sorted(served, key=("To Do", "In Progress", "Done").index)

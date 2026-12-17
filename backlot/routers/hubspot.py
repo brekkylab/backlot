@@ -39,8 +39,8 @@ from pydantic import BaseModel, ConfigDict
 from backlot import ascii_folding, auth, published, store, synth
 from backlot.acl import Caller
 from backlot.config import get_settings
+from backlot.errors.atlassian import _JAVA_TRIMMED, strip_java_whitespace, uppercase_control_escapes
 from backlot.errors.atlassian import _java_double as _parse_java_double
-from backlot.errors.atlassian import strip_java_whitespace, uppercase_control_escapes
 from backlot.openapi import qp
 from backlot.routers import json_body
 
@@ -96,7 +96,7 @@ _P_LIST = [
     qp("archived", "boolean"),
     qp("associations"),
 ]
-_P_READ = [qp("properties"), qp("archived", "boolean"), qp("associations")]
+_P_READ = [qp("properties"), qp("archived", "boolean"), qp("associations"), qp("idProperty")]
 _P_ASSOC = [qp("limit", "integer"), qp("after")]
 
 _FILTER_SCHEMA = {
@@ -720,6 +720,19 @@ def _first_query(qp, name: str):
     `archived=&archived=true` and `archived=yes&archived=true` like `archived=false`."""
     values = qp.getlist(name)
     return values[0] if values else None
+
+
+def _java_case_key(value: str) -> str:
+    """``value`` with each character upper-cased and then lower-cased, keeping a character whose
+    mapping is longer than one, so two strings share a key when Java's `equalsIgnoreCase` calls
+    them equal. Java lower-cases U+0130 to `i`, where Python's lower case of it is two
+    characters."""
+    out = []
+    for c in value:
+        upper = c.upper() if len(c.upper()) == 1 else c
+        lower = "i" if upper == "\u0130" else upper.lower()
+        out.append(lower if len(lower) == 1 else upper)
+    return "".join(out)
 
 
 def _props(row) -> dict:
@@ -2666,6 +2679,31 @@ async def list_objects(object_type: str, request: Request):
     )
 
 
+def _contact_by_email(conn, spellings, value: str, visible):
+    """The first contact the caller may read, in id order, whose address matches ``value`` as
+    api.hubapi.com matched an address sent as the record's id on 2026-12-16. ``value``
+    loses the characters :data:`_JAVA_TRIMMED` holds at both ends, so a tab, a line feed, U+001F
+    and spaces around the address went, while a U+00A0 or a U+2003 before it matched nothing. The
+    two are then compared by :func:`_java_case_key`, under which the address with `ſ` for an `s`,
+    `ı` or U+0130 for an `i`, or in upper case matched."""
+    key = _java_case_key(value.strip(_JAVA_TRIMMED))
+    after = None
+    while batch := store.list_hubspot_objects(
+        conn,
+        spellings,
+        after_id=after,
+        visible_ids=visible,
+        limit=2000,
+        prefilter=("length(json_extract(properties, '$.email')) = ?", [len(key)]),
+    ):
+        after = batch[-1]["id"]
+        for row in batch:
+            email = _props(row).get("email")
+            if isinstance(email, str) and _java_case_key(email) == key:
+                return row
+    return None
+
+
 @router.get(
     "/crm/v3/objects/{object_type}/{record_id}",
     response_model=HubspotObject,
@@ -2682,14 +2720,26 @@ async def get_object(object_type: str, record_id: str, request: Request):
         return _unknown_type(object_type)
     if (err := _validate_associations(request)) is not None:
         return err
-    record_id = _record_id(record_id)
-    if isinstance(record_id, JSONResponse):
-        return record_id
     visible = auth.visible_ids(request, caller)
-    # One ACL-scoped query, not a resolve followed by a get_document refetch of the same row:
-    # `id` is the PRIMARY KEY, so the ACL clause can only narrow "found" to "not found", never
-    # redirect to a different row (see store.hubspot_by_id).
-    row = store.hubspot_by_id(auth.conn(request), record_id, visible)
+    prop = _first_query(request.query_params, "idProperty")
+    if prop is not None:
+        # Real refused `archived=true` beside each `idProperty` it was sent with (`email`,
+        # `domain`, `bogus`, an empty one) on contacts, companies and deals, whether the value
+        # named a record or not (2026-12-15, 2026-12-16).
+        if _flag(_first_query(request.query_params, "archived")):
+            return _error(
+                400,
+                "Cannot fetch deleted objects by unique property. "
+                "More than one deleted object may have the same unique property",
+            )
+        if _canonical(object_type) != "contacts" or prop not in ("email", "hs_additional_emails"):
+            return _missing_record()
+        row = _contact_by_email(auth.conn(request), _aliases(object_type), record_id, visible)
+    else:
+        record_id = _record_id(record_id)
+        if isinstance(record_id, JSONResponse):
+            return record_id
+        row = store.hubspot_by_id(auth.conn(request), record_id, visible)
     if (
         row is None
         or row["object_type"] not in _aliases(object_type)
@@ -2697,6 +2747,8 @@ async def get_object(object_type: str, record_id: str, request: Request):
     ):
         return _missing_record()
     out = _record(row, _keep(request.query_params.get("properties")))
+    if prop is not None:
+        out["properties"]["email"] = _served_property(_props(row)["email"])
     asked = _asked_associations(request)
     if asked:
         member = _association_member(request, row, asked, visible)
@@ -3132,6 +3184,36 @@ async def list_owners(request: Request):
     return out
 
 
+@router.get("/crm/v3/owners/{ownerId}/", include_in_schema=False)
+@router.get(
+    "/crm/v3/owners/{ownerId}",
+    openapi_extra={"parameters": [qp("idProperty"), qp("archived", "boolean")]},
+)
+async def get_owner(ownerId: str, request: Request):
+    """HubSpot reads an owner by id or userId, parsing the path before the query enum
+    (measured 2026-12-15). Owners are portal-wide, as on the list route. The enum is matched the
+    way Java's `equalsIgnoreCase` matches (:func:`_java_case_key`): `ıd`, `İD` and `uſerId` were
+    read as `id` and `userId`, and ` id` and `user_id` named in the 400 (2026-12-16). The path's
+    number is compared with each owner's, so an id a corpus states with leading zeros is read by
+    its number, as real reads the path."""
+    if _caller(request) is None:
+        return _unauthenticated()
+    number = _java_int(ownerId)
+    prop = _first_query(request.query_params, "idProperty") or "id"
+    key = {"id": "id", "userid": "userId"}.get(_java_case_key(prop))
+    if number is None:
+        message = "Unable to parse value for path parameter: ownerId"
+    elif key is None:
+        message = f"Invalid enum constant '{prop}' for class IdProperty"
+    else:
+        if not _flag(_first_query(request.query_params, "archived")):
+            for owner in _owners(auth.conn(request)):
+                if _java_int(str(owner[key])) == number:
+                    return owner
+        return _missing_record()
+    return _EscapedJSONResponse(status_code=400, content={"status": "error", "message": message})
+
+
 _P_PROPERTIES = [qp("archived", "boolean"), qp("dataSensitivity"), qp("properties")]
 _DATA_SENSITIVITIES = ("highly_sensitive", "non_sensitive", "sensitive")
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -3156,6 +3238,94 @@ def _property_type(values: list) -> tuple[str, str]:
     if all(isinstance(v, str) and _DATETIME.fullmatch(v) for v in values):
         return "datetime", "date"
     return "string", "text"
+
+
+def _property_not_found(name: str) -> JSONResponse:
+    """Real's 404 for a property name the type does not have, written as sent: the name in the
+    message and in `context`, `OBJECT_NOT_FOUND` as the category and `Properties.PROPERTY_NOT_FOUND`
+    as the sub-category (api.hubapi.com, 2026-12-15). :func:`correlate` adds the `correlationId`."""
+    return _EscapedJSONResponse(
+        status_code=404,
+        content={
+            "status": "error",
+            "message": f"No property named '{name}' exists.",
+            "context": {"name": [name]},
+            "category": "OBJECT_NOT_FOUND",
+            "subCategory": "Properties.PROPERTY_NOT_FOUND",
+        },
+        headers=_NOT_FOUND,
+    )
+
+
+def _asked_properties(request: Request, object_type: str) -> list[dict] | Response:
+    """The definitions :func:`list_properties` and :func:`get_property` serve from, by name, or the
+    answer that refuses the read. `archived` and `dataSensitivity` are read as the list records, and
+    either can leave none. An `Accept` that does not :func:`_admits_json` is the 406
+    :func:`_error_page` writes, ahead of the credential (api.hubapi.com, 2026-12-16, both reads)."""
+    if not _admits_json(request.headers.get("accept") or "*/*"):
+        return _error_page(request, 406, "Not Acceptable", {})
+    caller = _caller(request)
+    if caller is None:
+        return _unauthenticated()
+    spellings = _resolve_type(request, object_type)
+    if spellings is None:
+        return _unknown_type(object_type)
+    qp = request.query_params
+    sensitivity = (qp.get("dataSensitivity") or "non_sensitive").lower()
+    if sensitivity not in _DATA_SENSITIVITIES:
+        return _EscapedJSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "message": (
+                    f"Invalid enum constant '{qp['dataSensitivity']}' for class DataSensitivity"
+                ),
+            },
+        )
+    if _flag(_first_query(qp, "archived")) or sensitivity != "non_sensitive":
+        return []
+    return _type_property_definitions(request, caller, spellings, object_type)
+
+
+def _type_property_definitions(
+    request: Request, caller: Caller, spellings: list[str], object_type: str
+) -> list[dict]:
+    """Every property definition the caller's records of the type hold, by name, each built the way
+    :func:`_property_definition` reads one. The list and the single-property read both come through
+    here, so the two cannot disagree about a definition."""
+    seen: dict[str, dict] = {}
+    rows = store.hubspot_property_rows(
+        auth.conn(request), spellings, auth.visible_ids(request, caller)
+    )
+    for row in rows:
+        updated = row["created_ts"] if row["updated_ts"] is None else row["updated_ts"]
+        for name, value in _props(row).items():
+            entry = seen.setdefault(
+                name,
+                {
+                    "values": [],
+                    "created": row["created_ts"],
+                    "creator": row["author_email"],
+                    "updated": updated,
+                    "updater": row["author_email"],
+                },
+            )
+            if value is not None:
+                entry["values"].append(value)
+            if row["created_ts"] < entry["created"]:
+                entry["created"], entry["creator"] = row["created_ts"], row["author_email"]
+            if updated > entry["updated"]:
+                entry["updated"], entry["updater"] = updated, row["author_email"]
+    canonical = _canonical(object_type) or object_type
+    group = f"{_PLURAL.get(canonical, canonical)}information"
+    return [_property_definition(name, group, seen[name]) for name in sorted(seen)]
+
+
+def _named_members(request: Request, definition: dict) -> dict:
+    """The members of ``definition`` that `properties` names, or all of them where it names none."""
+    sent = request.query_params.getlist("properties")
+    members = [m for value in sent for m in value.split(",") if m]
+    return {k: v for k, v in definition.items() if k in members} if members else definition
 
 
 def _property_definition(name: str, group: str, seen: dict) -> dict:
@@ -3215,56 +3385,36 @@ async def list_properties(object_type: str, request: Request):
     comma-separated or repeated, names the members each definition keeps, so a name no definition
     has leaves each `{}` and an empty one keeps them whole; `dataSensitivity` is read in any case,
     and a value outside its enum is a 400 with no `category`."""
-    caller = _caller(request)
-    if caller is None:
-        return _unauthenticated()
-    spellings = _resolve_type(request, object_type)
-    if spellings is None:
-        return _unknown_type(object_type)
-    qp = request.query_params
-    sensitivity = (qp.get("dataSensitivity") or "non_sensitive").lower()
-    if sensitivity not in _DATA_SENSITIVITIES:
-        return _EscapedJSONResponse(
-            status_code=400,
-            content={
-                "status": "error",
-                "message": (
-                    f"Invalid enum constant '{qp['dataSensitivity']}' for class DataSensitivity"
-                ),
-            },
-        )
-    if _flag(_first_query(qp, "archived")) or sensitivity != "non_sensitive":
-        return {"results": []}
-    seen: dict[str, dict] = {}
-    rows = store.hubspot_property_rows(
-        auth.conn(request), spellings, auth.visible_ids(request, caller)
-    )
-    for row in rows:
-        updated = row["created_ts"] if row["updated_ts"] is None else row["updated_ts"]
-        for name, value in _props(row).items():
-            entry = seen.setdefault(
-                name,
-                {
-                    "values": [],
-                    "created": row["created_ts"],
-                    "creator": row["author_email"],
-                    "updated": updated,
-                    "updater": row["author_email"],
-                },
-            )
-            if value is not None:
-                entry["values"].append(value)
-            if row["created_ts"] < entry["created"]:
-                entry["created"], entry["creator"] = row["created_ts"], row["author_email"]
-            if updated > entry["updated"]:
-                entry["updated"], entry["updater"] = updated, row["author_email"]
-    canonical = _canonical(object_type) or object_type
-    group = f"{_PLURAL.get(canonical, canonical)}information"
-    members = [m for value in qp.getlist("properties") for m in value.split(",") if m]
-    definitions = [_property_definition(name, group, seen[name]) for name in sorted(seen)]
-    if members:
-        definitions = [{k: v for k, v in d.items() if k in members} for d in definitions]
-    return {"results": definitions}
+    definitions = _asked_properties(request, object_type)
+    if isinstance(definitions, Response):
+        return definitions
+    return {"results": [_named_members(request, d) for d in definitions]}
+
+
+@router.get(
+    "/crm/v3/properties/{object_type}/{property_name}",
+    openapi_extra={"parameters": _P_PROPERTIES},
+)
+async def get_property(object_type: str, property_name: str, request: Request):
+    """The definition the list holds under that name, matched in any letter case, and where a type
+    holds two names that differ only in case, the one spelt as sent. A name the list does not hold
+    for the same `archived` and `dataSensitivity` is the 404 that names it.
+
+    Measured against api.hubapi.com on 2026-12-15: each of 40 contact properties was the entry
+    `GET /crm/v3/properties/contacts` listed under that name, member order included. `groups` is
+    another read, of the type's property groups, which no route here serves, so it keeps the 404 an
+    unserved path gets. In any other case it is a property's name: `GROUPS` and `Groups` were each
+    the 404 that names them (2026-12-16)."""
+    definitions = _asked_properties(request, object_type)
+    if isinstance(definitions, Response):
+        return definitions
+    if property_name == "groups":
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    named = [d for d in definitions if d["name"].lower() == property_name.lower()]
+    if not named:
+        return _property_not_found(property_name)
+    served = next((d for d in named if d["name"] == property_name), named[0])
+    return _named_members(request, served)
 
 
 _LISTS_COUNT_MAX = 500

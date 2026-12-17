@@ -3,7 +3,7 @@
   "endpoints": [
     "https://raw.githubusercontent.com/github/rest-api-description/main/descriptions/api.github.com/api.github.com.json"
   ],
-  "measured": "2026-12-14",
+  "measured": "2026-12-16",
   "operations": [
     {
       "operation": "DELETE /agents/repos/{}/{}/automation-tags/{}",
@@ -1097,6 +1097,13 @@
     {
       "operation": "DELETE /repos/{}/{}/pulls/comments/{}/reactions/{}",
       "id": "reactions/delete-for-pull-request-comment",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /repos/{}/{}/pulls/{}/artifacts/{}",
+      "id": "pulls/delete-pull-request-artifact",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
@@ -4325,6 +4332,14 @@
       "severity": "gap"
     },
     {
+      "operation": "GET /repos/{}/{}/dependabot/updates/{}",
+      "id": "dependabot/get-update-job",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a Dependabot version update job, and Backlot cannot run one, so nothing is served for these three (start a job for one entry or for a multi-ecosystem group, and get a job by id). Read from the vendor's published OpenAPI document (`dependabot/get-update-job` and its two siblings) on 2026-12-16. Measured against api.github.com the same day: with a token, the get of job 1 answered 404 `Not Found` on a repository the token can write, and the two `POST`s 404 `Not Found` on a repository that does not exist; with no credential all three answered 401 `Requires authentication`."
+    },
+    {
       "operation": "GET /repos/{}/{}/dependency-graph/compare/{}",
       "id": "dependency-graph/diff-range",
       "status": "missing",
@@ -4950,6 +4965,21 @@
       "operation": "GET /repos/{}/{}/pulls/{}",
       "id": "pulls/get",
       "status": "implemented"
+    },
+    {
+      "operation": "GET /repos/{}/{}/pulls/{}/artifacts",
+      "id": "pulls/list-pull-request-artifacts",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states a pull request's artifacts, so these five (the list per pull request, and get, create or replace, update and delete one) 404 rather than answer a list the corpus cannot vouch for, as the five on an issue do, and three of the five are writes besides. Read from the vendor's published OpenAPI document (`pulls/list-pull-request-artifacts` and its four siblings, in public preview) on 2026-12-16. Measured against api.github.com the same day: with a token, the list answered 200 `[]` on a pull request of a repository the token can write and on one of a repository it cannot, and 404 `Not Found` for an issue's number and for a number that does not exist, the get of artifact 1 answered 404 `Not Found`, and so did the three writes, sent only to a pull request that does not exist; with no credential all five answered 401 `Requires authentication`."
+    },
+    {
+      "operation": "GET /repos/{}/{}/pulls/{}/artifacts/{}",
+      "id": "pulls/get-pull-request-artifact",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
     },
     {
       "operation": "GET /repos/{}/{}/pulls/{}/comments",
@@ -6643,6 +6673,13 @@
       "severity": "gap"
     },
     {
+      "operation": "PATCH /repos/{}/{}/pulls/{}/artifacts/{}",
+      "id": "pulls/update-pull-request-artifact",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
       "operation": "PATCH /repos/{}/{}/releases/assets/{}",
       "id": "repos/update-release-asset",
       "status": "missing",
@@ -7451,6 +7488,14 @@
       "severity": "gap"
     },
     {
+      "operation": "POST /repos/{}/{}/code-scanning/agentic-autofixes",
+      "id": "code-scanning/create-agentic-autofix",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "This asks GitHub to start an autofix session on code scanning alerts, which Backlot cannot run and no corpus record states, so nothing is served. Read from the vendor's published OpenAPI document (`code-scanning/create-agentic-autofix`) on 2026-12-16. Measured against api.github.com the same day on a repository that does not exist: 404 `Not Found` with a token and 401 `Requires authentication` with no credential."
+    },
+    {
       "operation": "POST /repos/{}/{}/code-scanning/alerts/{}/autofix",
       "id": "code-scanning/create-autofix",
       "status": "missing",
@@ -7495,6 +7540,20 @@
     {
       "operation": "POST /repos/{}/{}/commits/{}/comments",
       "id": "repos/create-commit-comment",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /repos/{}/{}/dependabot/updates",
+      "id": "dependabot/trigger-version-update",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /repos/{}/{}/dependabot/updates/multi-ecosystem-groups/{}",
+      "id": "dependabot/trigger-multi-ecosystem-group-update",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
@@ -8997,6 +9056,13 @@
     {
       "operation": "PUT /repos/{}/{}/private-vulnerability-reporting",
       "id": "repos/enable-private-vulnerability-reporting",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /repos/{}/{}/pulls/{}/artifacts/{}",
+      "id": "pulls/create-or-update-pull-request-artifact",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"

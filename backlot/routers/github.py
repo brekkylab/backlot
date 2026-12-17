@@ -1106,7 +1106,45 @@ _BASIC_NO_TOKEN_NOT_FOUND = (
         published.operations(("GET /orgs/{}/settings/billing/usage",)),
         "https://docs.github.com/rest/billing/usage#get-billing-usage-report-for-an-organization",
     ),
+    (
+        published.operations(("GET /repos/{}/{}/pulls/{}/artifacts",)),
+        "https://docs.github.com/rest/pulls/artifacts#list-pull-request-artifacts",
+    ),
+    (
+        published.operations(("GET /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#get-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("PUT /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#create-or-update-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("PATCH /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#update-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("DELETE /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#delete-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/code-scanning/agentic-autofixes",)),
+        "https://docs.github.com/rest/code-scanning/code-scanning#send-code-scanning-alerts-to-agentic-autofix",
+    ),
+    (
+        published.operations(("GET /repos/{}/{}/dependabot/updates/{}",)),
+        "https://docs.github.com/rest/dependabot/updates#get-a-dependabot-version-update-job",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/dependabot/updates",)),
+        "https://docs.github.com/rest/dependabot/updates#trigger-a-dependabot-version-update",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/dependabot/updates/multi-ecosystem-groups/{}",)),
+        "https://docs.github.com/rest/dependabot/updates#trigger-dependabot-version-updates-for-a-multi-ecosystem-group",
+    ),
 )
+#: The one of those whose body real reads ahead of the 404 (:func:`_a_repository_update_refusal`).
+_REPOSITORY_UPDATE = published.operations(("PATCH /repos/{}/{}",))
 #: The operations real answers a caller who sends no credential with the operation's own refusal,
 #: its status and `documentation_url`, when the last segment of the path is spelled with an escape
 #: (:func:`_an_escaped_operation_refusal`).
@@ -1465,17 +1503,20 @@ async def refuse_an_unserved_operation(request: Request) -> None:
     `Authorization`.
 
     A `Basic` value that names no token, on a repository or organization that does not exist (which
-    real answers as one the caller cannot see), was answered on the seven operations of
+    real answers as one the caller cannot see), was answered on the first seven operations of
     :data:`_BASIC_NO_TOKEN_NOT_FOUND` with the 404 "Not Found" and the operation's own
     `documentation_url`, and on `PATCH /repos/{owner}/{repo}` with the 400 of
     :func:`_a_repository_update_refusal` ahead of it, each with the echo and the five and each
-    moving `x-ratelimit-used` by one (api.github.com, `Basic eDp5`, 2026-11-18 UTC). On a public
+    moving `x-ratelimit-used` by one (api.github.com, `Basic eDp5`, 2026-11-18 UTC). The other nine
+    answered `Basic Zm9vOmJhcg==` there with the same 404, the writes among them with no body, `[]`
+    and `x` alike, each with the echo and the five and each counted (2026-12-16). On a public
     repository real answered `DELETE /repos/{owner}/{repo}` with the 403 "Must have admin rights to
     Repository.", `POST …/forks` with the 401 "You must be logged in to do that." and
     `GET …/actions/artifacts/{artifact_id}/zip` with the 403 "You must have the actions scope to
-    download artifacts." (2026-10-26); here every repository is answered as one the caller cannot
-    see, as the served routes answer this caller as if every repository needed a credential. On
-    `DELETE /user/keys/1`, `POST /user/gpg_keys`, `GET /user/packages` and `GET /gists/starred`
+    download artifacts." (2026-10-26), and `GET …/dependabot/updates/{update_job_id}` with the 401
+    "Requires authentication" (2026-12-16); here every repository is answered as one the caller
+    cannot see, as the served routes answer this caller as if every repository needed a credential.
+    On `DELETE /user/keys/1`, `POST /user/gpg_keys`, `GET /user/packages` and `GET /gists/starred`
     real's answer was the 401 "Requires authentication" (2026-10-26); on those four and on each
     operation not measured, it is :func:`_require`'s 401 after the version, carrying both.
 
@@ -1544,7 +1585,7 @@ async def refuse_an_unserved_operation(request: Request) -> None:
         )
         if documentation_url is not None:
             message = None
-            if request.method == "PATCH":
+            if published.includes(_REPOSITORY_UPDATE, request.method, path):
                 message = _a_repository_update_refusal(await request.body())
             status, message = (404, "Not Found") if message is None else (400, message)
             exc = HTTPException(status_code=status, detail=message)
@@ -3584,8 +3625,16 @@ _GH_Q_WS = re.compile(r"[^\S\x1c-\x1f]+")
 # the first group: the start of `q` or a space, a tab, LF, CR, FF or VT, with the `"` between them
 # when no later `"` closes it, or a quoted run. After U+00A0, U+001C, `-`, `.`, `,`, `(` or `)` it
 # is free text, and the last alternative keeps a quoted run, with what looks like a qualifier
-# inside it, as free text too (see :func:`search_issues`).
-_GH_OP = re.compile(r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?(\w+):("[^"]*"|\S+)|"[^"]*"')
+# inside it, as free text too (see :func:`search_issues`). The key may hold a `-`, so
+# `review-requested:` is read as one qualifier: no key either search applies has one, which is what
+# lets the count leave those qualifiers out (see :func:`_search_counted_chars`).
+_GH_OP = re.compile(
+    r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?([\w-]+):("[^"]*"|\S+)|"[^"]*"'
+)
+# A quoted run, or a bare run of non-space. Same quoting `_GH_OP` already honours on a qualifier's
+# value, applied to what is left over as free text: code search reads its terms through it, and
+# :func:`_search_counted_chars` the runs it counts.
+_GH_TERM = re.compile(r'"([^"]*)"|(\S+)')
 # The qualifiers each search endpoint honors. They differ because the resources do: an issue has a
 # state and an author, a file has a path and an extension. A key absent from the set stays as free
 # text, which is also what real does with a qualifier it does not know.
@@ -3620,6 +3669,42 @@ def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple
 
     free = _GH_Q_WS.sub(" ", _GH_OP.sub(_take, q)).strip(" ")
     return free, quals
+
+
+# The other qualifiers real reads in an issue search, which stay free text here. Each was served
+# beside a word of 256 `a` (measured against api.github.com on 2026-12-16), so the count below
+# leaves them out. `field.priority:`, `blocked-by:`, `hash:`, `visibility:`, `locked:`, `app:`,
+# `title:` and `body:` were refused there, and are counted.
+_GH_ISSUE_UNAPPLIED: set[str] = set(
+    """archived assignee base closed commenter comments created draft has head interactions
+    involves language linked mentions merged milestone no parent-issue project reactions reason
+    review review-involves review-requested reviewed-by sort status sub-issue
+    team-review-requested-user updated user-review-requested""".split()
+)
+
+
+def _search_counted_chars(free: str) -> int:
+    """The characters of ``free``, the free text :func:`_parse_q` returns, that count against an
+    issue search's bound of 256.
+
+    Measured against api.github.com on 2026-12-15 and 2026-12-16, beside `repo:psf/requests`, each
+    length below the longest served:
+
+    - one run counts as it is spelt, its quotes included, and by the character: 256 `a`, 가 or
+      U+1F600, and 254 `a` in quotes
+    - from two runs on the count is the length of `(a & b & c)`, the quotes left out: `a*100 b*151`,
+      `"a*50 b*47" c*153`, and four words of 50, 50, 50 and 95
+    - with an upper-case `AND`, `OR` or `NOT` among the words the text counts as it is spelt:
+      `a*100 OR b*152`, `NOT a*252`
+    - a qualifier is not counted, one that stays free text here among them
+      (`_GH_ISSUE_UNAPPLIED`), nor is a `"` that nothing closes: `"a*256`, `a*100 "b*151`"""
+    free, _ = _parse_q(free, _GH_ISSUE_UNAPPLIED, _GH_ISSUE_UNAPPLIED)
+    if free.count('"') % 2:
+        free = "".join(free.rsplit('"', 1))
+    runs = [quoted or bare for quoted, bare in _GH_TERM.findall(free)]
+    if len(runs) < 2 or not {"AND", "OR", "NOT"}.isdisjoint(free.split()):
+        return len(free)
+    return len(" & ".join(runs)) + 2
 
 
 def _issue_negations(quals: dict) -> dict:
@@ -3821,10 +3906,18 @@ async def search_issues(
     caller = _require(request)
     if not odata.strip_blanks(q):
         raise _search_validation_failed("q")
-    conn = auth.conn(request)
-    ids = auth.visible_ids(request, caller)
     free, quals = _parse_q(q, _GH_ISSUE_QUALS, _GH_ISSUE_NEGATABLE)
     quals = _issue_negations(quals)
+    # The bound is the lexical search's. Where real runs the semantic search it was asked for, 250
+    # words in 1,999 characters were served, and where it falls back a word of 257 was refused
+    # (measured 2026-12-16). Answered after the blank-`q` 422 and before the unsearchable `repo:`
+    # and the depth ones.
+    reasons = _lexical_fallback_reason(free, quals) if search_type in _ISSUE_SEARCH_TYPES else []
+    lexical = search_type not in _ISSUE_SEARCH_TYPES or bool(reasons)
+    if lexical and _search_counted_chars(free) > 256:
+        raise _search_too_long()
+    conn = auth.conn(request)
+    ids = auth.visible_ids(request, caller)
     # _org, not the setting directly: the owner a `repo:` is compared against, and the one in the
     # URLs these items carry, has to be the one the repo routes accept, or every link a client
     # follows out of a search hit 404s
@@ -3869,7 +3962,7 @@ async def search_issues(
     # an empty one included (measured 2026-10-10), and to one that does where it falls back. The
     # matches are lexical here whichever is answered: for `semantic` real's are fewer and others.
     if search_type in _ISSUE_SEARCH_TYPES:
-        if reasons := _lexical_fallback_reason(free, quals):
+        if reasons:
             answer["lexical_fallback_reason"] = reasons
         else:
             answer["search_type"] = search_type
@@ -3909,11 +4002,6 @@ def _code_extension_match(path: str, value: str) -> bool:
     """`extension:` — the path's last extension. A leading dot is accepted; real's own docs spell
     the qualifier both ways."""
     return path.lower().endswith("." + value.lower().lstrip("."))
-
-
-# A quoted run, or a bare run of non-space. Same quoting `_GH_OP` already honours on a qualifier's
-# value, applied to what is left over as free text.
-_GH_TERM = re.compile(r'"([^"]*)"|(\S+)')
 
 
 def _code_terms(free: str) -> list[str]:
@@ -4074,6 +4162,18 @@ def _search_validation_failed(field: str) -> HTTPException:
     return exc
 
 
+def _search_invalid_q(message: str) -> dict:
+    """Real's 422 envelope for a `q` it will not search, `code` `invalid`. One shape for the
+    unsearchable `repo:` and for free text past 256 characters, which differ by `message` alone
+    (measured against api.github.com on 2026-09-04 and 2026-12-15)."""
+    return {
+        "message": "Validation Failed",
+        "errors": [{"message": message, "resource": "Search", "field": "q", "code": "invalid"}],
+        "documentation_url": "https://docs.github.com/v3/search/",
+        "status": "422",
+    }
+
+
 def _search_unsearchable_repo() -> HTTPException:
     """Real's 422 for a `repo:` qualifier that names no repository it can search.
 
@@ -4085,22 +4185,22 @@ def _search_unsearchable_repo() -> HTTPException:
     trailing slash — real's, not a typo.
     """
     exc = HTTPException(status_code=422, detail="Validation Failed")
-    exc.github_body = {
-        "message": "Validation Failed",
-        "errors": [
-            {
-                "message": (
-                    "The listed users and repositories cannot be searched either because the "
-                    "resources do not exist or you do not have permission to view them."
-                ),
-                "resource": "Search",
-                "field": "q",
-                "code": "invalid",
-            }
-        ],
-        "documentation_url": "https://docs.github.com/v3/search/",
-        "status": "422",
-    }
+    exc.github_body = _search_invalid_q(
+        "The listed users and repositories cannot be searched either because the resources do "
+        "not exist or you do not have permission to view them."
+    )
+    return exc
+
+
+def _search_too_long() -> HTTPException:
+    """Real's 422 when an issue search's free text runs past 256 characters.
+
+    Measured on api.github.com on 2026-12-15, with a token and without: the same Validation Failed
+    envelope as the unsearchable `repo:`'s, with a `message` of its own. `/search/code` has no such
+    bound — it served one word of 257 characters and two of 100 and 156 — so it does not raise this.
+    """
+    exc = HTTPException(status_code=422, detail="Validation Failed")
+    exc.github_body = _search_invalid_q("The search is longer than 256 characters.")
     return exc
 
 
@@ -5143,10 +5243,8 @@ async def list_pulls(
     page, per_page = _clamp(page, per_page)
     start = (page - 1) * per_page
     ab = _api_base(request)
-    # one _RepoFiles for the whole page: every PR's changeset reads through it (see _pr_files)
-    repo_files = _RepoFiles(conn, repo, ids)
     body = [
-        _pr_obj(conn, owner, repo, r, ab, ids=ids, repo_files=repo_files, version=_version(request))
+        _pr_obj(conn, owner, repo, r, ab, ids=ids, version=_version(request), listing=True)
         for r in prs[start : start + per_page]
     ]
     return _paged(
@@ -6780,6 +6878,25 @@ def _issue_obj(
     return obj
 
 
+# Measured on api.github.com, 2026-12-15, under `2022-11-28` and `2026-03-10`: a row of
+# `GET /repos/{o}/{r}/pulls` has none of these twelve, and `GET /repos/{o}/{r}/pulls/{n}` has all
+# of them, in sixteen listing-and-pull comparisons over four repositories and both states.
+_PULL_ONLY_MEMBERS = (
+    "merged",
+    "mergeable",
+    "rebaseable",
+    "mergeable_state",
+    "merged_by",
+    "comments",
+    "review_comments",
+    "maintainer_can_modify",
+    "commits",
+    "additions",
+    "deletions",
+    "changed_files",
+)
+
+
 def _pr_obj(
     conn,
     owner: str,
@@ -6788,10 +6905,14 @@ def _pr_obj(
     api_base: str = "",
     ids=None,
     files=None,
-    repo_files=None,
     version: str = DEFAULT_API_VERSION,
+    listing: bool = False,
 ) -> dict:
     """A pull, in real GitHub's PULL shape — see ``_shared_obj`` for why that is not the issue's.
+
+    ``listing`` builds a row of ``GET /repos/{o}/{r}/pulls`` instead: the same object without
+    :data:`_PULL_ONLY_MEMBERS`, and without reading the changeset or the review comments that
+    ``additions``, ``deletions``, ``changed_files`` and ``review_comments`` are counted from.
 
     The hypermedia half (``_links`` and the ``*_url`` siblings) is the point of the field set: it is
     how a caller reaches a pull's sub-resources without assembling URLs from parts, which is what
@@ -6811,12 +6932,26 @@ def _pr_obj(
     # Real anchors this on the HEAD sha rather than templating it — the pull knows its own head.
     statuses_url = f"{repo_url}/statuses/{sha}"
     reviewers = [_gh_user(e, api_base) for e in store.jcol(row, "requested_reviewers")]
-    n_comments = obj["comments"]
-    # one _RepoFiles for both the changeset and the review-comment resolution below, so a file
-    # either of them touches is read once
-    src = repo_files if repo_files is not None else _RepoFiles(conn, repo, ids)
-    if files is None:
-        files = _pr_files(conn, owner, repo, row, api_base, ids, src)
+    counts = {}
+    if not listing:
+        # one _RepoFiles for both the changeset and the review-comment resolution below, so a file
+        # either of them touches is read once
+        src = _RepoFiles(conn, repo, ids)
+        if files is None:
+            files = _pr_files(conn, owner, repo, row, api_base, ids, src)
+        counts = {
+            "commits": 1,
+            # Summed over the synthesized changeset rather than guessed from the body length, so
+            # these agree with what /pulls/{n}/files reports.
+            "additions": sum(f["additions"] for f in files),
+            "deletions": sum(f["deletions"] for f in files),
+            "changed_files": len(files),
+            # The anchored half of github_comments; `comments` is the conversation half. Real
+            # GitHub reports the two separately, and one number covering both would contradict
+            # whichever list the caller then fetched. Resolved the same way /pulls/{n}/comments
+            # resolves it, so the count describes the list the caller actually gets.
+            "review_comments": len(_resolved_review_comments(conn, row, src)),
+        }
     # `head_repo` is a full `owner/name` precisely because a fork's owner is what differs; an
     # unstated one means the head is a branch of this repo, under this owner.
     head_repo = row["head_repo"] or f"{owner}/{repo}"
@@ -6857,18 +6992,6 @@ def _pr_obj(
                 "user": obj["user"],
                 "repo": {"full_name": f"{owner}/{repo}"},
             },
-            "commits": 1,
-            # Summed over the synthesized changeset rather than guessed from the body length, so
-            # these agree with what /pulls/{n}/files reports. They used to contradict it.
-            "additions": sum(f["additions"] for f in files),
-            "deletions": sum(f["deletions"] for f in files),
-            "changed_files": len(files),
-            # The anchored half of github_comments; `comments` above is the conversation half. Real
-            # GitHub reports the two separately, and one number covering both would contradict
-            # whichever list the caller then fetched. Resolved the same way /pulls/{n}/comments
-            # resolves it, so the count describes the list the caller actually gets.
-            "review_comments": len(_resolved_review_comments(conn, row, src)),
-            "comments": n_comments,
             "url": self_url,
             "diff_url": f"https://github.com/{owner}/{repo}/pull/{number}.diff",
             "patch_url": f"https://github.com/{owner}/{repo}/pull/{number}.patch",
@@ -6895,6 +7018,11 @@ def _pr_obj(
     )
     if version in _HAS_MERGE_COMMIT_SHA:
         obj["merge_commit_sha"] = sha[:40] if row["merged_at"] else None
+    if listing:
+        for member in _PULL_ONLY_MEMBERS:
+            obj.pop(member, None)
+    else:
+        obj.update(counts)
     return obj
 
 

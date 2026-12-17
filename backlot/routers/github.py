@@ -1106,7 +1106,45 @@ _BASIC_NO_TOKEN_NOT_FOUND = (
         published.operations(("GET /orgs/{}/settings/billing/usage",)),
         "https://docs.github.com/rest/billing/usage#get-billing-usage-report-for-an-organization",
     ),
+    (
+        published.operations(("GET /repos/{}/{}/pulls/{}/artifacts",)),
+        "https://docs.github.com/rest/pulls/artifacts#list-pull-request-artifacts",
+    ),
+    (
+        published.operations(("GET /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#get-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("PUT /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#create-or-update-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("PATCH /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#update-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("DELETE /repos/{}/{}/pulls/{}/artifacts/{}",)),
+        "https://docs.github.com/rest/pulls/artifacts#delete-a-pull-request-artifact",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/code-scanning/agentic-autofixes",)),
+        "https://docs.github.com/rest/code-scanning/code-scanning#send-code-scanning-alerts-to-agentic-autofix",
+    ),
+    (
+        published.operations(("GET /repos/{}/{}/dependabot/updates/{}",)),
+        "https://docs.github.com/rest/dependabot/updates#get-a-dependabot-version-update-job",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/dependabot/updates",)),
+        "https://docs.github.com/rest/dependabot/updates#trigger-a-dependabot-version-update",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/dependabot/updates/multi-ecosystem-groups/{}",)),
+        "https://docs.github.com/rest/dependabot/updates#trigger-dependabot-version-updates-for-a-multi-ecosystem-group",
+    ),
 )
+#: The one of those whose body real reads ahead of the 404 (:func:`_a_repository_update_refusal`).
+_REPOSITORY_UPDATE = published.operations(("PATCH /repos/{}/{}",))
 #: The operations real answers a caller who sends no credential with the operation's own refusal,
 #: its status and `documentation_url`, when the last segment of the path is spelled with an escape
 #: (:func:`_an_escaped_operation_refusal`).
@@ -1465,17 +1503,20 @@ async def refuse_an_unserved_operation(request: Request) -> None:
     `Authorization`.
 
     A `Basic` value that names no token, on a repository or organization that does not exist (which
-    real answers as one the caller cannot see), was answered on the seven operations of
+    real answers as one the caller cannot see), was answered on the first seven operations of
     :data:`_BASIC_NO_TOKEN_NOT_FOUND` with the 404 "Not Found" and the operation's own
     `documentation_url`, and on `PATCH /repos/{owner}/{repo}` with the 400 of
     :func:`_a_repository_update_refusal` ahead of it, each with the echo and the five and each
-    moving `x-ratelimit-used` by one (api.github.com, `Basic eDp5`, 2026-11-18 UTC). On a public
+    moving `x-ratelimit-used` by one (api.github.com, `Basic eDp5`, 2026-11-18 UTC). The other nine
+    answered `Basic Zm9vOmJhcg==` there with the same 404, the writes among them with no body, `[]`
+    and `x` alike, each with the echo and the five and each counted (2026-12-16). On a public
     repository real answered `DELETE /repos/{owner}/{repo}` with the 403 "Must have admin rights to
     Repository.", `POST …/forks` with the 401 "You must be logged in to do that." and
     `GET …/actions/artifacts/{artifact_id}/zip` with the 403 "You must have the actions scope to
-    download artifacts." (2026-10-26); here every repository is answered as one the caller cannot
-    see, as the served routes answer this caller as if every repository needed a credential. On
-    `DELETE /user/keys/1`, `POST /user/gpg_keys`, `GET /user/packages` and `GET /gists/starred`
+    download artifacts." (2026-10-26), and `GET …/dependabot/updates/{update_job_id}` with the 401
+    "Requires authentication" (2026-12-16); here every repository is answered as one the caller
+    cannot see, as the served routes answer this caller as if every repository needed a credential.
+    On `DELETE /user/keys/1`, `POST /user/gpg_keys`, `GET /user/packages` and `GET /gists/starred`
     real's answer was the 401 "Requires authentication" (2026-10-26); on those four and on each
     operation not measured, it is :func:`_require`'s 401 after the version, carrying both.
 
@@ -1544,7 +1585,7 @@ async def refuse_an_unserved_operation(request: Request) -> None:
         )
         if documentation_url is not None:
             message = None
-            if request.method == "PATCH":
+            if published.includes(_REPOSITORY_UPDATE, request.method, path):
                 message = _a_repository_update_refusal(await request.body())
             status, message = (404, "Not Found") if message is None else (400, message)
             exc = HTTPException(status_code=status, detail=message)
@@ -5202,10 +5243,8 @@ async def list_pulls(
     page, per_page = _clamp(page, per_page)
     start = (page - 1) * per_page
     ab = _api_base(request)
-    # one _RepoFiles for the whole page: every PR's changeset reads through it (see _pr_files)
-    repo_files = _RepoFiles(conn, repo, ids)
     body = [
-        _pr_obj(conn, owner, repo, r, ab, ids=ids, repo_files=repo_files, version=_version(request))
+        _pr_obj(conn, owner, repo, r, ab, ids=ids, version=_version(request), listing=True)
         for r in prs[start : start + per_page]
     ]
     return _paged(
@@ -6839,6 +6878,25 @@ def _issue_obj(
     return obj
 
 
+# Measured on api.github.com, 2026-12-15, under `2022-11-28` and `2026-03-10`: a row of
+# `GET /repos/{o}/{r}/pulls` has none of these twelve, and `GET /repos/{o}/{r}/pulls/{n}` has all
+# of them, in sixteen listing-and-pull comparisons over four repositories and both states.
+_PULL_ONLY_MEMBERS = (
+    "merged",
+    "mergeable",
+    "rebaseable",
+    "mergeable_state",
+    "merged_by",
+    "comments",
+    "review_comments",
+    "maintainer_can_modify",
+    "commits",
+    "additions",
+    "deletions",
+    "changed_files",
+)
+
+
 def _pr_obj(
     conn,
     owner: str,
@@ -6847,10 +6905,14 @@ def _pr_obj(
     api_base: str = "",
     ids=None,
     files=None,
-    repo_files=None,
     version: str = DEFAULT_API_VERSION,
+    listing: bool = False,
 ) -> dict:
     """A pull, in real GitHub's PULL shape — see ``_shared_obj`` for why that is not the issue's.
+
+    ``listing`` builds a row of ``GET /repos/{o}/{r}/pulls`` instead: the same object without
+    :data:`_PULL_ONLY_MEMBERS`, and without reading the changeset or the review comments that
+    ``additions``, ``deletions``, ``changed_files`` and ``review_comments`` are counted from.
 
     The hypermedia half (``_links`` and the ``*_url`` siblings) is the point of the field set: it is
     how a caller reaches a pull's sub-resources without assembling URLs from parts, which is what
@@ -6870,12 +6932,26 @@ def _pr_obj(
     # Real anchors this on the HEAD sha rather than templating it — the pull knows its own head.
     statuses_url = f"{repo_url}/statuses/{sha}"
     reviewers = [_gh_user(e, api_base) for e in store.jcol(row, "requested_reviewers")]
-    n_comments = obj["comments"]
-    # one _RepoFiles for both the changeset and the review-comment resolution below, so a file
-    # either of them touches is read once
-    src = repo_files if repo_files is not None else _RepoFiles(conn, repo, ids)
-    if files is None:
-        files = _pr_files(conn, owner, repo, row, api_base, ids, src)
+    counts = {}
+    if not listing:
+        # one _RepoFiles for both the changeset and the review-comment resolution below, so a file
+        # either of them touches is read once
+        src = _RepoFiles(conn, repo, ids)
+        if files is None:
+            files = _pr_files(conn, owner, repo, row, api_base, ids, src)
+        counts = {
+            "commits": 1,
+            # Summed over the synthesized changeset rather than guessed from the body length, so
+            # these agree with what /pulls/{n}/files reports.
+            "additions": sum(f["additions"] for f in files),
+            "deletions": sum(f["deletions"] for f in files),
+            "changed_files": len(files),
+            # The anchored half of github_comments; `comments` is the conversation half. Real
+            # GitHub reports the two separately, and one number covering both would contradict
+            # whichever list the caller then fetched. Resolved the same way /pulls/{n}/comments
+            # resolves it, so the count describes the list the caller actually gets.
+            "review_comments": len(_resolved_review_comments(conn, row, src)),
+        }
     # `head_repo` is a full `owner/name` precisely because a fork's owner is what differs; an
     # unstated one means the head is a branch of this repo, under this owner.
     head_repo = row["head_repo"] or f"{owner}/{repo}"
@@ -6916,18 +6992,6 @@ def _pr_obj(
                 "user": obj["user"],
                 "repo": {"full_name": f"{owner}/{repo}"},
             },
-            "commits": 1,
-            # Summed over the synthesized changeset rather than guessed from the body length, so
-            # these agree with what /pulls/{n}/files reports. They used to contradict it.
-            "additions": sum(f["additions"] for f in files),
-            "deletions": sum(f["deletions"] for f in files),
-            "changed_files": len(files),
-            # The anchored half of github_comments; `comments` above is the conversation half. Real
-            # GitHub reports the two separately, and one number covering both would contradict
-            # whichever list the caller then fetched. Resolved the same way /pulls/{n}/comments
-            # resolves it, so the count describes the list the caller actually gets.
-            "review_comments": len(_resolved_review_comments(conn, row, src)),
-            "comments": n_comments,
             "url": self_url,
             "diff_url": f"https://github.com/{owner}/{repo}/pull/{number}.diff",
             "patch_url": f"https://github.com/{owner}/{repo}/pull/{number}.patch",
@@ -6954,6 +7018,11 @@ def _pr_obj(
     )
     if version in _HAS_MERGE_COMMIT_SHA:
         obj["merge_commit_sha"] = sha[:40] if row["merged_at"] else None
+    if listing:
+        for member in _PULL_ONLY_MEMBERS:
+            obj.pop(member, None)
+    else:
+        obj.update(counts)
     return obj
 
 

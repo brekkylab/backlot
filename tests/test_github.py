@@ -463,6 +463,23 @@ ISSUE_ONLY_FIELDS = frozenset(
         "timeline_url",
     }
 )
+# the members a pull has and a row of the pulls listing does not
+LISTING_OMITS = frozenset(
+    {
+        "additions",
+        "changed_files",
+        "comments",
+        "commits",
+        "deletions",
+        "maintainer_can_modify",
+        "mergeable",
+        "mergeable_state",
+        "merged",
+        "merged_by",
+        "rebaseable",
+        "review_comments",
+    }
+)
 PULL_ONLY_FIELDS = frozenset(
     {
         "_links",
@@ -2419,7 +2436,7 @@ def test_github_branch_listing_omits_a_merged_pulls_head_ref(client, admin_h, or
     pulls = client.get(
         f"/github/repos/{org}/gateway/pulls", headers=admin_h, params={"state": "all"}
     ).json()
-    merged = [p for p in pulls if p["merged"]]
+    merged = [p for p in pulls if p["merged_at"]]
     assert merged, "gateway's pull is merged; without one this asserts nothing"
     listing = client.get(f"/github/repos/{org}/gateway/branches", headers=admin_h).json()
     names = [b["name"] for b in listing]
@@ -2630,7 +2647,7 @@ def test_github_git_ref_resolves_a_pulls_own_ref(gh_client, gh_admin_h, gh_org):
     # merged one below has to be asked separately.
     merged = f"/github/repos/{gh_org}/gateway"
     n = c.get(merged + "/pulls", headers=gh_admin_h, params={"state": "all"}).json()[0]
-    assert n["merged"], "gateway's pull is merged; without one this asserts nothing"
+    assert n["merged_at"], "gateway's pull is merged; without one this asserts nothing"
     assert c.get(f"{merged}/git/ref/pull/{n['number']}/head", headers=gh_admin_h).status_code == 200
     assert (
         c.get(f"{merged}/git/ref/pull/{n['number']}/merge", headers=gh_admin_h).status_code == 404
@@ -3948,7 +3965,7 @@ _COUNTED_TOKEN_SHAPED = [
 
 
 #: (method, path, whether it is refused, the status a caller it does not refuse gets). The first
-#: fifty-five are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
+#: sixty-four are in `backlot.routers.github._PUBLISHED_NOT_SERVED`, the thirteenth as the
 #: `/orgs/{}` path `/organizations/{id}` is rewritten to, the fourteenth on a path whose
 #: slash-terminated spelling a route matches, and the thirty-seven after the two custom-pattern dry
 #: runs on `contents`, `git/refs`, `git/matching-refs`, `tarball`, `zipball`, `compare`,
@@ -3979,6 +3996,15 @@ _UNSERVED_ROWS = [
     ("GET", "/github/organizations/1/settings/billing/usage", True, 404),
     ("POST", "/github/repos/{org}/codebase/git/trees", True, 404),
     ("POST", "/github/repos/{org}/codebase/issues/1/artifacts", True, 404),
+    ("GET", "/github/repos/{org}/codebase/pulls/1/artifacts", True, 404),
+    *(
+        (method, "/github/repos/{org}/codebase/pulls/1/artifacts/1", True, 404)
+        for method in ("GET", "PUT", "PATCH", "DELETE")
+    ),
+    ("POST", "/github/repos/{org}/codebase/code-scanning/agentic-autofixes", True, 404),
+    ("GET", "/github/repos/{org}/codebase/dependabot/updates/1", True, 404),
+    ("POST", "/github/repos/{org}/codebase/dependabot/updates", True, 404),
+    ("POST", "/github/repos/{org}/codebase/dependabot/updates/multi-ecosystem-groups/x", True, 404),
     (
         "POST",
         "/github/repos/{org}/codebase/security-advisories/GHSA-gc5v-m9x4-r6x2/comments",
@@ -4059,6 +4085,15 @@ _BASIC_NO_TOKEN_STATUS = {
     ("POST", "/github/repos/{org}/codebase/git/trees"): 404,
     ("GET", "/github/repos/{org}/codebase/actions/artifacts/1/zip"): 404,
     ("GET", "/github/organizations/1/settings/billing/usage"): 404,
+    ("GET", "/github/repos/{org}/codebase/pulls/1/artifacts"): 404,
+    ("GET", "/github/repos/{org}/codebase/pulls/1/artifacts/1"): 404,
+    ("PUT", "/github/repos/{org}/codebase/pulls/1/artifacts/1"): 404,
+    ("PATCH", "/github/repos/{org}/codebase/pulls/1/artifacts/1"): 404,
+    ("DELETE", "/github/repos/{org}/codebase/pulls/1/artifacts/1"): 404,
+    ("POST", "/github/repos/{org}/codebase/code-scanning/agentic-autofixes"): 404,
+    ("GET", "/github/repos/{org}/codebase/dependabot/updates/1"): 404,
+    ("POST", "/github/repos/{org}/codebase/dependabot/updates"): 404,
+    ("POST", "/github/repos/{org}/codebase/dependabot/updates/multi-ecosystem-groups/x"): 404,
 }
 
 
@@ -4073,25 +4108,26 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
     value that names no token, each carrying the version echo. A row not refused is the router's
     answer for any caller. Real was measured on each row but the last and the two custom-pattern dry
     runs with a bad bearer, an unknown scheme and a bearer after a tab, with each header below on
-    each refused row before the dry runs, and with no header on the first eleven. The two dry runs
-    were measured with no header, unpinned and pinned to `1999-01-01`, `Bearer nope`, `Digest x`,
-    and `Basic Zm9vOmJhcg==`, unpinned and pinned (their baseline note). Real answered the unpinned
-    `Basic` value there with the feature 404 a token gets, `Feature not available…`, where this test
-    asserts the 401 every baseline gap gives, and a token's 404 there carries that message too,
-    where the admin token here gets the router's 404. On the two refused rows between `git/trees`
-    and the dry runs and the two under `/agents/automations`, two of those headers have no answer of
-    real's: a bearer after a tab that resolves was not sent on the two writes, and
-    `Basic Zm9vOmJhcg==` on the two under `/agents/automations` was answered 403 "API rate limit
-    exceeded" with no `x-ratelimit-*`. On `git/matching-refs`, `tarball`, `zipball`, `compare` and
-    `rules/branches` real answered `Digest x` with the public repository's 200 list of refs, 302 to
-    the archive, 404 for the comparison or 200 `[]` of rules, and a bearer after a tab with 401 "Bad
-    credentials"; here `Digest x` is 401 "Requires authentication", and a bearer after a tab on a
-    row of `_TAB_BEARER_ROWS` is asserted there. On `planning-statuses` real asked for no
-    credential: no header, `Basic Zm9vOmJhcg==` and each header below that carries none but
-    `Bearer<TAB>nope` were its 404 with the echo, or the version's 400 when pinned to `1999-01-01`,
-    and `Bearer<TAB>nope` was 401 "Bad credentials"; here each of those but the pinned `Basic` value
-    is 401 "Requires authentication", and a bearer after a tab on a row of `_COUNTED_APART_ROWS` is
-    asserted there.
+    each refused row before the dry runs, and with no header on the first eleven and on the nine
+    from `pulls/1/artifacts` to `dependabot/updates/multi-ecosystem-groups/x`, those nine on a
+    repository that does not exist. The two dry runs were measured with no header, unpinned and
+    pinned to `1999-01-01`, `Bearer nope`, `Digest x`, and `Basic Zm9vOmJhcg==`, unpinned and pinned
+    (their baseline note). Real answered the unpinned `Basic` value there with the feature 404 a
+    token gets, `Feature not available…`, where this test asserts the 401 Backlot gives them, and a
+    token's 404 there carries that message too, where the admin token here gets the router's 404.
+    On `issues/1/artifacts`, the `security-advisories` comments and the two under
+    `/agents/automations`, two of those headers have no answer of real's: a bearer after a tab that
+    resolves was not sent on those two writes, and `Basic Zm9vOmJhcg==` on the two under
+    `/agents/automations` was answered 403 "API rate limit exceeded" with no `x-ratelimit-*`. On
+    `git/matching-refs`, `tarball`, `zipball`, `compare` and `rules/branches` real answered
+    `Digest x` with the public repository's 200 list of refs, 302 to the archive, 404 for the
+    comparison or 200 `[]` of rules, and a bearer after a tab with 401 "Bad credentials"; here
+    `Digest x` is 401 "Requires authentication", and a bearer after a tab on a row of
+    `_TAB_BEARER_ROWS` is asserted there. On `planning-statuses` real asked for no credential: no
+    header, `Basic Zm9vOmJhcg==` and each header below that carries none but `Bearer<TAB>nope` were
+    its 404 with the echo, or the version's 400 when pinned to `1999-01-01`, and `Bearer<TAB>nope`
+    was 401 "Bad credentials"; here each of those but the pinned `Basic` value is 401 "Requires
+    authentication", and a bearer after a tab on a row of `_COUNTED_APART_ROWS` is asserted there.
 
     On the two refused rows under `/agents` no version is read
     (`backlot.routers.github.honours_api_version`): their answers carry no echo, and a pinned
@@ -4200,6 +4236,60 @@ def test_github_an_unserved_operation_is_refused_for_its_credential_first(
             "GET",
             "/github/orgs/{org}/settings/billing/usage",
             "https://docs.github.com/rest/billing/usage#get-billing-usage-report-for-an-organization",
+            None,
+        ),
+        (
+            "GET",
+            "/github/repos/{org}/codebase/pulls/1/artifacts",
+            "https://docs.github.com/rest/pulls/artifacts#list-pull-request-artifacts",
+            None,
+        ),
+        (
+            "GET",
+            "/github/repos/{org}/codebase/pulls/1/artifacts/1",
+            "https://docs.github.com/rest/pulls/artifacts#get-a-pull-request-artifact",
+            None,
+        ),
+        (
+            "PUT",
+            "/github/repos/{org}/codebase/pulls/1/artifacts/1",
+            "https://docs.github.com/rest/pulls/artifacts#create-or-update-a-pull-request-artifact",
+            None,
+        ),
+        (
+            "PATCH",
+            "/github/repos/{org}/codebase/pulls/1/artifacts/1",
+            "https://docs.github.com/rest/pulls/artifacts#update-a-pull-request-artifact",
+            None,
+        ),
+        (
+            "DELETE",
+            "/github/repos/{org}/codebase/pulls/1/artifacts/1",
+            "https://docs.github.com/rest/pulls/artifacts#delete-a-pull-request-artifact",
+            None,
+        ),
+        (
+            "POST",
+            "/github/repos/{org}/codebase/code-scanning/agentic-autofixes",
+            "https://docs.github.com/rest/code-scanning/code-scanning#send-code-scanning-alerts-to-agentic-autofix",
+            None,
+        ),
+        (
+            "GET",
+            "/github/repos/{org}/codebase/dependabot/updates/1",
+            "https://docs.github.com/rest/dependabot/updates#get-a-dependabot-version-update-job",
+            None,
+        ),
+        (
+            "POST",
+            "/github/repos/{org}/codebase/dependabot/updates",
+            "https://docs.github.com/rest/dependabot/updates#trigger-a-dependabot-version-update",
+            None,
+        ),
+        (
+            "POST",
+            "/github/repos/{org}/codebase/dependabot/updates/multi-ecosystem-groups/x",
+            "https://docs.github.com/rest/dependabot/updates#trigger-dependabot-version-updates-for-a-multi-ecosystem-group",
             None,
         ),
     ],
@@ -6563,9 +6653,13 @@ def test_github_api_version_selects_the_payload(
         assert r.headers["X-GitHub-Api-Version-Selected"] == (pinned or "2022-11-28")
         for field in removed:
             assert (field in r.json()) is serves_removed_fields, f"{path}: {field}"
-    # the listings serve the same shape as the single-object routes they page over
+    # the listings serve the same shape as the single-object routes they page over, bar the twelve
+    # members a pull has and a listing row does not, under both versions (see _PULL_ONLY_MEMBERS)
     listing = c.get(f"{base}/pulls", headers=h, params={"state": "all"}).json()
     assert listing and all(("assignee" in p) is serves_removed_fields for p in listing)
+    pull = c.get(f"{base}/pulls/{listing[0]['number']}", headers=h).json()
+    assert LISTING_OMITS <= set(pull)
+    assert all(LISTING_OMITS.isdisjoint(p) for p in listing)
 
 
 def test_github_json_carries_the_charset_real_sends_except_on_code_search(
@@ -7514,11 +7608,13 @@ def test_github_pull_and_issue_views_are_distinct_objects(gh_client, gh_admin_h,
     assert ISSUE_ONLY_FIELDS <= set(issue), sorted(ISSUE_ONLY_FIELDS - set(issue))
     assert PULL_ONLY_FIELDS <= set(pull), sorted(PULL_ONLY_FIELDS - set(pull))
     assert PULL_ONLY_FIELDS.isdisjoint(issue), sorted(PULL_ONLY_FIELDS & set(issue))
-    # ...and the listing serves the same object the single-pull route does
+    # ...and the listing serves the same object the single-pull route does, less the members only
+    # the single pull carries
     listed = c.get(
         f"/github/repos/{gh_org}/gateway/pulls", headers=gh_admin_h, params={"state": "all"}
     ).json()
-    assert set(listed[0]) == set(pull)
+    assert set(pull) - set(listed[0]) == LISTING_OMITS
+    assert set(listed[0]) <= set(pull)
 
     # `_links` is the hypermedia the field set exists for: every href is one of the pull's own
     # sub-resources, and `review_comment` stays the template real serves.

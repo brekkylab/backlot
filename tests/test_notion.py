@@ -2305,6 +2305,23 @@ def test_notion_user_and_block_shape(notion_conn):
 
 
 @pytest.mark.parametrize("version", ["2022-06-28", "2025-09-03"])
+def test_page_block_is_read_by_its_id(client, admin_h, version):
+    """A block of a page, read by the id `blocks/{page}/children` lists, is that block, and it has
+    no children (see `get_block` and `get_block_children`)."""
+    h = {**admin_h, "Notion-Version": version}
+    listed = client.get(f"/notion/v1/blocks/{_RUNBOOK}/children", headers=h).json()["results"][0]
+    block = client.get(f"/notion/v1/blocks/{listed['id']}", headers=h)
+    assert block.status_code == 200, block.text
+    body = block.json()
+    assert body.pop("request_id")
+    assert body == listed
+    children = client.get(f"/notion/v1/blocks/{listed['id']}/children", headers=h)
+    assert children.status_code == 200, children.text
+    assert children.json()["results"] == []
+    assert children.json()["has_more"] is False
+
+
+@pytest.mark.parametrize("version", ["2022-06-28", "2025-09-03"])
 def test_database_blocks_have_no_children(client, admin_h, version):
     """A database's block has no children and lists none, beside a page that has both (see
     `get_block_children`)."""

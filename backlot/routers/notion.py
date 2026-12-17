@@ -963,6 +963,18 @@ def _data_source_obj(conn, row, version: str = DATA_SOURCES_VERSION) -> dict:
 # --------------------------------------------------------------------------- pages / blocks
 
 
+def _page_block(conn, visible, wanted: str):
+    """The page row and the block `blocks/{id}/children` derives for it, when `wanted` is one of
+    those blocks of a page the caller sees; None otherwise. A block is not a row, so `notion_by_id`
+    never finds one."""
+    for page in store.list_documents(conn, "notion", visible_ids=visible, limit=-1):
+        if page["subtype"] != "database":
+            for block in synth.notion_blocks(page["id"], page["content"]):
+                if block["id"] == wanted:
+                    return page, block
+    return None
+
+
 def _block_child(conn, page_row, block: dict, version: str = DATA_SOURCES_VERSION) -> dict:
     """A block of `blocks.children` in the twelve members real serves (measured 2026-09-30): the
     seven `synth.notion_blocks` emits plus the page parent, both timestamps in the minute form
@@ -1040,9 +1052,14 @@ async def get_block(block_id: str, request: Request):
     conn = auth.conn(request)
     row = store.notion_by_id(conn, _norm(block_id), auth.visible_ids(request, caller))
     if row is None:
-        return _error(
-            request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
-        )
+        # A block of a page, the one `blocks/{page}/children` lists, read by its own id: real
+        # answers it with the block as the list holds it (2026-12-15, 2022-06-28 to 2026-03-11).
+        found = _page_block(conn, auth.visible_ids(request, caller), _norm(block_id))
+        if found is None:
+            return _error(
+                request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
+            )
+        return _answer(request, _block_child(conn, found[0], found[1], _version(request)))
     bid = row["id"]
     version = _version(request)
     kind = "child_database" if row["subtype"] == "database" else "child_page"
@@ -1084,13 +1101,20 @@ async def get_block_children(block_id: str, request: Request):
     conn = auth.conn(request)
     row = store.notion_by_id(conn, _norm(block_id), auth.visible_ids(request, caller))
     if row is None:
-        return _error(
-            request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
-        )
+        # A block of a page has no children, and real answers the empty list for it (2026-12-15,
+        # paragraph, heading_1, divider and to_do under 2022-06-28 and 2025-09-03).
+        if _page_block(conn, auth.visible_ids(request, caller), _norm(block_id)) is None:
+            return _error(
+                request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
+            )
+        blocks = []
     # A database's rows are pages reached through the query route, not blocks: on api.notion.com
     # (2026-10-04, three databases, Notion-Version 2022-06-28 and 2025-09-03) its children are the
     # empty list, and its block reports `has_children` false.
-    blocks = [] if row["subtype"] == "database" else synth.notion_blocks(row["id"], row["content"])
+    elif row["subtype"] == "database":
+        blocks = []
+    else:
+        blocks = synth.notion_blocks(row["id"], row["content"])
     ids = [b["id"] for b in blocks]
     start = _start(ids, query.get("start_cursor"))
     if start is None:

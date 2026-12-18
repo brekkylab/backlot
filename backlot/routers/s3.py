@@ -1289,7 +1289,10 @@ async def head_bucket(request: Request, bucket: str):
     the credential and the bucket, then an `encoding-type` or a `continuation-token` it cannot read
     after the bucket. The one it leaves is the `max-keys` range: `?max-keys=-1` is the 200 (all
     measured 2026-09-29, beside the GET, on the public bucket and a name nobody owns). A `versionId`
-    and a valued `website` are the 400 ahead of a selector's 405, as on real (same date)."""
+    and a valued `website` are the 400 ahead of a selector's 405, as on real (same date). An
+    `x-amz-optional-object-attributes` name ``_listing_parse`` refuses is the 400 before the
+    credential and the bucket, which real gave a HEAD on the dates
+    ``_optional_object_attributes_refusal`` names."""
     q = request.query_params
     selected = _bucket_selected(q, _BUCKET_READ_SELECTORS)
     first = _response_override_refusal(q) or _version_id_refusal(q, selected) or _website_refusal(q)
@@ -1297,7 +1300,7 @@ async def head_bucket(request: Request, bucket: str):
     if refused is not None:
         return refused
     v2 = _first(q, "list-type", None) == _LIST_TYPE_V2
-    _, err = _listing_parse(q, v2)
+    _, err = _listing_parse(q, v2, request.headers)
     if err is not None:
         return _head(err.status_code)
     caller, visible, err = _auth(request)
@@ -1352,9 +1355,9 @@ async def bucket_get(request: Request, bucket: str):
         # parameters are read after it too.
         max_uploads, first = _int32_param(q, "max-uploads", _MAX_UPLOADS)
     elif selected == ["versions"]:
-        max_keys, first = _versions_parse(q)
+        max_keys, first = _versions_parse(q, request.headers)
     elif not selected:
-        max_keys, first = _listing_parse(q, v2)
+        max_keys, first = _listing_parse(q, v2, request.headers)
     first = (
         first
         or _response_override_refusal(q)
@@ -1386,15 +1389,32 @@ async def bucket_get(request: Request, bucket: str):
     return _list_objects(request, conn, bucket, visible, v2=v2, max_keys=max_keys)
 
 
-def _listing_parse(q, v2: bool) -> tuple[int, Response | None]:
+def _optional_object_attributes_refusal(headers) -> Response | None:
+    """The 400 for the first name in `x-amz-optional-object-attributes` other than `RestoreStatus`,
+    the one name ListObjects, ListObjectsV2 and ListObjectVersions take, before the credential and
+    the bucket: after `max-keys` parses and, on ListObjectVersions, after both `version-id-marker`
+    refusals. Each line of the header is read as ``_attribute_names`` reads a value, in the order
+    sent, so `RestoreStatus` on one line and `bogus` on the next is the 400 for `bogus` (us-east-1,
+    measured 2026-12-15 and 2026-12-17)."""
+    header = "x-amz-optional-object-attributes"
+    for line in headers.getlist(header):
+        for name in _attribute_names(line):
+            if name != "RestoreStatus":
+                return _argument_error("Invalid attribute name specified.", header, name)
+    return None
+
+
+def _listing_parse(q, v2: bool, headers) -> tuple[int, Response | None]:
     """What the listing refuses before the credential and the bucket, with ``max-keys`` as parsed.
 
     In this order: `max-keys` parses first (`?start-after=x&max-keys=abc` on a V1 request is the
-    max-keys refusal, not start-after's), then the other version's parameters are refused. What is
-    judged after the bucket is in ``_listing_checks`` and ``_list_objects``, in the order the
-    latter's docstring gives.
+    max-keys refusal, not start-after's), then an `x-amz-optional-object-attributes` name
+    (``_optional_object_attributes_refusal``), then the other version's parameters. What is judged
+    after the bucket is in ``_listing_checks`` and ``_list_objects``, in the order the latter's
+    docstring gives.
     """
     max_keys, err = _int32_param(q, "max-keys", _MAX_KEYS)
+    err = err or _optional_object_attributes_refusal(headers)
     if err:
         return max_keys, err
     for name, message in _V1_ONLY if v2 else _V2_ONLY:
@@ -1845,11 +1865,12 @@ def _list_multipart_uploads(request: Request, bucket: str, max_uploads: int) -> 
     return _xml("".join(body))
 
 
-def _versions_parse(q) -> tuple[int, Response | None]:
+def _versions_parse(q, headers) -> tuple[int, Response | None]:
     """What ListObjectVersions refuses before the credential and the bucket, with ``max-keys`` as
     parsed: ``max-keys`` as the listing parses it, then a ``version-id-marker`` without a
     ``key-marker`` and an empty one beside it, each naming the marker as sent (measured 2026-09-29,
-    on a bucket nobody owns, unsigned and over a bad secret). A ``key-marker`` sent empty is a
+    on a bucket nobody owns, unsigned and over a bad secret), then a name
+    ``_optional_object_attributes_refusal`` refuses. A ``key-marker`` sent empty is a
     ``key-marker``: ``?versions&key-marker=&version-id-marker=null`` is served."""
     max_keys, err = _int32_param(q, "max-keys", _MAX_KEYS)
     if err:
@@ -1862,7 +1883,7 @@ def _versions_parse(q) -> tuple[int, Response | None]:
         return max_keys, _argument_error(
             "A version-id marker cannot be empty.", "version-id-marker", ""
         )
-    return max_keys, None
+    return max_keys, _optional_object_attributes_refusal(headers)
 
 
 def _list_object_versions(request: Request, conn, bucket: str, visible, max_keys: int) -> Response:

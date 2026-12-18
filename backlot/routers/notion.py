@@ -967,6 +967,22 @@ def _data_source_obj(conn, row, version: str = DATA_SOURCES_VERSION) -> dict:
 # --------------------------------------------------------------------------- pages / blocks
 
 
+def _page_block(conn, visible, wanted: str):
+    """The page row and the block `blocks/{id}/children` derives for it, when `wanted` is one of
+    those blocks of a page the caller sees; None otherwise. A block is not a row, so `notion_by_id`
+    never finds one.
+
+    Real reads such a block by its id as the list holds it, and lists no children under it: the
+    200 and the empty list for a block of each kind `synth.notion_blocks` derives, under
+    2022-06-28, 2025-09-03 and 2026-03-11 (api.notion.com, 2026-12-15 and 2026-12-17)."""
+    for page in store.list_documents(conn, "notion", visible_ids=visible, limit=-1):
+        if page["subtype"] != "database":
+            for block in synth.notion_blocks(page["id"], page["content"]):
+                if block["id"] == wanted:
+                    return page, block
+    return None
+
+
 def _block_child(conn, page_row, block: dict, version: str = DATA_SOURCES_VERSION) -> dict:
     """A block of `blocks.children` in the twelve members real serves (measured 2026-09-30): the
     seven `synth.notion_blocks` emits plus the page parent, both timestamps in the minute form
@@ -1042,11 +1058,15 @@ async def get_block(block_id: str, request: Request):
     if (refusal := _get(request, req.NOTHING)[1]) is not None:
         return refusal
     conn = auth.conn(request)
-    row = store.notion_by_id(conn, _norm(block_id), auth.visible_ids(request, caller))
+    visible = auth.visible_ids(request, caller)
+    row = store.notion_by_id(conn, _norm(block_id), visible)
     if row is None:
-        return _error(
-            request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
-        )
+        found = _page_block(conn, visible, _norm(block_id))
+        if found is None:
+            return _error(
+                request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
+            )
+        return _answer(request, _block_child(conn, *found, _version(request)))
     bid = row["id"]
     version = _version(request)
     kind = "child_database" if row["subtype"] == "database" else "child_page"
@@ -1086,15 +1106,21 @@ async def get_block_children(block_id: str, request: Request):
     if refusal is not None:
         return refusal
     conn = auth.conn(request)
-    row = store.notion_by_id(conn, _norm(block_id), auth.visible_ids(request, caller))
+    visible = auth.visible_ids(request, caller)
+    row = store.notion_by_id(conn, _norm(block_id), visible)
     if row is None:
-        return _error(
-            request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
-        )
+        if _page_block(conn, visible, _norm(block_id)) is None:
+            return _error(
+                request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
+            )
+        blocks = []
     # A database's rows are pages reached through the query route, not blocks: on api.notion.com
     # (2026-10-04, three databases, Notion-Version 2022-06-28 and 2025-09-03) its children are the
     # empty list, and its block reports `has_children` false.
-    blocks = [] if row["subtype"] == "database" else synth.notion_blocks(row["id"], row["content"])
+    elif row["subtype"] == "database":
+        blocks = []
+    else:
+        blocks = synth.notion_blocks(row["id"], row["content"])
     ids = [b["id"] for b in blocks]
     start = _start(ids, query.get("start_cursor"))
     if start is None:
@@ -1530,23 +1556,18 @@ async def list_comments(request: Request):
     block_id = query["block_id"]
     # One ACL-scoped query (the parent must itself be visible to the caller), not
     # a resolve followed by a get_document refetch of the same row -- see get_page and friends.
-    row = store.notion_by_id(conn, _norm(block_id), auth.visible_ids(request, caller))
+    visible = auth.visible_ids(request, caller)
+    row = store.notion_by_id(conn, _norm(block_id), visible)
     if row is None:
-        # A block is not a row: it is one of the blocks `blocks/{id}/children` derives for a page,
-        # and Backlot keeps no comment on one, so a block of a page the caller can see is the empty
-        # list real answered on 2026-10-02.
-        visible = auth.visible_ids(request, caller)
-        wanted = _norm(block_id)
-        for page in store.list_documents(conn, "notion", visible_ids=visible, limit=-1):
-            if page["subtype"] != "database" and any(
-                b["id"] == wanted for b in synth.notion_blocks(page["id"], page["content"])
-            ):
-                if query.get("start_cursor") is not None:
-                    return _cursor_refusal(request, query["start_cursor"], comments=True)
-                return _answer(request, _list_obj([], None, "comment"))
-        return _error(
-            request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
-        )
+        # Backlot keeps no comment on a block of a page (see `_page_block`), so one the caller can
+        # see is the empty list real answered on 2026-10-02.
+        if _page_block(conn, visible, _norm(block_id)) is None:
+            return _error(
+                request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
+            )
+        if query.get("start_cursor") is not None:
+            return _cursor_refusal(request, query["start_cursor"], comments=True)
+        return _answer(request, _list_obj([], None, "comment"))
     if row["subtype"] == "database":
         return _error(
             request,

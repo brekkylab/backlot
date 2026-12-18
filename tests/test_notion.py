@@ -2304,6 +2304,35 @@ def test_notion_user_and_block_shape(notion_conn):
     ]
 
 
+def test_page_block_is_read_by_its_id(client, admin_h, tokens):
+    """Each block `blocks/{page}/children` lists is, read by its id, the block the list holds, and
+    lists no children (see `_page_block`). A block of a page a person cannot see is the 404 of a
+    uuid that names nothing, where the page's owner reads it."""
+    empty = [("object", "list"), ("results", []), ("next_cursor", None), ("has_more", False)]
+    empty += [("type", "block"), ("block", {})]
+    hidden = synth.notion_block_id(_SECRET, 0)
+    answered, wanted = {}, {}
+    for version in ("2022-06-28", "2025-09-03", "2026-03-11"):
+        h = {**admin_h, "Notion-Version": version}
+        listed = client.get(f"/notion/v1/blocks/{_RUNBOOK}/children", headers=h).json()["results"]
+        assert listed, version
+        for block in listed:
+            one = client.get(f"/notion/v1/blocks/{block['id']}", headers=h)
+            children = client.get(f"/notion/v1/blocks/{block['id']}/children", headers=h)
+            answered[version, block["id"]] = [
+                (r.status_code, list(r.json().items())[:-1]) for r in (one, children)
+            ]
+            wanted[version, block["id"]] = [(200, list(block.items())), (200, empty)]
+        for who, status in (("ava@acme.com", 404), ("hana@acme.com", 200)):
+            person = {"Authorization": f"Bearer {tokens[who]}", "Notion-Version": version}
+            answered[version, who] = [
+                client.get(f"/notion/v1/blocks/{hidden}{tail}", headers=person).status_code
+                for tail in ("", "/children")
+            ]
+            wanted[version, who] = [status, status]
+    assert answered == wanted
+
+
 @pytest.mark.parametrize("version", ["2022-06-28", "2025-09-03"])
 def test_database_blocks_have_no_children(client, admin_h, version):
     """A database's block has no children and lists none, beside a page that has both (see
@@ -3344,6 +3373,16 @@ _REQUEST_ROWS = [
         {},
         400,
         _INVALID + synth.notion_block_id(_RUNBOOK, 0).upper(),
+    ),
+    (
+        "children of a page's block: a cursor naming that block",
+        "GET",
+        f"/blocks/{synth.notion_block_id(_RUNBOOK, 1)}/children",
+        "start_cursor=" + synth.notion_block_id(_RUNBOOK, 1),
+        None,
+        {},
+        400,
+        _INVALID + synth.notion_block_id(_RUNBOOK, 1),
     ),
     (
         "children: a cursor not a uuid",

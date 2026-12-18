@@ -670,15 +670,16 @@ def _paged(items: list, ids: list[str], start: int, size: int | None):
 
 # The objects below carry real's members in real's order, as api.notion.com answered one object of
 # each kind on 2026-10-20 under 2025-09-03, and under 2022-06-28 too for a page, a row, the block of
-# each and a database: a child block, a data source, the bot and a person beside those.
+# each and a database: a child block, a data source, the bot and a person beside those. A comment's
+# order was measured on 2026-12-15 under 2022-06-28, 2025-09-03 and 2026-03-11.
 
 
 def _partial_user(email: str) -> dict:
     """The user member real puts on `created_by` / `last_edited_by`: `object` and `id` only.
 
     Measured against api.notion.com on 2026-09-30: a page, a row, a block, a database and a data
-    source answer this two-member user there, while `GET /v1/users/{id}` keeps the full person
-    `_user_obj` renders.
+    source answer this two-member user there, and a comment's `created_by` is the same on
+    2026-12-15, while `GET /v1/users/{id}` keeps the full person `_user_obj` renders.
     """
     return {"object": "user", "id": synth.notion_user_id(email or "")}
 
@@ -709,13 +710,16 @@ def _answer(request: Request, payload: dict) -> JSONResponse:
     return JSONResponse(content=body, headers={"x-notion-request-id": request_id})
 
 
-def _user_obj(conn, email: str) -> dict:
+def _user_name(conn, email: str) -> str:
     u = store.get_user(conn, email)
-    name = u["display_name"] if u else (email.split("@")[0] if email else "Unknown")
+    return u["display_name"] if u else (email.split("@")[0] if email else "Unknown")
+
+
+def _user_obj(conn, email: str) -> dict:
     return {
         "object": "user",
         "id": synth.notion_user_id(email or ""),
-        "name": name,
+        "name": _user_name(conn, email),
         "avatar_url": None,
         "type": "person",
         # Real's person member is `email` then `email_verified` under each Notion-Version, the
@@ -1586,8 +1590,15 @@ async def list_comments(request: Request):
             "discussion_id": synth.notion_id(f"disc:{row['id']}"),
             "created_time": synth.rfc3339_minute(c["created_ts"]),
             "last_edited_time": synth.rfc3339_minute(c["created_ts"]),
-            "created_by": _user_obj(conn, c["author_email"]),
+            "created_by": _partial_user(c["author_email"]),
             "rich_text": synth.notion_rich_text(c["body"]),
+            # A comment a person wrote in the app answered `display_name` typed `user`, with
+            # `resolved_name` the `name` `GET /v1/users/{id}` gives that person, and both flags
+            # `false`, under the three versions on 2026-12-17. A corpus comment's author is a
+            # person.
+            "display_name": {"type": "user", "resolved_name": _user_name(conn, c["author_email"])},
+            "original_content_deleted": False,
+            "has_pending_attachments": False,
         }
         for c in page
     ]

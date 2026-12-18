@@ -473,12 +473,17 @@ _PJ_DATETIME = _pj_enum("DateTimeRenderOption", "SERIAL_NUMBER", "FORMATTED_STRI
 # a bang-less `Z` are all "Unable to parse range" while `A:A` and `1:1` answer — and row 0 is not
 # one at all (`A0`, `A1:A0` are unparseable too). One `$` may stand before the column and one before
 # the row, and the echoed range has neither: measured 2026-12-15, `$A$1:$B$2` is `A1:B2`.
-_A1_END = re.compile(r"(?:\$?(?P<col>[A-Za-z]{1,3})(?:\$?(?P<row>\d+))?|\$?(?P<rowonly>\d+))\Z")
+# Sheets values.get and values:batchGet refused Arabic-Indic digits in both A1 and R1C1
+# references on 2026-12-17. Only ASCII digits form a number in either notation.
+_A1_END = re.compile(
+    r"(?:\$?(?P<col>[A-Za-z]{1,3})(?:\$?(?P<row>\d+))?|\$?(?P<rowonly>\d+))\Z", re.ASCII
+)
 #: The largest row number a range can name: measured on Sheets on 2026-12-16, `A214748354` is read
 #: and then refused by the grid rule (`Range (A214748354) exceeds grid limits`), while
 #: `A214748355`, `A1:B214748355` and `1:214748355` are "Unable to parse range" as sent. Leading
 #: zeros do not count toward it: `A` + 4300 zeros + `1` is `A1`, and 4301 nines is unparseable.
 _MAX_A1_ROW = 214748354
+_A1_COLUMN_COUNT = 18278  # A through ZZZ
 # One endpoint in R1C1 notation, which the discovery document names beside A1 for `values.get`'s
 # `range` ("The A1 notation or R1C1 notation of the range to retrieve values from"), and which
 # the LlamaIndex `GoogleSheetsReader` sends for every sheet as `R1C1:R{rowCount}C{columnCount}`.
@@ -520,7 +525,7 @@ _MAX_A1_ROW = 214748354
 _R1C1_MAX_DIGITS = 9
 _R1C1_END = re.compile(
     r"(?P<r>R(?:(?P<rabs>\d+)|\[(?P<rrel>\d+)\])?)?(?P<c>C(?:(?P<cabs>\d+)|\[(?P<crel>\d+)\])?)?\Z",
-    re.IGNORECASE,
+    re.IGNORECASE | re.ASCII,
 )
 
 
@@ -742,7 +747,15 @@ def _a1_range(
     if r0f >= nrows or c0f >= ncols or r0f < 0 or c0f < 0:
         # The START is outside the grid — refused, with the range echoed back unclamped; whole
         # columns by their letters alone and whole rows by their numbers alone (`_a1_axis_name`).
-        if all(e.row is None for e in ends):
+        # Sheets values.get and values:batchGet (2026-12-17) omit letters past ZZZ in a
+        # refused R1C1 range, keeping the row numbers and any column still representable.
+        if notation == "r1c1" and c1 > _A1_COLUMN_COUNT:
+            first = _a1_col_letters(c0f) if c0f < _A1_COLUMN_COUNT else ""
+            if all(e.row is None for e in ends):
+                named = _a1_axis_name(sheet, first, "")
+            else:
+                named = _a1_axis_name(sheet, f"{first}{r0f + 1}", str(r1))
+        elif all(e.row is None for e in ends):
             named = _a1_axis_name(sheet, _a1_col_letters(c0f), _a1_col_letters(c1 - 1))
         elif all(e.col is None for e in ends):
             named = _a1_axis_name(sheet, str(r0f + 1), str(r1))

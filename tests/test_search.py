@@ -373,11 +373,19 @@ def test_gmail_bang_negates_the_term_after_it():
     parses as the `-` search real Gmail answered the same ids for, and the rows it negates
     nothing in parse as the search without it. The quoted rows are left to the phrase match,
     which reads `!` as punctuation."""
-    from backlot.routers.google import _parse_gmail_q
+    from backlot.routers.google import _gmail_bang, _parse_gmail_q
 
     rows = [
         ("!x", "-x"),
         ("(!x)", "-x"),
+        ("!( x)", "-x"),
+        ("!(x ) the", "-x the"),
+        ("!(x", "-(x"),
+        ("!(x the", "(x the"),
+        ('!("x")', '"x"'),
+        ('!(x"the")', '(x"the")'),
+        ('!(x"the x")', '(x"the x")'),
+        ("!_x", "-_x"),
         (".!x", "-x"),
         ("-!x", "-x"),
         ("!!x", "-x"),
@@ -417,7 +425,11 @@ def test_gmail_bang_negates_the_term_after_it():
         ("x!", "x"),
         ("x!!!", "x"),
         ("! x", "x"),
+        ("!\u00a0x", "-x"),
+        ("the!:x", "the -x"),
         ("NOT !x", "x"),
+        ("x NOT  !the", "x NOT -the"),
+        ("the NOT !x", "the NOT -x"),
         ("!NOT x", "x"),
         ("the ! x", "the x"),
         ("the! x", "the x"),
@@ -425,6 +437,15 @@ def test_gmail_bang_negates_the_term_after_it():
         ("!", ""),
         ("!!", ""),
         ("!.", ""),
+        ("(the !)x", "(the )x"),
+        ('!"x"', '"x"'),
+        ('!"the x"', '"the x"'),
+        ('!-"x"', '"x"'),
+        ('-!"x"', '-"x"'),
+        ("bcc:!me", "-bcc:me"),
+        ("from:!!me", "-from:me"),
+        ('subject:!"the"', 'subject:"the"'),
+        ('from:!"me"', 'from:"me"'),
         ('!subject:"the"', 'subject:"the"'),
         ("!(from:me to:me)", "from:me to:me"),
         ("!{x the}", "{x the}"),
@@ -432,6 +453,9 @@ def test_gmail_bang_negates_the_term_after_it():
     assert [(q, _parse_gmail_q(q)) for q, _ in rows] == [
         (q, _parse_gmail_q(want)) for q, want in rows
     ]
+    # and the ones the comment leaves as they are reach the parser as they were sent
+    left = ["label:!inbox", "in:inbox!x", "after:!2026/10/01", "the-!x"]
+    assert [_gmail_bang(q) for q in left] == left
 
 
 def test_gmail_plus_over_the_wire(tmp_path):

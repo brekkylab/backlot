@@ -4099,9 +4099,10 @@ _DRIVE_Q_TOKEN = re.compile(
     r"|(?P<word>[A-Za-z_][A-Za-z0-9_]*))"
 )
 #: What Java's `String.trim` takes off both ends of a string: each character up to U+0020. Drive
-#: files.list refused a `writers` or `readers` value this leaves empty with the 400 at `q`: `''`
-#: in `writers` on 2026-12-15, and `' '`, a tab, U+0001 and U+001F alone in each on 2026-12-17,
-#: where U+00A0 alone listed no file.
+#: files.list refused a `writers`, `readers` or `owners` value this leaves empty with the 400 at
+#: `q`: `''` in `writers` on 2026-12-15, and on 2026-12-17 `' '`, a tab and U+0001 alone in each,
+#: U+001F alone in `writers` and `readers`, and `''`, two spaces, LF, U+000B and U+001C alone in
+#: `owners`, where U+00A0 alone in `writers` or `readers` listed no file.
 _DRIVE_Q_TRIM = "".join(map(chr, range(0x21)))
 # Nesting past this is refused here and read by real: 2,000 parentheses around a term, and 400
 # groups each inside the last one's `and`, were served on 2026-10-21, where 4,000 and 800 overran
@@ -4254,7 +4255,7 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
                 raise unmodelled(field)
             if field not in terms.collections:
                 raise _drive_q_refused()
-            if field in ("writers", "readers") and not (text or "").strip(_DRIVE_Q_TRIM):
+            if field in ("writers", "readers", "owners") and not (text or "").strip(_DRIVE_Q_TRIM):
                 raise _drive_q_refused()
             if field == "parents" and _ascii_lower(text or "") == "root":
                 # `ROOT`, `Root` and `rOoT` listed the files `root` lists, and ` root` and `root `
@@ -4421,12 +4422,15 @@ def _drive_q_eval(node, f: dict, me: str | None, fulltext: dict[str, set[str]]) 
             return any(p in roots for p in f["parents"])
         return value in f["parents"]
     if field == "owners":
-        # `me` is the reference's alias for the caller (`'me' in owners`), resolved through the
-        # identity `sharedWithMe` reads (`_drive_owned_by`).
-        who = value.strip().lower()
-        if who == "me":
+        # `me` as written is the caller `_drive_owned_by` names, and any other value an owner's
+        # address or name, trimmed of `_DRIVE_Q_TRIM` and lower-cased. On real the address in
+        # upper case and with one `k` as U+212A matched the owner, the caller's address with a
+        # space, a tab or U+0001 before it or a space or LF after it listed the caller's files,
+        # and `'ME'`, `'Me'`, `' me'`, `'me '` and a tab before `me` matched no file (Drive
+        # files.list, 2026-12-17).
+        if value == "me":
             return any(_drive_owned_by(owner, me) for owner in f["owners"])
-        return who in f["owners"]
+        return value.strip(_DRIVE_Q_TRIM).lower() in f["owners"]
     if field in ("writers", "readers"):
         # The addresses `_drive_permission_facts` reads off the file's permissions, in any letter
         # case, and the value `me` alone is the caller `_drive_owned_by` names: in the measurement

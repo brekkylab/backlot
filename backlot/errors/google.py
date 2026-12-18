@@ -541,6 +541,25 @@ def invalid_max_results() -> GoogleError:
     )
 
 
+def invalid_start_history_id() -> GoogleError:
+    """Gmail `history.list`'s 400 for a `startHistoryId` it cannot use, as
+    ``routers.google.gmail_history_list`` records it."""
+    return GoogleError(
+        400,
+        "Missing/invalid parameter: startHistoryId",
+        reason="invalidArgument",
+        status="INVALID_ARGUMENT",
+    )
+
+
+def invalid_label_query() -> GoogleError:
+    """Gmail `history.list`'s 400 for a `labelId` that names no label, as
+    ``routers.google.gmail_history_list`` records it."""
+    return GoogleError(
+        400, "Invalid label value in query", reason="invalidArgument", status="INVALID_ARGUMENT"
+    )
+
+
 def failed_precondition(message: str) -> GoogleError:
     """The editor APIs' "right shape, wrong state" 400 — an Office file read as a native doc — and
     Gmail's ``Precondition check failed.`` (``routers.google.gmail_messages_list``)."""

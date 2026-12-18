@@ -313,7 +313,7 @@ default branch only; an older snapshot stays reachable at `contents/{path}?ref=`
 | `users/{u}/threads/{id}` | `format`, `metadataHeaders`, as above |
 | `users/{u}/labels[/{id}]` | |
 | `users/{u}/profile` | |
-| `users/{u}/history` | `startHistoryId` of the `historyId` every read serves, or the one after it, answers that nothing changed; any other is the 404 a client answers with a full sync |
+| `users/{u}/history` | `startHistoryId` of the `historyId` every read serves, or the one after it, answers that nothing changed; any other below 2^63 is the 404 a client answers with a full sync |
 
 Message and thread ids are Gmail-shaped — 16 lowercase hex under 2^63, sharing one id space as the
 real API does — and map back to the corpus document; an id the real API could not parse is refused

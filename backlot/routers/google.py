@@ -3521,10 +3521,13 @@ async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
 
 
 def _gmail_uint64(raw: str) -> int:
-    """One `startHistoryId`, read as :func:`_gmail_uint32` reads `maxResults` but bounded as a
-    uint64; the spellings served and refused are :func:`gmail_history_list`'s."""
-    if _UNSIGNED.fullmatch(raw):
-        number = protojson._bounded_int(raw, (0, 2**64 - 1))
+    """One `startHistoryId`, read as the proto layer reads a uint64 from a query: digits after an
+    optional `+`, below 2**64, around which any ASCII whitespace but a space is dropped, as
+    ``protojson._str_to_int32`` drops it. On 2026-12-18 a tab or a newline at either end of the
+    digits was served, where a space there and `-0` were the TYPE_UINT64 400."""
+    body = raw.strip(protojson._ASCII_SPACE)
+    if raw[:1] != " " and raw[-1:] != " " and _UNSIGNED.fullmatch(body):
+        number = protojson._bounded_int(body, (0, 2**64 - 1))
         if number is not None:
             return number
     raise gerr.invalid_field_value(
@@ -3545,13 +3548,14 @@ _GMAIL_HISTORY_TYPE = protojson.Enum(
 
 
 def _gmail_history_type(raw: str) -> str:
-    """One `historyTypes`, read as :func:`_query_enum` reads an enum, and also by the two other
-    spellings :func:`gmail_history_list` records as served: the name in lowerCamel case and that
-    same name all in lowercase. `HISTORY_TYPE_UNSPECIFIED` is refused however it is spelled."""
+    """One `historyTypes`, read as protobuf reads a lower-camel enum name, its ASCII letters
+    upper-cased against each name with the underscores dropped, and otherwise as
+    :func:`_query_enum` reads an enum. So `messageAdded`, `MessageAdded`, `messageadded` and
+    `MESSAGEADDED` are `MESSAGE_ADDED`, where `M_ESSAGEADDED` and `MESSAGE__ADDED` are refused,
+    measured on 2026-12-18. `HISTORY_TYPE_UNSPECIFIED` is refused however it is spelled."""
+    upper = "".join(c.upper() if c.isascii() else c for c in raw)
     for name in _GMAIL_HISTORY_TYPE.names:
-        first, *rest = name.lower().split("_")
-        camel = first + "".join(word.capitalize() for word in rest)
-        if raw in (camel, camel.lower()):
+        if name.replace("_", "") == upper:
             break
     else:
         name = _query_enum(raw, "history_types", _GMAIL_HISTORY_TYPE)
@@ -3577,25 +3581,13 @@ def _gmail_history_type(raw: str) -> str:
 async def gmail_history_list(user_id: str, request: Request):
     """`users.history.list` over a mailbox that does not change.
 
-    Measured against gmail.googleapis.com on 2026-12-15 with a Workspace user's `gmail.readonly`
-    token on its own mailbox, `N` the `historyId` `users.getProfile` had just served:
-
-    - `startHistoryId` of `N` or `N+1`, also spelled `0N` or `+N`, answered `{"historyId": "N"}`,
-      with no `history` and no `nextPageToken`; `0`, `1`, `1000`, `N+2` up to `N+100000` and
-      2**63 - 1 were the 404. The last repeat is read: `1&N` was served and `N&1` the 404.
-    - No `startHistoryId`, 2**63 and 2**64 - 1 were `Missing/invalid parameter: startHistoryId`;
-      an empty value, `abc`, `-1`, `1.5` and 2**64 were the TYPE_UINT64 400 quoting the value.
-    - `maxResults` of `1`, `500`, `501` and 2**31 - 1 were served; `0`, 2**31 and 2**32 - 1 were
-      `Invalid maxResults`; an empty value, `abc`, `-1` and 2**32 the TYPE_UINT32 400.
-    - An empty `pageToken` was served and `zzz` was `Invalid pageToken`.
-    - `labelId` of `INBOX`, `STARRED`, `CATEGORY_UPDATES` and `Label_1`, a user label that mailbox
-      held, were served; `NOPE`, `inbox` and an empty value were `Invalid label value in query`,
-      the last repeat read (`NOPE&INBOX` served, `INBOX&NOPE` refused). The mailboxes Backlot
-      serves hold only `_SYSTEM_LABELS` (`gmail_labels`), so those are the labels a `labelId` may
-      name here.
-    - `historyTypes` of `messageAdded`, `messageDeleted`, `labelAdded`, `labelRemoved`,
-      `MESSAGE_ADDED`, `messageadded`, `1` and two together were served; `bogus`,
-      `historyTypeUnspecified`, `0` and an empty value were the enum 400 quoting the value.
+    Measured against gmail.googleapis.com on 2026-12-15 and 2026-12-18 with a Workspace user's
+    `gmail.readonly` token on its own mailbox, `N` the `historyId` `users.getProfile` had just
+    served; `_HISTORY_ROWS` holds the requests. `startHistoryId` of `N` or `N+1` answered
+    `{"historyId": "N"}`, with no `history` and no `nextPageToken`. `startHistoryId`, `maxResults`,
+    `pageToken` and `labelId` are read from their last repeat, and a `labelId` that starts `Label_`
+    was served whether or not the mailbox held a label of that id. Real also read a `pageToken` of
+    decimal digits, `0` and `1` served and `2` the 404, which :func:`_gmail_page_token` refuses.
 
     The refusals come in this order:
 
@@ -3603,8 +3595,8 @@ async def gmail_history_list(user_id: str, request: Request):
     - another user's mailbox (:func:`_refuse_another_mailbox`);
     - a `startHistoryId` not sent, or 2**63 or more;
     - `startHistoryId=0`, the 404;
-    - a `pageToken` that does not read, then a `maxResults` out of range, then a `labelId` that
-      names no label;
+    - a `pageToken` that does not read, then a `maxResults` out of range, then a `labelId` it does
+      not read;
     - a `startHistoryId` the mailbox does not hold, the 404.
     """
     caller = _require(request)
@@ -3625,7 +3617,11 @@ async def gmail_history_list(user_id: str, request: Request):
     if sizes and (sizes[-1] == 0 or sizes[-1] >= 2**31):
         raise gerr.invalid_max_results()
     labels = request.query_params.getlist("labelId")
-    if labels and labels[-1] not in _SYSTEM_LABELS:
+    if labels and not (
+        labels[-1] in _SYSTEM_LABELS
+        or labels[-1] in ("ORANGE_STAR", "RED_STAR", "BLUE_STAR", "GREEN_STAR", "PURPLE_STAR")
+        or labels[-1].startswith("Label_")
+    ):
         raise gerr.invalid_label_query()
     if starts[-1] not in (_GMAIL_HISTORY_ID, _GMAIL_HISTORY_ID + 1):
         raise gerr.not_found_entity()

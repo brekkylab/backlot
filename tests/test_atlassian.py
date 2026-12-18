@@ -12834,8 +12834,8 @@ _JSON = "application/json"
 
 
 #: Rows for the operation Jira serves at `policies/{id}` that neither of its documents publishes,
-#: each (method, path, credential, `Content-Type`, body, status), as
-#: ``_JIRA_OUTSIDE_THE_DOCUMENT`` in ``backlot.routers.atlassian`` carries the measurement for.
+#: each (method, path, credential, `Content-Type`, body, status) and an `Accept` where one is sent,
+#: as ``_JIRA_OUTSIDE_THE_DOCUMENT`` in ``backlot.routers.atlassian`` carries the measurement for.
 _POLICY = "/atlassian/rest/api/{version}/policies/999999999"
 _POLICY_ROWS = [
     *(
@@ -12845,13 +12845,26 @@ _POLICY_ROWS = [
             # a method real does not serve there is its 405, with a credential and without
             ("GET", "none", (None, None, 405)),
             ("GET", "admin", (None, None, 405)),
+            ("GET", "pair", (None, None, 405)),
+            ("HEAD", "none", (None, None, 405)),
             ("POST", "none", (_JSON, "{}", 405)),
             ("POST", "admin", (_JSON, "{}", 405)),
-            # with no credential, the two it serves and an `OPTIONS` are the 401, whatever the type
+            # ...ahead of the 406 an `Accept` that admits no JSON draws from the two it serves,
+            # whoever asks, which comes ahead of the 401, the gap and a type they do not take
+            ("GET", "none", (None, None, 405, "text/html")),
+            ("PUT", "none", (_JSON, "{}", 406, "text/html")),
+            ("DELETE", "none", (None, None, 406, "application/xml")),
+            ("PUT", "pair", (_JSON, "{}", 406, "text/html")),
+            ("PUT", "admin", ("text/plain", "x", 406, "text/html")),
+            ("DELETE", "admin", (None, None, 406, "text/html")),
+            # with no credential it resolves, the two it serves and an `OPTIONS` are the 401,
+            # whatever the type
             ("PUT", "none", (_JSON, "{}", 401)),
             ("PUT", "none", ("text/plain", "x", 401)),
             ("DELETE", "none", (None, None, 401)),
+            ("PUT", "pair", (_JSON, "{}", 401)),
             ("OPTIONS", "none", (None, None, 401)),
+            ("OPTIONS", "none", (None, None, 401, "application/xml")),
             # with one, a write is the gap, as on the published Policies writes, and the `OPTIONS`
             # real's 200
             ("PUT", "admin", (_JSON, "{}", 404)),
@@ -12870,18 +12883,30 @@ _POLICY_ROWS = [
 ]
 
 
-def _policy_answer(client, admin_h, method, path, credential, content_type, body, status):
-    headers = dict(admin_h) if credential == "admin" else {}
+def _policy_answer(
+    client, admin_h, method, path, credential, content_type, body, status, accept=None
+):
+    headers = dict({"admin": admin_h, "pair": FAILED_PAIR}.get(credential, {}))
     if content_type is not None:
         headers["Content-Type"] = content_type
+    if accept is not None:
+        headers["Accept"] = accept
     r = client.request(method, path, headers=headers, content=body)
     assert r.status_code == status, r.text
     echoed = path.removeprefix("/atlassian")
     if status == 405:
         assert r.headers["content-type"] == errors_atlassian.PROBLEM_JSON
-        assert r.json()["detail"] == f"Method '{method}' is not supported."
-        assert r.json()["instance"] == echoed
         assert sorted(r.headers["allow"].split(", ")) == ["DELETE", "PUT"]
+        if method == "HEAD":
+            assert r.content == b""
+        else:
+            assert r.json()["detail"] == f"Method '{method}' is not supported."
+            assert r.json()["instance"] == echoed
+    elif status == 406:
+        assert r.headers["content-type"] == errors_atlassian.PROBLEM_JSON
+        assert r.headers["accept"] == _JSON
+        assert r.json()["detail"] == "Acceptable representations: [application/json]."
+        assert r.json()["instance"] == echoed
     elif status == 401:
         assert r.content == b"Client must be authenticated to access this resource."
         assert r.headers["www-authenticate"] == 'OAuth realm="http%3A%2F%2Ftestserver"'
@@ -12889,15 +12914,13 @@ def _policy_answer(client, admin_h, method, path, credential, content_type, body
         assert r.json()["detail"] == f"No endpoint {method} {echoed}."
     else:
         assert r.content == b""
-        assert r.headers["allow"] == "PUT,DELETE,OPTIONS"
+        assert r.headers["allow"] == "DELETE,PUT,OPTIONS"
         assert r.headers["content-type"] == errors_atlassian.JIRA_OPTIONS_MEDIA_TYPE
 
 
 def test_jira_answers_the_policy_writes_its_documents_do_not_publish(client, admin_h):
     """Pins what real answers at `policies/{id}` on both mounts, an operation no row of the
-    baseline names: the 405 naming `PUT` and `DELETE` to `GET` and `POST`, the 401 to those two
-    and an `OPTIONS` with no credential, and with one the gap's 404 to the writes and real's 200
-    to the `OPTIONS`."""
+    baseline names, as :func:`backlot.routers.atlassian._jira_outside_the_document` gives it."""
     assert _failures(_policy_answer, _POLICY_ROWS, client, admin_h) == {}
 
 

@@ -775,6 +775,7 @@ def test_gmail_body_roundtrip(client, admin_h, ro_conn):
         headers=admin_h,
         params={"format": "full"},
     ).json()
+    assert {"labelIds", "snippet", "sizeEstimate"} <= set(m)
     body = base64.urlsafe_b64decode(_gmail_plain(m["payload"])).decode()
     assert body == doc["content"]
     subj = next(h["value"] for h in m["payload"]["headers"] if h["name"] == "Subject")
@@ -2860,53 +2861,6 @@ def _gerr(resp):
     return body["error"]
 
 
-def test_google_errors_use_googles_envelope(client, admin_h):
-    """`google-api-python-client` reads `error.message` to build HttpError, so `{"detail": …}` left
-    every error unreadable to the one client Backlot exists to serve."""
-    r = client.get("/drive/v3/files", headers=admin_h, params={"fields": "totallyBogusField"})
-    assert r.status_code == 400
-    e = _gerr(r)
-    assert e["code"] == 400
-    assert e["message"] == "Invalid field selection totallyBogusField"
-    assert "detail" not in r.json()
-    # non-Google paths keep FastAPI's default envelope
-    assert "detail" in client.get("/no-such-route").json()
-
-
-def test_drive_errors_carry_the_legacy_errors_array(client, admin_h):
-    """Drive v3 always sends `errors[]` with a `reason` a client can branch on, and repeats the
-    message inside it. It does NOT send `status` for a parameter failure — measured."""
-    e = _gerr(client.get("/drive/v3/files", headers=admin_h, params={"fields": "nope"}))
-    assert e["errors"] == [
-        {
-            "message": "Invalid field selection nope",
-            "domain": "global",
-            "reason": "invalidParameter",
-            "location": "fields",
-            "locationType": "parameter",
-        }
-    ]
-    assert "status" not in e, "Drive omits status on parameter failures"
-
-
-def test_editor_api_errors_carry_status_and_no_errors_array(client, admin_h):
-    """The editor APIs are the mirror image of Drive: `status`, never `errors[]` — measured."""
-    doc = _drive_find(client, admin_h, "Brand")["id"]
-    e = _gerr(client.get(f"/sheets/v4/spreadsheets/{doc}", headers=admin_h))
-    assert e["code"] == 404 and e["status"] == "NOT_FOUND"
-    assert e["message"] == "Requested entity was not found."
-    assert "errors" not in e
-
-
-def test_gmail_errors_carry_both(client, admin_h):
-    """Gmail sends `errors[]` AND `status` — measured, and the only family that does both."""
-    # a well-formed but unknown id; a non-hex one is 400 "Invalid id value"
-    e = _gerr(client.get("/gmail/v1/users/me/messages/00000000deadbeef", headers=admin_h))
-    assert e["code"] == 404 and e["status"] == "NOT_FOUND"
-    assert e["message"] == "Requested entity was not found."
-    assert e["errors"][0]["reason"] == "notFound"
-
-
 # (path, params, code, status, reason, location) — one row per measured case.
 GOOGLE_ERROR_CASES = [
     ("/drive/v3/files", {"fields": "bogus"}, 400, None, "invalidParameter", "fields"),
@@ -2934,13 +2888,6 @@ def test_google_error_reasons_match_the_real_api(
     assert err0.get("location") == location
     if location is not None:
         assert err0["locationType"] == "parameter"
-
-
-def test_drive_not_found_names_the_file_id(client, admin_h):
-    """Measured: `File not found: {id}.` — the id is in the message, so a batch caller can tell
-    which of its requests failed."""
-    e = _gerr(client.get("/drive/v3/files/abc123xyz", headers=admin_h))
-    assert e["message"] == "File not found: abc123xyz."
 
 
 @pytest.mark.parametrize(
@@ -3450,6 +3397,7 @@ _UNKNOWN_SHARED_DRIVE = [
     ("includeItemsFromAllDrives", "true"),
     ("supportsAllDrives", "true"),
 ]
+_CORPUS_AND_CORPORA = [("corpus", "user"), ("corpora", "user")]
 
 _REFUSAL_ORDER = [
     ([("q", "'nope' in parents"), ("pageSize", "1001")], 400, "page_size"),
@@ -3555,13 +3503,26 @@ _REFUSAL_ORDER = [
     ([*_UNKNOWN_SHARED_DRIVE, ("q", "'nosuchparent' in parents")], 404, "driveId"),
     ([*_UNKNOWN_SHARED_DRIVE, ("q", "fullText contains 'a'"), ("orderBy", "name")], 404, "driveId"),
     ([*_UNKNOWN_SHARED_DRIVE, ("pageToken", "bogus")], 404, "driveId"),
+    ([("corpus", "bogus"), ("pageSize", "1001")], 400, None),
+    ([("corpus", "bogus"), ("fields", "files(id),")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("pageSize", "1001")], 400, "page_size"),
+    ([*_CORPUS_AND_CORPORA, ("fields", "files(id),")], 400, "fields"),
+    ([*_CORPUS_AND_CORPORA, ("orderBy", "zzz")], 400, "orderBy"),
+    ([*_CORPUS_AND_CORPORA, ("orderBy", "name,name")], 403, "orderBy"),
+    ([*_CORPUS_AND_CORPORA, ("spaces", "bogus")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("includePermissionsForView", "bogus")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("includeItemsFromAllDrives", "true")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("q", "nosuch")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("pageToken", "BOGUS")], 400, None),
+    ([*_CORPUS_AND_CORPORA, ("fields", "bogus")], 400, None),
 ]
 
 
 def test_drive_files_list_refuses_in_reals_order(client, admin_h):
     """Two values at once, refused in the order `drive_files_list`'s comment records, where a `q`
-    with a `fullText` term and an `orderBy` count as one, the 403. A `pageSize` the proto layer
-    cannot read has no `location`."""
+    with a `fullText` term and an `orderBy` count as one, the 403, and a `corpus` and a `corpora`
+    as one, the 400. Neither that 400 nor the one for a `pageSize` or `corpus` the proto layer
+    cannot read has a `location`."""
     answered = {}
     for query, *_ in _REFUSAL_ORDER:
         e = _gerr(client.get("/drive/v3/files", headers=admin_h, params=query))
@@ -3597,9 +3558,28 @@ _CORPORA_TAKEN = [
     [("corpora", "user\xa0")],
     [("corpora", "user"), ("corpora", "bogus")],
     [("corpus", "user")],
+    [("corpus", "User")],
+    [("corpus", "DOMAIN")],
+    [("corpus", "1")],
+    [("corpus", "2")],
+    [("corpus", "user"), ("corpus", "domain")],
+    [("corpus", "user"), ("corpora", "")],
+    [("corpus", "user"), ("corpora", ""), ("corpora", "user")],
 ]
 
-# (query, code, reason, location, message), as `_drive_listed_spaces` records real's answers.
+_CORPUS_REFUSED = (
+    "Invalid value at 'corpus' "
+    '(type.googleapis.com/google.apps.drive.v3.DriveFilesListRequest.CorpusWrapper.Corpus), "%s"'
+)
+_EXCLUSIVE = (
+    400,
+    "corpusCorporaMutuallyExclusive",
+    None,
+    "Corpus and corpora are mutually exclusive options.",
+)
+
+# (query, code, reason, location, message), as `_drive_listed_spaces` and `_drive_corpus` record
+# real's answers.
 _SPACES_AND_CORPORA = [
     ([("spaces", "bogus")], 400, "invalid", "space", "Invalid Value"),
     ([("spaces", "dRiVe")], 400, "invalid", "space", "Invalid Value"),
@@ -3629,6 +3609,33 @@ _SPACES_AND_CORPORA = [
     ([("corpora", " ")], 400, "invalid", None, "Invalid Value"),
     ([("corpora", "user\x00")], 400, "invalid", None, "Invalid Value"),
     ([("corpora", "bogus"), ("corpora", "user")], 400, "invalid", None, "Invalid Value"),
+    ([("corpus", "bogus")], 400, "invalid", None, _CORPUS_REFUSED % "bogus"),
+    ([("corpus", "")], 400, "invalid", None, _CORPUS_REFUSED % ""),
+    ([("corpus", "user ")], 400, "invalid", None, _CORPUS_REFUSED % "user "),
+    ([("corpus", "0")], 400, "invalid", None, _CORPUS_REFUSED % "0"),
+    ([("corpus", "3")], 400, "invalid", None, _CORPUS_REFUSED % "3"),
+    (
+        [("corpus", "CORPUS_UNSPECIFIED")],
+        400,
+        "invalid",
+        None,
+        _CORPUS_REFUSED % "CORPUS_UNSPECIFIED",
+    ),
+    ([("corpus", "allDrives")], 400, "invalid", None, _CORPUS_REFUSED % "allDrives"),
+    ([("corpus", "user"), ("corpus", "bogus")], 400, "invalid", None, _CORPUS_REFUSED % "bogus"),
+    ([("corpus", "bogus"), ("corpora", "user")], 400, "invalid", None, _CORPUS_REFUSED % "bogus"),
+    (
+        [("corpus", "bogus"), ("supportsAllDrives", "zzz")],
+        400,
+        "invalid",
+        None,
+        _CORPUS_REFUSED % "bogus" + "\nInvalid value at 'supports_all_drives' (TYPE_BOOL), \"zzz\"",
+    ),
+    ([("corpus", "user"), ("corpora", "user")], *_EXCLUSIVE),
+    ([("corpus", "domain"), ("corpora", "bogus")], *_EXCLUSIVE),
+    ([("corpus", "user"), ("corpora", " ")], *_EXCLUSIVE),
+    ([("corpus", "user"), ("corpora", "user"), ("corpora", "")], *_EXCLUSIVE),
+    ([("corpus", "user"), ("corpora", "drive"), ("driveId", "x")], *_EXCLUSIVE),
 ]
 
 
@@ -3842,9 +3849,10 @@ _VALUE_ESCAPES = [
     ("a%C3%A9b", "a\u00e9b"),
 ]
 _PERMS_OF_DOC = "/drive/v3/files/{doc}/permissions"
+_ANYONE_ON_DOC = _PERMS_OF_DOC + "/anyoneWithLink"
 # Masks real refused on a Google Workspace member's `files.get`, `files.list`, `permissions.list`,
-# `drives.list` and `about`: a mask that is not one is named whole, an unknown name alone, the first
-# in the mask's order.
+# `permissions.get`, `drives.list` and `about`: a mask that is not one is named whole, an unknown
+# name alone, the first in the mask's order.
 _MASKS_REFUSED = (
     [
         (_DOC, mask, mask)
@@ -3907,6 +3915,10 @@ _MASKS_REFUSED = (
     + [
         (_PERMS_OF_DOC, "permissions(permissionDetails(zzz))", "zzz"),
         ("/drive/v3/drives", "drives(capabilities/zzz)", "zzz"),
+    ]
+    + [
+        (_ANYONE_ON_DOC, mask, subject)
+        for mask, subject in [("zzz", "zzz"), ("permissions(role)", "permissions"), ("id,", "id,")]
     ]
     + [
         ("/drive/v3/about", mask, subject)
@@ -4207,6 +4219,7 @@ _DRIVE_CHECK_ROWS = [
     # the routes that declare no such check
     ("/drive/v3/files/{doc}/export", "mimeType=text/plain&acknowledgeAbuse=true", "admin", _SERVED),
     ("/drive/v3/about", "fields=user&includeItemsFromAllDrives=true", "admin", _SERVED),
+    ("/drive/v3/about", "", "admin", _FIELDS_REQUIRED),
     # `includePermissionsForView` takes only `published`
     ("/drive/v3/files", "includePermissionsForView=published", "admin", _SERVED),
     ("/drive/v3/files/{doc}", "includePermissionsForView=published", "admin", _SERVED),
@@ -4264,6 +4277,18 @@ _DRIVE_CHECK_ROWS = [
     ("/drive/v3/files/{doc}/permissions", "pageSize=0&pageSize=2&useDomainAdminAccess=true", "admin", _UNKNOWN),
     ("/drive/v3/files/{nope}/permissions", "pageSize=0&pageSize=2", "admin", _UNKNOWN),
     ("/drive/v3/files/{hidden}/permissions", "pageSize=0&pageSize=2", "mia", _UNKNOWN),
+    # `permissions.get`: the checks `permissions.list` makes ahead of its file lookup but the page's
+    # and `includePermissionsForView`'s, then the permission
+    (_ANYONE_ON_DOC, "", "admin", _SERVED),
+    (_ANYONE_ON_DOC, "supportsAllDrives=zzz", "admin", _TYPED),
+    (_ANYONE_ON_DOC, "useDomainAdminAccess=true", "admin", _NOT_FOUND),
+    *[(_ANYONE_ON_DOC, query, "admin", _SERVED) for query in ("includePermissionsForView=bogus", "pageSize=x", "pageToken=zzz")],
+    (_PERMS_OF_DOC + "/zzz", "", "admin", (404, "notFound", "permissionId", "Permission not found: zzz.")),
+    (_PERMS_OF_DOC + "/zzz", "fields=zzz", "admin", (404, "notFound", "permissionId", None)),
+    (_PERMS_OF_DOC + "/zzz", "fields=id%2C", "admin", _mask_refused("id,")),
+    (_PERMS_OF_DOC + "/zzz", "includePermissionsForView=bogus", "admin", (404, "notFound", "permissionId", None)),
+    ("/drive/v3/files/{nope}/permissions/zzz", "", "admin", _NOT_FOUND),
+    ("/drive/v3/files/{hidden}/permissions/zzz", "", "mia", _NOT_FOUND),
     ("/drive/v3/drives", "useDomainAdminAccess=true", "admin", _ADMIN_ONLY),
     ("/drive/v3/drives", "useDomainAdminAccess=TRUE", "admin", _ADMIN_ONLY),
     ("/drive/v3/drives", "useDomainAdminAccess=true&useDomainAdminAccess=false", "admin", _ADMIN_ONLY),
@@ -4395,9 +4420,9 @@ def test_drive_answers_every_other_check_with_reals_status_and_reason(
 
 
 def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
-    """The answers `files.export`, `files.get` and `permissions.list` record for a folder, for each
-    caller, and the ones Docs and Sheets record for mia: `Private` holds only a file mia cannot
-    read, so it is the folder she cannot see."""
+    """The answers `files.export`, `files.get`, `permissions.list` and `permissions.get` record for
+    a folder, for each caller, and the ones Docs and Sheets record for mia: `Private` holds only a
+    file mia cannot read, so it is the folder she cannot see."""
     s = tiny_corpus(
         tmp_path,
         [
@@ -4447,6 +4472,7 @@ def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
                 name,
             )
         files, perms = "/drive/v3/files/{}", "/drive/v3/files/{}/permissions"
+        perm = perms + "/zzz"
         docs, sheets = "/docs/v1/documents/{}", "/sheets/v4/spreadsheets/{}"
         for route, query, caller, name, status, answer in [
             (files, {}, "admin", "Private", 200, None),
@@ -4467,6 +4493,11 @@ def test_reads_of_a_folder_the_caller_cannot_see(tmp_path):
             (perms, {}, "mia", "nope", 404, "notFound"),
             (perms, {"pageSize": "0"}, "mia", "Private", 400, "invalidParameter"),
             (perms, {"pageToken": "bad"}, "mia", "Private", 400, "invalid"),
+            (perm, {}, "admin", "Private", 404, "notFound"),
+            (perm, {}, "ava", "Private", 403, "insufficientFilePermissions"),
+            (perm, {"fields": "zzz"}, "ava", "Private", 403, "insufficientFilePermissions"),
+            (perm, {}, "mia", "Private", 404, "notFound"),
+            (perm, {}, "mia", "Shared", 403, "insufficientFilePermissions"),
             (docs, {}, "mia", "Private", 400, "INVALID_ARGUMENT"),
             (docs, {}, "mia", "nope", 404, "NOT_FOUND"),
             (sheets, {}, "mia", "Private", 400, "INVALID_ARGUMENT"),
@@ -4549,15 +4580,21 @@ def test_a_typed_refusal_comes_after_the_credential_and_before_the_lookup(
 
 
 def test_drive_a_blank_fields_mask_selects_nothing(client, admin_h):
-    """The blank mask `_drive_project_one` describes, on a listing, a file and a folder, and
-    `about`'s missing-mask 400 for the same mask. An absent mask is the default object."""
+    """The blank mask `_drive_project_one` describes, on a listing, a file, a folder and a
+    permission, and `about`'s missing-mask 400 for the same mask. An absent mask is the default
+    object."""
     doc = _drive_find(client, admin_h, "Brand")["id"]
     folder = client.get(
         "/drive/v3/files",
         headers=admin_h,
         params={"q": "mimeType='application/vnd.google-apps.folder'"},
     ).json()["files"][0]["id"]
-    paths = ("/drive/v3/files", f"/drive/v3/files/{doc}", f"/drive/v3/files/{folder}")
+    paths = (
+        "/drive/v3/files",
+        f"/drive/v3/files/{doc}",
+        f"/drive/v3/files/{folder}",
+        f"/drive/v3/files/{doc}/permissions/anyoneWithLink",
+    )
     assert {
         path: bool(client.get(path, headers=admin_h).json()) for path in paths
     } == dict.fromkeys(paths, True)
@@ -4647,6 +4684,10 @@ _MASKS_SERVED = [
     (_PERMS_OF_DOC, "permissions(role())", {"permissions"}, {"role"}),
     (_PERMS_OF_DOC, "permissions(type())", {"permissions"}, {"type"}),
     (_PERMS_OF_DOC, "permissions(kind())", {"permissions"}, {"kind"}),
+    (_PERMS_OF_DOC, "permissions(allowFileDiscovery())", {"permissions"}, {"allowFileDiscovery"}),
+    (_ANYONE_ON_DOC, "role()", {"role"}, None),
+    (_ANYONE_ON_DOC, "allowFileDiscovery()", {"allowFileDiscovery"}, None),
+    (_ANYONE_ON_DOC, "allowFileDiscovery(),role", {"allowFileDiscovery", "role"}, None),
     (_PERMS_OF_DOC + "?pageSize=1", "nextPageToken()", {"nextPageToken"}, None),
     (_PERMS_OF_DOC, "permissions(emailAddress())", {"permissions"}, set()),
     (_PERMS_OF_DOC, "permissions( )", {"permissions"}, set()),
@@ -4771,6 +4812,12 @@ _MASKS_TRIMMED = [
     ("/drive/v3/files", "files(owners(*),owners(kind))", {f"files/owners/{k}" for k in _USER}),
     ("/drive/v3/files", "files(owners(),owners(kind))", {"files"}),
     (_PERMS_OF_DOC, "permissions(permissionDetails(role))", {"permissions/permissionDetails/role"}),
+    (_ANYONE_ON_DOC, "permissionDetails(role)", {"permissionDetails/role"}),
+    (
+        _ANYONE_ON_DOC,
+        "role, emailAddress,displayName, permissionDetails(role)",
+        {"role", "permissionDetails/role"},
+    ),
     (_PERMS_OF_DOC, "permissions(permissionDetails/role)", {"permissions/permissionDetails/role"}),
     (_PERMS_OF_DOC, "permissions/permissionDetails/role", {"permissions/permissionDetails/role"}),
     (
@@ -6726,33 +6773,13 @@ def test_a_callback_changes_nothing_outside_google(client, admin_h):
     assert jira.text == json.dumps(jira.json(), separators=(",", ":"))
 
 
-# --- Gmail: typed response schema, unchanged responses ------------------------------------
+# --- Gmail: typed response schema ------------------------------------------------------------
 
 
 def test_gmail_messages_has_typed_response_schema(client):
     op = client.get("/openapi.json").json()["paths"]["/gmail/v1/users/{user_id}/messages"]["get"]
     schema = op["responses"]["200"]["content"]["application/json"]["schema"]
     assert schema != {}
-
-
-def test_gmail_responses_unchanged_by_enrichment(client, admin_h):
-    lst = client.get("/gmail/v1/users/me/messages", headers=admin_h).json()
-    assert "messages" in lst and "resultSizeEstimate" in lst
-    if lst["messages"]:
-        mid = lst["messages"][0]["id"]
-        msg = client.get(
-            f"/gmail/v1/users/me/messages/{mid}", params={"format": "full"}, headers=admin_h
-        ).json()
-        for k in (
-            "id",
-            "threadId",
-            "labelIds",
-            "snippet",
-            "internalDate",
-            "sizeEstimate",
-            "payload",
-        ):
-            assert k in msg, f"gmail message missing {k} (fidelity regression)"
 
 
 # --- OpenAPI enrichment: drive ------------------------------------------------------------
@@ -6773,10 +6800,7 @@ def _drive_find(client, admin_h, name_substr, fields=None):
 
 
 def test_drive_responses_unchanged_by_enrichment(client, admin_h):
-    lst = client.get("/drive/v3/files", headers=admin_h).json()
-    assert lst["kind"] == "drive#fileList" and "files" in lst
     doc = _drive_find(client, admin_h, "Brand")
-    assert doc is not None
     full = client.get(
         f"/drive/v3/files/{doc['id']}", headers=admin_h, params={"fields": "*"}
     ).json()
@@ -6791,25 +6815,7 @@ def test_drive_responses_unchanged_by_enrichment(client, admin_h):
         "webViewLink",
         "capabilities",
     ):
-        assert k in full, f"drive file missing {k} (fidelity regression)"
-    # permissions.list has to resolve the same served id, for an actual FILE and not only for the
-    # folder id `test_drive_folder_permissions_resolve` covers -- both routes
-    # resolve through store.gdrive_by_id now, and only the folder path was exercised before.
-    perms = client.get(f"/drive/v3/files/{doc['id']}/permissions", headers=admin_h)
-    assert perms.status_code == 200
-
-
-def test_drive_export_and_media_stay_non_json(client, admin_h):
-    # A native doc exports as a raw Response; response_model must NOT be attached to these.
-    doc = _drive_find(client, admin_h, "Brand")
-    exp = client.get(
-        f"/drive/v3/files/{doc['id']}/export", params={"mimeType": "text/plain"}, headers=admin_h
-    )
-    assert exp.status_code == 200 and "application/json" not in exp.headers["content-type"]
-    # A binary (pdf) downloads raw via alt=media.
-    pdf = _drive_find(client, admin_h, "Whitepaper")
-    med = client.get(f"/drive/v3/files/{pdf['id']}", params={"alt": "media"}, headers=admin_h)
-    assert med.status_code == 200 and "application/json" not in med.headers["content-type"]
+        assert k in full, k
 
 
 # Real's 503 body for a download carrying a `callback`, to the byte: measured 2026-10-07 over the
@@ -7100,7 +7106,7 @@ def test_the_alt_that_downloads_is_read_the_way_every_other_alt_is(client, admin
     so a client that upper-cased the value got JSON where real gave it a file."""
     url = f"/drive/v3/files/{_drive_find(client, admin_h, 'Whitepaper')['id']}"
     raw = client.get(url, params={"alt": "media"}, headers=admin_h)
-    assert raw.status_code == 200
+    assert raw.status_code == 200 and "application/json" not in raw.headers["content-type"]
     for spelling in ("MEDIA", "Media"):
         r = client.get(url, params={"alt": spelling}, headers=admin_h)
         assert (r.status_code, r.content) == (200, raw.content), spelling
@@ -7184,21 +7190,6 @@ def test_drive_shared_items_carry_shared_with_me_time(client, tokens_yaml):
     assert (
         client.get(f"/drive/v3/files/{one['id']}", headers=mia, params={"fields": "*"}).json()
         == one
-    )
-
-
-def test_drive_shared_with_me_time_needs_a_caller(client, admin_h):
-    """The admin/service token is not a Drive user, so nothing was shared *with* it — no timestamp
-    to invent. `orderBy` on the field still answers (all-equal keys), as real Drive does for nulls."""
-    files = client.get("/drive/v3/files", headers=admin_h, params={"pageSize": 20}).json()["files"]
-    assert files and all("sharedWithMeTime" not in f for f in files)
-    assert (
-        client.get(
-            "/drive/v3/files",
-            headers=admin_h,
-            params={"pageSize": 5, "orderBy": "sharedWithMeTime"},
-        ).status_code
-        == 200
     )
 
 
@@ -8369,21 +8360,9 @@ def test_drive_order_by_is_refused_where_real_refuses_it(client, admin_h):
     }
 
 
-def test_drive_invalid_fields_mask_is_rejected(client, admin_h):
-    """Accepting an unknown field name and yielding empty file objects (200 {}) lets a typo or a
-    stale field name in a consumer's mask pass every Backlot-backed test and 400 in production."""
-    r = client.get(
-        "/drive/v3/files",
-        headers=admin_h,
-        params={"pageSize": 1, "fields": "files(totallyBogusField)"},
-    )
-    assert r.status_code == 400
-    assert "totallyBogusField" in r.json()["error"]["message"]
-    bad_top = client.get(
-        "/drive/v3/files", headers=admin_h, params={"pageSize": 1, "fields": "bogusTop,files(id)"}
-    )
-    assert bad_top.status_code == 400
-    # a documented field Backlot does not synthesize is still valid (real Drive omits it, 200)
+def test_drive_a_mask_may_name_a_documented_field_it_does_not_serve(client, admin_h):
+    """A documented field Backlot does not synthesize (`thumbnailLink`) is a valid mask name,
+    omitted, 200, as real Drive answers."""
     ok = client.get(
         "/drive/v3/files",
         headers=admin_h,
@@ -8417,6 +8396,7 @@ def test_drive_files_answer_the_default_keys_with_no_mask(client, admin_h):
     """With no mask a file is `kind`, `id`, `name` and `mimeType`, listed and read by id, a folder
     as well as a stored file, in a listing's order and in a read's."""
     listing = client.get("/drive/v3/files", headers=admin_h, params={"pageSize": 2}).json()
+    assert listing["kind"] == "drive#fileList"
     folders = client.get(
         "/drive/v3/files", headers=admin_h, params={"q": f"mimeType='{FOLDER_MIME}'", "pageSize": 1}
     ).json()
@@ -8480,19 +8460,6 @@ def test_drive_folder_permissions_resolve(client, admin_h):
     assert perms.status_code == 200 and perms.json()["permissions"]
 
 
-def test_drive_native_docs_report_size(client, admin_h):
-    """Google populates `size` for binary content *and for Docs Editors files*; Backlot omitted
-    it on native rows, which taught implementors something false about the API."""
-    doc = _drive_find(client, admin_h, "Brand", fields="files(*)")
-    assert doc["mimeType"] == DOC_MIME
-    assert int(doc["size"]) > 0
-    assert "md5Checksum" not in doc  # real Drive omits checksums on native files
-    folder = client.get(
-        "/drive/v3/files", headers=admin_h, params={"q": "'root' in parents", "pageSize": 1}
-    ).json()["files"][0]
-    assert "size" not in folder  # ...but not for folders or shortcuts
-
-
 @pytest.mark.parametrize(
     "mime, export, link",
     [
@@ -8519,7 +8486,10 @@ def test_drive_native_files_carry_export_links_and_quota(client, admin_h, mime, 
     files = client.get(
         "/drive/v3/files",
         headers=admin_h,
-        params={"q": f"mimeType='{mime}'", "fields": "files(id,size,quotaBytesUsed,exportLinks)"},
+        params={
+            "q": f"mimeType='{mime}'",
+            "fields": "files(id,size,quotaBytesUsed,exportLinks,md5Checksum)",
+        },
     ).json()["files"]
     formats = _about(client, admin_h, "exportFormats").json()["exportFormats"][mime]
     assert files
@@ -8527,6 +8497,7 @@ def test_drive_native_files_carry_export_links_and_quota(client, admin_h, mime, 
         assert list(f["exportLinks"]) == formats
         assert f["exportLinks"][export] == link.format(id=f["id"])
         assert f["quotaBytesUsed"] == f["size"] == "1024"  # every SAMPLE native file is under 1 KiB
+        assert "md5Checksum" not in f
     folder = client.get(
         "/drive/v3/files",
         headers=admin_h,
@@ -8537,16 +8508,22 @@ def test_drive_native_files_carry_export_links_and_quota(client, admin_h, mime, 
 
 @pytest.mark.parametrize("name", ["Brand", "Q1 Revenue"])
 def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, admin_h, name):
-    """With no mask a permission is `id`, `type`, `kind` and `role`; under `permissions` it is the
-    whole object `_drive_permissions` describes, on a file shared with anyone and on one shared with
-    a group."""
+    """With no mask a permission is what `_drive_permission_view` gives; under `permissions` it is
+    the whole object `_drive_permissions` describes, on a file shared with anyone and on one shared
+    with a group. `permissions.get` reads each one as the list answers it, with no mask and under
+    `*`."""
     doc = _drive_find(client, admin_h, name)["id"]
     url = f"/drive/v3/files/{doc}/permissions"
     bare = client.get(url, headers=admin_h).json()["permissions"]
-    assert bare and all(set(x) == {"id", "type", "kind", "role"} for x in bare)
+    assert bare and all(
+        set(x)
+        == {"id", "type", "kind", "role"}
+        | ({"allowFileDiscovery"} if x["type"] in ("anyone", "domain") else set())
+        for x in bare
+    )
     whole = client.get(url, headers=admin_h, params={"fields": "permissions"}).json()["permissions"]
     assert [x["id"] for x in whole] == [x["id"] for x in bare]
-    for x in whole:
+    for x, row in zip(whole, bare):
         direct = {"permissionType": "file", "role": x["role"], "inherited": False}
         inherited = [{"permissionType": "file", "role": "writer", "inherited": True}]
         assert x["permissionDetails"] == (inherited if x["role"] == "owner" else []) + [direct]
@@ -8560,7 +8537,12 @@ def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, a
             }[x["type"]]
         )
         assert x.get("deleted", False) is False and x.get("pendingOwner", False) is False
+        assert x.get("allowFileDiscovery", False) is False
+        assert client.get(f"{url}/{x['id']}", headers=admin_h).json() == row
+        whole_one = client.get(f"{url}/{x['id']}", headers=admin_h, params={"fields": "*"})
+        assert whole_one.json() == x
     assert {x["type"] for x in whole} == {"user", "anyone" if name == "Brand" else "group"}
+    assert client.get(f"{url}/{bare[0]['id']}").status_code == 401
 
 
 # --- Drive about.get -----------------------------------------------------------------------
@@ -8575,29 +8557,6 @@ SHEET_MIME = "application/vnd.google-apps.spreadsheet"
 
 def _about(client, headers, fields):
     return client.get(ABOUT, headers=headers, params={"fields": fields})
-
-
-def test_drive_about_requires_a_fields_mask(client, admin_h):
-    """Real Drive 400s `about.get` with no `fields` — this resource has no default projection.
-    Serving a full body instead would let a client ship a call that fails in production."""
-    r = client.get(ABOUT, headers=admin_h)
-    assert r.status_code == 400
-    assert "fields" in r.json()["error"]["message"]
-
-
-def test_drive_about_rejects_an_unknown_field(client, admin_h):
-    """Same rule as the `files` masks: a typo 400s rather than quietly matching nothing."""
-    assert _about(client, admin_h, "storageQuoat").status_code == 400
-    assert _about(client, admin_h, "storageQuota").status_code == 200
-
-
-def test_drive_about_needs_auth(client):
-    # no header at all -> 401 (`about` takes no API key, `_NO_CREDENTIAL_ROWS`); a bad token -> 401
-    assert client.get(ABOUT, params={"fields": "user"}).status_code == 401
-    bad = {"Authorization": "Bearer nope"}
-    assert client.get(ABOUT, params={"fields": "user"}, headers=bad).status_code == 401
-    # auth is resolved before the mask, as real Drive does — a missing mask on a bad token is 401
-    assert client.get(ABOUT, headers=bad).status_code == 401
 
 
 def test_drive_about_user_is_the_caller(client, tokens_yaml):
@@ -8763,12 +8722,6 @@ def _drive_by_mime(base, admin_h, mime, *, name: str | None = None):
 
 
 # --- Drive navigability ---------------------------------------------------------
-
-
-def test_shared_drives_empty(base, admin_h):
-    r = httpx.get(f"{base}/drive/v3/drives", headers=admin_h, params={"fields": "drives(id,name)"})
-    assert r.status_code == 200
-    assert r.json()["drives"] == []
 
 
 def test_root_lists_folders_with_matching_ids(base, admin_h):
@@ -10136,6 +10089,7 @@ def sheet_id(base, admin_h):
 
 
 def _values(base, headers, sheet_id, rng, **params):
+    """Percent-encoded, as google-api-python-client sends it."""
     return httpx.get(
         f"{base}/sheets/v4/spreadsheets/{sheet_id}/values/{quote(rng, safe='')}",
         headers=headers,
@@ -10184,17 +10138,7 @@ def test_sheets_values_get_range_forms(base, admin_h, sheet_id, rng, expected):
     r = _values(base, admin_h, sheet_id, rng)
     assert r.status_code == 200, r.text
     assert r.json()["values"] == expected
-
-
-def test_sheets_values_get_keeps_a_line_intact(base, admin_h, sheet_id):
-    """The cell holds the whole line, commas and all. Splitting on commas manufactures columns out
-    of sentence punctuation over the real corpus — a prose line like "customer dates, ARR exposure,
-    highest-risk deals" becomes three cells of a table that never existed. Which delimiter (if any)
-    applies is the corpus owner's call, not Backlot's."""
-    j = _values(base, admin_h, sheet_id, "Sheet1!A1").json()
-    assert j["values"] == [["month,revenue"]]
-    # and there is exactly one column: B is past the end of every row
-    assert "values" not in _values(base, admin_h, sheet_id, "Sheet1!B1:B3").json()
+    assert r.json()["majorDimension"] == "ROWS"
 
 
 def test_sheets_values_round_trips_the_stored_text(base, admin_h, sheet_id):
@@ -10238,53 +10182,6 @@ def test_sheets_values_serve_a_blank_line_as_an_empty_row(base, admin_h):
     rebuilt = "\n".join((c[0] if c else "") for c in j["values"])
     assert rebuilt == export.rstrip("\n")
     assert export.endswith("\n\n"), "the stored trailing gap is still in the exported text"
-
-
-def test_sheets_values_get_accepts_an_unencoded_range(base, admin_h, sheet_id):
-    """`!` and `:` are legal in a path segment, so a hand-written URL must work as well as the
-    percent-encoded one google-api-python-client sends."""
-    r = httpx.get(f"{base}/sheets/v4/spreadsheets/{sheet_id}/values/Sheet1!A1:A2", headers=admin_h)
-    assert r.status_code == 200
-    assert r.json()["values"] == GRID[:2]
-
-
-def test_sheets_values_get_echoes_the_normalized_range(base, admin_h, sheet_id):
-    """A client caches on `range`, so the response names the resolved range in full A1 form —
-    sheet included — however the request spelled it."""
-    assert _values(base, admin_h, sheet_id, "A1:A2").json()["range"] == "Sheet1!A1:A2"
-    # an unbounded edge resolves against the GRID, not the data — measured: a 14-row real sheet
-    # answers `values/<title>` with `A1:Z1000`, not `A1:D14`
-    assert _values(base, admin_h, sheet_id, "Sheet1").json()["range"] == "Sheet1!A1:Z1000"
-    assert _values(base, admin_h, sheet_id, "A:A").json()["range"] == "Sheet1!A1:A1000"
-    assert _values(base, admin_h, sheet_id, "1:1").json()["range"] == "Sheet1!A1:Z1"
-
-
-def test_sheets_values_get_defaults_to_rows(base, admin_h, sheet_id):
-    assert _values(base, admin_h, sheet_id, "Sheet1!A1:A3").json()["majorDimension"] == "ROWS"
-
-
-def test_sheets_values_get_major_dimension_columns_transposes(base, admin_h, sheet_id):
-    j = _values(base, admin_h, sheet_id, "Sheet1!A1:A3", majorDimension="COLUMNS").json()
-    assert j["majorDimension"] == "COLUMNS"
-    # one column, holding every line in order
-    assert j["values"] == [["month,revenue", "Jan,120000", "Feb,135000"]]
-
-
-def test_sheets_values_get_trims_trailing_empties(base, admin_h, sheet_id):
-    """Real Sheets does not pad a range out to its bounds: a row stops at its last non-empty cell
-    and the block stops at its last non-empty row. Padding would make a client read phantom
-    columns that the grid does not have."""
-    j = _values(base, admin_h, sheet_id, "Sheet1!A1:D5").json()
-    assert j["values"] == GRID  # not 5 rows, not 4 columns
-
-
-def test_sheets_values_get_omits_values_when_the_range_is_empty(base, admin_h, sheet_id):
-    """An empty range answers 200 with NO `values` key at all — not `[]`. A client testing
-    `"values" in resp` is the documented way to tell empty from present."""
-    r = _values(base, admin_h, sheet_id, "Sheet1!D1:E2")
-    assert r.status_code == 200
-    assert "values" not in r.json()
-    assert r.json()["range"] == "Sheet1!D1:E2"
 
 
 @pytest.mark.parametrize(
@@ -10921,21 +10818,6 @@ def test_sheets_values_get_enforces_the_acl(base, live_server, sheet_id):
     assert _batch(base, outsider, sheet_id, ["Sheet1"]).status_code == 403
 
 
-def test_sheets_values_get_needs_auth(base, sheet_id):
-    # Sheets accepts API keys, so no header at all is 403 PERMISSION_DENIED; a bad bearer is 401.
-    # Both measured against the live API.
-    assert _values(base, {}, sheet_id, "Sheet1").status_code == 403
-    assert _values(base, {"Authorization": "Bearer nope"}, sheet_id, "Sheet1").status_code == 401
-
-
-def test_sheets_values_get_clamps_a_range_that_overflows_the_grid(base, admin_h, sheet_id):
-    """Measured: an END past the grid is CLAMPED, not refused — `A1:AA5` on a 26-column sheet comes
-    back as `A1:Z5`, and `A1:B1001` as `A1:B1000`."""
-    assert _values(base, admin_h, sheet_id, "A1:AA5").json()["range"] == "Sheet1!A1:Z5"
-    assert _values(base, admin_h, sheet_id, "A1:B1001").json()["range"] == "Sheet1!A1:B1000"
-    assert _values(base, admin_h, sheet_id, "Z1:AA5").json()["range"] == "Sheet1!Z1:Z5"
-
-
 @pytest.mark.parametrize(
     ("rng", "named"),
     [
@@ -10966,10 +10848,11 @@ def test_sheets_values_get_rejects_a_start_outside_the_grid(base, admin_h, sheet
 def test_sheets_values_get_empty_inside_the_grid_is_not_an_error(base, admin_h, sheet_id):
     """Measured: a range inside the grid but past the data answers 200 with the range echoed and no
     `values` key — distinct from a range that starts outside the grid, which 400s."""
-    for rng in ("A100:B101", "A100", "Z1:Z5"):
-        j = _values(base, admin_h, sheet_id, rng).json()
-        assert "values" not in j, rng
-        assert j["range"].startswith("Sheet1!"), rng
+    for rng in ("A100:B101", "A100", "Z1:Z5", "Sheet1!D1:E2"):
+        r = _values(base, admin_h, sheet_id, rng)
+        assert r.status_code == 200, rng
+        assert "values" not in r.json(), rng
+        assert r.json()["range"] == "Sheet1!" + rng.removeprefix("Sheet1!"), rng
 
 
 # Every (range -> echoed range) pair below was compared side by side against the live Sheets API on
@@ -11044,6 +10927,46 @@ MEASURED_R1C1 = [
         400,
         "Range (Sheet1!A1001) exceeds grid limits. Max rows: 1000, max columns: 26",
     ),
+    # The bounds in `_MAX_A1_ROW` and `_R1C1_MAX_DIGITS`: a row past 214748354 and an R1C1 number of
+    # more than nine digits are unparseable. Leading zeros count toward the nine digits and not
+    # toward the row.
+    ("A" + "9" * 4301, 400, "Unable to parse range: A" + "9" * 4301),
+    ("A" + "0" * 4300 + "1", 200, "Sheet1!A1"),
+    ("A1:B" + "9" * 4301, 400, "Unable to parse range: A1:B" + "9" * 4301),
+    ("A" + "0" * 4300 + "1:" + "0" * 4300 + "2", 200, "Sheet1!A1:Z2"),
+    ("A1:B" + "0" * 4300 + "2", 200, "Sheet1!A1:B2"),
+    ("0" * 4300 + "1:" + "0" * 4300 + "2", 200, "Sheet1!A1:Z2"),
+    (
+        "A214748354",
+        400,
+        "Range (Sheet1!A214748354) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
+    ("A214748355", 400, "Unable to parse range: A214748355"),
+    ("A1:B214748354", 200, "Sheet1!A1:B1000"),
+    ("A1:B214748355", 400, "Unable to parse range: A1:B214748355"),
+    ("1:214748354", 200, "Sheet1!A1:Z1000"),
+    ("1:214748355", 400, "Unable to parse range: 1:214748355"),
+    ("R000000001C1", 200, "Sheet1!A1"),
+    ("R1C000000001", 200, "Sheet1!A1"),
+    ("R[000000001]C1", 200, "Sheet1!A2"),
+    (
+        "R999999999C1",
+        400,
+        "Range (Sheet1!A999999999) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
+    ("R0000000001C1", 400, "Unable to parse range: R0000000001C1"),
+    ("R1C0000000001", 400, "Unable to parse range: R1C0000000001"),
+    ("R[0000000001]C1", 400, "Unable to parse range: R[0000000001]C1"),
+    ("R1C1:R1000000000C2", 400, "Unable to parse range: R1C1:R1000000000C2"),
+    # A token whose A1 row is past that bound is read as R1C1, the order `_R1C1_END`'s comment
+    # states: measured 2026-12-17.
+    (
+        "R214748355",
+        400,
+        "Range (Sheet1!214748355) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
+    ("R1:R214748355", 200, "Sheet1!A1:Z1000"),
+    ("A1:R214748355", 400, "Unable to parse range: A1:R214748355"),
     ("R[1]C[1]:R[3]C[1]", 200, "Sheet1!B2:B4"),
     ("R[2]C[2]:R1C1", 200, "Sheet1!A1:C3"),
     ("R2C2:R1C1", 400, "Unable to parse range: R2C2:R1C1"),
@@ -11319,6 +11242,9 @@ def test_sheets_a_title_spelt_as_a_reference_is_quoted_in_either_notation():
     assert _a1_title("RC") == "'RC'"
     assert _a1_title("A") == "A"
     assert _a1_title("Data") == "Data"
+    for title in ("A0", "R0C1", "A214748355", "R1000000000", "R0000000001C1"):
+        assert _a1_title(title) == f"'{title}'", title
+    assert _a1_title("AAAA1") == "AAAA1"
     assert _a1_classify("R1")[0] == "a1" and _a1_classify("RC")[0] == "r1c1"
     assert _a1_classify("A") is None and _a1_classify("A1:R2C2") is None
 
@@ -11357,20 +11283,6 @@ def test_sheets_values_range_echo_matches_real_sheets(base, admin_h, sheet_id, r
     r = _values(base, admin_h, sheet_id, rng)
     assert r.status_code == 200, r.text
     assert r.json()["range"] == echo
-
-
-@pytest.mark.parametrize(
-    "rng, message",
-    [
-        ("Other!A1:B2", "Unable to parse range: Other!A1:B2"),
-        ("not a range", "Unable to parse range: not a range"),
-        ("A1:", "Unable to parse range: A1:"),  # the WHOLE spec, not the offending half
-    ],
-)
-def test_sheets_values_parse_error_matches_real_sheets(base, admin_h, sheet_id, rng, message):
-    r = _values(base, admin_h, sheet_id, rng)
-    assert r.status_code == 400
-    assert r.json()["error"]["message"] == message
 
 
 def test_sheets_batch_get_returns_one_value_range_per_request_range(base, admin_h, sheet_id):
@@ -11863,10 +11775,10 @@ def q_corpus(tmp_path_factory):
 def test_drive_q_evaluates_the_operators_the_reference_lists(q_corpus):
     """Every operator the reference lists for `name`, `mimeType`, `modifiedTime`, `createdTime`,
     `viewedByMeTime`, `trashed` and `starred`, over a corpus small enough to name the answer;
-    `sharedWithMe`, `fullText` and the two collections are in the client-shapes test that closes
-    this group. Folders are dropped here (their `createdTime` is seeded, so a time clause's answer
-    for them is not this test's to state); the test below is where they go through the same
-    evaluator."""
+    `sharedWithMe`, `fullText`, `in parents` and `in owners` are in the client-shapes test that
+    closes this group, and `in writers`, `in readers` and `visibility` in `_Q_PERMISSION_ROWS`.
+    Folders are dropped here (their `createdTime` is seeded, so a time clause's answer for them is
+    not this test's to state); the test below is where they go through the same evaluator."""
     settings = q_corpus
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}
@@ -12169,6 +12081,22 @@ def test_drive_q_refuses_a_clause_it_cannot_parse(q_corpus):
             *("trashed" + chr(cp) + "= false" for cp in (0x0B, 0x1C, 0x85, 0xA0, 0x2003, 0x3000)),
             chr(0xA0) + "trashed = false",
             *("trashed = false" + chr(cp) for cp in (0x0B, 0xA0, 0x3000)),
+            # refused beside the `writers`, `readers` and `visibility` terms `_Q_PERMISSION_ROWS`
+            # reads
+            "'' in writers",
+            "'' in readers",
+            "' ' in readers",
+            *("'" + chr(cp) + "' in writers" for cp in (0x01, 0x09, 0x1F)),
+            "'me' in Writers",
+            "'me' in commenters",
+            "writers = 'me'",
+            "writers in 'me'",
+            "visibility = 'LIMITED'",
+            "visibility = 'private'",
+            "visibility = ''",
+            "visibility contains 'limited'",
+            "visibility > 'limited'",
+            "visibility",
             " and ",
             " ",
             "\t",
@@ -12223,15 +12151,12 @@ def test_drive_q_reads_what_real_reads_past_the_reference(q_corpus):
 
 
 def test_drive_q_refuses_a_documented_term_it_holds_no_fact_for(q_corpus):
-    """`writers`, `readers`, `visibility` and the two map-valued terms are the reference's, and a
-    corpus record carries nothing to answer them from, so the refusal says so."""
+    """The two map-valued terms are the reference's, and a corpus record carries nothing to answer
+    them from, so the refusal says so."""
     settings = q_corpus
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}
         for q in (
-            "'mia@x.com' in writers",
-            "'mia@x.com' in readers",
-            "visibility = 'anyoneCanFind'",
             # The reference's own spelling for the two map-valued terms: `{` is a token, so the
             # field is read and named before the brace can be refused.
             "properties has { key='x' and value='y' }",
@@ -12242,6 +12167,96 @@ def test_drive_q_refuses_a_documented_term_it_holds_no_fact_for(q_corpus):
             err = r.json()["error"]
             assert "is not evaluated by Backlot" in err["message"], q
             assert err["errors"][0]["location"] == "q"
+
+
+_PERMISSION_RECORDS = [
+    {
+        "source_type": "google_drive",
+        "doc_id": "open",
+        "folder": "shared",
+        "title": "Open plan",
+        "content": "open",
+        "author_email": "ann@x.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "google_drive",
+        "doc_id": "lent",
+        "folder": "private",
+        "title": "Lent plan",
+        "content": "lent",
+        "author_email": "ann@x.com",
+        "visibility": "private",
+        "readers": ["user:bob@x.com", "group:eng"],
+    },
+    {
+        "source_type": "google_drive",
+        "doc_id": "bobs",
+        "folder": "private",
+        "title": "Bob's plan",
+        "content": "bobs",
+        "author_email": "bob@x.com",
+        "visibility": "private",
+        "readers": ["user:bob@x.com"],
+    },
+]
+
+
+@pytest.fixture(scope="module")
+def permission_corpus(tmp_path_factory):
+    """`_PERMISSION_RECORDS` built."""
+    return tiny_corpus(tmp_path_factory.mktemp("permission_corpus"), _PERMISSION_RECORDS)
+
+
+# Each `q` with the files it lists for its caller: the admin token, or Bob, whose `me` is his own
+# address.
+_Q_PERMISSION_ROWS = [
+    ("admin", "'ann@x.com' in writers", {"Open plan", "Lent plan"}),
+    ("admin", "'ANN@X.COM' in writers", {"Open plan", "Lent plan"}),
+    ("admin", "'bob@x.com' in writers", {"Bob's plan"}),
+    ("admin", "'bob@x.com' in readers", {"Lent plan", "Bob's plan", "private"}),
+    ("admin", "'eng@x.com' in readers", {"Lent plan", "private"}),
+    ("admin", "'eng@x.com' in writers", set()),
+    ("admin", "'nobody@x.com' in readers", set()),
+    ("admin", "'zzz' in writers", set()),
+    ("admin", "'\xa0' in writers", set()),
+    ("admin", "'\x01ann@x.com' in writers", set()),
+    ("admin", "'ann@x.com\x01' in writers", set()),
+    ("admin", "'\tann@x.com' in readers", set()),
+    ("admin", "' ann@x.com' in readers", set()),
+    ("admin", "not 'ann@x.com' in writers", {"Bob's plan", "shared", "private"}),
+    ("admin", "visibility = 'anyoneWithLink'", {"Open plan", "shared"}),
+    ("admin", "visibility = 'limited'", {"Lent plan", "Bob's plan", "private"}),
+    ("admin", "visibility != 'limited'", {"Open plan", "shared"}),
+    ("admin", "not visibility = 'anyoneWithLink'", {"Lent plan", "Bob's plan", "private"}),
+    ("admin", "visibility = 'anyoneCanFind'", set()),
+    ("admin", "visibility = 'domainCanFind'", set()),
+    ("admin", "visibility = 'domainWithLink'", set()),
+    ("admin", "'me' in writers", set()),
+    ("bob@x.com", "'me' in writers", {"Bob's plan"}),
+    ("bob@x.com", '"me" in writers', {"Bob's plan"}),
+    ("bob@x.com", "'me' in readers", {"Lent plan", "Bob's plan", "private"}),
+    ("bob@x.com", "not 'me' in writers and visibility = 'limited'", {"Lent plan", "private"}),
+    ("bob@x.com", "'ME' in writers", set()),
+    ("bob@x.com", "' me' in writers", set()),
+]
+
+
+def test_drive_q_answers_writers_readers_and_visibility_from_the_permissions(permission_corpus):
+    """Each row of `_Q_PERMISSION_ROWS`, sent as its caller."""
+    settings = permission_corpus
+    users = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["users"]
+    tokens = {u["email"]: u["token"] for u in users} | {"admin": settings.admin_token}
+    answered = {}
+    with client_for(settings) as client:
+        for who, q, _ in _Q_PERMISSION_ROWS:
+            r = client.get(
+                "/drive/v3/files",
+                headers={"Authorization": f"Bearer {tokens[who]}"},
+                params={"q": q, "fields": "files(name)"},
+            )
+            answered[who, q] = (r.status_code, {f["name"] for f in r.json().get("files", [])})
+    assert answered == {(who, q): (200, names) for who, q, names in _Q_PERMISSION_ROWS}
 
 
 def test_drive_q_shapes_clients_send_still_parse(q_corpus):
@@ -14196,6 +14211,7 @@ def test_pretty_print_indents_by_default_and_is_compact_to_the_byte_when_off(gc,
     """Pins `gerr.respond`'s two renderings to the byte: compact at the spellings
     `_sheets_respond` records, indented with no parameter and at every other value, and a 200
     whatever the value, `NOPE` included."""
+    # hand-written `!` and `:`, which read as the percent-encoded range does
     url = f"/sheets/v4/spreadsheets/{book}/values/Summary!A1:A1"
     answered = {}
     for value, _ in _PRETTY_PRINT_COMPACT:

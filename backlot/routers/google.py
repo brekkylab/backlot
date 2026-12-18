@@ -3933,6 +3933,11 @@ _DRIVE_Q_TOKEN = re.compile(
     r"|(?P<str>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")"
     r"|(?P<word>[A-Za-z_][A-Za-z0-9_]*))"
 )
+#: What Java's `String.trim` takes off both ends of a string: each character up to U+0020. Drive
+#: files.list refused a `writers` or `readers` value this leaves empty with the 400 at `q`: `''`
+#: in `writers` on 2026-12-15, and `' '`, a tab, U+0001 and U+001F alone in each on 2026-12-17,
+#: where U+00A0 alone listed no file.
+_DRIVE_Q_TRIM = "".join(map(chr, range(0x21)))
 # Nesting past this is refused here and read by real: 2,000 parentheses around a term, and 400
 # groups each inside the last one's `and`, were served on 2026-10-21, where 4,000 and 800 overran
 # the URL. The parser is recursive, so an unbounded query answered 500 where this section's contract
@@ -4088,9 +4093,7 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
                 # `ROOT`, `Root` and `rOoT` listed the files `root` lists, and ` root` and `root `
                 # were the 404 (Drive files.list, 2026-12-02), so only ASCII case is folded.
                 text = "root"
-            if field == "owners" and not (text or "").strip():
-                # Real Drive files.list answered `'' in owners` and `' ' in owners` with 400 Invalid
-                # Value (`reason`: `invalid`, `location`: `q`), measured 2026-12-17.
+            if field == "owners" and not (text or "").strip(_DRIVE_Q_TRIM):
                 raise _drive_q_refused()
             return _QTerm(field, "in", text or "")
         if kind != "word" or text is None:
@@ -4251,13 +4254,12 @@ def _drive_q_eval(node, f: dict, me: str | None, fulltext: dict[str, set[str]]) 
             return any(p in roots for p in f["parents"])
         return value in f["parents"]
     if field == "owners":
-        # Only exact `'me'` aliases the caller (via `_drive_owned_by`), where `'ME'`, `'Me'`,
-        # `' me'` and `'me '` look up that literal owner and list nothing; real Drive files.list
-        # answered `'me'` and the caller's address (upper case, U+212A and padded with a space)
-        # with the caller's files and the four variants with no file, measured 2026-12-17.
-        if value == "me":
+        # `me` is the reference's alias for the caller (`'me' in owners`), resolved through the
+        # identity `sharedWithMe` reads (`_drive_owned_by`).
+        who = value.strip().lower()
+        if who == "me":
             return any(_drive_owned_by(owner, me) for owner in f["owners"])
-        return value.strip().lower() in f["owners"]
+        return who in f["owners"]
     raise AssertionError(f"unevaluated q term {field!r}")  # every field the parser admits is above
 
 

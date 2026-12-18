@@ -419,6 +419,14 @@ def test_the_directory_filters_without_regard_to_case(client, admin_h):
         assert ava["id"] in {u["id"] for u in got["value"]}, expr
 
 
+def test_the_directory_ignores_top_without_equals(client, admin_h):
+    plain = client.get(f"{V1}/users", headers=admin_h).json()
+    for query in ("?$top", "?%24top"):
+        r = client.get(f"{V1}/users{query}", headers=admin_h)
+        assert r.status_code == 200, r.text
+        assert r.json() == plain
+
+
 _INVALID_TOP = (
     "Invalid value '{}' for $top query option found. The $top query option requires a "
     "non-negative integer value."
@@ -441,6 +449,7 @@ _DIRECTORY_EXPRESSION = "Invalid expression caused by operator '{}'."
         ("$top=abc", {}, "BadRequest", _INVALID_TOP.format("abc")),
         ("$top=-1", {}, "BadRequest", _INVALID_TOP.format("-1")),
         ("$top=1.0", {}, "BadRequest", _INVALID_TOP.format("1.0")),
+        ("$top=", {}, "BadRequest", _INVALID_TOP.format("")),
         ("$top=%C2%B2", {}, "BadRequest", _INVALID_TOP.format("²")),
         ("$top=%EF%BC%92", {}, "BadRequest", _INVALID_TOP.format("２")),
         (

@@ -636,6 +636,7 @@ type Document {
   comments(filter: CommentFilter, before: String, after: String, first: Int, last: Int, includeArchived: Boolean, orderBy: PaginationOrderBy): CommentConnection!
   subscribers(filter: UserFilter, includeDisabled: Boolean, before: String, after: String, first: Int, last: Int, includeArchived: Boolean, orderBy: PaginationOrderBy): UserConnection!
   content: String
+  headings: [DocumentHeading!]!
   contentState: String
   documentContentId: String
   url: String!
@@ -644,6 +645,14 @@ type Document {
   workspaceAccess: DocumentShareRole
   isWorkspaceLevel: Boolean!
   teamPinnedResources: [TeamPinnedResource!]!
+}
+
+"""Linear's `DocumentHeading`, with every field its introspection listed on 2026-12-18. The corpus
+holds no document, so `Document.headings` never reaches one."""
+type DocumentHeading {
+  title: String!
+  level: Int!
+  url: String!
 }
 
 """Linear's `DocumentShareRole`, its full member list as introspected on 2026-11-25."""

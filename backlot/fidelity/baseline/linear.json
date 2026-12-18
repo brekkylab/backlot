@@ -844,6 +844,9 @@
         "generalAccess": {
           "status": "implemented"
         },
+        "headings": {
+          "status": "implemented"
+        },
         "hiddenAt": {
           "status": "implemented"
         },
@@ -1114,6 +1117,21 @@
           "status": "implemented"
         },
         "updatedAt": {
+          "status": "implemented"
+        }
+      }
+    },
+    "DocumentHeading": {
+      "type_kind": "OBJECT",
+      "status": "implemented",
+      "fields": {
+        "level": {
+          "status": "implemented"
+        },
+        "title": {
+          "status": "implemented"
+        },
+        "url": {
           "status": "implemented"
         }
       }

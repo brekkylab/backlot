@@ -1,6 +1,6 @@
 {
   "name": "backlot",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Emulate an enterprise SaaS knowledge source over a corpus you supply, then wire a real client to it.",
   "author": {
     "name": "brekkylab",

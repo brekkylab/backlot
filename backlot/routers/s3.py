@@ -64,9 +64,10 @@ router = APIRouter(prefix="/s3", tags=["s3"])
 NS = "http://s3.amazonaws.com/doc/2006-03-01/"
 _DECLARATION = '<?xml version="1.0" encoding="UTF-8"?>'
 _MAX_KEYS = 1000
-# What ListObjects, ListObjectsV2 and ListObjectVersions name between an entry's `ETag` and `Size`:
-# the algorithm and type of the checksum a HEAD in checksum mode answers for the object, here the
-# CRC-64/NVME of ``_crc64nvme`` for every one (s3.us-east-1.amazonaws.com, measured 2026-12-15).
+# What ListObjects, ListObjectsV2 and ListObjectVersions name between an entry's `ETag` and `Size`,
+# and a `CommonPrefixes` does not: the algorithm and type of the checksum a HEAD in checksum mode
+# answers for the object (us-east-1, 2026-12-15 and 2026-12-18). Every object here is one written
+# with no checksum of its own, whose checksum is a `FULL_OBJECT` CRC-64/NVME (``_crc64nvme``).
 _LISTED_CHECKSUM = (
     "<ChecksumAlgorithm>CRC64NVME</ChecksumAlgorithm><ChecksumType>FULL_OBJECT</ChecksumType>"
 )

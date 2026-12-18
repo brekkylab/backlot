@@ -246,8 +246,17 @@ _P_SPACE = {
 }
 # The four listings under `content/{id}`, which read the same pair with their own defaults and
 # caps. `child/page` is the one of them this router also reads an `expand` on.
-_P_CHILD_PAGE = {"parameters": [qp("expand"), qp("limit", "integer"), qp("start", "integer")]}
 _P_CONTENT_CHILD = {"parameters": [qp("limit", "integer"), qp("start", "integer")]}
+_P_CHILD_PAGE = {
+    "parameters": [qp("expand"), qp("parentVersion", "integer"), *_P_CONTENT_CHILD["parameters"]]
+}
+_P_CHILD_COMMENT = {
+    "parameters": [
+        qp("parentVersion", "integer"),
+        qp("location", description="Comma-separated comment locations."),
+        *_P_CONTENT_CHILD["parameters"],
+    ]
+}
 
 # The page a comment read serves. Measured against Jira Cloud (2026-09-09) on a real issue,
 # which settles what no document states: `maxResults` is CAPPED at 100 as well as defaulted
@@ -3133,12 +3142,13 @@ _JQL_NAME_FIELD = {
     "status": lambda row: _jira_status(row["status"]),
     "issuetype": lambda row: _issuetype(row["issuetype"], row["key"]),
     "type": lambda row: _issuetype(row["issuetype"], row["key"]),
+    "worktype": lambda row: _issuetype(row["issuetype"], row["key"]),
 }
 
 
 def _name_from_jql(jql: str):
-    """A test of a row for the `status`, `issuetype` and `type` clauses in ``jql``, or ``None``
-    when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+    """A test of a row for the status and issue-type clauses in ``jql``, or ``None`` when it carries
+    none, joins its clauses with `OR` or negates one with `NOT`.
 
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, four `To Do` and
     two `In Progress`: `status = "To Do"` and `status = "to do"` kept the four `To Do` issues,
@@ -3155,6 +3165,10 @@ def _name_from_jql(jql: str):
     six. `"TO DO"` kept the `To Do` issues and `Tas` with a Kelvin sign (U+212A) after it the four
     tasks, where `" To Do"`, `"To  Do"`, `"To Do "`, `"İn Progress"` (U+0130), `"ın progress"`
     (U+0131) and `"In Progreſs"` (U+017F) kept none.
+
+    Jira Cloud GET /rest/api/3/search/jql measured on 2026-12-16 kept the same keys for `workType`,
+    `WORKTYPE` and `worktype` as for `issuetype` under `=`, `!=`, `in`, `not in`, `is EMPTY` and
+    `is not EMPTY`, including a quoted field name and `ORDER BY` in either direction.
 
     So a value is compared with the name the issue serves, both in lower case, or with its id, and
     each clause narrows the answer, as `AND` does. `EMPTY` and `null` name no issue, as every issue
@@ -5082,6 +5096,19 @@ async def confluence_content_get(content_id: str, request: Request):
     return _confluence_page(conn, request, row, expand, single=True)
 
 
+def _confluence_children_at_current_version(parent, version: int | None) -> bool:
+    """On Confluence Cloud child/page and child/comment (measured 2026-12-15), 0 and the current
+    parentVersion list the children. Earlier positive versions have none. Negative and future
+    versions give a 404 after a `limit` or `start` that does not convert or is negative and after
+    resolving the parent, and ahead of :func:`_refuse_a_start_past_java_int` (2026-12-16)."""
+    if not version:
+        return True
+    current = _confluence_version(parent)
+    if version < 0 or version > current:
+        raise errors_atlassian.parent_content_version_not_found(parent["id"], version)
+    return version == current
+
+
 @router.get(
     "/wiki/rest/api/content/{content_id}/child/page",
     response_model=ConfluenceResults,
@@ -5092,13 +5119,18 @@ async def confluence_child_pages(content_id: str, request: Request):
     caller = _confluence_caller(request)
     requested_id = content_id
     content_id, _ = _content_id(content_id)
+    parent_version = _int_param(request, "parentVersion", None, confluence_type="java.lang.Integer")
     limit, start = _confluence_page_params(request)
     ids = auth.visible_ids(request, caller)
-    if store.get_document(conn, "confluence", content_id, visible_ids=ids) is None:
+    parent = store.get_document(conn, "confluence", content_id, visible_ids=ids)
+    if parent is None:
         raise errors_atlassian.content_not_found("child/page", content_id)
+    current_version = _confluence_children_at_current_version(parent, parent_version)
     _refuse_a_start_past_java_int(limit, start)
     expand = _str_param(request, "expand", "") or ""
-    kids = store.children(conn, "confluence", content_id, visible_ids=ids)
+    kids = (
+        store.children(conn, "confluence", content_id, visible_ids=ids) if current_version else []
+    )
     page = kids[start : start + limit]
     results = [_confluence_page(conn, request, k, expand) for k in page]
     return {
@@ -5115,6 +5147,9 @@ async def confluence_child_pages(content_id: str, request: Request):
             total=len(kids),
         ),
     }
+
+
+_CONFLUENCE_COMMENT_LOCATION = "footer"
 
 
 def _confluence_comment(request: Request, content_id: str, comment) -> dict:
@@ -5142,23 +5177,39 @@ def _confluence_comment(request: Request, content_id: str, comment) -> dict:
             "minorEdit": False,
             "message": "",
         },
-        "extensions": {"location": "footer"},
+        "extensions": {"location": _CONFLUENCE_COMMENT_LOCATION},
         "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
     }
 
 
-@router.get("/wiki/rest/api/content/{content_id}/child/comment", openapi_extra=_P_CONTENT_CHILD)
+@router.get("/wiki/rest/api/content/{content_id}/child/comment", openapi_extra=_P_CHILD_COMMENT)
 async def confluence_comments(content_id: str, request: Request):
     conn = auth.conn(request)
     caller = _confluence_caller(request)
     requested_id = content_id
     content_id, _ = _content_id(content_id)
+    parent_version = _int_param(request, "parentVersion", None, confluence_type="java.lang.Integer")
     limit, start = _confluence_page_params(request, cap=1000)
     ids = auth.visible_ids(request, caller)
-    if store.get_document(conn, "confluence", content_id, visible_ids=ids) is None:
+    parent = store.get_document(conn, "confluence", content_id, visible_ids=ids)
+    if parent is None:
         raise errors_atlassian.content_not_found("child/comment", content_id)
+    current_version = _confluence_children_at_current_version(parent, parent_version)
     _refuse_a_start_past_java_int(limit, start)
-    comments = store.doc_comments(conn, "confluence", content_id)
+    # Confluence Cloud child/comment on 2026-12-16 split a lone `location` at its commas and trimmed
+    # each member, and took the values of a repeated one whole and untrimmed: `inline` beside
+    # `bogus,footer` kept the inline comments alone, and `bogus` beside ` footer` none. A lone empty
+    # value listed every comment, and a lone space none.
+    locations = request.query_params.getlist("location")
+    unsent = locations in ([], [""])
+    if len(locations) == 1:
+        locations = [member.strip(_JAVA_TRIMMED) for member in locations[0].split(",")]
+    include_footer = unsent or _CONFLUENCE_COMMENT_LOCATION in locations
+    comments = (
+        store.doc_comments(conn, "confluence", content_id)
+        if current_version and include_footer
+        else []
+    )
     results = [_confluence_comment(request, content_id, c) for c in comments[start : start + limit]]
     return {
         "results": results,
@@ -5460,7 +5511,8 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
 
 def _expands_content_in_restrictions(items: list[str]) -> bool:
     """Whether one of ``items``, the `expand` items of a page, names `content` at any depth after
-    the page's `restrictions`.
+    the page's `restrictions`, or after the `restrictions` of a page nested under `version.content`,
+    `history.lastUpdated.content` or `space.homepage`.
 
     Measured on Confluence Cloud, 2026-12-13 and 2026-12-15 (UTC): a content read answered a 400,
     `Cannot recursively expand : content` (:func:`errors_atlassian.cannot_recursively_expand`), to
@@ -5474,10 +5526,26 @@ def _expands_content_in_restrictions(items: list[str]) -> bool:
 
     On 2026-12-15 (UTC) a `content` listing, `child/page`, a `children.page` expansion and a CQL
     search (`content.restrictions.read.content`) answered that 400 for a page they held, and a 200
-    when they held none, so :func:`_confluence_page` asks this of each page it builds."""
-    return any(
-        item.startswith("restrictions.") and "content" in item.split(".")[1:] for item in items
-    )
+    when they held none, so :func:`_confluence_page` asks this of each page it builds. The same day
+    `restrictions.read.content` after `version.content`, `history.lastUpdated.content` and
+    `space.homepage` answered that 400 in all five answers on two pages with a parent, and on a page
+    with no parent too. A content read here serves none of those three members, so the items are
+    refused by name."""
+    prefixes: list[tuple[str, ...]] = [
+        ("version", "content"),
+        ("history", "lastUpdated", "content"),
+        ("space", "homepage"),
+    ]
+    for item in items:
+        parts = item.split(".")
+        if parts[0] == "restrictions" and "content" in parts[1:]:
+            return True
+        for prefix in prefixes:
+            n = len(prefix)
+            if tuple(parts[:n]) == prefix and len(parts) > n + 1 and parts[n] == "restrictions":
+                if "content" in parts[n + 1 :]:
+                    return True
+    return False
 
 
 def _restriction_items(items: list[str]) -> dict[str, list[list[str]]]:
@@ -9780,7 +9848,7 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
     """What Confluence's plugins REST API answers at its mount and one segment below it, or None
     where it does not answer (two segments below the mount is JAX-RS's 404, and the installed
     apps a caller with a credential reads at the mount itself are not copied, since no corpus
-    holds apps).
+    holds apps, though a `HEAD` there is refused).
 
     Measured on Confluence Cloud on 2026-11-10 and 2026-11-15: a caller with no credential is the
     403 (``errors.atlassian.PLUGINS_NOT_PERMITTED``) at the mount and one segment below it; a caller
@@ -9805,6 +9873,14 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
     empty 405 naming :data:`_CONFLUENCE_PLUGINS_ALLOW`, `PUT` on `x-key` with
     `Content-Type: application/json` an empty 415, and `DELETE` on `x-key` the 403. A write with a
     credential was not measured, since `x-key` would name an app, and stays JAX-RS's 404.
+
+    A `HEAD` at the mount itself with a credential, measured 2026-12-16 at `plugins/1.0/` and
+    `plugins/latest/` with `Accept: */*`, is a 403 on `application/vnd.atl.plugins.error+json` with
+    no body, where the `GET` beside it lists the installed apps. `Accept` is read ahead of it as it
+    is ahead of the three above: on 2026-12-16 and 2026-12-17 a `HEAD` there with a credential was
+    the 406 under `application/json`, `text/html` and `foo`, and the 400 under
+    `application/json;q=2`. One segment below the mount, and with no credential, a `HEAD` answered
+    what the `GET` does.
     """
     match = _CONFLUENCE_PLUGINS_MOUNT.match(vendor_path)
     if match is None:
@@ -9847,6 +9923,10 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
             errors_atlassian.PLUGINS_NOT_PERMITTED, status_code=403, media_type="application/json"
         )
     if segment is None:
+        if getattr(request.state, "answering_head", False):
+            return Response(
+                b"", status_code=403, media_type=errors_atlassian.PLUGINS_ERROR_MEDIA_TYPE
+            )
         return None
     if segment.endswith("-key"):
         return Response(b"", status_code=404, media_type=errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE)

@@ -5347,6 +5347,23 @@ def gdrive_shared(conn, file_ids: list) -> set:
     return out
 
 
+def gdrive_grants(conn, file_ids: list) -> dict[str, list[tuple[str, str]]]:
+    """Each of ``file_ids``' grants as ``(principal_type, principal_id)`` pairs — what
+    :func:`doc_grants` answers for one file, for many in one query per chunk."""
+    out: dict[str, list[tuple[str, str]]] = {}
+    acl = acl_table("google_drive")
+    for i in range(0, len(file_ids), 900):
+        chunk = list(file_ids[i : i + 900])
+        marks = ",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"SELECT id, principal_type, principal_id FROM {acl} WHERE id IN ({marks}) "
+            "ORDER BY principal_type, principal_id",
+            chunk,
+        ):
+            out.setdefault(r[0], []).append((r[1], r[2]))
+    return out
+
+
 def docs_with_grants(conn, source_type, doc_keys: list) -> set:
     """The subset of ``doc_keys`` that have at least one ACL grant — one query (chunked to stay
     under SQLite's variable limit) instead of a per-doc ``doc_grants`` call when building a list.

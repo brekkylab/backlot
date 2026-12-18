@@ -962,6 +962,16 @@ def content_not_found(
     )
 
 
+def parent_content_version_not_found(content_id: int, version: int) -> AtlassianError:
+    """Confluence Cloud's child/page and child/comment 404 for a readable parent without the
+    requested version, measured 2026-12-15."""
+    return _service_refusal(
+        404,
+        "api.NotFoundException",
+        f"No parent content with id : ContentId{{id={content_id}}} and version : {version}",
+    )
+
+
 def historical_content_without_a_version() -> AtlassianError:
     """`content/{id}`'s refusal of a `status` holding `historical` with no `version` to fetch.
     Where it comes among the route's refusals is ``routers.atlassian.confluence_content_get``'s."""
@@ -3269,7 +3279,7 @@ OPENRESTY_NOT_FOUND = _GATEWAY_PATCH_PAGE.format(status=404, phrase="Not Found",
 #: The bodies and media types Confluence's plugins REST API refuses with at its mount
 #: (``backlot.routers.atlassian._confluence_plugins_answer``, which says where each answers): the
 #: 403 for a caller with no credential, 75 bytes on `application/json`, the task error, 87 bytes,
-#: and the empty 404's type.
+#: the empty 404's type, and the type of the bodiless 403 a `HEAD` at the mount itself is.
 PLUGINS_NOT_PERMITTED = (
     b'{"message":"Current user not permitted to use Confluence","statusCode":403}'
 )
@@ -3278,6 +3288,7 @@ PLUGINS_TASK_ERROR = (
 )
 PLUGINS_TASK_ERROR_MEDIA_TYPE = "application/vnd.atl.plugins.task.error+json"
 PLUGINS_PLUGIN_MEDIA_TYPE = "application/vnd.atl.plugins.plugin+json"
+PLUGINS_ERROR_MEDIA_TYPE = "application/vnd.atl.plugins.error+json"
 
 #: The page Confluence's Tomcat answers a refusal with where `Accept` takes no JSON and names no
 #: `+json` type (:func:`confluence_refusal`), and an encoded slash's or backslash's 400 whatever it

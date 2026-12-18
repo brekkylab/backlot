@@ -34,7 +34,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Mapping
-from urllib.parse import quote
+from urllib.parse import quote, unquote_plus
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict
@@ -260,13 +260,12 @@ def _caller(request: Request) -> Caller:
 # --- OData plumbing ------------------------------------------------------
 
 # The system query options Graph reads. Their names match without regard to ASCII case, and on the
-# Teams routes without the `$` too; the directory's routes refuse a `$`-less one, and every route
-# refuses one given twice.
+# Teams routes without the `$` too; the directory's routes refuse a `$`-less one
+# (`_directory_names`), and every route refuses one given twice.
 _OPTIONS = frozenset("select filter top skip skiptoken count orderby expand search format".split())
 
-# The `$`-less names the directory's routes pass over; every other one, an option's name among
-# them, is refused, and `api-version` with a message of its own. Measured on Graph's `/v1.0/users`
-# on 2026-12-15.
+# The `$`-less names the directory's routes pass over, spelt as here; `_directory_names` refuses the
+# rest.
 _DIRECTORY_PASSED = frozenset(["", "_", "client-request-id"])
 
 
@@ -289,6 +288,10 @@ def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]
         base = name[1:] if dollar else name
         if base not in _OPTIONS:
             continue
+        if directory and not dollar:
+            # `_directory_names` has refused it unless it came without an `=`, and then it is no
+            # name: `?top` is served.
+            continue
         if base in out:
             if out[base].dollar != dollar:
                 raise msgraph.bad_request(
@@ -306,24 +309,31 @@ def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]
 
 def _directory_names(request: Request) -> None:
     """The directory's refusal of a `$`-less name, before any option is read. Measured on Graph's
-    `/v1.0/users`, `/v1.0/users/{id}` and `/v1.0/me` (2026-12-15): every name it does not pass is
-    named in one message, each once, as sent and in the order first sent, joined by a bare comma
-    (`zzz=1&bogus=2&zzz=3` is `'zzz,bogus'`, `bogus=1&top=1` is `'bogus,top'`); `api-version`
-    alone has its own message. A name with a `$` is left to the options."""
-    unknown: list[str] = []
-    version = False
-    for key, _ in request.query_params.multi_items():
-        if key.startswith("$") or key in _DIRECTORY_PASSED:
-            continue
-        if key == "api-version":
-            version = True
-        elif key not in unknown:
-            unknown.append(key)
+    `/v1.0/users`, `/v1.0/users/{id}` and `/v1.0/me` (2026-12-15 and 2026-12-18). A name is what
+    comes before an `=`, so `?bogus` is served. Names that differ only in ASCII case are one name,
+    spelt as first sent, and that spelling is what is passed over or not:
+    `client-request-id=1&CLIENT-REQUEST-ID=1` is served and the other order is refused.
+    `api-version`, whatever its ASCII case, is refused with a message of its own wherever it stands.
+    Every other name goes in one message, as sent and in the order first sent, joined by a bare
+    comma (`zzz=1&bogus=2&zzz=3` is `'zzz,bogus'`, `bogus=1&top=1` is `'bogus,top'`). A name with
+    a `$` is left to the options.
+
+    Graph answers `$top=abc` before either refusal, and `$count=yes`, `$filter=x eq` and
+    `$expand=bogus` before an unknown name. It takes `É` for `é` and `Ÿ` for `ÿ`, though not `Μ` for
+    `µ` or `ẞ` for `ß`. A name whose escapes decode to `+`, `#`, `&`, `=` or another escape it names
+    otherwise (`a%2520b=1` is `'a b'`, `a%26b=1` is `',b'`). None of the three is modelled."""
+    names: dict[str, str] = {}
+    for part in request.scope["query_string"].decode("latin-1").split("&"):
+        key, eq, _ = part.partition("=")
+        if eq:
+            name = unquote_plus(key)
+            names.setdefault(ascii_lower(name), name)
+    if (version := names.get("api-version")) is not None:
+        raise msgraph.bad_request(f"Query parameter {version} not allowed")
+    unknown = [n for n in names.values() if not n.startswith("$") and n not in _DIRECTORY_PASSED]
     if unknown:
         joined = ",".join(unknown)
         raise msgraph.request_bad_request(f"Unrecognized query argument specified: '{joined}'.")
-    if version:
-        raise msgraph.bad_request("Query parameter api-version not allowed")
 
 
 def _value(opts: dict[str, _Option], name: str) -> str | None:

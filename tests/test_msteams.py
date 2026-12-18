@@ -531,11 +531,11 @@ _DIRECTORY_EXPRESSION = "Invalid expression caused by operator '{}'."
             "Request_BadRequest",
             "Unrecognized query argument specified: 'select'.",
         ),
-        # Every other `$`-less name too: all of them in one message, each once, as sent, in the
-        # order first sent, and before any option is read.
+        # Every other `$`-less name, read as `_directory_names` reads it.
         ("bogus=", {}, "Request_BadRequest", "Unrecognized query argument specified: 'bogus'."),
         ("BOGUS=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'BOGUS'."),
         ("x%20y=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'x y'."),
+        ("x+y=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'x y'."),
         ("%C3%A9=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'é'."),
         ("__=1", {}, "Request_BadRequest", "Unrecognized query argument specified: '__'."),
         (
@@ -574,7 +574,29 @@ _DIRECTORY_EXPRESSION = "Invalid expression caused by operator '{}'."
             "Request_BadRequest",
             "Unrecognized query argument specified: 'bogus'.",
         ),
+        (
+            "bogus=1&BOGUS=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'bogus'.",
+        ),
+        (
+            "ZZZ=1&bogus=1&zzz=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'ZZZ,bogus'.",
+        ),
+        ("bogus&zzz=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'zzz'."),
+        (
+            "CLIENT-REQUEST-ID=1&client-request-id=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'CLIENT-REQUEST-ID'.",
+        ),
         ("api-version=1", {}, "BadRequest", "Query parameter api-version not allowed"),
+        ("bogus=1&api-version=1", {}, "BadRequest", "Query parameter api-version not allowed"),
+        ("API-VERSION=1", {}, "BadRequest", "Query parameter API-VERSION not allowed"),
+        ("api-version=1&$top=0", {}, "BadRequest", "Query parameter api-version not allowed"),
         (
             "$top=1&$top=2",
             {},
@@ -903,24 +925,37 @@ def test_the_directory_refuses_a_query_it_cannot_run(
     assert (err["code"], err["message"]) == (code, message)
 
 
-@pytest.mark.parametrize("path", ["/me", "/users/ava@acme.com", "/users/nobody@acme.com"])
-def test_the_directory_refuses_a_name_it_does_not_know_on_every_route(client, admin_h, path):
-    """`bogus` is refused on a single person as on the list, before the person is looked up."""
-    err = _error(client.get(f"{V1}{path}?bogus=1", headers=admin_h), 400)
-    assert (err["code"], err["message"]) == (
-        "Request_BadRequest",
-        "Unrecognized query argument specified: 'bogus'.",
-    )
-
-
-@pytest.mark.parametrize("query", ["_=1", "client-request-id=1", "=1", "$bogus=1"])
-def test_the_directory_passes_over_some_names(client, admin_h, query):
-    assert client.get(f"{V1}/users?{query}", headers=admin_h).status_code == 200
-    assert client.get(f"{V1}/me?{query}", headers=admin_h).status_code == 200
-
-
-def test_the_directory_answers_no_credential_before_a_name_it_does_not_know(client):
-    assert client.get(f"{V1}/users?bogus=1").status_code == 401
+def test_the_directory_refuses_a_name_it_does_not_know_on_every_route(client, admin_h):
+    """`bogus` is refused on a single person as on the list, after the credential and before the
+    person is looked up. A name sent without an `=` is no name, and the names the directory passes
+    over are served on `/me` as on `/users`."""
+    unknown = (400, "Unrecognized query argument specified: 'bogus'.")
+    nobody = "Resource 'nobody@acme.com' does not exist or one of its queried reference-property "
+    rows = [
+        ("/me", "bogus=1", admin_h, unknown),
+        ("/users/ava@acme.com", "bogus=1", admin_h, unknown),
+        ("/users/nobody@acme.com", "bogus=1", admin_h, unknown),
+        ("/users/nobody@acme.com", "bogus", admin_h, (404, nobody + "objects are not present.")),
+        ("/users", "bogus=1", {}, (401, "Access token is empty.")),
+    ]
+    for path in ("/users", "/me"):
+        for query in (
+            "_=1",
+            "client-request-id=1",
+            "=1",
+            "$bogus=1",
+            "bogus",
+            "top",
+            "api-version",
+            "client-request-id=1&CLIENT-REQUEST-ID=1",
+        ):
+            rows.append((path, query, admin_h, (200, None)))
+    answers = []
+    for path, query, headers, _ in rows:
+        r = client.get(f"{V1}{path}?{query}", headers=headers)
+        message = None if r.status_code == 200 else r.json()["error"]["message"]
+        answers.append((r.status_code, message))
+    assert answers == [row[3] for row in rows]
 
 
 @pytest.mark.parametrize(

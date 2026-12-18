@@ -1347,6 +1347,7 @@ async def jira_search(request: Request):
     history_match = _assignee_history_from_jql(jql, caller, lambda: _jira_known_users(conn, caller))
     key_match = _key_from_jql(jql)
     name_match = _name_from_jql(jql)
+    rank_match = _priority_rank_from_jql(jql)
     date_match = _date_from_jql(jql)
     label_match = _labels_from_jql(jql)
     matches = (
@@ -1357,6 +1358,7 @@ async def jira_search(request: Request):
         history_match,
         key_match,
         name_match,
+        rank_match,
         date_match,
         label_match,
     )
@@ -1381,6 +1383,7 @@ async def jira_search(request: Request):
             and (history_match is None or history_match(r))
             and (key_match is None or key_match(r))
             and (name_match is None or name_match(r))
+            and (rank_match is None or rank_match(r))
             and (date_match is None or date_match(r))
             and (label_match is None or label_match(r))
         ]
@@ -3137,18 +3140,36 @@ def _labels_from_jql(jql: str):
     return matches
 
 
-#: The status or the issue type each field's clause is compared with: the one the issue serves.
+#: The status, status category, issue type or priority each field's clause is compared with: the
+#: one the issue serves.
 _JQL_NAME_FIELD = {
     "status": lambda row: _jira_status(row["status"]),
+    "statuscategory": lambda row: _jql_status_category(row["status"]),
     "issuetype": lambda row: _issuetype(row["issuetype"], row["key"]),
     "type": lambda row: _issuetype(row["issuetype"], row["key"]),
     "worktype": lambda row: _issuetype(row["issuetype"], row["key"]),
+    "priority": lambda row: _jira_priority(row["priority"]),
 }
 
 
+def _jira_priority(priority: str | None) -> dict:
+    """The `id` and `name` of the `priority` an issue serves: the corpus's, or `Medium` where it
+    states none."""
+    name = priority or "Medium"
+    return {"id": str(synth.github_user_id("prio:" + name)), "name": name}
+
+
+def _jql_status_category(status: str) -> dict:
+    """The status category a `statusCategory` clause is compared with: its name, its id as text and,
+    as `aliases`, its key, with `complete` for `Done`."""
+    category = _status_category(status)
+    aliases = {category["key"]} | ({"complete"} if category["key"] == "done" else set())
+    return {"id": str(category["id"]), "name": category["name"], "aliases": aliases}
+
+
 def _name_from_jql(jql: str):
-    """A test of a row for the status and issue-type clauses in ``jql``, or ``None`` when it carries
-    none, joins its clauses with `OR` or negates one with `NOT`.
+    """A test of a row for the status, status category, issue type and priority clauses in ``jql``,
+    or ``None`` when it carries none, joins its clauses with `OR` or negates one with `NOT`.
 
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, four `To Do` and
     two `In Progress`: `status = "To Do"` and `status = "to do"` kept the four `To Do` issues,
@@ -3170,10 +3191,19 @@ def _name_from_jql(jql: str):
     `WORKTYPE` and `worktype` as for `issuetype` under `=`, `!=`, `in`, `not in`, `is EMPTY` and
     `is not EMPTY`, including a quoted field name and `ORDER BY` in either direction.
 
+    The same endpoint measured on 2026-12-15, on a project with issues of each of the five
+    priorities, kept the `High` issues for `priority = High`, `= high`, `= 2` (its id), `= "2"` and
+    `in (High, Nope)`, all but the `Medium` ones for `!= Medium`, and none for `= Nope`,
+    `is EMPTY` and `= EMPTY`, where `!= Nope` and `is not EMPTY` kept every issue. On a project of
+    `To Do`, `In Progress` and `Done` issues, `statusCategory = Done`, `= done`, `= Complete` and
+    `= 3` kept the `Done` issues, `= indeterminate` (its key) and `= 4` the `In Progress` ones,
+    `= new` and `= 2` the `To Do` ones, `!= Done` and `not in (Done)` the `To Do` and
+    `In Progress` ones, and `= Nope` and `is EMPTY` none.
+
     So a value is compared with the name the issue serves, both in lower case, or with its id, and
-    each clause narrows the answer, as `AND` does. `EMPTY` and `null` name no issue, as every issue
-    has a status and a type. Left unread: `was`, `changed`, a function call, and `is` with another
-    value."""
+    with a status category's key too, and each clause narrows the answer, as `AND` does. `EMPTY`
+    and `null` name no issue, as every issue serves a status, a type and a priority. Left unread:
+    `was`, `changed`, a function call, and `is` with another value."""
     clauses = _jql_value_clauses(jql, _JQL_NAME_FIELD)
     if not clauses:
         return None
@@ -3183,9 +3213,66 @@ def _name_from_jql(jql: str):
     ]
 
     def named(served: dict, values: set[str]) -> bool:
-        return served["name"].lower() in values or served["id"] in values
+        return (
+            served["name"].lower() in values
+            or served["id"] in values
+            or not values.isdisjoint(served.get("aliases", ()))
+        )
 
     return lambda row: all(named(served(row), values) != negate for served, values, negate in tests)
+
+
+#: The priorities a `<`, `<=`, `>` or `>=` clause on `priority` ranks, from the lowest up, in lower
+#: case: the five of the site `_priority_rank_from_jql` was measured on.
+_JIRA_PRIORITY_RANK = ("lowest", "low", "medium", "high", "highest")
+
+
+def _priority_rank_from_jql(jql: str):
+    """A test of a row for the `<`, `<=`, `>`, `>=` and `~` clauses on `priority` in ``jql``, or
+    ``None`` when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+
+    Jira Cloud GET /rest/api/3/search/jql measured on 2026-12-15, on a project with issues of each
+    of the five priorities, kept the `High` and `Highest` issues for `priority > Medium` and
+    `> 3`, the id of `Medium`, those and the `Medium` ones for `>= Medium`, the `Low` and `Lowest`
+    ones for `< Medium`, those and the `Medium` ones for `<= Medium`, and none for `> Nope` and
+    `~ High`.
+
+    So a value is a priority's name in any case or its id, and a comparison keeps the issues
+    ranked on that side of it. A value that names none of the five, and `~`, keep nothing, and an
+    issue whose priority is none of the five is kept by no comparison."""
+    found = _jql_clause_starts(jql, {"priority"})
+    if found is None:
+        return None
+    tokens, starts = found
+    by_id = {_jira_priority(name.title())["id"]: n for n, name in enumerate(_JIRA_PRIORITY_RANK)}
+
+    def rank(name: str) -> int | None:
+        name = name.lower()
+        if name in _JIRA_PRIORITY_RANK:
+            return _JIRA_PRIORITY_RANK.index(name)
+        return by_id.get(name)
+
+    tests = []
+    for i, _ in starts:
+        op = tokens[i + 1][0] if i + 1 < len(tokens) else None
+        if op not in ("<", "<=", ">", ">=", "~") or i + 2 >= len(tokens) or not tokens[i + 2][2]:
+            continue
+        if i + 3 < len(tokens) and tokens[i + 3][0] == "(":  # a function call
+            continue
+        if op == "~":
+            return lambda row: False
+        tests.append((_JQL_COMPARISONS[op], rank(_jql_text(tokens[i + 2][0]))))
+    if not tests:
+        return None
+
+    def matches(row) -> bool:
+        served = rank(_jira_priority(row["priority"])["name"])
+        return all(
+            served is not None and value is not None and compare(served, value)
+            for compare, value in tests
+        )
+
+    return matches
 
 
 #: The date each field's clause is compared with, by the names `field` lists for it in
@@ -3543,8 +3630,7 @@ def _jira_issue(
         },
         "status": _jira_status(status),
         "priority": {
-            "id": str(synth.github_user_id("prio:" + (row["priority"] or "Medium"))),
-            "name": row["priority"] or "Medium",
+            **_jira_priority(row["priority"]),
             "iconUrl": f"{site}/images/icons/priorities/{(row['priority'] or 'medium').lower()}.svg",
         },
         "labels": store.jcol(row, "labels"),

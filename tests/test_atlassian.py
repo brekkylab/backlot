@@ -1887,13 +1887,15 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
 
 def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
-    each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`
-    and `_labels_from_jql`. Ann created two issues and bo one; cy reported bo's, and the other
-    two name no reporter, so they are served with their creator. In a row, `{ann_key}`, `{bo_key}`,
-    `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's issues,
-    `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a zero
-    before its number, `{todo_id}` and `{task_id}` are the ids of the status and the type ann's
-    issue serves, and `{ann}` is ann's account id."""
+    each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`,
+    `_priority_rank_from_jql` and `_labels_from_jql`. Ann created two issues and bo one; cy
+    reported bo's, and the other two name no reporter, so they are served with their creator. Ann's
+    issue is `High`, bo's `Highest`, and the third states no priority, so it is served as
+    `Medium`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served keys
+    and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
+    `{ann_key_zero}` the same key with a zero before its number, `{todo_id}` and `{task_id}` are
+    the ids of the status and the type ann's issue serves, `{high_id}` and `{medium_id}` the ids
+    of the priorities ann's and the third issue serve, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1906,13 +1908,14 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
             "issuetype": issuetype,
             "labels": {"j1": ["v2", "security"], "j3": ["status"]}.get(doc_id, []),
             **({"assignee": assignee} if assignee else {}),
+            **({"priority": priority} if priority else {}),
             **({"reporter": "cy.ray@x.com"} if doc_id == "j2" else {}),
             **({"content": "the creator is null"} if doc_id == "j1" else {}),
         }
-        for doc_id, title, assignee, status, issuetype in (
-            ("j1", "ann's", "ann.lee@x.com", "To Do", "Task"),
-            ("j2", "bo's", "bo.kim@x.com", "In Progress", "Bug"),
-            ("j3", "nobody's", None, "Done", "Task"),
+        for doc_id, title, assignee, status, issuetype, priority in (
+            ("j1", "ann's", "ann.lee@x.com", "To Do", "Task", "High"),
+            ("j2", "bo's", "bo.kim@x.com", "In Progress", "Bug", "Highest"),
+            ("j3", "nobody's", None, "Done", "Task", None),
         )
     ]
     ann = synth.atlassian_account_id("ann.lee@x.com")
@@ -2103,6 +2106,48 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         ('"assignee" is not EMPTY', ["ann's", "bo's"]),
         ('("status" = Done OR "status" != Done)', ["ann's", "bo's", "nobody's"]),
         ('NOT ("status" = "No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ("priority = High", ["ann's"]),
+        ("priority = high", ["ann's"]),
+        ("priority = {high_id}", ["ann's"]),
+        ('priority = "{high_id}"', ["ann's"]),
+        ("priority = Medium", ["nobody's"]),
+        ("priority in (High, Nope)", ["ann's"]),
+        ("priority in (High, Highest)", ["ann's", "bo's"]),
+        ("priority != Medium", ["ann's", "bo's"]),
+        ("priority not in (High, Medium)", ["bo's"]),
+        ("priority > Medium", ["ann's", "bo's"]),
+        ("priority > {medium_id}", ["ann's", "bo's"]),
+        ("priority >= High", ["ann's", "bo's"]),
+        ("priority < High", ["nobody's"]),
+        ("priority <= High", ["ann's", "nobody's"]),
+        ("priority < Highest AND priority > Medium", ["ann's"]),
+        ("priority = Nope", []),
+        ("priority > Nope", []),
+        ("priority ~ High", []),
+        ("priority is EMPTY", []),
+        ("priority = EMPTY", []),
+        ("priority != Nope", ["ann's", "bo's", "nobody's"]),
+        ("priority is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("priority != EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("statusCategory = Done", ["nobody's"]),
+        ("statusCategory = done", ["nobody's"]),
+        ("statusCategory = Complete", ["nobody's"]),
+        ("statusCategory = 3", ["nobody's"]),
+        ("statusCategory in (Done, Nope)", ["nobody's"]),
+        ('statusCategory = "In Progress"', ["bo's"]),
+        ("statusCategory = indeterminate", ["bo's"]),
+        ("statusCategory = 4", ["bo's"]),
+        ("statusCategory = new", ["ann's"]),
+        ("statusCategory = 2", ["ann's"]),
+        ('statusCategory in ("To Do", Done)', ["ann's", "nobody's"]),
+        ("statusCategory != Done", ["ann's", "bo's"]),
+        ("statusCategory not in (Done)", ["ann's", "bo's"]),
+        ("statusCategory = Nope", []),
+        ("statusCategory is EMPTY", []),
+        ("statusCategory = EMPTY", []),
+        ("statusCategory != Nope", ["ann's", "bo's", "nobody's"]),
+        ("statusCategory is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("statusCategory != EMPTY", ["ann's", "bo's", "nobody's"]),
         ("labels = V2", ["ann's"]),
         ('labels = "v2"', ["ann's"]),
         ("labels = v", []),
@@ -2133,7 +2178,7 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
                 params={
                     "jql": f"project = pay AND {clause}",
                     "maxResults": 50,
-                    "fields": "summary,status,issuetype",
+                    "fields": "summary,status,issuetype,priority",
                     **params,
                 },
             )
@@ -2155,6 +2200,8 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
             "bo_id": served["bo's"]["id"],
             "todo_id": served["ann's"]["fields"]["status"]["id"],
             "task_id": served["ann's"]["fields"]["issuetype"]["id"],
+            "high_id": served["ann's"]["fields"]["priority"]["id"],
+            "medium_id": served["nobody's"]["fields"]["priority"]["id"],
         }
         answers = {
             clause: titles(

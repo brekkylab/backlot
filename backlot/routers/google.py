@@ -3409,8 +3409,11 @@ _UINT32 = re.compile(r"\+?[0-9]+")
 
 
 def _gmail_uint32(raw: str) -> int:
-    if _UINT32.fullmatch(raw):
-        number = protojson._bounded_int(raw, (0, 2**32 - 1))
+    # Gmail messages.list and threads.list accepted a tab next to maxResults digits on
+    # 2026-12-18; messages.list rejected a leading space. Keep the sent value in errors.
+    value = raw.strip("\t")
+    if _UINT32.fullmatch(value):
+        number = protojson._bounded_int(value, (0, 2**32 - 1))
         if number is not None:
             return number
     raise gerr.invalid_field_value(

@@ -883,6 +883,9 @@ def test_gmail_max_results_is_capped_at_500(tmp_path, monkeypatch):
 _GMAIL_MAX_RESULTS = [
     (["+2"], "size", 2),
     (["02"], "size", 2),
+    (["\t1"], "size", 1),
+    (["1\t"], "size", 1),
+    ([" 1"], "uint32", (" 1",)),
     (["0", "3"], "size", 3),
     (["-0"], "uint32", ("-0",)),
     (["4294967296"], "uint32", ("4294967296",)),

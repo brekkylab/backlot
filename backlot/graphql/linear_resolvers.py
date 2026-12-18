@@ -16,10 +16,8 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from urllib.parse import quote, urldefrag
 
 from graphql import GraphQLError
-from markdown_it import MarkdownIt
 
 from backlot import pagination, store, synth
 from backlot.graphql import node_utf8
@@ -1250,42 +1248,6 @@ def resolve_documents(_root, info, first=None, after=None, last=None, before=Non
     return _list_page([], first, after, last, before)
 
 
-_DOCUMENT_MARKDOWN = MarkdownIt().enable("strikethrough")
-
-
-def resolve_document_headings(document, _info) -> list[dict]:
-    """Extract headings from the document's Markdown in source order.
-
-    Backlot uses a title slug as the URL fragment. Linear's changelog describes slugified
-    heading text in links (https://linear.app/changelog/page/7).
-    """
-    tokens = _DOCUMENT_MARKDOWN.parse(document.get("content") or "")
-    headings = []
-    fragments: set[str] = set()
-    for opening, inline in zip(tokens, tokens[1:]):
-        if opening.type != "heading_open":
-            continue
-        title = "".join(
-            " " if child.type == "softbreak" else child.content
-            for child in inline.children or ()
-            if child.type in {"text", "code_inline", "image", "softbreak"}
-        ).strip()
-        if not title:
-            continue
-        slug = re.sub(r"[^\w]+", "-", title.lower()).strip("-") or "heading"
-        fragment = slug
-        suffix = 1
-        while fragment in fragments:
-            fragment = f"{slug}-{suffix}"
-            suffix += 1
-        fragments.add(fragment)
-        base_url = urldefrag(document["url"]).url
-        headings.append(
-            {"title": title, "level": int(opening.tag[1:]), "url": f"{base_url}#{quote(fragment)}"}
-        )
-    return headings
-
-
 def _search_backend_failed() -> GraphQLError:
     """Linear's error for a ``searchIssues`` term holding a lone surrogate. On 2026-10-27 (UTC)
     api.linear.app answered ``a\\ud800b`` and ``a\\udc00b`` so, and ``a\\ufffdb`` with a page of
@@ -2140,7 +2102,6 @@ RESOLVERS = {
         "teamMembership": resolve_team_membership,
         "teamMemberships": resolve_team_memberships_root,
     },
-    "Document": {"headings": resolve_document_headings},
     "Team": {
         "issues": resolve_team_issues,
         "issueCount": resolve_team_issue_count,

@@ -636,7 +636,6 @@ type Document {
   comments(filter: CommentFilter, before: String, after: String, first: Int, last: Int, includeArchived: Boolean, orderBy: PaginationOrderBy): CommentConnection!
   subscribers(filter: UserFilter, includeDisabled: Boolean, before: String, after: String, first: Int, last: Int, includeArchived: Boolean, orderBy: PaginationOrderBy): UserConnection!
   content: String
-  """The headings in the document's content, in document order."""
   headings: [DocumentHeading!]!
   contentState: String
   documentContentId: String
@@ -648,9 +647,10 @@ type Document {
   teamPinnedResources: [TeamPinnedResource!]!
 }
 
+"""Linear's `DocumentHeading`, with every field its introspection listed on 2026-12-18. The corpus
+holds no document, so `Document.headings` never reaches one."""
 type DocumentHeading {
   title: String!
-  """The heading level, from 1 to 6."""
   level: Int!
   url: String!
 }

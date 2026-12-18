@@ -368,6 +368,96 @@ def test_gmail_plus_ends_an_address_or_subject_value():
     assert _parse_gmail_q("label:inbox+x") == ("", {"label": ["inbox+x"]})
 
 
+def test_gmail_bang_negates_the_term_after_it():
+    """Each row is how the comment on `_gmail_bang` reads its query: a `!` in front of a term
+    parses as the `-` search real Gmail answered the same ids for, and the rows it negates
+    nothing in parse as the search without it. The quoted rows are left to the phrase match,
+    which reads `!` as punctuation."""
+    from backlot.routers.google import _gmail_bang, _parse_gmail_q
+
+    rows = [
+        ("!x", "-x"),
+        ("(!x)", "-x"),
+        ("!( x)", "-x"),
+        ("!(x ) the", "-x the"),
+        ("!(x", "-(x"),
+        ("!(x the", "(x the"),
+        ('!("x")', '"x"'),
+        ('!(x"the")', '(x"the")'),
+        ('!(x"the x")', '(x"the x")'),
+        ("!_x", "-_x"),
+        (".!x", "-x"),
+        ("-!x", "-x"),
+        ("!!x", "-x"),
+        ("!-x", "-x"),
+        ("!! x", "-x"),
+        ("the !x", "the -x"),
+        ("the!x", "the -x"),
+        ("the!!x", "the -x"),
+        ("the!-x", "the -x"),
+        ("!the!x", "-the -x"),
+        ("-the!x", "-the -x"),
+        ("{!x the}", "{-x the}"),
+        ("!from:me", "-from:me"),
+        ("!(from:me)", "-from:me"),
+        ("from:!me", "-from:me"),
+        ("from:me!x", "from:me -x"),
+        ("the!from:me", "the -from:me"),
+        ("!subject:the", "-subject:the"),
+        ("subject:!the", "-subject:the"),
+        ("subject:(!the)", "-subject:the"),
+        ("subject:the!x", "subject:the -x"),
+        ("to:!me", "-to:me"),
+        ("cc:!me", "-cc:me"),
+        ("filename:!pdf", "-filename:pdf"),
+        ("!label:inbox", "-label:inbox"),
+        ("!in:inbox", "-in:inbox"),
+        ("!is:unread", "-is:unread"),
+        ("!has:attachment", "-has:attachment"),
+        ("!larger:100K", "-larger:100K"),
+        ("!newer_than:30d", "-newer_than:30d"),
+        ("!after:2026/10/01", "before:2026/10/01"),
+        ("after:2026/10/01!x", "after:2026/10/01 -x"),
+        ("larger:100K!x", "larger:100K -x"),
+        ("x !@the", "x -the"),
+        ("x!.the", "x -the"),
+        ("x !! the", "x -the"),
+        ("x!", "x"),
+        ("x!!!", "x"),
+        ("! x", "x"),
+        ("!\u00a0x", "-x"),
+        ("the!:x", "the -x"),
+        ("NOT !x", "x"),
+        ("x NOT  !the", "x NOT -the"),
+        ("the NOT !x", "the NOT -x"),
+        ("!NOT x", "x"),
+        ("the ! x", "the x"),
+        ("the! x", "the x"),
+        ("x ! the", "x the"),
+        ("!", ""),
+        ("!!", ""),
+        ("!.", ""),
+        ("(the !)x", "(the )x"),
+        ('!"x"', '"x"'),
+        ('!"the x"', '"the x"'),
+        ('!-"x"', '"x"'),
+        ('-!"x"', '-"x"'),
+        ("bcc:!me", "-bcc:me"),
+        ("from:!!me", "-from:me"),
+        ('subject:!"the"', 'subject:"the"'),
+        ('from:!"me"', 'from:"me"'),
+        ('!subject:"the"', 'subject:"the"'),
+        ("!(from:me to:me)", "from:me to:me"),
+        ("!{x the}", "{x the}"),
+    ]
+    assert [(q, _parse_gmail_q(q)) for q, _ in rows] == [
+        (q, _parse_gmail_q(want)) for q, want in rows
+    ]
+    # and the ones the comment leaves as they are reach the parser as they were sent
+    left = ["label:!inbox", "in:inbox!x", "after:!2026/10/01", "the-!x"]
+    assert [_gmail_bang(q) for q in left] == left
+
+
 def test_gmail_plus_over_the_wire(tmp_path):
     """The rows of the issue's reproduction, over a served mailbox of two messages."""
     from tests._helpers import client_for, tiny_corpus

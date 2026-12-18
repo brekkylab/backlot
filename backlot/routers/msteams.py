@@ -34,7 +34,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Mapping
-from urllib.parse import quote
+from urllib.parse import quote, unquote_plus
 
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, ConfigDict
@@ -276,7 +276,13 @@ def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]
     """The request's query options, keyed by lowercase name without the `$`. A Teams route refuses
     an empty `$skiptoken` before it reads anything else."""
     out: dict[str, _Option] = {}
-    for key, value in request.query_params.multi_items():
+    raw_query = request.url.query
+    for piece in raw_query.split("&") if raw_query else ():
+        if not piece:
+            continue
+        raw_key, has_eq, raw_value = piece.partition("=")
+        key = unquote_plus(raw_key)
+        value = unquote_plus(raw_value)
         name = ascii_lower(key)
         dollar = name.startswith("$")
         base = name[1:] if dollar else name
@@ -284,6 +290,9 @@ def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]
             continue
         if directory and not dollar:
             raise msgraph.request_bad_request(f"Unrecognized query argument specified: '{key}'.")
+        # Directory `$top` without `=` is ignored by Graph (measured on `/v1.0/users?$top`).
+        if directory and dollar and not has_eq and base == "top":
+            continue
         if base in out:
             if out[base].dollar != dollar:
                 raise msgraph.bad_request(

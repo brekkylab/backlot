@@ -12102,6 +12102,9 @@ def test_drive_q_refuses_a_clause_it_cannot_parse(q_corpus):
             "\t",
             "\n",
             chr(0xA0),
+            "'' in owners",
+            "' ' in owners",
+            *("'" + chr(cp) + "' in owners" for cp in (0x01, 0x09, 0x0A, 0x0B, 0x1C)),
         ):
             r = client.get("/drive/v3/files", headers=h, params={"q": q})
             assert r.status_code == 400, f"{q}: {r.text}"
@@ -12316,8 +12319,21 @@ def test_drive_q_me_is_the_caller(q_corpus):
         }
         mia = {"Authorization": f"Bearer {tokens['mia@x.com']}"}
         files = "mimeType != 'application/vnd.google-apps.folder'"
+        owned = {"Brand guidelines", "Q1 Deck", "Mia's Notes", "Old Deck"}
         for q, expected in (
-            ("'me' in owners", {"Brand guidelines", "Q1 Deck", "Mia's Notes", "Old Deck"}),
+            ("'me' in owners", owned),
+            ("'mia@x.com' in owners", owned),
+            ("'MIA@X.COM' in owners", owned),
+            ("' mia@x.com' in owners", owned),
+            ("'mia@x.com ' in owners", owned),
+            ("'\tmia@x.com' in owners", owned),
+            ("'" + chr(1) + "mia@x.com' in owners", owned),
+            ("'mia@x.com\n' in owners", owned),
+            ("'ME' in owners", set()),
+            ("'Me' in owners", set()),
+            ("' me' in owners", set()),
+            ("'me ' in owners", set()),
+            ("'\tme' in owners", set()),
             (f"not 'me' in owners and {files}", {"Q1 Revenue"}),
         ):
             r = client.get("/drive/v3/files", headers=mia, params={"q": q, "fields": "files(name)"})

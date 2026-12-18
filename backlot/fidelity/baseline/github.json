@@ -3,7 +3,7 @@
   "endpoints": [
     "https://raw.githubusercontent.com/github/rest-api-description/main/descriptions/api.github.com/api.github.com.json"
   ],
-  "measured": "2026-12-16",
+  "measured": "2026-12-17",
   "operations": [
     {
       "operation": "DELETE /agents/repos/{}/{}/automation-tags/{}",
@@ -80,6 +80,13 @@
     {
       "operation": "DELETE /enterprises/{}/copilot/policies/coding_agent/organizations",
       "id": "copilot/remove-organizations-from-enterprise-coding-agent-policy",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /enterprises/{}/copilot/policies/copilot_in_the_cloud/organizations",
+      "id": "copilot/remove-organizations-from-enterprise-copilot-in-the-cloud-policy",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
@@ -6878,6 +6885,13 @@
       "severity": "gap"
     },
     {
+      "operation": "POST /enterprises/{}/copilot/policies/copilot_in_the_cloud/organizations",
+      "id": "copilot/add-organizations-to-enterprise-copilot-in-the-cloud-policy",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
       "operation": "POST /gists",
       "id": "gists/create",
       "status": "missing",
@@ -8285,6 +8299,14 @@
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
+    },
+    {
+      "operation": "PUT /enterprises/{}/copilot/policies/copilot_in_the_cloud",
+      "id": "copilot/set-enterprise-copilot-in-the-cloud-policy",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "No corpus record states an enterprise or its Copilot in the cloud policy, so nothing is served for these three (set the enterprise's policy, and add or remove organizations from it). Read from the vendor's published OpenAPI document on 2026-12-17. Measured against api.github.com the same day on an enterprise slug that does not exist, with a `{}` body: with no credential all three answered 401 `Requires authentication`, with `Bearer nope` 401 `Bad credentials`, and with a token 403 `Insufficient permissions. This action requires admin, or relevant enterprise role access.` with the operation's own `documentation_url`."
     },
     {
       "operation": "PUT /enterprises/{}/dependabot/repository-access/default-level",

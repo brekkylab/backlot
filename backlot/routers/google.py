@@ -3881,10 +3881,11 @@ _FILES_Q = _DriveQTerms(
         "trashed": frozenset({"=", "!=", "<", "<=", ">", ">="}),
         "starred": frozenset({"=", "!="}),
         "sharedWithMe": frozenset({"="}),
+        "visibility": frozenset({"=", "!="}),
     },
     boolean=frozenset({"trashed", "starred", "sharedWithMe"}),
-    collections=frozenset({"parents", "owners"}),
-    unmodelled=frozenset({"writers", "readers", "properties", "appProperties", "visibility"}),
+    collections=frozenset({"parents", "owners", "writers", "readers"}),
+    unmodelled=frozenset({"properties", "appProperties"}),
     # Real answered `sharedWithMe`, `= true`, `= TRUE` and `(sharedWithMe)`, and refused with the
     # 400 at `q` `= false`, `!= true`, `not sharedWithMe` and
     # `not (name contains 'a' and sharedWithMe)`, measured 2026-10-20.
@@ -4073,7 +4074,7 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
         evaluated = ", ".join(sorted(terms.operators))
         return _drive_q_refused(
             f"'{field}' is not evaluated by Backlot: a corpus record carries nothing to answer it "
-            f"from. Terms it evaluates: {evaluated}, and 'x' in parents / owners."
+            f"from. Terms it evaluates: {evaluated}, and 'x' in owners / parents / readers / writers."
         )
 
     def term():
@@ -4088,6 +4089,8 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
             if field in terms.unmodelled:
                 raise unmodelled(field)
             if field not in terms.collections:
+                raise _drive_q_refused()
+            if field in ("writers", "readers") and not (text or "").strip(_DRIVE_Q_TRIM):
                 raise _drive_q_refused()
             if field == "parents" and _ascii_lower(text or "") == "root":
                 # `ROOT`, `Root` and `rOoT` listed the files `root` lists, and ` root` and `root `
@@ -4132,6 +4135,8 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
             # as a string against the file's timestamp and answer something for every file; real
             # answered `modifiedTime < 'yesterday'`, `createdTime < 'yesterday'` and
             # `viewedByMeTime > 'garbage'` with this 400, measured 2026-10-20.
+            raise _drive_q_refused()
+        if field == "visibility" and value not in _DRIVE_VISIBILITIES:
             raise _drive_q_refused()
         return _QTerm(field, op or "", value or "")
 
@@ -4260,6 +4265,18 @@ def _drive_q_eval(node, f: dict, me: str | None, fulltext: dict[str, set[str]]) 
         if who == "me":
             return any(_drive_owned_by(owner, me) for owner in f["owners"])
         return who in f["owners"]
+    if field in ("writers", "readers"):
+        # The addresses `_drive_permission_facts` reads off the file's permissions, in any letter
+        # case, and the value `me` alone is the caller `_drive_owned_by` names: in the measurement
+        # that docstring cites, the member's address in upper case and `"me"` listed what
+        # `'me' in writers` lists, and `'ME'` and `' me'` listed nothing. A value is matched as
+        # written: the member's address with a space, a tab or U+0001 before it or U+0001 after it
+        # listed no file (Drive files.list, 2026-12-17).
+        if value == "me":
+            return any(_drive_owned_by(who, me) for who in f[field])
+        return value.lower() in f[field]
+    if field == "visibility":
+        return (f["visibility"] == value) == (op == "=")
     raise AssertionError(f"unevaluated q term {field!r}")  # every field the parser admits is above
 
 
@@ -4405,6 +4422,44 @@ def _drive_facts(row, viewed: bool = False) -> dict:
         # display name, since that's the only owner identifier some callers have.
         "owners": {(row["author_email"] or "").lower(), (row["owner_display"] or "").lower()},
     }
+
+
+#: The values `visibility` takes, in this letter case: in the measurement `_drive_permission_facts`
+#: cites, these five between them listed each of the member's files once, and `'LIMITED'`,
+#: `'private'`, `'unknown'`, `'bogus'` and `''` were the 400 at `q`.
+_DRIVE_VISIBILITIES = frozenset(
+    {"limited", "anyoneWithLink", "domainWithLink", "anyoneCanFind", "domainCanFind"}
+)
+#: The terms answered from a file's permissions, as `_drive_permission_facts` reads them.
+_DRIVE_Q_PERMISSION_FIELDS = frozenset({"writers", "readers", "visibility"})
+
+
+def _drive_q_reads_permissions(query) -> bool:
+    """Whether the query has a term `_drive_permission_facts` answers, so a listing fetches the
+    grants only when one is asked for."""
+    return any(t.field in _DRIVE_Q_PERMISSION_FIELDS for t in _drive_q_terms(query))
+
+
+def _drive_permission_facts(grants, owner_email: str | None) -> dict:
+    """`writers`, `readers` and `visibility` read off the permissions `_drive_permissions` serves
+    for these grants and this owner: the owner a writer, each user and group a reader, and a file
+    an organization grant shares, served as an `anyone` permission with `allowFileDiscovery` false,
+    `anyoneWithLink`. Real keyed the two collections on a `user` or `group` permission's address,
+    `writers` on role `owner` or `writer` and `readers` on any role, and `visibility` on the file's
+    `anyone` or `domain` permission and its `allowFileDiscovery`, `limited` where it had neither,
+    measured on Drive files.list on 2026-12-15 over a Workspace member's 268 files."""
+    domain = get_settings().org_domain
+    writers = {owner_email.lower()} if owner_email else set()
+    readers = set(writers)
+    visibility = "limited"
+    for ptype, pid in grants:
+        if ptype == "org":
+            visibility = "anyoneWithLink"
+        elif ptype == "group":
+            readers.add(f"{pid}@{domain}".lower())
+        else:
+            readers.add(pid.lower())
+    return {"writers": writers, "readers": readers, "visibility": visibility}
 
 
 def _drive_obj_facts(obj: dict) -> dict:
@@ -4635,9 +4690,10 @@ _DRIVE_DRIVE_SUBFIELDS = {
 # `id()`, `name()`, `kind()` and `mimeType()` on a file, `id()`, `type()`, `kind()` and `role()` on
 # a permission, `id()`, `name()` and `kind()` on a drive, and a listing's `kind()` and
 # `nextPageToken()` with those keys, and `createdTime()`, `owners()`, `trashed()`,
-# `permissions(emailAddress())` and `drives(hidden())` with nothing, measured 2026-10-20.
+# `permissions(emailAddress())` and `drives(hidden())` with nothing, measured 2026-10-20. An
+# `anyone` permission answered `allowFileDiscovery()` with its key on 2026-12-17.
 _DRIVE_FILE_DEFAULT = frozenset({"kind", "id", "name", "mimeType"})
-_DRIVE_PERMISSION_DEFAULT = frozenset({"id", "type", "kind", "role"})
+_DRIVE_PERMISSION_DEFAULT = frozenset({"id", "type", "kind", "role", "allowFileDiscovery"})
 _DRIVE_DRIVE_DEFAULT = frozenset({"id", "name", "kind"})
 _DRIVE_LIST_DEFAULT = frozenset({"kind", "nextPageToken", "incompleteSearch"})
 # Documented fields real gave each of a Google Workspace member's 228 files, measured 2026-10-20,
@@ -5318,11 +5374,21 @@ def _drive_folder_candidates(conn, ids, query, me: str | None, fulltext: dict) -
     answers."""
     if _drive_q_excludes_folders(_drive_q_conjuncts(query)):
         return []
-    return [
-        f
-        for f in (_drive_folder_obj(conn, n, me) for n in _visible_drive_folders(conn, ids))
-        if query is None or _drive_q_eval(query, _drive_obj_facts(f), me, fulltext)
-    ]
+    permissions = _drive_q_reads_permissions(query)
+    out = []
+    for name in _visible_drive_folders(conn, ids):
+        f = _drive_folder_obj(conn, name, me)
+        if query is not None:
+            facts = _drive_obj_facts(f)
+            if permissions:  # a folder's permissions are its files' grants and no owner's
+                grants = store.container_grants(conn, "google_drive", name)
+                facts |= _drive_permission_facts(
+                    [(g["principal_type"], g["principal_id"]) for g in grants], None
+                )
+            if not _drive_q_eval(query, facts, me, fulltext):
+                continue
+        out.append(f)
+    return out
 
 
 def _drive_shared_with_me_scope(
@@ -5376,16 +5442,19 @@ def _drive_q_rows(conn, query, container: str | None, ids, me: str | None, hits:
         )
     ids_by_value = _drive_q_fulltext_ids(hits)
     created = store.gdrive_created_ids(conn)
-    return [
-        r
-        for r in candidates
-        if _drive_q_eval(
-            query,
-            _drive_facts(r, r["id"] in created and _drive_owned_by(r["author_email"], me)),
-            me,
-            ids_by_value,
-        )
-    ]
+    grants = (
+        store.gdrive_grants(conn, [r["id"] for r in candidates])
+        if _drive_q_reads_permissions(query)
+        else None
+    )
+
+    def facts(r) -> dict:
+        f = _drive_facts(r, r["id"] in created and _drive_owned_by(r["author_email"], me))
+        if grants is not None:
+            f |= _drive_permission_facts(grants.get(r["id"], ()), r["author_email"])
+        return f
+
+    return [r for r in candidates if _drive_q_eval(query, facts(r), me, ids_by_value)]
 
 
 # --- about ---------------------------------------------------------------------------------
@@ -5664,11 +5733,20 @@ async def drive_files_list(request: Request):
         "includeItemsFromAllDrives",
         "includeTeamDriveItems",
         page_size=True,
+        corpus=True,
     )
     limit = _drive_page_size(typed["pageSize"])
     _drive_refuse_a_trailing_comma(request)
     # 400 on an unusable key, 403 on a key named twice
     order = _drive_order_specs(gerr.first_repeat(params, "orderBy"))
+    # `corpus` beside a non-empty `corpora` is mutually exclusive (400), after `orderBy` and ahead
+    # of `_drive_listed_spaces`'s bad `corpora` / `spaces` check (Drive files.list, 2026-12-15).
+    if typed["corpus"] and gerr.first_repeat(params, "corpora"):
+        raise gerr.GoogleError(
+            400,
+            "Corpus and corpora are mutually exclusive options.",
+            reason="corpusCorporaMutuallyExclusive",
+        )
     # A `corpora` or `spaces` value it does not take comes next, ahead of a bad
     # `includePermissionsForView` and the shared-drive 403 (Drive files.list, 2026-12-05).
     spaces = _drive_listed_spaces(params)
@@ -6076,6 +6154,51 @@ async def drive_files_permissions(file_id: str, request: Request):
         body, mask, "permissions", _DRIVE_PERMISSION_FIELDS, _DRIVE_PERMISSION_DEFAULT
     )
     return body if projected is None else JSONResponse(projected)
+
+
+@router.get(
+    "/drive/v3/files/{file_id}/permissions/{permission_id}",
+    openapi_extra={"parameters": [qp("fields")]},
+)
+async def drive_files_permission_get(file_id: str, permission_id: str, request: Request):
+    conn = auth.conn(request)
+    caller = _require(request)
+    # Refused in real's order, measured by sending two bad values at once: the typed parameters, a
+    # mask ending in a comma, the domain-administrator 404, the file lookup, the refusal of a user
+    # who cannot edit the file, the permission, and then a mask naming a field a permission does
+    # not have. Measured 2026-12-15, and the place of the refusal 2026-12-17; that day real answered
+    # `includePermissionsForView=bogus`, `pageSize=x` and `pageToken=zzz` as it answered no query.
+    _drive_typed(request, "supportsAllDrives", "supportsTeamDrives", "useDomainAdminAccess")
+    _refuse_an_undecodable_path(request)
+    _drive_refuse_a_trailing_comma(request)
+    if _drive_true(request, "useDomainAdminAccess"):
+        raise gerr.not_found_file(file_id)
+    ids = auth.visible_ids(request, caller)
+    row = store.gdrive_by_id(conn, file_id, visible_ids=ids)
+    if row is None:
+        name = _drive_folder_name_by_id(conn, file_id)
+        if name is None or not store.drive_folder_has_visible(conn, name, ids):
+            raise gerr.not_found_file(file_id)
+        permissions = _drive_permissions(conn, file_id, folder=name)
+    else:
+        permissions = _drive_permissions(conn, row["id"])
+    if (
+        not caller.is_admin
+        and not _drive_file_capabilities(
+            row is None or row["subtype"] == "folder",
+            row is not None and _drive_owned_by(row["author_email"], caller.email),
+        )["canEdit"]
+    ):
+        raise gerr.insufficient_file_permissions()
+    perm = next((p for p in permissions if p.get("id") == permission_id), None)
+    if perm is None:
+        raise gerr.not_found_permission(permission_id)
+    mask = gerr.first_repeat(request.query_params, "fields")
+    if mask is None:
+        return _drive_permission_view(perm)
+    paths = _drive_mask(mask)
+    _check_mask(paths, _DRIVE_PERMISSION_FIELDS, subfields=_DRIVE_PERMISSION_SUBFIELDS)
+    return _drive_trim_object(perm, paths, None, _DRIVE_PERMISSION_DEFAULT)
 
 
 # --- Google Workspace editors read APIs (Docs / Sheets / Slides) ------------------
@@ -6874,7 +6997,8 @@ def _drive_permissions(conn, file_id: str, *, folder: str | None = None) -> list
         permissions of a Workspace member's 193 files: 192 owners', 45 writers', a user commenter's,
         two groups' and two `anyone` permissions, where one owner's and nine writers' carried a
         single inherited entry instead. No user reader's was among them; a reader here takes the
-        commenter's shape."""
+        commenter's shape. `allowFileDiscovery` was false on each of the 17 `anyoneWithLink`
+        permissions of that member's files on 2026-12-17."""
         details = [{"permissionType": "file", "role": role, "inherited": False}]
         if role == "owner":
             details.insert(0, {"permissionType": "file", "role": "writer", "inherited": True})
@@ -6886,7 +7010,7 @@ def _drive_permissions(conn, file_id: str, *, folder: str | None = None) -> list
             "permissionDetails": details,
         }
         if anyone:
-            p["allowFileDiscovery"] = True
+            p["allowFileDiscovery"] = False
         else:
             p["deleted"] = False
         if ptype == "user":
@@ -6947,9 +7071,14 @@ def _drive_permissions(conn, file_id: str, *, folder: str | None = None) -> list
 
 
 def _drive_permission_view(p: dict) -> dict:
-    """The default `permissions.list` projection: real answers id, type, kind and role with no
-    mask; emailAddress, displayName and the rest appear only under an explicit mask (`*`)."""
-    return {k: p[k] for k in ("id", "type", "kind", "role") if k in p}
+    """A permission as `permissions.list` and `permissions.get` answer it with no mask: `id`,
+    `type`, `kind` and `role`, and `allowFileDiscovery` on an `anyone` or a `domain` permission,
+    measured on the list on 2026-12-15 and on a read on 2026-12-17. `emailAddress`, `displayName`
+    and the rest appear only under a mask that names them (`*`)."""
+    keys = ("id", "type", "kind", "role")
+    if p.get("type") in ("anyone", "domain"):
+        keys = ("id", "type", "kind", "role", "allowFileDiscovery")
+    return {k: p[k] for k in keys if k in p}
 
 
 def _typed_query(request: Request, readers: dict) -> dict[str, list]:
@@ -7034,14 +7163,37 @@ _DRIVE_BOOLS = {
 }
 
 
-def _drive_typed(request: Request, *bools: str, page_size: bool = False) -> dict[str, list]:
-    """`_typed_query` over the booleans a Drive method declares, and its `pageSize` if it has
-    one."""
+_DRIVE_CORPUS = protojson.Enum(
+    "type.googleapis.com/google.apps.drive.v3.DriveFilesListRequest.CorpusWrapper.Corpus",
+    ("CORPUS_UNSPECIFIED", "DOMAIN", "USER"),
+)
+
+
+def _drive_corpus(raw: str) -> str:
+    """One `corpus` query value on Drive `files.list`, as its proto enum.
+
+    Measured on 2026-12-15: `user`/`User`/`USER`, `domain`/`Domain`/`DOMAIN`, `1` and `2` answer
+    200; `0`, `CORPUS_UNSPECIFIED`, `3`, `99`, `-1`, empty, space-padded `user`, `allDrives`,
+    `drive`, `default` and `bogus` are refused in the typed-parameter block.
+    """
+    name = _query_enum(raw, "corpus", _DRIVE_CORPUS)
+    if name == "CORPUS_UNSPECIFIED":
+        raise gerr.invalid_field_value("corpus", _enum_error("corpus", _DRIVE_CORPUS, raw))
+    return name
+
+
+def _drive_typed(
+    request: Request, *bools: str, page_size: bool = False, corpus: bool = False
+) -> dict[str, list]:
+    """`_typed_query` over the booleans a Drive method declares, plus `pageSize` and `corpus` when
+    the method declares them."""
     readers = {
         name: (lambda raw, field=_DRIVE_BOOLS[name]: _query_bool(raw, field)) for name in bools
     }
     if page_size:
         readers["pageSize"] = _drive_int32
+    if corpus:
+        readers["corpus"] = _drive_corpus
     return _typed_query(request, readers)
 
 

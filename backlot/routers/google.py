@@ -6504,10 +6504,15 @@ async def drive_files_permission_get(file_id: str, permission_id: str, request: 
         raise gerr.not_found_permission(permission_id)
     mask = gerr.first_repeat(request.query_params, "fields")
     if mask is None:
-        return _drive_permission_view(perm)
+        return _drive_ordered(_drive_permission_view(perm), _DRIVE_PERMISSION_GET_ORDER)
     paths = _drive_mask(mask)
     _check_mask(paths, _DRIVE_PERMISSION_FIELDS, subfields=_DRIVE_PERMISSION_SUBFIELDS)
-    return _drive_trim_object(perm, paths, None, _DRIVE_PERMISSION_DEFAULT)
+    trimmed = _drive_trim_object(perm, paths, None, _DRIVE_PERMISSION_DEFAULT)
+    return (
+        _drive_ordered(trimmed, _DRIVE_PERMISSION_GET_ORDER)
+        if isinstance(trimmed, dict)
+        else trimmed
+    )
 
 
 # --- Google Workspace editors read APIs (Docs / Sheets / Slides) ------------------
@@ -7379,11 +7384,34 @@ def _drive_permissions(conn, file_id: str, *, folder: str | None = None) -> list
     return perms
 
 
+# The order `permissions.get` answers a permission's keys in, with no mask and under `*` alike:
+# measured against www.googleapis.com/drive/v3 on 2026-12-17, the 55 permissions of files a
+# Workspace member can edit (`user`, `group`, `domain` and `anyone`), each read both ways, fit
+# it. Keys no permission carried together, such as `emailAddress` and `domain`, have no measured
+# order between them. No read was sent under a mask naming some of the keys: one keeps this order
+# here, as a list row keeps `_DRIVE_PERMISSION_LIST_ORDER` under `permissions(role,type,kind,id)`.
+_DRIVE_PERMISSION_GET_ORDER = (
+    "kind",
+    "id",
+    "type",
+    "emailAddress",
+    "domain",
+    "role",
+    "allowFileDiscovery",
+    "displayName",
+    "photoLink",
+    "permissionDetails",
+    "deleted",
+    "pendingOwner",
+)
+
+
 def _drive_permission_view(p: dict) -> dict:
-    """A permission as `permissions.list` and `permissions.get` answer it with no mask: `id`,
-    `type`, `kind` and `role`, and `allowFileDiscovery` on an `anyone` or a `domain` permission,
-    measured on the list on 2026-12-15 and on a read on 2026-12-17. `emailAddress`, `displayName`
-    and the rest appear only under a mask that names them (`*`)."""
+    """A permission as `permissions.list` answers it with no mask: `id`, `type`, `kind` and
+    `role`, and `allowFileDiscovery` on an `anyone` or a `domain` permission, measured on the
+    list on 2026-12-15. A read by id carries the same keys with no mask, in
+    `_DRIVE_PERMISSION_GET_ORDER`. `emailAddress`, `displayName` and the rest appear only under a
+    mask that names them (`*`)."""
     keys = ("id", "type", "kind", "role")
     if p.get("type") in ("anyone", "domain"):
         keys = ("id", "type", "kind", "role", "allowFileDiscovery")

@@ -2550,11 +2550,11 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         ("assignee was in (EMPTY, (currentUser()))", everyone),
         ("assignee changed from (currentUser())", everyone),
         # a clause inside the values of another is no clause of the query
-        ('component = "x OR assignee was currentUser()"', everyone),
-        ('component = "x) AND assignee was currentUser()"', everyone),
-        ("component = f(assignee was currentUser())", everyone),
-        ("component = f(x, assignee changed to EMPTY)", everyone),
-        ("component in (assignee, x) AND assignee was currentUser()", was_bo),
+        ('affectedVersion = "x OR assignee was currentUser()"', everyone),
+        ('affectedVersion = "x) AND assignee was currentUser()"', everyone),
+        ("affectedVersion = f(assignee was currentUser())", everyone),
+        ("affectedVersion = f(x, assignee changed to EMPTY)", everyone),
+        ("affectedVersion in (assignee, x) AND assignee was currentUser()", was_bo),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))

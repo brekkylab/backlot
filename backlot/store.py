@@ -4800,6 +4800,13 @@ def get_repo_file(conn, repo, path, visible_ids=None, ref=None) -> sqlite3.Row |
 def search_repo_files(
     conn, query=None, visible_ids=None, repo=None, path_like=None, limit=10_000, offset=0
 ) -> list[sqlite3.Row]:
+    """Return a bounded page of HEAD files matching the content and path filters."""
+    return list(iter_search_repo_files(conn, query, visible_ids, repo, path_like, limit, offset))
+
+
+def iter_search_repo_files(
+    conn, query=None, visible_ids=None, repo=None, path_like=None, limit=-1, offset=0
+) -> Iterator[sqlite3.Row]:
     """HEAD-snapshot `kind='file'` rows — corpus-wide or in one repo, narrowed by an FTS match over
     title+content (`query`) and by paths containing every string in `path_like`.
 
@@ -4828,7 +4835,7 @@ def search_repo_files(
     if query is not None and _has_fts(conn, "github"):
         m = _fts_match(query)
         if not m:
-            return []
+            return iter(())
         fts = _fts_table("github")
         order_sql, order_p = _fts_relevance_order("github", query, "t")
         sql = (
@@ -4836,7 +4843,7 @@ def search_repo_files(
             f" WHERE {fts} MATCH ? AND t.kind = 'file'{narrow}{clause}{head}"
             f" ORDER BY {order_sql} LIMIT ? OFFSET ?"
         )
-        return conn.execute(sql, [m, *np, *cp, *hp, *order_p, limit, offset]).fetchall()
+        return conn.execute(sql, [m, *np, *cp, *hp, *order_p, limit, offset])
     text, tp = "", []
     if query is not None:  # no FTS5: the same LIKE fallback search_documents uses
         # Escaped like the path fragment above, and for the same reason: a wildcard the CALLER
@@ -4854,7 +4861,7 @@ def search_repo_files(
         + head
         + " ORDER BY t.repo, t.path LIMIT ? OFFSET ?"
     )
-    return conn.execute(sql, [*tp, *np, *cp, *hp, limit, offset]).fetchall()
+    return conn.execute(sql, [*tp, *np, *cp, *hp, limit, offset])
 
 
 def iter_repo_file_snapshots(conn, repo, visible_ids=None) -> Iterator[sqlite3.Row]:

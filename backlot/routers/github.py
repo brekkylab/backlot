@@ -4306,49 +4306,51 @@ async def search_code(
     targets = _code_in_targets(quals)
     terms = _code_terms(free)
 
-    # Keyed by the address a file HAS, so the content search and the path search union rather than
-    # double-count a file both of them found. Insertion order is the result order: FTS relevance
-    # first, then the paths that matched on their name alone.
-    rows: dict = {}
-    # No free text, or separators U+001C-U+001F with nothing but spaces among them (`str.strip`
-    # takes them as whitespace): no term to search the index or a path for.
-    blanks = not free.strip()
-    if not blanks and "file" in targets:
-        for r in store.search_repo_files(conn, free, ids, repo=one):
-            rows.setdefault((r["repo"], r["path"]), r)
-    if not blanks and "path" in targets:
-        for r in store.search_repo_files(conn, None, ids, repo=one, path_like=terms):
-            rows.setdefault((r["repo"], r["path"]), r)
-    if blanks and free:  # separators, searched for as text (see the docstring)
-        text = free if quals else q.strip(" \t")
-        for r in store.search_repo_files(conn, None, ids, repo=one):
-            if text in (r["content"] or ""):
-                rows.setdefault((r["repo"], r["path"]), r)
-    if not free:  # qualifier-only, which real also serves
-        for r in store.search_repo_files(conn, None, ids, repo=one):
-            rows.setdefault((r["repo"], r["path"]), r)
-    if not free and not quals:  # blanks alone, searched for as text (see the docstring)
-        rows = {k: r for k, r in rows.items() if q.strip(" \t") in (r["content"] or "")}
+    def candidates():
+        # Content hits lead in relevance order, followed by paths in listing order.
+        if not free.strip():
+            # Qualifiers alone list files. Separators U+001C-U+001F are literal text.
+            text = free if quals else q.strip(" \t")
+            for row in store.iter_search_repo_files(conn, repo=one, visible_ids=ids):
+                if not text or text in (row["content"] or ""):
+                    yield row
+            return
+        if "file" in targets:
+            yield from store.iter_search_repo_files(conn, free, ids, repo=one)
+        if "path" in targets:
+            yield from store.iter_search_repo_files(conn, None, ids, repo=one, path_like=terms)
 
-    matched = [
-        r
-        for r in rows.values()
-        if (repos is None or r["repo"] in repos)
-        and all(_code_path_match(r["path"], v) for v in quals.get("path", []))
-        and all(_code_filename_match(r["path"], v) for v in quals.get("filename", []))
-        and all(_code_extension_match(r["path"], v) for v in quals.get("extension", []))
-    ]
+    # GitHub counted 63,360 hits for "include repo:torvalds/linux", 113 with path:tools/perf/tests
+    # and 130 with extension:rs (measured 2026-12-19 in #2026). The depth limit only bounds pages.
+    # Count a file found by both searches once. Keep file bodies only for the requested page.
     start = (page - 1) * per_page
+    seen = set()
+    page_rows = []
+    for row in candidates():
+        path = row["path"]
+        key = (row["repo"], path)
+        if key in seen or (repos is not None and row["repo"] not in repos):
+            continue
+        if not (
+            all(_code_path_match(path, v) for v in quals.get("path", []))
+            and all(_code_filename_match(path, v) for v in quals.get("filename", []))
+            and all(_code_extension_match(path, v) for v in quals.get("extension", []))
+        ):
+            continue
+        if start <= len(seen) < start + per_page:
+            page_rows.append(row)
+        seen.add(key)
+
     ab = _api_base(request)
     want_matches = _github_media(request, "text-match")
     items = []
-    for row in matched[start : start + per_page]:
+    for row in page_rows:
         hit = _code_hit(conn, org, row, ab)
         if want_matches:
             hit["text_matches"] = _text_matches(row["content"], hit["url"], terms)
         items.append(hit)
-    _search_paged(request, response, q, page, per_page, len(matched), code=True)
-    return {"total_count": len(matched), "incomplete_results": False, "items": items}
+    _search_paged(request, response, q, page, per_page, len(seen), code=True)
+    return {"total_count": len(seen), "incomplete_results": False, "items": items}
 
 
 @router.get("/orgs/{org}")

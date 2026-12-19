@@ -3430,6 +3430,77 @@ def test_confluence_cql_search_excerpt_reaches_360_characters(tmp_path):
         assert by_title["Long page"] == body_500[:360]
 
 
+def test_confluence_cql_search_excerpt_mode_and_escaping(tmp_path):
+    title_a = 'Q&A: "it\'s done"'
+    text_a = "Keep p99 < 200 ms & retries > 0."
+    unit = "'a' < \"b\" & c > d "
+    s = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "confluence",
+                "doc_id": "cf-qa",
+                "space": "handbook",
+                "title": title_a,
+                "content": text_a,
+                "author_email": "a@x.com",
+                "visibility": "public",
+            },
+            {
+                "source_type": "confluence",
+                "doc_id": "cf-long",
+                "space": "handbook",
+                "title": "Release notes",
+                "content": unit * 25,
+                "author_email": "a@x.com",
+                "visibility": "public",
+            },
+        ],
+    )
+    title_a_escaped = "Q&amp;A: &quot;it&#39;s done&quot;"
+    text_a_escaped = "Keep p99 &lt; 200 ms &amp; retries &gt; 0."
+    unit_escaped = "&#39;a&#39; &lt; &quot;b&quot; &amp; c &gt; d "
+    # The first 360 characters are twenty whole units, and the first 50 two units and fourteen more.
+    long_highlight = unit_escaped * 20
+    long_indexed = unit_escaped * 2 + "&#39;a&#39; &lt; &quot;b&quot; &amp; c "
+    assert len(long_highlight) == 920
+    escaped = {
+        title_a: (title_a_escaped, text_a_escaped),
+        "Release notes": ("Release notes", long_highlight),
+    }
+    unescaped = {title_a: (title_a, text_a), "Release notes": ("Release notes", unit * 20)}
+    indexed = {title_a: (title_a, text_a_escaped), "Release notes": ("Release notes", long_indexed)}
+    indexed_unescaped = {
+        title_a: (title_a, text_a),
+        "Release notes": ("Release notes", (unit * 3)[:50]),
+    }
+    empty = {title_a: (title_a, ""), "Release notes": ("Release notes", "")}
+    table = [
+        ([], escaped),
+        (["highlight"], escaped),
+        (["highlight_unescaped"], unescaped),
+        (["indexed"], indexed),
+        (["indexed_unescaped"], indexed_unescaped),
+        (["none"], empty),
+        (["bogus"], empty),
+        (["HIGHLIGHT"], empty),
+        ([""], empty),
+        (["highlight,none"], empty),
+        (["indexed", "none"], indexed),
+        (["none", "highlight"], empty),
+    ]
+    got = []
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        for excerpts, _ in table:
+            params = [("cql", "type=page"), *(("excerpt", e) for e in excerpts)]
+            res = c.get("/atlassian/wiki/rest/api/search", headers=h, params=params)
+            got.append(
+                {r["content"]["title"]: (r["title"], r["excerpt"]) for r in res.json()["results"]}
+            )
+    assert got == [expected for _, expected in table]
+
+
 def test_confluence_cql_search_filtered_by_space(client, admin_h):
     # "software" appears only in cf-handbook's body (SAMPLE), so this term narrows to one hit
     # when the space clause matches, and correctly to zero when it points elsewhere/unresolvable

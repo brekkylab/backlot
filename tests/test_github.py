@@ -1168,6 +1168,49 @@ def test_github_the_issue_listing_filters_milestones_and_carries_them_into_pages
     ) == (table, ["*"], [since], 200, matches_number, 200, [""], 422, invalid("milestone", ""))
 
 
+def test_github_a_label_has_one_id_throughout_its_repository(gh_labelled):
+    """Measured against api.github.com on 2026-12-15 (#1905): a label has one `id` on every issue
+    and pull that carries it, and its members are `id`, `node_id`, `url`, `name`, `color`,
+    `default`, `description`, `archived_at` and `archived_by`, of which Backlot serves all but
+    `url`, whose `GET /repos/{owner}/{repo}/labels/{name}` it does not serve. `bug` is on two issues,
+    one of them private, and `BUG` on a pull: one label, as the listing's `labels` filter reads it."""
+    c, url, admin, _ = gh_labelled
+    rows = c.get(url, headers=admin, params={"state": "all"}).json()
+    fix = next(row["number"] for row in rows if row["title"] == "Fix")
+    pull = c.get(f"{url.removesuffix('/issues')}/pulls/{fix}", headers=admin).json()
+    labels = [label for row in rows for label in row["labels"]] + pull["labels"]
+    ids = {}
+    for label in labels:
+        ids.setdefault(label["name"].lower(), set()).add(label["id"])
+    bug = next(iter(ids["bug"]))
+    assert (
+        {name: len(found) for name, found in ids.items()},
+        {tuple(label) for label in labels},
+        {label.get("node_id") for label in labels if label["id"] == bug},
+        {
+            (label.get("archived_at", "absent"), label.get("archived_by", "absent"))
+            for label in labels
+        },
+    ) == (
+        {"bug": 1, "documentation": 1},
+        {
+            (
+                "id",
+                "node_id",
+                "name",
+                "color",
+                "default",
+                "description",
+                "archived_at",
+                "archived_by",
+            )
+        },
+        {synth.node_id("Label", bug)},
+        {(None, None)},
+    )
+    assert len({found.pop() for found in ids.values()}) == 2
+
+
 def test_github_state_is_reals_enum_refused_on_issues_and_absorbed_on_pulls(tmp_path):
     """GitHub's OpenAPI description declares `state` on the issue and the pull listing as
     `{type: string, enum: [open, closed, all], default: open}`, described "Indicates the state of

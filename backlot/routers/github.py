@@ -6752,6 +6752,25 @@ def _milestone(row, owner, repo, api_base):
     }
 
 
+def _label(row, name: str) -> dict:
+    """A label as real serves it on an issue or a pull, with one `id` for a name throughout a
+    repository, as measured against api.github.com on 2026-12-15 (#1905). The name is read in lower
+    case, as the issue listing's `labels` filter reads it, since real refuses a second label whose
+    name differs only in case. `url` is left out: it names `GET /repos/{owner}/{repo}/labels/{name}`,
+    which Backlot does not serve."""
+    label_id = synth.github_number(f"{row['repo']}:label:{name.lower()}")
+    return {
+        "id": label_id,
+        "node_id": synth.node_id("Label", label_id),
+        "name": name,
+        "color": "ededed",
+        "default": False,
+        "description": None,
+        "archived_at": None,
+        "archived_by": None,
+    }
+
+
 def _issue_number(row) -> int:
     """The number this document answers to — its own stored `number`, assigned at import (see
     backlot.importer.byo's `resolve_github_numbers`).
@@ -6810,16 +6829,7 @@ def _shared_obj(conn, owner: str, repo: str, row, api_base: str, version: str) -
         "locked": False,
         "active_lock_reason": None,
         "user": _gh_user(row["author_email"], api_base),
-        "labels": [
-            {
-                "id": synth.github_number(_seed(row) + lbl),
-                "name": lbl,
-                "color": "ededed",
-                "default": False,
-                "description": None,
-            }
-            for lbl in store.jcol(row, "labels")
-        ],
+        "labels": [_label(row, lbl) for lbl in store.jcol(row, "labels")],
         "assignees": assignees,
         "milestone": _milestone(row, owner, repo, api_base),
         "comments": len(store.github_comments(conn, row["repo"], row["number"], anchored=False)),

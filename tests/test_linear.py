@@ -172,12 +172,26 @@ def test_linear_issue_vcs_branch_search_reads_the_identifier_in_a_branch_name(tm
         )
         for suffix in ("2", "21", "22", "abc")
     ]
+    # An issue whose branch name, as the corpus states it, holds no identifier.
+    records.append(
+        complete(
+            "linear",
+            doc_id="branch-stated",
+            team="engineering",
+            identifier="ENG-23",
+            title="Streaming export writer",
+            branchName="feature/streaming-export",
+        )
+    )
     with corpus_client(tmp_path, records) as (client, settings):
         headers = {"Authorization": settings.admin_token}
         issue = gql(client, '{ issue(id: "ENG-22") { branchName } }', headers).json()
         own = issue["data"]["issue"]["branchName"]
         assert own == "rajmenon/eng-22-streaming-export-writer"
         _, _, unprefixed = own.partition("/")
+        issue = gql(client, '{ issue(id: "ENG-23") { branchName } }', headers).json()
+        stated = issue["data"]["issue"]["branchName"]
+        assert stated == "feature/streaming-export"
         rows = [
             *[(name, "ENG-22") for name in ("ENG-22", "eng-22", "EnG-22", " eng-22 ", "eng-22\n")],
             (own, "ENG-22"),
@@ -221,6 +235,8 @@ def test_linear_issue_vcs_branch_search_reads_the_identifier_in_a_branch_name(tm
             *[(name, None) for name in ("ENG-999", "eng-10", "nope-1", "main", "")],
             (unprefixed.removeprefix("eng-22-"), None),
             ("ENG-abc", None),  # an issue of this corpus, whose suffix is not a number
+            (stated, None),
+            ("eng-23", "ENG-23"),
         ]
         query = "query ($b: String!) { issueVcsBranchSearch(branchName: $b) { identifier } }"
 

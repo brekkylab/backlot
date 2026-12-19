@@ -1169,28 +1169,33 @@ def test_github_the_issue_listing_filters_milestones_and_carries_them_into_pages
 
 
 def test_github_a_label_has_one_id_throughout_its_repository(gh_labelled):
-    """A label has one `id` on every issue and pull that carries it, with real's members but `url`,
-    as `_label` records. `bug` is on two issues, one of them private, and `BUG` on a pull: one
-    label, as the listing's `labels` filter reads it."""
+    """A label has one `id` on every issue and pull that carries it, and another name another `id`,
+    with real's members but `url` in the order `_label` and `_PULL_LABEL_ORDER` record. `bug` is on
+    two issues, one of them private; the pull carries `BUG` and `Documentation`, which the issue
+    listing serves for it too."""
     c, url, admin, _ = gh_labelled
     rows = c.get(url, headers=admin, params={"state": "all"}).json()
     fix = next(row["number"] for row in rows if row["title"] == "Fix")
     pull = c.get(f"{url.removesuffix('/issues')}/pulls/{fix}", headers=admin).json()
-    labels = [label for row in rows for label in row["labels"]] + pull["labels"]
+    issue_labels = [label for row in rows for label in row["labels"]]
     ids = {}
-    for label in labels:
-        ids.setdefault(label["name"].lower(), set()).add(label["id"])
-    bug = next(iter(ids["bug"]))
+    for label in issue_labels + pull["labels"]:
+        ids.setdefault(label["name"], set()).add(label["id"])
     assert (
         {name: len(found) for name, found in ids.items()},
-        {tuple(label) for label in labels},
-        {label.get("node_id") for label in labels if label["id"] == bug},
+        len({found for found_ids in ids.values() for found in found_ids}),
+        [label["name"] for label in pull["labels"]],
+        {tuple(label) for label in issue_labels},
+        {tuple(label) for label in pull["labels"]},
+        {label.get("node_id") == synth.node_id("Label", label["id"]) for label in issue_labels},
         {
             (label.get("archived_at", "absent"), label.get("archived_by", "absent"))
-            for label in labels
+            for label in issue_labels + pull["labels"]
         },
     ) == (
-        {"bug": 1, "documentation": 1},
+        {"bug": 1, "documentation": 1, "BUG": 1, "Documentation": 1},
+        4,
+        ["BUG", "Documentation"],
         {
             (
                 "id",
@@ -1203,10 +1208,21 @@ def test_github_a_label_has_one_id_throughout_its_repository(gh_labelled):
                 "archived_by",
             )
         },
-        {synth.node_id("Label", bug)},
+        {
+            (
+                "id",
+                "node_id",
+                "name",
+                "description",
+                "color",
+                "default",
+                "archived_at",
+                "archived_by",
+            )
+        },
+        {True},
         {(None, None)},
     )
-    assert len({found.pop() for found in ids.values()}) == 2
 
 
 def test_github_state_is_reals_enum_refused_on_issues_and_absorbed_on_pulls(tmp_path):

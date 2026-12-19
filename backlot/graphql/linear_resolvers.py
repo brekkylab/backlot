@@ -1302,7 +1302,7 @@ def resolve_issue(_root, info, id):
 
 # An identifier in a branch name, as `resolve_issue_vcs_branch_search` reads one. The classes are
 # spelled out because `\b` and `\d` count letters and digits past ASCII.
-_BRANCH_IDENTIFIER = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]+-[1-9][0-9]*(?![A-Za-z0-9]|\.[0-9])")
+_BRANCH_IDENTIFIER = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]+-[1-9][0-9]*(?![A-Za-z0-9]|[.][0-9])")
 
 
 def resolve_issue_vcs_branch_search(_root, info, branchName):

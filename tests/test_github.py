@@ -1169,10 +1169,10 @@ def test_github_the_issue_listing_filters_milestones_and_carries_them_into_pages
 
 
 def test_github_a_label_has_one_id_throughout_its_repository(gh_labelled):
-    """A label has one `id` on every issue and pull that carries it, and another name another `id`,
-    with real's members but `url` in the order `_label` and `_PULL_LABEL_ORDER` record. `bug` is on
-    two issues, one of them private; the pull carries `BUG` and `Documentation`, which the issue
-    listing serves for it too."""
+    """A label has one `id` on every issue and pull that carries it, its name in any case, and
+    another name another `id`, with real's members but `url` in the order `_label` and
+    `_PULL_LABEL_ORDER` record. `bug` is on two issues, one of them private; the pull carries `BUG`
+    and `Documentation`, which the issue listing serves for it too."""
     c, url, admin, _ = gh_labelled
     rows = c.get(url, headers=admin, params={"state": "all"}).json()
     fix = next(row["number"] for row in rows if row["title"] == "Fix")
@@ -1180,7 +1180,7 @@ def test_github_a_label_has_one_id_throughout_its_repository(gh_labelled):
     issue_labels = [label for row in rows for label in row["labels"]]
     ids = {}
     for label in issue_labels + pull["labels"]:
-        ids.setdefault(label["name"], set()).add(label["id"])
+        ids.setdefault(label["name"].lower(), set()).add(label["id"])
     assert (
         {name: len(found) for name, found in ids.items()},
         len({found for found_ids in ids.values() for found in found_ids}),
@@ -1193,8 +1193,8 @@ def test_github_a_label_has_one_id_throughout_its_repository(gh_labelled):
             for label in issue_labels + pull["labels"]
         },
     ) == (
-        {"bug": 1, "documentation": 1, "BUG": 1, "Documentation": 1},
-        4,
+        {"bug": 1, "documentation": 1},
+        2,
         ["BUG", "Documentation"],
         {
             (

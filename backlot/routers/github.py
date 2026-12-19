@@ -6771,11 +6771,13 @@ def _label(row, name: str) -> dict:
     """A label as real serves it on an issue: one `id` for a name throughout a repository, and
     `id`, `node_id`, `url`, `name`, `color`, `default`, `description`, `archived_at` and
     `archived_by`, measured against api.github.com on 2026-12-15 on 181 labels of psf/requests,
-    pallets/flask and microsoft/vscode. The `id` is drawn from the nine billion values a comment's
-    is drawn from, so two names of one repository do not share it. `url` is left out: it names
+    pallets/flask and microsoft/vscode. A name in any case names one label:
+    `GET /repos/psf/requests/labels/{name}` with `Bug`, `bug` or `BUG` answered the label `Bug`, id
+    117744, on 2026-12-19. The `id` is a hash of the repository and the name in lower case into the
+    nine billion values a comment's id is drawn from, not an allocated id, so two of n names of one
+    repository meet on one with odds of about n²/1.8e10. `url` is left out: it names
     `GET /repos/{owner}/{repo}/labels/{name}`, which Backlot does not serve."""
-    # ponytail: a hash, not an allocated id; two names meet with odds of about n²/1.8e10
-    label_id = synth.github_comment_id(f"{row['repo']}:label:{name}")
+    label_id = synth.github_comment_id(f"{row['repo']}:label:{name.lower()}")
     return {
         "id": label_id,
         "node_id": synth.node_id("Label", label_id),

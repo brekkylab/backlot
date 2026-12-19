@@ -15940,9 +15940,6 @@ _JSON_ACCEPT = {"Accept": "application/json"}
 _INSTALLED_ACCEPT = {"Accept": "application/vnd.atl.plugins.installed+json"}
 _PLUGIN_ACCEPT = {"Accept": errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE}
 _Q2_ACCEPT = {"Accept": "application/json;q=2"}
-_Q2_REFUSAL = (
-    b'The HTTP header field "Accept" with value "application/json;q=2" could not be parsed.'
-)
 _JSON_BODY = {"Content-Type": "application/json"}
 
 #: The answers ``backlot.routers.atlassian._confluence_plugins_answer`` gives at the plugins mount,
@@ -15978,9 +15975,9 @@ _PLUGINS_MOUNT = [
     ("GET", "/wiki/rest/plugins/1.0/x", "admin", 406, None, b"", _FOO_ACCEPT),
     ("GET", "/wiki/rest/plugins/1.0/x-key", None, 406, None, b"", _FOO_ACCEPT),
     ("GET", "/wiki/rest/plugins/1.0/x-key", "admin", 406, None, b"", _FOO_ACCEPT),
-    ("GET", "/wiki/rest/plugins/1.0/x", None, 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
-    ("GET", "/wiki/rest/plugins/1.0/x", "admin", 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
-    ("GET", "/wiki/rest/plugins/1.0/", "admin", 400, "text/plain", _Q2_REFUSAL, _Q2_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", None, 400, "text/plain", b"", _Q2_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/x", "admin", 400, "text/plain", b"", _Q2_ACCEPT),
+    ("GET", "/wiki/rest/plugins/1.0/", "admin", 400, "text/plain", b"", _Q2_ACCEPT),
     # the one type each path produces, where `application/json` is neither
     ("GET", "/wiki/rest/plugins/1.0/x", None, 406, None, b"", _JSON_ACCEPT),
     ("GET", "/wiki/rest/plugins/1.0/x-key", "admin", 406, None, b"", _JSON_ACCEPT),
@@ -16319,11 +16316,6 @@ def _MEMBERS(count: int) -> str:
 
 _OOPS_MEDIA = "text/html;charset=utf-8"
 _LABELS = "/atlassian/wiki/rest/api/content/{content}/label"
-
-
-def _unparsed(accept: str) -> bytes:
-    """The 400 a Confluence JAX-RS service answers an `Accept` it cannot parse with."""
-    return f'The HTTP header field "Accept" with value "{accept}" could not be parsed.'.encode()
 
 
 def _send_as_latin1(client, request):
@@ -16748,7 +16740,7 @@ _ACCEPT_ROWS = [
         )
     ),
     *(
-        ("GET", _CQL, "admin", accept, None, 400, "text/plain", _unparsed(accept), {})
+        ("GET", _CQL, "admin", accept, None, 400, "text/plain", b"", {})
         for accept in (
             "application/json;foo, \xa0",
             "application/json;q=2, \xa0",
@@ -16782,9 +16774,9 @@ _ACCEPT_ROWS = [
     ("GET", "/atlassian/wiki/rest/api/nope/deeper", "admin", "application/json;q=2", None, 500)
     + (None, b"", {}),
     ("POST", "/atlassian/wiki/rest/api/template", "none", "application/json;q=2")
-    + (("text/plain", b"x"), 400, "text/plain", _unparsed("application/json;q=2"), {}),
+    + (("text/plain", b"x"), 400, "text/plain", b"", {}),
     ("POST", "/atlassian/wiki/rest/api/content/archive", "none", "application/json;q=2")
-    + (("text/plain", b"x"), 400, "text/plain", _unparsed("application/json;q=2"), {}),
+    + (("text/plain", b"x"), 400, "text/plain", b"", {}),
     ("POST", "/atlassian/wiki/rest/api/template", "none", "application/json;q=2", ("foo", b"x"))
     + (400, _TOMCAT, "page", {}),
     # an operation that answers in other types than JSON (``_CONFLUENCE_PRODUCES``)
@@ -16808,7 +16800,7 @@ _ACCEPT_ROWS = [
         None,
         400,
         "text/plain",
-        _unparsed("application/json,,"),
+        b"",
     )
     + ({"expires": None},),
     (
@@ -16819,13 +16811,22 @@ _ACCEPT_ROWS = [
         None,
         400,
         "text/plain",
-        _unparsed(",application/json"),
+        b"",
     )
     + ({"cache-control": None},),
-    ("GET", _CQL, "admin", "application/json;q=2", None, 400, "text/plain")
-    + (_unparsed("application/json;q=2"), {}),
     *(
-        ("GET", _CQL, "admin", accept, None, 400, "text/plain", _unparsed(accept), {})
+        ("GET", path, credential, accept, None, 400, "text/plain", b"", {"content-length": "0"})
+        for path in (
+            _CQL,
+            "/atlassian/wiki/rest/api/audit",
+            "/atlassian/wiki/rest/api/settings/lookandfeel",
+            "/atlassian/wiki/rest/api/longtask",
+        )
+        for credential in ("admin", "none")
+        for accept in ("application/json;q=2", "application/json; q", "/")
+    ),
+    *(
+        ("GET", _CQL, "admin", accept, None, 400, "text/plain", b"", {})
         for accept in (
             "application/json;foo",
             "application/json;q= 0.5",
@@ -16847,7 +16848,7 @@ _ACCEPT_ROWS = [
         )
     ),
     ("DELETE", "/atlassian/wiki/rest/api/template/1", "none", '"0.5"', None, 400, "text/plain")
-    + (_unparsed('"0.5"'), {}),
+    + (b"", {}),
     ("HEAD", _CQL, "none", _HTML, None, 406, None, b"", {"content-length": None}),
     (
         "GET",
@@ -17009,7 +17010,7 @@ _ACCEPT_ROWS = [
     ("GET", _SPACES, "admin", "text/html;Q=2", None, 406, _TOMCAT, "page", {}),
     ("HEAD", f"{_SPACES}/NOPESUCH", "admin", _Q2, None, 404, errors_atlassian.HTML_MEDIA_TYPE, b"")
     + ({"content-length": None},),
-    ("OPTIONS", _CQL, "admin", _Q2, None, 400, "text/plain", _unparsed(_Q2), {}),
+    ("OPTIONS", _CQL, "admin", _Q2, None, 400, "text/plain", b"", {}),
     ("GET", _SPACES, "unparseable-basic", _Q2, None, 401, _TOMCAT, "page")
     + ({"content-language": "en", "www-authenticate": _PRESENT},),
     ("OPTIONS", _SPACES, "unparseable-basic", _Q2, None, 401, _TOMCAT, "page")
@@ -17149,7 +17150,7 @@ _ACCEPT_ROWS = [
         )
     ),
     ("GET", "/atlassian/wiki/rest/api/audit", "none", _SORT_FAILS, None, 400, "text/plain")
-    + (_unparsed(_SORT_FAILS), {}),
+    + (b"", {}),
     ("GET", _SPACES, "unparseable-basic", _SORT_FAILS, None, 401, _TOMCAT, "page")
     + ({"content-language": "en", "www-authenticate": _PRESENT},),
 ]

@@ -3371,63 +3371,76 @@ def test_confluence_dates_an_epoch_zero_page_on_both_routes(tmp_path):
         assert page["history"]["createdDate"].startswith("1970-01-01T00:00:00")
 
 
-def test_confluence_cql_search_excerpt_reaches_360_characters(tmp_path):
+def test_confluence_cql_search_excerpt_reaches_360_characters_in_the_mode_named(tmp_path):
     body_56 = "s" * 56
     body_253 = "a" * 253
     body_360 = "b" * 360
-    body_500 = "c" * 500
+    # An `&` before both cuts, so a mode that escapes writes it as an entity after cutting.
+    body_500 = "c" * 40 + "&" + "c" * 459
+    qa_title = 'Q&A: "it\'s done"'
+    qa_text = "Keep p99 < 200 ms & retries > 0."
+    stored = {
+        "Short page": body_56,
+        "Mid-length page": body_253,
+        "Exact-limit page": body_360,
+        "Long page": body_500,
+        qa_title: qa_text,
+    }
     s = tiny_corpus(
         tmp_path,
         [
             {
                 "source_type": "confluence",
-                "doc_id": "cf-56",
+                "doc_id": f"cf-{i}",
                 "space": "handbook",
-                "title": "Short page",
-                "content": body_56,
+                "title": title,
+                "content": text,
                 "author_email": "a@x.com",
                 "visibility": "public",
-            },
-            {
-                "source_type": "confluence",
-                "doc_id": "cf-253",
-                "space": "handbook",
-                "title": "Mid-length page",
-                "content": body_253,
-                "author_email": "a@x.com",
-                "visibility": "public",
-            },
-            {
-                "source_type": "confluence",
-                "doc_id": "cf-360",
-                "space": "handbook",
-                "title": "Exact-limit page",
-                "content": body_360,
-                "author_email": "a@x.com",
-                "visibility": "public",
-            },
-            {
-                "source_type": "confluence",
-                "doc_id": "cf-500",
-                "space": "handbook",
-                "title": "Long page",
-                "content": body_500,
-                "author_email": "a@x.com",
-                "visibility": "public",
-            },
+            }
+            for i, (title, text) in enumerate(stored.items())
         ],
     )
+    highlight_unescaped = {t: (t, text[:360]) for t, text in stored.items()}
+    indexed_unescaped = {t: (t, text[:50]) for t, text in stored.items()}
+    qa_escaped = "Keep p99 &lt; 200 ms &amp; retries &gt; 0."
+    highlight = {
+        **highlight_unescaped,
+        "Long page": ("Long page", "c" * 40 + "&amp;" + "c" * 319),
+        qa_title: ("Q&amp;A: &quot;it&#39;s done&quot;", qa_escaped),
+    }
+    assert len(highlight["Long page"][1]) == 364
+    indexed = {
+        **indexed_unescaped,
+        "Long page": ("Long page", "c" * 40 + "&amp;" + "c" * 9),
+        qa_title: (qa_title, qa_escaped),
+    }
+    empty = {t: (t, "") for t in stored}
+    table = [
+        ([], highlight),
+        (["highlight"], highlight),
+        (["highlight_unescaped"], highlight_unescaped),
+        (["indexed"], indexed),
+        (["indexed_unescaped"], indexed_unescaped),
+        (["none"], empty),
+        (["bogus"], empty),
+        (["HIGHLIGHT"], empty),
+        ([""], empty),
+        (["highlight,none"], empty),
+        (["indexed", "none"], indexed),
+        (["none", "highlight"], empty),
+    ]
+    got = []
     with client_for(s, reload=True) as c:
         h = {"Authorization": f"Bearer {s.admin_token}"}
-        res = c.get(
-            "/atlassian/wiki/rest/api/search", headers=h, params={"cql": "type=page", "limit": 50}
-        )
-        assert res.status_code == 200
-        by_title = {r["title"]: r["excerpt"] for r in res.json()["results"]}
-        assert by_title["Short page"] == body_56
-        assert by_title["Mid-length page"] == body_253
-        assert by_title["Exact-limit page"] == body_360
-        assert by_title["Long page"] == body_500[:360]
+        for excerpts, _ in table:
+            params = [("cql", "type=page"), ("limit", "50"), *(("excerpt", e) for e in excerpts)]
+            res = c.get("/atlassian/wiki/rest/api/search", headers=h, params=params)
+            # Keyed by `content.title`, which is as stored in every mode.
+            got.append(
+                {r["content"]["title"]: (r["title"], r["excerpt"]) for r in res.json()["results"]}
+            )
+    assert got == [expected for _, expected in table]
 
 
 def test_confluence_cql_search_filtered_by_space(client, admin_h):

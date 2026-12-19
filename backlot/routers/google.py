@@ -5245,6 +5245,27 @@ def _drive_mask(fields: str | None) -> list[tuple[str, ...]] | None:
     return _mask_paths(fields) if fields.strip(" \t") else []
 
 
+_DRIVE_PERMISSION_LIST_ORDER = (
+    "id",
+    "displayName",
+    "type",
+    "kind",
+    "permissionDetails",
+    "photoLink",
+    "emailAddress",
+    "role",
+    "allowFileDiscovery",
+    "deleted",
+    "pendingOwner",
+    "domain",
+)
+
+
+def _drive_permission_list_row(row: dict) -> dict:
+    rank = {k: i for i, k in enumerate(_DRIVE_PERMISSION_LIST_ORDER)}
+    return dict(sorted(row.items(), key=lambda kv: rank.get(kv[0], len(rank))))
+
+
 def _drive_project_listing(
     body: dict,
     fields: str | None,
@@ -6436,7 +6457,13 @@ async def drive_files_permissions(file_id: str, request: Request):
     projected = _drive_project_listing(
         body, mask, "permissions", _DRIVE_PERMISSION_FIELDS, _DRIVE_PERMISSION_DEFAULT
     )
-    return body if projected is None else JSONResponse(projected)
+    result = body if projected is None else projected
+    if "permissions" in result:
+        result = {
+            **result,
+            "permissions": [_drive_permission_list_row(r) for r in result["permissions"]],
+        }
+    return JSONResponse(result) if projected is not None else result
 
 
 @router.get(

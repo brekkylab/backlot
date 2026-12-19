@@ -1056,21 +1056,20 @@ def test_gmail_bare_not_and_no_break_space_over_the_wire(tmp_path):
 
 
 def test_github_search_q_parse():
-    """One parser, a qualifier vocabulary per endpoint: a key the endpoint does not honor stays
-    free text, so the FTS still gets a chance at it."""
-    from backlot.routers.github import _GH_CODE_QUALS, _GH_ISSUE_QUALS, _parse_q
+    """A key outside an endpoint's vocabulary stays free text for FTS."""
+    from backlot.routers.github import _GH_ISSUE_QUALS, _parse_code_q, _parse_q
 
     free, quals = _parse_q("repo:acme/gateway is:pr state:closed refill bug", _GH_ISSUE_QUALS)
     assert free == "refill bug"
     assert quals["repo"] == ["acme/gateway"] and quals["is"] == ["pr"]
     assert quals["state"] == ["closed"]
 
-    free, quals = _parse_q("repo:acme/core extension:py in:path INC-0E0C46", _GH_CODE_QUALS)
+    free, quals = _parse_code_q("repo:acme/core extension:py in:path INC-0E0C46")
     assert free == "INC-0E0C46"
     assert quals == {"repo": ["acme/core"], "extension": ["py"], "in": ["path"]}
 
     # `state:` says nothing about a file, so code search leaves it as text rather than swallowing it
-    assert _parse_q("state:closed thing", _GH_CODE_QUALS) == ("state:closed thing", {})
+    assert _parse_code_q("state:closed thing") == ("state:closed thing", {})
 
     # A separator U+001C-U+001F stays free text on either side of a qualifier. Written as escapes,
     # never as literal control characters in the source.

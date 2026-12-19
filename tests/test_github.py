@@ -2912,6 +2912,27 @@ _CODE_SEARCH_QUALIFIERS = {
     ],
     "extension:toml": [("diffable", "pkg/conf.toml")],
     "extension:.toml": [("diffable", "pkg/conf.toml")],
+    # The code-search grammar in :func:`backlot.routers.github.search_code`.
+    "repo:codebase def -path:pkg": [("codebase", "src/main.py")],
+    "-path:pkg\trepo:codebase def": [("codebase", "src/main.py")],
+    "repo:codebase def -filename:main.py": [("codebase", "src/pkg/utils.py")],
+    "repo:diffable path:pkg -extension:py": [
+        ("diffable", "pkg/conf.toml"),
+        ("diffable", "pkg/no_newline.cfg"),
+    ],
+    "helper PATH:pkg": [],
+    "helper EXTENSION:py": [],
+    "helper\tpath:pkg": [("codebase", "src/pkg/utils.py")],
+    "helper\npath:pkg": [],
+    "helper\vpath:pkg": [],
+    "helper\fpath:pkg": [],
+    "helper\rpath:pkg": [],
+    "def helper": [("codebase", "src/pkg/utils.py")],
+    "def\nhelper": [],
+    "path:pkg\nhelper": [],
+    "path:pkg\x1chelper": [],
+    "path:pkg\xa0helper": [],
+    "helper)": [],
     "repo:no-such-repo helper": [],
     # a path fragment is a LITERAL: SQL LIKE's own wildcards are not a search syntax, so `_`
     # finds the one path holding an underscore rather than standing in for any character
@@ -3026,6 +3047,12 @@ _CODE_SEARCH_Q_ANSWERS = {
     "?q=%09": (422, _CODE_SEARCH_PARSE_FATAL),
     "?q=%09%09": (422, _CODE_SEARCH_PARSE_FATAL),
     "?q=+%09": (422, _CODE_SEARCH_PARSE_FATAL),
+    "?q=%22helper": (422, _CODE_SEARCH_PARSE_FATAL),
+    "?q=(helper": (422, _CODE_SEARCH_PARSE_FATAL),
+    "?q=(helper)": (422, _CODE_SEARCH_PARSE_FATAL),
+    "?q=helper+(path:pkg": (422, _CODE_SEARCH_PARSE_FATAL),
+    "?q=--helper": (422, _CODE_SEARCH_PARSE_FATAL),
+    "?q=helper+--path:pkg": (422, _CODE_SEARCH_PARSE_FATAL),
     "?q=%0A": (200, 16),
     "?q=+%0A": (200, 16),
     "?q=%0A+": (200, 16),
@@ -3073,12 +3100,12 @@ _ISSUE_SEARCH_Q_ANSWERS = {
 }
 
 
-def test_github_code_search_refuses_a_query_less_search(gh_client, gh_admin_h, monkeypatch):
-    """A missing, empty or blank `q`, each answered as :func:`backlot.routers.github.search_code`
-    records real answering it."""
+def test_github_code_search_missing_blank_or_malformed_q(gh_client, gh_admin_h, monkeypatch):
+    """A missing, blank or malformed `q`, each answered as
+    :func:`backlot.routers.github.search_code` records real answering it."""
     from backlot.routers import github as gh
 
-    # 24 code_search calls, past real's 10-a-minute cap: this checks the query, not pacing
+    # One call per query, past the 10-a-minute cap.
     monkeypatch.setattr(gh.get_settings(), "github_enforce_rate_limits", False)
     c, _ = gh_client
     answered = {}
@@ -3097,7 +3124,11 @@ def test_github_code_search_finds_a_separator_as_text(tmp_path):
     """Stated in a corpus of its own, since the bundled ones hold no file with a separator
     U+001C-U+001F in it. :func:`backlot.routers.github.search_code` records the measurement."""
     sep = chr(0x1D)
-    files = {"notes.md": f"before{sep}after\n", "main.py": f"A = '{sep}'\n", "plain.md": "plain\n"}
+    files = {
+        "notes.md": f"before{sep}after\n",
+        "main.py": f"A = '{sep}'\n",
+        "plain.md": "before after\n",
+    }
     records = [
         {
             "source_type": "github",
@@ -3115,6 +3146,7 @@ def test_github_code_search_finds_a_separator_as_text(tmp_path):
         "%1D": ["main.py", "notes.md"],
         "%1D+extension:md": ["notes.md"],
         "%1D+extension:py": ["main.py"],
+        "before%1Dafter": ["notes.md"],
         "%1C+extension:md": [],
     }
     with corpus_client(tmp_path, records) as (c, settings):

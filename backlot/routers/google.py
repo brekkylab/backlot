@@ -5269,13 +5269,6 @@ _DRIVE_PERMISSION_LIST_ORDER = (
 )
 
 
-def _drive_permission_list_row(row: dict) -> dict:
-    """``row`` with its keys in `_DRIVE_PERMISSION_LIST_ORDER`, any key it does not name after them
-    in the order ``row`` has them."""
-    rank = {k: i for i, k in enumerate(_DRIVE_PERMISSION_LIST_ORDER)}
-    return dict(sorted(row.items(), key=lambda kv: rank.get(kv[0], len(rank))))
-
-
 def _drive_project_listing(
     body: dict,
     fields: str | None,
@@ -6462,7 +6455,7 @@ async def drive_files_permissions(file_id: str, request: Request):
     if mask is None:
         permissions = [_drive_permission_view(p) for p in permissions]
     # Before the mask, which keeps the order a row comes in (`_drive_trim_object`).
-    permissions = [_drive_permission_list_row(p) for p in permissions]
+    permissions = [_drive_ordered(p, _DRIVE_PERMISSION_LIST_ORDER) for p in permissions]
     body = _drive_permission_page(permissions, file_id, size, token)
     # Real answered a name the list does not have after the `pageToken` refusals, the
     # domain-administrator 404 and the file lookup, each sent beside it, measured 2026-10-20.

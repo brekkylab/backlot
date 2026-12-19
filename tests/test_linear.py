@@ -158,6 +158,82 @@ def test_linear_issue_by_identifier_is_case_insensitive(client, admin_h):
     assert "Entity not found" in miss["errors"][0]["message"]
 
 
+def test_linear_issue_vcs_branch_search_reads_the_identifier_in_a_branch_name(tmp_path):
+    """Each row: a branch name and the issue it answers, as
+    `linear_resolvers.resolve_issue_vcs_branch_search` records."""
+    records = [
+        complete(
+            "linear",
+            doc_id=f"branch-{suffix}",
+            team="engineering",
+            identifier=f"ENG-{suffix}",
+            title="Streaming export writer",
+            assignee="raj.menon@acme.com",
+        )
+        for suffix in ("2", "21", "22", "abc")
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        headers = {"Authorization": settings.admin_token}
+        issue = gql(client, '{ issue(id: "ENG-22") { branchName } }', headers).json()
+        own = issue["data"]["issue"]["branchName"]
+        assert own == "rajmenon/eng-22-streaming-export-writer"
+        _, _, unprefixed = own.partition("/")
+        rows = [
+            *[(name, "ENG-22") for name in ("ENG-22", "eng-22", "EnG-22", " eng-22 ", "eng-22\n")],
+            (own, "ENG-22"),
+            (unprefixed, "ENG-22"),
+            # before the key
+            ("feature/eng-22-x", "ENG-22"),
+            ("refs/heads/eng-22", "ENG-22"),
+            ("x-eng-22", "ENG-22"),
+            ("a-eng-22-b", "ENG-22"),
+            *[(f"{mark}eng-22", "ENG-22") for mark in "-_.+"],
+            ("v1.2-eng-22", "ENG-22"),
+            ("\u00e9eng-22", "ENG-22"),
+            ("\uff11eng-22", "ENG-22"),  # a full-width digit
+            ("a" * 300 + "/eng-22", "ENG-22"),
+            ("xeng-22", None),
+            # after the number
+            *[(f"eng-22{mark}", "ENG-22") for mark in "-#\u00e9."],
+            *[(f"eng-22{mark}x", "ENG-22") for mark in "_/,:."],
+            ("eng-22,1", "ENG-22"),
+            ("fix eng-22 now", "ENG-22"),
+            ("eng-22x", None),
+            ("eng-22.1", None),
+            ("eng-22.10", None),
+            # the first identifier that names an issue
+            ("eng-22-21", "ENG-22"),
+            ("feature/ENG-22/ENG-21", "ENG-22"),
+            ("eng-22 eng-21", "ENG-22"),
+            ("eng-21-eng-22", "ENG-21"),
+            ("ENG-21/ENG-22", "ENG-21"),
+            ("eng-21 eng-22", "ENG-21"),
+            ("abc-12-eng-22", "ENG-22"),
+            ("eng-999-eng-22", "ENG-22"),
+            ("zzz-22-eng-21", "ENG-21"),
+            ("eng-22.1 eng-21", "ENG-21"),
+            ("eng-2-2", "ENG-2"),
+            # no identifier, or none that names an issue
+            ("eng-022", None),
+            ("eng-0", None),
+            ("eng-\uff12\uff12", None),  # full-width digits
+            *[(name, None) for name in ("eng_22", "eng/22", "ENG22", "--eng--22", "22", "eng-")],
+            *[(name, None) for name in ("ENG-999", "eng-10", "nope-1", "main", "")],
+            (unprefixed.removeprefix("eng-22-"), None),
+            ("ENG-abc", None),  # an issue of this corpus, whose suffix is not a number
+        ]
+        query = "query ($b: String!) { issueVcsBranchSearch(branchName: $b) { identifier } }"
+
+        def search(name):
+            body = gql(client, query, headers, b=name).json()
+            if "errors" in body:
+                return name, body["errors"][0]["message"]
+            found = body["data"]["issueVcsBranchSearch"]
+            return name, found and found["identifier"]
+
+        assert [search(name) for name, _ in rows] == rows
+
+
 def test_linear_issue_url_is_the_real_vendor_domain(client, admin_h):
     """A rename's blind substitution can turn every served `url` field into
     `linear.backlot`. Asserted on the parsed host (no trailing slash) rather than a URL literal,
@@ -5298,6 +5374,8 @@ LINEAR_TYPES = {
     "Document.sharedWith": "[DocumentSharedUser!]!",
     "DocumentSharedUser.role": "DocumentShareRole!",
     "DocumentSharedUser.user": "User!",
+    # null where a branch name refers to no issue
+    "Query.issueVcsBranchSearch": "Issue",
     # non-null where Backlot was nullable
     "Issue.sharedAccess": "IssueSharedAccess!",
     "Release.pipeline": "ReleasePipeline!",

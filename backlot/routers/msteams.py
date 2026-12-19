@@ -1475,6 +1475,7 @@ async def users_list(request: Request):
     conn = auth.conn(request)
     _caller(request)
     opts = _options(request, directory=True)
+    _count_option(opts)
     top = _page_size(opts)
     eventual = _consistency(request)
     _format(opts)
@@ -1497,11 +1498,15 @@ async def users_list(request: Request):
     return body
 
 
-def _page_size(opts) -> int:
-    """The directory's page size, from ``$top``, once ``$count``'s value is read."""
+def _count_option(opts) -> None:
+    """Refuses a ``$count`` that is neither ``true`` nor ``false``."""
     raw_count = _value(opts, "count")
     if raw_count is not None and strip_blanks(raw_count) not in ("true", "false"):
         raise msgraph.invalid_count(raw_count)
+
+
+def _page_size(opts) -> int:
+    """The directory's page size, from ``$top``."""
     top = _USERS_DEFAULT
     if (raw_top := _value(opts, "top")) is not None:
         top = _integer(raw_top)
@@ -1593,24 +1598,44 @@ def _user_or_404(request: Request, conn, user_id: str) -> str:
     return email
 
 
-@router.get("/users/$count", response_class=PlainTextResponse)
+#: `/users/$count`'s parameters. The header is required, since the route counts only in an
+#: advanced query, so a generated client, such as the tool `backlot mcp` builds, has to send it.
+_P_USERS_COUNT = [
+    {
+        "name": "ConsistencyLevel",
+        "in": "header",
+        "required": True,
+        "schema": {"type": "string", "enum": ["eventual"]},
+    },
+    _P_FILTER,
+    qp("$search", description='A `"property:words"` search over the directory.'),
+]
+
+
+@router.get(
+    "/users/$count",
+    response_class=PlainTextResponse,
+    openapi_extra={"parameters": _P_USERS_COUNT},
+)
 async def users_count(request: Request):
     """The number of users ``$filter`` and ``$search`` keep, as ``text/plain; charset=utf-8``.
-    Measured against graph.microsoft.com 2026-12-15: an advanced query only, so without
-    ``ConsistencyLevel: eventual`` (in any ASCII case) — none, or ``session`` — it is refused before
-    the filter is read; ``$skip`` and a filter or ``$top`` the listing refuses are refused in the
-    listing's words, and ``$top``, ``$select``, ``$count`` and ``$orderby``, even one naming no
-    property, are ignored."""
+    Measured against graph.microsoft.com on 2026-12-15 and 2026-12-19: an advanced query only, so
+    without ``ConsistencyLevel: eventual`` (in any ASCII case), whether the header is missing, blank
+    or ``session``, it is refused. The refusals come in this order: ``$count``'s value, the header
+    sent twice, ``$skip``, the header that is not ``eventual``, then a ``$top`` or a filter the
+    listing refuses, in the listing's words. ``$top``, ``$select``, ``$count`` and ``$orderby``,
+    even one naming no property, are otherwise ignored."""
     conn = auth.conn(request)
     _caller(request)
     opts = _options(request, directory=True)
-    _page_size(opts)
+    _count_option(opts)
     values = request.headers.getlist("consistencylevel")
     if len(values) > 1:
         raise msgraph.headers_invalid()
+    _refuse_skip(opts)
     if not values or ascii_lower(strip_blanks(values[0])) != "eventual":
         raise msgraph.unsupported_query(f"Raw count (/$count) {_ADVANCED}")
-    _refuse_skip(opts)
+    _page_size(opts)
     users = _kept_users(conn, opts, eventual=True, counted=True, sort=False)
     return PlainTextResponse(str(len(users)))
 

@@ -1105,10 +1105,25 @@ def test_the_directory_counts_as_text_only_an_advanced_query(client, admin_h):
     for query, headers in (
         ("", admin_h),
         ("", {**admin_h, "ConsistencyLevel": "session"}),
+        ("", {**admin_h, "ConsistencyLevel": ""}),
         (f"$filter=startswith(displayName,'{name[:2]}')", admin_h),
         ("$filter=bogus eq 'x'", admin_h),
+        ("$top=0", admin_h),
     ):
         rows.append(("/users/$count", query, headers, missing))
+    twice = [*admin_h.items(), *_EVENTUAL.items(), *_EVENTUAL.items()]
+    invalid = (400, "Request_BadRequest", "One or more headers are invalid.")
+    skip = (400, "Request_BadRequest", "'$skip' is not supported by the service.")
+    bogus = (400, "BadRequest", "'bogus' is not a valid count option.")
+    rows += [
+        ("/users/$count", "$count=bogus&$skip=1", admin_h, bogus),
+        ("/users/$count", "$count=bogus", twice, bogus),
+        ("/users/$count", "", twice, invalid),
+        ("/users/$count", "$skip=1", twice, invalid),
+        ("/users/$count", "$top=0", twice, invalid),
+        ("/users/$count", "$skip=1", admin_h, skip),
+        ("/users/$count", "$skip=1&$top=0", h, skip),
+    ]
     rows.append(
         (
             "/users/$count",

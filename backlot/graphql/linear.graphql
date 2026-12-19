@@ -645,6 +645,7 @@ type Document {
   workspaceAccess: DocumentShareRole
   isWorkspaceLevel: Boolean!
   teamPinnedResources: [TeamPinnedResource!]!
+  sharedWith: [DocumentSharedUser!]!
 }
 
 """Linear's `DocumentHeading`, with every field its introspection listed on 2026-12-18. The corpus
@@ -653,6 +654,13 @@ type DocumentHeading {
   title: String!
   level: Int!
   url: String!
+}
+
+"""Linear's `DocumentSharedUser`, with every field its introspection listed on 2026-12-19. The
+corpus holds no document, so `Document.sharedWith` never reaches one."""
+type DocumentSharedUser {
+  user: User!
+  role: DocumentShareRole!
 }
 
 """Linear's `DocumentShareRole`, its full member list as introspected on 2026-11-25."""

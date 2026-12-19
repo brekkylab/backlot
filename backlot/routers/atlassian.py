@@ -2563,20 +2563,48 @@ class _JqlParser:
                 return shown
 
     def _parse_arguments(self) -> str:
-        """A function call's arguments (`currentUser()`, `startOfDay(-1d)`): the tokens up to the
-        parenthesis that closes them, a reserved word among them refused as anywhere else
-        (`membersOf(select)`, 2026-11-24). Returns the text of each word and quoted string among
-        them, between `, `."""
-        open_ = 0
+        """A function call's arguments (`currentUser()`, `startOfDay(-1d)`): words and quoted
+        strings between `,`, a reserved word among them refused as anywhere else
+        (`membersOf(select)`, 2026-11-24). Anything else is refused where it stands, with the
+        sentence for what was expected there, measured on Jira Cloud on 2026-12-19: a token
+        after an argument that is neither `,` nor `)` (`f(a b)`, `f(a = b)`, `f(g(x))`), `=` or
+        `(` where the first argument goes (`f(=)`, `f((a))`), a `,` there (`f(,a)`), and the `)`
+        after a `,` (`f(a,)`), named at the closing parenthesis. Returns the text of each
+        argument, between `, `."""
+        self._next()  # `(`
         arguments = []
-        while (tok := self._next()) is not None:
+        tok = self._next()
+        if tok is not None and tok[0] == ")":
+            return ""
+        while True:
+            if tok is None:
+                raise _JqlParseError(_JQL_CLOSE_AT_END)
+            if tok[0] == "," and not arguments:
+                raise _JqlParseError(f"{_JQL_PREFIX}Expecting ')' but got ','.{self._at(tok[1])}")
             self._reserved_word(tok)
-            open_ += {"(": 1, ")": -1}.get(tok[0], 0)
-            if open_ == 0:
+            if not tok[2] or tok[0].lower() in _JQL_VALUE_WORDS:
+                raise _JqlParseError(
+                    f"{_JQL_PREFIX}Expecting a function argument but got '{_jql_got(tok[0])}'. "
+                    f"You must surround '{_jql_got(tok[0])}' in quotation marks to use it as an "
+                    f"argument.{self._at(tok[1])}"
+                )
+            arguments.append(_jql_text(tok[0]))
+            tok = self._next()
+            if tok is None:
+                raise _JqlParseError(_JQL_CLOSE_AT_END)
+            if tok[0] == ")":
                 return ", ".join(arguments)
-            if tok[2]:
-                arguments.append(_jql_text(tok[0]))
-        raise _JqlParseError(_JQL_CLOSE_AT_END)
+            if tok[0] != ",":
+                self._reserved_word(tok)
+                raise _JqlParseError(
+                    f"{_JQL_PREFIX}Expecting ')' or ',' but got '{_jql_got(tok[0])}'."
+                    f"{self._at(tok[1])}"
+                )
+            tok = self._next()
+            if tok is not None and tok[0] == ")":
+                raise _JqlParseError(
+                    f"{_JQL_PREFIX}Function argument must be specified.{self._at(tok[1])}"
+                )
 
     def _parse_order_by(self) -> list[tuple[str, str | None]]:
         self._next()  # `order`

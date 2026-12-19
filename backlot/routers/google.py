@@ -5248,6 +5248,27 @@ def _drive_mask(fields: str | None) -> list[tuple[str, ...]] | None:
     return _mask_paths(fields) if fields.strip(" \t") else []
 
 
+# The order `permissions.list` answers a permission's keys in, with no mask, under `*` and under
+# `permissions(role,type,kind,id)` alike: measured against www.googleapis.com/drive/v3 on
+# 2026-12-17, the 103 permissions of 40 files (`user`, `group`, `domain` and `anyone`) each fit
+# it. Keys no permission carried together, such as `allowFileDiscovery` and `deleted`, have no
+# measured order between them. A read by id answers in another order.
+_DRIVE_PERMISSION_LIST_ORDER = (
+    "id",
+    "displayName",
+    "type",
+    "kind",
+    "permissionDetails",
+    "photoLink",
+    "emailAddress",
+    "role",
+    "allowFileDiscovery",
+    "deleted",
+    "pendingOwner",
+    "domain",
+)
+
+
 def _drive_project_listing(
     body: dict,
     fields: str | None,
@@ -6433,6 +6454,8 @@ async def drive_files_permissions(file_id: str, request: Request):
         raise gerr.insufficient_file_permissions()
     if mask is None:
         permissions = [_drive_permission_view(p) for p in permissions]
+    # Before the mask, which keeps the order a row comes in (`_drive_trim_object`).
+    permissions = [_drive_ordered(p, _DRIVE_PERMISSION_LIST_ORDER) for p in permissions]
     body = _drive_permission_page(permissions, file_id, size, token)
     # Real answered a name the list does not have after the `pageToken` refusals, the
     # domain-administrator 404 and the file lookup, each sent beside it, measured 2026-10-20.
@@ -7365,7 +7388,8 @@ def _drive_permissions(conn, file_id: str, *, folder: str | None = None) -> list
 # measured against www.googleapis.com/drive/v3 on 2026-12-17, the 55 permissions of files a
 # Workspace member can edit (`user`, `group`, `domain` and `anyone`), each read both ways, fit
 # it. Keys no permission carried together, such as `emailAddress` and `domain`, have no measured
-# order between them. A list row answers in another order, `id` first.
+# order between them. No read was sent under a mask naming some of the keys: one keeps this order
+# here, as a list row keeps `_DRIVE_PERMISSION_LIST_ORDER` under `permissions(role,type,kind,id)`.
 _DRIVE_PERMISSION_GET_ORDER = (
     "kind",
     "id",

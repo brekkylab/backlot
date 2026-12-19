@@ -8562,7 +8562,7 @@ def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, a
         )
         whole_one = client.get(f"{url}/{x['id']}", headers=admin_h, params={"fields": "*"})
         assert whole_one.json() == x
-        order = [
+        read_order = [
             "kind",
             "id",
             "type",
@@ -8576,7 +8576,24 @@ def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, a
             "deleted",
             "pendingOwner",
         ]
-        assert list(whole_one.json()) == [k for k in order if k in x]
+        assert list(whole_one.json()) == [k for k in read_order if k in x]
+    order = [
+        "id",
+        "displayName",
+        "type",
+        "kind",
+        "permissionDetails",
+        "photoLink",
+        "emailAddress",
+        "role",
+        "allowFileDiscovery",
+        "deleted",
+        "pendingOwner",
+        "domain",
+    ]
+    for fields in ("*", "permissions(role,type,kind,id)"):
+        rows = client.get(url, headers=admin_h, params={"fields": fields}).json()["permissions"]
+        assert rows and all(list(r) == [k for k in order if k in r] for r in rows)
     assert {x["type"] for x in whole} == {"user", "anyone" if name == "Brand" else "group"}
     assert client.get(f"{url}/{bare[0]['id']}").status_code == 401
 

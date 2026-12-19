@@ -1815,13 +1815,12 @@ def test_list_objects_v2_carries_the_owner_under_fetch_owner_true(live_server):
         assert contents, query
         for c in contents:
             tags = [e.tag.removeprefix(NS) for e in c]
+            head = ["Key", "LastModified", "ETag", "ChecksumAlgorithm", "ChecksumType", "Size"]
             if owned:
-                assert tags == ["Key", "LastModified", "ETag", "Size", "Owner", "StorageClass"], (
-                    query
-                )
+                assert tags == [*head, "Owner", "StorageClass"], query
                 assert re.fullmatch("[0-9a-f]{64}", c.findtext(f"{NS}Owner/{NS}ID")), query
             else:
-                assert tags == ["Key", "LastModified", "ETag", "Size", "StorageClass"], query
+                assert tags == [*head, "StorageClass"], query
 
 
 def test_list_buckets_xml_shape(live_server):
@@ -5133,6 +5132,11 @@ def test_boto3_list_objects_paginator_walks_the_bucket_and_keeps_marker_and_owne
     assert "Owner" not in s3.list_objects_v2(Bucket="eng-artifacts", MaxKeys=1)["Contents"][0]
     owned = s3.list_objects_v2(Bucket="eng-artifacts", MaxKeys=1, FetchOwner=True)
     assert owned["Contents"][0]["Owner"] == page["Contents"][0]["Owner"]
+    # ``backlot.routers.s3._LISTED_CHECKSUM`` as botocore reads it, against a HEAD in checksum mode.
+    for entry in (page["Contents"][0], owned["Contents"][0]):
+        head = s3.head_object(Bucket="eng-artifacts", Key=entry["Key"], ChecksumMode="ENABLED")
+        assert entry.get("ChecksumAlgorithm") == ["CRC64NVME"] and head["ChecksumCRC64NVME"]
+        assert entry.get("ChecksumType") == head["ChecksumType"] == "FULL_OBJECT"
 
 
 def test_boto3_reads_a_buckets_configuration_and_an_objects_and_gets_one_client_error_for_a_write(
@@ -7454,6 +7458,19 @@ def _versions(client, query, token):
     return ET.fromstring(r.text)
 
 
+def _named_checksums(root) -> set[tuple[str, str | None, str | None]]:
+    """Each kind of entry served, with the checksum algorithm and type it names."""
+    return {
+        (
+            tag,
+            c.findtext(f"{{{S3NS}}}ChecksumAlgorithm"),
+            c.findtext(f"{{{S3NS}}}ChecksumType"),
+        )
+        for tag in ("Contents", "Version", "CommonPrefixes")
+        for c in root.findall(f"{{{S3NS}}}{tag}")
+    }
+
+
 def _version_entries(root) -> list[str]:
     """Each Version's key and each CommonPrefixes' prefix, in the order they were served."""
     return [
@@ -7499,6 +7516,8 @@ def test_list_object_versions_is_each_key_as_its_one_null_version(
             "IsLatest",
             "LastModified",
             "ETag",
+            "ChecksumAlgorithm",
+            "ChecksumType",
             "Size",
             "Owner",
             "StorageClass",
@@ -7569,6 +7588,10 @@ def test_list_object_versions_rolls_up_by_delimiter_and_encodes_under_url(
         "run books/",
         "한글/",
     ]
+    assert _named_checksums(rolled) == {
+        ("Version", "CRC64NVME", "FULL_OBJECT"),
+        ("CommonPrefixes", None, None),
+    }
     assert rolled.findtext(f"{{{S3NS}}}Delimiter") == "/"
     assert _versions(big_bucket_client, "", token).find(f"{{{S3NS}}}Delimiter") is None
     assert _versions(big_bucket_client, "delimiter=", token).findtext(f"{{{S3NS}}}Delimiter") == ""
@@ -7755,6 +7778,10 @@ def test_every_contents_is_written_before_every_common_prefixes(
             c.tag.split("}")[1] for c in root if c.tag.endswith(("Contents", "CommonPrefixes"))
         ]
         assert kinds == ["Contents"] * 4 + ["CommonPrefixes"] * 2, query
+        assert _named_checksums(root) == {
+            ("Contents", "CRC64NVME", "FULL_OBJECT"),
+            ("CommonPrefixes", None, None),
+        }, query
     encoded = _listing(
         big_bucket_client, "list-type=2&encoding-type=url&delimiter=" + quote("/"), token
     )

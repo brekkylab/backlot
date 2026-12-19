@@ -742,6 +742,11 @@ def _mailbox_totals(conn, caller: Caller, user_id: str, ids) -> tuple[int, int]:
     )
 
 
+# The `historyId` every Gmail read serves. Nothing Backlot serves changes a mailbox, so it holds no
+# history record, and `gmail_history_list` answers from this id.
+_GMAIL_HISTORY_ID = 1
+
+
 @router.get("/gmail/v1/users/{user_id}/profile")
 async def gmail_profile(user_id: str, request: Request):
     conn = auth.conn(request)
@@ -755,7 +760,7 @@ async def gmail_profile(user_id: str, request: Request):
         "emailAddress": email,
         "messagesTotal": messages,
         "threadsTotal": threads,
-        "historyId": "1",
+        "historyId": str(_GMAIL_HISTORY_ID),
     }
 
 
@@ -3366,10 +3371,14 @@ def _gmail_page(request: Request, listing: str, sizes: list[int]) -> tuple[int, 
     one request per row; `threads.list` answered every row with the same status and error, on
     2026-10-07 or 2026-10-08. The proto layer parses every repeat as a uint32 and names every repeat
     it cannot read in one 400, as `Invalid value at 'max_results' (TYPE_UINT32), "<value>"`, the
-    value quoted as sent. `+2` and `02` are numbers. A leading `-` is refused even on `-0`, and so
-    are an empty value, `1.5`, the Arabic-Indic digit `٣` and a value past 2**32 - 1 (`4294967296`).
-    The method reads the last repeat (the pair is in `gerr.first_repeat`'s table): `0` (`+0`, `00`)
-    and anything from 2**31 up (`2147483648`, `+2147483648`, `4294967295`) are `Invalid maxResults`,
+    value quoted as sent. `+2` and `02` are numbers. ASCII whitespace other than a space is dropped
+    around the digits: on 2026-12-18 and 2026-12-19 `messages.list` served a tab, line feed,
+    carriage return, vertical tab or form feed before or after `1`, and `%09%201`, while `1%20` and
+    `1%09%20` were refused, and `threads.list` answered each of those blanks on one side of `1` and
+    those three values the same way. A leading `-` is refused even on `-0`, and so are an empty
+    value, `1.5`, the Arabic-Indic digit `٣` and a value past 2**32 - 1 (`4294967296`). The method
+    reads the last repeat (the pair is in `gerr.first_repeat`'s table): `0` (`+0`, `00`) and
+    anything from 2**31 up (`2147483648`, `+2147483648`, `4294967295`) are `Invalid maxResults`,
     while `2147483647` is served; `0&3` is 3 and `3&0` is refused. Below 2**31 a value is capped at
     500, not refused: on 2026-10-03, `501` and `1000` each answered 500 messages with a
     `nextPageToken`, and the reference gives both methods "The maximum allowed value for this field
@@ -3403,19 +3412,28 @@ def _gmail_page_token(request: Request) -> int:
     return offset
 
 
-# `maxResults` as Gmail's proto layer reads it: a uint32, where Drive's `pageSize` is an int32
-# (`_INT32`). The spellings and the bound are `_gmail_page`'s.
-_UINT32 = re.compile(r"\+?[0-9]+")
+# An unsigned integer as Gmail's proto layer spells it in a query, for `maxResults` (a uint32, where
+# Drive's `pageSize` is an int32, `_INT32`) and `startHistoryId` (a uint64); each reader bounds it
+# to its own width. The spellings and the uint32 bound are `_gmail_page`'s.
+_UNSIGNED = re.compile(r"\+?[0-9]+")
 
 
-def _gmail_uint32(raw: str) -> int:
-    if _UINT32.fullmatch(raw):
-        number = protojson._bounded_int(raw, (0, 2**32 - 1))
+def _gmail_unsigned(raw: str, field: str, bits: int) -> int:
+    """One unsigned integer of ``bits`` bits, read as the proto layer reads it from a query: digits
+    after an optional `+`, around which any ASCII whitespace but a space is dropped, as
+    ``protojson._str_to_int32`` drops it. A value it cannot read is the 400 naming ``field``."""
+    body = raw.strip(protojson._ASCII_SPACE)
+    if raw[:1] != " " and raw[-1:] != " " and _UNSIGNED.fullmatch(body):
+        number = protojson._bounded_int(body, (0, 2**bits - 1))
         if number is not None:
             return number
     raise gerr.invalid_field_value(
-        "max_results", f"Invalid value at 'max_results' (TYPE_UINT32), \"{raw}\""
+        field, f"Invalid value at '{field}' (TYPE_UINT{bits}), \"{raw}\""
     )
+
+
+def _gmail_uint32(raw: str) -> int:
+    return _gmail_unsigned(raw, "max_results", 32)
 
 
 # The `format` enums `messages.get` and `threads.get` read (`_query_enum`), each name at the
@@ -3631,7 +3649,10 @@ async def gmail_threads_list(user_id: str, request: Request):
         rows = store.list_gmail_in_range(
             conn, mailbox, None, None, ids, limit=limit, offset=offset, roots_only=True
         )
-    threads = [{"id": _gmail_ids(r)[1], "snippet": _snippet(r), "historyId": "1"} for r in rows]
+    threads = [
+        {"id": _gmail_ids(r)[1], "snippet": _snippet(r), "historyId": str(_GMAIL_HISTORY_ID)}
+        for r in rows
+    ]
     # A list with no match leaves `threads` out rather than sending `[]`, measured on 2026-09-30.
     body = {"threads": threads} if threads else {}
     body["resultSizeEstimate"] = total
@@ -3670,9 +3691,108 @@ async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
     # 2026-10-03 and 2026-10-05.
     return {
         "id": _gmail_ids(msgs[0])[1],
-        "historyId": "1",
+        "historyId": str(_GMAIL_HISTORY_ID),
         "messages": [_gmail_message(m, fmt, caller.email, named) for m in msgs],
     }
+
+
+def _gmail_uint64(raw: str) -> int:
+    """One `startHistoryId`, a uint64. On 2026-12-18 a tab or a newline at either end of the digits
+    was served, where a space there and `-0` were the TYPE_UINT64 400."""
+    return _gmail_unsigned(raw, "start_history_id", 64)
+
+
+_GMAIL_HISTORY_TYPE = protojson.Enum(
+    "type.googleapis.com/caribou.api.proto.ListHistoryRequest.HistoryType",
+    (
+        "HISTORY_TYPE_UNSPECIFIED",
+        "MESSAGE_ADDED",
+        "MESSAGE_DELETED",
+        "LABEL_ADDED",
+        "LABEL_REMOVED",
+    ),
+)
+
+
+def _gmail_history_type(raw: str) -> str:
+    """One `historyTypes`, read as protobuf reads a lower-camel enum name, its ASCII letters
+    upper-cased against each name with the underscores dropped, and otherwise as
+    :func:`_query_enum` reads an enum. So `messageAdded`, `MessageAdded`, `messageadded` and
+    `MESSAGEADDED` are `MESSAGE_ADDED`, where `M_ESSAGEADDED` and `MESSAGE__ADDED` are refused,
+    measured on 2026-12-18. `HISTORY_TYPE_UNSPECIFIED` is refused however it is spelled."""
+    upper = "".join(c.upper() if c.isascii() else c for c in raw)
+    for name in _GMAIL_HISTORY_TYPE.names:
+        if name.replace("_", "") == upper:
+            break
+    else:
+        name = _query_enum(raw, "history_types", _GMAIL_HISTORY_TYPE)
+    if name == "HISTORY_TYPE_UNSPECIFIED":
+        raise gerr.invalid_field_value(
+            "history_types", _enum_error("history_types", _GMAIL_HISTORY_TYPE, raw)
+        )
+    return name
+
+
+@router.get(
+    "/gmail/v1/users/{user_id}/history",
+    openapi_extra={
+        "parameters": [
+            qp("startHistoryId"),
+            qp("maxResults", "integer"),
+            qp("pageToken"),
+            qp("labelId"),
+            qp("historyTypes"),
+        ]
+    },
+)
+async def gmail_history_list(user_id: str, request: Request):
+    """`users.history.list` over a mailbox that does not change.
+
+    Measured against gmail.googleapis.com on 2026-12-15 and 2026-12-18 with a Workspace user's
+    `gmail.readonly` token on its own mailbox, `N` the `historyId` `users.getProfile` had just
+    served; `_HISTORY_ROWS` holds the requests. `startHistoryId` of `N` or `N+1` answered
+    `{"historyId": "N"}`, with no `history` and no `nextPageToken`. `startHistoryId`, `maxResults`,
+    `pageToken` and `labelId` are read from their last repeat, and a `labelId` that starts `Label_`
+    was served whether or not the mailbox held a label of that id. Real also read a `pageToken` of
+    decimal digits, `0` and `1` served and `2` the 404, which :func:`_gmail_page_token` refuses.
+
+    The refusals come in this order:
+
+    - every value the typed parameters cannot be read as, in one 400 (:func:`_typed_query`);
+    - another user's mailbox (:func:`_refuse_another_mailbox`);
+    - a `startHistoryId` not sent, or 2**63 or more;
+    - `startHistoryId=0`, the 404;
+    - a `pageToken` that does not read, then a `maxResults` out of range, then a `labelId` it does
+      not read;
+    - a `startHistoryId` the mailbox does not hold, the 404.
+    """
+    caller = _require(request)
+    readers = {
+        "startHistoryId": _gmail_uint64,
+        "maxResults": _gmail_uint32,
+        "historyTypes": _gmail_history_type,
+    }
+    typed = _typed_query(request, readers)
+    _refuse_another_mailbox(caller, user_id)
+    starts = typed["startHistoryId"]
+    if not starts or starts[-1] >= 2**63:
+        raise gerr.invalid_start_history_id()
+    if starts[-1] == 0:
+        raise gerr.not_found_entity()
+    _gmail_page_token(request)
+    sizes = typed["maxResults"]
+    if sizes and (sizes[-1] == 0 or sizes[-1] >= 2**31):
+        raise gerr.invalid_max_results()
+    labels = request.query_params.getlist("labelId")
+    if labels and not (
+        labels[-1] in _SYSTEM_LABELS
+        or labels[-1] in ("ORANGE_STAR", "RED_STAR", "BLUE_STAR", "GREEN_STAR", "PURPLE_STAR")
+        or labels[-1].startswith("Label_")
+    ):
+        raise gerr.invalid_label_query()
+    if starts[-1] not in (_GMAIL_HISTORY_ID, _GMAIL_HISTORY_ID + 1):
+        raise gerr.not_found_entity()
+    return {"historyId": str(_GMAIL_HISTORY_ID)}
 
 
 def _att_id(message_id: str, i: int) -> str:
@@ -3952,7 +4072,7 @@ def _gmail_message(
         "threadId": _gmail_ids(row)[1],
         "labelIds": store.jcol(row, "label_ids") or [_GMAIL_DEFAULT_LABEL],
         "snippet": _snippet(row),
-        "historyId": "1",
+        "historyId": str(_GMAIL_HISTORY_ID),
         "internalDate": str(ts * 1000),
     }
     html = row["body_html"] or f"<html><body><p>{row['content']}</p></body></html>"
@@ -5126,6 +5246,27 @@ def _drive_mask(fields: str | None) -> list[tuple[str, ...]] | None:
     if fields is None:
         return None
     return _mask_paths(fields) if fields.strip(" \t") else []
+
+
+# The order `permissions.list` answers a permission's keys in, with no mask, under `*` and under
+# `permissions(role,type,kind,id)` alike: measured against www.googleapis.com/drive/v3 on
+# 2026-12-17, the 103 permissions of 40 files (`user`, `group`, `domain` and `anyone`) each fit
+# it. Keys no permission carried together, such as `allowFileDiscovery` and `deleted`, have no
+# measured order between them. A read by id answers in another order.
+_DRIVE_PERMISSION_LIST_ORDER = (
+    "id",
+    "displayName",
+    "type",
+    "kind",
+    "permissionDetails",
+    "photoLink",
+    "emailAddress",
+    "role",
+    "allowFileDiscovery",
+    "deleted",
+    "pendingOwner",
+    "domain",
+)
 
 
 def _drive_project_listing(
@@ -6313,6 +6454,8 @@ async def drive_files_permissions(file_id: str, request: Request):
         raise gerr.insufficient_file_permissions()
     if mask is None:
         permissions = [_drive_permission_view(p) for p in permissions]
+    # Before the mask, which keeps the order a row comes in (`_drive_trim_object`).
+    permissions = [_drive_ordered(p, _DRIVE_PERMISSION_LIST_ORDER) for p in permissions]
     body = _drive_permission_page(permissions, file_id, size, token)
     # Real answered a name the list does not have after the `pageToken` refusals, the
     # domain-administrator 404 and the file lookup, each sent beside it, measured 2026-10-20.

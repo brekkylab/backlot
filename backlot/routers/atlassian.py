@@ -3192,8 +3192,8 @@ def _members_from_jql(jql: str):
 
     Measured on Jira Cloud on 2026-12-15, `GET /rest/api/3/search/jql` read anonymously on a public
     project of 73 issues, each answer compared with the issues read once with `fields=*all`. 9 had
-    a resolution, 6 `Done`, 2 `Won't Do` and 1 `Duplicate`: `resolution = Done`, `= done`, `=` its id
-    and `in (Done, Nope)` kept the 6, `in (Done, Duplicate)` 7; `= Unresolved`, `= "unresolved"`,
+    a resolution, 6 `Done`, 2 `Won't Do` and 1 `Duplicate`: `resolution = Done`, `= done`, `=` its
+    id and `in (Done, Nope)` kept the 6, `in (Done, Duplicate)` 7; `= Unresolved`, `= "unresolved"`,
     `is EMPTY` and `= EMPTY` the 64 with none, `in (Unresolved, Done)` 70; `!= Done`,
     `not in (Done)` and `not in (Unresolved, Done)` the 3 with another resolution; `!= Unresolved`,
     `is not EMPTY` and `!= Nope` the 9, and `= Nope` none. 36 had one component, 9 of them C and 6

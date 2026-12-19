@@ -1169,11 +1169,9 @@ def test_github_the_issue_listing_filters_milestones_and_carries_them_into_pages
 
 
 def test_github_a_label_has_one_id_throughout_its_repository(gh_labelled):
-    """Measured against api.github.com on 2026-12-15 (#1905): a label has one `id` on every issue
-    and pull that carries it, and its members are `id`, `node_id`, `url`, `name`, `color`,
-    `default`, `description`, `archived_at` and `archived_by`, of which Backlot serves all but
-    `url`, whose `GET /repos/{owner}/{repo}/labels/{name}` it does not serve. `bug` is on two issues,
-    one of them private, and `BUG` on a pull: one label, as the listing's `labels` filter reads it."""
+    """A label has one `id` on every issue and pull that carries it, with real's members but `url`,
+    as `_label` records. `bug` is on two issues, one of them private, and `BUG` on a pull: one
+    label, as the listing's `labels` filter reads it."""
     c, url, admin, _ = gh_labelled
     rows = c.get(url, headers=admin, params={"state": "all"}).json()
     fix = next(row["number"] for row in rows if row["title"] == "Fix")

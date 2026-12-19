@@ -10967,7 +10967,7 @@ MEASURED_R1C1 = [
     ),
     ("R1:R214748355", 200, "Sheet1!A1:Z1000"),
     ("A1:R214748355", 400, "Unable to parse range: A1:R214748355"),
-    # Sheets values.get and values:batchGet agree on non-ASCII digits and columns past ZZZ.
+    # Non-ASCII digits (`_A1_END`'s comment) and columns past `ZZZ` (`_a1_named_col`).
     ("A١", 400, "Unable to parse range: A١"),
     ("R١C١", 400, "Unable to parse range: R١C١"),
     ("A1:B٢", 400, "Unable to parse range: A1:B٢"),

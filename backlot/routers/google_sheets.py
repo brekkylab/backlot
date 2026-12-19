@@ -483,7 +483,6 @@ _A1_END = re.compile(
 #: `A214748355`, `A1:B214748355` and `1:214748355` are "Unable to parse range" as sent. Leading
 #: zeros do not count toward it: `A` + 4300 zeros + `1` is `A1`, and 4301 nines is unparseable.
 _MAX_A1_ROW = 214748354
-_A1_COLUMN_COUNT = 18278  # A through ZZZ
 # One endpoint in R1C1 notation, which the discovery document names beside A1 for `values.get`'s
 # `range` ("The A1 notation or R1C1 notation of the range to retrieve values from"), and which
 # the LlamaIndex `GoogleSheetsReader` sends for every sheet as `R1C1:R{rowCount}C{columnCount}`.
@@ -746,28 +745,21 @@ def _a1_range(
             c0f, c1 = c1 - 1, c0f + 1
     if r0f >= nrows or c0f >= ncols or r0f < 0 or c0f < 0:
         # The START is outside the grid — refused, with the range echoed back unclamped; whole
-        # columns by their letters alone and whole rows by their numbers alone (`_a1_axis_name`).
-        # Sheets values.get and values:batchGet (2026-12-17) omit letters past ZZZ in a
-        # refused R1C1 range, keeping the row numbers and any column still representable.
-        if notation == "r1c1" and c1 > _A1_COLUMN_COUNT:
-            first = _a1_col_letters(c0f) if c0f < _A1_COLUMN_COUNT else ""
-            if all(e.row is None for e in ends):
-                named = _a1_axis_name(sheet, first, "")
-            else:
-                named = _a1_axis_name(sheet, f"{first}{r0f + 1}", str(r1))
-        elif all(e.row is None for e in ends):
-            named = _a1_axis_name(sheet, _a1_col_letters(c0f), _a1_col_letters(c1 - 1))
+        # columns by their letters alone, whole rows by their numbers alone (`_a1_axis_name`), and
+        # a column past `ZZZ`, which only R1C1 can write, by nothing (`_a1_named_col`).
+        first, last = _a1_named_col(c0f), _a1_named_col(c1 - 1)
+        if all(e.row is None for e in ends):
+            named = _a1_axis_name(sheet, first, last)
         elif all(e.col is None for e in ends):
             named = _a1_axis_name(sheet, str(r0f + 1), str(r1))
         elif notation == "a1" and any(e.row is None or e.col is None for e in ends):
             # An open axis is left out of the end: `C:A1001` is refused as `A1001:C`.
-            first = f"{_a1_col_letters(c0f)}{r0f + 1}"
-            last = (_a1_col_letters(c1 - 1) if all(e.col is not None for e in ends) else "") + (
+            last = (last if all(e.col is not None for e in ends) else "") + (
                 str(r1) if all(e.row is not None for e in ends) else ""
             )
-            named = _a1_axis_name(sheet, first, last)
+            named = _a1_axis_name(sheet, f"{first}{r0f + 1}", last)
         else:
-            named = _a1_name(sheet, r0f, c0f, r1, c1)
+            named = _a1_axis_name(sheet, f"{first}{r0f + 1}", f"{last}{r1}")
         raise gerr.invalid_argument(
             f"Range ({named}) exceeds grid limits. Max rows: {nrows}, max columns: {ncols}"
         )
@@ -804,6 +796,13 @@ def _a1_col_letters(i: int) -> str:
         i, rem = divmod(i - 1, 26)
         s = chr(65 + rem) + s
     return s
+
+
+def _a1_named_col(i: int) -> str:
+    """A 0-based column index as a range refused past the grid names it: its letters up to `ZZZ`
+    (18277), and nothing past it. Measured on 2026-12-17 on `values.get` and `values:batchGet`
+    alike, `R1C18278` was refused as `ZZZ1`, `R1C18279` as `1` and `C[18277]:C[18278]` as `ZZZ:`."""
+    return _a1_col_letters(i) if i <= 18277 else ""
 
 
 def _a1_axis_name(sheet: _Sheet, start: str, end: str) -> str:
@@ -1359,9 +1358,9 @@ def _int32(n: int) -> int:
 
 def _grid_range_name(sheet: _Sheet, grid: dict) -> str:
     """A grid range as real names it when refusing one past the grid: only the edges the request
-    set, start and end each as column letters (none past `ZZZ`, column 18277) then a row number, one
-    of them alone when the two read the same, and an `(empty) ` in front when an axis was sent with
-    its end at its start (an end of 0 with no start does not count). Measured 2026-10-04 on every
+    set, start and end each as column letters (:func:`_a1_named_col`) then a row number, one of them
+    alone when the two read the same, and an `(empty) ` in front when an axis was sent with its end
+    at its start (an end of 0 with no start does not count). Measured 2026-10-04 on every
     combination of the indexes sent, with the start row or the start column past the grid, among
     them (start row, end row, start column, end column, `-` for one not sent)::
 
@@ -1377,7 +1376,7 @@ def _grid_range_name(sheet: _Sheet, grid: dict) -> str:
     sc, ec = grid.get("start_column_index"), grid.get("end_column_index")
 
     def letters(column: int | None) -> str:
-        return _a1_col_letters(column) if column is not None and column <= 18277 else ""
+        return "" if column is None else _a1_named_col(column)
 
     start = letters(sc) + (str(_int32(sr + 1)) if sr is not None else "")
     end = letters(None if ec is None else ec - 1) + (str(er) if er is not None else "")

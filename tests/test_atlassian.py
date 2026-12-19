@@ -1887,14 +1887,17 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
 
 def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
-    each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`
-    and `_labels_from_jql`. Ann created two issues and bo one; cy reported bo's, and the other two
-    name no reporter, so they are served with their creator. Ann's issue is `High`, bo's `Highest`,
-    and the third states no priority, so it is served as `Medium`. In a row, `{ann_key}`,
-    `{bo_key}`, `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's issues,
-    `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a zero
-    before its number, `{todo_id}`, `{task_id}` and `{high_id}` are the ids of the status, the
-    type and the priority ann's issue serves, and `{ann}` is ann's account id."""
+    each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`,
+    `_labels_from_jql` and `_members_from_jql`. Ann created two issues and bo one; cy reported
+    bo's, and the other two name no reporter, so they are served with their creator. Ann's issue is
+    `High`, bo's `Highest`, and the third states no priority, so it is served as `Medium`. Ann's
+    issue has no resolution, the component export and the fix version V1; bo's is `Won't Do` with
+    export and ingest and no fix version; the third is `Done` with no component and V2. In a row,
+    `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's
+    issues, `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a
+    zero before its number, `{todo_id}`, `{task_id}` and `{high_id}` are the ids of the status, the
+    type and the priority ann's issue serves, `{done_id}`, `{export_id}` and `{v2_id}` the ids
+    served for `Done`, export and V2, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1906,6 +1909,9 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
             "status": status,
             "issuetype": issuetype,
             "labels": {"j1": ["v2", "security"], "j3": ["status"]}.get(doc_id, []),
+            "components": {"j1": ["export"], "j2": ["export", "ingest"]}.get(doc_id, []),
+            "fix_versions": {"j1": ["V1"], "j3": ["V2"]}.get(doc_id, []),
+            **({"resolution": {"j2": "Won't Do", "j3": "Done"}[doc_id]} if doc_id != "j1" else {}),
             **({"assignee": assignee} if assignee else {}),
             **({"priority": priority} if priority else {}),
             **({"reporter": "cy.ray@x.com"} if doc_id == "j2" else {}),
@@ -2157,6 +2163,48 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         ("labels = v2 AND labels = security", ["ann's"]),
         ("labels = v2 AND labels = status", []),
         ('labels = "status" AND "status" = Done', ["nobody's"]),
+        ("resolution = Done", ["nobody's"]),
+        ("resolution = done", ["nobody's"]),
+        ("resolution = {done_id}", ["nobody's"]),
+        ("resolution in (Done, Nope)", ["nobody's"]),
+        ('resolution in (Done, "Won\'t Do")', ["bo's", "nobody's"]),
+        ("resolution = Unresolved", ["ann's"]),
+        ('resolution = "unresolved"', ["ann's"]),
+        ("resolution is EMPTY", ["ann's"]),
+        ("resolution = EMPTY", ["ann's"]),
+        ("resolution in (Unresolved, Done)", ["ann's", "nobody's"]),
+        ("resolution != Done", ["bo's"]),
+        ("resolution not in (Done)", ["bo's"]),
+        ("resolution not in (Unresolved, Done)", ["bo's"]),
+        ("resolution != Unresolved", ["bo's", "nobody's"]),
+        ("resolution is not EMPTY", ["bo's", "nobody's"]),
+        ("resolution != Nope", ["bo's", "nobody's"]),
+        ("resolution = Nope", []),
+        ("component = export", ["ann's", "bo's"]),
+        ("component = EXPORT", ["ann's", "bo's"]),
+        ("component = {export_id}", ["ann's", "bo's"]),
+        ("component in (ingest, Nope)", ["bo's"]),
+        ("components = ingest", ["bo's"]),
+        ("component in (ingest, EMPTY)", ["bo's", "nobody's"]),
+        ("component is EMPTY", ["nobody's"]),
+        ("component = EMPTY", ["nobody's"]),
+        ("component != ingest", ["ann's"]),
+        ("component not in (ingest)", ["ann's"]),
+        ("component != Nope", ["ann's", "bo's"]),
+        ("component is not EMPTY", ["ann's", "bo's"]),
+        ("component = Nope", []),
+        ('fixVersion = "V1"', ["ann's"]),
+        ('fixVersion = "v1"', ["ann's"]),
+        ('fixVersions = "V1"', ["ann's"]),
+        ("fixVersion = {v2_id}", ["nobody's"]),
+        ('fixVersion in ("V1", EMPTY)', ["ann's", "bo's"]),
+        ("fixVersion is EMPTY", ["bo's"]),
+        ('fixVersion != "V1"', ["nobody's"]),
+        ('fixVersion not in ("V1", "V2")', []),
+        ("fixVersion != nope", ["ann's", "nobody's"]),
+        ("fixVersion is not EMPTY", ["ann's", "nobody's"]),
+        ("fixVersion = nope", []),
+        ("resolution = Done AND component is EMPTY", ["nobody's"]),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
@@ -2169,7 +2217,7 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
                 params={
                     "jql": f"project = pay AND {clause}",
                     "maxResults": 50,
-                    "fields": "summary,status,issuetype,priority",
+                    "fields": "summary,status,issuetype,priority,resolution,components,fixVersions",
                     **params,
                 },
             )
@@ -2192,6 +2240,9 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
             "todo_id": served["ann's"]["fields"]["status"]["id"],
             "task_id": served["ann's"]["fields"]["issuetype"]["id"],
             "high_id": served["ann's"]["fields"]["priority"]["id"],
+            "done_id": served["nobody's"]["fields"]["resolution"]["id"],
+            "export_id": served["ann's"]["fields"]["components"][0]["id"],
+            "v2_id": served["nobody's"]["fields"]["fixVersions"][0]["id"],
         }
         answers = {
             clause: titles(

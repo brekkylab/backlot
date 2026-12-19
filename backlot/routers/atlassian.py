@@ -1350,6 +1350,7 @@ async def jira_search(request: Request):
     rank_match = _priority_rank_from_jql(jql)
     date_match = _date_from_jql(jql)
     label_match = _labels_from_jql(jql)
+    member_match = _members_from_jql(jql)
     matches = (
         project_match,
         assignee_match,
@@ -1361,6 +1362,7 @@ async def jira_search(request: Request):
         rank_match,
         date_match,
         label_match,
+        member_match,
     )
     if any(match is not None for match in matches):
         # Several projects, or a clause read into one of `matches`, narrows the full match set
@@ -1386,6 +1388,7 @@ async def jira_search(request: Request):
             and (rank_match is None or rank_match(r))
             and (date_match is None or date_match(r))
             and (label_match is None or label_match(r))
+            and (member_match is None or member_match(r))
         ]
         total = len(kept)
         rows = kept[offset : offset + limit]
@@ -3121,23 +3124,94 @@ def _labels_from_jql(jql: str):
     `not in` and `is not` an issue that has a label and none of those named. Each clause narrows
     the answer, as `AND` does. Left unread: `~`, a function call, and `is` with another value."""
     clauses = _jql_value_clauses(jql, {"labels"}, empty_as_none=True)
+    return _jql_members_test(clauses, {"labels": _jql_labels})
+
+
+def _jql_labels(row) -> set[str]:
+    return {label.lower() for label in store.jcol(row, "labels")}
+
+
+def _jql_members_test(clauses, members):
+    """A test of a row for ``clauses`` from `_jql_value_clauses` with ``empty_as_none``, or
+    ``None`` when there are none. ``members`` maps each clause's field to the set of names and ids,
+    in lower case, a row carries on it. `=`, `in` and `is` keep a row a value names, or one with no
+    member for ``None``; `!=`, `not in` and `is not` keep a row that has a member and none named."""
     if not clauses:
         return None
     tests = [
-        ({value.lower() for value in values if value is not None}, None in values, negate)
-        for _, values, negate in clauses
+        (members[field], {v.lower() for v in values if v is not None}, None in values, negate)
+        for field, values, negate in clauses
     ]
 
     def matches(row):
-        labels = {label.lower() for label in store.jcol(row, "labels")}
-        return all(
-            bool(labels) and labels.isdisjoint(named)
-            if negate
-            else not labels.isdisjoint(named) or (empty and not labels)
-            for named, empty, negate in tests
-        )
+        for of, named, empty, negate in tests:
+            have = of(row)
+            if negate:
+                kept = bool(have) and have.isdisjoint(named)
+            else:
+                kept = not have.isdisjoint(named) or (empty and not have)
+            if not kept:
+                return False
+        return True
 
     return matches
+
+
+def _jql_named(prefix: str, names) -> set[str]:
+    """The names, in lower case, and ids of the resolutions, components or fix versions ``names``,
+    each id built from ``prefix`` and its name as `_jira_issue` serves it."""
+    return {n.lower() for n in names} | {str(synth.github_user_id(prefix + n)) for n in names}
+
+
+def _jql_resolution(row) -> set[str]:
+    return _jql_named("res:", [row["resolution"]] if row["resolution"] else [])
+
+
+def _jql_components(row) -> set[str]:
+    return _jql_named("comp:", store.jcol(row, "components"))
+
+
+def _jql_fix_versions(row) -> set[str]:
+    return _jql_named("ver:", store.jcol(row, "fix_versions"))
+
+
+#: The names and ids a `resolution`, `component` or `fixVersion` clause compares, per field.
+_JQL_MEMBER_FIELD = {
+    "resolution": _jql_resolution,
+    "component": _jql_components,
+    "components": _jql_components,
+    "fixversion": _jql_fix_versions,
+    "fixversions": _jql_fix_versions,
+}
+
+
+def _members_from_jql(jql: str):
+    """A test of a row for the `resolution`, `component` and `fixVersion` clauses in ``jql``, or
+    ``None`` when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+
+    Measured on Jira Cloud on 2026-12-15, `GET /rest/api/3/search/jql` read anonymously on a public
+    project of 73 issues, each answer compared with the issues read once with `fields=*all`. 9 had
+    a resolution, 6 `Done`, 2 `Won't Do` and 1 `Duplicate`: `resolution = Done`, `= done`, `=` its id
+    and `in (Done, Nope)` kept the 6, `in (Done, Duplicate)` 7; `= Unresolved`, `= "unresolved"`,
+    `is EMPTY` and `= EMPTY` the 64 with none, `in (Unresolved, Done)` 70; `!= Done`,
+    `not in (Done)` and `not in (Unresolved, Done)` the 3 with another resolution; `!= Unresolved`,
+    `is not EMPTY` and `!= Nope` the 9, and `= Nope` none. 36 had one component, 9 of them C and 6
+    D: `component = C`, `= c`, `=` its id, `in (C, Nope)` and `components = C` kept the 9,
+    `in (C, D)` 15, `in (C, EMPTY)` 46, `is EMPTY` and `= EMPTY` the 37 with none, `!= C` and
+    `not in (C)` 27, `!= Nope` and `is not EMPTY` 36, and `= Nope` none. 18 had a fix version, 5 of
+    them V and 8 W: `fixVersion = "V"`, `= "v"` and `fixVersions = "V"` kept the 5, `=` W's id the
+    8, `in ("V", EMPTY)` 60, `is EMPTY` 55, `!= "V"` 13, `not in ("V", "W")` 5, and `!= nope` and
+    `is not EMPTY` 18; `= nope` none.
+
+    So a value is compared with each name in lower case and with each id as spelled, and
+    `Unresolved` in any case, quoted or not, names an issue with no resolution as `EMPTY` does; the
+    rest is `_jql_members_test`. Left unread: `~`, a range operator, and a function call such as
+    `unreleasedVersions()`."""
+    clauses = _jql_value_clauses(jql, _JQL_MEMBER_FIELD, empty_as_none=True)
+    for field, values, _ in clauses or ():
+        if field == "resolution":
+            values[:] = [None if (v or "").lower() == "unresolved" else v for v in values]
+    return _jql_members_test(clauses, _JQL_MEMBER_FIELD)
 
 
 #: The status, status category, issue type or priority each field's clause is compared with: the

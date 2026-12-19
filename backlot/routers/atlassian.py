@@ -742,6 +742,9 @@ def _jira_listed_project(request: Request, conn, ids, r, key: str, expand: set[s
         else []
     )
     if "issueTypes" in expand:
+        # Live, the order is the project's issue type scheme's: on a public Jira Cloud site on
+        # 2026-12-20, seven of eight projects listed theirs neither by name nor by id. A corpus
+        # states no scheme, so the types are by name here.
         types = {t["name"]: t for t in (_issuetype(i["issuetype"], i["key"]) for i in issues)}
         project["issueTypes"] = [types[name] for name in sorted(types)]
     project |= {"name": r["name"], "avatarUrls": synth.avatar_urls("proj:" + key)}

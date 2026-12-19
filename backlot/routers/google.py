@@ -5245,6 +5245,11 @@ def _drive_mask(fields: str | None) -> list[tuple[str, ...]] | None:
     return _mask_paths(fields) if fields.strip(" \t") else []
 
 
+# The order `permissions.list` answers a permission's keys in, with no mask, under `*` and under
+# `permissions(role,type,kind,id)` alike: measured against www.googleapis.com/drive/v3 on
+# 2026-12-17, the 103 permissions of 40 files (`user`, `group`, `domain` and `anyone`) each fit
+# it. Keys no permission carried together, such as `allowFileDiscovery` and `deleted`, have no
+# measured order between them. A read by id answers in another order.
 _DRIVE_PERMISSION_LIST_ORDER = (
     "id",
     "displayName",
@@ -5262,6 +5267,8 @@ _DRIVE_PERMISSION_LIST_ORDER = (
 
 
 def _drive_permission_list_row(row: dict) -> dict:
+    """``row`` with its keys in `_DRIVE_PERMISSION_LIST_ORDER`, any key it does not name after them
+    in the order ``row`` has them."""
     rank = {k: i for i, k in enumerate(_DRIVE_PERMISSION_LIST_ORDER)}
     return dict(sorted(row.items(), key=lambda kv: rank.get(kv[0], len(rank))))
 
@@ -6451,19 +6458,15 @@ async def drive_files_permissions(file_id: str, request: Request):
         raise gerr.insufficient_file_permissions()
     if mask is None:
         permissions = [_drive_permission_view(p) for p in permissions]
+    # Before the mask, which keeps the order a row comes in (`_drive_trim_object`).
+    permissions = [_drive_permission_list_row(p) for p in permissions]
     body = _drive_permission_page(permissions, file_id, size, token)
     # Real answered a name the list does not have after the `pageToken` refusals, the
     # domain-administrator 404 and the file lookup, each sent beside it, measured 2026-10-20.
     projected = _drive_project_listing(
         body, mask, "permissions", _DRIVE_PERMISSION_FIELDS, _DRIVE_PERMISSION_DEFAULT
     )
-    result = body if projected is None else projected
-    if "permissions" in result:
-        result = {
-            **result,
-            "permissions": [_drive_permission_list_row(r) for r in result["permissions"]],
-        }
-    return JSONResponse(result) if projected is not None else result
+    return body if projected is None else JSONResponse(projected)
 
 
 @router.get(

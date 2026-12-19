@@ -2304,6 +2304,35 @@ def test_notion_user_and_block_shape(notion_conn):
     ]
 
 
+def test_page_block_is_read_by_its_id(client, admin_h, tokens):
+    """Each block `blocks/{page}/children` lists is, read by its id, the block the list holds, and
+    lists no children (see `_page_block`). A block of a page a person cannot see is the 404 of a
+    uuid that names nothing, where the page's owner reads it."""
+    empty = [("object", "list"), ("results", []), ("next_cursor", None), ("has_more", False)]
+    empty += [("type", "block"), ("block", {})]
+    hidden = synth.notion_block_id(_SECRET, 0)
+    answered, wanted = {}, {}
+    for version in ("2022-06-28", "2025-09-03", "2026-03-11"):
+        h = {**admin_h, "Notion-Version": version}
+        listed = client.get(f"/notion/v1/blocks/{_RUNBOOK}/children", headers=h).json()["results"]
+        assert listed, version
+        for block in listed:
+            one = client.get(f"/notion/v1/blocks/{block['id']}", headers=h)
+            children = client.get(f"/notion/v1/blocks/{block['id']}/children", headers=h)
+            answered[version, block["id"]] = [
+                (r.status_code, list(r.json().items())[:-1]) for r in (one, children)
+            ]
+            wanted[version, block["id"]] = [(200, list(block.items())), (200, empty)]
+        for who, status in (("ava@acme.com", 404), ("hana@acme.com", 200)):
+            person = {"Authorization": f"Bearer {tokens[who]}", "Notion-Version": version}
+            answered[version, who] = [
+                client.get(f"/notion/v1/blocks/{hidden}{tail}", headers=person).status_code
+                for tail in ("", "/children")
+            ]
+            wanted[version, who] = [status, status]
+    assert answered == wanted
+
+
 @pytest.mark.parametrize("version", ["2022-06-28", "2025-09-03"])
 def test_database_blocks_have_no_children(client, admin_h, version):
     """A database's block has no children and lists none, beside a page that has both (see
@@ -2414,6 +2443,19 @@ _TASKS_DB = synth.notion_id("nt-tasks-db")
 _TASKS_DS = synth.notion_data_source_id("nt-tasks-db")
 
 _PERSON_MEMBERS = ["object", "id", "name", "avatar_url", "type", "person"]
+_COMMENT_MEMBERS = [
+    "object",
+    "id",
+    "parent",
+    "discussion_id",
+    "created_time",
+    "last_edited_time",
+    "created_by",
+    "rich_text",
+    "display_name",
+    "original_content_deleted",
+    "has_pending_attachments",
+]
 
 _MEMBER_ROWS = [
     # label, method, path, version, the object read off the body, real's members in real's order;
@@ -2474,6 +2516,30 @@ _MEMBER_ROWS = [
         _PERSON_MEMBERS,
     ),
     ("listed person", "GET", "users", "2025-09-03", "results", _PERSON_MEMBERS),
+    (
+        "comment 2022",
+        "GET",
+        f"comments?block_id={_RUNBOOK_ID}",
+        "2022-06-28",
+        "results",
+        _COMMENT_MEMBERS,
+    ),
+    (
+        "comment",
+        "GET",
+        f"comments?block_id={_RUNBOOK_ID}",
+        "2025-09-03",
+        "results",
+        _COMMENT_MEMBERS,
+    ),
+    (
+        "comment 2026",
+        "GET",
+        f"comments?block_id={_RUNBOOK_ID}",
+        "2026-03-11",
+        "results",
+        _COMMENT_MEMBERS,
+    ),
     ("me as a person", "GET", "users/me", "2025-09-03", None, _PERSON_MEMBERS),
 ]
 
@@ -2507,7 +2573,8 @@ def test_notion_an_object_carries_reals_members_in_reals_order(client, admin_h, 
         )
         got = r.json()[listed][0] if listed else r.json()
         expected = [got.get("type") if m == "<type>" else m for m in members]
-        flags = {key: False for key in ("in_trash", "archived") if key in members}
+        falses = ("in_trash", "archived", "original_content_deleted", "has_pending_attachments")
+        flags = {key: False for key in falses if key in members}
         answered[label] = (r.status_code, list(got), {key: got.get(key) for key in flags})
         wanted[label] = (200, expected if listed else [*expected, "request_id"], flags)
     assert answered == wanted
@@ -2626,6 +2693,12 @@ def test_notion_an_author_is_the_partial_user(client, notion_h):
     ]
     for author, obj in answers:
         assert obj["created_by"] == author and obj["last_edited_by"] == author, obj["object"]
+    comment = client.get(
+        "/notion/v1/comments", params={"block_id": _RUNBOOK_ID}, headers=notion_h
+    ).json()["results"][0]
+    name = client.get(f"/notion/v1/users/{bob['id']}", headers=notion_h).json()["name"]
+    assert comment["created_by"] == bob
+    assert comment["display_name"] == {"type": "user", "resolved_name": name}
 
 
 def test_notion_url_is_the_app_host_and_a_data_source_names_its_databases(client, notion_h):
@@ -3300,6 +3373,16 @@ _REQUEST_ROWS = [
         {},
         400,
         _INVALID + synth.notion_block_id(_RUNBOOK, 0).upper(),
+    ),
+    (
+        "children of a page's block: a cursor naming that block",
+        "GET",
+        f"/blocks/{synth.notion_block_id(_RUNBOOK, 1)}/children",
+        "start_cursor=" + synth.notion_block_id(_RUNBOOK, 1),
+        None,
+        {},
+        400,
+        _INVALID + synth.notion_block_id(_RUNBOOK, 1),
     ),
     (
         "children: a cursor not a uuid",

@@ -2024,10 +2024,174 @@ def _gmail_size_words(q: str) -> str:
     return _GMAIL_OP.sub(split, q)
 
 
+# The operators a `!` right after their `:` negates: the ones `_gmail_bang`'s measurement covers,
+# and `bcc`, whose `bcc:!me` real Gmail answered with the ids of `-bcc:me` on 2026-12-17.
+_GMAIL_BANG_OPERATORS = ("from", "to", "cc", "bcc", "subject", "filename")
+_GMAIL_BANG_LEFT = re.compile(r"-?(?:label|in|is|has):", re.IGNORECASE)
+_GMAIL_BANG_NOT = re.compile(r"NOT(?!\w)")
+# A quoted value behind an operator's `:` or a group's `(`. A `!` in front of one negates nothing,
+# as in front of a bare one: real Gmail answered `!("x")` with the ids of `"x"` on 2026-12-17.
+_GMAIL_BANG_QUOTED = re.compile(r'(?:[A-Za-z_]+:|\([ \t]*)"')
+
+
+def _gmail_bang(q: str) -> str:
+    """A `!` in front of a term, read as the `-` real Gmail reads it as.
+
+    Measured against gmail.googleapis.com on 2026-12-15, comparing `messages.list` id sets on a
+    mailbox of 996 messages: `!x`, `(!x)`, `.!x`, `-!x`, `!!x`, `!-x` and `!! x` answered the
+    ids of `-x`; `the!x`, `the!!x` and `the!-x` those of `the -x`; `!the!x` those of `-the -x`;
+    `{!x the}` those of `{-x the}`; `!from:me`, `!(from:me)` and `from:!me` those of `-from:me`,
+    and likewise `subject:!the` and `subject:(!the)` those of `-subject:the`, `to:!me`,
+    `cc:!me` and `filename:!pdf` the negated operator, and `!label:inbox`, `!in:inbox`,
+    `!is:unread`, `!has:attachment`, `!larger:100K`, `!newer_than:30d` and `!after:2026/10/01`
+    the negated operator (the last as `before:2026/10/01`). Inside a word it still negates what
+    follows: `from:me!x`, `subject:the!x`, `after:2026/10/01!x` and `larger:100K!x` answered
+    the operator and `-x`, and `the!from:me` the ids of `the -from:me`. Past other punctuation
+    too: `x !@the` and `x!.the` answered the ids of `x -the`, and a run of two or more negates
+    past a space (`x !! the` as `x -the`) where one does not (`x ! the` as `x the`).
+
+    It negates nothing in front of a quoted value, a group of two terms, a brace group or a
+    `NOT`, or where no term follows: `x!`, `! x`, `NOT !x` and `!NOT x` answered the ids of
+    `x`, `!`, `!!` and `!.` every message, `!"x"` and `"!x"` the ids of `x`, `!"the x"` those
+    of `"the x"`, `!subject:"the"` those of `subject:"the"`, `!(from:me to:me)` those of
+    `from:me to:me` and `!{x the}` those of `{x the}`. Left as they are, as that measurement
+    left them: a `!` after the `:` of `label:`, `in:`, `is:`, `has:`, `after:`, `larger:` or
+    `newer_than:`, one inside a `label:`, `in:`, `is:` or `has:` value, and `the-!x`.
+    """
+    if "!" not in q:
+        return q
+    out: list[str] = []  # one character an item
+    term = 0  # where in `out` the term it ends in starts: after the last whitespace, `(` or `{`
+    i, n, in_quote = 0, len(q), False
+
+    def put(text: str) -> None:
+        nonlocal term
+        for c in text:
+            out.append(c)
+            if c.isspace() or c in "({":
+                term = len(out)
+
+    while i < n:
+        ch = q[i]
+        if ch != "!" or in_quote:
+            in_quote ^= ch == '"'
+            put(ch)
+            i += 1
+            continue
+        # The run of `!`/`-` this `!` sits in, and what is in front of it.
+        start = i
+        while i < n and q[i] in "!-":
+            i += 1
+        run, bangs = q[start:i], q.count("!", start, i)
+        last = out[-1] if out else ""
+        word_dash = last == "-" and len(out) > 1 and (out[-2].isalnum() or out[-2] == "_")
+        # The operator whose `:`, or `:(`, the run follows, and where its name starts in `out`.
+        end = len(out) - (last == "(")
+        name = end
+        if end and out[end - 1] == ":":
+            name = end - 1
+            while name and (out[name - 1] in string.ascii_letters or out[name - 1] == "_"):
+                name -= 1
+        operator = "".join(out[name : end - 1]).lower()
+        # Left as measured: inside a label/in/is/has value, after another operator's colon, and
+        # `the-!x` (a `-` touching a word, then the `!`).
+        if (
+            _GMAIL_BANG_LEFT.match("".join(out[term : term + 7]))
+            or word_dash
+            or (operator and operator not in _GMAIL_BANG_OPERATORS)
+        ):
+            put(run)
+            continue
+        # Past other punctuation between the run and its term (`!@the`, `!.the`, `!:x`), but not
+        # past a quote or bracket, which decide the cases below; an `_` is part of the term. Real
+        # Gmail answered `the!:x` and `the !:x` with the ids of `the -x` on 2026-12-17, and `!_x`
+        # with those of `-_x`.
+        j = i
+        while j < n and not (q[j].isalnum() or q[j] == "_") and q[j] not in ' \t\n\r\f\v"(){}':
+            j += 1
+        nxt = q[j] if j < n else ""
+        # A `NOT` after the run: the pair negates nothing, so both go. One in front is left with
+        # the `-` the `!` reads as: real Gmail answered `NOT  !x`, `the NOT !x` and `x NOT  !the`
+        # with the ids of `NOT -x`, `the NOT -x` and `x NOT -the` on 2026-12-17.
+        if _GMAIL_BANG_NOT.match(q, j):
+            i = j + 3
+            continue
+        if operator:
+            # The run negates the operator itself, unless a quoted value follows: real Gmail
+            # answered `subject:!"the"` and `from:!"me"` with the ids of `subject:"the"` and
+            # `from:"me"` on 2026-12-17.
+            if nxt != '"' and (not name or out[name - 1] != "-"):
+                out.insert(name, "-")
+                term += term > name
+            i = j
+            continue
+        if nxt in ('"', "{") or _GMAIL_BANG_QUOTED.match(q, j):
+            i = j
+            continue
+        if nxt == "(" and _gmail_bang_group_of_two(q, j):
+            i = j
+            continue
+        if not nxt or nxt.isspace():
+            # One `!` before a space or nothing negates nothing; a run of two or more negates the
+            # term past the space.
+            k = j
+            while k < n and q[k] in " \t":
+                k += 1
+            if bangs >= 2 and k < n and q[k] not in '"{' and not _GMAIL_BANG_NOT.match(q, k):
+                put(" -" if out and not out[-1].isspace() else "-")
+                i = k
+            else:
+                i = j
+            continue
+        if not (nxt.isalnum() or nxt in "_("):
+            i = j
+            continue
+        # Negate the following term once, however long the run. A `-` already in front (from
+        # `-!x`) is that negation; punctuation in front (`.!x`) is no part of it.
+        if last == "-":
+            pass
+        elif last and (last.isalnum() or last in '")}]'):
+            put(" -")
+        elif last and not last.isspace() and last not in "({":
+            out[-1] = "-"
+        else:
+            put("-")
+        i = j
+    return "".join(out)
+
+
+def _gmail_bang_group_of_two(q: str, at: int) -> bool:
+    """Whether the `(` at ``at`` opens a group of two or more terms: whitespace between terms
+    inside it, outside quotes and inner groups, or a quote opening right after a term. Real Gmail
+    answered `!(x"the")` and `!(x"the x")` with the ids of `(x"the")` and `(x"the x")` on
+    2026-12-17. The group's own `)` ends the search."""
+    depth, quoted, seen, gap = 0, False, False, False
+    for k in range(at, len(q)):
+        c = q[k]
+        if c == '"':
+            if not quoted and depth == 1 and seen:
+                return True
+            quoted = not quoted
+        elif not quoted and c in "()":
+            depth += 1 if c == "(" else -1
+            if not depth:
+                return False
+            if depth == 1 and c == "(":
+                continue
+        elif not quoted and depth == 1 and c.isspace():
+            gap = seen
+            continue
+        if gap:
+            return True
+        seen = True
+    return False
+
+
 def _parse_gmail_q(q: str) -> tuple[str, dict]:
     """Split a Gmail search `q` into (free_text, operators). Honors from:/to:/cc:/bcc:/subject:/
     after:/before:/newer:/older:/newer_than:/older_than:/label:/in:/has:/filename:/rfc822msgid:/
     larger:/smaller:/size: — the rest is free text matched full-text."""
+    q = _gmail_bang(q)
     q = _gmail_size_words(q)
     q = _gmail_brace_leads(q)
     q, any_groups, not_any_groups = _gmail_braces(q)
@@ -3881,10 +4045,11 @@ _FILES_Q = _DriveQTerms(
         "trashed": frozenset({"=", "!=", "<", "<=", ">", ">="}),
         "starred": frozenset({"=", "!="}),
         "sharedWithMe": frozenset({"="}),
+        "visibility": frozenset({"=", "!="}),
     },
     boolean=frozenset({"trashed", "starred", "sharedWithMe"}),
-    collections=frozenset({"parents", "owners"}),
-    unmodelled=frozenset({"writers", "readers", "properties", "appProperties", "visibility"}),
+    collections=frozenset({"parents", "owners", "writers", "readers"}),
+    unmodelled=frozenset({"properties", "appProperties"}),
     # Real answered `sharedWithMe`, `= true`, `= TRUE` and `(sharedWithMe)`, and refused with the
     # 400 at `q` `= false`, `!= true`, `not sharedWithMe` and
     # `not (name contains 'a' and sharedWithMe)`, measured 2026-10-20.
@@ -3933,6 +4098,12 @@ _DRIVE_Q_TOKEN = re.compile(
     r"|(?P<str>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\")"
     r"|(?P<word>[A-Za-z_][A-Za-z0-9_]*))"
 )
+#: What Java's `String.trim` takes off both ends of a string: each character up to U+0020. Drive
+#: files.list refused a `writers`, `readers` or `owners` value this leaves empty with the 400 at
+#: `q`: `''` in `writers` on 2026-12-15, and on 2026-12-17 `' '`, a tab and U+0001 alone in each,
+#: U+001F alone in `writers` and `readers`, and `''`, two spaces, LF, U+000B and U+001C alone in
+#: `owners`, where U+00A0 alone in `writers` or `readers` listed no file.
+_DRIVE_Q_TRIM = "".join(map(chr, range(0x21)))
 # Nesting past this is refused here and read by real: 2,000 parentheses around a term, and 400
 # groups each inside the last one's `and`, were served on 2026-10-21, where 4,000 and 800 overran
 # the URL. The parser is recursive, so an unbounded query answered 500 where this section's contract
@@ -4068,7 +4239,7 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
         evaluated = ", ".join(sorted(terms.operators))
         return _drive_q_refused(
             f"'{field}' is not evaluated by Backlot: a corpus record carries nothing to answer it "
-            f"from. Terms it evaluates: {evaluated}, and 'x' in parents / owners."
+            f"from. Terms it evaluates: {evaluated}, and 'x' in owners / parents / readers / writers."
         )
 
     def term():
@@ -4083,6 +4254,8 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
             if field in terms.unmodelled:
                 raise unmodelled(field)
             if field not in terms.collections:
+                raise _drive_q_refused()
+            if field in ("writers", "readers", "owners") and not (text or "").strip(_DRIVE_Q_TRIM):
                 raise _drive_q_refused()
             if field == "parents" and _ascii_lower(text or "") == "root":
                 # `ROOT`, `Root` and `rOoT` listed the files `root` lists, and ` root` and `root `
@@ -4125,6 +4298,8 @@ def _drive_q_parse(q: str, terms: _DriveQTerms = _FILES_Q):
             # as a string against the file's timestamp and answer something for every file; real
             # answered `modifiedTime < 'yesterday'`, `createdTime < 'yesterday'` and
             # `viewedByMeTime > 'garbage'` with this 400, measured 2026-10-20.
+            raise _drive_q_refused()
+        if field == "visibility" and value not in _DRIVE_VISIBILITIES:
             raise _drive_q_refused()
         return _QTerm(field, op or "", value or "")
 
@@ -4247,12 +4422,27 @@ def _drive_q_eval(node, f: dict, me: str | None, fulltext: dict[str, set[str]]) 
             return any(p in roots for p in f["parents"])
         return value in f["parents"]
     if field == "owners":
-        # `me` is the reference's alias for the caller (`'me' in owners`), resolved through the
-        # identity `sharedWithMe` reads (`_drive_owned_by`).
-        who = value.strip().lower()
-        if who == "me":
+        # `me` as written is the caller `_drive_owned_by` names, and any other value an owner's
+        # address or name, trimmed of `_DRIVE_Q_TRIM` and lower-cased. On real the address in
+        # upper case and with one `k` as U+212A matched the owner, the caller's address with a
+        # space, a tab or U+0001 before it or a space or LF after it listed the caller's files,
+        # and `'ME'`, `'Me'`, `' me'`, `'me '` and a tab before `me` matched no file (Drive
+        # files.list, 2026-12-17).
+        if value == "me":
             return any(_drive_owned_by(owner, me) for owner in f["owners"])
-        return who in f["owners"]
+        return value.strip(_DRIVE_Q_TRIM).lower() in f["owners"]
+    if field in ("writers", "readers"):
+        # The addresses `_drive_permission_facts` reads off the file's permissions, in any letter
+        # case, and the value `me` alone is the caller `_drive_owned_by` names: in the measurement
+        # that docstring cites, the member's address in upper case and `"me"` listed what
+        # `'me' in writers` lists, and `'ME'` and `' me'` listed nothing. A value is matched as
+        # written: the member's address with a space, a tab or U+0001 before it or U+0001 after it
+        # listed no file (Drive files.list, 2026-12-17).
+        if value == "me":
+            return any(_drive_owned_by(who, me) for who in f[field])
+        return value.lower() in f[field]
+    if field == "visibility":
+        return (f["visibility"] == value) == (op == "=")
     raise AssertionError(f"unevaluated q term {field!r}")  # every field the parser admits is above
 
 
@@ -4398,6 +4588,44 @@ def _drive_facts(row, viewed: bool = False) -> dict:
         # display name, since that's the only owner identifier some callers have.
         "owners": {(row["author_email"] or "").lower(), (row["owner_display"] or "").lower()},
     }
+
+
+#: The values `visibility` takes, in this letter case: in the measurement `_drive_permission_facts`
+#: cites, these five between them listed each of the member's files once, and `'LIMITED'`,
+#: `'private'`, `'unknown'`, `'bogus'` and `''` were the 400 at `q`.
+_DRIVE_VISIBILITIES = frozenset(
+    {"limited", "anyoneWithLink", "domainWithLink", "anyoneCanFind", "domainCanFind"}
+)
+#: The terms answered from a file's permissions, as `_drive_permission_facts` reads them.
+_DRIVE_Q_PERMISSION_FIELDS = frozenset({"writers", "readers", "visibility"})
+
+
+def _drive_q_reads_permissions(query) -> bool:
+    """Whether the query has a term `_drive_permission_facts` answers, so a listing fetches the
+    grants only when one is asked for."""
+    return any(t.field in _DRIVE_Q_PERMISSION_FIELDS for t in _drive_q_terms(query))
+
+
+def _drive_permission_facts(grants, owner_email: str | None) -> dict:
+    """`writers`, `readers` and `visibility` read off the permissions `_drive_permissions` serves
+    for these grants and this owner: the owner a writer, each user and group a reader, and a file
+    an organization grant shares, served as an `anyone` permission with `allowFileDiscovery` false,
+    `anyoneWithLink`. Real keyed the two collections on a `user` or `group` permission's address,
+    `writers` on role `owner` or `writer` and `readers` on any role, and `visibility` on the file's
+    `anyone` or `domain` permission and its `allowFileDiscovery`, `limited` where it had neither,
+    measured on Drive files.list on 2026-12-15 over a Workspace member's 268 files."""
+    domain = get_settings().org_domain
+    writers = {owner_email.lower()} if owner_email else set()
+    readers = set(writers)
+    visibility = "limited"
+    for ptype, pid in grants:
+        if ptype == "org":
+            visibility = "anyoneWithLink"
+        elif ptype == "group":
+            readers.add(f"{pid}@{domain}".lower())
+        else:
+            readers.add(pid.lower())
+    return {"writers": writers, "readers": readers, "visibility": visibility}
 
 
 def _drive_obj_facts(obj: dict) -> dict:
@@ -5312,11 +5540,21 @@ def _drive_folder_candidates(conn, ids, query, me: str | None, fulltext: dict) -
     answers."""
     if _drive_q_excludes_folders(_drive_q_conjuncts(query)):
         return []
-    return [
-        f
-        for f in (_drive_folder_obj(conn, n, me) for n in _visible_drive_folders(conn, ids))
-        if query is None or _drive_q_eval(query, _drive_obj_facts(f), me, fulltext)
-    ]
+    permissions = _drive_q_reads_permissions(query)
+    out = []
+    for name in _visible_drive_folders(conn, ids):
+        f = _drive_folder_obj(conn, name, me)
+        if query is not None:
+            facts = _drive_obj_facts(f)
+            if permissions:  # a folder's permissions are its files' grants and no owner's
+                grants = store.container_grants(conn, "google_drive", name)
+                facts |= _drive_permission_facts(
+                    [(g["principal_type"], g["principal_id"]) for g in grants], None
+                )
+            if not _drive_q_eval(query, facts, me, fulltext):
+                continue
+        out.append(f)
+    return out
 
 
 def _drive_shared_with_me_scope(
@@ -5370,16 +5608,19 @@ def _drive_q_rows(conn, query, container: str | None, ids, me: str | None, hits:
         )
     ids_by_value = _drive_q_fulltext_ids(hits)
     created = store.gdrive_created_ids(conn)
-    return [
-        r
-        for r in candidates
-        if _drive_q_eval(
-            query,
-            _drive_facts(r, r["id"] in created and _drive_owned_by(r["author_email"], me)),
-            me,
-            ids_by_value,
-        )
-    ]
+    grants = (
+        store.gdrive_grants(conn, [r["id"] for r in candidates])
+        if _drive_q_reads_permissions(query)
+        else None
+    )
+
+    def facts(r) -> dict:
+        f = _drive_facts(r, r["id"] in created and _drive_owned_by(r["author_email"], me))
+        if grants is not None:
+            f |= _drive_permission_facts(grants.get(r["id"], ()), r["author_email"])
+        return f
+
+    return [r for r in candidates if _drive_q_eval(query, facts(r), me, ids_by_value)]
 
 
 # --- about ---------------------------------------------------------------------------------

@@ -13010,6 +13010,97 @@ _POLICIES = "/atlassian/rest/api/3/policies/project/NOPE/policies"
 _JSON = "application/json"
 
 
+#: Rows for the operation Jira serves at `policies/{id}` that neither of its documents publishes,
+#: each (method, path, credential, `Content-Type`, body, status) and an `Accept` where one is sent,
+#: as ``_JIRA_OUTSIDE_THE_DOCUMENT`` in ``backlot.routers.atlassian`` carries the measurement for.
+_POLICY = "/atlassian/rest/api/{version}/policies/999999999"
+_POLICY_ROWS = [
+    *(
+        (method, _POLICY.format(version=version), credential) + sent
+        for version in ("2", "3")
+        for method, credential, sent in (
+            # a method real does not serve there is its 405, with a credential and without
+            ("GET", "none", (None, None, 405)),
+            ("GET", "admin", (None, None, 405)),
+            ("GET", "pair", (None, None, 405)),
+            ("HEAD", "none", (None, None, 405)),
+            ("POST", "none", (_JSON, "{}", 405)),
+            ("POST", "admin", (_JSON, "{}", 405)),
+            # ...ahead of the 406 an `Accept` that admits no JSON draws from the two it serves,
+            # whoever asks, which comes ahead of the 401, the gap and a type they do not take
+            ("GET", "none", (None, None, 405, "text/html")),
+            ("PUT", "none", (_JSON, "{}", 406, "text/html")),
+            ("DELETE", "none", (None, None, 406, "application/xml")),
+            ("PUT", "pair", (_JSON, "{}", 406, "text/html")),
+            ("PUT", "admin", ("text/plain", "x", 406, "text/html")),
+            ("DELETE", "admin", (None, None, 406, "text/html")),
+            # with no credential it resolves, the two it serves and an `OPTIONS` are the 401,
+            # whatever the type
+            ("PUT", "none", (_JSON, "{}", 401)),
+            ("PUT", "none", ("text/plain", "x", 401)),
+            ("DELETE", "none", (None, None, 401)),
+            ("PUT", "pair", (_JSON, "{}", 401)),
+            ("OPTIONS", "none", (None, None, 401)),
+            ("OPTIONS", "none", (None, None, 401, "application/xml")),
+            # with one, a write is the gap, as on the published Policies writes, and the `OPTIONS`
+            # real's 200
+            ("PUT", "admin", (_JSON, "{}", 404)),
+            ("DELETE", "admin", (None, None, 404)),
+            ("OPTIONS", "admin", (None, None, 200)),
+        )
+    ),
+    # the controls: the published write beside it, the gap for a credential, and a path below it
+    # that real serves nothing at
+    ("POST", "/atlassian/rest/api/3/policies/999999999/apply", "admin", _JSON, "{}", 404),
+    *(
+        ("GET", f"{_POLICY.format(version=version)}/nosuchthing", credential, None, None, 404)
+        for version in ("2", "3")
+        for credential in ("none", "admin")
+    ),
+]
+
+
+def _policy_answer(
+    client, admin_h, method, path, credential, content_type, body, status, accept=None
+):
+    headers = dict({"admin": admin_h, "pair": FAILED_PAIR}.get(credential, {}))
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    if accept is not None:
+        headers["Accept"] = accept
+    r = client.request(method, path, headers=headers, content=body)
+    assert r.status_code == status, r.text
+    echoed = path.removeprefix("/atlassian")
+    if status == 405:
+        assert r.headers["content-type"] == errors_atlassian.PROBLEM_JSON
+        assert sorted(r.headers["allow"].split(", ")) == ["DELETE", "PUT"]
+        if method == "HEAD":
+            assert r.content == b""
+        else:
+            assert r.json()["detail"] == f"Method '{method}' is not supported."
+            assert r.json()["instance"] == echoed
+    elif status == 406:
+        assert r.headers["content-type"] == errors_atlassian.PROBLEM_JSON
+        assert r.headers["accept"] == _JSON
+        assert r.json()["detail"] == "Acceptable representations: [application/json]."
+        assert r.json()["instance"] == echoed
+    elif status == 401:
+        assert r.content == b"Client must be authenticated to access this resource."
+        assert r.headers["www-authenticate"] == 'OAuth realm="http%3A%2F%2Ftestserver"'
+    elif status == 404:
+        assert r.json()["detail"] == f"No endpoint {method} {echoed}."
+    else:
+        assert r.content == b""
+        assert r.headers["allow"] == "DELETE,PUT,OPTIONS"
+        assert r.headers["content-type"] == errors_atlassian.JIRA_OPTIONS_MEDIA_TYPE
+
+
+def test_jira_answers_the_policy_writes_its_documents_do_not_publish(client, admin_h):
+    """Pins what real answers at `policies/{id}` on both mounts, an operation no row of the
+    baseline names, as :func:`backlot.routers.atlassian._jira_outside_the_document` gives it."""
+    assert _failures(_policy_answer, _POLICY_ROWS, client, admin_h) == {}
+
+
 @pytest.mark.parametrize(
     "method,path,credential,content_type,body,status,named,accept",
     [
@@ -15754,6 +15845,20 @@ _PLUGINS_MOUNT = [
     ("GET", "/wiki/rest/plugins/1.0/", None, 403, "application/json")
     + (errors_atlassian.PLUGINS_NOT_PERMITTED, _INSTALLED_ACCEPT),
     ("GET", "/wiki/rest/plugins/1.0/", None, 406, None, b"", _PLUGIN_ACCEPT),
+    # a `HEAD` at the mount itself with a credential is refused, where the `GET` beside it is left
+    # to JAX-RS's 404 here; below the mount and with no credential it answers what the `GET` does
+    ("HEAD", "/wiki/rest/plugins/1.0/", "admin", 403)
+    + (errors_atlassian.PLUGINS_ERROR_MEDIA_TYPE, b""),
+    ("HEAD", "/wiki/rest/plugins/latest/", "admin", 403)
+    + (errors_atlassian.PLUGINS_ERROR_MEDIA_TYPE, b""),
+    ("GET", "/wiki/rest/plugins/1.0/", "admin", 404, "application/xml", None),
+    ("HEAD", "/wiki/rest/plugins/1.0/", "admin", 406, None, b"", _JSON_ACCEPT),
+    ("HEAD", "/wiki/rest/plugins/1.0/", "admin", 400, "text/plain", b"", _Q2_ACCEPT),
+    ("HEAD", "/wiki/rest/plugins/1.0/x", "admin", 400)
+    + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, b""),
+    ("HEAD", "/wiki/rest/plugins/1.0/x-key", "admin", 404)
+    + (errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE, b""),
+    ("HEAD", "/wiki/rest/plugins/1.0/", None, 403, "application/json", b""),
     # writes with no credential
     ("POST", "/wiki/rest/plugins/1.0/x", None, 405, None, b"", _JSON_BODY)
     + ("HEAD,DELETE,GET,OPTIONS,PUT",),

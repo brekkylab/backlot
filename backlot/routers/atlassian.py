@@ -9174,6 +9174,25 @@ _CONFLUENCE_OUTSIDE_THE_DOCUMENT = _operations(
         "DELETE /wiki/rest/api/content/{}",
     )
 )
+#: Jira operations real serves that neither of its documents publishes, so the baseline has no entry
+#: for them (``errors.atlassian.JIRA_OUTSIDE_THE_DOCUMENT``, whose 405 names them), which
+#: :func:`_jira_outside_the_document` answers. Measured on Jira Cloud on 2026-10-13 under both
+#: mounts, at `policies/{id}` with an id naming no policy: `GET` and `POST` were the 405 naming
+#: `PUT` and `DELETE` in `Allow`, in either order, with no credential and with a
+#: non-administrator's; with no credential, `PUT` (with `{}` as `application/json` and with
+#: `text/plain`), `DELETE` and `OPTIONS` were the 401; and with that credential, `OPTIONS` was 200
+#: with :data:`_JIRA_OUTSIDE_THE_DOCUMENT_OPTIONS_ALLOW` and the writes were refused, which is the
+#: gap a caller whose credential resolves gets here, as on the published Policies writes. A path
+#: below it (`policies/{id}/nosuchthing`) was the 404 of a path real serves nothing at. On
+#: 2026-12-17, under both mounts, a `PUT` or `DELETE` whose `Accept` was `text/html` or
+#: `application/xml` was the 406, ahead of the 401 with no credential or a failing Basic pair and,
+#: under `text/html`, of a non-administrator's 415 for a `text/plain` body and 403; under
+#: `/rest/api/3`, so were `text/*`, `application/problem+json` and `application/x-json`, and an
+#: `OPTIONS` under `text/html` or `application/xml` was not refused.
+_JIRA_OUTSIDE_THE_DOCUMENT = _operations(errors_atlassian.JIRA_OUTSIDE_THE_DOCUMENT)
+#: The `Allow` real sends on that `OPTIONS`, spelt as all thirteen sent it on 2026-12-17; the one of
+#: 2026-10-13 sent `PUT,DELETE,OPTIONS`.
+_JIRA_OUTSIDE_THE_DOCUMENT_OPTIONS_ALLOW = "DELETE,PUT,OPTIONS"
 #: The two GETs the same sweep found running with no credential, a 200 with `[]` and a 400 for an
 #: id that does not match the service's pattern, and the two JAX-RS writes beside them.
 _CONFLUENCE_RUN_ANONYMOUSLY = _operations(
@@ -9829,7 +9848,7 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
     """What Confluence's plugins REST API answers at its mount and one segment below it, or None
     where it does not answer (two segments below the mount is JAX-RS's 404, and the installed
     apps a caller with a credential reads at the mount itself are not copied, since no corpus
-    holds apps).
+    holds apps, though a `HEAD` there is refused).
 
     Measured on Confluence Cloud on 2026-11-10 and 2026-11-15: a caller with no credential is the
     403 (``errors.atlassian.PLUGINS_NOT_PERMITTED``) at the mount and one segment below it; a caller
@@ -9854,6 +9873,14 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
     empty 405 naming :data:`_CONFLUENCE_PLUGINS_ALLOW`, `PUT` on `x-key` with
     `Content-Type: application/json` an empty 415, and `DELETE` on `x-key` the 403. A write with a
     credential was not measured, since `x-key` would name an app, and stays JAX-RS's 404.
+
+    A `HEAD` at the mount itself with a credential, measured 2026-12-16 at `plugins/1.0/` and
+    `plugins/latest/` with `Accept: */*`, is a 403 on `application/vnd.atl.plugins.error+json` with
+    no body, where the `GET` beside it lists the installed apps. `Accept` is read ahead of it as it
+    is ahead of the three above: on 2026-12-16 and 2026-12-17 a `HEAD` there with a credential was
+    the 406 under `application/json`, `text/html` and `foo`, and the 400 under
+    `application/json;q=2`. One segment below the mount, and with no credential, a `HEAD` answered
+    what the `GET` does.
     """
     match = _CONFLUENCE_PLUGINS_MOUNT.match(vendor_path)
     if match is None:
@@ -9896,6 +9923,10 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
             errors_atlassian.PLUGINS_NOT_PERMITTED, status_code=403, media_type="application/json"
         )
     if segment is None:
+        if getattr(request.state, "answering_head", False):
+            return Response(
+                b"", status_code=403, media_type=errors_atlassian.PLUGINS_ERROR_MEDIA_TYPE
+            )
         return None
     if segment.endswith("-key"):
         return Response(b"", status_code=404, media_type=errors_atlassian.PLUGINS_PLUGIN_MEDIA_TYPE)
@@ -9973,7 +10004,12 @@ def _options_answer(request: Request) -> Response:
         return errors_atlassian.confluence_options(request.headers.get("accept"))
     if auth.atlassian_caller(request).is_anonymous:
         return _jira_unauthenticated(request)
-    allow = errors_atlassian.jira_options_allow(path)
+    return _jira_options(errors_atlassian.jira_options_allow(path))
+
+
+def _jira_options(allow: str | None) -> Response:
+    """Jira's 200 to an `OPTIONS` from a caller whose credential resolves, `Allow` naming
+    ``allow`` where it is not None."""
     # present with nothing after the colon, on every Jira `OPTIONS` measured: empty is the value
     headers = {"Accept-Patch": ""}
     if allow is not None:
@@ -9981,6 +10017,36 @@ def _options_answer(request: Request) -> Response:
     return Response(
         b"", status_code=200, media_type=errors_atlassian.JIRA_OPTIONS_MEDIA_TYPE, headers=headers
     )
+
+
+def _jira_outside_the_document(request: Request, vendor_path: str) -> Response | None:
+    """What real answers at a path where it serves an operation of
+    :data:`_JIRA_OUTSIDE_THE_DOCUMENT`, as measured there, or None where the URL's 404 answers.
+
+    A method it does not serve there is the 405, `Allow` naming the ones it does, whoever asks. The
+    ones it does are then the 406 for an `Accept` that admits no JSON
+    (``errors.atlassian.not_acceptable``), whoever asks, and they and an `OPTIONS` are the 401
+    (:func:`_jira_unauthenticated`) for a caller with no credential it resolves. For a caller whose
+    credential resolves, an `OPTIONS` is real's 200 and a write the gap, the URL's 404, which is
+    None here as it is at any other path.
+    """
+    methods = [
+        verb for verb, pattern in _JIRA_OUTSIDE_THE_DOCUMENT if pattern.fullmatch(vendor_path)
+    ]
+    if not methods:
+        return None
+    if request.method != "OPTIONS" and request.method not in methods:
+        raise errors_atlassian.method_not_allowed(_echoed_path(request), request.method)
+    if request.method in methods:
+        _refuse_the_accept(
+            request,
+            errors_atlassian.not_acceptable(_echoed_path(request), request.headers.get("accept")),
+        )
+    if auth.atlassian_caller(request).is_anonymous:
+        return _jira_unauthenticated(request)
+    if request.method == "OPTIONS":
+        return _jira_options(_JIRA_OUTSIDE_THE_DOCUMENT_OPTIONS_ALLOW)
+    return None
 
 
 #: The WADL Jersey writes for `search`, with the site where real's names its own; read once.
@@ -10087,10 +10153,12 @@ async def unmatched_path(request: Request, rest: str) -> Response:
     `DELETE`, `PUT` and `POST` on `myself`, `instance/license` and `invalid-jqls-access-log`, for a
     caller with no credential, a failing pair and a credential alike, ahead of the anonymous 401 and
     of `myself`'s `Accept` 406, and on 2026-11-24 with an unknown scheme, where a bearer real cannot
-    read is the Connect-token 403 first. A method a route does not declare is the 405 each product
-    answers (`errors.atlassian.method_not_allowed`, measured too), raised here because this route
-    takes every method on every path it owns and so receives that request; `OPTIONS` is the
-    exception, and :func:`_options_answer` is what real gives it.
+    read is the Connect-token 403 first. Where real serves operations its documents do not publish
+    (:data:`_JIRA_OUTSIDE_THE_DOCUMENT`), the path answers as :func:`_jira_outside_the_document`
+    says. A method a route does not declare is the 405 each product answers
+    (`errors.atlassian.method_not_allowed`, measured too), raised here because this route takes
+    every method on every path it owns and so receives that request; `OPTIONS` is the exception, and
+    :func:`_options_answer` is what real gives it.
 
     Those are the answers where the vendor publishes nothing for the method at the path. An
     operation it does publish is looked at first, at a served route's path as at any other, since
@@ -10133,6 +10201,9 @@ async def unmatched_path(request: Request, rest: str) -> Response:
             )
         return _confluence_not_found(request)
     if errors_atlassian.serves_the_jira_api(path):
+        outside = _jira_outside_the_document(request, vendor_path)
+        if outside is not None:
+            return outside
         # a method the documents do not publish at a path no route serves is the 405 naming the ones
         # they do; real answers neither the published method nor an `OPTIONS` there with a 405, so
         # both stay the URL's 404, the baseline's `missing` entry acknowledging the first

@@ -10927,6 +10927,46 @@ MEASURED_R1C1 = [
         400,
         "Range (Sheet1!A1001) exceeds grid limits. Max rows: 1000, max columns: 26",
     ),
+    # The bounds in `_MAX_A1_ROW` and `_R1C1_MAX_DIGITS`: a row past 214748354 and an R1C1 number of
+    # more than nine digits are unparseable. Leading zeros count toward the nine digits and not
+    # toward the row.
+    ("A" + "9" * 4301, 400, "Unable to parse range: A" + "9" * 4301),
+    ("A" + "0" * 4300 + "1", 200, "Sheet1!A1"),
+    ("A1:B" + "9" * 4301, 400, "Unable to parse range: A1:B" + "9" * 4301),
+    ("A" + "0" * 4300 + "1:" + "0" * 4300 + "2", 200, "Sheet1!A1:Z2"),
+    ("A1:B" + "0" * 4300 + "2", 200, "Sheet1!A1:B2"),
+    ("0" * 4300 + "1:" + "0" * 4300 + "2", 200, "Sheet1!A1:Z2"),
+    (
+        "A214748354",
+        400,
+        "Range (Sheet1!A214748354) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
+    ("A214748355", 400, "Unable to parse range: A214748355"),
+    ("A1:B214748354", 200, "Sheet1!A1:B1000"),
+    ("A1:B214748355", 400, "Unable to parse range: A1:B214748355"),
+    ("1:214748354", 200, "Sheet1!A1:Z1000"),
+    ("1:214748355", 400, "Unable to parse range: 1:214748355"),
+    ("R000000001C1", 200, "Sheet1!A1"),
+    ("R1C000000001", 200, "Sheet1!A1"),
+    ("R[000000001]C1", 200, "Sheet1!A2"),
+    (
+        "R999999999C1",
+        400,
+        "Range (Sheet1!A999999999) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
+    ("R0000000001C1", 400, "Unable to parse range: R0000000001C1"),
+    ("R1C0000000001", 400, "Unable to parse range: R1C0000000001"),
+    ("R[0000000001]C1", 400, "Unable to parse range: R[0000000001]C1"),
+    ("R1C1:R1000000000C2", 400, "Unable to parse range: R1C1:R1000000000C2"),
+    # A token whose A1 row is past that bound is read as R1C1, the order `_R1C1_END`'s comment
+    # states: measured 2026-12-17.
+    (
+        "R214748355",
+        400,
+        "Range (Sheet1!214748355) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
+    ("R1:R214748355", 200, "Sheet1!A1:Z1000"),
+    ("A1:R214748355", 400, "Unable to parse range: A1:R214748355"),
     ("R[1]C[1]:R[3]C[1]", 200, "Sheet1!B2:B4"),
     ("R[2]C[2]:R1C1", 200, "Sheet1!A1:C3"),
     ("R2C2:R1C1", 400, "Unable to parse range: R2C2:R1C1"),
@@ -11202,6 +11242,9 @@ def test_sheets_a_title_spelt_as_a_reference_is_quoted_in_either_notation():
     assert _a1_title("RC") == "'RC'"
     assert _a1_title("A") == "A"
     assert _a1_title("Data") == "Data"
+    for title in ("A0", "R0C1", "A214748355", "R1000000000", "R0000000001C1"):
+        assert _a1_title(title) == f"'{title}'", title
+    assert _a1_title("AAAA1") == "AAAA1"
     assert _a1_classify("R1")[0] == "a1" and _a1_classify("RC")[0] == "r1c1"
     assert _a1_classify("A") is None and _a1_classify("A1:R2C2") is None
 
@@ -11732,10 +11775,10 @@ def q_corpus(tmp_path_factory):
 def test_drive_q_evaluates_the_operators_the_reference_lists(q_corpus):
     """Every operator the reference lists for `name`, `mimeType`, `modifiedTime`, `createdTime`,
     `viewedByMeTime`, `trashed` and `starred`, over a corpus small enough to name the answer;
-    `sharedWithMe`, `fullText` and the two collections are in the client-shapes test that closes
-    this group. Folders are dropped here (their `createdTime` is seeded, so a time clause's answer
-    for them is not this test's to state); the test below is where they go through the same
-    evaluator."""
+    `sharedWithMe`, `fullText`, `in parents` and `in owners` are in the client-shapes test that
+    closes this group, and `in writers`, `in readers` and `visibility` in `_Q_PERMISSION_ROWS`.
+    Folders are dropped here (their `createdTime` is seeded, so a time clause's answer for them is
+    not this test's to state); the test below is where they go through the same evaluator."""
     settings = q_corpus
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}
@@ -12038,11 +12081,30 @@ def test_drive_q_refuses_a_clause_it_cannot_parse(q_corpus):
             *("trashed" + chr(cp) + "= false" for cp in (0x0B, 0x1C, 0x85, 0xA0, 0x2003, 0x3000)),
             chr(0xA0) + "trashed = false",
             *("trashed = false" + chr(cp) for cp in (0x0B, 0xA0, 0x3000)),
+            # refused beside the `writers`, `readers` and `visibility` terms `_Q_PERMISSION_ROWS`
+            # reads
+            "'' in writers",
+            "'' in readers",
+            "' ' in readers",
+            *("'" + chr(cp) + "' in writers" for cp in (0x01, 0x09, 0x1F)),
+            "'me' in Writers",
+            "'me' in commenters",
+            "writers = 'me'",
+            "writers in 'me'",
+            "visibility = 'LIMITED'",
+            "visibility = 'private'",
+            "visibility = ''",
+            "visibility contains 'limited'",
+            "visibility > 'limited'",
+            "visibility",
             " and ",
             " ",
             "\t",
             "\n",
             chr(0xA0),
+            "'' in owners",
+            "' ' in owners",
+            *("'" + chr(cp) + "' in owners" for cp in (0x01, 0x09, 0x0A, 0x0B, 0x1C)),
         ):
             r = client.get("/drive/v3/files", headers=h, params={"q": q})
             assert r.status_code == 400, f"{q}: {r.text}"
@@ -12092,15 +12154,12 @@ def test_drive_q_reads_what_real_reads_past_the_reference(q_corpus):
 
 
 def test_drive_q_refuses_a_documented_term_it_holds_no_fact_for(q_corpus):
-    """`writers`, `readers`, `visibility` and the two map-valued terms are the reference's, and a
-    corpus record carries nothing to answer them from, so the refusal says so."""
+    """The two map-valued terms are the reference's, and a corpus record carries nothing to answer
+    them from, so the refusal says so."""
     settings = q_corpus
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}
         for q in (
-            "'mia@x.com' in writers",
-            "'mia@x.com' in readers",
-            "visibility = 'anyoneCanFind'",
             # The reference's own spelling for the two map-valued terms: `{` is a token, so the
             # field is read and named before the brace can be refused.
             "properties has { key='x' and value='y' }",
@@ -12111,6 +12170,96 @@ def test_drive_q_refuses_a_documented_term_it_holds_no_fact_for(q_corpus):
             err = r.json()["error"]
             assert "is not evaluated by Backlot" in err["message"], q
             assert err["errors"][0]["location"] == "q"
+
+
+_PERMISSION_RECORDS = [
+    {
+        "source_type": "google_drive",
+        "doc_id": "open",
+        "folder": "shared",
+        "title": "Open plan",
+        "content": "open",
+        "author_email": "ann@x.com",
+        "visibility": "public",
+    },
+    {
+        "source_type": "google_drive",
+        "doc_id": "lent",
+        "folder": "private",
+        "title": "Lent plan",
+        "content": "lent",
+        "author_email": "ann@x.com",
+        "visibility": "private",
+        "readers": ["user:bob@x.com", "group:eng"],
+    },
+    {
+        "source_type": "google_drive",
+        "doc_id": "bobs",
+        "folder": "private",
+        "title": "Bob's plan",
+        "content": "bobs",
+        "author_email": "bob@x.com",
+        "visibility": "private",
+        "readers": ["user:bob@x.com"],
+    },
+]
+
+
+@pytest.fixture(scope="module")
+def permission_corpus(tmp_path_factory):
+    """`_PERMISSION_RECORDS` built."""
+    return tiny_corpus(tmp_path_factory.mktemp("permission_corpus"), _PERMISSION_RECORDS)
+
+
+# Each `q` with the files it lists for its caller: the admin token, or Bob, whose `me` is his own
+# address.
+_Q_PERMISSION_ROWS = [
+    ("admin", "'ann@x.com' in writers", {"Open plan", "Lent plan"}),
+    ("admin", "'ANN@X.COM' in writers", {"Open plan", "Lent plan"}),
+    ("admin", "'bob@x.com' in writers", {"Bob's plan"}),
+    ("admin", "'bob@x.com' in readers", {"Lent plan", "Bob's plan", "private"}),
+    ("admin", "'eng@x.com' in readers", {"Lent plan", "private"}),
+    ("admin", "'eng@x.com' in writers", set()),
+    ("admin", "'nobody@x.com' in readers", set()),
+    ("admin", "'zzz' in writers", set()),
+    ("admin", "'\xa0' in writers", set()),
+    ("admin", "'\x01ann@x.com' in writers", set()),
+    ("admin", "'ann@x.com\x01' in writers", set()),
+    ("admin", "'\tann@x.com' in readers", set()),
+    ("admin", "' ann@x.com' in readers", set()),
+    ("admin", "not 'ann@x.com' in writers", {"Bob's plan", "shared", "private"}),
+    ("admin", "visibility = 'anyoneWithLink'", {"Open plan", "shared"}),
+    ("admin", "visibility = 'limited'", {"Lent plan", "Bob's plan", "private"}),
+    ("admin", "visibility != 'limited'", {"Open plan", "shared"}),
+    ("admin", "not visibility = 'anyoneWithLink'", {"Lent plan", "Bob's plan", "private"}),
+    ("admin", "visibility = 'anyoneCanFind'", set()),
+    ("admin", "visibility = 'domainCanFind'", set()),
+    ("admin", "visibility = 'domainWithLink'", set()),
+    ("admin", "'me' in writers", set()),
+    ("bob@x.com", "'me' in writers", {"Bob's plan"}),
+    ("bob@x.com", '"me" in writers', {"Bob's plan"}),
+    ("bob@x.com", "'me' in readers", {"Lent plan", "Bob's plan", "private"}),
+    ("bob@x.com", "not 'me' in writers and visibility = 'limited'", {"Lent plan", "private"}),
+    ("bob@x.com", "'ME' in writers", set()),
+    ("bob@x.com", "' me' in writers", set()),
+]
+
+
+def test_drive_q_answers_writers_readers_and_visibility_from_the_permissions(permission_corpus):
+    """Each row of `_Q_PERMISSION_ROWS`, sent as its caller."""
+    settings = permission_corpus
+    users = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["users"]
+    tokens = {u["email"]: u["token"] for u in users} | {"admin": settings.admin_token}
+    answered = {}
+    with client_for(settings) as client:
+        for who, q, _ in _Q_PERMISSION_ROWS:
+            r = client.get(
+                "/drive/v3/files",
+                headers={"Authorization": f"Bearer {tokens[who]}"},
+                params={"q": q, "fields": "files(name)"},
+            )
+            answered[who, q] = (r.status_code, {f["name"] for f in r.json().get("files", [])})
+    assert answered == {(who, q): (200, names) for who, q, names in _Q_PERMISSION_ROWS}
 
 
 def test_drive_q_shapes_clients_send_still_parse(q_corpus):
@@ -12170,8 +12319,21 @@ def test_drive_q_me_is_the_caller(q_corpus):
         }
         mia = {"Authorization": f"Bearer {tokens['mia@x.com']}"}
         files = "mimeType != 'application/vnd.google-apps.folder'"
+        owned = {"Brand guidelines", "Q1 Deck", "Mia's Notes", "Old Deck"}
         for q, expected in (
-            ("'me' in owners", {"Brand guidelines", "Q1 Deck", "Mia's Notes", "Old Deck"}),
+            ("'me' in owners", owned),
+            ("'mia@x.com' in owners", owned),
+            ("'MIA@X.COM' in owners", owned),
+            ("' mia@x.com' in owners", owned),
+            ("'mia@x.com ' in owners", owned),
+            ("'\tmia@x.com' in owners", owned),
+            ("'" + chr(1) + "mia@x.com' in owners", owned),
+            ("'mia@x.com\n' in owners", owned),
+            ("'ME' in owners", set()),
+            ("'Me' in owners", set()),
+            ("' me' in owners", set()),
+            ("'me ' in owners", set()),
+            ("'\tme' in owners", set()),
             (f"not 'me' in owners and {files}", {"Q1 Revenue"}),
         ):
             r = client.get("/drive/v3/files", headers=mia, params={"q": q, "fields": "files(name)"})

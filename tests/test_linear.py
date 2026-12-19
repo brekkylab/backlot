@@ -5289,6 +5289,11 @@ LINEAR_TYPES = {
     "Team.viewerCanLeave": "Boolean!",
     "Team.viewerMembership": "TeamMembership",
     "Project.resourceCount": "Int!",
+    # a document's headings
+    "Document.headings": "[DocumentHeading!]!",
+    "DocumentHeading.level": "Int!",
+    "DocumentHeading.title": "String!",
+    "DocumentHeading.url": "String!",
     # non-null where Backlot was nullable
     "Issue.sharedAccess": "IssueSharedAccess!",
     "Release.pipeline": "ReleasePipeline!",

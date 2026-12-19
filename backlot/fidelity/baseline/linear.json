@@ -3,7 +3,7 @@
   "endpoints": [
     "https://api.linear.app/graphql"
   ],
-  "measured": "2026-12-16",
+  "measured": "2026-12-17",
   "root": {
     "query": "Query"
   },
@@ -844,6 +844,9 @@
         "generalAccess": {
           "status": "implemented"
         },
+        "headings": {
+          "status": "implemented"
+        },
         "hiddenAt": {
           "status": "implemented"
         },
@@ -1114,6 +1117,21 @@
           "status": "implemented"
         },
         "updatedAt": {
+          "status": "implemented"
+        }
+      }
+    },
+    "DocumentHeading": {
+      "type_kind": "OBJECT",
+      "status": "implemented",
+      "fields": {
+        "level": {
+          "status": "implemented"
+        },
+        "title": {
+          "status": "implemented"
+        },
+        "url": {
           "status": "implemented"
         }
       }
@@ -3103,6 +3121,13 @@
         },
         "title": {
           "status": "implemented"
+        },
+        "trashed": {
+          "status": "missing",
+          "type": "BooleanComparator",
+          "kind": "missing_field",
+          "severity": "gap",
+          "note": "Linear describes it as \"Whether the issue is in the trash. Issues that are not trashed, including archived ones, match eq: false. Trashed issues are archived, so also set includeArchived on the query to find them.\" No corpus record states whether an issue is in the trash: `_issue` in `backlot.graphql.linear_resolvers` sets `trashed` to `None` on every issue it builds, and `IssueFilter.archivedAt` is a gap, which matters because real counts a trashed issue as archived. No SDK call sends it: in `@linear/sdk` 104.2.0, npm's latest on 2026-12-17, the only input types that declare `trashed` are the five `*UpdateInput`s, and its `IssueFilter` lists 71 fields without it. Measured against api.linear.app on 2026-12-17: `issues(first: 50, filter: {trashed: {eq: false}})` answers 200 with all 8 issues the key reads and `{eq: true}` with none, with or without `includeArchived: true`; Backlot refuses the field with 400 `GRAPHQL_VALIDATION_FAILED`."
         },
         "triageTime": {
           "status": "missing",

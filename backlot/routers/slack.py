@@ -3854,6 +3854,30 @@ def _bot_profile(bot_id: str, *, is_bot_token: bool) -> dict:
     return prof
 
 
+# Measured on slack.com on 2026-12-19: conversations.history puts a client
+# message's thread fields before blocks, in the same order as reactions.list.
+# A file upload starts with text and files instead. Web API posts weren't sampled.
+_CLIENT_MESSAGE_KEYS = (
+    "user",
+    "type",
+    "ts",
+    "edited",
+    "client_msg_id",
+    "text",
+    "team",
+    "thread_ts",
+    "reply_count",
+    "reply_users_count",
+    "latest_reply",
+    "reply_users",
+    "is_locked",
+    "subscribed",
+    "blocks",
+    "reactions",
+)
+_FILE_MESSAGE_KEYS = ("text", "files", "user", "blocks", "type", "ts", "client_msg_id")
+
+
 def _message(
     row,
     reply_count: int = 0,
@@ -3956,6 +3980,10 @@ def _message(
             )
         elif row["thread_seq"] > 0 and parent_user_id and not broadcast:  # a reply
             m["parent_user_id"] = parent_user_id
+    if "client_msg_id" in m and "bot_id" not in m and not row["subtype"] and not row["thread_seq"]:
+        order = _FILE_MESSAGE_KEYS if files else _CLIENT_MESSAGE_KEYS
+        # Preserve any additional fields without imposing an order we haven't measured.
+        return {key: m[key] for key in order if key in m} | m
     return m
 
 

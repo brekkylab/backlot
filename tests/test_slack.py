@@ -2727,6 +2727,8 @@ def test_slack_history_messages_carry_blocks(client, admin_h):
         # the text field still carries the original string, blocks being the second rendering
         assert m["text"]
         assert "client_msg_id" in m
+    plain = next(m for m in msgs if "thread_ts" not in m and "client_msg_id" in m)
+    assert list(plain) == ["user", "type", "ts", "client_msg_id", "text", "team", "blocks"]
 
 
 def _incident_root(client, headers):
@@ -2789,6 +2791,23 @@ def test_slack_thread_root_carries_what_live_slack_adds_for_replies(client, admi
         "subscribed",
         "is_locked",
     }
+    assert list(root) == [
+        "user",
+        "type",
+        "ts",
+        "client_msg_id",
+        "text",
+        "team",
+        "thread_ts",
+        "reply_count",
+        "reply_users_count",
+        "latest_reply",
+        "reply_users",
+        "is_locked",
+        "subscribed",
+        "blocks",
+        "reactions",
+    ]
     assert added <= set(root)
     if plain:
         # the root is a superset of a plain message, which is what the live response showed
@@ -3366,7 +3385,9 @@ def test_slack_reaction_ids_and_count_are_derived_from_the_addresses(tmp_path):
     )
     conn = store.connect_ro(s.db_path)
     row = store.list_slack_top_level(conn, "inc")[0]
-    reactions = _message(row)["reactions"]
+    message = _message(row)
+    assert list(message)[-2:] == ["blocks", "reactions"]
+    reactions = message["reactions"]
 
     assert reactions == [
         {
@@ -3417,7 +3438,9 @@ def test_slack_edited_renders_the_editors_id(tmp_path):
     root = store.list_slack_top_level(conn, "inc")[0]
     reply = store.slack_thread(conn, "inc", root["thread_ts"])[1]
 
-    assert _message(root)["edited"] == {
+    message = _message(root)
+    assert list(message)[:5] == ["user", "type", "ts", "edited", "client_msg_id"]
+    assert message["edited"] == {
         "user": synth.slack_user_id("ava@x.com"),
         "ts": "1772614801.000000",
     }
@@ -3465,7 +3488,9 @@ def test_slack_file_renders_its_owner_id(tmp_path):
     )
     conn = store.connect_ro(s.db_path)
     row = store.list_slack_top_level(conn, "inc")[0]
-    files = _message(row)["files"]
+    message = _message(row)
+    assert list(message)[:6] == ["text", "files", "user", "blocks", "type", "ts"]
+    files = message["files"]
 
     assert files == [
         {

@@ -6753,11 +6753,13 @@ def _milestone(row, owner, repo, api_base):
 
 
 def _label(row, name: str) -> dict:
-    """A label as real serves it on an issue or a pull, with one `id` for a name throughout a
-    repository, as measured against api.github.com on 2026-12-15 (#1905). The name is read in lower
-    case, as the issue listing's `labels` filter reads it, since real refuses a second label whose
-    name differs only in case. `url` is left out: it names `GET /repos/{owner}/{repo}/labels/{name}`,
-    which Backlot does not serve."""
+    """A label as real serves it on an issue or a pull: one `id` for a name throughout a repository,
+    and `id`, `node_id`, `url`, `name`, `color`, `default`, `description`, `archived_at` and
+    `archived_by`, measured against api.github.com on 2026-12-15 on 181 labels of psf/requests,
+    pallets/flask and microsoft/vscode. The name is read in lower case, as the issue listing's
+    `labels` filter reads it, since real refuses a second label whose name differs only in case.
+    `url` is left out: it names `GET /repos/{owner}/{repo}/labels/{name}`, which Backlot does not
+    serve."""
     label_id = synth.github_number(f"{row['repo']}:label:{name.lower()}")
     return {
         "id": label_id,

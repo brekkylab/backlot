@@ -966,6 +966,15 @@ _CALL_ROWS = [
     ),
     ("msteams-default", "msteams", "me", {}, _graph_user, False, (True, True)),
     (
+        "msteams-count",
+        "msteams",
+        "users_count",
+        {"ConsistencyLevel": "eventual", "filter": "startswith(displayName,'A')"},
+        json.loads,
+        False,
+        {"result": 1},
+    ),
+    (
         "gmail-xgafv",
         "gmail",
         "gmail_label_get",

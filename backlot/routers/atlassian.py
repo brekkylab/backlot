@@ -4928,7 +4928,9 @@ async def confluence_cql_search(request: Request):
                 # 2026-12-09: no one count of characters gives both stops, and this server stops at
                 # the longer. Measured on 2026-12-15, `indexed` and `indexed_unescaped` stopped at
                 # 50, the entities came after the cut, of a repeated `excerpt` the first was read,
-                # and the `title` was escaped only under `highlight`, sent or not.
+                # and the `title` was escaped only under `highlight`, sent or not. On 2026-12-19 the
+                # `title` was as stored, and the `excerpt` `""`, under `HIGHLIGHT`, an `excerpt` with
+                # no value and `highlight,none`.
                 "title": (
                     r["title"].translate(_CONFLUENCE_SEARCH_ENTITIES)
                     if excerpt_mode == "highlight"

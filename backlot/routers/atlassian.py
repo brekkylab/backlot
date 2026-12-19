@@ -3144,8 +3144,9 @@ def _jql_members_test(clauses, members):
     ]
 
     def matches(row):
+        read = {}  # each field's members, read once per row however many clauses name it
         for of, named, empty, negate in tests:
-            have = of(row)
+            have = read[of] if of in read else read.setdefault(of, of(row))
             if negate:
                 kept = bool(have) and have.isdisjoint(named)
             else:

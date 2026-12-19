@@ -446,8 +446,8 @@ def test_github_serves_a_comment_dated_at_the_epoch(tmp_path):
 
 
 # Which fields belong to which object, from a key-set diff of api.github.com's issue and pull
-# bodies. Only the ones Backlot has reason to serve: real's issue also carries
-# `sub_issues_summary`, `type` and friends, which no corpus here has anything to fill in.
+# bodies. The members of the issue view that no corpus fills in, `sub_issues_summary`, `type` and
+# the rest, are held by `test_github_issue_view_members_match_real_for_issues_pulls_and_search_hits`.
 #
 # `pull_request` is in the issue set because an issue that IS a pull carries that marker — the
 # fixture below is exactly that case. A plain issue has the other seven.
@@ -9777,6 +9777,92 @@ def test_github_issue_shape(tmp_path):
     assert PULL_ONLY_FIELDS <= set(pr), sorted(PULL_ONLY_FIELDS - set(pr))
     pr_new = _pr_obj(conn, "org", "gw", pr_row, "http://m/github", version="2026-03-10")
     assert set(pr) - set(pr_new) == {"assignee", "merge_commit_sha"}
+
+
+def test_github_issue_view_members_match_real_for_issues_pulls_and_search_hits(tmp_path):
+    """The issue view of an issue has real's 35 members and of a pull its 33 under 2022-11-28, a
+    pull's `state_reason` is null and its `draft` false, and a search hit trades `closed_by` for
+    `score`, as `_issue_obj` and `search_issues` record."""
+    s = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "github",
+                "doc_id": "gh-closed",
+                "repo": "gw",
+                "title": "Closed",
+                "content": "x",
+                "author_email": "a@x.com",
+                "number": 1,
+                "state": "closed",
+                "closed_at": "2026-02-01T00:00:00Z",
+                "closed_by": "b@x.com",
+            },
+            {
+                "source_type": "github",
+                "doc_id": "gh-open",
+                "repo": "gw",
+                "title": "Open",
+                "content": "x",
+                "author_email": "a@x.com",
+                "number": 2,
+            },
+            {
+                "source_type": "github",
+                "doc_id": "gh-merged",
+                "repo": "gw",
+                "title": "Merged",
+                "content": "y",
+                "author_email": "a@x.com",
+                "number": 3,
+                "subtype": "pull_request",
+                "state": "closed",
+                "merged_at": "2026-02-02T00:00:00Z",
+                "merged_by": "b@x.com",
+            },
+        ],
+    )
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=h).json()["org"]
+        closed, opened, pull = (
+            c.get(f"/github/repos/{org}/gw/issues/{n}", headers=h).json() for n in (1, 2, 3)
+        )
+        hits = {
+            hit["number"]: hit
+            for hit in c.get(
+                "/github/search/issues", headers=h, params={"q": f"repo:{org}/gw is:closed"}
+            ).json()["items"]
+        }
+    issue_only = {
+        "sub_issues_summary": {"total": 0, "completed": 0, "percent_completed": 0},
+        "issue_dependencies_summary": {
+            "blocked_by": 0,
+            "total_blocked_by": 0,
+            "blocking": 0,
+            "total_blocking": 0,
+        },
+        "pinned_comment": None,
+        "status": None,
+    }
+    shared = {"type": None, "issue_field_values": [], "performed_via_github_app": None}
+    assert (
+        (len(closed), closed["state_reason"], "draft" in closed),
+        {key: closed.get(key, "absent") for key in {**issue_only, **shared}},
+        opened["state_reason"],
+        (len(pull), pull["state_reason"], pull.get("draft", "absent")),
+        {key: pull.get(key, "absent") for key in shared},
+        set(issue_only) & set(pull),
+        {n: (len(hit), "closed_by" in hit, hit.get("score")) for n, hit in hits.items()},
+    ) == (
+        (35, "completed", False),
+        {**issue_only, **shared},
+        None,
+        (33, None, False),
+        shared,
+        set(),
+        {1: (35, False, 1.0), 3: (33, False, 1.0)},
+    )
 
 
 def test_github_comment_reactions(tmp_path):

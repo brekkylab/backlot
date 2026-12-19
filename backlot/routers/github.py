@@ -3617,17 +3617,17 @@ def _repo_visibility_keeps(value: str | None) -> Callable[[bool], bool] | None:
     return None
 
 
-# The whitespace an issue search `q` is split on: Python's `\s` without the separators U+001C-U+001F,
-# the line :func:`odata.is_blank` draws. Every run collapses to one space, so the ends are
-# stripped of spaces only and a separator at an end stays free text.
+# The whitespace an issue search `q` is split on: Python's `\s` without the separators
+# U+001C-U+001F, the line :func:`odata.is_blank` draws. Every run collapses to one space, so the
+# ends are stripped of spaces only and a separator at an end stays free text.
 _GH_Q_WS = re.compile(r"[^\S\x1c-\x1f]+")
 # A qualifier as an issue search reads one, with the `-` that negates it, and what it follows in
 # the first group: the start of `q` or a space, a tab, LF, CR, FF or VT, with the `"` between them
 # when no later `"` closes it, or a quoted run. After U+00A0, U+001C, `-`, `.`, `,`, `(` or `)` it
 # is free text, and the last alternative keeps a quoted run, with what looks like a qualifier
 # inside it, as free text too (see :func:`search_issues`). The key may hold a `-`, so
-# `review-requested:` is read as one qualifier: no key either search applies has one, which is what
-# lets the count leave those qualifiers out (see :func:`_search_counted_chars`).
+# `review-requested:` is read as one qualifier. No key the issue search applies has a `-`, so the
+# count can leave those qualifiers out (see :func:`_search_counted_chars`).
 _GH_OP = re.compile(
     r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?([\w-]+):("[^"]*"|\S+)|"[^"]*"'
 )
@@ -3645,7 +3645,7 @@ _GH_ISSUE_NEGATION_FOLDS = {"label": str.lower, "author": str.lower, "state": st
 def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple[str, dict]:
     """Split an issue search `q` into (free_text, qualifiers), honoring the keys in `keys`.
     Everything else is free text, matched full-text, a separator U+001C-U+001F among it: real
-    searches for one beside a qualifier (see :func:`search_issues` and :func:`search_code`).
+    searches for one beside a qualifier (see :func:`search_issues`).
 
     A `-` starting a qualifier whose key is in `negatable` negates it, and the value is kept
     under the key with a `-` before it (`-label:bug` as ``{"-label": ["bug"]}``). Under a key
@@ -4265,7 +4265,8 @@ async def search_code(
     and 43 for a filename and its negation. Upper-case `PATH:` and `EXTENSION:` gave zero.
     A space or tab separated terms, while LF, VT, FF and CR before a qualifier each gave zero,
     as did LF between words. An unclosed quote or a term starting with `(` or `--` got the
-    parse-fatal 422. A trailing `)` in `import)` gave zero hits at 200.
+    parse-fatal 422. A trailing `)` is part of its term: `import)` gave zero hits at 200, and on
+    2026-12-19 `self)` found 13 of the 20 files `self` found.
 
     ONE RESULT PER (repo, path) — the HEAD snapshot's. Real code search indexes the DEFAULT BRANCH
     only, while Backlot stores a row per snapshot of a path (see ``store._file_head_clause``), so

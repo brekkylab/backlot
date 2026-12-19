@@ -3044,8 +3044,8 @@ _ISSUE_SEARCH_Q_ANSWERS = {
 
 
 def test_github_code_search_missing_blank_or_malformed_q(gh_client, gh_admin_h, monkeypatch):
-    """A missing, blank or malformed `q`, each answered as :func:`backlot.routers.github.search_code`
-    records real answering it."""
+    """A missing, blank or malformed `q`, each answered as
+    :func:`backlot.routers.github.search_code` records real answering it."""
     from backlot.routers import github as gh
 
     # One call per query, past the 10-a-minute cap.

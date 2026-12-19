@@ -18,7 +18,7 @@ Generated from `backlot/schemas/*.schema.json` and the app's own `/openapi.json`
 | `confluence` | Confluence | `/atlassian/wiki/rest/api` | 12 | [`confluence.schema.json`](../backlot/schemas/confluence.schema.json) | A Confluence page or blogpost. |
 | `fireflies` | Fireflies | `/fireflies/graphql` | GraphQL (one endpoint, `POST` or `GET`) | [`fireflies.schema.json`](../backlot/schemas/fireflies.schema.json) | A Fireflies.ai meeting transcript. |
 | `github` | GitHub | `/github` | 35 | [`github.schema.json`](../backlot/schemas/github.schema.json) | A GitHub issue, pull request, file, or the repository itself. |
-| `gmail` | Gmail | `/gmail/v1` | 8 | [`gmail.schema.json`](../backlot/schemas/gmail.schema.json) | A Gmail message. |
+| `gmail` | Gmail | `/gmail/v1` | 9 | [`gmail.schema.json`](../backlot/schemas/gmail.schema.json) | A Gmail message. |
 | `google_drive` | Google Drive, Docs, Sheets, Slides | `/drive/v3` `/docs/v1` `/sheets/v4` `/slides/v1` | 24 | [`google_drive.schema.json`](../backlot/schemas/google_drive.schema.json) | A Google Drive file. |
 | `hubspot` | HubSpot | `/hubspot` | 12 | [`hubspot.schema.json`](../backlot/schemas/hubspot.schema.json) | A HubSpot CRM record (contact, company, deal, ticket, note, …). |
 | `jira` | Jira | `/atlassian/rest/api` | 17 | [`jira.schema.json`](../backlot/schemas/jira.schema.json) | A Jira issue. |
@@ -313,6 +313,7 @@ default branch only; an older snapshot stays reachable at `contents/{path}?ref=`
 | `users/{u}/threads/{id}` | `format`, `metadataHeaders`, as above |
 | `users/{u}/labels[/{id}]` | |
 | `users/{u}/profile` | |
+| `users/{u}/history` | `startHistoryId` of the `historyId` every read serves, or the one after it, answers that nothing changed; any other below 2^63 is the 404 a client answers with a full sync |
 
 Message and thread ids are Gmail-shaped — 16 lowercase hex under 2^63, sharing one id space as the
 real API does — and map back to the corpus document; an id the real API could not parse is refused

@@ -3,7 +3,7 @@
   "endpoints": [
     "https://api.linear.app/graphql"
   ],
-  "measured": "2026-12-17",
+  "measured": "2026-12-19",
   "root": {
     "query": "Query"
   },
@@ -884,11 +884,7 @@
           "status": "implemented"
         },
         "sharedWith": {
-          "status": "missing",
-          "type": "[DocumentSharedUser!]!",
-          "kind": "missing_field",
-          "severity": "gap",
-          "note": "Linear's own description begins: \"The users the document is shared with and their roles.\" No corpus states a document or whom one is shared with: a Linear record here is an issue with its team, its comments and the people on it. `documents` answers an empty page for every corpus (`resolve_documents`), and this schema declares no `DocumentSharedUser`. Measured against api.linear.app on 2026-12-11: `documents(first: 2, includeArchived: true){nodes{id sharedWith{role user{id}}}}` answers an empty list in the workspace measured."
+          "status": "implemented"
         },
         "slugId": {
           "status": "implemented"
@@ -1147,6 +1143,18 @@
           "status": "implemented"
         },
         "view": {
+          "status": "implemented"
+        }
+      }
+    },
+    "DocumentSharedUser": {
+      "type_kind": "OBJECT",
+      "status": "implemented",
+      "fields": {
+        "role": {
+          "status": "implemented"
+        },
+        "user": {
           "status": "implemented"
         }
       }

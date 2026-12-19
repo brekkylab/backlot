@@ -5294,6 +5294,10 @@ LINEAR_TYPES = {
     "DocumentHeading.level": "Int!",
     "DocumentHeading.title": "String!",
     "DocumentHeading.url": "String!",
+    # whom a document is shared with
+    "Document.sharedWith": "[DocumentSharedUser!]!",
+    "DocumentSharedUser.role": "DocumentShareRole!",
+    "DocumentSharedUser.user": "User!",
     # non-null where Backlot was nullable
     "Issue.sharedAccess": "IssueSharedAccess!",
     "Release.pipeline": "ReleasePipeline!",

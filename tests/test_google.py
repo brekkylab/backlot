@@ -883,6 +883,16 @@ def test_gmail_max_results_is_capped_at_500(tmp_path, monkeypatch):
 _GMAIL_MAX_RESULTS = [
     (["+2"], "size", 2),
     (["02"], "size", 2),
+    (["\t1"], "size", 1),
+    (["1\t"], "size", 1),
+    ([" 1"], "uint32", (" 1",)),
+    (["\n1"], "size", 1),
+    (["1\r"], "size", 1),
+    (["\x0b1"], "size", 1),
+    (["1\x0c"], "size", 1),
+    (["\t 1"], "size", 1),
+    (["1 "], "uint32", ("1 ",)),
+    (["1\t "], "uint32", ("1\t ",)),
     (["0", "3"], "size", 3),
     (["-0"], "uint32", ("-0",)),
     (["4294967296"], "uint32", ("4294967296",)),
@@ -5551,6 +5561,8 @@ _MAILBOX_ROWS = [
     ("mia", "someone@example.com", "messages/{comp}/attachments/x", 403, _DENIED),
     ("mia", "someone@example.com", "threads", 403, _DENIED),
     ("mia", "someone@example.com", "threads/{comp}", 403, _DENIED),
+    ("mia", "someone@example.com", "history?startHistoryId=1", 403, _DENIED),
+    ("mia", "me", "history?startHistoryId=1", 200, None),
     ("mia", "bob", "profile", 403, _NOT_AN_ADDRESS),
     ("mia", "@", "profile", 403, _NOT_AN_ADDRESS),
     ("mia", "mia@", "profile", 403, _NOT_AN_ADDRESS),
@@ -5566,7 +5578,12 @@ _MAILBOX_ROWS = [
     ("mia", "someone@example.com", "messages/{comp}?format=bogus", 400, None),
     ("mia", "someone@example.com", "threads/{comp}?format=bogus", 400, None),
     ("mia", "bob", "messages?maxResults=abc", 400, None),
+    ("mia", "someone@example.com", "history?startHistoryId=abc", 400, None),
+    ("mia", "someone@example.com", "history?startHistoryId=1&historyTypes=bogus", 400, None),
     ("mia", "someone@example.com", "messages/zzz", 403, _DENIED),
+    ("mia", "someone@example.com", "history", 403, _DENIED),
+    ("mia", "someone@example.com", "history?startHistoryId=0", 403, _DENIED),
+    ("mia", "someone@example.com", "history?startHistoryId=3", 403, _DENIED),
     ("mia", "someone@example.com", "messages?maxResults=0", 403, _DENIED),
     ("mia", "someone@example.com", "messages?pageToken=zzz", 403, _DENIED),
     # the admin token reads any mailbox (`_refuse_another_mailbox` says what it stands for)
@@ -10967,6 +10984,25 @@ MEASURED_R1C1 = [
     ),
     ("R1:R214748355", 200, "Sheet1!A1:Z1000"),
     ("A1:R214748355", 400, "Unable to parse range: A1:R214748355"),
+    # Non-ASCII digits (`_A1_END`'s comment) and columns past `ZZZ` (`_a1_named_col`).
+    ("A١", 400, "Unable to parse range: A١"),
+    ("R١C١", 400, "Unable to parse range: R١C١"),
+    ("A1:B٢", 400, "Unable to parse range: A1:B٢"),
+    ("R1C18278", 400, "Range (Sheet1!ZZZ1) exceeds grid limits. Max rows: 1000, max columns: 26"),
+    ("R1C18279", 400, "Range (Sheet1!1) exceeds grid limits. Max rows: 1000, max columns: 26"),
+    ("R1C999999999", 400, "Range (Sheet1!1) exceeds grid limits. Max rows: 1000, max columns: 26"),
+    ("R1C[18278]", 400, "Range (Sheet1!1) exceeds grid limits. Max rows: 1000, max columns: 26"),
+    ("C[18278]", 400, "Range (Sheet1!) exceeds grid limits. Max rows: 1000, max columns: 26"),
+    (
+        "C[18277]:C[18278]",
+        400,
+        "Range (Sheet1!ZZZ:) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
+    (
+        "R1C18279:R2C18280",
+        400,
+        "Range (Sheet1!1:2) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
     ("R[1]C[1]:R[3]C[1]", 200, "Sheet1!B2:B4"),
     ("R[2]C[2]:R1C1", 200, "Sheet1!A1:C3"),
     ("R2C2:R1C1", 400, "Unable to parse range: R2C2:R1C1"),
@@ -12971,6 +13007,165 @@ def test_gmail_labels_list_order(client, admin_h):
         "STARRED",
         "UNREAD",
     ]
+
+
+_UINT64 = "Invalid value at 'start_history_id' (TYPE_UINT64), \"{}\""
+_HISTORY_TYPE = (
+    "Invalid value at 'history_types' "
+    '(type.googleapis.com/caribou.api.proto.ListHistoryRequest.HistoryType), "{}"'
+)
+_NO_START = "Missing/invalid parameter: startHistoryId"
+_GONE = "Requested entity was not found."
+
+# `history.list`'s query and what it answers: the body on a 200, and on a refusal the status, the
+# message, `errors[0].reason` and `error.status`, as `gmail_history_list` records them.
+# fmt: off
+_HISTORY_ROWS = [
+    ("startHistoryId=1", {"historyId": "1"}),
+    ("startHistoryId=2", {"historyId": "1"}),
+    ("startHistoryId=01", {"historyId": "1"}),
+    ("startHistoryId=%2B1", {"historyId": "1"}),
+    ("startHistoryId=3&startHistoryId=1", {"historyId": "1"}),
+    ("startHistoryId=9223372036854775808&startHistoryId=1", {"historyId": "1"}),
+    ("startHistoryId=0&startHistoryId=1", {"historyId": "1"}),
+    ("startHistoryId=%091", {"historyId": "1"}),
+    ("startHistoryId=1%09", {"historyId": "1"}),
+    ("startHistoryId=%0A1", {"historyId": "1"}),
+    ("startHistoryId=1&maxResults=1", {"historyId": "1"}),
+    ("startHistoryId=1&maxResults=500", {"historyId": "1"}),
+    ("startHistoryId=1&maxResults=501", {"historyId": "1"}),
+    ("startHistoryId=1&maxResults=2147483647", {"historyId": "1"}),
+    ("startHistoryId=1&maxResults=%095", {"historyId": "1"}),
+    ("startHistoryId=1&maxResults=5%09", {"historyId": "1"}),
+    ("startHistoryId=1&pageToken=", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=INBOX", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=STARRED", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=CATEGORY_UPDATES", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=NOPE&labelId=INBOX", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=ORANGE_STAR", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=RED_STAR", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=BLUE_STAR", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=GREEN_STAR", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=PURPLE_STAR", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=Label_1", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=Label_", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=Label_abc", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=messageAdded", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=labelRemoved", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=MESSAGE_ADDED", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=messageadded", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=MessageAdded", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=MESSAGEADDED", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=labelREMOVED", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=1", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=labelAdded&historyTypes=messageDeleted", {"historyId": "1"}),
+    ("startHistoryId=1&startHistoryId=3", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=1&startHistoryId=0", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=3", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=1000", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=9223372036854775807", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=0", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("", (400, _NO_START, "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=9223372036854775808", (400, _NO_START, "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=18446744073709551615", (400, _NO_START, "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&startHistoryId=9223372036854775808",
+     (400, _NO_START, "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=", (400, _UINT64.format(""), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=abc", (400, _UINT64.format("abc"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=-1", (400, _UINT64.format("-1"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1.5", (400, _UINT64.format("1.5"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=-0", (400, _UINT64.format("-0"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=%201", (400, _UINT64.format(" 1"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1%20", (400, _UINT64.format("1 "), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=18446744073709551616",
+     (400, _UINT64.format("18446744073709551616"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=0", (400, "Invalid maxResults", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=2147483648",
+     (400, "Invalid maxResults", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=4294967295",
+     (400, "Invalid maxResults", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=",
+     (400, "Invalid value at 'max_results' (TYPE_UINT32), \"\"", "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=abc",
+     (400, "Invalid value at 'max_results' (TYPE_UINT32), \"abc\"", "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=4294967296",
+     (400, "Invalid value at 'max_results' (TYPE_UINT32), \"4294967296\"", "invalid",
+      "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=-1",
+     (400, "Invalid value at 'max_results' (TYPE_UINT32), \"-1\"", "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=%205",
+     (400, "Invalid value at 'max_results' (TYPE_UINT32), \" 5\"", "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&pageToken=zzz", (400, "Invalid pageToken", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&labelId=NOPE",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&labelId=label_1",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&labelId=RED_BANG",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&labelId=inbox",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&labelId=",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&labelId=INBOX&labelId=NOPE",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&historyTypes=bogus",
+     (400, _HISTORY_TYPE.format("bogus"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&historyTypes=historyTypeUnspecified",
+     (400, _HISTORY_TYPE.format("historyTypeUnspecified"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&historyTypes=HISTORY_TYPE_UNSPECIFIED",
+     (400, _HISTORY_TYPE.format("HISTORY_TYPE_UNSPECIFIED"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&historyTypes=M_ESSAGEADDED",
+     (400, _HISTORY_TYPE.format("M_ESSAGEADDED"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&historyTypes=0", (400, _HISTORY_TYPE.format("0"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&historyTypes=", (400, _HISTORY_TYPE.format(""), "invalid", "INVALID_ARGUMENT")),
+    # one 400 for every value the typed parameters cannot read, in `_typed_query`'s order
+    ("startHistoryId=abc&maxResults=x&historyTypes=bogus",
+     (400, "\n".join([_UINT64.format("abc"), "Invalid value at 'max_results' (TYPE_UINT32), \"x\"",
+                      _HISTORY_TYPE.format("bogus")]), "invalid", "INVALID_ARGUMENT")),
+    # the order the refusals come in
+    ("maxResults=0&pageToken=zzz", (400, _NO_START, "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=0&pageToken=zzz", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=0&maxResults=0", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=1&pageToken=zzz&maxResults=0",
+     (400, "Invalid pageToken", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=0&labelId=NOPE",
+     (400, "Invalid maxResults", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=3&labelId=NOPE",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+]
+# fmt: on
+
+
+def test_gmail_history_list_answers_a_mailbox_that_does_not_change(client, admin_h):
+    """The rows `_HISTORY_ROWS` records, each sent once on the admin token."""
+    got, want = [], []
+    for query, answer in _HISTORY_ROWS:
+        r = client.get(f"/gmail/v1/users/me/history?{query}", headers=admin_h)
+        if r.is_error:
+            error = r.json()["error"]
+            got.append(
+                (r.status_code, error["message"], error["errors"][0]["reason"], error["status"])
+            )
+        else:
+            got.append(r.json())
+        want.append(answer)
+    assert got == want
+    assert client.get("/gmail/v1/users/me/history?startHistoryId=1").status_code == 401
+
+
+def test_gmail_history_list_syncs_from_the_history_id_the_other_reads_serve(client, admin_h):
+    """A partial sync starts from the `historyId` the profile, a message or a thread carries."""
+    url = "/gmail/v1/users/me"
+    message = client.get(f"{url}/messages", headers=admin_h).json()["messages"][0]
+    served = [
+        client.get(f"{url}/profile", headers=admin_h).json()["historyId"],
+        client.get(f"{url}/messages/{message['id']}", headers=admin_h).json()["historyId"],
+        client.get(f"{url}/threads/{message['threadId']}", headers=admin_h).json()["historyId"],
+        client.get(f"{url}/threads", headers=admin_h).json()["threads"][0]["historyId"],
+    ]
+    for history_id in served:
+        r = client.get(f"{url}/history?startHistoryId={history_id}", headers=admin_h)
+        assert (r.status_code, r.json()) == (200, {"historyId": history_id})
 
 
 def test_gmail_a_list_with_no_match_leaves_its_array_out(client, admin_h):

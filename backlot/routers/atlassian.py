@@ -712,6 +712,58 @@ def _jira_project_kept(
     return category is None
 
 
+def _jira_listed_project(request: Request, conn, ids, r, key: str, expand: set[str]) -> dict:
+    """One project as `project/search` lists it, with the members `expand` names."""
+    project_id = _jira_project_id(r["name"])
+    # The members real answers for a classic project with no category, in the order it lists
+    # them. Measured 2026-12-02 on the 100 projects ecosystem.atlassian.net lists anonymously:
+    # every one classic, with this `expand` and an empty `properties` and with no `entityId` or
+    # `uuid`, and the 53 with a category adding `projectCategory` after `avatarUrls`. A next-gen
+    # project on another site carried `entityId` and `uuid` after `properties` the same day.
+    # Each of the 100 had a `self` ending in its `id`.
+    # Jira Cloud, `GET /rest/api/3/project/search`, 2026-12-15: each `expand` value adds the
+    # member of its name and `url` adds nothing, in the order `expand self id key description
+    # lead issueTypes name avatarUrls projectKeys [projectCategory] projectTypeKey simplified
+    # style isPrivate permissions properties insight`; a project with no issue had `insight`
+    # `{"totalIssueCount": 0}` alone. `lead` is not served: the corpus names no project lead.
+    project = {
+        "expand": "description,lead,issueTypes,url,projectKeys,permissions,insight",
+        "self": f"{_site(request)}/rest/api/3/project/{project_id}",
+        "id": project_id,
+        "key": key,
+    }
+    if "description" in expand:
+        project["description"] = ""
+    # Of the issues the caller can see alone: a token lists a project while some of its issues
+    # stay hidden, and counting those would disclose them.
+    issues = (
+        store.list_documents(conn, "jira", r["name"], ids, limit=100_000)
+        if expand & {"issueTypes", "insight"}
+        else []
+    )
+    if "issueTypes" in expand:
+        types = {t["name"]: t for t in (_issuetype(i["issuetype"], i["key"]) for i in issues)}
+        project["issueTypes"] = [types[name] for name in sorted(types)]
+    project |= {"name": r["name"], "avatarUrls": synth.avatar_urls("proj:" + key)}
+    if "projectKeys" in expand:
+        project["projectKeys"] = [key]
+    project |= {
+        "projectTypeKey": _JIRA_PROJECT_TYPE,
+        "simplified": False,
+        "style": "classic",
+        "isPrivate": False,
+    }
+    if "permissions" in expand:
+        project["permissions"] = {"canEdit": False}
+    project["properties"] = {}
+    if "insight" in expand:
+        project["insight"] = {"totalIssueCount": len(issues)}
+        if issues:
+            updated = max(_jira_times(i)[1] for i in issues)
+            project["insight"]["lastIssueUpdateTime"] = synth.jira_datetime(updated)
+    return project
+
+
 @router.get(
     "/rest/api/3/project/search",
     openapi_extra={
@@ -720,6 +772,7 @@ def _jira_project_kept(
             qp("maxResults", "integer"),
             qp("query"),
             qp("keys"),
+            qp("expand"),
             qp("typeKey"),
             qp("categoryId", "integer"),
             qp("status"),
@@ -755,35 +808,20 @@ async def jira_project_search(request: Request):
     conn = auth.conn(request)
     caller = _jira_caller(request)
     ids = auth.visible_ids(request, caller)
-    values = []
-    for r in _reachable_projects(conn, ids):
-        key = _project_key(conn, r["name"])
-        if not _jira_project_kept(request, r["name"], key, category, statuses):
-            continue
-        project_id = _jira_project_id(r["name"])
-        # The members real answers for a classic project with no category, in the order it lists
-        # them. Measured 2026-12-02 on the 100 projects ecosystem.atlassian.net lists anonymously:
-        # every one classic, with this `expand` and an empty `properties` and with no `entityId` or
-        # `uuid`, and the 53 with a category adding `projectCategory` after `avatarUrls`. A next-gen
-        # project on another site carried `entityId` and `uuid` after `properties` the same day.
-        # Each of the 100 had a `self` ending in its `id`.
-        values.append(
-            {
-                "expand": "description,lead,issueTypes,url,projectKeys,permissions,insight",
-                "self": f"{_site(request)}/rest/api/3/project/{project_id}",
-                "id": project_id,
-                "key": key,
-                "name": r["name"],
-                "avatarUrls": synth.avatar_urls("proj:" + key),
-                "projectTypeKey": _JIRA_PROJECT_TYPE,
-                "simplified": False,
-                "style": "classic",
-                "isPrivate": False,
-                "properties": {},
-            }
+    expand = _jira_expand_tokens(_str_param(request, "expand"))
+    kept = [
+        (r, key)
+        for r in _reachable_projects(conn, ids)
+        if _jira_project_kept(
+            request, r["name"], key := _project_key(conn, r["name"]), category, statuses
         )
-    total = len(values)
-    page = values[start : start + limit]
+    ]
+    total = len(kept)
+    # Built for the page alone: an expansion reads the project's issues.
+    page = [
+        _jira_listed_project(request, conn, ids, r, key, expand)
+        for r, key in kept[start : start + limit]
+    ]
     answer = {"self": _project_search_link(request, start, limit)}
     if start + len(page) < total:
         answer["nextPage"] = _project_search_link(request, start + limit, limit)

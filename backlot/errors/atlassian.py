@@ -2318,10 +2318,10 @@ def not_acceptable(
     - Confluence's Spring services: the `errors` list :func:`confluence_refusal` renders, Tomcat's
       page for every value measured but a `+json` type
     - its JAX-RS services (``jaxrs``): no body under no `content-type`, and for a header they
-      cannot parse (:func:`_jaxrs_accept`) a 400 saying so, under `text/plain`, in that place too
-      (2026-10-13; a header naming `text/html` comes back with `text/html,` in front of it there,
-      and one whose `q` beside `text/html` cannot be read is a JSON `Internal Server Error` 400,
-      neither of which is copied)
+      cannot parse (:func:`_jaxrs_accept`) an empty 400 under `text/plain`. Measured on
+      Confluence Cloud on 2026-12-16 at `search`, `audit`, `settings/lookandfeel`, `longtask`
+      and `/wiki/rest/plugins/1.0/x` with and without credentials: malformed media ranges and
+      quality parameters returned `Content-Length: 0`, while `foo` remained an empty 406.
 
     An unreadable `Accept` is refused as well, its body left out (:func:`rendered`).
     """
@@ -2330,8 +2330,7 @@ def not_acceptable(
             out_of_bounds = jaxrs_out_of_bounds_refusal(accept)
             if out_of_bounds is not None:
                 return out_of_bounds
-            message = f'The HTTP header field "Accept" with value "{accept}" could not be parsed.'
-            return AtlassianError(400, message.encode(), headers={"Content-Type": "text/plain"})
+            return AtlassianError(400, b"", headers={"Content-Type": "text/plain"})
         if accepts(accept, reader="jaxrs" if jaxrs else "spring", produces=produces):
             return None
         if jaxrs:

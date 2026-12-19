@@ -3154,9 +3154,11 @@ _JQL_NAME_FIELD = {
 
 def _jira_priority(priority: str | None) -> dict:
     """The `id` and `name` of the `priority` an issue serves: the corpus's, or `Medium` where it
-    states none."""
+    states none. A name that is one of :data:`_JIRA_PRIORITY_RANK` in another case serves that
+    priority's id, as Jira reads a priority's name in any case."""
     name = priority or "Medium"
-    return {"id": str(synth.github_user_id("prio:" + name)), "name": name}
+    ranked = name.title() if name.lower() in _JIRA_PRIORITY_RANK else name
+    return {"id": str(synth.github_user_id("prio:" + ranked)), "name": name}
 
 
 def _jql_status_category(status: str) -> dict:
@@ -3231,11 +3233,10 @@ def _priority_rank_from_jql(jql: str):
     """A test of a row for the `<`, `<=`, `>`, `>=` and `~` clauses on `priority` in ``jql``, or
     ``None`` when it carries none, joins its clauses with `OR` or negates one with `NOT`.
 
-    Jira Cloud GET /rest/api/3/search/jql measured on 2026-12-15, on a project with issues of each
-    of the five priorities, kept the `High` and `Highest` issues for `priority > Medium` and
-    `> 3`, the id of `Medium`, those and the `Medium` ones for `>= Medium`, the `Low` and `Lowest`
-    ones for `< Medium`, those and the `Medium` ones for `<= Medium`, and none for `> Nope` and
-    `~ High`.
+    On the project :func:`_name_from_jql` measured the priorities on, on 2026-12-15, the same
+    endpoint kept the `High` and `Highest` issues for `priority > Medium` and `> 3`, the id of
+    `Medium`, those and the `Medium` ones for `>= Medium`, the `Low` and `Lowest` ones for
+    `< Medium`, those and the `Medium` ones for `<= Medium`, and none for `> Nope` and `~ High`.
 
     So a value is a priority's name in any case or its id, and a comparison keeps the issues
     ranked on that side of it. A value that names none of the five, and `~`, keep nothing, and an

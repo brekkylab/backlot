@@ -1887,15 +1887,14 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
 
 def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
-    each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`,
-    `_priority_rank_from_jql` and `_labels_from_jql`. Ann created two issues and bo one; cy
-    reported bo's, and the other two name no reporter, so they are served with their creator. Ann's
-    issue is `High`, bo's `Highest`, and the third states no priority, so it is served as
-    `Medium`. In a row, `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served keys
-    and ids of ann's and bo's issues, `{ann_key_lower}` is ann's key in lower case and
-    `{ann_key_zero}` the same key with a zero before its number, `{todo_id}` and `{task_id}` are
-    the ids of the status and the type ann's issue serves, `{high_id}` and `{medium_id}` the ids
-    of the priorities ann's and the third issue serve, and `{ann}` is ann's account id."""
+    each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`
+    and `_labels_from_jql`. Ann created two issues and bo one; cy reported bo's, and the other two
+    name no reporter, so they are served with their creator. Ann's issue is `High`, bo's `Highest`,
+    and the third states no priority, so it is served as `Medium`. In a row, `{ann_key}`,
+    `{bo_key}`, `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's issues,
+    `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a zero
+    before its number, `{todo_id}`, `{task_id}` and `{high_id}` are the ids of the status, the
+    type and the priority ann's issue serves, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -2115,15 +2114,7 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         ("priority in (High, Highest)", ["ann's", "bo's"]),
         ("priority != Medium", ["ann's", "bo's"]),
         ("priority not in (High, Medium)", ["bo's"]),
-        ("priority > Medium", ["ann's", "bo's"]),
-        ("priority > {medium_id}", ["ann's", "bo's"]),
-        ("priority >= High", ["ann's", "bo's"]),
-        ("priority < High", ["nobody's"]),
-        ("priority <= High", ["ann's", "nobody's"]),
-        ("priority < Highest AND priority > Medium", ["ann's"]),
         ("priority = Nope", []),
-        ("priority > Nope", []),
-        ("priority ~ High", []),
         ("priority is EMPTY", []),
         ("priority = EMPTY", []),
         ("priority != Nope", ["ann's", "bo's", "nobody's"]),
@@ -2201,7 +2192,6 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
             "todo_id": served["ann's"]["fields"]["status"]["id"],
             "task_id": served["ann's"]["fields"]["issuetype"]["id"],
             "high_id": served["ann's"]["fields"]["priority"]["id"],
-            "medium_id": served["nobody's"]["fields"]["priority"]["id"],
         }
         answers = {
             clause: titles(
@@ -2224,6 +2214,65 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         token = page["nextPageToken"]
         second, page = titles(key_clause, admin, maxResults=1, nextPageToken=token)
         assert sorted(first + second) == ["bo's", "nobody's"] and page["isLast"] is True
+
+
+def test_jira_search_ranks_priorities_in_comparisons(tmp_path):
+    """Each row is a comparison after `project = pay AND` and the summaries of the issues it keeps;
+    the measurement and the rule the rows follow are at `_priority_rank_from_jql`. An issue's
+    summary is the priority its record states, or `none` for the one that states none and is served
+    as `Medium`, so each of the five ranked priorities is in the corpus, `High` once more spelt
+    `high`, beside `Urgent`, which is none of them. In a row, `{medium_id}` and `{high_id}` are the
+    ids of the priorities `Medium` and `high` serve."""
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": f"p{n}",
+            "project": "pay",
+            "title": priority or "none",
+            "content": "c",
+            "author_email": "ann.lee@x.com",
+            "status": "To Do",
+            "issuetype": "Task",
+            **({"priority": priority} if priority else {}),
+        }
+        for n, priority in enumerate(
+            ("Highest", "High", "high", "Medium", None, "Low", "Lowest", "Urgent")
+        )
+    ]
+    rows = [
+        ("priority > Medium", ["High", "Highest", "high"]),
+        ("priority > {medium_id}", ["High", "Highest", "high"]),
+        ("priority >= Medium", ["High", "Highest", "Medium", "high", "none"]),
+        ("priority < Medium", ["Low", "Lowest"]),
+        ("priority <= Medium", ["Low", "Lowest", "Medium", "none"]),
+        ("priority > High", ["Highest"]),
+        ("priority < Low", ["Lowest"]),
+        ("priority >= {high_id}", ["High", "Highest", "high"]),
+        ("priority < Highest AND priority > Medium", ["High", "high"]),
+        ("priority = Urgent", ["Urgent"]),
+        ("priority > Nope", []),
+        ("priority ~ High", []),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+
+        def summaries(clause):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params={
+                    "jql": f"project = pay AND {clause}",
+                    "maxResults": 50,
+                    "fields": "summary,priority",
+                },
+            )
+            assert r.status_code == 200, r.text
+            return {i["fields"]["summary"]: i["fields"]["priority"] for i in r.json()["issues"]}
+
+        served = summaries("priority is not EMPTY")
+        ids = {"medium_id": served["Medium"]["id"], "high_id": served["high"]["id"]}
+        answers = {clause: sorted(summaries(clause.format(**ids))) for clause, _ in rows}
+        assert answers == {clause: want for clause, want in rows}
 
 
 def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypatch):

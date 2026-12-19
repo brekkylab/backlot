@@ -8527,8 +8527,8 @@ def test_drive_native_files_carry_export_links_and_quota(client, admin_h, mime, 
 def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, admin_h, name):
     """With no mask a permission is what `_drive_permission_view` gives; under `permissions` it is
     the whole object `_drive_permissions` describes, on a file shared with anyone and on one shared
-    with a group. `permissions.get` reads each one as the list answers it, with no mask and under
-    `*`."""
+    with a group. `permissions.get` reads each one in the order real answers a read in, with no
+    mask and under `*`, where a list row starts with `id`."""
     doc = _drive_find(client, admin_h, name)["id"]
     url = f"/drive/v3/files/{doc}/permissions"
     bare = client.get(url, headers=admin_h).json()["permissions"]
@@ -8555,9 +8555,28 @@ def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, a
         )
         assert x.get("deleted", False) is False and x.get("pendingOwner", False) is False
         assert x.get("allowFileDiscovery", False) is False
-        assert client.get(f"{url}/{x['id']}", headers=admin_h).json() == row
+        read = client.get(f"{url}/{x['id']}", headers=admin_h).json()
+        assert read == row
+        assert list(read) == ["kind", "id", "type", "role"] + (
+            ["allowFileDiscovery"] if x["type"] in ("anyone", "domain") else []
+        )
         whole_one = client.get(f"{url}/{x['id']}", headers=admin_h, params={"fields": "*"})
         assert whole_one.json() == x
+        order = [
+            "kind",
+            "id",
+            "type",
+            "emailAddress",
+            "domain",
+            "role",
+            "allowFileDiscovery",
+            "displayName",
+            "photoLink",
+            "permissionDetails",
+            "deleted",
+            "pendingOwner",
+        ]
+        assert list(whole_one.json()) == [k for k in order if k in x]
     assert {x["type"] for x in whole} == {"user", "anyone" if name == "Brand" else "group"}
     assert client.get(f"{url}/{bare[0]['id']}").status_code == 401
 

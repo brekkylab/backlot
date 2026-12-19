@@ -3371,10 +3371,14 @@ def _gmail_page(request: Request, listing: str, sizes: list[int]) -> tuple[int, 
     one request per row; `threads.list` answered every row with the same status and error, on
     2026-10-07 or 2026-10-08. The proto layer parses every repeat as a uint32 and names every repeat
     it cannot read in one 400, as `Invalid value at 'max_results' (TYPE_UINT32), "<value>"`, the
-    value quoted as sent. `+2` and `02` are numbers. A leading `-` is refused even on `-0`, and so
-    are an empty value, `1.5`, the Arabic-Indic digit `٣` and a value past 2**32 - 1 (`4294967296`).
-    The method reads the last repeat (the pair is in `gerr.first_repeat`'s table): `0` (`+0`, `00`)
-    and anything from 2**31 up (`2147483648`, `+2147483648`, `4294967295`) are `Invalid maxResults`,
+    value quoted as sent. `+2` and `02` are numbers. ASCII whitespace other than a space is dropped
+    around the digits: on 2026-12-18 and 2026-12-19 `messages.list` served a tab, line feed,
+    carriage return, vertical tab or form feed before or after `1`, and `%09%201`, while `1%20` and
+    `1%09%20` were refused, and `threads.list` answered each of those blanks on one side of `1` and
+    those three values the same way. A leading `-` is refused even on `-0`, and so are an empty
+    value, `1.5`, the Arabic-Indic digit `٣` and a value past 2**32 - 1 (`4294967296`). The method
+    reads the last repeat (the pair is in `gerr.first_repeat`'s table): `0` (`+0`, `00`) and
+    anything from 2**31 up (`2147483648`, `+2147483648`, `4294967295`) are `Invalid maxResults`,
     while `2147483647` is served; `0&3` is 3 and `3&0` is refused. Below 2**31 a value is capped at
     500, not refused: on 2026-10-03, `501` and `1000` each answered 500 messages with a
     `nextPageToken`, and the reference gives both methods "The maximum allowed value for this field
@@ -3414,14 +3418,22 @@ def _gmail_page_token(request: Request) -> int:
 _UNSIGNED = re.compile(r"\+?[0-9]+")
 
 
-def _gmail_uint32(raw: str) -> int:
-    if _UNSIGNED.fullmatch(raw):
-        number = protojson._bounded_int(raw, (0, 2**32 - 1))
+def _gmail_unsigned(raw: str, field: str, bits: int) -> int:
+    """One unsigned integer of ``bits`` bits, read as the proto layer reads it from a query: digits
+    after an optional `+`, around which any ASCII whitespace but a space is dropped, as
+    ``protojson._str_to_int32`` drops it. A value it cannot read is the 400 naming ``field``."""
+    body = raw.strip(protojson._ASCII_SPACE)
+    if raw[:1] != " " and raw[-1:] != " " and _UNSIGNED.fullmatch(body):
+        number = protojson._bounded_int(body, (0, 2**bits - 1))
         if number is not None:
             return number
     raise gerr.invalid_field_value(
-        "max_results", f"Invalid value at 'max_results' (TYPE_UINT32), \"{raw}\""
+        field, f"Invalid value at '{field}' (TYPE_UINT{bits}), \"{raw}\""
     )
+
+
+def _gmail_uint32(raw: str) -> int:
+    return _gmail_unsigned(raw, "max_results", 32)
 
 
 # The `format` enums `messages.get` and `threads.get` read (`_query_enum`), each name at the
@@ -3685,18 +3697,9 @@ async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
 
 
 def _gmail_uint64(raw: str) -> int:
-    """One `startHistoryId`, read as the proto layer reads a uint64 from a query: digits after an
-    optional `+`, below 2**64, around which any ASCII whitespace but a space is dropped, as
-    ``protojson._str_to_int32`` drops it. On 2026-12-18 a tab or a newline at either end of the
-    digits was served, where a space there and `-0` were the TYPE_UINT64 400."""
-    body = raw.strip(protojson._ASCII_SPACE)
-    if raw[:1] != " " and raw[-1:] != " " and _UNSIGNED.fullmatch(body):
-        number = protojson._bounded_int(body, (0, 2**64 - 1))
-        if number is not None:
-            return number
-    raise gerr.invalid_field_value(
-        "start_history_id", f"Invalid value at 'start_history_id' (TYPE_UINT64), \"{raw}\""
-    )
+    """One `startHistoryId`, a uint64. On 2026-12-18 a tab or a newline at either end of the digits
+    was served, where a space there and `-0` were the TYPE_UINT64 400."""
+    return _gmail_unsigned(raw, "start_history_id", 64)
 
 
 _GMAIL_HISTORY_TYPE = protojson.Enum(

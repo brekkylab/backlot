@@ -1044,6 +1044,86 @@ def test_the_directory_answers_an_advanced_query(client, admin_h):
     )
 
 
+def test_the_directory_counts_as_text_only_an_advanced_query(client, admin_h):
+    """`/users/$count` answers in text the count `/users?$count=true` gives for the same filter or
+    search, ignores the other options a listing reads, and refuses what a listing refuses."""
+    h = {**admin_h, **_EVENTUAL}
+
+    def listed(query: str) -> int:
+        q = f"$count=true&{query}" if query else "$count=true"
+        return client.get(f"{V1}/users?{q}", headers=h).json()["@odata.count"]
+
+    def answer(r) -> tuple:
+        if r.status_code == 200:
+            return (200, r.headers["content-type"], r.text)
+        err = r.json()["error"]
+        return (r.status_code, err["code"], err["message"])
+
+    everyone = listed("")
+    assert everyone > 1
+    name = client.get(f"{V1}/users/ava@acme.com", headers=admin_h).json()["displayName"]
+    counted = [
+        ("/users/$count", "", h, ""),
+        ("/users/$COUNT", "", h, ""),
+        ("/users/$count/", "", h, ""),
+        ("/users/$count", "", {**admin_h, "ConsistencyLevel": "EVENTUAL"}, ""),
+    ]
+    for query in (
+        f"$filter=startswith(displayName,'{name[:2]}')",
+        "$filter=displayName eq 'nobody'",
+        "$filter=displayName ne 'x'",
+        f'$search="displayName:{name.split()[0][:2].lower()}"',
+    ):
+        counted.append(("/users/$count", query, h, query))
+    for query in (
+        "$top=1",
+        "$select=id",
+        "$select=bogus",
+        "$orderby=displayName",
+        "$orderby=bogus",
+        "$count=true",
+        "$count=false",
+    ):
+        counted.append(("/users/$count", query, h, ""))
+    rows = [
+        (path, query, headers, (200, "text/plain; charset=utf-8", str(listed(same))))
+        for path, query, headers, same in counted
+    ]
+    assert [row[3][2] for row in rows[:4]] == [str(everyone)] * 4
+    assert rows[5][3][2] == "0"
+    for query in (
+        "$filter=bogus eq 'x'",
+        "$filter=displayName eq",
+        "$skip=1",
+        "$top=0",
+        "$top=abc",
+    ):
+        rows.append(
+            ("/users/$count", query, h, answer(client.get(f"{V1}/users?{query}", headers=h)))
+        )
+    missing = (400, "Request_UnsupportedQuery", f"Raw count (/$count) {_ADVANCED}")
+    for query, headers in (
+        ("", admin_h),
+        ("", {**admin_h, "ConsistencyLevel": "session"}),
+        (f"$filter=startswith(displayName,'{name[:2]}')", admin_h),
+        ("$filter=bogus eq 'x'", admin_h),
+    ):
+        rows.append(("/users/$count", query, headers, missing))
+    rows.append(
+        (
+            "/users/$count",
+            "",
+            _EVENTUAL,
+            (401, "InvalidAuthenticationToken", "Access token is empty."),
+        )
+    )
+    answers = [
+        answer(client.get(f"{V1}{path}?{query}", headers=headers))
+        for path, query, headers, _ in rows
+    ]
+    assert answers == [row[3] for row in rows]
+
+
 def test_a_user_resolves_by_object_id_and_by_principal_name(client, admin_h):
     by_upn = client.get(f"{V1}/users/ava@acme.com", headers=admin_h).json()
     by_id = client.get(f"{V1}/users/{by_upn['id']}", headers=admin_h).json()

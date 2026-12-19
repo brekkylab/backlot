@@ -37,6 +37,7 @@ from typing import Callable, Mapping
 from urllib.parse import quote, unquote_plus
 
 from fastapi import APIRouter, Request
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict
 
 from backlot import auth, store, synth
@@ -1474,6 +1475,30 @@ async def users_list(request: Request):
     conn = auth.conn(request)
     _caller(request)
     opts = _options(request, directory=True)
+    top = _page_size(opts)
+    eventual = _consistency(request)
+    _format(opts)
+    _refuse_skip(opts)
+    _user_expand(opts)
+    offset = _offset(
+        opts,
+        lambda: msgraph.unsupported_query("Unable to execute query; invalid page token specified."),
+    )
+    counted = eventual and strip_blanks(_value(opts, "count") or "") == "true"
+    users = _kept_users(conn, opts, eventual=eventual, counted=counted, sort=True)
+    select, echoed = _select(opts, _USER_PROPERTIES, "user", strict=False)
+    page = [_project(u, select) for u in users[offset : offset + top]]
+    body: dict = {"@odata.context": _context("users", echoed)}
+    if counted:
+        body["@odata.count"] = len(users)
+    if link := _next_link(request, offset, len(page), len(users)):
+        body["@odata.nextLink"] = link
+    body["value"] = page
+    return body
+
+
+def _page_size(opts) -> int:
+    """The directory's page size, from ``$top``, once ``$count``'s value is read."""
     raw_count = _value(opts, "count")
     if raw_count is not None and strip_blanks(raw_count) not in ("true", "false"):
         raise msgraph.invalid_count(raw_count)
@@ -1486,21 +1511,22 @@ async def users_list(request: Request):
             raise msgraph.unsupported_query(
                 f"Invalid page size specified: '{top}'. Must be between 1 and 999 inclusive."
             )
-    eventual = _consistency(request)
-    _format(opts)
+    return top
+
+
+def _refuse_skip(opts) -> None:
     if "skip" in opts:
         raise msgraph.request_bad_request("'$skip' is not supported by the service.")
-    _user_expand(opts)
-    offset = _offset(
-        opts,
-        lambda: msgraph.unsupported_query("Unable to execute query; invalid page token specified."),
-    )
-    counted = eventual and strip_blanks(raw_count or "") == "true"
+
+
+def _kept_users(conn, opts, *, eventual: bool, counted: bool, sort: bool) -> list[dict]:
+    """The directory's users ``$search`` and the filter keep, sorted by ``$orderby`` only when
+    ``sort``."""
     raw_search = _value(opts, "search")
     matches = _search(raw_search) if raw_search is not None else None
     raw_order = _value(opts, "orderby")
     terms: list[tuple[str, bool]] = []
-    if raw_order is not None and strip_blanks(raw_order):
+    if sort and raw_order is not None and strip_blanks(raw_order):
         try:
             terms = parse_orderby(raw_order)
         except FilterError as e:
@@ -1533,15 +1559,7 @@ async def users_list(request: Request):
         users = [u for u in users if matches(u)]
     if terms:
         users = _order_users(users, terms, filtered=keep is not None and not eventual)
-    select, echoed = _select(opts, _USER_PROPERTIES, "user", strict=False)
-    page = [_project(u, select) for u in users[offset : offset + top]]
-    body: dict = {"@odata.context": _context("users", echoed)}
-    if counted:
-        body["@odata.count"] = len(users)
-    if link := _next_link(request, offset, len(page), len(users)):
-        body["@odata.nextLink"] = link
-    body["value"] = page
-    return body
+    return users
 
 
 # The properties the directory sorts by; any other is refused.
@@ -1575,11 +1593,35 @@ def _user_or_404(request: Request, conn, user_id: str) -> str:
     return email
 
 
+@router.get("/users/$count", response_class=PlainTextResponse)
+async def users_count(request: Request):
+    """The number of users ``$filter`` and ``$search`` keep, as ``text/plain; charset=utf-8``.
+    Measured against graph.microsoft.com 2026-12-15: an advanced query only, so without
+    ``ConsistencyLevel: eventual`` (in any ASCII case) — none, or ``session`` — it is refused before
+    the filter is read; ``$skip`` and a filter or ``$top`` the listing refuses are refused in the
+    listing's words, and ``$top``, ``$select``, ``$count`` and ``$orderby``, even one naming no
+    property, are ignored."""
+    conn = auth.conn(request)
+    _caller(request)
+    opts = _options(request, directory=True)
+    _page_size(opts)
+    values = request.headers.getlist("consistencylevel")
+    if len(values) > 1:
+        raise msgraph.headers_invalid()
+    if not values or ascii_lower(strip_blanks(values[0])) != "eventual":
+        raise msgraph.unsupported_query(f"Raw count (/$count) {_ADVANCED}")
+    _refuse_skip(opts)
+    users = _kept_users(conn, opts, eventual=True, counted=True, sort=False)
+    return PlainTextResponse(str(len(users)))
+
+
 @router.get(
     "/users/{user_id}", response_model=GraphResponse, openapi_extra={"parameters": [_P_SELECT]}
 )
 async def users_get(request: Request, user_id: str):
     """One user by object id or userPrincipalName — Graph accepts either at this route."""
+    if ascii_lower(user_id) == "$count":  # a path segment in any ASCII case, as Graph reads it
+        return await users_count(request)
     conn = auth.conn(request)
     _caller(request)
     opts = _options(request, directory=True)

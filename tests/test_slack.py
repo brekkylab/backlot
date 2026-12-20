@@ -1667,53 +1667,34 @@ def test_slack_num_members_agrees_with_the_member_list(client, admin_h):
 _OWN_CHANNEL = "<the caller's own channel>"  # stands for an id only the test body can look up
 
 
-#: `include_num_members` as conversations.info reads it. Measured against slack.com/api on
-#: 2026-12-15 with a user token on a public channel: only an empty value, `0` and `false` in any
-#: case read as off; padded values such as " false" and "0 " read as on.
+#: `include_num_members` as conversations.info reads it, measured against slack.com/api on
+#: 2026-12-15 with a user token on a public channel: not sent, an empty value, `0` and `false` in
+#: any case are off, and the other values below are on, a space and padded values included. A value
+#: sent twice is read by its last, and a form field of a POST as the query string's.
 _NUM_MEMBERS_FLAG = [
-    *((value, True) for value in ("1", "true", "True", "TRUE", "tRuE", "yes", "no", "on", "off")),
-    *((value, True) for value in ("t", "f", "2", "-1", "00", "0.0", "null")),
-    *((value, True) for value in (" false", "false ", "0 ")),
-    *((value, False) for value in ("0", "false", "False", "FALSE", "")),
+    *(("GET", value, True) for value in ("1", "true", "True", "TRUE", "tRuE", "yes", "no", "on")),
+    *(("GET", value, True) for value in ("off", "t", "f", "2", "-1", "00", "0.0", "null")),
+    *(("GET", value, True) for value in (" ", " false", "false ", "0 ")),
+    *(("GET", value, False) for value in ("0", "false", "False", "FALSE", "", None)),
+    ("GET", ("0", "1"), True),
+    ("GET", ("1", "0"), False),
+    ("POST", "yes", True),
 ]
 
 
 def test_slack_info_include_num_members_reads_a_boolean_as_the_vendor_does(client, admin_h):
-    """A true value other than `1`, `true` or `True` must count the members too: the vendor reads
-    `TRUE`, `yes` and `2` as on, so a client that sends them gets `num_members` back."""
-    cid = client.get(
-        "/slack/api/conversations.list", headers=admin_h, params={"limit": 100}
-    ).json()["channels"][0]["id"]
-    for value, counted in _NUM_MEMBERS_FLAG:
-        ch = client.get(
-            "/slack/api/conversations.info",
-            headers=admin_h,
-            params={"channel": cid, "include_num_members": value},
-        ).json()["channel"]
-        assert ("num_members" in ch) is counted, repr(value)
-
-
-def test_slack_info_include_num_members_absent_repeated_and_as_a_form_field(client, admin_h):
-    """An absent `include_num_members` is off, a repeated one reads by its last value, and a value
-    sent as a POST form field reads as one in the query string does."""
-    cid = client.get(
-        "/slack/api/conversations.list", headers=admin_h, params={"limit": 100}
-    ).json()["channels"][0]["id"]
-    url = "/slack/api/conversations.info"
-    chan, flag = ("channel", cid), "include_num_members"
-    cases = [
-        ("absent", False, dict(params={"channel": cid})),
-        ("0 then 1", True, dict(params=[chan, (flag, "0"), (flag, "1")])),
-        ("1 then 0", False, dict(params=[chan, (flag, "1"), (flag, "0")])),
-        ("yes as a form field", True, dict(data={"channel": cid, "include_num_members": "yes"})),
-        ("0 as a form field", False, dict(data={"channel": cid, "include_num_members": "0"})),
-    ]
-    for label, counted, kwargs in cases:
-        if "data" in kwargs:
-            ch = client.post(url, headers=admin_h, **kwargs).json()["channel"]
-        else:
-            ch = client.get(url, headers=admin_h, **kwargs).json()["channel"]
-        assert ("num_members" in ch) is counted, label
+    """The `include_num_members` values sent to conversations.info count the channel's members or
+    leave them out."""
+    info = "/slack/api/conversations.info"
+    cid = _a_channel_id(client, admin_h)
+    answered = {}
+    for method, value, _ in _NUM_MEMBERS_FLAG:
+        sent = () if value is None else value if isinstance(value, tuple) else (value,)
+        fields = [("channel", cid), *(("include_num_members", item) for item in sent)]
+        how = {"params": fields} if method == "GET" else {"data": dict(fields)}
+        channel = client.request(method, info, headers=admin_h, **how).json()["channel"]
+        answered[method, value] = "num_members" in channel
+    assert answered == {(method, value): counted for method, value, counted in _NUM_MEMBERS_FLAG}
 
 
 _ABSENT_ARGUMENTS = [

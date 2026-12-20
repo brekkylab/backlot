@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import time
+import types
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
@@ -2785,11 +2786,14 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         assert len(looked_up) == 1
 
 
-def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
-    """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps;
-    what real was measured to keep is at `_date_from_jql` and `_jql_moment`. `recent` was created
-    ten days and updated two hours before the test ran."""
-    now = int(time.time())
+def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
+    """Each row is a clause after `project = pay AND` or `project = ops AND` and the summaries of
+    the issues it keeps; what real was measured to keep is at `_date_from_jql`, `_jql_moment` and
+    `_jql_date_function_moment`. The request's clock is fixed at noon UTC on a Tuesday in
+    February: `recent` was created ten days and updated two hours before it, and `today` created
+    at its midnight."""
+    now = int(datetime(2027, 2, 16, 12, tzinfo=timezone.utc).timestamp())
+    monkeypatch.setattr(routers_atlassian, "time", types.SimpleNamespace(time=lambda: now))
     corpus = [
         {
             "source_type": "jira",
@@ -2806,9 +2810,29 @@ def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
             ("november", "2026-11-16T07:00:00Z", "2026-11-20T07:00:00Z"),
             ("recent", now - 10 * 86400, now - 7200),
         )
+    ] + [
+        {
+            "source_type": "jira",
+            "doc_id": title,
+            "project": "ops",
+            "title": title,
+            "content": "c",
+            "author_email": "ann.lee@x.com",
+            "created": created,
+            **({"duedate": due} if due else {}),
+            **({"resolutiondate": resolved} if resolved else {}),
+        }
+        for title, created, due, resolved in (
+            ("old", "2025-06-01T00:00:00Z", None, "2025-07-01T00:00:00Z"),
+            ("oct", "2026-10-15T00:00:00Z", "2027-02-13", None),
+            ("dec", "2026-12-31T23:00:00Z", "2027-02-14", "2026-12-31T12:00:00Z"),
+            ("jan31", "2027-01-31T18:00:00Z", "2027-02-14", "2027-02-01T00:00:00Z"),
+            ("sunday", "2027-02-14T10:00:00Z", "2027-02-20", "2027-02-15T09:00:00Z"),
+            ("today", "2027-02-16T00:00:00Z", None, None),
+        )
     ]
     every = ["november", "recent", "september"]
-    rows = [
+    pay = [
         ('created >= "2026-03-01"', every),
         ('"created" >= "2026-11-01"', ["november", "recent"]),
         ("'updated' < \"2026-11-01\"", ["september"]),
@@ -2892,28 +2916,159 @@ def test_jira_search_filters_on_created_and_updated_clauses(tmp_path):
         ('NOT created < "2026-02-01"', every),
         ('summary ~ "created < 2026"', []),
     ]
+    # `ops` has due dates and resolution dates; `old` and `today` have no due date, `oct` and
+    # `today` no resolution date.
+    all_ops = ["dec", "jan31", "oct", "old", "sunday", "today"]
+    ops = [
+        ('resolved >= "2027-01-01"', ["jan31", "sunday"]),
+        ('resolutiondate >= "2027-01-01"', ["jan31", "sunday"]),
+        ('resolved < "2027-01-01"', ["dec", "old"]),
+        ("resolved >= startOfYear()", ["jan31", "sunday"]),
+        ("resolved >= -2d", ["sunday"]),
+        ('resolved != "2027-01-01"', ["dec", "jan31", "old", "sunday"]),
+        ('resolved != "2027-02-01"', ["dec", "old", "sunday"]),
+        ('resolved not in ("2027-02-01")', ["dec", "old", "sunday"]),
+        ("resolved is not EMPTY", ["dec", "jan31", "old", "sunday"]),
+        ("resolved != EMPTY", ["dec", "jan31", "old", "sunday"]),
+        ("resolved is EMPTY", ["oct", "today"]),
+        ("resolved = EMPTY", ["oct", "today"]),
+        ("resolved in (EMPTY)", ["oct", "today"]),
+        ('resolved in ("2027-02-01", EMPTY)', ["jan31", "oct", "today"]),
+        ("resolved < nope", []),
+        ('duedate = "2027-02-14"', ["dec", "jan31"]),
+        ('duedate in ("2027-02-14")', ["dec", "jan31"]),
+        ('due = "2027-02-14"', ["dec", "jan31"]),
+        ("duedate = startOfDay(-2)", ["dec", "jan31"]),
+        ("duedate = endOfDay(-2)", ["dec", "jan31"]),
+        ('duedate >= "2027-02-14"', ["dec", "jan31", "sunday"]),
+        ("duedate >= startOfDay(-2)", ["dec", "jan31", "sunday"]),
+        ("duedate >= -2d", ["dec", "jan31", "sunday"]),
+        ('duedate > "2027-02-14"', ["sunday"]),
+        ("duedate > -2d", ["sunday"]),
+        ('duedate <= "2027-02-14"', ["dec", "jan31", "oct"]),
+        ("duedate <= endOfDay(-2)", ["dec", "jan31", "oct"]),
+        ("duedate <= -2d", ["dec", "jan31", "oct"]),
+        ('duedate < "2027-02-14"', ["oct"]),
+        ("duedate < startOfDay(-2)", ["oct"]),
+        ("duedate < -2d", ["oct"]),
+        ('duedate != "2027-02-14"', ["oct", "sunday"]),
+        ('duedate not in ("2027-02-14")', ["oct", "sunday"]),
+        ('duedate in (("2027-02-13"), "2027-02-14")', ["dec", "jan31", "oct"]),
+        ('duedate in ("2027-02-14", ("2027-02-13"))', ["dec", "jan31", "oct"]),
+        ('duedate not in (("2027-02-13"), "2027-02-14")', ["sunday"]),
+        ("duedate < now()", ["dec", "jan31", "oct"]),
+        ("duedate is not EMPTY", ["dec", "jan31", "oct", "sunday"]),
+        ("duedate != EMPTY", ["dec", "jan31", "oct", "sunday"]),
+        ("duedate is EMPTY", ["old", "today"]),
+        ("duedate = EMPTY", ["old", "today"]),
+        ('duedate >= "2027-02-14 12:00"', []),
+        ('duedate < "2027-02-14 12:00"', []),
+        ("duedate < nope", []),
+        ("duedate is not EMPTY AND resolved is EMPTY", ["oct"]),
+        ('created != "2027-01-01"', all_ops),
+        ('created not in ("2027-01-01")', all_ops),
+        ('created != "2027-02-16"', ["dec", "jan31", "oct", "old", "sunday"]),
+        ("created is not EMPTY", all_ops),
+        ("created != EMPTY", all_ops),
+        ("created is EMPTY", []),
+        ("created = EMPTY", []),
+        ('created in ("2027-01-01")', []),
+        ('created in ("2027-02-16", "2026-10-15")', ["oct", "today"]),
+        ("created != nope", []),
+        ("created != nosuch()", all_ops),
+        ("created < nosuch()", []),
+        ('updated != "2027-01-02"', all_ops),
+        ("updated is not EMPTY", all_ops),
+        ("updated is EMPTY", []),
+        ("created <= now()", all_ops),
+        ("created > now()", []),
+        ("created >= startOfDay()", ["today"]),
+        ("created >= STARTOFDAY()", ["today"]),
+        ("created >= startOfDay(-2)", ["sunday", "today"]),
+        ("created >= startOfDay(-2d)", ["sunday", "today"]),
+        ('created >= startofday("-2d")', ["sunday", "today"]),
+        ('created >= startOfDay("-2")', ["sunday", "today"]),
+        ("created >= startOfDay(-1w)", ["sunday", "today"]),
+        ("created >= startOfDay(-50h)", ["sunday", "today"]),
+        ("created >= startOfDay(-1m)", ["today"]),
+        ("created >= startOfDay(-1M)", ["jan31", "sunday", "today"]),
+        ("created >= startOfDay(-1y)", ["dec", "jan31", "oct", "sunday", "today"]),
+        ("created < endOfDay()", all_ops),
+        ("created <= endOfDay(-1)", ["dec", "jan31", "oct", "old", "sunday"]),
+        ("created >= endOfDay(-1)", ["today"]),
+        ("created >= endOfDay(-2d)", ["today"]),
+        ("created >= endOfDay(-1w)", ["sunday", "today"]),
+        ("created >= endOfDay(-1M)", ["jan31", "sunday", "today"]),
+        ("created <= endOfDay(-1y)", ["old"]),
+        ("created >= startOfWeek()", ["sunday", "today"]),
+        ("created >= startOfWeek(-2)", ["jan31", "sunday", "today"]),
+        ("created >= startOfWeek(-3d)", ["sunday", "today"]),
+        ("created >= startOfWeek(-1w)", ["sunday", "today"]),
+        ("created >= startOfWeek(-1M)", ["jan31", "sunday", "today"]),
+        ("created >= startOfWeek(-1y)", ["dec", "jan31", "oct", "sunday", "today"]),
+        ("created <= endOfWeek()", all_ops),
+        ("created >= endOfWeek(-1)", ["sunday", "today"]),
+        ("created <= endOfWeek(-6d)", ["dec", "jan31", "oct", "old", "sunday"]),
+        ("created >= endOfWeek(-2w)", ["sunday", "today"]),
+        ("created >= endOfWeek(-1M)", ["jan31", "sunday", "today"]),
+        ("created <= endOfWeek(-1y)", ["old"]),
+        ("created >= startOfMonth()", ["sunday", "today"]),
+        ("created >= startOfMonth(-1)", ["jan31", "sunday", "today"]),
+        ("created < startOfMonth(-1)", ["dec", "oct", "old"]),
+        ("created >= startOfMonth(-17d)", ["jan31", "sunday", "today"]),
+        ("created >= startOfMonth(-1w)", ["jan31", "sunday", "today"]),
+        ("created >= startOfMonth(-1M)", ["jan31", "sunday", "today"]),
+        ("created >= startOfMonth(-1y)", ["dec", "jan31", "oct", "sunday", "today"]),
+        ("created <= endOfMonth(-1)", ["dec", "jan31", "oct", "old"]),
+        ("created > endOfMonth(-1)", ["sunday", "today"]),
+        ("created >= endOfMonth(-3)", ["dec", "jan31", "sunday", "today"]),
+        ("created <= endOfMonth(-20d)", ["dec", "jan31", "oct", "old"]),
+        ("created <= endOfMonth(-3w)", ["dec", "jan31", "oct", "old"]),
+        ("created <= endOfMonth(-1M)", ["dec", "jan31", "oct", "old"]),
+        ("created <= endOfMonth(-1y)", ["old"]),
+        ("created >= startOfYear()", ["jan31", "sunday", "today"]),
+        ("created >= startOfYear(-1)", ["dec", "jan31", "oct", "sunday", "today"]),
+        ("created >= startOfYear(-70d)", ["dec", "jan31", "sunday", "today"]),
+        ("created >= startOfYear(-20w)", ["dec", "jan31", "oct", "sunday", "today"]),
+        ("created >= startOfYear(-2M)", ["dec", "jan31", "sunday", "today"]),
+        ("created >= startOfYear(-1y)", ["dec", "jan31", "oct", "sunday", "today"]),
+        ("created >= endOfYear(-1)", ["jan31", "sunday", "today"]),
+        ("created <= endOfYear(-1)", ["dec", "oct", "old"]),
+        ("created <= endOfYear(-2)", ["old"]),
+        ("created <= endOfYear(-400d)", ["oct", "old"]),
+        ("created <= endOfYear(-50w)", ["dec", "oct", "old"]),
+        ("created <= endOfYear(-12M)", ["dec", "oct", "old"]),
+        ("created >= endOfYear(-1y)", ["jan31", "sunday", "today"]),
+        ("created >= startOfDay(foo)", []),
+        ("created < startOfDay(foo)", []),
+        ("created >= startOfDay(-1.5)", []),
+        ('created >= startOfDay("")', []),
+        ("created >= now(-2d)", []),
+        ("created >= nosuch()", []),
+        (f"created >= startOfDay(-{'9' * 5000})", []),
+        (f'created >= startOfDay("-{"9" * 5000}")', []),
+        ('created in (startOfDay(), "2027-01-01")', ["today"]),
+    ]
+    rows = [(f"project = pay AND {clause}", want) for clause, want in pay] + [
+        (f"project = ops AND {clause}", want) for clause, want in ops
+    ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
 
-        def search(clause, **params):
+        def search(jql, **params):
             r = client.get(
                 "/atlassian/rest/api/3/search/jql",
                 headers={"Authorization": f"Bearer {admin}"},
-                params={
-                    "jql": f"project = pay AND {clause}",
-                    "maxResults": 50,
-                    "fields": "summary",
-                    **params,
-                },
+                params={"jql": jql, "maxResults": 50, "fields": "summary", **params},
             )
             assert r.status_code == 200, r.text
             return sorted(i["fields"]["summary"] for i in r.json()["issues"]), r.json()
 
-        answers = {clause: search(clause)[0] for clause, _ in rows}
-        assert answers == {clause: want for clause, want in rows}
+        answers = {jql: search(jql)[0] for jql, _ in rows}
+        assert answers == {jql: want for jql, want in rows}
 
         # the page is cut from what the clause keeps
-        clause = 'created >= "2026-11-01"'
+        clause = 'project = pay AND created >= "2026-11-01"'
         first, page = search(clause, maxResults=1)
         assert len(first) == 1 and page["isLast"] is False
         second, page = search(clause, maxResults=1, nextPageToken=page["nextPageToken"])

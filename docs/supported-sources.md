@@ -623,7 +623,7 @@ carry none and count against neither. Nothing is refused past either count.
 
 | Endpoint | Notes |
 |---|---|
-| `search/jql` | `GET` or `POST`. Without `fields`, each issue is its `id` alone. JQL `project` `=`\|`!=`\|`in`\|`not in`, `text`\|`summary`\|`description` `~`, `created`\|`updated` `=`\|`<`\|`<=`\|`>`\|`>=` |
+| `search/jql` | `GET` or `POST`. Without `fields`, each issue is its `id` alone. JQL `project` `=`\|`!=`\|`in`\|`not in`, `text`\|`summary`\|`description` `~`, `created`\|`updated`\|`resolved`\|`resolutiondate`\|`duedate`\|`due` `=`\|`!=`\|`<`\|`<=`\|`>`\|`>=`\|`in`\|`not in`\|`is`\|`is not` a date, `EMPTY`, `now()` or `startOf`\|`endOf` `Day()`\|`Week()`\|`Month()`\|`Year()` |
 | `issue/{key}` | `fields` |
 | `issue/{key}/comment` | `startAt`, `maxResults` (max 100), `orderBy` `created`/`+created`/`-created` |
 | `field` | |

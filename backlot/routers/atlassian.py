@@ -3426,8 +3426,13 @@ def _priority_rank_from_jql(jql: str):
 
 
 #: The date each field's clause is compared with, by the names `field` lists for it in
-#: `clauseNames`: its place in what :func:`_jira_times` returns.
-_JQL_DATE_FIELDS = {"created": 0, "createddate": 0, "updated": 1, "updateddate": 1}
+#: `clauseNames`, as :func:`_jql_date` reads it.
+_JQL_DATE_FIELDS = {
+    **dict.fromkeys(("created", "createddate"), "created"),
+    **dict.fromkeys(("updated", "updateddate"), "updated"),
+    **dict.fromkeys(("resolved", "resolutiondate"), "resolved"),
+    **dict.fromkeys(("duedate", "due"), "due"),
+}
 _JQL_COMPARISONS = {
     "=": eq,
     "<": lt,
@@ -3493,9 +3498,92 @@ def _jql_moment(value: str, now: float, *, quoted: bool = False) -> float:
     return math.nan
 
 
+#: The functions of `_jql_date_function_moment` other than `now()`, and each one's own unit.
+_JQL_DATE_FUNCTION = re.compile(r"(start|end)of(day|week|month|year)")
+_JQL_FUNCTION_UNIT = {"day": "d", "week": "w", "month": "M", "year": "y"}
+_JQL_FUNCTION_OFFSET = re.compile(r"([+-]?[0-9]+)([yMwdhm]?)", re.ASCII)
+
+
+def _jql_date_function_moment(name: str, args: list[str], now: float) -> float | None:
+    """The epoch second a call of the date function ``name`` with the argument tokens ``args``
+    names at ``now``, in UTC; NaN, which no comparison matches, for a call that names none; and
+    ``None`` for a function that is none of these. `now()` is ``now``. `startOfDay`, `startOfWeek`,
+    `startOfMonth` and `startOfYear`, their names in any case, are the first moment of the current
+    day, week (from its Sunday), month or year, and `endOf…` its last, a millisecond before the next
+    one starts. One argument, quoted or not, moves it: a whole number and one of `y`, `M`, `w`, `d`,
+    `h` and `m`, or no unit for the function's own. Weeks, days, hours and minutes are added to the
+    moment; months and years move the period, keeping the day of the month or the month's last, and
+    an `endOf…` is then the end of the period moved to.
+
+    Measured on Jira Cloud on 2026-12-15, `GET /rest/api/3/search/jql`, on three projects of 245
+    issues: `created >= startOfDay(-120)`, `startOfDay("-120d")` and `startofday(-120d)` kept the
+    14 created since that midnight and `endOfDay(-120)` the 13 after that day; `startOfWeek(-52)`
+    kept the 37 since that Sunday, and six other `startOfWeek(-n)` an issue created on the Sunday
+    starting theirs; `startOfDay(-20w)`, `(-6M)` and `(-2y)` kept 17, 21 and 68;
+    `startOfMonth(-3)` kept the 11 created since 2026-09-01 and `endOfMonth(-3)` the 7 after
+    September; `startOfMonth(-120d)` kept the 16 from 120 days before this month and
+    `startOfYear(-3M)` the 54 since 2025-10-01; `startOfYear()`, `startOfYear(-1)` and
+    `endOfYear(-1)` kept 35, 68 and 35; and `startOfDay(foo)`, `(-1.5)`, `("")`, `now(-120d)` and
+    `nosuch()` kept none. `duedate = endOfDay(-1937)` kept the issues due that day (at
+    `_date_from_jql`), where Confluence's `endOfDay()` is the next midnight and its week starts on a
+    Monday (:func:`_cql_date_function_moment`). Not measured: an argument with `+` or a second
+    argument, `M` or `y` on a week, and a day of the month that the month moved to lacks.
+
+    Measured on Jira Cloud on 2026-12-20, on a project of twelve issues: `created >= startOfDay(-`
+    and 5,000 nines `)`, quoted or not, kept none, as a number with more digits than `int` reads
+    names no moment here. Not copied from the same day: `startOfDay(-2147483648)` kept none and
+    `startOfMonth(-99999999)` all twelve, where here the first keeps all and the second none."""
+    name = name.lower()
+    if name == "now":
+        return math.nan if args else now
+    if not (period := _JQL_DATE_FUNCTION.fullmatch(name)):
+        return None
+    offset = _JQL_FUNCTION_OFFSET.fullmatch(_jql_text(args[0])) if len(args) == 1 else None
+    if args and not offset:
+        return math.nan
+    day = datetime.fromtimestamp(now // 86400 * 86400, timezone.utc)
+    start = {
+        "day": day,
+        "week": day - timedelta(days=(day.weekday() + 1) % 7),
+        "month": day.replace(day=1),
+        "year": day.replace(month=1, day=1),
+    }[period[2]]
+    try:
+        amount, unit = (int(offset[1]), offset[2]) if offset else (0, "")
+        unit = unit or _JQL_FUNCTION_UNIT[period[2]]
+        if unit in "My":
+            start, seconds = _cql_add_months(start, amount * (12 if unit == "y" else 1)), 0
+        else:
+            seconds = amount * _JQL_UNIT_SECONDS[unit]
+        if period[1] == "start":
+            return start.timestamp() + seconds
+        if period[2] in ("month", "year"):
+            following = _cql_add_months(start, 1 if period[2] == "month" else 12)
+        else:
+            following = start + timedelta(days=1 if period[2] == "day" else 7)
+        return following.timestamp() - 0.001 + seconds
+    except (ValueError, OverflowError):  # a number `int` cannot read, a year `datetime` cannot hold
+        return math.nan
+
+
+def _jql_date(row, field: str) -> float | None:
+    """An issue's date for ``field``, a value of `_JQL_DATE_FIELDS`, in epoch seconds, or ``None``
+    when it has none: its due date's midnight, ``None`` for one that is not a `YYYY-MM-DD` date, and
+    its resolution date as `_jira_issue` serves it, ``None`` where that is `null`."""
+    if field == "due":
+        try:
+            due = datetime.strptime(row["duedate"], "%Y-%m-%d")
+        except (TypeError, ValueError):
+            return None
+        return due.replace(tzinfo=timezone.utc).timestamp()
+    if field == "resolved":
+        return row["resolution_ts"] or None
+    return _jira_times(row)[field == "updated"]
+
+
 def _date_from_jql(jql: str):
-    """A test of a row for the `created` and `updated` clauses in ``jql``, or ``None`` when it
-    carries none, joins its clauses with `OR` or negates one with `NOT`.
+    """A test of a row for the `created`, `updated`, `resolved` and `duedate` clauses in ``jql``,
+    or ``None`` when it carries none, joins its clauses with `OR` or negates one with `NOT`.
 
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, two created on
     2026-11-16 and four on 2026-09-03: `created >= "2026-03-01"` kept all six and
@@ -3505,32 +3593,116 @@ def _date_from_jql(jql: str):
     `updated >= "2030-01-01"` none; `created >= -30d` kept the two and `created >= -1d` none; and
     `created = "2026-11-16"`, `created >= nope` and `created >= "2026-13-45"` kept none, at 200.
 
-    Atlassian's "JQL fields" page says of both fields that "if a time-component is not specified,
-    midnight will be assumed", that results are relative to the user's time zone, and names the
-    formats "yyyy/MM/dd HH:mm", "yyyy-MM-dd HH:mm", "yyyy/MM/dd" and "yyyy-MM-dd" and the relative
-    units "w", "d", "h" and "m" (read 2026-12-03).
+    Measured on Jira Cloud on 2026-12-15, `GET /rest/api/3/search/jql`, on three projects of 245
+    issues, 175 of them resolved: `resolved >= "2026-01-01"` and the same with `resolutiondate`
+    kept 38 and `resolved < "2026-01-01"` 137; `resolved != "2026-01-01"`, `not in ("2026-01-01")`,
+    `is not EMPTY` and `!= EMPTY` the 175, and `is EMPTY`, `= EMPTY` and `in (EMPTY)` the other 70;
+    `created != "2026-01-01"`, `not in ("2026-01-01")`, `is not EMPTY`, `!= EMPTY` and
+    `!= nosuch()`, and `updated != "2026-01-01"` and `is not EMPTY`, kept all 245, where
+    `created is EMPTY`, `= EMPTY`, `in ("2026-01-01")`, `!= nope` and `< nosuch()`,
+    `updated is EMPTY` and `resolved < nope` kept none. On a project of 862 issues, 51 with a due
+    date, three of them due 2021-08-26, 1937 days back: `duedate = "2021-08-26"`, `in (…)`,
+    `due = …`, `= startOfDay(-1937)` and `= endOfDay(-1937)` kept the three; `>=` the date,
+    `startOfDay(-1937)` or `-1937d` kept 24 and `>` the date or `-1937d` 21; `<=` the date,
+    `endOfDay(-1937)` or `-1937d` 30 and `<` the date, `startOfDay(-1937)` or `-1937d` 27;
+    `!= "2021-08-26"` and `not in (…)` 48; `< now()`, `is not EMPTY` and `!= EMPTY` the 51;
+    `is EMPTY` and `= EMPTY` the 811 others; and `>= "2021-08-26 12:00"`, `< "2021-08-26 12:00"`
+    and `< nope` none.
 
-    Left unread: `!=`, `in`, `is` and a function call."""
+    Measured on Jira Cloud on 2026-12-20, on a project of twelve issues, two of them due 2026-09-08
+    and 2026-09-13: `duedate in (("2026-09-07"), "2026-09-08")` and
+    `in ("2026-09-08", ("2026-09-07"))` kept the one due 2026-09-08,
+    `not in (("2026-09-07"), "2026-09-08")` the other, and `in (("2026-09-08"), "2026-09-13")` both.
+
+    So `created`, `updated` and `resolved` compare instants and `duedate` days, a value's UTC day
+    and nothing for a date with a time. An unquoted `EMPTY` or `null` names an issue with no date.
+    `=`, `in` and `is` keep an issue a value names, `!=`, `not in` and `is not` one that has the
+    date and none named, and the comparisons one that has the date and compares. A value that
+    names no moment keeps nothing, but `!=` with an unknown function keeps every issue. A list is
+    read through the parentheses inside it. Not measured: a function among an `in` list's values,
+    and a list mixing a value that names no moment with one that does, which keeps nothing here.
+
+    Atlassian's "JQL fields" page says of `created` and `updated` that "if a time-component is not
+    specified, midnight will be assumed", that results are relative to the user's time zone, and
+    names the formats "yyyy/MM/dd HH:mm", "yyyy-MM-dd HH:mm", "yyyy/MM/dd" and "yyyy-MM-dd" and the
+    relative units "w", "d", "h" and "m" (read 2026-12-03).
+
+    Left unread: `~`, `is` with another value, and the history operators."""
     found = _jql_clause_starts(jql, _JQL_DATE_FIELDS)
     if found is None:
         return None
     tokens, starts = found
     now = time.time()
+
+    def raw(j: int) -> str | None:
+        return tokens[j][0] if 0 <= j < len(tokens) else None
+
+    def value(j: int, day: bool) -> tuple[float | None, bool, int]:
+        """The moment the value at token ``j`` names, its UTC day's midnight when ``day``, or
+        ``None`` for an unquoted `EMPTY` or `null`; whether it calls a function
+        `_jql_date_function_moment` does not know; and the token past it."""
+        text, unknown, after = tokens[j][0], False, j + 1
+        if raw(j + 1) == "(":
+            after = j + 2
+            while raw(after) not in (")", None):
+                after += 1
+            args = [token[0] for token in tokens[j + 2 : after] if token[2]]
+            moment, after = _jql_date_function_moment(text, args, now), after + 1
+            moment, unknown = (math.nan, True) if moment is None else (moment, False)
+        elif _jql_word(tokens, j) in ("empty", "null"):
+            return None, False, after
+        else:
+            plain = _jql_text(text)
+            moment = _jql_moment(plain, now, quoted=text[0] in "\"'")
+            if day and (date := _JQL_DATE.fullmatch(plain)) and date[5] is not None:
+                moment = math.nan
+        if day and math.isfinite(moment):
+            moment = moment // 86400 * 86400
+        return moment, unknown, after
+
     tests = []
-    for i, field in starts:
-        clause = [text for text, _, _ in tokens[i + 1 : i + 4]]
-        if len(clause) < 2 or clause[0] not in _JQL_COMPARISONS or clause[2:] == ["("]:
-            continue
-        quoted = clause[1][0] in "\"'"
-        moment = _jql_moment(_jql_text(clause[1]), now, quoted=quoted) if tokens[i + 2][2] else None
-        if moment is not None:
-            tests.append((_JQL_DATE_FIELDS[field], _JQL_COMPARISONS[clause[0]], moment))
+    for i, name in starts:
+        field, op, word = _JQL_DATE_FIELDS[name], raw(i + 1), _jql_word(tokens, i + 1)
+        if op in _JQL_COMPARISONS or op == "!=":
+            if i + 2 >= len(tokens) or not tokens[i + 2][2]:
+                continue
+            moment, unknown, _ = value(i + 2, field == "due")
+            if unknown and op == "!=":
+                continue
+            values = [moment]
+        elif word == "is":
+            negate = _jql_word(tokens, i + 2) == "not"
+            if _jql_word(tokens, i + 2 + negate) not in ("empty", "null"):
+                continue
+            op, values = "!=" if negate else "=", [None]
+        else:
+            negate = word == "not"
+            j = i + 2 + negate
+            if _jql_word(tokens, j - 1) != "in" or raw(j) != "(":
+                continue
+            op, values, j, depth = "!=" if negate else "=", [], j + 1, 1
+            while depth and raw(j) is not None:
+                if tokens[j][2]:
+                    moment, _, j = value(j, field == "due")
+                    values.append(moment)
+                else:
+                    depth += {"(": 1, ")": -1}.get(raw(j), 0)
+                    j += 1
+        tests.append((field, op, values))
     if not tests:
         return None
+    if any(v is not None and math.isnan(v) for _, _, values in tests for v in values):
+        return lambda row: False
+
+    def hit(have: float | None, op: str, values: list) -> bool:
+        if op == "=":
+            return have in values
+        if op == "!=":
+            return have is not None and have not in values
+        return None not in (have, values[0]) and _JQL_COMPARISONS[op](have, values[0])
 
     def kept(row) -> bool:
-        times = _jira_times(row)
-        return all(compare(times[which], moment) for which, compare, moment in tests)
+        return all(hit(_jql_date(row, field), op, values) for field, op, values in tests)
 
     return kept
 

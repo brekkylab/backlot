@@ -2722,8 +2722,6 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         # a clause inside the values of another is no clause of the query
         ('affectedVersion = "x OR assignee was currentUser()"', everyone),
         ('affectedVersion = "x) AND assignee was currentUser()"', everyone),
-        ("affectedVersion = f(assignee was currentUser())", everyone),
-        ("affectedVersion = f(x, assignee changed to EMPTY)", everyone),
         ("affectedVersion in (assignee, x) AND assignee was currentUser()", was_bo),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
@@ -10549,6 +10547,81 @@ _JQL_ROWS = [
             ),
             ("labels = \\u0074he", None),
             ("labels = \\u0064uring", None),
+            # A function call's arguments are words and quoted strings between commas, and a
+            # token standing anywhere else in the call is refused where it stands (see
+            # `_JqlParser._parse_arguments`).
+            ("component = f(a, b)", None),
+            ('component = f(a, "b", -1d)', None),
+            ('component = f("empty")', None),
+            ("assignee = currentUser()", None),
+            *[
+                (
+                    jql,
+                    _jql_error(
+                        "Error in the JQL Query: Expecting ')' or ',' but got "
+                        f"'{got}'. (line 1, character {character})"
+                    ),
+                )
+                for jql, got, character in (
+                    ("component = f(a b)", "b", 17),
+                    ('component = f("a b" c)', "c", 21),
+                    ("component = f(a = b)", "=", 17),
+                    ("component = f(a != b)", "!=", 17),
+                    ("component = f(a AND b)", "AND", 17),
+                    ("component = f(a, b = c)", "=", 20),
+                    ("component = f(g(x))", "(", 16),
+                    ("component = f(component = ingest)", "=", 25),
+                    ("component in (x, f(component = ingest))", "=", 30),
+                    ("labels = f(labels = x)", "=", 19),
+                )
+            ],
+            *[
+                (
+                    jql,
+                    _jql_error(
+                        "Error in the JQL Query: Expecting a function argument but got "
+                        f"'{got}'. You must surround '{got}' in quotation marks to use it as an "
+                        f"argument. (line 1, character {character})"
+                    ),
+                )
+                for jql, got, character in (
+                    ("component = f(=)", "=", 15),
+                    ("component = f((a))", "(", 15),
+                    ("component = f(!=)", "!=", 15),
+                    ("component = f(~)", "~", 15),
+                    ("component = f(<)", "<", 15),
+                    *(
+                        (f"component = f({word})", word, 15)
+                        for word in (
+                            "and AND or not in is order asc desc was changed cf after before by "
+                            "during from on to empty EMPTY null NULL"
+                        ).split()
+                    ),
+                    ("component = f(a, after)", "after", 18),
+                    ("component = f(a, AND)", "AND", 18),
+                    ("component = f(a, empty)", "empty", 18),
+                )
+            ],
+            (
+                "component = f(,a)",
+                _jql_error(
+                    "Error in the JQL Query: Expecting ')' but got ','. (line 1, character 15)"
+                ),
+            ),
+            (
+                "component = f(a,)",
+                _jql_error(
+                    "Error in the JQL Query: Function argument must be specified. "
+                    "(line 1, character 17)"
+                ),
+            ),
+            (
+                "component = f(a)(b)",
+                _jql_error(
+                    "Error in the JQL Query: Expecting either 'OR' or 'AND' but got '('. "
+                    "(line 1, character 17)"
+                ),
+            ),
         )
         for row in (
             ("post", 3, {}, {"jql": jql, "maxResults": 1}, refused),

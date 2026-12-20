@@ -3453,7 +3453,12 @@ def _jql_date_function_moment(name: str, args: list[str], now: float) -> float |
     `nosuch()` kept none. `duedate = endOfDay(-1937)` kept the issues due that day (at
     `_date_from_jql`), where Confluence's `endOfDay()` is the next midnight and its week starts on a
     Monday (:func:`_cql_date_function_moment`). Not measured: an argument with `+` or a second
-    argument, `M` or `y` on a week, and a day of the month that the month moved to lacks."""
+    argument, `M` or `y` on a week, and a day of the month that the month moved to lacks.
+
+    Measured on Jira Cloud on 2026-12-20, on a project of twelve issues: `created >= startOfDay(-`
+    and 5,000 nines `)`, quoted or not, kept none, as a number with more digits than `int` reads
+    names no moment here. Not copied from the same day: `startOfDay(-2147483648)` kept none and
+    `startOfMonth(-99999999)` all twelve, where here the first keeps all and the second none."""
     name = name.lower()
     if name == "now":
         return math.nan if args else now
@@ -3462,8 +3467,6 @@ def _jql_date_function_moment(name: str, args: list[str], now: float) -> float |
     offset = _JQL_FUNCTION_OFFSET.fullmatch(_jql_text(args[0])) if len(args) == 1 else None
     if args and not offset:
         return math.nan
-    amount, unit = (int(offset[1]), offset[2]) if offset else (0, "")
-    unit = unit or _JQL_FUNCTION_UNIT[period[2]]
     day = datetime.fromtimestamp(now // 86400 * 86400, timezone.utc)
     start = {
         "day": day,
@@ -3472,6 +3475,8 @@ def _jql_date_function_moment(name: str, args: list[str], now: float) -> float |
         "year": day.replace(month=1, day=1),
     }[period[2]]
     try:
+        amount, unit = (int(offset[1]), offset[2]) if offset else (0, "")
+        unit = unit or _JQL_FUNCTION_UNIT[period[2]]
         if unit in "My":
             start, seconds = _cql_add_months(start, amount * (12 if unit == "y" else 1)), 0
         else:
@@ -3483,7 +3488,7 @@ def _jql_date_function_moment(name: str, args: list[str], now: float) -> float |
         else:
             following = start + timedelta(days=1 if period[2] == "day" else 7)
         return following.timestamp() - 0.001 + seconds
-    except (ValueError, OverflowError):  # a year `datetime` cannot hold
+    except (ValueError, OverflowError):  # a number `int` cannot read, a year `datetime` cannot hold
         return math.nan
 
 
@@ -3530,18 +3535,23 @@ def _date_from_jql(jql: str):
     `is EMPTY` and `= EMPTY` the 811 others; and `>= "2021-08-26 12:00"`, `< "2021-08-26 12:00"`
     and `< nope` none.
 
+    Measured on Jira Cloud on 2026-12-20, on a project of twelve issues, two of them due 2026-09-08
+    and 2026-09-13: `duedate in (("2026-09-07"), "2026-09-08")` and
+    `in ("2026-09-08", ("2026-09-07"))` kept the one due 2026-09-08,
+    `not in (("2026-09-07"), "2026-09-08")` the other, and `in (("2026-09-08"), "2026-09-13")` both.
+
     So `created`, `updated` and `resolved` compare instants and `duedate` days, a value's UTC day
     and nothing for a date with a time. An unquoted `EMPTY` or `null` names an issue with no date.
     `=`, `in` and `is` keep an issue a value names, `!=`, `not in` and `is not` one that has the
     date and none named, and the comparisons one that has the date and compares. A value that
-    names no moment keeps nothing, but `!=` with an unknown function keeps every issue. Not
-    measured: a function among an `in` list's values, and a list mixing a value that names no
-    moment with one that does, which keeps nothing here.
+    names no moment keeps nothing, but `!=` with an unknown function keeps every issue. A list is
+    read through the parentheses inside it. Not measured: a function among an `in` list's values,
+    and a list mixing a value that names no moment with one that does, which keeps nothing here.
 
-    Atlassian's "JQL fields" page says of both fields that "if a time-component is not specified,
-    midnight will be assumed", that results are relative to the user's time zone, and names the
-    formats "yyyy/MM/dd HH:mm", "yyyy-MM-dd HH:mm", "yyyy/MM/dd" and "yyyy-MM-dd" and the relative
-    units "w", "d", "h" and "m" (read 2026-12-03).
+    Atlassian's "JQL fields" page says of `created` and `updated` that "if a time-component is not
+    specified, midnight will be assumed", that results are relative to the user's time zone, and
+    names the formats "yyyy/MM/dd HH:mm", "yyyy-MM-dd HH:mm", "yyyy/MM/dd" and "yyyy-MM-dd" and the
+    relative units "w", "d", "h" and "m" (read 2026-12-03).
 
     Left unread: `~`, `is` with another value, and the history operators."""
     found = _jql_clause_starts(jql, _JQL_DATE_FIELDS)
@@ -3596,12 +3606,13 @@ def _date_from_jql(jql: str):
             j = i + 2 + negate
             if _jql_word(tokens, j - 1) != "in" or raw(j) != "(":
                 continue
-            op, values, j = "!=" if negate else "=", [], j + 1
-            while raw(j) not in (")", None):
+            op, values, j, depth = "!=" if negate else "=", [], j + 1, 1
+            while depth and raw(j) is not None:
                 if tokens[j][2]:
                     moment, _, j = value(j, field == "due")
                     values.append(moment)
                 else:
+                    depth += {"(": 1, ")": -1}.get(raw(j), 0)
                     j += 1
         tests.append((field, op, values))
     if not tests:

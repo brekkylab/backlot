@@ -2785,6 +2785,9 @@ def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
         ("duedate < -2d", ["oct"]),
         ('duedate != "2027-02-14"', ["oct", "sunday"]),
         ('duedate not in ("2027-02-14")', ["oct", "sunday"]),
+        ('duedate in (("2027-02-13"), "2027-02-14")', ["dec", "jan31", "oct"]),
+        ('duedate in ("2027-02-14", ("2027-02-13"))', ["dec", "jan31", "oct"]),
+        ('duedate not in (("2027-02-13"), "2027-02-14")', ["sunday"]),
         ("duedate < now()", ["dec", "jan31", "oct"]),
         ("duedate is not EMPTY", ["dec", "jan31", "oct", "sunday"]),
         ("duedate != EMPTY", ["dec", "jan31", "oct", "sunday"]),
@@ -2874,6 +2877,8 @@ def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
         ('created >= startOfDay("")', []),
         ("created >= now(-2d)", []),
         ("created >= nosuch()", []),
+        (f"created >= startOfDay(-{'9' * 5000})", []),
+        (f'created >= startOfDay("-{"9" * 5000}")', []),
         ('created in (startOfDay(), "2027-01-01")', ["today"]),
     ]
     rows = [(f"project = pay AND {clause}", want) for clause, want in pay] + [

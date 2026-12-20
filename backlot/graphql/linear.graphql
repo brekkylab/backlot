@@ -61,6 +61,8 @@ scalar TimelessDateOrDuration
 type Query {
   """One issue by its UUID **or** by its human identifier (`ENG-123`), as the real API accepts both."""
   issue(id: String!): Issue!
+  """The first issue a git branch name holds the identifier of (`feature/eng-123-title`), or null."""
+  issueVcsBranchSearch(branchName: String!): Issue
   issues(after: String, before: String, filter: IssueFilter, first: Int, includeArchived: Boolean, last: Int, orderBy: PaginationOrderBy, sort: [IssueSortInput!]): IssueConnection!
   """One team by its UUID **or** by its key (`ENG`)."""
   team(id: String!): Team!

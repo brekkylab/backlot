@@ -2627,19 +2627,24 @@ def _sigv4_only_refusal(request: Request) -> Response | None:
 
 
 def _attribute_names(sent: str | None) -> list[str]:
-    """`x-amz-object-attributes` as real reads it: split at each comma, the empty pieces at the end
-    dropped and the rest trimmed, so that `ETag,` and `ETag,,` are `ETag` and `,` is no name at
-    all, the missing header's 400 after the bucket, where `,ETag`, `ETag,,ObjectSize` and
-    `ETag, ,ObjectSize` name an empty one and an empty header is one empty name (measured
-    2026-09-29 and 2026-09-30)."""
+    """The names in one value of `x-amz-object-attributes` or `x-amz-optional-object-attributes`:
+    the spaces and tabs at its start and the spaces at its end dropped, the rest split at each
+    comma, the empty pieces at the end dropped, and spaces, not a tab or 0xA0, trimmed from each
+    piece left. Real read `ETag,` and `ETag,,` as `ETag` and `,` as no name at all, the missing
+    header's 400 after the bucket, where `,ETag`, `ETag,,ObjectSize` and `ETag, ,ObjectSize` named
+    an empty one and an empty header was one empty name (measured 2026-09-29 and 2026-09-30). On
+    both headers it read a value ending in a comma and a space as the name before them, and refused
+    a name after a comma with a tab or 0xA0 in front, or with a tab at the value's end, naming it
+    with that tab or 0xA0 (us-east-1, 2026-12-17)."""
     if sent is None:
         return []
+    sent = sent.lstrip(" \t").rstrip(" ")
     if sent == "":
         return [""]
     pieces = sent.split(",")
     while pieces and pieces[-1] == "":
         pieces.pop()
-    return [piece.strip() for piece in pieces]
+    return [piece.strip(" ") for piece in pieces]
 
 
 def _checksum_mode(request: Request) -> bool | None:

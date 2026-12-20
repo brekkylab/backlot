@@ -23,7 +23,7 @@ Generated from `backlot/schemas/*.schema.json` and the app's own `/openapi.json`
 | `hubspot` | HubSpot | `/hubspot` | 12 | [`hubspot.schema.json`](../backlot/schemas/hubspot.schema.json) | A HubSpot CRM record (contact, company, deal, ticket, note, …). |
 | `jira` | Jira | `/atlassian/rest/api` | 17 | [`jira.schema.json`](../backlot/schemas/jira.schema.json) | A Jira issue. |
 | `linear` | Linear | `/linear/graphql` | GraphQL (one endpoint, `POST` or `GET`) | [`linear.schema.json`](../backlot/schemas/linear.schema.json) | A Linear issue. |
-| `msteams` | Microsoft Teams | `/msgraph/v1.0` | 13 | [`msteams.schema.json`](../backlot/schemas/msteams.schema.json) | A Microsoft Teams channel message. |
+| `msteams` | Microsoft Teams | `/msgraph/v1.0` | 14 | [`msteams.schema.json`](../backlot/schemas/msteams.schema.json) | A Microsoft Teams channel message. |
 | `notion` | Notion | `/notion/v1` | 12 | [`notion.schema.json`](../backlot/schemas/notion.schema.json) | A Notion page or database. |
 | `s3` | Amazon S3 | `/s3` | 5 | [`s3.schema.json`](../backlot/schemas/s3.schema.json) | An S3 object. |
 | `slack` | Slack | `/slack/api` | 21 | [`slack.schema.json`](../backlot/schemas/slack.schema.json) | A Slack message. |
@@ -724,6 +724,7 @@ Root `Query` fields:
 |---|---|
 | `issues` | |
 | `issue(id:)` | UUID *or* `ENG-123` |
+| `issueVcsBranchSearch(branchName:)` | the first issue the name holds the identifier of, or null |
 | `team(id:)` | UUID, key, or name |
 | `teams` | |
 | `comments` | |
@@ -759,6 +760,7 @@ October 2026, with app-only and delegated tokens, on a tenant with a private cha
 | `me` | `$select` |
 | `me/joinedTeams` | The one team this corpus models. `$select`, keeping a name the type does not declare |
 | `users` | `$top` (1–999, default 100), `$skiptoken`, `$select`, `$filter`, `$search`, `$orderby`; `@odata.count` only with `$count=true` and `ConsistencyLevel: eventual` |
+| `users/$count` | The number of users `$filter` and `$search` keep, as `text/plain`; only with `ConsistencyLevel: eventual`. `$top`, `$select`, `$count` and `$orderby` are ignored, and `$skip` refused |
 | `users/{id}` | Object id *or* userPrincipalName |
 | `users/{id}/joinedTeams` | The same answer as `me/joinedTeams`: a scoped token's own, and another person's a `403`; the admin token, anyone's |
 | `teams/{team-id}` | The team, with the settings a new team has. `$select`, keeping a name the type does not declare |

@@ -209,6 +209,7 @@ _P_CQL = {
         qp("cql", required=True),
         qp("cqlcontext"),
         qp("cursor"),
+        qp("excerpt"),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -3878,6 +3879,20 @@ _CONFLUENCE_STORAGE_ENTITIES = {
 _CONFLUENCE_RENDERED_ENTITIES = str.maketrans(
     {'"': "&quot;", "&": "&amp;", "<": "&lt;", ">": "&gt;"}
 )
+#: A search row's escaped `title` and `excerpt` write `&`, `<`, `>`, `"` and `'` as these entities
+#: and no other character changed, measured on `GET /wiki/rest/api/search` against Confluence Cloud
+#: on 2026-12-15.
+_CONFLUENCE_SEARCH_ENTITIES = str.maketrans(
+    {'"': "&quot;", "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;"}
+)
+#: A search's `excerpt` mode, in exact case, to how many characters of the text a row's `excerpt`
+#: keeps and whether it then escapes them. Any other value gives `""`.
+_CQL_EXCERPT_MODES = {
+    "highlight": (360, True),
+    "highlight_unescaped": (360, False),
+    "indexed": (50, True),
+    "indexed_unescaped": (50, False),
+}
 
 
 def _storage(content: str) -> str:
@@ -4932,9 +4947,12 @@ async def confluence_cql_search(request: Request):
         for term in (_str_param(request, "expand", "") or "").split(",")
         if term.startswith("content.")
     )
+    excerpt_mode = (request.query_params.getlist("excerpt") or ["highlight"])[0]
+    cut, escape = _CQL_EXCERPT_MODES.get(excerpt_mode, (0, False))
     results = []
     for r in rows:
         page = _confluence_page(conn, request, r, content_expand, search=True)
+        excerpt = r["content"][:cut]
         last_modified = _confluence_ts(r["updated_ts"], r["created_ts"], r["id"])
         key = synth.confluence_space_key(r["space"])
         # Measured on Confluence Cloud on 2026-12-08 over its nine pages: a page row carried the
@@ -4948,12 +4966,20 @@ async def confluence_cql_search(request: Request):
         results.append(
             {
                 "content": page,
-                "title": r["title"],
                 # On Confluence Cloud a search result's `excerpt` stopped partway through the page's
                 # text at 334 characters on one page and at 360 on another, measured 2026-12-08 and
                 # 2026-12-09: no one count of characters gives both stops, and this server stops at
-                # the longer.
-                "excerpt": r["content"][:360],
+                # the longer. Measured on 2026-12-15, `indexed` and `indexed_unescaped` stopped at
+                # 50, the entities came after the cut, of a repeated `excerpt` the first was read,
+                # and the `title` was escaped only under `highlight`, sent or not. On 2026-12-19
+                # the `title` was as stored, and the `excerpt` `""`, under `HIGHLIGHT`, an
+                # `excerpt` with no value and `highlight,none`.
+                "title": (
+                    r["title"].translate(_CONFLUENCE_SEARCH_ENTITIES)
+                    if excerpt_mode == "highlight"
+                    else r["title"]
+                ),
+                "excerpt": excerpt.translate(_CONFLUENCE_SEARCH_ENTITIES) if escape else excerpt,
                 "url": page["_links"]["webui"],
                 "resultGlobalContainer": {
                     "title": r["space"],
@@ -10270,7 +10296,7 @@ def _search_options(request: Request) -> Response:
     """
     headers = {"Allow": errors_atlassian.CONFLUENCE_SEARCH_OPTIONS_ALLOW}
     accept = request.headers.get("accept")
-    # the decoded path picks the product only; the 400 echoes the header, not the path
+    # the decoded path picks the product only
     unparsed = errors_atlassian.not_acceptable(request.url.path, accept, jaxrs=True)
     if unparsed is not None and unparsed.status_code in (400, 500):
         if unparsed.status_code == 500:

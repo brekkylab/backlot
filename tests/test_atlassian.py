@@ -10369,6 +10369,7 @@ _JQL_ROWS = [
             # `_JqlParser._parse_arguments`).
             ("component = f(a, b)", None),
             ('component = f(a, "b", -1d)', None),
+            ('component = f("empty")', None),
             ("assignee = currentUser()", None),
             *[
                 (
@@ -10403,6 +10404,19 @@ _JQL_ROWS = [
                 for jql, got, character in (
                     ("component = f(=)", "=", 15),
                     ("component = f((a))", "(", 15),
+                    ("component = f(!=)", "!=", 15),
+                    ("component = f(~)", "~", 15),
+                    ("component = f(<)", "<", 15),
+                    *(
+                        (f"component = f({word})", word, 15)
+                        for word in (
+                            "and AND or not in is order asc desc was changed cf after before by "
+                            "during from on to empty EMPTY null NULL"
+                        ).split()
+                    ),
+                    ("component = f(a, after)", "after", 18),
+                    ("component = f(a, AND)", "AND", 18),
+                    ("component = f(a, empty)", "empty", 18),
                 )
             ],
             (

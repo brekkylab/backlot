@@ -2569,8 +2569,10 @@ class _JqlParser:
         sentence for what was expected there, measured on Jira Cloud on 2026-12-19: a token
         after an argument that is neither `,` nor `)` (`f(a b)`, `f(a = b)`, `f(g(x))`), `=` or
         `(` where the first argument goes (`f(=)`, `f((a))`), a `,` there (`f(,a)`), and the `)`
-        after a `,` (`f(a,)`), named at the closing parenthesis. Returns the text of each
-        argument, between `, `."""
+        after a `,` (`f(a,)`), named at the closing parenthesis. On 2026-12-20 `!=`, `~` and `<`
+        where the first argument goes drew the sentence `=` does, and so did an unquoted `empty`,
+        `null` or word of `_JQL_VALUE_WORDS` where an argument goes, each of them sent (`f(after)`,
+        `f(a, EMPTY)`), where `f("empty")` was served. Returns each argument's text between `, `."""
         self._next()  # `(`
         arguments = []
         tok = self._next()
@@ -2582,7 +2584,7 @@ class _JqlParser:
             if tok[0] == "," and not arguments:
                 raise _JqlParseError(f"{_JQL_PREFIX}Expecting ')' but got ','.{self._at(tok[1])}")
             self._reserved_word(tok)
-            if not tok[2] or tok[0].lower() in _JQL_VALUE_WORDS:
+            if not tok[2] or tok[0].lower() in _JQL_VALUE_WORDS | {"empty", "null"}:
                 raise _JqlParseError(
                     f"{_JQL_PREFIX}Expecting a function argument but got '{_jql_got(tok[0])}'. "
                     f"You must surround '{_jql_got(tok[0])}' in quotation marks to use it as an "

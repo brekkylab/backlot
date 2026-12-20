@@ -1300,6 +1300,31 @@ def resolve_issue(_root, info, id):
     return _issue(row, info)
 
 
+# An identifier in a branch name, as `resolve_issue_vcs_branch_search` reads one. The classes are
+# spelled out because `\b` and `\d` count letters and digits past ASCII.
+_BRANCH_IDENTIFIER = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]+-[1-9][0-9]*(?![A-Za-z0-9]|[.][0-9])")
+
+
+def resolve_issue_vcs_branch_search(_root, info, branchName):
+    """The first identifier in ``branchName`` that names an issue answers with that issue, and one
+    that names none is passed over; with none left the answer is null. An identifier is a team's
+    key in either case, a hyphen and a number with no leading zero. An ASCII letter or digit right
+    before the key or right after the number makes it something else, and so does a ``.`` and a
+    digit after the number. The words of an issue's own ``branchName`` without its identifier
+    answer null (api.linear.app, 2026-12-15).
+
+    Each identifier is looked up as ``issue(id:)`` looks one up, so an issue the caller may not
+    read is passed over like one that is not there."""
+    ctx = _ctx(info)
+    for match in _BRANCH_IDENTIFIER.finditer(branchName):
+        row = store.linear_issue_by_identifier(
+            ctx["conn"], match.group(), visible_ids=ctx["visible_ids"]
+        )
+        if row is not None:
+            return _issue(row, info)
+    return None
+
+
 def resolve_team(_root, info, id):
     """``team(id:)`` takes a team UUID, its key (``ENG``), or -- a Backlot-only affordance, not a
     real spelling, kept because it costs nothing (see the schema comment on ``linear_teams``) --
@@ -2083,6 +2108,7 @@ def resolve_issue_labels(
 RESOLVERS = {
     "Query": {
         "issue": resolve_issue,
+        "issueVcsBranchSearch": resolve_issue_vcs_branch_search,
         "issues": resolve_issues,
         "team": resolve_team,
         "teams": resolve_teams,

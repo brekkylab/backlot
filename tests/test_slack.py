@@ -8254,6 +8254,62 @@ def test_a_reply_names_its_threads_root_in_parent_user_id(wclient, tokens, admin
     assert got == [([uid] * 4, {uid}) for _, uid in rows]
 
 
+def test_reactions_serve_a_threads_root_with_its_threads_counts(wclient, tokens, admin_h):
+    """Each row is a caller and the message it reacted to; `reactions.get` and `reactions.list`
+    serve it with the thread members `conversations.history` gives the root, and a reply with
+    none of them. Ava started the thread and admin follows nothing, so `subscribed` differs."""
+    ava_h = _uh(tokens, "ava@acme.com")
+    cid = synth.slack_channel_id("incidents")
+    six = (
+        "reply_count",
+        "reply_users_count",
+        "latest_reply",
+        "reply_users",
+        "is_locked",
+        "subscribed",
+    )
+
+    def call(method, headers, **data):
+        return wclient.post(f"/slack/api/{method}", headers=headers, data=data).json()
+
+    root = call("chat.postMessage", ava_h, channel=cid, text="root")["ts"]
+    call("chat.postMessage", admin_h, channel=cid, text="first", thread_ts=root)
+    reply = call("chat.postMessage", ava_h, channel=cid, text="second", thread_ts=root)["ts"]
+    ava, service = synth.slack_user_id("ava@acme.com"), slack.SERVICE_USER_ID
+    counts = {
+        "reply_count": 2,
+        "reply_users_count": 2,
+        "latest_reply": reply,
+        "reply_users": [service, ava],
+        "is_locked": False,
+    }
+    rows = [
+        (("ava", "root"), counts | {"subscribed": True}),
+        (("admin", "root"), counts | {"subscribed": False}),
+        (("ava", "reply"), {}),
+    ]
+    by = {"ava": ava_h, "admin": admin_h}
+    got, expected = [], []
+    for (who, target), members in rows:
+        h = by[who]
+        ts = root if target == "root" else reply
+        at = {"channel": cid, "timestamp": ts}
+        call("reactions.add", h, name="eyes", **at)
+        history = call("conversations.history", h, channel=cid, limit=200)["messages"]
+        listed = call("reactions.list", h)["items"]
+        answers = {
+            "conversations.history": next((m for m in history if m["ts"] == ts), None),
+            "reactions.get": call("reactions.get", h, **at)["message"],
+            "reactions.list": next(i["message"] for i in listed if i["message"]["ts"] == ts),
+        }
+        for method, m in answers.items():
+            if m is None:  # a reply is not listed in history
+                continue
+            got.append((who, target, method, m["thread_ts"], {k: m[k] for k in six if k in m}))
+            expected.append((who, target, method, root, members))
+    assert got == expected
+
+
 def test_slack_search_messages_channel_carries_measured_members(tmp_path):
     """`search.messages` and `search.all` serve a hit's `channel` with the 13 members
     `_search_match` records."""

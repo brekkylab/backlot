@@ -3617,29 +3617,24 @@ def _repo_visibility_keeps(value: str | None) -> Callable[[bool], bool] | None:
     return None
 
 
-# The whitespace a search `q` is split on: Python's `\s` without the separators U+001C-U+001F,
-# the line :func:`odata.is_blank` draws. Every run collapses to one space, so the ends are
-# stripped of spaces only and a separator at an end stays free text.
+# The whitespace an issue search `q` is split on: Python's `\s` without the separators
+# U+001C-U+001F, the line :func:`odata.is_blank` draws. Every run collapses to one space, so the
+# ends are stripped of spaces only and a separator at an end stays free text.
 _GH_Q_WS = re.compile(r"[^\S\x1c-\x1f]+")
 # A qualifier as an issue search reads one, with the `-` that negates it, and what it follows in
 # the first group: the start of `q` or a space, a tab, LF, CR, FF or VT, with the `"` between them
 # when no later `"` closes it, or a quoted run. After U+00A0, U+001C, `-`, `.`, `,`, `(` or `)` it
 # is free text, and the last alternative keeps a quoted run, with what looks like a qualifier
 # inside it, as free text too (see :func:`search_issues`). The key may hold a `-`, so
-# `review-requested:` is read as one qualifier: no key either search applies has one, which is what
-# lets the count leave those qualifiers out (see :func:`_search_counted_chars`).
+# `review-requested:` is read as one qualifier. No key the issue search applies has a `-`, so the
+# count can leave those qualifiers out (see :func:`_search_counted_chars`).
 _GH_OP = re.compile(
     r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?([\w-]+):("[^"]*"|\S+)|"[^"]*"'
 )
-# A quoted run, or a bare run of non-space. Same quoting `_GH_OP` already honours on a qualifier's
-# value, applied to what is left over as free text: code search reads its terms through it, and
-# :func:`_search_counted_chars` the runs it counts.
+# The quoted and bare runs :func:`_search_counted_chars` counts in an issue search.
 _GH_TERM = re.compile(r'"([^"]*)"|(\S+)')
-# The qualifiers each search endpoint honors. They differ because the resources do: an issue has a
-# state and an author, a file has a path and an extension. A key absent from the set stays as free
-# text, which is also what real does with a qualifier it does not know.
+# A key outside the issue-search vocabulary stays free text.
 _GH_ISSUE_QUALS = {"repo", "is", "state", "type", "label", "author", "in", "org", "user"}
-_GH_CODE_QUALS = {"repo", "path", "filename", "extension", "in"}
 # The issue-search qualifiers whose negation is read as one (see :func:`_issue_negations`).
 _GH_ISSUE_NEGATABLE = {"is", "state", "type", "label", "author", "in"}
 # The negated qualifiers an issue search applies, each with how a value is compared with another:
@@ -3648,9 +3643,9 @@ _GH_ISSUE_NEGATION_FOLDS = {"label": str.lower, "author": str.lower, "state": st
 
 
 def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple[str, dict]:
-    """Split a GitHub search `q` into (free_text, qualifiers), honoring the keys in `keys`.
+    """Split an issue search `q` into (free_text, qualifiers), honoring the keys in `keys`.
     Everything else is free text, matched full-text, a separator U+001C-U+001F among it: real
-    searches for one beside a qualifier (see :func:`search_issues` and :func:`search_code`).
+    searches for one beside a qualifier (see :func:`search_issues`).
 
     A `-` starting a qualifier whose key is in `negatable` negates it, and the value is kept
     under the key with a `-` before it (`-label:bug` as ``{"-label": ["bug"]}``). Under a key
@@ -3972,6 +3967,33 @@ async def search_issues(
 # --- code search ----------------------------------------------------------------
 
 
+# A quoted run can be a term on its own or the value of a qualifier.
+_GH_CODE_TERM = re.compile(r'(?:[^ \t"]|"[^"]*")+')
+_GH_CODE_QUALS = {"repo", "path", "filename", "extension", "in"}
+
+
+def _parse_code_q(q: str) -> tuple[str, dict[str, list[str]]]:
+    """Split code search on spaces and tabs outside quotes (see :func:`search_code`)."""
+    if q.count('"') % 2:
+        raise _search_query_parsing_fatal()
+    free = []
+    quals: dict[str, list[str]] = {}
+    for term in _GH_CODE_TERM.findall(q):
+        if term.startswith(("(", "--")):
+            raise _search_query_parsing_fatal()
+        key, _, value = term.partition(":")
+        if not value or key.removeprefix("-") not in _GH_CODE_QUALS:
+            free.append(term)
+            continue
+        # Only path, filename and extension have measured negations. Keep the dash as
+        # free text on the other two, as :func:`_parse_q` does for an unnegatable key.
+        if key in ("-repo", "-in"):
+            free.append("-")
+            key = key[1:]
+        quals.setdefault(key, []).append(value.strip('"'))
+    return " ".join(free), quals
+
+
 def _code_path_match(path: str, value: str) -> bool:
     """`path:` — the value's segments as a contiguous run of WHOLE segments of `path`, anchored at
     the root when the value is (`path:/src`).
@@ -4015,7 +4037,7 @@ def _code_terms(free: str) -> list[str]:
     Deduplicated, because a term the query repeats is still one occurrence of it in the file and
     reporting the same span twice would have a client highlight it twice.
     """
-    terms = ((quoted or bare) for quoted, bare in _GH_TERM.findall(free))
+    terms = (term.strip('"') for term in _GH_CODE_TERM.findall(free))
     return list(dict.fromkeys(t for t in terms if t))
 
 
@@ -4137,8 +4159,7 @@ def _code_hit(conn, owner: str, row, api_base: str) -> dict:
 
 
 def _search_query_parsing_fatal() -> HTTPException:
-    """Real's 422 when `/search/code` is given a `q` of spaces and tabs alone (see
-    :func:`search_code`)."""
+    """Real's 422 for a blank or malformed code search (see :func:`search_code`)."""
     message = "ERROR_TYPE_QUERY_PARSING_FATAL unable to parse query!"
     exc = HTTPException(status_code=422, detail=message)
     exc.github_body = {
@@ -4239,6 +4260,14 @@ async def search_code(
     """Code search (GitHub `GET /search/code`): free text over a file's body and its path, plus
     repo:/path:/filename:/extension:/in: qualifiers, ACL-scoped to the caller.
 
+    On GitHub `GET /search/code` (measured 2026-12-15), a query with 44 hits gave 14 and 30
+    for `path:tests` and `-path:tests`, 32 and 12 for `extension:py` and `-extension:py`, and 1
+    and 43 for a filename and its negation. Upper-case `PATH:` and `EXTENSION:` gave zero.
+    A space or tab separated terms, while LF, VT, FF and CR before a qualifier each gave zero,
+    as did LF between words. An unclosed quote or a term starting with `(` or `--` got the
+    parse-fatal 422. A trailing `)` is part of its term: `import)` gave zero hits at 200, and on
+    2026-12-19 `self)` found 13 of the 20 files `self` found.
+
     ONE RESULT PER (repo, path) — the HEAD snapshot's. Real code search indexes the DEFAULT BRANCH
     only, while Backlot stores a row per snapshot of a path (see ``store._file_head_clause``), so
     without that restriction a path would answer once per revision it was ever recorded at and one
@@ -4293,7 +4322,7 @@ async def search_code(
         raise _search_query_parsing_fatal()
     conn = auth.conn(request)
     ids = auth.visible_ids(request, caller)
-    free, quals = _parse_q(q, _GH_CODE_QUALS)
+    free, quals = _parse_code_q(q)
     org = _org(request)
     repos = _code_repos(conn, quals, org, ids)
     # A `repo:` that resolved to nothing: no row can satisfy it, so there is nothing to read. Real
@@ -4310,25 +4339,28 @@ async def search_code(
     # double-count a file both of them found. Insertion order is the result order: FTS relevance
     # first, then the paths that matched on their name alone.
     rows: dict = {}
-    # No free text, or separators U+001C-U+001F with nothing but spaces among them (`str.strip`
-    # takes them as whitespace): no term to search the index or a path for.
+    # A qualifier alone or separators alone give the index no words to search for.
     blanks = not free.strip()
     if not blanks and "file" in targets:
+        # FTS discards punctuation and splits on every kind of whitespace. Keep a trailing
+        # parenthesis and embedded separators literal, as the path search does.
+        literals = [t.lower() for t in terms if re.search(r"[^\S \t]|\)$", t)]
         for r in store.search_repo_files(conn, free, ids, repo=one):
+            if literals:
+                content = (r["content"] or "").lower()
+                if not all(t in content for t in literals):
+                    continue
             rows.setdefault((r["repo"], r["path"]), r)
     if not blanks and "path" in targets:
         for r in store.search_repo_files(conn, None, ids, repo=one, path_like=terms):
             rows.setdefault((r["repo"], r["path"]), r)
-    if blanks and free:  # separators, searched for as text (see the docstring)
+    if blanks:
+        # A qualifier alone selects every candidate. A separator still has to occur in
+        # the content, with only spaces and tabs trimmed from the ends of the query.
         text = free if quals else q.strip(" \t")
         for r in store.search_repo_files(conn, None, ids, repo=one):
-            if text in (r["content"] or ""):
+            if not text or text in (r["content"] or ""):
                 rows.setdefault((r["repo"], r["path"]), r)
-    if not free:  # qualifier-only, which real also serves
-        for r in store.search_repo_files(conn, None, ids, repo=one):
-            rows.setdefault((r["repo"], r["path"]), r)
-    if not free and not quals:  # blanks alone, searched for as text (see the docstring)
-        rows = {k: r for k, r in rows.items() if q.strip(" \t") in (r["content"] or "")}
 
     matched = [
         r
@@ -4337,6 +4369,9 @@ async def search_code(
         and all(_code_path_match(r["path"], v) for v in quals.get("path", []))
         and all(_code_filename_match(r["path"], v) for v in quals.get("filename", []))
         and all(_code_extension_match(r["path"], v) for v in quals.get("extension", []))
+        and not any(_code_path_match(r["path"], v) for v in quals.get("-path", []))
+        and not any(_code_filename_match(r["path"], v) for v in quals.get("-filename", []))
+        and not any(_code_extension_match(r["path"], v) for v in quals.get("-extension", []))
     ]
     start = (page - 1) * per_page
     ab = _api_base(request)
@@ -6752,6 +6787,44 @@ def _milestone(row, owner, repo, api_base):
     }
 
 
+#: A label's members in a pull body, where real serves `description` ahead of `color` and `default`
+#: (all 102 labels on the pull listings of psf/requests and pallets/flask, read 2026-12-19). An
+#: issue body, a pull served as an issue among them, keeps `_label`'s order (98 labels, same day).
+_PULL_LABEL_ORDER = (
+    "id",
+    "node_id",
+    "name",
+    "description",
+    "color",
+    "default",
+    "archived_at",
+    "archived_by",
+)
+
+
+def _label(row, name: str) -> dict:
+    """A label as real serves it on an issue: one `id` for a name throughout a repository, and
+    `id`, `node_id`, `url`, `name`, `color`, `default`, `description`, `archived_at` and
+    `archived_by`, measured against api.github.com on 2026-12-15 on 181 labels of psf/requests,
+    pallets/flask and microsoft/vscode. A name in any case names one label:
+    `GET /repos/psf/requests/labels/{name}` with `Bug`, `bug` or `BUG` answered the label `Bug`, id
+    117744, on 2026-12-19. The `id` is a hash of the repository and the name in lower case into the
+    nine billion values a comment's id is drawn from, not an allocated id, so two of n names of one
+    repository meet on one with odds of about n²/1.8e10. `url` is left out: it names
+    `GET /repos/{owner}/{repo}/labels/{name}`, which Backlot does not serve."""
+    label_id = synth.github_comment_id(f"{row['repo']}:label:{name.lower()}")
+    return {
+        "id": label_id,
+        "node_id": synth.node_id("Label", label_id),
+        "name": name,
+        "color": "ededed",
+        "default": False,
+        "description": None,
+        "archived_at": None,
+        "archived_by": None,
+    }
+
+
 def _issue_number(row) -> int:
     """The number this document answers to — its own stored `number`, assigned at import (see
     backlot.importer.byo's `resolve_github_numbers`).
@@ -6810,16 +6883,7 @@ def _shared_obj(conn, owner: str, repo: str, row, api_base: str, version: str) -
         "locked": False,
         "active_lock_reason": None,
         "user": _gh_user(row["author_email"], api_base),
-        "labels": [
-            {
-                "id": synth.github_number(_seed(row) + lbl),
-                "name": lbl,
-                "color": "ededed",
-                "default": False,
-                "description": None,
-            }
-            for lbl in store.jcol(row, "labels")
-        ],
+        "labels": [_label(row, lbl) for lbl in store.jcol(row, "labels")],
         "assignees": assignees,
         "milestone": _milestone(row, owner, repo, api_base),
         "comments": len(store.github_comments(conn, row["repo"], row["number"], anchored=False)),
@@ -6920,6 +6984,7 @@ def _pr_obj(
     answer rather than a 404 — ``review_comment`` excepted, which real serves as a template too.
     """
     obj = _shared_obj(conn, owner, repo, row, api_base, version)
+    obj["labels"] = [{key: label[key] for key in _PULL_LABEL_ORDER} for label in obj["labels"]]
     sha = hashlib.sha1(_seed(row).encode()).hexdigest()
     number = obj["number"]
     repo_url = f"{api_base}/repos/{owner}/{repo}"

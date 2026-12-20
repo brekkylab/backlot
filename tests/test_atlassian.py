@@ -1887,13 +1887,17 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
 
 def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
-    each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`
-    and `_labels_from_jql`. Ann created two issues and bo one; cy reported bo's, and the other
-    two name no reporter, so they are served with their creator. In a row, `{ann_key}`, `{bo_key}`,
-    `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's issues,
-    `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a zero
-    before its number, `{todo_id}` and `{task_id}` are the ids of the status and the type ann's
-    issue serves, and `{ann}` is ann's account id."""
+    each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`,
+    `_labels_from_jql` and `_members_from_jql`. Ann created two issues and bo one; cy reported
+    bo's, and the other two name no reporter, so they are served with their creator. Ann's issue is
+    `High`, bo's `Highest`, and the third states no priority, so it is served as `Medium`. Ann's
+    issue has no resolution, the component export and the fix version V1; bo's is `Won't Do` with
+    export and ingest and no fix version; the third is `Done` with no component and V2. In a row,
+    `{ann_key}`, `{bo_key}`, `{ann_id}` and `{bo_id}` are the served keys and ids of ann's and bo's
+    issues, `{ann_key_lower}` is ann's key in lower case and `{ann_key_zero}` the same key with a
+    zero before its number, `{todo_id}`, `{task_id}` and `{high_id}` are the ids of the status, the
+    type and the priority ann's issue serves, `{done_id}`, `{export_id}` and `{v2_id}` the ids
+    served for `Done`, export and V2, and `{ann}` is ann's account id."""
     corpus = [
         {
             "source_type": "jira",
@@ -1905,14 +1909,18 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
             "status": status,
             "issuetype": issuetype,
             "labels": {"j1": ["v2", "security"], "j3": ["status"]}.get(doc_id, []),
+            "components": {"j1": ["export"], "j2": ["export", "ingest"]}.get(doc_id, []),
+            "fix_versions": {"j1": ["V1"], "j3": ["V2"]}.get(doc_id, []),
+            **({"resolution": {"j2": "Won't Do", "j3": "Done"}[doc_id]} if doc_id != "j1" else {}),
             **({"assignee": assignee} if assignee else {}),
+            **({"priority": priority} if priority else {}),
             **({"reporter": "cy.ray@x.com"} if doc_id == "j2" else {}),
             **({"content": "the creator is null"} if doc_id == "j1" else {}),
         }
-        for doc_id, title, assignee, status, issuetype in (
-            ("j1", "ann's", "ann.lee@x.com", "To Do", "Task"),
-            ("j2", "bo's", "bo.kim@x.com", "In Progress", "Bug"),
-            ("j3", "nobody's", None, "Done", "Task"),
+        for doc_id, title, assignee, status, issuetype, priority in (
+            ("j1", "ann's", "ann.lee@x.com", "To Do", "Task", "High"),
+            ("j2", "bo's", "bo.kim@x.com", "In Progress", "Bug", "Highest"),
+            ("j3", "nobody's", None, "Done", "Task", None),
         )
     ]
     ann = synth.atlassian_account_id("ann.lee@x.com")
@@ -2103,6 +2111,40 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         ('"assignee" is not EMPTY', ["ann's", "bo's"]),
         ('("status" = Done OR "status" != Done)', ["ann's", "bo's", "nobody's"]),
         ('NOT ("status" = "No Such Status")', ["ann's", "bo's", "nobody's"]),
+        ("priority = High", ["ann's"]),
+        ("priority = high", ["ann's"]),
+        ("priority = {high_id}", ["ann's"]),
+        ('priority = "{high_id}"', ["ann's"]),
+        ("priority = Medium", ["nobody's"]),
+        ("priority in (High, Nope)", ["ann's"]),
+        ("priority in (High, Highest)", ["ann's", "bo's"]),
+        ("priority != Medium", ["ann's", "bo's"]),
+        ("priority not in (High, Medium)", ["bo's"]),
+        ("priority = Nope", []),
+        ("priority is EMPTY", []),
+        ("priority = EMPTY", []),
+        ("priority != Nope", ["ann's", "bo's", "nobody's"]),
+        ("priority is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("priority != EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("statusCategory = Done", ["nobody's"]),
+        ("statusCategory = done", ["nobody's"]),
+        ("statusCategory = Complete", ["nobody's"]),
+        ("statusCategory = 3", ["nobody's"]),
+        ("statusCategory in (Done, Nope)", ["nobody's"]),
+        ('statusCategory = "In Progress"', ["bo's"]),
+        ("statusCategory = indeterminate", ["bo's"]),
+        ("statusCategory = 4", ["bo's"]),
+        ("statusCategory = new", ["ann's"]),
+        ("statusCategory = 2", ["ann's"]),
+        ('statusCategory in ("To Do", Done)', ["ann's", "nobody's"]),
+        ("statusCategory != Done", ["ann's", "bo's"]),
+        ("statusCategory not in (Done)", ["ann's", "bo's"]),
+        ("statusCategory = Nope", []),
+        ("statusCategory is EMPTY", []),
+        ("statusCategory = EMPTY", []),
+        ("statusCategory != Nope", ["ann's", "bo's", "nobody's"]),
+        ("statusCategory is not EMPTY", ["ann's", "bo's", "nobody's"]),
+        ("statusCategory != EMPTY", ["ann's", "bo's", "nobody's"]),
         ("labels = V2", ["ann's"]),
         ('labels = "v2"', ["ann's"]),
         ("labels = v", []),
@@ -2121,6 +2163,48 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         ("labels = v2 AND labels = security", ["ann's"]),
         ("labels = v2 AND labels = status", []),
         ('labels = "status" AND "status" = Done', ["nobody's"]),
+        ("resolution = Done", ["nobody's"]),
+        ("resolution = done", ["nobody's"]),
+        ("resolution = {done_id}", ["nobody's"]),
+        ("resolution in (Done, Nope)", ["nobody's"]),
+        ('resolution in (Done, "Won\'t Do")', ["bo's", "nobody's"]),
+        ("resolution = Unresolved", ["ann's"]),
+        ('resolution = "unresolved"', ["ann's"]),
+        ("resolution is EMPTY", ["ann's"]),
+        ("resolution = EMPTY", ["ann's"]),
+        ("resolution in (Unresolved, Done)", ["ann's", "nobody's"]),
+        ("resolution != Done", ["bo's"]),
+        ("resolution not in (Done)", ["bo's"]),
+        ("resolution not in (Unresolved, Done)", ["bo's"]),
+        ("resolution != Unresolved", ["bo's", "nobody's"]),
+        ("resolution is not EMPTY", ["bo's", "nobody's"]),
+        ("resolution != Nope", ["bo's", "nobody's"]),
+        ("resolution = Nope", []),
+        ("component = export", ["ann's", "bo's"]),
+        ("component = EXPORT", ["ann's", "bo's"]),
+        ("component = {export_id}", ["ann's", "bo's"]),
+        ("component in (ingest, Nope)", ["bo's"]),
+        ("components = ingest", ["bo's"]),
+        ("component in (ingest, EMPTY)", ["bo's", "nobody's"]),
+        ("component is EMPTY", ["nobody's"]),
+        ("component = EMPTY", ["nobody's"]),
+        ("component != ingest", ["ann's"]),
+        ("component not in (ingest)", ["ann's"]),
+        ("component != Nope", ["ann's", "bo's"]),
+        ("component is not EMPTY", ["ann's", "bo's"]),
+        ("component = Nope", []),
+        ('fixVersion = "V1"', ["ann's"]),
+        ('fixVersion = "v1"', ["ann's"]),
+        ('fixVersions = "V1"', ["ann's"]),
+        ("fixVersion = {v2_id}", ["nobody's"]),
+        ('fixVersion in ("V1", EMPTY)', ["ann's", "bo's"]),
+        ("fixVersion is EMPTY", ["bo's"]),
+        ('fixVersion != "V1"', ["nobody's"]),
+        ('fixVersion not in ("V1", "V2")', []),
+        ("fixVersion != nope", ["ann's", "nobody's"]),
+        ("fixVersion is not EMPTY", ["ann's", "nobody's"]),
+        ("fixVersion = nope", []),
+        ("resolution = Done AND component is EMPTY", ["nobody's"]),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
@@ -2133,7 +2217,7 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
                 params={
                     "jql": f"project = pay AND {clause}",
                     "maxResults": 50,
-                    "fields": "summary,status,issuetype",
+                    "fields": "summary,status,issuetype,priority,resolution,components,fixVersions",
                     **params,
                 },
             )
@@ -2155,6 +2239,10 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
             "bo_id": served["bo's"]["id"],
             "todo_id": served["ann's"]["fields"]["status"]["id"],
             "task_id": served["ann's"]["fields"]["issuetype"]["id"],
+            "high_id": served["ann's"]["fields"]["priority"]["id"],
+            "done_id": served["nobody's"]["fields"]["resolution"]["id"],
+            "export_id": served["ann's"]["fields"]["components"][0]["id"],
+            "v2_id": served["nobody's"]["fields"]["fixVersions"][0]["id"],
         }
         answers = {
             clause: titles(
@@ -2177,6 +2265,65 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         token = page["nextPageToken"]
         second, page = titles(key_clause, admin, maxResults=1, nextPageToken=token)
         assert sorted(first + second) == ["bo's", "nobody's"] and page["isLast"] is True
+
+
+def test_jira_search_ranks_priorities_in_comparisons(tmp_path):
+    """Each row is a comparison after `project = pay AND` and the summaries of the issues it keeps;
+    the measurement and the rule the rows follow are at `_priority_rank_from_jql`. An issue's
+    summary is the priority its record states, or `none` for the one that states none and is served
+    as `Medium`, so each of the five ranked priorities is in the corpus, `High` once more spelt
+    `high`, beside `Urgent`, which is none of them. In a row, `{medium_id}` and `{high_id}` are the
+    ids of the priorities `Medium` and `high` serve."""
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": f"p{n}",
+            "project": "pay",
+            "title": priority or "none",
+            "content": "c",
+            "author_email": "ann.lee@x.com",
+            "status": "To Do",
+            "issuetype": "Task",
+            **({"priority": priority} if priority else {}),
+        }
+        for n, priority in enumerate(
+            ("Highest", "High", "high", "Medium", None, "Low", "Lowest", "Urgent")
+        )
+    ]
+    rows = [
+        ("priority > Medium", ["High", "Highest", "high"]),
+        ("priority > {medium_id}", ["High", "Highest", "high"]),
+        ("priority >= Medium", ["High", "Highest", "Medium", "high", "none"]),
+        ("priority < Medium", ["Low", "Lowest"]),
+        ("priority <= Medium", ["Low", "Lowest", "Medium", "none"]),
+        ("priority > High", ["Highest"]),
+        ("priority < Low", ["Lowest"]),
+        ("priority >= {high_id}", ["High", "Highest", "high"]),
+        ("priority < Highest AND priority > Medium", ["High", "high"]),
+        ("priority = Urgent", ["Urgent"]),
+        ("priority > Nope", []),
+        ("priority ~ High", []),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+
+        def summaries(clause):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params={
+                    "jql": f"project = pay AND {clause}",
+                    "maxResults": 50,
+                    "fields": "summary,priority",
+                },
+            )
+            assert r.status_code == 200, r.text
+            return {i["fields"]["summary"]: i["fields"]["priority"] for i in r.json()["issues"]}
+
+        served = summaries("priority is not EMPTY")
+        ids = {"medium_id": served["Medium"]["id"], "high_id": served["high"]["id"]}
+        answers = {clause: sorted(summaries(clause.format(**ids))) for clause, _ in rows}
+        assert answers == {clause: want for clause, want in rows}
 
 
 def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypatch):
@@ -2403,11 +2550,11 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         ("assignee was in (EMPTY, (currentUser()))", everyone),
         ("assignee changed from (currentUser())", everyone),
         # a clause inside the values of another is no clause of the query
-        ('component = "x OR assignee was currentUser()"', everyone),
-        ('component = "x) AND assignee was currentUser()"', everyone),
-        ("component = f(assignee was currentUser())", everyone),
-        ("component = f(x, assignee changed to EMPTY)", everyone),
-        ("component in (assignee, x) AND assignee was currentUser()", was_bo),
+        ('affectedVersion = "x OR assignee was currentUser()"', everyone),
+        ('affectedVersion = "x) AND assignee was currentUser()"', everyone),
+        ("affectedVersion = f(assignee was currentUser())", everyone),
+        ("affectedVersion = f(x, assignee changed to EMPTY)", everyone),
+        ("affectedVersion in (assignee, x) AND assignee was currentUser()", was_bo),
     ]
     with corpus_client(tmp_path, corpus) as (client, settings):
         written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))

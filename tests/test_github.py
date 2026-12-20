@@ -2933,6 +2933,11 @@ _CODE_SEARCH_QUALIFIERS = {
     "path:pkg\x1chelper": [],
     "path:pkg\xa0helper": [],
     "helper)": [],
+    # a trailing mark is part of its term, as `)` is: only `helper(` occurs in the corpus
+    "helper,": [],
+    "helper.": [],
+    "helper(": [("codebase", "src/pkg/utils.py")],
+    "helper:": [],
     "repo:no-such-repo helper": [],
     # a path fragment is a LITERAL: SQL LIKE's own wildcards are not a search syntax, so `_`
     # finds the one path holding an underscore rather than standing in for any character

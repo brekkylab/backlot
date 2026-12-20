@@ -1667,6 +1667,36 @@ def test_slack_num_members_agrees_with_the_member_list(client, admin_h):
 _OWN_CHANNEL = "<the caller's own channel>"  # stands for an id only the test body can look up
 
 
+#: `include_num_members` as conversations.info reads it, measured against slack.com/api on
+#: 2026-12-15 with a user token on a public channel: not sent, an empty value, `0` and `false` in
+#: any case are off, and the other values below are on, a space and padded values included. A value
+#: sent twice is read by its last, and a form field of a POST as the query string's.
+_NUM_MEMBERS_FLAG = [
+    *(("GET", value, True) for value in ("1", "true", "True", "TRUE", "tRuE", "yes", "no", "on")),
+    *(("GET", value, True) for value in ("off", "t", "f", "2", "-1", "00", "0.0", "null")),
+    *(("GET", value, True) for value in (" ", " false", "false ", "0 ")),
+    *(("GET", value, False) for value in ("0", "false", "False", "FALSE", "", None)),
+    ("GET", ("0", "1"), True),
+    ("GET", ("1", "0"), False),
+    ("POST", "yes", True),
+]
+
+
+def test_slack_info_include_num_members_reads_a_boolean_as_the_vendor_does(client, admin_h):
+    """The `include_num_members` values sent to conversations.info count the channel's members or
+    leave them out."""
+    info = "/slack/api/conversations.info"
+    cid = _a_channel_id(client, admin_h)
+    answered = {}
+    for method, value, _ in _NUM_MEMBERS_FLAG:
+        sent = () if value is None else value if isinstance(value, tuple) else (value,)
+        fields = [("channel", cid), *(("include_num_members", item) for item in sent)]
+        how = {"params": fields} if method == "GET" else {"data": dict(fields)}
+        channel = client.request(method, info, headers=admin_h, **how).json()["channel"]
+        answered[method, value] = "num_members" in channel
+    assert answered == {(method, value): counted for method, value, counted in _NUM_MEMBERS_FLAG}
+
+
 _ABSENT_ARGUMENTS = [
     # An ABSENT required argument — the request is malformed, and no channel was ever named.
     ("conversations.info", {}, "invalid_arguments", ["channel"]),

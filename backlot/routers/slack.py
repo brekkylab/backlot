@@ -1969,7 +1969,7 @@ async def conversations_info(request: Request):
     # someone who may not read a word of it.
     if name is None or not _channel_visibility(request, conn, ids)(name):
         return _err("channel_not_found")
-    want_members = _param(request, "include_num_members") in ("1", "true", "True")
+    want_members = _flag(request, "include_num_members")
     ch = _info_channel(
         request,
         conn,

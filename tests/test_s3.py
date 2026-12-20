@@ -100,6 +100,11 @@ def _signed(base_url, path, token, method="GET", extra_headers=None, body=None):
     return httpx.request(method, url, headers=headers, content=body)
 
 
+def _httpx_sends(value: str) -> bool:
+    """Whether HTTPX sends a header value as written: ASCII with no whitespace at either end."""
+    return value.isascii() and value == value.strip()
+
+
 def _raw_response(method, url, headers):
     """Send header values as written, including whitespace HTTPX refuses to send."""
     from http.client import HTTPConnection
@@ -1815,13 +1820,12 @@ def test_list_objects_v2_carries_the_owner_under_fetch_owner_true(live_server):
         assert contents, query
         for c in contents:
             tags = [e.tag.removeprefix(NS) for e in c]
+            head = ["Key", "LastModified", "ETag", "ChecksumAlgorithm", "ChecksumType", "Size"]
             if owned:
-                assert tags == ["Key", "LastModified", "ETag", "Size", "Owner", "StorageClass"], (
-                    query
-                )
+                assert tags == [*head, "Owner", "StorageClass"], query
                 assert re.fullmatch("[0-9a-f]{64}", c.findtext(f"{NS}Owner/{NS}ID")), query
             else:
-                assert tags == ["Key", "LastModified", "ETag", "Size", "StorageClass"], query
+                assert tags == [*head, "StorageClass"], query
 
 
 def test_list_buckets_xml_shape(live_server):
@@ -2675,6 +2679,18 @@ _OBJECT_ORDER_ROWS = [
     ("present", "attributes", _attributes(","), 400, "InvalidRequest", "either missing or empty"),
     ("absent", "attributes", _attributes(","), *_BUCKET_ABSENT),
     ("tampered", "attributes", _attributes(",,"), *_SIGNATURE_MISMATCH),
+    # The spaces, tabs and 0xA0 `_attribute_names` tells apart, each row measured in this header.
+    ("absent", "attributes", _attributes("ETag, ObjectSize"), *_BUCKET_ABSENT),
+    ("present", "attributes", _attributes("\tETag\t"), *_argument_value("ETag\t")),
+    ("present", "attributes", _attributes("ETag,\tObjectSize"), *_argument_value("\tObjectSize")),
+    ("present", "attributes", _attributes("ETag,\xa0ObjectSize"), *_argument_value("\xa0ObjectSize")),
+    ("present", "attributes", _attributes("ETag,\t"), *_argument_value("\t")),
+    ("absent", "attributes", _attributes("ETag, "), *_BUCKET_ABSENT),
+    ("present", "attributes", _attributes("ETag, ,"), *_ARGUMENT_EMPTY),
+    ("absent", "attributes", _attributes("ETag ,  "), *_BUCKET_ABSENT),
+    ("present", "attributes", _attributes("ETag,  \t"), *_argument_value("\t")),
+    ("present", "attributes", _attributes("ETag,\t "), *_argument_value("\t")),
+    ("present", "attributes", _attributes(" ,ETag"), *_ARGUMENT_EMPTY),
     # A key the bucket does not hold, asked for by version or by part.
     ("missing", "versionId=null", {}, *_NULL_VERSION_MISSING),
     ("missing", "partNumber=1", {}, *_KEY_MISSING),
@@ -3078,7 +3094,10 @@ def test_an_objects_subresource_refusals_sit_where_real_puts_them(live_server):
             url, signed = _unsigned_or_v2(
                 base_url, path, settings.admin_token, where.removesuffix("-absent")
             )
-        r = httpx.get(url, headers=signed)
+        if all(map(_httpx_sends, headers.values())):
+            r = httpx.get(url, headers=signed)
+        else:
+            r = _raw_response("GET", url, signed.items())
         row = f"{where}-{query}" + "".join(f"-{name}:{value}" for name, value in headers.items())
         answers[row] = (
             r.status_code,
@@ -4481,6 +4500,13 @@ def test_s3_listings_read_optional_object_attributes(live_server):
             ("bogus,zzz", "bogus"),
             ("zzz,bogus", "zzz"),
             ("RestoreStatus,,bogus", ""),
+            # The spaces, tabs and 0xA0 ``backlot.routers.s3._attribute_names`` tells apart, each
+            # measured in this header on ListObjectsV2.
+            ("\tRestoreStatus\t", "RestoreStatus\t"),
+            ("RestoreStatus,\tRestoreStatus", "\tRestoreStatus"),
+            ("RestoreStatus,\xa0RestoreStatus", "\xa0RestoreStatus"),
+            ("RestoreStatus,\t", "\t"),
+            ("RestoreStatus, ", None),
         ):
             answer = (
                 (200, None, None, None, None)
@@ -4565,7 +4591,12 @@ def test_s3_listings_read_optional_object_attributes(live_server):
     for i, (method, path, sent, signed, answer) in enumerate(rows):
         lines = () if sent is None else sent if isinstance(sent, tuple) else (sent,)
         headers = [(header, line) for line in lines]
-        if signed:
+        if not all(map(_httpx_sends, lines)):
+            url, raw = _sign_get(
+                base_url, path, settings.admin_token, method=method, extra_headers=headers
+            )
+            r = _raw_response(method, url, raw.items())
+        elif signed:
             r = _signed(base_url, path, settings.admin_token, method=method, extra_headers=headers)
         else:
             r = httpx.request(method, base_url + path, headers=headers)
@@ -5133,6 +5164,11 @@ def test_boto3_list_objects_paginator_walks_the_bucket_and_keeps_marker_and_owne
     assert "Owner" not in s3.list_objects_v2(Bucket="eng-artifacts", MaxKeys=1)["Contents"][0]
     owned = s3.list_objects_v2(Bucket="eng-artifacts", MaxKeys=1, FetchOwner=True)
     assert owned["Contents"][0]["Owner"] == page["Contents"][0]["Owner"]
+    # ``backlot.routers.s3._LISTED_CHECKSUM`` as botocore reads it, against a HEAD in checksum mode.
+    for entry in (page["Contents"][0], owned["Contents"][0]):
+        head = s3.head_object(Bucket="eng-artifacts", Key=entry["Key"], ChecksumMode="ENABLED")
+        assert entry.get("ChecksumAlgorithm") == ["CRC64NVME"] and head["ChecksumCRC64NVME"]
+        assert entry.get("ChecksumType") == head["ChecksumType"] == "FULL_OBJECT"
 
 
 def test_boto3_reads_a_buckets_configuration_and_an_objects_and_gets_one_client_error_for_a_write(
@@ -7454,6 +7490,19 @@ def _versions(client, query, token):
     return ET.fromstring(r.text)
 
 
+def _named_checksums(root) -> set[tuple[str, str | None, str | None]]:
+    """Each kind of entry served, with the checksum algorithm and type it names."""
+    return {
+        (
+            tag,
+            c.findtext(f"{{{S3NS}}}ChecksumAlgorithm"),
+            c.findtext(f"{{{S3NS}}}ChecksumType"),
+        )
+        for tag in ("Contents", "Version", "CommonPrefixes")
+        for c in root.findall(f"{{{S3NS}}}{tag}")
+    }
+
+
 def _version_entries(root) -> list[str]:
     """Each Version's key and each CommonPrefixes' prefix, in the order they were served."""
     return [
@@ -7499,6 +7548,8 @@ def test_list_object_versions_is_each_key_as_its_one_null_version(
             "IsLatest",
             "LastModified",
             "ETag",
+            "ChecksumAlgorithm",
+            "ChecksumType",
             "Size",
             "Owner",
             "StorageClass",
@@ -7569,6 +7620,10 @@ def test_list_object_versions_rolls_up_by_delimiter_and_encodes_under_url(
         "run books/",
         "한글/",
     ]
+    assert _named_checksums(rolled) == {
+        ("Version", "CRC64NVME", "FULL_OBJECT"),
+        ("CommonPrefixes", None, None),
+    }
     assert rolled.findtext(f"{{{S3NS}}}Delimiter") == "/"
     assert _versions(big_bucket_client, "", token).find(f"{{{S3NS}}}Delimiter") is None
     assert _versions(big_bucket_client, "delimiter=", token).findtext(f"{{{S3NS}}}Delimiter") == ""
@@ -7755,6 +7810,10 @@ def test_every_contents_is_written_before_every_common_prefixes(
             c.tag.split("}")[1] for c in root if c.tag.endswith(("Contents", "CommonPrefixes"))
         ]
         assert kinds == ["Contents"] * 4 + ["CommonPrefixes"] * 2, query
+        assert _named_checksums(root) == {
+            ("Contents", "CRC64NVME", "FULL_OBJECT"),
+            ("CommonPrefixes", None, None),
+        }, query
     encoded = _listing(
         big_bucket_client, "list-type=2&encoding-type=url&delimiter=" + quote("/"), token
     )

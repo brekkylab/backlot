@@ -3,7 +3,7 @@
   "endpoints": [
     "https://developer.atlassian.com/cloud/confluence/swagger.v3.json"
   ],
-  "measured": "2026-11-17",
+  "measured": "2026-12-20",
   "operations": [
     {
       "operation": "DELETE /wiki/rest/api/content/{}/label",
@@ -458,10 +458,6 @@
       "status": "implemented",
       "params": {
         "_": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
-        "excerpt": {
           "kind": "missing_param",
           "severity": "gap"
         },

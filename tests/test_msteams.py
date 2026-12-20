@@ -419,14 +419,6 @@ def test_the_directory_filters_without_regard_to_case(client, admin_h):
         assert ava["id"] in {u["id"] for u in got["value"]}, expr
 
 
-def test_the_directory_ignores_top_without_equals(client, admin_h):
-    plain = client.get(f"{V1}/users", headers=admin_h).json()
-    for query in ("?$top", "?%24top"):
-        r = client.get(f"{V1}/users{query}", headers=admin_h)
-        assert r.status_code == 200, r.text
-        assert r.json() == plain
-
-
 _INVALID_TOP = (
     "Invalid value '{}' for $top query option found. The $top query option requires a "
     "non-negative integer value."
@@ -540,6 +532,72 @@ _DIRECTORY_EXPRESSION = "Invalid expression caused by operator '{}'."
             "Request_BadRequest",
             "Unrecognized query argument specified: 'select'.",
         ),
+        # Every other `$`-less name, read as `_directory_names` reads it.
+        ("bogus=", {}, "Request_BadRequest", "Unrecognized query argument specified: 'bogus'."),
+        ("BOGUS=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'BOGUS'."),
+        ("x%20y=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'x y'."),
+        ("x+y=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'x y'."),
+        ("%C3%A9=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'é'."),
+        ("__=1", {}, "Request_BadRequest", "Unrecognized query argument specified: '__'."),
+        (
+            "bogus=1&bogus=2",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'bogus'.",
+        ),
+        (
+            "zzz=1&bogus=2&zzz=3",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'zzz,bogus'.",
+        ),
+        (
+            "bogus=1&top=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'bogus,top'.",
+        ),
+        (
+            "top=1&bogus=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'top,bogus'.",
+        ),
+        (
+            "$top=0&bogus=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'bogus'.",
+        ),
+        (
+            "$orderby=bogus&bogus=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'bogus'.",
+        ),
+        (
+            "bogus=1&BOGUS=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'bogus'.",
+        ),
+        (
+            "ZZZ=1&bogus=1&zzz=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'ZZZ,bogus'.",
+        ),
+        ("bogus&zzz=1", {}, "Request_BadRequest", "Unrecognized query argument specified: 'zzz'."),
+        (
+            "CLIENT-REQUEST-ID=1&client-request-id=1",
+            {},
+            "Request_BadRequest",
+            "Unrecognized query argument specified: 'CLIENT-REQUEST-ID'.",
+        ),
+        ("api-version=1", {}, "BadRequest", "Query parameter api-version not allowed"),
+        ("bogus=1&api-version=1", {}, "BadRequest", "Query parameter api-version not allowed"),
+        ("API-VERSION=1", {}, "BadRequest", "Query parameter API-VERSION not allowed"),
+        ("api-version=1&$top=0", {}, "BadRequest", "Query parameter api-version not allowed"),
         (
             "$top=1&$top=2",
             {},
@@ -868,6 +926,41 @@ def test_the_directory_refuses_a_query_it_cannot_run(
     assert (err["code"], err["message"]) == (code, message)
 
 
+def test_the_directory_refuses_a_name_it_does_not_know_on_every_route(client, admin_h):
+    """`bogus` is refused on a single person as on the list, after the credential and before the
+    person is looked up. A name sent without an `=` is no name, and the names the directory passes
+    over are served on `/me` as on `/users`."""
+    unknown = (400, "Unrecognized query argument specified: 'bogus'.")
+    nobody = "Resource 'nobody@acme.com' does not exist or one of its queried reference-property "
+    rows = [
+        ("/me", "bogus=1", admin_h, unknown),
+        ("/users/ava@acme.com", "bogus=1", admin_h, unknown),
+        ("/users/nobody@acme.com", "bogus=1", admin_h, unknown),
+        ("/users/nobody@acme.com", "bogus", admin_h, (404, nobody + "objects are not present.")),
+        ("/users", "bogus=1", {}, (401, "Access token is empty.")),
+        ("/users", "%24top", admin_h, (200, None)),
+    ]
+    for path in ("/users", "/me"):
+        for query in (
+            "_=1",
+            "client-request-id=1",
+            "=1",
+            "$bogus=1",
+            "bogus",
+            "top",
+            "$top",
+            "api-version",
+            "client-request-id=1&CLIENT-REQUEST-ID=1",
+        ):
+            rows.append((path, query, admin_h, (200, None)))
+    answers = []
+    for path, query, headers, _ in rows:
+        r = client.get(f"{V1}{path}?{query}", headers=headers)
+        message = None if r.status_code == 200 else r.json()["error"]["message"]
+        answers.append((r.status_code, message))
+    assert answers == [row[3] for row in rows]
+
+
 @pytest.mark.parametrize(
     "top",
     ["%2B1", "%201", "1%20", "%091", "1%09", "%C2%A01", "1%E3%80%80", "%E2%80%A81", "01", "$TOP=1"],
@@ -952,6 +1045,101 @@ def test_the_directory_answers_an_advanced_query(client, admin_h):
         client.get(f"{V1}/users?$filter=businessPhones/any(p:p eq '1')", headers=h).json()["value"]
         == []
     )
+
+
+def test_the_directory_counts_as_text_only_an_advanced_query(client, admin_h):
+    """`/users/$count` answers in text the count `/users?$count=true` gives for the same filter or
+    search, ignores the other options a listing reads, and refuses what a listing refuses."""
+    h = {**admin_h, **_EVENTUAL}
+
+    def listed(query: str) -> int:
+        q = f"$count=true&{query}" if query else "$count=true"
+        return client.get(f"{V1}/users?{q}", headers=h).json()["@odata.count"]
+
+    def answer(r) -> tuple:
+        if r.status_code == 200:
+            return (200, r.headers["content-type"], r.text)
+        err = r.json()["error"]
+        return (r.status_code, err["code"], err["message"])
+
+    everyone = listed("")
+    assert everyone > 1
+    name = client.get(f"{V1}/users/ava@acme.com", headers=admin_h).json()["displayName"]
+    counted = [
+        ("/users/$count", "", h, ""),
+        ("/users/$COUNT", "", h, ""),
+        ("/users/$count/", "", h, ""),
+        ("/users/$count", "", {**admin_h, "ConsistencyLevel": "EVENTUAL"}, ""),
+    ]
+    for query in (
+        f"$filter=startswith(displayName,'{name[:2]}')",
+        "$filter=displayName eq 'nobody'",
+        "$filter=displayName ne 'x'",
+        f'$search="displayName:{name.split()[0][:2].lower()}"',
+    ):
+        counted.append(("/users/$count", query, h, query))
+    for query in (
+        "$top=1",
+        "$select=id",
+        "$select=bogus",
+        "$orderby=displayName",
+        "$orderby=bogus",
+        "$count=true",
+        "$count=false",
+    ):
+        counted.append(("/users/$count", query, h, ""))
+    rows = [
+        (path, query, headers, (200, "text/plain; charset=utf-8", str(listed(same))))
+        for path, query, headers, same in counted
+    ]
+    assert [row[3][2] for row in rows[:4]] == [str(everyone)] * 4
+    assert rows[5][3][2] == "0"
+    for query in (
+        "$filter=bogus eq 'x'",
+        "$filter=displayName eq",
+        "$skip=1",
+        "$top=0",
+        "$top=abc",
+    ):
+        rows.append(
+            ("/users/$count", query, h, answer(client.get(f"{V1}/users?{query}", headers=h)))
+        )
+    missing = (400, "Request_UnsupportedQuery", f"Raw count (/$count) {_ADVANCED}")
+    for query, headers in (
+        ("", admin_h),
+        ("", {**admin_h, "ConsistencyLevel": "session"}),
+        ("", {**admin_h, "ConsistencyLevel": ""}),
+        (f"$filter=startswith(displayName,'{name[:2]}')", admin_h),
+        ("$filter=bogus eq 'x'", admin_h),
+        ("$top=0", admin_h),
+    ):
+        rows.append(("/users/$count", query, headers, missing))
+    twice = [*admin_h.items(), *_EVENTUAL.items(), *_EVENTUAL.items()]
+    invalid = (400, "Request_BadRequest", "One or more headers are invalid.")
+    skip = (400, "Request_BadRequest", "'$skip' is not supported by the service.")
+    bogus = (400, "BadRequest", "'bogus' is not a valid count option.")
+    rows += [
+        ("/users/$count", "$count=bogus&$skip=1", admin_h, bogus),
+        ("/users/$count", "$count=bogus", twice, bogus),
+        ("/users/$count", "", twice, invalid),
+        ("/users/$count", "$skip=1", twice, invalid),
+        ("/users/$count", "$top=0", twice, invalid),
+        ("/users/$count", "$skip=1", admin_h, skip),
+        ("/users/$count", "$skip=1&$top=0", h, skip),
+    ]
+    rows.append(
+        (
+            "/users/$count",
+            "",
+            _EVENTUAL,
+            (401, "InvalidAuthenticationToken", "Access token is empty."),
+        )
+    )
+    answers = [
+        answer(client.get(f"{V1}{path}?{query}", headers=headers))
+        for path, query, headers, _ in rows
+    ]
+    assert answers == [row[3] for row in rows]
 
 
 def test_a_user_resolves_by_object_id_and_by_principal_name(client, admin_h):

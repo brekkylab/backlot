@@ -61,6 +61,8 @@ scalar TimelessDateOrDuration
 type Query {
   """One issue by its UUID **or** by its human identifier (`ENG-123`), as the real API accepts both."""
   issue(id: String!): Issue!
+  """The first issue a git branch name holds the identifier of (`feature/eng-123-title`), or null."""
+  issueVcsBranchSearch(branchName: String!): Issue
   issues(after: String, before: String, filter: IssueFilter, first: Int, includeArchived: Boolean, last: Int, orderBy: PaginationOrderBy, sort: [IssueSortInput!]): IssueConnection!
   """One team by its UUID **or** by its key (`ENG`)."""
   team(id: String!): Team!
@@ -645,6 +647,7 @@ type Document {
   workspaceAccess: DocumentShareRole
   isWorkspaceLevel: Boolean!
   teamPinnedResources: [TeamPinnedResource!]!
+  sharedWith: [DocumentSharedUser!]!
 }
 
 """Linear's `DocumentHeading`, with every field its introspection listed on 2026-12-18. The corpus
@@ -653,6 +656,13 @@ type DocumentHeading {
   title: String!
   level: Int!
   url: String!
+}
+
+"""Linear's `DocumentSharedUser`, with every field its introspection listed on 2026-12-19. The
+corpus holds no document, so `Document.sharedWith` never reaches one."""
+type DocumentSharedUser {
+  user: User!
+  role: DocumentShareRole!
 }
 
 """Linear's `DocumentShareRole`, its full member list as introspected on 2026-11-25."""

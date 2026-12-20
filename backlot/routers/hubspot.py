@@ -3216,6 +3216,7 @@ async def get_owner(ownerId: str, request: Request):
 
 _P_PROPERTIES = [qp("archived", "boolean"), qp("dataSensitivity"), qp("properties")]
 _DATA_SENSITIVITIES = ("highly_sensitive", "non_sensitive", "sensitive")
+_DATA_SENSITIVITY_BY_KEY = {_java_case_key(name): name for name in _DATA_SENSITIVITIES}
 _DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _DATETIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9:.]+(?:Z|[+-][0-9]{2}:?[0-9]{2})?)?")
 
@@ -3261,11 +3262,13 @@ def _asked_properties(request: Request, object_type: str) -> list[dict] | Respon
     """The definitions :func:`list_properties` and :func:`get_property` serve from, by name, or the
     answer that refuses the read. `archived` and `dataSensitivity` are each read from their first
     value, and either can leave none. A `dataSensitivity` of :data:`_WHITE_SPACE` alone is read as
-    none sent, and any other is read untrimmed: on both reads, `%20` and `%C2%A0` were served as
-    `non_sensitive`, and `%E2%80%8B` and `%20non_sensitive` were the 400 that names the value
-    (api.hubapi.com, the list on 2026-12-16 and one property on 2026-12-17). An `Accept` that does
-    not :func:`_admits_json` is the 406 :func:`_error_page` writes, ahead of the credential
-    (api.hubapi.com, 2026-12-16, both reads)."""
+    none sent, and any other is read untrimmed and matched as Java's `equalsIgnoreCase` matches
+    (:func:`_java_case_key`): on both reads, `%20` and `%C2%A0` were served as `non_sensitive`,
+    `%E2%80%8B` and `%20non_sensitive` were the 400 that names the value, and `ſensitive`,
+    `sensıtıve` and `SENSİTİVE` were read as `sensitive` and `non_ſenſitive` as `non_sensitive`
+    (api.hubapi.com, the list on 2026-12-16 and one property on 2026-12-17; the four spellings on
+    2026-12-17, both reads). An `Accept` that does not :func:`_admits_json` is the 406
+    :func:`_error_page` writes, ahead of the credential (api.hubapi.com, 2026-12-16, both reads)."""
     if not _admits_json(request.headers.get("accept") or "*/*"):
         return _error_page(request, 406, "Not Acceptable", {})
     caller = _caller(request)
@@ -3279,8 +3282,8 @@ def _asked_properties(request: Request, object_type: str) -> list[dict] | Respon
     if raw_sensitivity is None or not raw_sensitivity.strip(_WHITE_SPACE):
         sensitivity = "non_sensitive"
     else:
-        sensitivity = raw_sensitivity.lower()
-    if sensitivity not in _DATA_SENSITIVITIES:
+        sensitivity = _DATA_SENSITIVITY_BY_KEY.get(_java_case_key(raw_sensitivity))
+    if sensitivity is None:
         return _EscapedJSONResponse(
             status_code=400,
             content={

@@ -6787,6 +6787,44 @@ def _milestone(row, owner, repo, api_base):
     }
 
 
+#: A label's members in a pull body, where real serves `description` ahead of `color` and `default`
+#: (all 102 labels on the pull listings of psf/requests and pallets/flask, read 2026-12-19). An
+#: issue body, a pull served as an issue among them, keeps `_label`'s order (98 labels, same day).
+_PULL_LABEL_ORDER = (
+    "id",
+    "node_id",
+    "name",
+    "description",
+    "color",
+    "default",
+    "archived_at",
+    "archived_by",
+)
+
+
+def _label(row, name: str) -> dict:
+    """A label as real serves it on an issue: one `id` for a name throughout a repository, and
+    `id`, `node_id`, `url`, `name`, `color`, `default`, `description`, `archived_at` and
+    `archived_by`, measured against api.github.com on 2026-12-15 on 181 labels of psf/requests,
+    pallets/flask and microsoft/vscode. A name in any case names one label:
+    `GET /repos/psf/requests/labels/{name}` with `Bug`, `bug` or `BUG` answered the label `Bug`, id
+    117744, on 2026-12-19. The `id` is a hash of the repository and the name in lower case into the
+    nine billion values a comment's id is drawn from, not an allocated id, so two of n names of one
+    repository meet on one with odds of about n²/1.8e10. `url` is left out: it names
+    `GET /repos/{owner}/{repo}/labels/{name}`, which Backlot does not serve."""
+    label_id = synth.github_comment_id(f"{row['repo']}:label:{name.lower()}")
+    return {
+        "id": label_id,
+        "node_id": synth.node_id("Label", label_id),
+        "name": name,
+        "color": "ededed",
+        "default": False,
+        "description": None,
+        "archived_at": None,
+        "archived_by": None,
+    }
+
+
 def _issue_number(row) -> int:
     """The number this document answers to — its own stored `number`, assigned at import (see
     backlot.importer.byo's `resolve_github_numbers`).
@@ -6845,16 +6883,7 @@ def _shared_obj(conn, owner: str, repo: str, row, api_base: str, version: str) -
         "locked": False,
         "active_lock_reason": None,
         "user": _gh_user(row["author_email"], api_base),
-        "labels": [
-            {
-                "id": synth.github_number(_seed(row) + lbl),
-                "name": lbl,
-                "color": "ededed",
-                "default": False,
-                "description": None,
-            }
-            for lbl in store.jcol(row, "labels")
-        ],
+        "labels": [_label(row, lbl) for lbl in store.jcol(row, "labels")],
         "assignees": assignees,
         "milestone": _milestone(row, owner, repo, api_base),
         "comments": len(store.github_comments(conn, row["repo"], row["number"], anchored=False)),
@@ -6955,6 +6984,7 @@ def _pr_obj(
     answer rather than a 404 — ``review_comment`` excepted, which real serves as a template too.
     """
     obj = _shared_obj(conn, owner, repo, row, api_base, version)
+    obj["labels"] = [{key: label[key] for key in _PULL_LABEL_ORDER} for label in obj["labels"]]
     sha = hashlib.sha1(_seed(row).encode()).hexdigest()
     number = obj["number"]
     repo_url = f"{api_base}/repos/{owner}/{repo}"

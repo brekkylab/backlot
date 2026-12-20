@@ -721,11 +721,13 @@ def _jira_listed_project(request: Request, conn, ids, r, key: str, expand: set[s
     # `uuid`, and the 53 with a category adding `projectCategory` after `avatarUrls`. A next-gen
     # project on another site carried `entityId` and `uuid` after `properties` the same day.
     # Each of the 100 had a `self` ending in its `id`.
+    #
     # Jira Cloud, `GET /rest/api/3/project/search`, 2026-12-15: each `expand` value adds the
-    # member of its name and `url` adds nothing, in the order `expand self id key description
-    # lead issueTypes name avatarUrls projectKeys [projectCategory] projectTypeKey simplified
-    # style isPrivate permissions properties insight`; a project with no issue had `insight`
-    # `{"totalIssueCount": 0}` alone. `lead` is not served: the corpus names no project lead.
+    # member of its name and `url` adds nothing, in the order `expand`, `self`, `id`, `key`,
+    # `description`, `lead`, `issueTypes`, `name`, `avatarUrls`, `projectKeys`, `projectCategory`
+    # where there is one, `projectTypeKey`, `simplified`, `style`, `isPrivate`, `permissions`,
+    # `properties` and `insight`; a project with no issue had `insight` `{"totalIssueCount": 0}`
+    # alone. `lead` is not served: the corpus names no project lead.
     project = {
         "expand": "description,lead,issueTypes,url,projectKeys,permissions,insight",
         "self": f"{_site(request)}/rest/api/3/project/{project_id}",

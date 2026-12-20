@@ -10253,7 +10253,7 @@ def _search_options(request: Request) -> Response:
     """
     headers = {"Allow": errors_atlassian.CONFLUENCE_SEARCH_OPTIONS_ALLOW}
     accept = request.headers.get("accept")
-    # the decoded path picks the product only; the 400 echoes the header, not the path
+    # the decoded path picks the product only
     unparsed = errors_atlassian.not_acceptable(request.url.path, accept, jaxrs=True)
     if unparsed is not None and unparsed.status_code in (400, 500):
         if unparsed.status_code == 500:

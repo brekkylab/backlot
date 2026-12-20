@@ -724,6 +724,7 @@ Root `Query` fields:
 |---|---|
 | `issues` | |
 | `issue(id:)` | UUID *or* `ENG-123` |
+| `issueVcsBranchSearch(branchName:)` | the first issue the name holds the identifier of, or null |
 | `team(id:)` | UUID, key, or name |
 | `teams` | |
 | `comments` | |

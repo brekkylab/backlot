@@ -628,7 +628,7 @@ carry none and count against neither. Nothing is refused past either count.
 | `issue/{key}/comment` | `startAt`, `maxResults` (max 100), `orderBy` `created`/`+created`/`-created` |
 | `field` | |
 | `issueLinkType[/{id}]` | Lists none, and finds none by id, for a caller with no credential that resolves |
-| `project/search` | |
+| `project/search` | `expand` `description`\|`issueTypes`\|`projectKeys`\|`permissions`\|`insight`; `lead` is not served |
 | `project/{key}/role[/{id}]` | `{key}` is the key or the id `project/search` lists. Admin token only: any other caller who sees the project gets 401 `You cannot edit the configuration of this project.` |
 | `serverInfo` | |
 

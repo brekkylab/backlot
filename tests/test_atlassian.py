@@ -479,6 +479,71 @@ def test_atlassian_lists_only_the_containers_the_caller_can_open(tmp_path):
 
 
 @pytest.mark.parametrize(
+    "who, insight, issue_types",
+    [
+        (
+            "admin",
+            {"totalIssueCount": 2, "lastIssueUpdateTime": "2026-02-03T09:00:00.000+0000"},
+            ["Bug", "Task"],
+        ),
+        (
+            "bob@acme.com",
+            {"totalIssueCount": 2, "lastIssueUpdateTime": "2026-02-03T09:00:00.000+0000"},
+            ["Bug", "Task"],
+        ),
+        (
+            "ava@acme.com",
+            {"totalIssueCount": 1, "lastIssueUpdateTime": "2026-02-01T09:00:00.000+0000"},
+            ["Task"],
+        ),
+    ],
+)
+def test_jira_project_search_expansions_read_only_the_issues_the_caller_can_see(
+    tmp_path, who, insight, issue_types
+):
+    """`project/search` lists a project to a caller who can see one of its issues while others stay
+    hidden, so `insight` and `issueTypes` count and type only the issues that caller can open: ava,
+    who cannot open bob's private Bug, is told neither that it exists nor when it changed."""
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": "j-open",
+            "project": "payments",
+            "title": "Gateway 502s",
+            "content": "Body.",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "issuetype": "Task",
+            "updated": "2026-02-01T09:00:00Z",
+        },
+        {
+            "source_type": "jira",
+            "doc_id": "j-shut",
+            "project": "payments",
+            "title": "Key leak",
+            "content": "Body.",
+            "author_email": "bob@acme.com",
+            "visibility": "private",
+            "issuetype": "Bug",
+            "updated": "2026-02-03T09:00:00Z",
+        },
+    ]
+    settings = tiny_corpus(tmp_path, corpus)
+    written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+    tokens = {u["email"]: u["token"] for u in written["users"]} | {"admin": written["admin_token"]}
+    with client_for(settings, reload=True) as c:
+        r = c.get(
+            "/atlassian/rest/api/3/project/search",
+            params={"expand": "insight,issueTypes"},
+            headers={"Authorization": f"Bearer {tokens[who]}"},
+        )
+    [project] = r.json()["values"]
+    assert project["name"] == "payments"
+    assert project["insight"] == insight
+    assert [t["name"] for t in project["issueTypes"]] == issue_types
+
+
+@pytest.mark.parametrize(
     "order_by, refused",
     [
         ("bogus", "bogus"),
@@ -817,20 +882,30 @@ def test_jira_search_and_issue_read_fields_as_real_does(client, admin_h):
 
 def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
     """`project/search` applies `query`, `keys`, `typeKey` and `categoryId`, so a value that
-    matches no project is an empty page (`_jira_project_kept`)."""
+    matches no project is an empty page (`_jira_project_kept`), and adds the members `expand`
+    names."""
     settings = tiny_corpus(
         tmp_path,
         [
             {
                 "source_type": "jira",
-                "doc_id": f"issue-{name}",
+                "doc_id": f"issue-{n}",
                 "project": name,
                 "title": name,
                 "content": "Issue",
                 "author_email": "a@x.com",
                 "visibility": "public",
+                **extra,
             }
-            for name in ("scrum", "orders")
+            for n, (name, extra) in enumerate(
+                [
+                    ("scrum", {"issuetype": "Story", "updated": "2026-03-02T10:00:00Z"}),
+                    ("scrum", {"issuetype": "Bug", "updated": "2026-03-04T08:30:00Z"}),
+                    ("scrum", {"issuetype": "Story", "updated": "2026-03-03T10:00:00Z"}),
+                    # no type and no `updated`: a Task updated an hour after it was created
+                    ("orders", {"created": "2026-01-05T00:00:00Z"}),
+                ]
+            )
         ],
     )
     with client_for(settings, reload=True) as client:
@@ -913,6 +988,101 @@ def test_jira_project_search_filters_by_query_keys_type_and_category(tmp_path):
         assert keys_of({"typeKey": ","}) == all_keys
         assert keys_of({"categoryId": " "}) == all_keys
         assert keys_of({"categoryId": "-1"}) == []
+
+        # `expand`: each value adds the member of its name where real lists it, but `lead` and
+        # `url`, which add nothing; the issue types are those the project's issues serve, by name.
+        assert [project["name"] for project in projects] == ["orders", "scrum"]
+        served = client.get(
+            "/atlassian/rest/api/3/search/jql",
+            params={"jql": "project in (orders, scrum)", "fields": "issuetype"},
+            headers=admin_h,
+        ).json()["issues"]
+        types = {
+            issue["fields"]["issuetype"]["name"]: issue["fields"]["issuetype"] for issue in served
+        }
+        assert sorted(types) == ["Bug", "Story", "Task"]
+        expanded = {
+            one["key"]: {
+                "description": "",
+                "issueTypes": [types["Task"]],
+                "projectKeys": [one["key"]],
+                "permissions": {"canEdit": False},
+                "insight": {
+                    "totalIssueCount": 1,
+                    "lastIssueUpdateTime": "2026-01-05T01:00:00.000+0000",
+                },
+            },
+            other["key"]: {
+                "description": "",
+                "issueTypes": [types["Bug"], types["Story"]],
+                "projectKeys": [other["key"]],
+                "permissions": {"canEdit": False},
+                "insight": {
+                    "totalIssueCount": 3,
+                    "lastIssueUpdateTime": "2026-03-04T08:30:00.000+0000",
+                },
+            },
+        }
+        order = [
+            "expand",
+            "self",
+            "id",
+            "key",
+            "description",
+            "issueTypes",
+            "name",
+            "avatarUrls",
+            "projectKeys",
+            "projectTypeKey",
+            "simplified",
+            "style",
+            "isPrivate",
+            "permissions",
+            "properties",
+            "insight",
+        ]
+        plain = list(projects[0])
+        every = "description,lead,issueTypes,url,projectKeys,permissions,insight"
+        rows = [
+            ({"expand": "description"}, {"description"}),
+            ({"expand": "issueTypes"}, {"issueTypes"}),
+            ({"expand": "projectKeys"}, {"projectKeys"}),
+            ({"expand": "permissions"}, {"permissions"}),
+            ({"expand": "insight"}, {"insight"}),
+            (
+                {"expand": every},
+                {"description", "issueTypes", "projectKeys", "permissions", "insight"},
+            ),
+            ({"expand": "lead"}, set()),
+            ({"expand": "url"}, set()),
+            ({"expand": "lead,projectKeys"}, {"projectKeys"}),
+            ([("expand", "lead"), ("expand", "insight")], {"insight"}),
+            ({"expand": " insight"}, {"insight"}),
+            ({"expand": "LEAD"}, set()),
+            ({"expand": "bogus"}, set()),
+            ({"expand": "issueTypes.statuses"}, set()),
+        ]
+        answered = []
+        for params, _ in rows:
+            response = client.get(
+                "/atlassian/rest/api/3/project/search", params=params, headers=admin_h
+            )
+            answered.append(
+                [
+                    (list(p), {m: v for m, v in p.items() if m not in plain})
+                    for p in response.json()["values"]
+                ]
+            )
+        assert answered == [
+            [
+                (
+                    [m for m in order if m in plain or m in added],
+                    {m: expanded[p["key"]][m] for m in order if m in added},
+                )
+                for p in projects
+            ]
+            for _, added in rows
+        ]
 
 
 @pytest.fixture(scope="module")

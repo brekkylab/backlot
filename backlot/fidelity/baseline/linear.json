@@ -5978,10 +5978,12 @@
           "severity": "gap"
         },
         "issueVcsBranchSearch": {
-          "status": "missing",
-          "type": "Issue",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented",
+          "args": {
+            "branchName": {
+              "status": "implemented"
+            }
+          }
         },
         "issues": {
           "status": "implemented",

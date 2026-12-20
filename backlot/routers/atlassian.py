@@ -209,6 +209,7 @@ _P_CQL = {
         qp("cql", required=True),
         qp("cqlcontext"),
         qp("cursor"),
+        qp("excerpt"),
         qp("limit", "integer"),
         qp("start", "integer"),
     ]
@@ -712,6 +713,63 @@ def _jira_project_kept(
     return category is None
 
 
+def _jira_listed_project(request: Request, conn, ids, r, key: str, expand: set[str]) -> dict:
+    """One project as `project/search` lists it, with the members `expand` names."""
+    project_id = _jira_project_id(r["name"])
+    # The members real answers for a classic project with no category, in the order it lists
+    # them. Measured 2026-12-02 on the 100 projects ecosystem.atlassian.net lists anonymously:
+    # every one classic, with this `expand` and an empty `properties` and with no `entityId` or
+    # `uuid`, and the 53 with a category adding `projectCategory` after `avatarUrls`. A next-gen
+    # project on another site carried `entityId` and `uuid` after `properties` the same day.
+    # Each of the 100 had a `self` ending in its `id`.
+    #
+    # Jira Cloud, `GET /rest/api/3/project/search`, 2026-12-15: each `expand` value adds the
+    # member of its name and `url` adds nothing, in the order `expand`, `self`, `id`, `key`,
+    # `description`, `lead`, `issueTypes`, `name`, `avatarUrls`, `projectKeys`, `projectCategory`
+    # where there is one, `projectTypeKey`, `simplified`, `style`, `isPrivate`, `permissions`,
+    # `properties` and `insight`; a project with no issue had `insight` `{"totalIssueCount": 0}`
+    # alone. `lead` is not served: the corpus names no project lead.
+    project = {
+        "expand": "description,lead,issueTypes,url,projectKeys,permissions,insight",
+        "self": f"{_site(request)}/rest/api/3/project/{project_id}",
+        "id": project_id,
+        "key": key,
+    }
+    if "description" in expand:
+        project["description"] = ""
+    # Of the issues the caller can see alone: a token lists a project while some of its issues
+    # stay hidden, and counting those would disclose them.
+    issues = (
+        store.list_documents(conn, "jira", r["name"], ids, limit=100_000)
+        if expand & {"issueTypes", "insight"}
+        else []
+    )
+    if "issueTypes" in expand:
+        # Live, the order is the project's issue type scheme's: on a public Jira Cloud site on
+        # 2026-12-20, seven of eight projects listed theirs neither by name nor by id. A corpus
+        # states no scheme, so the types are by name here.
+        types = {t["name"]: t for t in (_issuetype(i["issuetype"], i["key"]) for i in issues)}
+        project["issueTypes"] = [types[name] for name in sorted(types)]
+    project |= {"name": r["name"], "avatarUrls": synth.avatar_urls("proj:" + key)}
+    if "projectKeys" in expand:
+        project["projectKeys"] = [key]
+    project |= {
+        "projectTypeKey": _JIRA_PROJECT_TYPE,
+        "simplified": False,
+        "style": "classic",
+        "isPrivate": False,
+    }
+    if "permissions" in expand:
+        project["permissions"] = {"canEdit": False}
+    project["properties"] = {}
+    if "insight" in expand:
+        project["insight"] = {"totalIssueCount": len(issues)}
+        if issues:
+            updated = max(_jira_times(i)[1] for i in issues)
+            project["insight"]["lastIssueUpdateTime"] = synth.jira_datetime(updated)
+    return project
+
+
 @router.get(
     "/rest/api/3/project/search",
     openapi_extra={
@@ -720,6 +778,7 @@ def _jira_project_kept(
             qp("maxResults", "integer"),
             qp("query"),
             qp("keys"),
+            qp("expand"),
             qp("typeKey"),
             qp("categoryId", "integer"),
             qp("status"),
@@ -755,35 +814,20 @@ async def jira_project_search(request: Request):
     conn = auth.conn(request)
     caller = _jira_caller(request)
     ids = auth.visible_ids(request, caller)
-    values = []
-    for r in _reachable_projects(conn, ids):
-        key = _project_key(conn, r["name"])
-        if not _jira_project_kept(request, r["name"], key, category, statuses):
-            continue
-        project_id = _jira_project_id(r["name"])
-        # The members real answers for a classic project with no category, in the order it lists
-        # them. Measured 2026-12-02 on the 100 projects ecosystem.atlassian.net lists anonymously:
-        # every one classic, with this `expand` and an empty `properties` and with no `entityId` or
-        # `uuid`, and the 53 with a category adding `projectCategory` after `avatarUrls`. A next-gen
-        # project on another site carried `entityId` and `uuid` after `properties` the same day.
-        # Each of the 100 had a `self` ending in its `id`.
-        values.append(
-            {
-                "expand": "description,lead,issueTypes,url,projectKeys,permissions,insight",
-                "self": f"{_site(request)}/rest/api/3/project/{project_id}",
-                "id": project_id,
-                "key": key,
-                "name": r["name"],
-                "avatarUrls": synth.avatar_urls("proj:" + key),
-                "projectTypeKey": _JIRA_PROJECT_TYPE,
-                "simplified": False,
-                "style": "classic",
-                "isPrivate": False,
-                "properties": {},
-            }
+    expand = _jira_expand_tokens(_str_param(request, "expand"))
+    kept = [
+        (r, key)
+        for r in _reachable_projects(conn, ids)
+        if _jira_project_kept(
+            request, r["name"], key := _project_key(conn, r["name"]), category, statuses
         )
-    total = len(values)
-    page = values[start : start + limit]
+    ]
+    total = len(kept)
+    # Built for the page alone: an expansion reads the project's issues.
+    page = [
+        _jira_listed_project(request, conn, ids, r, key, expand)
+        for r, key in kept[start : start + limit]
+    ]
     answer = {"self": _project_search_link(request, start, limit)}
     if start + len(page) < total:
         answer["nextPage"] = _project_search_link(request, start + limit, limit)
@@ -3865,6 +3909,20 @@ _CONFLUENCE_STORAGE_ENTITIES = {
 _CONFLUENCE_RENDERED_ENTITIES = str.maketrans(
     {'"': "&quot;", "&": "&amp;", "<": "&lt;", ">": "&gt;"}
 )
+#: A search row's escaped `title` and `excerpt` write `&`, `<`, `>`, `"` and `'` as these entities
+#: and no other character changed, measured on `GET /wiki/rest/api/search` against Confluence Cloud
+#: on 2026-12-15.
+_CONFLUENCE_SEARCH_ENTITIES = str.maketrans(
+    {'"': "&quot;", "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;"}
+)
+#: A search's `excerpt` mode, in exact case, to how many characters of the text a row's `excerpt`
+#: keeps and whether it then escapes them. Any other value gives `""`.
+_CQL_EXCERPT_MODES = {
+    "highlight": (360, True),
+    "highlight_unescaped": (360, False),
+    "indexed": (50, True),
+    "indexed_unescaped": (50, False),
+}
 
 
 def _storage(content: str) -> str:
@@ -4919,9 +4977,12 @@ async def confluence_cql_search(request: Request):
         for term in (_str_param(request, "expand", "") or "").split(",")
         if term.startswith("content.")
     )
+    excerpt_mode = (request.query_params.getlist("excerpt") or ["highlight"])[0]
+    cut, escape = _CQL_EXCERPT_MODES.get(excerpt_mode, (0, False))
     results = []
     for r in rows:
         page = _confluence_page(conn, request, r, content_expand, search=True)
+        excerpt = r["content"][:cut]
         last_modified = _confluence_ts(r["updated_ts"], r["created_ts"], r["id"])
         key = synth.confluence_space_key(r["space"])
         # Measured on Confluence Cloud on 2026-12-08 over its nine pages: a page row carried the
@@ -4935,12 +4996,20 @@ async def confluence_cql_search(request: Request):
         results.append(
             {
                 "content": page,
-                "title": r["title"],
                 # On Confluence Cloud a search result's `excerpt` stopped partway through the page's
                 # text at 334 characters on one page and at 360 on another, measured 2026-12-08 and
                 # 2026-12-09: no one count of characters gives both stops, and this server stops at
-                # the longer.
-                "excerpt": r["content"][:360],
+                # the longer. Measured on 2026-12-15, `indexed` and `indexed_unescaped` stopped at
+                # 50, the entities came after the cut, of a repeated `excerpt` the first was read,
+                # and the `title` was escaped only under `highlight`, sent or not. On 2026-12-19
+                # the `title` was as stored, and the `excerpt` `""`, under `HIGHLIGHT`, an
+                # `excerpt` with no value and `highlight,none`.
+                "title": (
+                    r["title"].translate(_CONFLUENCE_SEARCH_ENTITIES)
+                    if excerpt_mode == "highlight"
+                    else r["title"]
+                ),
+                "excerpt": excerpt.translate(_CONFLUENCE_SEARCH_ENTITIES) if escape else excerpt,
                 "url": page["_links"]["webui"],
                 "resultGlobalContainer": {
                     "title": r["space"],
@@ -10257,7 +10326,7 @@ def _search_options(request: Request) -> Response:
     """
     headers = {"Allow": errors_atlassian.CONFLUENCE_SEARCH_OPTIONS_ALLOW}
     accept = request.headers.get("accept")
-    # the decoded path picks the product only; the 400 echoes the header, not the path
+    # the decoded path picks the product only
     unparsed = errors_atlassian.not_acceptable(request.url.path, accept, jaxrs=True)
     if unparsed is not None and unparsed.status_code in (400, 500):
         if unparsed.status_code == 500:

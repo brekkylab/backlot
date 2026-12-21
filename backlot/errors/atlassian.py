@@ -103,8 +103,9 @@ CONFLUENCE_NOT_PERMITTED_BODY = json.dumps(
 #: case (`%3c` as `%3C`, `%c3%a9` as `%C3%A9`); its conversion 400 and 405 gave the same answer for
 #: the eighteen escapes tried on them (2026-10-17). Confluence's `null for uri:` 404 (2026-10-17)
 #: decodes RFC 3986's unreserved characters alone and echoes any other escape as it arrived (`%21`
-#: as `%21`, `%3c` as `%3c`). Both decode one layer only: `%2541` stays `%2541`. `%3B` and `%5C`,
-#: and Confluence's `%2F` and Jira's `%5B` and `%5D`, get another answer than an echo.
+#: as `%21`, `%3c` as `%3c`). Both decode one layer only: `%2541` stays `%2541`. `%3B`, escaped
+#: once or more (`%253B`), and `%5C`, and Confluence's `%2F` and Jira's `%5B` and `%5D`, get another
+#: answer than an echo.
 _JIRA_ECHO_DECODES = "!$&'()*+,-./:=@_~"
 _CONFLUENCE_ECHO_DECODES = "-._~"
 #: An escape, or one of the characters both products echo as their escape, the hex in upper case,
@@ -3356,6 +3357,14 @@ def _decoded_twice(text: str) -> str:
     return unquote(unquote(text))
 
 
+def _decoded_through(text: str) -> str:
+    """``text`` percent-decoded until no escape in it decodes, the depth the edge reads a `;` to
+    (:func:`front_door`)."""
+    while (decoded := unquote(text)) != text:
+        text = decoded
+    return text
+
+
 #: An HTML entity the firewall resolves, which is one terminated by a semicolon: `&lt;` is read
 #: and `&lt` (no semicolon) is not, measured 2026-10-12 (`&ltscript` serves where `&lt;script`
 #: refuses). Python's :func:`html.unescape` resolves the semicolon-less legacy forms too, so this
@@ -3497,7 +3506,12 @@ def front_door(
     403 and a `PATCH` on one is the firewall's; then the edge's 400 for a `;` anywhere in the path,
     bare or as `%3B` (2026-10-19, each spelling: behind `%00`, a `PROPFIND` and the firewall's
     `..;/` or `..%3B/`, ahead of the gateway's `PATCH` on both products and of Tomcat's encoded
-    slash and backslash); then the gateway's `PATCH` (:data:`GATEWAY_REFUSED`). The `;` refusal is
+    slash and backslash), or escaped more than once, read with its escapes decoded until none is
+    left (:func:`_decoded_through`; the same day: `%253B` in either case, each depth from there to
+    `%25252525253B`, `%25%33%42` and `%2525%33%42` refused, on Jira's API, on Confluence's and at
+    `/browse/`, where `%2533B`, which decodes to `3B`, and `%25x` reached Jira's 404; behind `%00`,
+    a `PROPFIND`, a tag the firewall names and its `..%253B/`, ahead of the gateway's `PATCH` on
+    both products); then the gateway's `PATCH` (:data:`GATEWAY_REFUSED`). The `;` refusal is
     JSON where `Accept` holds `application/json` as spelled, wherever it stands and whatever its `q`
     (`text/html, application/json` and `application/json;q=0, text/html` were JSON,
     `APPLICATION/JSON` the page), and the page (:data:`_EDGE_PAGE_400`) for anything else, none
@@ -3539,7 +3553,7 @@ def front_door(
     collapsed = re.sub(r"/{2,}", "/", raw_path)
     confluence = collapsed == WIKI or collapsed.startswith(f"{WIKI}/")
     encoded = collapsed.lower()
-    if ";" in encoded or "%3b" in encoded:
+    if ";" in _decoded_through(collapsed):
         # the gateway's ids where no `;` is bare (:data:`_EDGE_JSON_400`)
         layer = "cdn edge" if ";" in encoded else "gateway"
         edge = {"Access-Control-Allow-Origin": "*"}

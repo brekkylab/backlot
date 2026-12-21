@@ -219,7 +219,8 @@ _JSON = "application/json;charset=utf-8"
 #: The reads whose answers carry `X-Content-Type-Options: nosniff` and whose `GET` with an
 #: `Accept` that admits no JSON is the 406 :func:`_error_page` writes, ahead of the credential:
 #: the account, the owners, a type's properties and a list's memberships (api.hubapi.com,
-#: 2026-12-16). Their 405 was not measured and stays the router's.
+#: 2026-12-16). Their 405 stays the router's, though on 2026-12-21 `DELETE /crm/v3/owners` was a
+#: 405 with `Allow: GET,OPTIONS`, `nosniff` and no body.
 _NOSNIFF_READS = re.compile(
     r"/account-info/v3/details|/crm/v3/owners|/crm/v3/properties/[^/]+"
     r"|/crm/v3/lists/[^/]+/memberships"
@@ -243,7 +244,8 @@ def correlation_id(method: str, path: str, query: str) -> str:
 
 async def correlate(request: Request, response: Response) -> Response:
     """``response`` as real sends it: with :func:`correlation_id`'s header, a JSON content type that
-    names its charset, and an error body's `correlationId`.
+    names its charset, an error body's `correlationId`, and `nosniff` on the reads `_NOSNIFF_READS`
+    names, their 405 aside.
 
     Measured against api.hubapi.com on 2026-09-30, over 165 answers, and on 2026-10-18, over 100:
     the header came on every answer but the 404 its front gives a path no route serves
@@ -2633,9 +2635,8 @@ def _answered_ahead(method: str, path: str, accept: str | None) -> tuple[int, st
     path = path.removeprefix("/hubspot")
     allowed = next((methods for route, methods in _ALLOWED_METHODS if route.fullmatch(path)), None)
     if allowed is None:
-        # The account, the owners and a list's memberships go to the 406 alone: their 405 was
-        # not measured (api.hubapi.com, 2026-12-16) and stays the router's. A type's properties
-        # answer the same 406 from `_asked_properties`.
+        # The account, the owners and a list's memberships go to the 406 alone (`_NOSNIFF_READS`).
+        # A type's properties answer the same 406 from `_asked_properties`.
         if (
             method == "GET"
             and _NOSNIFF_READS.fullmatch(path)

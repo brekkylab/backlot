@@ -6188,6 +6188,11 @@ async def drive_files_list(request: Request):
     offset = decode_cursor_or_none(gerr.first_repeat(params, "pageToken"))
     if offset is None:
         raise gerr.invalid_value("pageToken")
+    # Owner values that stay non-ASCII after lower-casing returned Drive's Internal Error
+    # (files.list, 2026-12-17), even non-ASCII spaces beside an otherwise valid address.
+    # U+212A lower-cases to ASCII "k" and is served, including within an owner's address.
+    if any(t.field == "owners" and not t.value.lower().isascii() for t in _drive_q_terms(query)):
+        raise gerr.drive_internal_error()
     if _drive_starred_after_another_key(gerr.first_repeat(params, "orderBy")):
         raise gerr.drive_internal_error()
     mask = gerr.first_repeat(params, "fields")

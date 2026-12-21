@@ -6769,12 +6769,13 @@ def _repo_obj(
     }
 
 
-def _fork_repo_obj(full_name: str, base_repo: dict, author: dict, api_base: str = "") -> dict:
+def _fork_repo_obj(conn, full_name: str, base_repo: dict, author: dict, api_base: str = "") -> dict:
     """The fork a pull's head lives in, as `head.repo` names it.
 
     A corpus states a fork only as the `head_repo` of a pull, so this carries the members that
     name no route of Backlot's and nothing a route would have to answer for. Its owner is the
-    pull's author when the fork's login is the author's, and otherwise a `User` with that login.
+    account the fork's login names, the pull's author or another of the corpus's users, so a login
+    keeps one `id` across the pulls from its fork; a login no user has is a `User` with that login.
     Measured on api.github.com, 2026-12-15, over the open and closed pulls of four public
     repositories (690 pulls): `base.user` was always the repository's owner and `base.repo` the
     repository's object, a same-repo head named the same, and on 421 pulls from a live fork
@@ -6784,7 +6785,11 @@ def _fork_repo_obj(full_name: str, base_repo: dict, author: dict, api_base: str 
     if fork_owner == author["login"]:
         owner_obj = author
     else:
-        owner_obj = _gh_user(f"{fork_owner}@fork", api_base)
+        email = next(
+            (e for e in store.all_user_emails(conn) if synth.github_login(e) == fork_owner),
+            f"{fork_owner}@fork",
+        )
+        owner_obj = _gh_user(email, api_base)
     rid = synth.github_user_id(full_name)
     return {
         "id": rid,
@@ -7076,7 +7081,7 @@ def _pr_obj(
     if head_repo == base_repo["full_name"]:
         head_side_repo = base_repo
     else:
-        head_side_repo = _fork_repo_obj(head_repo, base_repo, obj["user"], api_base)
+        head_side_repo = _fork_repo_obj(conn, head_repo, base_repo, obj["user"], api_base)
     obj.update(
         {
             # A PR's issue view and its pull view are two DISTINCT nodes on real GitHub, so this

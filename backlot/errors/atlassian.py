@@ -671,6 +671,77 @@ def cql_invalid_offset(value: str) -> AtlassianError:
     return _service_refusal(400, "api.BadRequestException", f"Invalid offset : {value}")
 
 
+def cql_recents_page_size_exceeded() -> AtlassianError:
+    """The CQL search's refusal of a `recentlyViewedContent` whose count and offset together pass
+    200: `id in recentlyViewedContent(201)` answered it, and so did `(1, 200)`, `(200, 1)` and
+    `(5, 2147483642)`, where `(200)` and `(200, 0)` ran (Confluence Cloud, 2026-11-28). Which calls
+    reach it is ``routers.atlassian._cql_function_cannot_run``'s."""
+    return _service_refusal(
+        400, "api.BadRequestException", "Recents CQL query page size exceeds limit"
+    )
+
+
+def cql_recents_limit_exceeded(error_id: str) -> AtlassianError:
+    """The CQL search's refusal of a `recentlyViewedContent` whose count and offset together pass a
+    Java `int`: its message is a JSON error list, as `id in recentlyViewedContent(5, 2147483643)`
+    answered (Confluence Cloud, 2026-11-28). Real mints the 32 hex digits of ``error_id`` per
+    answer."""
+    errors = [
+        {
+            "id": error_id,
+            "status": 400,
+            "code": "EXCEEDED_PARAMETER_MAX_VALUE",
+            "title": "You have exceeded the acceptable limit",
+        }
+    ]
+    return _service_refusal(
+        400, "api.BadRequestException", json.dumps({"errors": errors}, separators=(",", ":"))
+    )
+
+
+def cql_recents_offset_out_of_bounds(offset: int) -> AtlassianError:
+    """The CQL search's 500 for a `recentlyViewedContent` with a negative offset:
+    `id in recentlyViewedContent(5, "-1")` answered
+    `java.lang.IndexOutOfBoundsException: fromIndex = -1` (Confluence Cloud, 2026-11-28). Only its
+    status and message were read, so the body is the one real's other `java.lang` 500s have."""
+    return AtlassianError(
+        500,
+        {
+            "statusCode": 500,
+            "message": f"java.lang.IndexOutOfBoundsException: fromIndex = {offset}",
+        },
+    )
+
+
+def cql_order_not_built(handler: str, name: str) -> AtlassianError:
+    """The CQL search's 500, with no `data`, for `order by` a field whose handler builds no order,
+    naming the handler and the field as real spells it: `type = page order by approvalstatus`
+    answered it (Confluence Cloud, 2026-11-28). The fields are
+    ``routers.atlassian._CQL_ORDER_NOT_BUILT``'s."""
+    return AtlassianError(
+        500,
+        {
+            "statusCode": 500,
+            "message": (
+                "java.lang.IllegalStateException: com.atlassian.confluence.plugins.cql.fields."
+                f"{handler} supports ordering but does not implement buildOrder for {name}"
+            ),
+        },
+    )
+
+
+def cql_order_not_supported(field: str) -> AtlassianError:
+    """The CQL search's 501, with no `data`, for `order by space`: `type = page order by space`
+    answered it, and `order by Space` the same, naming `space` (Confluence Cloud, 2026-11-28)."""
+    return AtlassianError(
+        501,
+        {
+            "statusCode": 501,
+            "message": f"java.lang.UnsupportedOperationException: {field} does not support ordering",
+        },
+    )
+
+
 def cql_function_returns_no_single_value(name: str) -> AtlassianError:
     """The CQL search's refusal of a function that returns more than one value where a single
     value goes, worded as real answered `type = recentlyViewedContent(5)` (Confluence Cloud,

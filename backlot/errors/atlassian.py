@@ -3751,11 +3751,14 @@ def head_content_length(request: Request, status_code: int) -> bool:
     beside it declares the same (`myself`, 2026-09-30), and its 500 page (:func:`jira_oops_page`,
     on `serverInfo` and `myself`, 2026-10-13). Confluence's 406 declares its length but
     on `search` (Tomcat's page on `space`, 441 bytes, and nothing on `search`'s empty one,
-    2026-10-13) and the plugins REST API (2026-12-16 and 2026-12-17, at the mount and one segment
-    below it). Its 401 for a Basic value it cannot read declares one, on `search` as elsewhere:
-    on 2026-11-09 a `HEAD` with `Authorization: Basic !!!` at `space`, `space/{key}`, `content`,
-    `search` (with a `cql` and without), `user/current`, `nosuch` and `api/v2/spaces` answered 401
-    with `content-length: 437`, the length of Tomcat's 401 page each `GET` sends.
+    2026-10-13) and the plugins REST API (2026-12-16 and 2026-12-17). Its 401 for a Basic value it
+    cannot read declares one, on `search` as elsewhere: on 2026-11-09 a `HEAD` with
+    `Authorization: Basic !!!` at `space`, `space/{key}`, `content`, `search` (with a `cql` and
+    without), `user/current`, `nosuch` and `api/v2/spaces` answered 401 with `content-length: 437`,
+    the length of Tomcat's 401 page each `GET` sends.
+
+    ``request.state.confluence_plugins_406`` is set by
+    ``routers.atlassian._confluence_plugins_answer``.
     """
     if status_code == 401:
         return True
@@ -3764,7 +3767,7 @@ def head_content_length(request: Request, status_code: int) -> bool:
         return status_code == 500
     if _instance(path) == _CONFLUENCE_HEAD_NO_LENGTH:
         return False
-    if status_code == 406 and getattr(request.state, "confluence_plugins_head_refusal", False):
+    if status_code == 406 and getattr(request.state, "confluence_plugins_406", False):
         return False
     return 200 <= status_code < 300 or status_code == 406
 

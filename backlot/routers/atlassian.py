@@ -9915,8 +9915,8 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
         request.url.path, accept, jaxrs=True, produces=(produces,)
     )
     if refused is not None:
-        if refused.status_code == 406 and getattr(request.state, "answering_head", False):
-            request.state.confluence_plugins_head_refusal = True
+        if refused.status_code == 406:
+            request.state.confluence_plugins_406 = True
         if refused.status_code == 500:
             request.state.answered_5xx = True  # Jersey's, not this server's
         return Response(refused.body, status_code=refused.status_code, headers=refused.headers)

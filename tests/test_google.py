@@ -28087,7 +28087,12 @@ _GMAIL_SIZE_ROWS = [
     ("larger:1M:rollout", ["plan"]),
     ("larger:1M=rollout", ["plan"]),
     ("larger:1M/friday", []),
-    ("-larger:1M/friday", ["lunch"]),
+    ("-larger:1M/friday", ["plan", "lunch"]),
+    *[(f"-larger:1M{mark}friday", ["lunch"]) for mark in (",", "+")],
+    *[(f"-larger:1M{mark}friday", ["plan", "lunch"]) for mark in ".-:@='"],
+    ("-larger:1M.rollout", ["lunch"]),
+    ("-larger:1000.5", ["plan", "lunch"]),
+    ("-larger:1000/5", ["plan", "lunch"]),
     ("larger:1M-rollout", ["plan"]),
     ("larger:1M-friday", []),
     ("larger:1M-", ["plan"]),
@@ -28134,6 +28139,84 @@ def test_gmail_size_search_compares_the_size_estimate(tmp_path):
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_SIZE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+#: Text joined to the value of a date or an age operator. `old` is dated 2020 and the other two
+#: yesterday; `old` and `new` hold `rollout`, `new` alone `5` and `late` alone `o`.
+_GMAIL_JOINED_RECORDS = [
+    {"doc_id": "old", "title": "Rollout plan", "created": "2020-03-01T09:00:00Z"},
+    {"doc_id": "new", "title": "Rollout review 5", "label_ids": ["INBOX"]},
+    {"doc_id": "late", "title": "Friday lunch o", "label_ids": ["STARRED"]},
+]
+_GMAIL_JOINED_ROWS = [
+    ("after:2021/01/01 rollout", ["new"]),
+    *[
+        (f"{key}:{value}rollout", ["new"])
+        for key, value in [
+            ("after", "2021/01/01"),
+            ("newer", "2021/01/01"),
+            ("after", "1609459200"),
+            ("after", "1/1/2021"),
+            ("after", "21/01/01"),
+            ("after", "2021-01-01"),
+            ("newer_than", "30d"),
+            ("NEWER_THAN", "30D"),
+            ("newer_than", "720h"),
+        ]
+    ],
+    *[(f"after:2021/01/01{mark}rollout", ["new"]) for mark in (*",./-:@=;", "--")],
+    *[(f"newer_than:30d{mark}rollout", ["new"]) for mark in ",./-:@"],
+    ("before:2021/01/01rollout", ["old"]),
+    ("older:2021/01/01rollout", ["old"]),
+    ("older_than:30drollout", ["old"]),
+    ("after:2021/01/01label:inbox", ["new"]),
+    ('after:2021/01/01"rollout review"', ["new"]),
+    ("after:2021/01/01.5", ["new"]),
+    ("after:1609459200.5", ["new"]),
+    ("after:2021/01/01/5", ["new"]),
+    ("after:2021/5", ["new"]),
+    ("after:2021-5", ["new"]),
+    ("after:2021.5", ["new"]),
+    ("after:1/5", ["new"]),
+    ("after:1,5", ["new"]),
+    ("newer_than:2mo", ["late"]),
+    ("newer_than:30rollout", []),
+    ("-newer_than:30rollout", ["old", "new", "late"]),
+    ("{after:2021/01/01plan}", ["old", "new", "late"]),
+    *[(f"-after:2021/01/01{mark}rollout", ["old"]) for mark in ("", *",+;#")],
+    *[(f"-after:2021/01/01{mark}rollout", ["old", "late"]) for mark in "./-:@='"],
+    ("-before:2021/01/01.rollout", ["new", "late"]),
+    ("-after:1609459200,5", []),
+    *[(f"-after:1609459200{mark}5", ["old", "late"]) for mark in "./-:"],
+    ("-after:2021/5", ["old", "late"]),
+    ("-newer_than:30drollout", ["old"]),
+    ("-newer_than:30d,rollout", ["old"]),
+    *[(f"-newer_than:30d{mark}rollout", ["old", "late"]) for mark in "./-:@"],
+    ("-after:2021/13/01rollout", ["old", "new"]),
+    ("-after:0rollout", ["old", "new"]),
+    *[(f"after:2021/01/01{mark}from:bob", []) for mark in "-./"],
+]
+
+
+def test_gmail_text_joined_to_a_date_or_an_age_is_a_term_of_its_own(tmp_path):
+    """Each row is how the docstring of `_gmail_size_words` reads its query, over both listings."""
+    yesterday = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": yesterday.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            **r,
+        }
+        for r in _GMAIL_JOINED_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_JOINED_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 

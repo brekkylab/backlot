@@ -1128,12 +1128,18 @@ _GMAIL_NOTHING = ""
 # answered every message. `after:-` is the search term `after`, as an empty `after:` is. Not
 # modelled here, each answered nothing: a year past 9999 (real read `10000/01/01` as a date after
 # every message), `00` (real read it), a count of seconds between `_GMAIL_SECONDS_MAX` and
-# `9223372036854`, and values real answered with ids no reading above gives (`2026/10`, `10/01`,
-# `2026/10/01x`, `1790812800.5`).
+# `9223372036854`. Text joined to a date or to seconds is a term of its own, split off before the
+# value is read here (`_gmail_size_words`): `2026/10`, `10/01`, `2026/10/01x` and `1790812800.5`.
 _GMAIL_DATE_KEYS = {"after", "before"}
 # The largest count of seconds measured to read, 10000-01-01T00:00:00Z.
 _GMAIL_SECONDS_MAX = 253402300800
 _GMAIL_DATE = re.compile(r"([0-9]+)([/-])([0-9]+)\2([0-9]+)")
+# What `_gmail_size_words` reads off the front of a date value, the characters it drops from the
+# front of the text joined to a date or an age, and those after which a `-` in front of the
+# operator covers that text too.
+_GMAIL_JOINED_DATE = re.compile(r"[0-9]+(?:([/-])[0-9]+\1[0-9]+)?")
+_GMAIL_JOINED_PUNCTUATION = ".,/-:@=;+#'"
+_GMAIL_JOINED_GROUPING = "./-:@='"
 _GMAIL_NEGATED_DATE = re.compile(r"(?<!\S)-(after|before|newer|older): *(\S+)", re.IGNORECASE)
 # A `-` in front of an address operator, or in front of its value, negates it. Measured on a
 # Workspace mailbox, comparing `messages.list` id sets: on 2026-10-17, `-from:<word>` and
@@ -2018,22 +2024,81 @@ def _gmail_size_words(q: str) -> str:
     of `smaller:100K the`, and `larger:100Khas:attachment`, `larger:100Kfrom:me`,
     `larger:100K-has:attachment`, `larger:100K-label:inbox` and `larger:100K-in:inbox` those of
     the operator after a space. Not modelled: `larger:100K-from:me` and `larger:100K-subject:the`
-    answered nothing."""
+    answered nothing.
+
+    The value of `after:`, `before:`, `newer:` or `older:` is split the same way after the date or
+    the seconds `_GMAIL_JOINED_DATE` reads at its front, and the value of `newer_than:` or
+    `older_than:` after the age `_GMAIL_REL` reads there; the text loses the characters of
+    `_GMAIL_JOINED_PUNCTUATION` at its front. With a `-` in front of the operator and one of
+    `_GMAIL_JOINED_GROUPING` after the value, of a size too, the `-` covers the value and the text,
+    written here as a `-(…)` group.
+
+    Measured against gmail.googleapis.com on 2026-12-15, comparing `messages.list` id sets on a
+    mailbox of 996 messages: `after:2026/10/01x`, `newer:2026/10/01x`, `after:10/1/2026x`,
+    `after:26/10/01x`, `after:2026-10-01x` and `after:2026/10/01` with `,x`, `.x`, `/x`, `-x`,
+    `--x`, `:x`, `@x`, `=x` or `;x` answered the ids of `after:2026/10/01 x`, and
+    `before:2026/10/01x`, `older:2026/10/01x`, `after:1790812800x`, `after:2026/10/01the`,
+    `after:2026/10/01회의`, `after:2026/10/01label:inbox`, `after:2026/10/01"the x"` and
+    `{after:2026/10/01x}` those of the same search with a space after the value. `after:2026/10/01.5`
+    and `after:1790812800.5` answered the ids of `after:2026/10/01 5`, `after:2026/10/01/02` those
+    of `after:2026/10/01 02`, `after:2026/10`, `after:2026-10` and `after:2026.10` those of
+    `after:2026 10`, `after:10/01` those of `after:10 01` and `after:1,000` those of `after:1 000`.
+    `newer_than:30dx`, `NEWER_THAN:30Dx`, `newer_than:720hx` and `newer_than:30d` with `,x`, `.x`,
+    `/x`, `-x`, `:x` or `@x` answered the ids of `newer_than:30d x`, `older_than:30dx` those of
+    `older_than:30d x` and `newer_than:2mo` those of `newer_than:2m o`; `newer_than:30x` answered
+    nothing and `-newer_than:30x` every message. `-after:2026/10/01` with `x`, `,x`, `+x`, `;x` or
+    `#x` answered the ids of `before:2026/10/01 x`, `-after:1790812800,5` those of
+    `before:1790812800 5`, `-newer_than:30dx` and `-newer_than:30d,x` those of `older_than:30d x`,
+    `-larger:100K` with `the`, `,the` or `+the` those of `-larger:100K the`, and
+    `-after:2026/13/01x` and `-after:0x` those of `x`. `-after:2026/10/01` with `.x`, `/x`, `-x`,
+    `:x`, `@x`, `=x` or `'x` answered the ids of `-(after:2026/10/01 x)`, `-before:2026/10/01.x`
+    those of `-(before:2026/10/01 x)`, `-after:1790812800` with `.5`, `/5`, `-5` or `:5` those of
+    `-(after:1790812800 5)`, `-after:2026/10` those of `-(after:2026 10)`, `-newer_than:30d` with
+    `.x`, `/x`, `-x`, `:x` or `@x` those of `-(newer_than:30d x)`, `-larger:100K` with `.the`,
+    `/the`, `-the`, `:the`, `@the` or `=the` those of `-(larger:100K the)`, and `-larger:1000.5` and
+    `-larger:1000/5` those of `-(larger:1000 5)`. Not modelled: `after:2026/10/01-from:me`,
+    `after:2026/10/01.from:me` and `after:2026/10/01/from:me` answered nothing, and
+    `-newer_than:1.5d` 98 messages."""
 
     def split(m):
         if m.string.count('"', 0, m.start()) % 2 and '"' in m.string[m.end(1) + 1 :]:
             return m.group(0)
-        key = m.group(1).lower()
-        read = _GMAIL_SIZE.match(m.group(2))
-        if _GMAIL_KEY_ALIASES.get(key, key) not in ("larger", "smaller") or read is None:
+        key = _GMAIL_KEY_ALIASES.get(m.group(1).lower(), m.group(1).lower())
+        sized = key in ("larger", "smaller")
+        if sized:
+            read = _GMAIL_SIZE.match(m.group(2))
+        elif key in _GMAIL_DATE_KEYS:
+            read = _GMAIL_JOINED_DATE.match(m.group(2))
+        elif key in _GMAIL_AGE_NEGATION:
+            read = _GMAIL_REL.match(m.group(2).lower())
+        else:
+            return m.group(0)
+        if read is None:
             return m.group(0)
         rest = m.group(2)[read.end() :]
         text = rest.rstrip('")}')
-        if text.startswith("-"):
+        word = text.lstrip(_GMAIL_JOINED_PUNCTUATION)
+        named = re.match(r"(\w+):", word)
+        operator = bool(named and named.group(1).lower() in _GMAIL_KEYS)
+        cut = m.start(2) + read.end() - m.start()
+        dashes = len(m.group(0)) - len(m.group(0).lstrip("-"))
+        if (
+            dashes
+            and text[:1] in _GMAIL_JOINED_GROUPING
+            and re.match(r"\w", word)
+            and '"' not in rest
+            and not operator
+        ):
+            head = m.group(0)
+            return f"{head[:dashes]}({head[dashes:cut]} {word}){rest[len(text) :]}"
+        if not sized:
+            if not re.match(r'[\w"]', word) or (operator and word != text):
+                return m.group(0)
+            rest = word + rest[len(text) :]
+        elif text.startswith("-"):
             rest = rest.lstrip("-")
         elif not text or (read.group(2) is None and re.match(r"\.\d", text)):
             return m.group(0)
-        cut = m.start(2) + read.end() - m.start()
         return f"{m.group(0)[:cut]} {rest}"
 
     return _GMAIL_OP.sub(split, q)

@@ -3863,8 +3863,7 @@ def _search_paged(
 
 def _search_hit(issue: dict) -> dict:
     """An issue as `/search/issues` lists it: real's hits had no `closed_by` and a `score` of 1.0,
-    on open and closed issues and pulls of psf/requests and pallets/flask (measured 2026-12-15).
-    The flat score is the one :func:`_code_hit` serves for the same reason."""
+    on open and closed issues and pulls of psf/requests and pallets/flask (measured 2026-12-15)."""
     issue.pop("closed_by")
     issue["score"] = 1.0
     return issue

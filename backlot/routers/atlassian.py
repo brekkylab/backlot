@@ -5981,6 +5981,35 @@ def _expands_content_in_restrictions(items: list[str]) -> bool:
     return False
 
 
+def _expands_ancestors_twice_in_nested_page(items: list[str]) -> bool:
+    """Whether one of ``items``, the `expand` items of a page, names `ancestors` again after the
+    `ancestors` of a page nested under `version.content`, `history.lastUpdated.content` or
+    `space.homepage`.
+
+    Measured on Confluence Cloud, 2026-12-16 (UTC): with `X` each of those three members, a content
+    read, a `content` listing, `child/page`, a CQL search (behind `content.`) and
+    `restriction/byOperation` (behind `read.content.`) all answered a 400,
+    `Cannot recursively expand : ancestors` (:func:`errors_atlassian.cannot_recursively_expand`), to
+    `X.ancestors.ancestors`, `X.ancestors.version.ancestors` and `X.ancestors.ancestors.version` on
+    two pages with a parent, and a 200 to `X.ancestors` and `X.ancestors.version`. A content read
+    answered the 400 to `space.homepage.ancestors.ancestors` and
+    `version.content.ancestors.ancestors` on two pages with no parent too. A content read here
+    serves none of those three members, so the items are refused by name."""
+    prefixes: list[tuple[str, ...]] = [
+        ("version", "content"),
+        ("history", "lastUpdated", "content"),
+        ("space", "homepage"),
+    ]
+    for item in items:
+        parts = item.split(".")
+        for prefix in prefixes:
+            n = len(prefix)
+            if tuple(parts[:n]) == prefix and parts[n : n + 1] == ["ancestors"]:
+                if "ancestors" in parts[n + 1 :]:
+                    return True
+    return False
+
+
 def _restriction_items(items: list[str]) -> dict[str, list[list[str]]]:
     """For each operation the `expand` items name, the dotted segments after its name, one list
     per item (see :func:`_restriction_expansions`)."""
@@ -6292,6 +6321,8 @@ def _confluence_page(
         if term.startswith("ancestors.")
     ]
     if any("ancestors" in item.split(".") for item in past_ancestors):
+        raise errors_atlassian.cannot_recursively_expand("ancestors")
+    if _expands_ancestors_twice_in_nested_page((expand or "").split(",")):
         raise errors_atlassian.cannot_recursively_expand("ancestors")
     if _expands_content_in_restrictions((expand or "").split(",")):
         raise errors_atlassian.cannot_recursively_expand()

@@ -4464,6 +4464,24 @@ def gmail_thread(conn, thread_id, visible_ids=None) -> list[sqlite3.Row]:
     return conn.execute(sql, params).fetchall()
 
 
+def gmail_drafts(conn, mailbox, visible_ids=None, *, include_spam_trash=True) -> list[sqlite3.Row]:
+    """Visible draft references in mailbox order. Only drafts.get needs a message body."""
+    sql = (
+        "SELECT id, thread_id FROM gmail_messages "
+        "WHERE EXISTS (SELECT 1 FROM json_each(label_ids) WHERE value = 'DRAFT')"
+    )
+    params = []
+    if not include_spam_trash:
+        sql += (
+            " AND NOT EXISTS (SELECT 1 FROM json_each(label_ids) WHERE value IN ('SPAM', 'TRASH'))"
+        )
+    if mailbox is not None:
+        sql += " AND mailbox = ?"
+        params.append(mailbox)
+    clause, cp = _acl_clause("gmail", visible_ids=visible_ids)
+    return conn.execute(sql + clause + " ORDER BY created_ts DESC, id", params + cp).fetchall()
+
+
 def gmail_rows_with_attachments(conn, visible_ids=None) -> list[sqlite3.Row]:
     """Every Gmail message the caller can see that holds at least one attachment."""
     sql = "SELECT * FROM gmail_messages WHERE COALESCE(attachments, '') NOT IN ('', '[]')"

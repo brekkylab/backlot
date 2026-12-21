@@ -7689,6 +7689,28 @@ def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tm
             f"content/{cid}?expand=ancestors.bogus.ancestors",
         ):
             got[url], want[url] = get(url), refused
+        # `ancestors` named twice past a nested page is the same 400 in all five answers, and once
+        # is a 200; a page with no parent is refused too, as the measurement
+        # `_expands_ancestors_twice_in_nested_page` records.
+        nested = ("space.homepage", "version.content", "history.lastUpdated.content")
+        for member in nested:
+            for url in answers:
+                for tail in ("ancestors.ancestors", "ancestors.version.ancestors"):
+                    got[f"{url}{member}.{tail}"] = get(f"{url}{member}.{tail}")
+                    want[f"{url}{member}.{tail}"] = refused
+                for tail in ("ancestors", "ancestors.version"):
+                    got[f"{url}{member}.{tail}"] = get(f"{url}{member}.{tail}")[0]
+                    want[f"{url}{member}.{tail}"] = 200
+            for url in (
+                f"content/{cid}?expand={member}.ancestors.ancestors.version",
+                f"content/{pid}?expand={member}.ancestors.ancestors",
+            ):
+                got[url], want[url] = get(url), refused
+        for url in (
+            f"content/{pid}?expand=version.ancestors.ancestors",
+            f"content/{pid}?expand=bogus.ancestors.ancestors",
+        ):
+            got[url], want[url] = get(url)[0], 200
         assert got == want
 
 

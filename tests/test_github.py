@@ -1168,6 +1168,63 @@ def test_github_the_issue_listing_filters_milestones_and_carries_them_into_pages
     ) == (table, ["*"], [since], 200, matches_number, 200, [""], 422, invalid("milestone", ""))
 
 
+def test_github_a_label_has_one_id_throughout_its_repository(gh_labelled):
+    """A label has one `id` on every issue and pull that carries it, its name in any case, and
+    another name another `id`, with real's members but `url` in the order `_label` and
+    `_PULL_LABEL_ORDER` record. `bug` is on two issues, one of them private; the pull carries `BUG`
+    and `Documentation`, which the issue listing serves for it too."""
+    c, url, admin, _ = gh_labelled
+    rows = c.get(url, headers=admin, params={"state": "all"}).json()
+    fix = next(row["number"] for row in rows if row["title"] == "Fix")
+    pull = c.get(f"{url.removesuffix('/issues')}/pulls/{fix}", headers=admin).json()
+    issue_labels = [label for row in rows for label in row["labels"]]
+    ids = {}
+    for label in issue_labels + pull["labels"]:
+        ids.setdefault(label["name"].lower(), set()).add(label["id"])
+    assert (
+        {name: len(found) for name, found in ids.items()},
+        len({found for found_ids in ids.values() for found in found_ids}),
+        [label["name"] for label in pull["labels"]],
+        {tuple(label) for label in issue_labels},
+        {tuple(label) for label in pull["labels"]},
+        {label.get("node_id") == synth.node_id("Label", label["id"]) for label in issue_labels},
+        {
+            (label.get("archived_at", "absent"), label.get("archived_by", "absent"))
+            for label in issue_labels + pull["labels"]
+        },
+    ) == (
+        {"bug": 1, "documentation": 1},
+        2,
+        ["BUG", "Documentation"],
+        {
+            (
+                "id",
+                "node_id",
+                "name",
+                "color",
+                "default",
+                "description",
+                "archived_at",
+                "archived_by",
+            )
+        },
+        {
+            (
+                "id",
+                "node_id",
+                "name",
+                "description",
+                "color",
+                "default",
+                "archived_at",
+                "archived_by",
+            )
+        },
+        {True},
+        {(None, None)},
+    )
+
+
 def test_github_state_is_reals_enum_refused_on_issues_and_absorbed_on_pulls(tmp_path):
     """GitHub's OpenAPI description declares `state` on the issue and the pull listing as
     `{type: string, enum: [open, closed, all], default: open}`, described "Indicates the state of
@@ -2876,6 +2933,15 @@ _CODE_SEARCH_QUALIFIERS = {
     "path:pkg\x1chelper": [],
     "path:pkg\xa0helper": [],
     "helper)": [],
+    # a trailing mark is part of its term, as `)` is: the corpus holds `helper(` and not `helper,`,
+    # `helper.` or `helper:`, and its `API.` answers `api.` because the mark matches in any case
+    "helper,": [],
+    "helper.": [],
+    "helper(": [("codebase", "src/pkg/utils.py")],
+    "helper:": [],
+    "source,": [("codebase", "README.md")],
+    "api.": [("codebase", "README.md")],
+    "key:": [("codebase", "config/secret.yaml")],
     "repo:no-such-repo helper": [],
     # a path fragment is a LITERAL: SQL LIKE's own wildcards are not a search syntax, so `_`
     # finds the one path holding an underscore rather than standing in for any character

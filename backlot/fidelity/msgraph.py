@@ -43,7 +43,7 @@ V1 = "/msgraph/v1.0"
 # The Teams surface, by vendor path.
 SCOPE = re.compile(
     r"^/(?:teams|chats|teamwork)(?:/|$)"
-    r"|^/users$"
+    r"|^/users(?:/\$count)?$"
     r"|^/(?:me|users/\{user-id\})(?:/(?:joinedTeams|chats|teamwork)(?:/.*)?)?$"
 )
 _PATH = re.compile(r"^  (['\"]?)(/.*?)\1:\s*$")

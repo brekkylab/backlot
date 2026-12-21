@@ -18,12 +18,12 @@ Generated from `backlot/schemas/*.schema.json` and the app's own `/openapi.json`
 | `confluence` | Confluence | `/atlassian/wiki/rest/api` | 12 | [`confluence.schema.json`](../backlot/schemas/confluence.schema.json) | A Confluence page or blogpost. |
 | `fireflies` | Fireflies | `/fireflies/graphql` | GraphQL (one endpoint, `POST` or `GET`) | [`fireflies.schema.json`](../backlot/schemas/fireflies.schema.json) | A Fireflies.ai meeting transcript. |
 | `github` | GitHub | `/github` | 35 | [`github.schema.json`](../backlot/schemas/github.schema.json) | A GitHub issue, pull request, file, or the repository itself. |
-| `gmail` | Gmail | `/gmail/v1` | 9 | [`gmail.schema.json`](../backlot/schemas/gmail.schema.json) | A Gmail message. |
+| `gmail` | Gmail | `/gmail/v1` | 11 | [`gmail.schema.json`](../backlot/schemas/gmail.schema.json) | A Gmail message. |
 | `google_drive` | Google Drive, Docs, Sheets, Slides | `/drive/v3` `/docs/v1` `/sheets/v4` `/slides/v1` | 24 | [`google_drive.schema.json`](../backlot/schemas/google_drive.schema.json) | A Google Drive file. |
 | `hubspot` | HubSpot | `/hubspot` | 12 | [`hubspot.schema.json`](../backlot/schemas/hubspot.schema.json) | A HubSpot CRM record (contact, company, deal, ticket, note, …). |
 | `jira` | Jira | `/atlassian/rest/api` | 17 | [`jira.schema.json`](../backlot/schemas/jira.schema.json) | A Jira issue. |
 | `linear` | Linear | `/linear/graphql` | GraphQL (one endpoint, `POST` or `GET`) | [`linear.schema.json`](../backlot/schemas/linear.schema.json) | A Linear issue. |
-| `msteams` | Microsoft Teams | `/msgraph/v1.0` | 13 | [`msteams.schema.json`](../backlot/schemas/msteams.schema.json) | A Microsoft Teams channel message. |
+| `msteams` | Microsoft Teams | `/msgraph/v1.0` | 14 | [`msteams.schema.json`](../backlot/schemas/msteams.schema.json) | A Microsoft Teams channel message. |
 | `notion` | Notion | `/notion/v1` | 12 | [`notion.schema.json`](../backlot/schemas/notion.schema.json) | A Notion page or database. |
 | `s3` | Amazon S3 | `/s3` | 5 | [`s3.schema.json`](../backlot/schemas/s3.schema.json) | An S3 object. |
 | `slack` | Slack | `/slack/api` | 21 | [`slack.schema.json`](../backlot/schemas/slack.schema.json) | A Slack message. |
@@ -46,7 +46,7 @@ Ordered as the table above, by `source_type`.
 | `content/{id}/restriction/byOperation` | |
 | `contentbody/convert/async/{id}` | Invalid ids get the pattern's 400; a valid id naming no task gets 401 anonymously or 403 authenticated |
 | `contentbody/convert/async/bulk/tasks` | One FAILED task per `ids` value in request order, or an empty list. No route starts conversions |
-| `search` | CQL |
+| `search` | CQL, and `excerpt` in real's modes (`backlot.routers.atlassian._CQL_EXCERPT_MODES`) |
 | `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `status` (any case; every space is `current`, so `archived` lists nothing, an empty `status` narrows nothing, and any other value or a repeated `status` is a 400), `favourite` (the first value, trimmed, in any case, as `true`, `yes`, `on` or `1` or as `false`, `no`, `off` or `0`; no space is a favourite, so `true` lists nothing, `false` and an empty value narrow nothing, and any other value is a 400), `expand=description,permissions` |
 | `space/{key}` | `expand=description,permissions` |
 
@@ -309,6 +309,8 @@ default branch only; an older snapshot stays reachable at `contents/{path}?ref=`
 | `users/{u}/messages` | `q`: free text / `from:` `to:` `subject:` `after:` `before:` `newer_than:` `older_than:` `label:` `has:attachment` |
 | `users/{u}/messages/{id}` | `format=full\|metadata\|minimal`, `metadataHeaders` |
 | `users/{u}/messages/{id}/attachments/{id}` | |
+| `users/{u}/drafts` | Messages labelled `DRAFT`, newest first. Supports `q`, `maxResults`, `pageToken` and `includeSpamTrash`. |
+| `users/{u}/drafts/{id}` | A stable draft id derived from the message id, with the message in `full`, `metadata`, `minimal` or `raw` format. |
 | `users/{u}/threads` | `q`, as above |
 | `users/{u}/threads/{id}` | `format`, `metadataHeaders`, as above |
 | `users/{u}/labels[/{id}]` | |
@@ -623,12 +625,12 @@ carry none and count against neither. Nothing is refused past either count.
 
 | Endpoint | Notes |
 |---|---|
-| `search/jql` | `GET` or `POST`. Without `fields`, each issue is its `id` alone. JQL `project` `=`\|`!=`\|`in`\|`not in`, `text`\|`summary`\|`description` `~`, `created`\|`updated` `=`\|`<`\|`<=`\|`>`\|`>=` |
+| `search/jql` | `GET` or `POST`. Without `fields`, each issue is its `id` alone. JQL `project` `=`\|`!=`\|`in`\|`not in`, `text`\|`summary`\|`description` `~`, `created`\|`updated`\|`resolved`\|`resolutiondate`\|`duedate`\|`due` `=`\|`!=`\|`<`\|`<=`\|`>`\|`>=`\|`in`\|`not in`\|`is`\|`is not` a date, `EMPTY`, `now()` or `startOf`\|`endOf` `Day()`\|`Week()`\|`Month()`\|`Year()` |
 | `issue/{key}` | `fields` |
 | `issue/{key}/comment` | `startAt`, `maxResults` (max 100), `orderBy` `created`/`+created`/`-created` |
 | `field` | |
 | `issueLinkType[/{id}]` | Lists none, and finds none by id, for a caller with no credential that resolves |
-| `project/search` | |
+| `project/search` | `expand` `description`\|`issueTypes`\|`projectKeys`\|`permissions`\|`insight`; `lead` is not served |
 | `project/{key}/role[/{id}]` | `{key}` is the key or the id `project/search` lists. Admin token only: any other caller who sees the project gets 401 `You cannot edit the configuration of this project.` |
 | `serverInfo` | |
 
@@ -724,6 +726,7 @@ Root `Query` fields:
 |---|---|
 | `issues` | |
 | `issue(id:)` | UUID *or* `ENG-123` |
+| `issueVcsBranchSearch(branchName:)` | the first issue the name holds the identifier of, or null |
 | `team(id:)` | UUID, key, or name |
 | `teams` | |
 | `comments` | |
@@ -759,6 +762,7 @@ October 2026, with app-only and delegated tokens, on a tenant with a private cha
 | `me` | `$select` |
 | `me/joinedTeams` | The one team this corpus models. `$select`, keeping a name the type does not declare |
 | `users` | `$top` (1–999, default 100), `$skiptoken`, `$select`, `$filter`, `$search`, `$orderby`; `@odata.count` only with `$count=true` and `ConsistencyLevel: eventual` |
+| `users/$count` | The number of users `$filter` and `$search` keep, as `text/plain`; only with `ConsistencyLevel: eventual`. `$top`, `$select`, `$count` and `$orderby` are ignored, and `$skip` refused |
 | `users/{id}` | Object id *or* userPrincipalName |
 | `users/{id}/joinedTeams` | The same answer as `me/joinedTeams`: a scoped token's own, and another person's a `403`; the admin token, anyone's |
 | `teams/{team-id}` | The team, with the settings a new team has. `$select`, keeping a name the type does not declare |

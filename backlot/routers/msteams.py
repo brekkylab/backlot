@@ -37,6 +37,7 @@ from typing import Callable, Mapping
 from urllib.parse import quote, unquote_plus
 
 from fastapi import APIRouter, Request
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict
 
 from backlot import auth, store, synth
@@ -282,7 +283,13 @@ def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]
     if directory:
         _directory_names(request)
     out: dict[str, _Option] = {}
-    for key, value in request.query_params.multi_items():
+    raw_query = request.url.query
+    for piece in raw_query.split("&") if raw_query else ():
+        if not piece:
+            continue
+        raw_key, has_eq, raw_value = piece.partition("=")
+        key = unquote_plus(raw_key)
+        value = unquote_plus(raw_value)
         name = ascii_lower(key)
         dollar = name.startswith("$")
         base = name[1:] if dollar else name
@@ -291,6 +298,10 @@ def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]
         if directory and not dollar:
             # `_directory_names` has refused it unless it came without an `=`, and then it is no
             # name: `?top` is served.
+            continue
+        if directory and dollar and not has_eq and base == "top":
+            # Nor is a `$top` without an `=`: on 2026-12-18 and 2026-12-19, `/v1.0/users?$top` and
+            # `?%24top` listed as many users as a request with no `$top`, and `$top=` was refused.
             continue
         if base in out:
             if out[base].dollar != dollar:
@@ -1474,9 +1485,38 @@ async def users_list(request: Request):
     conn = auth.conn(request)
     _caller(request)
     opts = _options(request, directory=True)
+    _count_option(opts)
+    top = _page_size(opts)
+    eventual = _consistency(request)
+    _format(opts)
+    _refuse_skip(opts)
+    _user_expand(opts)
+    offset = _offset(
+        opts,
+        lambda: msgraph.unsupported_query("Unable to execute query; invalid page token specified."),
+    )
+    counted = eventual and strip_blanks(_value(opts, "count") or "") == "true"
+    users = _kept_users(conn, opts, eventual=eventual, counted=counted, sort=True)
+    select, echoed = _select(opts, _USER_PROPERTIES, "user", strict=False)
+    page = [_project(u, select) for u in users[offset : offset + top]]
+    body: dict = {"@odata.context": _context("users", echoed)}
+    if counted:
+        body["@odata.count"] = len(users)
+    if link := _next_link(request, offset, len(page), len(users)):
+        body["@odata.nextLink"] = link
+    body["value"] = page
+    return body
+
+
+def _count_option(opts) -> None:
+    """Refuses a ``$count`` that is neither ``true`` nor ``false``."""
     raw_count = _value(opts, "count")
     if raw_count is not None and strip_blanks(raw_count) not in ("true", "false"):
         raise msgraph.invalid_count(raw_count)
+
+
+def _page_size(opts) -> int:
+    """The directory's page size, from ``$top``."""
     top = _USERS_DEFAULT
     if (raw_top := _value(opts, "top")) is not None:
         top = _integer(raw_top)
@@ -1486,21 +1526,22 @@ async def users_list(request: Request):
             raise msgraph.unsupported_query(
                 f"Invalid page size specified: '{top}'. Must be between 1 and 999 inclusive."
             )
-    eventual = _consistency(request)
-    _format(opts)
+    return top
+
+
+def _refuse_skip(opts) -> None:
     if "skip" in opts:
         raise msgraph.request_bad_request("'$skip' is not supported by the service.")
-    _user_expand(opts)
-    offset = _offset(
-        opts,
-        lambda: msgraph.unsupported_query("Unable to execute query; invalid page token specified."),
-    )
-    counted = eventual and strip_blanks(raw_count or "") == "true"
+
+
+def _kept_users(conn, opts, *, eventual: bool, counted: bool, sort: bool) -> list[dict]:
+    """The directory's users ``$search`` and the filter keep, sorted by ``$orderby`` only when
+    ``sort``."""
     raw_search = _value(opts, "search")
     matches = _search(raw_search) if raw_search is not None else None
     raw_order = _value(opts, "orderby")
     terms: list[tuple[str, bool]] = []
-    if raw_order is not None and strip_blanks(raw_order):
+    if sort and raw_order is not None and strip_blanks(raw_order):
         try:
             terms = parse_orderby(raw_order)
         except FilterError as e:
@@ -1533,15 +1574,7 @@ async def users_list(request: Request):
         users = [u for u in users if matches(u)]
     if terms:
         users = _order_users(users, terms, filtered=keep is not None and not eventual)
-    select, echoed = _select(opts, _USER_PROPERTIES, "user", strict=False)
-    page = [_project(u, select) for u in users[offset : offset + top]]
-    body: dict = {"@odata.context": _context("users", echoed)}
-    if counted:
-        body["@odata.count"] = len(users)
-    if link := _next_link(request, offset, len(page), len(users)):
-        body["@odata.nextLink"] = link
-    body["value"] = page
-    return body
+    return users
 
 
 # The properties the directory sorts by; any other is refused.
@@ -1575,11 +1608,55 @@ def _user_or_404(request: Request, conn, user_id: str) -> str:
     return email
 
 
+#: `/users/$count`'s parameters. The header is required, since the route counts only in an
+#: advanced query, so a generated client, such as the tool `backlot mcp` builds, has to send it.
+_P_USERS_COUNT = [
+    {
+        "name": "ConsistencyLevel",
+        "in": "header",
+        "required": True,
+        "schema": {"type": "string", "enum": ["eventual"]},
+    },
+    _P_FILTER,
+    qp("$search", description='A `"property:words"` search over the directory.'),
+]
+
+
+@router.get(
+    "/users/$count",
+    response_class=PlainTextResponse,
+    openapi_extra={"parameters": _P_USERS_COUNT},
+)
+async def users_count(request: Request):
+    """The number of users ``$filter`` and ``$search`` keep, as ``text/plain; charset=utf-8``.
+    Measured against graph.microsoft.com on 2026-12-15 and 2026-12-19: an advanced query only, so
+    without ``ConsistencyLevel: eventual`` (in any ASCII case), whether the header is missing, blank
+    or ``session``, it is refused. The refusals come in this order: ``$count``'s value, the header
+    sent twice, ``$skip``, the header that is not ``eventual``, then a ``$top`` or a filter the
+    listing refuses, in the listing's words. ``$top``, ``$select``, ``$count`` and ``$orderby``,
+    even one naming no property, are otherwise ignored."""
+    conn = auth.conn(request)
+    _caller(request)
+    opts = _options(request, directory=True)
+    _count_option(opts)
+    values = request.headers.getlist("consistencylevel")
+    if len(values) > 1:
+        raise msgraph.headers_invalid()
+    _refuse_skip(opts)
+    if not values or ascii_lower(strip_blanks(values[0])) != "eventual":
+        raise msgraph.unsupported_query(f"Raw count (/$count) {_ADVANCED}")
+    _page_size(opts)
+    users = _kept_users(conn, opts, eventual=True, counted=True, sort=False)
+    return PlainTextResponse(str(len(users)))
+
+
 @router.get(
     "/users/{user_id}", response_model=GraphResponse, openapi_extra={"parameters": [_P_SELECT]}
 )
 async def users_get(request: Request, user_id: str):
     """One user by object id or userPrincipalName — Graph accepts either at this route."""
+    if ascii_lower(user_id) == "$count":  # a path segment in any ASCII case, as Graph reads it
+        return await users_count(request)
     conn = auth.conn(request)
     _caller(request)
     opts = _options(request, directory=True)

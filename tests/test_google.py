@@ -506,6 +506,143 @@ def test_gmail_attachment_is_found_by_its_id_within_the_acl(
         assert scanned == ([] if under == doc and caller != "mia" else [reads]), doc
 
 
+# The bundled mailbox has no drafts. See gmail_drafts_list for the Gmail measurement.
+@pytest.fixture(scope="module")
+def draft_settings(tmp_path_factory):
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": name,
+            "mailbox": "ava",
+            "title": name,
+            "content": "Proposal",
+            "label_ids": [label],
+            "author_email": "ava@acme.com",
+            "readers": [reader + "@acme.com"],
+            "created": f"2026-03-0{day}T09:00:00Z",
+        }
+        for day, (name, label, reader) in enumerate(
+            [("early", "DRAFT", "mia"), ("sent", "SENT", "mia"), ("late", "DRAFT", "ava")], 1
+        )
+    ]
+    return tiny_corpus(tmp_path_factory.mktemp("drafts"), records)
+
+
+def test_gmail_drafts_list_and_get(draft_settings):
+    headers = {"Authorization": f"Bearer {draft_settings.admin_token}"}
+    base = "/gmail/v1/users/me"
+    with client_for(draft_settings, reload=True) as client:
+
+        def read(path):
+            return client.get(f"{base}/{path}", headers=headers)
+
+        messages = read("messages?q=in:draft").json()["messages"]
+        assert [m["id"] for m in messages] == [
+            served_id("gmail", name) for name in ("late", "early")
+        ]
+        listing = read("drafts").json()
+        drafts = listing["drafts"]
+        ids = [d["id"] for d in drafts]
+        assert len(set(ids)) == 2 and all(re.fullmatch(r"r[0-9]{19}", i) for i in ids)
+        assert listing == {
+            "drafts": [{"id": i, "message": m} for i, m in zip(ids, messages, strict=True)],
+            "resultSizeEstimate": 2,
+        }
+        first = read("drafts?maxResults=1").json()
+        token = first.pop("nextPageToken")
+        assert first == {"drafts": drafts[:1], "resultSizeEstimate": 2}
+        urls = {
+            f"drafts?pageToken={token}&maxResults=1": {
+                "drafts": drafts[1:],
+                "resultSizeEstimate": 2,
+            },
+            "drafts?maxResults=1&maxResults=3": listing,
+            "drafts?maxResults=501&includeSpamTrash=true&pageToken=": listing,
+            "drafts?labelIds=NOPE": listing,
+            "drafts?q=in:draft": listing,
+            "drafts?q=in:sent": {"resultSizeEstimate": 0},
+            "drafts?q=absent": {"resultSizeEstimate": 0},
+            "drafts?q=subject:early": {"drafts": drafts[1:], "resultSizeEstimate": 1},
+        }
+        for suffix in ("", "?format=full", "?format=minimal", "?format=metadata", "?format=raw"):
+            msg = read(f"messages/{messages[0]['id']}{suffix}")
+            assert msg.status_code == 200
+            urls[f"drafts/{ids[0]}{suffix}"] = {"id": ids[0], "message": msg.json()}
+        assert {url: read(url).json() for url in urls} == urls
+
+        errors = {
+            "drafts?maxResults=0": _GMAIL_RANGE,
+            "drafts?maxResults=2147483648": _GMAIL_RANGE,
+            "drafts?pageToken=zzz&maxResults=0": _GMAIL_TOKEN,
+            "drafts?pageToken=zzz": _GMAIL_TOKEN,
+            "drafts?includeSpamTrash=zzz": _gmail_bool_refusal("zzz"),
+            "drafts/zzz?format=zzz": _gmail_format_refusal("messages", "zzz"),
+            f"drafts/{ids[0]}?format=": _gmail_format_refusal("messages", ""),
+        }
+        for size in ("", "abc", "-1"):
+            errors[f"drafts?maxResults={size}"] = _max_results_refusal("uint32", (size,))
+        for unknown in ("zzz", "r123", "r-123", messages[0]["id"]):
+            errors[f"drafts/{unknown}"] = _GMAIL_NOT_FOUND_ERROR
+        got = {}
+        for url in errors:
+            r = read(url)
+            got[url] = (r.status_code, r.json())
+        assert got == {url: (e["code"], {"error": e}) for url, e in errors.items()}
+
+
+@pytest.mark.parametrize("caller", ["admin", "ava", "mia"])
+def test_gmail_drafts_respect_the_acl(draft_settings, caller):
+    tokens = yaml.safe_load(draft_settings.tokens_path.read_text(encoding="utf-8"))
+    admin = {"Authorization": f"Bearer {draft_settings.admin_token}"}
+    headers = (
+        admin
+        if caller == "admin"
+        else {"Authorization": f"Bearer {tok(tokens, caller + '@acme.com')}"}
+    )
+    url = "/gmail/v1/users/me/drafts"
+    with client_for(draft_settings, reload=True) as client:
+        listing = client.get(url, headers=admin).json()
+        # Both drafts are in ava's mailbox. Only the later one grants ava access.
+        visible = {"admin": 2, "ava": 1, "mia": 0}[caller]
+        expected = {"resultSizeEstimate": visible}
+        if visible:
+            expected["drafts"] = listing["drafts"][:visible]
+        assert client.get(url, headers=headers).json() == expected
+        for index, draft in enumerate(listing["drafts"]):
+            result = client.get(f"{url}/{draft['id']}", headers=headers)
+            if index >= visible:
+                assert result.status_code == 404
+                assert result.json() == {"error": _GMAIL_NOT_FOUND_ERROR}
+            else:
+                assert result.status_code == 200
+                assert result.json()["message"]["id"] == draft["message"]["id"]
+
+
+def test_gmail_drafts_include_spam_and_trash_only_when_asked(tmp_path):
+    """Gmail users.drafts.list defines includeSpamTrash for drafts in SPAM and TRASH."""
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": label,
+            "mailbox": "ava",
+            "title": label,
+            "content": "Note",
+            "label_ids": ["DRAFT", label],
+            "author_email": "ava@acme.com",
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for label in ("SPAM", "TRASH")
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        url = "/gmail/v1/users/me/drafts"
+        counts = {
+            suffix: client.get(url + suffix, headers=headers).json()["resultSizeEstimate"]
+            for suffix in ("", "?includeSpamTrash=false", "?includeSpamTrash=true")
+        }
+        assert counts == {"": 0, "?includeSpamTrash=false": 0, "?includeSpamTrash=true": 2}
+
+
 def test_gmail_a_valid_but_unknown_id_is_not_found(client, admin_h):
     """A well-formed id the mailbox does not hold is 404, uppercase included — measured."""
     mids = ["0", "1", "abc123", "DEADBEEF", "7fffffffffffffff", "0000000000000001"]
@@ -5300,6 +5437,8 @@ _NO_CREDENTIAL_ROWS = [
     ("GET", "/slides/v1/presentations/x", 401, 404),
     ("GET", "/gmail/v1/users/me/profile", 401, 200),
     ("GET", "/gmail/v1/users/me/labels", 401, 200),
+    ("GET", "/gmail/v1/users/me/drafts", 401, 200),
+    ("GET", "/gmail/v1/users/me/drafts/zzz", 401, 404),
     # the baselines' `missing` operations
     ("GET", "/drive/v3/changes/startPageToken", 401, 404),
     ("GET", "/drive/v3/files/generateIds", 401, 404),
@@ -5321,7 +5460,6 @@ _NO_CREDENTIAL_ROWS = [
     ("POST", "/sheets/v4/spreadsheets/x:batchUpdate", 401, 405),
     ("GET", "/slides/v1/presentations/x/pages/p1", 401, 404),
     ("POST", "/gmail/v1/users/me/messages/send", 401, 405),
-    ("GET", "/gmail/v1/users/me/drafts", 401, 404),
     ("DELETE", "/gmail/v1/users/me/messages/abc123", 401, 405),
     ("POST", "/gmail/v1/users/me/labels", 401, 405),
     # an escaped slash stays inside its segment (`routers.google._operation_path`)
@@ -5552,6 +5690,8 @@ _MAILBOX_ROWS = [
     ("mia", "Me", "profile", 200, None),
     ("mia", "MIA@ACME.COM", "profile", 200, None),
     ("mia", "mia@acme.com", "messages?maxResults=1", 200, None),
+    ("mia", "ava.chen@acme.com", "drafts", 403, _DENIED),
+    ("mia", "ava.chen@acme.com", "drafts/zzz", 403, _DENIED),
     ("mia", "ava.chen@acme.com", "profile", 403, _DENIED),
     ("mia", "someone@example.com", "profile", 403, _DENIED),
     ("mia", "someone@example.com", "labels", 403, _DENIED),

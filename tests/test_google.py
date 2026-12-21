@@ -5356,26 +5356,31 @@ def test_a_missing_credential_is_answered_by_operation(client, admin_h, drive_ch
         if r.status_code in (404, 405):
             return (r.status_code, bad.status_code, as_admin.status_code)
         e = _gerr(r)
+        service = e["details"][0]["metadata"]["service"] if r.status_code == 403 else None
         return (
-            (r.status_code, e["message"], e["status"], r.headers.get("www-authenticate")),
+            (r.status_code, e["message"], e["status"], r.headers.get("www-authenticate"), service),
             (bad.status_code, bad.headers["www-authenticate"]),
             None if admin is None else as_admin.status_code,
         )
 
-    def expected(code, admin):
+    def expected(path, code, admin):
         if code in (404, 405):
             return (code, code, code)
         if code == 403:
-            shown = (403, gerr.UNREGISTERED_CALLER_MESSAGE, "PERMISSION_DENIED", None)
+            service = (
+                "sheets.googleapis.com" if path.startswith("/sheets/") else "drive.googleapis.com"
+            )
+            shown = (403, gerr.UNREGISTERED_CALLER_MESSAGE, "PERMISSION_DENIED", None, service)
         else:
-            shown = (code, gerr.MISSING_CREDENTIALS_MESSAGE, "UNAUTHENTICATED", _CHALLENGE)
+            shown = (code, gerr.MISSING_CREDENTIALS_MESSAGE, "UNAUTHENTICATED", _CHALLENGE, None)
         return (shown, (401, _CHALLENGED), admin)
 
     assert {
         (method, path): answer(method, path, admin)
         for method, path, _, admin in _NO_CREDENTIAL_ROWS
     } == {
-        (method, path): expected(code, admin) for method, path, code, admin in _NO_CREDENTIAL_ROWS
+        (method, path): expected(path, code, admin)
+        for method, path, code, admin in _NO_CREDENTIAL_ROWS
     }
 
 
@@ -5930,15 +5935,29 @@ def test_a_google_error_is_indented_and_names_its_charset(client, path, code):
 
 def test_the_indented_error_is_the_body_real_sends_to_the_byte(client):
     """One family spelled out, so the shape is pinned by something other than the serializer that
-    produced it. Sheets answers an anonymous GET 403 PERMISSION_DENIED with the
-    unregistered-caller sentence."""
+    produced it. Sheets answers an anonymous GET the unregistered caller's 403."""
     r = client.get("/sheets/v4/spreadsheets/x")
     assert r.text == (
         "{\n"
         '  "error": {\n'
         '    "code": 403,\n'
-        f'    "message": "{gerr.UNREGISTERED_CALLER_MESSAGE}",\n'
-        '    "status": "PERMISSION_DENIED"\n'
+        '    "message": "Permission denied on the service.",\n'
+        '    "status": "PERMISSION_DENIED",\n'
+        '    "details": [\n'
+        "      {\n"
+        '        "@type": "type.googleapis.com/google.rpc.ErrorInfo",\n'
+        '        "reason": "ACCESS_DENIED",\n'
+        '        "domain": "googleapis.com",\n'
+        '        "metadata": {\n'
+        '          "service": "sheets.googleapis.com"\n'
+        "        }\n"
+        "      },\n"
+        "      {\n"
+        '        "@type": "type.googleapis.com/google.rpc.LocalizedMessage",\n'
+        '        "locale": "en-US",\n'
+        '        "message": "Permission denied on the service."\n'
+        "      }\n"
+        "    ]\n"
         "  }\n"
         "}\n"
     )

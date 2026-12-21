@@ -2983,9 +2983,14 @@ def _jira_v2_spellings() -> dict[str, str]:
 
     `agents/sessions/search` has none: on 2026-12-10, with no credential and with a
     non-administrator's, every `POST` to `/rest/api/2/agents/sessions/search` drew 404 "No endpoint
-    POST /rest/api/2/agents/sessions/search."
+    POST /rest/api/2/agents/sessions/search." Nor has `issue/{}/agents/sessions/{}/repositories`:
+    on 2026-12-21, with no credential and with a non-administrator's, a `GET` and a `POST` there
+    under `/rest/api/2` drew 404 "No endpoint GET …" and "No endpoint POST …".
     """
-    listed = {e["operation"] for e in _JIRA_BASELINE} | {"POST /rest/api/2/agents/sessions/search"}
+    listed = {e["operation"] for e in _JIRA_BASELINE} | {
+        "POST /rest/api/2/agents/sessions/search",
+        "GET /rest/api/2/issue/{}/agents/sessions/{}/repositories",
+    }
     spellings = {}
     for e in _JIRA_BASELINE:
         method, path = e["operation"].split(" ", 1)

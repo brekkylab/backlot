@@ -13586,6 +13586,10 @@ _PREFERENCES = "/atlassian/rest/api/3/mypreferences"
 _JSON_OR_TEXT = "application/json, text/plain"
 _AGENTS = "/atlassian/rest/api/3/agents/bulk/invoke/batch"
 _SESSIONS = "/atlassian/rest/api/3/agents/sessions/search"
+_REPOSITORIES = (
+    "/atlassian/rest/api/3/issue/NOPE-1/agents/sessions/00000000-1111-4222-8333-444444444444"
+    "/repositories"
+)
 _POLICIES = "/atlassian/rest/api/3/policies/project/NOPE/policies"
 _JSON = "application/json"
 
@@ -13737,6 +13741,13 @@ def test_jira_answers_the_policy_writes_its_documents_do_not_publish(client, adm
         ("POST", _SESSIONS, "none", _JSON, "{}", 401, None, None),
         ("POST", _SESSIONS, "none", "text/plain", "x", 415, "text/plain", _JSON),
         ("POST", _SESSIONS.replace("/3/", "/2/"), "none", _JSON, "{}", 404, None, None),
+        # the agent session's repositories, a GET whose 405 comes ahead of the 401, and which has
+        # no v2 spelling either; a 405's last column is its `Allow`
+        ("POST", _REPOSITORIES, "none", _JSON, "{}", 405, None, "GET"),
+        ("POST", _REPOSITORIES, "none", "text/plain", "x", 405, None, "GET"),
+        ("GET", _REPOSITORIES, "none", None, None, 401, None, None),
+        ("GET", _REPOSITORIES.replace("/3/", "/2/"), "none", None, None, 404, None, None),
+        ("POST", _REPOSITORIES.replace("/3/", "/2/"), "none", _JSON, "{}", 404, None, None),
         *(
             ("POST", f"{api}/bulk/issues/nosuchthing", "none", _JSON, "{}", 404, None, None)
             for api in ("/atlassian/rest/api/2", "/atlassian/rest/api/3")
@@ -13859,6 +13870,9 @@ def test_jira_checks_the_media_type_an_operation_takes_before_anything_else(
     assert r.status_code == status, r.text
     if status != 415:
         assert "accept" not in r.headers
+        if status == 405 and accept is not None:
+            assert r.headers["allow"] == accept
+            assert r.json()["detail"] == f"Method '{method}' is not supported."
         return
     assert r.headers["content-type"] == errors_atlassian.PROBLEM_JSON
     assert r.headers["accept"] == accept

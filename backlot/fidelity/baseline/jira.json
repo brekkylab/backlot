@@ -4,7 +4,7 @@
     "https://developer.atlassian.com/cloud/jira/platform/swagger-v3.v3.json",
     "https://developer.atlassian.com/cloud/jira/platform/swagger.v3.json"
   ],
-  "measured": "2026-12-20",
+  "measured": "2026-12-21",
   "operations": [
     {
       "operation": "DELETE /rest/api/2/attachment/{}",
@@ -3784,6 +3784,14 @@
           "severity": "gap"
         }
       }
+    },
+    {
+      "operation": "GET /rest/api/3/issue/{}/agents/sessions/{}/repositories",
+      "id": "getRepositories",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Read off Atlassian's own v3 document on 2026-12-21: `getRepositories`, marked `x-experimental`, whose description says \"Every read checks access to the work item, that the session is associated with this work item, that the agent is supported, that you started it, and that a supported repository action is currently pending.\" No corpus holds an agent session, so a served route would answer with data no measured 200 could check, and the maintainers chose to record it as a gap beside `agents/sessions/search`. Measured against a live Jira Cloud site on 2026-12-21 as a non-administrator who can browse the work item, with a well-formed UUID as the conversation id: a `GET`, with no query and with `repositorySearch`, draws an empty 404 typed `text/html;charset=UTF-8`, as it does for a key that names nothing, so the route exists where the feature is not enabled; a `POST` draws 405 \"Method 'POST' is not supported.\" with `Allow: GET`. With no credential on the same date, a `POST` of `{}` typed `application/json` or of `x` typed `text/plain` draws the same 405, ahead of the 401, and a `GET` draws the 401 \"Client must be authenticated to access this resource.\", typed `text/html;charset=UTF-8` under `Accept: */*` and `application/json;charset=UTF-8` under `Accept: application/json`. The v2 document does not publish it, and a `GET` or `POST` on `/rest/api/2/issue/{}/agents/sessions/{}/repositories`, with a credential and without, draws 404 \"No endpoint GET /rest/api/2/\u2026\" or \"No endpoint POST /rest/api/2/\u2026\" on 2026-12-21."
     },
     {
       "operation": "GET /rest/api/3/issue/{}/changelog",

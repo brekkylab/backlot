@@ -3861,6 +3861,14 @@ def _search_paged(
         response.headers["Link"] = link
 
 
+def _search_hit(issue: dict) -> dict:
+    """An issue as `/search/issues` lists it: real's hits had no `closed_by` and a `score` of 1.0,
+    on open and closed issues and pulls of psf/requests and pallets/flask (measured 2026-12-15)."""
+    issue.pop("closed_by")
+    issue["score"] = 1.0
+    return issue
+
+
 @router.get("/search/issues", response_model=GitHubIssueSearch, response_model_exclude_unset=True)
 async def search_issues(
     request: Request,
@@ -3943,7 +3951,7 @@ async def search_issues(
     matched = [r for r in cand if r["kind"] != "file" and _issue_qual_match(r, quals)]
     ab = _api_base(request)
     items = [
-        _issue_obj(conn, owner, r["repo"], r, ab, _version(request))
+        _search_hit(_issue_obj(conn, owner, r["repo"], r, ab, _version(request)))
         for r in matched[start : start + per_page]
     ]
     _search_paged(request, response, q, page, per_page, len(matched))
@@ -6919,23 +6927,51 @@ def _issue_obj(
     api_base: str = "",
     version: str = DEFAULT_API_VERSION,
 ) -> dict:
-    """An issue. A pull seen through ``/issues`` is one of these too — plus the marker saying so."""
+    """An issue. A pull seen through ``/issues`` is one of these too — plus the marker saying so.
+
+    Measured against api.github.com on 2026-12-15 over the open and closed issue listings of
+    psf/requests, pallets/flask and octocat/Hello-World: an issue has 35 members under 2022-11-28
+    and a pull 33. A pull's `state_reason` is null, merged or not, since a reason belongs to an
+    issue, and it carries `draft`. `type`, `issue_field_values` and `performed_via_github_app` were
+    null, empty and null on every row; an issue's two summaries were all zeros and its
+    `pinned_comment` null. `status` was null on 125 of 230 issues and an object on the rest, which
+    no corpus states, so it is served null. A closed issue stays `completed`: the corpus states no
+    reason, and no closed issue measured had a null one."""
     obj = _shared_obj(conn, owner, repo, row, api_base, version)
     self_url = f"{api_base}/repos/{owner}/{repo}/issues/{obj['number']}"
+    is_pr = row["kind"] == "pull_request"
     obj.update(
         {
             "url": self_url,
-            "state_reason": ("completed" if obj["state"] == "closed" else None),
+            "state_reason": ("completed" if obj["state"] == "closed" and not is_pr else None),
             "reactions": _reactions(store.jcol(row, "reactions", {}), self_url),
             "closed_by": _gh_user(row["closed_by"], api_base) if row["closed_by"] else None,
             "repository_url": f"{api_base}/repos/{owner}/{repo}",
             "labels_url": f"{self_url}/labels{{/name}}",
             "events_url": f"{self_url}/events",
             "timeline_url": f"{self_url}/timeline",
+            "type": None,
+            "issue_field_values": [],
+            "performed_via_github_app": None,
         }
     )
-    if row["kind"] == "pull_request":  # what connectors read to tell PRs apart in the stream
+    if not is_pr:
+        obj.update(
+            {
+                "sub_issues_summary": {"total": 0, "completed": 0, "percent_completed": 0},
+                "issue_dependencies_summary": {
+                    "blocked_by": 0,
+                    "total_blocked_by": 0,
+                    "blocking": 0,
+                    "total_blocking": 0,
+                },
+                "pinned_comment": None,
+                "status": None,
+            }
+        )
+    else:  # a pull: `pull_request` is what connectors read to tell PRs apart in the stream
         number = obj["number"]
+        obj["draft"] = False  # what _pr_obj answers for the same pull
         obj["pull_request"] = {
             "url": f"{api_base}/repos/{owner}/{repo}/pulls/{number}",
             "html_url": f"https://github.com/{owner}/{repo}/pull/{number}",

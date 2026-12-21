@@ -741,10 +741,45 @@ def test_hubspot_unresolvable_cursor_is_400(client, admin_h):
 
 
 def test_hubspot_missing_record_is_404(client, admin_h):
-    assert (
-        client.get("/hubspot/crm/v3/objects/companies/999999999999", headers=admin_h).status_code
-        == 404
-    )
+    answered, expected = [], []
+    for path, sniff in [
+        ("/crm/v3/objects/companies/999999999999", None),
+        ("/crm/v3/objects/contacts/1", None),
+        ("/crm/v3/owners/999999999", "nosniff"),
+    ]:
+        for accept in (None, "*/*", "application/json"):
+            request = client.build_request("GET", "/hubspot" + path, headers=admin_h)
+            if accept is None:
+                del request.headers["Accept"]
+            else:
+                request.headers["Accept"] = accept
+            r = client.send(request)
+            answered.append(
+                (
+                    path,
+                    accept,
+                    r.status_code,
+                    r.content,
+                    r.headers.get("content-type"),
+                    r.headers.get("cache-control"),
+                    r.headers.get("x-content-type-options"),
+                    r.headers.get("x-hubspot-notfound"),
+                )
+            )
+            page = accept != "application/json"
+            expected.append(
+                (
+                    path,
+                    accept,
+                    404,
+                    _MISSING_RECORD_PAGE if page else b"",
+                    _PAGE_TYPE if page else None,
+                    "must-revalidate,no-cache,no-store",
+                    sniff,
+                    "true",
+                )
+            )
+    assert answered == expected
 
 
 _MISSING_RECORD_PAGE = (
@@ -1517,6 +1552,9 @@ _FORBIDDEN_ROWS = [
     ("PUT", _RECORD, True, "text/html", 405, "DELETE,GET,OPTIONS,PATCH", False, False, False),
     ("POST", _RECORD, False, None, 405, "DELETE,GET,OPTIONS,PATCH", True, False, True),
     ("PUT", _LISTING, True, None, 405, "POST,GET,OPTIONS", False, False, False),
+    ("DELETE", "/crm/v3/owners", True, None, 405, "GET,OPTIONS", False, True, False),
+    ("DELETE", "/crm/v3/owners", True, "*/*", 405, "GET,OPTIONS", False, True, False),
+    ("DELETE", "/crm/v3/owners", True, "application/json", 405, "GET,OPTIONS", False, True, False),
     ("DELETE", _LISTING, True, None, 405, "POST,GET,OPTIONS", False, False, False),
     ("PUT", _V4, True, None, 405, "GET,OPTIONS", False, False, False),
     ("GET", _MERGE, False, None, 405, "POST,OPTIONS", True, False, True),

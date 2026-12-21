@@ -411,11 +411,19 @@ _MISSING_RECORD_PAGE = (
 _NOT_FOUND = {"x-hubspot-notfound": "true"}
 
 
-def _missing_record() -> Response:
+def _missing_record(request: Request, *, owner: bool = False) -> Response:
+    """On api.hubapi.com, 2026-12-21, GET /crm/v3/owners/999999999 and GET /crm/v3/objects/contacts/1
+    gave the page with no Accept and no body for application/json, both with Cache-Control.
+    Only the owner carried nosniff."""
+    headers = {**_NOT_FOUND, **_NO_STORE}
+    if owner:
+        headers["X-Content-Type-Options"] = "nosniff"
+    if not _asks_for_the_page(request.headers.get("accept")):
+        return Response(status_code=404, headers=headers)
     return Response(
         _MISSING_RECORD_PAGE,
         status_code=404,
-        headers=_NOT_FOUND,
+        headers=headers,
         media_type="text/html;charset=iso-8859-1",
     )
 
@@ -2595,7 +2603,11 @@ def answer_ahead_of_the_routes(request: Request) -> Response | None:
     if answered is None:
         return None
     status, allowed = answered
-    sniff = {"X-Content-Type-Options": "nosniff"} if path.endswith("/search") else {}
+    sniff = (
+        {"X-Content-Type-Options": "nosniff"}
+        if path.endswith(("/search", "/crm/v3/owners"))
+        else {}
+    )
     if status == 401:
         return JSONResponse(
             status_code=401, content=_OPTIONS_REFUSAL, headers={**_AUTH_FAILURE, **sniff}
@@ -2615,6 +2627,10 @@ def _answered_ahead(method: str, path: str, accept: str | None) -> tuple[int, st
     """The status :func:`answer_ahead_of_the_routes` answers with and the path's `Allow`, or None
     to go on to the routes."""
     path = path.removeprefix("/hubspot")
+    # On api.hubapi.com, 2026-12-21, DELETE /crm/v3/owners gave a bare 405 with nosniff
+    # for no Accept, */* and application/json. Other methods were not measured.
+    if path == "/crm/v3/owners" and method == "DELETE":
+        return 405, "GET,OPTIONS"
     allowed = next((methods for route, methods in _ALLOWED_METHODS if route.fullmatch(path)), None)
     if allowed is None:
         return None
@@ -2733,7 +2749,7 @@ async def get_object(object_type: str, record_id: str, request: Request):
                 "More than one deleted object may have the same unique property",
             )
         if _canonical(object_type) != "contacts" or prop not in ("email", "hs_additional_emails"):
-            return _missing_record()
+            return _missing_record(request)
         row = _contact_by_email(auth.conn(request), _aliases(object_type), record_id, visible)
     else:
         record_id = _record_id(record_id)
@@ -2745,7 +2761,7 @@ async def get_object(object_type: str, record_id: str, request: Request):
         or row["object_type"] not in _aliases(object_type)
         or _hidden_archived(row, request)
     ):
-        return _missing_record()
+        return _missing_record(request)
     out = _record(row, _keep(request.query_params.get("properties")))
     if prop is not None:
         out["properties"]["email"] = _served_property(_props(row)["email"])
@@ -3210,7 +3226,7 @@ async def get_owner(ownerId: str, request: Request):
             for owner in _owners(auth.conn(request)):
                 if _java_int(str(owner[key])) == number:
                     return owner
-        return _missing_record()
+        return _missing_record(request, owner=True)
     return _EscapedJSONResponse(status_code=400, content={"status": "error", "message": message})
 
 

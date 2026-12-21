@@ -5836,8 +5836,8 @@ def _restriction_operations(
         # and `restrictions`, the same with the items named in opposite orders (2026-12-13,
         # `operations` and `childTypes` on a live doc, each as a content read serves it); `bogus`
         # and an item naming only `content` serve none. The page's `space` and `container` are each
-        # the space read's own object (id, ari, key, alias, name, type, status, …), not the bare
-        # member a content read serves, and its `version` opens `by`, `when`, `friendlyWhen`,
+        # the space read's own object (id, ari, key, alias, name, type, status, …), as a content
+        # read serves them, and its `version` opens `by`, `when`, `friendlyWhen`,
         # `message`, `number`, where a content read's opens `number`. The page's `restrictions` is
         # this answer for the items past `restrictions`, with `_links` naming only `self`:
         # `restrictions` alone serves no operation and lists both under its `_expandable`,
@@ -6321,13 +6321,24 @@ def _confluence_page(
             body_members.setdefault(parts[1], set()).add(parts[2])
             if parts[2] == "webresource":
                 webresource_terms.setdefault(parts[1], []).append(".".join(parts[3:]))
-    space_obj = {
-        "id": synth.github_user_id(row["space"]),
-        "key": key,
-        "name": row["space"],
-        "type": "global",
-        "_links": {"webui": f"/spaces/{key}"},
-    }
+
+    # The space `space` and `container` each serve is a row of the space listing, for an `expand`
+    # of what the terms name after `space.` or `container.`: on Confluence Cloud on 2026-12-15, on a
+    # page of one global and one personal space, `content/{id}?expand=space`, a `content` listing
+    # row, `expand=container` and a search row under `content.space` each served that row's nine
+    # members, `space.homepage`, `space.description.plain` and `container.icon` added `homepage`,
+    # `description` and `icon` and left twelve names under `_expandable`, and `space.bogus` was
+    # answered as `space`.
+    def space_obj(member: str) -> dict:
+        tails = ",".join(
+            dict.fromkeys(
+                term.partition(".")[2]
+                for term in (expand or "").split(",")
+                if term.partition(".")[0] == member
+            )
+        )
+        return _space(request, conn, row["space"], tails, listed=True)
+
     page = {
         "id": str(cid),
         "type": ctype,
@@ -6341,12 +6352,12 @@ def _confluence_page(
         page["status"] = page.pop("status")
         page["title"] = page.pop("title")
     if "space" in wanted:
-        page["space"] = space_obj
+        page["space"] = space_obj("space")
     # A page's `container` is its space, equal to what `space` serves, and its `children` names
     # eight child types under `_expandable`, each with the link of its child listing, measured on
     # Confluence Cloud on 2026-11-18.
     if "container" in wanted:
-        page["container"] = space_obj
+        page["container"] = space_obj("container")
     child_types = (
         "database",
         "folder",

@@ -2481,6 +2481,39 @@ def test_github_a_forked_pulls_head_is_not_a_branch_of_the_base_repo(gh_client, 
     assert "chore/own-head-repo" in names
     assert c.get(f"{base}/branches/chore/own-head-repo", headers=gh_admin_h).status_code == 200
 
+    # Each end names its repository's owner as `user` and sends that repository as `repo`, where
+    # both ends had been the pull's author and `{"full_name": …}` alone. The measurement is the
+    # one `_fork_repo_obj` records.
+    repository = c.get(base, headers=gh_admin_h).json()
+    unstated = next(p for p in pulls if p["head"]["ref"] == "fix/argv")
+    single = c.get(f"{base}/pulls/{forked['number']}", headers=gh_admin_h).json()
+    for pull in (forked, own, unstated, single):
+        assert pull["base"]["user"] == repository["owner"]
+        assert pull["base"]["repo"] == repository
+    for pull in (own, unstated):
+        assert pull["head"]["user"] == repository["owner"]
+        assert pull["head"]["repo"] == repository
+    assert single["head"] == forked["head"]
+    fork = forked["head"]["repo"]
+    assert forked["head"]["user"] == fork["owner"]
+    assert (fork["owner"]["login"], fork["owner"]["type"]) == ("outsider", "User")
+    assert fork["owner"]["login"] != forked["user"]["login"]  # not the author, whose fork it isn't
+    assert (fork["name"], fork["fork"], fork["private"]) == (
+        "diffable",
+        True,
+        repository["private"],
+    )
+    assert fork["clone_url"] == "https://github.com/outsider/diffable.git"
+    assert fork["id"] != repository["id"]
+
+    # A fork under the author's own login has the author as its owner, the case a corpus that
+    # names its contributors' forks reaches.
+    from backlot.routers import github as gh
+
+    author = forked["user"]
+    mine = gh._fork_repo_obj(f"{author['login']}/diffable", repository, author)
+    assert mine["owner"] == author
+
 
 def test_github_branch_listing_omits_a_merged_pulls_head_ref(client, admin_h, org):
     """A merged pull's head branch is gone; its base branch is not.

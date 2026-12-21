@@ -67,7 +67,7 @@ _JIRA = [
     (r"^No project could be found with (key|id) ", "project_not_found"),
     (r"^The field to order by (must|should) be one of", "invalid_order_by"),
     (r"^Unbounded JQL queries are not allowed", "unbounded_jql"),
-    (r"^The maxResults parameter must be between", "invalid_max_results"),
+    (r"^The max results parameter has to be between", "invalid_max_results"),
     (r"^The provided next page token is invalid", "invalid_next_page_token"),
     (
         r"^(Invalid request payload|No content to map|There was an error parsing JSON)",

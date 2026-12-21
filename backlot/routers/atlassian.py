@@ -304,11 +304,15 @@ def _jira_order_desc(raw: str) -> bool:
     if (m := _JIRA_ORDER.match(field)) is not None:
         desc, field = m[1] == "-", m[2]
     if field.casefold() != _JIRA_ORDER_FIELD:
-        # Backlot's own sentence, not a transcription: Jira localises this one to the account's
-        # language, and the account it was measured against answers in Korean.
+        # The sentence an account set to English receives (Jira Cloud, 2026-10-12, locale `en_US`):
+        # it ends with a period whatever the field is, an empty one included, and was the same
+        # with no `Accept-Language` and with `ko-KR`, `de-DE` and `en-US`.
         raise HTTPException(
             status_code=400,
-            detail=f"The field to order by must be one of [{_JIRA_ORDER_FIELD}]. Instead: {field}",
+            detail=(
+                f"The field to order by should be one of [{_JIRA_ORDER_FIELD}]. "
+                f"Instead, it was: {field}."
+            ),
         )
     return desc
 
@@ -10112,7 +10116,7 @@ async def _published_answer(request: Request, vendor_path: str) -> Response | No
 
 #: The start of the `orderBy` refusal (:func:`_jira_order_desc`), which real writes as it writes an
 #: answer, where its other refusals are written by what refused them.
-_JIRA_ORDER_REFUSAL = "The field to order by must be one of ["
+_JIRA_ORDER_REFUSAL = f"The field to order by should be one of [{_JIRA_ORDER_FIELD}]."
 
 
 def spring_write_failure(request: Request, status: int, headers, body: bytes) -> Response | None:

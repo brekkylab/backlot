@@ -555,7 +555,7 @@ TEAM = "/msgraph/v1.0/teams/778451ab-3734-4e45-beba-caf1bd343541"
             "GET",
             "/gmail/v1/users/me/drafts",
             {},
-            ("gmail", "gmail.users.drafts.list", "missing", 404, None, "unsupported"),
+            ("gmail", "gmail.users.drafts.list", "implemented", 200, None, None),
         ),
         # A route's `{param}` or `{rest:path}` does not take a literal of an operation it does
         # not serve: the vendor's router matches the literal.

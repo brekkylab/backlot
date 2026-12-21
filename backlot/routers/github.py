@@ -4266,7 +4266,11 @@ async def search_code(
     A space or tab separated terms, while LF, VT, FF and CR before a qualifier each gave zero,
     as did LF between words. An unclosed quote or a term starting with `(` or `--` got the
     parse-fatal 422. A trailing `)` is part of its term: `import)` gave zero hits at 200, and on
-    2026-12-19 `self)` found 13 of the 20 files `self` found.
+    2026-12-19 `self)` found 13 of the 20 files `self` found. A trailing `,`, `.`, `(` or `:` is
+    part of its term the same way: measured against api.github.com `GET /search/code` on
+    2026-12-20, `self,` found 18 of those 20 files, `self.` 14, `self(` none and `self:` 2, and
+    every file each answer held contained the term with its mark, the `self:` pair by holding
+    `Self:`, so the mark matches as a case-insensitive literal suffix.
 
     ONE RESULT PER (repo, path) — the HEAD snapshot's. Real code search indexes the DEFAULT BRANCH
     only, while Backlot stores a row per snapshot of a path (see ``store._file_head_clause``), so
@@ -4343,8 +4347,8 @@ async def search_code(
     blanks = not free.strip()
     if not blanks and "file" in targets:
         # FTS discards punctuation and splits on every kind of whitespace. Keep a trailing
-        # parenthesis and embedded separators literal, as the path search does.
-        literals = [t.lower() for t in terms if re.search(r"[^\S \t]|\)$", t)]
+        # mark and embedded separators literal, as the path search does.
+        literals = [t.lower() for t in terms if re.search(r"[^\S \t]|[,.(:)]$", t)]
         for r in store.search_repo_files(conn, free, ids, repo=one):
             if literals:
                 content = (r["content"] or "").lower()

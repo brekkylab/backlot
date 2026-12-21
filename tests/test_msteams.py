@@ -441,6 +441,7 @@ _DIRECTORY_EXPRESSION = "Invalid expression caused by operator '{}'."
         ("$top=abc", {}, "BadRequest", _INVALID_TOP.format("abc")),
         ("$top=-1", {}, "BadRequest", _INVALID_TOP.format("-1")),
         ("$top=1.0", {}, "BadRequest", _INVALID_TOP.format("1.0")),
+        ("$top=", {}, "BadRequest", _INVALID_TOP.format("")),
         ("$top=%C2%B2", {}, "BadRequest", _INVALID_TOP.format("²")),
         ("$top=%EF%BC%92", {}, "BadRequest", _INVALID_TOP.format("２")),
         (
@@ -937,6 +938,7 @@ def test_the_directory_refuses_a_name_it_does_not_know_on_every_route(client, ad
         ("/users/nobody@acme.com", "bogus=1", admin_h, unknown),
         ("/users/nobody@acme.com", "bogus", admin_h, (404, nobody + "objects are not present.")),
         ("/users", "bogus=1", {}, (401, "Access token is empty.")),
+        ("/users", "%24top", admin_h, (200, None)),
     ]
     for path in ("/users", "/me"):
         for query in (
@@ -946,6 +948,7 @@ def test_the_directory_refuses_a_name_it_does_not_know_on_every_route(client, ad
             "$bogus=1",
             "bogus",
             "top",
+            "$top",
             "api-version",
             "client-request-id=1&CLIENT-REQUEST-ID=1",
         ):

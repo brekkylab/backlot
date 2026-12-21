@@ -283,7 +283,13 @@ def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]
     if directory:
         _directory_names(request)
     out: dict[str, _Option] = {}
-    for key, value in request.query_params.multi_items():
+    raw_query = request.url.query
+    for piece in raw_query.split("&") if raw_query else ():
+        if not piece:
+            continue
+        raw_key, has_eq, raw_value = piece.partition("=")
+        key = unquote_plus(raw_key)
+        value = unquote_plus(raw_value)
         name = ascii_lower(key)
         dollar = name.startswith("$")
         base = name[1:] if dollar else name
@@ -292,6 +298,10 @@ def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]
         if directory and not dollar:
             # `_directory_names` has refused it unless it came without an `=`, and then it is no
             # name: `?top` is served.
+            continue
+        if directory and dollar and not has_eq and base == "top":
+            # Nor is a `$top` without an `=`: on 2026-12-18 and 2026-12-19, `/v1.0/users?$top` and
+            # `?%24top` listed as many users as a request with no `$top`, and `$top=` was refused.
             continue
         if base in out:
             if out[base].dollar != dollar:

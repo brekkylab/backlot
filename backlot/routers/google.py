@@ -3250,7 +3250,7 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         # every message neither `from:me` nor `to:me` answers, `-(probe from:me OR to:me)` every
         # message but the ones holding `probe` that either answers, and `-(from:me OR)` every
         # message `from:me` does not.
-        inner = _gmail_or_groups(_gmail_drop_empty_msgid(group))
+        inner = _gmail_or_groups(_gmail_size_words(_gmail_drop_empty_msgid(group)))
         out = {r["id"] for r in _gmail_query(conn, mailbox, ids, inner, caller_email)}
         rows = [r for r in rows if r["id"] not in out]
     for inner in any_groups:
@@ -3508,7 +3508,7 @@ def _gmail_ids(row) -> tuple[str, str]:
 
 def _gmail_message_search(request, caller, mailbox, ids, q):
     conn = auth.conn(request)
-    searched = _gmail_or_groups(_gmail_long_runs(q))
+    searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
     reader = caller.email or _service_email(request)
     if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(
         conn, mailbox, ids, searched, reader
@@ -3705,7 +3705,7 @@ async def gmail_threads_list(user_id: str, request: Request):
     if q.strip():
         # A search returns the THREADS its matches are in: Gmail lists a thread whose match is in a
         # reply, and lists it once even when several of its messages match.
-        searched = _gmail_or_groups(_gmail_long_runs(q))
+        searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
         reader = caller.email or _service_email(request)
         matched = (
             []

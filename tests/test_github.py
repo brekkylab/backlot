@@ -9752,8 +9752,8 @@ def test_github_issue_shape(tmp_path):
     )
     conn = store.connect_ro(s.db_path)
     iss = _issue_obj(conn, "org", "gw", _gh_row(conn, "Bug"), "http://m/github")
-    # Real's issue view of an issue has 35 members under 2022-11-28 and of a pull 33; the values no
-    # corpus states are the ones `_issue_obj` records, and a pull's `state_reason` is null.
+    # The member counts, a pull's `state_reason` and the values no corpus states are the ones
+    # `_issue_obj` records.
     shared = {"type": None, "issue_field_values": [], "performed_via_github_app": None}
     issue_only = {
         "sub_issues_summary": {"total": 0, "completed": 0, "percent_completed": 0},

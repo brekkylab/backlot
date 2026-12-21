@@ -250,7 +250,17 @@ input WorkflowStateFilter {
   or: [WorkflowStateFilter!]
 }
 
+input BooleanComparator {
+  eq: Boolean
+  neq: Boolean
+}
+
 input UserFilter {
+  active: BooleanComparator
+  admin: BooleanComparator
+  app: BooleanComparator
+  isMe: BooleanComparator
+  owner: BooleanComparator
   id: IDComparator
   name: StringComparator
   displayName: StringComparator
@@ -262,6 +272,11 @@ input UserFilter {
 }
 
 input NullableUserFilter {
+  active: BooleanComparator
+  admin: BooleanComparator
+  app: BooleanComparator
+  isMe: BooleanComparator
+  owner: BooleanComparator
   id: IDComparator
   name: StringComparator
   displayName: StringComparator

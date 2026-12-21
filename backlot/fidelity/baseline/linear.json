@@ -341,6 +341,18 @@
         }
       }
     },
+    "BooleanComparator": {
+      "type_kind": "INPUT_OBJECT",
+      "status": "implemented",
+      "fields": {
+        "eq": {
+          "status": "implemented"
+        },
+        "neq": {
+          "status": "implemented"
+        }
+      }
+    },
     "Comment": {
       "type_kind": "OBJECT",
       "status": "implemented",
@@ -1058,7 +1070,7 @@
           "type": "BooleanComparator",
           "kind": "missing_field",
           "severity": "gap",
-          "note": "`BooleanComparator` is not declared. `documents` answers an empty connection, so no filter key narrows anything."
+          "note": "`documents` answers an empty connection, so no filter key narrows anything."
         },
         "issue": {
           "status": "implemented"
@@ -4562,7 +4574,7 @@
           "type": "BooleanComparator",
           "kind": "missing_field",
           "severity": "gap",
-          "note": "`BooleanComparator` is not declared; the input is read only under `DocumentFilter`, whose `documents` is always empty."
+          "note": "The input is read only under `DocumentFilter`, whose `documents` is always empty."
         },
         "releasePipelines": {
           "status": "missing",
@@ -4648,25 +4660,16 @@
       "status": "implemented",
       "fields": {
         "active": {
-          "status": "missing",
-          "type": "BooleanComparator",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented"
         },
         "admin": {
-          "status": "missing",
-          "type": "BooleanComparator",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented"
         },
         "and": {
           "status": "implemented"
         },
         "app": {
-          "status": "missing",
-          "type": "BooleanComparator",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented"
         },
         "assignedIssues": {
           "status": "missing",
@@ -4702,10 +4705,7 @@
           "severity": "gap"
         },
         "isMe": {
-          "status": "missing",
-          "type": "BooleanComparator",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented"
         },
         "name": {
           "status": "implemented"
@@ -4717,10 +4717,7 @@
           "status": "implemented"
         },
         "owner": {
-          "status": "missing",
-          "type": "BooleanComparator",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented"
         },
         "updatedAt": {
           "status": "missing",
@@ -8455,25 +8452,16 @@
       "status": "implemented",
       "fields": {
         "active": {
-          "status": "missing",
-          "type": "BooleanComparator",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented"
         },
         "admin": {
-          "status": "missing",
-          "type": "BooleanComparator",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented"
         },
         "and": {
           "status": "implemented"
         },
         "app": {
-          "status": "missing",
-          "type": "BooleanComparator",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented"
         },
         "assignedIssues": {
           "status": "missing",
@@ -8509,10 +8497,7 @@
           "severity": "gap"
         },
         "isMe": {
-          "status": "missing",
-          "type": "BooleanComparator",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented"
         },
         "name": {
           "status": "implemented"
@@ -8521,10 +8506,7 @@
           "status": "implemented"
         },
         "owner": {
-          "status": "missing",
-          "type": "BooleanComparator",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented"
         },
         "updatedAt": {
           "status": "missing",

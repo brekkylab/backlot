@@ -34,9 +34,10 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable, Mapping
-from urllib.parse import quote
+from urllib.parse import quote, unquote_plus
 
 from fastapi import APIRouter, Request
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict
 
 from backlot import auth, store, synth
@@ -260,9 +261,13 @@ def _caller(request: Request) -> Caller:
 # --- OData plumbing ------------------------------------------------------
 
 # The system query options Graph reads. Their names match without regard to ASCII case, and on the
-# Teams routes without the `$` too; the directory's routes refuse a `$`-less one, and every route
-# refuses one given twice.
+# Teams routes without the `$` too; the directory's routes refuse a `$`-less one
+# (`_directory_names`), and every route refuses one given twice.
 _OPTIONS = frozenset("select filter top skip skiptoken count orderby expand search format".split())
+
+# The `$`-less names the directory's routes pass over, spelt as here; `_directory_names` refuses the
+# rest.
+_DIRECTORY_PASSED = frozenset(["", "_", "client-request-id"])
 
 
 @dataclass(frozen=True)
@@ -275,15 +280,29 @@ class _Option:
 def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]:
     """The request's query options, keyed by lowercase name without the `$`. A Teams route refuses
     an empty `$skiptoken` before it reads anything else."""
+    if directory:
+        _directory_names(request)
     out: dict[str, _Option] = {}
-    for key, value in request.query_params.multi_items():
+    raw_query = request.url.query
+    for piece in raw_query.split("&") if raw_query else ():
+        if not piece:
+            continue
+        raw_key, has_eq, raw_value = piece.partition("=")
+        key = unquote_plus(raw_key)
+        value = unquote_plus(raw_value)
         name = ascii_lower(key)
         dollar = name.startswith("$")
         base = name[1:] if dollar else name
         if base not in _OPTIONS:
             continue
         if directory and not dollar:
-            raise msgraph.request_bad_request(f"Unrecognized query argument specified: '{key}'.")
+            # `_directory_names` has refused it unless it came without an `=`, and then it is no
+            # name: `?top` is served.
+            continue
+        if directory and dollar and not has_eq and base == "top":
+            # Nor is a `$top` without an `=`: on 2026-12-18 and 2026-12-19, `/v1.0/users?$top` and
+            # `?%24top` listed as many users as a request with no `$top`, and `$top=` was refused.
+            continue
         if base in out:
             if out[base].dollar != dollar:
                 raise msgraph.bad_request(
@@ -297,6 +316,35 @@ def _options(request: Request, *, directory: bool = False) -> dict[str, _Option]
     if not directory and (token := out.get("skiptoken")) is not None and token.value == "":
         raise msgraph.empty_option_value()
     return out
+
+
+def _directory_names(request: Request) -> None:
+    """The directory's refusal of a `$`-less name, before any option is read. Measured on Graph's
+    `/v1.0/users`, `/v1.0/users/{id}` and `/v1.0/me` (2026-12-15 and 2026-12-18). A name is what
+    comes before an `=`, so `?bogus` is served. Names that differ only in ASCII case are one name,
+    spelt as first sent, and that spelling is what is passed over or not:
+    `client-request-id=1&CLIENT-REQUEST-ID=1` is served and the other order is refused.
+    `api-version`, whatever its ASCII case, is refused with a message of its own wherever it stands.
+    Every other name goes in one message, as sent and in the order first sent, joined by a bare
+    comma (`zzz=1&bogus=2&zzz=3` is `'zzz,bogus'`, `bogus=1&top=1` is `'bogus,top'`). A name with
+    a `$` is left to the options.
+
+    Graph answers `$top=abc` before either refusal, and `$count=yes`, `$filter=x eq` and
+    `$expand=bogus` before an unknown name. It takes `É` for `é` and `Ÿ` for `ÿ`, though not `Μ` for
+    `µ` or `ẞ` for `ß`. A name whose escapes decode to `+`, `#`, `&`, `=` or another escape it names
+    otherwise (`a%2520b=1` is `'a b'`, `a%26b=1` is `',b'`). None of the three is modelled."""
+    names: dict[str, str] = {}
+    for part in request.scope["query_string"].decode("latin-1").split("&"):
+        key, eq, _ = part.partition("=")
+        if eq:
+            name = unquote_plus(key)
+            names.setdefault(ascii_lower(name), name)
+    if (version := names.get("api-version")) is not None:
+        raise msgraph.bad_request(f"Query parameter {version} not allowed")
+    unknown = [n for n in names.values() if not n.startswith("$") and n not in _DIRECTORY_PASSED]
+    if unknown:
+        joined = ",".join(unknown)
+        raise msgraph.request_bad_request(f"Unrecognized query argument specified: '{joined}'.")
 
 
 def _value(opts: dict[str, _Option], name: str) -> str | None:
@@ -1437,9 +1485,38 @@ async def users_list(request: Request):
     conn = auth.conn(request)
     _caller(request)
     opts = _options(request, directory=True)
+    _count_option(opts)
+    top = _page_size(opts)
+    eventual = _consistency(request)
+    _format(opts)
+    _refuse_skip(opts)
+    _user_expand(opts)
+    offset = _offset(
+        opts,
+        lambda: msgraph.unsupported_query("Unable to execute query; invalid page token specified."),
+    )
+    counted = eventual and strip_blanks(_value(opts, "count") or "") == "true"
+    users = _kept_users(conn, opts, eventual=eventual, counted=counted, sort=True)
+    select, echoed = _select(opts, _USER_PROPERTIES, "user", strict=False)
+    page = [_project(u, select) for u in users[offset : offset + top]]
+    body: dict = {"@odata.context": _context("users", echoed)}
+    if counted:
+        body["@odata.count"] = len(users)
+    if link := _next_link(request, offset, len(page), len(users)):
+        body["@odata.nextLink"] = link
+    body["value"] = page
+    return body
+
+
+def _count_option(opts) -> None:
+    """Refuses a ``$count`` that is neither ``true`` nor ``false``."""
     raw_count = _value(opts, "count")
     if raw_count is not None and strip_blanks(raw_count) not in ("true", "false"):
         raise msgraph.invalid_count(raw_count)
+
+
+def _page_size(opts) -> int:
+    """The directory's page size, from ``$top``."""
     top = _USERS_DEFAULT
     if (raw_top := _value(opts, "top")) is not None:
         top = _integer(raw_top)
@@ -1449,21 +1526,22 @@ async def users_list(request: Request):
             raise msgraph.unsupported_query(
                 f"Invalid page size specified: '{top}'. Must be between 1 and 999 inclusive."
             )
-    eventual = _consistency(request)
-    _format(opts)
+    return top
+
+
+def _refuse_skip(opts) -> None:
     if "skip" in opts:
         raise msgraph.request_bad_request("'$skip' is not supported by the service.")
-    _user_expand(opts)
-    offset = _offset(
-        opts,
-        lambda: msgraph.unsupported_query("Unable to execute query; invalid page token specified."),
-    )
-    counted = eventual and strip_blanks(raw_count or "") == "true"
+
+
+def _kept_users(conn, opts, *, eventual: bool, counted: bool, sort: bool) -> list[dict]:
+    """The directory's users ``$search`` and the filter keep, sorted by ``$orderby`` only when
+    ``sort``."""
     raw_search = _value(opts, "search")
     matches = _search(raw_search) if raw_search is not None else None
     raw_order = _value(opts, "orderby")
     terms: list[tuple[str, bool]] = []
-    if raw_order is not None and strip_blanks(raw_order):
+    if sort and raw_order is not None and strip_blanks(raw_order):
         try:
             terms = parse_orderby(raw_order)
         except FilterError as e:
@@ -1496,15 +1574,7 @@ async def users_list(request: Request):
         users = [u for u in users if matches(u)]
     if terms:
         users = _order_users(users, terms, filtered=keep is not None and not eventual)
-    select, echoed = _select(opts, _USER_PROPERTIES, "user", strict=False)
-    page = [_project(u, select) for u in users[offset : offset + top]]
-    body: dict = {"@odata.context": _context("users", echoed)}
-    if counted:
-        body["@odata.count"] = len(users)
-    if link := _next_link(request, offset, len(page), len(users)):
-        body["@odata.nextLink"] = link
-    body["value"] = page
-    return body
+    return users
 
 
 # The properties the directory sorts by; any other is refused.
@@ -1538,11 +1608,55 @@ def _user_or_404(request: Request, conn, user_id: str) -> str:
     return email
 
 
+#: `/users/$count`'s parameters. The header is required, since the route counts only in an
+#: advanced query, so a generated client, such as the tool `backlot mcp` builds, has to send it.
+_P_USERS_COUNT = [
+    {
+        "name": "ConsistencyLevel",
+        "in": "header",
+        "required": True,
+        "schema": {"type": "string", "enum": ["eventual"]},
+    },
+    _P_FILTER,
+    qp("$search", description='A `"property:words"` search over the directory.'),
+]
+
+
+@router.get(
+    "/users/$count",
+    response_class=PlainTextResponse,
+    openapi_extra={"parameters": _P_USERS_COUNT},
+)
+async def users_count(request: Request):
+    """The number of users ``$filter`` and ``$search`` keep, as ``text/plain; charset=utf-8``.
+    Measured against graph.microsoft.com on 2026-12-15 and 2026-12-19: an advanced query only, so
+    without ``ConsistencyLevel: eventual`` (in any ASCII case), whether the header is missing, blank
+    or ``session``, it is refused. The refusals come in this order: ``$count``'s value, the header
+    sent twice, ``$skip``, the header that is not ``eventual``, then a ``$top`` or a filter the
+    listing refuses, in the listing's words. ``$top``, ``$select``, ``$count`` and ``$orderby``,
+    even one naming no property, are otherwise ignored."""
+    conn = auth.conn(request)
+    _caller(request)
+    opts = _options(request, directory=True)
+    _count_option(opts)
+    values = request.headers.getlist("consistencylevel")
+    if len(values) > 1:
+        raise msgraph.headers_invalid()
+    _refuse_skip(opts)
+    if not values or ascii_lower(strip_blanks(values[0])) != "eventual":
+        raise msgraph.unsupported_query(f"Raw count (/$count) {_ADVANCED}")
+    _page_size(opts)
+    users = _kept_users(conn, opts, eventual=True, counted=True, sort=False)
+    return PlainTextResponse(str(len(users)))
+
+
 @router.get(
     "/users/{user_id}", response_model=GraphResponse, openapi_extra={"parameters": [_P_SELECT]}
 )
 async def users_get(request: Request, user_id: str):
     """One user by object id or userPrincipalName — Graph accepts either at this route."""
+    if ascii_lower(user_id) == "$count":  # a path segment in any ASCII case, as Graph reads it
+        return await users_count(request)
     conn = auth.conn(request)
     _caller(request)
     opts = _options(request, directory=True)

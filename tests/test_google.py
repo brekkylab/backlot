@@ -506,6 +506,143 @@ def test_gmail_attachment_is_found_by_its_id_within_the_acl(
         assert scanned == ([] if under == doc and caller != "mia" else [reads]), doc
 
 
+# The bundled mailbox has no drafts. See gmail_drafts_list for the Gmail measurement.
+@pytest.fixture(scope="module")
+def draft_settings(tmp_path_factory):
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": name,
+            "mailbox": "ava",
+            "title": name,
+            "content": "Proposal",
+            "label_ids": [label],
+            "author_email": "ava@acme.com",
+            "readers": [reader + "@acme.com"],
+            "created": f"2026-03-0{day}T09:00:00Z",
+        }
+        for day, (name, label, reader) in enumerate(
+            [("early", "DRAFT", "mia"), ("sent", "SENT", "mia"), ("late", "DRAFT", "ava")], 1
+        )
+    ]
+    return tiny_corpus(tmp_path_factory.mktemp("drafts"), records)
+
+
+def test_gmail_drafts_list_and_get(draft_settings):
+    headers = {"Authorization": f"Bearer {draft_settings.admin_token}"}
+    base = "/gmail/v1/users/me"
+    with client_for(draft_settings, reload=True) as client:
+
+        def read(path):
+            return client.get(f"{base}/{path}", headers=headers)
+
+        messages = read("messages?q=in:draft").json()["messages"]
+        assert [m["id"] for m in messages] == [
+            served_id("gmail", name) for name in ("late", "early")
+        ]
+        listing = read("drafts").json()
+        drafts = listing["drafts"]
+        ids = [d["id"] for d in drafts]
+        assert len(set(ids)) == 2 and all(re.fullmatch(r"r[0-9]{19}", i) for i in ids)
+        assert listing == {
+            "drafts": [{"id": i, "message": m} for i, m in zip(ids, messages, strict=True)],
+            "resultSizeEstimate": 2,
+        }
+        first = read("drafts?maxResults=1").json()
+        token = first.pop("nextPageToken")
+        assert first == {"drafts": drafts[:1], "resultSizeEstimate": 2}
+        urls = {
+            f"drafts?pageToken={token}&maxResults=1": {
+                "drafts": drafts[1:],
+                "resultSizeEstimate": 2,
+            },
+            "drafts?maxResults=1&maxResults=3": listing,
+            "drafts?maxResults=501&includeSpamTrash=true&pageToken=": listing,
+            "drafts?labelIds=NOPE": listing,
+            "drafts?q=in:draft": listing,
+            "drafts?q=in:sent": {"resultSizeEstimate": 0},
+            "drafts?q=absent": {"resultSizeEstimate": 0},
+            "drafts?q=subject:early": {"drafts": drafts[1:], "resultSizeEstimate": 1},
+        }
+        for suffix in ("", "?format=full", "?format=minimal", "?format=metadata", "?format=raw"):
+            msg = read(f"messages/{messages[0]['id']}{suffix}")
+            assert msg.status_code == 200
+            urls[f"drafts/{ids[0]}{suffix}"] = {"id": ids[0], "message": msg.json()}
+        assert {url: read(url).json() for url in urls} == urls
+
+        errors = {
+            "drafts?maxResults=0": _GMAIL_RANGE,
+            "drafts?maxResults=2147483648": _GMAIL_RANGE,
+            "drafts?pageToken=zzz&maxResults=0": _GMAIL_TOKEN,
+            "drafts?pageToken=zzz": _GMAIL_TOKEN,
+            "drafts?includeSpamTrash=zzz": _gmail_bool_refusal("zzz"),
+            "drafts/zzz?format=zzz": _gmail_format_refusal("messages", "zzz"),
+            f"drafts/{ids[0]}?format=": _gmail_format_refusal("messages", ""),
+        }
+        for size in ("", "abc", "-1"):
+            errors[f"drafts?maxResults={size}"] = _max_results_refusal("uint32", (size,))
+        for unknown in ("zzz", "r123", "r-123", messages[0]["id"]):
+            errors[f"drafts/{unknown}"] = _GMAIL_NOT_FOUND_ERROR
+        got = {}
+        for url in errors:
+            r = read(url)
+            got[url] = (r.status_code, r.json())
+        assert got == {url: (e["code"], {"error": e}) for url, e in errors.items()}
+
+
+@pytest.mark.parametrize("caller", ["admin", "ava", "mia"])
+def test_gmail_drafts_respect_the_acl(draft_settings, caller):
+    tokens = yaml.safe_load(draft_settings.tokens_path.read_text(encoding="utf-8"))
+    admin = {"Authorization": f"Bearer {draft_settings.admin_token}"}
+    headers = (
+        admin
+        if caller == "admin"
+        else {"Authorization": f"Bearer {tok(tokens, caller + '@acme.com')}"}
+    )
+    url = "/gmail/v1/users/me/drafts"
+    with client_for(draft_settings, reload=True) as client:
+        listing = client.get(url, headers=admin).json()
+        # Both drafts are in ava's mailbox. Only the later one grants ava access.
+        visible = {"admin": 2, "ava": 1, "mia": 0}[caller]
+        expected = {"resultSizeEstimate": visible}
+        if visible:
+            expected["drafts"] = listing["drafts"][:visible]
+        assert client.get(url, headers=headers).json() == expected
+        for index, draft in enumerate(listing["drafts"]):
+            result = client.get(f"{url}/{draft['id']}", headers=headers)
+            if index >= visible:
+                assert result.status_code == 404
+                assert result.json() == {"error": _GMAIL_NOT_FOUND_ERROR}
+            else:
+                assert result.status_code == 200
+                assert result.json()["message"]["id"] == draft["message"]["id"]
+
+
+def test_gmail_drafts_include_spam_and_trash_only_when_asked(tmp_path):
+    """Gmail users.drafts.list defines includeSpamTrash for drafts in SPAM and TRASH."""
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": label,
+            "mailbox": "ava",
+            "title": label,
+            "content": "Note",
+            "label_ids": ["DRAFT", label],
+            "author_email": "ava@acme.com",
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for label in ("SPAM", "TRASH")
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        url = "/gmail/v1/users/me/drafts"
+        counts = {
+            suffix: client.get(url + suffix, headers=headers).json()["resultSizeEstimate"]
+            for suffix in ("", "?includeSpamTrash=false", "?includeSpamTrash=true")
+        }
+        assert counts == {"": 0, "?includeSpamTrash=false": 0, "?includeSpamTrash=true": 2}
+
+
 def test_gmail_a_valid_but_unknown_id_is_not_found(client, admin_h):
     """A well-formed id the mailbox does not hold is 404, uppercase included — measured."""
     mids = ["0", "1", "abc123", "DEADBEEF", "7fffffffffffffff", "0000000000000001"]
@@ -883,6 +1020,16 @@ def test_gmail_max_results_is_capped_at_500(tmp_path, monkeypatch):
 _GMAIL_MAX_RESULTS = [
     (["+2"], "size", 2),
     (["02"], "size", 2),
+    (["\t1"], "size", 1),
+    (["1\t"], "size", 1),
+    ([" 1"], "uint32", (" 1",)),
+    (["\n1"], "size", 1),
+    (["1\r"], "size", 1),
+    (["\x0b1"], "size", 1),
+    (["1\x0c"], "size", 1),
+    (["\t 1"], "size", 1),
+    (["1 "], "uint32", ("1 ",)),
+    (["1\t "], "uint32", ("1\t ",)),
     (["0", "3"], "size", 3),
     (["-0"], "uint32", ("-0",)),
     (["4294967296"], "uint32", ("4294967296",)),
@@ -5290,6 +5437,8 @@ _NO_CREDENTIAL_ROWS = [
     ("GET", "/slides/v1/presentations/x", 401, 404),
     ("GET", "/gmail/v1/users/me/profile", 401, 200),
     ("GET", "/gmail/v1/users/me/labels", 401, 200),
+    ("GET", "/gmail/v1/users/me/drafts", 401, 200),
+    ("GET", "/gmail/v1/users/me/drafts/zzz", 401, 404),
     # the baselines' `missing` operations
     ("GET", "/drive/v3/changes/startPageToken", 401, 404),
     ("GET", "/drive/v3/files/generateIds", 401, 404),
@@ -5311,7 +5460,6 @@ _NO_CREDENTIAL_ROWS = [
     ("POST", "/sheets/v4/spreadsheets/x:batchUpdate", 401, 405),
     ("GET", "/slides/v1/presentations/x/pages/p1", 401, 404),
     ("POST", "/gmail/v1/users/me/messages/send", 401, 405),
-    ("GET", "/gmail/v1/users/me/drafts", 401, 404),
     ("DELETE", "/gmail/v1/users/me/messages/abc123", 401, 405),
     ("POST", "/gmail/v1/users/me/labels", 401, 405),
     # an escaped slash stays inside its segment (`routers.google._operation_path`)
@@ -5346,26 +5494,31 @@ def test_a_missing_credential_is_answered_by_operation(client, admin_h, drive_ch
         if r.status_code in (404, 405):
             return (r.status_code, bad.status_code, as_admin.status_code)
         e = _gerr(r)
+        service = e["details"][0]["metadata"]["service"] if r.status_code == 403 else None
         return (
-            (r.status_code, e["message"], e["status"], r.headers.get("www-authenticate")),
+            (r.status_code, e["message"], e["status"], r.headers.get("www-authenticate"), service),
             (bad.status_code, bad.headers["www-authenticate"]),
             None if admin is None else as_admin.status_code,
         )
 
-    def expected(code, admin):
+    def expected(path, code, admin):
         if code in (404, 405):
             return (code, code, code)
         if code == 403:
-            shown = (403, gerr.UNREGISTERED_CALLER_MESSAGE, "PERMISSION_DENIED", None)
+            service = (
+                "sheets.googleapis.com" if path.startswith("/sheets/") else "drive.googleapis.com"
+            )
+            shown = (403, gerr.UNREGISTERED_CALLER_MESSAGE, "PERMISSION_DENIED", None, service)
         else:
-            shown = (code, gerr.MISSING_CREDENTIALS_MESSAGE, "UNAUTHENTICATED", _CHALLENGE)
+            shown = (code, gerr.MISSING_CREDENTIALS_MESSAGE, "UNAUTHENTICATED", _CHALLENGE, None)
         return (shown, (401, _CHALLENGED), admin)
 
     assert {
         (method, path): answer(method, path, admin)
         for method, path, _, admin in _NO_CREDENTIAL_ROWS
     } == {
-        (method, path): expected(code, admin) for method, path, code, admin in _NO_CREDENTIAL_ROWS
+        (method, path): expected(path, code, admin)
+        for method, path, code, admin in _NO_CREDENTIAL_ROWS
     }
 
 
@@ -5542,6 +5695,8 @@ _MAILBOX_ROWS = [
     ("mia", "Me", "profile", 200, None),
     ("mia", "MIA@ACME.COM", "profile", 200, None),
     ("mia", "mia@acme.com", "messages?maxResults=1", 200, None),
+    ("mia", "ava.chen@acme.com", "drafts", 403, _DENIED),
+    ("mia", "ava.chen@acme.com", "drafts/zzz", 403, _DENIED),
     ("mia", "ava.chen@acme.com", "profile", 403, _DENIED),
     ("mia", "someone@example.com", "profile", 403, _DENIED),
     ("mia", "someone@example.com", "labels", 403, _DENIED),
@@ -5551,6 +5706,8 @@ _MAILBOX_ROWS = [
     ("mia", "someone@example.com", "messages/{comp}/attachments/x", 403, _DENIED),
     ("mia", "someone@example.com", "threads", 403, _DENIED),
     ("mia", "someone@example.com", "threads/{comp}", 403, _DENIED),
+    ("mia", "someone@example.com", "history?startHistoryId=1", 403, _DENIED),
+    ("mia", "me", "history?startHistoryId=1", 200, None),
     ("mia", "bob", "profile", 403, _NOT_AN_ADDRESS),
     ("mia", "@", "profile", 403, _NOT_AN_ADDRESS),
     ("mia", "mia@", "profile", 403, _NOT_AN_ADDRESS),
@@ -5566,7 +5723,12 @@ _MAILBOX_ROWS = [
     ("mia", "someone@example.com", "messages/{comp}?format=bogus", 400, None),
     ("mia", "someone@example.com", "threads/{comp}?format=bogus", 400, None),
     ("mia", "bob", "messages?maxResults=abc", 400, None),
+    ("mia", "someone@example.com", "history?startHistoryId=abc", 400, None),
+    ("mia", "someone@example.com", "history?startHistoryId=1&historyTypes=bogus", 400, None),
     ("mia", "someone@example.com", "messages/zzz", 403, _DENIED),
+    ("mia", "someone@example.com", "history", 403, _DENIED),
+    ("mia", "someone@example.com", "history?startHistoryId=0", 403, _DENIED),
+    ("mia", "someone@example.com", "history?startHistoryId=3", 403, _DENIED),
     ("mia", "someone@example.com", "messages?maxResults=0", 403, _DENIED),
     ("mia", "someone@example.com", "messages?pageToken=zzz", 403, _DENIED),
     # the admin token reads any mailbox (`_refuse_another_mailbox` says what it stands for)
@@ -5913,15 +6075,29 @@ def test_a_google_error_is_indented_and_names_its_charset(client, path, code):
 
 def test_the_indented_error_is_the_body_real_sends_to_the_byte(client):
     """One family spelled out, so the shape is pinned by something other than the serializer that
-    produced it. Sheets answers an anonymous GET 403 PERMISSION_DENIED with the
-    unregistered-caller sentence."""
+    produced it. Sheets answers an anonymous GET the unregistered caller's 403."""
     r = client.get("/sheets/v4/spreadsheets/x")
     assert r.text == (
         "{\n"
         '  "error": {\n'
         '    "code": 403,\n'
-        f'    "message": "{gerr.UNREGISTERED_CALLER_MESSAGE}",\n'
-        '    "status": "PERMISSION_DENIED"\n'
+        '    "message": "Permission denied on the service.",\n'
+        '    "status": "PERMISSION_DENIED",\n'
+        '    "details": [\n'
+        "      {\n"
+        '        "@type": "type.googleapis.com/google.rpc.ErrorInfo",\n'
+        '        "reason": "ACCESS_DENIED",\n'
+        '        "domain": "googleapis.com",\n'
+        '        "metadata": {\n'
+        '          "service": "sheets.googleapis.com"\n'
+        "        }\n"
+        "      },\n"
+        "      {\n"
+        '        "@type": "type.googleapis.com/google.rpc.LocalizedMessage",\n'
+        '        "locale": "en-US",\n'
+        '        "message": "Permission denied on the service."\n'
+        "      }\n"
+        "    ]\n"
         "  }\n"
         "}\n"
     )
@@ -8510,8 +8686,8 @@ def test_drive_native_files_carry_export_links_and_quota(client, admin_h, mime, 
 def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, admin_h, name):
     """With no mask a permission is what `_drive_permission_view` gives; under `permissions` it is
     the whole object `_drive_permissions` describes, on a file shared with anyone and on one shared
-    with a group. `permissions.get` reads each one as the list answers it, with no mask and under
-    `*`."""
+    with a group. `permissions.get` reads each one in the order real answers a read in, with no
+    mask and under `*`, where a list row starts with `id`."""
     doc = _drive_find(client, admin_h, name)["id"]
     url = f"/drive/v3/files/{doc}/permissions"
     bare = client.get(url, headers=admin_h).json()["permissions"]
@@ -8538,9 +8714,45 @@ def test_drive_permissions_answer_each_kind_of_permission_as_real_does(client, a
         )
         assert x.get("deleted", False) is False and x.get("pendingOwner", False) is False
         assert x.get("allowFileDiscovery", False) is False
-        assert client.get(f"{url}/{x['id']}", headers=admin_h).json() == row
+        read = client.get(f"{url}/{x['id']}", headers=admin_h).json()
+        assert read == row
+        assert list(read) == ["kind", "id", "type", "role"] + (
+            ["allowFileDiscovery"] if x["type"] in ("anyone", "domain") else []
+        )
         whole_one = client.get(f"{url}/{x['id']}", headers=admin_h, params={"fields": "*"})
         assert whole_one.json() == x
+        read_order = [
+            "kind",
+            "id",
+            "type",
+            "emailAddress",
+            "domain",
+            "role",
+            "allowFileDiscovery",
+            "displayName",
+            "photoLink",
+            "permissionDetails",
+            "deleted",
+            "pendingOwner",
+        ]
+        assert list(whole_one.json()) == [k for k in read_order if k in x]
+    order = [
+        "id",
+        "displayName",
+        "type",
+        "kind",
+        "permissionDetails",
+        "photoLink",
+        "emailAddress",
+        "role",
+        "allowFileDiscovery",
+        "deleted",
+        "pendingOwner",
+        "domain",
+    ]
+    for fields in ("*", "permissions(role,type,kind,id)"):
+        rows = client.get(url, headers=admin_h, params={"fields": fields}).json()["permissions"]
+        assert rows and all(list(r) == [k for k in order if k in r] for r in rows)
     assert {x["type"] for x in whole} == {"user", "anyone" if name == "Brand" else "group"}
     assert client.get(f"{url}/{bare[0]['id']}").status_code == 401
 
@@ -10967,6 +11179,25 @@ MEASURED_R1C1 = [
     ),
     ("R1:R214748355", 200, "Sheet1!A1:Z1000"),
     ("A1:R214748355", 400, "Unable to parse range: A1:R214748355"),
+    # Non-ASCII digits (`_A1_END`'s comment) and columns past `ZZZ` (`_a1_named_col`).
+    ("A١", 400, "Unable to parse range: A١"),
+    ("R١C١", 400, "Unable to parse range: R١C١"),
+    ("A1:B٢", 400, "Unable to parse range: A1:B٢"),
+    ("R1C18278", 400, "Range (Sheet1!ZZZ1) exceeds grid limits. Max rows: 1000, max columns: 26"),
+    ("R1C18279", 400, "Range (Sheet1!1) exceeds grid limits. Max rows: 1000, max columns: 26"),
+    ("R1C999999999", 400, "Range (Sheet1!1) exceeds grid limits. Max rows: 1000, max columns: 26"),
+    ("R1C[18278]", 400, "Range (Sheet1!1) exceeds grid limits. Max rows: 1000, max columns: 26"),
+    ("C[18278]", 400, "Range (Sheet1!) exceeds grid limits. Max rows: 1000, max columns: 26"),
+    (
+        "C[18277]:C[18278]",
+        400,
+        "Range (Sheet1!ZZZ:) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
+    (
+        "R1C18279:R2C18280",
+        400,
+        "Range (Sheet1!1:2) exceeds grid limits. Max rows: 1000, max columns: 26",
+    ),
     ("R[1]C[1]:R[3]C[1]", 200, "Sheet1!B2:B4"),
     ("R[2]C[2]:R1C1", 200, "Sheet1!A1:C3"),
     ("R2C2:R1C1", 400, "Unable to parse range: R2C2:R1C1"),
@@ -12971,6 +13202,165 @@ def test_gmail_labels_list_order(client, admin_h):
         "STARRED",
         "UNREAD",
     ]
+
+
+_UINT64 = "Invalid value at 'start_history_id' (TYPE_UINT64), \"{}\""
+_HISTORY_TYPE = (
+    "Invalid value at 'history_types' "
+    '(type.googleapis.com/caribou.api.proto.ListHistoryRequest.HistoryType), "{}"'
+)
+_NO_START = "Missing/invalid parameter: startHistoryId"
+_GONE = "Requested entity was not found."
+
+# `history.list`'s query and what it answers: the body on a 200, and on a refusal the status, the
+# message, `errors[0].reason` and `error.status`, as `gmail_history_list` records them.
+# fmt: off
+_HISTORY_ROWS = [
+    ("startHistoryId=1", {"historyId": "1"}),
+    ("startHistoryId=2", {"historyId": "1"}),
+    ("startHistoryId=01", {"historyId": "1"}),
+    ("startHistoryId=%2B1", {"historyId": "1"}),
+    ("startHistoryId=3&startHistoryId=1", {"historyId": "1"}),
+    ("startHistoryId=9223372036854775808&startHistoryId=1", {"historyId": "1"}),
+    ("startHistoryId=0&startHistoryId=1", {"historyId": "1"}),
+    ("startHistoryId=%091", {"historyId": "1"}),
+    ("startHistoryId=1%09", {"historyId": "1"}),
+    ("startHistoryId=%0A1", {"historyId": "1"}),
+    ("startHistoryId=1&maxResults=1", {"historyId": "1"}),
+    ("startHistoryId=1&maxResults=500", {"historyId": "1"}),
+    ("startHistoryId=1&maxResults=501", {"historyId": "1"}),
+    ("startHistoryId=1&maxResults=2147483647", {"historyId": "1"}),
+    ("startHistoryId=1&maxResults=%095", {"historyId": "1"}),
+    ("startHistoryId=1&maxResults=5%09", {"historyId": "1"}),
+    ("startHistoryId=1&pageToken=", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=INBOX", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=STARRED", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=CATEGORY_UPDATES", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=NOPE&labelId=INBOX", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=ORANGE_STAR", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=RED_STAR", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=BLUE_STAR", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=GREEN_STAR", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=PURPLE_STAR", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=Label_1", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=Label_", {"historyId": "1"}),
+    ("startHistoryId=1&labelId=Label_abc", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=messageAdded", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=labelRemoved", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=MESSAGE_ADDED", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=messageadded", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=MessageAdded", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=MESSAGEADDED", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=labelREMOVED", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=1", {"historyId": "1"}),
+    ("startHistoryId=1&historyTypes=labelAdded&historyTypes=messageDeleted", {"historyId": "1"}),
+    ("startHistoryId=1&startHistoryId=3", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=1&startHistoryId=0", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=3", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=1000", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=9223372036854775807", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=0", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("", (400, _NO_START, "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=9223372036854775808", (400, _NO_START, "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=18446744073709551615", (400, _NO_START, "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&startHistoryId=9223372036854775808",
+     (400, _NO_START, "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=", (400, _UINT64.format(""), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=abc", (400, _UINT64.format("abc"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=-1", (400, _UINT64.format("-1"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1.5", (400, _UINT64.format("1.5"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=-0", (400, _UINT64.format("-0"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=%201", (400, _UINT64.format(" 1"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1%20", (400, _UINT64.format("1 "), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=18446744073709551616",
+     (400, _UINT64.format("18446744073709551616"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=0", (400, "Invalid maxResults", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=2147483648",
+     (400, "Invalid maxResults", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=4294967295",
+     (400, "Invalid maxResults", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=",
+     (400, "Invalid value at 'max_results' (TYPE_UINT32), \"\"", "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=abc",
+     (400, "Invalid value at 'max_results' (TYPE_UINT32), \"abc\"", "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=4294967296",
+     (400, "Invalid value at 'max_results' (TYPE_UINT32), \"4294967296\"", "invalid",
+      "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=-1",
+     (400, "Invalid value at 'max_results' (TYPE_UINT32), \"-1\"", "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=%205",
+     (400, "Invalid value at 'max_results' (TYPE_UINT32), \" 5\"", "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&pageToken=zzz", (400, "Invalid pageToken", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&labelId=NOPE",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&labelId=label_1",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&labelId=RED_BANG",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&labelId=inbox",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&labelId=",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&labelId=INBOX&labelId=NOPE",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&historyTypes=bogus",
+     (400, _HISTORY_TYPE.format("bogus"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&historyTypes=historyTypeUnspecified",
+     (400, _HISTORY_TYPE.format("historyTypeUnspecified"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&historyTypes=HISTORY_TYPE_UNSPECIFIED",
+     (400, _HISTORY_TYPE.format("HISTORY_TYPE_UNSPECIFIED"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&historyTypes=M_ESSAGEADDED",
+     (400, _HISTORY_TYPE.format("M_ESSAGEADDED"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&historyTypes=0", (400, _HISTORY_TYPE.format("0"), "invalid", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&historyTypes=", (400, _HISTORY_TYPE.format(""), "invalid", "INVALID_ARGUMENT")),
+    # one 400 for every value the typed parameters cannot read, in `_typed_query`'s order
+    ("startHistoryId=abc&maxResults=x&historyTypes=bogus",
+     (400, "\n".join([_UINT64.format("abc"), "Invalid value at 'max_results' (TYPE_UINT32), \"x\"",
+                      _HISTORY_TYPE.format("bogus")]), "invalid", "INVALID_ARGUMENT")),
+    # the order the refusals come in
+    ("maxResults=0&pageToken=zzz", (400, _NO_START, "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=0&pageToken=zzz", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=0&maxResults=0", (404, _GONE, "notFound", "NOT_FOUND")),
+    ("startHistoryId=1&pageToken=zzz&maxResults=0",
+     (400, "Invalid pageToken", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=1&maxResults=0&labelId=NOPE",
+     (400, "Invalid maxResults", "invalidArgument", "INVALID_ARGUMENT")),
+    ("startHistoryId=3&labelId=NOPE",
+     (400, "Invalid label value in query", "invalidArgument", "INVALID_ARGUMENT")),
+]
+# fmt: on
+
+
+def test_gmail_history_list_answers_a_mailbox_that_does_not_change(client, admin_h):
+    """The rows `_HISTORY_ROWS` records, each sent once on the admin token."""
+    got, want = [], []
+    for query, answer in _HISTORY_ROWS:
+        r = client.get(f"/gmail/v1/users/me/history?{query}", headers=admin_h)
+        if r.is_error:
+            error = r.json()["error"]
+            got.append(
+                (r.status_code, error["message"], error["errors"][0]["reason"], error["status"])
+            )
+        else:
+            got.append(r.json())
+        want.append(answer)
+    assert got == want
+    assert client.get("/gmail/v1/users/me/history?startHistoryId=1").status_code == 401
+
+
+def test_gmail_history_list_syncs_from_the_history_id_the_other_reads_serve(client, admin_h):
+    """A partial sync starts from the `historyId` the profile, a message or a thread carries."""
+    url = "/gmail/v1/users/me"
+    message = client.get(f"{url}/messages", headers=admin_h).json()["messages"][0]
+    served = [
+        client.get(f"{url}/profile", headers=admin_h).json()["historyId"],
+        client.get(f"{url}/messages/{message['id']}", headers=admin_h).json()["historyId"],
+        client.get(f"{url}/threads/{message['threadId']}", headers=admin_h).json()["historyId"],
+        client.get(f"{url}/threads", headers=admin_h).json()["threads"][0]["historyId"],
+    ]
+    for history_id in served:
+        r = client.get(f"{url}/history?startHistoryId={history_id}", headers=admin_h)
+        assert (r.status_code, r.json()) == (200, {"historyId": history_id})
 
 
 def test_gmail_a_list_with_no_match_leaves_its_array_out(client, admin_h):

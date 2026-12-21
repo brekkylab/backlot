@@ -402,6 +402,29 @@ def test_linear_upper_case_uuids_keep_the_same_acl(sample_settings, tokens, call
         assert got == expected
 
 
+@pytest.mark.parametrize(
+    "caller, alone, followed",
+    [
+        ("admin", "ENG-103", "ENG-103"),
+        ("hana@acme.com", "ENG-103", "ENG-103"),
+        ("ava@acme.com", None, "ENG-102"),
+    ],
+)
+def test_linear_branch_search_passes_over_a_hidden_issue(
+    sample_settings, tokens, caller, alone, followed
+):
+    """ENG-103 is restricted to hana. To ava a branch name that holds it answers null, as one that
+    names no issue does, or the issue she may read that the name holds after it."""
+    with client_for(sample_settings) as client:
+        token = _ADMIN if caller == "admin" else tokens[caller]
+        query = '{ issueVcsBranchSearch(branchName: "%s") { identifier } }'
+        got = [_gql(client, query % name, token) for name in ("eng-103", "eng-103-eng-102")]
+        assert got == [
+            {"data": {"issueVcsBranchSearch": found and {"identifier": found}}}
+            for found in (alone, followed)
+        ]
+
+
 def test_linear_hidden_assignee_is_not_nameable_by_id(sample_settings, tokens):
     """The sharpest form: a person who appears ONLY as the assignee of a hidden issue is absent
     from the caller's `users` directory, so `user(id:)` must not name them either."""

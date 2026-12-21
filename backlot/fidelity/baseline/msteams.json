@@ -4,7 +4,7 @@
     "https://graph.microsoft.com/v1.0/$metadata",
     "https://raw.githubusercontent.com/microsoftgraph/msgraph-metadata/master/openapi/v1.0/openapi.yaml"
   ],
-  "measured": "2026-10-21",
+  "measured": "2026-12-19",
   "operations": [
     {
       "operation": "DELETE /chats/{}",
@@ -4903,6 +4903,11 @@
     {
       "operation": "GET /users",
       "id": "users.user.ListUser",
+      "status": "implemented"
+    },
+    {
+      "operation": "GET /users/$count",
+      "id": "users.GetCount-ee47",
       "status": "implemented"
     },
     {

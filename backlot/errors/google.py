@@ -91,10 +91,7 @@ MISSING_CREDENTIALS_MESSAGE = (
     "cookie or other valid authentication credential. See "
     "https://developers.google.com/identity/sign-in/web/devconsole-project."
 )
-UNREGISTERED_CALLER_MESSAGE = (
-    "Method doesn't allow unregistered callers (callers without established identity). Please use "
-    "API Key or other form of API consumer identity to call this API."
-)
+UNREGISTERED_CALLER_MESSAGE = "Permission denied on the service."
 MISSING_API_KEY_MESSAGE = "The request is missing a valid API key."
 QUERY_TOKEN_MESSAGE = (
     "OAuth token was passed in the query parameter. Please send it in Authorization header instead."
@@ -541,6 +538,25 @@ def invalid_max_results() -> GoogleError:
     )
 
 
+def invalid_start_history_id() -> GoogleError:
+    """Gmail `history.list`'s 400 for a `startHistoryId` it cannot use, as
+    ``routers.google.gmail_history_list`` records it."""
+    return GoogleError(
+        400,
+        "Missing/invalid parameter: startHistoryId",
+        reason="invalidArgument",
+        status="INVALID_ARGUMENT",
+    )
+
+
+def invalid_label_query() -> GoogleError:
+    """Gmail `history.list`'s 400 for a `labelId` it does not read, as
+    ``routers.google.gmail_history_list`` records it."""
+    return GoogleError(
+        400, "Invalid label value in query", reason="invalidArgument", status="INVALID_ARGUMENT"
+    )
+
+
 def failed_precondition(message: str) -> GoogleError:
     """The editor APIs' "right shape, wrong state" 400 — an Office file read as a native doc — and
     Gmail's ``Precondition check failed.`` (``routers.google.gmail_messages_list``)."""
@@ -630,12 +646,36 @@ def missing_credentials(rpc: tuple[str, str] | None = None) -> GoogleError:
     )
 
 
-def unregistered_caller() -> GoogleError:
+def unregistered_caller(service: str) -> GoogleError:
     """No credential where the operation also takes an API key (:func:`no_credentials`). The caller
     has no established identity, rather than missing a credential, and the answer carries no
-    `WWW-Authenticate`."""
+    `WWW-Authenticate`.
+
+    Measured 2026-12-16 on Drive and Sheets reads with no `Authorization`: the sentence
+    `UNREGISTERED_CALLER_MESSAGE` holds and two `details`, the `ErrorInfo` naming the service the
+    read belongs to and a `LocalizedMessage` repeating the sentence in `en-US` under
+    `Accept-Language: ko` as well. `errors[]` follows the family's rule (:func:`has_errors_array`):
+    on 2026-12-21 Drive's `files` carried it with no `$.xgafv`, at `1` and at `2`, and Sheets'
+    `spreadsheets/{id}` at `1` alone. The whole operation list takes this body, as all of it took
+    the one measured on 2026-10-11."""
     return GoogleError(
-        403, UNREGISTERED_CALLER_MESSAGE, reason="forbidden", status="PERMISSION_DENIED"
+        403,
+        UNREGISTERED_CALLER_MESSAGE,
+        reason="forbidden",
+        status="PERMISSION_DENIED",
+        details=[
+            {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "reason": "ACCESS_DENIED",
+                "domain": "googleapis.com",
+                "metadata": {"service": service},
+            },
+            {
+                "@type": "type.googleapis.com/google.rpc.LocalizedMessage",
+                "locale": "en-US",
+                "message": UNREGISTERED_CALLER_MESSAGE,
+            },
+        ],
     )
 
 
@@ -742,7 +782,8 @@ def no_credentials(path: str, method: str) -> GoogleError:
     the route asks for by name.
     """
     if any(m == method and p.fullmatch(path) for m, p in _UNREGISTERED_CALLER_OPERATIONS):
-        return unregistered_caller()
+        service = "sheets.googleapis.com" if path.startswith("/sheets/") else "drive.googleapis.com"
+        return unregistered_caller(service)
     rpc = next((r for m, p, r in _RPC_METHODS if m == method and p.fullmatch(path)), None)
     return missing_credentials(rpc)
 

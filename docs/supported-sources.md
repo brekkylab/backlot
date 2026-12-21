@@ -737,7 +737,7 @@ Root `Query` fields:
 | `viewer` | |
 
 Plus the `Team.{issues,members,memberships,states,labels,projects,cycles}`,
-`User.{teamMemberships,teams}` and `Issue.{comments,labels,children,relations,inverseRelations,attachments,releases}`
+`User.{assignedIssues,createdIssues,teamMemberships,teams}` and `Issue.{comments,labels,children,relations,inverseRelations,attachments,releases}`
 connections, `Team.membership(userId:)`, and the by-id roots (`user`, `workflowState`, `project`, `issueLabel`, `cycle`,
 `release`, `attachment`, `issueRelation`, `teamMembership`) the official SDK's lazy relation accessors
 call.

@@ -18519,6 +18519,18 @@ _CQL_PARSE_ROWS = [
             ('id in recentlyViewedContent(5, "-2147483649")', "Invalid offset : -2147483649"),
             ("id in recentlyViewedContent(2147483648)", "Invalid size limit : 2147483648"),
             *[
+                (
+                    f"id in recentlyViewedContent({count})",
+                    "Invalid size limit : 9223372036854775808",
+                )
+                for count in ("9223372036854775808", '"9223372036854775808"')
+            ],
+            *[
+                (f"id in recentlyViewedContent({pair})", _CQL_RECENTS_EXCEEDED)
+                for pair in ('"-1"', '"-1", 1', '5, "-5"')
+            ],
+            ('id in recentlyViewedContent("-1", 202)', _CQL_RECENTS_PAGE_SIZE),
+            *[
                 (f"id in recentlyViewedContent({pair})", _CQL_RECENTS_PAGE_SIZE)
                 for pair in ("201", "1, 200", "200, 1", "5, 196", '5, "196"', "5, 2147483642")
             ],
@@ -21381,15 +21393,21 @@ _CQL_PARSE_ROWS = [
                     ("subtype", "SubTypeFieldHandler", "subtype"),
                 ]
             ],
+            (
+                "type = page order by title, approvalstatus",
+                "java.lang.IllegalStateException: com.atlassian.confluence.plugins.cql.fields."
+                "ApprovalStatusFieldHandler supports ordering but does not implement buildOrder for "
+                "approvalStatus",
+            ),
         ]
     ],
     *[
-        (
-            f"type = page order by {field}",
-            501,
-            "java.lang.UnsupportedOperationException: space does not support ordering",
+        (cql, 501, "java.lang.UnsupportedOperationException: space does not support ordering")
+        for cql in (
+            "type = page order by space",
+            "type = page order by Space",
+            "type = page order by title desc, Space ASC",
         )
-        for field in ("space", "Space")
     ],
 ]
 

@@ -23,6 +23,7 @@ it. JSON columns are TEXT — read with :func:`jcol`.
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
@@ -1604,8 +1605,8 @@ def slack_next_thread_seq(conn, channel: str, thread_ts: str) -> int:
 
 
 def slack_next_ts(conn, channel: str, epoch_sec: int) -> str:
-    """A free ``ts`` for a new Slack message in this channel at this second, above every ts the
-    channel already holds in it.
+    """A free ``ts`` for a new Slack message in this channel: at this second, or at the first one
+    after it with a fraction left, and above every ts the channel already holds in that second.
 
     Real orders two messages posted in one second by their fraction: eight posts in a row came
     back strictly increasing, three of them inside one second and three inside the next (measured
@@ -1613,7 +1614,8 @@ def slack_next_ts(conn, channel: str, epoch_sec: int) -> str:
     (``byo._Loader._slack_ts``), which is fine for a corpus whose order its timestamps already
     state, but a posted message read back out of post order is a conversation replayed wrong. So
     the first post of a second keeps the hashed fraction and each one after it takes the next
-    free fraction above the highest there.
+    free fraction above the highest there. Once the last fraction of a second is taken, a post
+    goes to the next second by the same rule, and the row's ``created_ts`` is that second.
 
     The fractions are read off the PHYSICAL rows, not off `merged_source`, which subtracts
     tombstones: a deleted message's row is still in `ov.slack_messages` holding its primary key,
@@ -1626,17 +1628,17 @@ def slack_next_ts(conn, channel: str, epoch_sec: int) -> str:
     from backlot import overlay
 
     sql = "SELECT ts FROM main.slack_messages WHERE channel = ? AND ts LIKE ?"
-    params = [channel, f"{int(epoch_sec)}.%"]
+    sides = 1
     if overlay.is_attached(conn):
         sql += " UNION ALL SELECT ts FROM ov.slack_messages WHERE channel = ? AND ts LIKE ?"
-        params += [channel, f"{int(epoch_sec)}.%"]
-    taken = {int(row["ts"].split(".")[1]) for row in conn.execute(sql, params)}
-
-    hashed = int(synth.slack_fmt_ts(epoch_sec, f"post:{channel}:{epoch_sec}").split(".")[1])
-    for fraction in range(max(taken) + 1 if taken else hashed, synth.SLACK_TS_FRACTIONS):
-        if fraction not in taken:
-            return f"{int(epoch_sec)}.{fraction:06d}"
-    raise RuntimeError(f"slack: channel {channel!r} has no free ts fraction in second {epoch_sec}")
+        sides = 2
+    for second in itertools.count(int(epoch_sec)):
+        rows = conn.execute(sql, [channel, f"{second}.%"] * sides)
+        taken = [int(row["ts"].split(".")[1]) for row in rows]
+        if not taken:
+            return synth.slack_fmt_ts(second, f"post:{channel}:{second}")
+        if max(taken) + 1 < synth.SLACK_TS_FRACTIONS:
+            return f"{second}.{max(taken) + 1:06d}"
 
 
 def merged_sides(conn, source_type: str) -> list[tuple[str, str]]:
@@ -4051,8 +4053,8 @@ def search_documents(
         if not hits:
             # The rank is only wanted to merge against, so with nothing to merge the query is
             # the one every source ran before writes existed -- no extra column, and no dict
-            # copy per row to strip it again. Confluence asks for 100,000 rows at a time and
-            # GitHub for 10,000, and neither has an overlay at all.
+            # copy per row to strip it again. Confluence asks for 100,000 rows at a time and has
+            # no overlay at all.
             return conn.execute(_select(""), [*params, limit, offset]).fetchall()
         sql = _select(f", {fts}.rank AS _rank")
         # Both sides on one scale. Corpus rows keep the rank SQLite computed -- re-scoring them
@@ -4464,6 +4466,24 @@ def gmail_thread(conn, thread_id, visible_ids=None) -> list[sqlite3.Row]:
     return conn.execute(sql, params).fetchall()
 
 
+def gmail_drafts(conn, mailbox, visible_ids=None, *, include_spam_trash=True) -> list[sqlite3.Row]:
+    """Visible draft references in mailbox order. Only drafts.get needs a message body."""
+    sql = (
+        "SELECT id, thread_id FROM gmail_messages "
+        "WHERE EXISTS (SELECT 1 FROM json_each(label_ids) WHERE value = 'DRAFT')"
+    )
+    params = []
+    if not include_spam_trash:
+        sql += (
+            " AND NOT EXISTS (SELECT 1 FROM json_each(label_ids) WHERE value IN ('SPAM', 'TRASH'))"
+        )
+    if mailbox is not None:
+        sql += " AND mailbox = ?"
+        params.append(mailbox)
+    clause, cp = _acl_clause("gmail", visible_ids=visible_ids)
+    return conn.execute(sql + clause + " ORDER BY created_ts DESC, id", params + cp).fetchall()
+
+
 def gmail_rows_with_attachments(conn, visible_ids=None) -> list[sqlite3.Row]:
     """Every Gmail message the caller can see that holds at least one attachment."""
     sql = "SELECT * FROM gmail_messages WHERE COALESCE(attachments, '') NOT IN ('', '[]')"
@@ -4489,6 +4509,80 @@ def gmail_id_spelling(message_id) -> str:
         return f"{int(str(message_id), 16):x}"
     except ValueError:
         return str(message_id).lower()
+
+
+def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> list[sqlite3.Row]:
+    """Each group must fit in one selected field. Different groups can use different fields.
+    ``query`` is the text the groups were read from, and only orders the rows.
+
+    The shared GitHub index also serves file search and has no comments column. Build this
+    one once per serving connection, including for corpora imported before issue search read
+    comments. GitHub has no overlay writes. Keep grants on the parent, at query time.
+    """
+    clause, params = _acl_clause("github", "t", visible_ids)
+    if repo is not None:
+        clause += " AND t.repo = ?"
+        params.append(repo)
+    comments = (
+        "(SELECT group_concat(c.body, ' ') FROM github_comments c "
+        "WHERE c.repo = t.repo AND c.number = t.number AND c.path IS NULL)"
+    )
+    issues = "FROM github_items t WHERE t.kind IS NOT 'file'"
+    if not _has_fts(conn, "github"):
+        columns = {"title": "t.title", "body": "t.content", "comments": comments}
+        for group in groups:
+            choices = []
+            for field in fields:
+                like = f"{columns[field]} LIKE ? ESCAPE '\\'"
+                choices.append(" AND ".join(like for _ in group))
+                params.extend(f"%{_like_escape(word)}%" for word in group)
+            clause += " AND (" + " OR ".join(choices) + ")"
+        # A title holding the whole text first, as :func:`search_documents` orders its fallback.
+        order = f"t.title LIKE ? ESCAPE '\\' DESC, {_order_by('github', 't')}"
+        params.append(f"%{_like_escape(query)}%")
+        return conn.execute(
+            f"SELECT t.* {issues}{clause} ORDER BY {order} LIMIT 10000", params
+        ).fetchall()
+
+    from backlot import overlay
+
+    with overlay.LOCK:
+        if not conn.execute("SELECT 1 FROM sqlite_temp_master WHERE name='issue_text'").fetchone():
+            conn.execute("SAVEPOINT issue_index")
+            try:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE temp.issue_text USING fts5("
+                    "title, body, comments, content='', tokenize='porter unicode61')"
+                )
+                conn.execute(
+                    f"INSERT INTO temp.issue_text(rowid, title, body, comments) "
+                    f"SELECT t.rowid, t.title, t.content, {comments} {issues}"
+                )
+            except sqlite3.Error:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK TO issue_index")
+                raise
+            finally:
+                if conn.in_transaction:
+                    conn.execute("RELEASE issue_index")
+
+    # Only fixed column names and quoted word tokens reach MATCH. A column filter on
+    # each conjunction keeps a joined term together without requiring adjacency.
+    clauses = []
+    for group in groups:
+        words = " AND ".join(f'"{word}"' for word in group)
+        if len(group) == 1:
+            clauses.append("{" + " ".join(fields) + "}: " + words)
+        else:
+            clauses.append("(" + " OR ".join(f"{field}:({words})" for field in fields) + ")")
+    rows = conn.execute(
+        "SELECT t.* FROM temp.issue_text JOIN github_items t ON t.rowid = issue_text.rowid "
+        f"WHERE issue_text MATCH ?{clause} ORDER BY issue_text.rank, t.repo, t.number LIMIT 10000",
+        [" AND ".join(clauses), *params],
+    ).fetchall()
+    # An issue whose title or body spells `DOCS-210` ahead of one that only holds both words, as
+    # :func:`_fts_relevance_order` puts it for the other searches.
+    return sorted(rows, key=_literal_tier("github", query))
 
 
 def github_by_number(conn, repo, number, visible_ids=None) -> sqlite3.Row | None:
@@ -4804,9 +4898,8 @@ def search_repo_files(
     title+content (`query`) and by paths containing every string in `path_like`.
 
     Neither existing read answers this and neither should be bent into it: :func:`search_documents`
-    spans every kind and every snapshot (it is what `/search/issues` filters files back OUT of),
-    and :func:`list_repo_files` is one repo with no text filter. Code search is the inverse of both
-    — files only, HEAD only, across repos.
+    spans every kind and every snapshot, and :func:`list_repo_files` is one repo with no text
+    filter. Code search is files only, HEAD only, across repos.
 
     `path_like` is a substring test rather than a second FTS clause because `path` is not in the
     index (see :func:`_fts_text_columns`), and because a caller matching a path is matching a

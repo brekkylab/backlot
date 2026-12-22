@@ -32,8 +32,8 @@ the placeholder with it, and a LIVE root whose last reply goes is a standalone m
 Two messages posted in one second come back in the order they were posted. Slack's `ts` is a
 second and a six-digit fraction, and real's fractions rise within a second as well as across one,
 so a posted message takes the next free fraction above the highest its channel already holds in
-that second. An imported message keeps the hashed fraction the importer gives it: a corpus states
-its own order in its timestamps.
+that second, or goes to the next second once the last fraction is taken. An imported message keeps
+the hashed fraction the importer gives it: a corpus states its own order in its timestamps.
 
 A corpus row cannot be changed, so an edit is stored as an overwrite of one column and a delete as
 a tombstone, and both are applied when the row is read. This is why a message the corpus shipped

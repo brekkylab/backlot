@@ -3642,7 +3642,9 @@ _GH_ISSUE_NEGATABLE = {"is", "state", "type", "label", "author", "in"}
 _GH_ISSUE_NEGATION_FOLDS = {"label": str.lower, "author": str.lower, "state": str, "is": str.lower}
 
 
-def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple[str, dict]:
+def _parse_q(
+    q: str, keys: set[str], negatable: set[str] = frozenset(), *, preserve_spacing=False
+) -> tuple[str, dict]:
     """Split an issue search `q` into (free_text, qualifiers), honoring the keys in `keys`.
     Everything else is free text, matched full-text, a separator U+001C-U+001F among it: real
     searches for one beside a qualifier (see :func:`search_issues`).
@@ -3662,7 +3664,9 @@ def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple
             return before + ("- " if negated and key not in negatable else " ")
         return m.group(0)
 
-    free = _GH_Q_WS.sub(" ", _GH_OP.sub(_take, q)).strip(" ")
+    free = _GH_OP.sub(_take, q)
+    if not preserve_spacing:
+        free = _GH_Q_WS.sub(" ", free).strip(" ")
     return free, quals
 
 
@@ -3739,6 +3743,21 @@ def _issue_author_is(row, value: str) -> bool:
     """Whether `author:value` names the row's author: its login, or a part of its email."""
     login = synth.github_login(row["author_email"]).lower()
     return value.lower() == login or value.lower() in (row["author_email"] or "").lower()
+
+
+def _issue_groups(text: str) -> list[list[str]]:
+    """The words of each term in the free text of an issue search. A term ends at the six characters
+    a qualifier can follow (see :func:`search_issues`), and its words are looked for in one field:
+    the title, the body, or the conversation comments taken together.
+
+    GitHub GET /search/issues on 2026-12-16 and 2026-12-22, in a single repository: `timeout` and
+    `connection` with any of those six between them answered 503. Each of 35 other characters
+    answered 468, among them `-`, `/`, `,`, `+`, `(`, U+00A0 and U+001C, and so did `--`. Both
+    words are in the title or the body of 298 of the 468, in the conversation comments of 168, and
+    in review comments on two pulls, which are not searched here. `.`, `:`, `'` and
+    `_` answered 0 by a rule that was not found. The first three join words here as `-` does."""
+    terms = re.split(r"[ \t\n\r\f\v]+", text)
+    return [words for term in terms if (words := re.findall(r"\w+", term))]
 
 
 def _issue_qual_match(row, quals: dict) -> bool:
@@ -3861,6 +3880,14 @@ def _search_paged(
         response.headers["Link"] = link
 
 
+def _search_hit(issue: dict) -> dict:
+    """An issue as `/search/issues` lists it: real's hits had no `closed_by` and a `score` of 1.0,
+    on open and closed issues and pulls of psf/requests and pallets/flask (measured 2026-12-15)."""
+    issue.pop("closed_by")
+    issue["score"] = 1.0
+    return issue
+
+
 @router.get("/search/issues", response_model=GitHubIssueSearch, response_model_exclude_unset=True)
 async def search_issues(
     request: Request,
@@ -3875,8 +3902,8 @@ async def search_issues(
     page: PageParam = None,
     per_page: PageParam = None,
 ):
-    """Issues-and-PRs search (GitHub `GET /search/issues`): free text over title+body (FTS)
-    plus repo:/is:/state:/type:/label:/author: qualifiers, ACL-scoped to the caller.
+    """Issues-and-PRs search (GitHub `GET /search/issues`): free text over title, body and comments
+    plus in:/repo:/is:/state:/type:/label:/author: qualifiers, ACL-scoped to the caller.
 
     A missing or blank `q` is real's 422, field `q`, code `missing`, a value being blank when
     :func:`backlot.odata.strip_blanks` leaves nothing of it: a space, a tab, LF, VT, FF, CR,
@@ -3901,7 +3928,8 @@ async def search_issues(
     caller = _require(request)
     if not odata.strip_blanks(q):
         raise _search_validation_failed("q")
-    free, quals = _parse_q(q, _GH_ISSUE_QUALS, _GH_ISSUE_NEGATABLE)
+    text, quals = _parse_q(q, _GH_ISSUE_QUALS, _GH_ISSUE_NEGATABLE, preserve_spacing=True)
+    free = _GH_Q_WS.sub(" ", text).strip(" ")
     quals = _issue_negations(quals)
     # The bound is the lexical search's. Where real runs the semantic search it was asked for, 250
     # words in 1,999 characters were served, and where it falls back a word of 257 was refused
@@ -3937,13 +3965,19 @@ async def search_issues(
     if github_search_depth_refused(page, per_page, code=False):
         raise _search_beyond_first_results(code=False)
     if free:
-        cand = store.search_documents(conn, free, "github", ids, limit=10_000, container=container)
+        groups = _issue_groups(text)
+        requested = {v.lower() for val in quals.get("in", []) for v in val.split(",")}
+        fields = ("title", "body", "comments")
+        targets = [field for field in fields if field in requested] or fields
+        cand = (
+            store.github_issue_search(conn, free, groups, targets, ids, container) if groups else []
+        )
     else:
         cand = store.list_documents(conn, "github", container, ids, limit=10_000)
     matched = [r for r in cand if r["kind"] != "file" and _issue_qual_match(r, quals)]
     ab = _api_base(request)
     items = [
-        _issue_obj(conn, owner, r["repo"], r, ab, _version(request))
+        _search_hit(_issue_obj(conn, owner, r["repo"], r, ab, _version(request)))
         for r in matched[start : start + per_page]
     ]
     _search_paged(request, response, q, page, per_page, len(matched))
@@ -5282,8 +5316,20 @@ async def list_pulls(
     page, per_page = _clamp(page, per_page)
     start = (page - 1) * per_page
     ab = _api_base(request)
+    # one repository object for the whole page: every row's `base.repo` is this repository
+    base_repo = _repo_obj(conn, owner, repo, ab)
     body = [
-        _pr_obj(conn, owner, repo, r, ab, ids=ids, version=_version(request), listing=True)
+        _pr_obj(
+            conn,
+            owner,
+            repo,
+            r,
+            ab,
+            ids=ids,
+            version=_version(request),
+            listing=True,
+            base_repo=base_repo,
+        )
         for r in prs[start : start + per_page]
     ]
     return _paged(
@@ -6761,6 +6807,44 @@ def _repo_obj(
     }
 
 
+def _fork_repo_obj(conn, full_name: str, base_repo: dict, author: dict, api_base: str = "") -> dict:
+    """The fork a pull's head lives in, as `head.repo` names it.
+
+    A corpus states a fork only as the `head_repo` of a pull, so this carries the members that
+    name no route of Backlot's and nothing a route would have to answer for. Its owner is the
+    account the fork's login names, the pull's author or another of the corpus's users, so a login
+    keeps one `id` across the pulls from its fork; a login no user has is a `User` with that login.
+    Measured on api.github.com, 2026-12-15, over the open and closed pulls of four public
+    repositories (690 pulls): `base.user` was always the repository's owner and `base.repo` the
+    repository's object, a same-repo head named the same, and on 421 pulls from a live fork
+    `head.user` was the fork's owner and `head.repo` that fork's repository object.
+    """
+    fork_owner, name = full_name.split("/", 1)
+    if fork_owner == author["login"]:
+        owner_obj = author
+    else:
+        email = next(
+            (e for e in store.all_user_emails(conn) if synth.github_login(e) == fork_owner),
+            f"{fork_owner}@fork",
+        )
+        owner_obj = _gh_user(email, api_base)
+    rid = synth.github_user_id(full_name)
+    return {
+        "id": rid,
+        "node_id": synth.node_id("Repository", rid),
+        "name": name,
+        "full_name": full_name,
+        "private": base_repo["private"],
+        "owner": owner_obj,
+        "html_url": f"https://github.com/{full_name}",
+        "fork": True,
+        "clone_url": f"https://github.com/{full_name}.git",
+        "ssh_url": f"git@github.com:{full_name}.git",
+        "git_url": f"git://github.com/{full_name}.git",
+        "svn_url": f"https://github.com/{full_name}",
+    }
+
+
 def _resolve(conn, repo: str, number: int, ids):
     """One issue/PR by its served number, ACL-scoped — a PRIMARY KEY lookup (see
     store.github_by_number).
@@ -6919,23 +7003,51 @@ def _issue_obj(
     api_base: str = "",
     version: str = DEFAULT_API_VERSION,
 ) -> dict:
-    """An issue. A pull seen through ``/issues`` is one of these too — plus the marker saying so."""
+    """An issue. A pull seen through ``/issues`` is one of these too — plus the marker saying so.
+
+    Measured against api.github.com on 2026-12-15 over the open and closed issue listings of
+    psf/requests, pallets/flask and octocat/Hello-World: an issue has 35 members under 2022-11-28
+    and a pull 33. A pull's `state_reason` is null, merged or not, since a reason belongs to an
+    issue, and it carries `draft`. `type`, `issue_field_values` and `performed_via_github_app` were
+    null, empty and null on every row; an issue's two summaries were all zeros and its
+    `pinned_comment` null. `status` was null on 125 of 230 issues and an object on the rest, which
+    no corpus states, so it is served null. A closed issue stays `completed`: the corpus states no
+    reason, and no closed issue measured had a null one."""
     obj = _shared_obj(conn, owner, repo, row, api_base, version)
     self_url = f"{api_base}/repos/{owner}/{repo}/issues/{obj['number']}"
+    is_pr = row["kind"] == "pull_request"
     obj.update(
         {
             "url": self_url,
-            "state_reason": ("completed" if obj["state"] == "closed" else None),
+            "state_reason": ("completed" if obj["state"] == "closed" and not is_pr else None),
             "reactions": _reactions(store.jcol(row, "reactions", {}), self_url),
             "closed_by": _gh_user(row["closed_by"], api_base) if row["closed_by"] else None,
             "repository_url": f"{api_base}/repos/{owner}/{repo}",
             "labels_url": f"{self_url}/labels{{/name}}",
             "events_url": f"{self_url}/events",
             "timeline_url": f"{self_url}/timeline",
+            "type": None,
+            "issue_field_values": [],
+            "performed_via_github_app": None,
         }
     )
-    if row["kind"] == "pull_request":  # what connectors read to tell PRs apart in the stream
+    if not is_pr:
+        obj.update(
+            {
+                "sub_issues_summary": {"total": 0, "completed": 0, "percent_completed": 0},
+                "issue_dependencies_summary": {
+                    "blocked_by": 0,
+                    "total_blocked_by": 0,
+                    "blocking": 0,
+                    "total_blocking": 0,
+                },
+                "pinned_comment": None,
+                "status": None,
+            }
+        )
+    else:  # a pull: `pull_request` is what connectors read to tell PRs apart in the stream
         number = obj["number"]
+        obj["draft"] = False  # what _pr_obj answers for the same pull
         obj["pull_request"] = {
             "url": f"{api_base}/repos/{owner}/{repo}/pulls/{number}",
             "html_url": f"https://github.com/{owner}/{repo}/pull/{number}",
@@ -6975,6 +7087,7 @@ def _pr_obj(
     files=None,
     version: str = DEFAULT_API_VERSION,
     listing: bool = False,
+    base_repo: dict | None = None,
 ) -> dict:
     """A pull, in real GitHub's PULL shape — see ``_shared_obj`` for why that is not the issue's.
 
@@ -6986,6 +7099,9 @@ def _pr_obj(
     how a caller reaches a pull's sub-resources without assembling URLs from parts, which is what
     hypermedia is for. Every href here names a route Backlot serves, so following one gets an
     answer rather than a 404 — ``review_comment`` excepted, which real serves as a template too.
+
+    ``base_repo`` is this repository's :func:`_repo_obj`, which a listing builds once for its page
+    rather than once for each row; a single pull leaves it to be built here.
     """
     obj = _shared_obj(conn, owner, repo, row, api_base, version)
     obj["labels"] = [{key: label[key] for key in _PULL_LABEL_ORDER} for label in obj["labels"]]
@@ -7026,6 +7142,12 @@ def _pr_obj(
     head_repo = row["head_repo"] or f"{owner}/{repo}"
     head_owner = head_repo.split("/", 1)[0]
     base_branch = _default_branch(conn, repo)
+    if base_repo is None:
+        base_repo = _repo_obj(conn, owner, repo, api_base)
+    if head_repo == base_repo["full_name"]:
+        head_side_repo = base_repo
+    else:
+        head_side_repo = _fork_repo_obj(conn, head_repo, base_repo, obj["user"], api_base)
     obj.update(
         {
             # A PR's issue view and its pull view are two DISTINCT nodes on real GitHub, so this
@@ -7051,15 +7173,15 @@ def _pr_obj(
                 "ref": row["head_ref"] or _UNSTATED_HEAD_REF,
                 "sha": sha,
                 "label": f"{head_owner}:{row['head_ref'] or _UNSTATED_HEAD_REF}",
-                "user": obj["user"],
-                "repo": {"full_name": head_repo},
+                "user": head_side_repo["owner"],
+                "repo": head_side_repo,
             },
             "base": {
                 "ref": row["base_ref"] or base_branch,
                 "sha": sha[::-1],
                 "label": f"{owner}:{row['base_ref'] or base_branch}",
-                "user": obj["user"],
-                "repo": {"full_name": f"{owner}/{repo}"},
+                "user": base_repo["owner"],
+                "repo": base_repo,
             },
             "url": self_url,
             "diff_url": f"https://github.com/{owner}/{repo}/pull/{number}.diff",

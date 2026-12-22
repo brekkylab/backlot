@@ -12617,7 +12617,7 @@ def test_drive_q_me_is_the_caller(q_corpus):
         mia = {"Authorization": f"Bearer {tokens['mia@x.com']}"}
         files = "mimeType != 'application/vnd.google-apps.folder'"
         owned = {"Brand guidelines", "Q1 Deck", "Mia's Notes", "Old Deck"}
-        for q, expected in (
+        rows = (
             ("'me' in owners", owned),
             ("'mia@x.com' in owners", owned),
             ("'MIA@X.COM' in owners", owned),
@@ -12631,11 +12631,37 @@ def test_drive_q_me_is_the_caller(q_corpus):
             ("' me' in owners", set()),
             ("'me ' in owners", set()),
             ("'\tme' in owners", set()),
+            ("'\u212a' in owners", set()),
             (f"not 'me' in owners and {files}", {"Q1 Revenue"}),
-        ):
+        )
+        for q, expected in rows:
             r = client.get("/drive/v3/files", headers=mia, params={"q": q, "fields": "files(name)"})
             assert r.status_code == 200, f"{q}: {r.text}"
             assert {f["name"] for f in r.json()["files"]} == expected, q
+        # See drive_files_list for the owner values that Drive rejects with Internal Error.
+        values = (
+            *map(chr, (0xE9, 0xC9, 0x130, 0xFB01, 0xA0, 0x3000, 0x2003, 0x85, 0x200B, 0xFEFF)),
+            "\xa0mia@x.com",
+            "mia@x.com\xa0",
+            "a\xa0b",
+            "\u3000mia@x.com",
+        )
+        expected_error = {
+            "code": 500,
+            "message": "Internal Error",
+            "errors": [
+                {"message": "Internal Error", "domain": "global", "reason": "internalError"}
+            ],
+        }
+        actual = {}
+        for value in values:
+            r = client.get(
+                "/drive/v3/files",
+                headers=mia,
+                params={"q": f"'{value}' in owners", "fields": "files(id)"},
+            )
+            actual[value] = r.status_code, r.json().get("error")
+        assert actual == dict.fromkeys(values, (500, expected_error))
 
 
 # Four titles created in a real Drive on 2026-09-14 and the answer `files.list` gave each `q`

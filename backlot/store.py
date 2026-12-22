@@ -4006,10 +4006,14 @@ def search_documents(
     ``sort=score``), ``"recency"``/``"recency_asc"`` = the doc's own timestamp
     (``sort=timestamp``).
 
+    A ``limit`` of ``None`` returns every match past ``offset``.
+
     Rows come back from the FTS path as plain mappings rather than ``sqlite3.Row``: the query
     carries an internal rank column that :func:`_without` strips, and a ``Row`` cannot be rebuilt
     outside the driver. Every caller reads them by column name, which both support."""
     tbl = table(source_type)
+    end = None if limit is None else limit + offset
+    cap = -1 if limit is None else limit  # SQLite reads a negative LIMIT as no limit
     cont_sql, cont_p = "", []
     if container is not None:
         cont_sql, cont_p = f" AND {{a}}.{grouping_col(source_type)} = ?", [container]
@@ -4055,12 +4059,12 @@ def search_documents(
             # the one every source ran before writes existed -- no extra column, and no dict
             # copy per row to strip it again. Confluence asks for 100,000 rows at a time and has
             # no overlay at all.
-            return conn.execute(_select(""), [*params, limit, offset]).fetchall()
+            return conn.execute(_select(""), [*params, cap, offset]).fetchall()
         sql = _select(f", {fts}.rank AS _rank")
         # Both sides on one scale. Corpus rows keep the rank SQLite computed -- re-scoring them
         # would be a second implementation of a ranking that was already right -- and each overlay
         # row carries the score `_corpus_bm25` gave it against the same statistics.
-        corpus = conn.execute(sql, [*params, limit + offset, 0]).fetchall()
+        corpus = conn.execute(sql, [*params, -1 if end is None else end, 0]).fetchall()
         merged = [(r["_rank"], r) for r in corpus] + [(score, r) for r, score in hits]
         if order_by in ("recency", "recency_asc"):
             order = order_columns(source_type)
@@ -4075,7 +4079,7 @@ def search_documents(
             # written — a page that reorders itself because an unrelated message was posted.
             tier = _literal_tier(source_type, query)
             merged.sort(key=lambda pair: (tier(pair[1]), pair[0]))
-        return [_without(r, "_rank", "_ov_rowid") for _, r in merged[offset : offset + limit]]
+        return [_without(r, "_rank", "_ov_rowid") for _, r in merged[offset:end]]
     # The LIKE fallback, for a corpus imported without FTS5. It reads the merged source too:
     # without that a build with no index would serve a deleted message, an unpatched body and none
     # of what was posted -- a silent hole rather than a slower path.
@@ -4087,13 +4091,13 @@ def search_documents(
     clause, cparams = _acl_clause(source_type, visible_ids=visible_ids)
     if jira_order is not None:
         sql += clause + f" ORDER BY {_jira_order_by(jira_order)} LIMIT ? OFFSET ?"
-        params += cparams + [limit, offset]
+        params += cparams + [cap, offset]
     else:
         sql += (
             clause + f" ORDER BY (CASE WHEN {ttl} LIKE ? THEN 0 ELSE 1 END), "
             f"{_order_by(source_type)} LIMIT ? OFFSET ?"
         )
-        params += cparams + [like, limit, offset]
+        params += cparams + [like, cap, offset]
     return conn.execute(sql, params).fetchall()
 
 
@@ -4222,12 +4226,13 @@ def list_slack_channel_messages(conn, channel, visible_ids=None) -> list[sqlite3
 
 
 def list_gmail_in_range(
-    conn, mailbox, ts_lo, ts_hi, visible_ids=None, limit=100_000, offset=0, roots_only=False
+    conn, mailbox, ts_lo, ts_hi, visible_ids=None, limit=None, offset=0, roots_only=False
 ) -> list[sqlite3.Row]:
     """Gmail messages whose ``created_ts`` is in ``[ts_lo, ts_hi)`` (either bound may be None for
-    open-ended), newest first. The SQL date filter for a date-scoped listing (``ls /gmail/<label>/
-    <date>``): without it the endpoint materialized the WHOLE mailbox (~100k rows) and filtered in
-    Python. gmail ``created_ts`` is fully populated, so this covers every message.
+    open-ended), newest first, and all of them without a ``limit``. The SQL date filter for a
+    date-scoped listing (``ls /gmail/<label>/<date>``): without it the endpoint materialized the
+    WHOLE mailbox (~100k rows) and filtered in Python. gmail ``created_ts`` is fully populated, so
+    this covers every message.
 
     ``roots_only`` narrows it to one row per thread, which is what ``threads.list`` lists."""
     sql = "SELECT * FROM gmail_messages WHERE 1=1"
@@ -4247,7 +4252,7 @@ def list_gmail_in_range(
     # created_ts DESC = newest-first (real Gmail's messages.list order); `id` breaks ties into a
     # stable TOTAL order so keyset-free offset pagination can't dupe/skip rows across pages.
     sql += clause + " ORDER BY created_ts DESC, id LIMIT ? OFFSET ?"
-    params += cparams + [limit, offset]
+    params += cparams + [-1 if limit is None else limit, offset]
     return conn.execute(sql, params).fetchall()
 
 

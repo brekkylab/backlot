@@ -4495,6 +4495,17 @@ def _space_members(
     return out
 
 
+def _space_homepage_row(request: Request, conn, container: str):
+    """The caller's home page of ``container`` (``store.confluence_space_homepage``), looked up
+    once per request: a `content` listing under `expand=space` renders the space of each row it
+    serves, and the rows of one space share it."""
+    homes = request.scope.setdefault("atlassian_space_homepages", {})
+    if container not in homes:
+        ids = auth.visible_ids(request, _confluence_caller(request))
+        homes[container] = store.confluence_space_homepage(conn, container, visible_ids=ids)
+    return homes[container]
+
+
 def _space(request: Request, conn, container: str, expand: str, *, listed: bool) -> dict:
     """One space, as both reads render it.
 
@@ -4519,8 +4530,7 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
             wanted.setdefault(head, set()).update([sub] if sub else [])
             if head == "homepage" and sub:
                 homepage_subs.append(sub)
-    ids = auth.visible_ids(request, _confluence_caller(request))
-    home_row = store.confluence_space_homepage(conn, container, visible_ids=ids)
+    home_row = _space_homepage_row(request, conn, container)
     expanded = _SPACE_EXPANSIONS & wanted.keys()
     if home_row is None:
         expanded -= {"homepage"}

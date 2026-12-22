@@ -3327,6 +3327,70 @@ def test_github_issue_search_reads_a_qualifier_as_real_does(gh_client, gh_admin_
     assert answered == _ISSUE_SEARCH_QUALIFIERS
 
 
+@pytest.mark.parametrize("admin", [True, False])
+@pytest.mark.parametrize("indexed", [True, False])
+def test_github_issue_search_fields(tmp_path, admin, indexed, monkeypatch):
+    """See :func:`backlot.routers.github._issue_groups`. The two words of a joined
+    term can be far apart in one field, even in separate comments on the same issue."""
+    if not indexed:
+        monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
+    rows = [
+        ("timeout", "the connection drops", []),
+        ("no title", "a timeout on a connection", []),
+        ("timeout", "no body", []),
+        ("no title", "no body", ["a timeout"]),
+        ("no title", "no body", ["timeout", "connections"]),
+        ("connection", "no body", ["timeout"]),
+    ]
+    records = [
+        {
+            "source_type": "github",
+            "doc_id": f"i{n}",
+            "repo": "app",
+            "number": n,
+            "title": title,
+            "content": body,
+            "author_email": "ava@acme.com" if n == 5 else "bob@acme.com",
+            "visibility": "private" if n == 5 else "public",
+            "created": "2026-10-01T09:00:00Z",
+            "state": "open",
+            "comments": [
+                {"author_email": "ava@acme.com", "created_ts": 1790845200, "content": text}
+                for text in comments
+            ],
+        }
+        for n, (title, body, comments) in enumerate(rows, 1)
+    ]
+    expected = {
+        "timeout": [1, 2, 3, 4, 5, 6],
+        "timeout in:title": [1, 3],
+        "timeout in:body": [2],
+        "timeout in:comments": [4, 5, 6],
+        "timeout in:title,body": [1, 2, 3],
+        "timeout connection in:title,body": [1, 2],
+        "timeout-connection in:title,body": [2],
+        "connection-timeout in:comments": [5],
+        "timeout-connection in:title": [],
+        "connection timeout": [1, 2, 5, 6],
+        **{f"timeout{s}connection": [1, 2, 5, 6] for s in " \t\n"},
+        **{f"timeout{s}connection": [2, 5] for s in "-/,\xa0\u3000\u2028\x85\x1c"},
+    }
+    with corpus_client(tmp_path, records) as (c, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        token = settings.admin_token if admin else tok(tokens, "bob@acme.com")
+        answers = {}
+        for q in expected:
+            r = c.get(
+                "/github/search/issues",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"q": q},
+            )
+            result = r.json()
+            answers[q] = result["total_count"], sorted(i["number"] for i in result["items"])
+    visible = {q: [n for n in hits if admin or n != 5] for q, hits in expected.items()}
+    assert answers == {q: (len(hits), hits) for q, hits in visible.items()}
+
+
 def test_github_errors_answer_githubs_envelope(gh_client, gh_admin_h, gh_org):
     """`{"message", "documentation_url", "status"}`, not FastAPI's `{"detail": …}`.
 

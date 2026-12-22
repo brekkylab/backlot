@@ -4509,6 +4509,70 @@ def gmail_id_spelling(message_id) -> str:
         return str(message_id).lower()
 
 
+def github_issue_search(conn, groups, fields, visible_ids, repo=None) -> list[sqlite3.Row]:
+    """Each group must fit in one selected field. Different groups can use different fields.
+
+    The shared GitHub index also serves file search and has no comments column. Build this
+    one once per serving connection, including for corpora imported before issue search read
+    comments. GitHub has no overlay writes. Keep grants on the parent, at query time.
+    """
+    clause, params = _acl_clause("github", "t", visible_ids)
+    if repo is not None:
+        clause += " AND t.repo = ?"
+        params.append(repo)
+    comments = (
+        "(SELECT group_concat(c.body, ' ') FROM github_comments c "
+        "WHERE c.repo = t.repo AND c.number = t.number AND c.path IS NULL)"
+    )
+    issues = "FROM github_items t WHERE t.kind IS NOT 'file'"
+    if not _has_fts(conn, "github"):
+        columns = {"title": "t.title", "body": "t.content", "comments": comments}
+        for group in groups:
+            choices = []
+            for field in fields:
+                choices.append(" AND ".join(f"instr(lower({columns[field]}), ?)" for _ in group))
+                params.extend(group)
+            clause += " AND (" + " OR ".join(choices) + ")"
+        return conn.execute(f"SELECT t.* {issues}{clause} LIMIT 10000", params).fetchall()
+
+    from backlot import overlay
+
+    with overlay.LOCK:
+        if not conn.execute("SELECT 1 FROM sqlite_temp_master WHERE name='issue_text'").fetchone():
+            conn.execute("SAVEPOINT issue_index")
+            try:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE temp.issue_text USING fts5("
+                    "title, body, comments, content='', tokenize='porter unicode61')"
+                )
+                conn.execute(
+                    f"INSERT INTO temp.issue_text(rowid, title, body, comments) "
+                    f"SELECT t.rowid, t.title, t.content, {comments} {issues}"
+                )
+            except sqlite3.Error:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK TO issue_index")
+                raise
+            finally:
+                if conn.in_transaction:
+                    conn.execute("RELEASE issue_index")
+
+    # Only fixed column names and quoted word tokens reach MATCH. A column filter on
+    # each conjunction keeps a joined term together without requiring adjacency.
+    clauses = []
+    for group in groups:
+        words = " AND ".join(f'"{word}"' for word in group)
+        if len(group) == 1:
+            clauses.append("{" + " ".join(fields) + "}: " + words)
+        else:
+            clauses.append("(" + " OR ".join(f"{field}:({words})" for field in fields) + ")")
+    return conn.execute(
+        "SELECT t.* FROM temp.issue_text JOIN github_items t ON t.rowid = issue_text.rowid "
+        f"WHERE issue_text MATCH ?{clause} ORDER BY issue_text.rank, t.repo, t.number LIMIT 10000",
+        [" AND ".join(clauses), *params],
+    ).fetchall()
+
+
 def github_by_number(conn, repo, number, visible_ids=None) -> sqlite3.Row | None:
     """One issue/PR by the number the API reports, scoped to its repo — github's own uniqueness
     rule (see store.ID_COLUMNS for github). A PRIMARY KEY lookup: the number is assigned at import

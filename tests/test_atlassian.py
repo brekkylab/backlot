@@ -6055,6 +6055,53 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
         # What `container`, `children` and `metadata` hold.
         both = reads[3]
         assert both["container"] == both["space"]
+        # The space a content read, a listing row and a search row expand is a row of the space
+        # listing, and a name after `space.` or `container.` adds its member and leaves the other
+        # twelve names under `_expandable`: (path, query, the member, the name it adds).
+        key = versioned["_expandable"]["space"].rpartition("/")[2]
+        (space_row,) = c.get(f"{api}/space", headers=h, params={"spaceKey": key}).json()["results"]
+        assert list(space_row) == [
+            "id",
+            "ari",
+            "key",
+            "alias",
+            "name",
+            "type",
+            "status",
+            "_expandable",
+            "_links",
+        ]
+        assert len(space_row["_expandable"]) == 13
+        assert list(space_row["_links"]) == ["webui", "self"]
+        spaces = (
+            (f"/content/{pid}", {"expand": "space"}, "space", None),
+            ("/content", {"expand": "space"}, "space", None),
+            (f"/content/{pid}", {"expand": "container"}, "container", None),
+            ("/search", {"cql": "title~probe", "expand": "content.space"}, "space", None),
+            (f"/content/{pid}", {"expand": "space.homepage"}, "space", "homepage"),
+            (f"/content/{pid}", {"expand": "space.description.plain"}, "space", "description"),
+            (f"/content/{pid}", {"expand": "container.icon"}, "container", "icon"),
+            (f"/content/{pid}", {"expand": "space.bogus"}, "space", None),
+        )
+        served_spaces = []
+        for path, query, member, _added in spaces:
+            j = c.get(api + path, headers=h, params=query).json()
+            j = j["results"][0] if "results" in j else j
+            space = j.get("content", j)[member]
+            listed = space.get("_expandable", {})
+            served_spaces.append(
+                (
+                    {k: v for k, v in space.items() if k in space_row and k != "_expandable"},
+                    sorted(set(space) - set(space_row)),
+                    sorted(set(space_row["_expandable"]) - set(listed)),
+                    len(listed),
+                )
+            )
+        plain = {k: v for k, v in space_row.items() if k != "_expandable"}
+        assert served_spaces == [
+            (plain, [added] if added else [], [added] if added else [], 12 if added else 13)
+            for _path, _query, _member, added in spaces
+        ]
         assert list(both["children"]["_expandable"].items()) == [
             (kind, f"/rest/api/content/{pid}/child/{kind}")
             for kind in (

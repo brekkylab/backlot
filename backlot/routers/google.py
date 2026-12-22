@@ -3250,7 +3250,7 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         # every message neither `from:me` nor `to:me` answers, `-(probe from:me OR to:me)` every
         # message but the ones holding `probe` that either answers, and `-(from:me OR)` every
         # message `from:me` does not.
-        inner = _gmail_or_groups(_gmail_size_words(_gmail_drop_empty_msgid(group)))
+        inner = _gmail_or_groups(_gmail_drop_empty_msgid(group))
         out = {r["id"] for r in _gmail_query(conn, mailbox, ids, inner, caller_email)}
         rows = [r for r in rows if r["id"] not in out]
     for inner in any_groups:
@@ -3508,6 +3508,9 @@ def _gmail_ids(row) -> tuple[str, str]:
 
 def _gmail_message_search(request, caller, mailbox, ids, q):
     conn = auth.conn(request)
+    # Text joined to a size is split off before an `OR` joins terms: gmail.googleapis.com answered
+    # `larger:100Kthe OR github` with the ids of `larger:100K the OR github`, and
+    # `github OR larger:100Kthe` with those of `github OR larger:100K the` (2026-12-22).
     searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
     reader = caller.email or _service_email(request)
     if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(

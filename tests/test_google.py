@@ -27606,3 +27606,51 @@ def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_RFC822MSGID_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+#: A large message whose body holds `rollout`, a large one holding `harbor`, and a small one
+#: holding `rollout`, for the size-before-`OR` rule of #2068.
+_GMAIL_SIZE_OR_RECORDS = [
+    {
+        "source_type": "gmail",
+        "mailbox": "ava",
+        "doc_id": doc_id,
+        "title": title,
+        "content": content,
+        "author_email": "bob@acme.com",
+        "readers": ["ava@acme.com"],
+        "created": "2026-03-01T09:00:00Z",
+        **(
+            {
+                "attachments": [
+                    {"filename": "big.pdf", "mime": "application/pdf", "content": "x" * 1_500_000}
+                ]
+            }
+            if big
+            else {}
+        ),
+    }
+    for doc_id, title, content, big in [
+        ("big-rollout", "Rollout", "rollout", True),
+        ("big-harbor", "Harbor", "harbor", True),
+        ("small-rollout", "Small rollout", "rollout", False),
+    ]
+]
+_GMAIL_SIZE_OR_ROWS = [
+    # The text a size value leaves is a top-level term, so the `OR` joins it with `harbor` and the
+    # size filters the pair. Measured against gmail.googleapis.com on 2026-12-21 (#2068).
+    ("larger:600rollout OR harbor", ["big-rollout", "big-harbor"]),
+    ("larger:600 rollout OR harbor", ["big-rollout", "big-harbor"]),
+    ("size:600rollout OR harbor", ["big-rollout", "big-harbor"]),
+    # The size as one member of the `OR` answers the whole box, which is the shape #2068 reports.
+    ("larger:600 OR rollout OR harbor", ["big-rollout", "big-harbor", "small-rollout"]),
+]
+
+
+def test_gmail_text_joined_to_a_size_before_an_or_is_a_term_of_its_own(tmp_path):
+    """`larger:600rollout OR harbor` reads as `larger:600 rollout OR harbor`, not as
+    `larger:600 OR rollout OR harbor` (#2068)."""
+    settings = tiny_corpus(tmp_path, _GMAIL_SIZE_OR_RECORDS)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_SIZE_OR_ROWS
+    assert _gmail_searched(settings, token, _GMAIL_SIZE_OR_RECORDS, rows) == _gmail_listed(rows)

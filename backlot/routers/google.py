@@ -3224,7 +3224,10 @@ async def gmail_messages_list(user_id: str, request: Request):
     limit, offset = _gmail_page(request, "messages", sizes)
     q = request.query_params.get("q", "") or ""
     if q.strip():  # search: filter the ACL-visible set by the query, then paginate
-        searched = _gmail_or_groups(_gmail_long_runs(q))
+        # The text a size value leaves is a term of its own before the `OR`s are grouped, so
+        # `larger:600rollout OR harbor` reads as `larger:600 rollout OR harbor` and the size
+        # filters the pair, rather than the size joining the `OR` as a third member (#2068).
+        searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
         reader = caller.email or _service_email(request)
         if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(
             conn, mailbox, ids, searched, reader
@@ -3342,7 +3345,7 @@ async def gmail_threads_list(user_id: str, request: Request):
     if q.strip():
         # A search returns the THREADS its matches are in: Gmail lists a thread whose match is in a
         # reply, and lists it once even when several of its messages match.
-        searched = _gmail_or_groups(_gmail_long_runs(q))
+        searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
         reader = caller.email or _service_email(request)
         matched = (
             []

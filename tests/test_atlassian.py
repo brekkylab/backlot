@@ -8824,12 +8824,14 @@ def test_jira_order_by_takes_the_spellings_the_real_api_takes(paged):
     ],
 )
 def test_jira_refuses_the_spellings_the_real_api_refuses(paged, query, named):
-    """Each row names the field real's 400 named, as `_jira_order_desc` reads the value; the
-    sentence around it is Backlot's own."""
+    """Each row names the field real's 400 named, as `_jira_order_desc` reads the value, in the
+    sentence an account set to English receives."""
     client, h = paged
     r = client.get(f"/atlassian/rest/api/3/issue/PAY-7/comment?{query}", headers=h)
     assert r.status_code == 400, r.text
-    assert r.json()["errorMessages"][0].endswith(f"Instead: {named}")
+    assert r.json()["errorMessages"] == [
+        f"The field to order by should be one of [created]. Instead, it was: {named}."
+    ]
 
 
 def test_jira_validates_order_by_before_resolving_the_issue(paged):
@@ -8890,15 +8892,15 @@ def test_jira_refuses_an_order_by_field_that_is_not_created(paged, order):
     serve corpus order to a client that asked for something else, with nothing in the response
     saying the sort was dropped -- and would pass here while failing against Jira.
 
-    Only the status and the envelope are reproduced. Jira's own message is localised to the
-    account's language, so its wording is not portable."""
+    The sentence is the one an account set to English receives, as `_jira_order_desc` records."""
     r, d = _page(paged, orderBy=order)
     assert r.status_code == 400
     assert sorted(d) == ["errorMessages", "errors"] and d["errors"] == {}
     # The message names the field AFTER the direction sigil is stripped, which is what real Jira
     # echoes: `--created` there reports `-created`, not what was sent.
-    assert d["errorMessages"][0].endswith(f"Instead: {order.lstrip('-+')}")
-    assert "[created]" in d["errorMessages"][0]
+    assert d["errorMessages"] == [
+        f"The field to order by should be one of [created]. Instead, it was: {order.lstrip('-+')}."
+    ]
 
 
 def test_jira_comment_paging_is_declared_so_a_client_can_discover_it(paged):
@@ -10626,7 +10628,7 @@ def test_jira_search_post_takes_its_parameters_from_the_body_and_get_from_the_qu
 
 _UNBOUNDED_JQL = {
     "errorMessages": [
-        "Unbounded JQL queries are not allowed here. Add a search restriction to the query."
+        "Unbounded JQL queries are not allowed here. Please add a search restriction to your query."
     ],
     "errors": {},
 }
@@ -11768,12 +11770,10 @@ def test_jira_search_reads_a_null_jql_as_one_that_was_not_sent(client, admin_h):
         content='{"jql": null}',
     )
     assert r.status_code == 400, r.text
-    assert r.json()["errorMessages"] == [
-        "Unbounded JQL queries are not allowed here. Add a search restriction to the query."
-    ]
+    assert r.json()["errorMessages"] == _UNBOUNDED_JQL["errorMessages"]
 
 
-_MAX_RESULTS_RANGE_MESSAGE = "The maxResults parameter must be between 1 and 5,000."
+_MAX_RESULTS_RANGE_MESSAGE = "The max results parameter has to be between 1 and 5,000."
 
 
 @pytest.mark.parametrize("value", [0, -1, 5001])

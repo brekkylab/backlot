@@ -2779,14 +2779,17 @@ def failed_to_read_request(path: str) -> AtlassianError:
 
 def unbounded_jql() -> AtlassianError:
     """Jira's 400 for `search/jql` given no `jql` at all or one with nothing before its
-    `ORDER BY`, on GET or POST. The sentence is Backlot's own: real answers in the account's
-    language, as it does the `nextPageToken` and `orderBy` refusals.
+    `ORDER BY`, on GET or POST. Real picks the sentence by the account's language, which a
+    deployment here does not have, so this is the one an account set to English receives.
+    Measured against Jira Cloud on 2026-10-12 with an account whose locale is `en_US`, on
+    `/rest/api/3` and `/rest/api/2` alike, with no `Accept-Language` and with `ko-KR`.
     """
     return AtlassianError(
         400,
         {
             "errorMessages": [
-                "Unbounded JQL queries are not allowed here. Add a search restriction to the query."
+                "Unbounded JQL queries are not allowed here. "
+                "Please add a search restriction to your query."
             ],
             "errors": {},
         },
@@ -2896,13 +2899,13 @@ def max_results_out_of_range() -> AtlassianError:
     placements — the query string and the POST body. Measured 2026-09-18 against Jira Cloud:
     `0`, `-1` and `5001` are all refused, `1` and `5000` both answered 200.
 
-    The sentence is Backlot's own, not a transcription, as with :func:`unbounded_jql` and
-    :func:`bad_page_token`: real localises this one too, to the same account language.
+    The sentence is the one an account set to English receives, as with :func:`unbounded_jql`,
+    whose measurement on 2026-10-12 read this refusal too.
     """
     return AtlassianError(
         400,
         {
-            "errorMessages": ["The maxResults parameter must be between 1 and 5,000."],
+            "errorMessages": ["The max results parameter has to be between 1 and 5,000."],
             "errors": {},
         },
     )

@@ -304,11 +304,15 @@ def _jira_order_desc(raw: str) -> bool:
     if (m := _JIRA_ORDER.match(field)) is not None:
         desc, field = m[1] == "-", m[2]
     if field.casefold() != _JIRA_ORDER_FIELD:
-        # Backlot's own sentence, not a transcription: Jira localises this one to the account's
-        # language, and the account it was measured against answers in Korean.
+        # The sentence an account set to English receives (Jira Cloud, 2026-10-12, locale `en_US`):
+        # it ends with a period whatever the field is, an empty one included, and was the same
+        # with no `Accept-Language` and with `ko-KR`, `de-DE` and `en-US`.
         raise HTTPException(
             status_code=400,
-            detail=f"The field to order by must be one of [{_JIRA_ORDER_FIELD}]. Instead: {field}",
+            detail=(
+                f"The field to order by should be one of [{_JIRA_ORDER_FIELD}]. "
+                f"Instead, it was: {field}."
+            ),
         )
     return desc
 
@@ -1515,8 +1519,8 @@ async def jira_issue_comments(key: str, request: Request):
     `+`/`-`, case-insensitively and ignoring whitespace — see :func:`_jira_order_desc` — and
     answers 400 for anything else. Reproduced, because accepting one silently would serve corpus
     order to a client that asked for something else with nothing in the response to say the sort
-    was dropped — and would pass here while failing against Jira. Its own message is localised to
-    the account's language, so the wording is not reproduced, only the refusal.
+    was dropped — and would pass here while failing against Jira. Its sentence is the one
+    :func:`_jira_order_desc` writes.
     """
     # BEFORE the issue is resolved. Measured 2026-09-10: a bad `orderBy` on a key that does
     # not exist is 400 on real Jira where the same key without the parameter is 404, so the
@@ -10174,7 +10178,7 @@ async def _published_answer(request: Request, vendor_path: str) -> Response | No
 
 #: The start of the `orderBy` refusal (:func:`_jira_order_desc`), which real writes as it writes an
 #: answer, where its other refusals are written by what refused them.
-_JIRA_ORDER_REFUSAL = "The field to order by must be one of ["
+_JIRA_ORDER_REFUSAL = f"The field to order by should be one of [{_JIRA_ORDER_FIELD}]."
 
 
 def spring_write_failure(request: Request, status: int, headers, body: bytes) -> Response | None:

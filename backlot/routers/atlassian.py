@@ -7784,8 +7784,6 @@ def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
         kind, text = args[0]
         if kind == "WORD" or kind == "NUMBER" and "." in text:
             return errors_atlassian.cql_invalid_size_limit(text)
-        if kind == "QUOTED" and _parse_long(_cql_unquote(kind, text)) is None:
-            return errors_atlassian.cql_invalid_size_limit(_cql_unquote(kind, text))
         if len(args) == 2:
             kind, text = args[1]
             value = _cql_unquote(kind, text) if kind == "QUOTED" else text

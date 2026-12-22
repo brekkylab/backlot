@@ -3288,6 +3288,7 @@ _ISSUE_SEARCH_QUALIFIERS = {
     "is:pr is:private": 0,
     "is:bogus": 0,
     "is:issue is:bogus": 0,
+    "type:PR": 9,
     "type:open": 0,
     "type:merged": 0,
     "type:public": 0,
@@ -6773,6 +6774,9 @@ def test_github_a_repo_qualifier_naming_nothing_is_refused_rather_than_widened(
         f"repo:{gh_org}/gateway\tthe",
         f"repo:{gh_org}/gateway\nthe",
         f"repo:{gh_org}/gateway\xa0the",
+        # a tab after a word that only looks like a qualifier starts the `repo:`
+        "refill:tick\trepo:ghost",
+        "LABEL:Bug\trepo:ghost",
     ):
         status, body = ask(issues, q)
         assert status == 422, q

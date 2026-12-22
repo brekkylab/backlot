@@ -3629,9 +3629,13 @@ _GH_Q_WS = re.compile(r"[^\S\x1c-\x1f]+")
 # inside it, as free text too (see :func:`search_issues`). The key may hold a `-`, so
 # `review-requested:` is read as one qualifier. No key the issue search applies has a `-`, so the
 # count can leave those qualifiers out (see :func:`_search_counted_chars`). A quoted value ends at
-# its closing `"` and any other at the next space.
-_GH_OP = re.compile(
-    r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?([\w-]+):("[^"]*"|[^ ]+)|"[^"]*"'
+# its closing `"` and any other at the next space. `%s` takes the keys read, and a word with
+# another key ends at any whitespace a qualifier may follow: beside `timeout`, real read the
+# `repo:` of `refill:tick` and of `LABEL:Bug`, a tab and `repo:psf/nope-zzqx`, a 422, and not the
+# one after `refill:tick` and U+00A0, at 0 (measured 2026-12-22, UTC).
+_GH_OP = (
+    r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?(?:(%s)|[\w-]+):'
+    r'("[^"]*"|(?(3)[^ ]+|[^ \t\n\r\f\v]+))|"[^"]*"'
 )
 # The quoted and bare runs :func:`_search_counted_chars` counts in an issue search.
 _GH_TERM = re.compile(r'"([^"]*)"|(\S+)')
@@ -3657,14 +3661,15 @@ def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple
 
     def _take(m):
         before, minus, key, value = m.groups()
-        if key in keys:
+        if key is not None:
             negated = minus is not None
             name = "-" + key if negated and key in negatable else key
             quals.setdefault(name, []).append(value.strip('"'))
             return before + ("- " if negated and key not in negatable else " ")
         return m.group(0)
 
-    free = _GH_Q_WS.sub(" ", _GH_OP.sub(_take, q.rstrip(" \t\n\r\f\v"))).strip(" ")
+    op = re.compile(_GH_OP % "|".join(sorted(keys)))
+    free = _GH_Q_WS.sub(" ", op.sub(_take, q.rstrip(" \t\n\r\f\v"))).strip(" ")
     return free, quals
 
 

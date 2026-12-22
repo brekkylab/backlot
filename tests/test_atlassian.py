@@ -7596,9 +7596,9 @@ def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_p
 
 def test_confluence_refuses_an_expand_term_of_ten_or_more_names_on_the_content_reads(tmp_path):
     """A content read and a content listing answer an `expand` term of ten or more dotted names
-    with real's sub-expansion 400 — ten `ancestors` included, ahead of the recursion 400 — while
-    the reads real serves ten names on are served, as `_refuse_expand_beyond_eight_subexpansions`
-    records them."""
+    with real's sub-expansion 400 — ten `ancestors` included, ahead of the recursion 400 — in its
+    place among each read's refusals, while the reads real serves ten names on are served, as
+    `_refuse_expand_beyond_eight_subexpansions` and `_CONTENT_TYPES` record them."""
     home = {
         "source_type": "confluence",
         "doc_id": "p",
@@ -7646,9 +7646,23 @@ def test_confluence_refuses_an_expand_term_of_ten_or_more_names_on_the_content_r
             f"content/{pid}?expand=a.b.c.d.e.f.g.h.i.j.k.l",
             f"content/{pid}?expand=children.page.space.homepage.children.page.space.homepage.children.page",
             f"content/{pid}?expand={ten_ancestors}",
+            f"content/{pid}?expand=space.........",
             f"content?title=child&expand={ten}",
+            # Beside another refusal, which comes behind this one.
+            f"content/999999999999?expand={ten}",
+            f"content/{pid}?version=999&expand={ten}",
+            f"content/{pid}?status=historical&expand={ten}",
+            f"content/{pid}?status=bogus&version=1&expand={ten}",
+            f"content?title=%zz&expand={ten}",
         ):
             assert get(url) == refused, url
+        # The refusals that come ahead of it.
+        for url, message in (
+            (f"content/{pid}?version=abc&expand={ten}", 'For input string: "abc"'),
+            (f"content?limit=abc&expand={ten}", 'For input string: "abc"'),
+            (f"content?start=100001&expand={ten}", "Start of this size is no longer supported"),
+        ):
+            assert message in get(url)[1]["message"], url
 
 
 def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tmp_path):

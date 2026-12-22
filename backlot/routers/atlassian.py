@@ -7764,8 +7764,8 @@ def _cql_function_call(tokens: list[tuple[str, str]], at: int):
 
 def _cql_function_arity(name: str, args: list[tuple[str, str]]) -> bool:
     """Whether a call of ``name`` with ``args`` has the wrong arguments: too many or too few for
-    what :data:`_CQL_FUNCTIONS` records, and for `recentlyViewedContent` a quoted count that is no
-    integer. A date function's unquoted number is :func:`_cql_function_cannot_run`'s, as a quoted
+    what :data:`_CQL_FUNCTIONS` records, and a date for a `recentlyViewedContent` count. A quoted
+    count and a date function's unquoted number are :func:`_cql_function_cannot_run`'s, as a quoted
     one is: real answered `type = now(1)` and `type = now(1.5)` with `Invalid relative date : 1` and
     `Invalid relative date : 1.5` (Confluence Cloud, 2026-11-28). A `recentlyViewedContent` count
     that is a word takes any argument count: real answered `recentlyViewedContent(x, 6)` as it
@@ -7781,10 +7781,7 @@ def _cql_function_arity(name: str, args: list[tuple[str, str]]) -> bool:
     if not low <= len(args) <= high:
         return True
     if name == "recentlyViewedContent":
-        kind, text = args[0]
-        if kind == "NUMBER":
-            return False
-        return kind != "QUOTED" or not re.fullmatch(r"[+-]?[0-9]+", _cql_unquote(kind, text))
+        return args[0][0] not in ("NUMBER", "QUOTED")
     return False
 
 
@@ -7817,7 +7814,9 @@ def _cql_function_cannot_run(name: str, args: list[tuple[str, str]], trace: str 
     :data:`_CQL_RELATIVE_DATE_UNITS`, and `recentlyViewedContent` with a word or a decimal for its
     count, which real cannot read as a size limit: `id in recentlyViewedContent(x)` answered
     `Invalid size limit : x`, and `1.5`, `a.b` and `x, 6` for the `x` the same naming `1.5`, `a.b`
-    and `x` (Confluence Cloud, 2026-11-05 and 2026-11-07); and `recentlyViewedContent` with a
+    and `x` (Confluence Cloud, 2026-11-05 and 2026-11-07); a quoted count :func:`_parse_long`
+    cannot read, naming the count as sent between its quotes, where `"+6"` and `"٥"` ran
+    (Confluence Cloud, 2026-12-21 and 2026-12-22); and `recentlyViewedContent` with a
     second argument real cannot read as an offset, a Java `int` as :func:`_parse_long` reads its
     digits: `id in recentlyViewedContent(5, x)` answered `Invalid offset : x` (Confluence Cloud,
     2026-11-25 and 2026-11-26), and `1.5`, `" 6"`, `2147483648` and `"-2147483649"` for the `x`

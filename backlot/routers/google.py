@@ -3220,7 +3220,7 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         phrase = len(free) >= 2 and free[0] == '"' and free[-1] == '"'
         term = free[1:-1] if phrase else free
         cand = store.search_documents(
-            conn, term, "gmail", ids, limit=10_000, offset=0, container=mailbox, phrase=phrase
+            conn, term, "gmail", ids, limit=None, container=mailbox, phrase=phrase
         )
     else:
         # No free text. If the query pins a date range (after:/before:), filter created_ts in SQL:
@@ -3231,7 +3231,7 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         # list_gmail_in_range for BOTH the date-pinned and the open-ended case (lo=hi=None): its
         # created_ts DESC, id order is the newest-first listing real Gmail returns — the plain
         # list_documents path ordered by id (a hash), scattering the listing by date.
-        cand = store.list_gmail_in_range(conn, mailbox, lo, hi, ids, limit=100_000)
+        cand = store.list_gmail_in_range(conn, mailbox, lo, hi, ids)
     sizes = {k: ops.pop(k) for k in ("larger", "smaller", "-larger", "-smaller") if k in ops}
     rows = [r for r in cand if _gmail_op_match(r, ops)]
     if sizes:
@@ -3240,7 +3240,7 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         # The same search the word alone runs, so `-probe` leaves out what `probe` answers.
         # A quoted phrase of several words is matched adjacently, as a quoted free-text term is.
         hits = store.search_documents(
-            conn, word, "gmail", ids, limit=100_000, offset=0, container=mailbox, phrase=" " in word
+            conn, word, "gmail", ids, limit=None, container=mailbox, phrase=" " in word
         )
         excluded = {row["id"] for row in hits}
         rows = [row for row in rows if row["id"] not in excluded]

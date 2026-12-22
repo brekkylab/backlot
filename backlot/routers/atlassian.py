@@ -1519,8 +1519,8 @@ async def jira_issue_comments(key: str, request: Request):
     `+`/`-`, case-insensitively and ignoring whitespace — see :func:`_jira_order_desc` — and
     answers 400 for anything else. Reproduced, because accepting one silently would serve corpus
     order to a client that asked for something else with nothing in the response to say the sort
-    was dropped — and would pass here while failing against Jira. Its own message is localised to
-    the account's language, so the wording is not reproduced, only the refusal.
+    was dropped — and would pass here while failing against Jira. Its sentence is the one
+    :func:`_jira_order_desc` writes.
     """
     # BEFORE the issue is resolved. Measured 2026-09-10: a bad `orderBy` on a key that does
     # not exist is 400 on real Jira where the same key without the parameter is 404, so the

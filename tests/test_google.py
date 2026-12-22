@@ -12565,7 +12565,7 @@ def test_drive_q_me_is_the_caller(q_corpus):
             ("' me' in owners", set()),
             ("'me ' in owners", set()),
             ("'\tme' in owners", set()),
-            ("'K' in owners", set()),
+            ("'\u212a' in owners", set()),
             (f"not 'me' in owners and {files}", {"Q1 Revenue"}),
         )
         for q, expected in rows:
@@ -12575,10 +12575,10 @@ def test_drive_q_me_is_the_caller(q_corpus):
         # See drive_files_list for the owner values that Drive rejects with Internal Error.
         values = (
             *map(chr, (0xE9, 0xC9, 0x130, 0xFB01, 0xA0, 0x3000, 0x2003, 0x85, 0x200B, 0xFEFF)),
-            " mia@x.com",
-            "mia@x.com ",
-            "a b",
-            "　mia@x.com",
+            "\xa0mia@x.com",
+            "mia@x.com\xa0",
+            "a\xa0b",
+            "\u3000mia@x.com",
         )
         expected_error = {
             "code": 500,

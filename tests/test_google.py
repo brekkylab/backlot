@@ -2805,6 +2805,16 @@ _BATCH_ROWS = [
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{doc}/export?mimeType=text/plain&callback=a%20b", None, None), 302, None, "download/drive/v3/files/{doc}/export?mimeType=text/plain&callback=a%20b&quotaUser=7"),
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{pdf}?alt=media&callback=a%20b", None, None), 302, None, "download/drive/v3/files/{pdf}?alt=media&callback=a%20b&quotaUser=7"),
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{doc}/export?mimeType=text/plain&callback=a%20b&$.xgafv=9", None, None), 400, None, None),
+    # each parameter of the batch's query a part does not name is read as the part's own, ahead of
+    # the download it is read as; the part keeps the value of one it names
+    (_DRIVE_BATCH + "&alt=media", ("GET", "/drive/v3/files/{pdf}", None, None), 302, 200, "download/drive/v3/files/{pdf}?quotaUser=7&alt=media"),
+    (_DRIVE_BATCH + "&alt=media", ("GET", "/drive/v3/files/{pdf}?alt=json", None, None), 200, 200, None),
+    (_DRIVE_BATCH + "&a=b=c", ("GET", "/drive/v3/files/{pdf}?alt=media", None, None), 302, 200, "download/drive/v3/files/{pdf}?alt=media&quotaUser=7&a=b=c"),
+    ("/batch/drive/v3?fields=bogus", ("GET", "/drive/v3/files/{doc}", None, None), 400, 200, "Invalid field selection bogus"),
+    ("/batch/drive/v3?fields=bogus", ("GET", "/drive/v3/files/{doc}?fields=id", None, None), 200, 200, None),
+    ("/batch/drive/v3?acknowledgeAbuse=true", ("GET", "/drive/v3/files/{doc}", None, None), 403, 200, None),
+    ("/batch/drive/v3?acknowledgeAbuse=true", ("GET", "/drive/v3/files/{nope}", None, None), 403, 404, None),
+    ("/batch/drive/v3?acknowledgeAbuse=true", ("GET", "/drive/v3/files/{doc}?acknowledgeAbuse=false", None, None), 200, 200, None),
     # what is not a download is answered as it is on its own, the one part of its batch here (a part
     # beside others is in `_BATCH_ACK_ROWS`)
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{pdf}?alt=json&alt=media", None, None), 200, 200, None),
@@ -2992,33 +3002,40 @@ def test_google_drive_batch_cuts_every_part_path_at_a_semicolon(client, admin_h)
 
 _ACK = "/drive/v3/files/{doc}?acknowledgeAbuse=true&fields=id"
 _ACK_NOPE = "/drive/v3/files/{nope}?acknowledgeAbuse=true"
+_ACK_BATCH = "/batch/drive/v3?acknowledgeAbuse=true"
+_READ = "/drive/v3/files/{doc}?fields=id"
+_READ_NOPE = "/drive/v3/files/{nope}"
 _DOWNLOAD = "/drive/v3/files/{pdf}?alt=media"
 _EXPORT = "/drive/v3/files/{doc}/export?mimeType=text/plain"
 _ABOUT = "/drive/v3/about?fields=user"
 _SHARED = "/drive/v3/files?pageSize=1&includeItemsFromAllDrives=true"
 
 # Batches of several parts, one or two of them asking `acknowledgeAbuse` on a read that downloads
-# nothing, with the status of each part as real answered it. The flag is checked where its part is
-# the one part of the batch that is not a download (`drive_files_get`).
+# nothing, or the batch's own query asking it, with the status of each part as real answered it. The
+# flag is checked where its part is the one part of the batch that is not a download
+# (`drive_files_get`).
 _BATCH_ACK_ROWS = [
-    ([_ACK, _ABOUT], [200, 200]),
-    ([_ABOUT, _ACK], [200, 200]),
-    ([_ACK, _ACK], [200, 200]),
-    ([_ACK_NOPE, _ABOUT], [404, 200]),
-    ([_SHARED, _ACK], [403, 200]),
-    ([_DOWNLOAD, _ACK, _ACK], [302, 200, 200]),
-    ([_ABOUT, _DOWNLOAD, _ACK], [200, 302, 200]),
-    ([_DOWNLOAD, _ACK], [302, 403]),
-    ([_ACK, _DOWNLOAD], [403, 302]),
-    ([_EXPORT, _ACK], [302, 403]),
-    ([_DOWNLOAD, _ACK_NOPE], [302, 403]),
-    ([_DOWNLOAD, _DOWNLOAD, _ACK], [302, 302, 403]),
+    (_DRIVE_BATCH, [_ACK, _ABOUT], [200, 200]),
+    (_DRIVE_BATCH, [_ABOUT, _ACK], [200, 200]),
+    (_DRIVE_BATCH, [_ACK, _ACK], [200, 200]),
+    (_DRIVE_BATCH, [_ACK_NOPE, _ABOUT], [404, 200]),
+    (_DRIVE_BATCH, [_SHARED, _ACK], [403, 200]),
+    (_DRIVE_BATCH, [_DOWNLOAD, _ACK, _ACK], [302, 200, 200]),
+    (_DRIVE_BATCH, [_ABOUT, _DOWNLOAD, _ACK], [200, 302, 200]),
+    (_DRIVE_BATCH, [_DOWNLOAD, _ACK], [302, 403]),
+    (_DRIVE_BATCH, [_ACK, _DOWNLOAD], [403, 302]),
+    (_DRIVE_BATCH, [_EXPORT, _ACK], [302, 403]),
+    (_DRIVE_BATCH, [_DOWNLOAD, _ACK_NOPE], [302, 403]),
+    (_DRIVE_BATCH, [_DOWNLOAD, _DOWNLOAD, _ACK], [302, 302, 403]),
+    (_ACK_BATCH, [_READ, _ABOUT], [200, 200]),
+    (_ACK_BATCH, [_READ, _READ], [200, 200]),
+    (_ACK_BATCH, [_READ_NOPE, _ABOUT], [404, 200]),
 ]
 
 
-@pytest.mark.parametrize("targets, statuses", _BATCH_ACK_ROWS)
+@pytest.mark.parametrize("uri, targets, statuses", _BATCH_ACK_ROWS)
 def test_google_batch_checks_acknowledge_abuse_on_its_one_part_that_is_not_a_download(
-    client, admin_h, targets, statuses
+    client, admin_h, uri, targets, statuses
 ):
     """The rows `_BATCH_ACK_ROWS` records. A function of its own: a row is a batch of several
     parts, where a `_BATCH_ROWS` row is one part."""
@@ -3033,12 +3050,35 @@ def test_google_batch_checks_acknowledge_abuse_on_its_one_part_that_is_not_a_dow
         for i, target in enumerate(targets)
     )
     r = client.post(
-        _DRIVE_BATCH,
+        uri,
         headers={**admin_h, "Content-Type": "multipart/mixed; boundary=b"},
         content=payload + "--b--\r\n",
     )
     assert r.status_code == 200, r.text
     assert [int(code) for code in re.findall(r"^HTTP/1\.1 (\d+)", r.text, re.M)] == statuses
+
+
+@pytest.mark.parametrize("query", ["=x", "quotaUser=1&=x"])
+def test_google_drive_batch_refuses_a_query_parameter_with_no_name(client, admin_h, query):
+    """The whole batch is refused, so there is no part to be a row of `_BATCH_ROWS`."""
+    r = client.post(
+        f"/batch/drive/v3?{query}",
+        headers={**admin_h, "Content-Type": "multipart/mixed; boundary=b"},
+        content="--b\r\nContent-Type: application/http\r\n\r\n"
+        "GET /drive/v3/about?fields=user HTTP/1.1\r\n\r\n--b--\r\n",
+    )
+    message = "Invalid query parameters. Empty query parameter names are not allowed."
+    assert r.status_code == 400, r.text
+    assert r.json() == [
+        {
+            "error": {
+                "code": 400,
+                "message": message,
+                "errors": [{"message": message, "domain": "global", "reason": "badRequest"}],
+                "status": "INVALID_ARGUMENT",
+            }
+        }
+    ]
 
 
 def test_user_cannot_fetch_others_private_gmail(client, tokens_yaml, admin_h, ro_conn):

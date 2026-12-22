@@ -3649,10 +3649,9 @@ _GH_ISSUE_NEGATION_FOLDS = {"label": str.lower, "author": str.lower, "state": st
 
 
 def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple[str, dict]:
-    """Split an issue search `q` into (free_text, qualifiers), honoring the keys in `keys` as
-    written. Everything else is free text, matched full-text, a separator U+001C-U+001F among it:
-    real searches for one beside a qualifier (see :func:`search_issues`). The end of `q` is first
-    stripped of the whitespace a qualifier may follow, so a value ending `q` does not take it in.
+    """Split an issue search `q` into (free_text, qualifiers), honoring the keys in `keys`.
+    Everything else is free text, matched full-text, a separator U+001C-U+001F among it: real
+    searches for one beside a qualifier (see :func:`search_issues`).
 
     A `-` starting a qualifier whose key is in `negatable` negates it, and the value is kept
     under the key with a `-` before it (`-label:bug` as ``{"-label": ["bug"]}``). Under a key
@@ -3668,8 +3667,7 @@ def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple
             return before + ("- " if negated and key not in negatable else " ")
         return m.group(0)
 
-    op = re.compile(_GH_OP % "|".join(sorted(keys)))
-    free = _GH_Q_WS.sub(" ", op.sub(_take, q.rstrip(" \t\n\r\f\v"))).strip(" ")
+    free = _GH_Q_WS.sub(" ", _GH_OP.sub(_take, q)).strip(" ")
     return free, quals
 
 
@@ -3784,9 +3782,8 @@ def _issue_author_is(row, value: str) -> bool:
     return value.lower() == login or value.lower() in (row["author_email"] or "").lower()
 
 
-def _issue_qual_match(row, quals: dict, private: Callable[[str], bool]) -> bool:
-    """Whether the row is kept by `quals`, as :func:`_issue_negations` leaves them. ``private``
-    answers whether a repository is, for `is:public` and `is:private`."""
+def _issue_qual_match(row, quals: dict) -> bool:
+    """Whether the row is kept by `quals`, as :func:`_issue_negations` leaves them."""
     labels = [x.lower() for x in store.jcol(row, "labels")]
     if not all(_GH_ISSUE_NOT_IS[v.lower()](row) for v in quals.get("-is", [])):
         return False

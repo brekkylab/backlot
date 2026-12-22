@@ -682,10 +682,10 @@ def cql_recents_page_size_exceeded() -> AtlassianError:
 
 
 def cql_recents_limit_exceeded(error_id: str) -> AtlassianError:
-    """The CQL search's refusal of a `recentlyViewedContent` whose count and offset together pass a
-    Java `int`: its message is a JSON error list, as `id in recentlyViewedContent(5, 2147483643)`
-    answered (Confluence Cloud, 2026-11-28). Real mints the 32 hex digits of ``error_id`` per
-    answer."""
+    """The CQL search's refusal of a `recentlyViewedContent` whose count and offset, added as a Java
+    `int` adds, come to less than 1: its message is a JSON error list, as
+    `id in recentlyViewedContent(5, 2147483643)` answered (Confluence Cloud, 2026-11-28). Real mints
+    the 32 hex digits of ``error_id`` per answer."""
     errors = [
         {
             "id": error_id,

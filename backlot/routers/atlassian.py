@@ -7793,7 +7793,8 @@ def _cql_function_cannot_run(name: str, args: list[tuple[str, str]], trace: str 
     and `(0, 201)` ran; on 2026-12-22 `("-1")`, `("-1", 1)` and `(5, "-5")` answered the exceeded
     limit and `("-1", 202)` the page size, where `("-1", 2)` and `(0, "-1")` ran. A reserved word
     for the count is :func:`_cql_refusal`'s, read before this. `currentContent()` runs on this
-    route, and `currentUser()`, `now()` and `recentlyViewedContent()` run with what the route has."""
+    route, and `currentUser()`, `now()` and `recentlyViewedContent()` run with what the route
+    has."""
     if name == "currentSpace":
         return errors_atlassian.cql_function_needs_context(name, "space")
     if name in _CQL_DATE_FUNCTIONS and args:

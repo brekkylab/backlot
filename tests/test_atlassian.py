@@ -15087,8 +15087,8 @@ _FRONT_DOOR_ROWS = [
             "/wiki/rest/api/space%2Fx[x",
         )
     ],
-    # the edge's 400 for a `;`, bare or escaped in either case, wherever it stands, a `..;` the
-    # firewall lets through included (the shape `Accept` picks is
+    # the edge's 400 for a `;`, bare or escaped in either case, once or more, wherever it
+    # stands, a `..;` the firewall lets through included (the shape `Accept` picks is
     # `test_atlassian_edge_refuses_a_semicolon_in_the_shape_accept_picks`)
     ("GET", "/rest/api/3/nope%3Bx", 400, _EDGE_400, _EDGE_PAGE),
     ("GET", "/rest/api/3/nope%3bx", 400, _EDGE_400, _EDGE_PAGE),
@@ -15111,10 +15111,27 @@ _FRONT_DOOR_ROWS = [
     ("GET", "/wiki/rest/api;x", 400, _EDGE_400, _EDGE_PAGE),
     ("PATCH", "/rest/api/3/issue/A;B", 400, _EDGE_400, _EDGE_PAGE),
     ("PATCH", "/wiki/rest/api/space;x", 400, _EDGE_400, _EDGE_PAGE),
+    *[
+        ("GET", path, 400, _EDGE_400, _EDGE_PAGE)
+        for path in (
+            *("/rest/api/3/nope%253Bx", "/rest/api/3/nope%253bx", "/rest/api/3/nope%25253Bx"),
+            *("/rest/api/3/nope%2525253Bx", "/rest/api/3/nope%252525253Bx"),
+            *("/rest/api/3/nope%25252525253Bx", "/rest/api/3/nope%25%33%42x"),
+            *("/rest/api/3/nope%2525%33%42x", "/rest/api/3/issue/A%253BB"),
+            *("/rest/api/3/serverInfo%253B", "/wiki/rest/api/space/A%253BB"),
+            *("/browse/A-1%253Bx", "/rest/api/3/nope/..%25253B/x"),
+        )
+    ],
+    ("PATCH", "/rest/api/3/issue/A%253BB", 400, _EDGE_400, _EDGE_PAGE),
+    ("PATCH", "/wiki/rest/api/space%253Bx", 400, _EDGE_400, _EDGE_PAGE),
     # and where it stands among the other layers' refusals (``errors.atlassian.front_door``)
     ("GET", "/rest/api/3/nope%00;x", 400, _CLOUDFRONT_400, _EDGE_PAGE),
     ("PROPFIND", "/rest/api/3/nope;x", 403, _CLOUDFRONT_METHOD_403, _EDGE_PAGE),
     ("GET", "/rest/api/3/..;/nope;x", 403, _CLOUDFRONT_BLOCKED, _EDGE_PAGE),
+    ("GET", "/rest/api/3/nope%00%253Bx", 400, _CLOUDFRONT_400, _EDGE_PAGE),
+    ("PROPFIND", "/rest/api/3/nope%253Bx", 403, _CLOUDFRONT_METHOD_403, _EDGE_PAGE),
+    ("GET", "/rest/api/3/nope<script>%253Bx", 403, _CLOUDFRONT_BLOCKED, _EDGE_PAGE),
+    ("GET", "/rest/api/3/nope/..%253B/x", 403, _CLOUDFRONT_BLOCKED, _EDGE_PAGE),
     ("GET", "/wiki/rest/api/space/A%2FB;x", 400, _EDGE_400, _EDGE_PAGE),
     ("GET", "/rest/api/3/issue/A%5CB;x", 400, _EDGE_400, _EDGE_PAGE),
     ("GET", "/rest/api/3/issue/nope%80x;y", 400, _EDGE_400, _EDGE_PAGE),
@@ -15134,13 +15151,14 @@ _FRONT_DOOR_ROWS = [
     ("HEAD", "/rest/api/3/nope<script>", 403, _CLOUDFRONT_BLOCKED, _EDGE_PAGE),
     ("HEAD", "/wiki/rest/api/space/NO%2FSUCH", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("HEAD", "/rest/api/3/nope;x", 400, _EDGE_400, _EDGE_PAGE),
+    ("HEAD", "/rest/api/3/nope%253Bx", 400, _EDGE_400, _EDGE_PAGE),
     ("HEAD", "/wiki/rest/api/space?b=[x", 400, _TOMCAT_400, _TOMCAT_PAGE),
     # what none of them refuses reaches the product: a tag the firewall does not name, a
     # closing tag but `script`'s, a name short of `!doctype`, a tag in the query, a `..\` there
     # that neither a `\` nor a `/` nor the end of the value follows, a `;` there, a step in a
     # parameter's name, a broken escape in the query, Jira's decoded slash, the web app's
     # `spaces/` in any case, Jira's query holding a `[`, and the web app's pages holding one in
-    # the query, and under `spaces/` in the path too
+    # the query, and under `spaces/` in the path too, and an escape that decodes to no `;`
     ("GET", "/rest/api/3/serverInfo?b=[x", 200, None, errors_atlassian.JIRA_JSON_MEDIA_TYPE),
     *[
         ("GET", path, 404, None, "text/html;charset=UTF-8")
@@ -15180,6 +15198,8 @@ _FRONT_DOOR_ROWS = [
     ("GET", "/rest/api/3/serverInfo?..%2F=1", 200, None, errors_atlassian.JIRA_JSON_MEDIA_TYPE),
     ("GET", "/rest/api/3/serverInfo?x=%zz", 200, None, errors_atlassian.JIRA_JSON_MEDIA_TYPE),
     ("GET", "/rest/api/3/issue/A%2FB", 404, None, errors_atlassian.PROBLEM_JSON),
+    ("GET", "/rest/api/3/nope%2533Bx", 404, None, errors_atlassian.PROBLEM_JSON),
+    ("GET", "/rest/api/3/nope%25x", 404, None, errors_atlassian.PROBLEM_JSON),
     # an escape that decodes to UTF-8, and on Confluence one that does not
     ("GET", "/rest/api/3/issue/nope%C3%A9x", 404, None, errors_atlassian.JIRA_JSON_MEDIA_TYPE),
     ("GET", "/rest/api/3/serverInfo%C3%A9", 404, None, errors_atlassian.PROBLEM_JSON),
@@ -15242,6 +15262,7 @@ _SEMICOLON_ROWS = [
     for vendor_path in (
         "/rest/api/3/issue/A;B",
         "/rest/api/3/nope%3Bx",
+        "/rest/api/3/nope%253Bx",
         "/wiki/rest/api/space/NO;SUCH",
     )
     for row in [
@@ -15254,10 +15275,10 @@ _SEMICOLON_ROWS = [
         ("text/html", "text/html", _EDGE_STUB),
         ("*/*", "text/html", _EDGE_STUB),
     ]
-    # every `Accept` on the issue's path, and each shape on the other two
+    # every `Accept` on the issue's path, and each shape on the other three
     if vendor_path.endswith("A;B") or row[0] in ("application/json", "APPLICATION/JSON")
 ]
-assert len(_SEMICOLON_ROWS) == 8 + 2 * 2
+assert len(_SEMICOLON_ROWS) == 8 + 3 * 2
 
 
 @pytest.mark.parametrize("accept,media_type,body,vendor_path", _SEMICOLON_ROWS)

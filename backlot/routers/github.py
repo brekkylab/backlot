@@ -3642,7 +3642,9 @@ _GH_ISSUE_NEGATABLE = {"is", "state", "type", "label", "author", "in"}
 _GH_ISSUE_NEGATION_FOLDS = {"label": str.lower, "author": str.lower, "state": str, "is": str.lower}
 
 
-def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple[str, dict]:
+def _parse_q(
+    q: str, keys: set[str], negatable: set[str] = frozenset(), *, preserve_spacing=False
+) -> tuple[str, dict]:
     """Split an issue search `q` into (free_text, qualifiers), honoring the keys in `keys`.
     Everything else is free text, matched full-text, a separator U+001C-U+001F among it: real
     searches for one beside a qualifier (see :func:`search_issues`).
@@ -3662,7 +3664,9 @@ def _parse_q(q: str, keys: set[str], negatable: set[str] = frozenset()) -> tuple
             return before + ("- " if negated and key not in negatable else " ")
         return m.group(0)
 
-    free = _GH_Q_WS.sub(" ", _GH_OP.sub(_take, q)).strip(" ")
+    free = _GH_OP.sub(_take, q)
+    if not preserve_spacing:
+        free = _GH_Q_WS.sub(" ", free).strip(" ")
     return free, quals
 
 
@@ -3739,6 +3743,21 @@ def _issue_author_is(row, value: str) -> bool:
     """Whether `author:value` names the row's author: its login, or a part of its email."""
     login = synth.github_login(row["author_email"]).lower()
     return value.lower() == login or value.lower() in (row["author_email"] or "").lower()
+
+
+def _issue_groups(text: str) -> list[list[str]]:
+    """The words of each term in the free text of an issue search. A term ends at the six characters
+    a qualifier can follow (see :func:`search_issues`), and its words are looked for in one field:
+    the title, the body, or the conversation comments taken together.
+
+    GitHub GET /search/issues on 2026-12-16 and 2026-12-22, in a single repository: `timeout` and
+    `connection` with any of those six between them answered 503. Each of 35 other characters
+    answered 468, among them `-`, `/`, `,`, `+`, `(`, U+00A0 and U+001C, and so did `--`. Both
+    words are in the title or the body of 298 of the 468, in the conversation comments of 168, and
+    in review comments on two pulls, which are not searched here. `.`, `:`, `'` and
+    `_` answered 0 by a rule that was not found. The first three join words here as `-` does."""
+    terms = re.split(r"[ \t\n\r\f\v]+", text)
+    return [words for term in terms if (words := re.findall(r"\w+", term))]
 
 
 def _issue_qual_match(row, quals: dict) -> bool:
@@ -3883,8 +3902,8 @@ async def search_issues(
     page: PageParam = None,
     per_page: PageParam = None,
 ):
-    """Issues-and-PRs search (GitHub `GET /search/issues`): free text over title+body (FTS)
-    plus repo:/is:/state:/type:/label:/author: qualifiers, ACL-scoped to the caller.
+    """Issues-and-PRs search (GitHub `GET /search/issues`): free text over title, body and comments
+    plus in:/repo:/is:/state:/type:/label:/author: qualifiers, ACL-scoped to the caller.
 
     A missing or blank `q` is real's 422, field `q`, code `missing`, a value being blank when
     :func:`backlot.odata.strip_blanks` leaves nothing of it: a space, a tab, LF, VT, FF, CR,
@@ -3909,7 +3928,8 @@ async def search_issues(
     caller = _require(request)
     if not odata.strip_blanks(q):
         raise _search_validation_failed("q")
-    free, quals = _parse_q(q, _GH_ISSUE_QUALS, _GH_ISSUE_NEGATABLE)
+    text, quals = _parse_q(q, _GH_ISSUE_QUALS, _GH_ISSUE_NEGATABLE, preserve_spacing=True)
+    free = _GH_Q_WS.sub(" ", text).strip(" ")
     quals = _issue_negations(quals)
     # The bound is the lexical search's. Where real runs the semantic search it was asked for, 250
     # words in 1,999 characters were served, and where it falls back a word of 257 was refused
@@ -3945,7 +3965,13 @@ async def search_issues(
     if github_search_depth_refused(page, per_page, code=False):
         raise _search_beyond_first_results(code=False)
     if free:
-        cand = store.search_documents(conn, free, "github", ids, limit=10_000, container=container)
+        groups = _issue_groups(text)
+        requested = {v.lower() for val in quals.get("in", []) for v in val.split(",")}
+        fields = ("title", "body", "comments")
+        targets = [field for field in fields if field in requested] or fields
+        cand = (
+            store.github_issue_search(conn, free, groups, targets, ids, container) if groups else []
+        )
     else:
         cand = store.list_documents(conn, "github", container, ids, limit=10_000)
     matched = [r for r in cand if r["kind"] != "file" and _issue_qual_match(r, quals)]

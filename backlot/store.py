@@ -4051,8 +4051,8 @@ def search_documents(
         if not hits:
             # The rank is only wanted to merge against, so with nothing to merge the query is
             # the one every source ran before writes existed -- no extra column, and no dict
-            # copy per row to strip it again. Confluence asks for 100,000 rows at a time and
-            # GitHub for 10,000, and neither has an overlay at all.
+            # copy per row to strip it again. Confluence asks for 100,000 rows at a time and has
+            # no overlay at all.
             return conn.execute(_select(""), [*params, limit, offset]).fetchall()
         sql = _select(f", {fts}.rank AS _rank")
         # Both sides on one scale. Corpus rows keep the rank SQLite computed -- re-scoring them
@@ -4509,6 +4509,80 @@ def gmail_id_spelling(message_id) -> str:
         return str(message_id).lower()
 
 
+def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> list[sqlite3.Row]:
+    """Each group must fit in one selected field. Different groups can use different fields.
+    ``query`` is the text the groups were read from, and only orders the rows.
+
+    The shared GitHub index also serves file search and has no comments column. Build this
+    one once per serving connection, including for corpora imported before issue search read
+    comments. GitHub has no overlay writes. Keep grants on the parent, at query time.
+    """
+    clause, params = _acl_clause("github", "t", visible_ids)
+    if repo is not None:
+        clause += " AND t.repo = ?"
+        params.append(repo)
+    comments = (
+        "(SELECT group_concat(c.body, ' ') FROM github_comments c "
+        "WHERE c.repo = t.repo AND c.number = t.number AND c.path IS NULL)"
+    )
+    issues = "FROM github_items t WHERE t.kind IS NOT 'file'"
+    if not _has_fts(conn, "github"):
+        columns = {"title": "t.title", "body": "t.content", "comments": comments}
+        for group in groups:
+            choices = []
+            for field in fields:
+                like = f"{columns[field]} LIKE ? ESCAPE '\\'"
+                choices.append(" AND ".join(like for _ in group))
+                params.extend(f"%{_like_escape(word)}%" for word in group)
+            clause += " AND (" + " OR ".join(choices) + ")"
+        # A title holding the whole text first, as :func:`search_documents` orders its fallback.
+        order = f"t.title LIKE ? ESCAPE '\\' DESC, {_order_by('github', 't')}"
+        params.append(f"%{_like_escape(query)}%")
+        return conn.execute(
+            f"SELECT t.* {issues}{clause} ORDER BY {order} LIMIT 10000", params
+        ).fetchall()
+
+    from backlot import overlay
+
+    with overlay.LOCK:
+        if not conn.execute("SELECT 1 FROM sqlite_temp_master WHERE name='issue_text'").fetchone():
+            conn.execute("SAVEPOINT issue_index")
+            try:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE temp.issue_text USING fts5("
+                    "title, body, comments, content='', tokenize='porter unicode61')"
+                )
+                conn.execute(
+                    f"INSERT INTO temp.issue_text(rowid, title, body, comments) "
+                    f"SELECT t.rowid, t.title, t.content, {comments} {issues}"
+                )
+            except sqlite3.Error:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK TO issue_index")
+                raise
+            finally:
+                if conn.in_transaction:
+                    conn.execute("RELEASE issue_index")
+
+    # Only fixed column names and quoted word tokens reach MATCH. A column filter on
+    # each conjunction keeps a joined term together without requiring adjacency.
+    clauses = []
+    for group in groups:
+        words = " AND ".join(f'"{word}"' for word in group)
+        if len(group) == 1:
+            clauses.append("{" + " ".join(fields) + "}: " + words)
+        else:
+            clauses.append("(" + " OR ".join(f"{field}:({words})" for field in fields) + ")")
+    rows = conn.execute(
+        "SELECT t.* FROM temp.issue_text JOIN github_items t ON t.rowid = issue_text.rowid "
+        f"WHERE issue_text MATCH ?{clause} ORDER BY issue_text.rank, t.repo, t.number LIMIT 10000",
+        [" AND ".join(clauses), *params],
+    ).fetchall()
+    # An issue whose title or body spells `DOCS-210` ahead of one that only holds both words, as
+    # :func:`_fts_relevance_order` puts it for the other searches.
+    return sorted(rows, key=_literal_tier("github", query))
+
+
 def github_by_number(conn, repo, number, visible_ids=None) -> sqlite3.Row | None:
     """One issue/PR by the number the API reports, scoped to its repo — github's own uniqueness
     rule (see store.ID_COLUMNS for github). A PRIMARY KEY lookup: the number is assigned at import
@@ -4822,9 +4896,8 @@ def search_repo_files(
     title+content (`query`) and by paths containing every string in `path_like`.
 
     Neither existing read answers this and neither should be bent into it: :func:`search_documents`
-    spans every kind and every snapshot (it is what `/search/issues` filters files back OUT of),
-    and :func:`list_repo_files` is one repo with no text filter. Code search is the inverse of both
-    — files only, HEAD only, across repos.
+    spans every kind and every snapshot, and :func:`list_repo_files` is one repo with no text
+    filter. Code search is files only, HEAD only, across repos.
 
     `path_like` is a substring test rather than a second FTS clause because `path` is not in the
     index (see :func:`_fts_text_columns`), and because a caller matching a path is matching a

@@ -2867,14 +2867,7 @@ async def chat_post_message(request: Request):
         # what `thread_ts` holds on every row of a thread, the root included.
         thread_ts = parent["thread_ts"] or parent["ts"]
         thread_seq = store.slack_next_thread_seq(conn, name, thread_ts)
-        if not parent["thread_ts"]:
-            # The first reply turns a standalone message into a root, which the corpus spells as
-            # the message carrying its own ts. Without the stamp the parent stays NULL, and then
-            # `conversations.replies` answers the root alone and the message reads back with no
-            # thread at all — a thread this API made and cannot show.
-            store.patch_document(conn, "slack", (name, parent["ts"]), "thread_ts", thread_ts)
-    now = int(time.time())
-    ts = store.slack_next_ts(conn, name, now)
+    ts = store.slack_next_ts(conn, name, int(time.time()))
     store.insert_document(
         conn,
         "slack",
@@ -2883,7 +2876,7 @@ async def chat_post_message(request: Request):
             "ts": ts,
             "author_email": author,
             "content": text,
-            "created_ts": now,
+            "created_ts": int(ts.split(".")[0]),
             "thread_ts": thread_ts,
             "thread_seq": thread_seq,
             # The flag counts beside any `thread_ts` sent: measured against slack.com on 2026-10-30,
@@ -2894,6 +2887,13 @@ async def chat_post_message(request: Request):
             else None,
         },
     )
+    if parent is not None and not parent["thread_ts"]:
+        # The first reply turns a standalone message into a root, which the corpus spells as
+        # the message carrying its own ts. Without the stamp the parent stays NULL, and then
+        # `conversations.replies` answers the root alone and the message reads back with no
+        # thread at all — a thread this API made and cannot show. Stamped once the reply is
+        # stored, so a reply that fails leaves the message standalone.
+        store.patch_document(conn, "slack", (name, parent["ts"]), "thread_ts", thread_ts)
     row = store.document_by_key(conn, "slack", (name, ts))
     message = _message(row, parent_user_id=_parent_user_id(conn, name, ids, row))
     return {

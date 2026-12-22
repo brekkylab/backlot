@@ -103,8 +103,9 @@ CONFLUENCE_NOT_PERMITTED_BODY = json.dumps(
 #: case (`%3c` as `%3C`, `%c3%a9` as `%C3%A9`); its conversion 400 and 405 gave the same answer for
 #: the eighteen escapes tried on them (2026-10-17). Confluence's `null for uri:` 404 (2026-10-17)
 #: decodes RFC 3986's unreserved characters alone and echoes any other escape as it arrived (`%21`
-#: as `%21`, `%3c` as `%3c`). Both decode one layer only: `%2541` stays `%2541`. `%3B` and `%5C`,
-#: and Confluence's `%2F` and Jira's `%5B` and `%5D`, get another answer than an echo.
+#: as `%21`, `%3c` as `%3c`). Both decode one layer only: `%2541` stays `%2541`. `%3B`, escaped
+#: once or more (`%253B`), and `%5C`, and Confluence's `%2F` and Jira's `%5B` and `%5D`, get another
+#: answer than an echo.
 _JIRA_ECHO_DECODES = "!$&'()*+,-./:=@_~"
 _CONFLUENCE_ECHO_DECODES = "-._~"
 #: An escape, or one of the characters both products echo as their escape, the hex in upper case,
@@ -844,6 +845,17 @@ def cannot_recursively_expand(member: str = "content") -> AtlassianError:
             "statusCode": 400,
             "message": "java.lang.IllegalArgumentException: Cannot recursively expand : " + member,
         },
+    )
+
+
+def expand_subexpansion_limit() -> AtlassianError:
+    """The 400 a content read and a content listing answer an `expand` term of ten or more
+    dotted names: the service layer's exception. Which terms the two reads refuse, and the
+    measurements, are ``routers.atlassian._refuse_expand_beyond_eight_subexpansions``'s."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        "Expand query parameter cannot have more than 8 sub-expansions",
     )
 
 
@@ -2839,14 +2851,17 @@ def failed_to_read_request(path: str) -> AtlassianError:
 
 def unbounded_jql() -> AtlassianError:
     """Jira's 400 for `search/jql` given no `jql` at all or one with nothing before its
-    `ORDER BY`, on GET or POST. The sentence is Backlot's own: real answers in the account's
-    language, as it does the `nextPageToken` and `orderBy` refusals.
+    `ORDER BY`, on GET or POST. Real picks the sentence by the account's language, which a
+    deployment here does not have, so this is the one an account set to English receives.
+    Measured against Jira Cloud on 2026-10-12 with an account whose locale is `en_US`, on
+    `/rest/api/3` and `/rest/api/2` alike, with no `Accept-Language` and with `ko-KR`.
     """
     return AtlassianError(
         400,
         {
             "errorMessages": [
-                "Unbounded JQL queries are not allowed here. Add a search restriction to the query."
+                "Unbounded JQL queries are not allowed here. "
+                "Please add a search restriction to your query."
             ],
             "errors": {},
         },
@@ -2956,13 +2971,13 @@ def max_results_out_of_range() -> AtlassianError:
     placements — the query string and the POST body. Measured 2026-09-18 against Jira Cloud:
     `0`, `-1` and `5001` are all refused, `1` and `5000` both answered 200.
 
-    The sentence is Backlot's own, not a transcription, as with :func:`unbounded_jql` and
-    :func:`bad_page_token`: real localises this one too, to the same account language.
+    The sentence is the one an account set to English receives, as with :func:`unbounded_jql`,
+    whose measurement on 2026-10-12 read this refusal too.
     """
     return AtlassianError(
         400,
         {
-            "errorMessages": ["The maxResults parameter must be between 1 and 5,000."],
+            "errorMessages": ["The max results parameter has to be between 1 and 5,000."],
             "errors": {},
         },
     )
@@ -3054,9 +3069,14 @@ def _jira_v2_spellings() -> dict[str, str]:
 
     `agents/sessions/search` has none: on 2026-12-10, with no credential and with a
     non-administrator's, every `POST` to `/rest/api/2/agents/sessions/search` drew 404 "No endpoint
-    POST /rest/api/2/agents/sessions/search."
+    POST /rest/api/2/agents/sessions/search." Nor has `issue/{}/agents/sessions/{}/repositories`:
+    on 2026-12-21, with no credential and with a non-administrator's, a `GET` and a `POST` there
+    under `/rest/api/2` drew 404 "No endpoint GET …" and "No endpoint POST …".
     """
-    listed = {e["operation"] for e in _JIRA_BASELINE} | {"POST /rest/api/2/agents/sessions/search"}
+    listed = {e["operation"] for e in _JIRA_BASELINE} | {
+        "POST /rest/api/2/agents/sessions/search",
+        "GET /rest/api/2/issue/{}/agents/sessions/{}/repositories",
+    }
     spellings = {}
     for e in _JIRA_BASELINE:
         method, path = e["operation"].split(" ", 1)
@@ -3427,6 +3447,14 @@ def _decoded_twice(text: str) -> str:
     return unquote(unquote(text))
 
 
+def _decoded_through(text: str) -> str:
+    """``text`` percent-decoded until no escape in it decodes, the depth the edge reads a `;` to
+    (:func:`front_door`)."""
+    while (decoded := unquote(text)) != text:
+        text = decoded
+    return text
+
+
 #: An HTML entity the firewall resolves, which is one terminated by a semicolon: `&lt;` is read
 #: and `&lt` (no semicolon) is not, measured 2026-10-12 (`&ltscript` serves where `&lt;script`
 #: refuses). Python's :func:`html.unescape` resolves the semicolon-less legacy forms too, so this
@@ -3568,7 +3596,12 @@ def front_door(
     403 and a `PATCH` on one is the firewall's; then the edge's 400 for a `;` anywhere in the path,
     bare or as `%3B` (2026-10-19, each spelling: behind `%00`, a `PROPFIND` and the firewall's
     `..;/` or `..%3B/`, ahead of the gateway's `PATCH` on both products and of Tomcat's encoded
-    slash and backslash); then the gateway's `PATCH` (:data:`GATEWAY_REFUSED`). The `;` refusal is
+    slash and backslash), or escaped more than once, read with its escapes decoded until none is
+    left (:func:`_decoded_through`; the same day: `%253B` in either case, each depth from there to
+    `%25252525253B`, `%25%33%42` and `%2525%33%42` refused, on Jira's API, on Confluence's and at
+    `/browse/`; `%2533B`, which decodes to `3B`, and `%25x` reached Jira's 404; behind `%00`,
+    a `PROPFIND`, a tag the firewall names and its `..%253B/`, ahead of the gateway's `PATCH` on
+    both products); then the gateway's `PATCH` (:data:`GATEWAY_REFUSED`). The `;` refusal is
     JSON where `Accept` holds `application/json` as spelled, wherever it stands and whatever its `q`
     (`text/html, application/json` and `application/json;q=0, text/html` were JSON,
     `APPLICATION/JSON` the page), and the page (:data:`_EDGE_PAGE_400`) for anything else, none
@@ -3610,7 +3643,7 @@ def front_door(
     collapsed = re.sub(r"/{2,}", "/", raw_path)
     confluence = collapsed == WIKI or collapsed.startswith(f"{WIKI}/")
     encoded = collapsed.lower()
-    if ";" in encoded or "%3b" in encoded:
+    if ";" in _decoded_through(collapsed):
         # the gateway's ids where no `;` is bare (:data:`_EDGE_JSON_400`)
         layer = "cdn edge" if ";" in encoded else "gateway"
         edge = {"Access-Control-Allow-Origin": "*"}
@@ -3824,10 +3857,14 @@ def head_content_length(request: Request, status_code: int) -> bool:
     beside it declares the same (`myself`, 2026-09-30), and its 500 page (:func:`jira_oops_page`,
     on `serverInfo` and `myself`, 2026-10-13). Confluence's 406 declares its length but
     on `search` (Tomcat's page on `space`, 441 bytes, and nothing on `search`'s empty one,
-    2026-10-13). Its 401 for a Basic value it cannot read declares one, on `search` as elsewhere:
-    on 2026-11-09 a `HEAD` with `Authorization: Basic !!!` at `space`, `space/{key}`, `content`,
-    `search` (with a `cql` and without), `user/current`, `nosuch` and `api/v2/spaces` answered 401
-    with `content-length: 437`, the length of Tomcat's 401 page each `GET` sends.
+    2026-10-13) and the plugins REST API (2026-12-16 and 2026-12-17). Its 401 for a Basic value it
+    cannot read declares one, on `search` as elsewhere: on 2026-11-09 a `HEAD` with
+    `Authorization: Basic !!!` at `space`, `space/{key}`, `content`, `search` (with a `cql` and
+    without), `user/current`, `nosuch` and `api/v2/spaces` answered 401 with `content-length: 437`,
+    the length of Tomcat's 401 page each `GET` sends.
+
+    ``request.state.confluence_plugins_406`` is set by
+    ``routers.atlassian._confluence_plugins_answer``.
     """
     if status_code == 401:
         return True
@@ -3835,6 +3872,8 @@ def head_content_length(request: Request, status_code: int) -> bool:
     if not is_confluence(path):
         return status_code == 500
     if _instance(path) == _CONFLUENCE_HEAD_NO_LENGTH:
+        return False
+    if status_code == 406 and getattr(request.state, "confluence_plugins_406", False):
         return False
     return 200 <= status_code < 300 or status_code == 406
 

@@ -7708,9 +7708,8 @@ def _cql_function_call(tokens: list[tuple[str, str]], at: int):
 
 def _cql_function_arity(name: str, args: list[tuple[str, str]]) -> bool:
     """Whether a call of ``name`` with ``args`` has the wrong arguments: too many or too few for
-    what :data:`_CQL_FUNCTIONS` records, and for `recentlyViewedContent` a count that is a date. A
-    quoted count is :func:`_cql_function_cannot_run`'s, which reads it as a size limit. A date
-    function's unquoted number is :func:`_cql_function_cannot_run`'s, as a quoted
+    what :data:`_CQL_FUNCTIONS` records, and a date for a `recentlyViewedContent` count. A quoted
+    count and a date function's unquoted number are :func:`_cql_function_cannot_run`'s, as a quoted
     one is: real answered `type = now(1)` and `type = now(1.5)` with `Invalid relative date : 1` and
     `Invalid relative date : 1.5` (Confluence Cloud, 2026-11-28). A `recentlyViewedContent` count
     that is a word takes any argument count: real answered `recentlyViewedContent(x, 6)` as it

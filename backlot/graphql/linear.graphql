@@ -1281,6 +1281,7 @@ type ArchiveResponse {
 type User {
   description: String
   avatarUrl: String
+  """Number of issues created."""
   createdIssueCount: Int!
   avatarBackgroundColor: String!
   statusUntilAt: DateTime
@@ -1314,6 +1315,10 @@ type User {
   inviteHash: String!
   teamMemberships(after: String, before: String, first: Int, includeArchived: Boolean, last: Int, orderBy: PaginationOrderBy): TeamMembershipConnection!
   teams(after: String, before: String, filter: TeamFilter, first: Int, includeArchived: Boolean, last: Int, orderBy: PaginationOrderBy): TeamConnection!
+  """Issues assigned to the user."""
+  assignedIssues(after: String, before: String, filter: IssueFilter, first: Int, includeArchived: Boolean, last: Int, orderBy: PaginationOrderBy): IssueConnection!
+  """Issues created by the user."""
+  createdIssues(after: String, before: String, filter: IssueFilter, first: Int, includeArchived: Boolean, last: Int, orderBy: PaginationOrderBy): IssueConnection!
 }
 
 type UserConnection {

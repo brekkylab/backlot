@@ -28534,6 +28534,31 @@ _GMAIL_RFC822MSGID_ROWS = [
         '-{rfc822msgid:"" rfc822msgid:""}',
         {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
     ),
+    # a `-(…)` group holding an empty value, as `_gmail_msgids_alone` reads it
+    (
+        '-(rfc822msgid:("") subject:zzzq)',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-(rfc822msgid:("") rfc822msgid:"")',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-(rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com -subject:zzzq)',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-(rfc822msgid:"" {subject:zzzq rfc822msgid:plan-2026-02-01@acme.com })',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-(rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:)',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    ('-(rfc822msgid:"" rfc822msgid:nope@example.com)', ["plan", "lunch", "bare"]),
+    ('-(rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com)', ["lunch", "bare"]),
+    ('-(rfc822msgid:"" {rfc822msgid:plan-2026-02-01@acme.com })', ["lunch", "bare"]),
+    ('-(rfc822msgid:"" -rfc822msgid:plan-2026-02-01@acme.com)', ["plan"]),
     # a `}` ending a bare `rfc822msgid:` value is refused, as `_gmail_group_msgid_empty` reads it
     (
         "{rfc822msgid:}",

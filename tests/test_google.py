@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import csv
 import datetime
 import functools
@@ -616,6 +617,71 @@ def test_gmail_drafts_respect_the_acl(draft_settings, caller):
             else:
                 assert result.status_code == 200
                 assert result.json()["message"]["id"] == draft["message"]["id"]
+
+
+@pytest.fixture(scope="module")
+def long_mailbox(tmp_path_factory):
+    """Two long drafts of zed's, `plan` readable by ava and `secret` not, that hold `needle` once,
+    and 100,000 newer one-word messages that hold it too, all in ava's mailbox."""
+    long = {"content": "needle " + "hay " * 500, "label_ids": ["DRAFT"]}
+    long["author_email"] = "zed@acme.com"
+    ava = ["ava@acme.com"]
+    records = [
+        {**long, "doc_id": "plan", "readers": ava, "created": "2026-01-01T00:00:00Z"},
+        {**long, "doc_id": "secret", "created": "2026-01-02T00:00:00Z"}
+        | {"readers": ["zed@acme.com"]},
+        {"doc_id": "short", "content": "needle", "author_email": ava[0], "readers": ava}
+        | {"created": "2026-01-03T00:00:00Z"},
+    ]
+    record = {"source_type": "gmail", "mailbox": "ava", "title": "Note"}
+    settings = tiny_corpus(tmp_path_factory.mktemp("long"), [{**record, **r} for r in records])
+    # `short` is imported and its other 99,999 copies, a second apart, are written as rows.
+    copies = "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 99999)"
+    changed = {"id": "printf('%x', n)", "thread_id": "printf('%x', n)"}
+    changed["created_ts"] = "created_ts + n"
+    with contextlib.closing(store.connect_rw(settings.db_path)) as conn:
+        for table in ("gmail_messages", "gmail_acl"):
+            columns = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]
+            row = ", ".join(changed.get(c, c) for c in columns)
+            conn.execute(
+                f"{copies} INSERT INTO {table} SELECT {row} FROM i, {table} WHERE id = ?",
+                (served_id("gmail", "short"),),
+            )
+        conn.commit()
+        assert store.build_fts(conn)
+    return settings
+
+
+@pytest.mark.parametrize(
+    "caller, drafts, total", [("admin", ["plan", "secret"], 100_002), ("ava", ["plan"], 100_001)]
+)
+def test_gmail_search_finds_the_oldest_and_the_worst_match(long_mailbox, caller, drafts, total):
+    tokens = yaml.safe_load(long_mailbox.tokens_path.read_text(encoding="utf-8"))
+    token = tokens["admin_token"] if caller == "admin" else tok(tokens, f"{caller}@acme.com")
+    names = {served_id("gmail", name): name for name in ("plan", "secret")}
+    found = (len(drafts), drafts)
+    want = {
+        ("messages", "needle"): (total, []),
+        ("messages", "needle from:zed@acme.com"): found,
+        ("messages", "from:zed@acme.com"): found,
+        ("messages", "hay"): found,
+        ("messages", "hay -needle"): (0, []),
+        ("threads", "from:zed@acme.com"): found,
+        ("drafts", "in:draft"): found,
+    }
+    got = {}
+    with client_for(long_mailbox, reload=True) as client:
+        for listing, q in want:
+            r = client.get(
+                f"/gmail/v1/users/me/{listing}",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"q": q},
+            )
+            body = r.json()
+            ids = [entry.get("message", entry)["id"] for entry in body.get(listing, [])]
+            listed = sorted(names[i] for i in ids if i in names)
+            got[listing, q] = (body["resultSizeEstimate"], listed)
+    assert got == want
 
 
 def test_gmail_drafts_include_spam_and_trash_only_when_asked(tmp_path):

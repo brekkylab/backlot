@@ -3189,6 +3189,25 @@ def test_count_search_agrees_with_what_search_pages(ov_db):
     assert total == len(store.search_documents(ov_db, "zarquon", "slack", None, limit=1000))
 
 
+@pytest.mark.parametrize("indexed", [True, False])
+def test_search_with_no_limit_returns_every_match(ov_db, monkeypatch, indexed):
+    for n in range(30):
+        row = {"channel": "incidents", "ts": f"4000000000.{n:06d}", "created_ts": 4000000000}
+        row |= {"author_email": "ava@acme.com", "content": "gateway " * (n + 1)}
+        store.insert_document(ov_db, "slack", row)
+    if not indexed:
+        monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
+
+    def found(**page):
+        hits = store.search_documents(ov_db, "gateway", "slack", **page)
+        return [(h["channel"], h["ts"]) for h in hits]
+
+    every = found(limit=1000)
+    assert len(every) == store.count_search(ov_db, "gateway", "slack") > 30
+    assert found(limit=None) == every
+    assert found(limit=None, offset=28) == every[28:]
+
+
 def test_next_ts_does_not_reuse_a_tombstoned_ts(ov_db):
     # The physical row is still in the overlay, so handing its ts out again fails the primary key.
     ts = store.slack_next_ts(ov_db, "incidents", 4000000000)

@@ -28347,6 +28347,14 @@ _GMAIL_RFC822MSGID_ROWS = [
         '-{rfc822msgid:"" rfc822msgid:""}',
         {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
     ),
+    (
+        '-(rfc822msgid:("") subject:zzzq)',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-(rfc822msgid:("") rfc822msgid:"")',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
     # a `}` ending a bare `rfc822msgid:` value is refused, as `_gmail_group_msgid_empty` reads it
     (
         "{rfc822msgid:}",

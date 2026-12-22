@@ -2922,6 +2922,14 @@ def test_next_ts_does_not_collide_within_a_channel_second(ov_db):
     assert len(a.split(".")[1]) == 6
 
 
+def test_next_ts_leaves_a_second_only_after_its_last_fraction(ov_db):
+    _post(ov_db, "incidents", "4000000000.999998", "ava@acme.com", "one", 4000000000)
+    last = store.slack_next_ts(ov_db, "incidents", 4000000000)
+    assert last == "4000000000.999999"
+    _post(ov_db, "incidents", last, "ava@acme.com", "two", 4000000000)
+    assert store.slack_next_ts(ov_db, "incidents", 4000000000).split(".")[0] == "4000000001"
+
+
 def test_document_by_key_finds_both_sides_and_honours_the_tombstone(ov_db):
     corpus = store.list_slack_top_level(ov_db, "incidents", None, limit=1)[0]
     key = (corpus["channel"], corpus["ts"])

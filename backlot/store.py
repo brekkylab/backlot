@@ -23,6 +23,7 @@ it. JSON columns are TEXT — read with :func:`jcol`.
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
@@ -1604,8 +1605,8 @@ def slack_next_thread_seq(conn, channel: str, thread_ts: str) -> int:
 
 
 def slack_next_ts(conn, channel: str, epoch_sec: int) -> str:
-    """A free ``ts`` for a new Slack message in this channel at this second, above every ts the
-    channel already holds in it.
+    """A free ``ts`` for a new Slack message in this channel: at this second, or at the first one
+    after it with a fraction left, and above every ts the channel already holds in that second.
 
     Real orders two messages posted in one second by their fraction: eight posts in a row came
     back strictly increasing, three of them inside one second and three inside the next (measured
@@ -1613,7 +1614,8 @@ def slack_next_ts(conn, channel: str, epoch_sec: int) -> str:
     (``byo._Loader._slack_ts``), which is fine for a corpus whose order its timestamps already
     state, but a posted message read back out of post order is a conversation replayed wrong. So
     the first post of a second keeps the hashed fraction and each one after it takes the next
-    free fraction above the highest there.
+    free fraction above the highest there. Once the last fraction of a second is taken, a post
+    goes to the next second by the same rule, and the row's ``created_ts`` is that second.
 
     The fractions are read off the PHYSICAL rows, not off `merged_source`, which subtracts
     tombstones: a deleted message's row is still in `ov.slack_messages` holding its primary key,
@@ -1626,17 +1628,17 @@ def slack_next_ts(conn, channel: str, epoch_sec: int) -> str:
     from backlot import overlay
 
     sql = "SELECT ts FROM main.slack_messages WHERE channel = ? AND ts LIKE ?"
-    params = [channel, f"{int(epoch_sec)}.%"]
+    sides = 1
     if overlay.is_attached(conn):
         sql += " UNION ALL SELECT ts FROM ov.slack_messages WHERE channel = ? AND ts LIKE ?"
-        params += [channel, f"{int(epoch_sec)}.%"]
-    taken = {int(row["ts"].split(".")[1]) for row in conn.execute(sql, params)}
-
-    hashed = int(synth.slack_fmt_ts(epoch_sec, f"post:{channel}:{epoch_sec}").split(".")[1])
-    for fraction in range(max(taken) + 1 if taken else hashed, synth.SLACK_TS_FRACTIONS):
-        if fraction not in taken:
-            return f"{int(epoch_sec)}.{fraction:06d}"
-    raise RuntimeError(f"slack: channel {channel!r} has no free ts fraction in second {epoch_sec}")
+        sides = 2
+    for second in itertools.count(int(epoch_sec)):
+        rows = conn.execute(sql, [channel, f"{second}.%"] * sides)
+        taken = [int(row["ts"].split(".")[1]) for row in rows]
+        if not taken:
+            return synth.slack_fmt_ts(second, f"post:{channel}:{second}")
+        if max(taken) + 1 < synth.SLACK_TS_FRACTIONS:
+            return f"{second}.{max(taken) + 1:06d}"
 
 
 def merged_sides(conn, source_type: str) -> list[tuple[str, str]]:

@@ -304,11 +304,15 @@ def _jira_order_desc(raw: str) -> bool:
     if (m := _JIRA_ORDER.match(field)) is not None:
         desc, field = m[1] == "-", m[2]
     if field.casefold() != _JIRA_ORDER_FIELD:
-        # Backlot's own sentence, not a transcription: Jira localises this one to the account's
-        # language, and the account it was measured against answers in Korean.
+        # The sentence an account set to English receives (Jira Cloud, 2026-10-12, locale `en_US`):
+        # it ends with a period whatever the field is, an empty one included, and was the same
+        # with no `Accept-Language` and with `ko-KR`, `de-DE` and `en-US`.
         raise HTTPException(
             status_code=400,
-            detail=f"The field to order by must be one of [{_JIRA_ORDER_FIELD}]. Instead: {field}",
+            detail=(
+                f"The field to order by should be one of [{_JIRA_ORDER_FIELD}]. "
+                f"Instead, it was: {field}."
+            ),
         )
     return desc
 
@@ -1515,8 +1519,8 @@ async def jira_issue_comments(key: str, request: Request):
     `+`/`-`, case-insensitively and ignoring whitespace — see :func:`_jira_order_desc` — and
     answers 400 for anything else. Reproduced, because accepting one silently would serve corpus
     order to a client that asked for something else with nothing in the response to say the sort
-    was dropped — and would pass here while failing against Jira. Its own message is localised to
-    the account's language, so the wording is not reproduced, only the refusal.
+    was dropped — and would pass here while failing against Jira. Its sentence is the one
+    :func:`_jira_order_desc` writes.
     """
     # BEFORE the issue is resolved. Measured 2026-09-10: a bad `orderBy` on a key that does
     # not exist is 400 on real Jira where the same key without the parameter is 404, so the
@@ -4495,6 +4499,17 @@ def _space_members(
     return out
 
 
+def _space_homepage_row(request: Request, conn, container: str):
+    """The caller's home page of ``container`` (``store.confluence_space_homepage``), looked up
+    once per request: a `content` listing under `expand=space` renders the space of each row it
+    serves, and the rows of one space share it."""
+    homes = request.scope.setdefault("atlassian_space_homepages", {})
+    if container not in homes:
+        ids = auth.visible_ids(request, _confluence_caller(request))
+        homes[container] = store.confluence_space_homepage(conn, container, visible_ids=ids)
+    return homes[container]
+
+
 def _space(request: Request, conn, container: str, expand: str, *, listed: bool) -> dict:
     """One space, as both reads render it.
 
@@ -4519,8 +4534,7 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
             wanted.setdefault(head, set()).update([sub] if sub else [])
             if head == "homepage" and sub:
                 homepage_subs.append(sub)
-    ids = auth.visible_ids(request, _confluence_caller(request))
-    home_row = store.confluence_space_homepage(conn, container, visible_ids=ids)
+    home_row = _space_homepage_row(request, conn, container)
     expanded = _SPACE_EXPANSIONS & wanted.keys()
     if home_row is None:
         expanded -= {"homepage"}
@@ -4905,7 +4919,8 @@ async def confluence_cql_search(request: Request):
     # name a value and for the reading below
     account = synth.atlassian_account_id(caller.email) if caller.email else None
     now = datetime.now(timezone.utc)
-    cannot_run = _cql_cannot_run(tokens, account, now)
+    trace = request_ids(request)["atl-traceid"]
+    cannot_run = _cql_cannot_run(tokens, account, now, trace) or _cql_order_failure(tokens)
     if cannot_run is not None:
         raise cannot_run
 
@@ -5375,6 +5390,7 @@ async def confluence_content_list(request: Request):
     answer = _CONTENT_TYPES.get(content_type)
     if answer is not None and start > _CONTENT_START_BOUND:
         raise errors_atlassian.start_too_large()
+    _refuse_expand_beyond_eight_subexpansions(expand)
     _refuse_a_malformed_escape(request)
     orderby = _str_param(request, "orderby", "") or ""
     _refuse_content_orderby(orderby)
@@ -5500,6 +5516,8 @@ async def confluence_content_get(content_id: str, request: Request):
     # the 404 naming it. No page past version 1 was measured, so a lower `version` of a later page
     # serves the current one.
     version = _int_param(request, "version", None, confluence_type="java.lang.Integer")
+    expand = _str_param(request, "expand", None)
+    _refuse_expand_beyond_eight_subexpansions(expand or "")
     if version is not None and version < 1:
         version = None
     statuses = _content_statuses(request)
@@ -5523,7 +5541,6 @@ async def confluence_content_get(content_id: str, request: Request):
     # With no `expand` sent, or an empty one, real expands `space`, `history` and `version` and
     # leaves the body unexpanded, measured on Confluence Cloud on 2026-10-23; a sent one expands
     # exactly what it names (:func:`_confluence_page`).
-    expand = _str_param(request, "expand", None)
     if not expand:
         expand = "space,history,version"
     return _confluence_page(conn, request, row, expand, single=True)
@@ -5836,8 +5853,8 @@ def _restriction_operations(
         # and `restrictions`, the same with the items named in opposite orders (2026-12-13,
         # `operations` and `childTypes` on a live doc, each as a content read serves it); `bogus`
         # and an item naming only `content` serve none. The page's `space` and `container` are each
-        # the space read's own object (id, ari, key, alias, name, type, status, …), not the bare
-        # member a content read serves, and its `version` opens `by`, `when`, `friendlyWhen`,
+        # the space read's own object (id, ari, key, alias, name, type, status, …), as a content
+        # read serves them, and its `version` opens `by`, `when`, `friendlyWhen`,
         # `message`, `number`, where a content read's opens `number`. The page's `restrictions` is
         # this answer for the items past `restrictions`, with `_links` naming only `self`:
         # `restrictions` alone serves no operation and lists both under its `_expandable`,
@@ -5874,16 +5891,7 @@ def _restriction_operations(
             ):
                 if member not in page:
                     continue
-                if member in ("space", "container"):
-                    tails = ",".join(
-                        dict.fromkeys(
-                            t.partition(".")[2] for t in members if t.split(".")[0] == member
-                        )
-                    )
-                    content_page[member] = _space(
-                        request, conn, page_row["space"], tails, listed=True
-                    )
-                elif member == "version":
+                if member == "version":
                     first = ("by", "when", "friendlyWhen", "message", "number")
                     content_page["version"] = {
                         **{k: page["version"][k] for k in first},
@@ -5942,6 +5950,28 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
     return _restriction_items(items)
 
 
+def _refuse_expand_beyond_eight_subexpansions(expand: str) -> None:
+    """Refuse an `expand` term of ten or more dotted names, as real's content read and content
+    listing do (measured on Confluence Cloud on 2026-12-21): nine names (`a.b.c.d.e.f.g.h.i`,
+    `space........`, nine segments with eight empty ones) were served on both reads, and ten or
+    more, plain (`a.b.c.d.e.f.g.h.i.j.k.l`), nested
+    (`children.page.space.homepage.children.page.space.homepage.children.page`) or repeated
+    (`ancestors` ten and twelve times, where real answers this ahead of
+    `Cannot recursively expand : ancestors`), were the 400
+    `Expand query parameter cannot have more than 8 sub-expansions`
+    (:func:`errors_atlassian.expand_subexpansion_limit`). The same ten names were served on
+    `content/{id}/child/page`, `space/{key}`, the `space` listing and `search`, so only the
+    content read and the content listing refuse them. An empty name counts: `space` and nine dots,
+    and nine dots alone, were the 400 (2026-12-22).
+
+    On the content read the 400 came behind a `version` it could not convert, and ahead of the 404
+    for an id or a `version` naming nothing and of the refusals of a `status` (2026-12-22). Its
+    place among the listing's refusals is in ``_CONTENT_TYPES``."""
+    for term in expand.split(","):
+        if len(term.split(".")) > 9:
+            raise errors_atlassian.expand_subexpansion_limit()
+
+
 def _expands_content_in_restrictions(items: list[str]) -> bool:
     """Whether one of ``items``, the `expand` items of a page, names `content` at any depth after
     the page's `restrictions`, or after the `restrictions` of a page nested under `version.content`,
@@ -5962,8 +5992,9 @@ def _expands_content_in_restrictions(items: list[str]) -> bool:
     when they held none, so :func:`_confluence_page` asks this of each page it builds. The same day
     `restrictions.read.content` after `version.content`, `history.lastUpdated.content` and
     `space.homepage` answered that 400 in all five answers on two pages with a parent, and on a page
-    with no parent too. A content read here serves none of those three members, so the items are
-    refused by name."""
+    with no parent too. A content read here serves neither of the first two members, and serves
+    `space.homepage` only where the caller can see a page of the space, so the items are refused
+    by name."""
     prefixes: list[tuple[str, ...]] = [
         ("version", "content"),
         ("history", "lastUpdated", "content"),
@@ -6352,13 +6383,24 @@ def _confluence_page(
             body_members.setdefault(parts[1], set()).add(parts[2])
             if parts[2] == "webresource":
                 webresource_terms.setdefault(parts[1], []).append(".".join(parts[3:]))
-    space_obj = {
-        "id": synth.github_user_id(row["space"]),
-        "key": key,
-        "name": row["space"],
-        "type": "global",
-        "_links": {"webui": f"/spaces/{key}"},
-    }
+
+    # The space `space` and `container` each serve is a row of the space listing, for an `expand`
+    # of what the terms name after `space.` or `container.`: on Confluence Cloud on 2026-12-15, on a
+    # page of one global and one personal space, `content/{id}?expand=space`, a `content` listing
+    # row, `expand=container` and a search row under `content.space` each served that row's nine
+    # members, `space.homepage`, `space.description.plain` and `container.icon` added `homepage`,
+    # `description` and `icon` and left twelve names under `_expandable`, and `space.bogus` was
+    # answered as `space`.
+    def space_obj(member: str) -> dict:
+        tails = ",".join(
+            dict.fromkeys(
+                term.partition(".")[2]
+                for term in (expand or "").split(",")
+                if term.partition(".")[0] == member
+            )
+        )
+        return _space(request, conn, row["space"], tails, listed=True)
+
     page = {
         "id": str(cid),
         "type": ctype,
@@ -6372,12 +6414,12 @@ def _confluence_page(
         page["status"] = page.pop("status")
         page["title"] = page.pop("title")
     if "space" in wanted:
-        page["space"] = space_obj
+        page["space"] = space_obj("space")
     # A page's `container` is its space, equal to what `space` serves, and its `children` names
     # eight child types under `_expandable`, each with the link of its child listing, measured on
     # Confluence Cloud on 2026-11-18.
     if "container" in wanted:
-        page["container"] = space_obj
+        page["container"] = space_obj("container")
     child_types = (
         "database",
         "folder",
@@ -7542,6 +7584,20 @@ _CQL_UNORDERED_FIELDS = frozenset(
         "text",
     )
 )
+# The fields `order by` fails on with a 500, by their lower-case spelling, each with the handler
+# and the name real's message carries: real answered `type = page order by <field>` with
+# `<handler> supports ordering but does not implement buildOrder for <name>` for each of them
+# (Confluence Cloud, 2026-11-28).
+_CQL_ORDER_NOT_BUILT = {
+    "approvalstatus": ("ApprovalStatusFieldHandler", "approvalStatus"),
+    "embeddedproduct": ("EmbeddedProductFieldHandler", "embeddedProduct"),
+    "fileextension": ("FileExtensionFieldHandler", "fileExtension"),
+    "generatedby": ("GeneratedByFieldHandler", "generatedby"),
+    "pagestatus": ("ContentStateNameFieldHandler", "pageStatus"),
+    "publiclinkstatus": ("PublicLinkStatusFieldHandler", "publicLinkStatus"),
+    "space.category": ("SpaceCategoryFieldHandler", "space.category"),
+    "subtype": ("SubTypeFieldHandler", "subtype"),
+}
 # The 58 fields in the fixed order the Did-you-mean tie-break reads: by first letter, then
 # shorter first, with the same-length ties in the order real offers them (measured on
 # Confluence Cloud on 2026-11-04): `created, content, creator`, `favorite, filesize`,
@@ -7753,7 +7809,7 @@ def _cql_relative_date(value: str) -> tuple[int, str] | None:
     return amount, value[-1]
 
 
-def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
+def _cql_function_cannot_run(name: str, args: list[tuple[str, str]], trace: str = ""):
     """The refusal a call of ``name`` with ``args`` is answered with where it cannot run, or None
     for one that runs: `currentSpace()` for want of a space, a date function whose argument is
     empty once trimmed (``errors.atlassian.cql_relative_date_empty``), real cannot read as a
@@ -7766,9 +7822,20 @@ def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
     digits: `id in recentlyViewedContent(5, x)` answered `Invalid offset : x` (Confluence Cloud,
     2026-11-25 and 2026-11-26), and `1.5`, `" 6"`, `2147483648` and `"-2147483649"` for the `x`
     the same naming the offset with its quotes off, where `"+1"` and `"٥"` ran (2026-11-28). A
-    reserved word for the count is :func:`_cql_refusal`'s, read before this. `currentContent()`
-    runs on this route, and `currentUser()`, `now()` and `recentlyViewedContent()` run with what
-    the route has."""
+    count that is no Java `int` is the invalid size limit too, `2147483648` by name, and so is one
+    past a `long`: `9223372036854775808` answered `Invalid size limit : 9223372036854775808` bare
+    and quoted (2026-12-21). A count of zero runs, and any other is added to its offset as a Java
+    `int` adds: a sum below 1 is ``errors.atlassian.cql_recents_limit_exceeded``, whose id is
+    derived from ``trace``, one past 200 ``cql_recents_page_size_exceeded``, and a negative offset
+    under any other sum ``cql_recents_offset_out_of_bounds``. Measured on Confluence Cloud
+    `GET /wiki/rest/api/search`: on 2026-11-28 `(201)`, `(1, 200)`, `(200, 1)`, `(5, 196)`,
+    `(5, "196")` and `(5, 2147483642)` answered the page size, `(5, 2147483643)`, `(5, 2147483647)`
+    and `(5, "-2147483648")` the exceeded limit and `(5, "-1")` the 500, where `(200)`, `(200, 0)`
+    and `(0, 201)` ran; on 2026-12-22 `("-1")`, `("-1", 1)` and `(5, "-5")` answered the exceeded
+    limit and `("-1", 202)` the page size, where `("-1", 2)` and `(0, "-1")` ran. A reserved word
+    for the count is :func:`_cql_refusal`'s, read before this. `currentContent()` runs on this
+    route, and `currentUser()`, `now()` and `recentlyViewedContent()` run with what the route
+    has."""
     if name == "currentSpace":
         return errors_atlassian.cql_function_needs_context(name, "space")
     if name in _CQL_DATE_FUNCTIONS and args:
@@ -7785,12 +7852,27 @@ def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
         kind, text = args[0]
         if kind == "WORD" or kind == "NUMBER" and "." in text:
             return errors_atlassian.cql_invalid_size_limit(text)
+        value = _cql_unquote(kind, text) if kind == "QUOTED" else text
+        count = _parse_long(value)
+        if count is None or not JAVA_INT[0] <= count <= JAVA_INT[1]:
+            return errors_atlassian.cql_invalid_size_limit(value)
+        offset = 0
         if len(args) == 2:
             kind, text = args[1]
             value = _cql_unquote(kind, text) if kind == "QUOTED" else text
             offset = _parse_long(value) if kind in ("NUMBER", "QUOTED") else None
             if offset is None or not JAVA_INT[0] <= offset <= JAVA_INT[1]:
                 return errors_atlassian.cql_invalid_offset(value)
+        if count != 0:
+            total = (count + offset - JAVA_INT[0]) % 2**32 + JAVA_INT[0]
+            if total < 1:
+                return errors_atlassian.cql_recents_limit_exceeded(
+                    synth._digest(f"cql-error:{trace}")[:32]
+                )
+            if total > 200:
+                return errors_atlassian.cql_recents_page_size_exceeded()
+            if offset < 0:
+                return errors_atlassian.cql_recents_offset_out_of_bounds(offset)
     return None
 
 
@@ -8450,7 +8532,9 @@ def _cql_search_refuses(field: str, operator: str, kind: str, text: str, call) -
     return shape in _CQL_SEARCH_REFUSES.get((field, operator), ())
 
 
-def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now: datetime):
+def _cql_cannot_run(
+    tokens: list[tuple[str, str]], current_user: str | None, now: datetime, trace: str = ""
+):
     """The refusal real answers a CQL it reads but cannot run, or None for one it runs, after
     :func:`_cql_refusal` and before :func:`_cql_search_after`: a function that cannot run, among
     them a date function whose relative date :func:`_cql_apply_offset` fails on, an escaped end
@@ -8491,7 +8575,7 @@ def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now
             except _CQLFunctionError:
                 continue
             if name in _CQL_FUNCTIONS:
-                fault = _cql_function_cannot_run(name, args)
+                fault = _cql_function_cannot_run(name, args, trace)
                 if fault is None and name in _CQL_DATE_FUNCTIONS and args:
                     moment, fault = _cql_date_function_moment(name, args, now)
                     refused = refused or fault is None and _cql_searched_instant(moment) is None
@@ -8516,6 +8600,24 @@ def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now
     for field, operator, values in clauses:
         if any(_cql_search_refuses(field, operator, *value[1:]) for value in values):
             return errors_atlassian.search_cursor_refused()
+    return None
+
+
+def _cql_order_failure(tokens: list[tuple[str, str]]):
+    """The failure real answers `order by` a field it cannot order by with, or None: a 500 for the
+    first field of :data:`_CQL_ORDER_NOT_BUILT` and a 501 for `space`, in any case, wherever it
+    stands in the order: `type = page order by title desc, Space ASC` answered the 501 and
+    `type = page order by title, approvalstatus` the 500 (Confluence Cloud, 2026-12-21). It is read
+    after :func:`_cql_refusal`, as `bogus = x order by space` answered the unknown field (Confluence
+    Cloud, 2026-11-28), and here after :func:`_cql_cannot_run` too, which was not measured."""
+    words = [text.lower() if kind == "WORD" else None for kind, text in tokens]
+    for at in range(len(words) - 1):
+        if words[at : at + 2] == ["order", "by"]:
+            for field in words[at + 2 :]:
+                if field in _CQL_ORDER_NOT_BUILT:
+                    return errors_atlassian.cql_order_not_built(*_CQL_ORDER_NOT_BUILT[field])
+                if field == "space":
+                    return errors_atlassian.cql_order_not_supported(field)
     return None
 
 
@@ -8596,21 +8698,27 @@ def _cql_searched_instant(moment: int) -> int | None:
     """The instant real's search compares a date function's ``moment`` with, both in seconds from
     1970-01-01, or None where the search refuses it. Real writes the moment's date in UTC as
     `java.util.GregorianCalendar` does, Julian before :data:`_CQL_GREGORIAN_START` and with the
-    year of its era for its year, and the search reads that date back, refusing a year past 9999.
+    year of its era for its year, and the search reads that date back, refusing a year past 9999
+    and a 29 February the Gregorian calendar lacks in that year.
 
     On Confluence Cloud on 2026-12-13, a `created` clause ran with `now(x)` for `x` a number of
     hours that reached 9999-12-31 23:35 UTC and was refused for one that reached 10000-01-01 01:35
     UTC; it ran for 1 January 9999 BC 00:37 UTC of the Julian calendar and was refused an hour
     earlier. `created > now("-1500000d")`, about 2081 BC, matched no page where
     `created < now("-1500000d")` matched every one, and `"-800000d"`, about 165 BC, the other way
-    round. On 2026-12-01 `"3000000d"`, `"2147483647h"` and `"-2147483648d"` were refused."""
+    round. On 2026-12-01 `"3000000d"`, `"2147483647h"` and `"-2147483648d"` were refused.
+
+    On 2026-12-22, `now(x)` for `x` a number of days that reached 29 February of the Julian calendar
+    was refused in 2081, 2025, 5 and 1 BC and in AD 1400 and 1500, and ran in AD 4 and 1200, whose
+    years are leap years of the Gregorian calendar too. The day before and the day after each of
+    the eight ran."""
     days, time = divmod(moment, 86_400)
     if days < _CQL_GREGORIAN_START:
         year, month, day = _cql_julian_date(days)
     else:
         year, month, day = _cql_date(days)
     year = year if year > 0 else 1 - year
-    if year > 9999:
+    if year > 9999 or (month, day) == (2, 29) and not calendar.isleap(year):
         return None
     return _cql_days(year, month, day) * 86_400 + time
 
@@ -9149,18 +9257,19 @@ _CONTENT_START_BOUND = 100_000
 # 2026-10-10, each type alone, beside a known space, an unknown one and a title, and beside a
 # `limit` or `start` below zero and a `start` past `_CONTENT_START_BOUND`, matched as sent (`Page`,
 # `Blogpost` and `COMMENT` are no type). After the conversion 400, a known type refuses a `start`
-# past the bound, where a type Confluence does not have never reads it; then a broken escape in the
-# query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is the 404; then a
-# `postingDay` that does not read is `_refuse_a_malformed_posting_day`'s 400, beside `bogus` (with a
-# title too), `page`, `blogpost`, `comment`, `folder`, `whiteboard` and `attachment` (2026-12-05);
-# then beside a known space `trashed_content_in_space`'s 403 (`confluence_content_list` says for
-# which `status`), beside `comment`, `whiteboard`, `bogus`, `bogus` with an `orderby`, a negative
-# `limit` or `start` and `orderby=id` (2026-12-09); then `comment` and `folder` are
-# `content_finder_cannot_fetch`'s 501; then a negative `limit` or `start` is the 400; then
-# `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s 400 and `attachment` is
-# `attachment_without_container`'s 500, beside a space or a title as alone. A type not in this table
-# is `unknown_content_type`'s 501 alone, and an empty page beside a known space or a title, whatever
-# `start` is.
+# past the bound, where a type Confluence does not have never reads it; then an `expand` term of ten
+# or more names is `_refuse_expand_beyond_eight_subexpansions`'s 400 (2026-12-22); then a broken
+# escape in the query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is
+# the 404; then a `postingDay` that does not read is `_refuse_a_malformed_posting_day`'s 400, beside
+# `bogus` (with a title too), `page`, `blogpost`, `comment`, `folder`, `whiteboard` and `attachment`
+# (2026-12-05); then beside a known space `trashed_content_in_space`'s 403
+# (`confluence_content_list` says for which `status`), beside `comment`, `whiteboard`, `bogus`,
+# `bogus` with an `orderby`, a negative `limit` or `start` and `orderby=id` (2026-12-09); then
+# `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit` or `start`
+# is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s 400 and
+# `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone. A type
+# not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known space or
+# a title, whatever `start` is.
 _CONTENT_TYPES = {
     "page": "listed",
     "blogpost": "listed",
@@ -10143,7 +10252,7 @@ async def _published_answer(request: Request, vendor_path: str) -> Response | No
 
 #: The start of the `orderBy` refusal (:func:`_jira_order_desc`), which real writes as it writes an
 #: answer, where its other refusals are written by what refused them.
-_JIRA_ORDER_REFUSAL = "The field to order by must be one of ["
+_JIRA_ORDER_REFUSAL = f"The field to order by should be one of [{_JIRA_ORDER_FIELD}]."
 
 
 def spring_write_failure(request: Request, status: int, headers, body: bytes) -> Response | None:

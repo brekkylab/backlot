@@ -4087,7 +4087,9 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         (three + ' and created > endOfDay("-10y")', {"Guide", "Child", "Grand"}),
         # relative dates real ran: spaces or a tab around one, a non-ASCII digit, a sign, a number
         # of minutes about 4,083 years ahead, dates before year 1, searched with the year of their
-        # era as `_cql_searched_instant` in `backlot.routers.atlassian` records, and 9999-12-30
+        # era as `_cql_searched_instant` in `backlot.routers.atlassian` records, and 9999-12-30.
+        # Those before year 1 fall on 1 July, or on 17 October in 9999 BC, so none is a
+        # 29 February, which the search may refuse.
         (three + ' and created < now("1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now(" 1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now("1d ")', {"Guide", "Child", "Grand"}),
@@ -4096,15 +4098,27 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         (three + ' and created < now("+1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now("100000d")', {"Guide", "Child", "Grand"}),
         (three + ' and created > now("2147483647m")', set()),
-        (three + ' and created > now("-800000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created < now("-800000d")', set()),
-        (three + ' and created > now("-1500000d")', set()),
-        (three + ' and created < now("-1500000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created > now("-3000000d")', set()),
-        (three + ' and created >= now("-3000000d")', set()),
-        (three + ' and created < now("-3000000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created <= now("-3000000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created = now("-3000000d")', set()),
+        (
+            three + f' and created > now("{_days_from_today(-164, 7, 1)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (three + f' and created < now("{_days_from_today(-164, 7, 1)}d")', set()),
+        (three + f' and created > now("{_days_from_today(-2080, 7, 1)}d")', set()),
+        (
+            three + f' and created < now("{_days_from_today(-2080, 7, 1)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (three + f' and created > now("{_days_from_today(-6187, 7, 1)}d")', set()),
+        (three + f' and created >= now("{_days_from_today(-6187, 7, 1)}d")', set()),
+        (
+            three + f' and created < now("{_days_from_today(-6187, 7, 1)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (
+            three + f' and created <= now("{_days_from_today(-6187, 7, 1)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (three + f' and created = now("{_days_from_today(-6187, 7, 1)}d")', set()),
         (three + f' and created > now("{_days_from_today(-9999, 10, 17)}d")', set()),
         (
             three + f' and created < now("{_days_from_today(-9999, 10, 17)}d")',
@@ -6041,6 +6055,53 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
         # What `container`, `children` and `metadata` hold.
         both = reads[3]
         assert both["container"] == both["space"]
+        # The space a content read, a listing row and a search row expand is a row of the space
+        # listing, and a name after `space.` or `container.` adds its member and leaves the other
+        # twelve names under `_expandable`: (path, query, the member, the name it adds).
+        key = versioned["_expandable"]["space"].rpartition("/")[2]
+        (space_row,) = c.get(f"{api}/space", headers=h, params={"spaceKey": key}).json()["results"]
+        assert list(space_row) == [
+            "id",
+            "ari",
+            "key",
+            "alias",
+            "name",
+            "type",
+            "status",
+            "_expandable",
+            "_links",
+        ]
+        assert len(space_row["_expandable"]) == 13
+        assert list(space_row["_links"]) == ["webui", "self"]
+        spaces = (
+            (f"/content/{pid}", {"expand": "space"}, "space", None),
+            ("/content", {"expand": "space"}, "space", None),
+            (f"/content/{pid}", {"expand": "container"}, "container", None),
+            ("/search", {"cql": "title~probe", "expand": "content.space"}, "space", None),
+            (f"/content/{pid}", {"expand": "space.homepage"}, "space", "homepage"),
+            (f"/content/{pid}", {"expand": "space.description.plain"}, "space", "description"),
+            (f"/content/{pid}", {"expand": "container.icon"}, "container", "icon"),
+            (f"/content/{pid}", {"expand": "space.bogus"}, "space", None),
+        )
+        served_spaces = []
+        for path, query, member, _added in spaces:
+            j = c.get(api + path, headers=h, params=query).json()
+            j = j["results"][0] if "results" in j else j
+            space = j.get("content", j)[member]
+            listed = space.get("_expandable", {})
+            served_spaces.append(
+                (
+                    {k: v for k, v in space.items() if k in space_row and k != "_expandable"},
+                    sorted(set(space) - set(space_row)),
+                    sorted(set(space_row["_expandable"]) - set(listed)),
+                    len(listed),
+                )
+            )
+        plain = {k: v for k, v in space_row.items() if k != "_expandable"}
+        assert served_spaces == [
+            (plain, [added] if added else [], [added] if added else [], 12 if added else 13)
+            for _path, _query, _member, added in spaces
+        ]
         assert list(both["children"]["_expandable"].items()) == [
             (kind, f"/rest/api/content/{pid}/child/{kind}")
             for kind in (
@@ -7580,6 +7641,77 @@ def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_p
         }
 
 
+def test_confluence_refuses_an_expand_term_of_ten_or_more_names_on_the_content_reads(tmp_path):
+    """A content read and a content listing answer an `expand` term of ten or more dotted names
+    with real's sub-expansion 400 — ten `ancestors` included, ahead of the recursion 400 — in its
+    place among each read's refusals, while the reads real serves ten names on are served, as
+    `_refuse_expand_beyond_eight_subexpansions` and `_CONTENT_TYPES` record them."""
+    home = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "home",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    child = {**home, "doc_id": "c", "title": "child", "parent": "p"}
+    settings = tiny_corpus(tmp_path, [home, child])
+    refused = _service(
+        400,
+        "api.BadRequestException",
+        "Expand query parameter cannot have more than 8 sub-expansions",
+    )
+    ten = "a.b.c.d.e.f.g.h.i.j"
+    ten_ancestors = ".".join(["ancestors"] * 10)
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid, cid = served_id("confluence", "p"), served_id("confluence", "c")
+
+        def get(url):
+            r = c.get(f"{api}/{url}", headers=h)
+            return r.status_code, r.json()
+
+        key = get("space?limit=5")[1]["results"][0]["key"]
+        for url in (
+            # Nine names: plain, nested, with eight empty segments, and beside another item.
+            f"content/{pid}?expand=a.b.c.d.e.f.g.h.i",
+            f"content/{pid}?expand=children.page.space.homepage.children.page.space.homepage.children",
+            f"content/{pid}?expand=space........",
+            f"content/{pid}?expand=space,a.b.c.d.e.f.g.h.i",
+            "content?title=child&expand=a.b.c.d.e.f.g.h.i",
+            # The reads real serves ten names on.
+            f"content/{cid}/child/page?expand={ten}",
+            f"space/{key}?expand={ten}",
+            f"space?limit=5&expand={ten}",
+            f"search?cql=title=child&expand=content.{ten}",
+        ):
+            assert get(url)[0] == 200, url
+        for url in (
+            f"content/{pid}?expand=a.b.c.d.e.f.g.h.i.j.k.l",
+            f"content/{pid}?expand=children.page.space.homepage.children.page.space.homepage.children.page",
+            f"content/{pid}?expand={ten_ancestors}",
+            f"content/{pid}?expand=space.........",
+            f"content?title=child&expand={ten}",
+            # Beside another refusal, which comes behind this one.
+            f"content/999999999999?expand={ten}",
+            f"content/{pid}?version=999&expand={ten}",
+            f"content/{pid}?status=historical&expand={ten}",
+            f"content/{pid}?status=bogus&version=1&expand={ten}",
+            f"content?title=%zz&expand={ten}",
+        ):
+            assert get(url) == refused, url
+        # The refusals that come ahead of it.
+        for url, message in (
+            (f"content/{pid}?version=abc&expand={ten}", 'For input string: "abc"'),
+            (f"content?limit=abc&expand={ten}", 'For input string: "abc"'),
+            (f"content?start=100001&expand={ten}", "Start of this size is no longer supported"),
+        ):
+            assert message in get(url)[1]["message"], url
+
+
 def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tmp_path):
     """What an item names past `ancestors.` is served as the ancestor's own read expands it, and
     one naming `ancestors` again is real's 400, on each answer that serves a page's `ancestors`."""
@@ -8739,12 +8871,14 @@ def test_jira_order_by_takes_the_spellings_the_real_api_takes(paged):
     ],
 )
 def test_jira_refuses_the_spellings_the_real_api_refuses(paged, query, named):
-    """Each row names the field real's 400 named, as `_jira_order_desc` reads the value; the
-    sentence around it is Backlot's own."""
+    """Each row names the field real's 400 named, as `_jira_order_desc` reads the value, in the
+    sentence an account set to English receives."""
     client, h = paged
     r = client.get(f"/atlassian/rest/api/3/issue/PAY-7/comment?{query}", headers=h)
     assert r.status_code == 400, r.text
-    assert r.json()["errorMessages"][0].endswith(f"Instead: {named}")
+    assert r.json()["errorMessages"] == [
+        f"The field to order by should be one of [created]. Instead, it was: {named}."
+    ]
 
 
 def test_jira_validates_order_by_before_resolving_the_issue(paged):
@@ -8805,15 +8939,15 @@ def test_jira_refuses_an_order_by_field_that_is_not_created(paged, order):
     serve corpus order to a client that asked for something else, with nothing in the response
     saying the sort was dropped -- and would pass here while failing against Jira.
 
-    Only the status and the envelope are reproduced. Jira's own message is localised to the
-    account's language, so its wording is not portable."""
+    The sentence is the one an account set to English receives, as `_jira_order_desc` records."""
     r, d = _page(paged, orderBy=order)
     assert r.status_code == 400
     assert sorted(d) == ["errorMessages", "errors"] and d["errors"] == {}
     # The message names the field AFTER the direction sigil is stripped, which is what real Jira
     # echoes: `--created` there reports `-created`, not what was sent.
-    assert d["errorMessages"][0].endswith(f"Instead: {order.lstrip('-+')}")
-    assert "[created]" in d["errorMessages"][0]
+    assert d["errorMessages"] == [
+        f"The field to order by should be one of [created]. Instead, it was: {order.lstrip('-+')}."
+    ]
 
 
 def test_jira_comment_paging_is_declared_so_a_client_can_discover_it(paged):
@@ -10541,7 +10675,7 @@ def test_jira_search_post_takes_its_parameters_from_the_body_and_get_from_the_qu
 
 _UNBOUNDED_JQL = {
     "errorMessages": [
-        "Unbounded JQL queries are not allowed here. Add a search restriction to the query."
+        "Unbounded JQL queries are not allowed here. Please add a search restriction to your query."
     ],
     "errors": {},
 }
@@ -11683,12 +11817,10 @@ def test_jira_search_reads_a_null_jql_as_one_that_was_not_sent(client, admin_h):
         content='{"jql": null}',
     )
     assert r.status_code == 400, r.text
-    assert r.json()["errorMessages"] == [
-        "Unbounded JQL queries are not allowed here. Add a search restriction to the query."
-    ]
+    assert r.json()["errorMessages"] == _UNBOUNDED_JQL["errorMessages"]
 
 
-_MAX_RESULTS_RANGE_MESSAGE = "The maxResults parameter must be between 1 and 5,000."
+_MAX_RESULTS_RANGE_MESSAGE = "The max results parameter has to be between 1 and 5,000."
 
 
 @pytest.mark.parametrize("value", [0, -1, 5001])
@@ -14955,8 +15087,8 @@ _FRONT_DOOR_ROWS = [
             "/wiki/rest/api/space%2Fx[x",
         )
     ],
-    # the edge's 400 for a `;`, bare or escaped in either case, wherever it stands, a `..;` the
-    # firewall lets through included (the shape `Accept` picks is
+    # the edge's 400 for a `;`, bare or escaped in either case, once or more, wherever it
+    # stands, a `..;` the firewall lets through included (the shape `Accept` picks is
     # `test_atlassian_edge_refuses_a_semicolon_in_the_shape_accept_picks`)
     ("GET", "/rest/api/3/nope%3Bx", 400, _EDGE_400, _EDGE_PAGE),
     ("GET", "/rest/api/3/nope%3bx", 400, _EDGE_400, _EDGE_PAGE),
@@ -14979,10 +15111,27 @@ _FRONT_DOOR_ROWS = [
     ("GET", "/wiki/rest/api;x", 400, _EDGE_400, _EDGE_PAGE),
     ("PATCH", "/rest/api/3/issue/A;B", 400, _EDGE_400, _EDGE_PAGE),
     ("PATCH", "/wiki/rest/api/space;x", 400, _EDGE_400, _EDGE_PAGE),
+    *[
+        ("GET", path, 400, _EDGE_400, _EDGE_PAGE)
+        for path in (
+            *("/rest/api/3/nope%253Bx", "/rest/api/3/nope%253bx", "/rest/api/3/nope%25253Bx"),
+            *("/rest/api/3/nope%2525253Bx", "/rest/api/3/nope%252525253Bx"),
+            *("/rest/api/3/nope%25252525253Bx", "/rest/api/3/nope%25%33%42x"),
+            *("/rest/api/3/nope%2525%33%42x", "/rest/api/3/issue/A%253BB"),
+            *("/rest/api/3/serverInfo%253B", "/wiki/rest/api/space/A%253BB"),
+            *("/browse/A-1%253Bx", "/rest/api/3/nope/..%25253B/x"),
+        )
+    ],
+    ("PATCH", "/rest/api/3/issue/A%253BB", 400, _EDGE_400, _EDGE_PAGE),
+    ("PATCH", "/wiki/rest/api/space%253Bx", 400, _EDGE_400, _EDGE_PAGE),
     # and where it stands among the other layers' refusals (``errors.atlassian.front_door``)
     ("GET", "/rest/api/3/nope%00;x", 400, _CLOUDFRONT_400, _EDGE_PAGE),
     ("PROPFIND", "/rest/api/3/nope;x", 403, _CLOUDFRONT_METHOD_403, _EDGE_PAGE),
     ("GET", "/rest/api/3/..;/nope;x", 403, _CLOUDFRONT_BLOCKED, _EDGE_PAGE),
+    ("GET", "/rest/api/3/nope%00%253Bx", 400, _CLOUDFRONT_400, _EDGE_PAGE),
+    ("PROPFIND", "/rest/api/3/nope%253Bx", 403, _CLOUDFRONT_METHOD_403, _EDGE_PAGE),
+    ("GET", "/rest/api/3/nope<script>%253Bx", 403, _CLOUDFRONT_BLOCKED, _EDGE_PAGE),
+    ("GET", "/rest/api/3/nope/..%253B/x", 403, _CLOUDFRONT_BLOCKED, _EDGE_PAGE),
     ("GET", "/wiki/rest/api/space/A%2FB;x", 400, _EDGE_400, _EDGE_PAGE),
     ("GET", "/rest/api/3/issue/A%5CB;x", 400, _EDGE_400, _EDGE_PAGE),
     ("GET", "/rest/api/3/issue/nope%80x;y", 400, _EDGE_400, _EDGE_PAGE),
@@ -15002,13 +15151,14 @@ _FRONT_DOOR_ROWS = [
     ("HEAD", "/rest/api/3/nope<script>", 403, _CLOUDFRONT_BLOCKED, _EDGE_PAGE),
     ("HEAD", "/wiki/rest/api/space/NO%2FSUCH", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("HEAD", "/rest/api/3/nope;x", 400, _EDGE_400, _EDGE_PAGE),
+    ("HEAD", "/rest/api/3/nope%253Bx", 400, _EDGE_400, _EDGE_PAGE),
     ("HEAD", "/wiki/rest/api/space?b=[x", 400, _TOMCAT_400, _TOMCAT_PAGE),
     # what none of them refuses reaches the product: a tag the firewall does not name, a
     # closing tag but `script`'s, a name short of `!doctype`, a tag in the query, a `..\` there
     # that neither a `\` nor a `/` nor the end of the value follows, a `;` there, a step in a
     # parameter's name, a broken escape in the query, Jira's decoded slash, the web app's
     # `spaces/` in any case, Jira's query holding a `[`, and the web app's pages holding one in
-    # the query, and under `spaces/` in the path too
+    # the query, and under `spaces/` in the path too, and an escape that decodes to no `;`
     ("GET", "/rest/api/3/serverInfo?b=[x", 200, None, errors_atlassian.JIRA_JSON_MEDIA_TYPE),
     *[
         ("GET", path, 404, None, "text/html;charset=UTF-8")
@@ -15048,6 +15198,8 @@ _FRONT_DOOR_ROWS = [
     ("GET", "/rest/api/3/serverInfo?..%2F=1", 200, None, errors_atlassian.JIRA_JSON_MEDIA_TYPE),
     ("GET", "/rest/api/3/serverInfo?x=%zz", 200, None, errors_atlassian.JIRA_JSON_MEDIA_TYPE),
     ("GET", "/rest/api/3/issue/A%2FB", 404, None, errors_atlassian.PROBLEM_JSON),
+    ("GET", "/rest/api/3/nope%2533Bx", 404, None, errors_atlassian.PROBLEM_JSON),
+    ("GET", "/rest/api/3/nope%25x", 404, None, errors_atlassian.PROBLEM_JSON),
     # an escape that decodes to UTF-8, and on Confluence one that does not
     ("GET", "/rest/api/3/issue/nope%C3%A9x", 404, None, errors_atlassian.JIRA_JSON_MEDIA_TYPE),
     ("GET", "/rest/api/3/serverInfo%C3%A9", 404, None, errors_atlassian.PROBLEM_JSON),
@@ -15110,6 +15262,7 @@ _SEMICOLON_ROWS = [
     for vendor_path in (
         "/rest/api/3/issue/A;B",
         "/rest/api/3/nope%3Bx",
+        "/rest/api/3/nope%253Bx",
         "/wiki/rest/api/space/NO;SUCH",
     )
     for row in [
@@ -15122,10 +15275,10 @@ _SEMICOLON_ROWS = [
         ("text/html", "text/html", _EDGE_STUB),
         ("*/*", "text/html", _EDGE_STUB),
     ]
-    # every `Accept` on the issue's path, and each shape on the other two
+    # every `Accept` on the issue's path, and each shape on the other three
     if vendor_path.endswith("A;B") or row[0] in ("application/json", "APPLICATION/JSON")
 ]
-assert len(_SEMICOLON_ROWS) == 8 + 2 * 2
+assert len(_SEMICOLON_ROWS) == 8 + 3 * 2
 
 
 @pytest.mark.parametrize("accept,media_type,body,vendor_path", _SEMICOLON_ROWS)
@@ -17961,6 +18114,15 @@ _CQL_NOT_PARSED = "Could not parse cql : "
 _CQL_CURRENT_SPACE = (
     "Unable to execute function 'currentSpace', the required contexts were not present : space"
 )
+_CQL_RECENTS_PAGE_SIZE = "Recents CQL query page size exceeds limit"
+# The error list real answers with carries an id of 32 hex digits, which the test below reads by
+# its shape.
+_CQL_ERROR_ID = re.compile(r'"id":"[0-9a-f]{32}"')
+_CQL_RECENTS_EXCEEDED = (
+    '{"errors":[{"id":"<32 hex digits>","status":400,"code":"EXCEEDED_PARAMETER_MAX_VALUE",'
+    '"title":"You have exceeded the acceptable limit"}]}'
+)
+_CQL_BOGUS_FIELD = "No field exists with the name: 'bogus'"
 _CQL_NO_SINGLE_VALUE = (
     "Unable to execute function 'recentlyViewedContent', "
     "expecting a function that returns a single value"
@@ -18123,6 +18285,11 @@ _CQL_PARSE_ROWS = [
             ("space.key in (x, currentUser())", "space.key in ( 'x' , currentUser() )"),
             ("id in recentlyViewedContent(5)", "id in recentlyViewedContent ( 5 )"),
             ("id in recentlyViewedContent(50)", "id in recentlyViewedContent ( 50 )"),
+            ("id in recentlyViewedContent(200)", "id in recentlyViewedContent ( 200 )"),
+            ("id in recentlyViewedContent(200, 0)", "id in recentlyViewedContent ( 200 , 0 )"),
+            ("id in recentlyViewedContent(0, 201)", "id in recentlyViewedContent ( 0 , 201 )"),
+            ('id in recentlyViewedContent(0, "-1")', 'id in recentlyViewedContent ( 0 , "-1" )'),
+            ('id in recentlyViewedContent("-1", 2)', 'id in recentlyViewedContent ( "-1" , 2 )'),
             ("id in recentlyViewedContent(5, 6)", "id in recentlyViewedContent ( 5 , 6 )"),
             ("id in recentlyViewedContent(5,6)", "id in recentlyViewedContent ( 5 , 6 )"),
             (
@@ -18525,6 +18692,30 @@ _CQL_PARSE_ROWS = [
             ('id in recentlyViewedContent(5, " 6")', "Invalid offset :  6"),
             ("id in recentlyViewedContent(5, 2147483648)", "Invalid offset : 2147483648"),
             ('id in recentlyViewedContent(5, "-2147483649")', "Invalid offset : -2147483649"),
+            ("id in recentlyViewedContent(2147483648)", "Invalid size limit : 2147483648"),
+            *[
+                (
+                    f"id in recentlyViewedContent({count})",
+                    "Invalid size limit : 9223372036854775808",
+                )
+                for count in ("9223372036854775808", '"9223372036854775808"')
+            ],
+            *[
+                (f"id in recentlyViewedContent({pair})", _CQL_RECENTS_EXCEEDED)
+                for pair in ('"-1"', '"-1", 1', '5, "-5"')
+            ],
+            ('id in recentlyViewedContent("-1", 202)', _CQL_RECENTS_PAGE_SIZE),
+            *[
+                (f"id in recentlyViewedContent({pair})", _CQL_RECENTS_PAGE_SIZE)
+                for pair in ("201", "1, 200", "200, 1", "5, 196", '5, "196"', "5, 2147483642")
+            ],
+            *[
+                (f"id in recentlyViewedContent(5, {offset})", _CQL_RECENTS_EXCEEDED)
+                for offset in ("2147483643", "2147483647", '"-2147483648"')
+            ],
+            ("id in recentlyViewedContent(5, 196) and bogus = x", _CQL_BOGUS_FIELD),
+            ("bogus = x and id in recentlyViewedContent(5, 196)", _CQL_BOGUS_FIELD),
+            ("bogus = x order by space", _CQL_BOGUS_FIELD),
             ("id in recentlyViewedContent(5, 6, 7)", _CQL_NOT_PARSED),
             ("id in recentlyViewedContent(-1)", _CQL_NOT_PARSED),
             ("id in recentlyViewedContent(-1.5)", _CQL_NOT_PARSED),
@@ -21356,15 +21547,50 @@ _CQL_PARSE_ROWS = [
                     'created > now("2147483647y") and id = abc',
                 )
             ],
+            (
+                'id in recentlyViewedContent(5, "-1")',
+                "java.lang.IndexOutOfBoundsException: fromIndex = -1",
+            ),
+            *[
+                (
+                    f"type = page order by {field}",
+                    "java.lang.IllegalStateException: com.atlassian.confluence.plugins.cql.fields."
+                    f"{handler} supports ordering but does not implement buildOrder for {name}",
+                )
+                for field, handler, name in [
+                    ("approvalstatus", "ApprovalStatusFieldHandler", "approvalStatus"),
+                    ("embeddedproduct", "EmbeddedProductFieldHandler", "embeddedProduct"),
+                    ("fileextension", "FileExtensionFieldHandler", "fileExtension"),
+                    ("generatedby", "GeneratedByFieldHandler", "generatedby"),
+                    ("pagestatus", "ContentStateNameFieldHandler", "pageStatus"),
+                    ("publiclinkstatus", "PublicLinkStatusFieldHandler", "publicLinkStatus"),
+                    ("space.category", "SpaceCategoryFieldHandler", "space.category"),
+                    ("subtype", "SubTypeFieldHandler", "subtype"),
+                ]
+            ],
+            (
+                "type = page order by title, approvalstatus",
+                "java.lang.IllegalStateException: com.atlassian.confluence.plugins.cql.fields."
+                "ApprovalStatusFieldHandler supports ordering but does not implement buildOrder for "
+                "approvalStatus",
+            ),
         ]
+    ],
+    *[
+        (cql, 501, "java.lang.UnsupportedOperationException: space does not support ordering")
+        for cql in (
+            "type = page order by space",
+            "type = page order by Space",
+            "type = page order by title desc, Space ASC",
+        )
     ],
 ]
 
 
 def test_confluence_cql_search_reads_the_query_as_real_does(client, admin_h):
     """The rows `_CQL_PARSE_ROWS` records, each in JSON, and each refusal with the `data` object of
-    a service refusal but `_REFUSED`, the search service's, and a `java.lang` exception's 500, which
-    carry none."""
+    a service refusal but `_REFUSED`, the search service's, and a `java.lang` exception's 500 or
+    501, which carry none."""
 
     def answer(status, written):
         media = "application/json"
@@ -21381,6 +21607,8 @@ def test_confluence_cql_search_reads_the_query_as_real_does(client, admin_h):
         r = client.get("/atlassian/wiki/rest/api/search", headers=admin_h, params={"cql": cql})
         kind = r.headers["content-type"]
         body = r.json() if kind == "application/json" else r.text
+        if r.status_code == 400:
+            body["message"] = _CQL_ERROR_ID.sub('"id":"<32 hex digits>"', body["message"])
         answered[cql] = (r.status_code, kind, body["cqlQuery"] if r.status_code == 200 else body)
     assert len(answered) == len(_CQL_PARSE_ROWS)
     assert answered == {cql: answer(status, written) for cql, status, written in _CQL_PARSE_ROWS}
@@ -21423,6 +21651,34 @@ def test_confluence_cql_value_refusals_name_a_function_at_a_moment():
         cql: _cql_cannot_run(_cql_tokens(cql), account, now).body["message"] for cql, _ in rows
     }
     assert answered == dict(rows)
+
+
+def test_confluence_cql_refuses_a_leap_day_the_gregorian_calendar_lacks():
+    """The leap-day answers :func:`backlot.routers.atlassian._cql_searched_instant` records, by the
+    offset sent, each beside the days before and after it. Called directly, since which day an
+    offset reaches turns on the day it is asked."""
+    from backlot.errors.atlassian import search_cursor_refused
+    from backlot.routers.atlassian import _cql_cannot_run, _cql_tokens
+
+    refused = search_cursor_refused().body
+    rows = {
+        -1500000: refused,  # 2081 BC
+        -1479546: refused,  # 2025 BC
+        -741741: refused,  # 5 BC
+        -740280: refused,  # 1 BC
+        -738819: None,  # AD 4
+        -301980: None,  # AD 1200
+        -228930: refused,  # AD 1400
+        -192405: refused,  # AD 1500
+    }
+    now = datetime(2026, 12, 22, 4, 4, tzinfo=timezone.utc)
+
+    def answer(days):
+        refusal = _cql_cannot_run(_cql_tokens(f'created > now("{days}d")'), None, now)
+        return refusal and refusal.body
+
+    answered = {days: [answer(days + shift) for shift in (-1, 0, 1)] for days in rows}
+    assert answered == {days: [None, on_the_day, None] for days, on_the_day in rows.items()}
 
 
 def test_confluence_child_listings_refuse_a_page_ending_past_java_int(client, admin_h):

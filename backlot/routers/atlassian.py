@@ -5375,6 +5375,7 @@ async def confluence_content_list(request: Request):
     answer = _CONTENT_TYPES.get(content_type)
     if answer is not None and start > _CONTENT_START_BOUND:
         raise errors_atlassian.start_too_large()
+    _refuse_expand_beyond_eight_subexpansions(expand)
     _refuse_a_malformed_escape(request)
     orderby = _str_param(request, "orderby", "") or ""
     _refuse_content_orderby(orderby)
@@ -5500,6 +5501,8 @@ async def confluence_content_get(content_id: str, request: Request):
     # the 404 naming it. No page past version 1 was measured, so a lower `version` of a later page
     # serves the current one.
     version = _int_param(request, "version", None, confluence_type="java.lang.Integer")
+    expand = _str_param(request, "expand", None)
+    _refuse_expand_beyond_eight_subexpansions(expand or "")
     if version is not None and version < 1:
         version = None
     statuses = _content_statuses(request)
@@ -5523,7 +5526,6 @@ async def confluence_content_get(content_id: str, request: Request):
     # With no `expand` sent, or an empty one, real expands `space`, `history` and `version` and
     # leaves the body unexpanded, measured on Confluence Cloud on 2026-10-23; a sent one expands
     # exactly what it names (:func:`_confluence_page`).
-    expand = _str_param(request, "expand", None)
     if not expand:
         expand = "space,history,version"
     return _confluence_page(conn, request, row, expand, single=True)
@@ -5940,6 +5942,28 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
     if not items:
         return None
     return _restriction_items(items)
+
+
+def _refuse_expand_beyond_eight_subexpansions(expand: str) -> None:
+    """Refuse an `expand` term of ten or more dotted names, as real's content read and content
+    listing do (measured on Confluence Cloud on 2026-12-21): nine names (`a.b.c.d.e.f.g.h.i`,
+    `space........`, nine segments with eight empty ones) were served on both reads, and ten or
+    more, plain (`a.b.c.d.e.f.g.h.i.j.k.l`), nested
+    (`children.page.space.homepage.children.page.space.homepage.children.page`) or repeated
+    (`ancestors` ten and twelve times, where real answers this ahead of
+    `Cannot recursively expand : ancestors`), were the 400
+    `Expand query parameter cannot have more than 8 sub-expansions`
+    (:func:`errors_atlassian.expand_subexpansion_limit`). The same ten names were served on
+    `content/{id}/child/page`, `space/{key}`, the `space` listing and `search`, so only the
+    content read and the content listing refuse them. An empty name counts: `space` and nine dots,
+    and nine dots alone, were the 400 (2026-12-22).
+
+    On the content read the 400 came behind a `version` it could not convert, and ahead of the 404
+    for an id or a `version` naming nothing and of the refusals of a `status` (2026-12-22). Its
+    place among the listing's refusals is in ``_CONTENT_TYPES``."""
+    for term in expand.split(","):
+        if len(term.split(".")) > 9:
+            raise errors_atlassian.expand_subexpansion_limit()
 
 
 def _expands_content_in_restrictions(items: list[str]) -> bool:
@@ -9155,18 +9179,19 @@ _CONTENT_START_BOUND = 100_000
 # 2026-10-10, each type alone, beside a known space, an unknown one and a title, and beside a
 # `limit` or `start` below zero and a `start` past `_CONTENT_START_BOUND`, matched as sent (`Page`,
 # `Blogpost` and `COMMENT` are no type). After the conversion 400, a known type refuses a `start`
-# past the bound, where a type Confluence does not have never reads it; then a broken escape in the
-# query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is the 404; then a
-# `postingDay` that does not read is `_refuse_a_malformed_posting_day`'s 400, beside `bogus` (with a
-# title too), `page`, `blogpost`, `comment`, `folder`, `whiteboard` and `attachment` (2026-12-05);
-# then beside a known space `trashed_content_in_space`'s 403 (`confluence_content_list` says for
-# which `status`), beside `comment`, `whiteboard`, `bogus`, `bogus` with an `orderby`, a negative
-# `limit` or `start` and `orderby=id` (2026-12-09); then `comment` and `folder` are
-# `content_finder_cannot_fetch`'s 501; then a negative `limit` or `start` is the 400; then
-# `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s 400 and `attachment` is
-# `attachment_without_container`'s 500, beside a space or a title as alone. A type not in this table
-# is `unknown_content_type`'s 501 alone, and an empty page beside a known space or a title, whatever
-# `start` is.
+# past the bound, where a type Confluence does not have never reads it; then an `expand` term of ten
+# or more names is `_refuse_expand_beyond_eight_subexpansions`'s 400 (2026-12-22); then a broken
+# escape in the query is `_refuse_a_malformed_escape`'s 400 (2026-11-27); then an unknown space is
+# the 404; then a `postingDay` that does not read is `_refuse_a_malformed_posting_day`'s 400, beside
+# `bogus` (with a title too), `page`, `blogpost`, `comment`, `folder`, `whiteboard` and `attachment`
+# (2026-12-05); then beside a known space `trashed_content_in_space`'s 403
+# (`confluence_content_list` says for which `status`), beside `comment`, `whiteboard`, `bogus`,
+# `bogus` with an `orderby`, a negative `limit` or `start` and `orderby=id` (2026-12-09); then
+# `comment` and `folder` are `content_finder_cannot_fetch`'s 501; then a negative `limit` or `start`
+# is the 400; then `whiteboard`, `database` and `embed` are `not_a_custom_content_type`'s 400 and
+# `attachment` is `attachment_without_container`'s 500, beside a space or a title as alone. A type
+# not in this table is `unknown_content_type`'s 501 alone, and an empty page beside a known space or
+# a title, whatever `start` is.
 _CONTENT_TYPES = {
     "page": "listed",
     "blogpost": "listed",

@@ -7594,6 +7594,77 @@ def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_p
         }
 
 
+def test_confluence_refuses_an_expand_term_of_ten_or_more_names_on_the_content_reads(tmp_path):
+    """A content read and a content listing answer an `expand` term of ten or more dotted names
+    with real's sub-expansion 400 — ten `ancestors` included, ahead of the recursion 400 — in its
+    place among each read's refusals, while the reads real serves ten names on are served, as
+    `_refuse_expand_beyond_eight_subexpansions` and `_CONTENT_TYPES` record them."""
+    home = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "home",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    child = {**home, "doc_id": "c", "title": "child", "parent": "p"}
+    settings = tiny_corpus(tmp_path, [home, child])
+    refused = _service(
+        400,
+        "api.BadRequestException",
+        "Expand query parameter cannot have more than 8 sub-expansions",
+    )
+    ten = "a.b.c.d.e.f.g.h.i.j"
+    ten_ancestors = ".".join(["ancestors"] * 10)
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid, cid = served_id("confluence", "p"), served_id("confluence", "c")
+
+        def get(url):
+            r = c.get(f"{api}/{url}", headers=h)
+            return r.status_code, r.json()
+
+        key = get("space?limit=5")[1]["results"][0]["key"]
+        for url in (
+            # Nine names: plain, nested, with eight empty segments, and beside another item.
+            f"content/{pid}?expand=a.b.c.d.e.f.g.h.i",
+            f"content/{pid}?expand=children.page.space.homepage.children.page.space.homepage.children",
+            f"content/{pid}?expand=space........",
+            f"content/{pid}?expand=space,a.b.c.d.e.f.g.h.i",
+            "content?title=child&expand=a.b.c.d.e.f.g.h.i",
+            # The reads real serves ten names on.
+            f"content/{cid}/child/page?expand={ten}",
+            f"space/{key}?expand={ten}",
+            f"space?limit=5&expand={ten}",
+            f"search?cql=title=child&expand=content.{ten}",
+        ):
+            assert get(url)[0] == 200, url
+        for url in (
+            f"content/{pid}?expand=a.b.c.d.e.f.g.h.i.j.k.l",
+            f"content/{pid}?expand=children.page.space.homepage.children.page.space.homepage.children.page",
+            f"content/{pid}?expand={ten_ancestors}",
+            f"content/{pid}?expand=space.........",
+            f"content?title=child&expand={ten}",
+            # Beside another refusal, which comes behind this one.
+            f"content/999999999999?expand={ten}",
+            f"content/{pid}?version=999&expand={ten}",
+            f"content/{pid}?status=historical&expand={ten}",
+            f"content/{pid}?status=bogus&version=1&expand={ten}",
+            f"content?title=%zz&expand={ten}",
+        ):
+            assert get(url) == refused, url
+        # The refusals that come ahead of it.
+        for url, message in (
+            (f"content/{pid}?version=abc&expand={ten}", 'For input string: "abc"'),
+            (f"content?limit=abc&expand={ten}", 'For input string: "abc"'),
+            (f"content?start=100001&expand={ten}", "Start of this size is no longer supported"),
+        ):
+            assert message in get(url)[1]["message"], url
+
+
 def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tmp_path):
     """What an item names past `ancestors.` is served as the ancestor's own read expands it, and
     one naming `ancestors` again is real's 400, on each answer that serves a page's `ancestors`."""

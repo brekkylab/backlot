@@ -446,8 +446,8 @@ def test_github_serves_a_comment_dated_at_the_epoch(tmp_path):
 
 
 # Which fields belong to which object, from a key-set diff of api.github.com's issue and pull
-# bodies. Only the ones Backlot has reason to serve: real's issue also carries
-# `sub_issues_summary`, `type` and friends, which no corpus here has anything to fill in.
+# bodies. The members of the issue view that no corpus fills in, `sub_issues_summary`, `type` and
+# the rest, are held by `test_github_issue_shape`.
 #
 # `pull_request` is in the issue set because an issue that IS a pull carries that marker — the
 # fixture below is exactly that case. A plain issue has the other seven.
@@ -2989,6 +2989,15 @@ _CODE_SEARCH_QUALIFIERS = {
     "path:pkg\x1chelper": [],
     "path:pkg\xa0helper": [],
     "helper)": [],
+    # a trailing mark is part of its term, as `)` is: the corpus holds `helper(` and not `helper,`,
+    # `helper.` or `helper:`, and its `API.` answers `api.` because the mark matches in any case
+    "helper,": [],
+    "helper.": [],
+    "helper(": [("codebase", "src/pkg/utils.py")],
+    "helper:": [],
+    "source,": [("codebase", "README.md")],
+    "api.": [("codebase", "README.md")],
+    "key:": [("codebase", "config/secret.yaml")],
     "repo:no-such-repo helper": [],
     # a path fragment is a LITERAL: SQL LIKE's own wildcards are not a search syntax, so `_`
     # finds the one path holding an underscore rather than standing in for any character
@@ -9783,6 +9792,8 @@ def test_github_responses_unchanged_by_enrichment(client, admin_h):
         "repository_url",
     ):
         assert key in item, f"missing {key} (fidelity regression)"
+    # A hit trades the issue's `closed_by` for real's flat `score` (see `_search_hit`).
+    assert ("closed_by" in item, item.get("score")) == (False, 1.0)
 
 
 def test_github_search_has_typed_response_schema(client):
@@ -9854,6 +9865,7 @@ def test_github_issue_shape(tmp_path):
                 "content": "y",
                 "author_email": "a@x.com",
                 "subtype": "pull_request",
+                "state": "closed",
                 "merged_at": "2026-02-02T00:00:00Z",
                 "merged_by": "b@x.com",
                 "requested_reviewers": ["c@x.com"],
@@ -9862,6 +9874,32 @@ def test_github_issue_shape(tmp_path):
     )
     conn = store.connect_ro(s.db_path)
     iss = _issue_obj(conn, "org", "gw", _gh_row(conn, "Bug"), "http://m/github")
+    # The member counts, a pull's `state_reason` and the values no corpus states are the ones
+    # `_issue_obj` records.
+    shared = {"type": None, "issue_field_values": [], "performed_via_github_app": None}
+    issue_only = {
+        "sub_issues_summary": {"total": 0, "completed": 0, "percent_completed": 0},
+        "issue_dependencies_summary": {
+            "blocked_by": 0,
+            "total_blocked_by": 0,
+            "blocking": 0,
+            "total_blocking": 0,
+        },
+        "pinned_comment": None,
+        "status": None,
+    }
+    pull_view = _issue_obj(conn, "org", "gw", _gh_row(conn, "PR"), "http://m/github")
+    assert (
+        (len(iss), "draft" in iss),
+        {key: iss.get(key, "absent") for key in {**shared, **issue_only}},
+        (len(pull_view), pull_view["state"], pull_view["state_reason"], pull_view.get("draft")),
+        {key: pull_view.get(key, "absent") for key in {**shared, **issue_only}},
+    ) == (
+        (35, False),
+        {**shared, **issue_only},
+        (33, "closed", None, False),
+        {**shared, **dict.fromkeys(issue_only, "absent")},
+    )
     # numeric id present and distinct from number (real connectors dedupe on id)
     assert iss["id"] != iss["number"] and isinstance(iss["id"], int)
     assert iss["node_id"]

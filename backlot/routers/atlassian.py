@@ -5981,6 +5981,35 @@ def _expands_content_in_restrictions(items: list[str]) -> bool:
     return False
 
 
+def _expands_ancestors_twice_in_nested_page(items: list[str]) -> bool:
+    """Whether one of ``items``, the `expand` items of a page, names `ancestors` again after the
+    `ancestors` of a page nested under `version.content`, `history.lastUpdated.content` or
+    `space.homepage`.
+
+    Measured on Confluence Cloud, 2026-12-16 (UTC): with `X` each of those three members, a content
+    read, a `content` listing, `child/page`, a CQL search (behind `content.`) and
+    `restriction/byOperation` (behind `read.content.`) all answered a 400,
+    `Cannot recursively expand : ancestors` (:func:`errors_atlassian.cannot_recursively_expand`), to
+    `X.ancestors.ancestors`, `X.ancestors.version.ancestors` and `X.ancestors.ancestors.version` on
+    two pages with a parent, and a 200 to `X.ancestors` and `X.ancestors.version`. A content read
+    answered the 400 to `space.homepage.ancestors.ancestors` and
+    `version.content.ancestors.ancestors` on two pages with no parent too. A content read here
+    serves none of those three members, so the items are refused by name."""
+    prefixes: list[tuple[str, ...]] = [
+        ("version", "content"),
+        ("history", "lastUpdated", "content"),
+        ("space", "homepage"),
+    ]
+    for item in items:
+        parts = item.split(".")
+        for prefix in prefixes:
+            n = len(prefix)
+            if tuple(parts[:n]) == prefix and parts[n : n + 1] == ["ancestors"]:
+                if "ancestors" in parts[n + 1 :]:
+                    return True
+    return False
+
+
 def _restriction_items(items: list[str]) -> dict[str, list[list[str]]]:
     """For each operation the `expand` items name, the dotted segments after its name, one list
     per item (see :func:`_restriction_expansions`)."""
@@ -6292,6 +6321,8 @@ def _confluence_page(
         if term.startswith("ancestors.")
     ]
     if any("ancestors" in item.split(".") for item in past_ancestors):
+        raise errors_atlassian.cannot_recursively_expand("ancestors")
+    if _expands_ancestors_twice_in_nested_page((expand or "").split(",")):
         raise errors_atlassian.cannot_recursively_expand("ancestors")
     if _expands_content_in_restrictions((expand or "").split(",")):
         raise errors_atlassian.cannot_recursively_expand()
@@ -8565,21 +8596,27 @@ def _cql_searched_instant(moment: int) -> int | None:
     """The instant real's search compares a date function's ``moment`` with, both in seconds from
     1970-01-01, or None where the search refuses it. Real writes the moment's date in UTC as
     `java.util.GregorianCalendar` does, Julian before :data:`_CQL_GREGORIAN_START` and with the
-    year of its era for its year, and the search reads that date back, refusing a year past 9999.
+    year of its era for its year, and the search reads that date back, refusing a year past 9999
+    and a 29 February the Gregorian calendar lacks in that year.
 
     On Confluence Cloud on 2026-12-13, a `created` clause ran with `now(x)` for `x` a number of
     hours that reached 9999-12-31 23:35 UTC and was refused for one that reached 10000-01-01 01:35
     UTC; it ran for 1 January 9999 BC 00:37 UTC of the Julian calendar and was refused an hour
     earlier. `created > now("-1500000d")`, about 2081 BC, matched no page where
     `created < now("-1500000d")` matched every one, and `"-800000d"`, about 165 BC, the other way
-    round. On 2026-12-01 `"3000000d"`, `"2147483647h"` and `"-2147483648d"` were refused."""
+    round. On 2026-12-01 `"3000000d"`, `"2147483647h"` and `"-2147483648d"` were refused.
+
+    On 2026-12-22, `now(x)` for `x` a number of days that reached 29 February of the Julian calendar
+    was refused in 2081, 2025, 5 and 1 BC and in AD 1400 and 1500, and ran in AD 4 and 1200, whose
+    years are leap years of the Gregorian calendar too. The day before and the day after each of
+    the eight ran."""
     days, time = divmod(moment, 86_400)
     if days < _CQL_GREGORIAN_START:
         year, month, day = _cql_julian_date(days)
     else:
         year, month, day = _cql_date(days)
     year = year if year > 0 else 1 - year
-    if year > 9999:
+    if year > 9999 or (month, day) == (2, 29) and not calendar.isleap(year):
         return None
     return _cql_days(year, month, day) * 86_400 + time
 
@@ -10348,6 +10385,8 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
         request.url.path, accept, jaxrs=True, produces=(produces,)
     )
     if refused is not None:
+        if refused.status_code == 406:
+            request.state.confluence_plugins_406 = True
         if refused.status_code == 500:
             request.state.answered_5xx = True  # Jersey's, not this server's
         return Response(refused.body, status_code=refused.status_code, headers=refused.headers)

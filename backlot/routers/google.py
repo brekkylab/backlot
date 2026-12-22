@@ -2823,59 +2823,73 @@ def _gmail_or_groups(q: str) -> str:
     return " ".join(out) if changed else q
 
 
+def _gmail_msgids_alone(group: str) -> bool:
+    """Whether every term of ``group``, the inner text of a `-(…)` group holding `rfc822msgid:""`,
+    is an `rfc822msgid:` value, at any depth, and one of them is not empty. Measured against
+    gmail.googleapis.com on 2026-12-22, twice on each listing. Beside the empty value,
+    `rfc822msgid:A`, `-rfc822msgid:A`, `(rfc822msgid:A)`, `rfc822msgid:A rfc822msgid:B` and an
+    `rfc822msgid:` no message has were answered; `subject:zzzq`, `-subject:zzzq`, `in:anywhere`,
+    `from:me`, `rfc822msgid:A from:me`, `rfc822msgid:""` and a bare `rfc822msgid:` were refused with
+    a 400 on `messages.list` and listed no thread. Real also answered
+    `-(subject:zzzq rfc822msgid:"" OR rfc822msgid:A)`, which this does not tell from the refused."""
+    named, found = False, [group]
+    while found:
+        free, ops = _parse_gmail_q(_gmail_or_groups(found.pop()))
+        inner = [ops.pop(key, []) for key in (_GMAIL_ANY, _GMAIL_NOT_ANY, _GMAIL_NOT_ALL)]
+        named = any(ops.pop("rfc822msgid", []) + ops.pop("-rfc822msgid", [])) or named
+        if free or ops:
+            return False
+        found += [text for texts in inner for text in texts]
+    return named
+
+
 def _gmail_group_msgid_empty(conn, mailbox, ids, q: str, caller_email: str | None) -> bool:
-    """Whether a `{…}`, `-{…}` or `-(…)` group in ``q`` holds `rfc822msgid:""` and is one
-    `messages.list` refuses and `threads.list` answers with no thread. A plain group is refused
-    when its `}` touches a last `rfc822msgid:` value and an empty value has a term beside it that no
-    `OR` joins (a `}` so placed is read as ending a `(…)`, `_gmail_brace_glued`), or when its
-    terms answer no message; a negated group when its terms (for `-(…)`, its other terms) answer
-    none. Measured against gmail.googleapis.com on 2026-12-08, 3 requests of 3 on `messages.list`
-    and 2 of 2 on `threads.list` for each query: `{rfc822msgid:"" rfc822msgid:A}`,
-    `{rfc822msgid:""}`, `{rfc822msgid:"" subject:zzzqxv}`, `{rfc822msgid:"" OR subject:zzzqxv}` and
-    `-{rfc822msgid:""}` were refused with a 400 or a 500 and listed no thread;
-    `{ rfc822msgid:"" rfc822msgid:A }` and `{rfc822msgid:"" OR rfc822msgid:A}` answered A's
-    message and thread, and `{rfc822msgid:"" OR -rfc822msgid:A}` and `-{rfc822msgid:""
-    rfc822msgid:A}` every message and thread but A's. On 2026-12-10, twice on each listing, the
-    empty value in brackets answered the same: `{rfc822msgid:("")}`, `-{rfc822msgid:("")}`,
-    `{rfc822msgid:("") subject:zzzq}`, `{rfc822msgid:(""}` and `-(rfc822msgid:("") subject:zzzq)`
-    were refused with a 400 or a 500 and listed no thread. A group whose `}` ends a bare
-    `rfc822msgid:` value is refused too: measured against gmail.googleapis.com on 2026-12-08,
-    `{rfc822msgid:}` and `{rfc822msgid:A rfc822msgid:}` were refused with 400 on `messages.list`
-    and listed no thread on `threads.list`, where `{rfc822msgid: }` answered 200 and no message."""
+    """Whether a group in ``q`` holds `rfc822msgid:""` and is one `messages.list` refuses and
+    `threads.list` answers with no thread. A `-(…)` group is refused unless its terms are all
+    `rfc822msgid:` values and one is not empty (`_gmail_msgids_alone`). A plain `{…}` group is
+    refused when its `}` touches a last `rfc822msgid:` value and an empty value has a term beside it
+    that no `OR` joins (a `}` so placed is read as ending a `(…)`, `_gmail_brace_glued`), or when
+    its terms answer no message; a `-{…}` group when its terms answer none. Measured against
+    gmail.googleapis.com on 2026-12-08, 3 requests of 3 on `messages.list` and 2 of 2 on
+    `threads.list` for each query: `{rfc822msgid:"" rfc822msgid:A}`, `{rfc822msgid:""}`,
+    `{rfc822msgid:"" subject:zzzqxv}`, `{rfc822msgid:"" OR subject:zzzqxv}` and `-{rfc822msgid:""}`
+    were refused with a 400 or a 500 and listed no thread; `{ rfc822msgid:"" rfc822msgid:A }` and
+    `{rfc822msgid:"" OR rfc822msgid:A}` answered A's message and thread, and
+    `{rfc822msgid:"" OR -rfc822msgid:A}` and `-{rfc822msgid:"" rfc822msgid:A}` every message and
+    thread but A's. On 2026-12-10, twice on each listing, the empty value in brackets answered the
+    same: `{rfc822msgid:("")}`, `-{rfc822msgid:("")}`, `{rfc822msgid:("") subject:zzzq}` and
+    `{rfc822msgid:(""}` were refused with a 400 or a 500 and listed no thread. A group whose `}`
+    ends a bare `rfc822msgid:` value is refused too: measured against gmail.googleapis.com on
+    2026-12-08, `{rfc822msgid:}` and `{rfc822msgid:A rfc822msgid:}` were refused with 400 on
+    `messages.list` and listed no thread on `threads.list`, where `{rfc822msgid: }` answered 200 and
+    no message."""
     if "rfc822msgid:" not in q.lower():
         return False
     pending = [q]
     while pending:
         ops = _parse_gmail_q(pending.pop())[1]
-        for key in (_GMAIL_ANY, _GMAIL_NOT_ANY, _GMAIL_NOT_ALL):
-            for inner in ops.get(key, []):
-                if "rfc822msgid:" not in inner.lower():
-                    continue
-                if key != _GMAIL_NOT_ALL and _GMAIL_MSGID_BARE_EMPTY_AT_END.search(inner):
+        for inner in ops.get(_GMAIL_NOT_ALL, []):
+            if _gmail_msgid_empty(inner) and not _gmail_msgids_alone(inner):
+                return True
+            pending.append(inner)
+        groups = [(g, False) for g in ops.get(_GMAIL_ANY, [])]
+        groups += [(g, True) for g in ops.get(_GMAIL_NOT_ANY, [])]
+        for inner, negated in groups:
+            if _GMAIL_MSGID_BARE_EMPTY_AT_END.search(inner):
+                return True
+            if _gmail_msgid_empty(inner):
+                items = _gmail_group_items(inner)
+                beside = any(
+                    _gmail_msgid_empty(item if isinstance(item, str) else item[1])
+                    and any(
+                        near != "OR" for near in items[max(i - 1, 0) : i] + items[i + 1 : i + 2]
+                    )
+                    for i, item in enumerate(items)
+                )
+                glued = not negated and beside and _GMAIL_MSGID_BEFORE_BRACE.search(inner)
+                if glued or not _gmail_brace_ids(conn, mailbox, ids, inner, caller_email):
                     return True
-                if _gmail_msgid_empty(inner):
-                    if key == _GMAIL_NOT_ALL:
-                        stripped = _gmail_drop_empty_msgid(inner)
-                        if not stripped or not _gmail_query(
-                            conn, mailbox, ids, _gmail_or_groups(stripped), caller_email
-                        ):
-                            return True
-                    else:
-                        items = _gmail_group_items(inner)
-                        beside = any(
-                            _gmail_msgid_empty(item if isinstance(item, str) else item[1])
-                            and any(
-                                near != "OR"
-                                for near in items[max(i - 1, 0) : i] + items[i + 1 : i + 2]
-                            )
-                            for i, item in enumerate(items)
-                        )
-                        glued = (
-                            key == _GMAIL_ANY and beside and _GMAIL_MSGID_BEFORE_BRACE.search(inner)
-                        )
-                        if glued or not _gmail_brace_ids(conn, mailbox, ids, inner, caller_email):
-                            return True
-                pending.append(inner)
+            pending.append(inner)
     return False
 
 

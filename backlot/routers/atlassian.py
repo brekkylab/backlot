@@ -5884,16 +5884,7 @@ def _restriction_operations(
             ):
                 if member not in page:
                     continue
-                if member in ("space", "container"):
-                    tails = ",".join(
-                        dict.fromkeys(
-                            t.partition(".")[2] for t in members if t.split(".")[0] == member
-                        )
-                    )
-                    content_page[member] = _space(
-                        request, conn, page_row["space"], tails, listed=True
-                    )
-                elif member == "version":
+                if member == "version":
                     first = ("by", "when", "friendlyWhen", "message", "number")
                     content_page["version"] = {
                         **{k: page["version"][k] for k in first},

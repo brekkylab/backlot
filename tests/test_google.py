@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import csv
 import datetime
 import functools
@@ -504,6 +505,208 @@ def test_gmail_attachment_is_found_by_its_id_within_the_acl(
             assert r.status_code == 200, doc
             assert base64.urlsafe_b64decode(r.json()["data"]) == content, doc
         assert scanned == ([] if under == doc and caller != "mia" else [reads]), doc
+
+
+# The bundled mailbox has no drafts. See gmail_drafts_list for the Gmail measurement.
+@pytest.fixture(scope="module")
+def draft_settings(tmp_path_factory):
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": name,
+            "mailbox": "ava",
+            "title": name,
+            "content": "Proposal",
+            "label_ids": [label],
+            "author_email": "ava@acme.com",
+            "readers": [reader + "@acme.com"],
+            "created": f"2026-03-0{day}T09:00:00Z",
+        }
+        for day, (name, label, reader) in enumerate(
+            [("early", "DRAFT", "mia"), ("sent", "SENT", "mia"), ("late", "DRAFT", "ava")], 1
+        )
+    ]
+    return tiny_corpus(tmp_path_factory.mktemp("drafts"), records)
+
+
+def test_gmail_drafts_list_and_get(draft_settings):
+    headers = {"Authorization": f"Bearer {draft_settings.admin_token}"}
+    base = "/gmail/v1/users/me"
+    with client_for(draft_settings, reload=True) as client:
+
+        def read(path):
+            return client.get(f"{base}/{path}", headers=headers)
+
+        messages = read("messages?q=in:draft").json()["messages"]
+        assert [m["id"] for m in messages] == [
+            served_id("gmail", name) for name in ("late", "early")
+        ]
+        listing = read("drafts").json()
+        drafts = listing["drafts"]
+        ids = [d["id"] for d in drafts]
+        assert len(set(ids)) == 2 and all(re.fullmatch(r"r[0-9]{19}", i) for i in ids)
+        assert listing == {
+            "drafts": [{"id": i, "message": m} for i, m in zip(ids, messages, strict=True)],
+            "resultSizeEstimate": 2,
+        }
+        first = read("drafts?maxResults=1").json()
+        token = first.pop("nextPageToken")
+        assert first == {"drafts": drafts[:1], "resultSizeEstimate": 2}
+        urls = {
+            f"drafts?pageToken={token}&maxResults=1": {
+                "drafts": drafts[1:],
+                "resultSizeEstimate": 2,
+            },
+            "drafts?maxResults=1&maxResults=3": listing,
+            "drafts?maxResults=501&includeSpamTrash=true&pageToken=": listing,
+            "drafts?labelIds=NOPE": listing,
+            "drafts?q=in:draft": listing,
+            "drafts?q=in:sent": {"resultSizeEstimate": 0},
+            "drafts?q=absent": {"resultSizeEstimate": 0},
+            "drafts?q=subject:early": {"drafts": drafts[1:], "resultSizeEstimate": 1},
+        }
+        for suffix in ("", "?format=full", "?format=minimal", "?format=metadata", "?format=raw"):
+            msg = read(f"messages/{messages[0]['id']}{suffix}")
+            assert msg.status_code == 200
+            urls[f"drafts/{ids[0]}{suffix}"] = {"id": ids[0], "message": msg.json()}
+        assert {url: read(url).json() for url in urls} == urls
+
+        errors = {
+            "drafts?maxResults=0": _GMAIL_RANGE,
+            "drafts?maxResults=2147483648": _GMAIL_RANGE,
+            "drafts?pageToken=zzz&maxResults=0": _GMAIL_TOKEN,
+            "drafts?pageToken=zzz": _GMAIL_TOKEN,
+            "drafts?includeSpamTrash=zzz": _gmail_bool_refusal("zzz"),
+            "drafts/zzz?format=zzz": _gmail_format_refusal("messages", "zzz"),
+            f"drafts/{ids[0]}?format=": _gmail_format_refusal("messages", ""),
+        }
+        for size in ("", "abc", "-1"):
+            errors[f"drafts?maxResults={size}"] = _max_results_refusal("uint32", (size,))
+        for unknown in ("zzz", "r123", "r-123", messages[0]["id"]):
+            errors[f"drafts/{unknown}"] = _GMAIL_NOT_FOUND_ERROR
+        got = {}
+        for url in errors:
+            r = read(url)
+            got[url] = (r.status_code, r.json())
+        assert got == {url: (e["code"], {"error": e}) for url, e in errors.items()}
+
+
+@pytest.mark.parametrize("caller", ["admin", "ava", "mia"])
+def test_gmail_drafts_respect_the_acl(draft_settings, caller):
+    tokens = yaml.safe_load(draft_settings.tokens_path.read_text(encoding="utf-8"))
+    admin = {"Authorization": f"Bearer {draft_settings.admin_token}"}
+    headers = (
+        admin
+        if caller == "admin"
+        else {"Authorization": f"Bearer {tok(tokens, caller + '@acme.com')}"}
+    )
+    url = "/gmail/v1/users/me/drafts"
+    with client_for(draft_settings, reload=True) as client:
+        listing = client.get(url, headers=admin).json()
+        # Both drafts are in ava's mailbox. Only the later one grants ava access.
+        visible = {"admin": 2, "ava": 1, "mia": 0}[caller]
+        expected = {"resultSizeEstimate": visible}
+        if visible:
+            expected["drafts"] = listing["drafts"][:visible]
+        assert client.get(url, headers=headers).json() == expected
+        for index, draft in enumerate(listing["drafts"]):
+            result = client.get(f"{url}/{draft['id']}", headers=headers)
+            if index >= visible:
+                assert result.status_code == 404
+                assert result.json() == {"error": _GMAIL_NOT_FOUND_ERROR}
+            else:
+                assert result.status_code == 200
+                assert result.json()["message"]["id"] == draft["message"]["id"]
+
+
+@pytest.fixture(scope="module")
+def long_mailbox(tmp_path_factory):
+    """Two long drafts of zed's, `plan` readable by ava and `secret` not, that hold `needle` once,
+    and 100,000 newer one-word messages that hold it too, all in ava's mailbox."""
+    long = {"content": "needle " + "hay " * 500, "label_ids": ["DRAFT"]}
+    long["author_email"] = "zed@acme.com"
+    ava = ["ava@acme.com"]
+    records = [
+        {**long, "doc_id": "plan", "readers": ava, "created": "2026-01-01T00:00:00Z"},
+        {**long, "doc_id": "secret", "created": "2026-01-02T00:00:00Z"}
+        | {"readers": ["zed@acme.com"]},
+        {"doc_id": "short", "content": "needle", "author_email": ava[0], "readers": ava}
+        | {"created": "2026-01-03T00:00:00Z"},
+    ]
+    record = {"source_type": "gmail", "mailbox": "ava", "title": "Note"}
+    settings = tiny_corpus(tmp_path_factory.mktemp("long"), [{**record, **r} for r in records])
+    # `short` is imported and its other 99,999 copies, a second apart, are written as rows.
+    copies = "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 99999)"
+    changed = {"id": "printf('%x', n)", "thread_id": "printf('%x', n)"}
+    changed["created_ts"] = "created_ts + n"
+    with contextlib.closing(store.connect_rw(settings.db_path)) as conn:
+        for table in ("gmail_messages", "gmail_acl"):
+            columns = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]
+            row = ", ".join(changed.get(c, c) for c in columns)
+            conn.execute(
+                f"{copies} INSERT INTO {table} SELECT {row} FROM i, {table} WHERE id = ?",
+                (served_id("gmail", "short"),),
+            )
+        conn.commit()
+        assert store.build_fts(conn)
+    return settings
+
+
+@pytest.mark.parametrize(
+    "caller, drafts, total", [("admin", ["plan", "secret"], 100_002), ("ava", ["plan"], 100_001)]
+)
+def test_gmail_search_finds_the_oldest_and_the_worst_match(long_mailbox, caller, drafts, total):
+    tokens = yaml.safe_load(long_mailbox.tokens_path.read_text(encoding="utf-8"))
+    token = tokens["admin_token"] if caller == "admin" else tok(tokens, f"{caller}@acme.com")
+    names = {served_id("gmail", name): name for name in ("plan", "secret")}
+    found = (len(drafts), drafts)
+    want = {
+        ("messages", "needle"): (total, []),
+        ("messages", "needle from:zed@acme.com"): found,
+        ("messages", "from:zed@acme.com"): found,
+        ("messages", "hay"): found,
+        ("messages", "hay -needle"): (0, []),
+        ("threads", "from:zed@acme.com"): found,
+        ("drafts", "in:draft"): found,
+    }
+    got = {}
+    with client_for(long_mailbox, reload=True) as client:
+        for listing, q in want:
+            r = client.get(
+                f"/gmail/v1/users/me/{listing}",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"q": q},
+            )
+            body = r.json()
+            ids = [entry.get("message", entry)["id"] for entry in body.get(listing, [])]
+            listed = sorted(names[i] for i in ids if i in names)
+            got[listing, q] = (body["resultSizeEstimate"], listed)
+    assert got == want
+
+
+def test_gmail_drafts_include_spam_and_trash_only_when_asked(tmp_path):
+    """Gmail users.drafts.list defines includeSpamTrash for drafts in SPAM and TRASH."""
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": label,
+            "mailbox": "ava",
+            "title": label,
+            "content": "Note",
+            "label_ids": ["DRAFT", label],
+            "author_email": "ava@acme.com",
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for label in ("SPAM", "TRASH")
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        url = "/gmail/v1/users/me/drafts"
+        counts = {
+            suffix: client.get(url + suffix, headers=headers).json()["resultSizeEstimate"]
+            for suffix in ("", "?includeSpamTrash=false", "?includeSpamTrash=true")
+        }
+        assert counts == {"": 0, "?includeSpamTrash=false": 0, "?includeSpamTrash=true": 2}
 
 
 def test_gmail_a_valid_but_unknown_id_is_not_found(client, admin_h):
@@ -5300,6 +5503,8 @@ _NO_CREDENTIAL_ROWS = [
     ("GET", "/slides/v1/presentations/x", 401, 404),
     ("GET", "/gmail/v1/users/me/profile", 401, 200),
     ("GET", "/gmail/v1/users/me/labels", 401, 200),
+    ("GET", "/gmail/v1/users/me/drafts", 401, 200),
+    ("GET", "/gmail/v1/users/me/drafts/zzz", 401, 404),
     # the baselines' `missing` operations
     ("GET", "/drive/v3/changes/startPageToken", 401, 404),
     ("GET", "/drive/v3/files/generateIds", 401, 404),
@@ -5321,7 +5526,6 @@ _NO_CREDENTIAL_ROWS = [
     ("POST", "/sheets/v4/spreadsheets/x:batchUpdate", 401, 405),
     ("GET", "/slides/v1/presentations/x/pages/p1", 401, 404),
     ("POST", "/gmail/v1/users/me/messages/send", 401, 405),
-    ("GET", "/gmail/v1/users/me/drafts", 401, 404),
     ("DELETE", "/gmail/v1/users/me/messages/abc123", 401, 405),
     ("POST", "/gmail/v1/users/me/labels", 401, 405),
     # an escaped slash stays inside its segment (`routers.google._operation_path`)
@@ -5356,26 +5560,31 @@ def test_a_missing_credential_is_answered_by_operation(client, admin_h, drive_ch
         if r.status_code in (404, 405):
             return (r.status_code, bad.status_code, as_admin.status_code)
         e = _gerr(r)
+        service = e["details"][0]["metadata"]["service"] if r.status_code == 403 else None
         return (
-            (r.status_code, e["message"], e["status"], r.headers.get("www-authenticate")),
+            (r.status_code, e["message"], e["status"], r.headers.get("www-authenticate"), service),
             (bad.status_code, bad.headers["www-authenticate"]),
             None if admin is None else as_admin.status_code,
         )
 
-    def expected(code, admin):
+    def expected(path, code, admin):
         if code in (404, 405):
             return (code, code, code)
         if code == 403:
-            shown = (403, gerr.UNREGISTERED_CALLER_MESSAGE, "PERMISSION_DENIED", None)
+            service = (
+                "sheets.googleapis.com" if path.startswith("/sheets/") else "drive.googleapis.com"
+            )
+            shown = (403, gerr.UNREGISTERED_CALLER_MESSAGE, "PERMISSION_DENIED", None, service)
         else:
-            shown = (code, gerr.MISSING_CREDENTIALS_MESSAGE, "UNAUTHENTICATED", _CHALLENGE)
+            shown = (code, gerr.MISSING_CREDENTIALS_MESSAGE, "UNAUTHENTICATED", _CHALLENGE, None)
         return (shown, (401, _CHALLENGED), admin)
 
     assert {
         (method, path): answer(method, path, admin)
         for method, path, _, admin in _NO_CREDENTIAL_ROWS
     } == {
-        (method, path): expected(code, admin) for method, path, code, admin in _NO_CREDENTIAL_ROWS
+        (method, path): expected(path, code, admin)
+        for method, path, code, admin in _NO_CREDENTIAL_ROWS
     }
 
 
@@ -5552,6 +5761,8 @@ _MAILBOX_ROWS = [
     ("mia", "Me", "profile", 200, None),
     ("mia", "MIA@ACME.COM", "profile", 200, None),
     ("mia", "mia@acme.com", "messages?maxResults=1", 200, None),
+    ("mia", "ava.chen@acme.com", "drafts", 403, _DENIED),
+    ("mia", "ava.chen@acme.com", "drafts/zzz", 403, _DENIED),
     ("mia", "ava.chen@acme.com", "profile", 403, _DENIED),
     ("mia", "someone@example.com", "profile", 403, _DENIED),
     ("mia", "someone@example.com", "labels", 403, _DENIED),
@@ -5930,15 +6141,29 @@ def test_a_google_error_is_indented_and_names_its_charset(client, path, code):
 
 def test_the_indented_error_is_the_body_real_sends_to_the_byte(client):
     """One family spelled out, so the shape is pinned by something other than the serializer that
-    produced it. Sheets answers an anonymous GET 403 PERMISSION_DENIED with the
-    unregistered-caller sentence."""
+    produced it. Sheets answers an anonymous GET the unregistered caller's 403."""
     r = client.get("/sheets/v4/spreadsheets/x")
     assert r.text == (
         "{\n"
         '  "error": {\n'
         '    "code": 403,\n'
-        f'    "message": "{gerr.UNREGISTERED_CALLER_MESSAGE}",\n'
-        '    "status": "PERMISSION_DENIED"\n'
+        '    "message": "Permission denied on the service.",\n'
+        '    "status": "PERMISSION_DENIED",\n'
+        '    "details": [\n'
+        "      {\n"
+        '        "@type": "type.googleapis.com/google.rpc.ErrorInfo",\n'
+        '        "reason": "ACCESS_DENIED",\n'
+        '        "domain": "googleapis.com",\n'
+        '        "metadata": {\n'
+        '          "service": "sheets.googleapis.com"\n'
+        "        }\n"
+        "      },\n"
+        "      {\n"
+        '        "@type": "type.googleapis.com/google.rpc.LocalizedMessage",\n'
+        '        "locale": "en-US",\n'
+        '        "message": "Permission denied on the service."\n'
+        "      }\n"
+        "    ]\n"
         "  }\n"
         "}\n"
     )
@@ -27973,6 +28198,11 @@ _GMAIL_SIZE_ROWS = [
     ("-cc:1Mrollout", ["plan", "lunch"]),
     ("-bcc:1Mrollout", ["plan", "lunch"]),
     ("-label:1Mrollout", ["plan", "lunch"]),
+    ("larger:1Mrollout OR friday", ["plan"]),
+    ("smaller:1Mrollout OR friday", ["lunch"]),
+    ("size:1Mrollout OR friday", ["plan"]),
+    ("friday OR larger:1Mrollout", ["plan"]),
+    ("-(larger:1Mrollout OR friday)", ["lunch"]),
 ]
 
 

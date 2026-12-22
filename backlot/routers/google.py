@@ -94,6 +94,16 @@ class GmailMessageList(_GLoose):
     resultSizeEstimate: int = 0
 
 
+class GmailDraft(_GLoose):
+    id: str
+    message: dict
+
+
+class GmailDraftList(_GLoose):
+    drafts: list[GmailDraft] = []
+    resultSizeEstimate: int = 0
+
+
 class GmailThreadList(_GLoose):
     threads: list[dict] = []
     resultSizeEstimate: int = 0
@@ -3210,7 +3220,7 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         phrase = len(free) >= 2 and free[0] == '"' and free[-1] == '"'
         term = free[1:-1] if phrase else free
         cand = store.search_documents(
-            conn, term, "gmail", ids, limit=10_000, offset=0, container=mailbox, phrase=phrase
+            conn, term, "gmail", ids, limit=None, container=mailbox, phrase=phrase
         )
     else:
         # No free text. If the query pins a date range (after:/before:), filter created_ts in SQL:
@@ -3221,7 +3231,7 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         # list_gmail_in_range for BOTH the date-pinned and the open-ended case (lo=hi=None): its
         # created_ts DESC, id order is the newest-first listing real Gmail returns — the plain
         # list_documents path ordered by id (a hash), scattering the listing by date.
-        cand = store.list_gmail_in_range(conn, mailbox, lo, hi, ids, limit=100_000)
+        cand = store.list_gmail_in_range(conn, mailbox, lo, hi, ids)
     sizes = {k: ops.pop(k) for k in ("larger", "smaller", "-larger", "-smaller") if k in ops}
     rows = [r for r in cand if _gmail_op_match(r, ops)]
     if sizes:
@@ -3230,7 +3240,7 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         # The same search the word alone runs, so `-probe` leaves out what `probe` answers.
         # A quoted phrase of several words is matched adjacently, as a quoted free-text term is.
         hits = store.search_documents(
-            conn, word, "gmail", ids, limit=100_000, offset=0, container=mailbox, phrase=" " in word
+            conn, word, "gmail", ids, limit=None, container=mailbox, phrase=" " in word
         )
         excluded = {row["id"] for row in hits}
         rows = [row for row in rows if row["id"] not in excluded]
@@ -3481,8 +3491,8 @@ def _gmail_include_spam_trash(raw: str) -> bool:
     reads a bool (:func:`_query_bool`): measured on 2026-12-10, `1`, `yes`, `t`, `Y`, `0`, `no`
     and `TRUE` were served and an empty value, `on`, `2`, `01` and `1.0` refused.
 
-    The value changes nothing on a corpus whose messages carry no `SPAM` or `TRASH` label, so it
-    is read for the refusal alone until a corpus says otherwise."""
+    The value changes nothing on a corpus whose messages carry no `SPAM` or `TRASH` label, so
+    `messages.list` and `threads.list` read it for the refusal alone."""
     return _query_bool(raw, "include_spam_trash")
 
 
@@ -3494,6 +3504,20 @@ def _gmail_ids(row) -> tuple[str, str]:
     `gmail_messages` in `store.SCHEMA`), so `threadId` reads one stored value rather than
     re-hashing the thread's key and hoping the two agree."""
     return (row["id"], row["thread_id"] or row["id"])
+
+
+def _gmail_message_search(request, caller, mailbox, ids, q):
+    conn = auth.conn(request)
+    # Text joined to a size is split off before an `OR` joins terms: gmail.googleapis.com answered
+    # `larger:100Kthe OR github` with the ids of `larger:100K the OR github`, and
+    # `github OR larger:100Kthe` with those of `github OR larger:100K the` (2026-12-22).
+    searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
+    reader = caller.email or _service_email(request)
+    if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(
+        conn, mailbox, ids, searched, reader
+    ):
+        raise gerr.failed_precondition("Precondition check failed.")
+    return _gmail_query(conn, mailbox, ids, searched, reader)
 
 
 @router.get(
@@ -3512,13 +3536,7 @@ async def gmail_messages_list(user_id: str, request: Request):
     limit, offset = _gmail_page(request, "messages", sizes)
     q = request.query_params.get("q", "") or ""
     if q.strip():  # search: filter the ACL-visible set by the query, then paginate
-        searched = _gmail_or_groups(_gmail_long_runs(q))
-        reader = caller.email or _service_email(request)
-        if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(
-            conn, mailbox, ids, searched, reader
-        ):
-            raise gerr.failed_precondition("Precondition check failed.")
-        matched = _gmail_query(conn, mailbox, ids, searched, reader)
+        matched = _gmail_message_search(request, caller, mailbox, ids, q)
         total = len(matched)
         rows = matched[offset : offset + limit]
     else:
@@ -3558,6 +3576,66 @@ async def gmail_messages_get(user_id: str, msg_id: str, request: Request):
         caller.email,
         request.query_params.getlist("metadataHeaders"),
     )
+
+
+# Gmail drafts.list and drafts.get, measured 2026-12-15. The list ignores labelIds,
+# checks pageToken before the maxResults range and omits drafts for an empty page.
+@router.get(
+    "/gmail/v1/users/{user_id}/drafts",
+    response_model=GmailDraftList,
+    response_model_exclude_unset=True,
+    openapi_extra={"parameters": _P_GMAIL_LIST},
+)
+async def gmail_drafts_list(user_id: str, request: Request):
+    conn = auth.conn(request)
+    caller = _require(request)
+    sizes = _gmail_max_results(request)
+    _refuse_another_mailbox(caller, user_id)
+    limit, offset = _gmail_page(request, "messages", sizes)
+    ids = auth.visible_ids(request, caller)
+    mailbox = _mailbox_container(conn, caller, user_id)
+    include = _query_bool(request.query_params.get("includeSpamTrash"), "include_spam_trash")
+    rows = store.gmail_drafts(conn, mailbox, ids, include_spam_trash=include)
+    q = request.query_params.get("q", "")
+    if q.strip():
+        # Intersect after parsing so an OR in q cannot admit a non-draft.
+        hits = {r["id"] for r in _gmail_message_search(request, caller, mailbox, ids, q)}
+        rows = [r for r in rows if r["id"] in hits]
+    page = rows[offset : offset + limit]
+    body: dict = {"resultSizeEstimate": len(rows)}
+    if page:
+        body["drafts"] = [
+            {
+                "id": synth.gmail_draft_id(r["id"]),
+                "message": dict(zip(("id", "threadId"), _gmail_ids(r))),
+            }
+            for r in page
+        ]
+    token = next_page_token(offset, len(page), len(rows))
+    if token:
+        body["nextPageToken"] = token
+    return body
+
+
+@router.get(
+    "/gmail/v1/users/{user_id}/drafts/{draft_id}",
+    response_model=GmailDraft,
+    openapi_extra={"parameters": [qp("format")]},
+)
+async def gmail_drafts_get(user_id: str, draft_id: str, request: Request):
+    conn = auth.conn(request)
+    caller = _require(request)
+    # Gmail checks the message format even when the draft id is unknown.
+    fmt = _gmail_format(request, "messages")
+    _refuse_another_mailbox(caller, user_id)
+    ids = auth.visible_ids(request, caller)
+    mailbox = _mailbox_container(conn, caller, user_id)
+    for ref in store.gmail_drafts(conn, mailbox, ids):
+        if synth.gmail_draft_id(ref["id"]) == draft_id:
+            row = store.gmail_by_id(conn, ref["id"], ids)
+            if row is not None:
+                return {"id": draft_id, "message": _gmail_message(row, fmt, caller.email)}
+    raise gerr.not_found_entity()
 
 
 def _byte_len(text: str) -> int:
@@ -3630,7 +3708,7 @@ async def gmail_threads_list(user_id: str, request: Request):
     if q.strip():
         # A search returns the THREADS its matches are in: Gmail lists a thread whose match is in a
         # reply, and lists it once even when several of its messages match.
-        searched = _gmail_or_groups(_gmail_long_runs(q))
+        searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
         reader = caller.email or _service_email(request)
         matched = (
             []

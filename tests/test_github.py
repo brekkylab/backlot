@@ -446,8 +446,8 @@ def test_github_serves_a_comment_dated_at_the_epoch(tmp_path):
 
 
 # Which fields belong to which object, from a key-set diff of api.github.com's issue and pull
-# bodies. Only the ones Backlot has reason to serve: real's issue also carries
-# `sub_issues_summary`, `type` and friends, which no corpus here has anything to fill in.
+# bodies. The members of the issue view that no corpus fills in, `sub_issues_summary`, `type` and
+# the rest, are held by `test_github_issue_shape`.
 #
 # `pull_request` is in the issue set because an issue that IS a pull carries that marker — the
 # fixture below is exactly that case. A plain issue has the other seven.
@@ -2481,6 +2481,62 @@ def test_github_a_forked_pulls_head_is_not_a_branch_of_the_base_repo(gh_client, 
     assert "chore/own-head-repo" in names
     assert c.get(f"{base}/branches/chore/own-head-repo", headers=gh_admin_h).status_code == 200
 
+    # Each end names its repository's owner as `user` and sends that repository as `repo`. The
+    # measurement is the one `_fork_repo_obj` records.
+    repository = c.get(base, headers=gh_admin_h).json()
+    unstated = next(p for p in pulls if p["head"]["ref"] == "fix/argv")
+    single = c.get(f"{base}/pulls/{forked['number']}", headers=gh_admin_h).json()
+    for pull in (forked, own, unstated, single):
+        assert pull["base"]["user"] == repository["owner"]
+        assert pull["base"]["repo"] == repository
+    for pull in (own, unstated):
+        assert pull["head"]["user"] == repository["owner"]
+        assert pull["head"]["repo"] == repository
+    assert single["head"] == forked["head"]
+    fork = forked["head"]["repo"]
+    assert forked["head"]["user"] == fork["owner"]
+    assert (fork["owner"]["login"], fork["owner"]["type"]) == ("outsider", "User")
+    assert fork["owner"]["login"] != forked["user"]["login"]  # not the author, whose fork it isn't
+    assert (fork["name"], fork["fork"], fork["private"]) == (
+        "diffable",
+        True,
+        repository["private"],
+    )
+    assert fork["clone_url"] == "https://github.com/outsider/diffable.git"
+    assert fork["id"] != repository["id"]
+
+
+def test_github_a_fork_owner_is_one_account_across_the_pulls_from_it(tmp_path):
+    s = build_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "github",
+                "doc_id": f"gh-{head}",
+                "repo": "forked",
+                "subtype": "pull_request",
+                "title": head,
+                "content": "body",
+                "visibility": "public",
+                "author_email": author,
+                "state": "open",
+                "head": head,
+                "head_repo": "ava/forked",
+                "base": "main",
+            }
+            # a pull from `ava/forked` by its owner, and one by bob
+            for head, author in (("a", "ava@acme.com"), ("b", "bob@acme.com"))
+        ],
+    )
+    with client_for(s, reload=True) as c:
+        admin = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=admin).json()["org"]
+        pulls = c.get(f"/github/repos/{org}/forked/pulls", headers=admin).json()
+    own, hers = sorted(pulls, key=lambda p: p["head"]["ref"])
+    assert own["head"]["user"] == own["user"]  # the author owns the fork
+    assert hers["head"]["user"] == own["user"]  # the same fork, another author's pull
+    assert hers["head"]["repo"] == own["head"]["repo"]
+
 
 def test_github_branch_listing_omits_a_merged_pulls_head_ref(client, admin_h, org):
     """A merged pull's head branch is gone; its base branch is not.
@@ -2823,9 +2879,8 @@ def test_github_a_file_body_is_searchable_as_code_and_not_as_an_issue(
     """A string only a file's body holds is reachable through `/search/code` and absent from
     `/search/issues`.
 
-    The two endpoints share one FTS index and split it by `kind`: real GitHub's issue search does
-    not return files, so filtering them out there is right. Until code search existed that filter
-    left a file's body indexed and UNREACHABLE — the only route to it was to already know its path.
+    Real GitHub's issue search does not return files, and the index issue search builds here holds
+    none (see :func:`backlot.store.github_issue_search`).
     """
     c, _ = gh_client
     # 'helper' appears only in codebase/src/pkg/utils.py's content
@@ -3269,6 +3324,113 @@ def test_github_issue_search_reads_a_qualifier_as_real_does(gh_client, gh_admin_
         r = c.get("/github/search/issues", headers=gh_admin_h, params={"q": q})
         answered[q] = r.json()["total_count"]
     assert answered == _ISSUE_SEARCH_QUALIFIERS
+
+
+@pytest.mark.parametrize("admin", [True, False])
+@pytest.mark.parametrize("indexed", [True, False])
+def test_github_issue_search_fields(tmp_path, admin, indexed, monkeypatch):
+    """See :func:`backlot.routers.github._issue_groups`. The two words of a joined
+    term can be far apart in one field, even in separate comments on the same issue."""
+    from backlot.routers import github as gh
+
+    if not indexed:
+        monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
+    rows = [
+        ("timeout", "the connection drops", []),
+        ("no title", "a timeout on a connection", []),
+        ("timeout ÉTÉ", "no body", []),
+        ("no title", "no body", ["a timeout"]),
+        ("no title", "no body", ["timeout", "connections"]),
+        ("connection", "no body", ["timeout"]),
+    ]
+    records = [
+        {
+            "source_type": "github",
+            "doc_id": f"i{n}",
+            "repo": "app",
+            "number": n,
+            "title": title,
+            "content": body,
+            "author_email": "ava@acme.com" if n == 5 else "bob@acme.com",
+            "visibility": "private" if n == 5 else "public",
+            "created": "2026-10-01T09:00:00Z",
+            "state": "open",
+            "comments": [
+                {"author_email": "ava@acme.com", "created_ts": 1790845200, "content": text}
+                for text in comments
+            ],
+        }
+        for n, (title, body, comments) in enumerate(rows, 1)
+    ]
+    expected = {
+        "timeout": [1, 2, 3, 4, 5, 6],
+        "timeout in:title": [1, 3],
+        "timeout in:body": [2],
+        "timeout in:comments": [4, 5, 6],
+        "timeout in:title,body": [1, 2, 3],
+        "timeout connection in:title,body": [1, 2],
+        "timeout-connection in:title,body": [2],
+        "connection-timeout in:comments": [5],
+        "timeout-connection in:title": [],
+        "timeout in:TITLE": [1, 3],
+        "timeout in:title in:comments": [1, 3, 4, 5, 6],
+        "timeout in:bogus": [1, 2, 3, 4, 5, 6],
+        "connection timeout": [1, 2, 5, 6],
+        "timeout, connection": [1, 2, 5, 6],
+        "ÉTÉ": [3],
+        **{f"timeout{s}connection": [1, 2, 5, 6] for s in " \t\n\r\f\v"},
+        **{f"timeout{s}connection": [2, 5] for s in "-/,+;(|=&*@#!?\\~^%$<>[{`"},
+        **{f"timeout{s}connection": [2, 5] for s in "\xa0\u2003\u200b\u2014\u2028\u3000\x85"},
+        **{f"timeout{s}connection": [2, 5] for s in "\x1c\x1d\x1e\x1f"},
+        "timeout--connection": [2, 5],
+    }
+    with corpus_client(tmp_path, records) as (c, settings):
+        # one search per entry, past real's 30-a-minute cap
+        monkeypatch.setattr(gh.get_settings(), "github_enforce_rate_limits", False)
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        token = settings.admin_token if admin else tok(tokens, "bob@acme.com")
+        answers = {}
+        for q in expected:
+            r = c.get(
+                "/github/search/issues",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"q": q},
+            )
+            result = r.json()
+            answers[q] = result["total_count"], sorted(i["number"] for i in result["items"])
+    visible = {q: [n for n in hits if admin or n != 5] for q, hits in expected.items()}
+    assert answers == {q: (len(hits), hits) for q, hits in visible.items()}
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_github_issue_search_puts_a_literal_match_first(tmp_path, indexed, monkeypatch):
+    """An issue whose title spells `DOCS-210` comes before one whose title holds `docs` and `210`
+    apart, and more often (see :func:`backlot.store._fts_relevance_order`)."""
+    if not indexed:
+        monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
+    titles = ["tracked elsewhere, for now, as DOCS-210", "docs 210 docs 210"]
+    records = [
+        {
+            "source_type": "github",
+            "doc_id": f"i{n}",
+            "repo": "app",
+            "number": n,
+            "title": title,
+            "content": "no body",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        }
+        for n, title in enumerate(titles, 1)
+    ]
+    with corpus_client(tmp_path, records) as (c, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+
+        def numbers(q):
+            r = c.get("/github/search/issues", headers=h, params={"q": q})
+            return [i["number"] for i in r.json()["items"]]
+
+        assert numbers("DOCS-210") == [1, 2]
+        assert numbers("docs 210") == [2, 1]
 
 
 def test_github_errors_answer_githubs_envelope(gh_client, gh_admin_h, gh_org):
@@ -9736,6 +9898,8 @@ def test_github_responses_unchanged_by_enrichment(client, admin_h):
         "repository_url",
     ):
         assert key in item, f"missing {key} (fidelity regression)"
+    # A hit trades the issue's `closed_by` for real's flat `score` (see `_search_hit`).
+    assert ("closed_by" in item, item.get("score")) == (False, 1.0)
 
 
 def test_github_search_has_typed_response_schema(client):
@@ -9807,6 +9971,7 @@ def test_github_issue_shape(tmp_path):
                 "content": "y",
                 "author_email": "a@x.com",
                 "subtype": "pull_request",
+                "state": "closed",
                 "merged_at": "2026-02-02T00:00:00Z",
                 "merged_by": "b@x.com",
                 "requested_reviewers": ["c@x.com"],
@@ -9815,6 +9980,32 @@ def test_github_issue_shape(tmp_path):
     )
     conn = store.connect_ro(s.db_path)
     iss = _issue_obj(conn, "org", "gw", _gh_row(conn, "Bug"), "http://m/github")
+    # The member counts, a pull's `state_reason` and the values no corpus states are the ones
+    # `_issue_obj` records.
+    shared = {"type": None, "issue_field_values": [], "performed_via_github_app": None}
+    issue_only = {
+        "sub_issues_summary": {"total": 0, "completed": 0, "percent_completed": 0},
+        "issue_dependencies_summary": {
+            "blocked_by": 0,
+            "total_blocked_by": 0,
+            "blocking": 0,
+            "total_blocking": 0,
+        },
+        "pinned_comment": None,
+        "status": None,
+    }
+    pull_view = _issue_obj(conn, "org", "gw", _gh_row(conn, "PR"), "http://m/github")
+    assert (
+        (len(iss), "draft" in iss),
+        {key: iss.get(key, "absent") for key in {**shared, **issue_only}},
+        (len(pull_view), pull_view["state"], pull_view["state_reason"], pull_view.get("draft")),
+        {key: pull_view.get(key, "absent") for key in {**shared, **issue_only}},
+    ) == (
+        (35, False),
+        {**shared, **issue_only},
+        (33, "closed", None, False),
+        {**shared, **dict.fromkeys(issue_only, "absent")},
+    )
     # numeric id present and distinct from number (real connectors dedupe on id)
     assert iss["id"] != iss["number"] and isinstance(iss["id"], int)
     assert iss["node_id"]

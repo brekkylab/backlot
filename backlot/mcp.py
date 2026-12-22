@@ -357,6 +357,8 @@ def openapi_server(base_url: str, creds: Credentials, source: str, *, spec: dict
     # reject a real server response for not matching a loose schema. Every FastMCP built here takes
     # ``version=``: one built without it reports FastMCP's own version in ``serverInfo``. Each takes
     # ``icons=`` too, so a client shows Backlot's icon whichever server it connected to.
+    # allow_path_slashes=True: an S3 key, a GitHub path and a branch name may hold a `/`, which
+    # fastmcp refuses in a path parameter by default.
     server = FastMCP.from_openapi(
         openapi_spec=spec,
         client=client,
@@ -364,6 +366,7 @@ def openapi_server(base_url: str, creds: Credentials, source: str, *, spec: dict
         version=version(),
         icons=list(ICONS),
         validate_output=False,
+        allow_path_slashes=True,
     )
     server.add_transform(_ArgumentNames())
     return server

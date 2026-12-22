@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import sqlite3
 import time
 import urllib.parse
 import uuid
@@ -7862,6 +7863,53 @@ def test_posting_again_in_the_same_second_after_a_delete(wclient, tokens):
     ).json()["messages"]
     assert body["ts"] in [m["ts"] for m in hist]
     assert first["ts"] not in [m["ts"] for m in hist]
+
+
+def test_a_post_goes_to_the_next_second_once_the_last_fraction_is_taken(
+    wclient, tokens, monkeypatch
+):
+    # The first post of any second takes the last fraction, so no second holds two.
+    monkeypatch.setattr(synth, "slack_fmt_ts", lambda second, key: f"{second}.999999")
+    h = _uh(tokens, "ava@acme.com")
+    cid = synth.slack_channel_id("incidents")
+
+    def post(text, **extra):
+        data = {"channel": cid, "text": text, **extra}
+        return wclient.post("/slack/api/chat.postMessage", headers=h, data=data).json()["ts"]
+
+    root = post("root")
+    reply = post("a reply", thread_ts=root)
+    later = [post(f"later {n}") for n in range(3)]
+    posted = [root, reply, *later]
+    seconds = [int(ts.removesuffix(".999999")) for ts in posted]
+    assert seconds == sorted(set(seconds))
+    # A bound narrows by `created_ts` first, so the last post is listed under its own ts only
+    # where the row's second is the ts's.
+    for oldest, listed in ((root, [*later[::-1], root]), (later[-1], [later[-1]])):
+        page = _history(wclient, h, cid, oldest=oldest)
+        assert [m["ts"] for m in page["messages"]] == listed
+    thread = wclient.post(
+        "/slack/api/conversations.replies", headers=h, data={"channel": cid, "ts": root}
+    ).json()["messages"]
+    assert [m["ts"] for m in thread] == [root, reply]
+
+
+def test_a_reply_that_fails_leaves_its_parent_standalone(wclient, tokens, monkeypatch):
+    h = _uh(tokens, "ava@acme.com")
+    cid = synth.slack_channel_id("incidents")
+    post = "/slack/api/chat.postMessage"
+    alone = wclient.post(post, headers=h, data={"channel": cid, "text": "alone"}).json()["ts"]
+
+    def full(*args, **kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(store, "insert_document", full)
+    with pytest.raises(sqlite3.OperationalError):
+        wclient.post(
+            post, headers=h, data={"channel": cid, "text": "answering it", "thread_ts": alone}
+        )
+    [message] = _history(wclient, h, cid, oldest=alone)["messages"]
+    assert message["ts"] == alone and "thread_ts" not in message
 
 
 def test_editing_a_corpus_message_leaves_one_search_hit(wclient, tokens, ro_conn):

@@ -671,10 +671,9 @@ carries a script tag or a directory step with a 403, and the CDN one with a `%00
 two hex digits do not follow with a 400, each its own page. Behind those, and ahead of the gateway's
 `PATCH`, a `;` anywhere in a path, bare or escaped, once (`%3B`) or more (`%253B`), is a 400 with
 `Access-Control-Allow-Origin: *`: `{"message":"","status":400}` where `Accept` holds
-`application/json` as written, a page otherwise.
-An encoded slash or backslash under `/wiki/` (but `/wiki/spaces/`) is Confluence's own 400, and an
-encoded backslash under `/atlassian/rest` the same page, where Jira takes an encoded slash apart and
-routes what it decodes to.
+`application/json` as written, a page otherwise. An encoded slash or backslash under `/wiki/` (but
+`/wiki/spaces/`) is Confluence's own 400, and an encoded backslash under `/atlassian/rest` the same
+page, where Jira takes an encoded slash apart and routes what it decodes to.
 
 A path no route serves is RFC 7807 at 404 with `No endpoint <METHOD> <path>.` where Jira publishes
 nothing at it, but a `[` or `]` in the path, escaped or bare, makes that 404 and a type-conversion

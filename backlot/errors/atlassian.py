@@ -3509,7 +3509,7 @@ def front_door(
     slash and backslash), or escaped more than once, read with its escapes decoded until none is
     left (:func:`_decoded_through`; the same day: `%253B` in either case, each depth from there to
     `%25252525253B`, `%25%33%42` and `%2525%33%42` refused, on Jira's API, on Confluence's and at
-    `/browse/`, where `%2533B`, which decodes to `3B`, and `%25x` reached Jira's 404; behind `%00`,
+    `/browse/`; `%2533B`, which decodes to `3B`, and `%25x` reached Jira's 404; behind `%00`,
     a `PROPFIND`, a tag the firewall names and its `..%253B/`, ahead of the gateway's `PATCH` on
     both products); then the gateway's `PATCH` (:data:`GATEWAY_REFUSED`). The `;` refusal is
     JSON where `Accept` holds `application/json` as spelled, wherever it stands and whatever its `q`

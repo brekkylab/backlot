@@ -1168,7 +1168,7 @@ def resolve_user_created_issues(user, info, filter=None, **kwargs) -> dict:
 
 
 def resolve_user_created_issue_count(user, info) -> int:
-    """What ``createdIssues`` lists with no argument, counted once per user per request."""
+    """What ``createdIssues`` pages through with no argument, counted once per user per request."""
     ctx = _ctx(info)
     counts = ctx.setdefault("_created_issue_counts", {})
     email = user["email"]

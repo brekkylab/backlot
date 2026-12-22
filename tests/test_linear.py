@@ -5619,7 +5619,9 @@ def test_supports_agent_sessions_declares_linears_default(fclient):
 def test_a_users_issue_connections_list_and_count_the_issues_that_name_the_user(tmp_path):
     """Each row is a selection, the status and the answer to the user who created the four issues,
     as the comment above ``linear_resolvers._user_issue_filter`` records; the last is the two
-    users who created nothing."""
+    users who created nothing. The two rows before it send a `filter` that ENG-1 and ENG-2 pass to
+    a connection that holds neither, so their answer is the filter joined to the user's own
+    condition, which no measurement covered."""
     records = [
         complete(
             "linear",
@@ -5657,6 +5659,13 @@ def test_a_users_issue_connections_list_and_count_the_issues_that_name_the_user(
             'Unknown argument "sort" on field "User.createdIssues".',
         ),
         ("viewer { assignedIssues(first: 50) %s }" % page, 200, answer([])),
+        ("viewer { assignedIssues(filter: {number: {lt: 3}}) %s }" % page, 200, answer([])),
+        (
+            "users(filter: {email: {neq: %s}}) { nodes { createdIssues(filter: {number: {lt: 3}})"
+            " %s } }" % (lit("ava@acme.com"), page),
+            200,
+            {"nodes": [{"createdIssues": answer([])}] * 2},
+        ),
         (others, 200, {"nodes": [nobody, nobody]}),
     ]
     got = []

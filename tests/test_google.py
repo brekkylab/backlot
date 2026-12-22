@@ -28043,7 +28043,7 @@ def test_gmail_search_reads_attachment_names_types_and_user_labels(tmp_path):
 _GMAIL_SIZE_RECORDS = [
     {
         "doc_id": "plan",
-        "title": "Rollout plan",
+        "title": "Rollout plan 5 5M",
         "attachments": [
             {"filename": "rollout.pdf", "mime": "application/pdf", "content": "x" * 1_500_000}
         ],
@@ -28091,8 +28091,8 @@ _GMAIL_SIZE_ROWS = [
     *[(f"-larger:1M{mark}friday", ["lunch"]) for mark in (",", "+")],
     *[(f"-larger:1M{mark}friday", ["plan", "lunch"]) for mark in ".-:@='"],
     ("-larger:1M.rollout", ["lunch"]),
-    ("-larger:1000.5", ["plan", "lunch"]),
-    ("-larger:1000/5", ["plan", "lunch"]),
+    ("-larger:1000.5", ["lunch"]),
+    ("-larger:1000/5", ["lunch"]),
     ("larger:1M-rollout", ["plan"]),
     ("larger:1M-friday", []),
     ("larger:1M-", ["plan"]),
@@ -28143,10 +28143,11 @@ def test_gmail_size_search_compares_the_size_estimate(tmp_path):
 
 
 #: Text joined to the value of a date or an age operator. `old` is dated 2020 and the other two
-#: yesterday; `old` and `new` hold `rollout`, `new` alone `5` and `late` alone `o`.
+#: yesterday; `old` and `new` hold `rollout`, `old` also `10 01`, `new` also `5 T00 00`, and
+#: `late` alone `o`.
 _GMAIL_JOINED_RECORDS = [
-    {"doc_id": "old", "title": "Rollout plan", "created": "2020-03-01T09:00:00Z"},
-    {"doc_id": "new", "title": "Rollout review 5", "label_ids": ["INBOX"]},
+    {"doc_id": "old", "title": "Rollout plan 10 01", "created": "2020-03-01T09:00:00Z"},
+    {"doc_id": "new", "title": "Rollout review 5 T00 00", "label_ids": ["INBOX"]},
     {"doc_id": "late", "title": "Friday lunch o", "label_ids": ["STARRED"]},
 ]
 _GMAIL_JOINED_ROWS = [
@@ -28180,6 +28181,9 @@ _GMAIL_JOINED_ROWS = [
     ("after:2021.5", ["new"]),
     ("after:1/5", ["new"]),
     ("after:1,5", ["new"]),
+    ("after:2021.10.01", []),
+    ("after:2021/10-01", []),
+    ("after:2026-10-01T00:00", []),
     ("newer_than:2mo", ["late"]),
     ("newer_than:30rollout", []),
     ("-newer_than:30rollout", ["old", "new", "late"]),

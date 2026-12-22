@@ -2039,8 +2039,9 @@ def _gmail_size_words(q: str) -> str:
     `--x`, `:x`, `@x`, `=x` or `;x` answered the ids of `after:2026/10/01 x`, and
     `before:2026/10/01x`, `older:2026/10/01x`, `after:1790812800x`, `after:2026/10/01the`,
     `after:2026/10/01회의`, `after:2026/10/01label:inbox`, `after:2026/10/01"the x"` and
-    `{after:2026/10/01x}` those of the same search with a space after the value. `after:2026/10/01.5`
-    and `after:1790812800.5` answered the ids of `after:2026/10/01 5`, `after:2026/10/01/02` those
+    `{after:2026/10/01x}` those of the same search with a space after the value.
+    `after:2026/10/01.5` and `after:1790812800.5` answered the ids of `after:2026/10/01 5`,
+    `after:2026/10/01/02` those
     of `after:2026/10/01 02`, `after:2026/10`, `after:2026-10` and `after:2026.10` those of
     `after:2026 10`, `after:10/01` those of `after:10 01` and `after:1,000` those of `after:1 000`.
     `newer_than:30dx`, `NEWER_THAN:30Dx`, `newer_than:720hx` and `newer_than:30d` with `,x`, `.x`,
@@ -2068,6 +2069,14 @@ def _gmail_size_words(q: str) -> str:
         if sized:
             read = _GMAIL_SIZE.match(m.group(2))
         elif key in _GMAIL_DATE_KEYS:
+            value = m.group(2)
+            date_like = re.match(r"[0-9]+([./-])[0-9]+([./-])[0-9]+", value)
+            if date_like and (
+                date_like.group(1) == "."
+                or date_like.group(1) != date_like.group(2)
+                or re.match(r"T[0-9]+:[0-9]+", value[date_like.end() :])
+            ):
+                return m.group(0)
             read = _GMAIL_JOINED_DATE.match(m.group(2))
         elif key in _GMAIL_AGE_NEGATION:
             read = _GMAIL_REL.match(m.group(2).lower())
@@ -2082,6 +2091,9 @@ def _gmail_size_words(q: str) -> str:
         operator = bool(named and named.group(1).lower() in _GMAIL_KEYS)
         cut = m.start(2) + read.end() - m.start()
         dashes = len(m.group(0)) - len(m.group(0).lstrip("-"))
+        decimal = sized and read.group(2) is None and re.match(r"\.\d", text)
+        if decimal and (not dashes or re.fullmatch(r"\.\d+[km]b?", text, re.IGNORECASE)):
+            return m.group(0)
         if (
             dashes
             and text[:1] in _GMAIL_JOINED_GROUPING
@@ -2097,7 +2109,7 @@ def _gmail_size_words(q: str) -> str:
             rest = word + rest[len(text) :]
         elif text.startswith("-"):
             rest = rest.lstrip("-")
-        elif not text or (read.group(2) is None and re.match(r"\.\d", text)):
+        elif not text:
             return m.group(0)
         return f"{m.group(0)[:cut]} {rest}"
 

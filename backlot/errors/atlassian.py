@@ -103,8 +103,9 @@ CONFLUENCE_NOT_PERMITTED_BODY = json.dumps(
 #: case (`%3c` as `%3C`, `%c3%a9` as `%C3%A9`); its conversion 400 and 405 gave the same answer for
 #: the eighteen escapes tried on them (2026-10-17). Confluence's `null for uri:` 404 (2026-10-17)
 #: decodes RFC 3986's unreserved characters alone and echoes any other escape as it arrived (`%21`
-#: as `%21`, `%3c` as `%3c`). Both decode one layer only: `%2541` stays `%2541`. `%3B` and `%5C`,
-#: and Confluence's `%2F` and Jira's `%5B` and `%5D`, get another answer than an echo.
+#: as `%21`, `%3c` as `%3c`). Both decode one layer only: `%2541` stays `%2541`. `%3B`, escaped
+#: once or more (`%253B`), and `%5C`, and Confluence's `%2F` and Jira's `%5B` and `%5D`, get another
+#: answer than an echo.
 _JIRA_ECHO_DECODES = "!$&'()*+,-./:=@_~"
 _CONFLUENCE_ECHO_DECODES = "-._~"
 #: An escape, or one of the characters both products echo as their escape, the hex in upper case,
@@ -671,6 +672,77 @@ def cql_invalid_offset(value: str) -> AtlassianError:
     return _service_refusal(400, "api.BadRequestException", f"Invalid offset : {value}")
 
 
+def cql_recents_page_size_exceeded() -> AtlassianError:
+    """The CQL search's refusal of a `recentlyViewedContent` whose count and offset together pass
+    200: `id in recentlyViewedContent(201)` answered it, and so did `(1, 200)`, `(200, 1)` and
+    `(5, 2147483642)`, where `(200)` and `(200, 0)` ran (Confluence Cloud, 2026-11-28). Which calls
+    reach it is ``routers.atlassian._cql_function_cannot_run``'s."""
+    return _service_refusal(
+        400, "api.BadRequestException", "Recents CQL query page size exceeds limit"
+    )
+
+
+def cql_recents_limit_exceeded(error_id: str) -> AtlassianError:
+    """The CQL search's refusal of a `recentlyViewedContent` whose count and offset, added as a Java
+    `int` adds, come to less than 1: its message is a JSON error list, as
+    `id in recentlyViewedContent(5, 2147483643)` answered (Confluence Cloud, 2026-11-28). Real mints
+    the 32 hex digits of ``error_id`` per answer."""
+    errors = [
+        {
+            "id": error_id,
+            "status": 400,
+            "code": "EXCEEDED_PARAMETER_MAX_VALUE",
+            "title": "You have exceeded the acceptable limit",
+        }
+    ]
+    return _service_refusal(
+        400, "api.BadRequestException", json.dumps({"errors": errors}, separators=(",", ":"))
+    )
+
+
+def cql_recents_offset_out_of_bounds(offset: int) -> AtlassianError:
+    """The CQL search's 500 for a `recentlyViewedContent` with a negative offset:
+    `id in recentlyViewedContent(5, "-1")` answered
+    `java.lang.IndexOutOfBoundsException: fromIndex = -1` (Confluence Cloud, 2026-11-28). Only its
+    status and message were read, so the body is the one real's other `java.lang` 500s have."""
+    return AtlassianError(
+        500,
+        {
+            "statusCode": 500,
+            "message": f"java.lang.IndexOutOfBoundsException: fromIndex = {offset}",
+        },
+    )
+
+
+def cql_order_not_built(handler: str, name: str) -> AtlassianError:
+    """The CQL search's 500, with no `data`, for `order by` a field whose handler builds no order,
+    naming the handler and the field as real spells it: `type = page order by approvalstatus`
+    answered it (Confluence Cloud, 2026-11-28). The fields are
+    ``routers.atlassian._CQL_ORDER_NOT_BUILT``'s."""
+    return AtlassianError(
+        500,
+        {
+            "statusCode": 500,
+            "message": (
+                "java.lang.IllegalStateException: com.atlassian.confluence.plugins.cql.fields."
+                f"{handler} supports ordering but does not implement buildOrder for {name}"
+            ),
+        },
+    )
+
+
+def cql_order_not_supported(field: str) -> AtlassianError:
+    """The CQL search's 501, with no `data`, for `order by space`: `type = page order by space`
+    answered it, and `order by Space` the same, naming `space` (Confluence Cloud, 2026-11-28)."""
+    return AtlassianError(
+        501,
+        {
+            "statusCode": 501,
+            "message": f"java.lang.UnsupportedOperationException: {field} does not support ordering",
+        },
+    )
+
+
 def cql_function_returns_no_single_value(name: str) -> AtlassianError:
     """The CQL search's refusal of a function that returns more than one value where a single
     value goes, worded as real answered `type = recentlyViewedContent(5)` (Confluence Cloud,
@@ -773,6 +845,17 @@ def cannot_recursively_expand(member: str = "content") -> AtlassianError:
             "statusCode": 400,
             "message": "java.lang.IllegalArgumentException: Cannot recursively expand : " + member,
         },
+    )
+
+
+def expand_subexpansion_limit() -> AtlassianError:
+    """The 400 a content read and a content listing answer an `expand` term of ten or more
+    dotted names: the service layer's exception. Which terms the two reads refuse, and the
+    measurements, are ``routers.atlassian._refuse_expand_beyond_eight_subexpansions``'s."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        "Expand query parameter cannot have more than 8 sub-expansions",
     )
 
 
@@ -2768,14 +2851,17 @@ def failed_to_read_request(path: str) -> AtlassianError:
 
 def unbounded_jql() -> AtlassianError:
     """Jira's 400 for `search/jql` given no `jql` at all or one with nothing before its
-    `ORDER BY`, on GET or POST. The sentence is Backlot's own: real answers in the account's
-    language, as it does the `nextPageToken` and `orderBy` refusals.
+    `ORDER BY`, on GET or POST. Real picks the sentence by the account's language, which a
+    deployment here does not have, so this is the one an account set to English receives.
+    Measured against Jira Cloud on 2026-10-12 with an account whose locale is `en_US`, on
+    `/rest/api/3` and `/rest/api/2` alike, with no `Accept-Language` and with `ko-KR`.
     """
     return AtlassianError(
         400,
         {
             "errorMessages": [
-                "Unbounded JQL queries are not allowed here. Add a search restriction to the query."
+                "Unbounded JQL queries are not allowed here. "
+                "Please add a search restriction to your query."
             ],
             "errors": {},
         },
@@ -2885,13 +2971,13 @@ def max_results_out_of_range() -> AtlassianError:
     placements — the query string and the POST body. Measured 2026-09-18 against Jira Cloud:
     `0`, `-1` and `5001` are all refused, `1` and `5000` both answered 200.
 
-    The sentence is Backlot's own, not a transcription, as with :func:`unbounded_jql` and
-    :func:`bad_page_token`: real localises this one too, to the same account language.
+    The sentence is the one an account set to English receives, as with :func:`unbounded_jql`,
+    whose measurement on 2026-10-12 read this refusal too.
     """
     return AtlassianError(
         400,
         {
-            "errorMessages": ["The maxResults parameter must be between 1 and 5,000."],
+            "errorMessages": ["The max results parameter has to be between 1 and 5,000."],
             "errors": {},
         },
     )
@@ -3361,6 +3447,14 @@ def _decoded_twice(text: str) -> str:
     return unquote(unquote(text))
 
 
+def _decoded_through(text: str) -> str:
+    """``text`` percent-decoded until no escape in it decodes, the depth the edge reads a `;` to
+    (:func:`front_door`)."""
+    while (decoded := unquote(text)) != text:
+        text = decoded
+    return text
+
+
 #: An HTML entity the firewall resolves, which is one terminated by a semicolon: `&lt;` is read
 #: and `&lt` (no semicolon) is not, measured 2026-10-12 (`&ltscript` serves where `&lt;script`
 #: refuses). Python's :func:`html.unescape` resolves the semicolon-less legacy forms too, so this
@@ -3502,7 +3596,12 @@ def front_door(
     403 and a `PATCH` on one is the firewall's; then the edge's 400 for a `;` anywhere in the path,
     bare or as `%3B` (2026-10-19, each spelling: behind `%00`, a `PROPFIND` and the firewall's
     `..;/` or `..%3B/`, ahead of the gateway's `PATCH` on both products and of Tomcat's encoded
-    slash and backslash); then the gateway's `PATCH` (:data:`GATEWAY_REFUSED`). The `;` refusal is
+    slash and backslash), or escaped more than once, read with its escapes decoded until none is
+    left (:func:`_decoded_through`; the same day: `%253B` in either case, each depth from there to
+    `%25252525253B`, `%25%33%42` and `%2525%33%42` refused, on Jira's API, on Confluence's and at
+    `/browse/`; `%2533B`, which decodes to `3B`, and `%25x` reached Jira's 404; behind `%00`,
+    a `PROPFIND`, a tag the firewall names and its `..%253B/`, ahead of the gateway's `PATCH` on
+    both products); then the gateway's `PATCH` (:data:`GATEWAY_REFUSED`). The `;` refusal is
     JSON where `Accept` holds `application/json` as spelled, wherever it stands and whatever its `q`
     (`text/html, application/json` and `application/json;q=0, text/html` were JSON,
     `APPLICATION/JSON` the page), and the page (:data:`_EDGE_PAGE_400`) for anything else, none
@@ -3544,7 +3643,7 @@ def front_door(
     collapsed = re.sub(r"/{2,}", "/", raw_path)
     confluence = collapsed == WIKI or collapsed.startswith(f"{WIKI}/")
     encoded = collapsed.lower()
-    if ";" in encoded or "%3b" in encoded:
+    if ";" in _decoded_through(collapsed):
         # the gateway's ids where no `;` is bare (:data:`_EDGE_JSON_400`)
         layer = "cdn edge" if ";" in encoded else "gateway"
         edge = {"Access-Control-Allow-Origin": "*"}

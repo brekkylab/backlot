@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import csv
 import datetime
 import functools
@@ -616,6 +617,71 @@ def test_gmail_drafts_respect_the_acl(draft_settings, caller):
             else:
                 assert result.status_code == 200
                 assert result.json()["message"]["id"] == draft["message"]["id"]
+
+
+@pytest.fixture(scope="module")
+def long_mailbox(tmp_path_factory):
+    """Two long drafts of zed's, `plan` readable by ava and `secret` not, that hold `needle` once,
+    and 100,000 newer one-word messages that hold it too, all in ava's mailbox."""
+    long = {"content": "needle " + "hay " * 500, "label_ids": ["DRAFT"]}
+    long["author_email"] = "zed@acme.com"
+    ava = ["ava@acme.com"]
+    records = [
+        {**long, "doc_id": "plan", "readers": ava, "created": "2026-01-01T00:00:00Z"},
+        {**long, "doc_id": "secret", "created": "2026-01-02T00:00:00Z"}
+        | {"readers": ["zed@acme.com"]},
+        {"doc_id": "short", "content": "needle", "author_email": ava[0], "readers": ava}
+        | {"created": "2026-01-03T00:00:00Z"},
+    ]
+    record = {"source_type": "gmail", "mailbox": "ava", "title": "Note"}
+    settings = tiny_corpus(tmp_path_factory.mktemp("long"), [{**record, **r} for r in records])
+    # `short` is imported and its other 99,999 copies, a second apart, are written as rows.
+    copies = "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 99999)"
+    changed = {"id": "printf('%x', n)", "thread_id": "printf('%x', n)"}
+    changed["created_ts"] = "created_ts + n"
+    with contextlib.closing(store.connect_rw(settings.db_path)) as conn:
+        for table in ("gmail_messages", "gmail_acl"):
+            columns = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]
+            row = ", ".join(changed.get(c, c) for c in columns)
+            conn.execute(
+                f"{copies} INSERT INTO {table} SELECT {row} FROM i, {table} WHERE id = ?",
+                (served_id("gmail", "short"),),
+            )
+        conn.commit()
+        assert store.build_fts(conn)
+    return settings
+
+
+@pytest.mark.parametrize(
+    "caller, drafts, total", [("admin", ["plan", "secret"], 100_002), ("ava", ["plan"], 100_001)]
+)
+def test_gmail_search_finds_the_oldest_and_the_worst_match(long_mailbox, caller, drafts, total):
+    tokens = yaml.safe_load(long_mailbox.tokens_path.read_text(encoding="utf-8"))
+    token = tokens["admin_token"] if caller == "admin" else tok(tokens, f"{caller}@acme.com")
+    names = {served_id("gmail", name): name for name in ("plan", "secret")}
+    found = (len(drafts), drafts)
+    want = {
+        ("messages", "needle"): (total, []),
+        ("messages", "needle from:zed@acme.com"): found,
+        ("messages", "from:zed@acme.com"): found,
+        ("messages", "hay"): found,
+        ("messages", "hay -needle"): (0, []),
+        ("threads", "from:zed@acme.com"): found,
+        ("drafts", "in:draft"): found,
+    }
+    got = {}
+    with client_for(long_mailbox, reload=True) as client:
+        for listing, q in want:
+            r = client.get(
+                f"/gmail/v1/users/me/{listing}",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"q": q},
+            )
+            body = r.json()
+            ids = [entry.get("message", entry)["id"] for entry in body.get(listing, [])]
+            listed = sorted(names[i] for i in ids if i in names)
+            got[listing, q] = (body["resultSizeEstimate"], listed)
+    assert got == want
 
 
 def test_gmail_drafts_include_spam_and_trash_only_when_asked(tmp_path):
@@ -12551,7 +12617,7 @@ def test_drive_q_me_is_the_caller(q_corpus):
         mia = {"Authorization": f"Bearer {tokens['mia@x.com']}"}
         files = "mimeType != 'application/vnd.google-apps.folder'"
         owned = {"Brand guidelines", "Q1 Deck", "Mia's Notes", "Old Deck"}
-        for q, expected in (
+        rows = (
             ("'me' in owners", owned),
             ("'mia@x.com' in owners", owned),
             ("'MIA@X.COM' in owners", owned),
@@ -12565,11 +12631,37 @@ def test_drive_q_me_is_the_caller(q_corpus):
             ("' me' in owners", set()),
             ("'me ' in owners", set()),
             ("'\tme' in owners", set()),
+            ("'\u212a' in owners", set()),
             (f"not 'me' in owners and {files}", {"Q1 Revenue"}),
-        ):
+        )
+        for q, expected in rows:
             r = client.get("/drive/v3/files", headers=mia, params={"q": q, "fields": "files(name)"})
             assert r.status_code == 200, f"{q}: {r.text}"
             assert {f["name"] for f in r.json()["files"]} == expected, q
+        # See drive_files_list for the owner values that Drive rejects with Internal Error.
+        values = (
+            *map(chr, (0xE9, 0xC9, 0x130, 0xFB01, 0xA0, 0x3000, 0x2003, 0x85, 0x200B, 0xFEFF)),
+            "\xa0mia@x.com",
+            "mia@x.com\xa0",
+            "a\xa0b",
+            "\u3000mia@x.com",
+        )
+        expected_error = {
+            "code": 500,
+            "message": "Internal Error",
+            "errors": [
+                {"message": "Internal Error", "domain": "global", "reason": "internalError"}
+            ],
+        }
+        actual = {}
+        for value in values:
+            r = client.get(
+                "/drive/v3/files",
+                headers=mia,
+                params={"q": f"'{value}' in owners", "fields": "files(id)"},
+            )
+            actual[value] = r.status_code, r.json().get("error")
+        assert actual == dict.fromkeys(values, (500, expected_error))
 
 
 # Four titles created in a real Drive on 2026-09-14 and the answer `files.list` gave each `q`
@@ -28062,7 +28154,7 @@ def test_gmail_search_reads_attachment_names_types_and_user_labels(tmp_path):
 _GMAIL_SIZE_RECORDS = [
     {
         "doc_id": "plan",
-        "title": "Rollout plan",
+        "title": "Rollout plan 5 5M",
         "attachments": [
             {"filename": "rollout.pdf", "mime": "application/pdf", "content": "x" * 1_500_000}
         ],
@@ -28106,7 +28198,12 @@ _GMAIL_SIZE_ROWS = [
     ("larger:1M:rollout", ["plan"]),
     ("larger:1M=rollout", ["plan"]),
     ("larger:1M/friday", []),
-    ("-larger:1M/friday", ["lunch"]),
+    ("-larger:1M/friday", ["plan", "lunch"]),
+    *[(f"-larger:1M{mark}friday", ["lunch"]) for mark in (",", "+")],
+    *[(f"-larger:1M{mark}friday", ["plan", "lunch"]) for mark in ".-:@='"],
+    ("-larger:1M.rollout", ["lunch"]),
+    ("-larger:1000.5", ["lunch"]),
+    ("-larger:1000/5", ["lunch"]),
     ("larger:1M-rollout", ["plan"]),
     ("larger:1M-friday", []),
     ("larger:1M-", ["plan"]),
@@ -28114,8 +28211,11 @@ _GMAIL_SIZE_ROWS = [
     ("larger:1M--rollout", ["plan"]),
     ("larger:100has:attachment", ["plan"]),
     ("larger:100-has:attachment", ["plan"]),
-    ("larger:1.5M", []),
-    ("-larger:1.5M", ["plan", "lunch"]),
+    ("larger:1.5M", ["plan"]),
+    ("-larger:1.5M", ["lunch"]),
+    ("{larger:1.5M}", ["plan"]),
+    ("{larger:1M.friday}", []),
+    ("{larger:1M,friday}", ["plan", "lunch"]),
     ("larger:1,000", []),
     ("-larger:1,000", []),
     ("larger:-1Mrollout", ["plan"]),
@@ -28158,6 +28258,93 @@ def test_gmail_size_search_compares_the_size_estimate(tmp_path):
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_SIZE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+#: Text joined to the value of a date or an age operator. `old` is dated 2020 and the other two
+#: yesterday; `old` and `new` hold `rollout`, `old` also `10 01`, `new` also `5 T00 00`, and
+#: `late` alone `o`.
+_GMAIL_JOINED_RECORDS = [
+    {"doc_id": "old", "title": "Rollout plan 10 01", "created": "2020-03-01T09:00:00Z"},
+    {"doc_id": "new", "title": "Rollout review 5 T00 00", "label_ids": ["INBOX"]},
+    {"doc_id": "late", "title": "Friday lunch o", "label_ids": ["STARRED"]},
+]
+_GMAIL_JOINED_ROWS = [
+    ("after:2021/01/01 rollout", ["new"]),
+    *[
+        (f"{key}:{value}rollout", ["new"])
+        for key, value in [
+            ("after", "2021/01/01"),
+            ("newer", "2021/01/01"),
+            ("after", "1609459200"),
+            ("after", "1/1/2021"),
+            ("after", "21/01/01"),
+            ("after", "2021-01-01"),
+            ("newer_than", "30d"),
+            ("NEWER_THAN", "30D"),
+            ("newer_than", "720h"),
+        ]
+    ],
+    *[(f"after:2021/01/01{mark}rollout", ["new"]) for mark in (*",./-:@=;", "--")],
+    *[(f"newer_than:30d{mark}rollout", ["new"]) for mark in ",./-:@"],
+    ("before:2021/01/01rollout", ["old"]),
+    ("older:2021/01/01rollout", ["old"]),
+    ("older_than:30drollout", ["old"]),
+    ("after:2021/01/01label:inbox", ["new"]),
+    ('after:2021/01/01"rollout review"', ["new"]),
+    ("after:2021/01/01.5", ["new"]),
+    ("after:1609459200.5", ["new"]),
+    ("after:2021/01/01/5", ["new"]),
+    ("after:2021/5", ["new"]),
+    ("after:2021-5", ["new"]),
+    ("after:2021.5", ["new"]),
+    ("after:1/5", ["new"]),
+    ("after:1,5", ["new"]),
+    ("after:2021.10.01", ["old"]),
+    ("after:2021/10-01", ["old"]),
+    ("-after:2021/10-01", ["new", "late"]),
+    ("{after:2021/10-01}", ["old"]),
+    ("after:2021-10-01T00:00", ["new"]),
+    ("-after:2021-10-01T00:00", []),
+    ("newer_than:2mo", ["late"]),
+    ("newer_than:30rollout", []),
+    ("-newer_than:30rollout", ["old", "new", "late"]),
+    ("{after:2021/01/01plan}", ["old", "new", "late"]),
+    *[("{after:2021/01/01%srollout}" % mark, ["new"]) for mark in "./-:@='"],
+    *[("{after:2021/01/01%srollout}" % mark, ["old", "new", "late"]) for mark in ",;+#"],
+    *[(f"-after:2021/01/01{mark}rollout", ["old"]) for mark in ("", *",+;#")],
+    *[(f"-after:2021/01/01{mark}rollout", ["old", "late"]) for mark in "./-:@='"],
+    ("-before:2021/01/01.rollout", ["new", "late"]),
+    ("-after:1609459200,5", []),
+    *[(f"-after:1609459200{mark}5", ["old", "late"]) for mark in "./-:"],
+    ("-after:2021/5", ["old", "late"]),
+    ("-newer_than:30drollout", ["old"]),
+    ("-newer_than:30d,rollout", ["old"]),
+    *[(f"-newer_than:30d{mark}rollout", ["old", "late"]) for mark in "./-:@"],
+    ("-after:2021/13/01rollout", ["old", "new"]),
+    ("-after:0rollout", ["old", "new"]),
+    *[(f"after:2021/01/01{mark}from:bob", []) for mark in "-./"],
+]
+
+
+def test_gmail_text_joined_to_a_date_or_an_age_is_a_term_of_its_own(tmp_path):
+    """Each row is how the docstring of `_gmail_size_words` reads its query, over both listings."""
+    yesterday = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "content": "body",
+            "author_email": "bob@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": yesterday.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            **r,
+        }
+        for r in _GMAIL_JOINED_RECORDS
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_JOINED_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 

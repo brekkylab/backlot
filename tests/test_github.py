@@ -2879,9 +2879,8 @@ def test_github_a_file_body_is_searchable_as_code_and_not_as_an_issue(
     """A string only a file's body holds is reachable through `/search/code` and absent from
     `/search/issues`.
 
-    The two endpoints share one FTS index and split it by `kind`: real GitHub's issue search does
-    not return files, so filtering them out there is right. Until code search existed that filter
-    left a file's body indexed and UNREACHABLE — the only route to it was to already know its path.
+    Real GitHub's issue search does not return files, and the index issue search builds here holds
+    none (see :func:`backlot.store.github_issue_search`).
     """
     c, _ = gh_client
     # 'helper' appears only in codebase/src/pkg/utils.py's content
@@ -3300,17 +3299,77 @@ _ISSUE_SEARCH_QUALIFIERS = {
     "author:bob -author:BOB": 6,
     "is:merged -is:merged": 10,
     "state:closed -state:closed": 10,
-    # a negated `is:` other than `merged`, `type:` and `in:` are not applied
+    # a negated `is:` outside `merged`, `unmerged` and `draft`, `type:` and `in:` are not applied
     "-is:pr": 11,
     "is:issue -is:pr": 2,
     "is:issue -is:issue": 2,
     "-is:open": 11,
     "-type:issue": 11,
     "-in:title": 11,
+    # a key is read as written, and in another case it is free text, which finds nothing here
+    "IS:issue": 0,
+    "Is:issue": 0,
+    "LABEL:bug": 0,
+    "Label:bug": 0,
+    "-LABEL:bug": 0,
+    "STATE:closed": 0,
+    "AUTHOR:bob": 0,
+    "IN:title": 0,
+    "TYPE:pr": 0,
+    "REPO:gateway": 0,
+    # a value runs on to the next space, and the end of `q` is stripped of the whitespace a
+    # qualifier may follow
+    **{f"label:bug{c}the": 0 for c in "\t\n\v\f\r\x1c\x1f\x85\xa0\u2000\u2028\u3000"},
+    "label:bug\t the": 0,
+    'label:"bug"\tthe': 1,
+    "label:bug\tis:closed": 0,
+    "-label:bug\tthe": 11,
+    **{f"label:bug{c}": 2 for c in "\t\n\v\f\r"},
+    "label:bug\t ": 2,
+    **{f"label:bug{c}": 0 for c in "\x1c\x1f\x85\xa0\u2000\u2028\u3000"},
+    # 10 rows are in public repositories and 1, an issue, in a private one; every row is unlocked
+    # and no pull a draft, and a value outside these keeps nothing
+    "is:unmerged": 8,
+    "is:UNMERGED": 8,
+    "is:issue is:unmerged": 0,
+    "is:draft": 0,
+    "is:locked": 0,
+    "is:unlocked": 11,
+    "is:UNLOCKED": 11,
+    "is:public": 10,
+    "is:PUBLIC": 10,
+    "is:private": 1,
+    "is:PRIVATE": 1,
+    "is:pr is:private": 0,
+    "is:bogus": 0,
+    "is:issue is:bogus": 0,
+    "type:PR": 9,
+    "type:open": 0,
+    "type:merged": 0,
+    "type:public": 0,
+    "type:bogus": 0,
+    # a negated `is:draft` keeps every pull and no issue, a negated `is:unmerged` leaves out what
+    # `is:unmerged` keeps, and each drops the same qualifier beside it
+    "-is:draft": 9,
+    "-is:DRAFT": 9,
+    "is:draft -is:draft": 9,
+    "is:issue -is:draft": 0,
+    "-is:unmerged": 3,
+    "is:unmerged -is:unmerged": 3,
+    "-is:unlocked": 11,
+    "-is:locked": 11,
+    "-is:private": 11,
+    "-is:public": 11,
+    "-is:bogus": 11,
+    "-type:open": 11,
+    "-type:merged": 11,
+    "-type:bogus": 11,
 }
 
 
-def test_github_issue_search_reads_a_qualifier_as_real_does(gh_client, gh_admin_h, monkeypatch):
+def test_github_issue_search_reads_a_qualifier_as_real_does(
+    gh_client, gh_admin_h, gh_user_tokens, monkeypatch
+):
     """Each `q` answered as :func:`backlot.routers.github._issue_negations`,
     :func:`backlot.routers.github._issue_qual_match` and
     :func:`backlot.routers.github.search_issues` record real answering it beside
@@ -3325,6 +3384,128 @@ def test_github_issue_search_reads_a_qualifier_as_real_does(gh_client, gh_admin_
         r = c.get("/github/search/issues", headers=gh_admin_h, params={"q": q})
         answered[q] = r.json()["total_count"]
     assert answered == _ISSUE_SEARCH_QUALIFIERS
+    # `is:private` keeps only private repositories the caller is allowed to see
+    bob = {"Authorization": f"Bearer {gh_user_tokens['bob@acme.com']}"}
+    hana = {"Authorization": f"Bearer {gh_user_tokens['hana@acme.com']}"}
+    assert (
+        c.get("/github/search/issues", headers=bob, params={"q": "is:private"}).json()[
+            "total_count"
+        ]
+        == 0
+    )
+    assert (
+        c.get("/github/search/issues", headers=hana, params={"q": "is:private"}).json()[
+            "total_count"
+        ]
+        == 1
+    )
+
+
+@pytest.mark.parametrize("admin", [True, False])
+@pytest.mark.parametrize("indexed", [True, False])
+def test_github_issue_search_fields(tmp_path, admin, indexed, monkeypatch):
+    """See :func:`backlot.routers.github._issue_groups`. The two words of a joined
+    term can be far apart in one field, even in separate comments on the same issue."""
+    from backlot.routers import github as gh
+
+    if not indexed:
+        monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
+    rows = [
+        ("timeout", "the connection drops", []),
+        ("no title", "a timeout on a connection", []),
+        ("timeout ÉTÉ", "no body", []),
+        ("no title", "no body", ["a timeout"]),
+        ("no title", "no body", ["timeout", "connections"]),
+        ("connection", "no body", ["timeout"]),
+    ]
+    records = [
+        {
+            "source_type": "github",
+            "doc_id": f"i{n}",
+            "repo": "app",
+            "number": n,
+            "title": title,
+            "content": body,
+            "author_email": "ava@acme.com" if n == 5 else "bob@acme.com",
+            "visibility": "private" if n == 5 else "public",
+            "created": "2026-10-01T09:00:00Z",
+            "state": "open",
+            "comments": [
+                {"author_email": "ava@acme.com", "created_ts": 1790845200, "content": text}
+                for text in comments
+            ],
+        }
+        for n, (title, body, comments) in enumerate(rows, 1)
+    ]
+    expected = {
+        "timeout": [1, 2, 3, 4, 5, 6],
+        "timeout in:title": [1, 3],
+        "timeout in:body": [2],
+        "timeout in:comments": [4, 5, 6],
+        "timeout in:title,body": [1, 2, 3],
+        "timeout connection in:title,body": [1, 2],
+        "timeout-connection in:title,body": [2],
+        "connection-timeout in:comments": [5],
+        "timeout-connection in:title": [],
+        "timeout in:TITLE": [1, 3],
+        "timeout in:title in:comments": [1, 3, 4, 5, 6],
+        "timeout in:bogus": [1, 2, 3, 4, 5, 6],
+        "connection timeout": [1, 2, 5, 6],
+        "timeout, connection": [1, 2, 5, 6],
+        "ÉTÉ": [3],
+        **{f"timeout{s}connection": [1, 2, 5, 6] for s in " \t\n\r\f\v"},
+        **{f"timeout{s}connection": [2, 5] for s in "-/,+;(|=&*@#!?\\~^%$<>[{`"},
+        **{f"timeout{s}connection": [2, 5] for s in "\xa0\u2003\u200b\u2014\u2028\u3000\x85"},
+        **{f"timeout{s}connection": [2, 5] for s in "\x1c\x1d\x1e\x1f"},
+        "timeout--connection": [2, 5],
+    }
+    with corpus_client(tmp_path, records) as (c, settings):
+        # one search per entry, past real's 30-a-minute cap
+        monkeypatch.setattr(gh.get_settings(), "github_enforce_rate_limits", False)
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        token = settings.admin_token if admin else tok(tokens, "bob@acme.com")
+        answers = {}
+        for q in expected:
+            r = c.get(
+                "/github/search/issues",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"q": q},
+            )
+            result = r.json()
+            answers[q] = result["total_count"], sorted(i["number"] for i in result["items"])
+    visible = {q: [n for n in hits if admin or n != 5] for q, hits in expected.items()}
+    assert answers == {q: (len(hits), hits) for q, hits in visible.items()}
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_github_issue_search_puts_a_literal_match_first(tmp_path, indexed, monkeypatch):
+    """An issue whose title spells `DOCS-210` comes before one whose title holds `docs` and `210`
+    apart, and more often (see :func:`backlot.store._fts_relevance_order`)."""
+    if not indexed:
+        monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
+    titles = ["tracked elsewhere, for now, as DOCS-210", "docs 210 docs 210"]
+    records = [
+        {
+            "source_type": "github",
+            "doc_id": f"i{n}",
+            "repo": "app",
+            "number": n,
+            "title": title,
+            "content": "no body",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        }
+        for n, title in enumerate(titles, 1)
+    ]
+    with corpus_client(tmp_path, records) as (c, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+
+        def numbers(q):
+            r = c.get("/github/search/issues", headers=h, params={"q": q})
+            return [i["number"] for i in r.json()["items"]]
+
+        assert numbers("DOCS-210") == [1, 2]
+        assert numbers("docs 210") == [2, 1]
 
 
 def test_github_errors_answer_githubs_envelope(gh_client, gh_admin_h, gh_org):
@@ -5796,6 +5977,8 @@ def test_github_issue_search_refuses_a_query_longer_than_256_characters(
         "a" * 256 + " -review-requested:octocat": None,
         "a" * 256 + ' milestone:"next big one"': None,
         "a" * 256 + " title:x": _SEARCH_TOO_LONG,
+        # ...and a key not in lower case is free text, so it is counted
+        "LINKED:pr " + "a" * 256: _SEARCH_TOO_LONG,
         # the length is answered ahead of the unsearchable repo's
         f"repo:{gh_org}/ghost-zz-9876 " + "a" * 257: _SEARCH_TOO_LONG,
         # the sentence the measurement above is about: 34 words, 216 characters that count 284
@@ -6746,12 +6929,24 @@ def test_github_a_repo_qualifier_naming_nothing_is_refused_rather_than_widened(
 
     assert ask(issues, "repo:gateway")[1]["total_count"] > 0  # a name that resolves still narrows
 
-    for q in ("repo:ghost", f"repo:{gh_org}/ghost", "repo:someone-else/gateway"):
+    for q in (
+        "repo:ghost",
+        f"repo:{gh_org}/ghost",
+        "repo:someone-else/gateway",
+        f"repo:{gh_org}/gateway\tthe",
+        f"repo:{gh_org}/gateway\nthe",
+        f"repo:{gh_org}/gateway\xa0the",
+        # a tab after a word that only looks like a qualifier starts the `repo:`
+        "refill:tick\trepo:ghost",
+        "LABEL:Bug\trepo:ghost",
+    ):
         status, body = ask(issues, q)
         assert status == 422, q
         assert body["errors"][0]["code"] == "invalid" and body["errors"][0]["field"] == "q"
         assert body["errors"][0]["message"].startswith("The listed users and repositories")
         assert body["documentation_url"] == "https://docs.github.com/v3/search/"
+    # an upper-case key is free text rather than a `repo:` qualifier, so it is not refused
+    assert ask(issues, "REPO:ghost")[0] == 200
     # one that resolves beside one that does not is not refused
     assert ask(issues, "repo:gateway repo:ghost")[1]["total_count"] > 0
 

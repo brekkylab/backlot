@@ -99,6 +99,32 @@ def test_serve_answers_without_uvicorns_server_header():
     assert seen == rows
 
 
+def test_serve_answers_a_websocket_upgrade_as_a_plain_request():
+    """`Connection: Upgrade` and `Upgrade: websocket`, with or without `Sec-WebSocket-Key`, get the
+    status and `Content-Type` the GET without them gets, as S3 answers them (measured beside `ws`
+    in `backlot.cli.serve`), not uvicorn's handshake 400 (`text/plain`) or 403."""
+    upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+    key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+
+    def answer(u, path: str, extra: str) -> tuple[bytes, list[bytes]]:
+        with socket.create_connection((u.hostname, u.port), timeout=10) as c:
+            c.sendall(f"GET {path} HTTP/1.1\r\nHost: {u.netloc}\r\n{extra}\r\n".encode())
+            data = b""
+            while b"\r\n\r\n" not in data and (chunk := c.recv(65536)):
+                data += chunk
+        head = data.split(b"\r\n\r\n")[0].split(b"\r\n")
+        return head[0], [
+            line.lower() for line in head[1:] if line.lower().startswith(b"content-type")
+        ]
+
+    with backlot.serve(telemetry=False) as s:
+        u = urllib.parse.urlsplit(s.base_url)
+        for path in ("/github/rate_limit", "/s3/b/k"):
+            plain = answer(u, path, "")
+            for extra in (upgrade, upgrade + key):
+                assert answer(u, path, extra) == plain, (path, extra)
+
+
 @pytest.mark.parametrize(
     "body, warm",
     [

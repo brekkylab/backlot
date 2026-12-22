@@ -5075,7 +5075,8 @@ def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
     each a custom property labelled by its name, in real's members and order. `properties` names
     the members each definition keeps, each name trimmed of U+0000 to U+0020, `archived=true` and a
     sensitive `dataSensitivity` list none, and a `dataSensitivity` outside its enum is a 400. A
-    repeated `dataSensitivity` is read from its first value, one of white space alone as none."""
+    repeated `dataSensitivity` is read from its first value, one of white space alone as none, and
+    one Java's `equalsIgnoreCase` matches is read as that enum value."""
     url = "/hubspot/crm/v3/properties/companies"
     r = client.get(url, headers=admin_h)
     typed = _properties(r)
@@ -5118,6 +5119,7 @@ def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
     assert client.get(url, headers=admin_h, params={"properties": ""}).json() == r.json()
     names = [name for name, _, _ in typed]
     whole = r.json()["results"]
+    contacts = client.get("/hubspot/crm/v3/properties/contacts", headers=admin_h).json()["results"]
     rows = [
         ("companies", {"properties": "name,label"}, 200, [{"name": n, "label": n} for n in names]),
         ("company", {"properties": "name"}, 200, [{"name": n} for n in names]),
@@ -5160,6 +5162,19 @@ def test_hubspot_lists_the_properties_a_types_records_hold(client, admin_h):
         ),
         ("companies", [("dataSensitivity", "sensitive"), ("dataSensitivity", "bogus")], 200, []),
         ("companies", {"dataSensitivity": "SeNsItIvE"}, 200, []),
+        ("contacts", {"dataSensitivity": "\u017fensitive"}, 200, []),
+        ("contacts", {"dataSensitivity": "sens\u0131t\u0131ve"}, 200, []),
+        ("contacts", {"dataSensitivity": "SENS\u0130T\u0130VE"}, 200, []),
+        ("contacts", {"dataSensitivity": "non_\u017fen\u017fitive"}, 200, contacts),
+        (
+            "contacts",
+            {"dataSensitivity": "bogus"},
+            400,
+            {
+                "status": "error",
+                "message": "Invalid enum constant 'bogus' for class DataSensitivity",
+            },
+        ),
         (
             "companies",
             [("dataSensitivity", "bogus"), ("dataSensitivity", "non_sensitive")],
@@ -5240,9 +5255,9 @@ def test_hubspot_serves_one_property_definition_by_its_name(client, admin_h):
     """One definition, the list's entry for that name, matched in any letter case and served under
     the spelling sent. `properties` narrows its members as it narrows the list's, `archived=true`
     and a sensitive `dataSensitivity` are the 404 that names it, a `dataSensitivity` outside its
-    enum is the list's 400, a repeated or blank one reads as it does on the list, and `groups`
-    keeps the 404 a path no route serves gets. Both reads refuse an `Accept` that takes no JSON
-    ahead of the credential."""
+    enum is the list's 400, a repeated or blank one reads as it does on the list, one Java's
+    `equalsIgnoreCase` matches reads as that enum value, and `groups` keeps the 404 a path no
+    route serves gets. Both reads refuse an `Accept` that takes no JSON ahead of the credential."""
     contacts = client.get("/hubspot/crm/v3/properties/contacts", headers=admin_h).json()
     firstname = next(d for d in contacts["results"] if d["name"] == "firstname")
     companies = client.get("/hubspot/crm/v3/properties/companies", headers=admin_h).json()
@@ -5281,6 +5296,25 @@ def test_hubspot_serves_one_property_definition_by_its_name(client, admin_h):
         ("contacts/firstname", {"archived": "TRUE"}, 404, _no_property("firstname")),
         ("contacts/firstname", {"archived": "bogus"}, 200, firstname),
         ("contacts/firstname", {"dataSensitivity": "sensitive"}, 404, _no_property("firstname")),
+        (
+            "contacts/firstname",
+            {"dataSensitivity": "\u017fensitive"},
+            404,
+            _no_property("firstname"),
+        ),
+        (
+            "contacts/firstname",
+            {"dataSensitivity": "sens\u0131t\u0131ve"},
+            404,
+            _no_property("firstname"),
+        ),
+        (
+            "contacts/firstname",
+            {"dataSensitivity": "SENS\u0130T\u0130VE"},
+            404,
+            _no_property("firstname"),
+        ),
+        ("contacts/firstname", {"dataSensitivity": "non_\u017fen\u017fitive"}, 200, firstname),
         (
             "contacts/firstname",
             {"dataSensitivity": "highly_sensitive"},

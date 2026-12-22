@@ -325,7 +325,7 @@ def serve(
 ) -> None:
     """Serve Backlot APIs over the corpus in the data dir.
 
-    Every default here is uvicorn's own but backlot.protocol for HTTP and no `server` header.
+    Every default here is uvicorn's own but backlot.protocol for HTTP, no `server` header and no WebSocket upgrade.
     """  # noqa: E501 — one source line per paragraph: typer renders a docstring newline as a line break, so a wrapped paragraph reaches the help screen broken mid-sentence.
     _use_data_dir(data_dir)
     if disable_telemetry:
@@ -375,6 +375,14 @@ def serve(
         # `server` beside the 404 `google.front_end_not_found` serves, which Google Drive answered
         # with `Server: ESF` alone (2026-11-23)
         server_header=False,
+        # off: with a WebSocket library installed, uvicorn takes a `Connection: Upgrade` and
+        # `Upgrade: websocket` request into its handshake, a 400 without `Sec-WebSocket-Key` and
+        # a 403 with one. api.github.com and S3 hand no connection to a WebSocket: S3 answered
+        # the GET's own 404 NoSuchBucket with or without the key (2026-11-02). With it off the
+        # app gets the request as a plain one, which is S3's answer. Not modelled: GitHub's 200
+        # with an empty body and no `Content-Type` for an upgrade with a key, and a request in
+        # the same read behind an upgrade, which goes unanswered.
+        ws="none",
     )
     # The app is passed as an import STRING because that is what --reload requires.
     app = "backlot.main:app"

@@ -5367,6 +5367,7 @@ async def confluence_content_list(request: Request):
     caller = _confluence_caller(request)
     ids = auth.visible_ids(request, caller)
     expand = _str_param(request, "expand", "") or ""
+    _refuse_expand_beyond_eight_subexpansions(expand)
     # The refusals in the order `_CONTENT_TYPES` records. An empty `type` is no type, and a
     # repeated one is a single value with a comma in it, which names no type.
     limit = _int_param(request, "limit", 25)
@@ -5524,6 +5525,7 @@ async def confluence_content_get(content_id: str, request: Request):
     # leaves the body unexpanded, measured on Confluence Cloud on 2026-10-23; a sent one expands
     # exactly what it names (:func:`_confluence_page`).
     expand = _str_param(request, "expand", None)
+    _refuse_expand_beyond_eight_subexpansions(expand or "")
     if not expand:
         expand = "space,history,version"
     return _confluence_page(conn, request, row, expand, single=True)
@@ -5940,6 +5942,24 @@ def _restriction_expansions(request: Request) -> dict[str, list[list[str]]] | No
     if not items:
         return None
     return _restriction_items(items)
+
+
+def _refuse_expand_beyond_eight_subexpansions(expand: str) -> None:
+    """Refuse an `expand` term of ten or more dotted names, as real's content read and content
+    listing do (measured on Confluence Cloud on 2026-12-21): nine names (`a.b.c.d.e.f.g.h.i`,
+    `space........`, nine segments with eight empty ones) were served on both reads, and ten or
+    more, plain (`a.b.c.d.e.f.g.h.i.j.k.l`), nested
+    (`children.page.space.homepage.children.page.space.homepage.children.page`) or repeated
+    (`ancestors` ten and twelve times, where real answers this ahead of
+    `Cannot recursively expand : ancestors`), were the 400
+    `Expand query parameter cannot have more than 8 sub-expansions`
+    (:func:`errors_atlassian.expand_subexpansion_limit`). The same ten names were served on
+    `content/{id}/child/page`, `space/{key}`, the `space` listing and `search`, so only the
+    content read and the content listing refuse them. A segment counts whatever it holds,
+    empty or not: `space........` is nine."""
+    for term in expand.split(","):
+        if len(term.split(".")) > 9:
+            raise errors_atlassian.expand_subexpansion_limit()
 
 
 def _expands_content_in_restrictions(items: list[str]) -> bool:

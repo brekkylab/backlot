@@ -776,6 +776,17 @@ def cannot_recursively_expand(member: str = "content") -> AtlassianError:
     )
 
 
+def expand_subexpansion_limit() -> AtlassianError:
+    """The 400 a content read and a content listing answer an `expand` term of ten or more
+    dotted names: the service layer's exception. Which terms the two reads refuse, and the
+    measurements, are ``routers.atlassian._refuse_expand_beyond_eight_subexpansions``'s."""
+    return _service_refusal(
+        400,
+        "api.BadRequestException",
+        "Expand query parameter cannot have more than 8 sub-expansions",
+    )
+
+
 def blank_label_name() -> AtlassianError:
     """The space listing's 400 for a `label` naming a blank label: the bare exception string.
     Which values are blank, and the measurement, are ``routers.atlassian.confluence_spaces``'s."""

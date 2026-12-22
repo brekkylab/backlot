@@ -2879,9 +2879,8 @@ def test_github_a_file_body_is_searchable_as_code_and_not_as_an_issue(
     """A string only a file's body holds is reachable through `/search/code` and absent from
     `/search/issues`.
 
-    The two endpoints share one FTS index and split it by `kind`: real GitHub's issue search does
-    not return files, so filtering them out there is right. Until code search existed that filter
-    left a file's body indexed and UNREACHABLE — the only route to it was to already know its path.
+    Real GitHub's issue search does not return files, and the index issue search builds here holds
+    none (see :func:`backlot.store.github_issue_search`).
     """
     c, _ = gh_client
     # 'helper' appears only in codebase/src/pkg/utils.py's content
@@ -3332,12 +3331,14 @@ def test_github_issue_search_reads_a_qualifier_as_real_does(gh_client, gh_admin_
 def test_github_issue_search_fields(tmp_path, admin, indexed, monkeypatch):
     """See :func:`backlot.routers.github._issue_groups`. The two words of a joined
     term can be far apart in one field, even in separate comments on the same issue."""
+    from backlot.routers import github as gh
+
     if not indexed:
         monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
     rows = [
         ("timeout", "the connection drops", []),
         ("no title", "a timeout on a connection", []),
-        ("timeout", "no body", []),
+        ("timeout ÉTÉ", "no body", []),
         ("no title", "no body", ["a timeout"]),
         ("no title", "no body", ["timeout", "connections"]),
         ("connection", "no body", ["timeout"]),
@@ -3371,11 +3372,21 @@ def test_github_issue_search_fields(tmp_path, admin, indexed, monkeypatch):
         "timeout-connection in:title,body": [2],
         "connection-timeout in:comments": [5],
         "timeout-connection in:title": [],
+        "timeout in:TITLE": [1, 3],
+        "timeout in:title in:comments": [1, 3, 4, 5, 6],
+        "timeout in:bogus": [1, 2, 3, 4, 5, 6],
         "connection timeout": [1, 2, 5, 6],
-        **{f"timeout{s}connection": [1, 2, 5, 6] for s in " \t\n"},
-        **{f"timeout{s}connection": [2, 5] for s in "-/,\xa0\u3000\u2028\x85\x1c"},
+        "timeout, connection": [1, 2, 5, 6],
+        "ÉTÉ": [3],
+        **{f"timeout{s}connection": [1, 2, 5, 6] for s in " \t\n\r\f\v"},
+        **{f"timeout{s}connection": [2, 5] for s in "-/,+;(|=&*@#!?\\~^%$<>[{`"},
+        **{f"timeout{s}connection": [2, 5] for s in "\xa0\u2003\u200b\u2014\u2028\u3000\x85"},
+        **{f"timeout{s}connection": [2, 5] for s in "\x1c\x1d\x1e\x1f"},
+        "timeout--connection": [2, 5],
     }
     with corpus_client(tmp_path, records) as (c, settings):
+        # one search per entry, past real's 30-a-minute cap
+        monkeypatch.setattr(gh.get_settings(), "github_enforce_rate_limits", False)
         tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
         token = settings.admin_token if admin else tok(tokens, "bob@acme.com")
         answers = {}
@@ -3389,6 +3400,37 @@ def test_github_issue_search_fields(tmp_path, admin, indexed, monkeypatch):
             answers[q] = result["total_count"], sorted(i["number"] for i in result["items"])
     visible = {q: [n for n in hits if admin or n != 5] for q, hits in expected.items()}
     assert answers == {q: (len(hits), hits) for q, hits in visible.items()}
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_github_issue_search_puts_a_literal_match_first(tmp_path, indexed, monkeypatch):
+    """An issue whose title spells `DOCS-210` comes before one whose title holds `docs` and `210`
+    apart, and more often (see :func:`backlot.store._fts_relevance_order`)."""
+    if not indexed:
+        monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
+    titles = ["tracked elsewhere, for now, as DOCS-210", "docs 210 docs 210"]
+    records = [
+        {
+            "source_type": "github",
+            "doc_id": f"i{n}",
+            "repo": "app",
+            "number": n,
+            "title": title,
+            "content": "no body",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        }
+        for n, title in enumerate(titles, 1)
+    ]
+    with corpus_client(tmp_path, records) as (c, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+
+        def numbers(q):
+            r = c.get("/github/search/issues", headers=h, params={"q": q})
+            return [i["number"] for i in r.json()["items"]]
+
+        assert numbers("DOCS-210") == [1, 2]
+        assert numbers("docs 210") == [2, 1]
 
 
 def test_github_errors_answer_githubs_envelope(gh_client, gh_admin_h, gh_org):

@@ -3746,13 +3746,18 @@ def _issue_author_is(row, value: str) -> bool:
 
 
 def _issue_groups(text: str) -> list[list[str]]:
-    # GitHub GET /search/issues, 2026-12-16: a space, tab or LF lets the
-    # words match across fields. With these eight separators both words occur in
-    # one field, in either order. All conversation comments form one such field.
-    groups = []
-    for match in re.finditer(r"\w+(?:[-/,\xa0\u3000\u2028\x85\x1c]\w+)*", text.lower()):
-        groups.append(re.findall(r"\w+", match.group()))
-    return groups
+    """The words of each term in the free text of an issue search. A term ends at the six characters
+    a qualifier can follow (see :func:`search_issues`), and its words are looked for in one field:
+    the title, the body, or the conversation comments taken together.
+
+    GitHub GET /search/issues on 2026-12-16 and 2026-12-22, in a single repository: `timeout` and
+    `connection` with any of those six between them answered 503. Each of 35 other characters
+    answered 468, among them `-`, `/`, `,`, `+`, `(`, U+00A0 and U+001C, and so did `--`. Both
+    words are in the title or the body of 298 of the 468, in the conversation comments of 168, and
+    in review comments on two pulls, which are not searched here. `.`, `:`, `'` and
+    `_` answered 0 by a rule that was not found. The first three join words here as `-` does."""
+    terms = re.split(r"[ \t\n\r\f\v]+", text)
+    return [words for term in terms if (words := re.findall(r"\w+", term))]
 
 
 def _issue_qual_match(row, quals: dict) -> bool:
@@ -3964,7 +3969,9 @@ async def search_issues(
         requested = {v.lower() for val in quals.get("in", []) for v in val.split(",")}
         fields = ("title", "body", "comments")
         targets = [field for field in fields if field in requested] or fields
-        cand = store.github_issue_search(conn, groups, targets, ids, container) if groups else []
+        cand = (
+            store.github_issue_search(conn, free, groups, targets, ids, container) if groups else []
+        )
     else:
         cand = store.list_documents(conn, "github", container, ids, limit=10_000)
     matched = [r for r in cand if r["kind"] != "file" and _issue_qual_match(r, quals)]

@@ -3508,7 +3508,10 @@ def _gmail_ids(row) -> tuple[str, str]:
 
 def _gmail_message_search(request, caller, mailbox, ids, q):
     conn = auth.conn(request)
-    searched = _gmail_or_groups(_gmail_long_runs(q))
+    # Text joined to a size is split off before an `OR` joins terms: gmail.googleapis.com answered
+    # `larger:100Kthe OR github` with the ids of `larger:100K the OR github`, and
+    # `github OR larger:100Kthe` with those of `github OR larger:100K the` (2026-12-22).
+    searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
     reader = caller.email or _service_email(request)
     if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(
         conn, mailbox, ids, searched, reader
@@ -3705,7 +3708,7 @@ async def gmail_threads_list(user_id: str, request: Request):
     if q.strip():
         # A search returns the THREADS its matches are in: Gmail lists a thread whose match is in a
         # reply, and lists it once even when several of its messages match.
-        searched = _gmail_or_groups(_gmail_long_runs(q))
+        searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
         reader = caller.email or _service_email(request)
         matched = (
             []

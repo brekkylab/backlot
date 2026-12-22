@@ -389,6 +389,7 @@
     },
     "GET /rest/api/3/issue/limit/adf/report": {},
     "GET /rest/api/3/issue/limit/report": {},
+    "GET /rest/api/3/issue/{}/agents/sessions/{}/repositories": {},
     "GET /rest/api/3/issuesecurityschemes": {},
     "GET /rest/api/3/issuesecurityschemes/level": {},
     "GET /rest/api/3/issuesecurityschemes/level/member": {},

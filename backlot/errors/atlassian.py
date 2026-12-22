@@ -2317,11 +2317,14 @@ def not_acceptable(
       (:func:`_jira_tomcat_refusal`)
     - Confluence's Spring services: the `errors` list :func:`confluence_refusal` renders, Tomcat's
       page for every value measured but a `+json` type
-    - its JAX-RS services (``jaxrs``): no body under no `content-type`, and for a header they
-      cannot parse (:func:`_jaxrs_accept`) a 400 saying so, under `text/plain`, in that place too
-      (2026-10-13; a header naming `text/html` comes back with `text/html,` in front of it there,
-      and one whose `q` beside `text/html` cannot be read is a JSON `Internal Server Error` 400,
-      neither of which is copied)
+    - its JAX-RS services (``jaxrs``): no body under no `content-type`, and for a header they cannot
+      parse (:func:`_jaxrs_accept`) an empty 400 under `text/plain`. Measured on Confluence Cloud on
+      2026-12-16 at `search`, `audit`, `settings/lookandfeel`, `longtask` and
+      `/wiki/rest/plugins/1.0/x` with and without credentials: malformed media ranges and quality
+      parameters returned `Content-Length: 0`, as `foo`'s 406 did. Under a header whose first member
+      is `text/html`, real's edge answers that 400 with its own body instead, a JSON "Internal
+      Server Error" where the header names `application/json` and its "Page Unavailable" page where
+      it does not (2026-12-19 at `search`, `audit` and `longtask`), which is not copied.
 
     An unreadable `Accept` is refused as well, its body left out (:func:`rendered`).
     """
@@ -2330,8 +2333,7 @@ def not_acceptable(
             out_of_bounds = jaxrs_out_of_bounds_refusal(accept)
             if out_of_bounds is not None:
                 return out_of_bounds
-            message = f'The HTTP header field "Accept" with value "{accept}" could not be parsed.'
-            return AtlassianError(400, message.encode(), headers={"Content-Type": "text/plain"})
+            return AtlassianError(400, b"", headers={"Content-Type": "text/plain"})
         if accepts(accept, reader="jaxrs" if jaxrs else "spring", produces=produces):
             return None
         if jaxrs:
@@ -2981,9 +2983,14 @@ def _jira_v2_spellings() -> dict[str, str]:
 
     `agents/sessions/search` has none: on 2026-12-10, with no credential and with a
     non-administrator's, every `POST` to `/rest/api/2/agents/sessions/search` drew 404 "No endpoint
-    POST /rest/api/2/agents/sessions/search."
+    POST /rest/api/2/agents/sessions/search." Nor has `issue/{}/agents/sessions/{}/repositories`:
+    on 2026-12-21, with no credential and with a non-administrator's, a `GET` and a `POST` there
+    under `/rest/api/2` drew 404 "No endpoint GET …" and "No endpoint POST …".
     """
-    listed = {e["operation"] for e in _JIRA_BASELINE} | {"POST /rest/api/2/agents/sessions/search"}
+    listed = {e["operation"] for e in _JIRA_BASELINE} | {
+        "POST /rest/api/2/agents/sessions/search",
+        "GET /rest/api/2/issue/{}/agents/sessions/{}/repositories",
+    }
     spellings = {}
     for e in _JIRA_BASELINE:
         method, path = e["operation"].split(" ", 1)
@@ -3751,10 +3758,14 @@ def head_content_length(request: Request, status_code: int) -> bool:
     beside it declares the same (`myself`, 2026-09-30), and its 500 page (:func:`jira_oops_page`,
     on `serverInfo` and `myself`, 2026-10-13). Confluence's 406 declares its length but
     on `search` (Tomcat's page on `space`, 441 bytes, and nothing on `search`'s empty one,
-    2026-10-13). Its 401 for a Basic value it cannot read declares one, on `search` as elsewhere:
-    on 2026-11-09 a `HEAD` with `Authorization: Basic !!!` at `space`, `space/{key}`, `content`,
-    `search` (with a `cql` and without), `user/current`, `nosuch` and `api/v2/spaces` answered 401
-    with `content-length: 437`, the length of Tomcat's 401 page each `GET` sends.
+    2026-10-13) and the plugins REST API (2026-12-16 and 2026-12-17). Its 401 for a Basic value it
+    cannot read declares one, on `search` as elsewhere: on 2026-11-09 a `HEAD` with
+    `Authorization: Basic !!!` at `space`, `space/{key}`, `content`, `search` (with a `cql` and
+    without), `user/current`, `nosuch` and `api/v2/spaces` answered 401 with `content-length: 437`,
+    the length of Tomcat's 401 page each `GET` sends.
+
+    ``request.state.confluence_plugins_406`` is set by
+    ``routers.atlassian._confluence_plugins_answer``.
     """
     if status_code == 401:
         return True
@@ -3762,6 +3773,8 @@ def head_content_length(request: Request, status_code: int) -> bool:
     if not is_confluence(path):
         return status_code == 500
     if _instance(path) == _CONFLUENCE_HEAD_NO_LENGTH:
+        return False
+    if status_code == 406 and getattr(request.state, "confluence_plugins_406", False):
         return False
     return 200 <= status_code < 300 or status_code == 406
 

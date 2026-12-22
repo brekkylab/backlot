@@ -4,7 +4,7 @@
     "https://developer.atlassian.com/cloud/jira/platform/swagger-v3.v3.json",
     "https://developer.atlassian.com/cloud/jira/platform/swagger.v3.json"
   ],
-  "measured": "2026-12-10",
+  "measured": "2026-12-21",
   "operations": [
     {
       "operation": "DELETE /rest/api/2/attachment/{}",
@@ -3786,6 +3786,14 @@
       }
     },
     {
+      "operation": "GET /rest/api/3/issue/{}/agents/sessions/{}/repositories",
+      "id": "getRepositories",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap",
+      "note": "Read off Atlassian's own v3 document on 2026-12-21: `getRepositories`, marked `x-experimental`, whose description says \"Every read checks access to the work item, that the session is associated with this work item, that the agent is supported, that you started it, and that a supported repository action is currently pending.\" No corpus holds an agent session, so a served route would answer with data no measured 200 could check. Measured against a live Jira Cloud site on 2026-12-21 as a non-administrator who can browse the work item, with a well-formed UUID as the conversation id: a `GET`, with no query and with `repositorySearch`, draws an empty 404 typed `text/html;charset=UTF-8`, as it does for a key that names nothing, so the route exists where the feature is not enabled; a `POST` draws 405 \"Method 'POST' is not supported.\" with `Allow: GET`. With no credential on the same date, a `POST` of `{}` typed `application/json` or of `x` typed `text/plain` draws the same 405, ahead of the 401, and a `GET` draws the 401 \"Client must be authenticated to access this resource.\", typed `text/html;charset=UTF-8` under `Accept: */*` and `application/json;charset=UTF-8` under `Accept: application/json`. The v2 document does not publish it, and a `GET` or `POST` on `/rest/api/2/issue/{}/agents/sessions/{}/repositories`, with a credential and without, draws 404 \"No endpoint GET /rest/api/2/\u2026\" or \"No endpoint POST /rest/api/2/\u2026\" on 2026-12-21."
+    },
+    {
       "operation": "GET /rest/api/3/issue/{}/changelog",
       "id": "getChangeLogs",
       "status": "missing",
@@ -4311,10 +4319,6 @@
       "id": "searchProjects",
       "status": "implemented",
       "params": {
-        "expand": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "id": {
           "kind": "missing_param",
           "severity": "gap"
@@ -4322,7 +4326,7 @@
         "nullsLast": {
           "kind": "missing_param",
           "severity": "gap",
-          "note": "Jira's description: \"EXPERIMENTAL. When true, projects without an issue update are sorted last when ordering by `lastIssueUpdatedTime`, in either direction. Ignored for other `orderBy` fields. Requires `expand=insight`, otherwise no project has issue update data to sort by.\" Backlot neither sorts by `lastIssueUpdatedTime` nor serves `expand=insight` (`orderBy` and `expand` are gaps on this operation), so there is no order for it to change. `jira_project_search` reads it for the 400 Jira gives a value that does not convert, with or without a credential (Jira Cloud, 2026-12-02), and for nothing else."
+          "note": "Jira's description: \"EXPERIMENTAL. When true, projects without an issue update are sorted last when ordering by `lastIssueUpdatedTime`, in either direction. Ignored for other `orderBy` fields. Requires `expand=insight`, otherwise no project has issue update data to sort by.\" Backlot does not sort by `lastIssueUpdatedTime` (`orderBy` is a gap on this operation), so there is no order for it to change. `jira_project_search` reads it for the 400 Jira gives a value that does not convert, with or without a credential (Jira Cloud, 2026-12-02), and for nothing else."
         },
         "orderBy": {
           "kind": "missing_param",

@@ -1563,6 +1563,13 @@ _FORBIDDEN_ROWS = [
     ("POST", _PAIRS_READ, False, "text/html", 406, None, True, True, True),
     ("POST", _PAIRS_READ, False, "application/xml", 406, None, False, True, True),
     ("POST", _REPORT, False, "text/html", 406, None, True, True, True),
+    ("GET", "/account-info/v3/details", True, "text/html", 406, None, True, True, True),
+    ("GET", "/account-info/v3/details", False, "application/xml", 406, None, False, True, True),
+    ("GET", "/crm/v3/owners", True, "text/html", 406, None, True, True, True),
+    ("GET", "/crm/v3/owners", False, "bogus", 406, None, False, True, True),
+    ("GET", "/crm/v3/properties/contacts", True, "text/html", 406, None, True, True, True),
+    ("GET", "/crm/v3/lists/1/memberships", True, "text/html", 406, None, True, True, True),
+    ("GET", "/crm/v3/lists/1/memberships", False, "bogus", 406, None, False, True, True),
 ]
 
 
@@ -4863,6 +4870,31 @@ def test_hubspot_refuses_the_account_owner_property_and_list_reads_without_a_key
         answered[path] = (r.status_code, _body(r)["category"], r.headers.get(_AUTH_FAILURE))
     refused = (401, "INVALID_AUTHENTICATION", "401 Unauthorized")
     assert answered == {path: refused for _, path, _ in _ACCOUNT_AND_LIST_READS}
+
+
+def test_hubspot_puts_nosniff_on_the_account_owner_property_and_membership_answers(client, admin_h):
+    """`nosniff` on each read `_NOSNIFF_READS` in `backlot.routers.hubspot` names, with the key and
+    without it, and on the properties' 400, where the objects listing has no such header."""
+    members = _lists_by_name(client, admin_h)[("0-1", "Key accounts")]
+    paths = [
+        "/hubspot/account-info/v3/details",
+        "/hubspot/crm/v3/owners",
+        "/hubspot/crm/v3/properties/contacts",
+        f"/hubspot/crm/v3/lists/{members}/memberships",
+    ]
+    for path in paths:
+        for headers, status in ((admin_h, 200), ({}, 401)):
+            r = client.get(path, headers=headers)
+            got = (r.status_code, r.headers.get("x-content-type-options"))
+            assert got == (status, "nosniff"), path
+    r = client.get(
+        "/hubspot/crm/v3/properties/contacts",
+        headers=admin_h,
+        params={"dataSensitivity": "bogus"},
+    )
+    assert (r.status_code, r.headers.get("x-content-type-options")) == (400, "nosniff")
+    r = client.get("/hubspot/crm/v3/objects/contacts", headers=admin_h)
+    assert r.headers.get("x-content-type-options") is None
 
 
 def test_hubspot_serves_the_accounts_details(client, admin_h):

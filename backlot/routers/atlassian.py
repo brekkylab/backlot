@@ -4919,7 +4919,8 @@ async def confluence_cql_search(request: Request):
     # name a value and for the reading below
     account = synth.atlassian_account_id(caller.email) if caller.email else None
     now = datetime.now(timezone.utc)
-    cannot_run = _cql_cannot_run(tokens, account, now)
+    trace = request_ids(request)["atl-traceid"]
+    cannot_run = _cql_cannot_run(tokens, account, now, trace) or _cql_order_failure(tokens)
     if cannot_run is not None:
         raise cannot_run
 
@@ -7583,6 +7584,20 @@ _CQL_UNORDERED_FIELDS = frozenset(
         "text",
     )
 )
+# The fields `order by` fails on with a 500, by their lower-case spelling, each with the handler
+# and the name real's message carries: real answered `type = page order by <field>` with
+# `<handler> supports ordering but does not implement buildOrder for <name>` for each of them
+# (Confluence Cloud, 2026-11-28).
+_CQL_ORDER_NOT_BUILT = {
+    "approvalstatus": ("ApprovalStatusFieldHandler", "approvalStatus"),
+    "embeddedproduct": ("EmbeddedProductFieldHandler", "embeddedProduct"),
+    "fileextension": ("FileExtensionFieldHandler", "fileExtension"),
+    "generatedby": ("GeneratedByFieldHandler", "generatedby"),
+    "pagestatus": ("ContentStateNameFieldHandler", "pageStatus"),
+    "publiclinkstatus": ("PublicLinkStatusFieldHandler", "publicLinkStatus"),
+    "space.category": ("SpaceCategoryFieldHandler", "space.category"),
+    "subtype": ("SubTypeFieldHandler", "subtype"),
+}
 # The 58 fields in the fixed order the Did-you-mean tie-break reads: by first letter, then
 # shorter first, with the same-length ties in the order real offers them (measured on
 # Confluence Cloud on 2026-11-04): `created, content, creator`, `favorite, filesize`,
@@ -7794,7 +7809,7 @@ def _cql_relative_date(value: str) -> tuple[int, str] | None:
     return amount, value[-1]
 
 
-def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
+def _cql_function_cannot_run(name: str, args: list[tuple[str, str]], trace: str = ""):
     """The refusal a call of ``name`` with ``args`` is answered with where it cannot run, or None
     for one that runs: `currentSpace()` for want of a space, a date function whose argument is
     empty once trimmed (``errors.atlassian.cql_relative_date_empty``), real cannot read as a
@@ -7807,9 +7822,20 @@ def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
     digits: `id in recentlyViewedContent(5, x)` answered `Invalid offset : x` (Confluence Cloud,
     2026-11-25 and 2026-11-26), and `1.5`, `" 6"`, `2147483648` and `"-2147483649"` for the `x`
     the same naming the offset with its quotes off, where `"+1"` and `"٥"` ran (2026-11-28). A
-    reserved word for the count is :func:`_cql_refusal`'s, read before this. `currentContent()`
-    runs on this route, and `currentUser()`, `now()` and `recentlyViewedContent()` run with what
-    the route has."""
+    count that is no Java `int` is the invalid size limit too, `2147483648` by name, and so is one
+    past a `long`: `9223372036854775808` answered `Invalid size limit : 9223372036854775808` bare
+    and quoted (2026-12-21). A count of zero runs, and any other is added to its offset as a Java
+    `int` adds: a sum below 1 is ``errors.atlassian.cql_recents_limit_exceeded``, whose id is
+    derived from ``trace``, one past 200 ``cql_recents_page_size_exceeded``, and a negative offset
+    under any other sum ``cql_recents_offset_out_of_bounds``. Measured on Confluence Cloud
+    `GET /wiki/rest/api/search`: on 2026-11-28 `(201)`, `(1, 200)`, `(200, 1)`, `(5, 196)`,
+    `(5, "196")` and `(5, 2147483642)` answered the page size, `(5, 2147483643)`, `(5, 2147483647)`
+    and `(5, "-2147483648")` the exceeded limit and `(5, "-1")` the 500, where `(200)`, `(200, 0)`
+    and `(0, 201)` ran; on 2026-12-22 `("-1")`, `("-1", 1)` and `(5, "-5")` answered the exceeded
+    limit and `("-1", 202)` the page size, where `("-1", 2)` and `(0, "-1")` ran. A reserved word
+    for the count is :func:`_cql_refusal`'s, read before this. `currentContent()` runs on this
+    route, and `currentUser()`, `now()` and `recentlyViewedContent()` run with what the route
+    has."""
     if name == "currentSpace":
         return errors_atlassian.cql_function_needs_context(name, "space")
     if name in _CQL_DATE_FUNCTIONS and args:
@@ -7826,12 +7852,27 @@ def _cql_function_cannot_run(name: str, args: list[tuple[str, str]]):
         kind, text = args[0]
         if kind == "WORD" or kind == "NUMBER" and "." in text:
             return errors_atlassian.cql_invalid_size_limit(text)
+        value = _cql_unquote(kind, text) if kind == "QUOTED" else text
+        count = _parse_long(value)
+        if count is None or not JAVA_INT[0] <= count <= JAVA_INT[1]:
+            return errors_atlassian.cql_invalid_size_limit(value)
+        offset = 0
         if len(args) == 2:
             kind, text = args[1]
             value = _cql_unquote(kind, text) if kind == "QUOTED" else text
             offset = _parse_long(value) if kind in ("NUMBER", "QUOTED") else None
             if offset is None or not JAVA_INT[0] <= offset <= JAVA_INT[1]:
                 return errors_atlassian.cql_invalid_offset(value)
+        if count != 0:
+            total = (count + offset - JAVA_INT[0]) % 2**32 + JAVA_INT[0]
+            if total < 1:
+                return errors_atlassian.cql_recents_limit_exceeded(
+                    synth._digest(f"cql-error:{trace}")[:32]
+                )
+            if total > 200:
+                return errors_atlassian.cql_recents_page_size_exceeded()
+            if offset < 0:
+                return errors_atlassian.cql_recents_offset_out_of_bounds(offset)
     return None
 
 
@@ -8491,7 +8532,9 @@ def _cql_search_refuses(field: str, operator: str, kind: str, text: str, call) -
     return shape in _CQL_SEARCH_REFUSES.get((field, operator), ())
 
 
-def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now: datetime):
+def _cql_cannot_run(
+    tokens: list[tuple[str, str]], current_user: str | None, now: datetime, trace: str = ""
+):
     """The refusal real answers a CQL it reads but cannot run, or None for one it runs, after
     :func:`_cql_refusal` and before :func:`_cql_search_after`: a function that cannot run, among
     them a date function whose relative date :func:`_cql_apply_offset` fails on, an escaped end
@@ -8532,7 +8575,7 @@ def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now
             except _CQLFunctionError:
                 continue
             if name in _CQL_FUNCTIONS:
-                fault = _cql_function_cannot_run(name, args)
+                fault = _cql_function_cannot_run(name, args, trace)
                 if fault is None and name in _CQL_DATE_FUNCTIONS and args:
                     moment, fault = _cql_date_function_moment(name, args, now)
                     refused = refused or fault is None and _cql_searched_instant(moment) is None
@@ -8557,6 +8600,24 @@ def _cql_cannot_run(tokens: list[tuple[str, str]], current_user: str | None, now
     for field, operator, values in clauses:
         if any(_cql_search_refuses(field, operator, *value[1:]) for value in values):
             return errors_atlassian.search_cursor_refused()
+    return None
+
+
+def _cql_order_failure(tokens: list[tuple[str, str]]):
+    """The failure real answers `order by` a field it cannot order by with, or None: a 500 for the
+    first field of :data:`_CQL_ORDER_NOT_BUILT` and a 501 for `space`, in any case, wherever it
+    stands in the order: `type = page order by title desc, Space ASC` answered the 501 and
+    `type = page order by title, approvalstatus` the 500 (Confluence Cloud, 2026-12-21). It is read
+    after :func:`_cql_refusal`, as `bogus = x order by space` answered the unknown field (Confluence
+    Cloud, 2026-11-28), and here after :func:`_cql_cannot_run` too, which was not measured."""
+    words = [text.lower() if kind == "WORD" else None for kind, text in tokens]
+    for at in range(len(words) - 1):
+        if words[at : at + 2] == ["order", "by"]:
+            for field in words[at + 2 :]:
+                if field in _CQL_ORDER_NOT_BUILT:
+                    return errors_atlassian.cql_order_not_built(*_CQL_ORDER_NOT_BUILT[field])
+                if field == "space":
+                    return errors_atlassian.cql_order_not_supported(field)
     return None
 
 

@@ -18114,6 +18114,15 @@ _CQL_NOT_PARSED = "Could not parse cql : "
 _CQL_CURRENT_SPACE = (
     "Unable to execute function 'currentSpace', the required contexts were not present : space"
 )
+_CQL_RECENTS_PAGE_SIZE = "Recents CQL query page size exceeds limit"
+# The error list real answers with carries an id of 32 hex digits, which the test below reads by
+# its shape.
+_CQL_ERROR_ID = re.compile(r'"id":"[0-9a-f]{32}"')
+_CQL_RECENTS_EXCEEDED = (
+    '{"errors":[{"id":"<32 hex digits>","status":400,"code":"EXCEEDED_PARAMETER_MAX_VALUE",'
+    '"title":"You have exceeded the acceptable limit"}]}'
+)
+_CQL_BOGUS_FIELD = "No field exists with the name: 'bogus'"
 _CQL_NO_SINGLE_VALUE = (
     "Unable to execute function 'recentlyViewedContent', "
     "expecting a function that returns a single value"
@@ -18276,6 +18285,11 @@ _CQL_PARSE_ROWS = [
             ("space.key in (x, currentUser())", "space.key in ( 'x' , currentUser() )"),
             ("id in recentlyViewedContent(5)", "id in recentlyViewedContent ( 5 )"),
             ("id in recentlyViewedContent(50)", "id in recentlyViewedContent ( 50 )"),
+            ("id in recentlyViewedContent(200)", "id in recentlyViewedContent ( 200 )"),
+            ("id in recentlyViewedContent(200, 0)", "id in recentlyViewedContent ( 200 , 0 )"),
+            ("id in recentlyViewedContent(0, 201)", "id in recentlyViewedContent ( 0 , 201 )"),
+            ('id in recentlyViewedContent(0, "-1")', 'id in recentlyViewedContent ( 0 , "-1" )'),
+            ('id in recentlyViewedContent("-1", 2)', 'id in recentlyViewedContent ( "-1" , 2 )'),
             ("id in recentlyViewedContent(5, 6)", "id in recentlyViewedContent ( 5 , 6 )"),
             ("id in recentlyViewedContent(5,6)", "id in recentlyViewedContent ( 5 , 6 )"),
             (
@@ -18678,6 +18692,30 @@ _CQL_PARSE_ROWS = [
             ('id in recentlyViewedContent(5, " 6")', "Invalid offset :  6"),
             ("id in recentlyViewedContent(5, 2147483648)", "Invalid offset : 2147483648"),
             ('id in recentlyViewedContent(5, "-2147483649")', "Invalid offset : -2147483649"),
+            ("id in recentlyViewedContent(2147483648)", "Invalid size limit : 2147483648"),
+            *[
+                (
+                    f"id in recentlyViewedContent({count})",
+                    "Invalid size limit : 9223372036854775808",
+                )
+                for count in ("9223372036854775808", '"9223372036854775808"')
+            ],
+            *[
+                (f"id in recentlyViewedContent({pair})", _CQL_RECENTS_EXCEEDED)
+                for pair in ('"-1"', '"-1", 1', '5, "-5"')
+            ],
+            ('id in recentlyViewedContent("-1", 202)', _CQL_RECENTS_PAGE_SIZE),
+            *[
+                (f"id in recentlyViewedContent({pair})", _CQL_RECENTS_PAGE_SIZE)
+                for pair in ("201", "1, 200", "200, 1", "5, 196", '5, "196"', "5, 2147483642")
+            ],
+            *[
+                (f"id in recentlyViewedContent(5, {offset})", _CQL_RECENTS_EXCEEDED)
+                for offset in ("2147483643", "2147483647", '"-2147483648"')
+            ],
+            ("id in recentlyViewedContent(5, 196) and bogus = x", _CQL_BOGUS_FIELD),
+            ("bogus = x and id in recentlyViewedContent(5, 196)", _CQL_BOGUS_FIELD),
+            ("bogus = x order by space", _CQL_BOGUS_FIELD),
             ("id in recentlyViewedContent(5, 6, 7)", _CQL_NOT_PARSED),
             ("id in recentlyViewedContent(-1)", _CQL_NOT_PARSED),
             ("id in recentlyViewedContent(-1.5)", _CQL_NOT_PARSED),
@@ -21509,15 +21547,50 @@ _CQL_PARSE_ROWS = [
                     'created > now("2147483647y") and id = abc',
                 )
             ],
+            (
+                'id in recentlyViewedContent(5, "-1")',
+                "java.lang.IndexOutOfBoundsException: fromIndex = -1",
+            ),
+            *[
+                (
+                    f"type = page order by {field}",
+                    "java.lang.IllegalStateException: com.atlassian.confluence.plugins.cql.fields."
+                    f"{handler} supports ordering but does not implement buildOrder for {name}",
+                )
+                for field, handler, name in [
+                    ("approvalstatus", "ApprovalStatusFieldHandler", "approvalStatus"),
+                    ("embeddedproduct", "EmbeddedProductFieldHandler", "embeddedProduct"),
+                    ("fileextension", "FileExtensionFieldHandler", "fileExtension"),
+                    ("generatedby", "GeneratedByFieldHandler", "generatedby"),
+                    ("pagestatus", "ContentStateNameFieldHandler", "pageStatus"),
+                    ("publiclinkstatus", "PublicLinkStatusFieldHandler", "publicLinkStatus"),
+                    ("space.category", "SpaceCategoryFieldHandler", "space.category"),
+                    ("subtype", "SubTypeFieldHandler", "subtype"),
+                ]
+            ],
+            (
+                "type = page order by title, approvalstatus",
+                "java.lang.IllegalStateException: com.atlassian.confluence.plugins.cql.fields."
+                "ApprovalStatusFieldHandler supports ordering but does not implement buildOrder for "
+                "approvalStatus",
+            ),
         ]
+    ],
+    *[
+        (cql, 501, "java.lang.UnsupportedOperationException: space does not support ordering")
+        for cql in (
+            "type = page order by space",
+            "type = page order by Space",
+            "type = page order by title desc, Space ASC",
+        )
     ],
 ]
 
 
 def test_confluence_cql_search_reads_the_query_as_real_does(client, admin_h):
     """The rows `_CQL_PARSE_ROWS` records, each in JSON, and each refusal with the `data` object of
-    a service refusal but `_REFUSED`, the search service's, and a `java.lang` exception's 500, which
-    carry none."""
+    a service refusal but `_REFUSED`, the search service's, and a `java.lang` exception's 500 or
+    501, which carry none."""
 
     def answer(status, written):
         media = "application/json"
@@ -21534,6 +21607,8 @@ def test_confluence_cql_search_reads_the_query_as_real_does(client, admin_h):
         r = client.get("/atlassian/wiki/rest/api/search", headers=admin_h, params={"cql": cql})
         kind = r.headers["content-type"]
         body = r.json() if kind == "application/json" else r.text
+        if r.status_code == 400:
+            body["message"] = _CQL_ERROR_ID.sub('"id":"<32 hex digits>"', body["message"])
         answered[cql] = (r.status_code, kind, body["cqlQuery"] if r.status_code == 200 else body)
     assert len(answered) == len(_CQL_PARSE_ROWS)
     assert answered == {cql: answer(status, written) for cql, status, written in _CQL_PARSE_ROWS}

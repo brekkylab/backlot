@@ -146,7 +146,7 @@ Field names are snake_case, as Fireflies' own schema has them. Full introspectio
 
 | Endpoint | Notes |
 |---|---|
-| `search/issues` | `q`: free text + `repo:` `is:` `state:` `type:` `label:` `author:`, and a `-` before `label:`, `author:`, `state:` or `is:merged` leaving out what it names, as real does; `search_type`: `semantic` and `hybrid` are answered as real answers them, over lexical matches |
+| `search/issues` | `q`: free text over the title, the body and the conversation comments, words with no space between them (`timeout-connection`) all in one of the three, + `in:title` `in:body` `in:comments` `repo:` `is:` `state:` `type:` `label:` `author:`, and a `-` before `label:`, `author:`, `state:` or `is:merged` leaving out what it names, as real does; `search_type`: `semantic` and `hybrid` are answered as real answers them, over lexical matches |
 | `search/code` | `q`: free text over a file's body and path + `repo:` `path:` `filename:` `extension:` `in:file`/`in:path` |
 | `orgs/{org}` | |
 | `orgs/{org}/repos` | `type`, `sort`, `direction`: real's enums and defaults, each direction as measured; `created`, `updated` and `pushed` are one derived order here |
@@ -737,7 +737,7 @@ Root `Query` fields:
 | `viewer` | |
 
 Plus the `Team.{issues,members,memberships,states,labels,projects,cycles}`,
-`User.{teamMemberships,teams}` and `Issue.{comments,labels,children,relations,inverseRelations,attachments,releases}`
+`User.{assignedIssues,createdIssues,teamMemberships,teams}` and `Issue.{comments,labels,children,relations,inverseRelations,attachments,releases}`
 connections, `Team.membership(userId:)`, and the by-id roots (`user`, `workflowState`, `project`, `issueLabel`, `cycle`,
 `release`, `attachment`, `issueRelation`, `teamMembership`) the official SDK's lazy relation accessors
 call.

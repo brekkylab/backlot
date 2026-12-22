@@ -3220,7 +3220,7 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         phrase = len(free) >= 2 and free[0] == '"' and free[-1] == '"'
         term = free[1:-1] if phrase else free
         cand = store.search_documents(
-            conn, term, "gmail", ids, limit=10_000, offset=0, container=mailbox, phrase=phrase
+            conn, term, "gmail", ids, limit=None, container=mailbox, phrase=phrase
         )
     else:
         # No free text. If the query pins a date range (after:/before:), filter created_ts in SQL:
@@ -3231,7 +3231,7 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         # list_gmail_in_range for BOTH the date-pinned and the open-ended case (lo=hi=None): its
         # created_ts DESC, id order is the newest-first listing real Gmail returns — the plain
         # list_documents path ordered by id (a hash), scattering the listing by date.
-        cand = store.list_gmail_in_range(conn, mailbox, lo, hi, ids, limit=100_000)
+        cand = store.list_gmail_in_range(conn, mailbox, lo, hi, ids)
     sizes = {k: ops.pop(k) for k in ("larger", "smaller", "-larger", "-smaller") if k in ops}
     rows = [r for r in cand if _gmail_op_match(r, ops)]
     if sizes:
@@ -3240,7 +3240,7 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         # The same search the word alone runs, so `-probe` leaves out what `probe` answers.
         # A quoted phrase of several words is matched adjacently, as a quoted free-text term is.
         hits = store.search_documents(
-            conn, word, "gmail", ids, limit=100_000, offset=0, container=mailbox, phrase=" " in word
+            conn, word, "gmail", ids, limit=None, container=mailbox, phrase=" " in word
         )
         excluded = {row["id"] for row in hits}
         rows = [row for row in rows if row["id"] not in excluded]
@@ -3508,7 +3508,10 @@ def _gmail_ids(row) -> tuple[str, str]:
 
 def _gmail_message_search(request, caller, mailbox, ids, q):
     conn = auth.conn(request)
-    searched = _gmail_or_groups(_gmail_long_runs(q))
+    # Text joined to a size is split off before an `OR` joins terms: gmail.googleapis.com answered
+    # `larger:100Kthe OR github` with the ids of `larger:100K the OR github`, and
+    # `github OR larger:100Kthe` with those of `github OR larger:100K the` (2026-12-22).
+    searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
     reader = caller.email or _service_email(request)
     if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(
         conn, mailbox, ids, searched, reader
@@ -3705,7 +3708,7 @@ async def gmail_threads_list(user_id: str, request: Request):
     if q.strip():
         # A search returns the THREADS its matches are in: Gmail lists a thread whose match is in a
         # reply, and lists it once even when several of its messages match.
-        searched = _gmail_or_groups(_gmail_long_runs(q))
+        searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
         reader = caller.email or _service_email(request)
         matched = (
             []

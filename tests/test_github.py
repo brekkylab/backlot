@@ -2481,6 +2481,62 @@ def test_github_a_forked_pulls_head_is_not_a_branch_of_the_base_repo(gh_client, 
     assert "chore/own-head-repo" in names
     assert c.get(f"{base}/branches/chore/own-head-repo", headers=gh_admin_h).status_code == 200
 
+    # Each end names its repository's owner as `user` and sends that repository as `repo`. The
+    # measurement is the one `_fork_repo_obj` records.
+    repository = c.get(base, headers=gh_admin_h).json()
+    unstated = next(p for p in pulls if p["head"]["ref"] == "fix/argv")
+    single = c.get(f"{base}/pulls/{forked['number']}", headers=gh_admin_h).json()
+    for pull in (forked, own, unstated, single):
+        assert pull["base"]["user"] == repository["owner"]
+        assert pull["base"]["repo"] == repository
+    for pull in (own, unstated):
+        assert pull["head"]["user"] == repository["owner"]
+        assert pull["head"]["repo"] == repository
+    assert single["head"] == forked["head"]
+    fork = forked["head"]["repo"]
+    assert forked["head"]["user"] == fork["owner"]
+    assert (fork["owner"]["login"], fork["owner"]["type"]) == ("outsider", "User")
+    assert fork["owner"]["login"] != forked["user"]["login"]  # not the author, whose fork it isn't
+    assert (fork["name"], fork["fork"], fork["private"]) == (
+        "diffable",
+        True,
+        repository["private"],
+    )
+    assert fork["clone_url"] == "https://github.com/outsider/diffable.git"
+    assert fork["id"] != repository["id"]
+
+
+def test_github_a_fork_owner_is_one_account_across_the_pulls_from_it(tmp_path):
+    s = build_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "github",
+                "doc_id": f"gh-{head}",
+                "repo": "forked",
+                "subtype": "pull_request",
+                "title": head,
+                "content": "body",
+                "visibility": "public",
+                "author_email": author,
+                "state": "open",
+                "head": head,
+                "head_repo": "ava/forked",
+                "base": "main",
+            }
+            # a pull from `ava/forked` by its owner, and one by bob
+            for head, author in (("a", "ava@acme.com"), ("b", "bob@acme.com"))
+        ],
+    )
+    with client_for(s, reload=True) as c:
+        admin = {"Authorization": f"Bearer {s.admin_token}"}
+        org = c.get("/_meta/users", headers=admin).json()["org"]
+        pulls = c.get(f"/github/repos/{org}/forked/pulls", headers=admin).json()
+    own, hers = sorted(pulls, key=lambda p: p["head"]["ref"])
+    assert own["head"]["user"] == own["user"]  # the author owns the fork
+    assert hers["head"]["user"] == own["user"]  # the same fork, another author's pull
+    assert hers["head"]["repo"] == own["head"]["repo"]
+
 
 def test_github_branch_listing_omits_a_merged_pulls_head_ref(client, admin_h, org):
     """A merged pull's head branch is gone; its base branch is not.

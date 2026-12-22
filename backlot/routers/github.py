@@ -5290,8 +5290,20 @@ async def list_pulls(
     page, per_page = _clamp(page, per_page)
     start = (page - 1) * per_page
     ab = _api_base(request)
+    # one repository object for the whole page: every row's `base.repo` is this repository
+    base_repo = _repo_obj(conn, owner, repo, ab)
     body = [
-        _pr_obj(conn, owner, repo, r, ab, ids=ids, version=_version(request), listing=True)
+        _pr_obj(
+            conn,
+            owner,
+            repo,
+            r,
+            ab,
+            ids=ids,
+            version=_version(request),
+            listing=True,
+            base_repo=base_repo,
+        )
         for r in prs[start : start + per_page]
     ]
     return _paged(
@@ -6769,6 +6781,44 @@ def _repo_obj(
     }
 
 
+def _fork_repo_obj(conn, full_name: str, base_repo: dict, author: dict, api_base: str = "") -> dict:
+    """The fork a pull's head lives in, as `head.repo` names it.
+
+    A corpus states a fork only as the `head_repo` of a pull, so this carries the members that
+    name no route of Backlot's and nothing a route would have to answer for. Its owner is the
+    account the fork's login names, the pull's author or another of the corpus's users, so a login
+    keeps one `id` across the pulls from its fork; a login no user has is a `User` with that login.
+    Measured on api.github.com, 2026-12-15, over the open and closed pulls of four public
+    repositories (690 pulls): `base.user` was always the repository's owner and `base.repo` the
+    repository's object, a same-repo head named the same, and on 421 pulls from a live fork
+    `head.user` was the fork's owner and `head.repo` that fork's repository object.
+    """
+    fork_owner, name = full_name.split("/", 1)
+    if fork_owner == author["login"]:
+        owner_obj = author
+    else:
+        email = next(
+            (e for e in store.all_user_emails(conn) if synth.github_login(e) == fork_owner),
+            f"{fork_owner}@fork",
+        )
+        owner_obj = _gh_user(email, api_base)
+    rid = synth.github_user_id(full_name)
+    return {
+        "id": rid,
+        "node_id": synth.node_id("Repository", rid),
+        "name": name,
+        "full_name": full_name,
+        "private": base_repo["private"],
+        "owner": owner_obj,
+        "html_url": f"https://github.com/{full_name}",
+        "fork": True,
+        "clone_url": f"https://github.com/{full_name}.git",
+        "ssh_url": f"git@github.com:{full_name}.git",
+        "git_url": f"git://github.com/{full_name}.git",
+        "svn_url": f"https://github.com/{full_name}",
+    }
+
+
 def _resolve(conn, repo: str, number: int, ids):
     """One issue/PR by its served number, ACL-scoped — a PRIMARY KEY lookup (see
     store.github_by_number).
@@ -7011,6 +7061,7 @@ def _pr_obj(
     files=None,
     version: str = DEFAULT_API_VERSION,
     listing: bool = False,
+    base_repo: dict | None = None,
 ) -> dict:
     """A pull, in real GitHub's PULL shape — see ``_shared_obj`` for why that is not the issue's.
 
@@ -7022,6 +7073,9 @@ def _pr_obj(
     how a caller reaches a pull's sub-resources without assembling URLs from parts, which is what
     hypermedia is for. Every href here names a route Backlot serves, so following one gets an
     answer rather than a 404 — ``review_comment`` excepted, which real serves as a template too.
+
+    ``base_repo`` is this repository's :func:`_repo_obj`, which a listing builds once for its page
+    rather than once for each row; a single pull leaves it to be built here.
     """
     obj = _shared_obj(conn, owner, repo, row, api_base, version)
     obj["labels"] = [{key: label[key] for key in _PULL_LABEL_ORDER} for label in obj["labels"]]
@@ -7062,6 +7116,12 @@ def _pr_obj(
     head_repo = row["head_repo"] or f"{owner}/{repo}"
     head_owner = head_repo.split("/", 1)[0]
     base_branch = _default_branch(conn, repo)
+    if base_repo is None:
+        base_repo = _repo_obj(conn, owner, repo, api_base)
+    if head_repo == base_repo["full_name"]:
+        head_side_repo = base_repo
+    else:
+        head_side_repo = _fork_repo_obj(conn, head_repo, base_repo, obj["user"], api_base)
     obj.update(
         {
             # A PR's issue view and its pull view are two DISTINCT nodes on real GitHub, so this
@@ -7087,15 +7147,15 @@ def _pr_obj(
                 "ref": row["head_ref"] or _UNSTATED_HEAD_REF,
                 "sha": sha,
                 "label": f"{head_owner}:{row['head_ref'] or _UNSTATED_HEAD_REF}",
-                "user": obj["user"],
-                "repo": {"full_name": head_repo},
+                "user": head_side_repo["owner"],
+                "repo": head_side_repo,
             },
             "base": {
                 "ref": row["base_ref"] or base_branch,
                 "sha": sha[::-1],
                 "label": f"{owner}:{row['base_ref'] or base_branch}",
-                "user": obj["user"],
-                "repo": {"full_name": f"{owner}/{repo}"},
+                "user": base_repo["owner"],
+                "repo": base_repo,
             },
             "url": self_url,
             "diff_url": f"https://github.com/{owner}/{repo}/pull/{number}.diff",

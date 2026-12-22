@@ -14941,7 +14941,7 @@ _FRONT_DOOR_ROWS = [
             "/wiki/rest/api/space%2Fx[x",
         )
     ],
-    # the edge's 400 for a `;`, bare or escaped in either case and to any depth, wherever it
+    # the edge's 400 for a `;`, bare or escaped in either case, once or more, wherever it
     # stands, a `..;` the firewall lets through included (the shape `Accept` picks is
     # `test_atlassian_edge_refuses_a_semicolon_in_the_shape_accept_picks`)
     ("GET", "/rest/api/3/nope%3Bx", 400, _EDGE_400, _EDGE_PAGE),
@@ -15116,6 +15116,7 @@ _SEMICOLON_ROWS = [
     for vendor_path in (
         "/rest/api/3/issue/A;B",
         "/rest/api/3/nope%3Bx",
+        "/rest/api/3/nope%253Bx",
         "/wiki/rest/api/space/NO;SUCH",
     )
     for row in [
@@ -15128,10 +15129,10 @@ _SEMICOLON_ROWS = [
         ("text/html", "text/html", _EDGE_STUB),
         ("*/*", "text/html", _EDGE_STUB),
     ]
-    # every `Accept` on the issue's path, and each shape on the other two
+    # every `Accept` on the issue's path, and each shape on the other three
     if vendor_path.endswith("A;B") or row[0] in ("application/json", "APPLICATION/JSON")
 ]
-assert len(_SEMICOLON_ROWS) == 8 + 2 * 2
+assert len(_SEMICOLON_ROWS) == 8 + 3 * 2
 
 
 @pytest.mark.parametrize("accept,media_type,body,vendor_path", _SEMICOLON_ROWS)

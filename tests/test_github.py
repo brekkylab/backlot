@@ -3299,17 +3299,77 @@ _ISSUE_SEARCH_QUALIFIERS = {
     "author:bob -author:BOB": 6,
     "is:merged -is:merged": 10,
     "state:closed -state:closed": 10,
-    # a negated `is:` other than `merged`, `type:` and `in:` are not applied
+    # a negated `is:` outside `merged`, `unmerged` and `draft`, `type:` and `in:` are not applied
     "-is:pr": 11,
     "is:issue -is:pr": 2,
     "is:issue -is:issue": 2,
     "-is:open": 11,
     "-type:issue": 11,
     "-in:title": 11,
+    # a key is read as written, and in another case it is free text, which finds nothing here
+    "IS:issue": 0,
+    "Is:issue": 0,
+    "LABEL:bug": 0,
+    "Label:bug": 0,
+    "-LABEL:bug": 0,
+    "STATE:closed": 0,
+    "AUTHOR:bob": 0,
+    "IN:title": 0,
+    "TYPE:pr": 0,
+    "REPO:gateway": 0,
+    # a value runs on to the next space, and the end of `q` is stripped of the whitespace a
+    # qualifier may follow
+    **{f"label:bug{c}the": 0 for c in "\t\n\v\f\r\x1c\x1f\x85\xa0\u2000\u2028\u3000"},
+    "label:bug\t the": 0,
+    'label:"bug"\tthe': 1,
+    "label:bug\tis:closed": 0,
+    "-label:bug\tthe": 11,
+    **{f"label:bug{c}": 2 for c in "\t\n\v\f\r"},
+    "label:bug\t ": 2,
+    **{f"label:bug{c}": 0 for c in "\x1c\x1f\x85\xa0\u2000\u2028\u3000"},
+    # 10 rows are in public repositories and 1, an issue, in a private one; every row is unlocked
+    # and no pull a draft, and a value outside these keeps nothing
+    "is:unmerged": 8,
+    "is:UNMERGED": 8,
+    "is:issue is:unmerged": 0,
+    "is:draft": 0,
+    "is:locked": 0,
+    "is:unlocked": 11,
+    "is:UNLOCKED": 11,
+    "is:public": 10,
+    "is:PUBLIC": 10,
+    "is:private": 1,
+    "is:PRIVATE": 1,
+    "is:pr is:private": 0,
+    "is:bogus": 0,
+    "is:issue is:bogus": 0,
+    "type:PR": 9,
+    "type:open": 0,
+    "type:merged": 0,
+    "type:public": 0,
+    "type:bogus": 0,
+    # a negated `is:draft` keeps every pull and no issue, a negated `is:unmerged` leaves out what
+    # `is:unmerged` keeps, and each drops the same qualifier beside it
+    "-is:draft": 9,
+    "-is:DRAFT": 9,
+    "is:draft -is:draft": 9,
+    "is:issue -is:draft": 0,
+    "-is:unmerged": 3,
+    "is:unmerged -is:unmerged": 3,
+    "-is:unlocked": 11,
+    "-is:locked": 11,
+    "-is:private": 11,
+    "-is:public": 11,
+    "-is:bogus": 11,
+    "-type:open": 11,
+    "-type:merged": 11,
+    "-type:bogus": 11,
 }
 
 
-def test_github_issue_search_reads_a_qualifier_as_real_does(gh_client, gh_admin_h, monkeypatch):
+def test_github_issue_search_reads_a_qualifier_as_real_does(
+    gh_client, gh_admin_h, gh_user_tokens, monkeypatch
+):
     """Each `q` answered as :func:`backlot.routers.github._issue_negations`,
     :func:`backlot.routers.github._issue_qual_match` and
     :func:`backlot.routers.github.search_issues` record real answering it beside
@@ -3324,6 +3384,21 @@ def test_github_issue_search_reads_a_qualifier_as_real_does(gh_client, gh_admin_
         r = c.get("/github/search/issues", headers=gh_admin_h, params={"q": q})
         answered[q] = r.json()["total_count"]
     assert answered == _ISSUE_SEARCH_QUALIFIERS
+    # `is:private` keeps only private repositories the caller is allowed to see
+    bob = {"Authorization": f"Bearer {gh_user_tokens['bob@acme.com']}"}
+    hana = {"Authorization": f"Bearer {gh_user_tokens['hana@acme.com']}"}
+    assert (
+        c.get("/github/search/issues", headers=bob, params={"q": "is:private"}).json()[
+            "total_count"
+        ]
+        == 0
+    )
+    assert (
+        c.get("/github/search/issues", headers=hana, params={"q": "is:private"}).json()[
+            "total_count"
+        ]
+        == 1
+    )
 
 
 @pytest.mark.parametrize("admin", [True, False])
@@ -5902,6 +5977,8 @@ def test_github_issue_search_refuses_a_query_longer_than_256_characters(
         "a" * 256 + " -review-requested:octocat": None,
         "a" * 256 + ' milestone:"next big one"': None,
         "a" * 256 + " title:x": _SEARCH_TOO_LONG,
+        # ...and a key not in lower case is free text, so it is counted
+        "LINKED:pr " + "a" * 256: _SEARCH_TOO_LONG,
         # the length is answered ahead of the unsearchable repo's
         f"repo:{gh_org}/ghost-zz-9876 " + "a" * 257: _SEARCH_TOO_LONG,
         # the sentence the measurement above is about: 34 words, 216 characters that count 284
@@ -6852,12 +6929,24 @@ def test_github_a_repo_qualifier_naming_nothing_is_refused_rather_than_widened(
 
     assert ask(issues, "repo:gateway")[1]["total_count"] > 0  # a name that resolves still narrows
 
-    for q in ("repo:ghost", f"repo:{gh_org}/ghost", "repo:someone-else/gateway"):
+    for q in (
+        "repo:ghost",
+        f"repo:{gh_org}/ghost",
+        "repo:someone-else/gateway",
+        f"repo:{gh_org}/gateway\tthe",
+        f"repo:{gh_org}/gateway\nthe",
+        f"repo:{gh_org}/gateway\xa0the",
+        # a tab after a word that only looks like a qualifier starts the `repo:`
+        "refill:tick\trepo:ghost",
+        "LABEL:Bug\trepo:ghost",
+    ):
         status, body = ask(issues, q)
         assert status == 422, q
         assert body["errors"][0]["code"] == "invalid" and body["errors"][0]["field"] == "q"
         assert body["errors"][0]["message"].startswith("The listed users and repositories")
         assert body["documentation_url"] == "https://docs.github.com/v3/search/"
+    # an upper-case key is free text rather than a `repo:` qualifier, so it is not refused
+    assert ask(issues, "REPO:ghost")[0] == 200
     # one that resolves beside one that does not is not refused
     assert ask(issues, "repo:gateway repo:ghost")[1]["total_count"] > 0
 

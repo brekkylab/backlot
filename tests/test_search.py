@@ -1071,15 +1071,17 @@ def test_github_search_q_parse():
     # `state:` says nothing about a file, so code search leaves it as text rather than swallowing it
     assert _parse_code_q("state:closed thing") == ("state:closed thing", {})
 
-    # A separator U+001C-U+001F stays free text on either side of a qualifier. Written as escapes,
-    # never as literal control characters in the source.
+    # A separator U+001C-U+001F before a qualifier stays free text, and after a value is part of
+    # it. Written as escapes, never as literal control characters in the source.
     for sep in ("\u001c", "\u001d", "\u001e", "\u001f"):
         assert _parse_q(f"{sep} is:issue", _GH_ISSUE_QUALS) == (sep, {"is": ["issue"]})
-        assert _parse_q(f"is:issue{sep}", _GH_ISSUE_QUALS) == (sep, {"is": ["issue"]})
-    # Other whitespace collapses to one space and is stripped from the ends.
+        assert _parse_q(f"is:issue{sep}", _GH_ISSUE_QUALS) == ("", {"is": [f"issue{sep}"]})
+    # A key is read as written, a value runs on to the next space, and trailing ASCII whitespace
+    # at the end of `q` is stripped before parsing.
+    assert _parse_q("IS:issue label:bug\t", _GH_ISSUE_QUALS) == ("IS:issue", {"label": ["bug"]})
     assert _parse_q("  repo:acme/gateway\tis:pr   refill\t bug  ", _GH_ISSUE_QUALS) == (
         "refill bug",
-        {"repo": ["acme/gateway"], "is": ["pr"]},
+        {"repo": ["acme/gateway\tis:pr"]},
     )
 
 

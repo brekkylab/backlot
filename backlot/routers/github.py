@@ -17,6 +17,7 @@ import unicodedata
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from email.utils import format_datetime, parsedate_to_datetime
+from functools import cache
 from typing import Annotated, NamedTuple
 from urllib.parse import quote, unquote_plus
 from zoneinfo import ZoneInfo
@@ -3627,9 +3628,14 @@ _GH_Q_WS = re.compile(r"[^\S\x1c-\x1f]+")
 # is free text, and the last alternative keeps a quoted run, with what looks like a qualifier
 # inside it, as free text too (see :func:`search_issues`). The key may hold a `-`, so
 # `review-requested:` is read as one qualifier. No key the issue search applies has a `-`, so the
-# count can leave those qualifiers out (see :func:`_search_counted_chars`).
-_GH_OP = re.compile(
-    r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?([\w-]+):("[^"]*"|\S+)|"[^"]*"'
+# count can leave those qualifiers out (see :func:`_search_counted_chars`). A quoted value ends at
+# its closing `"` and any other at the next space. `%s` takes the keys read, and a word with
+# another key ends at any whitespace a qualifier may follow: beside `timeout`, real read the
+# `repo:` of `refill:tick` and of `LABEL:Bug`, a tab and `repo:psf/nope-zzqx`, a 422, and not the
+# one after `refill:tick` and U+00A0, at 0 (measured 2026-12-22, UTC).
+_GH_OP = (
+    r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?(?:(%s)|[\w-]+):'
+    r'("[^"]*"|(?(3)[^ ]+|[^ \t\n\r\f\v]+))|"[^"]*"'
 )
 # The quoted and bare runs :func:`_search_counted_chars` counts in an issue search.
 _GH_TERM = re.compile(r'"([^"]*)"|(\S+)')
@@ -3645,9 +3651,10 @@ _GH_ISSUE_NEGATION_FOLDS = {"label": str.lower, "author": str.lower, "state": st
 def _parse_q(
     q: str, keys: set[str], negatable: set[str] = frozenset(), *, preserve_spacing=False
 ) -> tuple[str, dict]:
-    """Split an issue search `q` into (free_text, qualifiers), honoring the keys in `keys`.
-    Everything else is free text, matched full-text, a separator U+001C-U+001F among it: real
-    searches for one beside a qualifier (see :func:`search_issues`).
+    """Split an issue search `q` into (free_text, qualifiers), honoring the keys in `keys` as
+    written. Everything else is free text, matched full-text, a separator U+001C-U+001F among it:
+    real searches for one beside a qualifier (see :func:`search_issues`). The end of `q` is first
+    stripped of the whitespace a qualifier may follow, so a value ending `q` does not take it in.
 
     A `-` starting a qualifier whose key is in `negatable` negates it, and the value is kept
     under the key with a `-` before it (`-label:bug` as ``{"-label": ["bug"]}``). Under a key
@@ -3656,15 +3663,15 @@ def _parse_q(
 
     def _take(m):
         before, minus, key, value = m.groups()
-        if key is not None and key.lower() in keys:
-            key = key.lower()
+        if key is not None:
             negated = minus is not None
             name = "-" + key if negated and key in negatable else key
             quals.setdefault(name, []).append(value.strip('"'))
             return before + ("- " if negated and key not in negatable else " ")
         return m.group(0)
 
-    free = _GH_OP.sub(_take, q)
+    op = re.compile(_GH_OP % "|".join(sorted(keys)))
+    free = op.sub(_take, q.rstrip(" \t\n\r\f\v"))
     if not preserve_spacing:
         free = _GH_Q_WS.sub(" ", free).strip(" ")
     return free, quals
@@ -3673,7 +3680,8 @@ def _parse_q(
 # The other qualifiers real reads in an issue search, which stay free text here. Each was served
 # beside a word of 256 `a` (measured against api.github.com on 2026-12-16), so the count below
 # leaves them out. `field.priority:`, `blocked-by:`, `hash:`, `visibility:`, `locked:`, `app:`,
-# `title:` and `body:` were refused there, and are counted.
+# `title:` and `body:` were refused there, and are counted, and so was `LINKED:pr` (measured
+# 2026-12-21, UTC): a key is read as written.
 _GH_ISSUE_UNAPPLIED: set[str] = set(
     """archived assignee base closed commenter comments created draft has head interactions
     involves language linked mentions merged milestone no parent-issue project reactions reason
@@ -3706,6 +3714,34 @@ def _search_counted_chars(free: str) -> int:
     return len(" & ".join(runs)) + 2
 
 
+#: The `is:` values an issue search applies, `public` and `private` aside, each with the rows it
+#: keeps; a value outside them keeps none, and a `type:` value is read as an `is:` one when it is
+#: `issue` or `pr`. Measured against api.github.com on 2026-12-15 beside
+#: `repo:psf/requests timeout`, which alone answered 843: `is:unmerged` answered 71 and
+#: `is:issue is:unmerged` 0, `is:draft` 4, `is:locked` 767, `is:unlocked` 76, `is:public` 843,
+#: and `is:private`, `is:bogus`, `type:open`, `type:merged` and `type:bogus` 0; `is:UNMERGED`,
+#: `is:DRAFT`, `is:PUBLIC`, `is:UNLOCKED`, `is:PRIVATE` and `type:PUBLIC` answered 71, 4, 843,
+#: 76, 0 and 0 (measured 2026-12-21, UTC). Every row here is served unlocked and every pull as no
+#: draft, so `is:locked` and `is:draft` keep none.
+_GH_ISSUE_IS: dict[str, Callable[..., bool]] = {
+    "issue": lambda row: row["kind"] != "pull_request",
+    "pr": lambda row: row["kind"] == "pull_request",
+    "open": lambda row: row["state"] == "open",
+    "closed": lambda row: row["state"] == "closed",
+    "merged": lambda row: bool(row["merged_at"]),
+    "unmerged": lambda row: row["kind"] == "pull_request" and not row["merged_at"],
+    "unlocked": lambda row: True,
+}
+_GH_ISSUE_TYPES = ("issue", "pr")
+#: The negated `is:` values an issue search applies, each with the rows it keeps (see
+#: :func:`_issue_negations`). No pull is a draft, so `-is:draft` keeps every pull and no issue.
+_GH_ISSUE_NOT_IS: dict[str, Callable[..., bool]] = {
+    "merged": lambda row: not row["merged_at"],
+    "unmerged": lambda row: row["kind"] != "pull_request" or bool(row["merged_at"]),
+    "draft": lambda row: row["kind"] == "pull_request",
+}
+
+
 def _issue_negations(quals: dict) -> dict:
     """The qualifiers an issue search applies once its negated ones are read as real reads them.
 
@@ -3725,13 +3761,20 @@ def _issue_negations(quals: dict) -> dict:
       and `-label:bug label:Bug` answered the 818 of `-label:Bug`,
       `author:kennethreitz -author:KENNETHREITZ` 835, `is:merged -is:merged` 789 and
       `state:closed -state:closed` 40, where `label:Bug -label:Planned` answered 20 of the 25
+    - `-is:draft` answered 121, the 125 of `is:pr` less the 4 of `is:draft`, and `-is:unmerged`
+      772, less the 71 of `is:unmerged`, where `-is:locked`, `-is:private`, `-is:public`,
+      `-is:bogus` and `-type:bogus` each answered 843 (measured 2026-12-15); `-is:DRAFT` and
+      `is:draft -is:draft` answered the 121, `is:issue -is:draft` 0, `-is:UNMERGED` and
+      `is:unmerged -is:unmerged` the 772, and `-is:unlocked`, `-type:open` and `-type:merged` 843
+      (measured 2026-12-21, UTC)
 
-    So `-is:` keeps only `merged`, and `-type:` and `-in:` keep nothing."""
+    So `-is:` keeps only the values of :data:`_GH_ISSUE_NOT_IS`, and `-type:` and `-in:` keep
+    nothing."""
     out = {k: v for k, v in quals.items() if not k.startswith("-")}
     for key, fold in _GH_ISSUE_NEGATION_FOLDS.items():
         negated = quals.get("-" + key, [])
         if key == "is":
-            negated = [v for v in negated if v.lower() == "merged"]
+            negated = [v for v in negated if v.lower() in _GH_ISSUE_NOT_IS]
         if negated:
             dropped = {fold(v) for v in negated}
             out[key] = [v for v in out.get(key, []) if fold(v) not in dropped]
@@ -3760,10 +3803,11 @@ def _issue_groups(text: str) -> list[list[str]]:
     return [words for term in terms if (words := re.findall(r"\w+", term))]
 
 
-def _issue_qual_match(row, quals: dict) -> bool:
-    """Whether the row is kept by `quals`, as :func:`_issue_negations` leaves them."""
+def _issue_qual_match(row, quals: dict, private: Callable[[str], bool]) -> bool:
+    """Whether the row is kept by `quals`, as :func:`_issue_negations` leaves them. ``private``
+    answers whether a repository is, for `is:public` and `is:private`."""
     labels = [x.lower() for x in store.jcol(row, "labels")]
-    if quals.get("-is") and row["merged_at"]:
+    if not all(_GH_ISSUE_NOT_IS[v.lower()](row) for v in quals.get("-is", [])):
         return False
     if row["state"] in quals.get("-state", []):
         return False
@@ -3771,15 +3815,17 @@ def _issue_qual_match(row, quals: dict) -> bool:
         return False
     if any(_issue_author_is(row, v) for v in quals.get("-author", [])):
         return False
-    for v in quals.get("is", []) + quals.get("type", []):
+    for v in quals.get("type", []):
         v = v.lower()
-        if v == "issue" and row["kind"] == "pull_request":
+        if v not in _GH_ISSUE_TYPES or not _GH_ISSUE_IS[v](row):
             return False
-        if v == "pr" and row["kind"] != "pull_request":
-            return False
-        if v in ("open", "closed") and row["state"] != v:
-            return False
-        if v == "merged" and not row["merged_at"]:
+    for v in quals.get("is", []):
+        v = v.lower()
+        if v in ("public", "private"):
+            kept = private(row["repo"]) == (v == "private")
+        else:
+            kept = v in _GH_ISSUE_IS and _GH_ISSUE_IS[v](row)
+        if not kept:
             return False
     # A state is matched as written, as a negated one is (see :func:`_issue_negations`):
     # `state:closed timeout` answered 803 beside `repo:psf/requests`, where `state:CLOSED timeout`
@@ -3974,7 +4020,10 @@ async def search_issues(
         )
     else:
         cand = store.list_documents(conn, "github", container, ids, limit=10_000)
-    matched = [r for r in cand if r["kind"] != "file" and _issue_qual_match(r, quals)]
+    # The ACL read :func:`_repo_obj` makes for `private`, once per repository and only for a
+    # search with `is:public` or `is:private`.
+    private = cache(lambda repo: not store.container_has_public(conn, "github", repo))
+    matched = [r for r in cand if r["kind"] != "file" and _issue_qual_match(r, quals, private)]
     ab = _api_base(request)
     items = [
         _search_hit(_issue_obj(conn, owner, r["repo"], r, ab, _version(request)))

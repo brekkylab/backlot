@@ -379,9 +379,10 @@ def serve(
         # `Upgrade: websocket` request into its handshake, a 400 without `Sec-WebSocket-Key` and
         # a 403 with one. api.github.com and S3 hand no connection to a WebSocket: S3 answered
         # the GET's own 404 NoSuchBucket with or without the key (2026-11-02). With it off the
-        # app gets the request as a plain one, which is S3's answer. Not modelled: GitHub's 200
-        # with an empty body and no `Content-Type` for an upgrade with a key, and a request in
-        # the same read behind an upgrade, which goes unanswered.
+        # app gets the request as a plain one, which is S3's answer. Not modelled: GitHub's
+        # `text/html` 400 for an upgrade without a key and its 200 with an empty body and no
+        # `Content-Type` for one with a key, and a request in the same read behind an upgrade,
+        # which goes unanswered.
         ws="none",
     )
     # The app is passed as an import STRING because that is what --reload requires.

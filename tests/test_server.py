@@ -100,11 +100,9 @@ def test_serve_answers_without_uvicorns_server_header():
 
 
 def test_serve_answers_a_websocket_upgrade_as_a_plain_request():
-    """api.github.com and s3.us-east-1.amazonaws.com hand no connection to a WebSocket
-    (2026-11-02): S3 answered `Connection: Upgrade` and `Upgrade: websocket`, with or without
-    `Sec-WebSocket-Key`, as it answered the same GET without them. Each upgrade here gets the
-    status and `Content-Type` the GET without the two headers gets, not uvicorn's handshake 400
-    (`text/plain`) or 403."""
+    """`Connection: Upgrade` and `Upgrade: websocket`, with or without `Sec-WebSocket-Key`, get the
+    status and `Content-Type` the GET without them gets, as S3 answers them (measured beside `ws`
+    in `backlot.cli.serve`), not uvicorn's handshake 400 (`text/plain`) or 403."""
     upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\n"
     key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
 

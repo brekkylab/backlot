@@ -4087,7 +4087,9 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         (three + ' and created > endOfDay("-10y")', {"Guide", "Child", "Grand"}),
         # relative dates real ran: spaces or a tab around one, a non-ASCII digit, a sign, a number
         # of minutes about 4,083 years ahead, dates before year 1, searched with the year of their
-        # era as `_cql_searched_instant` in `backlot.routers.atlassian` records, and 9999-12-30
+        # era as `_cql_searched_instant` in `backlot.routers.atlassian` records, and 9999-12-30.
+        # Those before year 1 fall on 1 July, or on 17 October in 9999 BC, so none is a
+        # 29 February, which the search may refuse.
         (three + ' and created < now("1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now(" 1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now("1d ")', {"Guide", "Child", "Grand"}),
@@ -4096,15 +4098,27 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         (three + ' and created < now("+1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now("100000d")', {"Guide", "Child", "Grand"}),
         (three + ' and created > now("2147483647m")', set()),
-        (three + ' and created > now("-800000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created < now("-800000d")', set()),
-        (three + ' and created > now("-1500000d")', set()),
-        (three + ' and created < now("-1500000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created > now("-3000000d")', set()),
-        (three + ' and created >= now("-3000000d")', set()),
-        (three + ' and created < now("-3000000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created <= now("-3000000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created = now("-3000000d")', set()),
+        (
+            three + f' and created > now("{_days_from_today(-164, 7, 1)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (three + f' and created < now("{_days_from_today(-164, 7, 1)}d")', set()),
+        (three + f' and created > now("{_days_from_today(-2080, 7, 1)}d")', set()),
+        (
+            three + f' and created < now("{_days_from_today(-2080, 7, 1)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (three + f' and created > now("{_days_from_today(-6187, 7, 1)}d")', set()),
+        (three + f' and created >= now("{_days_from_today(-6187, 7, 1)}d")', set()),
+        (
+            three + f' and created < now("{_days_from_today(-6187, 7, 1)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (
+            three + f' and created <= now("{_days_from_today(-6187, 7, 1)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (three + f' and created = now("{_days_from_today(-6187, 7, 1)}d")', set()),
         (three + f' and created > now("{_days_from_today(-9999, 10, 17)}d")', set()),
         (
             three + f' and created < now("{_days_from_today(-9999, 10, 17)}d")',
@@ -21423,6 +21437,34 @@ def test_confluence_cql_value_refusals_name_a_function_at_a_moment():
         cql: _cql_cannot_run(_cql_tokens(cql), account, now).body["message"] for cql, _ in rows
     }
     assert answered == dict(rows)
+
+
+def test_confluence_cql_refuses_a_leap_day_the_gregorian_calendar_lacks():
+    """The leap-day answers :func:`backlot.routers.atlassian._cql_searched_instant` records, by the
+    offset sent, each beside the days before and after it. Called directly, since which day an
+    offset reaches turns on the day it is asked."""
+    from backlot.errors.atlassian import search_cursor_refused
+    from backlot.routers.atlassian import _cql_cannot_run, _cql_tokens
+
+    refused = search_cursor_refused().body
+    rows = {
+        -1500000: refused,  # 2081 BC
+        -1479546: refused,  # 2025 BC
+        -741741: refused,  # 5 BC
+        -740280: refused,  # 1 BC
+        -738819: None,  # AD 4
+        -301980: None,  # AD 1200
+        -228930: refused,  # AD 1400
+        -192405: refused,  # AD 1500
+    }
+    now = datetime(2026, 12, 22, 4, 4, tzinfo=timezone.utc)
+
+    def answer(days):
+        refusal = _cql_cannot_run(_cql_tokens(f'created > now("{days}d")'), None, now)
+        return refusal and refusal.body
+
+    answered = {days: [answer(days + shift) for shift in (-1, 0, 1)] for days in rows}
+    assert answered == {days: [None, on_the_day, None] for days, on_the_day in rows.items()}
 
 
 def test_confluence_child_listings_refuse_a_page_ending_past_java_int(client, admin_h):

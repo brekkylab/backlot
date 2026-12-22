@@ -5963,8 +5963,9 @@ def _expands_content_in_restrictions(items: list[str]) -> bool:
     when they held none, so :func:`_confluence_page` asks this of each page it builds. The same day
     `restrictions.read.content` after `version.content`, `history.lastUpdated.content` and
     `space.homepage` answered that 400 in all five answers on two pages with a parent, and on a page
-    with no parent too. A content read here serves none of those three members, so the items are
-    refused by name."""
+    with no parent too. A content read here serves neither of the first two members, and serves
+    `space.homepage` only where the caller can see a page of the space, so the items are refused
+    by name."""
     prefixes: list[tuple[str, ...]] = [
         ("version", "content"),
         ("history", "lastUpdated", "content"),

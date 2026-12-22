@@ -4087,7 +4087,9 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         (three + ' and created > endOfDay("-10y")', {"Guide", "Child", "Grand"}),
         # relative dates real ran: spaces or a tab around one, a non-ASCII digit, a sign, a number
         # of minutes about 4,083 years ahead, dates before year 1, searched with the year of their
-        # era as `_cql_searched_instant` in `backlot.routers.atlassian` records, and 9999-12-30
+        # era as `_cql_searched_instant` in `backlot.routers.atlassian` records, and 9999-12-30.
+        # Those before year 1 fall on 1 July, or on 17 October in 9999 BC, so none is a
+        # 29 February, which the search may refuse.
         (three + ' and created < now("1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now(" 1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now("1d ")', {"Guide", "Child", "Grand"}),
@@ -4096,15 +4098,27 @@ def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
         (three + ' and created < now("+1d")', {"Guide", "Child", "Grand"}),
         (three + ' and created < now("100000d")', {"Guide", "Child", "Grand"}),
         (three + ' and created > now("2147483647m")', set()),
-        (three + ' and created > now("-800000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created < now("-800000d")', set()),
-        (three + ' and created > now("-1500000d")', set()),
-        (three + ' and created < now("-1500000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created > now("-3000000d")', set()),
-        (three + ' and created >= now("-3000000d")', set()),
-        (three + ' and created < now("-3000000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created <= now("-3000000d")', {"Guide", "Child", "Grand"}),
-        (three + ' and created = now("-3000000d")', set()),
+        (
+            three + f' and created > now("{_days_from_today(-164, 7, 1)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (three + f' and created < now("{_days_from_today(-164, 7, 1)}d")', set()),
+        (three + f' and created > now("{_days_from_today(-2080, 7, 1)}d")', set()),
+        (
+            three + f' and created < now("{_days_from_today(-2080, 7, 1)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (three + f' and created > now("{_days_from_today(-6187, 7, 1)}d")', set()),
+        (three + f' and created >= now("{_days_from_today(-6187, 7, 1)}d")', set()),
+        (
+            three + f' and created < now("{_days_from_today(-6187, 7, 1)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (
+            three + f' and created <= now("{_days_from_today(-6187, 7, 1)}d")',
+            {"Guide", "Child", "Grand"},
+        ),
+        (three + f' and created = now("{_days_from_today(-6187, 7, 1)}d")', set()),
         (three + f' and created > now("{_days_from_today(-9999, 10, 17)}d")', set()),
         (
             three + f' and created < now("{_days_from_today(-9999, 10, 17)}d")',
@@ -7578,6 +7592,77 @@ def test_confluence_refuses_content_expanded_again_inside_its_restrictions(tmp_p
         assert got == {
             url: refused if status == 400 else (status, None) for url, status in rows.items()
         }
+
+
+def test_confluence_refuses_an_expand_term_of_ten_or_more_names_on_the_content_reads(tmp_path):
+    """A content read and a content listing answer an `expand` term of ten or more dotted names
+    with real's sub-expansion 400 — ten `ancestors` included, ahead of the recursion 400 — in its
+    place among each read's refusals, while the reads real serves ten names on are served, as
+    `_refuse_expand_beyond_eight_subexpansions` and `_CONTENT_TYPES` record them."""
+    home = {
+        "source_type": "confluence",
+        "doc_id": "p",
+        "space": "eng",
+        "title": "home",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    child = {**home, "doc_id": "c", "title": "child", "parent": "p"}
+    settings = tiny_corpus(tmp_path, [home, child])
+    refused = _service(
+        400,
+        "api.BadRequestException",
+        "Expand query parameter cannot have more than 8 sub-expansions",
+    )
+    ten = "a.b.c.d.e.f.g.h.i.j"
+    ten_ancestors = ".".join(["ancestors"] * 10)
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        pid, cid = served_id("confluence", "p"), served_id("confluence", "c")
+
+        def get(url):
+            r = c.get(f"{api}/{url}", headers=h)
+            return r.status_code, r.json()
+
+        key = get("space?limit=5")[1]["results"][0]["key"]
+        for url in (
+            # Nine names: plain, nested, with eight empty segments, and beside another item.
+            f"content/{pid}?expand=a.b.c.d.e.f.g.h.i",
+            f"content/{pid}?expand=children.page.space.homepage.children.page.space.homepage.children",
+            f"content/{pid}?expand=space........",
+            f"content/{pid}?expand=space,a.b.c.d.e.f.g.h.i",
+            "content?title=child&expand=a.b.c.d.e.f.g.h.i",
+            # The reads real serves ten names on.
+            f"content/{cid}/child/page?expand={ten}",
+            f"space/{key}?expand={ten}",
+            f"space?limit=5&expand={ten}",
+            f"search?cql=title=child&expand=content.{ten}",
+        ):
+            assert get(url)[0] == 200, url
+        for url in (
+            f"content/{pid}?expand=a.b.c.d.e.f.g.h.i.j.k.l",
+            f"content/{pid}?expand=children.page.space.homepage.children.page.space.homepage.children.page",
+            f"content/{pid}?expand={ten_ancestors}",
+            f"content/{pid}?expand=space.........",
+            f"content?title=child&expand={ten}",
+            # Beside another refusal, which comes behind this one.
+            f"content/999999999999?expand={ten}",
+            f"content/{pid}?version=999&expand={ten}",
+            f"content/{pid}?status=historical&expand={ten}",
+            f"content/{pid}?status=bogus&version=1&expand={ten}",
+            f"content?title=%zz&expand={ten}",
+        ):
+            assert get(url) == refused, url
+        # The refusals that come ahead of it.
+        for url, message in (
+            (f"content/{pid}?version=abc&expand={ten}", 'For input string: "abc"'),
+            (f"content?limit=abc&expand={ten}", 'For input string: "abc"'),
+            (f"content?start=100001&expand={ten}", "Start of this size is no longer supported"),
+        ):
+            assert message in get(url)[1]["message"], url
 
 
 def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tmp_path):
@@ -13586,6 +13671,10 @@ _PREFERENCES = "/atlassian/rest/api/3/mypreferences"
 _JSON_OR_TEXT = "application/json, text/plain"
 _AGENTS = "/atlassian/rest/api/3/agents/bulk/invoke/batch"
 _SESSIONS = "/atlassian/rest/api/3/agents/sessions/search"
+_REPOSITORIES = (
+    "/atlassian/rest/api/3/issue/NOPE-1/agents/sessions/00000000-1111-4222-8333-444444444444"
+    "/repositories"
+)
 _POLICIES = "/atlassian/rest/api/3/policies/project/NOPE/policies"
 _JSON = "application/json"
 
@@ -13737,6 +13826,13 @@ def test_jira_answers_the_policy_writes_its_documents_do_not_publish(client, adm
         ("POST", _SESSIONS, "none", _JSON, "{}", 401, None, None),
         ("POST", _SESSIONS, "none", "text/plain", "x", 415, "text/plain", _JSON),
         ("POST", _SESSIONS.replace("/3/", "/2/"), "none", _JSON, "{}", 404, None, None),
+        # the agent session's repositories, a GET whose 405 comes ahead of the 401, and which has
+        # no v2 spelling either; a 405's last column is its `Allow`
+        ("POST", _REPOSITORIES, "none", _JSON, "{}", 405, None, "GET"),
+        ("POST", _REPOSITORIES, "none", "text/plain", "x", 405, None, "GET"),
+        ("GET", _REPOSITORIES, "none", None, None, 401, None, None),
+        ("GET", _REPOSITORIES.replace("/3/", "/2/"), "none", None, None, 404, None, None),
+        ("POST", _REPOSITORIES.replace("/3/", "/2/"), "none", _JSON, "{}", 404, None, None),
         *(
             ("POST", f"{api}/bulk/issues/nosuchthing", "none", _JSON, "{}", 404, None, None)
             for api in ("/atlassian/rest/api/2", "/atlassian/rest/api/3")
@@ -13859,6 +13955,9 @@ def test_jira_checks_the_media_type_an_operation_takes_before_anything_else(
     assert r.status_code == status, r.text
     if status != 415:
         assert "accept" not in r.headers
+        if status == 405 and accept is not None:
+            assert r.headers["allow"] == accept
+            assert r.json()["detail"] == f"Method '{method}' is not supported."
         return
     assert r.headers["content-type"] == errors_atlassian.PROBLEM_JSON
     assert r.headers["accept"] == accept
@@ -16366,6 +16465,8 @@ def _plugins_mount(
     if body is not None:
         assert r.content == body
     assert r.headers.get("allow") == allow
+    if method == "HEAD" and status == 406:
+        assert "content-length" not in r.headers
 
 
 _FOO_ACCEPT = {"Accept": "foo"}
@@ -16430,6 +16531,10 @@ _PLUGINS_MOUNT = [
     + (errors_atlassian.PLUGINS_ERROR_MEDIA_TYPE, b""),
     ("GET", "/wiki/rest/plugins/1.0/", "admin", 404, "application/xml", None),
     ("HEAD", "/wiki/rest/plugins/1.0/", "admin", 406, None, b"", _JSON_ACCEPT),
+    ("HEAD", "/wiki/rest/plugins/latest/", "admin", 406, None, b"", _JSON_ACCEPT),
+    ("HEAD", "/wiki/rest/plugins/1.0/", None, 406, None, b"", _FOO_ACCEPT),
+    ("HEAD", "/wiki/rest/plugins/1.0/x", None, 406, None, b"", _JSON_ACCEPT),
+    ("HEAD", "/wiki/rest/plugins/1.0/x-key", "admin", 406, None, b"", _FOO_ACCEPT),
     ("HEAD", "/wiki/rest/plugins/1.0/", "admin", 400, "text/plain", b"", _Q2_ACCEPT),
     ("HEAD", "/wiki/rest/plugins/1.0/x", "admin", 400)
     + (errors_atlassian.PLUGINS_TASK_ERROR_MEDIA_TYPE, b""),
@@ -21403,6 +21508,34 @@ def test_confluence_cql_value_refusals_name_a_function_at_a_moment():
         cql: _cql_cannot_run(_cql_tokens(cql), account, now).body["message"] for cql, _ in rows
     }
     assert answered == dict(rows)
+
+
+def test_confluence_cql_refuses_a_leap_day_the_gregorian_calendar_lacks():
+    """The leap-day answers :func:`backlot.routers.atlassian._cql_searched_instant` records, by the
+    offset sent, each beside the days before and after it. Called directly, since which day an
+    offset reaches turns on the day it is asked."""
+    from backlot.errors.atlassian import search_cursor_refused
+    from backlot.routers.atlassian import _cql_cannot_run, _cql_tokens
+
+    refused = search_cursor_refused().body
+    rows = {
+        -1500000: refused,  # 2081 BC
+        -1479546: refused,  # 2025 BC
+        -741741: refused,  # 5 BC
+        -740280: refused,  # 1 BC
+        -738819: None,  # AD 4
+        -301980: None,  # AD 1200
+        -228930: refused,  # AD 1400
+        -192405: refused,  # AD 1500
+    }
+    now = datetime(2026, 12, 22, 4, 4, tzinfo=timezone.utc)
+
+    def answer(days):
+        refusal = _cql_cannot_run(_cql_tokens(f'created > now("{days}d")'), None, now)
+        return refusal and refusal.body
+
+    answered = {days: [answer(days + shift) for shift in (-1, 0, 1)] for days in rows}
+    assert answered == {days: [None, on_the_day, None] for days, on_the_day in rows.items()}
 
 
 def test_confluence_child_listings_refuse_a_page_ending_past_java_int(client, admin_h):

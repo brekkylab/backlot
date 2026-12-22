@@ -18115,6 +18115,8 @@ _CQL_PARSE_ROWS = [
             ("id in recentlyViewedContent(200)", "id in recentlyViewedContent ( 200 )"),
             ("id in recentlyViewedContent(200, 0)", "id in recentlyViewedContent ( 200 , 0 )"),
             ("id in recentlyViewedContent(0, 201)", "id in recentlyViewedContent ( 0 , 201 )"),
+            ('id in recentlyViewedContent(0, "-1")', 'id in recentlyViewedContent ( 0 , "-1" )'),
+            ('id in recentlyViewedContent("-1", 2)', 'id in recentlyViewedContent ( "-1" , 2 )'),
             ("id in recentlyViewedContent(5, 6)", "id in recentlyViewedContent ( 5 , 6 )"),
             ("id in recentlyViewedContent(5,6)", "id in recentlyViewedContent ( 5 , 6 )"),
             (

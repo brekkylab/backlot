@@ -4520,9 +4520,10 @@ def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> 
     """Each group must fit in one selected field. Different groups can use different fields.
     ``query`` is the text the groups were read from, and only orders the rows.
 
-    The shared GitHub index also serves file search and has no comments column. Keep
-    one temporary index per connection. Only anchored comments depend on file access,
-    so corpora without them can share the index across callers.
+    The shared GitHub index also serves file search and has no comments column. Keep two
+    temporary ones per connection: the issues, and the line comments, a row each. Whether the
+    caller can read a line comment's file is settled when the rows are read, so one build
+    answers every caller.
     """
     clause, params = _acl_clause("github", "t", visible_ids)
     if repo is not None:
@@ -4571,31 +4572,27 @@ def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> 
         else:
             clauses.append("(" + " OR ".join(f"{field}:({words})" for field in fields) + ")")
     with overlay.LOCK:
-        # Keep the scope check, rebuild and read together: two requests may use
-        # this connection with different grants. Never retain one index per user.
-        conn.execute("CREATE TEMP TABLE IF NOT EXISTS issue_scope (scope TEXT)")
-        previous = conn.execute("SELECT scope FROM temp.issue_scope").fetchone()
-        scope = json.dumps(sorted(visible_ids)) if visible_ids is not None else "null"
-        if previous is None or previous[0] not in ("shared", scope):
+        if not conn.execute("SELECT 1 FROM sqlite_temp_master WHERE name='issue_text'").fetchone():
             conn.execute("SAVEPOINT issue_index")
             try:
-                if previous is None:
-                    if not conn.execute(
-                        "SELECT 1 FROM github_comments WHERE path IS NOT NULL LIMIT 1"
-                    ).fetchone():
-                        scope = "shared"
-                else:
-                    conn.execute("INSERT INTO temp.issue_text(issue_text) VALUES ('delete-all')")
-                    conn.execute("DELETE FROM temp.issue_scope")
-                conn.execute("INSERT INTO temp.issue_scope VALUES (?)", (scope,))
                 conn.execute(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS temp.issue_text USING fts5("
+                    "CREATE VIRTUAL TABLE temp.issue_text USING fts5("
                     "title, body, comments, content='', tokenize='porter unicode61')"
                 )
                 conn.execute(
-                    f"INSERT INTO temp.issue_text(rowid, title, body, comments) "
-                    f"SELECT t.rowid, t.title, t.content, {comments} {issues}",
-                    grants,
+                    "INSERT INTO temp.issue_text(rowid, title, body, comments) "
+                    "SELECT t.rowid, t.title, t.content, (SELECT group_concat(body, ' ') FROM ("
+                    "SELECT c.body FROM github_comments c WHERE c.repo = t.repo "
+                    "AND c.number = t.number AND c.path IS NULL UNION ALL "
+                    f"SELECT json_extract(value, '$.body') FROM json_each(t.reviews))) {issues}"
+                )
+                conn.execute(
+                    "CREATE VIRTUAL TABLE temp.line_text USING fts5("
+                    "body, content='', tokenize='porter unicode61')"
+                )
+                conn.execute(
+                    "INSERT INTO temp.line_text(rowid, body) "
+                    "SELECT rowid, body FROM github_comments WHERE path IS NOT NULL"
                 )
             except sqlite3.Error:
                 if conn.in_transaction:
@@ -4605,11 +4602,30 @@ def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> 
                 if conn.in_transaction:
                     conn.execute("RELEASE issue_index")
 
-        rows = conn.execute(
-            "SELECT t.* FROM temp.issue_text JOIN github_items t ON t.rowid = issue_text.rowid "
-            f"WHERE issue_text MATCH ?{clause} ORDER BY issue_text.rank, t.repo, t.number LIMIT 10000",
-            [" AND ".join(clauses), *params],
-        ).fetchall()
+    hits = "SELECT rowid AS id, rank AS score FROM temp.issue_text WHERE issue_text MATCH ?"
+    matches = [" AND ".join(clauses)]
+    if "comments" in fields:
+        # The issues a line comment completes the match of. They have no rank, and come last.
+        indexed = "t.rowid IN (SELECT rowid FROM temp.issue_text WHERE issue_text MATCH ?)"
+        commented = (
+            f"({indexed} OR (t.repo, t.number) IN (SELECT c.repo, c.number FROM temp.line_text "
+            "JOIN github_comments c ON c.rowid = line_text.rowid WHERE line_text MATCH ? "
+            "AND (c.repo, c.path) IN (SELECT f.repo, f.path FROM github_items f "
+            f"WHERE f.kind = 'file'{file_acl})))"
+        )
+        hits += " UNION ALL SELECT t.rowid, NULL FROM github_items t WHERE " + " AND ".join(
+            f"({indexed} OR {' AND '.join(commented for _ in group)})" for group in groups
+        )
+        for group, match in zip(groups, clauses):
+            matches.append(match)
+            for word in group:
+                matches += [f'comments: "{word}"', f'"{word}"', *grants]
+    rows = conn.execute(
+        f"SELECT t.* FROM (SELECT id, min(score) AS score FROM ({hits}) GROUP BY id) m "
+        f"JOIN github_items t ON t.rowid = m.id WHERE t.kind IS NOT 'file'{clause} "
+        "ORDER BY m.score IS NULL, m.score, t.repo, t.number LIMIT 10000",
+        [*matches, *params],
+    ).fetchall()
     # An issue whose title or body spells `DOCS-210` ahead of one that only holds both words, as
     # :func:`_fts_relevance_order` puts it for the other searches.
     return sorted(rows, key=_literal_tier("github", query))

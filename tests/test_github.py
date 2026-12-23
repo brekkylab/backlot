@@ -3479,8 +3479,8 @@ def test_github_issue_search_fields(tmp_path, admin, indexed, monkeypatch):
 
 @pytest.mark.parametrize("indexed", [True, False])
 def test_github_search_review_text_follows_file_access(tmp_path, indexed, monkeypatch):
-    """Alternate callers on one connection so a scoped search cannot inherit an
-    admin's matches. See :func:`backlot.store.github_issue_search` for the measurement."""
+    """Alternate callers on one connection so a scoped search cannot inherit an admin's matches. See
+    :func:`backlot.store.github_issue_search` for the measurement."""
     if not indexed:
         monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
     base = {
@@ -3517,24 +3517,38 @@ def test_github_search_review_text_follows_file_access(tmp_path, indexed, monkey
         bob = tok(tokens, "bob@acme.com")
         answers = []
         expected = []
-        for token in (settings.admin_token, bob, settings.admin_token):
-            for term in ("deadlock", "regression", "starvation", "absent"):
-                for field in ("", " in:comments", " in:title,body"):
-                    q = term + field
-                    result = c.get(
-                        "/github/search/issues",
-                        headers={"Authorization": f"Bearer {token}"},
-                        params={"q": q},
-                    ).json()
-                    answers.append(
-                        (q, result["total_count"], [i["number"] for i in result["items"]])
-                    )
-                    found = (
-                        field != " in:title,body"
-                        and term != "absent"
-                        and (term != "starvation" or token != bob)
-                    )
-                    expected.append((q, int(found), [1] if found else []))
+        conn = c.app.state.conn
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            for token in (settings.admin_token, bob, settings.admin_token):
+                for term in (
+                    "deadlock",
+                    "regression",
+                    "starvation",
+                    "absent",
+                    "deadlock-starvation",
+                ):
+                    for field in ("", " in:comments", " in:title,body"):
+                        q = term + field
+                        result = c.get(
+                            "/github/search/issues",
+                            headers={"Authorization": f"Bearer {token}"},
+                            params={"q": q},
+                        ).json()
+                        answers.append(
+                            (q, result["total_count"], [i["number"] for i in result["items"]])
+                        )
+                        found = (
+                            field != " in:title,body"
+                            and term != "absent"
+                            and ("starvation" not in term or token != bob)
+                        )
+                        expected.append((q, int(found), [1] if found else []))
+        finally:
+            conn.set_trace_callback(None)
+        builds = [s for s in statements if s.startswith("INSERT INTO temp.issue_text(")]
+        assert len(builds) == int(indexed)
         assert answers == expected
 
 

@@ -1112,15 +1112,19 @@ _GMAIL_NOTHING = ""
 #   read as a date    three runs of ASCII digits split by one `/` or one `-`, tried as year, month,
 #                     day, then month, day, year, then day, month, year, the first that is a date:
 #                     `10/1/2026` is 1 October, `01/10/2026` 10 January, `15/10/2026` 15 October;
-#                     a year above 0 and below 100 is in the 2000s (`26/10/05`, `9/30/26`), so
-#                     `10/05/26` is 26 May 2010; a first run of three digits or more is the year
-#                     (`026/10/05`, `02026/10/01`); a month or day may carry leading zeros
-#                     (`2026/010/01`, `2026/10/005`)
+#                     a year above 0 and below 100 is in the 1900s if that puts the start of the
+#                     day at most 80 years back, and in the 2000s if not, so `10/05/26` is 26 May
+#                     2010. Real counts the 80 years from a moment it holds on to, and
+#                     `_gmail_q_date` from now: on 2026-12-23 real's moment was 23:52 UTC on
+#                     2026-12-21, `46/12/21` in 2046 and `46/12/22` in 1946; a first run of three
+#                     digits or more is the year (`026/10/05`, `02026/10/01`); a month or day may
+#                     carry leading zeros (`2026/010/01`, `2026/10/005`)
 #   either            after the trailing `/`, `.`, `,` and `:` are dropped (`2026/10/01//`,
 #                     `2026/10/01.`, `1790812800,`, `2026/10/01:`)
-#   nothing           anything else: `abc`, `2026/13/01`, `2026/02/30`, `"2026/10/01"`,
-#                     `(2026/10/01)`, digits that are not ASCII (`２０２６/１０/０１`), and a query
-#                     holding one of them beside a value real reads
+#   nothing           anything else: `abc`, `2026/13/01`, `2026/02/30`, `2147483648/01/01`,
+#                     `2026/01/2147483648`, `"2026/10/01"`, `(2026/10/01)`, digits that are not
+#                     ASCII (`２０２６/１０/０１`), and a query holding one of them beside a value
+#                     real reads
 #
 # A `-` in front negates the operator when its value reads: `-after:2026/10/01` answered as
 # `before:2026/10/01`, and `-before:X` as `after:X`; `-after:abc`, `-after:0` and `-before:0`
@@ -1299,10 +1303,15 @@ def _gmail_q_date(v: str) -> str | None:
         return None
     a, b, c = m.group(1), m.group(3), m.group(4)
     for y, mo, d in [(a, b, c)] if len(a) > 2 else [(a, b, c), (c, a, b), (c, b, a)]:
-        year = int(y) + 2000 if 0 < int(y) < 100 else int(y)
+        year = int(y)
+        if 0 < year < 100:
+            now = datetime.datetime.now(datetime.timezone.utc)
+            year += 1900
+            if (year, int(mo), int(d)) <= (now.year - 80, now.month, now.day):
+                year += 100
         try:
             day = datetime.datetime(year, int(mo), int(d), tzinfo=datetime.timezone.utc)
-        except ValueError:
+        except (ValueError, OverflowError):
             continue
         return str(int(day.timestamp()))
     return None

@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import re
+import sqlite3
 import time
 import types
 from datetime import datetime, timezone
@@ -2054,6 +2055,97 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
         suffix: ([(200, [f"PAY-{number}"]) for number in keys], True) for suffix, keys in rows
     }
     assert answers == expected
+
+
+@pytest.fixture(scope="module")
+def long_jira_project(tmp_path_factory):
+    """`BIG-1`, labelled `old` and holding `needle`, made before 100,000 later issues labelled
+    `new` that hold it too: the oldest issue, last in the order every search without `ORDER BY
+    created ASC` reads. The later issues are copied in SQL, since importing that many takes most
+    of a minute."""
+    issue = {
+        "source_type": "jira",
+        "project": "big",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "issuetype": "Task",
+        "status": "To Do",
+    }
+    records = [
+        {
+            **issue,
+            "doc_id": "old",
+            "key": "BIG-1",
+            "title": "note old",
+            "content": "needle",
+            "labels": ["old"],
+            "created": "2026-01-01T00:00:00Z",
+            "updated": "2026-01-01T00:00:00Z",
+        },
+        {
+            **issue,
+            "doc_id": "new",
+            "key": "BIG-2",
+            "title": "note new",
+            "content": "needle",
+            "labels": ["new"],
+            "created": "2026-01-01T00:05:00Z",
+            "updated": "2026-01-01T00:05:00Z",
+        },
+    ]
+    settings = tiny_corpus(tmp_path_factory.mktemp("long-jira"), records)
+    # `BIG-2` and its other 99,999 copies, `BIG-3` through `BIG-100001`, are written as rows.
+    copies = "WITH RECURSIVE i(n) AS (SELECT 3 UNION ALL SELECT n + 1 FROM i WHERE n < 100001)"
+    changed = {"key": "printf('BIG-%d', n)", "numeric_id": "printf('%d', n)"}
+    conn = sqlite3.connect(settings.db_path)
+    columns = [c[1] for c in conn.execute("PRAGMA table_info(jira_issues)")]
+    row = ", ".join(changed.get(c, c) for c in columns)
+    conn.execute(
+        f"{copies} INSERT INTO jira_issues ({', '.join(columns)}) "
+        "SELECT " + row + " FROM i, jira_issues WHERE key = 'BIG-2'"
+    )
+    conn.execute(
+        f"{copies} INSERT INTO jira_acl (key, principal_type, principal_id) "
+        "SELECT printf('BIG-%d', n), principal_type, principal_id FROM i, jira_acl "
+        "WHERE key = 'BIG-2'"
+    )
+    conn.commit()
+    assert store.build_fts(conn)
+    conn.close()
+    return settings
+
+
+def test_jira_search_keeps_the_oldest_issue_past_100_000_candidates(long_jira_project):
+    """A JQL clause on a field reads the whole match set and not its first 100,000 rows in the
+    search's order, so `BIG-1`, the oldest issue, is kept however the order puts it, and
+    `project/search` counts it: the seven searches a clause can narrow, answered as one."""
+    settings = long_jira_project
+    with client_for(settings) as client:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        answered = {}
+        for jql in (
+            "labels = old ORDER BY created ASC",
+            "labels = old",
+            "labels = old ORDER BY created DESC",
+            "key = BIG-1",
+            'text ~ "needle" AND labels = old',
+            'text ~ "needle" AND labels = old ORDER BY created ASC',
+            'created < "2026-01-01 00:01"',
+        ):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers=h,
+                params={"jql": jql, "fields": "key"},
+            )
+            answered[jql] = [issue["key"] for issue in r.json()["issues"]]
+        assert answered == {jql: ["BIG-1"] for jql in answered}
+        r = client.get(
+            "/atlassian/rest/api/3/project/search", headers=h, params={"expand": "insight"}
+        )
+        assert r.json()["values"][0]["insight"] == {
+            "totalIssueCount": 100_001,
+            "lastIssueUpdateTime": "2026-01-01T00:05:00.000+0000",
+        }
 
 
 def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):

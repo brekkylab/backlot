@@ -33,6 +33,7 @@ import yaml
 from backlot import gdocs, gsheets, oauth, protojson, request_target, store, synth
 from backlot.config import Settings
 from backlot.errors import google as gerr
+from backlot.pagination import encode_cursor
 from tests._helpers import (
     Chunked,
     client_for,
@@ -12730,9 +12731,9 @@ def test_drive_q_name_compares_as_real_drive_does(tmp_path):
 @pytest.fixture(scope="module")
 def long_drive_folder(tmp_path_factory):
     """109,000 short files of ava's holding `needle`, then 1,000 long ones of zed's that hold it
-    too, and `hay` 500 times over: the long ones rank below the short ones for `needle` and sit
-    past the first 100,000 ids, so every capped read leaves them out. The copies are
-    written in SQL, since importing that many takes most of a minute."""
+    too, and `hay` 500 times over. The long ones rank below the short ones for `needle`, and all
+    but the first of them come after the first 100,000 ids. All but one of each are copied in SQL,
+    which is faster than importing them."""
     file = {
         "source_type": "google_drive",
         "folder": "big",
@@ -12757,13 +12758,13 @@ def long_drive_folder(tmp_path_factory):
         },
     ]
     settings = tiny_corpus(tmp_path_factory.mktemp("long-drive"), records)
-    # ava's file and its other 108,999 copies, zed's and its other 999, are written as rows.
-    # zed's copies take ids past every id of ava's, so the first 100,000 rows of an id-ordered
-    # read hold none of them.
+    # One file of each is imported, and 108,999 copies of ava's and 999 of zed's are written as
+    # rows. zed's copies take ids past every id of ava's, so the first 100,000 rows of an
+    # id-ordered read hold none of them.
     copies = "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 108999)"
     zed_copies = "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 999)"
     changed = {"id": "printf('%x', n)"}
-    zed_changed = {"id": "printf('f%05x', n)"}
+    zed_changed = {"id": "printf('z%03x', n)"}
     with contextlib.closing(store.connect_rw(settings.db_path)) as conn:
         (ava_id,) = conn.execute(
             "SELECT id FROM gdrive_files WHERE author_email = 'ava@acme.com'"
@@ -12792,7 +12793,7 @@ def long_drive_folder(tmp_path_factory):
         )
         conn.execute(
             f"{zed_copies} INSERT INTO google_drive_acl (id, principal_type, principal_id) "
-            "SELECT printf('f%05x', n), principal_type, principal_id "
+            "SELECT printf('z%03x', n), principal_type, principal_id "
             "FROM i, google_drive_acl WHERE id = ?",
             (zed_id,),
         )
@@ -12802,39 +12803,30 @@ def long_drive_folder(tmp_path_factory):
 
 
 def test_drive_q_keeps_and_counts_matches_past_the_read_caps(long_drive_folder):
-    """`q` reads every visible file before its terms narrow, not the 10,000 best matches of a
-    `fullText` term or the first 100,000 rows of a listing, so zed's 1,000 long files are kept
-    however they rank, paged to each listing's end."""
+    """`q` is applied to every visible file, however low the file ranks for a `fullText` term and
+    however late its id comes. Each row is a query, the offset of the last page of its listing and
+    the number of files on that page. No other page is asked for, since every page reads all the
+    matches again."""
     settings = long_drive_folder
+    want = {
+        ("fullText contains 'needle'", 109_000): 1_000,
+        ("fullText contains 'needle' and 'zed@acme.com' in owners", 0): 1_000,
+        ("fullText contains 'needle' and name contains 'plan'", 0): 1_000,
+        ("fullText contains 'hay' and not fullText contains 'needle'", 0): 0,
+        ("'zed@acme.com' in owners", 0): 1_000,
+        ("name contains 'note' and 'zed@acme.com' in owners", 0): 1_000,
+    }
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}
         answered = {}
-        for q in (
-            "fullText contains 'needle'",
-            "fullText contains 'needle' and 'zed@acme.com' in owners",
-            "fullText contains 'needle' and name contains 'plan'",
-            "fullText contains 'hay' and not fullText contains 'needle'",
-            "'zed@acme.com' in owners",
-            "name contains 'note' and 'zed@acme.com' in owners",
-        ):
-            params, files = {"q": q, "pageSize": 1000, "fields": "nextPageToken,files(id)"}, 0
-            while True:
-                r = client.get("/drive/v3/files", headers=h, params=params)
-                assert r.status_code == 200, r.text
-                body = r.json()
-                files += len(body["files"])
-                if "nextPageToken" not in body:
-                    break
-                params["pageToken"] = body["nextPageToken"]
-            answered[q] = files
-    assert answered == {
-        "fullText contains 'needle'": 110_000,
-        "fullText contains 'needle' and 'zed@acme.com' in owners": 1_000,
-        "fullText contains 'needle' and name contains 'plan'": 1_000,
-        "fullText contains 'hay' and not fullText contains 'needle'": 0,
-        "'zed@acme.com' in owners": 1_000,
-        "name contains 'note' and 'zed@acme.com' in owners": 1_000,
-    }
+        for q, offset in want:
+            params = {"q": q, "pageSize": 1000, "fields": "nextPageToken,files(id)"}
+            params["pageToken"] = encode_cursor(offset)
+            r = client.get("/drive/v3/files", headers=h, params=params)
+            assert r.status_code == 200, r.text
+            assert "nextPageToken" not in r.json(), q
+            answered[q, offset] = len(r.json()["files"])
+    assert answered == want
 
 
 def test_drive_size_is_populated_for_docs_editors_files(tmp_path):

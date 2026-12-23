@@ -4771,7 +4771,7 @@ def _drive_q_fulltext(conn, node, ids) -> dict[str, list]:
         raw = term.value
         phrase = len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"'
         rows = store.search_documents(
-            conn, raw[1:-1] if phrase else raw, "google_drive", ids, limit=10_000, phrase=phrase
+            conn, raw[1:-1] if phrase else raw, "google_drive", ids, limit=None, phrase=phrase
         )
         if phrase:
             words = _words(raw[1:-1])
@@ -5911,7 +5911,7 @@ def _drive_q_rows(conn, query, container: str | None, ids, me: str | None, hits:
         # instead of materializing the whole corpus (~25k rows, ~1.6s) to match in Python. The
         # remaining terms, `trashed` among them, still filter the (small) name-matched set below.
         candidates = store.list_drive_by_name(
-            conn, name.value, container, ids, limit=100_000, exact=name.op == "=", trash=trash
+            conn, name.value, container, ids, limit=-1, exact=name.op == "=", trash=trash
         )
     else:  # scope to the folder and/or the owner (if any) to shrink the set before the filter
         owner, not_owner = _drive_shared_with_me_scope(conjuncts, me)
@@ -5920,7 +5920,7 @@ def _drive_q_rows(conn, query, container: str | None, ids, me: str | None, hits:
             "google_drive",
             container=container,
             visible_ids=ids,
-            limit=100_000,
+            limit=-1,
             author_email=owner,
             not_author_email=not_owner,
             trash=trash,

@@ -12727,6 +12727,116 @@ def test_drive_q_name_compares_as_real_drive_does(tmp_path):
         }
 
 
+@pytest.fixture(scope="module")
+def long_drive_folder(tmp_path_factory):
+    """109,000 short files of ava's holding `needle`, then 1,000 long ones of zed's that hold it
+    too, and `hay` 500 times over: the long ones rank below the short ones for `needle` and sit
+    past the first 100,000 ids, so every capped read leaves them out. The copies are
+    written in SQL, since importing that many takes most of a minute."""
+    file = {
+        "source_type": "google_drive",
+        "folder": "big",
+        "visibility": "public",
+        "created": "2026-01-01T00:00:00Z",
+        "updated": "2026-01-01T00:00:00Z",
+    }
+    records = [
+        {
+            **file,
+            "doc_id": "ava",
+            "title": "note 0",
+            "content": "needle",
+            "author_email": "ava@acme.com",
+        },
+        {
+            **file,
+            "doc_id": "zed",
+            "title": "note plan 0",
+            "content": "needle " + "hay " * 500,
+            "author_email": "zed@acme.com",
+        },
+    ]
+    settings = tiny_corpus(tmp_path_factory.mktemp("long-drive"), records)
+    # ava's file and its other 108,999 copies, zed's and its other 999, are written as rows.
+    # zed's copies take ids past every id of ava's, so the first 100,000 rows of an id-ordered
+    # read hold none of them.
+    copies = "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 108999)"
+    zed_copies = "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < 999)"
+    changed = {"id": "printf('%x', n)"}
+    zed_changed = {"id": "printf('f%05x', n)"}
+    with contextlib.closing(store.connect_rw(settings.db_path)) as conn:
+        (ava_id,) = conn.execute(
+            "SELECT id FROM gdrive_files WHERE author_email = 'ava@acme.com'"
+        ).fetchone()
+        (zed_id,) = conn.execute(
+            "SELECT id FROM gdrive_files WHERE author_email = 'zed@acme.com'"
+        ).fetchone()
+        columns = [c[1] for c in conn.execute("PRAGMA table_info(gdrive_files)")]
+        row = ", ".join(changed.get(c, c) for c in columns)
+        conn.execute(
+            f"{copies} INSERT INTO gdrive_files ({', '.join(columns)}) "
+            "SELECT " + row + " FROM i, gdrive_files WHERE id = ?",
+            (ava_id,),
+        )
+        zed_row = ", ".join(zed_changed.get(c, c) for c in columns)
+        conn.execute(
+            f"{zed_copies} INSERT INTO gdrive_files ({', '.join(columns)}) "
+            "SELECT " + zed_row + " FROM i, gdrive_files WHERE id = ?",
+            (zed_id,),
+        )
+        conn.execute(
+            f"{copies} INSERT INTO google_drive_acl (id, principal_type, principal_id) "
+            "SELECT printf('%x', n), principal_type, principal_id FROM i, google_drive_acl "
+            "WHERE id = ?",
+            (ava_id,),
+        )
+        conn.execute(
+            f"{zed_copies} INSERT INTO google_drive_acl (id, principal_type, principal_id) "
+            "SELECT printf('f%05x', n), principal_type, principal_id "
+            "FROM i, google_drive_acl WHERE id = ?",
+            (zed_id,),
+        )
+        conn.commit()
+        assert store.build_fts(conn)
+    return settings
+
+
+def test_drive_q_keeps_and_counts_matches_past_the_read_caps(long_drive_folder):
+    """`q` reads every visible file before its terms narrow, not the 10,000 best matches of a
+    `fullText` term or the first 100,000 rows of a listing, so zed's 1,000 long files are kept
+    however they rank, paged to each listing's end."""
+    settings = long_drive_folder
+    with client_for(settings) as client:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        answered = {}
+        for q in (
+            "fullText contains 'needle'",
+            "fullText contains 'needle' and 'zed@acme.com' in owners",
+            "fullText contains 'needle' and name contains 'plan'",
+            "fullText contains 'hay' and not fullText contains 'needle'",
+            "'zed@acme.com' in owners",
+            "name contains 'note' and 'zed@acme.com' in owners",
+        ):
+            params, files = {"q": q, "pageSize": 1000, "fields": "nextPageToken,files(id)"}, 0
+            while True:
+                r = client.get("/drive/v3/files", headers=h, params=params)
+                assert r.status_code == 200, r.text
+                body = r.json()
+                files += len(body["files"])
+                if "nextPageToken" not in body:
+                    break
+                params["pageToken"] = body["nextPageToken"]
+            answered[q] = files
+    assert answered == {
+        "fullText contains 'needle'": 110_000,
+        "fullText contains 'needle' and 'zed@acme.com' in owners": 1_000,
+        "fullText contains 'needle' and name contains 'plan'": 1_000,
+        "fullText contains 'hay' and not fullText contains 'needle'": 0,
+        "'zed@acme.com' in owners": 1_000,
+        "name contains 'note' and 'zed@acme.com' in owners": 1_000,
+    }
+
+
 def test_drive_size_is_populated_for_docs_editors_files(tmp_path):
     """Google: `size` "is populated for files with binary content stored in Google Drive AND for
     Docs Editors files; it is not populated for shortcuts or folders." Backlot set it only in the

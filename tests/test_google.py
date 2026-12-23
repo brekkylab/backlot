@@ -28556,6 +28556,16 @@ _GMAIL_RFC822MSGID_ROWS = [
     ('-{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
     ('-{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:""}', ["lunch", "bare"]),
     ('-{rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
+    # an empty quoted value beside a Message-ID no message has, or two that no one message has, is
+    # answered, as `_gmail_msgids_alone` reads it
+    ('{ rfc822msgid:"" rfc822msgid:nope@example.com }', []),
+    (
+        '{ rfc822msgid:"" (rfc822msgid:plan-2026-02-01@acme.com '
+        "rfc822msgid:lunch-2026-02-02@acme.com) }",
+        [],
+    ),
+    ('{rfc822msgid:"" OR rfc822msgid:nope@example.com}', []),
+    ('-{rfc822msgid:"" rfc822msgid:nope@example.com}', ["plan", "lunch", "bare"]),
     # an empty quoted value beside a top-level `OR`, as `_gmail_or_groups` reads it
     ('rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com', ["plan"]),
     ('rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:""', ["plan"]),
@@ -28565,6 +28575,7 @@ _GMAIL_RFC822MSGID_ROWS = [
         'rfc822msgid:"" OR subject:zzzq',
         {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
     ),
+    ('rfc822msgid:"" OR rfc822msgid:nope@example.com', []),
     # a negated parenthesis group holding an empty value answers every message but the ones its
     # other terms name, as `_gmail_drop_empty_msgid` reads it
     ('-(rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com)', ["lunch", "bare"]),
@@ -28610,6 +28621,32 @@ _GMAIL_RFC822MSGID_ROWS = [
     ),
     (
         '{rfc822msgid:"" OR subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    # an empty quoted value beside a term of another kind is refused however much those terms
+    # find, as `_gmail_msgids_alone` reads it
+    (
+        '{ rfc822msgid:"" -subject:zzzq }',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{ rfc822msgid:"" subject:zzzq rfc822msgid:plan-2026-02-01@acme.com }',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-{rfc822msgid:"" -subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-{rfc822msgid:"" subject:zzzq rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        'rfc822msgid:"" OR -subject:zzzq',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        'rfc822msgid:"" OR subject:zzzq OR rfc822msgid:plan-2026-02-01@acme.com',
         {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
     ),
     (

@@ -3791,14 +3791,15 @@ def _issue_author_is(row, value: str) -> bool:
 def _issue_groups(text: str) -> list[list[str]]:
     """The words of each term in the free text of an issue search. A term ends at the six characters
     a qualifier can follow (see :func:`search_issues`), and its words are looked for in one field:
-    the title, the body, or the conversation comments taken together.
+    the title, the body, or the comments, which :func:`store.github_issue_search` lists, taken
+    together.
 
     GitHub GET /search/issues on 2026-12-16 and 2026-12-22, in a single repository: `timeout` and
     `connection` with any of those six between them answered 503. Each of 35 other characters
     answered 468, among them `-`, `/`, `,`, `+`, `(`, U+00A0 and U+001C, and so did `--`. Both
     words are in the title or the body of 298 of the 468, in the conversation comments of 168, and
-    in review comments on two pulls, which are not searched here. `.`, `:`, `'` and
-    `_` answered 0 by a rule that was not found. The first three join words here as `-` does."""
+    in review comments on two pulls. `.`, `:`, `'` and `_` answered 0 by a rule that was not found.
+    The first three join words here as `-` does."""
     terms = re.split(r"[ \t\n\r\f\v]+", text)
     return [words for term in terms if (words := re.findall(r"\w+", term))]
 
@@ -4019,7 +4020,7 @@ async def search_issues(
             store.github_issue_search(conn, free, groups, targets, ids, container) if groups else []
         )
     else:
-        cand = store.list_documents(conn, "github", container, ids, limit=10_000)
+        cand = store.list_documents(conn, "github", container, ids, limit=-1, not_kind="file")
     # The ACL read :func:`_repo_obj` makes for `private`, once per repository and only for a
     # search with `is:public` or `is:private`.
     private = cache(lambda repo: not store.container_has_public(conn, "github", repo))
@@ -4422,55 +4423,66 @@ async def search_code(
     targets = _code_in_targets(quals)
     terms = _code_terms(free)
 
-    # Keyed by the address a file HAS, so the content search and the path search union rather than
-    # double-count a file both of them found. Insertion order is the result order: FTS relevance
-    # first, then the paths that matched on their name alone.
-    rows: dict = {}
-    # A qualifier alone or separators alone give the index no words to search for.
-    blanks = not free.strip()
-    if not blanks and "file" in targets:
-        # FTS discards punctuation and splits on every kind of whitespace. Keep a trailing
-        # mark and embedded separators literal, as the path search does.
-        literals = [t.lower() for t in terms if re.search(r"[^\S \t]|[,.(:)]$", t)]
-        for r in store.search_repo_files(conn, free, ids, repo=one):
-            if literals:
-                content = (r["content"] or "").lower()
-                if not all(t in content for t in literals):
-                    continue
-            rows.setdefault((r["repo"], r["path"]), r)
-    if not blanks and "path" in targets:
-        for r in store.search_repo_files(conn, None, ids, repo=one, path_like=terms):
-            rows.setdefault((r["repo"], r["path"]), r)
-    if blanks:
-        # A qualifier alone selects every candidate. A separator still has to occur in
-        # the content, with only spaces and tabs trimmed from the ends of the query.
-        text = free if quals else q.strip(" \t")
-        for r in store.search_repo_files(conn, None, ids, repo=one):
-            if not text or text in (r["content"] or ""):
-                rows.setdefault((r["repo"], r["path"]), r)
+    def candidates():
+        # FTS relevance order first, then the paths that matched on their name alone.
+        if not free.strip():
+            # A qualifier alone or separators alone give the index no words to search for. A
+            # qualifier alone selects every candidate. A separator still has to occur in the
+            # content, with only spaces and tabs trimmed from the ends of the query.
+            text = free if quals else q.strip(" \t")
+            for row in store.search_repo_files(conn, None, ids, repo=one):
+                if not text or text in (row["content"] or ""):
+                    yield row
+            return
+        if "file" in targets:
+            # FTS discards punctuation and splits on every kind of whitespace. Keep a trailing
+            # mark and embedded separators literal, as the path search does.
+            literals = [t.lower() for t in terms if re.search(r"[^\S \t]|[,.(:)]$", t)]
+            for row in store.search_repo_files(conn, free, ids, repo=one):
+                if literals:
+                    content = (row["content"] or "").lower()
+                    if not all(t in content for t in literals):
+                        continue
+                yield row
+        if "path" in targets:
+            yield from store.search_repo_files(conn, None, ids, repo=one, path_like=terms)
 
-    matched = [
-        r
-        for r in rows.values()
-        if (repos is None or r["repo"] in repos)
-        and all(_code_path_match(r["path"], v) for v in quals.get("path", []))
-        and all(_code_filename_match(r["path"], v) for v in quals.get("filename", []))
-        and all(_code_extension_match(r["path"], v) for v in quals.get("extension", []))
-        and not any(_code_path_match(r["path"], v) for v in quals.get("-path", []))
-        and not any(_code_filename_match(r["path"], v) for v in quals.get("-filename", []))
-        and not any(_code_extension_match(r["path"], v) for v in quals.get("-extension", []))
-    ]
+    # Every candidate is read, so the count goes past 10,000 and a qualifier finds its files among
+    # all of them: real counted 63,360 for `include repo:torvalds/linux`, 113 with
+    # `path:tools/perf/tests` beside it and 130 with `extension:rs` (measured 2026-12-19). A file
+    # both searches find counts once, under the address it has, and only the requested page's rows
+    # are kept.
     start = (page - 1) * per_page
+    seen = set()
+    page_rows = []
+    for row in candidates():
+        path = row["path"]
+        key = (row["repo"], path)
+        if key in seen or (repos is not None and row["repo"] not in repos):
+            continue
+        if not (
+            all(_code_path_match(path, v) for v in quals.get("path", []))
+            and all(_code_filename_match(path, v) for v in quals.get("filename", []))
+            and all(_code_extension_match(path, v) for v in quals.get("extension", []))
+            and not any(_code_path_match(path, v) for v in quals.get("-path", []))
+            and not any(_code_filename_match(path, v) for v in quals.get("-filename", []))
+            and not any(_code_extension_match(path, v) for v in quals.get("-extension", []))
+        ):
+            continue
+        if start <= len(seen) < start + per_page:
+            page_rows.append(row)
+        seen.add(key)
+
     ab = _api_base(request)
     want_matches = _github_media(request, "text-match")
     items = []
-    for row in matched[start : start + per_page]:
+    for row in page_rows:
         hit = _code_hit(conn, org, row, ab)
         if want_matches:
             hit["text_matches"] = _text_matches(row["content"], hit["url"], terms)
         items.append(hit)
-    _search_paged(request, response, q, page, per_page, len(matched), code=True)
-    return {"total_count": len(matched), "incomplete_results": False, "items": items}
+    _search_paged(request, response, q, page, per_page, len(seen), code=True)
+    return {"total_count": len(seen), "incomplete_results": False, "items": items}
 
 
 @router.get("/orgs/{org}")
@@ -4990,20 +5002,17 @@ async def list_issues(
             milestone_number = _read_path_number(milestone)
         except ValueError:
             raise _invalid_issue_filter("milestone", milestone) from None
-    # kind='file' docs (source code, not issues/PRs) never appear here — fetch generously and
-    # filter+paginate in Python, mirroring list_pulls below.
-    all_rows = [
-        r
-        for r in store.list_documents(
-            conn,
-            "github",
-            repo,
-            ids,
-            limit=10_000,
-            state=state_filter if milestone_number is None else None,
-        )
-        if r["kind"] != "file"
-    ]
+    # kind='file' docs (source code, not issues/PRs) never appear here: the store leaves them out
+    # before the rows are read, so no file takes a place a row of this repository could hold.
+    all_rows = store.list_documents(
+        conn,
+        "github",
+        repo,
+        ids,
+        limit=-1,
+        state=state_filter if milestone_number is None else None,
+        not_kind="file",
+    )
     if milestone_number is not None:
         # The corpus represents milestones on rows. Validate against all visible issue and
         # pull rows in the repository before applying the state or the other filters.
@@ -5341,7 +5350,9 @@ async def list_pulls(
     state_filter = applied if applied != "all" else None
     prs = [
         r
-        for r in store.list_documents(conn, "github", repo, ids, limit=10_000, state=state_filter)
+        for r in store.list_documents(
+            conn, "github", repo, ids, limit=-1, state=state_filter, not_kind="file"
+        )
         if r["kind"] == "pull_request"
     ]
     # Measured on psf/requests, 2026-11-28 and 2026-11-30: `base` matches the base branch as

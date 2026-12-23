@@ -2059,10 +2059,9 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
 
 @pytest.fixture(scope="module")
 def long_jira_project(tmp_path_factory):
-    """`BIG-1`, labelled `old` and holding `needle`, made before 100,000 later issues labelled
-    `new` that hold it too: the oldest issue, last in the order every search without `ORDER BY
-    created ASC` reads. The later issues are copied in SQL, since importing that many takes most
-    of a minute."""
+    """`BIG-1`, labelled `old`, and 100,000 issues labelled `new` made after it, each holding
+    `needle`. `BIG-1` is the oldest, so a search with no `ORDER BY` reads it last. The later issues
+    but one are copied in SQL, which is faster than importing them."""
     issue = {
         "source_type": "jira",
         "project": "big",
@@ -2094,7 +2093,7 @@ def long_jira_project(tmp_path_factory):
         },
     ]
     settings = tiny_corpus(tmp_path_factory.mktemp("long-jira"), records)
-    # `BIG-2` and its other 99,999 copies, `BIG-3` through `BIG-100001`, are written as rows.
+    # `BIG-2` is imported, and its 99,999 copies, `BIG-3` to `BIG-100001`, are written as rows.
     copies = "WITH RECURSIVE i(n) AS (SELECT 3 UNION ALL SELECT n + 1 FROM i WHERE n < 100001)"
     changed = {"key": "printf('BIG-%d', n)", "numeric_id": "printf('%d', n)"}
     conn = sqlite3.connect(settings.db_path)
@@ -2116,9 +2115,8 @@ def long_jira_project(tmp_path_factory):
 
 
 def test_jira_search_keeps_the_oldest_issue_past_100_000_candidates(long_jira_project):
-    """A JQL clause on a field reads the whole match set and not its first 100,000 rows in the
-    search's order, so `BIG-1`, the oldest issue, is kept however the order puts it, and
-    `project/search` counts it: the seven searches a clause can narrow, answered as one."""
+    """A JQL search with a clause on a field finds `BIG-1` among the 100,001 issues whether its
+    order reads that issue first or last, and `project/search` counts them all."""
     settings = long_jira_project
     with client_for(settings) as client:
         h = {"Authorization": f"Bearer {settings.admin_token}"}

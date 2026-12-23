@@ -545,26 +545,20 @@ def test_gmail_after_before_value(value, want):
 
 
 @pytest.mark.parametrize(
-    "now, value, want",
+    "value, want",
     [
-        ("2026-12-16T07:33+00:00", "45/12/16", "2045/12/16"),
-        ("2026-12-16T07:33+00:00", "46/12/16", "1946/12/16"),
-        ("2026-12-16T07:33+00:00", "12/16/99", "1999/12/16"),
-        ("2026-12-23T05:40+00:00", "46/12/16", "2046/12/16"),
-        *(
-            ("2026-12-23T05:40+00:00", v, "2046/12/21")
-            for v in ("46/12/21", "46-12-21", "12/21/46", "21/12/46", "0046/12/21")
-        ),
-        *(
-            ("2026-12-23T05:40+00:00", v, "1946/12/22")
-            for v in ("46/12/22", "46-12-22", "12/22/46", "22/12/46", "0046/12/22")
-        ),
-        ("2026-12-23T08:10+00:00", "46/12/21", "2046/12/21"),
-        ("2026-12-23T08:10+00:00", "46/12/22", "1946/12/22"),
+        ("45/12/31", "2045/12/31"),
+        ("46/01/01", "2046/01/01"),
+        *((v, "2046/12/21") for v in ("46/12/21", "46-12-21", "12/21/46", "21/12/46")),
+        ("0046/12/21", "2046/12/21"),
+        *((v, "1946/12/22") for v in ("46/12/22", "46-12-22", "12/22/46", "22/12/46")),
+        ("0046/12/22", "1946/12/22"),
+        ("99/12/16", "1999/12/16"),
     ],
 )
-def test_gmail_short_year_window(monkeypatch, now, value, want):
-    """The century of a year below 100, as real read each value at that time."""
+def test_gmail_short_year_window(monkeypatch, value, want):
+    """The century of a year below 100, as real read each value. The clock stands at the moment the
+    comment on `_GMAIL_DATE_KEYS` gives, the one real counted its 80 years from."""
     import datetime
 
     from backlot.routers.google import _gmail_q_date
@@ -572,7 +566,7 @@ def test_gmail_short_year_window(monkeypatch, now, value, want):
     class Clock(datetime.datetime):
         @classmethod
         def now(cls, tz=None):
-            return cls.fromisoformat(now).astimezone(tz)
+            return cls(2026, 12, 21, 23, 52, tzinfo=tz)
 
     monkeypatch.setattr(datetime, "datetime", Clock)
     assert _gmail_q_date(value) == _gmail_q_date(want)

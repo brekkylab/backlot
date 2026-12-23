@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import re
+import sqlite3
 import time
 import urllib.parse
 import uuid
@@ -1667,6 +1668,36 @@ def test_slack_num_members_agrees_with_the_member_list(client, admin_h):
 _OWN_CHANNEL = "<the caller's own channel>"  # stands for an id only the test body can look up
 
 
+#: `include_num_members` as conversations.info reads it, measured against slack.com/api on
+#: 2026-12-15 with a user token on a public channel: not sent, an empty value, `0` and `false` in
+#: any case are off, and the other values below are on, a space and padded values included. A value
+#: sent twice is read by its last, and a form field of a POST as the query string's.
+_NUM_MEMBERS_FLAG = [
+    *(("GET", value, True) for value in ("1", "true", "True", "TRUE", "tRuE", "yes", "no", "on")),
+    *(("GET", value, True) for value in ("off", "t", "f", "2", "-1", "00", "0.0", "null")),
+    *(("GET", value, True) for value in (" ", " false", "false ", "0 ")),
+    *(("GET", value, False) for value in ("0", "false", "False", "FALSE", "", None)),
+    ("GET", ("0", "1"), True),
+    ("GET", ("1", "0"), False),
+    ("POST", "yes", True),
+]
+
+
+def test_slack_info_include_num_members_reads_a_boolean_as_the_vendor_does(client, admin_h):
+    """The `include_num_members` values sent to conversations.info count the channel's members or
+    leave them out."""
+    info = "/slack/api/conversations.info"
+    cid = _a_channel_id(client, admin_h)
+    answered = {}
+    for method, value, _ in _NUM_MEMBERS_FLAG:
+        sent = () if value is None else value if isinstance(value, tuple) else (value,)
+        fields = [("channel", cid), *(("include_num_members", item) for item in sent)]
+        how = {"params": fields} if method == "GET" else {"data": dict(fields)}
+        channel = client.request(method, info, headers=admin_h, **how).json()["channel"]
+        answered[method, value] = "num_members" in channel
+    assert answered == {(method, value): counted for method, value, counted in _NUM_MEMBERS_FLAG}
+
+
 _ABSENT_ARGUMENTS = [
     # An ABSENT required argument — the request is malformed, and no channel was ever named.
     ("conversations.info", {}, "invalid_arguments", ["channel"]),
@@ -2727,6 +2758,8 @@ def test_slack_history_messages_carry_blocks(client, admin_h):
         # the text field still carries the original string, blocks being the second rendering
         assert m["text"]
         assert "client_msg_id" in m
+    plain = next(m for m in msgs if "thread_ts" not in m and "client_msg_id" in m)
+    assert list(plain) == ["user", "type", "ts", "client_msg_id", "text", "team", "blocks"]
 
 
 def _incident_root(client, headers):
@@ -2789,6 +2822,23 @@ def test_slack_thread_root_carries_what_live_slack_adds_for_replies(client, admi
         "subscribed",
         "is_locked",
     }
+    assert list(root) == [
+        "user",
+        "type",
+        "ts",
+        "client_msg_id",
+        "text",
+        "team",
+        "thread_ts",
+        "reply_count",
+        "reply_users_count",
+        "latest_reply",
+        "reply_users",
+        "is_locked",
+        "subscribed",
+        "blocks",
+        "reactions",
+    ]
     assert added <= set(root)
     if plain:
         # the root is a superset of a plain message, which is what the live response showed
@@ -3366,7 +3416,9 @@ def test_slack_reaction_ids_and_count_are_derived_from_the_addresses(tmp_path):
     )
     conn = store.connect_ro(s.db_path)
     row = store.list_slack_top_level(conn, "inc")[0]
-    reactions = _message(row)["reactions"]
+    message = _message(row)
+    assert list(message)[-2:] == ["blocks", "reactions"]
+    reactions = message["reactions"]
 
     assert reactions == [
         {
@@ -3417,7 +3469,9 @@ def test_slack_edited_renders_the_editors_id(tmp_path):
     root = store.list_slack_top_level(conn, "inc")[0]
     reply = store.slack_thread(conn, "inc", root["thread_ts"])[1]
 
-    assert _message(root)["edited"] == {
+    message = _message(root)
+    assert list(message)[:5] == ["user", "type", "ts", "edited", "client_msg_id"]
+    assert message["edited"] == {
         "user": synth.slack_user_id("ava@x.com"),
         "ts": "1772614801.000000",
     }
@@ -3465,7 +3519,9 @@ def test_slack_file_renders_its_owner_id(tmp_path):
     )
     conn = store.connect_ro(s.db_path)
     row = store.list_slack_top_level(conn, "inc")[0]
-    files = _message(row)["files"]
+    message = _message(row)
+    assert list(message)[:6] == ["text", "files", "user", "blocks", "type", "ts"]
+    files = message["files"]
 
     assert files == [
         {
@@ -7809,6 +7865,53 @@ def test_posting_again_in_the_same_second_after_a_delete(wclient, tokens):
     assert first["ts"] not in [m["ts"] for m in hist]
 
 
+def test_a_post_goes_to_the_next_second_once_the_last_fraction_is_taken(
+    wclient, tokens, monkeypatch
+):
+    # The first post of any second takes the last fraction, so no second holds two.
+    monkeypatch.setattr(synth, "slack_fmt_ts", lambda second, key: f"{second}.999999")
+    h = _uh(tokens, "ava@acme.com")
+    cid = synth.slack_channel_id("incidents")
+
+    def post(text, **extra):
+        data = {"channel": cid, "text": text, **extra}
+        return wclient.post("/slack/api/chat.postMessage", headers=h, data=data).json()["ts"]
+
+    root = post("root")
+    reply = post("a reply", thread_ts=root)
+    later = [post(f"later {n}") for n in range(3)]
+    posted = [root, reply, *later]
+    seconds = [int(ts.removesuffix(".999999")) for ts in posted]
+    assert seconds == sorted(set(seconds))
+    # A bound narrows by `created_ts` first, so the last post is listed under its own ts only
+    # where the row's second is the ts's.
+    for oldest, listed in ((root, [*later[::-1], root]), (later[-1], [later[-1]])):
+        page = _history(wclient, h, cid, oldest=oldest)
+        assert [m["ts"] for m in page["messages"]] == listed
+    thread = wclient.post(
+        "/slack/api/conversations.replies", headers=h, data={"channel": cid, "ts": root}
+    ).json()["messages"]
+    assert [m["ts"] for m in thread] == [root, reply]
+
+
+def test_a_reply_that_fails_leaves_its_parent_standalone(wclient, tokens, monkeypatch):
+    h = _uh(tokens, "ava@acme.com")
+    cid = synth.slack_channel_id("incidents")
+    post = "/slack/api/chat.postMessage"
+    alone = wclient.post(post, headers=h, data={"channel": cid, "text": "alone"}).json()["ts"]
+
+    def full(*args, **kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(store, "insert_document", full)
+    with pytest.raises(sqlite3.OperationalError):
+        wclient.post(
+            post, headers=h, data={"channel": cid, "text": "answering it", "thread_ts": alone}
+        )
+    [message] = _history(wclient, h, cid, oldest=alone)["messages"]
+    assert message["ts"] == alone and "thread_ts" not in message
+
+
 def test_editing_a_corpus_message_leaves_one_search_hit(wclient, tokens, ro_conn):
     # A patched CORPUS row is indexed in the overlay while its entry stays in the corpus index, so
     # search found the same document twice and count_search added it twice over. The old text must
@@ -8227,6 +8330,62 @@ def test_a_reply_names_its_threads_root_in_parent_user_id(wclient, tokens, admin
             ([m.get("parent_user_id") for m in answers], {m.get("parent_user_id") for m in listed})
         )
     assert got == [([uid] * 4, {uid}) for _, uid in rows]
+
+
+def test_reactions_serve_a_threads_root_with_its_threads_counts(wclient, tokens, admin_h):
+    """Each row is a caller and the message it reacted to; `reactions.get` and `reactions.list`
+    serve it with the thread members `conversations.history` gives the root, and a reply with
+    none of them. Ava started the thread and admin follows nothing, so `subscribed` differs."""
+    ava_h = _uh(tokens, "ava@acme.com")
+    cid = synth.slack_channel_id("incidents")
+    six = (
+        "reply_count",
+        "reply_users_count",
+        "latest_reply",
+        "reply_users",
+        "is_locked",
+        "subscribed",
+    )
+
+    def call(method, headers, **data):
+        return wclient.post(f"/slack/api/{method}", headers=headers, data=data).json()
+
+    root = call("chat.postMessage", ava_h, channel=cid, text="root")["ts"]
+    call("chat.postMessage", admin_h, channel=cid, text="first", thread_ts=root)
+    reply = call("chat.postMessage", ava_h, channel=cid, text="second", thread_ts=root)["ts"]
+    ava, service = synth.slack_user_id("ava@acme.com"), slack.SERVICE_USER_ID
+    counts = {
+        "reply_count": 2,
+        "reply_users_count": 2,
+        "latest_reply": reply,
+        "reply_users": [service, ava],
+        "is_locked": False,
+    }
+    rows = [
+        (("ava", "root"), counts | {"subscribed": True}),
+        (("admin", "root"), counts | {"subscribed": False}),
+        (("ava", "reply"), {}),
+    ]
+    by = {"ava": ava_h, "admin": admin_h}
+    got, expected = [], []
+    for (who, target), members in rows:
+        h = by[who]
+        ts = root if target == "root" else reply
+        at = {"channel": cid, "timestamp": ts}
+        call("reactions.add", h, name="eyes", **at)
+        history = call("conversations.history", h, channel=cid, limit=200)["messages"]
+        listed = call("reactions.list", h)["items"]
+        answers = {
+            "conversations.history": next((m for m in history if m["ts"] == ts), None),
+            "reactions.get": call("reactions.get", h, **at)["message"],
+            "reactions.list": next(i["message"] for i in listed if i["message"]["ts"] == ts),
+        }
+        for method, m in answers.items():
+            if m is None:  # a reply is not listed in history
+                continue
+            got.append((who, target, method, m["thread_ts"], {k: m[k] for k in six if k in m}))
+            expected.append((who, target, method, root, members))
+    assert got == expected
 
 
 def test_slack_search_messages_channel_carries_measured_members(tmp_path):

@@ -370,6 +370,12 @@ def gmail_message_id(key: str) -> str:
     return f"{hnum(key, salt='msg', length=16) % GMAIL_ID_MAX:x}"
 
 
+def gmail_draft_id(message_id: str) -> str:
+    """A stable draft id from its message id. Gmail drafts.list, 2026-12-15, returned
+    ``r`` or ``r-`` and 19 decimal digits. Use the positive form."""
+    return f"r{10**18 + hnum(message_id, salt='draft', length=16) % (9 * 10**18)}"
+
+
 def drive_folder_id(container: str) -> str:
     """A folder's served id: ``0A`` plus 17 base64url characters — the shape and length of a real
     Drive top-level (shared-drive) id, which is what Backlot's folders are: containers hanging

@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 import brotli
 import pytest
+import yaml
 from graphql import GraphQLError, build_client_schema, is_enum_type, parse, validate
 
 from backlot import synth
@@ -156,6 +157,98 @@ def test_linear_issue_by_identifier_is_case_insensitive(client, admin_h):
     assert r["data"]["issue"]["identifier"] == "ENG-101"
     miss = gql(client, '{ issue(id: "eng-999") { identifier } }', admin_h).json()
     assert "Entity not found" in miss["errors"][0]["message"]
+
+
+def test_linear_issue_vcs_branch_search_reads_the_identifier_in_a_branch_name(tmp_path):
+    """Each row: a branch name and the issue it answers, as
+    `linear_resolvers.resolve_issue_vcs_branch_search` records."""
+    records = [
+        complete(
+            "linear",
+            doc_id=f"branch-{suffix}",
+            team="engineering",
+            identifier=f"ENG-{suffix}",
+            title="Streaming export writer",
+            assignee="raj.menon@acme.com",
+        )
+        for suffix in ("2", "21", "22", "abc")
+    ]
+    # An issue whose branch name, as the corpus states it, holds no identifier.
+    records.append(
+        complete(
+            "linear",
+            doc_id="branch-stated",
+            team="engineering",
+            identifier="ENG-23",
+            title="Streaming export writer",
+            branchName="feature/streaming-export",
+        )
+    )
+    with corpus_client(tmp_path, records) as (client, settings):
+        headers = {"Authorization": settings.admin_token}
+        issue = gql(client, '{ issue(id: "ENG-22") { branchName } }', headers).json()
+        own = issue["data"]["issue"]["branchName"]
+        assert own == "rajmenon/eng-22-streaming-export-writer"
+        _, _, unprefixed = own.partition("/")
+        issue = gql(client, '{ issue(id: "ENG-23") { branchName } }', headers).json()
+        stated = issue["data"]["issue"]["branchName"]
+        assert stated == "feature/streaming-export"
+        rows = [
+            *[(name, "ENG-22") for name in ("ENG-22", "eng-22", "EnG-22", " eng-22 ", "eng-22\n")],
+            (own, "ENG-22"),
+            (unprefixed, "ENG-22"),
+            # before the key
+            ("feature/eng-22-x", "ENG-22"),
+            ("refs/heads/eng-22", "ENG-22"),
+            ("x-eng-22", "ENG-22"),
+            ("a-eng-22-b", "ENG-22"),
+            *[(f"{mark}eng-22", "ENG-22") for mark in "-_.+"],
+            ("v1.2-eng-22", "ENG-22"),
+            ("\u00e9eng-22", "ENG-22"),
+            ("\uff11eng-22", "ENG-22"),  # a full-width digit
+            ("a" * 300 + "/eng-22", "ENG-22"),
+            ("xeng-22", None),
+            # after the number
+            *[(f"eng-22{mark}", "ENG-22") for mark in "-#\u00e9."],
+            *[(f"eng-22{mark}x", "ENG-22") for mark in "_/,:."],
+            ("eng-22,1", "ENG-22"),
+            ("fix eng-22 now", "ENG-22"),
+            ("eng-22x", None),
+            ("eng-22.1", None),
+            ("eng-22.10", None),
+            # the first identifier that names an issue
+            ("eng-22-21", "ENG-22"),
+            ("feature/ENG-22/ENG-21", "ENG-22"),
+            ("eng-22 eng-21", "ENG-22"),
+            ("eng-21-eng-22", "ENG-21"),
+            ("ENG-21/ENG-22", "ENG-21"),
+            ("eng-21 eng-22", "ENG-21"),
+            ("abc-12-eng-22", "ENG-22"),
+            ("eng-999-eng-22", "ENG-22"),
+            ("zzz-22-eng-21", "ENG-21"),
+            ("eng-22.1 eng-21", "ENG-21"),
+            ("eng-2-2", "ENG-2"),
+            # no identifier, or none that names an issue
+            ("eng-022", None),
+            ("eng-0", None),
+            ("eng-\uff12\uff12", None),  # full-width digits
+            *[(name, None) for name in ("eng_22", "eng/22", "ENG22", "--eng--22", "22", "eng-")],
+            *[(name, None) for name in ("ENG-999", "eng-10", "nope-1", "main", "")],
+            (unprefixed.removeprefix("eng-22-"), None),
+            ("ENG-abc", None),  # an issue of this corpus, whose suffix is not a number
+            (stated, None),
+            ("eng-23", "ENG-23"),
+        ]
+        query = "query ($b: String!) { issueVcsBranchSearch(branchName: $b) { identifier } }"
+
+        def search(name):
+            body = gql(client, query, headers, b=name).json()
+            if "errors" in body:
+                return name, body["errors"][0]["message"]
+            found = body["data"]["issueVcsBranchSearch"]
+            return name, found and found["identifier"]
+
+        assert [search(name) for name, _ in rows] == rows
 
 
 def test_linear_issue_url_is_the_real_vendor_domain(client, admin_h):
@@ -5298,6 +5391,8 @@ LINEAR_TYPES = {
     "Document.sharedWith": "[DocumentSharedUser!]!",
     "DocumentSharedUser.role": "DocumentShareRole!",
     "DocumentSharedUser.user": "User!",
+    # null where a branch name refers to no issue
+    "Query.issueVcsBranchSearch": "Issue",
     # non-null where Backlot was nullable
     "Issue.sharedAccess": "IssueSharedAccess!",
     "Release.pipeline": "ReleasePipeline!",
@@ -5519,6 +5614,73 @@ def test_supports_agent_sessions_declares_linears_default(fclient):
             "type": {"kind": "NON_NULL", "ofType": {"name": "Boolean"}},
         }
     ]
+
+
+def test_a_users_issue_connections_list_and_count_the_issues_that_name_the_user(tmp_path):
+    """Each row is a selection, the status and the answer to the user who created the four issues,
+    as the comment above ``linear_resolvers._user_issue_filter`` records; the last is the two
+    users who created nothing. The two rows before it send a `filter` that ENG-1 and ENG-2 pass to
+    a connection that holds neither, so their answer is the filter joined to the user's own
+    condition, which no measurement covered."""
+    records = [
+        complete(
+            "linear",
+            _omit={"assignee", "assigneeName"},
+            doc_id=f"created-{number}",
+            team="engineering",
+            identifier=f"ENG-{number}",
+            author_email="ava@acme.com",
+            created=f"2026-01-0{number}T00:00:00Z",
+            comments=[{"content": "seen", "author_email": commenter}],
+        )
+        for number, commenter in enumerate(("bob@acme.com", "mia@acme.com") * 2, start=1)
+    ]
+    page = "{ nodes { identifier } pageInfo { hasNextPage hasPreviousPage } }"
+
+    def answer(nodes, has_next=False, has_previous=False):
+        return {
+            "nodes": [{"identifier": f"ENG-{n}"} for n in nodes],
+            "pageInfo": {"hasNextPage": has_next, "hasPreviousPage": has_previous},
+        }
+
+    nobody = {"createdIssueCount": 0, "createdIssues": answer([]), "assignedIssues": answer([])}
+    others = "users(filter: {email: {neq: %s}}) { nodes { createdIssueCount createdIssues %s"
+    others = (others + " assignedIssues %s } }") % (lit("ava@acme.com"), page, page)
+    rows = [
+        ("viewer { createdIssueCount }", 200, 4),
+        ("viewer { createdIssues(first: 50) %s }" % page, 200, answer([4, 3, 2, 1])),
+        ("viewer { createdIssues(first: 2) %s }" % page, 200, answer([4, 3], has_next=True)),
+        ("viewer { createdIssues(last: 2) %s }" % page, 200, answer([1, 2], has_previous=True)),
+        ("viewer { createdIssues(filter: {number: {lt: 3}}) %s }" % page, 200, answer([2, 1])),
+        (
+            "viewer { createdIssues(first: 2, sort: [{createdAt: {order: Descending}}]) %s }"
+            % page,
+            400,
+            'Unknown argument "sort" on field "User.createdIssues".',
+        ),
+        ("viewer { assignedIssues(first: 50) %s }" % page, 200, answer([])),
+        ("viewer { assignedIssues(filter: {number: {lt: 3}}) %s }" % page, 200, answer([])),
+        (
+            "users(filter: {email: {neq: %s}}) { nodes { createdIssues(filter: {number: {lt: 3}})"
+            " %s } }" % (lit("ava@acme.com"), page),
+            200,
+            {"nodes": [{"createdIssues": answer([])}] * 2},
+        ),
+        (others, 200, {"nodes": [nobody, nobody]}),
+    ]
+    got = []
+    with corpus_client(tmp_path, records) as (client, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        ava = {"Authorization": linear_user_token(tokens, "ava@acme.com")}
+        for query, _, _ in rows:
+            r = gql(client, "{ %s }" % query, ava)
+            body = r.json()
+            if "errors" in body:
+                got.append((r.status_code, body["errors"][0]["message"]))
+            else:
+                (root,) = body["data"].values()
+                got.append((r.status_code, root if "nodes" in root else next(iter(root.values()))))
+    assert got == [(status, expected) for _, status, expected in rows]
 
 
 _MEMBERSHIP = "id createdAt updatedAt archivedAt owner sortOrder user { id } team { id }"

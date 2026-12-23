@@ -1969,7 +1969,7 @@ async def conversations_info(request: Request):
     # someone who may not read a word of it.
     if name is None or not _channel_visibility(request, conn, ids)(name):
         return _err("channel_not_found")
-    want_members = _param(request, "include_num_members") in ("1", "true", "True")
+    want_members = _flag(request, "include_num_members")
     ch = _info_channel(
         request,
         conn,
@@ -2056,20 +2056,7 @@ async def conversations_history(request: Request):
         rows.reverse()
     messages = []
     for r in rows:
-        rc = store.slack_reply_count(conn, name, r["ts"], ids) if r["thread_ts"] else 0
-        latest = store.slack_latest_reply_ts(conn, name, r["ts"], ids) if rc else None
-        ru = store.slack_reply_authors(conn, name, r["ts"], ids) if rc else []
-        ruids = [_uid(e) for e in ru[:5]]
-        messages.append(
-            _message(
-                r,
-                reply_count=rc,
-                latest_reply=latest,
-                reply_users=ruids,
-                reply_users_count=len(ru),
-                subscribed=_subscribed(caller, r["author_email"], ru),
-            )
-        )
+        messages.append(_message(r, **_thread_counts(conn, name, ids, caller, r)))
         _with_root(conn, name, ids, caller, r, messages[-1])
     body = {
         "ok": True,
@@ -2880,14 +2867,7 @@ async def chat_post_message(request: Request):
         # what `thread_ts` holds on every row of a thread, the root included.
         thread_ts = parent["thread_ts"] or parent["ts"]
         thread_seq = store.slack_next_thread_seq(conn, name, thread_ts)
-        if not parent["thread_ts"]:
-            # The first reply turns a standalone message into a root, which the corpus spells as
-            # the message carrying its own ts. Without the stamp the parent stays NULL, and then
-            # `conversations.replies` answers the root alone and the message reads back with no
-            # thread at all — a thread this API made and cannot show.
-            store.patch_document(conn, "slack", (name, parent["ts"]), "thread_ts", thread_ts)
-    now = int(time.time())
-    ts = store.slack_next_ts(conn, name, now)
+    ts = store.slack_next_ts(conn, name, int(time.time()))
     store.insert_document(
         conn,
         "slack",
@@ -2896,7 +2876,7 @@ async def chat_post_message(request: Request):
             "ts": ts,
             "author_email": author,
             "content": text,
-            "created_ts": now,
+            "created_ts": int(ts.split(".")[0]),
             "thread_ts": thread_ts,
             "thread_seq": thread_seq,
             # The flag counts beside any `thread_ts` sent: measured against slack.com on 2026-10-30,
@@ -2907,6 +2887,13 @@ async def chat_post_message(request: Request):
             else None,
         },
     )
+    if parent is not None and not parent["thread_ts"]:
+        # The first reply turns a standalone message into a root, which the corpus spells as
+        # the message carrying its own ts. Without the stamp the parent stays NULL, and then
+        # `conversations.replies` answers the root alone and the message reads back with no
+        # thread at all — a thread this API made and cannot show. Stamped once the reply is
+        # stored, so a reply that fails leaves the message standalone.
+        store.patch_document(conn, "slack", (name, parent["ts"]), "thread_ts", thread_ts)
     row = store.document_by_key(conn, "slack", (name, ts))
     message = _message(row, parent_user_id=_parent_user_id(conn, name, ids, row))
     return {
@@ -3475,7 +3462,14 @@ async def reactions_get(request: Request):
         return err
     ids = auth.visible_ids(request, caller)
     parent = _parent_user_id(conn, name, ids, row)
-    message = _with_root(conn, name, ids, caller, row, _message(row, parent_user_id=parent))
+    message = _with_root(
+        conn,
+        name,
+        ids,
+        caller,
+        row,
+        _message(row, parent_user_id=parent, **_thread_counts(conn, name, ids, caller, row)),
+    )
     return {
         "ok": True,
         "type": "message",
@@ -3566,7 +3560,11 @@ async def reactions_list(request: Request):
                     ids,
                     caller,
                     row,
-                    _message(row, parent_user_id=_parent_user_id(conn, channel, ids, row)),
+                    _message(
+                        row,
+                        parent_user_id=_parent_user_id(conn, channel, ids, row),
+                        **_thread_counts(conn, channel, ids, caller, row),
+                    ),
                 )
                 | {"permalink": _permalink(channel, row)},
             }
@@ -3801,17 +3799,31 @@ def _with_root(conn, name: str, ids, caller: Caller, row, m: dict) -> dict:
     root = store.document_by_key(conn, "slack", (name, row["thread_ts"]), ids)
     if root is None:
         return m
-    rc = store.slack_reply_count(conn, name, root["ts"], ids)
-    ru = store.slack_reply_authors(conn, name, root["ts"], ids)
-    m["root"] = _message(
-        root,
-        reply_count=rc,
-        latest_reply=store.slack_latest_reply_ts(conn, name, root["ts"], ids),
-        reply_users=[_uid(e) for e in ru[:5]],
-        reply_users_count=len(ru),
-        subscribed=_subscribed(caller, root["author_email"], ru),
-    )
+    m["root"] = _message(root, **_thread_counts(conn, name, ids, caller, root))
     return m
+
+
+def _thread_counts(conn, name: str, ids, caller: Caller, row) -> dict:
+    """The `_message` arguments that give a thread's root its thread's counts, from the replies
+    the caller may read; none for any other message.
+
+    Measured against slack.com on 2026-12-15: `reactions.get` (8 roots) and `reactions.list` (5
+    roots of 23 items) serve a root with the `reply_count`, `reply_users_count`, `latest_reply`,
+    `reply_users`, `is_locked` and `subscribed` that `conversations.history` gives it.
+    """
+    if not row["thread_ts"] or row["thread_seq"] != 0:
+        return {}
+    rc = store.slack_reply_count(conn, name, row["ts"], ids)
+    if not rc:
+        return {}
+    ru = store.slack_reply_authors(conn, name, row["ts"], ids)
+    return {
+        "reply_count": rc,
+        "latest_reply": store.slack_latest_reply_ts(conn, name, row["ts"], ids),
+        "reply_users": [_uid(e) for e in ru[:5]],
+        "reply_users_count": len(ru),
+        "subscribed": _subscribed(caller, row["author_email"], ru),
+    }
 
 
 def _subscribed(caller: Caller, root_author: str | None, reply_authors) -> bool:
@@ -3852,6 +3864,30 @@ def _bot_profile(bot_id: str, *, is_bot_token: bool) -> dict:
     if is_bot_token:
         prof["user_id"] = SERVICE_USER_ID
     return prof
+
+
+# Measured on slack.com on 2026-12-19: conversations.history puts a client message's thread fields
+# before blocks, in the same order as reactions.list. A file upload starts with text and files
+# instead. Web API posts weren't sampled.
+_CLIENT_MESSAGE_KEYS = (
+    "user",
+    "type",
+    "ts",
+    "edited",
+    "client_msg_id",
+    "text",
+    "team",
+    "thread_ts",
+    "reply_count",
+    "reply_users_count",
+    "latest_reply",
+    "reply_users",
+    "is_locked",
+    "subscribed",
+    "blocks",
+    "reactions",
+)
+_FILE_MESSAGE_KEYS = ("text", "files", "user", "blocks", "type", "ts", "client_msg_id")
 
 
 def _message(
@@ -3956,6 +3992,10 @@ def _message(
             )
         elif row["thread_seq"] > 0 and parent_user_id and not broadcast:  # a reply
             m["parent_user_id"] = parent_user_id
+    if "client_msg_id" in m and "bot_id" not in m and not row["subtype"] and not row["thread_seq"]:
+        order = _FILE_MESSAGE_KEYS if files else _CLIENT_MESSAGE_KEYS
+        # Preserve any additional fields without imposing an order we haven't measured.
+        return {key: m[key] for key in order if key in m} | m
     return m
 
 

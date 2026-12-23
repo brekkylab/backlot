@@ -2922,6 +2922,14 @@ def test_next_ts_does_not_collide_within_a_channel_second(ov_db):
     assert len(a.split(".")[1]) == 6
 
 
+def test_next_ts_leaves_a_second_only_after_its_last_fraction(ov_db):
+    _post(ov_db, "incidents", "4000000000.999998", "ava@acme.com", "one", 4000000000)
+    last = store.slack_next_ts(ov_db, "incidents", 4000000000)
+    assert last == "4000000000.999999"
+    _post(ov_db, "incidents", last, "ava@acme.com", "two", 4000000000)
+    assert store.slack_next_ts(ov_db, "incidents", 4000000000).split(".")[0] == "4000000001"
+
+
 def test_document_by_key_finds_both_sides_and_honours_the_tombstone(ov_db):
     corpus = store.list_slack_top_level(ov_db, "incidents", None, limit=1)[0]
     key = (corpus["channel"], corpus["ts"])
@@ -3179,6 +3187,25 @@ def test_count_search_agrees_with_what_search_pages(ov_db):
     )
     total = store.count_search(ov_db, "zarquon", "slack", None)
     assert total == len(store.search_documents(ov_db, "zarquon", "slack", None, limit=1000))
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_search_with_no_limit_returns_every_match(ov_db, monkeypatch, indexed):
+    for n in range(30):
+        row = {"channel": "incidents", "ts": f"4000000000.{n:06d}", "created_ts": 4000000000}
+        row |= {"author_email": "ava@acme.com", "content": "gateway " * (n + 1)}
+        store.insert_document(ov_db, "slack", row)
+    if not indexed:
+        monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
+
+    def found(**page):
+        hits = store.search_documents(ov_db, "gateway", "slack", **page)
+        return [(h["channel"], h["ts"]) for h in hits]
+
+    every = found(limit=1000)
+    assert len(every) == store.count_search(ov_db, "gateway", "slack") > 30
+    assert found(limit=None) == every
+    assert found(limit=None, offset=28) == every[28:]
 
 
 def test_next_ts_does_not_reuse_a_tombstoned_ts(ov_db):

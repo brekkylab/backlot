@@ -3056,6 +3056,42 @@
           "detail": "Backlot serves it; the vendor's reference documents no such field",
           "note": "The message Backlot serves is one builder's (`slack._message`), so it carries the same fields on every method that answers one. Measured against slack.com on 2026-10-21 on the methods a read reaches: real answers this field on `reactions.list` and `conversations.history`, and `reactions.get` itself answered `edited`, `team`, `ts`, `type` and `user`. The reference's example for this method abbreviates its message."
         },
+        "message.is_locked": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-21 with a user token: of the 100 `reactions.list` items, the 8 whose message is a thread's root carried `reply_count`, `reply_users_count`, `latest_reply`, `reply_users`, `is_locked` and `subscribed`, and the 21 replies and 71 messages outside a thread carried none of them; `reactions.get` on two of those roots answered the same six. Backlot serves them on a root only, from the replies the caller may read (`slack._thread_counts`). The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
+        "message.latest_reply": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-21 with a user token: of the 100 `reactions.list` items, the 8 whose message is a thread's root carried `reply_count`, `reply_users_count`, `latest_reply`, `reply_users`, `is_locked` and `subscribed`, and the 21 replies and 71 messages outside a thread carried none of them; `reactions.get` on two of those roots answered the same six. Backlot serves them on a root only, from the replies the caller may read (`slack._thread_counts`). The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
+        "message.reply_count": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-21 with a user token: of the 100 `reactions.list` items, the 8 whose message is a thread's root carried `reply_count`, `reply_users_count`, `latest_reply`, `reply_users`, `is_locked` and `subscribed`, and the 21 replies and 71 messages outside a thread carried none of them; `reactions.get` on two of those roots answered the same six. Backlot serves them on a root only, from the replies the caller may read (`slack._thread_counts`). The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
+        "message.reply_users": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-21 with a user token: of the 100 `reactions.list` items, the 8 whose message is a thread's root carried `reply_count`, `reply_users_count`, `latest_reply`, `reply_users`, `is_locked` and `subscribed`, and the 21 replies and 71 messages outside a thread carried none of them; `reactions.get` on two of those roots answered the same six. Backlot serves them on a root only, from the replies the caller may read (`slack._thread_counts`). The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
+        "message.reply_users_count": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-21 with a user token: of the 100 `reactions.list` items, the 8 whose message is a thread's root carried `reply_count`, `reply_users_count`, `latest_reply`, `reply_users`, `is_locked` and `subscribed`, and the 21 replies and 71 messages outside a thread carried none of them; `reactions.get` on two of those roots answered the same six. Backlot serves them on a root only, from the replies the caller may read (`slack._thread_counts`). The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
+        "message.subscribed": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-21 with a user token: of the 100 `reactions.list` items, the 8 whose message is a thread's root carried `reply_count`, `reply_users_count`, `latest_reply`, `reply_users`, `is_locked` and `subscribed`, and the 21 replies and 71 messages outside a thread carried none of them; `reactions.get` on two of those roots answered the same six. Backlot serves them on a root only, from the replies the caller may read (`slack._thread_counts`). The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
         "message.thread_ts": {
           "kind": "extra_field",
           "severity": "breaking",
@@ -3115,11 +3151,47 @@
           "detail": "Backlot serves it; the vendor's reference documents no such field",
           "note": "Measured against slack.com on 2026-10-21: real answers this field on this method. Over 100 `reactions.list` items and 527 `conversations.history` messages, each of `bot_id`, `subtype`, `edited`, `team`, `thread_ts`, `ts`, `type`, `user` and `reactions` was present on some message. The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
+        "items[].message.is_locked": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-21 with a user token: of the 100 `reactions.list` items, the 8 whose message is a thread's root carried `reply_count`, `reply_users_count`, `latest_reply`, `reply_users`, `is_locked` and `subscribed`, and the 21 replies and 71 messages outside a thread carried none of them; `reactions.get` on two of those roots answered the same six. Backlot serves them on a root only, from the replies the caller may read (`slack._thread_counts`). The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
+        "items[].message.latest_reply": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-21 with a user token: of the 100 `reactions.list` items, the 8 whose message is a thread's root carried `reply_count`, `reply_users_count`, `latest_reply`, `reply_users`, `is_locked` and `subscribed`, and the 21 replies and 71 messages outside a thread carried none of them; `reactions.get` on two of those roots answered the same six. Backlot serves them on a root only, from the replies the caller may read (`slack._thread_counts`). The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
         "items[].message.permalink": {
           "kind": "extra_field",
           "severity": "breaking",
           "detail": "Backlot serves it; the vendor's reference documents no such field",
           "note": "Measured against slack.com on 2026-10-21: real answers `permalink` on the message that `reactions.get` and `reactions.list` carry, and on no other method that answers one -- `conversations.history` and `conversations.replies` carry none, which is why Backlot puts it on at those two call sites rather than in the shared message builder. The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
+        "items[].message.reply_count": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-21 with a user token: of the 100 `reactions.list` items, the 8 whose message is a thread's root carried `reply_count`, `reply_users_count`, `latest_reply`, `reply_users`, `is_locked` and `subscribed`, and the 21 replies and 71 messages outside a thread carried none of them; `reactions.get` on two of those roots answered the same six. Backlot serves them on a root only, from the replies the caller may read (`slack._thread_counts`). The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
+        "items[].message.reply_users": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-21 with a user token: of the 100 `reactions.list` items, the 8 whose message is a thread's root carried `reply_count`, `reply_users_count`, `latest_reply`, `reply_users`, `is_locked` and `subscribed`, and the 21 replies and 71 messages outside a thread carried none of them; `reactions.get` on two of those roots answered the same six. Backlot serves them on a root only, from the replies the caller may read (`slack._thread_counts`). The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
+        "items[].message.reply_users_count": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-21 with a user token: of the 100 `reactions.list` items, the 8 whose message is a thread's root carried `reply_count`, `reply_users_count`, `latest_reply`, `reply_users`, `is_locked` and `subscribed`, and the 21 replies and 71 messages outside a thread carried none of them; `reactions.get` on two of those roots answered the same six. Backlot serves them on a root only, from the replies the caller may read (`slack._thread_counts`). The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
+        },
+        "items[].message.subscribed": {
+          "kind": "extra_field",
+          "severity": "breaking",
+          "detail": "Backlot serves it; the vendor's reference documents no such field",
+          "note": "Measured against slack.com on 2026-12-21 with a user token: of the 100 `reactions.list` items, the 8 whose message is a thread's root carried `reply_count`, `reply_users_count`, `latest_reply`, `reply_users`, `is_locked` and `subscribed`, and the 21 replies and 71 messages outside a thread carried none of them; `reactions.get` on two of those roots answered the same six. Backlot serves them on a root only, from the replies the caller may read (`slack._thread_counts`). The reference's example for this method abbreviates its message, so this records the example being shorter than the answer rather than Backlot answering more than real does."
         },
         "items[].message.subtype": {
           "kind": "missing_field",

@@ -463,7 +463,6 @@ def _user(email: str | None, display: str | None, info) -> dict | None:
         # on 2026-10-21 (UTC).
         "supportsAgentSessions": False,
         "canAccessAnyPublicTeam": True,
-        "createdIssueCount": 0,
         "avatarBackgroundColor": "#5e6ad2",
         "inviteHash": synth.hnum(email or name, 0, 12).__format__("012x"),
         "createdAt": synth.rfc3339(synth.epoch(email or name)),
@@ -1151,6 +1150,38 @@ def resolve_issues(_root, info, **kwargs) -> dict:
     return _issue_page(info, **kwargs)
 
 
+# A user's issues, measured on api.linear.app's `User` on 2026-12-15 in a workspace of three users,
+# one of whom created its four issues, none of them assigned: `createdIssueCount` answered 4 and
+# `createdIssues` the four, paged, ordered and filtered as `issues` is, and `assignedIssues` an
+# empty connection; each other user answered 0 and two empty connections.
+def _user_issue_filter(user, relation: str, filter=None) -> dict:
+    own = {relation: {"email": {"eq": user["email"]}}}
+    return {"and": [filter, own]} if filter else own
+
+
+def resolve_user_assigned_issues(user, info, filter=None, **kwargs) -> dict:
+    return _issue_page(info, filter=_user_issue_filter(user, "assignee", filter), **kwargs)
+
+
+def resolve_user_created_issues(user, info, filter=None, **kwargs) -> dict:
+    return _issue_page(info, filter=_user_issue_filter(user, "creator", filter), **kwargs)
+
+
+def resolve_user_created_issue_count(user, info) -> int:
+    """What ``createdIssues`` pages through with no argument, counted once per user per request."""
+    ctx = _ctx(info)
+    counts = ctx.setdefault("_created_issue_counts", {})
+    email = user["email"]
+    if email not in counts:
+        prefilter = compile_issue_filter(
+            ctx["conn"], _user_issue_filter(user, "creator"), _team_keys(info)
+        )
+        counts[email] = store.count_linear_issues(
+            ctx["conn"], visible_ids=ctx["visible_ids"], prefilter=prefilter
+        )
+    return counts[email]
+
+
 def _search_arguments(
     info,
     *,
@@ -1298,6 +1329,31 @@ def resolve_issue(_root, info, id):
     if row is None:
         raise _not_found("Issue")
     return _issue(row, info)
+
+
+# An identifier in a branch name, as `resolve_issue_vcs_branch_search` reads one. The classes are
+# spelled out because `\b` and `\d` count letters and digits past ASCII.
+_BRANCH_IDENTIFIER = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]+-[1-9][0-9]*(?![A-Za-z0-9]|[.][0-9])")
+
+
+def resolve_issue_vcs_branch_search(_root, info, branchName):
+    """The first identifier in ``branchName`` that names an issue answers with that issue, and one
+    that names none is passed over; with none left the answer is null. An identifier is a team's
+    key in either case, a hyphen and a number with no leading zero. An ASCII letter or digit right
+    before the key or right after the number makes it something else, and so does a ``.`` and a
+    digit after the number. The words of an issue's own ``branchName`` without its identifier
+    answer null (api.linear.app, 2026-12-15).
+
+    Each identifier is looked up as ``issue(id:)`` looks one up, so an issue the caller may not
+    read is passed over like one that is not there."""
+    ctx = _ctx(info)
+    for match in _BRANCH_IDENTIFIER.finditer(branchName):
+        row = store.linear_issue_by_identifier(
+            ctx["conn"], match.group(), visible_ids=ctx["visible_ids"]
+        )
+        if row is not None:
+            return _issue(row, info)
+    return None
 
 
 def resolve_team(_root, info, id):
@@ -2083,6 +2139,7 @@ def resolve_issue_labels(
 RESOLVERS = {
     "Query": {
         "issue": resolve_issue,
+        "issueVcsBranchSearch": resolve_issue_vcs_branch_search,
         "issues": resolve_issues,
         "team": resolve_team,
         "teams": resolve_teams,
@@ -2128,6 +2185,9 @@ RESOLVERS = {
         "releases": resolve_issue_releases,
     },
     "User": {
+        "assignedIssues": resolve_user_assigned_issues,
+        "createdIssues": resolve_user_created_issues,
+        "createdIssueCount": resolve_user_created_issue_count,
         "teamMemberships": resolve_user_team_memberships,
         "teams": resolve_user_teams,
     },

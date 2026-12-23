@@ -5978,10 +5978,12 @@
           "severity": "gap"
         },
         "issueVcsBranchSearch": {
-          "status": "missing",
-          "type": "Issue",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented",
+          "args": {
+            "branchName": {
+              "status": "implemented"
+            }
+          }
         },
         "issues": {
           "status": "implemented",
@@ -8258,10 +8260,30 @@
           "status": "implemented"
         },
         "assignedIssues": {
-          "status": "missing",
-          "type": "IssueConnection!",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented",
+          "args": {
+            "after": {
+              "status": "implemented"
+            },
+            "before": {
+              "status": "implemented"
+            },
+            "filter": {
+              "status": "implemented"
+            },
+            "first": {
+              "status": "implemented"
+            },
+            "includeArchived": {
+              "status": "implemented"
+            },
+            "last": {
+              "status": "implemented"
+            },
+            "orderBy": {
+              "status": "implemented"
+            }
+          }
         },
         "avatarBackgroundColor": {
           "status": "implemented"
@@ -8282,10 +8304,30 @@
           "status": "implemented"
         },
         "createdIssues": {
-          "status": "missing",
-          "type": "IssueConnection!",
-          "kind": "missing_field",
-          "severity": "gap"
+          "status": "implemented",
+          "args": {
+            "after": {
+              "status": "implemented"
+            },
+            "before": {
+              "status": "implemented"
+            },
+            "filter": {
+              "status": "implemented"
+            },
+            "first": {
+              "status": "implemented"
+            },
+            "includeArchived": {
+              "status": "implemented"
+            },
+            "last": {
+              "status": "implemented"
+            },
+            "orderBy": {
+              "status": "implemented"
+            }
+          }
         },
         "delegatedIssues": {
           "status": "missing",

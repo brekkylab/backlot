@@ -1056,31 +1056,32 @@ def test_gmail_bare_not_and_no_break_space_over_the_wire(tmp_path):
 
 
 def test_github_search_q_parse():
-    """One parser, a qualifier vocabulary per endpoint: a key the endpoint does not honor stays
-    free text, so the FTS still gets a chance at it."""
-    from backlot.routers.github import _GH_CODE_QUALS, _GH_ISSUE_QUALS, _parse_q
+    """A key outside an endpoint's vocabulary stays free text for FTS."""
+    from backlot.routers.github import _GH_ISSUE_QUALS, _parse_code_q, _parse_q
 
     free, quals = _parse_q("repo:acme/gateway is:pr state:closed refill bug", _GH_ISSUE_QUALS)
     assert free == "refill bug"
     assert quals["repo"] == ["acme/gateway"] and quals["is"] == ["pr"]
     assert quals["state"] == ["closed"]
 
-    free, quals = _parse_q("repo:acme/core extension:py in:path INC-0E0C46", _GH_CODE_QUALS)
+    free, quals = _parse_code_q("repo:acme/core extension:py in:path INC-0E0C46")
     assert free == "INC-0E0C46"
     assert quals == {"repo": ["acme/core"], "extension": ["py"], "in": ["path"]}
 
     # `state:` says nothing about a file, so code search leaves it as text rather than swallowing it
-    assert _parse_q("state:closed thing", _GH_CODE_QUALS) == ("state:closed thing", {})
+    assert _parse_code_q("state:closed thing") == ("state:closed thing", {})
 
-    # A separator U+001C-U+001F stays free text on either side of a qualifier. Written as escapes,
-    # never as literal control characters in the source.
+    # A separator U+001C-U+001F before a qualifier stays free text, and after a value is part of
+    # it. Written as escapes, never as literal control characters in the source.
     for sep in ("\u001c", "\u001d", "\u001e", "\u001f"):
         assert _parse_q(f"{sep} is:issue", _GH_ISSUE_QUALS) == (sep, {"is": ["issue"]})
-        assert _parse_q(f"is:issue{sep}", _GH_ISSUE_QUALS) == (sep, {"is": ["issue"]})
-    # Other whitespace collapses to one space and is stripped from the ends.
+        assert _parse_q(f"is:issue{sep}", _GH_ISSUE_QUALS) == ("", {"is": [f"issue{sep}"]})
+    # A key is read as written, a value runs on to the next space, and trailing ASCII whitespace
+    # at the end of `q` is stripped before parsing.
+    assert _parse_q("IS:issue label:bug\t", _GH_ISSUE_QUALS) == ("IS:issue", {"label": ["bug"]})
     assert _parse_q("  repo:acme/gateway\tis:pr   refill\t bug  ", _GH_ISSUE_QUALS) == (
         "refill bug",
-        {"repo": ["acme/gateway"], "is": ["pr"]},
+        {"repo": ["acme/gateway\tis:pr"]},
     )
 
 

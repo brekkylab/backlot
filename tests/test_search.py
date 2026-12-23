@@ -525,7 +525,8 @@ _OCT_1 = "1790812800"  # 2026-10-01T00:00:00Z
         ("9/30/26", "1790726400"),
         ("10/05/26", "1274832000"),  # 26 May 2010
         ("30/9/26", "1916611200"),
-        ("2147483648/01/01", None),
+        *((v, None) for v in ("2147483648/01/01", "01/01/2147483648")),
+        *((v, None) for v in ("2026/2147483648/01", "2026/01/2147483648")),
         *(
             (v, None)
             for v in ("abc", "2026/13/01", "2026/02/30", "2026/10/32", "2026.10.01")
@@ -543,25 +544,38 @@ def test_gmail_after_before_value(value, want):
     assert _gmail_q_date(value) == want
 
 
-def test_gmail_short_year_window(monkeypatch):
+@pytest.mark.parametrize(
+    "now, value, want",
+    [
+        ("2026-12-16T07:33+00:00", "45/12/16", "2045/12/16"),
+        ("2026-12-16T07:33+00:00", "46/12/16", "1946/12/16"),
+        ("2026-12-16T07:33+00:00", "12/16/99", "1999/12/16"),
+        ("2026-12-23T05:40+00:00", "46/12/16", "2046/12/16"),
+        *(
+            ("2026-12-23T05:40+00:00", v, "2046/12/21")
+            for v in ("46/12/21", "46-12-21", "12/21/46", "21/12/46", "0046/12/21")
+        ),
+        *(
+            ("2026-12-23T05:40+00:00", v, "1946/12/22")
+            for v in ("46/12/22", "46-12-22", "12/22/46", "22/12/46", "0046/12/22")
+        ),
+        ("2026-12-23T08:10+00:00", "46/12/21", "2046/12/21"),
+        ("2026-12-23T08:10+00:00", "46/12/22", "1946/12/22"),
+    ],
+)
+def test_gmail_short_year_window(monkeypatch, now, value, want):
+    """The century of a year below 100, as real read each value at that time."""
     import datetime
 
     from backlot.routers.google import _gmail_q_date
 
     class Clock(datetime.datetime):
-        year_now = 2026
-
         @classmethod
         def now(cls, tz=None):
-            return cls(cls.year_now, 12, 16, tzinfo=tz)
+            return cls.fromisoformat(now).astimezone(tz)
 
     monkeypatch.setattr(datetime, "datetime", Clock)
-    assert _gmail_q_date("45/12/16") == _gmail_q_date("2045/12/16")
-    assert _gmail_q_date("46/12/16") == _gmail_q_date("1946/12/16")
-    assert _gmail_q_date("0046/12/16") == _gmail_q_date("1946/12/16")
-    assert _gmail_q_date("12/16/99") == _gmail_q_date("1999/12/16")
-    Clock.year_now = 2027
-    assert _gmail_q_date("46/12/16") == _gmail_q_date("2046/12/16")
+    assert _gmail_q_date(value) == _gmail_q_date(want)
 
 
 def test_gmail_after_before_parse():

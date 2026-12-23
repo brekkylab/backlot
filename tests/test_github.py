@@ -12621,3 +12621,58 @@ def test_github_a_conditional_request_on_a_404_and_a_401_is_answered_as_without_
             answered[key] = (r.status_code, r.headers.get("etag"))
             expected[key] = (status, None)
     assert answered == expected
+
+
+def test_github_files_do_not_take_places_under_the_listing_and_search_reads(tmp_path):
+    """The issue list, the pull list and `/search/issues` with qualifiers alone answer an issue and
+    a pull that 10,001 files of their repository come ahead of. A file is a row of `github_items`
+    too, numbered from 1 to 90,000 (`synth.GITHUB_NUMBER_RANGE`), and the rows are read in the order
+    of their numbers, so an issue numbered 100,001 comes after every file.
+    """
+    common = {
+        "source_type": "github",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-01-01T00:00:00Z",
+        "content": "needle",
+        "repo": "big",
+    }
+    rows = [
+        {
+            **common,
+            "doc_id": f"f{i}",
+            "subtype": "file",
+            "path": f"src/f{i}.py",
+            "title": f"src/f{i}.py",
+        }
+        for i in range(10_001)
+    ] + [
+        {
+            **common,
+            "doc_id": "late-issue",
+            "subtype": "issue",
+            "number": 100_001,
+            "title": "late issue",
+            "state": "open",
+        },
+        {
+            **common,
+            "doc_id": "late-pull",
+            "subtype": "pull_request",
+            "number": 100_002,
+            "title": "late pull",
+            "state": "open",
+        },
+    ]
+    settings = build_corpus(tmp_path, rows, name="files.jsonl")
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        org = c.get("/_meta/users").json()["org"]
+        base = f"/github/repos/{org}/big"
+        issues = c.get(f"{base}/issues", headers=h).json()
+        assert sorted(i["number"] for i in issues) == [100_001, 100_002]
+        pulls = c.get(f"{base}/pulls", headers=h).json()
+        assert sorted(p["number"] for p in pulls) == [100_002]
+        for q in (f"repo:{org}/big is:issue", f"repo:{org}/big is:pr", "is:issue"):
+            found = c.get("/github/search/issues", headers=h, params={"q": q}).json()
+            assert found["total_count"] == 1, q

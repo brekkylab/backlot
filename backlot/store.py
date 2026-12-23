@@ -1828,12 +1828,15 @@ def list_documents(
     trash=True,
     newest_first=False,
     jira_order=None,
+    not_kind=None,
 ) -> list[sqlite3.Row]:
     # state: only valid for source_type="github" — it's the only items table with a `state`
     # column; passing it for any other source_type raises sqlite3.OperationalError. Likewise trash
     # other than True: `_drive_trash` reads a column only gdrive_files has. newest_first orders
     # gdrive_files rows by DRIVE_MODIFIED, newest first, ties by id. title matches the whole title,
     # ignoring ASCII case. subtype is Confluence's content type, where a row with none is a page.
+    # not_kind: only valid for source_type="github" — the `kind` column, so that a file row never
+    # takes a place under `limit`; `limit=-1` reads every row that remains.
     tbl = merged_source(conn, source_type)
     sql = f"SELECT * FROM {tbl} WHERE 1=1"
     params: list = []
@@ -1841,6 +1844,9 @@ def list_documents(
     if state is not None:
         sql += " AND COALESCE(state, 'open') = ?"
         params.append(state)
+    if not_kind is not None:
+        sql += " AND kind IS NOT ?"
+        params.append(not_kind)
     sql = _drive_trash(sql, params, trash)
     if title is not None:
         sql += " AND title = ? COLLATE NOCASE"

@@ -4019,7 +4019,7 @@ async def search_issues(
             store.github_issue_search(conn, free, groups, targets, ids, container) if groups else []
         )
     else:
-        cand = store.list_documents(conn, "github", container, ids, limit=10_000)
+        cand = store.list_documents(conn, "github", container, ids, limit=-1, not_kind="file")
     # The ACL read :func:`_repo_obj` makes for `private`, once per repository and only for a
     # search with `is:public` or `is:private`.
     private = cache(lambda repo: not store.container_has_public(conn, "github", repo))
@@ -5001,20 +5001,17 @@ async def list_issues(
             milestone_number = _read_path_number(milestone)
         except ValueError:
             raise _invalid_issue_filter("milestone", milestone) from None
-    # kind='file' docs (source code, not issues/PRs) never appear here — fetch generously and
-    # filter+paginate in Python, mirroring list_pulls below.
-    all_rows = [
-        r
-        for r in store.list_documents(
-            conn,
-            "github",
-            repo,
-            ids,
-            limit=10_000,
-            state=state_filter if milestone_number is None else None,
-        )
-        if r["kind"] != "file"
-    ]
+    # kind='file' docs (source code, not issues/PRs) never appear here: the store leaves them out
+    # before the rows are read, so no file takes a place a row of this repository could hold.
+    all_rows = store.list_documents(
+        conn,
+        "github",
+        repo,
+        ids,
+        limit=-1,
+        state=state_filter if milestone_number is None else None,
+        not_kind="file",
+    )
     if milestone_number is not None:
         # The corpus represents milestones on rows. Validate against all visible issue and
         # pull rows in the repository before applying the state or the other filters.
@@ -5352,7 +5349,9 @@ async def list_pulls(
     state_filter = applied if applied != "all" else None
     prs = [
         r
-        for r in store.list_documents(conn, "github", repo, ids, limit=10_000, state=state_filter)
+        for r in store.list_documents(
+            conn, "github", repo, ids, limit=-1, state=state_filter, not_kind="file"
+        )
         if r["kind"] == "pull_request"
     ]
     # Measured on psf/requests, 2026-11-28 and 2026-11-30: `base` matches the base branch as

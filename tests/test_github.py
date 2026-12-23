@@ -12581,12 +12581,10 @@ def test_github_a_conditional_request_on_a_404_and_a_401_is_answered_as_without_
 
 
 def test_github_files_do_not_take_places_under_the_listing_and_search_reads(tmp_path):
-    """The issue list, the pull list and `/search/issues` with qualifiers alone read the first
-    10,000 rows of a repository and dropped the files afterwards, so a repository with more than
-    10,000 file records served the issues and pulls numbered after them as nothing at all. A file
-    takes a number from 1 to 90,000, and the rows come in order of repository and then number, so
-    an issue numbered 100,001 sits after every file. The corpus is built to put it there: 10,001
-    files and one issue and one pull numbered above them.
+    """The issue list, the pull list and `/search/issues` with qualifiers alone answer an issue and
+    a pull that 10,001 files of their repository come ahead of. A file is a row of `github_items`
+    too, numbered from 1 to 90,000 (`synth.GITHUB_NUMBER_RANGE`), and the rows are read in the order
+    of their numbers, so an issue numbered 100,001 comes after every file.
     """
     common = {
         "source_type": "github",
@@ -12632,6 +12630,6 @@ def test_github_files_do_not_take_places_under_the_listing_and_search_reads(tmp_
         assert sorted(i["number"] for i in issues) == [100_001, 100_002]
         pulls = c.get(f"{base}/pulls", headers=h).json()
         assert sorted(p["number"] for p in pulls) == [100_002]
-        for q in ("repo:%s/big is:issue" % org, "repo:%s/big is:pr" % org):
+        for q in (f"repo:{org}/big is:issue", f"repo:{org}/big is:pr", "is:issue"):
             found = c.get("/github/search/issues", headers=h, params={"q": q}).json()
             assert found["total_count"] == 1, q

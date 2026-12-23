@@ -1112,7 +1112,7 @@ _GMAIL_NOTHING = ""
 #   read as a date    three runs of ASCII digits split by one `/` or one `-`, tried as year, month,
 #                     day, then month, day, year, then day, month, year, the first that is a date:
 #                     `10/1/2026` is 1 October, `01/10/2026` 10 January, `15/10/2026` 15 October;
-#                     a year above 0 and below 100 is in the 2000s (`26/10/05`, `9/30/26`), so
+#                     a year above 0 and below 100 uses the window in `_gmail_q_date`, so
 #                     `10/05/26` is 26 May 2010; a first run of three digits or more is the year
 #                     (`026/10/05`, `02026/10/01`); a month or day may carry leading zeros
 #                     (`2026/010/01`, `2026/10/005`)
@@ -1299,10 +1299,15 @@ def _gmail_q_date(v: str) -> str | None:
         return None
     a, b, c = m.group(1), m.group(3), m.group(4)
     for y, mo, d in [(a, b, c)] if len(a) > 2 else [(a, b, c), (c, a, b), (c, b, a)]:
-        year = int(y) + 2000 if 0 < int(y) < 100 else int(y)
+        year = int(y)
+        if 0 < year < 100:
+            # On 2026-12-16, after:45/12/16 returned no messages and after:46/12/16
+            # returned the whole inbox. Model the cutoff as 20 years ahead.
+            first = datetime.datetime.now(datetime.timezone.utc).year - 80
+            year = first + (year - first) % 100
         try:
             day = datetime.datetime(year, int(mo), int(d), tzinfo=datetime.timezone.utc)
-        except ValueError:
+        except (ValueError, OverflowError):
             continue
         return str(int(day.timestamp()))
     return None

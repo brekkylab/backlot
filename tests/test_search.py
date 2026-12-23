@@ -525,6 +525,7 @@ _OCT_1 = "1790812800"  # 2026-10-01T00:00:00Z
         ("9/30/26", "1790726400"),
         ("10/05/26", "1274832000"),  # 26 May 2010
         ("30/9/26", "1916611200"),
+        ("2147483648/01/01", None),
         *(
             (v, None)
             for v in ("abc", "2026/13/01", "2026/02/30", "2026/10/32", "2026.10.01")
@@ -540,6 +541,27 @@ def test_gmail_after_before_value(value, want):
     from backlot.routers.google import _gmail_q_date
 
     assert _gmail_q_date(value) == want
+
+
+def test_gmail_short_year_window(monkeypatch):
+    import datetime
+
+    from backlot.routers.google import _gmail_q_date
+
+    class Clock(datetime.datetime):
+        year_now = 2026
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls(cls.year_now, 12, 16, tzinfo=tz)
+
+    monkeypatch.setattr(datetime, "datetime", Clock)
+    assert _gmail_q_date("45/12/16") == _gmail_q_date("2045/12/16")
+    assert _gmail_q_date("46/12/16") == _gmail_q_date("1946/12/16")
+    assert _gmail_q_date("0046/12/16") == _gmail_q_date("1946/12/16")
+    assert _gmail_q_date("12/16/99") == _gmail_q_date("1999/12/16")
+    Clock.year_now = 2027
+    assert _gmail_q_date("46/12/16") == _gmail_q_date("2046/12/16")
 
 
 def test_gmail_after_before_parse():
@@ -597,6 +619,7 @@ def test_gmail_after_before_over_the_wire(tmp_path):
         assert count("-after:2026/10/01") == count("before:2026/10/01") == 1
         assert count("-after:abc") == 3
         assert count("before:99999999999999999999") == 0
+        assert count("after:2147483648/01/01") == count("before:2147483648/01/01") == 0
 
 
 @pytest.mark.parametrize(

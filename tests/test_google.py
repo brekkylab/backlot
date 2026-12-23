@@ -2812,6 +2812,10 @@ _BATCH_ROWS = [
     (_DRIVE_BATCH + "&a=b=c", ("GET", "/drive/v3/files/{pdf}?alt=media", None, None), 302, 200, "download/drive/v3/files/{pdf}?alt=media&quotaUser=7&a=b=c"),
     ("/batch/drive/v3?fields=bogus", ("GET", "/drive/v3/files/{doc}", None, None), 400, 200, "Invalid field selection bogus"),
     ("/batch/drive/v3?fields=bogus", ("GET", "/drive/v3/files/{doc}?fields=id", None, None), 200, 200, None),
+    ("/batch/drive/v3?fields=bogus", ("GET", "/drive/v3/files/{doc}#x", None, None), 400, 200, "Invalid field selection bogus"),
+    # an escape the redirect keeps as sent, on the batch's query and on the part's own
+    (_DRIVE_BATCH + "&x=%80", ("GET", "/drive/v3/files/{pdf}?alt=media", None, None), 302, 200, "download/drive/v3/files/{pdf}?alt=media&quotaUser=7&x=%80"),
+    (_DRIVE_BATCH, ("GET", "/drive/v3/files/{pdf}?alt=media&x=%00", None, None), 302, 200, "download/drive/v3/files/{pdf}?alt=media&x=%00&quotaUser=7"),
     ("/batch/drive/v3?acknowledgeAbuse=true", ("GET", "/drive/v3/files/{doc}", None, None), 403, 200, None),
     ("/batch/drive/v3?acknowledgeAbuse=true", ("GET", "/drive/v3/files/{nope}", None, None), 403, 404, None),
     ("/batch/drive/v3?acknowledgeAbuse=true", ("GET", "/drive/v3/files/{doc}?acknowledgeAbuse=false", None, None), 200, 200, None),
@@ -3058,16 +3062,32 @@ def test_google_batch_checks_acknowledge_abuse_on_its_one_part_that_is_not_a_dow
     assert [int(code) for code in re.findall(r"^HTTP/1\.1 (\d+)", r.text, re.M)] == statuses
 
 
-@pytest.mark.parametrize("query", ["=x", "quotaUser=1&=x"])
-def test_google_drive_batch_refuses_a_query_parameter_with_no_name(client, admin_h, query):
-    """The whole batch is refused, so there is no part to be a row of `_BATCH_ROWS`."""
+_NO_NAME = "Invalid query parameters. Empty query parameter names are not allowed."
+_XGAFV_9 = "Invalid query parameters. Invalid value '9' for system query parameter : $.xgafv"
+
+
+@pytest.mark.parametrize(
+    "query, content_type, message",
+    [
+        ("=x", "multipart/mixed; boundary=b", _NO_NAME),
+        ("quotaUser=1&=x", "multipart/mixed; boundary=b", _NO_NAME),
+        ("$.xgafv=9&=x", "multipart/mixed; boundary=b", _NO_NAME),
+        ("=x", "text/plain", _NO_NAME),
+        ("$.xgafv=9", "multipart/mixed; boundary=b", _XGAFV_9),
+        ("$.xgafv=1&$.xgafv=9", "multipart/mixed; boundary=b", _XGAFV_9),
+        ("$.xgafv=9&$.xgafv=8", "multipart/mixed; boundary=b", _XGAFV_9),
+        ("$.xgafv=9", "text/plain", _XGAFV_9),
+    ],
+)
+def test_google_drive_batch_refuses_its_own_query(client, admin_h, query, content_type, message):
+    """As `_drive_batch_refusal` records. The whole batch is refused, so there is no part to be a
+    row of `_BATCH_ROWS`, and the part here names a `$.xgafv` real takes."""
     r = client.post(
         f"/batch/drive/v3?{query}",
-        headers={**admin_h, "Content-Type": "multipart/mixed; boundary=b"},
+        headers={**admin_h, "Content-Type": content_type},
         content="--b\r\nContent-Type: application/http\r\n\r\n"
-        "GET /drive/v3/about?fields=user HTTP/1.1\r\n\r\n--b--\r\n",
+        "GET /drive/v3/about?fields=user&$.xgafv=1 HTTP/1.1\r\n\r\n--b--\r\n",
     )
-    message = "Invalid query parameters. Empty query parameter names are not allowed."
     assert r.status_code == 400, r.text
     assert r.json() == [
         {

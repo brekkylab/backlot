@@ -243,13 +243,30 @@ def _drive_batch_merge_query(target: str, query: str) -> str:
     Measured 2026-10-04 and 2026-12-15 against ``www.googleapis.com/batch/drive/v3``: real answers a
     part as if it carried them, so a batch's `alt=media` makes a `files.get` a download, its
     `fields=bogus` is that part's 400 and its `acknowledgeAbuse=true` is checked as a part's own is
-    (`drive_files_get`). A part that names the parameter keeps its own value. Only Drive's batch was
-    measured."""
-    path, _, own = target.partition("?")
+    (`drive_files_get`). A part that names the parameter keeps its own value, and what follows a `#`
+    in its target is not read (2026-12-23). Only Drive's batch was measured."""
+    path, _, own = target.partition("#")[0].partition("?")
     added = [f"{name}={value}" for name, value in _batch_pairs_not_named(own, query)]
     if not added:
         return target
     return f"{path}?{'&'.join([own, *added] if own else added)}"
+
+
+def _drive_batch_refusal(query: str) -> gerr.GoogleError | None:
+    """The 400 a Drive batch's own `query` is, or ``None``: a parameter with no name (`=x`), then a
+    `$.xgafv` other than `1` or `2`, the first such value where it is repeated.
+
+    Measured 2026-12-23 against ``www.googleapis.com/batch/drive/v3``: each refuses the whole batch,
+    ahead of its content type, its body and its credential, and a part that names a `$.xgafv` of its
+    own is refused with the rest."""
+    if any(not name for name, _ in _batch_query_pairs(query)):
+        return gerr.invalid_argument(
+            "Invalid query parameters. Empty query parameter names are not allowed."
+        )
+    for value in QueryParams(query).getlist(gerr.XGAFV):
+        if value not in gerr.XGAFV_VALUES:
+            return gerr.bad_system_parameter(gerr.XGAFV, value)
+    return None
 
 
 def _batch_sub_response(r, base: str) -> str:
@@ -281,6 +298,9 @@ def _batch_sub_response(r, base: str) -> str:
 @router.post("/batch")
 @router.post("/batch/{api}/{version}")
 async def batch(request: Request, api: str = "", version: str = "") -> Response:
+    if api == "drive" and (refused := _drive_batch_refusal(request.url.query)) is not None:
+        # a list of one error, where a part's own refusal is the error alone
+        return gerr.respond([gerr.http_body("/drive/v3", refused)], status_code=400)
     raw = await request.body()
     ctype = request.headers.get("content-type", "")
     if "multipart/mixed" not in ctype:
@@ -289,14 +309,6 @@ async def batch(request: Request, api: str = "", version: str = "") -> Response:
     parsed = BytesParser().parsebytes(b"Content-Type: " + ctype.encode() + b"\r\n\r\n" + raw)
     if not parsed.is_multipart():
         return Response("not multipart/mixed", status_code=400)
-
-    if api == "drive" and any(not name for name, _ in _batch_query_pairs(request.url.query)):
-        # Measured with `_drive_batch_merge_query`'s rows: a parameter with no name, `=x`, refuses the
-        # whole batch, in a list of one error.
-        refused = gerr.invalid_argument(
-            "Invalid query parameters. Empty query parameter names are not allowed."
-        )
-        return gerr.respond([gerr.http_body("/drive/v3", refused)], status_code=400)
 
     import httpx  # lazy: keep httpx out of app-import so a runtime image lacking it degrades only
     #               /batch, not the whole server (it's a test-time dep, not baked into the image)
@@ -7875,7 +7887,7 @@ def _drive_batch_redirect(request: Request) -> None:
     ):
         raise gerr.token_in_query()
     path = _batch_escapes(request.scope["raw_path"].decode("latin-1"), "-._~")
-    own = request.scope["query_string"].decode("latin-1")
+    own = request.scope.get(QUERY_AS_SENT, request.scope["query_string"]).decode("latin-1")
     pairs = _batch_query_pairs(own) + _batch_pairs_not_named(own, outer.query)
     query = "&".join(f"{name}={value}" for name, value in pairs)
     raise gerr.download_redirect(f"{outer.base}download{path}" + (f"?{query}" if query else ""))

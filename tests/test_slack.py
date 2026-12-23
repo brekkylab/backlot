@@ -2596,6 +2596,35 @@ def test_slack_search_match_names_its_thread_in_the_permalink_not_in_thread_ts(c
     }
 
 
+def test_slack_search_total_and_pages_exceed_1000(tmp_path):
+    """For the measured totals and page counts, see _messages_block."""
+    records = [
+        {
+            "source_type": "slack",
+            "doc_id": f"s-{i}",
+            "channel": "inc",
+            "content": f"needle message {i}",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": 1700000000 + i,
+        }
+        for i in range(1001)
+    ]
+    params = {"query": "needle", "count": 100, "sort": "timestamp", "page": 11}
+    with corpus_client(tmp_path, records) as (client, settings):
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        got = {}
+        for method in ("search.messages", "search.all"):
+            m = client.get(f"/slack/api/{method}", headers=h, params=params).json()["messages"]
+            got[method] = {
+                "total": m["total"],
+                "pages": m["paging"]["pages"],
+                "matches": len(m["matches"]),
+            }
+    expected = {"total": 1001, "pages": 11, "matches": 1}
+    assert got == {"search.messages": expected, "search.all": expected}
+
+
 def test_slack_search_matches_carry_blocks_db_message_iid_and_no_reactions(tmp_path):
     records = [
         {

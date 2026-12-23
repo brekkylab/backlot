@@ -4031,6 +4031,7 @@ def test_linear_user_flags_follow_the_caller_on_users_and_issues(fclient):
         ("issues", "{assignee: {active: {eq: true}, admin: {eq: false}}}", ["ENG-1"]),
         ("issues", "{assignee: {or: [{isMe: {eq: true}}, {null: true}]}}", ALL),
         ("issues", "{and: [{creator: {isMe: {neq: true}, owner: {eq: false}}}]}", ALL),
+        ("issues", "{and: [{assignee: {isMe: {eq: true}}}]}", ["ENG-1"]),
     ]
     headers = {"Authorization": linear_user_token(users, "bob@acme.com")}
     answered, expected = [], []

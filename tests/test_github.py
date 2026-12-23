@@ -3521,6 +3521,81 @@ def test_github_issue_search_fields(tmp_path, admin, indexed, monkeypatch):
 
 
 @pytest.mark.parametrize("indexed", [True, False])
+def test_github_search_review_text_follows_file_access(tmp_path, indexed, monkeypatch):
+    """Alternate callers on one connection so a scoped search cannot inherit an admin's matches. See
+    :func:`backlot.store.github_issue_search` for the measurement."""
+    if not indexed:
+        monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
+    base = {
+        "source_type": "github",
+        "repo": "app",
+        "title": "Pool",
+        "content": "Size",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    records = [
+        dict(base, doc_id="f1", subtype="file", path="pool.py", author_email="bob@acme.com"),
+        dict(base, doc_id="f2", subtype="file", path="lock.py", visibility="private"),
+        dict(
+            base,
+            doc_id="p1",
+            subtype="pull_request",
+            state="open",
+            number=1,
+            reviews=[{"author_email": "bob@acme.com", "state": "COMMENTED", "body": "deadlock"}],
+            comments=[
+                {"content": text, "path": path, "line": 1, "author_email": "ava@acme.com"}
+                for text, path in [
+                    ("regression", "pool.py"),
+                    ("starvation", "lock.py"),
+                    ("absent", "gone.py"),
+                ]
+            ],
+        ),
+    ]
+    with corpus_client(tmp_path, records) as (c, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        bob = tok(tokens, "bob@acme.com")
+        answers = []
+        expected = []
+        conn = c.app.state.conn
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            for token in (settings.admin_token, bob, settings.admin_token):
+                for term in (
+                    "deadlock",
+                    "regression",
+                    "starvation",
+                    "absent",
+                    "deadlock-starvation",
+                ):
+                    for field in ("", " in:comments", " in:title,body"):
+                        q = term + field
+                        result = c.get(
+                            "/github/search/issues",
+                            headers={"Authorization": f"Bearer {token}"},
+                            params={"q": q},
+                        ).json()
+                        answers.append(
+                            (q, result["total_count"], [i["number"] for i in result["items"]])
+                        )
+                        found = (
+                            field != " in:title,body"
+                            and term != "absent"
+                            and ("starvation" not in term or token != bob)
+                        )
+                        expected.append((q, int(found), [1] if found else []))
+        finally:
+            conn.set_trace_callback(None)
+        builds = [s for s in statements if s.startswith("INSERT INTO temp.issue_text(")]
+        assert len(builds) == int(indexed)
+        assert answers == expected
+
+
+@pytest.mark.parametrize("indexed", [True, False])
 def test_github_issue_search_puts_a_literal_match_first(tmp_path, indexed, monkeypatch):
     """An issue whose title spells `DOCS-210` comes before one whose title holds `docs` and `210`
     apart, and more often (see :func:`backlot.store._fts_relevance_order`)."""

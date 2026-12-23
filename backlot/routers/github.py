@@ -3791,14 +3791,15 @@ def _issue_author_is(row, value: str) -> bool:
 def _issue_groups(text: str) -> list[list[str]]:
     """The words of each term in the free text of an issue search. A term ends at the six characters
     a qualifier can follow (see :func:`search_issues`), and its words are looked for in one field:
-    the title, the body, or the conversation comments taken together.
+    the title, the body, or the comments, which :func:`store.github_issue_search` lists, taken
+    together.
 
     GitHub GET /search/issues on 2026-12-16 and 2026-12-22, in a single repository: `timeout` and
     `connection` with any of those six between them answered 503. Each of 35 other characters
     answered 468, among them `-`, `/`, `,`, `+`, `(`, U+00A0 and U+001C, and so did `--`. Both
     words are in the title or the body of 298 of the 468, in the conversation comments of 168, and
-    in review comments on two pulls, which are not searched here. `.`, `:`, `'` and
-    `_` answered 0 by a rule that was not found. The first three join words here as `-` does."""
+    in review comments on two pulls. `.`, `:`, `'` and `_` answered 0 by a rule that was not found.
+    The first three join words here as `-` does."""
     terms = re.split(r"[ \t\n\r\f\v]+", text)
     return [words for term in terms if (words := re.findall(r"\w+", term))]
 

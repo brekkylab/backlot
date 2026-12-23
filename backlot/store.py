@@ -4526,17 +4526,25 @@ def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> 
     """Each group must fit in one selected field. Different groups can use different fields.
     ``query`` is the text the groups were read from, and only orders the rows.
 
-    The shared GitHub index also serves file search and has no comments column. Build this
-    one once per serving connection, including for corpora imported before issue search read
-    comments. GitHub has no overlay writes. Keep grants on the parent, at query time.
+    The shared GitHub index also serves file search and has no comments column. Keep two
+    temporary ones per connection: the issues, and the line comments, a row each. Whether the
+    caller can read a line comment's file is settled when the rows are read, so one build
+    answers every caller.
     """
     clause, params = _acl_clause("github", "t", visible_ids)
     if repo is not None:
         clause += " AND t.repo = ?"
         params.append(repo)
+    # GitHub GET /search/issues on 2026-12-22 found pulls by words unique to line
+    # comments or review bodies with in:comments or no in:, not with in:title,body.
+    # Resolve the path as for the listing's comment count, even for an admin.
+    file_acl, grants = _acl_clause("github", "f", visible_ids)
     comments = (
-        "(SELECT group_concat(c.body, ' ') FROM github_comments c "
-        "WHERE c.repo = t.repo AND c.number = t.number AND c.path IS NULL)"
+        "(SELECT group_concat(body, ' ') FROM ("
+        "SELECT c.body FROM github_comments c WHERE c.repo = t.repo AND c.number = t.number "
+        "AND (c.path IS NULL OR EXISTS (SELECT 1 FROM github_items f WHERE f.repo = c.repo "
+        f"AND f.kind = 'file' AND f.path = c.path{file_acl})) "
+        "UNION ALL SELECT json_extract(value, '$.body') FROM json_each(t.reviews)))"
     )
     issues = "FROM github_items t WHERE t.kind IS NOT 'file'"
     if not _has_fts(conn, "github"):
@@ -4546,7 +4554,10 @@ def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> 
             for field in fields:
                 like = f"{columns[field]} LIKE ? ESCAPE '\\'"
                 choices.append(" AND ".join(like for _ in group))
-                params.extend(f"%{_like_escape(word)}%" for word in group)
+                for word in group:
+                    if field == "comments":
+                        params.extend(grants)
+                    params.append(f"%{_like_escape(word)}%")
             clause += " AND (" + " OR ".join(choices) + ")"
         # A title holding the whole text first, as :func:`search_documents` orders its fallback.
         order = f"t.title LIKE ? ESCAPE '\\' DESC, {_order_by('github', 't')}"
@@ -4557,26 +4568,6 @@ def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> 
 
     from backlot import overlay
 
-    with overlay.LOCK:
-        if not conn.execute("SELECT 1 FROM sqlite_temp_master WHERE name='issue_text'").fetchone():
-            conn.execute("SAVEPOINT issue_index")
-            try:
-                conn.execute(
-                    "CREATE VIRTUAL TABLE temp.issue_text USING fts5("
-                    "title, body, comments, content='', tokenize='porter unicode61')"
-                )
-                conn.execute(
-                    f"INSERT INTO temp.issue_text(rowid, title, body, comments) "
-                    f"SELECT t.rowid, t.title, t.content, {comments} {issues}"
-                )
-            except sqlite3.Error:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK TO issue_index")
-                raise
-            finally:
-                if conn.in_transaction:
-                    conn.execute("RELEASE issue_index")
-
     # Only fixed column names and quoted word tokens reach MATCH. A column filter on
     # each conjunction keeps a joined term together without requiring adjacency.
     clauses = []
@@ -4586,10 +4577,60 @@ def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> 
             clauses.append("{" + " ".join(fields) + "}: " + words)
         else:
             clauses.append("(" + " OR ".join(f"{field}:({words})" for field in fields) + ")")
+    with overlay.LOCK:
+        if not conn.execute("SELECT 1 FROM sqlite_temp_master WHERE name='issue_text'").fetchone():
+            conn.execute("SAVEPOINT issue_index")
+            try:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE temp.issue_text USING fts5("
+                    "title, body, comments, content='', tokenize='porter unicode61')"
+                )
+                conn.execute(
+                    "INSERT INTO temp.issue_text(rowid, title, body, comments) "
+                    "SELECT t.rowid, t.title, t.content, (SELECT group_concat(body, ' ') FROM ("
+                    "SELECT c.body FROM github_comments c WHERE c.repo = t.repo "
+                    "AND c.number = t.number AND c.path IS NULL UNION ALL "
+                    f"SELECT json_extract(value, '$.body') FROM json_each(t.reviews))) {issues}"
+                )
+                conn.execute(
+                    "CREATE VIRTUAL TABLE temp.line_text USING fts5("
+                    "body, content='', tokenize='porter unicode61')"
+                )
+                conn.execute(
+                    "INSERT INTO temp.line_text(rowid, body) "
+                    "SELECT rowid, body FROM github_comments WHERE path IS NOT NULL"
+                )
+            except sqlite3.Error:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK TO issue_index")
+                raise
+            finally:
+                if conn.in_transaction:
+                    conn.execute("RELEASE issue_index")
+
+    hits = "SELECT rowid AS id, rank AS score FROM temp.issue_text WHERE issue_text MATCH ?"
+    matches = [" AND ".join(clauses)]
+    if "comments" in fields:
+        # The issues a line comment completes the match of. They have no rank, and come last.
+        indexed = "t.rowid IN (SELECT rowid FROM temp.issue_text WHERE issue_text MATCH ?)"
+        commented = (
+            f"({indexed} OR (t.repo, t.number) IN (SELECT c.repo, c.number FROM temp.line_text "
+            "JOIN github_comments c ON c.rowid = line_text.rowid WHERE line_text MATCH ? "
+            "AND (c.repo, c.path) IN (SELECT f.repo, f.path FROM github_items f "
+            f"WHERE f.kind = 'file'{file_acl})))"
+        )
+        hits += " UNION ALL SELECT t.rowid, NULL FROM github_items t WHERE " + " AND ".join(
+            f"({indexed} OR {' AND '.join(commented for _ in group)})" for group in groups
+        )
+        for group, match in zip(groups, clauses):
+            matches.append(match)
+            for word in group:
+                matches += [f'comments: "{word}"', f'"{word}"', *grants]
     rows = conn.execute(
-        "SELECT t.* FROM temp.issue_text JOIN github_items t ON t.rowid = issue_text.rowid "
-        f"WHERE issue_text MATCH ?{clause} ORDER BY issue_text.rank, t.repo, t.number LIMIT 10000",
-        [" AND ".join(clauses), *params],
+        f"SELECT t.* FROM (SELECT id, min(score) AS score FROM ({hits}) GROUP BY id) m "
+        f"JOIN github_items t ON t.rowid = m.id WHERE t.kind IS NOT 'file'{clause} "
+        "ORDER BY m.score IS NULL, m.score, t.repo, t.number LIMIT 10000",
+        [*matches, *params],
     ).fetchall()
     # An issue whose title or body spells `DOCS-210` ahead of one that only holds both words, as
     # :func:`_fts_relevance_order` puts it for the other searches.

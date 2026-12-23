@@ -465,7 +465,6 @@ def _user(email: str | None, display: str | None, info) -> dict | None:
         # on 2026-10-21 (UTC).
         "supportsAgentSessions": False,
         "canAccessAnyPublicTeam": True,
-        "createdIssueCount": 0,
         "avatarBackgroundColor": "#5e6ad2",
         "inviteHash": synth.hnum(email or name, 0, 12).__format__("012x"),
         "createdAt": synth.rfc3339(synth.epoch(email or name)),
@@ -1158,6 +1157,38 @@ def _issue_page(
 
 def resolve_issues(_root, info, **kwargs) -> dict:
     return _issue_page(info, **kwargs)
+
+
+# A user's issues, measured on api.linear.app's `User` on 2026-12-15 in a workspace of three users,
+# one of whom created its four issues, none of them assigned: `createdIssueCount` answered 4 and
+# `createdIssues` the four, paged, ordered and filtered as `issues` is, and `assignedIssues` an
+# empty connection; each other user answered 0 and two empty connections.
+def _user_issue_filter(user, relation: str, filter=None) -> dict:
+    own = {relation: {"email": {"eq": user["email"]}}}
+    return {"and": [filter, own]} if filter else own
+
+
+def resolve_user_assigned_issues(user, info, filter=None, **kwargs) -> dict:
+    return _issue_page(info, filter=_user_issue_filter(user, "assignee", filter), **kwargs)
+
+
+def resolve_user_created_issues(user, info, filter=None, **kwargs) -> dict:
+    return _issue_page(info, filter=_user_issue_filter(user, "creator", filter), **kwargs)
+
+
+def resolve_user_created_issue_count(user, info) -> int:
+    """What ``createdIssues`` pages through with no argument, counted once per user per request."""
+    ctx = _ctx(info)
+    counts = ctx.setdefault("_created_issue_counts", {})
+    email = user["email"]
+    if email not in counts:
+        prefilter = compile_issue_filter(
+            ctx["conn"], _user_issue_filter(user, "creator"), _team_keys(info)
+        )
+        counts[email] = store.count_linear_issues(
+            ctx["conn"], visible_ids=ctx["visible_ids"], prefilter=prefilter
+        )
+    return counts[email]
 
 
 def _search_arguments(
@@ -2165,6 +2196,9 @@ RESOLVERS = {
         "releases": resolve_issue_releases,
     },
     "User": {
+        "assignedIssues": resolve_user_assigned_issues,
+        "createdIssues": resolve_user_created_issues,
+        "createdIssueCount": resolve_user_created_issue_count,
         "teamMemberships": resolve_user_team_memberships,
         "teams": resolve_user_teams,
     },

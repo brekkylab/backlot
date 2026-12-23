@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 import brotli
 import pytest
+import yaml
 from graphql import GraphQLError, build_client_schema, is_enum_type, parse, validate
 
 from backlot import synth
@@ -5649,6 +5650,73 @@ def test_supports_agent_sessions_declares_linears_default(fclient):
             "type": {"kind": "NON_NULL", "ofType": {"name": "Boolean"}},
         }
     ]
+
+
+def test_a_users_issue_connections_list_and_count_the_issues_that_name_the_user(tmp_path):
+    """Each row is a selection, the status and the answer to the user who created the four issues,
+    as the comment above ``linear_resolvers._user_issue_filter`` records; the last is the two
+    users who created nothing. The two rows before it send a `filter` that ENG-1 and ENG-2 pass to
+    a connection that holds neither, so their answer is the filter joined to the user's own
+    condition, which no measurement covered."""
+    records = [
+        complete(
+            "linear",
+            _omit={"assignee", "assigneeName"},
+            doc_id=f"created-{number}",
+            team="engineering",
+            identifier=f"ENG-{number}",
+            author_email="ava@acme.com",
+            created=f"2026-01-0{number}T00:00:00Z",
+            comments=[{"content": "seen", "author_email": commenter}],
+        )
+        for number, commenter in enumerate(("bob@acme.com", "mia@acme.com") * 2, start=1)
+    ]
+    page = "{ nodes { identifier } pageInfo { hasNextPage hasPreviousPage } }"
+
+    def answer(nodes, has_next=False, has_previous=False):
+        return {
+            "nodes": [{"identifier": f"ENG-{n}"} for n in nodes],
+            "pageInfo": {"hasNextPage": has_next, "hasPreviousPage": has_previous},
+        }
+
+    nobody = {"createdIssueCount": 0, "createdIssues": answer([]), "assignedIssues": answer([])}
+    others = "users(filter: {email: {neq: %s}}) { nodes { createdIssueCount createdIssues %s"
+    others = (others + " assignedIssues %s } }") % (lit("ava@acme.com"), page, page)
+    rows = [
+        ("viewer { createdIssueCount }", 200, 4),
+        ("viewer { createdIssues(first: 50) %s }" % page, 200, answer([4, 3, 2, 1])),
+        ("viewer { createdIssues(first: 2) %s }" % page, 200, answer([4, 3], has_next=True)),
+        ("viewer { createdIssues(last: 2) %s }" % page, 200, answer([1, 2], has_previous=True)),
+        ("viewer { createdIssues(filter: {number: {lt: 3}}) %s }" % page, 200, answer([2, 1])),
+        (
+            "viewer { createdIssues(first: 2, sort: [{createdAt: {order: Descending}}]) %s }"
+            % page,
+            400,
+            'Unknown argument "sort" on field "User.createdIssues".',
+        ),
+        ("viewer { assignedIssues(first: 50) %s }" % page, 200, answer([])),
+        ("viewer { assignedIssues(filter: {number: {lt: 3}}) %s }" % page, 200, answer([])),
+        (
+            "users(filter: {email: {neq: %s}}) { nodes { createdIssues(filter: {number: {lt: 3}})"
+            " %s } }" % (lit("ava@acme.com"), page),
+            200,
+            {"nodes": [{"createdIssues": answer([])}] * 2},
+        ),
+        (others, 200, {"nodes": [nobody, nobody]}),
+    ]
+    got = []
+    with corpus_client(tmp_path, records) as (client, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        ava = {"Authorization": linear_user_token(tokens, "ava@acme.com")}
+        for query, _, _ in rows:
+            r = gql(client, "{ %s }" % query, ava)
+            body = r.json()
+            if "errors" in body:
+                got.append((r.status_code, body["errors"][0]["message"]))
+            else:
+                (root,) = body["data"].values()
+                got.append((r.status_code, root if "nodes" in root else next(iter(root.values()))))
+    assert got == [(status, expected) for _, status, expected in rows]
 
 
 _MEMBERSHIP = "id createdAt updatedAt archivedAt owner sortOrder user { id } team { id }"

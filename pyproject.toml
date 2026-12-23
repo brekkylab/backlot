@@ -104,9 +104,10 @@ mcp = [
     # snake_case; `fastmcp` 3.x cannot see any of that, because it reaches `mcp` through
     # fastmcp-slim, which caps `mcp<2`. fastmcp 4.x is the version that requires `mcp>=2`, so the
     # two floors have to move together — leave either one behind and the resolver satisfies it by
-    # walking the other package backward instead of failing.
+    # walking the other package backward instead of failing. fastmcp 4.2.10 is the first with the
+    # `allow_path_slashes` argument `backlot.mcp.openapi_server` passes.
     "mcp>=2",
-    "fastmcp>=4",
+    "fastmcp>=4.2.10",
     # The OpenAPI→MCP bridge hands `FastMCP.from_openapi()` its client, and fastmcp 4.x wants
     # that to be an httpx2 one. fastmcp pulls httpx2 in regardless; this declares the import.
     "httpx2",

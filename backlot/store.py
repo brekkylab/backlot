@@ -1828,12 +1828,15 @@ def list_documents(
     trash=True,
     newest_first=False,
     jira_order=None,
+    not_kind=None,
 ) -> list[sqlite3.Row]:
     # state: only valid for source_type="github" — it's the only items table with a `state`
     # column; passing it for any other source_type raises sqlite3.OperationalError. Likewise trash
     # other than True: `_drive_trash` reads a column only gdrive_files has. newest_first orders
     # gdrive_files rows by DRIVE_MODIFIED, newest first, ties by id. title matches the whole title,
     # ignoring ASCII case. subtype is Confluence's content type, where a row with none is a page.
+    # not_kind: only valid for source_type="github" — the `kind` column, so that a file row never
+    # takes a place under `limit`; `limit=-1` reads every row that remains.
     tbl = merged_source(conn, source_type)
     sql = f"SELECT * FROM {tbl} WHERE 1=1"
     params: list = []
@@ -1841,6 +1844,9 @@ def list_documents(
     if state is not None:
         sql += " AND COALESCE(state, 'open') = ?"
         params.append(state)
+    if not_kind is not None:
+        sql += " AND kind IS NOT ?"
+        params.append(not_kind)
     sql = _drive_trash(sql, params, trash)
     if title is not None:
         sql += " AND title = ? COLLATE NOCASE"
@@ -4938,8 +4944,8 @@ def get_repo_file(conn, repo, path, visible_ids=None, ref=None) -> sqlite3.Row |
 
 
 def search_repo_files(
-    conn, query=None, visible_ids=None, repo=None, path_like=None, limit=10_000, offset=0
-) -> list[sqlite3.Row]:
+    conn, query=None, visible_ids=None, repo=None, path_like=None, limit=-1, offset=0
+) -> Iterator[sqlite3.Row]:
     """HEAD-snapshot `kind='file'` rows — corpus-wide or in one repo, narrowed by an FTS match over
     title+content (`query`) and by paths containing every string in `path_like`.
 
@@ -4952,7 +4958,8 @@ def search_repo_files(
     fragment of one, not a stemmed word. It ANDs with `query` where both are given.
 
     Ordered by relevance under `query` (see :func:`_fts_relevance_order`) and by `(repo, path)`
-    without one, so a listing is stable and a search leads with its best hit.
+    without one, so a listing is stable and a search leads with its best hit. The rows come as a
+    cursor, every match unless `limit` bounds them.
     """
     clause, cp = _acl_clause("github", tbl="t", visible_ids=visible_ids)
     head, hp = _file_head_clause(visible_ids)
@@ -4967,7 +4974,7 @@ def search_repo_files(
     if query is not None and _has_fts(conn, "github"):
         m = _fts_match(query)
         if not m:
-            return []
+            return iter(())
         fts = _fts_table("github")
         order_sql, order_p = _fts_relevance_order("github", query, "t")
         sql = (
@@ -4975,7 +4982,7 @@ def search_repo_files(
             f" WHERE {fts} MATCH ? AND t.kind = 'file'{narrow}{clause}{head}"
             f" ORDER BY {order_sql} LIMIT ? OFFSET ?"
         )
-        return conn.execute(sql, [m, *np, *cp, *hp, *order_p, limit, offset]).fetchall()
+        return conn.execute(sql, [m, *np, *cp, *hp, *order_p, limit, offset])
     text, tp = "", []
     if query is not None:  # no FTS5: the same LIKE fallback search_documents uses
         # Escaped like the path fragment above, and for the same reason: a wildcard the CALLER
@@ -4993,7 +5000,7 @@ def search_repo_files(
         + head
         + " ORDER BY t.repo, t.path LIMIT ? OFFSET ?"
     )
-    return conn.execute(sql, [*tp, *np, *cp, *hp, limit, offset]).fetchall()
+    return conn.execute(sql, [*tp, *np, *cp, *hp, limit, offset])
 
 
 def iter_repo_file_snapshots(conn, repo, visible_ids=None) -> Iterator[sqlite3.Row]:

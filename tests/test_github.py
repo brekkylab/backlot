@@ -3184,6 +3184,49 @@ def test_github_code_search_missing_blank_or_malformed_q(gh_client, gh_admin_h, 
     assert answered == _CODE_SEARCH_Q_ANSWERS
 
 
+def test_github_code_search_counts_and_filters_beyond_ten_thousand_files(tmp_path):
+    """The long file ranks last for needle and sorts last by path."""
+    target = "zz/needle.rs"
+    records = [
+        {
+            "source_type": "github",
+            "doc_id": f"file-{i}",
+            "repo": "big",
+            "subtype": "file",
+            "path": f"src/needle{i}.py" if i < 10_000 else target,
+            "content": "needle" if i < 10_000 else "needle " + "hay " * 500,
+            "author_email": "owner@x.com",
+            "visibility": "public",
+        }
+        for i in range(10_001)
+    ]
+    queries = {
+        "needle": 10_001,
+        "needle path:zz": 1,
+        "needle filename:needle.rs": 1,
+        "needle extension:rs": 1,
+        "needle in:file": 10_001,
+        "needle in:file extension:rs": 1,
+        "needle in:path extension:rs": 1,
+        "needle in:file,path extension:rs": 1,
+        "extension:rs": 1,
+    }
+    with corpus_client(tmp_path, records) as (client, settings):
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        answers = {}
+        for q in queries:
+            response = client.get(
+                "/github/search/code", headers=headers, params={"q": q, "per_page": 1}
+            )
+            body = response.json()
+            answers[q] = (
+                body["total_count"],
+                len(body["items"]),
+                any(item["path"] == target for item in body["items"]),
+            )
+    assert answers == {q: (count, 1, count == 1) for q, count in queries.items()}
+
+
 def test_github_code_search_finds_a_separator_as_text(tmp_path):
     """Stated in a corpus of its own, since the bundled ones hold no file with a separator
     U+001C-U+001F in it. :func:`backlot.routers.github.search_code` records the measurement."""

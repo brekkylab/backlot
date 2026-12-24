@@ -1,0 +1,7 @@
+{"query": "What discount was approved for Brindlemoor Logistics?", "answers": ["discount-approved"], "callers": ["ava@acme.com"]}
+{"query": "When does Brindlemoor renew, and for how many seats?", "answers": ["brindlemoor-account"], "callers": ["ava@acme.com"]}
+{"query": "Why did we lose Osterwick Dental?", "answers": ["loss-osterwick", "osterwick-review"], "callers": ["ava@acme.com"]}
+{"query": "Who has to agree to a 30% price cut?", "answers": ["discount-policy"], "callers": ["ava@acme.com"]}
+{"query": "What is the commission accelerator above quota?", "answers": ["commission-plan", "accelerator-change"], "callers": ["ava@acme.com", "omar@acme.com"]}
+{"query": "When does the list price go up?", "answers": ["board-notes"], "callers": ["ava@acme.com", "omar@acme.com"]}
+{"query": "What is the base salary of an account executive?", "answers": ["salary-bands"], "callers": ["ava@acme.com", "hana@acme.com"]}

@@ -1756,13 +1756,15 @@ class _NameGooglesFrontEnd:
     operation, and the three on the front end's 404 that names `Server: ESF` already
     (``google.front_end_not_found``). An answer that names another `Server`, the uploads', the page
     with no `Server` and a batch's parts (which ``backlot.routers.google._batch_sub_response``
-    rebuilds) have none of them, and neither has the editor hosts' `HEAD` refusal, which was not
-    measured.
+    rebuilds) have none of them, and neither has the editor hosts' `HEAD` refusal, which real sent
+    with `Server: ESF` and all but `X-Frame-Options` on Docs on 2026-12-24 (UTC).
 
     Measured on www.googleapis.com, 2026-11-28 (UTC): all 77 answers with `Server: ESF`, 401s,
     403s, 400s, 415s, JSONP 200s and 404 pages on Drive, Gmail and the batch endpoint, carried the
     three. On 2026-12-15 so did the 200s of Drive's, Docs', Sheets' and Gmail's reads and of a
-    Drive and a Gmail batch, and the anonymous refusals of Docs, Slides, Gmail and Sheets."""
+    Drive and a Gmail batch, and the anonymous refusals of Docs, Slides, Gmail and Sheets. On
+    2026-12-24, with no credential, so did Drive's `about/`, `about//` and `files/`, Gmail's
+    `profile/` and Docs' `documents/x/`."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -1774,11 +1776,15 @@ class _NameGooglesFrontEnd:
             await self.app(scope, receive, send)
             return
 
+        # Asked before the app runs, which takes the trailing slashes off the scope's path
+        # (`route_a_google_path_the_way_google_does`).
+        operation = _a_google_operation(scope) and not _a_refused_head(scope)
+
         async def send_named(message: Message) -> None:
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers", []))
                 server = next((value for name, value in headers if name == b"server"), None)
-                if server is None and _a_google_operation(scope) and not _a_refused_head(scope):
+                if server is None and operation:
                     headers.append((b"server", b"ESF"))
                     server = b"ESF"
                 if server == b"ESF":

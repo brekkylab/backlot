@@ -16749,6 +16749,20 @@ def test_gmail_label_and_in_read_a_category_by_the_word_after_its_prefix(tmp_pat
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_FAILED_PRECONDITION = {
+    "error": {
+        "code": 400,
+        "message": "Precondition check failed.",
+        "errors": [
+            {
+                "message": "Precondition check failed.",
+                "domain": "global",
+                "reason": "failedPrecondition",
+            }
+        ],
+        "status": "FAILED_PRECONDITION",
+    }
+}
 _GMAIL_LONG_RUN_ROWS = [
     ("x" * 522, ["plan", "lunch", "reply"]),
     ("1" * 522, ["plan", "lunch", "reply"]),
@@ -16794,6 +16808,32 @@ _GMAIL_LONG_RUN_ROWS = [
     ("-after:" + "x" * 522, ["plan", "reply"]),
     ("x" * 522 + " FROM:me", ["reply"]),
     ("newer:" + "x" * 522, []),
+    # numbers in the operators `_GMAIL_RUN_DIGIT_IN` names, by it and `_gmail_size_unreadable`
+    ("after:" + "0" * 600 + "1700000000", ["plan", "lunch", "reply"]),
+    ("newer:" + "0" * 600 + "1700000000", ["plan", "lunch", "reply"]),
+    ("larger:" + "0" * 600 + "100000", []),
+    ("larger:" + "0" * 4400 + "100000", []),
+    ("larger:0", ["plan", "lunch", "reply"]),
+    ("larger:0M", ["plan", "lunch", "reply"]),
+    ("larger:-" + "9" * 309, ["plan", "lunch", "reply"]),
+    ("larger:1" + "0" * 308, []),
+    ("after:" + "9" * 5000, []),
+    ("after:" + "0" * 4400 + "2026/03/02", ["lunch", "reply"]),
+    ("after:" + "9" * 5000 + "/10/01", []),
+    (
+        "larger:" + "9" * 309,
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600,
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
     ("x" * 521, []),
     ("x" * 522 + " rollout", []),
     ("x" * 522 + ' "rollout"', []),
@@ -28517,20 +28557,6 @@ _GMAIL_RFC822MSGID_RECORDS = [
 ]
 
 
-_GMAIL_FAILED_PRECONDITION = {
-    "error": {
-        "code": 400,
-        "message": "Precondition check failed.",
-        "errors": [
-            {
-                "message": "Precondition check failed.",
-                "domain": "global",
-                "reason": "failedPrecondition",
-            }
-        ],
-        "status": "FAILED_PRECONDITION",
-    }
-}
 _GMAIL_RFC822MSGID_ROWS = [
     ("rfc822msgid:<plan-2026-02-01@acme.com>", ["plan"]),
     ("rfc822msgid:plan-2026-02-01@acme.com", ["plan"]),

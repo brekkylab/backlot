@@ -744,7 +744,7 @@ def _jira_listed_project(request: Request, conn, ids, r, key: str, expand: set[s
     # Of the issues the caller can see alone: a token lists a project while some of its issues
     # stay hidden, and counting those would disclose them.
     issues = (
-        store.list_documents(conn, "jira", r["name"], ids, limit=100_000)
+        store.list_documents(conn, "jira", r["name"], ids, limit=-1)
         if expand & {"issueTypes", "insight"}
         else []
     )
@@ -1417,11 +1417,11 @@ async def jira_search(request: Request):
         # before pagination so the cursor counts only issues the search keeps.
         if term:
             matched = store.search_documents(
-                conn, term, "jira", ids, limit=100_000, container=container, jira_order=order_by
+                conn, term, "jira", ids, limit=None, container=container, jira_order=order_by
             )
         else:
             matched = store.list_documents(
-                conn, "jira", container, ids, limit=100_000, jira_order=order_by
+                conn, "jira", container, ids, limit=-1, jira_order=order_by
             )
         kept = [
             r
@@ -1441,7 +1441,8 @@ async def jira_search(request: Request):
         total = len(kept)
         rows = kept[offset : offset + limit]
     elif term:  # text ~ / summary ~ / description ~ → full-text search (FTS), scoped to project
-        total = store.count_search(conn, term, "jira", ids, container=container)
+        # Every match, not the default cap: this total is where the pages end.
+        total = store.count_search(conn, term, "jira", ids, cap=None, container=container)
         rows = store.search_documents(
             conn,
             term,
@@ -3533,10 +3534,14 @@ def _jql_date_function_moment(name: str, args: list[str], now: float) -> float |
     Monday (:func:`_cql_date_function_moment`). Not measured: an argument with `+` or a second
     argument, `M` or `y` on a week, and a day of the month that the month moved to lacks.
 
-    Measured on Jira Cloud on 2026-12-20, on a project of twelve issues: `created >= startOfDay(-`
-    and 5,000 nines `)`, quoted or not, kept none, as a number with more digits than `int` reads
-    names no moment here. Not copied from the same day: `startOfDay(-2147483648)` kept none and
-    `startOfMonth(-99999999)` all twelve, where here the first keeps all and the second none."""
+    Real reads the offset's digits as a Java `int`, their leading zeros as none, and a number that
+    does not fit one moves nothing. On Jira Cloud on 2026-12-20 and 2026-12-24, on a project of
+    twelve issues, the last six of 2026-12-02, `created >= startOfDay(-2147483647)` kept all twelve
+    and `startOfDay(-2147483648)` and `startOfDay(-` and 5,000 nines `)`, quoted or not, none;
+    `startOfMonth(-2147483648)` kept the six of `startOfMonth()`, and `startOfMonth(-0000000000001)`
+    the eight of `startOfMonth(-1)`. A month or year move reaches years `datetime` does not hold:
+    `startOfYear(-292000000)` kept all twelve and `startOfYear(-293000000)` none. The years here are
+    those of `_cql_apply_offset`, and a move past them names no moment."""
     name = name.lower()
     if name == "now":
         return math.nan if args else now
@@ -3552,22 +3557,21 @@ def _jql_date_function_moment(name: str, args: list[str], now: float) -> float |
         "month": day.replace(day=1),
         "year": day.replace(month=1, day=1),
     }[period[2]]
-    try:
-        amount, unit = (int(offset[1]), offset[2]) if offset else (0, "")
-        unit = unit or _JQL_FUNCTION_UNIT[period[2]]
-        if unit in "My":
-            start, seconds = _cql_add_months(start, amount * (12 if unit == "y" else 1)), 0
-        else:
-            seconds = amount * _JQL_UNIT_SECONDS[unit]
-        if period[1] == "start":
-            return start.timestamp() + seconds
-        if period[2] in ("month", "year"):
-            following = _cql_add_months(start, 1 if period[2] == "month" else 12)
-        else:
-            following = start + timedelta(days=1 if period[2] == "day" else 7)
-        return following.timestamp() - 0.001 + seconds
-    except (ValueError, OverflowError):  # a number `int` cannot read, a year `datetime` cannot hold
-        return math.nan
+    own = _JQL_FUNCTION_UNIT[period[2]]
+    number, unit = (offset[1], offset[2] or own) if offset else ("", own)
+    digits = number.lstrip("+-0")
+    amount = int(digits or 0) if len(digits) <= 10 else 0
+    if amount > JAVA_INT[1]:
+        amount = 0
+    moves = [(-amount if number.startswith("-") else amount, unit)]
+    if period[1] == "end":  # of the period a month or year move lands in, or of this one, moved
+        moves.insert(1 if unit in "My" else 0, (1, own))
+    moment = int(start.timestamp())
+    for amount, unit in moves:
+        moment, failed = _cql_apply_offset(moment, timezone.utc, amount, unit)
+        if failed:
+            return math.nan
+    return moment - 0.001 if period[1] == "end" else moment
 
 
 def _jql_date(row, field: str) -> float | None:
@@ -4929,7 +4933,7 @@ async def confluence_cql_search(request: Request):
     # the true match count (not just the returned page).
     def _clause_rows() -> list:
         if term:
-            return store.search_documents(conn, term, "confluence", ids, limit=100_000, offset=0)
+            return store.search_documents(conn, term, "confluence", ids, limit=None, offset=0)
         if (
             space_key
             or want_type
@@ -4945,7 +4949,7 @@ async def confluence_cql_search(request: Request):
             or not_spaces
         ):
             return store.list_documents(
-                conn, "confluence", container=None, visible_ids=ids, limit=100_000, offset=0
+                conn, "confluence", container=None, visible_ids=ids, limit=-1, offset=0
             )
         return []
 
@@ -5039,11 +5043,11 @@ async def confluence_cql_search(request: Request):
         needed = _needed_term(expr)
         if needed is None:
             eval_rows = store.list_documents(
-                conn, "confluence", container=None, visible_ids=ids, limit=100_000, offset=0
+                conn, "confluence", container=None, visible_ids=ids, limit=-1, offset=0
             )
         else:
             eval_rows = store.search_documents(
-                conn, needed, "confluence", ids, limit=100_000, offset=0
+                conn, needed, "confluence", ids, limit=None, offset=0
             )
             term_sets[needed] = {str(r["id"]) for r in eval_rows}
         parents.update({str(r["id"]): r["parent_id"] for r in eval_rows})
@@ -5053,7 +5057,7 @@ async def confluence_cql_search(request: Request):
                 term_sets[term] = {
                     str(h["id"])
                     for h in store.search_documents(
-                        conn, term, "confluence", ids, limit=100_000, offset=0
+                        conn, term, "confluence", ids, limit=None, offset=0
                     )
                 }
             return term_sets[term]

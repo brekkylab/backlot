@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import re
+import sqlite3
 import time
 import types
 from datetime import datetime, timezone
@@ -2056,6 +2057,95 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
     assert answers == expected
 
 
+@pytest.fixture(scope="module")
+def long_jira_project(tmp_path_factory):
+    """`BIG-1`, labelled `old`, and 100,000 issues labelled `new` made after it, each holding
+    `needle`. `BIG-1` is the oldest, so a search with no `ORDER BY` reads it last. The later issues
+    but one are copied in SQL, which is faster than importing them."""
+    issue = {
+        "source_type": "jira",
+        "project": "big",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "issuetype": "Task",
+        "status": "To Do",
+    }
+    records = [
+        {
+            **issue,
+            "doc_id": "old",
+            "key": "BIG-1",
+            "title": "note old",
+            "content": "needle",
+            "labels": ["old"],
+            "created": "2026-01-01T00:00:00Z",
+            "updated": "2026-01-01T00:00:00Z",
+        },
+        {
+            **issue,
+            "doc_id": "new",
+            "key": "BIG-2",
+            "title": "note new",
+            "content": "needle",
+            "labels": ["new"],
+            "created": "2026-01-01T00:05:00Z",
+            "updated": "2026-01-01T00:05:00Z",
+        },
+    ]
+    settings = tiny_corpus(tmp_path_factory.mktemp("long-jira"), records)
+    # `BIG-2` is imported, and its 99,999 copies, `BIG-3` to `BIG-100001`, are written as rows.
+    copies = "WITH RECURSIVE i(n) AS (SELECT 3 UNION ALL SELECT n + 1 FROM i WHERE n < 100001)"
+    changed = {"key": "printf('BIG-%d', n)", "numeric_id": "printf('%d', n)"}
+    conn = sqlite3.connect(settings.db_path)
+    columns = [c[1] for c in conn.execute("PRAGMA table_info(jira_issues)")]
+    row = ", ".join(changed.get(c, c) for c in columns)
+    conn.execute(
+        f"{copies} INSERT INTO jira_issues ({', '.join(columns)}) "
+        "SELECT " + row + " FROM i, jira_issues WHERE key = 'BIG-2'"
+    )
+    conn.execute(
+        f"{copies} INSERT INTO jira_acl (key, principal_type, principal_id) "
+        "SELECT printf('BIG-%d', n), principal_type, principal_id FROM i, jira_acl "
+        "WHERE key = 'BIG-2'"
+    )
+    conn.commit()
+    assert store.build_fts(conn)
+    conn.close()
+    return settings
+
+
+def test_jira_search_keeps_the_oldest_issue_past_100_000_candidates(long_jira_project):
+    """A JQL search with a clause on a field finds `BIG-1` among the 100,001 issues whether its
+    order reads that issue first or last, and `project/search` counts them all."""
+    settings = long_jira_project
+    with client_for(settings) as client:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        answered = {}
+        for jql in (
+            "labels = old ORDER BY created ASC",
+            "labels = old",
+            "labels = old ORDER BY created DESC",
+            "key = BIG-1",
+            'text ~ "needle" AND labels = old',
+            'text ~ "needle" AND labels = old ORDER BY created ASC',
+            'created < "2026-01-01 00:01"',
+        ):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers=h,
+                params={"jql": jql, "fields": "key"},
+            )
+            answered[jql] = [issue["key"] for issue in r.json()["issues"]]
+        assert answered == {jql: ["BIG-1"] for jql in answered}
+        r = client.get(
+            "/atlassian/rest/api/3/project/search", headers=h, params={"expand": "insight"}
+        )
+        assert r.json()["values"][0]["insight"] == {
+            "totalIssueCount": 100_001,
+            "lastIssueUpdateTime": "2026-01-01T00:05:00.000+0000",
+        }
+
+
 def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
     each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`,
@@ -2786,6 +2876,55 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         assert len(looked_up) == 1
 
 
+def test_jira_text_search_pages_past_a_thousand_issues(tmp_path):
+    """Each row is a JQL that every issue of the corpus matches, so its pages hold all of them,
+    the newest first."""
+    count = 1_001
+    corpus = [
+        {
+            "source_type": "jira",
+            "key": f"BIG-{n}",
+            "project": "big",
+            "title": f"note {n}",
+            "content": "needle",
+            "author_email": "ava@x.com",
+            "visibility": "public",
+            "issuetype": "Task",
+            "status": "To Do",
+            "labels": ["new"],
+            "created": datetime.fromtimestamp(1_767_225_600 + 60 * n, timezone.utc).isoformat(),
+        }
+        for n in range(1, count + 1)
+    ]
+    rows = [
+        'text ~ "needle"',
+        'summary ~ "note"',
+        'project = big AND text ~ "needle"',
+        'text ~ "needle" AND labels = new',
+        "project = big",
+    ]
+    answers = {}
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        for jql in rows:
+            params, found = {"jql": jql, "fields": "summary", "maxResults": 100}, []
+            while True:
+                r = client.get(
+                    "/atlassian/rest/api/3/search/jql",
+                    headers={"Authorization": f"Bearer {admin}"},
+                    params=params,
+                )
+                assert r.status_code == 200, r.text
+                page = r.json()
+                found += [issue["key"] for issue in page["issues"]]
+                if page["isLast"]:
+                    break
+                params["nextPageToken"] = page["nextPageToken"]
+            answers[jql] = found
+    every = [f"BIG-{n}" for n in range(count, 0, -1)]
+    assert answers == {jql: every for jql in rows}
+
+
 def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
     """Each row is a clause after `project = pay AND` or `project = ops AND` and the summaries of
     the issues it keeps; what real was measured to keep is at `_date_from_jql`, `_jql_moment` and
@@ -3039,14 +3178,27 @@ def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
         ("created <= endOfYear(-50w)", ["dec", "oct", "old"]),
         ("created <= endOfYear(-12M)", ["dec", "oct", "old"]),
         ("created >= endOfYear(-1y)", ["jan31", "sunday", "today"]),
+        ("created >= startOfDay(-2147483647)", all_ops),
+        ("created >= startOfDay(-2147483648)", ["today"]),
+        ("created >= startOfDay(-2147483649)", ["today"]),
+        ("created >= startOfDay(-9223372036854775808)", ["today"]),
+        (f"created >= startOfDay(-{'9' * 100})", ["today"]),
+        ("created >= startOfMonth(-0000000000001)", ["jan31", "sunday", "today"]),
+        (f"created >= startOfMonth(-{'0' * 5000}1)", ["jan31", "sunday", "today"]),
+        ("created >= startOfMonth(-99999999)", all_ops),
+        ("created >= startOfYear(-99999999)", all_ops),
+        ("created >= startOfYear(-293000000)", []),
+        ("created >= startOfMonth(-2147483648)", ["sunday", "today"]),
+        ("created >= startOfMonth(-2147483649)", ["sunday", "today"]),
+        ("created <= endOfMonth(99999999)", all_ops),
         ("created >= startOfDay(foo)", []),
         ("created < startOfDay(foo)", []),
         ("created >= startOfDay(-1.5)", []),
         ('created >= startOfDay("")', []),
         ("created >= now(-2d)", []),
         ("created >= nosuch()", []),
-        (f"created >= startOfDay(-{'9' * 5000})", []),
-        (f'created >= startOfDay("-{"9" * 5000}")', []),
+        (f"created >= startOfDay(-{'9' * 5000})", ["today"]),
+        (f'created >= startOfDay("-{"9" * 5000}")', ["today"]),
         ('created in (startOfDay(), "2027-01-01")', ["today"]),
     ]
     rows = [(f"project = pay AND {clause}", want) for clause, want in pay] + [
@@ -4359,6 +4511,63 @@ def test_confluence_cql_search_reads_its_rows_once_in_a_needed_terms_order(tmp_p
             titles = [x["title"] for x in r["results"]]
             answered[cql] = (titles, reads.count("list_documents"), reads.count("search_documents"))
     assert answered == {cql: tuple(answer) for cql, *answer in rows}
+
+
+def test_confluence_cql_search_keeps_and_counts_matches_past_100_000(tmp_path):
+    """One long page labelled `old` beside 100,000 short ones: it ranks last for `needle` and,
+    holding the highest id, is listed last. The short pages but one are copied in SQL, since
+    importing that many takes most of a minute."""
+    page = {
+        "source_type": "confluence",
+        "space": "eng",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                **page,
+                "doc_id": "short",
+                "content_id": 100_000,
+                "title": "note",
+                "content": "needle",
+            },
+            {
+                **page,
+                "doc_id": "old",
+                "content_id": 100_001,
+                "title": "plan",
+                "content": "needle " + "hay " * 500,
+                "labels": ["old"],
+            },
+        ],
+    )
+    conn = sqlite3.connect(settings.db_path)
+    columns = [c[1] for c in conn.execute("PRAGMA table_info(confluence_pages)") if c[1] != "id"]
+    names = ", ".join(columns)
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 99999) "
+        f"INSERT INTO confluence_pages (id, {names}) "
+        f"SELECT i, {names} FROM n, confluence_pages WHERE title = 'note'"
+    )
+    conn.commit()
+    assert store.build_fts(conn)
+    conn.close()
+    rows = {
+        "type = page": 100_001,
+        'text ~ "needle"': 100_001,
+        "label = old": 1,
+        'text ~ "needle" and label = old': 1,
+        'text ~ "hay" and not text ~ "needle"': 0,
+    }
+    with client_for(settings) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        answered = {}
+        for cql in rows:
+            r = c.get("/atlassian/wiki/rest/api/search", headers=h, params={"cql": cql, "limit": 1})
+            answered[cql] = r.json()["totalSize"]
+    assert answered == rows
 
 
 _CQL_REQUIRED = {

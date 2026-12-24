@@ -3184,6 +3184,49 @@ def test_github_code_search_missing_blank_or_malformed_q(gh_client, gh_admin_h, 
     assert answered == _CODE_SEARCH_Q_ANSWERS
 
 
+def test_github_code_search_counts_and_filters_beyond_ten_thousand_files(tmp_path):
+    """The long file ranks last for needle and sorts last by path."""
+    target = "zz/needle.rs"
+    records = [
+        {
+            "source_type": "github",
+            "doc_id": f"file-{i}",
+            "repo": "big",
+            "subtype": "file",
+            "path": f"src/needle{i}.py" if i < 10_000 else target,
+            "content": "needle" if i < 10_000 else "needle " + "hay " * 500,
+            "author_email": "owner@x.com",
+            "visibility": "public",
+        }
+        for i in range(10_001)
+    ]
+    queries = {
+        "needle": 10_001,
+        "needle path:zz": 1,
+        "needle filename:needle.rs": 1,
+        "needle extension:rs": 1,
+        "needle in:file": 10_001,
+        "needle in:file extension:rs": 1,
+        "needle in:path extension:rs": 1,
+        "needle in:file,path extension:rs": 1,
+        "extension:rs": 1,
+    }
+    with corpus_client(tmp_path, records) as (client, settings):
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        answers = {}
+        for q in queries:
+            response = client.get(
+                "/github/search/code", headers=headers, params={"q": q, "per_page": 1}
+            )
+            body = response.json()
+            answers[q] = (
+                body["total_count"],
+                len(body["items"]),
+                any(item["path"] == target for item in body["items"]),
+            )
+    assert answers == {q: (count, 1, count == 1) for q, count in queries.items()}
+
+
 def test_github_code_search_finds_a_separator_as_text(tmp_path):
     """Stated in a corpus of its own, since the bundled ones hold no file with a separator
     U+001C-U+001F in it. :func:`backlot.routers.github.search_code` records the measurement."""
@@ -3475,6 +3518,81 @@ def test_github_issue_search_fields(tmp_path, admin, indexed, monkeypatch):
             answers[q] = result["total_count"], sorted(i["number"] for i in result["items"])
     visible = {q: [n for n in hits if admin or n != 5] for q, hits in expected.items()}
     assert answers == {q: (len(hits), hits) for q, hits in visible.items()}
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_github_search_review_text_follows_file_access(tmp_path, indexed, monkeypatch):
+    """Alternate callers on one connection so a scoped search cannot inherit an admin's matches. See
+    :func:`backlot.store.github_issue_search` for the measurement."""
+    if not indexed:
+        monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
+    base = {
+        "source_type": "github",
+        "repo": "app",
+        "title": "Pool",
+        "content": "Size",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    records = [
+        dict(base, doc_id="f1", subtype="file", path="pool.py", author_email="bob@acme.com"),
+        dict(base, doc_id="f2", subtype="file", path="lock.py", visibility="private"),
+        dict(
+            base,
+            doc_id="p1",
+            subtype="pull_request",
+            state="open",
+            number=1,
+            reviews=[{"author_email": "bob@acme.com", "state": "COMMENTED", "body": "deadlock"}],
+            comments=[
+                {"content": text, "path": path, "line": 1, "author_email": "ava@acme.com"}
+                for text, path in [
+                    ("regression", "pool.py"),
+                    ("starvation", "lock.py"),
+                    ("absent", "gone.py"),
+                ]
+            ],
+        ),
+    ]
+    with corpus_client(tmp_path, records) as (c, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        bob = tok(tokens, "bob@acme.com")
+        answers = []
+        expected = []
+        conn = c.app.state.conn
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            for token in (settings.admin_token, bob, settings.admin_token):
+                for term in (
+                    "deadlock",
+                    "regression",
+                    "starvation",
+                    "absent",
+                    "deadlock-starvation",
+                ):
+                    for field in ("", " in:comments", " in:title,body"):
+                        q = term + field
+                        result = c.get(
+                            "/github/search/issues",
+                            headers={"Authorization": f"Bearer {token}"},
+                            params={"q": q},
+                        ).json()
+                        answers.append(
+                            (q, result["total_count"], [i["number"] for i in result["items"]])
+                        )
+                        found = (
+                            field != " in:title,body"
+                            and term != "absent"
+                            and ("starvation" not in term or token != bob)
+                        )
+                        expected.append((q, int(found), [1] if found else []))
+        finally:
+            conn.set_trace_callback(None)
+        builds = [s for s in statements if s.startswith("INSERT INTO temp.issue_text(")]
+        assert len(builds) == int(indexed)
+        assert answers == expected
 
 
 @pytest.mark.parametrize("indexed", [True, False])
@@ -12578,3 +12696,58 @@ def test_github_a_conditional_request_on_a_404_and_a_401_is_answered_as_without_
             answered[key] = (r.status_code, r.headers.get("etag"))
             expected[key] = (status, None)
     assert answered == expected
+
+
+def test_github_files_do_not_take_places_under_the_listing_and_search_reads(tmp_path):
+    """The issue list, the pull list and `/search/issues` with qualifiers alone answer an issue and
+    a pull that 10,001 files of their repository come ahead of. A file is a row of `github_items`
+    too, numbered from 1 to 90,000 (`synth.GITHUB_NUMBER_RANGE`), and the rows are read in the order
+    of their numbers, so an issue numbered 100,001 comes after every file.
+    """
+    common = {
+        "source_type": "github",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-01-01T00:00:00Z",
+        "content": "needle",
+        "repo": "big",
+    }
+    rows = [
+        {
+            **common,
+            "doc_id": f"f{i}",
+            "subtype": "file",
+            "path": f"src/f{i}.py",
+            "title": f"src/f{i}.py",
+        }
+        for i in range(10_001)
+    ] + [
+        {
+            **common,
+            "doc_id": "late-issue",
+            "subtype": "issue",
+            "number": 100_001,
+            "title": "late issue",
+            "state": "open",
+        },
+        {
+            **common,
+            "doc_id": "late-pull",
+            "subtype": "pull_request",
+            "number": 100_002,
+            "title": "late pull",
+            "state": "open",
+        },
+    ]
+    settings = build_corpus(tmp_path, rows, name="files.jsonl")
+    with client_for(settings, reload=True) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        org = c.get("/_meta/users").json()["org"]
+        base = f"/github/repos/{org}/big"
+        issues = c.get(f"{base}/issues", headers=h).json()
+        assert sorted(i["number"] for i in issues) == [100_001, 100_002]
+        pulls = c.get(f"{base}/pulls", headers=h).json()
+        assert sorted(p["number"] for p in pulls) == [100_002]
+        for q in (f"repo:{org}/big is:issue", f"repo:{org}/big is:pr", "is:issue"):
+            found = c.get("/github/search/issues", headers=h, params={"q": q}).json()
+            assert found["total_count"] == 1, q

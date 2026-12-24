@@ -23,7 +23,7 @@ import pytest
 import yaml
 from starlette.requests import Request
 
-from backlot import store, synth
+from backlot import published, store, synth
 from backlot.errors import atlassian as errors_atlassian
 from backlot.routers import atlassian as routers_atlassian
 from tests._helpers import (
@@ -14271,6 +14271,19 @@ def test_jira_unserved_agrees_with_the_baseline_and_the_script(monkeypatch):
     del published["paths"][path][method.lower()]
     with pytest.raises(SystemExit, match=re.escape(repr([unserved[0]]))):
         script["build"]()
+
+
+def test_the_published_operations_are_read_through_backlot_published():
+    """``_JIRA_PUBLISHED`` and ``_CONFLUENCE_PUBLISHED`` are their baselines' ``missing``
+    operations as ``backlot.published`` reads them, Jira's with
+    ``errors.atlassian.JIRA_V2_SPELLINGS`` after them, and the router keeps no reader of its own
+    beside that module's."""
+    assert routers_atlassian._JIRA_PUBLISHED == published.not_served("jira") + published.operations(
+        errors_atlassian.JIRA_V2_SPELLINGS
+    )
+    assert routers_atlassian._CONFLUENCE_PUBLISHED == published.not_served("confluence")
+    own = ("_operations", "_published_not_served")
+    assert [name for name in own if hasattr(routers_atlassian, name)] == []
 
 
 _UNCLAIMED_SEGMENTS = [

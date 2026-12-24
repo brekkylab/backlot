@@ -2057,6 +2057,95 @@ def test_jira_search_orders_the_match_set_before_paging(tmp_path):
     assert answers == expected
 
 
+@pytest.fixture(scope="module")
+def long_jira_project(tmp_path_factory):
+    """`BIG-1`, labelled `old`, and 100,000 issues labelled `new` made after it, each holding
+    `needle`. `BIG-1` is the oldest, so a search with no `ORDER BY` reads it last. The later issues
+    but one are copied in SQL, which is faster than importing them."""
+    issue = {
+        "source_type": "jira",
+        "project": "big",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "issuetype": "Task",
+        "status": "To Do",
+    }
+    records = [
+        {
+            **issue,
+            "doc_id": "old",
+            "key": "BIG-1",
+            "title": "note old",
+            "content": "needle",
+            "labels": ["old"],
+            "created": "2026-01-01T00:00:00Z",
+            "updated": "2026-01-01T00:00:00Z",
+        },
+        {
+            **issue,
+            "doc_id": "new",
+            "key": "BIG-2",
+            "title": "note new",
+            "content": "needle",
+            "labels": ["new"],
+            "created": "2026-01-01T00:05:00Z",
+            "updated": "2026-01-01T00:05:00Z",
+        },
+    ]
+    settings = tiny_corpus(tmp_path_factory.mktemp("long-jira"), records)
+    # `BIG-2` is imported, and its 99,999 copies, `BIG-3` to `BIG-100001`, are written as rows.
+    copies = "WITH RECURSIVE i(n) AS (SELECT 3 UNION ALL SELECT n + 1 FROM i WHERE n < 100001)"
+    changed = {"key": "printf('BIG-%d', n)", "numeric_id": "printf('%d', n)"}
+    conn = sqlite3.connect(settings.db_path)
+    columns = [c[1] for c in conn.execute("PRAGMA table_info(jira_issues)")]
+    row = ", ".join(changed.get(c, c) for c in columns)
+    conn.execute(
+        f"{copies} INSERT INTO jira_issues ({', '.join(columns)}) "
+        "SELECT " + row + " FROM i, jira_issues WHERE key = 'BIG-2'"
+    )
+    conn.execute(
+        f"{copies} INSERT INTO jira_acl (key, principal_type, principal_id) "
+        "SELECT printf('BIG-%d', n), principal_type, principal_id FROM i, jira_acl "
+        "WHERE key = 'BIG-2'"
+    )
+    conn.commit()
+    assert store.build_fts(conn)
+    conn.close()
+    return settings
+
+
+def test_jira_search_keeps_the_oldest_issue_past_100_000_candidates(long_jira_project):
+    """A JQL search with a clause on a field finds `BIG-1` among the 100,001 issues whether its
+    order reads that issue first or last, and `project/search` counts them all."""
+    settings = long_jira_project
+    with client_for(settings) as client:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        answered = {}
+        for jql in (
+            "labels = old ORDER BY created ASC",
+            "labels = old",
+            "labels = old ORDER BY created DESC",
+            "key = BIG-1",
+            'text ~ "needle" AND labels = old',
+            'text ~ "needle" AND labels = old ORDER BY created ASC',
+            'created < "2026-01-01 00:01"',
+        ):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers=h,
+                params={"jql": jql, "fields": "key"},
+            )
+            answered[jql] = [issue["key"] for issue in r.json()["issues"]]
+        assert answered == {jql: ["BIG-1"] for jql in answered}
+        r = client.get(
+            "/atlassian/rest/api/3/project/search", headers=h, params={"expand": "insight"}
+        )
+        assert r.json()["values"][0]["insight"] == {
+            "totalIssueCount": 100_001,
+            "lastIssueUpdateTime": "2026-01-01T00:05:00.000+0000",
+        }
+
+
 def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_path):
     """Each row is a clause after `project = pay AND` and the summaries of the issues it keeps; what
     each clause was measured to keep is at `_person_from_jql`, `_key_from_jql`, `_name_from_jql`,

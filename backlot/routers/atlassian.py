@@ -744,7 +744,7 @@ def _jira_listed_project(request: Request, conn, ids, r, key: str, expand: set[s
     # Of the issues the caller can see alone: a token lists a project while some of its issues
     # stay hidden, and counting those would disclose them.
     issues = (
-        store.list_documents(conn, "jira", r["name"], ids, limit=100_000)
+        store.list_documents(conn, "jira", r["name"], ids, limit=-1)
         if expand & {"issueTypes", "insight"}
         else []
     )
@@ -1417,11 +1417,11 @@ async def jira_search(request: Request):
         # before pagination so the cursor counts only issues the search keeps.
         if term:
             matched = store.search_documents(
-                conn, term, "jira", ids, limit=100_000, container=container, jira_order=order_by
+                conn, term, "jira", ids, limit=None, container=container, jira_order=order_by
             )
         else:
             matched = store.list_documents(
-                conn, "jira", container, ids, limit=100_000, jira_order=order_by
+                conn, "jira", container, ids, limit=-1, jira_order=order_by
             )
         kept = [
             r

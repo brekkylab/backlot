@@ -176,19 +176,26 @@ def _pr(created_at: str, number: int, issues: list[int], login: str) -> dict:
     }
 
 
+PERSONAL = {"owner": {"type": "User"}}
+ORGANIZATION = {"owner": {"type": "Organization"}}
+
+
 @pytest.mark.parametrize(
-    ("number", "action", "sender", "closed"),
+    ("number", "action", "sender", "edits", "fork", "closed", "asked"),
     [
-        (492, "opened", "first-author", False),
-        (497, "opened", "second-author", True),
-        (497, "reopened", "second-author", True),
+        (492, "opened", "first-author", True, PERSONAL, False, False),
+        (492, "opened", "first-author", False, PERSONAL, False, True),
+        (492, "edited", "first-author", False, PERSONAL, False, True),
+        (492, "opened", "first-author", False, ORGANIZATION, False, False),
+        # The fork was deleted.
+        (492, "edited", "first-author", False, None, False, False),
+        (497, "opened", "second-author", False, PERSONAL, True, False),
+        (497, "reopened", "second-author", True, PERSONAL, True, False),
         # A maintainer's reopening is left alone.
-        (497, "reopened", "a-maintainer", False),
+        (497, "reopened", "a-maintainer", True, PERSONAL, False, False),
     ],
 )
-def test_a_pull_request_for_a_held_issue_is_closed(
-    monkeypatch, capsys, number, action, sender, closed
-):
+def test_run(monkeypatch, capsys, number, action, sender, edits, fork, closed, asked):
     """A dry run, with the open pull requests and the API's answers served from here."""
     listed = [_pr(*FIRST, "first-author"), _pr(*SECOND, "second-author")]
     monkeypatch.setattr(gate, "_pages", lambda path: listed if "/pulls?" in path else [])
@@ -202,7 +209,10 @@ def test_a_pull_request_for_a_held_issue_is_closed(
         ),
     )
     pr = next(p for p in listed if p["number"] == number)
+    pr |= {"maintainer_can_modify": edits, "head": {"repo": fork}}
     gate.run("brekkylab/backlot", action, pr, sender, write=False)
     out = capsys.readouterr().out
     assert (f"PATCH /repos/brekkylab/backlot/pulls/{number}" in out) is closed
     assert ("#492, opened before it, already closes #479," in out) is closed
+    assert ('Check "Allow edits and access to secrets by maintainers"' in out) is asked
+    assert (f"POST /repos/brekkylab/backlot/issues/{number}/comments" in out) is (closed or asked)

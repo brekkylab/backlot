@@ -1,7 +1,7 @@
 """Hold a pull request from a fork to Pull requests in CONTRIBUTING.md.
 
 Run by ``.github/workflows/pr-gate.yml`` on ``pull_request_target``. Item 7 closes a pull request,
-and items 5 and 6 comment on one:
+and items 5, 6 and 8 comment on one:
 
 - How many may be open (item 7). Until one of the author's pull requests here is merged, one may
   be open, a draft included; after that, three. A pull request the author opens or reopens past
@@ -9,9 +9,11 @@ and items 5 and 6 comment on one:
 - Which issue each takes (item 7). A pull request the author opens or reopens that closes an issue
   an older open pull request already closes is closed with a comment that names that pull request.
   Which issues a pull request closes is read from the closing keywords in its description.
-- The title and the description (items 5 and 6). What does not follow them is listed in one
-  comment, which the next edit updates and a passing edit deletes. The run still passes: a title
-  or description off the form does not hold up the review.
+- The title and the description (items 5 and 6), and whether maintainers can push to the branch
+  (item 8). What does not follow them is listed in one comment, which the next edit updates and a
+  passing edit deletes. The run still passes: none of the three holds up the review. GitHub sends
+  ``edited`` for the title, the description and the base branch, so checking the box of item 8
+  leaves the comment as it is until one of those is edited.
 
 A pull request a maintainer reopens is left open by both rules of item 7. The pull request's title
 and body are read from the event and never executed, and nothing from the pull request's branch is
@@ -78,6 +80,16 @@ def format_problems(title: str, body: str, prefixes: set[str]) -> list[str]:
     if len(_CHECKBOX.findall(body)) < 3:
         problems.append("Keep the template's three checkboxes in the description.")
     return problems
+
+
+def edits_off(pr: dict) -> bool:
+    """Whether the author of ``pr`` can let maintainers push to its branch (item 8) and has not.
+
+    GitHub gives that choice on a fork a person owns and not on one an organization owns. The
+    ``repo`` of a deleted fork is ``None``.
+    """
+    fork = pr["head"]["repo"]
+    return bool(fork) and fork["owner"]["type"] == "User" and not pr["maintainer_can_modify"]
 
 
 def open_limit(merged: int) -> int:
@@ -209,12 +221,18 @@ def run(repo: str, action: str, pr: dict, sender: str, write: bool) -> int:
     problems = format_problems(
         pr["title"], pr["body"] or "", _fidelity_prefixes(repo, pr["body"] or "")
     )
+    if edits_off(pr):
+        problems.append(
+            'Check "Allow edits and access to secrets by maintainers" in the sidebar, so a '
+            "maintainer can bring the branch up to date with `main` for the merge, or merge `main` "
+            "in yourself each time it moves."
+        )
     previous = next((c for c in comments if c["body"].startswith(FORMAT_MARKER)), None)
     if problems:
         note = (
-            f"{FORMAT_MARKER}\nA few things in the title and description differ from "
+            f"{FORMAT_MARKER}\nTo look at before this merges, from "
             f"[Pull requests](https://github.com/{repo}/blob/main/CONTRIBUTING.md#pull-requests), "
-            "items 5 and 6. This does not hold up the review; editing the pull request "
+            "items 5, 6 and 8. This does not hold up the review; editing the title or description "
             "updates this comment.\n\n" + "\n".join(f"- {p}" for p in problems)
         )
         if previous is None:
@@ -224,7 +242,7 @@ def run(repo: str, action: str, pr: dict, sender: str, write: bool) -> int:
     elif previous is not None:
         say("DELETE", f"/repos/{repo}/issues/comments/{previous['id']}")
     else:
-        print(f"#{number}: title and description follow items 5 and 6")
+        print(f"#{number}: nothing to point out on items 5, 6 and 8")
     return 0
 
 

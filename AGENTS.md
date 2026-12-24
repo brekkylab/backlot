@@ -102,6 +102,14 @@ batch read, token exchange. A POST is not evidence of a write either way; the en
 - From a fork, run `gh pr list -R brekkylab/backlot --author @me --state open` before opening a PR.
   If that already reaches the limit in item 7 there (one until a PR of yours is merged here, three
   after, drafts counted), stop and tell the person you work for. Open the PR ready for review.
+- From a fork a person owns, run this on the PR once it is open. If it prints `false`, the box in
+  item 8 there is unchecked: tell the person you work for, and leave checking it to them, since that
+  can expose their fork's secrets.
+
+  ```bash
+  gh pr view N -R brekkylab/backlot --json maintainerCanModify
+  ```
+
 - PR and issue bodies reflow paragraphs to one line; no hard wrapping.
 - Vendor names appear as plain text; brand assets are covered by `NOTICE.md`.
 - From a fork, once the PR is open, give the person you work for its link and tell them once that if

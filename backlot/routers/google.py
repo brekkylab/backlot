@@ -20,7 +20,6 @@ import quopri
 import re
 import secrets
 import string
-import sys
 import time
 import unicodedata
 import zlib
@@ -1295,10 +1294,7 @@ _GMAIL_SEPARATOR_ONLY = re.compile(r'[^\w&"()]+')
 
 def _gmail_q_date(v: str) -> str | None:
     """The epoch seconds an `after:` or `before:` value in a search names, or None for a value real
-    answers with nothing (the reading the comment at `_GMAIL_DATE_KEYS` measures). A count of
-    seconds keeps its leading zeros as none, as real reads it (gmail.googleapis.com, 2026-12-16:
-    `after:` with 600 zeros before 1700000000 answered as `after:1700000000`), and one too many
-    digits for real's number answers nothing, as one past `_GMAIL_SECONDS_MAX` does."""
+    answers with nothing (the reading the comment at `_GMAIL_DATE_KEYS` measures)."""
     v = v.rstrip("/.,:")
     if re.fullmatch(r"[0-9]+", v):
         digits = v.lstrip("0")
@@ -1310,7 +1306,7 @@ def _gmail_q_date(v: str) -> str | None:
     a, b, c = m.group(1), m.group(3), m.group(4)
     for y, mo, d in [(a, b, c)] if len(a) > 2 else [(a, b, c), (c, a, b), (c, b, a)]:
         try:
-            year, month, mday = int(y), int(mo), int(d)
+            year, month, mday = (int(n.lstrip("0") or 0) for n in (y, mo, d))
         except ValueError:  # a digit run too long for `int` to read, a date real cannot name
             continue
         if 0 < year < 100:
@@ -1912,14 +1908,10 @@ def _gmail_long_runs(q: str) -> str:
     `{`, `+` or an opening `"` comes before it in its term and nothing but `)` or `}` after it, no
     `{…}` group is open at the end of its term, and the next term holds a letter, digit, `_` or `&`
     and is no `-` term, `NOT` or operator `_GMAIL_KEYS` names, a `(` or `{` in front of it aside. A
-    run in the value of an operator `_GMAIL_RUN_KEPT_IN` names stays too. A run of digits alone
-    stays in the value of an operator that reads a number — `after:`, `before:`, `newer:`,
-    `older:`, `larger:`, `smaller:` or `size:` — where a run with a letter in it still goes: real
-    reads the number the run names, its leading zeros as none, so `after:` with 600 zeros before
-    1700000000 answered as `after:1700000000` did, and `larger:` with them before 100000 as
-    `larger:100000` (gmail.googleapis.com, 2026-12-16). An address or `subject:`
-    operator whose value was the run goes with it, and so does a run of `NOT`s in front of a term
-    left out; an `after:`, `before:`, `newer:` or `older:` one is the word it spells.
+    run in the value of an operator `_GMAIL_RUN_KEPT_IN` names stays too, and so does one of digits
+    alone in the value of an operator `_GMAIL_RUN_DIGIT_IN` names. An address or `subject:` operator
+    whose value was the run goes with it, and so does a run of `NOT`s in front of a term left out;
+    an `after:`, `before:`, `newer:` or `older:` one is the word it spells.
 
     Measured against gmail.googleapis.com on 2026-11-22 between 08:52 and 09:34 UTC, comparing
     `messages.list` id sets on a mailbox of 840 messages, with ``R`` 522 of `x` and ``S`` 522 of
@@ -3285,21 +3277,17 @@ def _gmail_size(value: str) -> int | None:
     read = _GMAIL_SIZE.fullmatch(value.strip('"'))
     if read is None:
         return None
-    return int(read.group(1)) * _GMAIL_SIZE_SCALE[(read.group(2) or "").lower()]
+    return int(read.group(1).lstrip("0") or 0) * _GMAIL_SIZE_SCALE[(read.group(2) or "").lower()]
 
 
 def _gmail_size_unreadable(value: str) -> bool:
-    """Whether a `larger:`, `smaller:` or `size:` value names a number real cannot read, and so
-    answers its `Precondition check failed.`: one whose digits, the leading zeros aside, run past
-    the largest number `float` holds. Measured against gmail.googleapis.com on 2026-12-16: sizes
-    of 309 to 600 nines answered the 400 on both listings, 46 of 48 sends (two answered a 500),
-    where 600 zeros in front of a number answered as the number does."""
+    """Whether real refuses a `larger:`, `smaller:` or `size:` value with its
+    `Precondition check failed.`: one whose number is past the largest `float` holds. Measured
+    against gmail.googleapis.com: on 2026-12-16 sizes of 309 to 600 nines answered the 400 on both
+    listings, 46 of 48 sends (two answered a 500), and on 2026-12-24 a 1 and 308 zeros was read, a
+    2 and 308 zeros refused, and `larger:-` and 309 nines answered every message."""
     read = _GMAIL_SIZE.fullmatch(value.strip('"'))
-    if read is None:
-        return False
-    digits = read.group(1).lstrip("-").lstrip("0")
-    number = int(digits) if len(digits) <= 4300 else 10**400
-    return not -sys.float_info.max <= number <= sys.float_info.max
+    return read is not None and float(read.group(1)) == float("inf")
 
 
 def _gmail_size_match(row, sizes: dict, caller_email: str | None) -> bool:

@@ -16748,13 +16748,18 @@ _GMAIL_LONG_RUN_ROWS = [
     ("-after:" + "x" * 522, ["plan", "reply"]),
     ("x" * 522 + " FROM:me", ["reply"]),
     ("newer:" + "x" * 522, []),
-    # a run of digits alone stays in the value of an operator that reads a number, read with its
-    # leading zeros as none, and a size whose number real cannot read refuses the request
-    # (as the docstrings of `_gmail_long_runs` and `_gmail_size_unreadable` measure)
+    # numbers in the operators `_GMAIL_RUN_DIGIT_IN` names, by it and `_gmail_size_unreadable`
     ("after:" + "0" * 600 + "1700000000", ["plan", "lunch", "reply"]),
     ("newer:" + "0" * 600 + "1700000000", ["plan", "lunch", "reply"]),
     ("larger:" + "0" * 600 + "100000", []),
+    ("larger:" + "0" * 4400 + "100000", []),
+    ("larger:0", ["plan", "lunch", "reply"]),
+    ("larger:0M", ["plan", "lunch", "reply"]),
+    ("larger:-" + "9" * 309, ["plan", "lunch", "reply"]),
+    ("larger:1" + "0" * 308, []),
     ("after:" + "9" * 5000, []),
+    ("after:" + "0" * 4400 + "2026/03/02", ["lunch", "reply"]),
+    ("after:" + "9" * 5000 + "/10/01", []),
     (
         "larger:" + "9" * 309,
         {
@@ -16840,10 +16845,7 @@ _GMAIL_LONG_RUN_ROWS = [
 def test_gmail_a_run_of_522_letters_and_digits(tmp_path):
     """Each row is how `_gmail_long_runs` reads its query, over both listings; the corpus holds the
     words `after` and `has` so that an `after:` left with no value, or a `has:` read as the word,
-    can be told from one that reads nothing. A row of digits alone in the value of an operator
-    that reads a number answers as the number does, and a size whose number real cannot read is
-    the 400 `Precondition check failed.`, as the docstrings of `_gmail_long_runs` and
-    `_gmail_size_unreadable` measure."""
+    can be told from one that reads nothing."""
     records = [
         {
             "source_type": "gmail",

@@ -3506,30 +3506,6 @@ def _jql_moment(value: str, now: float, *, quoted: bool = False) -> float:
 _JQL_DATE_FUNCTION = re.compile(r"(start|end)of(day|week|month|year)")
 _JQL_FUNCTION_UNIT = {"day": "d", "week": "w", "month": "M", "year": "y"}
 _JQL_FUNCTION_OFFSET = re.compile(r"([+-]?[0-9]+)([yMwdhm]?)", re.ASCII)
-_JQL_MONTH_DAYS = (31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
-
-
-def _jql_month_move(date: tuple[int, int, int], months: int) -> tuple[int, int, int]:
-    """The date ``months`` calendar months from ``date``, keeping its day of the month or the
-    month's last, as `_cql_add_months` does, for any year: real moves a month or year with
-    Jira's own `LocalDate`, which holds the years -999,999,999 to 999,999,999, and so reads a
-    move out of the years 1-9999 as the date it lands on, where `_cql_add_months` cannot
-    follow."""
-    year, month, day = date
-    index = month - 1 + months
-    year, month = year + index // 12, index % 12 + 1
-    leap = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
-    last = 29 if month == 2 and leap else _JQL_MONTH_DAYS[month - 1]
-    return year, month, min(day, last)
-
-
-def _jql_epoch(year: int, month: int, day: int) -> int:
-    """The epoch second of a UTC midnight of any year, as `_cql_days` reads a year `datetime`
-    cannot hold. A year past `LocalDate`'s own raises, as a date real cannot name names no
-    moment."""
-    if not -999_999_999 <= year <= 999_999_999:
-        raise ValueError
-    return _cql_days(year, month, day) * 86400
 
 
 def _jql_date_function_moment(name: str, args: list[str], now: float) -> float | None:
@@ -3557,18 +3533,14 @@ def _jql_date_function_moment(name: str, args: list[str], now: float) -> float |
     Monday (:func:`_cql_date_function_moment`). Not measured: an argument with `+` or a second
     argument, `M` or `y` on a week, and a day of the month that the month moved to lacks.
 
-    Measured on Jira Cloud on 2026-12-20, on a project of twelve issues: `created >= startOfDay(-`
-    and 5,000 nines `)`, quoted or not, kept none, as did `startOfDay(-2147483648)`,
-    `(-2147483649)` and `(-9223372036854775808)`, where `startOfDay(-2147483647)` kept all
-    twelve; `startOfMonth(-99999999)` and `startOfYear(-99999999)` kept all twelve, and
-    `startOfMonth(-2147483648)` and `(-2147483649)` the six issues of 2026-12-02, as
-    `startOfMonth()` does. Real reads the offset's digits, apart from their sign, with a Java
-    `int`, and a number that does not fit one moves the moment not at all: each of the first four
-    answers is the current day's midnight, on a corpus whose every issue is older. A month or
-    year moves with Jira's own `LocalDate`, which holds the years -999,999,999 to 999,999,999,
-    so `startOfMonth(-99999999)` names the first of a month of a year far before year 1, a
-    moment before every issue, where a move past `LocalDate`'s years names none. Not measured: `endOf…` and `startOfWeek` at these offsets, an offset with a unit that does
-    not fit an `int`, and a corpus with an issue created today."""
+    Real reads the offset's digits as a Java `int`, their leading zeros as none, and a number that
+    does not fit one moves nothing. On Jira Cloud on 2026-12-20 and 2026-12-24, on a project of
+    twelve issues, the last six of 2026-12-02, `created >= startOfDay(-2147483647)` kept all twelve
+    and `startOfDay(-2147483648)` and `startOfDay(-` and 5,000 nines `)`, quoted or not, none;
+    `startOfMonth(-2147483648)` kept the six of `startOfMonth()`, and `startOfMonth(-0000000000001)`
+    the eight of `startOfMonth(-1)`. A month or year move reaches years `datetime` does not hold:
+    `startOfYear(-292000000)` kept all twelve and `startOfYear(-293000000)` none. The years here are
+    those of `_cql_apply_offset`, and a move past them names no moment."""
     name = name.lower()
     if name == "now":
         return math.nan if args else now
@@ -3584,37 +3556,21 @@ def _jql_date_function_moment(name: str, args: list[str], now: float) -> float |
         "month": day.replace(day=1),
         "year": day.replace(month=1, day=1),
     }[period[2]]
-    try:
-        number, unit = (offset[1], offset[2]) if offset else ("0", "")
-        # Real reads the offset's digits, apart from their sign, with a Java `int`, and a
-        # number that does not fit one moves the moment not at all; ten digits past the sign
-        # are the most an `int` reads.
-        amount = int(number) if len(number) <= 11 else 0
-        if abs(amount) > 2**31 - 1:
-            amount = 0
-        unit = unit or _JQL_FUNCTION_UNIT[period[2]]
-        if unit in "My":
-            moved = _jql_month_move(
-                (start.year, start.month, start.day), amount * (12 if unit == "y" else 1)
-            )
-            if period[1] == "start":
-                return _jql_epoch(*moved)
-            if period[2] in ("month", "year"):
-                return (
-                    _jql_epoch(*_jql_month_move(moved, 1 if period[2] == "month" else 12)) - 0.001
-                )
-            return _jql_epoch(*moved) + (86400 if period[2] == "day" else 7 * 86400) - 0.001
-        else:
-            seconds = amount * _JQL_UNIT_SECONDS[unit]
-        if period[1] == "start":
-            return start.timestamp() + seconds
-        if period[2] in ("month", "year"):
-            following = _cql_add_months(start, 1 if period[2] == "month" else 12)
-        else:
-            following = start + timedelta(days=1 if period[2] == "day" else 7)
-        return following.timestamp() - 0.001 + seconds
-    except (ValueError, OverflowError):  # a number `int` cannot read, a year `datetime` cannot hold
-        return math.nan
+    own = _JQL_FUNCTION_UNIT[period[2]]
+    number, unit = (offset[1], offset[2] or own) if offset else ("", own)
+    digits = number.lstrip("+-0")
+    amount = int(digits or 0) if len(digits) <= 10 else 0
+    if amount > JAVA_INT[1]:
+        amount = 0
+    moves = [(-amount if number.startswith("-") else amount, unit)]
+    if period[1] == "end":  # of the period a month or year move lands in, or of this one, moved
+        moves.insert(1 if unit in "My" else 0, (1, own))
+    moment = int(start.timestamp())
+    for amount, unit in moves:
+        moment, failed = _cql_apply_offset(moment, timezone.utc, amount, unit)
+        if failed:
+            return math.nan
+    return moment - 0.001 if period[1] == "end" else moment
 
 
 def _jql_date(row, field: str) -> float | None:

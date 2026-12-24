@@ -1981,9 +1981,10 @@ def list_hubspot_objects(
 ) -> list[sqlite3.Row]:
     """One page of a CRM object type, keyset-paginated by ``id``.
 
-    HubSpot's ``after`` cursor IS the record id this table is keyed on, so the bound is a keyset
-    rather than an OFFSET and needs no translation on the way in. ``archived`` splits the two views
-    the API exposes.
+    ``after_id`` is the record id the router reads out of HubSpot's ``after`` cursor, so the bound
+    is a keyset rather than an OFFSET. ``archived`` splits the two views the API exposes: the
+    archived one runs from the highest id down (api.hubapi.com, contacts, 2026-12-15), with ids
+    compared as numbers, so ``after_id`` need not name a record.
 
     ``object_type`` may be several spellings of ONE type — HubSpot answers a standard object under
     its singular as well as its plural, and a corpus states whichever it likes, so the listing
@@ -2004,10 +2005,11 @@ def list_hubspot_objects(
         params += fparams
     sql += " AND archived IS NOT NULL" if archived else " AND archived IS NULL"
     if after_id:
-        sql += " AND id > ?"
+        sql += " AND CAST(id AS INTEGER) < CAST(? AS INTEGER)" if archived else " AND id > ?"
         params.append(after_id)
     clause, cparams = _acl_clause("hubspot", visible_ids=visible_ids)
-    sql += clause + " ORDER BY id LIMIT ?"
+    order = "CAST(id AS INTEGER) DESC" if archived else "id"
+    sql += clause + f" ORDER BY {order} LIMIT ?"
     params += cparams + [limit]
     return conn.execute(sql, params).fetchall()
 

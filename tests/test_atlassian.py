@@ -2876,6 +2876,55 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         assert len(looked_up) == 1
 
 
+def test_jira_text_search_pages_past_a_thousand_issues(tmp_path):
+    """Each row is a JQL that every issue of the corpus matches, so its pages hold all of them,
+    the newest first."""
+    count = 1_001
+    corpus = [
+        {
+            "source_type": "jira",
+            "key": f"BIG-{n}",
+            "project": "big",
+            "title": f"note {n}",
+            "content": "needle",
+            "author_email": "ava@x.com",
+            "visibility": "public",
+            "issuetype": "Task",
+            "status": "To Do",
+            "labels": ["new"],
+            "created": datetime.fromtimestamp(1_767_225_600 + 60 * n, timezone.utc).isoformat(),
+        }
+        for n in range(1, count + 1)
+    ]
+    rows = [
+        'text ~ "needle"',
+        'summary ~ "note"',
+        'project = big AND text ~ "needle"',
+        'text ~ "needle" AND labels = new',
+        "project = big",
+    ]
+    answers = {}
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        for jql in rows:
+            params, found = {"jql": jql, "fields": "summary", "maxResults": 100}, []
+            while True:
+                r = client.get(
+                    "/atlassian/rest/api/3/search/jql",
+                    headers={"Authorization": f"Bearer {admin}"},
+                    params=params,
+                )
+                assert r.status_code == 200, r.text
+                page = r.json()
+                found += [issue["key"] for issue in page["issues"]]
+                if page["isLast"]:
+                    break
+                params["nextPageToken"] = page["nextPageToken"]
+            answers[jql] = found
+    every = [f"BIG-{n}" for n in range(count, 0, -1)]
+    assert answers == {jql: every for jql in rows}
+
+
 def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
     """Each row is a clause after `project = pay AND` or `project = ops AND` and the summaries of
     the issues it keeps; what real was measured to keep is at `_date_from_jql`, `_jql_moment` and
@@ -4462,6 +4511,63 @@ def test_confluence_cql_search_reads_its_rows_once_in_a_needed_terms_order(tmp_p
             titles = [x["title"] for x in r["results"]]
             answered[cql] = (titles, reads.count("list_documents"), reads.count("search_documents"))
     assert answered == {cql: tuple(answer) for cql, *answer in rows}
+
+
+def test_confluence_cql_search_keeps_and_counts_matches_past_100_000(tmp_path):
+    """One long page labelled `old` beside 100,000 short ones: it ranks last for `needle` and,
+    holding the highest id, is listed last. The short pages but one are copied in SQL, since
+    importing that many takes most of a minute."""
+    page = {
+        "source_type": "confluence",
+        "space": "eng",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                **page,
+                "doc_id": "short",
+                "content_id": 100_000,
+                "title": "note",
+                "content": "needle",
+            },
+            {
+                **page,
+                "doc_id": "old",
+                "content_id": 100_001,
+                "title": "plan",
+                "content": "needle " + "hay " * 500,
+                "labels": ["old"],
+            },
+        ],
+    )
+    conn = sqlite3.connect(settings.db_path)
+    columns = [c[1] for c in conn.execute("PRAGMA table_info(confluence_pages)") if c[1] != "id"]
+    names = ", ".join(columns)
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 99999) "
+        f"INSERT INTO confluence_pages (id, {names}) "
+        f"SELECT i, {names} FROM n, confluence_pages WHERE title = 'note'"
+    )
+    conn.commit()
+    assert store.build_fts(conn)
+    conn.close()
+    rows = {
+        "type = page": 100_001,
+        'text ~ "needle"': 100_001,
+        "label = old": 1,
+        'text ~ "needle" and label = old': 1,
+        'text ~ "hay" and not text ~ "needle"': 0,
+    }
+    with client_for(settings) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        answered = {}
+        for cql in rows:
+            r = c.get("/atlassian/wiki/rest/api/search", headers=h, params={"cql": cql, "limit": 1})
+            answered[cql] = r.json()["totalSize"]
+    assert answered == rows
 
 
 _CQL_REQUIRED = {

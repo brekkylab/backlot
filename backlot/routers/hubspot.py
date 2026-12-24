@@ -19,6 +19,7 @@ omit it. :func:`_page` is the single place that decides this.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
@@ -814,24 +815,47 @@ def _record(row, keep: list[str] | None = None, associations: dict | None = None
     return out
 
 
-def _page(rows, limit: int, keep: list[str] | None, associations=None) -> dict:
+def _page(rows, limit: int, keep: list[str] | None, associations=None, cursor=None) -> dict:
     """A paged listing. ``rows`` is limit+1 rows when a further page exists — the extra row is the
     only evidence needed, and it is dropped from the response. ``paging.next`` is emitted ONLY
     when it exists: the official client's fetch_all treats its absence as "done", so a server that
     always emits it makes a real client loop forever. ``associations``, when given, maps a row to
-    the member its read carries (see :func:`_association_member`)."""
+    the member its read carries (see :func:`_association_member`). ``cursor`` maps the last row
+    to its `after`; without it that is the row's id."""
     has_more = len(rows) > limit
     rows = rows[:limit]
     out: dict = {
         "results": [_record(r, keep, associations(r) if associations else None) for r in rows]
     }
-    # This router's cursor is the last row's id, so a page of `limit` 0 has no `paging`. Real's
+    # This cursor comes from the last row served, so a page of `limit` 0 has no `paging`. Real's
     # search answered `{"limit": 0}` with `paging.next.after` "0" and `{"limit": 0, "after": "2"}`
     # with "2" (2026-11-13), an offset.
     if has_more and rows:
-        after = rows[-1]["id"]
+        after = cursor(rows[-1]) if cursor else rows[-1]["id"]
         out["paging"] = {"next": {"after": after, "link": f"?after={after}"}}
     return out
+
+
+def _archived_token(row) -> str:
+    """The `after` of an archived listing: base64 of `<record id>-<milliseconds>` with each `=`
+    written `%3D` (api.hubapi.com, contacts, 2026-12-15). Real's time is `archivedAt`, which a
+    corpus does not state, and only the id is read back, so this is `updatedAt`."""
+    second = row["created_ts"] if row["updated_ts"] is None else row["updated_ts"]
+    token = f"{row['id']}-{round(second * 1000)}".encode()
+    return base64.b64encode(token).decode().replace("=", "%3D")
+
+
+def _archived_token_id(after: str) -> str | None:
+    """The record id in an archived listing's `after`, or None for a value real refuses. The `=`
+    padding is read as `=`, as `%3D` or left out; the id need not name a record and the time is
+    not read (api.hubapi.com, 2026-12-15)."""
+    bare = after.replace("%3D", "=").rstrip("=")
+    try:
+        token = base64.b64decode(bare + "=" * (-len(bare) % 4), validate=True)
+    except ValueError:
+        return None
+    match = re.fullmatch(rb"([0-9]+)-[0-9]+", token)
+    return match[1].decode() if match else None
 
 
 def _keep(raw) -> list[str] | None:
@@ -2692,10 +2716,18 @@ async def list_objects(object_type: str, request: Request):
     limit = _listing_limit(request, limit)
     if isinstance(limit, JSONResponse):
         return limit
-    after_doc, err = _resolve_cursor(request, qp.get("after"))
-    if err is not None:
-        return err
     archived = _flag(_first_query(qp, "archived"))
+    if archived:
+        # The archived view pages by its own token, checked before the type is refused: real
+        # answered a record id on `meetings` with the token's 400 (2026-12-15).
+        after = _first_query(qp, "after")
+        after_doc = None if after is None else _archived_token_id(after)
+        if after is not None and after_doc is None:
+            return _invalid_paging_token(after)
+    else:
+        after_doc, err = _resolve_cursor(request, qp.get("after"))
+        if err is not None:
+            return err
     type_label = _NO_ARCHIVED_PAGING.get(_canonical(object_type))
     if archived and type_label is not None:
         return _error(
@@ -2717,6 +2749,7 @@ async def list_objects(object_type: str, request: Request):
         limit,
         _keep(qp.get("properties")),
         (lambda row: _association_member(request, row, asked, visible)) if asked else None,
+        _archived_token if archived else None,
     )
 
 
@@ -3183,8 +3216,9 @@ def _ranged_limit(request: Request, default: int, most: int) -> int | JSONRespon
 
 
 def _invalid_paging_token(raw: str) -> JSONResponse:
-    """Real's 400 for an owners `after` it did not issue: `abc`, `1` and an empty value each got it
-    from api.hubapi.com on 2026-12-14, naming the value as Java's `Optional` prints it."""
+    """Real's 400 for an owners or archived-listing `after` it did not issue: `abc`, `1` and an
+    empty value each got it from api.hubapi.com on 2026-12-14 (owners) and 2026-12-15 (archived
+    contacts), naming the value as Java's `Optional` prints it."""
     return _EscapedJSONResponse(
         status_code=400,
         content={

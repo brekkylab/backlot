@@ -236,6 +236,39 @@ def _drive_batch_cut_path(target: str) -> str:
     return f"{path}?{query}" if sep else path
 
 
+def _drive_batch_merge_query(target: str, query: str) -> str:
+    """A Drive batch part's target with each parameter of the batch's own `query` it does not name
+    added after its own.
+
+    Measured 2026-10-04 and 2026-12-15 against ``www.googleapis.com/batch/drive/v3``: real answers a
+    part as if it carried them, so a batch's `alt=media` makes a `files.get` a download, its
+    `fields=bogus` is that part's 400 and its `acknowledgeAbuse=true` is checked as a part's own is
+    (`drive_files_get`). A part that names the parameter keeps its own value, and what follows a `#`
+    in its target is not read (2026-12-23). Only Drive's batch was measured."""
+    path, _, own = target.partition("#")[0].partition("?")
+    added = [f"{name}={value}" for name, value in _batch_pairs_not_named(own, query)]
+    if not added:
+        return target
+    return f"{path}?{'&'.join([own, *added] if own else added)}"
+
+
+def _drive_batch_refusal(query: str) -> gerr.GoogleError | None:
+    """The 400 a Drive batch's own `query` is, or ``None``: a parameter with no name (`=x`), then a
+    `$.xgafv` other than `1` or `2`, the first such value where it is repeated.
+
+    Measured 2026-12-23 against ``www.googleapis.com/batch/drive/v3``: each refuses the whole batch,
+    ahead of its content type, its body and its credential, and a part that names a `$.xgafv` of its
+    own is refused with the rest."""
+    if any(not name for name, _ in _batch_query_pairs(query)):
+        return gerr.invalid_argument(
+            "Invalid query parameters. Empty query parameter names are not allowed."
+        )
+    for value in QueryParams(query).getlist(gerr.XGAFV):
+        if value not in gerr.XGAFV_VALUES:
+            return gerr.bad_system_parameter(gerr.XGAFV, value)
+    return None
+
+
 def _batch_sub_response(r, base: str) -> str:
     """One part's answer as the `application/http` payload a batch carries, `base` being the batch
     request's base URL. The download redirect (:func:`gerr.download_redirect`), the 302 whose
@@ -265,6 +298,9 @@ def _batch_sub_response(r, base: str) -> str:
 @router.post("/batch")
 @router.post("/batch/{api}/{version}")
 async def batch(request: Request, api: str = "", version: str = "") -> Response:
+    if api == "drive" and (refused := _drive_batch_refusal(request.url.query)) is not None:
+        # a list of one error, where a part's own refusal is the error alone
+        return gerr.respond([gerr.http_body("/drive/v3", refused)], status_code=400)
     raw = await request.body()
     ctype = request.headers.get("content-type", "")
     if "multipart/mixed" not in ctype:
@@ -287,10 +323,20 @@ async def batch(request: Request, api: str = "", version: str = "") -> Response:
         for part in parsed.get_payload()
     ]
     if api == "drive":
-        # A Drive batch ends each part's path at a `;` it carries (`_drive_batch_cut_path`), ahead
-        # of the download a part is read as, so the cut decides that too.
+        # A Drive batch ends each part's path at a `;` it carries (`_drive_batch_cut_path`) and adds
+        # its own query to the part's (`_drive_batch_merge_query`), ahead of the download a part is
+        # read as, so both decide that too.
+        query = request.url.query
         parts = [
-            (cid, method, _drive_batch_cut_path(target) if target else target, headers, body)
+            (
+                cid,
+                method,
+                _drive_batch_merge_query(_drive_batch_cut_path(target), query)
+                if target
+                else target,
+                headers,
+                body,
+            )
             for cid, method, target, headers, body in parts
         ]
     others = sum(
@@ -1112,15 +1158,19 @@ _GMAIL_NOTHING = ""
 #   read as a date    three runs of ASCII digits split by one `/` or one `-`, tried as year, month,
 #                     day, then month, day, year, then day, month, year, the first that is a date:
 #                     `10/1/2026` is 1 October, `01/10/2026` 10 January, `15/10/2026` 15 October;
-#                     a year above 0 and below 100 is in the 2000s (`26/10/05`, `9/30/26`), so
-#                     `10/05/26` is 26 May 2010; a first run of three digits or more is the year
-#                     (`026/10/05`, `02026/10/01`); a month or day may carry leading zeros
-#                     (`2026/010/01`, `2026/10/005`)
+#                     a year above 0 and below 100 is in the 1900s if that puts the start of the
+#                     day at most 80 years back, and in the 2000s if not, so `10/05/26` is 26 May
+#                     2010. Real counts the 80 years from a moment it holds on to, and
+#                     `_gmail_q_date` from now: on 2026-12-23 real's moment was 23:52 UTC on
+#                     2026-12-21, `46/12/21` in 2046 and `46/12/22` in 1946; a first run of three
+#                     digits or more is the year (`026/10/05`, `02026/10/01`); a month or day may
+#                     carry leading zeros (`2026/010/01`, `2026/10/005`)
 #   either            after the trailing `/`, `.`, `,` and `:` are dropped (`2026/10/01//`,
 #                     `2026/10/01.`, `1790812800,`, `2026/10/01:`)
-#   nothing           anything else: `abc`, `2026/13/01`, `2026/02/30`, `"2026/10/01"`,
-#                     `(2026/10/01)`, digits that are not ASCII (`２０２６/１０/０１`), and a query
-#                     holding one of them beside a value real reads
+#   nothing           anything else: `abc`, `2026/13/01`, `2026/02/30`, `2147483648/01/01`,
+#                     `2026/01/2147483648`, `"2026/10/01"`, `(2026/10/01)`, digits that are not
+#                     ASCII (`２０２６/１０/０１`), and a query holding one of them beside a value
+#                     real reads
 #
 # A `-` in front negates the operator when its value reads: `-after:2026/10/01` answered as
 # `before:2026/10/01`, and `-before:X` as `after:X`; `-after:abc`, `-after:0` and `-before:0`
@@ -1293,16 +1343,26 @@ def _gmail_q_date(v: str) -> str | None:
     answers with nothing (the reading the comment at `_GMAIL_DATE_KEYS` measures)."""
     v = v.rstrip("/.,:")
     if re.fullmatch(r"[0-9]+", v):
-        return str(int(v)) if 0 < int(v) <= _GMAIL_SECONDS_MAX else None
+        digits = v.lstrip("0")
+        seconds = int(digits) if 0 < len(digits) <= 19 else 0
+        return str(seconds) if 0 < seconds <= _GMAIL_SECONDS_MAX else None
     m = _GMAIL_DATE.fullmatch(v)
     if m is None:
         return None
     a, b, c = m.group(1), m.group(3), m.group(4)
     for y, mo, d in [(a, b, c)] if len(a) > 2 else [(a, b, c), (c, a, b), (c, b, a)]:
-        year = int(y) + 2000 if 0 < int(y) < 100 else int(y)
         try:
-            day = datetime.datetime(year, int(mo), int(d), tzinfo=datetime.timezone.utc)
-        except ValueError:
+            year, month, mday = (int(n.lstrip("0") or 0) for n in (y, mo, d))
+        except ValueError:  # a digit run too long for `int` to read, a date real cannot name
+            continue
+        if 0 < year < 100:
+            now = datetime.datetime.now(datetime.timezone.utc)
+            year += 1900
+            if (year, month, mday) <= (now.year - 80, now.month, now.day):
+                year += 100
+        try:
+            day = datetime.datetime(year, month, mday, tzinfo=datetime.timezone.utc)
+        except (ValueError, OverflowError):
             continue
         return str(int(day.timestamp()))
     return None
@@ -1877,6 +1937,15 @@ _GMAIL_RUN_KEPT_IN = re.compile(
     r'(?i:(?:label|in|is|category|newer_than|older_than):"?[()\[\]]*|has:(?:"|\[+)?)\Z'
 )
 
+# The operators whose value keeps a run of digits alone, read by `_gmail_long_runs`: a count of
+# seconds, a date's digits or a size reads its run as a number, the leading zeros as none.
+# Measured against gmail.googleapis.com on 2026-12-16: `after:` with 600 zeros in front of
+# 1700000000 answered as `after:1700000000` did, and `larger:` with them in front of 100000 as
+# `larger:100000`.
+_GMAIL_RUN_DIGIT_IN = re.compile(
+    r'(?i:(?:after|before|newer|older|larger|smaller|size):"?[()\[\]]*)\Z'
+)
+
 
 def _gmail_long_runs(q: str) -> str:
     """``q`` with each run of 522 or more ASCII letters and digits left out, and with it the
@@ -1885,9 +1954,10 @@ def _gmail_long_runs(q: str) -> str:
     `{`, `+` or an opening `"` comes before it in its term and nothing but `)` or `}` after it, no
     `{…}` group is open at the end of its term, and the next term holds a letter, digit, `_` or `&`
     and is no `-` term, `NOT` or operator `_GMAIL_KEYS` names, a `(` or `{` in front of it aside. A
-    run in the value of an operator `_GMAIL_RUN_KEPT_IN` names stays too. An address or `subject:`
-    operator whose value was the run goes with it, and so does a run of `NOT`s in front of a term
-    left out; an `after:`, `before:`, `newer:` or `older:` one is the word it spells.
+    run in the value of an operator `_GMAIL_RUN_KEPT_IN` names stays too, and so does one of digits
+    alone in the value of an operator `_GMAIL_RUN_DIGIT_IN` names. An address or `subject:` operator
+    whose value was the run goes with it, and so does a run of `NOT`s in front of a term left out;
+    an `after:`, `before:`, `newer:` or `older:` one is the word it spells.
 
     Measured against gmail.googleapis.com on 2026-11-22 between 08:52 and 09:34 UTC, comparing
     `messages.list` id sets on a mailbox of 840 messages, with ``R`` 522 of `x` and ``S`` 522 of
@@ -1911,6 +1981,8 @@ def _gmail_long_runs(q: str) -> str:
     for i, (_, end, term) in enumerate(terms):
         run = _GMAIL_LONG_RUN.search(term)
         if run is None or _GMAIL_RUN_KEPT_IN.search(term[: run.start()]):
+            continue
+        if _GMAIL_RUN_DIGIT_IN.search(term[: run.start()]) and re.fullmatch("[0-9]+", run.group()):
             continue
         head, tail = term[: run.start()], term[run.end() :]
         after = terms[i + 1][2].lstrip("({") if i + 1 < len(terms) else ""
@@ -2897,13 +2969,21 @@ def _gmail_or_groups(q: str) -> str:
 
 
 def _gmail_msgids_alone(group: str) -> bool:
-    """Whether every term of ``group``, the inner text of a `-(…)` group holding `rfc822msgid:""`,
-    is an `rfc822msgid:` value, at any depth, and one of them is not empty. Measured against
-    gmail.googleapis.com on 2026-12-22, twice on each listing. Beside the empty value,
-    `rfc822msgid:A`, `-rfc822msgid:A`, `(rfc822msgid:A)`, `rfc822msgid:A rfc822msgid:B` and an
-    `rfc822msgid:` no message has were answered; `subject:zzzq`, `-subject:zzzq`, `in:anywhere`,
+    """Whether every term of ``group``, the inner text of a group holding `rfc822msgid:""`, is an
+    `rfc822msgid:` value, at any depth, and one of them is not empty. Measured against
+    gmail.googleapis.com on 2026-12-22, twice on each listing. In a `-(…)` group beside the empty
+    value, `rfc822msgid:A`, `-rfc822msgid:A`, `(rfc822msgid:A)`, `rfc822msgid:A rfc822msgid:B` and
+    an `rfc822msgid:` no message has were answered; `subject:zzzq`, `-subject:zzzq`, `in:anywhere`,
     `from:me`, `rfc822msgid:A from:me`, `rfc822msgid:""` and a bare `rfc822msgid:` were refused with
-    a 400 on `messages.list` and listed no thread. Real also answered
+    a 400 on `messages.list` and listed no thread. In braces and beside a top-level `OR` the kind
+    of the terms beside the empty value decided the same way, however much they found:
+    `{ rfc822msgid:"" -subject:zzzq }`, `{ rfc822msgid:"" subject:zzzq rfc822msgid:A }`, their
+    `-{…}` forms, `rfc822msgid:"" OR -subject:zzzq` and
+    `rfc822msgid:"" OR subject:zzzq OR rfc822msgid:A` were refused, and
+    `{ rfc822msgid:"" rfc822msgid:nope@example.com }`,
+    `{rfc822msgid:"" OR rfc822msgid:nope@example.com}`,
+    `-{rfc822msgid:"" rfc822msgid:nope@example.com}` and
+    `rfc822msgid:"" OR rfc822msgid:nope@example.com` were answered. Real also answered
     `-(subject:zzzq rfc822msgid:"" OR rfc822msgid:A)`, which this does not tell from the refused."""
     named, found = False, [group]
     while found:
@@ -2916,13 +2996,13 @@ def _gmail_msgids_alone(group: str) -> bool:
     return named
 
 
-def _gmail_group_msgid_empty(conn, mailbox, ids, q: str, caller_email: str | None) -> bool:
+def _gmail_group_msgid_empty(q: str) -> bool:
     """Whether a group in ``q`` holds `rfc822msgid:""` and is one `messages.list` refuses and
-    `threads.list` answers with no thread. A `-(…)` group is refused unless its terms are all
-    `rfc822msgid:` values and one is not empty (`_gmail_msgids_alone`). A plain `{…}` group is
-    refused when its `}` touches a last `rfc822msgid:` value and an empty value has a term beside it
-    that no `OR` joins (a `}` so placed is read as ending a `(…)`, `_gmail_brace_glued`), or when
-    its terms answer no message; a `-{…}` group when its terms answer none. Measured against
+    `threads.list` answers with no thread. A `-(…)`, `{…}` or `-{…}` group is refused unless its
+    terms are all `rfc822msgid:` values and one is not empty (`_gmail_msgids_alone`). A plain
+    `{…}` group is refused too when its `}` touches a last `rfc822msgid:` value and an empty value
+    has a term beside it that no `OR` joins (a `}` so placed is read as ending a `(…)`,
+    `_gmail_brace_glued`). Measured against
     gmail.googleapis.com on 2026-12-08, 3 requests of 3 on `messages.list` and 2 of 2 on
     `threads.list` for each query: `{rfc822msgid:"" rfc822msgid:A}`, `{rfc822msgid:""}`,
     `{rfc822msgid:"" subject:zzzqxv}`, `{rfc822msgid:"" OR subject:zzzqxv}` and `-{rfc822msgid:""}`
@@ -2960,7 +3040,7 @@ def _gmail_group_msgid_empty(conn, mailbox, ids, q: str, caller_email: str | Non
                     for i, item in enumerate(items)
                 )
                 glued = not negated and beside and _GMAIL_MSGID_BEFORE_BRACE.search(inner)
-                if glued or not _gmail_brace_ids(conn, mailbox, ids, inner, caller_email):
+                if glued or not _gmail_msgids_alone(inner):
                     return True
             pending.append(inner)
     return False
@@ -3251,7 +3331,17 @@ def _gmail_size(value: str) -> int | None:
     read = _GMAIL_SIZE.fullmatch(value.strip('"'))
     if read is None:
         return None
-    return int(read.group(1)) * _GMAIL_SIZE_SCALE[(read.group(2) or "").lower()]
+    return int(read.group(1).lstrip("0") or 0) * _GMAIL_SIZE_SCALE[(read.group(2) or "").lower()]
+
+
+def _gmail_size_unreadable(value: str) -> bool:
+    """Whether real refuses a `larger:`, `smaller:` or `size:` value with its
+    `Precondition check failed.`: one whose number is past the largest `float` holds. Measured
+    against gmail.googleapis.com: on 2026-12-16 sizes of 309 to 600 nines answered the 400 on both
+    listings, 46 of 48 sends (two answered a 500), and on 2026-12-24 a 1 and 308 zeros was read, a
+    2 and 308 zeros refused, and `larger:-` and 309 nines answered every message."""
+    read = _GMAIL_SIZE.fullmatch(value.strip('"'))
+    return read is not None and float(read.group(1)) == float("inf")
 
 
 def _gmail_size_match(row, sizes: dict, caller_email: str | None) -> bool:
@@ -3333,6 +3423,10 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         # list_documents path ordered by id (a hash), scattering the listing by date.
         cand = store.list_gmail_in_range(conn, mailbox, lo, hi, ids)
     sizes = {k: ops.pop(k) for k in ("larger", "smaller", "-larger", "-smaller") if k in ops}
+    for values in sizes.values():
+        for value in values:
+            if _gmail_size_unreadable(value):
+                raise gerr.failed_precondition("Precondition check failed.")
     rows = [r for r in cand if _gmail_op_match(r, ops)]
     if sizes:
         rows = [r for r in rows if _gmail_size_match(r, sizes, caller_email)]
@@ -3613,9 +3707,7 @@ def _gmail_message_search(request, caller, mailbox, ids, q):
     # `github OR larger:100Kthe` with those of `github OR larger:100K the` (2026-12-22).
     searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
     reader = caller.email or _service_email(request)
-    if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(
-        conn, mailbox, ids, searched, reader
-    ):
+    if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(searched):
         raise gerr.failed_precondition("Precondition check failed.")
     return _gmail_query(conn, mailbox, ids, searched, reader)
 
@@ -3812,8 +3904,7 @@ async def gmail_threads_list(user_id: str, request: Request):
         reader = caller.email or _service_email(request)
         matched = (
             []
-            if _gmail_msgid_empty(searched)
-            or _gmail_group_msgid_empty(conn, mailbox, ids, searched, reader)
+            if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(searched)
             else _by_thread(_gmail_query(conn, mailbox, ids, searched, reader))
         )
         total = len(matched)
@@ -4771,7 +4862,7 @@ def _drive_q_fulltext(conn, node, ids) -> dict[str, list]:
         raw = term.value
         phrase = len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"'
         rows = store.search_documents(
-            conn, raw[1:-1] if phrase else raw, "google_drive", ids, limit=10_000, phrase=phrase
+            conn, raw[1:-1] if phrase else raw, "google_drive", ids, limit=None, phrase=phrase
         )
         if phrase:
             words = _words(raw[1:-1])
@@ -5911,7 +6002,7 @@ def _drive_q_rows(conn, query, container: str | None, ids, me: str | None, hits:
         # instead of materializing the whole corpus (~25k rows, ~1.6s) to match in Python. The
         # remaining terms, `trashed` among them, still filter the (small) name-matched set below.
         candidates = store.list_drive_by_name(
-            conn, name.value, container, ids, limit=100_000, exact=name.op == "=", trash=trash
+            conn, name.value, container, ids, limit=-1, exact=name.op == "=", trash=trash
         )
     else:  # scope to the folder and/or the owner (if any) to shrink the set before the filter
         owner, not_owner = _drive_shared_with_me_scope(conjuncts, me)
@@ -5920,7 +6011,7 @@ def _drive_q_rows(conn, query, container: str | None, ids, me: str | None, hits:
             "google_drive",
             container=container,
             visible_ids=ids,
-            limit=100_000,
+            limit=-1,
             author_email=owner,
             not_author_email=not_owner,
             trash=trash,
@@ -7801,6 +7892,14 @@ def _batch_query_pairs(query: str) -> list[tuple[str, str]]:
     ]
 
 
+def _batch_pairs_not_named(query: str, batch_query: str) -> list[tuple[str, str]]:
+    """The pairs of a batch's query whose name a part's `query` does not carry, in the batch's
+    order. A name is matched as `_batch_query_pairs` writes it, so `fo%6F=` keeps the batch's `foo`
+    out and `Foo` does not, and a name the batch repeats is carried every time."""
+    named = {name for name, _ in _batch_query_pairs(query)}
+    return [(name, value) for name, value in _batch_query_pairs(batch_query) if name not in named]
+
+
 def _drive_batch_redirect(request: Request) -> None:
     """A Drive download inside a batch, answered with real's redirect: a 302 to the same path under
     `/download`.
@@ -7820,11 +7919,10 @@ def _drive_batch_redirect(request: Request) -> None:
     `Location` is the request's path under `/download`, as sent but for its escapes: measured
     2026-10-05 on `files/a%XXb` for each byte 0x20-0x7E, real decodes an escape of an ASCII letter,
     digit, `-`, `.`, `_` or `~` and keeps any other with its hex in upper case, `%23`, `%2F` and
-    `%E2%82%AC` among them. Then come the request's query pairs, then each of the batch request's
-    whose name the request's pairs do not carry, in the batch's order, all as `_batch_query_pairs`
-    writes them. A name is matched as written there, so `fo%6F=` keeps the batch's `foo` out and
-    `Foo` does not, and a name the batch repeats is carried every time. The path and the query are
-    read from the request's raw bytes, not its decoded URL, in which `%23` would start a
+    `%E2%82%AC` among them. Then come the request's query pairs, then the batch request's
+    (`_batch_pairs_not_named`), all as `_batch_query_pairs` writes them. On Drive's own batch the
+    request's pairs hold the batch's already (`_drive_batch_merge_query`). The path and the query
+    are read from the request's raw bytes, not its decoded URL, in which `%23` would start a
     fragment."""
     if _credential(request)[0]:
         _require(request)
@@ -7834,9 +7932,8 @@ def _drive_batch_redirect(request: Request) -> None:
     ):
         raise gerr.token_in_query()
     path = _batch_escapes(request.scope["raw_path"].decode("latin-1"), "-._~")
-    pairs = _batch_query_pairs(request.scope["query_string"].decode("latin-1"))
-    named = {name for name, _ in pairs}
-    pairs += [(name, value) for name, value in _batch_query_pairs(outer.query) if name not in named]
+    own = request.scope.get(QUERY_AS_SENT, request.scope["query_string"]).decode("latin-1")
+    pairs = _batch_query_pairs(own) + _batch_pairs_not_named(own, outer.query)
     query = "&".join(f"{name}={value}" for name, value in pairs)
     raise gerr.download_redirect(f"{outer.base}download{path}" + (f"?{query}" if query else ""))
 

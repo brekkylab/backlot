@@ -525,6 +525,8 @@ _OCT_1 = "1790812800"  # 2026-10-01T00:00:00Z
         ("9/30/26", "1790726400"),
         ("10/05/26", "1274832000"),  # 26 May 2010
         ("30/9/26", "1916611200"),
+        *((v, None) for v in ("2147483648/01/01", "01/01/2147483648")),
+        *((v, None) for v in ("2026/2147483648/01", "2026/01/2147483648")),
         *(
             (v, None)
             for v in ("abc", "2026/13/01", "2026/02/30", "2026/10/32", "2026.10.01")
@@ -540,6 +542,34 @@ def test_gmail_after_before_value(value, want):
     from backlot.routers.google import _gmail_q_date
 
     assert _gmail_q_date(value) == want
+
+
+@pytest.mark.parametrize(
+    "value, want",
+    [
+        ("45/12/31", "2045/12/31"),
+        ("46/01/01", "2046/01/01"),
+        *((v, "2046/12/21") for v in ("46/12/21", "46-12-21", "12/21/46", "21/12/46")),
+        ("0046/12/21", "2046/12/21"),
+        *((v, "1946/12/22") for v in ("46/12/22", "46-12-22", "12/22/46", "22/12/46")),
+        ("0046/12/22", "1946/12/22"),
+        ("99/12/16", "1999/12/16"),
+    ],
+)
+def test_gmail_short_year_window(monkeypatch, value, want):
+    """The century of a year below 100, as real read each value. The clock stands at the moment the
+    comment on `_GMAIL_DATE_KEYS` gives, the one real counted its 80 years from."""
+    import datetime
+
+    from backlot.routers.google import _gmail_q_date
+
+    class Clock(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 21, 23, 52, tzinfo=tz)
+
+    monkeypatch.setattr(datetime, "datetime", Clock)
+    assert _gmail_q_date(value) == _gmail_q_date(want)
 
 
 def test_gmail_after_before_parse():
@@ -597,6 +627,7 @@ def test_gmail_after_before_over_the_wire(tmp_path):
         assert count("-after:2026/10/01") == count("before:2026/10/01") == 1
         assert count("-after:abc") == 3
         assert count("before:99999999999999999999") == 0
+        assert count("after:2147483648/01/01") == count("before:2147483648/01/01") == 0
 
 
 @pytest.mark.parametrize(

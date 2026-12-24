@@ -3204,6 +3204,8 @@ def test_search_with_no_limit_returns_every_match(ov_db, monkeypatch, indexed):
 
     every = found(limit=1000)
     assert len(every) == store.count_search(ov_db, "gateway", "slack") > 30
+    assert store.count_search(ov_db, "gateway", "slack", cap=30) == 30
+    assert store.count_search(ov_db, "gateway", "slack", cap=None) == len(every)
     assert found(limit=None) == every
     assert found(limit=None, offset=28) == every[28:]
 

@@ -1828,12 +1828,15 @@ def list_documents(
     trash=True,
     newest_first=False,
     jira_order=None,
+    not_kind=None,
 ) -> list[sqlite3.Row]:
     # state: only valid for source_type="github" — it's the only items table with a `state`
     # column; passing it for any other source_type raises sqlite3.OperationalError. Likewise trash
     # other than True: `_drive_trash` reads a column only gdrive_files has. newest_first orders
     # gdrive_files rows by DRIVE_MODIFIED, newest first, ties by id. title matches the whole title,
     # ignoring ASCII case. subtype is Confluence's content type, where a row with none is a page.
+    # not_kind: only valid for source_type="github" — the `kind` column, so that a file row never
+    # takes a place under `limit`; `limit=-1` reads every row that remains.
     tbl = merged_source(conn, source_type)
     sql = f"SELECT * FROM {tbl} WHERE 1=1"
     params: list = []
@@ -1841,6 +1844,9 @@ def list_documents(
     if state is not None:
         sql += " AND COALESCE(state, 'open') = ?"
         params.append(state)
+    if not_kind is not None:
+        sql += " AND kind IS NOT ?"
+        params.append(not_kind)
     sql = _drive_trash(sql, params, trash)
     if title is not None:
         sql += " AND title = ? COLLATE NOCASE"
@@ -1975,9 +1981,10 @@ def list_hubspot_objects(
 ) -> list[sqlite3.Row]:
     """One page of a CRM object type, keyset-paginated by ``id``.
 
-    HubSpot's ``after`` cursor IS the record id this table is keyed on, so the bound is a keyset
-    rather than an OFFSET and needs no translation on the way in. ``archived`` splits the two views
-    the API exposes.
+    ``after_id`` is the record id the router reads out of HubSpot's ``after`` cursor, so the bound
+    is a keyset rather than an OFFSET. ``archived`` splits the two views the API exposes: the
+    archived one runs from the highest id down (api.hubapi.com, contacts, 2026-12-15), with ids
+    compared as numbers, so ``after_id`` need not name a record.
 
     ``object_type`` may be several spellings of ONE type — HubSpot answers a standard object under
     its singular as well as its plural, and a corpus states whichever it likes, so the listing
@@ -1998,10 +2005,11 @@ def list_hubspot_objects(
         params += fparams
     sql += " AND archived IS NOT NULL" if archived else " AND archived IS NULL"
     if after_id:
-        sql += " AND id > ?"
+        sql += " AND CAST(id AS INTEGER) < CAST(? AS INTEGER)" if archived else " AND id > ?"
         params.append(after_id)
     clause, cparams = _acl_clause("hubspot", visible_ids=visible_ids)
-    sql += clause + " ORDER BY id LIMIT ?"
+    order = "CAST(id AS INTEGER) DESC" if archived else "id"
+    sql += clause + f" ORDER BY {order} LIMIT ?"
     params += cparams + [limit]
     return conn.execute(sql, params).fetchall()
 
@@ -4057,7 +4065,7 @@ def search_documents(
         if not hits:
             # The rank is only wanted to merge against, so with nothing to merge the query is
             # the one every source ran before writes existed -- no extra column, and no dict
-            # copy per row to strip it again. Confluence asks for 100,000 rows at a time and has
+            # copy per row to strip it again. Confluence asks for every match at once and has
             # no overlay at all.
             return conn.execute(_select(""), [*params, cap, offset]).fetchall()
         sql = _select(f", {fts}.rank AS _rank")
@@ -4106,9 +4114,11 @@ def count_search(
 ) -> int:
     """Count matches for a search (ACL-filtered), bounded by ``cap`` so a very common term
     doesn't scan the whole corpus — mirrors real search APIs capping the reported total.
+    A ``cap`` of ``None`` counts every match, for a caller that pages to the end of them.
     ``phrase`` must match the corresponding ``search_documents`` call so the reported total is
     consistent with the rows returned (an AND-count would overstate a phrase search)."""
     tbl = table(source_type)
+    limit = -1 if cap is None else cap  # SQLite reads a negative LIMIT as no limit
     cont_sql, cont_p = "", []
     if container is not None:
         cont_sql, cont_p = f" AND {{a}}.{grouping_col(source_type)} = ?", [container]
@@ -4129,14 +4139,15 @@ def count_search(
             f"ON {on} WHERE {fts} MATCH ?"
             f"{cont_sql.format(a='t')}{clause}{fresh} LIMIT ?)"
         )
-        total = conn.execute(sql, [m, *cont_p, *cparams, cap]).fetchone()[0]
+        total = conn.execute(sql, [m, *cont_p, *cparams, limit]).fetchone()[0]
         # A total the pages contradict is worse than no total: search.messages reports it verbatim
         # as `total` and derives its page count from it. `_overlay_match` is what keeps the two
         # agreeing, since the page and this count ask it the same question.
         written = _overlay_hit_count(
             conn, source_type, query, visible_ids, container=container, phrase=phrase
         )
-        return min(total + written, cap)
+        total += written
+        return total if cap is None else min(total, cap)
     like = f"%{query}%"
     clause, cparams = _acl_clause(source_type, visible_ids=visible_ids)
     sql = (
@@ -4144,7 +4155,7 @@ def count_search(
         f"({title_expr(source_type)} LIKE ? OR content LIKE ?)"
         f"{cont_sql.format(a=tbl)}{clause} LIMIT ?)"
     )
-    return conn.execute(sql, [like, like, *cont_p, *cparams, cap]).fetchone()[0]
+    return conn.execute(sql, [like, like, *cont_p, *cparams, limit]).fetchone()[0]
 
 
 def children(
@@ -4520,17 +4531,25 @@ def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> 
     """Each group must fit in one selected field. Different groups can use different fields.
     ``query`` is the text the groups were read from, and only orders the rows.
 
-    The shared GitHub index also serves file search and has no comments column. Build this
-    one once per serving connection, including for corpora imported before issue search read
-    comments. GitHub has no overlay writes. Keep grants on the parent, at query time.
+    The shared GitHub index also serves file search and has no comments column. Keep two
+    temporary ones per connection: the issues, and the line comments, a row each. Whether the
+    caller can read a line comment's file is settled when the rows are read, so one build
+    answers every caller.
     """
     clause, params = _acl_clause("github", "t", visible_ids)
     if repo is not None:
         clause += " AND t.repo = ?"
         params.append(repo)
+    # GitHub GET /search/issues on 2026-12-22 found pulls by words unique to line
+    # comments or review bodies with in:comments or no in:, not with in:title,body.
+    # Resolve the path as for the listing's comment count, even for an admin.
+    file_acl, grants = _acl_clause("github", "f", visible_ids)
     comments = (
-        "(SELECT group_concat(c.body, ' ') FROM github_comments c "
-        "WHERE c.repo = t.repo AND c.number = t.number AND c.path IS NULL)"
+        "(SELECT group_concat(body, ' ') FROM ("
+        "SELECT c.body FROM github_comments c WHERE c.repo = t.repo AND c.number = t.number "
+        "AND (c.path IS NULL OR EXISTS (SELECT 1 FROM github_items f WHERE f.repo = c.repo "
+        f"AND f.kind = 'file' AND f.path = c.path{file_acl})) "
+        "UNION ALL SELECT json_extract(value, '$.body') FROM json_each(t.reviews)))"
     )
     issues = "FROM github_items t WHERE t.kind IS NOT 'file'"
     if not _has_fts(conn, "github"):
@@ -4540,7 +4559,10 @@ def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> 
             for field in fields:
                 like = f"{columns[field]} LIKE ? ESCAPE '\\'"
                 choices.append(" AND ".join(like for _ in group))
-                params.extend(f"%{_like_escape(word)}%" for word in group)
+                for word in group:
+                    if field == "comments":
+                        params.extend(grants)
+                    params.append(f"%{_like_escape(word)}%")
             clause += " AND (" + " OR ".join(choices) + ")"
         # A title holding the whole text first, as :func:`search_documents` orders its fallback.
         order = f"t.title LIKE ? ESCAPE '\\' DESC, {_order_by('github', 't')}"
@@ -4551,26 +4573,6 @@ def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> 
 
     from backlot import overlay
 
-    with overlay.LOCK:
-        if not conn.execute("SELECT 1 FROM sqlite_temp_master WHERE name='issue_text'").fetchone():
-            conn.execute("SAVEPOINT issue_index")
-            try:
-                conn.execute(
-                    "CREATE VIRTUAL TABLE temp.issue_text USING fts5("
-                    "title, body, comments, content='', tokenize='porter unicode61')"
-                )
-                conn.execute(
-                    f"INSERT INTO temp.issue_text(rowid, title, body, comments) "
-                    f"SELECT t.rowid, t.title, t.content, {comments} {issues}"
-                )
-            except sqlite3.Error:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK TO issue_index")
-                raise
-            finally:
-                if conn.in_transaction:
-                    conn.execute("RELEASE issue_index")
-
     # Only fixed column names and quoted word tokens reach MATCH. A column filter on
     # each conjunction keeps a joined term together without requiring adjacency.
     clauses = []
@@ -4580,10 +4582,60 @@ def github_issue_search(conn, query, groups, fields, visible_ids, repo=None) -> 
             clauses.append("{" + " ".join(fields) + "}: " + words)
         else:
             clauses.append("(" + " OR ".join(f"{field}:({words})" for field in fields) + ")")
+    with overlay.LOCK:
+        if not conn.execute("SELECT 1 FROM sqlite_temp_master WHERE name='issue_text'").fetchone():
+            conn.execute("SAVEPOINT issue_index")
+            try:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE temp.issue_text USING fts5("
+                    "title, body, comments, content='', tokenize='porter unicode61')"
+                )
+                conn.execute(
+                    "INSERT INTO temp.issue_text(rowid, title, body, comments) "
+                    "SELECT t.rowid, t.title, t.content, (SELECT group_concat(body, ' ') FROM ("
+                    "SELECT c.body FROM github_comments c WHERE c.repo = t.repo "
+                    "AND c.number = t.number AND c.path IS NULL UNION ALL "
+                    f"SELECT json_extract(value, '$.body') FROM json_each(t.reviews))) {issues}"
+                )
+                conn.execute(
+                    "CREATE VIRTUAL TABLE temp.line_text USING fts5("
+                    "body, content='', tokenize='porter unicode61')"
+                )
+                conn.execute(
+                    "INSERT INTO temp.line_text(rowid, body) "
+                    "SELECT rowid, body FROM github_comments WHERE path IS NOT NULL"
+                )
+            except sqlite3.Error:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK TO issue_index")
+                raise
+            finally:
+                if conn.in_transaction:
+                    conn.execute("RELEASE issue_index")
+
+    hits = "SELECT rowid AS id, rank AS score FROM temp.issue_text WHERE issue_text MATCH ?"
+    matches = [" AND ".join(clauses)]
+    if "comments" in fields:
+        # The issues a line comment completes the match of. They have no rank, and come last.
+        indexed = "t.rowid IN (SELECT rowid FROM temp.issue_text WHERE issue_text MATCH ?)"
+        commented = (
+            f"({indexed} OR (t.repo, t.number) IN (SELECT c.repo, c.number FROM temp.line_text "
+            "JOIN github_comments c ON c.rowid = line_text.rowid WHERE line_text MATCH ? "
+            "AND (c.repo, c.path) IN (SELECT f.repo, f.path FROM github_items f "
+            f"WHERE f.kind = 'file'{file_acl})))"
+        )
+        hits += " UNION ALL SELECT t.rowid, NULL FROM github_items t WHERE " + " AND ".join(
+            f"({indexed} OR {' AND '.join(commented for _ in group)})" for group in groups
+        )
+        for group, match in zip(groups, clauses):
+            matches.append(match)
+            for word in group:
+                matches += [f'comments: "{word}"', f'"{word}"', *grants]
     rows = conn.execute(
-        "SELECT t.* FROM temp.issue_text JOIN github_items t ON t.rowid = issue_text.rowid "
-        f"WHERE issue_text MATCH ?{clause} ORDER BY issue_text.rank, t.repo, t.number LIMIT 10000",
-        [" AND ".join(clauses), *params],
+        f"SELECT t.* FROM (SELECT id, min(score) AS score FROM ({hits}) GROUP BY id) m "
+        f"JOIN github_items t ON t.rowid = m.id WHERE t.kind IS NOT 'file'{clause} "
+        "ORDER BY m.score IS NULL, m.score, t.repo, t.number LIMIT 10000",
+        [*matches, *params],
     ).fetchall()
     # An issue whose title or body spells `DOCS-210` ahead of one that only holds both words, as
     # :func:`_fts_relevance_order` puts it for the other searches.
@@ -4897,8 +4949,8 @@ def get_repo_file(conn, repo, path, visible_ids=None, ref=None) -> sqlite3.Row |
 
 
 def search_repo_files(
-    conn, query=None, visible_ids=None, repo=None, path_like=None, limit=10_000, offset=0
-) -> list[sqlite3.Row]:
+    conn, query=None, visible_ids=None, repo=None, path_like=None, limit=-1, offset=0
+) -> Iterator[sqlite3.Row]:
     """HEAD-snapshot `kind='file'` rows — corpus-wide or in one repo, narrowed by an FTS match over
     title+content (`query`) and by paths containing every string in `path_like`.
 
@@ -4911,7 +4963,8 @@ def search_repo_files(
     fragment of one, not a stemmed word. It ANDs with `query` where both are given.
 
     Ordered by relevance under `query` (see :func:`_fts_relevance_order`) and by `(repo, path)`
-    without one, so a listing is stable and a search leads with its best hit.
+    without one, so a listing is stable and a search leads with its best hit. The rows come as a
+    cursor, every match unless `limit` bounds them.
     """
     clause, cp = _acl_clause("github", tbl="t", visible_ids=visible_ids)
     head, hp = _file_head_clause(visible_ids)
@@ -4926,7 +4979,7 @@ def search_repo_files(
     if query is not None and _has_fts(conn, "github"):
         m = _fts_match(query)
         if not m:
-            return []
+            return iter(())
         fts = _fts_table("github")
         order_sql, order_p = _fts_relevance_order("github", query, "t")
         sql = (
@@ -4934,7 +4987,7 @@ def search_repo_files(
             f" WHERE {fts} MATCH ? AND t.kind = 'file'{narrow}{clause}{head}"
             f" ORDER BY {order_sql} LIMIT ? OFFSET ?"
         )
-        return conn.execute(sql, [m, *np, *cp, *hp, *order_p, limit, offset]).fetchall()
+        return conn.execute(sql, [m, *np, *cp, *hp, *order_p, limit, offset])
     text, tp = "", []
     if query is not None:  # no FTS5: the same LIKE fallback search_documents uses
         # Escaped like the path fragment above, and for the same reason: a wildcard the CALLER
@@ -4952,7 +5005,7 @@ def search_repo_files(
         + head
         + " ORDER BY t.repo, t.path LIMIT ? OFFSET ?"
     )
-    return conn.execute(sql, [*tp, *np, *cp, *hp, limit, offset]).fetchall()
+    return conn.execute(sql, [*tp, *np, *cp, *hp, limit, offset])
 
 
 def iter_repo_file_snapshots(conn, repo, visible_ids=None) -> Iterator[sqlite3.Row]:

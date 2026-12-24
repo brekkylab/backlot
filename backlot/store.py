@@ -4063,7 +4063,7 @@ def search_documents(
         if not hits:
             # The rank is only wanted to merge against, so with nothing to merge the query is
             # the one every source ran before writes existed -- no extra column, and no dict
-            # copy per row to strip it again. Confluence asks for 100,000 rows at a time and has
+            # copy per row to strip it again. Confluence asks for every match at once and has
             # no overlay at all.
             return conn.execute(_select(""), [*params, cap, offset]).fetchall()
         sql = _select(f", {fts}.rank AS _rank")

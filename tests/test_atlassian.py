@@ -4451,6 +4451,63 @@ def test_confluence_cql_search_reads_its_rows_once_in_a_needed_terms_order(tmp_p
     assert answered == {cql: tuple(answer) for cql, *answer in rows}
 
 
+def test_confluence_cql_search_keeps_and_counts_matches_past_100_000(tmp_path):
+    """One long page labelled `old` beside 100,000 short ones: it ranks last for `needle` and,
+    holding the highest id, is listed last. The short pages but one are copied in SQL, since
+    importing that many takes most of a minute."""
+    page = {
+        "source_type": "confluence",
+        "space": "eng",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                **page,
+                "doc_id": "short",
+                "content_id": 100_000,
+                "title": "note",
+                "content": "needle",
+            },
+            {
+                **page,
+                "doc_id": "old",
+                "content_id": 100_001,
+                "title": "plan",
+                "content": "needle " + "hay " * 500,
+                "labels": ["old"],
+            },
+        ],
+    )
+    conn = sqlite3.connect(settings.db_path)
+    columns = [c[1] for c in conn.execute("PRAGMA table_info(confluence_pages)") if c[1] != "id"]
+    names = ", ".join(columns)
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 99999) "
+        f"INSERT INTO confluence_pages (id, {names}) "
+        f"SELECT i, {names} FROM n, confluence_pages WHERE title = 'note'"
+    )
+    conn.commit()
+    assert store.build_fts(conn)
+    conn.close()
+    rows = {
+        "type = page": 100_001,
+        'text ~ "needle"': 100_001,
+        "label = old": 1,
+        'text ~ "needle" and label = old': 1,
+        'text ~ "hay" and not text ~ "needle"': 0,
+    }
+    with client_for(settings) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        answered = {}
+        for cql in rows:
+            r = c.get("/atlassian/wiki/rest/api/search", headers=h, params={"cql": cql, "limit": 1})
+            answered[cql] = r.json()["totalSize"]
+    assert answered == rows
+
+
 _CQL_REQUIRED = {
     "statusCode": 400,
     "data": {"authorized": True, "valid": True, "errors": [], "successful": True},

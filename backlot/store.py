@@ -4112,9 +4112,11 @@ def count_search(
 ) -> int:
     """Count matches for a search (ACL-filtered), bounded by ``cap`` so a very common term
     doesn't scan the whole corpus — mirrors real search APIs capping the reported total.
+    A ``cap`` of ``None`` counts every match, for a caller that pages to the end of them.
     ``phrase`` must match the corresponding ``search_documents`` call so the reported total is
     consistent with the rows returned (an AND-count would overstate a phrase search)."""
     tbl = table(source_type)
+    limit = -1 if cap is None else cap  # SQLite reads a negative LIMIT as no limit
     cont_sql, cont_p = "", []
     if container is not None:
         cont_sql, cont_p = f" AND {{a}}.{grouping_col(source_type)} = ?", [container]
@@ -4135,14 +4137,15 @@ def count_search(
             f"ON {on} WHERE {fts} MATCH ?"
             f"{cont_sql.format(a='t')}{clause}{fresh} LIMIT ?)"
         )
-        total = conn.execute(sql, [m, *cont_p, *cparams, cap]).fetchone()[0]
+        total = conn.execute(sql, [m, *cont_p, *cparams, limit]).fetchone()[0]
         # A total the pages contradict is worse than no total: search.messages reports it verbatim
         # as `total` and derives its page count from it. `_overlay_match` is what keeps the two
         # agreeing, since the page and this count ask it the same question.
         written = _overlay_hit_count(
             conn, source_type, query, visible_ids, container=container, phrase=phrase
         )
-        return min(total + written, cap)
+        total += written
+        return total if cap is None else min(total, cap)
     like = f"%{query}%"
     clause, cparams = _acl_clause(source_type, visible_ids=visible_ids)
     sql = (
@@ -4150,7 +4153,7 @@ def count_search(
         f"({title_expr(source_type)} LIKE ? OR content LIKE ?)"
         f"{cont_sql.format(a=tbl)}{clause} LIMIT ?)"
     )
-    return conn.execute(sql, [like, like, *cont_p, *cparams, cap]).fetchone()[0]
+    return conn.execute(sql, [like, like, *cont_p, *cparams, limit]).fetchone()[0]
 
 
 def children(

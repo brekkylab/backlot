@@ -2876,6 +2876,55 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         assert len(looked_up) == 1
 
 
+def test_jira_text_search_pages_past_a_thousand_issues(tmp_path):
+    """Each row is a JQL that every issue of the corpus matches, so its pages hold all of them,
+    the newest first."""
+    count = 1_001
+    corpus = [
+        {
+            "source_type": "jira",
+            "key": f"BIG-{n}",
+            "project": "big",
+            "title": f"note {n}",
+            "content": "needle",
+            "author_email": "ava@x.com",
+            "visibility": "public",
+            "issuetype": "Task",
+            "status": "To Do",
+            "labels": ["new"],
+            "created": datetime.fromtimestamp(1_767_225_600 + 60 * n, timezone.utc).isoformat(),
+        }
+        for n in range(1, count + 1)
+    ]
+    rows = [
+        'text ~ "needle"',
+        'summary ~ "note"',
+        'project = big AND text ~ "needle"',
+        'text ~ "needle" AND labels = new',
+        "project = big",
+    ]
+    answers = {}
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        for jql in rows:
+            params, found = {"jql": jql, "fields": "summary", "maxResults": 100}, []
+            while True:
+                r = client.get(
+                    "/atlassian/rest/api/3/search/jql",
+                    headers={"Authorization": f"Bearer {admin}"},
+                    params=params,
+                )
+                assert r.status_code == 200, r.text
+                page = r.json()
+                found += [issue["key"] for issue in page["issues"]]
+                if page["isLast"]:
+                    break
+                params["nextPageToken"] = page["nextPageToken"]
+            answers[jql] = found
+    every = [f"BIG-{n}" for n in range(count, 0, -1)]
+    assert answers == {jql: every for jql in rows}
+
+
 def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
     """Each row is a clause after `project = pay AND` or `project = ops AND` and the summaries of
     the issues it keeps; what real was measured to keep is at `_date_from_jql`, `_jql_moment` and

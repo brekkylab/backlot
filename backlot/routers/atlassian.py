@@ -4930,7 +4930,7 @@ async def confluence_cql_search(request: Request):
     # the true match count (not just the returned page).
     def _clause_rows() -> list:
         if term:
-            return store.search_documents(conn, term, "confluence", ids, limit=100_000, offset=0)
+            return store.search_documents(conn, term, "confluence", ids, limit=None, offset=0)
         if (
             space_key
             or want_type
@@ -4946,7 +4946,7 @@ async def confluence_cql_search(request: Request):
             or not_spaces
         ):
             return store.list_documents(
-                conn, "confluence", container=None, visible_ids=ids, limit=100_000, offset=0
+                conn, "confluence", container=None, visible_ids=ids, limit=-1, offset=0
             )
         return []
 
@@ -5040,11 +5040,11 @@ async def confluence_cql_search(request: Request):
         needed = _needed_term(expr)
         if needed is None:
             eval_rows = store.list_documents(
-                conn, "confluence", container=None, visible_ids=ids, limit=100_000, offset=0
+                conn, "confluence", container=None, visible_ids=ids, limit=-1, offset=0
             )
         else:
             eval_rows = store.search_documents(
-                conn, needed, "confluence", ids, limit=100_000, offset=0
+                conn, needed, "confluence", ids, limit=None, offset=0
             )
             term_sets[needed] = {str(r["id"]) for r in eval_rows}
         parents.update({str(r["id"]): r["parent_id"] for r in eval_rows})
@@ -5054,7 +5054,7 @@ async def confluence_cql_search(request: Request):
                 term_sets[term] = {
                     str(h["id"])
                     for h in store.search_documents(
-                        conn, term, "confluence", ids, limit=100_000, offset=0
+                        conn, term, "confluence", ids, limit=None, offset=0
                     )
                 }
             return term_sets[term]

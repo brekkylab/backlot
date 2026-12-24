@@ -236,6 +236,39 @@ def _drive_batch_cut_path(target: str) -> str:
     return f"{path}?{query}" if sep else path
 
 
+def _drive_batch_merge_query(target: str, query: str) -> str:
+    """A Drive batch part's target with each parameter of the batch's own `query` it does not name
+    added after its own.
+
+    Measured 2026-10-04 and 2026-12-15 against ``www.googleapis.com/batch/drive/v3``: real answers a
+    part as if it carried them, so a batch's `alt=media` makes a `files.get` a download, its
+    `fields=bogus` is that part's 400 and its `acknowledgeAbuse=true` is checked as a part's own is
+    (`drive_files_get`). A part that names the parameter keeps its own value, and what follows a `#`
+    in its target is not read (2026-12-23). Only Drive's batch was measured."""
+    path, _, own = target.partition("#")[0].partition("?")
+    added = [f"{name}={value}" for name, value in _batch_pairs_not_named(own, query)]
+    if not added:
+        return target
+    return f"{path}?{'&'.join([own, *added] if own else added)}"
+
+
+def _drive_batch_refusal(query: str) -> gerr.GoogleError | None:
+    """The 400 a Drive batch's own `query` is, or ``None``: a parameter with no name (`=x`), then a
+    `$.xgafv` other than `1` or `2`, the first such value where it is repeated.
+
+    Measured 2026-12-23 against ``www.googleapis.com/batch/drive/v3``: each refuses the whole batch,
+    ahead of its content type, its body and its credential, and a part that names a `$.xgafv` of its
+    own is refused with the rest."""
+    if any(not name for name, _ in _batch_query_pairs(query)):
+        return gerr.invalid_argument(
+            "Invalid query parameters. Empty query parameter names are not allowed."
+        )
+    for value in QueryParams(query).getlist(gerr.XGAFV):
+        if value not in gerr.XGAFV_VALUES:
+            return gerr.bad_system_parameter(gerr.XGAFV, value)
+    return None
+
+
 def _batch_sub_response(r, base: str) -> str:
     """One part's answer as the `application/http` payload a batch carries, `base` being the batch
     request's base URL. The download redirect (:func:`gerr.download_redirect`), the 302 whose
@@ -265,6 +298,9 @@ def _batch_sub_response(r, base: str) -> str:
 @router.post("/batch")
 @router.post("/batch/{api}/{version}")
 async def batch(request: Request, api: str = "", version: str = "") -> Response:
+    if api == "drive" and (refused := _drive_batch_refusal(request.url.query)) is not None:
+        # a list of one error, where a part's own refusal is the error alone
+        return gerr.respond([gerr.http_body("/drive/v3", refused)], status_code=400)
     raw = await request.body()
     ctype = request.headers.get("content-type", "")
     if "multipart/mixed" not in ctype:
@@ -287,10 +323,20 @@ async def batch(request: Request, api: str = "", version: str = "") -> Response:
         for part in parsed.get_payload()
     ]
     if api == "drive":
-        # A Drive batch ends each part's path at a `;` it carries (`_drive_batch_cut_path`), ahead
-        # of the download a part is read as, so the cut decides that too.
+        # A Drive batch ends each part's path at a `;` it carries (`_drive_batch_cut_path`) and adds
+        # its own query to the part's (`_drive_batch_merge_query`), ahead of the download a part is
+        # read as, so both decide that too.
+        query = request.url.query
         parts = [
-            (cid, method, _drive_batch_cut_path(target) if target else target, headers, body)
+            (
+                cid,
+                method,
+                _drive_batch_merge_query(_drive_batch_cut_path(target), query)
+                if target
+                else target,
+                headers,
+                body,
+            )
             for cid, method, target, headers, body in parts
         ]
     others = sum(
@@ -7815,6 +7861,14 @@ def _batch_query_pairs(query: str) -> list[tuple[str, str]]:
     ]
 
 
+def _batch_pairs_not_named(query: str, batch_query: str) -> list[tuple[str, str]]:
+    """The pairs of a batch's query whose name a part's `query` does not carry, in the batch's
+    order. A name is matched as `_batch_query_pairs` writes it, so `fo%6F=` keeps the batch's `foo`
+    out and `Foo` does not, and a name the batch repeats is carried every time."""
+    named = {name for name, _ in _batch_query_pairs(query)}
+    return [(name, value) for name, value in _batch_query_pairs(batch_query) if name not in named]
+
+
 def _drive_batch_redirect(request: Request) -> None:
     """A Drive download inside a batch, answered with real's redirect: a 302 to the same path under
     `/download`.
@@ -7834,11 +7888,10 @@ def _drive_batch_redirect(request: Request) -> None:
     `Location` is the request's path under `/download`, as sent but for its escapes: measured
     2026-10-05 on `files/a%XXb` for each byte 0x20-0x7E, real decodes an escape of an ASCII letter,
     digit, `-`, `.`, `_` or `~` and keeps any other with its hex in upper case, `%23`, `%2F` and
-    `%E2%82%AC` among them. Then come the request's query pairs, then each of the batch request's
-    whose name the request's pairs do not carry, in the batch's order, all as `_batch_query_pairs`
-    writes them. A name is matched as written there, so `fo%6F=` keeps the batch's `foo` out and
-    `Foo` does not, and a name the batch repeats is carried every time. The path and the query are
-    read from the request's raw bytes, not its decoded URL, in which `%23` would start a
+    `%E2%82%AC` among them. Then come the request's query pairs, then the batch request's
+    (`_batch_pairs_not_named`), all as `_batch_query_pairs` writes them. On Drive's own batch the
+    request's pairs hold the batch's already (`_drive_batch_merge_query`). The path and the query
+    are read from the request's raw bytes, not its decoded URL, in which `%23` would start a
     fragment."""
     if _credential(request)[0]:
         _require(request)
@@ -7848,9 +7901,8 @@ def _drive_batch_redirect(request: Request) -> None:
     ):
         raise gerr.token_in_query()
     path = _batch_escapes(request.scope["raw_path"].decode("latin-1"), "-._~")
-    pairs = _batch_query_pairs(request.scope["query_string"].decode("latin-1"))
-    named = {name for name, _ in pairs}
-    pairs += [(name, value) for name, value in _batch_query_pairs(outer.query) if name not in named]
+    own = request.scope.get(QUERY_AS_SENT, request.scope["query_string"]).decode("latin-1")
+    pairs = _batch_query_pairs(own) + _batch_pairs_not_named(own, outer.query)
     query = "&".join(f"{name}={value}" for name, value in pairs)
     raise gerr.download_redirect(f"{outer.base}download{path}" + (f"?{query}" if query else ""))
 

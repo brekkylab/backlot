@@ -1158,15 +1158,19 @@ _GMAIL_NOTHING = ""
 #   read as a date    three runs of ASCII digits split by one `/` or one `-`, tried as year, month,
 #                     day, then month, day, year, then day, month, year, the first that is a date:
 #                     `10/1/2026` is 1 October, `01/10/2026` 10 January, `15/10/2026` 15 October;
-#                     a year above 0 and below 100 is in the 2000s (`26/10/05`, `9/30/26`), so
-#                     `10/05/26` is 26 May 2010; a first run of three digits or more is the year
-#                     (`026/10/05`, `02026/10/01`); a month or day may carry leading zeros
-#                     (`2026/010/01`, `2026/10/005`)
+#                     a year above 0 and below 100 is in the 1900s if that puts the start of the
+#                     day at most 80 years back, and in the 2000s if not, so `10/05/26` is 26 May
+#                     2010. Real counts the 80 years from a moment it holds on to, and
+#                     `_gmail_q_date` from now: on 2026-12-23 real's moment was 23:52 UTC on
+#                     2026-12-21, `46/12/21` in 2046 and `46/12/22` in 1946; a first run of three
+#                     digits or more is the year (`026/10/05`, `02026/10/01`); a month or day may
+#                     carry leading zeros (`2026/010/01`, `2026/10/005`)
 #   either            after the trailing `/`, `.`, `,` and `:` are dropped (`2026/10/01//`,
 #                     `2026/10/01.`, `1790812800,`, `2026/10/01:`)
-#   nothing           anything else: `abc`, `2026/13/01`, `2026/02/30`, `"2026/10/01"`,
-#                     `(2026/10/01)`, digits that are not ASCII (`２０２６/１０/０１`), and a query
-#                     holding one of them beside a value real reads
+#   nothing           anything else: `abc`, `2026/13/01`, `2026/02/30`, `2147483648/01/01`,
+#                     `2026/01/2147483648`, `"2026/10/01"`, `(2026/10/01)`, digits that are not
+#                     ASCII (`２０２６/１０/０１`), and a query holding one of them beside a value
+#                     real reads
 #
 # A `-` in front negates the operator when its value reads: `-after:2026/10/01` answered as
 # `before:2026/10/01`, and `-before:X` as `after:X`; `-after:abc`, `-after:0` and `-before:0`
@@ -1345,10 +1349,15 @@ def _gmail_q_date(v: str) -> str | None:
         return None
     a, b, c = m.group(1), m.group(3), m.group(4)
     for y, mo, d in [(a, b, c)] if len(a) > 2 else [(a, b, c), (c, a, b), (c, b, a)]:
-        year = int(y) + 2000 if 0 < int(y) < 100 else int(y)
+        year = int(y)
+        if 0 < year < 100:
+            now = datetime.datetime.now(datetime.timezone.utc)
+            year += 1900
+            if (year, int(mo), int(d)) <= (now.year - 80, now.month, now.day):
+                year += 100
         try:
             day = datetime.datetime(year, int(mo), int(d), tzinfo=datetime.timezone.utc)
-        except ValueError:
+        except (ValueError, OverflowError):
             continue
         return str(int(day.timestamp()))
     return None
@@ -2943,13 +2952,21 @@ def _gmail_or_groups(q: str) -> str:
 
 
 def _gmail_msgids_alone(group: str) -> bool:
-    """Whether every term of ``group``, the inner text of a `-(…)` group holding `rfc822msgid:""`,
-    is an `rfc822msgid:` value, at any depth, and one of them is not empty. Measured against
-    gmail.googleapis.com on 2026-12-22, twice on each listing. Beside the empty value,
-    `rfc822msgid:A`, `-rfc822msgid:A`, `(rfc822msgid:A)`, `rfc822msgid:A rfc822msgid:B` and an
-    `rfc822msgid:` no message has were answered; `subject:zzzq`, `-subject:zzzq`, `in:anywhere`,
+    """Whether every term of ``group``, the inner text of a group holding `rfc822msgid:""`, is an
+    `rfc822msgid:` value, at any depth, and one of them is not empty. Measured against
+    gmail.googleapis.com on 2026-12-22, twice on each listing. In a `-(…)` group beside the empty
+    value, `rfc822msgid:A`, `-rfc822msgid:A`, `(rfc822msgid:A)`, `rfc822msgid:A rfc822msgid:B` and
+    an `rfc822msgid:` no message has were answered; `subject:zzzq`, `-subject:zzzq`, `in:anywhere`,
     `from:me`, `rfc822msgid:A from:me`, `rfc822msgid:""` and a bare `rfc822msgid:` were refused with
-    a 400 on `messages.list` and listed no thread. Real also answered
+    a 400 on `messages.list` and listed no thread. In braces and beside a top-level `OR` the kind
+    of the terms beside the empty value decided the same way, however much they found:
+    `{ rfc822msgid:"" -subject:zzzq }`, `{ rfc822msgid:"" subject:zzzq rfc822msgid:A }`, their
+    `-{…}` forms, `rfc822msgid:"" OR -subject:zzzq` and
+    `rfc822msgid:"" OR subject:zzzq OR rfc822msgid:A` were refused, and
+    `{ rfc822msgid:"" rfc822msgid:nope@example.com }`,
+    `{rfc822msgid:"" OR rfc822msgid:nope@example.com}`,
+    `-{rfc822msgid:"" rfc822msgid:nope@example.com}` and
+    `rfc822msgid:"" OR rfc822msgid:nope@example.com` were answered. Real also answered
     `-(subject:zzzq rfc822msgid:"" OR rfc822msgid:A)`, which this does not tell from the refused."""
     named, found = False, [group]
     while found:
@@ -2962,13 +2979,13 @@ def _gmail_msgids_alone(group: str) -> bool:
     return named
 
 
-def _gmail_group_msgid_empty(conn, mailbox, ids, q: str, caller_email: str | None) -> bool:
+def _gmail_group_msgid_empty(q: str) -> bool:
     """Whether a group in ``q`` holds `rfc822msgid:""` and is one `messages.list` refuses and
-    `threads.list` answers with no thread. A `-(…)` group is refused unless its terms are all
-    `rfc822msgid:` values and one is not empty (`_gmail_msgids_alone`). A plain `{…}` group is
-    refused when its `}` touches a last `rfc822msgid:` value and an empty value has a term beside it
-    that no `OR` joins (a `}` so placed is read as ending a `(…)`, `_gmail_brace_glued`), or when
-    its terms answer no message; a `-{…}` group when its terms answer none. Measured against
+    `threads.list` answers with no thread. A `-(…)`, `{…}` or `-{…}` group is refused unless its
+    terms are all `rfc822msgid:` values and one is not empty (`_gmail_msgids_alone`). A plain
+    `{…}` group is refused too when its `}` touches a last `rfc822msgid:` value and an empty value
+    has a term beside it that no `OR` joins (a `}` so placed is read as ending a `(…)`,
+    `_gmail_brace_glued`). Measured against
     gmail.googleapis.com on 2026-12-08, 3 requests of 3 on `messages.list` and 2 of 2 on
     `threads.list` for each query: `{rfc822msgid:"" rfc822msgid:A}`, `{rfc822msgid:""}`,
     `{rfc822msgid:"" subject:zzzqxv}`, `{rfc822msgid:"" OR subject:zzzqxv}` and `-{rfc822msgid:""}`
@@ -3006,7 +3023,7 @@ def _gmail_group_msgid_empty(conn, mailbox, ids, q: str, caller_email: str | Non
                     for i, item in enumerate(items)
                 )
                 glued = not negated and beside and _GMAIL_MSGID_BEFORE_BRACE.search(inner)
-                if glued or not _gmail_brace_ids(conn, mailbox, ids, inner, caller_email):
+                if glued or not _gmail_msgids_alone(inner):
                     return True
             pending.append(inner)
     return False
@@ -3659,9 +3676,7 @@ def _gmail_message_search(request, caller, mailbox, ids, q):
     # `github OR larger:100Kthe` with those of `github OR larger:100K the` (2026-12-22).
     searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
     reader = caller.email or _service_email(request)
-    if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(
-        conn, mailbox, ids, searched, reader
-    ):
+    if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(searched):
         raise gerr.failed_precondition("Precondition check failed.")
     return _gmail_query(conn, mailbox, ids, searched, reader)
 
@@ -3858,8 +3873,7 @@ async def gmail_threads_list(user_id: str, request: Request):
         reader = caller.email or _service_email(request)
         matched = (
             []
-            if _gmail_msgid_empty(searched)
-            or _gmail_group_msgid_empty(conn, mailbox, ids, searched, reader)
+            if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(searched)
             else _by_thread(_gmail_query(conn, mailbox, ids, searched, reader))
         )
         total = len(matched)
@@ -4817,7 +4831,7 @@ def _drive_q_fulltext(conn, node, ids) -> dict[str, list]:
         raw = term.value
         phrase = len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"'
         rows = store.search_documents(
-            conn, raw[1:-1] if phrase else raw, "google_drive", ids, limit=10_000, phrase=phrase
+            conn, raw[1:-1] if phrase else raw, "google_drive", ids, limit=None, phrase=phrase
         )
         if phrase:
             words = _words(raw[1:-1])
@@ -5957,7 +5971,7 @@ def _drive_q_rows(conn, query, container: str | None, ids, me: str | None, hits:
         # instead of materializing the whole corpus (~25k rows, ~1.6s) to match in Python. The
         # remaining terms, `trashed` among them, still filter the (small) name-matched set below.
         candidates = store.list_drive_by_name(
-            conn, name.value, container, ids, limit=100_000, exact=name.op == "=", trash=trash
+            conn, name.value, container, ids, limit=-1, exact=name.op == "=", trash=trash
         )
     else:  # scope to the folder and/or the owner (if any) to shrink the set before the filter
         owner, not_owner = _drive_shared_with_me_scope(conjuncts, me)
@@ -5966,7 +5980,7 @@ def _drive_q_rows(conn, query, container: str | None, ids, me: str | None, hits:
             "google_drive",
             container=container,
             visible_ids=ids,
-            limit=100_000,
+            limit=-1,
             author_email=owner,
             not_author_email=not_owner,
             trash=trash,

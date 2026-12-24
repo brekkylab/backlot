@@ -860,7 +860,8 @@ def test_linear_priority_is_linears_numeric_scale(client, admin_h):
 def test_linear_comments_connection_on_an_issue(client, admin_h):
     r = gql(
         client,
-        '{ issue(id: "ENG-101") { comments { nodes { body user { email } onBehalfOf { id } } } } }',
+        '{ issue(id: "ENG-101") { comments { nodes { body user { email } onBehalfOf { id } '
+        "sourceActor { type } } } } }",
         admin_h,
     )
     nodes = r.json()["data"]["issue"]["comments"]["nodes"]
@@ -868,6 +869,8 @@ def test_linear_comments_connection_on_an_issue(client, admin_h):
     assert nodes[0]["user"]["email"] == "bob@acme.com"
     # A user-authored comment answers `onBehalfOf: null` (api.linear.app, `comments`, 2026-11-12).
     assert [c["onBehalfOf"] for c in nodes] == [None, None]
+    # So does `sourceActor` (measured in `linear_resolvers._comment`).
+    assert [c["sourceActor"] for c in nodes] == [None, None]
 
 
 def test_linear_by_id_relation_roots_answer(client, admin_h):
@@ -5406,6 +5409,8 @@ LINEAR_TYPES = {
     "IssueFilter.id": "IssueIDComparator",
     "NullableProjectFilter.id": "EntityIdentifierIDComparator",
     "UserSortInput.name": "UserNameSort",
+    # the integration, application or automation a comment came through
+    "Comment.sourceActor": "ActorBot",
     # selected by `@linear/sdk`'s own Team, Project and Document fragments
     "Document.generalAccess": "DocumentShareRole",
     "Document.personalUser": "User",

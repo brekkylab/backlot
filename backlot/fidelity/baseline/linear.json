@@ -3,7 +3,7 @@
   "endpoints": [
     "https://api.linear.app/graphql"
   ],
-  "measured": "2026-12-19",
+  "measured": "2026-12-24",
   "root": {
     "query": "Query"
   },
@@ -460,6 +460,9 @@
           "status": "implemented"
         },
         "resolvingUser": {
+          "status": "implemented"
+        },
+        "sourceActor": {
           "status": "implemented"
         },
         "syncedWith": {

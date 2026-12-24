@@ -2906,13 +2906,21 @@ def _gmail_or_groups(q: str) -> str:
 
 
 def _gmail_msgids_alone(group: str) -> bool:
-    """Whether every term of ``group``, the inner text of a `-(…)` group holding `rfc822msgid:""`,
-    is an `rfc822msgid:` value, at any depth, and one of them is not empty. Measured against
-    gmail.googleapis.com on 2026-12-22, twice on each listing. Beside the empty value,
-    `rfc822msgid:A`, `-rfc822msgid:A`, `(rfc822msgid:A)`, `rfc822msgid:A rfc822msgid:B` and an
-    `rfc822msgid:` no message has were answered; `subject:zzzq`, `-subject:zzzq`, `in:anywhere`,
+    """Whether every term of ``group``, the inner text of a group holding `rfc822msgid:""`, is an
+    `rfc822msgid:` value, at any depth, and one of them is not empty. Measured against
+    gmail.googleapis.com on 2026-12-22, twice on each listing. In a `-(…)` group beside the empty
+    value, `rfc822msgid:A`, `-rfc822msgid:A`, `(rfc822msgid:A)`, `rfc822msgid:A rfc822msgid:B` and
+    an `rfc822msgid:` no message has were answered; `subject:zzzq`, `-subject:zzzq`, `in:anywhere`,
     `from:me`, `rfc822msgid:A from:me`, `rfc822msgid:""` and a bare `rfc822msgid:` were refused with
-    a 400 on `messages.list` and listed no thread. Real also answered
+    a 400 on `messages.list` and listed no thread. In braces and beside a top-level `OR` the kind
+    of the terms beside the empty value decided the same way, however much they found:
+    `{ rfc822msgid:"" -subject:zzzq }`, `{ rfc822msgid:"" subject:zzzq rfc822msgid:A }`, their
+    `-{…}` forms, `rfc822msgid:"" OR -subject:zzzq` and
+    `rfc822msgid:"" OR subject:zzzq OR rfc822msgid:A` were refused, and
+    `{ rfc822msgid:"" rfc822msgid:nope@example.com }`,
+    `{rfc822msgid:"" OR rfc822msgid:nope@example.com}`,
+    `-{rfc822msgid:"" rfc822msgid:nope@example.com}` and
+    `rfc822msgid:"" OR rfc822msgid:nope@example.com` were answered. Real also answered
     `-(subject:zzzq rfc822msgid:"" OR rfc822msgid:A)`, which this does not tell from the refused."""
     named, found = False, [group]
     while found:
@@ -2925,13 +2933,13 @@ def _gmail_msgids_alone(group: str) -> bool:
     return named
 
 
-def _gmail_group_msgid_empty(conn, mailbox, ids, q: str, caller_email: str | None) -> bool:
+def _gmail_group_msgid_empty(q: str) -> bool:
     """Whether a group in ``q`` holds `rfc822msgid:""` and is one `messages.list` refuses and
-    `threads.list` answers with no thread. A `-(…)` group is refused unless its terms are all
-    `rfc822msgid:` values and one is not empty (`_gmail_msgids_alone`). A plain `{…}` group is
-    refused when its `}` touches a last `rfc822msgid:` value and an empty value has a term beside it
-    that no `OR` joins (a `}` so placed is read as ending a `(…)`, `_gmail_brace_glued`), or when
-    its terms answer no message; a `-{…}` group when its terms answer none. Measured against
+    `threads.list` answers with no thread. A `-(…)`, `{…}` or `-{…}` group is refused unless its
+    terms are all `rfc822msgid:` values and one is not empty (`_gmail_msgids_alone`). A plain
+    `{…}` group is refused too when its `}` touches a last `rfc822msgid:` value and an empty value
+    has a term beside it that no `OR` joins (a `}` so placed is read as ending a `(…)`,
+    `_gmail_brace_glued`). Measured against
     gmail.googleapis.com on 2026-12-08, 3 requests of 3 on `messages.list` and 2 of 2 on
     `threads.list` for each query: `{rfc822msgid:"" rfc822msgid:A}`, `{rfc822msgid:""}`,
     `{rfc822msgid:"" subject:zzzqxv}`, `{rfc822msgid:"" OR subject:zzzqxv}` and `-{rfc822msgid:""}`
@@ -2969,7 +2977,7 @@ def _gmail_group_msgid_empty(conn, mailbox, ids, q: str, caller_email: str | Non
                     for i, item in enumerate(items)
                 )
                 glued = not negated and beside and _GMAIL_MSGID_BEFORE_BRACE.search(inner)
-                if glued or not _gmail_brace_ids(conn, mailbox, ids, inner, caller_email):
+                if glued or not _gmail_msgids_alone(inner):
                     return True
             pending.append(inner)
     return False
@@ -3622,9 +3630,7 @@ def _gmail_message_search(request, caller, mailbox, ids, q):
     # `github OR larger:100Kthe` with those of `github OR larger:100K the` (2026-12-22).
     searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
     reader = caller.email or _service_email(request)
-    if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(
-        conn, mailbox, ids, searched, reader
-    ):
+    if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(searched):
         raise gerr.failed_precondition("Precondition check failed.")
     return _gmail_query(conn, mailbox, ids, searched, reader)
 
@@ -3821,8 +3827,7 @@ async def gmail_threads_list(user_id: str, request: Request):
         reader = caller.email or _service_email(request)
         matched = (
             []
-            if _gmail_msgid_empty(searched)
-            or _gmail_group_msgid_empty(conn, mailbox, ids, searched, reader)
+            if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(searched)
             else _by_thread(_gmail_query(conn, mailbox, ids, searched, reader))
         )
         total = len(matched)

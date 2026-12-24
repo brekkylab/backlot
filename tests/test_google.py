@@ -16624,6 +16624,72 @@ def test_gmail_a_negated_word_leaves_out_the_messages_holding_it(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_UNQUOTED_THE_ROWS = [
+    ("review", ["both", "review"]),
+    ("the review", ["both", "review"]),
+    ("review the", ["both", "review"]),
+    ('the "review"', ["both", "review"]),
+    ("(the )review", ["both", "review"]),
+    ("(review ) the", ["both", "review"]),
+    ('review "the"', ["both"]),
+    ("review -the", ["review"]),
+    ("the", ["both", "the"]),
+    ("the -review", ["the"]),
+    ("review NOT -the", ["both"]),
+    ("the NOT -review", ["both"]),
+    ("the NOT review", ["the"]),
+    ("{review the}", ["both", "review", "the"]),
+    ("(the )", ["both", "the"]),
+    ("the)", ["both", "the"]),
+]
+
+
+def test_gmail_an_unquoted_the_beside_another_word_is_left_out(tmp_path):
+    """An unquoted `the` beside another positive word is left out of the search, where `the`
+    alone, quoted, negated, beside a `NOT`, or in a brace group is searched (the measurement
+    comment in `_parse_gmail_q`). Each row answers as the measured query beside it did."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "to": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "visibility": "public",
+            **r,
+        }
+        for r in [
+            {
+                "doc_id": "both",
+                "title": "Review",
+                "content": "the notes",
+                "label_ids": ["INBOX"],
+                "author_email": "bob@acme.com",
+                "created": "2026-03-01T09:00:00Z",
+            },
+            {
+                "doc_id": "review",
+                "title": "Review",
+                "content": "notes",
+                "label_ids": ["INBOX"],
+                "author_email": "bob@acme.com",
+                "created": "2026-03-02T09:00:00Z",
+            },
+            {
+                "doc_id": "the",
+                "title": "Notes",
+                "content": "the",
+                "label_ids": ["INBOX"],
+                "author_email": "bob@acme.com",
+                "created": "2026-03-03T09:00:00Z",
+            },
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_UNQUOTED_THE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 _GMAIL_CATEGORY_LABEL_ROWS = [
     ("label:promotions", ["lunch"]),
     ("label:PROMOTIONS", ["lunch"]),

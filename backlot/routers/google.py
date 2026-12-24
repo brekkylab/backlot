@@ -2607,6 +2607,17 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             and not _GMAIL_SEPARATOR_ONLY.fullmatch(t)
         ]
         words = ["not" if _GMAIL_NOT_GLUE.fullmatch(t) else t for t in words]
+        # An unquoted `the` beside another positive word is left out. Measured against
+        # gmail.googleapis.com on 2026-12-17, comparing `messages.list` id sets: `the x`,
+        # `x the`, `the "x"`, `(x ) the`, `(x the`, `("x" the)` and `(the )x` answered the
+        # ids of `x`, where `the`, `x "the"`, `x -the`, `the -x`, `x NOT -the`,
+        # `the NOT -x`, `the NOT x`, `{x the}`, `(the )` and `the)` searched it. A search
+        # holding a `NOT` or a negated word keeps it, as those rows measure; `THE` and
+        # other common words were not measured and stay.
+        if any(t != "the" for t in words) and not any(
+            t == "NOT" or t.startswith("-") for t in words
+        ):
+            words = [t for t in words if t != "the"]
         words, nothing = _gmail_not_words(words)
         if nothing:
             ops.setdefault(_GMAIL_NOTHING, []).append(free)

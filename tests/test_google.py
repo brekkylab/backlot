@@ -2806,6 +2806,20 @@ _BATCH_ROWS = [
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{doc}/export?mimeType=text/plain&callback=a%20b", None, None), 302, None, "download/drive/v3/files/{doc}/export?mimeType=text/plain&callback=a%20b&quotaUser=7"),
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{pdf}?alt=media&callback=a%20b", None, None), 302, None, "download/drive/v3/files/{pdf}?alt=media&callback=a%20b&quotaUser=7"),
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{doc}/export?mimeType=text/plain&callback=a%20b&$.xgafv=9", None, None), 400, None, None),
+    # each parameter of the batch's query a part does not name is read as the part's own, ahead of
+    # the download it is read as; the part keeps the value of one it names
+    (_DRIVE_BATCH + "&alt=media", ("GET", "/drive/v3/files/{pdf}", None, None), 302, 200, "download/drive/v3/files/{pdf}?quotaUser=7&alt=media"),
+    (_DRIVE_BATCH + "&alt=media", ("GET", "/drive/v3/files/{pdf}?alt=json", None, None), 200, 200, None),
+    (_DRIVE_BATCH + "&a=b=c", ("GET", "/drive/v3/files/{pdf}?alt=media", None, None), 302, 200, "download/drive/v3/files/{pdf}?alt=media&quotaUser=7&a=b=c"),
+    ("/batch/drive/v3?fields=bogus", ("GET", "/drive/v3/files/{doc}", None, None), 400, 200, "Invalid field selection bogus"),
+    ("/batch/drive/v3?fields=bogus", ("GET", "/drive/v3/files/{doc}?fields=id", None, None), 200, 200, None),
+    ("/batch/drive/v3?fields=bogus", ("GET", "/drive/v3/files/{doc}#x", None, None), 400, 200, "Invalid field selection bogus"),
+    # an escape the redirect keeps as sent, on the batch's query and on the part's own
+    (_DRIVE_BATCH + "&x=%80", ("GET", "/drive/v3/files/{pdf}?alt=media", None, None), 302, 200, "download/drive/v3/files/{pdf}?alt=media&quotaUser=7&x=%80"),
+    (_DRIVE_BATCH, ("GET", "/drive/v3/files/{pdf}?alt=media&x=%00", None, None), 302, 200, "download/drive/v3/files/{pdf}?alt=media&x=%00&quotaUser=7"),
+    ("/batch/drive/v3?acknowledgeAbuse=true", ("GET", "/drive/v3/files/{doc}", None, None), 403, 200, None),
+    ("/batch/drive/v3?acknowledgeAbuse=true", ("GET", "/drive/v3/files/{nope}", None, None), 403, 404, None),
+    ("/batch/drive/v3?acknowledgeAbuse=true", ("GET", "/drive/v3/files/{doc}?acknowledgeAbuse=false", None, None), 200, 200, None),
     # what is not a download is answered as it is on its own, the one part of its batch here (a part
     # beside others is in `_BATCH_ACK_ROWS`)
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{pdf}?alt=json&alt=media", None, None), 200, 200, None),
@@ -2993,33 +3007,40 @@ def test_google_drive_batch_cuts_every_part_path_at_a_semicolon(client, admin_h)
 
 _ACK = "/drive/v3/files/{doc}?acknowledgeAbuse=true&fields=id"
 _ACK_NOPE = "/drive/v3/files/{nope}?acknowledgeAbuse=true"
+_ACK_BATCH = "/batch/drive/v3?acknowledgeAbuse=true"
+_READ = "/drive/v3/files/{doc}?fields=id"
+_READ_NOPE = "/drive/v3/files/{nope}"
 _DOWNLOAD = "/drive/v3/files/{pdf}?alt=media"
 _EXPORT = "/drive/v3/files/{doc}/export?mimeType=text/plain"
 _ABOUT = "/drive/v3/about?fields=user"
 _SHARED = "/drive/v3/files?pageSize=1&includeItemsFromAllDrives=true"
 
 # Batches of several parts, one or two of them asking `acknowledgeAbuse` on a read that downloads
-# nothing, with the status of each part as real answered it. The flag is checked where its part is
-# the one part of the batch that is not a download (`drive_files_get`).
+# nothing, or the batch's own query asking it, with the status of each part as real answered it. The
+# flag is checked where its part is the one part of the batch that is not a download
+# (`drive_files_get`).
 _BATCH_ACK_ROWS = [
-    ([_ACK, _ABOUT], [200, 200]),
-    ([_ABOUT, _ACK], [200, 200]),
-    ([_ACK, _ACK], [200, 200]),
-    ([_ACK_NOPE, _ABOUT], [404, 200]),
-    ([_SHARED, _ACK], [403, 200]),
-    ([_DOWNLOAD, _ACK, _ACK], [302, 200, 200]),
-    ([_ABOUT, _DOWNLOAD, _ACK], [200, 302, 200]),
-    ([_DOWNLOAD, _ACK], [302, 403]),
-    ([_ACK, _DOWNLOAD], [403, 302]),
-    ([_EXPORT, _ACK], [302, 403]),
-    ([_DOWNLOAD, _ACK_NOPE], [302, 403]),
-    ([_DOWNLOAD, _DOWNLOAD, _ACK], [302, 302, 403]),
+    (_DRIVE_BATCH, [_ACK, _ABOUT], [200, 200]),
+    (_DRIVE_BATCH, [_ABOUT, _ACK], [200, 200]),
+    (_DRIVE_BATCH, [_ACK, _ACK], [200, 200]),
+    (_DRIVE_BATCH, [_ACK_NOPE, _ABOUT], [404, 200]),
+    (_DRIVE_BATCH, [_SHARED, _ACK], [403, 200]),
+    (_DRIVE_BATCH, [_DOWNLOAD, _ACK, _ACK], [302, 200, 200]),
+    (_DRIVE_BATCH, [_ABOUT, _DOWNLOAD, _ACK], [200, 302, 200]),
+    (_DRIVE_BATCH, [_DOWNLOAD, _ACK], [302, 403]),
+    (_DRIVE_BATCH, [_ACK, _DOWNLOAD], [403, 302]),
+    (_DRIVE_BATCH, [_EXPORT, _ACK], [302, 403]),
+    (_DRIVE_BATCH, [_DOWNLOAD, _ACK_NOPE], [302, 403]),
+    (_DRIVE_BATCH, [_DOWNLOAD, _DOWNLOAD, _ACK], [302, 302, 403]),
+    (_ACK_BATCH, [_READ, _ABOUT], [200, 200]),
+    (_ACK_BATCH, [_READ, _READ], [200, 200]),
+    (_ACK_BATCH, [_READ_NOPE, _ABOUT], [404, 200]),
 ]
 
 
-@pytest.mark.parametrize("targets, statuses", _BATCH_ACK_ROWS)
+@pytest.mark.parametrize("uri, targets, statuses", _BATCH_ACK_ROWS)
 def test_google_batch_checks_acknowledge_abuse_on_its_one_part_that_is_not_a_download(
-    client, admin_h, targets, statuses
+    client, admin_h, uri, targets, statuses
 ):
     """The rows `_BATCH_ACK_ROWS` records. A function of its own: a row is a batch of several
     parts, where a `_BATCH_ROWS` row is one part."""
@@ -3034,12 +3055,51 @@ def test_google_batch_checks_acknowledge_abuse_on_its_one_part_that_is_not_a_dow
         for i, target in enumerate(targets)
     )
     r = client.post(
-        _DRIVE_BATCH,
+        uri,
         headers={**admin_h, "Content-Type": "multipart/mixed; boundary=b"},
         content=payload + "--b--\r\n",
     )
     assert r.status_code == 200, r.text
     assert [int(code) for code in re.findall(r"^HTTP/1\.1 (\d+)", r.text, re.M)] == statuses
+
+
+_NO_NAME = "Invalid query parameters. Empty query parameter names are not allowed."
+_XGAFV_9 = "Invalid query parameters. Invalid value '9' for system query parameter : $.xgafv"
+
+
+@pytest.mark.parametrize(
+    "query, content_type, message",
+    [
+        ("=x", "multipart/mixed; boundary=b", _NO_NAME),
+        ("quotaUser=1&=x", "multipart/mixed; boundary=b", _NO_NAME),
+        ("$.xgafv=9&=x", "multipart/mixed; boundary=b", _NO_NAME),
+        ("=x", "text/plain", _NO_NAME),
+        ("$.xgafv=9", "multipart/mixed; boundary=b", _XGAFV_9),
+        ("$.xgafv=1&$.xgafv=9", "multipart/mixed; boundary=b", _XGAFV_9),
+        ("$.xgafv=9&$.xgafv=8", "multipart/mixed; boundary=b", _XGAFV_9),
+        ("$.xgafv=9", "text/plain", _XGAFV_9),
+    ],
+)
+def test_google_drive_batch_refuses_its_own_query(client, admin_h, query, content_type, message):
+    """As `_drive_batch_refusal` records. The whole batch is refused, so there is no part to be a
+    row of `_BATCH_ROWS`, and the part here names a `$.xgafv` real takes."""
+    r = client.post(
+        f"/batch/drive/v3?{query}",
+        headers={**admin_h, "Content-Type": content_type},
+        content="--b\r\nContent-Type: application/http\r\n\r\n"
+        "GET /drive/v3/about?fields=user&$.xgafv=1 HTTP/1.1\r\n\r\n--b--\r\n",
+    )
+    assert r.status_code == 400, r.text
+    assert r.json() == [
+        {
+            "error": {
+                "code": 400,
+                "message": message,
+                "errors": [{"message": message, "domain": "global", "reason": "badRequest"}],
+                "status": "INVALID_ARGUMENT",
+            }
+        }
+    ]
 
 
 def test_user_cannot_fetch_others_private_gmail(client, tokens_yaml, admin_h, ro_conn):
@@ -28582,6 +28642,16 @@ _GMAIL_RFC822MSGID_ROWS = [
     ('-{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
     ('-{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:""}', ["lunch", "bare"]),
     ('-{rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
+    # an empty quoted value beside a Message-ID no message has, or two that no one message has, is
+    # answered, as `_gmail_msgids_alone` reads it
+    ('{ rfc822msgid:"" rfc822msgid:nope@example.com }', []),
+    (
+        '{ rfc822msgid:"" (rfc822msgid:plan-2026-02-01@acme.com '
+        "rfc822msgid:lunch-2026-02-02@acme.com) }",
+        [],
+    ),
+    ('{rfc822msgid:"" OR rfc822msgid:nope@example.com}', []),
+    ('-{rfc822msgid:"" rfc822msgid:nope@example.com}', ["plan", "lunch", "bare"]),
     # an empty quoted value beside a top-level `OR`, as `_gmail_or_groups` reads it
     ('rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com', ["plan"]),
     ('rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:""', ["plan"]),
@@ -28591,6 +28661,7 @@ _GMAIL_RFC822MSGID_ROWS = [
         'rfc822msgid:"" OR subject:zzzq',
         {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
     ),
+    ('rfc822msgid:"" OR rfc822msgid:nope@example.com', []),
     # a negated parenthesis group holding an empty value answers every message but the ones its
     # other terms name, as `_gmail_drop_empty_msgid` reads it
     ('-(rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com)', ["lunch", "bare"]),
@@ -28636,6 +28707,32 @@ _GMAIL_RFC822MSGID_ROWS = [
     ),
     (
         '{rfc822msgid:"" OR subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    # an empty quoted value beside a term of another kind is refused however much those terms
+    # find, as `_gmail_msgids_alone` reads it
+    (
+        '{ rfc822msgid:"" -subject:zzzq }',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{ rfc822msgid:"" subject:zzzq rfc822msgid:plan-2026-02-01@acme.com }',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-{rfc822msgid:"" -subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-{rfc822msgid:"" subject:zzzq rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        'rfc822msgid:"" OR -subject:zzzq',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        'rfc822msgid:"" OR subject:zzzq OR rfc822msgid:plan-2026-02-01@acme.com',
         {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
     ),
     (

@@ -556,6 +556,25 @@ def _distinct(conn, column: str) -> list[str]:
     ]
 
 
+def user_flags(is_me: bool) -> dict[str, bool]:
+    """The same flags for a served User, users(filter:) and an issue's assignee and creator."""
+    return {
+        "active": True,
+        "admin": False,
+        "app": False,
+        "owner": False,
+        "isMe": is_me,
+    }
+
+
+def matches_boolean(value: bool, spec: dict) -> bool:
+    """On api.linear.app on 2026-12-15 users and issues read eq: null as eq: false
+    and neq: null as neq: true for isMe. An empty comparator kept every row."""
+    return ("eq" not in spec or value == bool(spec["eq"])) and (
+        "neq" not in spec or value != (spec["neq"] is not False)
+    )
+
+
 def _derived_in(conn, column: str, derive, spec: dict) -> tuple[str, list]:
     """Compile a comparator over a *derived* value (``state.type``, ``team.key``) by evaluating
     the derivation over the column's distinct values and emitting an ``IN`` over the names that
@@ -891,19 +910,23 @@ def _labels_branches(key: str, sub: list) -> tuple[str, list]:
 #   ("col", column, kwargs)    a comparator straight onto a column
 #   ("nested", {sub: spec})    an object filter whose sub-fields map onto columns
 def compile_issue_filter(
-    conn, flt: dict | None, team_keys: dict | None = None
+    conn, flt: dict | None, team_keys: dict | None = None, caller_email: str | None = None
 ) -> tuple[str, list] | None:
     """``IssueFilter`` -> ``(sql_fragment, params)``, or None when there is nothing to filter."""
-    sql, params = _issue_filter(conn, flt or {}, team_keys)
+    sql, params = _issue_filter(conn, flt or {}, team_keys, caller_email)
     return (sql, params) if sql else None
 
 
-def _issue_filter(conn, flt: dict, team_keys: dict | None = None) -> tuple[str, list]:
-    frag, params, _ = _issue_parts(conn, flt, team_keys)
+def _issue_filter(
+    conn, flt: dict, team_keys: dict | None = None, caller_email: str | None = None
+) -> tuple[str, list]:
+    frag, params, _ = _issue_parts(conn, flt, team_keys, caller_email)
     return frag, params
 
 
-def _issue_parts(conn, flt: dict, team_keys: dict | None) -> tuple[str, list, bool]:
+def _issue_parts(
+    conn, flt: dict, team_keys: dict | None, caller_email: str | None
+) -> tuple[str, list, bool]:
     """``(fragment, params, vacuous)`` for one ``IssueFilter`` object.
 
     ``vacuous`` is whether a key of this object constrains nothing -- a field with an empty
@@ -947,7 +970,7 @@ def _issue_parts(conn, flt: dict, team_keys: dict | None) -> tuple[str, list, bo
                 # B}}]})` both projects (measured 2026-09-04). So a branch with n keys is n
                 # branches; one with none is still dropped, as measured above.
                 branches = [{k: v} for branch in spec for k, v in (branch or {}).items()]
-            subs = [_issue_parts(conn, s, team_keys) for s in branches]
+            subs = [_issue_parts(conn, s, team_keys, caller_email) for s in branches]
             if key == "or" and any(v for _, _, v in subs):
                 vacuous = True
                 continue
@@ -1036,6 +1059,10 @@ def _issue_parts(conn, flt: dict, team_keys: dict | None) -> tuple[str, list, bo
                         "name": ("col", name_col),
                         "displayName": ("col", name_col),
                         "id": ("derived", email_col, synth.linear_user_id),
+                        **{
+                            flag: ("flag", email_col, flag, caller_email)
+                            for flag in user_flags(False)
+                        },
                     },
                 )
             )
@@ -1156,6 +1183,30 @@ def _carries_negative(spec: dict) -> bool:
     return False
 
 
+def _relation_comparator(conn, target: tuple, sub: dict) -> tuple[str, list]:
+    kind, column, *args = target
+    if kind == "col":
+        return _Comparator(column, relation=True).render(sub)
+    if kind == "flag":
+        # The caller is the only email whose flags can differ. On api.linear.app
+        # (2026-12-15) an absent assignee passed neq and failed eq, even eq: false.
+        if not sub:
+            return "", []
+        flag, caller = args
+        others = matches_boolean(user_flags(False)[flag], sub)
+        mine = matches_boolean(user_flags(bool(caller))[flag], sub)
+        if others == mine:
+            if others:
+                return (f"{column} IS NOT NULL", []) if "eq" in sub else ("1", [])
+            return ("0", []) if "eq" in sub else (f"{column} IS NULL", [])
+        op = "=" if mine else "<>"
+        condition = f"{column} {op} ?"
+        if "eq" not in sub:
+            condition = f"({condition} OR {column} IS NULL)"
+        return condition, [caller]
+    return _derived_in(conn, column, args[0], sub)
+
+
 def _related_row_term(conn, key: str, sub, mapping: dict) -> tuple[str | None, list]:
     """One key of an ``or`` or ``and`` branch, read against the related row. ``null`` says nothing
     about that row and renders nothing (None); a comparator with no operator is a condition every
@@ -1169,10 +1220,7 @@ def _related_row_term(conn, key: str, sub, mapping: dict) -> tuple[str | None, l
     target = mapping.get(key)
     if target is None:
         raise GraphQLError(f"unsupported nested filter field {key!r}")
-    if target[0] == "col":
-        frag, p = _Comparator(target[1], relation=True).render(sub)
-    else:
-        frag, p = _derived_in(conn, target[1], target[2], sub)
+    frag, p = _relation_comparator(conn, target, sub)
     return frag or "1", p
 
 
@@ -1399,10 +1447,7 @@ def _sub_filter(conn, spec: dict, mapping: dict) -> tuple[str, list]:
                 raise GraphQLError(f"unsupported nested filter field {key!r}")
             if sub == {}:
                 continue
-            if target[0] == "col":
-                frag, p = _Comparator(target[1], relation=True).render(sub)
-            else:
-                frag, p = _derived_in(conn, target[1], target[2], sub)
+            frag, p = _relation_comparator(conn, target, sub)
         if frag:
             parts.append(frag)
             params.extend(p)

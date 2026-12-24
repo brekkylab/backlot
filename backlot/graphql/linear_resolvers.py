@@ -29,6 +29,8 @@ from backlot.graphql.linear_filters import (
     as_served_id,
     compile_comment_filter,
     compile_issue_filter,
+    matches_boolean,
+    user_flags,
 )
 
 # Linear's own page defaults: 50 per page, hard-capped at 250.
@@ -360,6 +362,9 @@ def _match_parts(
                 continue
             constrains = True
             matches = matches and (all(kept) if key == "and" else any(kept))
+        elif key in fields and isinstance(fields[key], bool) and sub:
+            constrains = True
+            matches = matches and matches_boolean(fields[key], sub)
         elif key in fields:
             if not sub or all(v is None for v in sub.values()):
                 vacuous = True  # the comparator `_match_string` reads as no condition
@@ -384,11 +389,12 @@ def _match_team(container: str, spec, info) -> bool:
     )
 
 
-def _match_user(row, spec) -> bool:
+def _match_user(row, spec, caller_email) -> bool:
     email = row["email"]
     return _match_fields(
         spec,
         {
+            **user_flags(bool(caller_email and email == caller_email)),
             "email": email,
             "name": row["display_name"],
             "displayName": (email or "").split("@", 1)[0],
@@ -449,14 +455,10 @@ def _user(email: str | None, display: str | None, info) -> dict | None:
         "email": email,
         "initials": initials,
         "url": f"https://linear.app/{_org(info)}/profiles/{handle}",
-        "active": True,
+        **user_flags(bool(caller and email == caller)),
         "isAssignable": True,
         "guest": False,
-        "admin": False,
-        "owner": False,
-        "app": False,
         "isMentionable": True,
-        "isMe": bool(caller and caller == email),
         # api.linear.app declared `forCurrentUser` `Boolean! = false`, "Whether to require an active
         # webhook for sessions started by the current user", a condition added to the answer, and
         # answered `false` for each of a workspace's three users with it absent, `false` and `true`
@@ -1070,6 +1072,15 @@ def _resolve_issue_ids(info, flt):
     return out
 
 
+def _compile_issue_filter(info, spec):
+    return compile_issue_filter(
+        _ctx(info)["conn"],
+        _resolve_issue_ids(info, spec),
+        _team_keys(info),
+        _ctx(info).get("caller_email"),
+    )
+
+
 def _issue_arguments(
     info,
     *,
@@ -1085,9 +1096,7 @@ def _issue_arguments(
     """``(page, prefilter)`` of an issue connection: :func:`_slice`'s page and the compiled
     filter."""
     page = _slice(first, after, last, before)
-    prefilter = compile_issue_filter(
-        _ctx(info)["conn"], _resolve_issue_ids(info, filter), _team_keys(info)
-    )
+    prefilter = _compile_issue_filter(info, filter)
     _reject_sort_with_order_by(sort, orderBy)
     return page, prefilter
 
@@ -1200,9 +1209,7 @@ def _search_arguments(
     if teamId is not None and not TEAM_UUID.fullmatch(teamId):
         raise argument_validation_error()
     _slice(first, after, last, before)
-    return compile_issue_filter(
-        _ctx(info)["conn"], _resolve_issue_ids(info, filter), _team_keys(info)
-    )
+    return _compile_issue_filter(info, filter)
 
 
 def resolve_search_issues(
@@ -1509,7 +1516,11 @@ def _user_page(rows, info, first, after, last, before, filter, order_by, sort) -
     _user_arguments(
         info, first=first, after=after, last=last, before=before, orderBy=order_by, sort=sort
     )
-    users = [_user(r["email"], r["display_name"], info) for r in rows if _match_user(r, filter)]
+    users = [
+        _user(r["email"], r["display_name"], info)
+        for r in rows
+        if _match_user(r, filter, _ctx(info).get("caller_email"))
+    ]
     users = _sorted_users(users, sort) if sort else _ordered_users(users, order_by)
     return _list_page(users, first, after, last, before)
 
@@ -1982,7 +1993,7 @@ def resolve_issue_children(
     conn, visible = ctx["conn"], ctx["visible_ids"]
     offset, limit, floor = _slice(first, after, last, before)
     issue_id = issue["_row"]["id"]
-    prefilter = compile_issue_filter(conn, _resolve_issue_ids(info, filter), _team_keys(info))
+    prefilter = _compile_issue_filter(info, filter)
     if offset is None:
         offset = _from_end(
             None,

@@ -1441,7 +1441,8 @@ async def jira_search(request: Request):
         total = len(kept)
         rows = kept[offset : offset + limit]
     elif term:  # text ~ / summary ~ / description ~ → full-text search (FTS), scoped to project
-        total = store.count_search(conn, term, "jira", ids, container=container)
+        # Every match, not the default cap: this total is where the pages end.
+        total = store.count_search(conn, term, "jira", ids, cap=None, container=container)
         rows = store.search_documents(
             conn,
             term,

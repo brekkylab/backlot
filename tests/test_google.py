@@ -16689,6 +16689,20 @@ def test_gmail_label_and_in_read_a_category_by_the_word_after_its_prefix(tmp_pat
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_FAILED_PRECONDITION = {
+    "error": {
+        "code": 400,
+        "message": "Precondition check failed.",
+        "errors": [
+            {
+                "message": "Precondition check failed.",
+                "domain": "global",
+                "reason": "failedPrecondition",
+            }
+        ],
+        "status": "FAILED_PRECONDITION",
+    }
+}
 _GMAIL_LONG_RUN_ROWS = [
     ("x" * 522, ["plan", "lunch", "reply"]),
     ("1" * 522, ["plan", "lunch", "reply"]),
@@ -16734,6 +16748,27 @@ _GMAIL_LONG_RUN_ROWS = [
     ("-after:" + "x" * 522, ["plan", "reply"]),
     ("x" * 522 + " FROM:me", ["reply"]),
     ("newer:" + "x" * 522, []),
+    # a run of digits alone stays in the value of an operator that reads a number, read with its
+    # leading zeros as none, and a size whose number real cannot read refuses the request
+    # (as the docstrings of `_gmail_long_runs` and `_gmail_size_unreadable` measure)
+    ("after:" + "0" * 600 + "1700000000", ["plan", "lunch", "reply"]),
+    ("newer:" + "0" * 600 + "1700000000", ["plan", "lunch", "reply"]),
+    ("larger:" + "0" * 600 + "100000", []),
+    ("after:" + "9" * 5000, []),
+    (
+        "larger:" + "9" * 309,
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600,
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
     ("x" * 521, []),
     ("x" * 522 + " rollout", []),
     ("x" * 522 + ' "rollout"', []),
@@ -16805,7 +16840,10 @@ _GMAIL_LONG_RUN_ROWS = [
 def test_gmail_a_run_of_522_letters_and_digits(tmp_path):
     """Each row is how `_gmail_long_runs` reads its query, over both listings; the corpus holds the
     words `after` and `has` so that an `after:` left with no value, or a `has:` read as the word,
-    can be told from one that reads nothing."""
+    can be told from one that reads nothing. A row of digits alone in the value of an operator
+    that reads a number answers as the number does, and a size whose number real cannot read is
+    the 400 `Precondition check failed.`, as the docstrings of `_gmail_long_runs` and
+    `_gmail_size_unreadable` measure."""
     records = [
         {
             "source_type": "gmail",
@@ -28457,20 +28495,6 @@ _GMAIL_RFC822MSGID_RECORDS = [
 ]
 
 
-_GMAIL_FAILED_PRECONDITION = {
-    "error": {
-        "code": 400,
-        "message": "Precondition check failed.",
-        "errors": [
-            {
-                "message": "Precondition check failed.",
-                "domain": "global",
-                "reason": "failedPrecondition",
-            }
-        ],
-        "status": "FAILED_PRECONDITION",
-    }
-}
 _GMAIL_RFC822MSGID_ROWS = [
     ("rfc822msgid:<plan-2026-02-01@acme.com>", ["plan"]),
     ("rfc822msgid:plan-2026-02-01@acme.com", ["plan"]),

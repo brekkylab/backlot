@@ -20,6 +20,7 @@ import quopri
 import re
 import secrets
 import string
+import sys
 import time
 import unicodedata
 import zlib
@@ -1294,23 +1295,31 @@ _GMAIL_SEPARATOR_ONLY = re.compile(r'[^\w&"()]+')
 
 def _gmail_q_date(v: str) -> str | None:
     """The epoch seconds an `after:` or `before:` value in a search names, or None for a value real
-    answers with nothing (the reading the comment at `_GMAIL_DATE_KEYS` measures)."""
+    answers with nothing (the reading the comment at `_GMAIL_DATE_KEYS` measures). A count of
+    seconds keeps its leading zeros as none, as real reads it (gmail.googleapis.com, 2026-12-16:
+    `after:` with 600 zeros before 1700000000 answered as `after:1700000000`), and one too many
+    digits for real's number answers nothing, as one past `_GMAIL_SECONDS_MAX` does."""
     v = v.rstrip("/.,:")
     if re.fullmatch(r"[0-9]+", v):
-        return str(int(v)) if 0 < int(v) <= _GMAIL_SECONDS_MAX else None
+        digits = v.lstrip("0")
+        seconds = int(digits) if 0 < len(digits) <= 19 else 0
+        return str(seconds) if 0 < seconds <= _GMAIL_SECONDS_MAX else None
     m = _GMAIL_DATE.fullmatch(v)
     if m is None:
         return None
     a, b, c = m.group(1), m.group(3), m.group(4)
     for y, mo, d in [(a, b, c)] if len(a) > 2 else [(a, b, c), (c, a, b), (c, b, a)]:
-        year = int(y)
+        try:
+            year, month, mday = int(y), int(mo), int(d)
+        except ValueError:  # a digit run too long for `int` to read, a date real cannot name
+            continue
         if 0 < year < 100:
             now = datetime.datetime.now(datetime.timezone.utc)
             year += 1900
-            if (year, int(mo), int(d)) <= (now.year - 80, now.month, now.day):
+            if (year, month, mday) <= (now.year - 80, now.month, now.day):
                 year += 100
         try:
-            day = datetime.datetime(year, int(mo), int(d), tzinfo=datetime.timezone.utc)
+            day = datetime.datetime(year, month, mday, tzinfo=datetime.timezone.utc)
         except (ValueError, OverflowError):
             continue
         return str(int(day.timestamp()))
@@ -1886,6 +1895,15 @@ _GMAIL_RUN_KEPT_IN = re.compile(
     r'(?i:(?:label|in|is|category|newer_than|older_than):"?[()\[\]]*|has:(?:"|\[+)?)\Z'
 )
 
+# The operators whose value keeps a run of digits alone, read by `_gmail_long_runs`: a count of
+# seconds, a date's digits or a size reads its run as a number, the leading zeros as none.
+# Measured against gmail.googleapis.com on 2026-12-16: `after:` with 600 zeros in front of
+# 1700000000 answered as `after:1700000000` did, and `larger:` with them in front of 100000 as
+# `larger:100000`.
+_GMAIL_RUN_DIGIT_IN = re.compile(
+    r'(?i:(?:after|before|newer|older|larger|smaller|size):"?[()\[\]]*)\Z'
+)
+
 
 def _gmail_long_runs(q: str) -> str:
     """``q`` with each run of 522 or more ASCII letters and digits left out, and with it the
@@ -1894,7 +1912,12 @@ def _gmail_long_runs(q: str) -> str:
     `{`, `+` or an opening `"` comes before it in its term and nothing but `)` or `}` after it, no
     `{…}` group is open at the end of its term, and the next term holds a letter, digit, `_` or `&`
     and is no `-` term, `NOT` or operator `_GMAIL_KEYS` names, a `(` or `{` in front of it aside. A
-    run in the value of an operator `_GMAIL_RUN_KEPT_IN` names stays too. An address or `subject:`
+    run in the value of an operator `_GMAIL_RUN_KEPT_IN` names stays too. A run of digits alone
+    stays in the value of an operator that reads a number — `after:`, `before:`, `newer:`,
+    `older:`, `larger:`, `smaller:` or `size:` — where a run with a letter in it still goes: real
+    reads the number the run names, its leading zeros as none, so `after:` with 600 zeros before
+    1700000000 answered as `after:1700000000` did, and `larger:` with them before 100000 as
+    `larger:100000` (gmail.googleapis.com, 2026-12-16). An address or `subject:`
     operator whose value was the run goes with it, and so does a run of `NOT`s in front of a term
     left out; an `after:`, `before:`, `newer:` or `older:` one is the word it spells.
 
@@ -1920,6 +1943,8 @@ def _gmail_long_runs(q: str) -> str:
     for i, (_, end, term) in enumerate(terms):
         run = _GMAIL_LONG_RUN.search(term)
         if run is None or _GMAIL_RUN_KEPT_IN.search(term[: run.start()]):
+            continue
+        if _GMAIL_RUN_DIGIT_IN.search(term[: run.start()]) and re.fullmatch("[0-9]+", run.group()):
             continue
         head, tail = term[: run.start()], term[run.end() :]
         after = terms[i + 1][2].lstrip("({") if i + 1 < len(terms) else ""
@@ -3263,6 +3288,20 @@ def _gmail_size(value: str) -> int | None:
     return int(read.group(1)) * _GMAIL_SIZE_SCALE[(read.group(2) or "").lower()]
 
 
+def _gmail_size_unreadable(value: str) -> bool:
+    """Whether a `larger:`, `smaller:` or `size:` value names a number real cannot read, and so
+    answers its `Precondition check failed.`: one whose digits, the leading zeros aside, run past
+    the largest number `float` holds. Measured against gmail.googleapis.com on 2026-12-16: sizes
+    of 309 to 600 nines answered the 400 on both listings, 46 of 48 sends (two answered a 500),
+    where 600 zeros in front of a number answered as the number does."""
+    read = _GMAIL_SIZE.fullmatch(value.strip('"'))
+    if read is None:
+        return False
+    digits = read.group(1).lstrip("-").lstrip("0")
+    number = int(digits) if len(digits) <= 4300 else 10**400
+    return not -sys.float_info.max <= number <= sys.float_info.max
+
+
 def _gmail_size_match(row, sizes: dict, caller_email: str | None) -> bool:
     """Whether a message's size, as `messages.get` serves it to the caller, passes every bound in
     *sizes* by the rule at `_GMAIL_SIZE`. A value `_gmail_size` reads no number from passes no
@@ -3342,6 +3381,10 @@ def _gmail_query(conn, mailbox, ids, q: str, caller_email: str | None = None) ->
         # list_documents path ordered by id (a hash), scattering the listing by date.
         cand = store.list_gmail_in_range(conn, mailbox, lo, hi, ids)
     sizes = {k: ops.pop(k) for k in ("larger", "smaller", "-larger", "-smaller") if k in ops}
+    for values in sizes.values():
+        for value in values:
+            if _gmail_size_unreadable(value):
+                raise gerr.failed_precondition("Precondition check failed.")
     rows = [r for r in cand if _gmail_op_match(r, ops)]
     if sizes:
         rows = [r for r in rows if _gmail_size_match(r, sizes, caller_email)]

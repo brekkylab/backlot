@@ -16834,6 +16834,53 @@ _GMAIL_LONG_RUN_ROWS = [
             "threads": (400, _GMAIL_FAILED_PRECONDITION),
         },
     ),
+    # sizes with a unit, in the operators `_GMAIL_RUN_SIZE_IN` names
+    ("larger:" + "0" * 600 + "1M", []),
+    ("larger:" + "0" * 600 + "100K", []),
+    ("size:" + "0" * 600 + "100kb", []),
+    ("smaller:" + "0" * 600 + "100K", ["plan", "lunch", "reply"]),
+    (
+        "larger:" + "9" * 521 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600 + "K",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "smaller:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "size:" + "9" * 600 + "MB",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "-larger:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
     ("x" * 521, []),
     ("x" * 522 + " rollout", []),
     ("x" * 522 + ' "rollout"', []),

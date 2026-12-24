@@ -1751,6 +1751,55 @@ class _ReadAGoogleBodyUnderItsCoding:
 app.add_middleware(_ReadAGoogleBodyUnderItsCoding)
 
 
+class _NameGooglesFrontEnd:
+    """Put `Server: ESF` and the three headers that come with it on an answer of a Google
+    operation, and the three on the front end's 404 that names `Server: ESF` already
+    (``google.front_end_not_found``). An answer that names another `Server`, the uploads', the page
+    with no `Server` and a batch's parts (which ``backlot.routers.google._batch_sub_response``
+    rebuilds) have none of them, and neither has the editor hosts' `HEAD` refusal, which was not
+    measured.
+
+    Measured on www.googleapis.com, 2026-11-28 (UTC): all 77 answers with `Server: ESF`, 401s,
+    403s, 400s, 415s, JSONP 200s and 404 pages on Drive, Gmail and the batch endpoint, carried the
+    three. On 2026-12-15 so did the 200s of Drive's, Docs', Sheets' and Gmail's reads and of a
+    Drive and a Gmail batch, and the anonymous refusals of Docs, Slides, Gmail and Sheets."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not (
+            errors.google.owns(scope["path"]) or scope["path"].startswith("/batch")
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        async def send_named(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                server = next((value for name, value in headers if name == b"server"), None)
+                if server is None and _a_google_operation(scope) and not _a_refused_head(scope):
+                    headers.append((b"server", b"ESF"))
+                    server = b"ESF"
+                if server == b"ESF":
+                    headers += [
+                        (b"x-xss-protection", b"0"),
+                        (b"x-frame-options", b"SAMEORIGIN"),
+                        (b"x-content-type-options", b"nosniff"),
+                    ]
+                    message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_named)
+
+
+def _a_refused_head(scope: Scope) -> bool:
+    return scope["method"] == "HEAD" and errors.google.refuses_head(_url_path(scope))
+
+
+app.add_middleware(_NameGooglesFrontEnd)
+
+
 # The path prefixes whose `HEAD` is the GET with the body left off. GitHub, Atlassian, Notion,
 # Drive and Gmail because each is measured to be, and a vendor is added here once its own is rather
 # than by a rewrite that assumes they share GitHub's: both Atlassian products answered a `HEAD` with

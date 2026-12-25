@@ -189,6 +189,10 @@ _ALL_PERSON = (
             [_field("organizers", _excl("organizers"), _email("organizers"))],
         ),
         (
+            'organizers: [""], host_email: "nope"',
+            [_exclusive("organizers"), _field("hostEmail", _email("hostEmail"))],
+        ),
+        (
             _ALL_PERSON,
             [_exclusive("userId"), _exclusive("mine")]
             + [
@@ -288,6 +292,27 @@ def test_fireflies_measured_compound_refusal(fireflies_http, arguments, fields):
             "IsEmailOnly",
             "participants must be a valid email address",
         ),
+        (
+            'organizers: [""], participants: ["nope"]',
+            "participants",
+            "IsEmailOnly",
+            "participants must be a valid email address",
+        ),
+        (
+            'organizers: ["nope"], participants: [""]',
+            "organizers",
+            "IsEmailOnly",
+            "organizers must be a valid email address",
+        ),
+        ('organizers: [""], limit: 100', "limit", "max", "limit must not be greater than 50"),
+        ('organizers: [""], skip: -1', "skip", "min", "skip must not be less than 0"),
+        (
+            'organizers: [""], fromDate: "x"',
+            "fromDate",
+            "isDate",
+            "fromDate must be a Date instance",
+        ),
+        ('organizers: [""], mine: true', "organizers", *_excl("organizers")),
         (
             'host_email: "nope"',
             "hostEmail",
@@ -465,6 +490,67 @@ def test_fireflies_date_outside_the_years_0_to_9999_is_an_internal_error(firefli
         "code": "INTERNAL_SERVER_ERROR",
         "extensions": {"code": "INTERNAL_SERVER_ERROR", "status": 500},
     }
+
+
+def test_fireflies_empty_address_in_a_plural_filter_is_an_internal_error(fireflies_http):
+    """A member that is exactly ``""`` is the 500 where nothing is refused; a blank one, and an
+    empty one beside an address that is not one, are refused as ``_validate_transcripts`` records."""
+    internal = (False, "INTERNAL_SERVER_ERROR", 500, None)
+    rows = [
+        ('organizers: [""]', internal),
+        ('participants: [""]', internal),
+        ('organizers: ["", "a@b.co"]', internal),
+        ('organizers: ["a@b.co", ""]', internal),
+        ('organizers: [""], participants: [""]', internal),
+        ('organizers: [" "]', "organizers"),
+        ('organizers: ["", "nope"]', "organizers"),
+        ('organizers: ["nope", ""]', "organizers"),
+        ('participants: ["", "nope"]', "participants"),
+    ]
+    answers, shapes = [], []
+    for arguments, _expected in rows:
+        response = _query(fireflies_http, arguments)
+        body = response.json()
+        (error,) = body["errors"]
+        extensions = error["extensions"]
+        answers.append(
+            (error["friendly"], error["code"], extensions["status"], extensions.get("metadata"))
+        )
+        shapes.append(
+            (
+                response.status_code,
+                body["data"],
+                list(error),
+                error["message"],
+                error["locations"],
+                error["path"],
+                list(extensions)[:3],
+                extensions["code"] == error["code"],
+                bool(re.fullmatch(r"[A-Za-z0-9]{8}", extensions["correlationId"])),
+            )
+        )
+    assert answers == [
+        expected
+        if expected is internal
+        else (True, "invalid_arguments", 400, {"fields": [_field(expected, _email(expected))]})
+        for _arguments, expected in rows
+    ]
+    assert shapes == [
+        (
+            200,
+            {"transcripts": None},
+            ["friendly", "message", "locations", "path", "code", "extensions"],
+            "Something unexpected happened. Please try again"
+            if expected is internal
+            else "Invalid argument(s) were provided",
+            [{"line": 1, "column": 3}],
+            ["transcripts"],
+            ["code", "correlationId", "status"],
+            True,
+            True,
+        )
+        for _arguments, expected in rows
+    ]
 
 
 def test_fireflies_validation_preserves_scoped_acl(live_server, tokens):

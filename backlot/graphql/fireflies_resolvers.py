@@ -528,8 +528,14 @@ def _validate_transcripts(arguments):
     2026-10-21 and 2026-10-22). An address in a singular filter, or anywhere in a plural one, that
     :func:`_is_email` answers None for raises :func:`_thrown_error` instead, as real answered one
     beside ``limit: 0``, beside a second singular filter and after a refused address
-    (2026-11-10)."""
+    (2026-11-10).
+
+    A member of a plural filter that is exactly ``""`` is not refused as an address, alone or
+    beside another refusal, the plural's own ``exclusiveFields`` included. Where nothing is
+    refused, one raises :func:`_internal_error`, alone, either side of an address or in both
+    plurals; ``" "`` and ``"nope"`` beside a ``""`` are refused (api.fireflies.ai, 2026-10-22)."""
     fields = {}
+    empty = False
 
     def add(name, kind, message):
         field = fields.setdefault(name, {"name": name, "message": message, "constraints": []})
@@ -575,8 +581,9 @@ def _validate_transcripts(arguments):
         if name in _PLURAL:
             if held:
                 add(name, "exclusiveFields", f"{_EXCLUSIVE}, {name}.")
-            if not all(map(_is_email, value)):
+            if not all(_is_email(address) for address in value if address != ""):
                 add(name, "IsEmailOnly", f"{name} must be a valid email address")
+            empty = empty or "" in value
             continue
         if len(held) > 1:
             add(name, "exclusiveFields", f"{_EXCLUSIVE}.")
@@ -595,6 +602,8 @@ def _validate_transcripts(arguments):
                 ],
             },
         )
+    if empty:
+        raise _internal_error(arguments["info"].context)
 
 
 def resolve_transcripts(

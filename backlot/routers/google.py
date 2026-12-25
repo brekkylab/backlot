@@ -44,6 +44,7 @@ from backlot import (
     gdocs,
     gsheets,
     protojson,
+    published,
     store,
     synth,
     utf8_escapes,
@@ -535,28 +536,27 @@ _BASELINES = Path(__file__).resolve().parent.parent / "fidelity" / "baseline"
 _EDITOR_MOUNTS = (("/v4/", "/sheets"), ("/v1/documents", "/docs"), ("/v1/presentations", "/slides"))
 
 
-def _published_not_served() -> tuple[tuple[str, re.Pattern[str]], ...]:
-    """The two Google baselines' `missing` operations, and Drive v2's `about`, as (method, path
-    pattern), each at the path Backlot mounts it on and each `{}` one path segment."""
-    operations = []
-    for source in ("gmail", "google_drive"):
-        entries = json.loads((_BASELINES / f"{source}.json").read_text(encoding="utf-8"))[
-            "operations"
-        ]
-        for e in entries:
-            if e["status"] != "missing":
-                continue
-            method, path = e["operation"].split(" ", 1)
-            mount = next((m for spelled, m in _EDITOR_MOUNTS if path.startswith(spelled)), "")
-            pattern = "[^/]+".join(re.escape(part) for part in (mount + path).split("{}"))
-            operations.append((method, re.compile(pattern)))
-    # Drive v2's `about`, which no baseline lists: with no credential it answered the 401 of an
-    # operation on 2026-11-27 (UTC), where `/drive/v2/nope` was the front end's 404 page.
-    operations.append(("GET", re.compile(r"/drive/v2/about")))
-    return tuple(operations)
+def _mounted(row: str) -> str:
+    """A baseline's `METHOD /path` row with its path as Backlot mounts it."""
+    method, path = row.split(" ", 1)
+    mount = next((m for spelled, m in _EDITOR_MOUNTS if path.startswith(spelled)), "")
+    return f"{method} {mount}{path}"
 
 
-_PUBLISHED_NOT_SERVED = _published_not_served()
+# The two Google baselines' `missing` operations, and Drive v2's `about`, as (method, path
+# pattern), each at the path Backlot mounts it on.
+_PUBLISHED_NOT_SERVED = published.operations(
+    [
+        *(
+            _mounted(row)
+            for source in ("gmail", "google_drive")
+            for row in published.missing_operations(source)
+        ),
+        # Drive v2's `about`, which no baseline lists: with no credential it answered the 401 of an
+        # operation on 2026-11-27 (UTC), where `/drive/v2/nope` was the front end's 404 page.
+        "GET /drive/v2/about",
+    ]
+)
 
 
 #: The scope key the Google query is left on as it was sent, by ``backlot.main``'s
@@ -1946,6 +1946,13 @@ _GMAIL_RUN_DIGIT_IN = re.compile(
     r'(?i:(?:after|before|newer|older|larger|smaller|size):"?[()\[\]]*)\Z'
 )
 
+# The operators whose value also keeps a run of digits and then a `K`, `KB`, `M` or `MB`, read by
+# `_gmail_long_runs`: the size reads as a shorter one does, the leading zeros as none. Measured
+# against gmail.googleapis.com on 2026-12-24: `larger:` with 600 zeros in front of 1M answered as
+# `larger:1M` did, `size:` with them in front of 100kb as `larger:100K`, and `larger:` with 521 or
+# 600 nines and an `M` the 400.
+_GMAIL_RUN_SIZE_IN = re.compile(r'(?i:(?:larger|smaller|size):"?[()\[\]]*)\Z')
+
 
 def _gmail_long_runs(q: str) -> str:
     """``q`` with each run of 522 or more ASCII letters and digits left out, and with it the
@@ -1955,7 +1962,8 @@ def _gmail_long_runs(q: str) -> str:
     `{…}` group is open at the end of its term, and the next term holds a letter, digit, `_` or `&`
     and is no `-` term, `NOT` or operator `_GMAIL_KEYS` names, a `(` or `{` in front of it aside. A
     run in the value of an operator `_GMAIL_RUN_KEPT_IN` names stays too, and so does one of digits
-    alone in the value of an operator `_GMAIL_RUN_DIGIT_IN` names. An address or `subject:` operator
+    alone in the value of an operator `_GMAIL_RUN_DIGIT_IN` names, or of digits and then a `K`,
+    `KB`, `M` or `MB` in that of one `_GMAIL_RUN_SIZE_IN` names. An address or `subject:` operator
     whose value was the run goes with it, and so does a run of `NOT`s in front of a term left out;
     an `after:`, `before:`, `newer:` or `older:` one is the word it spells.
 
@@ -1983,6 +1991,8 @@ def _gmail_long_runs(q: str) -> str:
         if run is None or _GMAIL_RUN_KEPT_IN.search(term[: run.start()]):
             continue
         if _GMAIL_RUN_DIGIT_IN.search(term[: run.start()]) and re.fullmatch("[0-9]+", run.group()):
+            continue
+        if _GMAIL_RUN_SIZE_IN.search(term[: run.start()]) and _GMAIL_SIZE.fullmatch(run.group()):
             continue
         head, tail = term[: run.start()], term[run.end() :]
         after = terms[i + 1][2].lstrip("({") if i + 1 < len(terms) else ""

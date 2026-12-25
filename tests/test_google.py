@@ -5539,6 +5539,28 @@ def test_no_google_baseline_acknowledges_a_system_parameter():
             )
 
 
+def test_the_unserved_operations_are_read_through_backlot_published():
+    """``_PUBLISHED_NOT_SERVED`` is the `gmail` and `google_drive` baselines' ``missing``
+    operations as ``backlot.published`` reads them, each editor API's under the prefix Backlot
+    mounts it on, then Drive v2's `about`, and the router keeps no reader of its own beside that
+    module's."""
+    from backlot import published
+    from backlot.routers import google
+
+    def mounted(row):
+        method, path = row.split(" ", 1)
+        mount = next((m for spelled, m in google._EDITOR_MOUNTS if path.startswith(spelled)), "")
+        return f"{method} {mount}{path}"
+
+    rows = [
+        mounted(row)
+        for source in ("gmail", "google_drive")
+        for row in published.missing_operations(source)
+    ]
+    assert google._PUBLISHED_NOT_SERVED == published.operations([*rows, "GET /drive/v2/about"])
+    assert not hasattr(google, "_published_not_served")
+
+
 # A request with no credential per row: the method, the path, what real answered it with no
 # `Authorization` (403 an unregistered caller, 401 a missing credential, as
 # `errors.google._UNREGISTERED_CALLER_OPERATIONS` records), and what the admin token gets on the
@@ -16829,6 +16851,53 @@ _GMAIL_LONG_RUN_ROWS = [
     ),
     (
         "larger:" + "9" * 600,
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    # sizes with a unit, in the operators `_GMAIL_RUN_SIZE_IN` names
+    ("larger:" + "0" * 600 + "1M", []),
+    ("larger:" + "0" * 600 + "100K", []),
+    ("size:" + "0" * 600 + "100kb", []),
+    ("smaller:" + "0" * 600 + "100K", ["plan", "lunch", "reply"]),
+    (
+        "larger:" + "9" * 521 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600 + "K",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "smaller:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "size:" + "9" * 600 + "MB",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "-larger:" + "9" * 600 + "M",
         {
             "messages": (400, _GMAIL_FAILED_PRECONDITION),
             "threads": (400, _GMAIL_FAILED_PRECONDITION),

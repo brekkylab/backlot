@@ -1339,16 +1339,16 @@ _GMAIL_FREE_TERM = re.compile(r'[^ "]*"[^"]*"[^ "]*|[^ ]+')
 _GMAIL_SEPARATOR_ONLY = re.compile(r'[^\w&"()]+')
 
 
-def _gmail_two_digit_year(year: int, month: int, mday: int, now: datetime.datetime) -> int:
-    """The year real reads a year from 1 to 99 as, the rule the `_GMAIL_DATE_KEYS` comment
-    measures: in the 1900s if that puts the start of the day at most 80 years back, and in the
-    2000s if not. A year outside 1 to 99 is read as it is."""
-    if not 0 < year < 100:
-        return year
-    year += 1900
-    if (year, month, mday) <= (now.year - 80, now.month, now.day):
-        year += 100
-    return year
+def _gmail_two_digit_year(moment: datetime.datetime, now: datetime.datetime) -> datetime.datetime:
+    """`moment` with a year from 1 to 99 read as real reads it, the rule the `_GMAIL_DATE_KEYS`
+    comment measures: in the 1900s if that puts it at most 80 years back, and in the 2000s if not.
+    A date's moment is the start of its day."""
+    if not 0 < moment.year < 100:
+        return moment
+    moment = moment.replace(year=moment.year + 1900)
+    if moment < now.replace(year=now.year - 80):
+        moment = moment.replace(year=moment.year + 100)
+    return moment
 
 
 def _gmail_q_date(v: str) -> str | None:
@@ -1368,12 +1368,9 @@ def _gmail_q_date(v: str) -> str | None:
             year, month, mday = (int(n.lstrip("0") or 0) for n in (y, mo, d))
         except ValueError:  # a digit run too long for `int` to read, a date real cannot name
             continue
-        if 0 < year < 100:
-            year = _gmail_two_digit_year(
-                year, month, mday, datetime.datetime.now(datetime.timezone.utc)
-            )
         try:
             day = datetime.datetime(year, month, mday, tzinfo=datetime.timezone.utc)
+            day = _gmail_two_digit_year(day, datetime.datetime.now(datetime.timezone.utc))
         except (ValueError, OverflowError):
             continue
         return str(int(day.timestamp()))
@@ -2502,8 +2499,8 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                 # did `newer_than:1000000d`, `older_than:1000000d`, `newer_than:999999999999999d`
                 # and an age with more digits than `int` reads — and negated it matches everything:
                 # `-newer_than:x` and `-older_than:5` each answered every message on 2026-11-23,
-                # and on 2026-12-16 `-newer_than:1000000d` and `-newer_than:999999999999999d`
-                # every one. Trailing quotes do not un-read it: `newer_than:30d"` answers as
+                # and on 2026-12-16 `-newer_than:999999999999999d` and
+                # `-older_than:999999999999999d` every one. Trailing quotes do not un-read it:
                 # `30d`.
                 if not m.group(0).startswith("-"):
                     ops.setdefault(_GMAIL_NOTHING, []).append(value)
@@ -2709,12 +2706,13 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
 # Gmail relative-age tokens for `newer_than:` and `older_than:`, a run of ASCII digits and one
 # of `h`, `d`, `m` and `y` in either case. An hour is 3600 seconds and a day 86400, and a month
 # and a year move the calendar month and year, as `_gmail_rel_secs` counts them. Measured on a
-# Workspace mailbox: `newer_than:720h` and `newer_than:720H` answered what `newer_than:30d` and
+# Workspace mailbox: `newer_than:720h` and `older_than:720H` answered what `newer_than:30d` and
 # `older_than:30d` answer on 2026-11-23, where `newer_than:٣٠d` and `newer_than:３０d` answered no
 # messages; on 2026-12-16, `newer_than:24311m` and `newer_than:17759160h` answered every message,
 # the day each reaches being in the year 1, `newer_than:24312m`, `newer_than:739966d` and
-# `newer_than:17759208h` none, their days before the year 1, and `newer_than:2000y` the one
-# message newer than 16 December of the year 26.
+# `newer_than:17759208h` none, their days before the year 1, `newer_than:2000y` the one message
+# `after:0026/12/16` did, its year read as 2026, and `newer_than:723180d` every message, the moment
+# it reaches being 80 years back when its year is read in the 1900s.
 _GMAIL_REL = re.compile(r"([0-9]+)([hdmy])")
 # 0001-01-01T00:00:00Z, the earliest day `datetime` holds. An age whose day falls before it
 # matches nothing in either operator.
@@ -2722,11 +2720,10 @@ _GMAIL_YEAR_ONE = -62135596800
 
 
 def _gmail_rel_secs(v: str) -> int | None:
-    """The epoch seconds of the day a relative-age token like ``5d`` / ``2m`` / ``1y`` reaches,
-    read as `_gmail_q_date` reads a day: a year below 100 by the rule the `_GMAIL_DATE_KEYS`
-    comment measures. None for an age real answers with nothing — one whose day falls before
-    0001-01-01, or a digit run too long for `int` to read — so callers can drop it rather than
-    zero out."""
+    """The epoch seconds of the moment a relative-age token like ``5d`` / ``2m`` / ``1y`` reaches,
+    a year below 100 read by `_gmail_two_digit_year`. None for an age real answers with nothing —
+    one whose day falls before 0001-01-01, or a digit run too long for `int` to read — so callers
+    can drop it rather than zero out."""
     m = _GMAIL_REL.fullmatch(v.strip().lower())
     if m is None:
         return None
@@ -2754,9 +2751,7 @@ def _gmail_rel_secs(v: str) -> int | None:
         day = now.replace(
             year=year, month=month, day=min(now.day, calendar.monthrange(year, month)[1])
         )
-    if 0 < day.year < 100:
-        day = day.replace(year=_gmail_two_digit_year(day.year, day.month, day.day, now))
-    return int(day.timestamp())
+    return int(_gmail_two_digit_year(day, now).timestamp())
 
 
 def _resolve_relative_dates(ops: dict) -> dict:

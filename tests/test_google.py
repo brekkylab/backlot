@@ -17164,7 +17164,7 @@ _GMAIL_UNKNOWN_VALUE_ROWS = [
 
 
 def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
-    """Each row is how the comments at `_GMAIL_SEPARATOR_ONLY`, `_GMAIL_REL_UNIT` and
+    """Each row is how the comments at `_GMAIL_SEPARATOR_ONLY`, `_GMAIL_REL` and
     `_GMAIL_HAS_VALUES`, those in `_gmail_group_items`, `_parse_gmail_q` and `_gmail_op_match`, and
     the docstrings of `_gmail_subject_value` and `_gmail_subject_has` read its query, over both
     listings."""
@@ -17212,10 +17212,11 @@ def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
-#: An age whose day falls before 0001-01-01, one with more digits than `int` reads, and one whose
-#: day reaches the years 27 to 45 and so names a day in the 2000s — each as the docstring of
-#: `_gmail_rel_secs`, the comment at `_GMAIL_REL` and the age comment in `_parse_gmail_q` read
-#: it. The corpus holds `plan`, `lunch` and `after` older than 30 days and `recent` within them.
+#: An age whose day falls before 0001-01-01, one with more digits than `int` reads, one that is 81
+#: years back when its year is read in the 1900s and so names a day in the 2000s, and one that is
+#: 80 — each as the docstring of `_gmail_rel_secs`, the comment at `_GMAIL_REL` and the age comment
+#: in `_parse_gmail_q` read it. The corpus holds `plan`, `lunch` and `after` older than 30 days and
+#: `recent` within them.
 _GMAIL_LONG_AGE_ROWS = [
     ("newer_than:1000000d", []),
     ("older_than:1000000d", []),
@@ -17230,9 +17231,8 @@ _GMAIL_LONG_AGE_ROWS = [
     ("newer_than:" + "9" * 4301 + "d", []),
     ("newer_than:723545d", []),
     ("older_than:723545d", ["plan", "lunch", "after", "recent"]),
-    ("newer_than:24311m", ["plan", "lunch", "after", "recent"]),
-    ("newer_than:24312m", []),
-    ("older_than:24312m", []),
+    ("newer_than:723180d", ["plan", "lunch", "after", "recent"]),
+    ("older_than:723180d", []),
 ]
 
 
@@ -17273,7 +17273,15 @@ def test_gmail_an_age_reaching_before_the_first_year_or_into_the_first_century(t
     )
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
-    rows = _GMAIL_LONG_AGE_ROWS
+    # 24311 in December 2026: the months back to January of the year 1, which grow with the clock
+    now = datetime.datetime.now(datetime.timezone.utc)
+    months = now.year * 12 + now.month - 13
+    rows = [
+        *_GMAIL_LONG_AGE_ROWS,
+        (f"newer_than:{months}m", ["plan", "lunch", "after", "recent"]),
+        (f"newer_than:{months + 1}m", []),
+        (f"older_than:{months + 1}m", []),
+    ]
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 

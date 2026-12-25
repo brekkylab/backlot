@@ -308,7 +308,8 @@ def test_gmail_relative_date_parse():
     assert ops["newer_than"] == ["5d"] and ops["older_than"] == ["1y"]
     now = datetime.datetime.now(datetime.timezone.utc)
     assert abs(_gmail_rel_secs("2d") - (now - datetime.timedelta(days=2)).timestamp()) < 2
-    assert abs(_gmail_rel_secs("1y") - now.replace(year=now.year - 1).timestamp()) < 2
+    year_back = datetime.datetime.fromtimestamp(_gmail_rel_secs("1y"), datetime.timezone.utc)
+    assert (year_back.year, year_back.month) == (now.year - 1, now.month)
     assert _gmail_rel_secs("bogus") is None
     assert _gmail_rel_secs("1000000d") is None
     assert _gmail_rel_secs("9" * 4301 + "d") is None

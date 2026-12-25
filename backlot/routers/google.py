@@ -2607,17 +2607,28 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             and not _GMAIL_SEPARATOR_ONLY.fullmatch(t)
         ]
         words = ["not" if _GMAIL_NOT_GLUE.fullmatch(t) else t for t in words]
-        # An unquoted `the` beside another positive word is left out. Measured against
-        # gmail.googleapis.com on 2026-12-17, comparing `messages.list` id sets: `the x`,
-        # `x the`, `the "x"`, `(x ) the`, `(x the`, `("x" the)` and `(the )x` answered the
-        # ids of `x`, where `the`, `x "the"`, `x -the`, `the -x`, `x NOT -the`,
-        # `the NOT -x`, `the NOT x`, `{x the}`, `(the )` and `the)` searched it. A search
-        # holding a `NOT` or a negated word keeps it, as those rows measure; `THE` and
-        # other common words were not measured and stay.
-        if any(t != "the" for t in words) and not any(
-            t == "NOT" or t.startswith("-") for t in words
-        ):
-            words = [t for t in words if t != "the"]
+        # An unquoted `the`, in any case, is left out where another word stands in the same run of
+        # words, which a `NOT`, the term after one and a term with a `-` in front end. Measured
+        # against gmail.googleapis.com, comparing `messages.list` id sets. On 2026-12-17 `the x`,
+        # `x the`, `the "x"`, `(x ) the`, `(x the`, `("x" the)` and `(the )x` answered the ids of
+        # `x`, where `the`, `x "the"`, `x -the`, `the -x`, `x NOT -the`, `the NOT -x`, `the NOT x`,
+        # `{x the}`, `(the )` and `the)` searched it. On 2026-12-24 `THE x`, `The x`, `x the.` and
+        # `x 'the'` answered the ids of `x`; `the x -y`, `x the -y`, `-y the x` and `the x NOT y`
+        # those of `x -y`; and `x -y the`, `the -y x`, `x NOT y the`, `x NOT -y the` and
+        # `x "a the b"` searched it. An operator, a `{…}` or a `-(…)` between the two ends the run
+        # as well (`x in:inbox the` searched it), and is out of the words read here.
+        terms = _GMAIL_FREE_TERM.findall(" ".join(words))
+        ends = [
+            i
+            for i, t in enumerate(terms)
+            if t.startswith("-")
+            or any(map(_GMAIL_NOT_TERM.fullmatch, terms[max(i - 1, 0) : i + 1]))
+        ]
+        words = []
+        for start, end in zip([0, *(i + 1 for i in ends)], [*ends, len(terms)]):
+            run = terms[start:end]
+            others = [t for t in run if not re.fullmatch(r'[^\w&"+]*the[^\w&"+]*', t, re.I)]
+            words += (others or run) + terms[end : end + 1]
         words, nothing = _gmail_not_words(words)
         if nothing:
             ops.setdefault(_GMAIL_NOTHING, []).append(free)

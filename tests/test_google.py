@@ -16631,6 +16631,16 @@ _GMAIL_UNQUOTED_THE_ROWS = [
     ('the "review"', ["both", "review"]),
     ("(the )review", ["both", "review"]),
     ("(review ) the", ["both", "review"]),
+    ("THE review", ["both", "review"]),
+    ("The review", ["both", "review"]),
+    ("review the.", ["both", "review"]),
+    ("the review -lunch", ["both", "review"]),
+    ("review the NOT lunch", ["both", "review"]),
+    ("-lunch the review", ["both", "review"]),
+    ("review -lunch the", ["both"]),
+    ("review NOT lunch the", ["both"]),
+    ('review "on the notes"', ["both"]),
+    ('"on the notes" review', ["both"]),
     ('review "the"', ["both"]),
     ("review -the", ["review"]),
     ("the", ["both", "the"]),
@@ -16645,9 +16655,8 @@ _GMAIL_UNQUOTED_THE_ROWS = [
 
 
 def test_gmail_an_unquoted_the_beside_another_word_is_left_out(tmp_path):
-    """An unquoted `the` beside another positive word is left out of the search, where `the`
-    alone, quoted, negated, beside a `NOT`, or in a brace group is searched (the measurement
-    comment in `_parse_gmail_q`). Each row answers as the measured query beside it did."""
+    """Each row is how `_parse_gmail_q` reads a `the`, by the measurements in its comment there;
+    no message holds `lunch`."""
     records = [
         {
             "source_type": "gmail",
@@ -16661,7 +16670,7 @@ def test_gmail_an_unquoted_the_beside_another_word_is_left_out(tmp_path):
             {
                 "doc_id": "both",
                 "title": "Review",
-                "content": "the notes",
+                "content": "on the notes",
                 "label_ids": ["INBOX"],
                 "author_email": "bob@acme.com",
                 "created": "2026-03-01T09:00:00Z",
@@ -16669,7 +16678,7 @@ def test_gmail_an_unquoted_the_beside_another_word_is_left_out(tmp_path):
             {
                 "doc_id": "review",
                 "title": "Review",
-                "content": "notes",
+                "content": "on notes",
                 "label_ids": ["INBOX"],
                 "author_email": "bob@acme.com",
                 "created": "2026-03-02T09:00:00Z",

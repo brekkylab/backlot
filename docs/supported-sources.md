@@ -1041,7 +1041,11 @@ own shape, and ahead of the bucket, of the 405 a signed HEAD gets and of a V2 ke
 The same credential check applies to `PUT`, `POST`, `DELETE` and `PATCH` of `?annotation` at a
 key, with or without `annotationName`, after a selector conflict and before body or checksum
 checks. These methods read the first `annotation` value as a GET does: a nonempty value selects
-the ordinary object operation. They do not parse the listing's `max-annotation-results`. GetPart
+the ordinary object operation. They do not parse the listing's `max-annotation-results`. Signed
+with SigV4 and with an `annotationName`, the path names one annotation: `POST` and `PATCH` are
+real's 405 for `OBJECT_ANNOTATION` with `Allow: DELETE, GET, PUT`, and `PUT` and `DELETE` are
+`NoSuchBucket` for a bucket that does not exist, then real's 400
+`UserAnnotationNameMustBeSpecified` for an empty name, then the 501 every write gets. GetPart
 does not take Signature Version 2 either: a V2 credential that verifies is real's 400
 `InvalidRequest` asking for `AWS4-HMAC-SHA256` once the bucket is found, ahead of GetPart's own
 400s, and so is one whose key or signature real does not take, whatever the bucket, where real

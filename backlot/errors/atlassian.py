@@ -3627,8 +3627,9 @@ def front_door(
     under `/wiki/` but on the web app's pages (:data:`_WEB_APP_PAGES` and paths under
     `/wiki/spaces/`), which answered a `[` with 200, where Jira reads each of the eleven in a query
     value on: measured on 2026-10-31 (UTC), at the paths and behind the refusals
-    ``tests/test_atlassian.py::_FRONT_DOOR_ROWS`` holds. This server does not serve the web app's
-    pages, and answers a `[` on one as it answers that path with no `[`.
+    ``tests/test_atlassian.py::_FRONT_DOOR_ROWS`` holds. This server serves none of the web app's
+    pages but a stub under `/wiki/spaces/` (``backlot.routers.atlassian._confluence_web_app_page``),
+    and answers a `[` on one as it answers that path with no `[`.
 
     Under `/wiki/rest/mywork` the gateway answers its own 404 (:data:`OPENRESTY_NOT_FOUND`, which
     says where it stands among these).

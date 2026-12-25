@@ -9698,6 +9698,24 @@ _CONFLUENCE_JAXRS_RUN = tuple(row for row in _CONFLUENCE_JAXRS_WRITES if "/conte
 #: ``_CONFLUENCE_JAXRS_RUN`` as operations, for :func:`unmatched_path`: real runs these writes, so a
 #: route serving the GET on their path is no reason to answer them with a 405.
 _CONFLUENCE_CONVERSION_WRITES = published.operations(_CONFLUENCE_JAXRS_RUN)
+#: The methods a Confluence JAX-RS path does not take, with the `Allow` its empty 405 names the
+#: ones it does in. Measured 2026-10-13 on `settings/lookandfeel/custom` with `PUT` and
+#: `Content-Type: application/json`, with no credential and with one, and with `GET` and no
+#: credential, and on `user/watch/space/NOPESUCHZZ` with that `PUT` and no credential; and
+#: 2026-11-10 with no credential and no `Content-Type` on `user/watch` with `GET` and `POST` and on
+#: `contentbody/convert` with `GET`, each `GET` with a slash after the path too, where
+#: `GET user/watch/content` and `GET user/watch/space/` were the JAX-RS 404. Each answer had no
+#: body and no `content-type`. A `Content-Type` Jersey cannot read was Tomcat's 400 page instead:
+#: `foo` on the first `PUT`, and `text/plain;charset=` on each request of 2026-11-10.
+_CONFLUENCE_JAXRS_NOT_TAKEN = tuple(
+    (published.operations(f"{method} /wiki/rest/api/{path}" for method in methods), allow)
+    for methods, path, allow in (
+        (("GET", "PUT"), "settings/lookandfeel/custom", "DELETE,POST,OPTIONS"),
+        (("PUT",), "user/watch/space/{}", "HEAD,DELETE,POST,GET,OPTIONS"),
+        (("GET", "POST"), "user/watch", "OPTIONS"),
+        (("GET",), "contentbody/convert", "OPTIONS"),
+    )
+)
 
 #: The Confluence services whose refusal of a caller with no credential is
 #: ``errors.atlassian.CONFLUENCE_NOT_PERMITTED_BODY`` rather than the one every other operation
@@ -10502,9 +10520,10 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
 
 
 def _confluence_not_found(request: Request) -> Response:
-    """Confluence's answer for a path it serves nothing at: the page, JAX-RS's own 404, or the
-    plugins REST API's refusal at its mount (:func:`_confluence_plugins_answer`). None is Spring's
-    to write, which the request is marked with for :func:`spring_write_failure`."""
+    """Confluence's answer for a path it serves nothing at: the page, JAX-RS's own 404, its empty
+    405 for a method a path does not take (:data:`_CONFLUENCE_JAXRS_NOT_TAKEN`), or the plugins REST
+    API's refusal at its mount (:func:`_confluence_plugins_answer`). None is Spring's to write,
+    which the request is marked with for :func:`spring_write_failure`."""
     request.scope["atlassian_outside_spring"] = True
     vendor_path = _vendor_path(_echoed_path(request))
     if _confluence_serves_html(vendor_path):
@@ -10529,6 +10548,11 @@ def _confluence_not_found(request: Request) -> Response:
         # blank member and `;foo`, with a credential and without one, and 2026-10-16 with U+00A0
         request.state.answered_5xx = True  # the vendor's own answer, not this server's
         return Response(b"", status_code=500)
+    # the path as routed, which a slash after it is no part of
+    routed = _vendor_path(request.scope["path"])
+    for operations, allow in _CONFLUENCE_JAXRS_NOT_TAKEN:
+        if _is(operations, request.method, routed):
+            return Response(status_code=405, headers={"Allow": allow})
     url = f"{_site(request)}{vendor_path}"
     # the query as it arrived, for the reason `normalise_the_slashes_in_an_atlassian_path` reads
     # the path from the scope

@@ -15966,6 +15966,35 @@ _OPERATION_REFUSALS = [
     ("GET", "/wiki/rest/api/nosuch", None, "foo", 400, errors_atlassian.tomcat_page(400).encode()),
     ("GET", "/wiki/rest/api/nosuch", None, "", 400, errors_atlassian.tomcat_page(400).encode()),
     ("GET", "/wiki/rest/api/nosuch", None, "text/plain", 404, None),
+    # a method a JAX-RS path does not take: the empty 405 naming the ones it does, with a
+    # credential or without one, behind the 400 page for a header Jersey cannot read
+    ("PUT", "/wiki/rest/api/settings/lookandfeel/custom", None, _JSON_TYPE, 405, b"")
+    + ("DELETE,POST,OPTIONS",),
+    ("PUT", "/wiki/rest/api/settings/lookandfeel/custom", "admin", _JSON_TYPE, 405, b"")
+    + ("DELETE,POST,OPTIONS",),
+    ("GET", "/wiki/rest/api/settings/lookandfeel/custom", None, None, 405, b"")
+    + ("DELETE,POST,OPTIONS",),
+    ("PUT", "/wiki/rest/api/user/watch/space/NOPESUCHZZ", None, _JSON_TYPE, 405, b"")
+    + ("HEAD,DELETE,POST,GET,OPTIONS",),
+    ("PUT", "/wiki/rest/api/settings/lookandfeel/custom", None, "foo", 400)
+    + (errors_atlassian.tomcat_page(400).encode(),),
+    *(
+        (method, f"/wiki/rest/api/{path}", None, ctype, *answer)
+        for method, path in (
+            ("GET", "user/watch"),
+            ("GET", "user/watch/"),
+            ("POST", "user/watch"),
+            ("GET", "contentbody/convert"),
+            ("GET", "contentbody/convert/"),
+        )
+        for ctype, answer in (
+            (None, (405, b"", "OPTIONS")),
+            ("text/plain;charset=", (400, errors_atlassian.tomcat_page(400).encode())),
+        )
+    ),
+    # a path beside them that takes no method stays the 404
+    ("GET", "/wiki/rest/api/user/watch/content", None, None, 404, None),
+    ("GET", "/wiki/rest/api/user/watch/space/", None, None, 404, None),
     # the two `contentbody/convert` reads, which ``_CONFLUENCE_JAXRS_GETS`` names as well
     ("GET", "/wiki/rest/api/contentbody/convert/async/1", None, "text/plain", 415, b""),
     ("GET", "/wiki/rest/api/contentbody/convert/async/bulk/tasks", None, "application/xml")
@@ -16063,7 +16092,9 @@ _OPERATION_REFUSALS = [
 ]
 
 
-def _operation_refusal(client, method, vendor_path, authorization, ctype, status, body):
+def _operation_refusal(
+    client, admin_h, method, vendor_path, authorization, ctype, status, body, allow=None
+):
     """With no credential real refuses each operation these rows name, published or served outside
     the document, before it runs, in the order and shape ``_published_answer``,
     ``_CONFLUENCE_CONSUMES``, ``_CONFLUENCE_JAXRS_WRITES``, ``_CONFLUENCE_NOT_PERMITTED_GETS`` and
@@ -16071,15 +16102,19 @@ def _operation_refusal(client, method, vendor_path, authorization, ctype, status
     A 415's ``body`` is the reason Spring gives; the 401's is Tomcat's page, as real's is. An
     `OPTIONS` at a published write's path is the 404 real answers it, not a refusal, and
     `/wiki/rest/api/nosuch`, at which no operation is, the 404 or the 400 page
-    ``_confluence_not_found`` gives. A ``ctype`` of two values sends the header twice."""
+    ``_confluence_not_found`` gives, or its empty 405 for a method a JAX-RS path does not take,
+    whose ``allow`` names the ones it does. A ``ctype`` of two values sends the header twice, and
+    ``"admin"`` is the admin's token."""
     ctypes = () if ctype is None else (ctype,) if isinstance(ctype, str) else ctype
     headers = [("Content-Type", value) for value in ctypes]
     if authorization is not None:
-        headers.append(("Authorization", authorization))
+        token = admin_h["Authorization"] if authorization == "admin" else authorization
+        headers.append(("Authorization", token))
     r = sent_as(
         client, method, f"/atlassian{vendor_path}", headers, content=b"x" if ctype else None
     )
     assert r.status_code == status, r.text
+    assert r.headers.get("allow") == allow
     if isinstance(body, str):
         reason = body if body.startswith("Invalid") else f"Content type {body} not supported"
         assert r.json() == {
@@ -16098,8 +16133,8 @@ def _operation_refusal(client, method, vendor_path, authorization, ctype, status
         )
 
 
-def test_confluence_answers_an_operation_before_it_runs(client):
-    assert _failures(_operation_refusal, _OPERATION_REFUSALS, client) == {}
+def test_confluence_answers_an_operation_before_it_runs(client, admin_h):
+    assert _failures(_operation_refusal, _OPERATION_REFUSALS, client, admin_h) == {}
 
 
 _UPLOAD = "/wiki/rest/api/content/abc123/child/attachment"

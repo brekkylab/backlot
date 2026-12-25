@@ -9988,7 +9988,7 @@ _CARRIED_ROWS = [
     (
         "/content?limit=1&bogus=x",
         "next",
-        "/rest/api/content?next=true&limit=1&start=1&bogus=x",
+        "/rest/api/content?next=true&bogus=x&limit=1&start=1",
         "/content?bogus=x",
     ),
     (
@@ -10030,13 +10030,13 @@ _CARRIED_ROWS = [
     (
         "/content?limit=1&bogus=a+b,%7E~;&flag&&=x",
         "next",
-        "/rest/api/content?next=true&limit=1&start=1&bogus=a+b,%7E~;&flag=",
+        "/rest/api/content?next=true&bogus=a+b,%7E~;&flag=&limit=1&start=1",
         "/content?bogus=a+b,%7E~;&flag=",
     ),
     (
         "/space?l%69mit=1",
         "next",
-        "/rest/api/space?next=true&limit=1&start=1&l%69mit=1",
+        "/rest/api/space?next=true&l%69mit=1&limit=1&start=1",
         "/space?l%69mit=1",
     ),
     (
@@ -10054,13 +10054,13 @@ _CARRIED_ROWS = [
     (
         "/content?%65xpand=version,space&limit=1",
         "next",
-        "/rest/api/content?next=true&limit=1&start=1&%65xpand=version,space",
+        "/rest/api/content?next=true&%65xpand=version,space&limit=1&start=1",
         "/content?%65xpand=version,space",
     ),
     (
         "/content?limit=1&bogus=a=b",
         "next",
-        "/rest/api/content?next=true&limit=1&start=1&bogus=a=b",
+        "/rest/api/content?next=true&bogus=a=b&limit=1&start=1",
         "/content?bogus=a=b",
     ),
     (
@@ -10124,6 +10124,82 @@ _CARRIED_ROWS = [
         "&type=page&status=current",
         "/content?orderby=title&title=Engineering%20Handbook&type=page&status=current",
     ),
+    (
+        "/content?nonce=1&bogus=1&zebra=1&limit=1&start=1",
+        "next",
+        "/rest/api/content?zebra=1&next=true&bogus=1&limit=1&start=2&nonce=1",
+        "/content?zebra=1&bogus=1&nonce=1",
+    ),
+    (
+        "/content?nonce=1&bogus=1&zebra=1&limit=1&start=1",
+        "prev",
+        "/rest/api/content?zebra=1&bogus=1&prev=true&limit=1&start=0&nonce=1",
+        "/content?zebra=1&bogus=1&nonce=1",
+    ),
+    (
+        "/content?foo=1&bar=2&foo=3&limit=1&start=1",
+        "next",
+        "/rest/api/content?next=true&bar=2&foo=1&foo=3&limit=1&start=2",
+        "/content?bar=2&foo=1&foo=3",
+    ),
+    ("/content?type=page&title=x&limit=1", None, None, "/content?type=page&title=x"),
+    # 12 names, the marker, `limit` and `start` among them, then 13
+    (
+        "/space?a=1&b=1&c=1&d=1&e=1&spaceKey={po},{hb}&expand=description&cql=1&zebra=1&limit=1",
+        "next",
+        "/rest/api/space?spaceKey={po},{hb}&zebra=1&next=true&a=1&b=1&expand=description&c=1&d=1"
+        "&e=1&limit=1&start=1&cql=1",
+        "/space?spaceKey={po},{hb}&zebra=1&a=1&b=1&expand=description&c=1&d=1&e=1&cql=1",
+    ),
+    (
+        "/space?a=1&b=1&c=1&d=1&e=1&f=1&spaceKey={po},{hb}&expand=description&cql=1&zebra=1"
+        "&limit=1",
+        "next",
+        "/rest/api/space?zebra=1&next=true&a=1&b=1&c=1&d=1&e=1&f=1&start=1&spaceKey={po},{hb}"
+        "&expand=description&limit=1&cql=1",
+        "/space?zebra=1&a=1&b=1&c=1&d=1&e=1&f=1&spaceKey={po},{hb}&expand=description&cql=1",
+    ),
+    (
+        "/space?a=1&b=1&c=1&d=1&e=1&f=1&spaceKey={po},{hb}&expand=description&cql=1&zebra=1"
+        "&limit=1&start=1",
+        "prev",
+        "/rest/api/space?zebra=1&a=1&b=1&c=1&d=1&e=1&f=1&prev=true&start=0&spaceKey={po},{hb}"
+        "&expand=description&limit=1&cql=1",
+        "/space?zebra=1&a=1&b=1&c=1&d=1&e=1&f=1&spaceKey={po},{hb}&expand=description&cql=1",
+    ),
+    # the search's `next` holds 13 names, its `cursor` among them, and its `prev` 12
+    (
+        "/search?cql=type=page&a=1&b=1&c=1&d=1&e=1&f=1&g=1&spaceKey=x&limit=1&start=1",
+        "prev",
+        "/rest/api/search?spaceKey=x&a=1&b=1&c=1&d=1&e=1&f=1&g=1&prev=true&limit=1&start=0"
+        "&cql=type=page",
+        "/search?a=1&b=1&c=1&d=1&e=1&f=1&g=1&spaceKey=x&cql=type=page",
+    ),
+    (
+        "/content?cursor=x&limit=1",
+        "next",
+        "/rest/api/content?cursor=x&next=true&limit=1&start=1",
+        "/content?cursor=x",
+    ),
+    # neither link: 11 names, then 12 with the `start` sent, then 11 with a `limit`
+    (
+        "/space?a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1&spaceKey=zzqq",
+        None,
+        None,
+        "/space?spaceKey=zzqq&a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1",
+    ),
+    (
+        "/space?a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1&spaceKey=zzqq&start=0",
+        None,
+        None,
+        "/space?a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1&spaceKey=zzqq",
+    ),
+    (
+        "/space?a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1&spaceKey=zzqq&limit=1",
+        None,
+        None,
+        "/space?spaceKey=zzqq&a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1",
+    ),
 ]
 
 
@@ -10131,8 +10207,8 @@ _CARRIED_ROWS = [
 def test_confluence_a_carried_parameter_is_spelt_and_placed_as_measured(
     client, admin_h, request_path, which, link, self_path
 ):
-    """Each row's links as :func:`backlot.routers.atlassian._confluence_carried` spells and places
-    their parameters."""
+    """Each row's links as :func:`backlot.routers.atlassian._confluence_sent` spells their
+    parameters and :func:`backlot.pagination.confluence_link_query` places them."""
     api = "/atlassian/wiki/rest/api"
     links = client.get(api + request_path.format(**_SPACE_KEYS), headers=admin_h).json()["_links"]
     if which is None:

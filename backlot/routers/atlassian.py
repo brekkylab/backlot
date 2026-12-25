@@ -40,6 +40,7 @@ from backlot.config import get_settings
 from backlot.errors import atlassian as errors_atlassian
 from backlot.openapi import qp
 from backlot.pagination import (
+    confluence_link_query,
     confluence_page_links,
     decode_cursor_or_none,
     next_page_token,
@@ -4689,7 +4690,6 @@ async def confluence_spaces(request: Request):
         limit=limit,
         size=len(results),
         total=total,
-        head=("spaceKey",),
     )
     return {
         "results": results,
@@ -5483,9 +5483,6 @@ async def confluence_content_list(request: Request):
         limit=limit,
         size=len(rows),
         total=total,
-        head=("spaceKey",),
-        marked=("postingDay",),
-        trail_first=("orderby", "title", "type"),
     )
     return {"results": results, "start": start, "limit": limit, "size": len(rows), "_links": links}
 
@@ -9364,69 +9361,23 @@ def _cql_cursor(served: list, matched: list, position: int) -> str | None:
     return quote(f"_t_{payload}_h_W10=", safe="")
 
 
-def _confluence_carried(
-    request: Request,
-    *,
-    first: tuple[str, ...] = ("expand",),
-    own: tuple[str, ...] = (),
-    head: tuple[str, ...] = (),
-    marked: tuple[str, ...] = (),
-    trail_first: tuple[str, ...] = (),
-) -> tuple[str, str, str, str]:
-    """The request's other parameters, split into what leads everything else in a page link, what
-    leads `limit`/`start`, what follows a link's marker and what trails `start`.
+def _confluence_sent(request: Request) -> dict[str, list[str]]:
+    """The request's parameters as a page link carries them: each name to its values, as the request
+    spelt both in the raw query string.
 
-    Measured 2026-09-17 and 2026-09-22: `expand` leads `limit`/`start`, and on `prev` it leads the
-    marker as well. Where a name real does not read lands is a Java map's iteration order rather
-    than a rule — `bogus` after the marker, `zebra` ahead of it, `nonce` and `cql` after `start`,
-    each on its own request — so the names in ``first`` lead and everything else trails in the
-    order the caller sent it, which reproduces the `cql` and `nonce` cases and not the other two.
-
-    ``head`` names what a route's links carry ahead of all of that, the marker and `expand`
-    included: `space` carries `spaceKey` there, on `next`, `prev` and `self` alike, whichever order
-    it was sent in beside `expand` (measured 2026-10-12).
-
-    ``own`` names what the route writes into its links itself, so it is not carried as well.
-
-    ``marked`` names what rides after a link's marker and the names in ``first``, ahead of
-    `limit`, and ``trail_first`` what leads the parameters after `start`, in that order whichever
-    order they were sent in. Both are `content`'s, measured on 2026-12-08: its `next` carried
-    `spaceKey`, the marker, `expand`, `postingDay`, `limit`, `start`, `orderby`, `type`, and its
-    `prev` `spaceKey`, `expand`, the marker, `postingDay`, `limit`, `start`, `orderby`, `type`,
-    with `orderby`, `type` and `spaceKey` sent in other orders too. On 2026-12-09 its `self`
-    carried `spaceKey`, `expand`, `postingDay`, `orderby`, `type`, `status`, sent in the opposite
-    order, and its `next` and `self` `orderby`, `title`, `type`, `status`, sent as `title`,
-    `type`, `orderby`, `status`.
-
-    Each parameter is carried as the request spelt it, name and value, from the raw query string.
     Measured on `content` and `space` on 2026-10-15: a bare or escaped comma, a lower-case `%2c`,
     `+`, `%7E`, `~`, `;` and an escaped name (`%65xpand`) came back as sent, a name sent without
-    `=` came back with one, and an empty part or name was dropped. The names compared here are the
-    spelt ones too, as real's are: `l%69mit=1` is read as `limit` and still carried, and
-    `%65xpand` and `sp%61ceKey`, read as `expand` and `spaceKey`, land where other names do
-    (measured 2026-10-16).
+    `=` came back with one, and an empty part or name was dropped. A name is the spelt one, as
+    real's is: `l%69mit=1` is read as `limit` and still carried, and `%65xpand` and `sp%61ceKey`,
+    read as `expand` and `spaceKey`, are not placed as those are (measured 2026-10-16). A name sent
+    twice has its values together (measured 2026-12-16).
     """
-    front, lead, after_marker, trail = [], [], [], []
+    sent: dict[str, list[str]] = {}
     for part in request.scope["query_string"].decode("latin-1").split("&"):
         name, _, value = part.partition("=")
-        if not name or name in ("limit", "start", "next", "prev", *own):
-            continue
-        if name in head:
-            front.append(f"{name}={value}")
-        elif name in first:
-            lead.append(f"{name}={value}")
-        elif name in marked:
-            after_marker.append(f"{name}={value}")
-        else:
-            trail.append(f"{name}={value}")
-    order = {name: i for i, name in enumerate(trail_first)}
-    trail.sort(key=lambda part: order.get(part.partition("=")[0], len(order)))
-    return (
-        "&".join(front) + "&" if front else "",
-        "&".join(lead) + "&" if lead else "",
-        "&".join(after_marker) + "&" if after_marker else "",
-        "&".join(trail),
-    )
+        if name:
+            sent.setdefault(name, []).append(value)
+    return sent
 
 
 def _confluence_envelope(
@@ -9440,9 +9391,6 @@ def _confluence_envelope(
     cursor: str | None = None,
     sent_cursor: str | None = None,
     reached: int | None = None,
-    head: tuple[str, ...] = (),
-    marked: tuple[str, ...] = (),
-    trail_first: tuple[str, ...] = (),
 ) -> dict:
     """`_links` as every paged Confluence listing answers it: `base`, `context` and `self` on every
     page, plus `next`/`prev` from :func:`backlot.pagination.confluence_page_links`.
@@ -9459,38 +9407,38 @@ def _confluence_envelope(
     three hops at `limit=0`, `1` and `2`: the sent one is not carried the way other parameters are,
     so `self` holds no cursor and `next` the new one alone, and `prev` is where it goes back out.
 
-    ``head``, ``marked`` and ``trail_first`` are passed to :func:`_confluence_carried`, which says
-    where those parameters ride. `self` carries them where `next` does, without the marker,
-    `limit` and `start`.
+    `self` has its parameters in the order the page's own `next`, or else its `prev`, has them, the
+    names that link adds counted in the size of the map. The CQL search's `next` can hold a `cursor`
+    its `prev` does not, and which of the two sizes real's `self` has there is not known. A page
+    with neither had 32 buckets from 12 names on, `start` counted where it was sent and `limit` not
+    (measured 2026-12-16). The map grows at 13 names, so that is its order with a marker beside them.
     """
-    own = () if sent_cursor is None else ("cursor",)
-    front, lead, after_marker, trail = _confluence_carried(
-        request, own=own, head=head, marked=marked, trail_first=trail_first
+    written = ("limit", "start", "next", "prev", *(() if sent_cursor is None else ("cursor",)))
+    sent = _confluence_sent(request)
+    carried = {name: values for name, values in sent.items() if name not in written}
+    links = confluence_page_links(
+        route,
+        start,
+        limit,
+        size,
+        total,
+        carried,
+        cursor,
+        quote(sent_cursor, safe="") if sent_cursor else None,
+        reached,
     )
-    query = "&".join(p.rstrip("&") for p in (front, lead, after_marker, trail) if p)
-    links = {
+    if links:
+        placed = next(iter(links.values())).partition("?")[2]
+    else:
+        beside = {"start": sent["start"]} if "start" in sent else {}
+        placed = confluence_link_query({**carried, **beside, "next": ["true"]})
+    query = "&".join(part for part in placed.split("&") if part.partition("=")[0] in carried)
+    return {
         "base": f"{_site(request)}/wiki",
         "context": "/wiki",
         "self": f"{_site(request)}/wiki{route}" + (f"?{query}" if query else ""),
+        **links,
     }
-    sent = quote(sent_cursor, safe="") if sent_cursor else None
-    links.update(
-        confluence_page_links(
-            route,
-            start,
-            limit,
-            size,
-            total,
-            lead,
-            trail,
-            cursor,
-            sent,
-            reached,
-            head=front,
-            marked=after_marker,
-        )
-    )
-    return links
 
 
 def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) -> None:

@@ -3191,9 +3191,9 @@ def test_count_search_agrees_with_what_search_pages(ov_db):
 
 @pytest.mark.parametrize("indexed", [True, False])
 def test_search_with_no_limit_returns_every_match(ov_db, monkeypatch, indexed):
-    for n in range(30):
+    for n in range(1001):
         row = {"channel": "incidents", "ts": f"4000000000.{n:06d}", "created_ts": 4000000000}
-        row |= {"author_email": "ava@acme.com", "content": "gateway " * (n + 1)}
+        row |= {"author_email": "ava@acme.com", "content": "gateway " * (n % 30 + 1)}
         store.insert_document(ov_db, "slack", row)
     if not indexed:
         monkeypatch.setattr(store, "_has_fts", lambda conn, source: False)
@@ -3202,10 +3202,8 @@ def test_search_with_no_limit_returns_every_match(ov_db, monkeypatch, indexed):
         hits = store.search_documents(ov_db, "gateway", "slack", **page)
         return [(h["channel"], h["ts"]) for h in hits]
 
-    every = found(limit=1000)
-    assert len(every) == store.count_search(ov_db, "gateway", "slack") > 30
-    assert store.count_search(ov_db, "gateway", "slack", cap=30) == 30
-    assert store.count_search(ov_db, "gateway", "slack", cap=None) == len(every)
+    every = found(limit=2000)
+    assert len(every) == store.count_search(ov_db, "gateway", "slack") > 1000
     assert found(limit=None) == every
     assert found(limit=None, offset=28) == every[28:]
 

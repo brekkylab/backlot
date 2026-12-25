@@ -15,6 +15,8 @@ from urllib.parse import quote, quote_plus
 from fastapi import Query
 from pydantic import BeforeValidator
 
+from backlot import gdocs
+
 # --- opaque offset cursor (Slack next_cursor, Gmail/Drive pageToken, Jira token) ---
 
 
@@ -462,19 +464,29 @@ def github_cursor_link_header(
 # --- Confluence: start/limit + relative _links.next -----------------------------
 
 
+def confluence_link_query(params: dict[str, list]) -> str:
+    """``params``, each name's values together, in the order a Confluence link writes them.
+
+    That is the order a `java.util.HashMap` holding the names is read in
+    (:func:`backlot.gdocs._java_hash_order`), each name hashed as it is spelt. Measured on Confluence
+    Cloud on 2026-12-16 over 174 requests naming up to 31 parameters each, on `content`, `space`,
+    `search` and `child/page`, `child/comment`, `child/attachment` and `label` under `content/{id}`:
+    the order of all 87 `next` and 67 `prev` links and of the 173 `self` links whose request was
+    written down in full.
+    """
+    return "&".join(f"{name}={v}" for name in gdocs._java_hash_order(params) for v in params[name])
+
+
 def confluence_page_links(
     path: str,
     start: int,
     limit: int,
     size: int,
     total: int,
-    before: str = "",
-    after: str = "",
+    carried: dict[str, list[str]] | None = None,
     cursor: str | None = None,
     sent_cursor: str | None = None,
     reached: int | None = None,
-    head: str = "",
-    marked: str = "",
 ) -> dict:
     """The `next` and `prev` every paged Confluence listing answers, literal for literal.
 
@@ -498,33 +510,31 @@ def confluence_page_links(
     - `next` is built before `prev`, because real emits `_links` alphabetically and a caller
       reading key order sees `next` first.
 
-    ``head``, ``before`` and ``after`` are the request's other parameters, split where
-    :func:`backlot.routers.atlassian._confluence_carried` says real puts them. ``head`` leads
-    `next` and `prev`, ahead of the marker; the CQL search, whose `prev` leads with
-    ``sent_cursor``, passes none. ``marked`` rides after the marker and ahead of `limit` on both
-    links, behind ``before`` on `next` (`content`'s `postingDay`).
+    ``carried`` is the request's other parameters, each name's values as the request spelt them. A
+    link holds them, then its marker, `limit` and `start`, and the CQL search's a `cursor`, in the
+    order :func:`confluence_link_query` writes them: two names in one bucket stay in that order, so
+    `postingDay` comes ahead of `limit` (measured 2026-12-16).
 
-    ``cursor`` and ``sent_cursor`` are the CQL search's. ``cursor`` rides `next` alone, between the
-    marker and `limit`. ``sent_cursor`` is the one the request brought, and it changes `prev`,
-    measured 2026-09-23: `prev` leads with it, ahead of `expand` and the marker, is answered at
-    `start=0` as well, and its own `limit` is the request's rather than the rows skipped, so
-    `?cursor=…&limit=5&start=2` answers `prev` of `cursor=…&prev=true&limit=5&start=0`.
+    ``cursor`` and ``sent_cursor`` are the CQL search's. ``cursor`` rides `next` alone.
+    ``sent_cursor`` is the one the request brought, and it changes `prev`, measured 2026-09-23:
+    `prev` carries it, is answered at `start=0` as well, and its own `limit` is the request's rather
+    than the rows skipped, so `?cursor=…&limit=5&start=2` answers `prev` of
+    `cursor=…&prev=true&limit=5&start=0`.
     """
+
+    def link(marker: str, limit: int, start: int, cursor: str | None) -> str:
+        params = {**(carried or {}), marker: ["true"], "limit": [limit], "start": [start]}
+        if cursor:
+            params["cursor"] = [cursor]
+        return f"{path}?{confluence_link_query(params)}"
+
     links = {}
-    lead = (f"cursor={cursor}&" if cursor else "") + before
-    tail = f"&{after}" if after else ""
     nxt = start + size
     if (nxt if reached is None else reached) < total:
-        links["next"] = f"{path}?{head}next=true&{lead}{marked}limit={limit}&start={nxt}{tail}"
-    if sent_cursor:
-        links["prev"] = (
-            f"{path}?cursor={sent_cursor}&{before}prev=true&{marked}limit={limit}"
-            f"&start={max(0, start - limit)}{tail}"
-        )
-    elif start > 0:
+        links["next"] = link("next", limit, nxt, cursor)
+    if sent_cursor or start > 0:
         prev_start = max(0, start - limit)
-        links["prev"] = (
-            f"{path}?{head}{before}prev=true&{marked}limit={start - prev_start}"
-            f"&start={prev_start}{tail}"
+        links["prev"] = link(
+            "prev", limit if sent_cursor else start - prev_start, prev_start, sent_cursor
         )
     return links

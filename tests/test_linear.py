@@ -860,7 +860,8 @@ def test_linear_priority_is_linears_numeric_scale(client, admin_h):
 def test_linear_comments_connection_on_an_issue(client, admin_h):
     r = gql(
         client,
-        '{ issue(id: "ENG-101") { comments { nodes { body user { email } onBehalfOf { id } } } } }',
+        '{ issue(id: "ENG-101") { comments { nodes { body user { email } onBehalfOf { id } '
+        "sourceActor { type } } } } }",
         admin_h,
     )
     nodes = r.json()["data"]["issue"]["comments"]["nodes"]
@@ -868,6 +869,8 @@ def test_linear_comments_connection_on_an_issue(client, admin_h):
     assert nodes[0]["user"]["email"] == "bob@acme.com"
     # A user-authored comment answers `onBehalfOf: null` (api.linear.app, `comments`, 2026-11-12).
     assert [c["onBehalfOf"] for c in nodes] == [None, None]
+    # So does `sourceActor` (measured in `linear_resolvers._comment`).
+    assert [c["sourceActor"] for c in nodes] == [None, None]
 
 
 def test_linear_by_id_relation_roots_answer(client, admin_h):
@@ -4012,11 +4015,45 @@ def test_forms_outside_the_measured_grammar_are_refused(fclient, literal):
 # --- nested object filters -------------------------------------------------------------
 
 
+def test_linear_user_flags_follow_the_caller_on_users_and_issues(fclient):
+    admin = {"Authorization": fclient.__dict__["_admin"]}
+    users = fclient.get("/_meta/users", headers=admin).json()
+    rows = [
+        ("users", "{isMe: {eq: true}}", ["bob@acme.com"]),
+        ("users", "{isMe: {eq: null}}", ["ava@acme.com", "mia@acme.com"]),
+        ("users", "{isMe: {neq: null}}", ["ava@acme.com", "mia@acme.com"]),
+        ("users", "{isMe: {eq: true, neq: true}}", []),
+        ("issues", "{assignee: {isMe: {eq: true}}}", ["ENG-1"]),
+        ("issues", "{assignee: {isMe: {eq: false}}}", []),
+        ("issues", "{assignee: {isMe: {eq: null}}}", []),
+        ("issues", "{assignee: {isMe: {neq: true}}}", ["DES-1", "ENG-2"]),
+        ("issues", "{assignee: {isMe: {neq: false}}}", ALL),
+        ("issues", "{assignee: {isMe: {eq: true, neq: true}}}", []),
+        ("issues", "{assignee: {app: {neq: false}}}", ["DES-1", "ENG-2"]),
+        ("issues", "{assignee: {isMe: {}}}", ALL),
+        ("issues", "{assignee: {active: {eq: true}, admin: {eq: false}}}", ["ENG-1"]),
+        ("issues", "{assignee: {or: [{isMe: {eq: true}}, {null: true}]}}", ALL),
+        ("issues", "{and: [{creator: {isMe: {neq: true}, owner: {eq: false}}}]}", ALL),
+        ("issues", "{and: [{assignee: {isMe: {eq: true}}}]}", ["ENG-1"]),
+    ]
+    headers = {"Authorization": linear_user_token(users, "bob@acme.com")}
+    answered, expected = [], []
+    for root, literal, want in rows:
+        field = "email" if root == "users" else "identifier"
+        query = "{ %s(filter: %s) { nodes { %s } } }" % (root, literal, field)
+        body = gql(fclient, query, headers).json()
+        assert "errors" not in body, body["errors"]
+        answered.append((literal, sorted(n[field] for n in body["data"][root]["nodes"])))
+        expected.append((literal, want))
+    assert answered == expected
+
+
 def test_nested_filters_on_relations(fclient):
     assert ids(fclient, '{state: {name: {eq: "Done"}}}') == ["ENG-2"]
     assert ids(fclient, '{team: {key: {eq: "DES"}}}') == ["DES-1"]
     assert ids(fclient, '{project: {name: {eq: "runtime"}}}') == ["ENG-1", "ENG-2"]
     assert ids(fclient, '{assignee: {email: {eq: "bob@acme.com"}}}') == ["ENG-1"]
+    assert ids(fclient, "{assignee: {isMe: {eq: true}}}") == []
     assert ids(fclient, "{assignee: {null: true}}") == ["DES-1", "ENG-2"]
     assert ids(fclient, "{project: {null: true}}") == ["DES-1"]
 
@@ -4275,6 +4312,9 @@ def matched_nodes(fclient, query: str, path: tuple[str, ...], field: str) -> lis
 # constrains nothing makes the whole `or` constrain nothing.
 _USERS = ["ava@acme.com", "bob@acme.com", "mia@acme.com"]
 _USER_OR_CELLS = [
+    ("{isMe: {eq: true}}", []),
+    ("{active: {eq: true}, admin: {eq: false}, app: {eq: false}, owner: {eq: false}}", _USERS),
+    ("{or: [{app: {eq: true}}, {active: {neq: true}}]}", []),
     ('{or: [{name: {eq: "Ava"}, email: {eq: "bob@acme.com"}}]}', _USERS[:2]),
     ('{name: {eq: "Ava"}, email: {eq: "bob@acme.com"}}', []),
     ('{and: [{name: {eq: "Ava"}, email: {eq: "bob@acme.com"}}]}', []),
@@ -5369,6 +5409,8 @@ LINEAR_TYPES = {
     "IssueFilter.id": "IssueIDComparator",
     "NullableProjectFilter.id": "EntityIdentifierIDComparator",
     "UserSortInput.name": "UserNameSort",
+    # the integration, application or automation a comment came through
+    "Comment.sourceActor": "ActorBot",
     # selected by `@linear/sdk`'s own Team, Project and Document fragments
     "Document.generalAccess": "DocumentShareRole",
     "Document.personalUser": "User",

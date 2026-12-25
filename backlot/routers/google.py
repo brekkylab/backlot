@@ -2511,7 +2511,7 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                 # `-newer_than:x` and `-older_than:5` each answered every message on 2026-11-23,
                 # and on 2026-12-16 `-newer_than:999999999999999d` and
                 # `-older_than:999999999999999d` every one. Trailing quotes do not un-read it:
-                # `30d`.
+                # `newer_than:30d"` answers as `30d`.
                 if not m.group(0).startswith("-"):
                     ops.setdefault(_GMAIL_NOTHING, []).append(value)
                 return " "

@@ -16856,6 +16856,53 @@ _GMAIL_LONG_RUN_ROWS = [
             "threads": (400, _GMAIL_FAILED_PRECONDITION),
         },
     ),
+    # sizes with a unit, in the operators `_GMAIL_RUN_SIZE_IN` names
+    ("larger:" + "0" * 600 + "1M", []),
+    ("larger:" + "0" * 600 + "100K", []),
+    ("size:" + "0" * 600 + "100kb", []),
+    ("smaller:" + "0" * 600 + "100K", ["plan", "lunch", "reply"]),
+    (
+        "larger:" + "9" * 521 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600 + "K",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "smaller:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "size:" + "9" * 600 + "MB",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "-larger:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
     ("x" * 521, []),
     ("x" * 522 + " rollout", []),
     ("x" * 522 + ' "rollout"', []),
@@ -28867,3 +28914,57 @@ def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_RFC822MSGID_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+_ESF_THREE = ("0", "SAMEORIGIN", "nosniff")
+
+
+@pytest.mark.parametrize(
+    "method,target,headers,server",
+    [
+        ("GET", "/drive/v3/about", {}, "ESF"),
+        ("GET", "/drive/v3/about", {"Authorization": "Bearer x"}, "ESF"),
+        ("GET", "/drive/v3/about?$.xgafv=x", {}, "ESF"),
+        ("GET", "/drive/v3/about", {"Content-Encoding": "zz"}, "ESF"),
+        ("GET", "/drive/v3/about?callback=a.b", {}, "ESF"),
+        ("GET", "/drive/v3/about/", {}, "ESF"),
+        ("GET", "/drive/v3/files/", "admin", "ESF"),
+        ("HEAD", "/drive/v3/files", "admin", "ESF"),
+        ("GET", "/gmail/v1/users/me/profile/", {}, "ESF"),
+        ("GET", "/gmail/v1/users/me/profile", {}, "ESF"),
+        ("GET", "/drive/v3/nope?x=1", {}, "ESF"),
+        ("GET", "/gmail/v1/nope", {}, "ESF"),
+        ("GET", "/drive/v3/files", "admin", "ESF"),
+        ("GET", "/docs/v1/documents/nope", "admin", "ESF"),
+        ("GET", "/sheets/v4/spreadsheets/nope", "admin", "ESF"),
+        ("GET", "/gmail/v1/users/me/profile", "admin", "ESF"),
+        ("GET", "/drive", {}, None),
+        ("GET", "/upload/drive/v3/files", {}, "UploadServer"),
+    ],
+)
+def test_an_answer_real_names_esf_carries_the_headers_beside_it(
+    client, admin_h, method, target, headers, server
+):
+    """``backlot.main._NameGooglesFrontEnd``, where the measurement is: the answers naming no
+    `Server` or `UploadServer` have none of the three."""
+    r = client.request(method, target, headers=admin_h if headers == "admin" else headers)
+    three = tuple(
+        r.headers.get(name)
+        for name in ("x-xss-protection", "x-frame-options", "x-content-type-options")
+    )
+    assert r.headers.get("server") == server
+    assert three == (_ESF_THREE if server == "ESF" else (None, None, None))
+
+
+def test_a_batch_names_esf_on_itself_and_on_none_of_its_parts(client, admin_h):
+    """``backlot.main._NameGooglesFrontEnd``, where the measurement is."""
+    body = "--b\r\nContent-Type: application/http\r\n\r\nGET /drive/v3/about\r\n\r\n--b--\r\n"
+    r = client.post(
+        "/batch/drive/v3",
+        content=body,
+        headers={**admin_h, "content-type": "multipart/mixed; boundary=b"},
+    )
+    assert r.status_code == 200
+    assert r.headers["server"] == "ESF"
+    assert r.headers.get_list("x-content-type-options") == ["nosniff"]
+    assert "ESF" not in r.text and "nosniff" not in r.text

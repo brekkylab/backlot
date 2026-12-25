@@ -1946,6 +1946,13 @@ _GMAIL_RUN_DIGIT_IN = re.compile(
     r'(?i:(?:after|before|newer|older|larger|smaller|size):"?[()\[\]]*)\Z'
 )
 
+# The operators whose value also keeps a run of digits and then a `K`, `KB`, `M` or `MB`, read by
+# `_gmail_long_runs`: the size reads as a shorter one does, the leading zeros as none. Measured
+# against gmail.googleapis.com on 2026-12-24: `larger:` with 600 zeros in front of 1M answered as
+# `larger:1M` did, `size:` with them in front of 100kb as `larger:100K`, and `larger:` with 521 or
+# 600 nines and an `M` the 400.
+_GMAIL_RUN_SIZE_IN = re.compile(r'(?i:(?:larger|smaller|size):"?[()\[\]]*)\Z')
+
 
 def _gmail_long_runs(q: str) -> str:
     """``q`` with each run of 522 or more ASCII letters and digits left out, and with it the
@@ -1955,7 +1962,8 @@ def _gmail_long_runs(q: str) -> str:
     `{…}` group is open at the end of its term, and the next term holds a letter, digit, `_` or `&`
     and is no `-` term, `NOT` or operator `_GMAIL_KEYS` names, a `(` or `{` in front of it aside. A
     run in the value of an operator `_GMAIL_RUN_KEPT_IN` names stays too, and so does one of digits
-    alone in the value of an operator `_GMAIL_RUN_DIGIT_IN` names. An address or `subject:` operator
+    alone in the value of an operator `_GMAIL_RUN_DIGIT_IN` names, or of digits and then a `K`,
+    `KB`, `M` or `MB` in that of one `_GMAIL_RUN_SIZE_IN` names. An address or `subject:` operator
     whose value was the run goes with it, and so does a run of `NOT`s in front of a term left out;
     an `after:`, `before:`, `newer:` or `older:` one is the word it spells.
 
@@ -1983,6 +1991,8 @@ def _gmail_long_runs(q: str) -> str:
         if run is None or _GMAIL_RUN_KEPT_IN.search(term[: run.start()]):
             continue
         if _GMAIL_RUN_DIGIT_IN.search(term[: run.start()]) and re.fullmatch("[0-9]+", run.group()):
+            continue
+        if _GMAIL_RUN_SIZE_IN.search(term[: run.start()]) and _GMAIL_SIZE.fullmatch(run.group()):
             continue
         head, tail = term[: run.start()], term[run.end() :]
         after = terms[i + 1][2].lstrip("({") if i + 1 < len(terms) else ""

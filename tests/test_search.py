@@ -297,16 +297,21 @@ def test_gmail_folder_query_sees_the_label_a_message_is_served_under(db):
 
 def test_gmail_relative_date_parse():
     # newer_than:/older_than: are operators (relative age), NOT free text — so they neither leak
-    # into the FTS term nor drop the real free-text term beside them.
+    # into the FTS term nor drop the real free-text term beside them. `_gmail_rel_secs` names
+    # the day the age reaches, so its answer moves with the clock.
+    import datetime
+
     from backlot.routers.google import _gmail_rel_secs, _parse_gmail_q
 
     free, ops = _parse_gmail_q("quarterly newer_than:5d older_than:1y")
     assert free == "quarterly"
     assert ops["newer_than"] == ["5d"] and ops["older_than"] == ["1y"]
-    assert _gmail_rel_secs("2d") == 2 * 86400
-    assert _gmail_rel_secs("3m") == 3 * 30 * 86400
-    assert _gmail_rel_secs("1y") == 365 * 86400
+    now = datetime.datetime.now(datetime.timezone.utc)
+    assert abs(_gmail_rel_secs("2d") - (now - datetime.timedelta(days=2)).timestamp()) < 2
+    assert abs(_gmail_rel_secs("1y") - now.replace(year=now.year - 1).timestamp()) < 2
     assert _gmail_rel_secs("bogus") is None
+    assert _gmail_rel_secs("1000000d") is None
+    assert _gmail_rel_secs("9" * 4301 + "d") is None
 
 
 def test_gmail_relative_date_query_not_zeroed(db):
@@ -316,8 +321,10 @@ def test_gmail_relative_date_query_not_zeroed(db):
 
     total = len(_gmail_query(db, None, None, ""))  # whole (admin-visible) mailbox
     assert total > 0
-    # a window wide enough to contain every message == the full set (parsed + honored, not zeroed)
-    assert len(_gmail_query(db, None, None, "newer_than:3650000d")) == total
+    # a window wide enough to contain every message — an age whose day still falls inside
+    # `datetime`'s years, per the docstring of `_gmail_rel_secs` — == the full set (parsed +
+    # honored, not zeroed)
+    assert len(_gmail_query(db, None, None, "newer_than:700000d")) == total
     # "older than ~10000 years ago" excludes everything, but is a real filter — not a parse failure
     assert len(_gmail_query(db, None, None, "older_than:3650000d")) == 0
 

@@ -17212,6 +17212,71 @@ def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+#: An age whose day falls before 0001-01-01, one with more digits than `int` reads, and one whose
+#: day reaches the years 27 to 45 and so names a day in the 2000s — each as the docstring of
+#: `_gmail_rel_secs`, the comment at `_GMAIL_REL` and the age comment in `_parse_gmail_q` read
+#: it. The corpus holds `plan`, `lunch` and `after` older than 30 days and `recent` within them.
+_GMAIL_LONG_AGE_ROWS = [
+    ("newer_than:1000000d", []),
+    ("older_than:1000000d", []),
+    ("-newer_than:1000000d", ["plan", "lunch", "after", "recent"]),
+    ("-older_than:1000000d", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:" + "9" * 15 + "d", []),
+    ("older_than:" + "9" * 15 + "d", []),
+    ("-newer_than:" + "9" * 15 + "d", ["plan", "lunch", "after", "recent"]),
+    ("-older_than:" + "9" * 15 + "d", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:" + "0" * 4300 + "30d", ["recent"]),
+    ("older_than:" + "0" * 4300 + "30d", ["plan", "lunch", "after"]),
+    ("newer_than:" + "9" * 4301 + "d", []),
+    ("newer_than:723545d", []),
+    ("older_than:723545d", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:24311m", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:24312m", []),
+    ("older_than:24312m", []),
+]
+
+
+def test_gmail_an_age_reaching_before_the_first_year_or_into_the_first_century(tmp_path):
+    """Each row is how the docstring of `_gmail_rel_secs`, the comment at `_GMAIL_REL` and the age
+    comment in `_parse_gmail_q` read its query, over both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": content,
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for doc_id, title, content in [
+            ("plan", "Rollout plan", "the rollout is attached"),
+            ("lunch", "Lunch", "Friday?"),
+            ("after", "R&D sync", "see after the meeting"),
+        ]
+    ]
+    # The message within 30 days, dated from now so the row never goes stale.
+    records.append(
+        {
+            "source_type": "gmail",
+            "doc_id": "recent",
+            "mailbox": "ava",
+            "title": "Soon",
+            "content": "bring snacks",
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": (
+                datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    )
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_LONG_AGE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 _GMAIL_STRAY_QUOTE_ROWS = [
     ('""', ["plan", "lunch"]),
     ('"()"', ["plan", "lunch"]),

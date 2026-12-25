@@ -34,7 +34,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 from starlette.routing import Match
 
-from backlot import auth, gdocs, store, synth
+from backlot import auth, gdocs, published, store, synth
 from backlot.acl import Caller
 from backlot.config import get_settings
 from backlot.errors import atlassian as errors_atlassian
@@ -9558,28 +9558,13 @@ unmatched_router = APIRouter(prefix="/atlassian", include_in_schema=False)
 _PACKAGE = Path(__file__).resolve().parent.parent
 
 
-def _operations(rows) -> tuple[tuple[str, re.Pattern[str]], ...]:
-    """(method, vendor-path pattern) for each `METHOD /path` row, each `{}` one path segment."""
-    operations = []
-    for row in rows:
-        method, path = row.split(" ", 1)
-        pattern = "[^/]+".join(re.escape(part) for part in path.split("{}"))
-        operations.append((method, re.compile(pattern)))
-    return tuple(operations)
-
-
-def _published_not_served(source: str) -> tuple[tuple[str, re.Pattern[str]], ...]:
-    """The operations the vendor publishes and no route here serves: the baseline's ``missing``
-    operations, read off the file as ``backlot.published`` reads them, so an operation the vendor
-    adds reaches :func:`unmatched_path` once the baseline acknowledges it; a route added here wins
-    over :func:`unmatched_path` whatever the file says."""
-    baseline = _PACKAGE / "fidelity" / "baseline" / f"{source}.json"
-    entries = json.loads(baseline.read_text(encoding="utf-8"))["operations"]
-    return _operations(e["operation"] for e in entries if e["status"] == "missing")
-
-
-_JIRA_PUBLISHED = _published_not_served("jira") + _operations(errors_atlassian.JIRA_V2_SPELLINGS)
-_CONFLUENCE_PUBLISHED = _published_not_served("confluence")
+#: The operations the vendor publishes and no route here serves: each baseline's ``missing``
+#: operations, so an operation the vendor adds reaches :func:`unmatched_path` once the baseline
+#: acknowledges it; a route added here wins over :func:`unmatched_path` whatever the file says.
+_JIRA_PUBLISHED = published.not_served("jira") + published.operations(
+    errors_atlassian.JIRA_V2_SPELLINGS
+)
+_CONFLUENCE_PUBLISHED = published.not_served("confluence")
 #: What real answers before each Jira operation of those runs, operation by operation;
 #: ``scripts/gen_jira_unserved.py`` writes the file from Jira's documents and says how that was
 #: measured. A `/rest/api/2` spelling of a ``refused`` row is refused as its row is; the generator
@@ -9596,7 +9581,9 @@ _JIRA_REFUSED = {
 _JIRA_ENTRIES = {**_JIRA_REFUSED, **_JIRA_UNSERVED["run"]}
 _JIRA_OPERATIONS = tuple(
     (row, method, pattern)
-    for row, (method, pattern) in zip(_JIRA_ENTRIES, _operations(_JIRA_ENTRIES), strict=True)
+    for row, (method, pattern) in zip(
+        _JIRA_ENTRIES, published.operations(_JIRA_ENTRIES), strict=True
+    )
 )
 #: The operations at a served route's path whose own lookup real runs next: an issue's `PUT` and
 #: `DELETE` and its comments' `POST` reach :func:`_require_issue`, and a project role's three writes
@@ -9685,8 +9672,8 @@ _CONFLUENCE_JAXRS_WRITES = tuple(
         ("DELETE", "atlassian-connect/1/app/module/dynamic"),
     )
 )
-_CONFLUENCE_JAXRS = _operations(_CONFLUENCE_JAXRS_WRITES)
-_CONFLUENCE_JAXRS_UNTYPED = _operations(
+_CONFLUENCE_JAXRS = published.operations(_CONFLUENCE_JAXRS_WRITES)
+_CONFLUENCE_JAXRS_UNTYPED = published.operations(
     row for row in _CONFLUENCE_JAXRS_WRITES if "/settings/lookandfeel" in row
 )
 #: The JAX-RS GETs of :data:`_CONFLUENCE_NOT_PERMITTED_GETS` and the two `contentbody/convert`
@@ -9696,7 +9683,7 @@ _CONFLUENCE_JAXRS_UNTYPED = _operations(
 #: is Tomcat's 400 page, each with no credential and with one. The one is `settings/lookandfeel`,
 #: untyped on its GET as on its writes (:data:`_CONFLUENCE_JAXRS_UNTYPED`): any type reaches the
 #: caller check, and only the header Jersey cannot read is refused.
-_CONFLUENCE_JAXRS_GETS = _operations(
+_CONFLUENCE_JAXRS_GETS = published.operations(
     [
         *(f"GET /wiki/rest/{path}" for path in _CONFLUENCE_NOT_PERMITTED_GETS),
         # measured 2026-10-22: `text/plain` was the empty 415 and `foo` Tomcat's 400 page on both,
@@ -9705,12 +9692,12 @@ _CONFLUENCE_JAXRS_GETS = _operations(
         "GET /wiki/rest/api/contentbody/convert/async/bulk/tasks",
     ]
 )
-_CONFLUENCE_JAXRS_GETS_UNTYPED = _operations(["GET /wiki/rest/api/settings/lookandfeel"])
+_CONFLUENCE_JAXRS_GETS_UNTYPED = published.operations(["GET /wiki/rest/api/settings/lookandfeel"])
 #: The two of them that ran with no credential: `[]` at 200 and a 404 for an id naming nothing.
 _CONFLUENCE_JAXRS_RUN = tuple(row for row in _CONFLUENCE_JAXRS_WRITES if "/contentbody/" in row)
 #: ``_CONFLUENCE_JAXRS_RUN`` as operations, for :func:`unmatched_path`: real runs these writes, so a
 #: route serving the GET on their path is no reason to answer them with a 405.
-_CONFLUENCE_CONVERSION_WRITES = _operations(_CONFLUENCE_JAXRS_RUN)
+_CONFLUENCE_CONVERSION_WRITES = published.operations(_CONFLUENCE_JAXRS_RUN)
 
 #: The Confluence services whose refusal of a caller with no credential is
 #: ``errors.atlassian.CONFLUENCE_NOT_PERMITTED_BODY`` rather than the one every other operation
@@ -9719,7 +9706,7 @@ _CONFLUENCE_CONVERSION_WRITES = _operations(_CONFLUENCE_JAXRS_RUN)
 #: that body, 42 the other, and two ran (:data:`_CONFLUENCE_RUN_ANONYMOUSLY`); and the JAX-RS
 #: writes (:data:`_CONFLUENCE_JAXRS_WRITES`) answered it too. No field of the vendor's document
 #: separates the two refusals, so the services are named.
-_CONFLUENCE_NOT_PERMITTED = _operations(
+_CONFLUENCE_NOT_PERMITTED = published.operations(
     [
         *(f"GET /wiki/rest/{path}" for path in _CONFLUENCE_NOT_PERMITTED_GETS),
         *(row for row in _CONFLUENCE_JAXRS_WRITES if row not in _CONFLUENCE_JAXRS_RUN),
@@ -9731,7 +9718,7 @@ _CONFLUENCE_CONNECT_MODULES = "/wiki/rest/atlassian-connect/1/app/module/dynamic
 #: reads answered 200 with one, on 2026-09-30; the three writes, which a 405 here names in its
 #: `Allow` (``errors.atlassian.method_not_allowed``), answered the refusal with a JSON body, a
 #: `text/plain` one and none alike on 2026-10-13, and were sent with no credential alone.
-_CONFLUENCE_OUTSIDE_THE_DOCUMENT = _operations(
+_CONFLUENCE_OUTSIDE_THE_DOCUMENT = published.operations(
     (
         *(
             f"GET /wiki/rest/api/{path}"
@@ -9764,13 +9751,13 @@ _CONFLUENCE_OUTSIDE_THE_DOCUMENT = _operations(
 #: under `text/html`, of a non-administrator's 415 for a `text/plain` body and 403; under
 #: `/rest/api/3`, so were `text/*`, `application/problem+json` and `application/x-json`, and an
 #: `OPTIONS` under `text/html` or `application/xml` was not refused.
-_JIRA_OUTSIDE_THE_DOCUMENT = _operations(errors_atlassian.JIRA_OUTSIDE_THE_DOCUMENT)
+_JIRA_OUTSIDE_THE_DOCUMENT = published.operations(errors_atlassian.JIRA_OUTSIDE_THE_DOCUMENT)
 #: The `Allow` real sends on that `OPTIONS`, spelt as all thirteen sent it on 2026-12-17; the one of
 #: 2026-10-13 sent `PUT,DELETE,OPTIONS`.
 _JIRA_OUTSIDE_THE_DOCUMENT_OPTIONS_ALLOW = "DELETE,PUT,OPTIONS"
 #: The two GETs the same sweep found running with no credential, a 200 with `[]` and a 400 for an
 #: id that does not match the service's pattern, and the two JAX-RS writes beside them.
-_CONFLUENCE_RUN_ANONYMOUSLY = _operations(
+_CONFLUENCE_RUN_ANONYMOUSLY = published.operations(
     (
         "GET /wiki/rest/api/contentbody/convert/async/bulk/tasks",
         "GET /wiki/rest/api/contentbody/convert/async/{}",
@@ -9815,14 +9802,14 @@ _CONFLUENCE_CONSUMES = tuple(
             ("application/json",),
         ),
     )
-    for method, pattern in _operations(rows)
+    for method, pattern in published.operations(rows)
 )
 
 #: The three Confluence attachment writes a credentialled caller reaches past the caller's refusal,
 #: which ``errors.atlassian.refuse_a_credentialled_attachment_write`` answers. They are the
 #: `multipart/form-data` rows of :data:`_CONFLUENCE_CONSUMES`, named here because the refusal is
 #: theirs alone, not every operation that consumes the type.
-_CONFLUENCE_ATTACHMENT_WRITES = _operations(
+_CONFLUENCE_ATTACHMENT_WRITES = published.operations(
     [
         "POST /wiki/rest/api/content/{}/child/attachment",
         "PUT /wiki/rest/api/content/{}/child/attachment",
@@ -9837,7 +9824,7 @@ _CONFLUENCE_ATTACHMENT_WRITES = _operations(
 #: the 63 the baseline lists and the six of :data:`_CONFLUENCE_OUTSIDE_THE_DOCUMENT`, this one did,
 #: the 21 JAX-RS ones :data:`_CONFLUENCE_NOT_PERMITTED` and :data:`_CONFLUENCE_RUN_ANONYMOUSLY` name
 #: answered the 406 with no body, and the other 47 Tomcat's page.
-_CONFLUENCE_REFUSED_BY_ACCEPT = _operations(
+_CONFLUENCE_REFUSED_BY_ACCEPT = published.operations(
     f"{method} /wiki/rest/api/space/{{}}/label" for method in ("GET", "POST", "DELETE")
 )
 
@@ -9940,7 +9927,7 @@ def _confluence_refusal(request: Request, vendor_path: str) -> Response | None:
 #: :data:`_CONFLUENCE_OUTSIDE_THE_DOCUMENT` names drew a 406 for `application/json` that day.
 _CONFLUENCE_PRODUCES = tuple(
     (method, pattern, ("application/zip", "text/csv"))
-    for method, pattern in _operations(["GET /wiki/rest/api/audit/export"])
+    for method, pattern in published.operations(["GET /wiki/rest/api/audit/export"])
 )
 
 
@@ -10751,9 +10738,9 @@ async def unmatched_path(request: Request, rest: str) -> Response:
     served = _some_atlassian_route_matches(request)
     if served and request.method == "OPTIONS":
         return _options_answer(request)
-    published = await _published_answer(request, vendor_path)
-    if published is not None:
-        return published
+    answer = await _published_answer(request, vendor_path)
+    if answer is not None:
+        return answer
     if served and not _is(_CONFLUENCE_CONVERSION_WRITES, request.method, vendor_path):
         raise errors_atlassian.method_not_allowed(_echoed_path(request), request.method)
     if errors_atlassian.is_confluence(path):

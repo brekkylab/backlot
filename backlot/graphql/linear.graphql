@@ -573,6 +573,7 @@ type Comment {
   agentSession: AgentSession
   reactions: [Reaction!]!
   botActor: ActorBot
+  sourceActor: ActorBot
   resolvingComment: Comment
   documentContent: DocumentContent
   syncedWith: [ExternalEntityInfo!]

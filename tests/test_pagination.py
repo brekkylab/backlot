@@ -283,9 +283,8 @@ def test_confluence_page_links():
     assert pg.confluence_page_links(path, 100, 25, 0, 3) == {
         "prev": f"{path}?prev=true&limit=25&start=75"
     }
-    # `expand` rides both links, but sorts differently on each side: `next=true` still leads, while
-    # on `prev` the marker does not, so `expand` lands ahead of it there.
-    expanded = pg.confluence_page_links(path, 1, 1, 1, 3, "expand=description&")
+    # `expand` rides both links, behind `next=true` and ahead of `prev=true`
+    expanded = pg.confluence_page_links(path, 1, 1, 1, 3, {"expand": ["description"]})
     assert expanded == {
         "next": f"{path}?next=true&expand=description&limit=1&start=2",
         "prev": f"{path}?expand=description&prev=true&limit=1&start=0",
@@ -294,7 +293,7 @@ def test_confluence_page_links():
     # `expand`, and with one sent `prev` answers at `start=0` and keeps the request's `limit`
     search = "/rest/api/search"
     assert pg.confluence_page_links(
-        search, 0, 0, 0, 4, "expand=space&", cursor="NEW", sent_cursor="SENT"
+        search, 0, 0, 0, 4, {"expand": ["space"]}, cursor="NEW", sent_cursor="SENT"
     ) == {
         "next": f"{search}?next=true&cursor=NEW&expand=space&limit=0&start=0",
         "prev": f"{search}?cursor=SENT&expand=space&prev=true&limit=0&start=0",

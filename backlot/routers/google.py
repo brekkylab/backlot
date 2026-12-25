@@ -44,6 +44,7 @@ from backlot import (
     gdocs,
     gsheets,
     protojson,
+    published,
     store,
     synth,
     utf8_escapes,
@@ -535,28 +536,27 @@ _BASELINES = Path(__file__).resolve().parent.parent / "fidelity" / "baseline"
 _EDITOR_MOUNTS = (("/v4/", "/sheets"), ("/v1/documents", "/docs"), ("/v1/presentations", "/slides"))
 
 
-def _published_not_served() -> tuple[tuple[str, re.Pattern[str]], ...]:
-    """The two Google baselines' `missing` operations, and Drive v2's `about`, as (method, path
-    pattern), each at the path Backlot mounts it on and each `{}` one path segment."""
-    operations = []
-    for source in ("gmail", "google_drive"):
-        entries = json.loads((_BASELINES / f"{source}.json").read_text(encoding="utf-8"))[
-            "operations"
-        ]
-        for e in entries:
-            if e["status"] != "missing":
-                continue
-            method, path = e["operation"].split(" ", 1)
-            mount = next((m for spelled, m in _EDITOR_MOUNTS if path.startswith(spelled)), "")
-            pattern = "[^/]+".join(re.escape(part) for part in (mount + path).split("{}"))
-            operations.append((method, re.compile(pattern)))
-    # Drive v2's `about`, which no baseline lists: with no credential it answered the 401 of an
-    # operation on 2026-11-27 (UTC), where `/drive/v2/nope` was the front end's 404 page.
-    operations.append(("GET", re.compile(r"/drive/v2/about")))
-    return tuple(operations)
+def _mounted(row: str) -> str:
+    """A baseline's `METHOD /path` row with its path as Backlot mounts it."""
+    method, path = row.split(" ", 1)
+    mount = next((m for spelled, m in _EDITOR_MOUNTS if path.startswith(spelled)), "")
+    return f"{method} {mount}{path}"
 
 
-_PUBLISHED_NOT_SERVED = _published_not_served()
+# The two Google baselines' `missing` operations, and Drive v2's `about`, as (method, path
+# pattern), each at the path Backlot mounts it on.
+_PUBLISHED_NOT_SERVED = published.operations(
+    [
+        *(
+            _mounted(row)
+            for source in ("gmail", "google_drive")
+            for row in published.missing_operations(source)
+        ),
+        # Drive v2's `about`, which no baseline lists: with no credential it answered the 401 of an
+        # operation on 2026-11-27 (UTC), where `/drive/v2/nope` was the front end's 404 page.
+        "GET /drive/v2/about",
+    ]
+)
 
 
 #: The scope key the Google query is left on as it was sent, by ``backlot.main``'s

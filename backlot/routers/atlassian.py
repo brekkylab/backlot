@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import binascii
 import calendar
+import copy
 import hashlib
 import json
 import math
@@ -4371,8 +4372,8 @@ def _space_description(container: str, subs: set[str]) -> dict:
     return out
 
 
-# The expansions a space serves here. Real serves three more, `lookAndFeel`, `roles` and
-# `typeSettings`; they add no member here and stay in `_expandable`.
+# The expansions a space serves here. Real serves two more, `lookAndFeel` and `roles`; they add no
+# member here and stay in `_expandable`.
 _SPACE_EXPANSIONS = frozenset(
     (
         "description",
@@ -4385,13 +4386,14 @@ _SPACE_EXPANSIONS = frozenset(
         "permissions",
         "settings",
         "theme",
+        "typeSettings",
     )
 )
 
 # The keys of a space in real's order, measured on Confluence Cloud on 2026-12-15 on one personal
 # and one global space, in the single read and in the listing, with every expansion together. Each
-# expansion alone put its member at the same place. The three members not served here stand after
-# `permissions` (`roles`), `settings` (`lookAndFeel`) and `history` (`typeSettings`).
+# expansion alone put its member at the same place. The two members not served here stand after
+# `permissions` (`roles`) and `settings` (`lookAndFeel`); `typeSettings` stands after `history`.
 _SPACE_KEYS = (
     "id",
     "ari",
@@ -4409,9 +4411,35 @@ _SPACE_KEYS = (
     "status",
     "settings",
     "history",
+    "typeSettings",
     "_expandable",
     "_links",
 )
+
+# The type settings `expand=typeSettings` serves on a space. Measured on Confluence Cloud on
+# 2026-12-15 on a global space, in real's order. A corpus says nothing about which content types or
+# features a space enables, so every space is served these.
+_SPACE_TYPE_SETTINGS = {
+    "enabledContentTypes": {
+        "isBlogsEnabled": False,
+        "isDatabasesEnabled": True,
+        "isLivePagesEnabled": True,
+        "isWhiteboardsEnabled": True,
+        "isSlidesEnabled": True,
+        "isEmbedsEnabled": True,
+        "isFoldersEnabled": True,
+        "isSmartFoldersEnabled": False,
+    },
+    "enabledFeatures": {
+        "isAnalyticsEnabled": False,
+        "isAutomationEnabled": False,
+        "isCalendarsEnabled": False,
+        "isQuestionsEnabled": False,
+        "isShortcutsEnabled": False,
+        "isAppsEnabled": True,
+        "isContentManagerEnabled": False,
+    },
+}
 
 # The operations `expand=operations` serves on a space, in real's order. Measured on Confluence
 # Cloud on 2026-12-15 on a global space. They are what the caller may do there: on a personal space
@@ -4430,8 +4458,8 @@ _SPACE_OPERATIONS = (
 def _space_members(
     request: Request, container: str, key: str, space_id: int, home_row, wanted
 ) -> dict:
-    """The members `identifiers`, `icon`, `metadata`, `operations`, `settings` and `history` add to
-    a space, each named by ``wanted``. `theme` adds none, on real too.
+    """The members `identifiers`, `icon`, `metadata`, `operations`, `settings`, `history` and
+    `typeSettings` add to a space, each named by ``wanted``. `theme` adds none, on real too.
 
     Measured on Confluence Cloud on 2026-12-15 on `space/{key}`, on one personal and one global
     space:
@@ -4442,7 +4470,11 @@ def _space_members(
     - `metadata`: an `_expandable` of `recentWatcherConnection`, `recentCommenterConnection` and
       `labels`. `metadata.labels` serves `labels` ahead of it and takes its name off it. Backlot
       serves no labelled spaces (:func:`confluence_spaces`' `label`), so `results` is empty. Real
-      serves the other two to an `expand` that names them, and this server does not.
+      serves the other two to an `expand` that names them, so does this server: measured on
+      2026-12-15, `metadata.recentWatcherConnection` and `metadata.recentCommenterConnection` each
+      add that member, `{"results": [], "size": 0}` on a space without one, and take its name off
+      the `_expandable`. Which comments count as recent was not measured, so both are empty here.
+    - `typeSettings`: :data:`_SPACE_TYPE_SETTINGS`.
     - `history`: `createdBy` and `createdDate`. A corpus dates no space, so they are those of the
       home page the caller is served (:func:`_space_homepage`): on the three spaces of the site the
       two had one creator and were created within two seconds. With no home page the caller can see,
@@ -4474,6 +4506,10 @@ def _space_members(
         if any(sub.partition(".")[0] == "labels" for sub in wanted["metadata"]):
             out["metadata"]["labels"] = {"results": [], "start": 0, "limit": 200, "size": 0}
             names.remove("labels")
+        for name in ("recentWatcherConnection", "recentCommenterConnection"):
+            if any(sub.partition(".")[0] == name for sub in wanted["metadata"]):
+                out["metadata"][name] = {"results": [], "size": 0}
+                names.remove(name)
         out["metadata"]["_expandable"] = dict.fromkeys(names, "")
     if "operations" in wanted:
         out["operations"] = [
@@ -4492,6 +4528,8 @@ def _space_members(
             "createdBy": _conf_user(author, site),
             "createdDate": synth.rfc3339_millis(created),
         }
+    if "typeSettings" in wanted:
+        out["typeSettings"] = copy.deepcopy(_SPACE_TYPE_SETTINGS)
     return out
 
 

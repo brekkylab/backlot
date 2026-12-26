@@ -4418,7 +4418,9 @@ _SPACE_KEYS = (
 
 # The type settings `expand=typeSettings` serves on a space. Measured on Confluence Cloud on
 # 2026-12-15 on a global space, in real's order. A corpus says nothing about which content types or
-# features a space enables, so every space is served these.
+# features a space enables, so every space is served these. A personal space measured differed in
+# four `true` features (`isBlogsEnabled`, `isAutomationEnabled`, `isCalendarsEnabled`,
+# `isShortcutsEnabled`); this server serves only global spaces, so it does not model those.
 _SPACE_TYPE_SETTINGS = {
     "enabledContentTypes": {
         "isBlogsEnabled": False,
@@ -4473,7 +4475,10 @@ def _space_members(
       serves the other two to an `expand` that names them, so does this server: measured on
       2026-12-15, `metadata.recentWatcherConnection` and `metadata.recentCommenterConnection` each
       add that member, `{"results": [], "size": 0}` on a space without one, and take its name off
-      the `_expandable`. Which comments count as recent was not measured, so both are empty here.
+      the `_expandable`. Which comments count as recent was not measured, so both are empty here. The
+      global space's real `recentCommenterConnection` held one user, which this server does not
+      serve: the notion of "recent" is unmeasured, so the connection is served empty, as on a
+      personal space.
     - `typeSettings`: :data:`_SPACE_TYPE_SETTINGS`.
     - `history`: `createdBy` and `createdDate`. A corpus dates no space, so they are those of the
       home page the caller is served (:func:`_space_homepage`): on the three spaces of the site the

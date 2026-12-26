@@ -13910,28 +13910,30 @@ def test_confluence_space_expands_typesettings_and_the_two_recent_connections(cl
         return client.get(f"{api}/space/{key}", params={"expand": expand}, headers=admin_h).json()
 
     settings = read("typeSettings")["typeSettings"]
-    assert {k: list(v) for k, v in settings.items()} == {
-        "enabledContentTypes": [
-            "isBlogsEnabled",
-            "isDatabasesEnabled",
-            "isLivePagesEnabled",
-            "isWhiteboardsEnabled",
-            "isSlidesEnabled",
-            "isEmbedsEnabled",
-            "isFoldersEnabled",
-            "isSmartFoldersEnabled",
-        ],
-        "enabledFeatures": [
-            "isAnalyticsEnabled",
-            "isAutomationEnabled",
-            "isCalendarsEnabled",
-            "isQuestionsEnabled",
-            "isShortcutsEnabled",
-            "isAppsEnabled",
-            "isContentManagerEnabled",
-        ],
+    # The global space's values, as measured in issue #1898.
+    expected = {
+        "enabledContentTypes": {
+            "isBlogsEnabled": False,
+            "isDatabasesEnabled": True,
+            "isLivePagesEnabled": True,
+            "isWhiteboardsEnabled": True,
+            "isSlidesEnabled": True,
+            "isEmbedsEnabled": True,
+            "isFoldersEnabled": True,
+            "isSmartFoldersEnabled": False,
+        },
+        "enabledFeatures": {
+            "isAnalyticsEnabled": False,
+            "isAutomationEnabled": False,
+            "isCalendarsEnabled": False,
+            "isQuestionsEnabled": False,
+            "isShortcutsEnabled": False,
+            "isAppsEnabled": True,
+            "isContentManagerEnabled": False,
+        },
     }
-    assert all(isinstance(v, bool) for g in settings.values() for v in g.values())
+    assert settings == expected
+    assert [list(g) for g in settings.values()] == [list(g) for g in expected.values()]
     for name, others in (
         ("recentWatcherConnection", ["recentCommenterConnection", "labels"]),
         ("recentCommenterConnection", ["recentWatcherConnection", "labels"]),

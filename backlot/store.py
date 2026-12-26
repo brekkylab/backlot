@@ -4906,6 +4906,18 @@ def github_comment_counts(conn, repo, visible_ids=None) -> dict[int, int]:
     )
 
 
+def github_conversation_counts(conn, repo) -> dict[int, int]:
+    """Document number -> its conversation comments, the number an issue serves as `comments`, for
+    every document of one repo that has any."""
+    return dict(
+        conn.execute(
+            "SELECT number, COUNT(*) FROM github_comments WHERE repo = ? AND path IS NULL"
+            " GROUP BY number",
+            (repo,),
+        ).fetchall()
+    )
+
+
 def count_repo_files(conn, repo, visible_ids=None) -> int:
     clause, cp = _acl_clause("github", tbl="t", visible_ids=visible_ids)
     head, hp = _file_head_clause(visible_ids)

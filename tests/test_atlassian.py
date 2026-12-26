@@ -15243,6 +15243,7 @@ _PROBLEM = errors_atlassian.PROBLEM_JSON
 _JAXRS_XML = errors_atlassian.JAXRS_XML_MEDIA_TYPE
 _PAGE = errors_atlassian.HTML_MEDIA_TYPE
 _JIRA_PAGE = errors_atlassian.JIRA_SITE_HTML_MEDIA_TYPE
+_WEB_APP = 'text/html; charset="utf-8"'
 
 
 @pytest.mark.parametrize(
@@ -15290,6 +15291,20 @@ _JIRA_PAGE = errors_atlassian.JIRA_SITE_HTML_MEDIA_TYPE
             "{site}/login?application=confluence&dest-url=%2Fwiki%2Fnope",
             None,
         ),
+        # but under `spaces/` one with a credential gets the web app's page, whatever the key, and
+        # one with none gets it where the path holds an encoded slash or backslash
+        ("/atlassian/wiki/spaces/NOSUCH", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/spaces/{space}/overview", False, 200, _WEB_APP, None, None),
+        (
+            "/atlassian/wiki/spaces/NOSUCH",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2Fspaces%2FNOSUCH",
+            None,
+        ),
+        ("/atlassian/wiki/spaces/NO%2FSUCH", True, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/spaces/A%5CB", True, 200, _WEB_APP, None, None),
         # an escape in the path, and an escaped `?` beside a query (``unmatched_path``)
         (
             "/atlassian/wiki/nope%20x",
@@ -15387,7 +15402,8 @@ def test_atlassian_answers_by_which_mount_the_path_is_under(
     """Pins the answer each mount gives: Jira's RFC 7807 under ``errors.atlassian.JIRA_REST``, the
     JAX-RS 404 under Confluence's API mount and at a REST plugin mount, a product's page where
     ``backlot.routers.atlassian._confluence_serves_html`` says real answers one, the Confluence web
-    app's login redirect for a caller with no credential, and outside both mounts what
+    app's login redirect for a caller with no credential, its page under `spaces/`
+    (``backlot.routers.atlassian._confluence_web_app_page``), and outside both mounts what
     ``backlot.routers.atlassian._site_surface`` answers. The pages are stubs with real's status and
     media type, and the caching is what ``backlot.routers.atlassian.vendor_headers`` and
     ``backlot.routers.atlassian._confluence_not_found`` say. So the mount decides the shape, not
@@ -15413,6 +15429,8 @@ def test_atlassian_answers_by_which_mount_the_path_is_under(
     assert r.headers["content-type"] == media_type
     if status == 404 and media_type in (_PAGE, _JIRA_PAGE):
         assert r.text == errors_atlassian.HTML_NOT_FOUND
+    if media_type == _WEB_APP:
+        assert r.text == routers_atlassian._CONFLUENCE_WEB_PAGE
 
 
 @pytest.mark.parametrize("version", [2, 3])
@@ -15821,9 +15839,12 @@ _FRONT_DOOR_ROWS = [
         for path in (
             *("/wiki?b=[x", "/wiki/?b=[x", "/wiki/home?b=[x", "/wiki/HOME?b=[x"),
             *("/wiki/home/?b=[x", "/wiki/search?b=[x", "/wiki/Search?b=[x"),
-            *("/wiki/spaces/X?b=[x", "/wiki/SPACES/X?b=[x"),
-            *("/wiki/spaces/X[x", "/wiki/SPACES/X[x", "//wiki/spaces/X[x"),
+            *("/wiki/SPACES/X?b=[x", "/wiki/SPACES/X[x"),
         )
+    ],
+    *[
+        ("GET", path, 200, None, 'text/html; charset="utf-8"')
+        for path in ("/wiki/spaces/X?b=[x", "/wiki/spaces/X[x", "//wiki/spaces/X[x")
     ],
     ("GET", "/rest/api/3/nope<img>", 404, None, errors_atlassian.PROBLEM_JSON),
     ("GET", "/rest/api/3/nope</style>", 404, None, errors_atlassian.PROBLEM_JSON),
@@ -15860,8 +15881,9 @@ _FRONT_DOOR_ROWS = [
     ("GET", "/rest/api/3/issue/nope%C3%A9x", 404, None, errors_atlassian.JIRA_JSON_MEDIA_TYPE),
     ("GET", "/rest/api/3/serverInfo%C3%A9", 404, None, errors_atlassian.PROBLEM_JSON),
     ("GET", "/wiki/rest/api/space/nope%80x", 404, None, "application/json"),
-    # the web app answers `spaces/` itself (real's single-page app at 200, which is not copied)
-    ("GET", "/wiki/spaces/NO%2FSUCH", 404, None, "text/html;charset=UTF-8"),
+    # the web app answers `spaces/` itself (real's single-page app at 200, which is a stub here
+    # and under `SPACES/` is not copied)
+    ("GET", "/wiki/spaces/NO%2FSUCH", 200, None, 'text/html; charset="utf-8"'),
     ("GET", "/wiki/SPACES/NO%2FSUCH", 404, None, "text/html;charset=UTF-8"),
 ]
 

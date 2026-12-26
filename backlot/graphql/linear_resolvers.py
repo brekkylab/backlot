@@ -988,6 +988,10 @@ def _comment(row, info) -> dict:
         "projectUpdateId": None,
         "agentSession": None,
         "botActor": None,
+        # Null because the corpus does not record what a comment came through. On real, null beside a
+        # `user` says the user wrote it directly in Linear (api.linear.app, introspection and the
+        # `comments` root, 2026-12-24).
+        "sourceActor": None,
         "resolvingComment": None,
         "documentContent": None,
         "syncedWith": None,

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import bisect
+import calendar
 import datetime
 import hashlib
 import html
@@ -44,6 +45,7 @@ from backlot import (
     gdocs,
     gsheets,
     protojson,
+    published,
     store,
     synth,
     utf8_escapes,
@@ -535,28 +537,27 @@ _BASELINES = Path(__file__).resolve().parent.parent / "fidelity" / "baseline"
 _EDITOR_MOUNTS = (("/v4/", "/sheets"), ("/v1/documents", "/docs"), ("/v1/presentations", "/slides"))
 
 
-def _published_not_served() -> tuple[tuple[str, re.Pattern[str]], ...]:
-    """The two Google baselines' `missing` operations, and Drive v2's `about`, as (method, path
-    pattern), each at the path Backlot mounts it on and each `{}` one path segment."""
-    operations = []
-    for source in ("gmail", "google_drive"):
-        entries = json.loads((_BASELINES / f"{source}.json").read_text(encoding="utf-8"))[
-            "operations"
-        ]
-        for e in entries:
-            if e["status"] != "missing":
-                continue
-            method, path = e["operation"].split(" ", 1)
-            mount = next((m for spelled, m in _EDITOR_MOUNTS if path.startswith(spelled)), "")
-            pattern = "[^/]+".join(re.escape(part) for part in (mount + path).split("{}"))
-            operations.append((method, re.compile(pattern)))
-    # Drive v2's `about`, which no baseline lists: with no credential it answered the 401 of an
-    # operation on 2026-11-27 (UTC), where `/drive/v2/nope` was the front end's 404 page.
-    operations.append(("GET", re.compile(r"/drive/v2/about")))
-    return tuple(operations)
+def _mounted(row: str) -> str:
+    """A baseline's `METHOD /path` row with its path as Backlot mounts it."""
+    method, path = row.split(" ", 1)
+    mount = next((m for spelled, m in _EDITOR_MOUNTS if path.startswith(spelled)), "")
+    return f"{method} {mount}{path}"
 
 
-_PUBLISHED_NOT_SERVED = _published_not_served()
+# The two Google baselines' `missing` operations, and Drive v2's `about`, as (method, path
+# pattern), each at the path Backlot mounts it on.
+_PUBLISHED_NOT_SERVED = published.operations(
+    [
+        *(
+            _mounted(row)
+            for source in ("gmail", "google_drive")
+            for row in published.missing_operations(source)
+        ),
+        # Drive v2's `about`, which no baseline lists: with no credential it answered the 401 of an
+        # operation on 2026-11-27 (UTC), where `/drive/v2/nope` was the front end's 404 page.
+        "GET /drive/v2/about",
+    ]
+)
 
 
 #: The scope key the Google query is left on as it was sent, by ``backlot.main``'s
@@ -1338,6 +1339,18 @@ _GMAIL_FREE_TERM = re.compile(r'[^ "]*"[^"]*"[^ "]*|[^ ]+')
 _GMAIL_SEPARATOR_ONLY = re.compile(r'[^\w&"()]+')
 
 
+def _gmail_two_digit_year(moment: datetime.datetime, now: datetime.datetime) -> datetime.datetime:
+    """`moment` with a year from 1 to 99 read as real reads it, the rule the `_GMAIL_DATE_KEYS`
+    comment measures: in the 1900s if that puts it at most 80 years back, and in the 2000s if not.
+    A date's moment is the start of its day."""
+    if not 0 < moment.year < 100:
+        return moment
+    moment = moment.replace(year=moment.year + 1900)
+    if moment < now.replace(year=now.year - 80):
+        moment = moment.replace(year=moment.year + 100)
+    return moment
+
+
 def _gmail_q_date(v: str) -> str | None:
     """The epoch seconds an `after:` or `before:` value in a search names, or None for a value real
     answers with nothing (the reading the comment at `_GMAIL_DATE_KEYS` measures)."""
@@ -1355,13 +1368,9 @@ def _gmail_q_date(v: str) -> str | None:
             year, month, mday = (int(n.lstrip("0") or 0) for n in (y, mo, d))
         except ValueError:  # a digit run too long for `int` to read, a date real cannot name
             continue
-        if 0 < year < 100:
-            now = datetime.datetime.now(datetime.timezone.utc)
-            year += 1900
-            if (year, month, mday) <= (now.year - 80, now.month, now.day):
-                year += 100
         try:
             day = datetime.datetime(year, month, mday, tzinfo=datetime.timezone.utc)
+            day = _gmail_two_digit_year(day, datetime.datetime.now(datetime.timezone.utc))
         except (ValueError, OverflowError):
             continue
         return str(int(day.timestamp()))
@@ -1946,6 +1955,13 @@ _GMAIL_RUN_DIGIT_IN = re.compile(
     r'(?i:(?:after|before|newer|older|larger|smaller|size):"?[()\[\]]*)\Z'
 )
 
+# The operators whose value also keeps a run of digits and then a `K`, `KB`, `M` or `MB`, read by
+# `_gmail_long_runs`: the size reads as a shorter one does, the leading zeros as none. Measured
+# against gmail.googleapis.com on 2026-12-24: `larger:` with 600 zeros in front of 1M answered as
+# `larger:1M` did, `size:` with them in front of 100kb as `larger:100K`, and `larger:` with 521 or
+# 600 nines and an `M` the 400.
+_GMAIL_RUN_SIZE_IN = re.compile(r'(?i:(?:larger|smaller|size):"?[()\[\]]*)\Z')
+
 
 def _gmail_long_runs(q: str) -> str:
     """``q`` with each run of 522 or more ASCII letters and digits left out, and with it the
@@ -1955,7 +1971,8 @@ def _gmail_long_runs(q: str) -> str:
     `{…}` group is open at the end of its term, and the next term holds a letter, digit, `_` or `&`
     and is no `-` term, `NOT` or operator `_GMAIL_KEYS` names, a `(` or `{` in front of it aside. A
     run in the value of an operator `_GMAIL_RUN_KEPT_IN` names stays too, and so does one of digits
-    alone in the value of an operator `_GMAIL_RUN_DIGIT_IN` names. An address or `subject:` operator
+    alone in the value of an operator `_GMAIL_RUN_DIGIT_IN` names, or of digits and then a `K`,
+    `KB`, `M` or `MB` in that of one `_GMAIL_RUN_SIZE_IN` names. An address or `subject:` operator
     whose value was the run goes with it, and so does a run of `NOT`s in front of a term left out;
     an `after:`, `before:`, `newer:` or `older:` one is the word it spells.
 
@@ -1983,6 +2000,8 @@ def _gmail_long_runs(q: str) -> str:
         if run is None or _GMAIL_RUN_KEPT_IN.search(term[: run.start()]):
             continue
         if _GMAIL_RUN_DIGIT_IN.search(term[: run.start()]) and re.fullmatch("[0-9]+", run.group()):
+            continue
+        if _GMAIL_RUN_SIZE_IN.search(term[: run.start()]) and _GMAIL_SIZE.fullmatch(run.group()):
             continue
         head, tail = term[: run.start()], term[run.end() :]
         after = terms[i + 1][2].lstrip("({") if i + 1 < len(terms) else ""
@@ -2484,11 +2503,15 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
                     ops.setdefault(_GMAIL_NOTHING, []).append(value)
                 return " "
             if key in _GMAIL_AGE_NEGATION and _gmail_rel_secs(value.rstrip('"')) is None:
-                # An age Gmail cannot read matches nothing — `newer_than:x`, `newer_than:5`,
-                # `older_than:x` and `older_than:5` each answered no messages on a Workspace
-                # mailbox on 2026-11-22 — and negated it matches everything: `-newer_than:x` and
-                # `-older_than:5` each answered every message on 2026-11-23. Trailing quotes do not
-                # un-read it: `newer_than:30d"` answers as `30d`.
+                # An age Gmail cannot read, or one whose day falls before 0001-01-01, matches
+                # nothing — `newer_than:x`, `newer_than:5`, `older_than:x` and `older_than:5` each
+                # answered no messages on a Workspace mailbox on 2026-11-22, and on 2026-12-16 so
+                # did `newer_than:1000000d`, `older_than:1000000d`, `newer_than:999999999999999d`
+                # and an age with more digits than `int` reads — and negated it matches everything:
+                # `-newer_than:x` and `-older_than:5` each answered every message on 2026-11-23,
+                # and on 2026-12-16 `-newer_than:999999999999999d` and
+                # `-older_than:999999999999999d` every one. Trailing quotes do not un-read it:
+                # `newer_than:30d"` answers as `30d`.
                 if not m.group(0).startswith("-"):
                     ops.setdefault(_GMAIL_NOTHING, []).append(value)
                 return " "
@@ -2670,6 +2693,28 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             and not _GMAIL_SEPARATOR_ONLY.fullmatch(t)
         ]
         words = ["not" if _GMAIL_NOT_GLUE.fullmatch(t) else t for t in words]
+        # An unquoted `the`, in any case, is left out where another word stands in the same run of
+        # words, which a `NOT`, the term after one and a term with a `-` in front end. Measured
+        # against gmail.googleapis.com, comparing `messages.list` id sets. On 2026-12-17 `the x`,
+        # `x the`, `the "x"`, `(x ) the`, `(x the`, `("x" the)` and `(the )x` answered the ids of
+        # `x`, where `the`, `x "the"`, `x -the`, `the -x`, `x NOT -the`, `the NOT -x`, `the NOT x`,
+        # `{x the}`, `(the )` and `the)` searched it. On 2026-12-24 `THE x`, `The x`, `x the.` and
+        # `x 'the'` answered the ids of `x`; `the x -y`, `x the -y`, `-y the x` and `the x NOT y`
+        # those of `x -y`; and `x -y the`, `the -y x`, `x NOT y the`, `x NOT -y the` and
+        # `x "a the b"` searched it. An operator, a `{…}` or a `-(…)` between the two ends the run
+        # as well (`x in:inbox the` searched it), and is out of the words read here.
+        terms = _GMAIL_FREE_TERM.findall(" ".join(words))
+        ends = [
+            i
+            for i, t in enumerate(terms)
+            if t.startswith("-")
+            or any(map(_GMAIL_NOT_TERM.fullmatch, terms[max(i - 1, 0) : i + 1]))
+        ]
+        words = []
+        for start, end in zip([0, *(i + 1 for i in ends)], [*ends, len(terms)]):
+            run = terms[start:end]
+            others = [t for t in run if not re.fullmatch(r'[^\w&"+]*the[^\w&"+]*', t, re.I)]
+            words += (others or run) + terms[end : end + 1]
         words, nothing = _gmail_not_words(words)
         if nothing:
             ops.setdefault(_GMAIL_NOTHING, []).append(free)
@@ -2690,40 +2735,74 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     return free, ops
 
 
-# Gmail relative-age units for newer_than:/older_than:, in hours. Real Gmail counts calendar
-# months/years, which we can't reproduce without the query's wall-clock calendar; 30 and 365 days
-# are a faithful-enough approximation here (the operators are otherwise honored exactly). An hour
-# is a unit too: `newer_than:720h` and `older_than:720H` answered what `newer_than:30d` and
-# `older_than:30d` answer on a Workspace mailbox on 2026-11-23, where `newer_than:٣٠d` and
-# `newer_than:３０d` answered no messages.
-_GMAIL_REL_UNIT = {"h": 1, "d": 24, "m": 30 * 24, "y": 365 * 24}
+# Gmail relative-age tokens for `newer_than:` and `older_than:`, a run of ASCII digits and one
+# of `h`, `d`, `m` and `y` in either case. An hour is 3600 seconds and a day 86400, and a month
+# and a year move the calendar month and year, as `_gmail_rel_secs` counts them. Measured on a
+# Workspace mailbox: `newer_than:720h` and `older_than:720H` answered what `newer_than:30d` and
+# `older_than:30d` answer on 2026-11-23, where `newer_than:٣٠d` and `newer_than:３０d` answered no
+# messages; on 2026-12-16, `newer_than:24311m` and `newer_than:17759160h` answered every message,
+# the day each reaches being in the year 1, `newer_than:24312m`, `newer_than:739966d` and
+# `newer_than:17759208h` none, their days before the year 1, `newer_than:2000y` the one message
+# `after:0026/12/16` did, its year read as 2026, and `newer_than:723180d` every message, the moment
+# it reaches being 80 years back when its year is read in the 1900s.
 _GMAIL_REL = re.compile(r"([0-9]+)([hdmy])")
+# 0001-01-01T00:00:00Z, the earliest day `datetime` holds. An age whose day falls before it
+# matches nothing in either operator.
+_GMAIL_YEAR_ONE = -62135596800
 
 
 def _gmail_rel_secs(v: str) -> int | None:
-    """Seconds for a Gmail relative-age token like ``5d`` / ``2m`` / ``1y`` (newer_than:/older_than:).
-    None if it isn't a recognized relative token, so callers can ignore it rather than zero out."""
+    """The epoch seconds of the moment a relative-age token like ``5d`` / ``2m`` / ``1y`` reaches,
+    a year below 100 read by `_gmail_two_digit_year`. None for an age real answers with nothing —
+    one whose day falls before 0001-01-01, or a digit run too long for `int` to read — so callers
+    can drop it rather than zero out."""
     m = _GMAIL_REL.fullmatch(v.strip().lower())
-    return int(m.group(1)) * _GMAIL_REL_UNIT[m.group(2)] * 3600 if m else None
+    if m is None:
+        return None
+    digits = m.group(1).lstrip("0")
+    if len(digits) > 4300:  # more digits than `int` reads — and a day before 0001-01-01 either way
+        return None
+    count = int(digits) if digits else 0
+    now = datetime.datetime.now(datetime.timezone.utc)
+    unit = m.group(2)
+    if unit in "hd":
+        seconds = count * (3600 if unit == "h" else 86400)
+        if seconds > now.timestamp() - _GMAIL_YEAR_ONE:
+            return None  # the day the age reaches falls before 0001-01-01
+        day = now - datetime.timedelta(seconds=seconds)
+    else:
+        # a month and a year move the calendar month and year, the day clamped to the month it
+        # lands in
+        if unit == "m":
+            year, month = divmod(now.year * 12 + now.month - 1 - count, 12)
+            month += 1
+        else:
+            year, month = now.year - count, now.month
+        if year < 1:
+            return None  # the day the age reaches falls before 0001-01-01
+        day = now.replace(
+            year=year, month=month, day=min(now.day, calendar.monthrange(year, month)[1])
+        )
+    return int(_gmail_two_digit_year(day, now).timestamp())
 
 
 def _resolve_relative_dates(ops: dict) -> dict:
     """Fold Gmail's relative-age operators into the absolute after:/before: bounds the rest of the
-    pipeline already understands (SQL range push-down + `_gmail_op_match`), anchored to *now* — so
-    newer_than:5d becomes ``after`` (ts >= now-5d) and older_than:5d becomes ``before`` (ts < now-5d).
+    pipeline already understands (SQL range push-down + `_gmail_op_match`), the bound of each age
+    being the day it reaches as `_gmail_rel_secs` reads it — so newer_than:5d becomes ``after``
+    (ts >= the day five days back) and older_than:5d becomes ``before`` (ts < that day).
     Returns ``ops`` unchanged when no relative operator is present."""
     new_secs = [s for v in ops.get("newer_than", []) if (s := _gmail_rel_secs(v)) is not None]
     old_secs = [s for v in ops.get("older_than", []) if (s := _gmail_rel_secs(v)) is not None]
     if not new_secs and not old_secs:
         return ops
-    now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
     ops = {k: list(vs) for k, vs in ops.items()}
     ops.pop("newer_than", None)
     ops.pop("older_than", None)
     # as epoch-second strings, the form `_gmail_q_date` gives every other bound, which the SQL
     # push-down and _gmail_op_match read with `int`
-    ops.setdefault("after", []).extend(str(now - s) for s in new_secs)
-    ops.setdefault("before", []).extend(str(now - s) for s in old_secs)
+    ops.setdefault("after", []).extend(str(s) for s in new_secs)
+    ops.setdefault("before", []).extend(str(s) for s in old_secs)
     return ops
 
 

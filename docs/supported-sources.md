@@ -88,7 +88,12 @@ raised its status with no body. A path no route serves is JAX-RS's own 404 — J
 `application/json` is the first type `Accept` names that JSON or XML matches, ordered by `q` and
 then by how specific each is, the `<status>` XML document otherwise — and a path below `space/` or
 `content/`, or anything under `/wiki` outside the API mount, is the product's HTML 404 page instead;
-a caller with no credential is sent from `/wiki/…` outside `/wiki/rest` to log in. An operation
+a caller with no credential is sent from `/wiki/…` outside `/wiki/rest` to log in. A `GET` under
+`/wiki/spaces/` is the web app's page instead, a stub at 200 on `text/html; charset="utf-8"`: for a
+caller with a credential whatever the key, and for one with none where the path holds an encoded
+slash or backslash. A method a JAX-RS path does not take is an empty 405 whose `Allow` names the
+ones it does, where that was measured: `settings/lookandfeel/custom`, `user/watch/space/{key}`,
+`user/watch` and `contentbody/convert`. An operation
 Confluence publishes that no route here serves answers a `Content-Type` it does not take with its
 415 (or, from the JAX-RS services, with Tomcat's 400 for one they cannot read), whoever the caller
 is; past that it refuses a caller with no credential with a served route's 403, or from a few
@@ -1038,7 +1043,11 @@ own shape, and ahead of the bucket, of the 405 a signed HEAD gets and of a V2 ke
 The same credential check applies to `PUT`, `POST`, `DELETE` and `PATCH` of `?annotation` at a
 key, with or without `annotationName`, after a selector conflict and before body or checksum
 checks. These methods read the first `annotation` value as a GET does: a nonempty value selects
-the ordinary object operation. They do not parse the listing's `max-annotation-results`. GetPart
+the ordinary object operation. They do not parse the listing's `max-annotation-results`. Signed
+with SigV4 and with an `annotationName`, the path names one annotation: `POST` and `PATCH` are
+real's 405 for `OBJECT_ANNOTATION` with `Allow: DELETE, GET, PUT`, and `PUT` and `DELETE` are
+`NoSuchBucket` for a bucket that does not exist, then real's 400
+`UserAnnotationNameMustBeSpecified` for an empty name, then the 501 every write gets. GetPart
 does not take Signature Version 2 either: a V2 credential that verifies is real's 400
 `InvalidRequest` asking for `AWS4-HMAC-SHA256` once the bucket is found, ahead of GetPart's own
 400s, and so is one whose key or signature real does not take, whatever the bucket, where real

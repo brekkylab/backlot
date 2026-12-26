@@ -14,7 +14,6 @@ import base64
 import json
 import math
 import re
-import sys
 import time
 import urllib.parse
 import uuid
@@ -2518,8 +2517,7 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool, highlight: boo
     `_SORT_DIRS`; `highlight` marks what the search matched in each match's text
     (`_marked_texts`).
 
-    `count_search` uses `cap=sys.maxsize` instead of the default 1,000 cap because real Slack
-    counts past 1,000: measured against slack.com/api on 2026-12-23 with `count=100`, both
+    Slack counts past 1,000: measured against slack.com/api on 2026-12-23 with `count=100`, both
     `search.messages` and `search.all` (page 11, 100 matches, no warning) returned `total: 2360`
     and `pages: 24`. Whether real Slack stops counting above 2,360 was not measured."""
     conn = auth.conn(request)
@@ -2548,7 +2546,6 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool, highlight: boo
         ids,
         container=container,
         phrase=phrase,
-        cap=sys.maxsize,
     )
     # Honor Slack's sort: "score" (default) = relevance; "timestamp" = by message time. sort_dir
     # defaults to desc (newest first). Previously Backlot always ranked by relevance regardless.

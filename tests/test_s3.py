@@ -3124,9 +3124,6 @@ _ANNOTATION_WRITE_ROWS = [
         "bearer",
         "no-space",
     )
-    # Signed with SigV4, an `annotationName` reaches the annotation's own operation on real,
-    # which this server does not serve.
-    if credential != "sigv4" or query == "annotation"
 ]
 
 
@@ -3134,7 +3131,9 @@ _ANNOTATION_WRITE_ROWS = [
 @pytest.mark.parametrize("path", [OBJECT_PATH, "/s3/no-such-bucket/k.txt"])
 def test_annotation_writes_require_signature_version_4(live_server, method, path):
     """The annotation credential check in ``object_method_refusal`` precedes the bucket and
-    V2 key/signature verification; V4 and malformed credentials retain their own answers."""
+    V2 key/signature verification; V4 and malformed credentials retain their own answers. Signed
+    with SigV4, an `annotationName` names one annotation: `POST` and `PATCH` are its 405, and `PUT`
+    and `DELETE` go on to the bucket, then the name, then the 501 every write gets."""
     import httpx
 
     base_url, settings = live_server
@@ -3159,7 +3158,7 @@ def test_annotation_writes_require_signature_version_4(live_server, method, path
         if credential == "sigv4-tampered":
             # The mismatch's own members name what was signed; its code is what is asserted.
             fields = {"Code": fields["Code"]}
-        status = 400
+        status, allow = 400, None
         members = {
             "Code": "InvalidRequest",
             "Message": "The authorization mechanism you have provided is not supported. "
@@ -3167,14 +3166,28 @@ def test_annotation_writes_require_signature_version_4(live_server, method, path
         }
         if credential == "sigv4-tampered":
             status, members = 403, {"Code": "SignatureDoesNotMatch"}
-        elif credential == "sigv4":
+        elif credential == "sigv4" and (query == "annotation" or method in ("POST", "PATCH")):
             status = 405
+            resource, allow = (
+                ("OBJECT_ANNOTATIONS", "GET")
+                if query == "annotation"
+                else ("OBJECT_ANNOTATION", "DELETE, GET, PUT")
+            )
             members = {
                 "Code": "MethodNotAllowed",
                 "Message": "The specified method is not allowed against this resource.",
                 "Method": method,
-                "ResourceType": "OBJECT_ANNOTATIONS",
+                "ResourceType": resource,
             }
+        elif credential == "sigv4":
+            # A `PUT` or a `DELETE` of one annotation; the code is what is asserted.
+            if path != OBJECT_PATH:
+                status, code = 404, "NoSuchBucket"
+            elif query.endswith("="):
+                status, code = 400, "UserAnnotationNameMustBeSpecified"
+            else:
+                status, code = 501, "NotImplemented"
+            fields, members = {"Code": fields["Code"]}, {"Code": code}
         elif credential in ("bearer", "no-space"):
             members = {
                 "Code": "InvalidArgument",
@@ -3190,12 +3203,7 @@ def test_annotation_writes_require_signature_version_4(live_server, method, path
             response.headers.get("allow"),
             fields,
         )
-        expected[query, credential] = (
-            status,
-            "application/xml",
-            "GET" if credential == "sigv4" else None,
-            members,
-        )
+        expected[query, credential] = (status, "application/xml", allow, members)
     assert answers == expected
 
 

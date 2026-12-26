@@ -34,12 +34,13 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict
 from starlette.routing import Match
 
-from backlot import auth, gdocs, store, synth
+from backlot import auth, gdocs, published, store, synth
 from backlot.acl import Caller
 from backlot.config import get_settings
 from backlot.errors import atlassian as errors_atlassian
 from backlot.openapi import qp
 from backlot.pagination import (
+    confluence_link_query,
     confluence_page_links,
     decode_cursor_or_none,
     next_page_token,
@@ -1441,8 +1442,7 @@ async def jira_search(request: Request):
         total = len(kept)
         rows = kept[offset : offset + limit]
     elif term:  # text ~ / summary ~ / description ~ → full-text search (FTS), scoped to project
-        # Every match, not the default cap: this total is where the pages end.
-        total = store.count_search(conn, term, "jira", ids, cap=None, container=container)
+        total = store.count_search(conn, term, "jira", ids, container=container)
         rows = store.search_documents(
             conn,
             term,
@@ -4305,15 +4305,7 @@ def _space_homepage(request: Request, conn, row, expand: str) -> dict:
     if "restrictions" in page:
         out["restrictions"] = page["restrictions"]
     out["_expandable"] = page["_expandable"]
-    key = synth.confluence_space_key(row["space"])
-    edit = f"/spaces/{key}/pages/edit-v2/{page['id']}"
-    out["_links"] = {
-        "self": page["_links"]["self"],
-        "tinyui": page["_links"]["tinyui"],
-        "editui": edit,
-        "webui": f"/spaces/{key}/overview",
-        "edituiv2": edit,
-    }
+    out["_links"] = page["_links"]
     return out
 
 
@@ -4698,7 +4690,6 @@ async def confluence_spaces(request: Request):
         limit=limit,
         size=len(results),
         total=total,
-        head=("spaceKey",),
     )
     return {
         "results": results,
@@ -5492,9 +5483,6 @@ async def confluence_content_list(request: Request):
         limit=limit,
         size=len(rows),
         total=total,
-        head=("spaceKey",),
-        marked=("postingDay",),
-        trail_first=("orderby", "title", "type"),
     )
     return {"results": results, "start": start, "limit": limit, "size": len(rows), "_links": links}
 
@@ -5606,7 +5594,7 @@ async def confluence_child_pages(content_id: str, request: Request):
 _CONFLUENCE_COMMENT_LOCATION = "footer"
 
 
-def _confluence_comment(request: Request, content_id: str, comment) -> dict:
+def _confluence_comment(conn, request: Request, page, comment) -> dict:
     ts = (
         comment["created_ts"]
         if comment["created_ts"] is not None
@@ -5619,7 +5607,7 @@ def _confluence_comment(request: Request, content_id: str, comment) -> dict:
         "type": "comment",
         **_confluence_content_aris(cid, "comment"),
         "status": "current",
-        "title": f"Re: {content_id}",
+        "title": f"Re: {page['id']}",
         "body": {
             "storage": {"value": _storage(comment["body"]), "representation": "storage"},
             "view": {"value": _view(comment["body"]), "representation": "view"},
@@ -5632,7 +5620,20 @@ def _confluence_comment(request: Request, content_id: str, comment) -> dict:
             "message": "",
         },
         "extensions": {"location": _CONFLUENCE_COMMENT_LOCATION},
-        "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
+        "_links": _confluence_comment_links(conn, request, page, cid),
+    }
+
+
+def _confluence_comment_links(conn, request: Request, page, cid) -> dict:
+    """A comment's `_links`: the `webui` of its page or blog post with `focusedCommentId`, then
+    `self`. Measured on Confluence Cloud on 2026-12-16 on 351 `child/comment` rows under 62 pages
+    and 8 blog posts."""
+    key = synth.confluence_space_key(page["space"])
+    created = page["created_ts"] if page["created_ts"] is not None else synth.epoch(str(page["id"]))
+    webui = _confluence_webui(request, conn, page, key, page["subtype"] or "page", created)
+    return {
+        "webui": f"{webui}?focusedCommentId={cid}",
+        "self": f"{_site(request)}/wiki/rest/api/content/{cid}",
     }
 
 
@@ -5664,7 +5665,9 @@ async def confluence_comments(content_id: str, request: Request):
         if current_version and include_footer
         else []
     )
-    results = [_confluence_comment(request, content_id, c) for c in comments[start : start + limit]]
+    results = [
+        _confluence_comment(conn, request, parent, c) for c in comments[start : start + limit]
+    ]
     return {
         "results": results,
         "start": start,
@@ -5896,11 +5899,7 @@ def _restriction_operations(
                 if member not in page:
                     continue
                 if member == "version":
-                    first = ("by", "when", "friendlyWhen", "message", "number")
-                    content_page["version"] = {
-                        **{k: page["version"][k] for k in first},
-                        **{k: v for k, v in page["version"].items() if k not in first},
-                    }
+                    content_page["version"] = _confluence_version_by_first(page["version"])
                 else:
                     content_page[member] = page[member]
             content_page["macroRenderedOutput"] = {}
@@ -6312,6 +6311,56 @@ _CHILD_TYPES = (
 )
 
 
+_VERSION_BY_FIRST = ("by", "when", "friendlyWhen", "message", "number")
+
+
+def _confluence_version_by_first(version: dict) -> dict:
+    """``version`` with `by`, `when`, `friendlyWhen`, `message` and `number` first, the order
+    Confluence Cloud serves on `restriction/byOperation`'s `content.version` (2026-12-13) and on
+    `history.lastUpdated` (2026-12-15)."""
+    return {
+        **{k: version[k] for k in _VERSION_BY_FIRST},
+        **{k: v for k, v in version.items() if k not in _VERSION_BY_FIRST},
+    }
+
+
+def _confluence_title_segment(title: str) -> str:
+    """A Confluence URL's title segment: each run of characters other than ASCII letters, digits,
+    `-`, `_` and `.` as one space, the ends dropped, each space left written `+` (measured on
+    Confluence Cloud on 2026-12-15 and 2026-12-16)."""
+    return "+".join(re.sub(r"[^A-Za-z0-9_.-]+", " ", title).split())
+
+
+def _confluence_tinyui(cid: int) -> str:
+    """A Confluence content's `tinyui`: `/x/` and the id as eight little-endian bytes in base64,
+    with `+` written `_`, `/` written `-`, and trailing `A` and `=` dropped (measured on
+    Confluence Cloud on 2026-12-15 on 2,742 pages of four public sites: `3216806` is `/x/phUx`)."""
+    encoded = base64.b64encode(int(cid).to_bytes(8, "little", signed=False)).decode("ascii")
+    return "/x/" + encoded.replace("+", "_").replace("/", "-").rstrip("A=")
+
+
+def _confluence_webui(request: Request, conn, row, key: str, ctype: str, created: int) -> str:
+    """A Confluence content's `webui`.
+
+    Measured on Confluence Cloud on 2026-12-15 and 2026-12-16 on public sites: a space's home page
+    is `/spaces/{key}/overview`, another page is `/spaces/{key}/pages/{id}/{segment}` (with no
+    slash when the title leaves no segment), and a blog post is
+    `/spaces/{key}/blog/{YYYY/MM/DD}/{id}` with the same optional segment. The blog post date was
+    the UTC date of `history.createdDate` on 28 of 30 public blog posts and the day before it on
+    two; a corpus gives no time zone, so this server takes the UTC date."""
+    cid = row["id"]
+    segment = _confluence_title_segment(row["title"])
+    suffix = f"/{segment}" if segment else ""
+    if ctype == "blogpost":
+        day = synth.utc_datetime(created).strftime("%Y/%m/%d")
+        return f"/spaces/{key}/blog/{day}/{cid}{suffix}"
+    if ctype == "page":
+        home = _space_homepage_row(request, conn, row["space"])
+        if home is not None and home["id"] == cid:
+            return f"/spaces/{key}/overview"
+    return f"/spaces/{key}/{ctype}s/{cid}{suffix}"
+
+
 def _confluence_page(
     conn, request: Request, row, expand: str, search: bool = False, single: bool = False
 ) -> dict:
@@ -6324,21 +6373,9 @@ def _confluence_page(
     vnum = _confluence_version(row)
     # On Confluence Cloud on 2026-12-15, `editui` and `edituiv2` were both the content's `edit-v2`
     # path, under `pages` on seven pages and under `blog` on a blog post read by `content/{id}`,
-    # and a `content?type=blogpost` listing gave 30 blog posts on public sites the same forms. A
-    # blog post's `webui` holds a date and its title's segment: each run of characters other than
-    # ASCII letters, digits, `-`, `_` and `.` as one space, the ends dropped, each space left
-    # written `+`. A title with none of those characters has no segment, and its `webui` ends at the
-    # id with no slash (2026-12-16, on one blog post). The date was the UTC date of
-    # `history.createdDate` on 28 of the 30 and the day before it on two; a corpus gives no time
-    # zone, so this server takes the UTC date.
-    if ctype == "blogpost":
-        day = synth.utc_datetime(created).strftime("%Y/%m/%d")
-        segment = "+".join(re.sub(r"[^A-Za-z0-9_.-]+", " ", row["title"]).split())
-        webui = f"/spaces/{key}/blog/{day}/{cid}" + (f"/{segment}" if segment else "")
-        editui = f"/spaces/{key}/blog/edit-v2/{cid}"
-    else:
-        webui = f"/spaces/{key}/{ctype}s/{cid}"
-        editui = f"/spaces/{key}/{ctype}s/edit-v2/{cid}"
+    # and a `content?type=blogpost` listing gave 30 blog posts on public sites the same forms.
+    webui = _confluence_webui(request, conn, row, key, ctype, created)
+    editui = f"/spaces/{key}/{'blog' if ctype == 'blogpost' else f'{ctype}s'}/edit-v2/{cid}"
     # The properties `expand` names, read up to the first dot: the part before it is the
     # property, and what follows names something inside that property — so `body.storage`
     # expands `body`'s storage representation and `history.lastUpdated` expands `history`.
@@ -6481,7 +6518,7 @@ def _confluence_page(
         if "comment" in named:
             comments = store.doc_comments(conn, "confluence", cid)[:25]
             out["comment"] = listing(
-                [_confluence_comment(request, cid, c) for c in comments], f"{route}/comment"
+                [_confluence_comment(conn, request, row, c) for c in comments], f"{route}/comment"
             )
         if "page" in named and kids is not None:
             row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
@@ -6514,32 +6551,37 @@ def _confluence_page(
                 level = [kid["id"] for kid in below]
         page["descendants"] = member("descendant", found, "descendants")
     site = _site(request)
-    links = {
-        "webui": webui,
-        "tinyui": f"/x/{cid}",
-        "editui": editui,
-        "self": f"{site}/wiki/rest/api/content/{cid}",
-    }
+    self_url = f"{site}/wiki/rest/api/content/{cid}"
+    tinyui = _confluence_tinyui(cid)
     # The read of one content carries eight `_links` in this order, measured on a Confluence Cloud
     # site's `/wiki/rest/api/content/{id}` on 2026-12-07 over seven pages, each of which gave
-    # `edituiv2`, `context`, `self`, `collection` and `base` in the form served here.
+    # `edituiv2`, `context`, `self`, `collection` and `base` in the form served here. A search
+    # row's `content._links` is `webui`, `self` and `tinyui` when its `expand` names nothing under
+    # `content.`, and a listing row, a child row, a `children.page` row and a search row whose
+    # `expand` names anything under `content.` carry `self`, `tinyui`, `editui`, `webui` and
+    # `edituiv2` in that order (2026-12-07, nine pages; 2026-12-08, three under each of
+    # `content.unknown`, `content.body.storage` and `content.version`).
     if single:
         links = {
-            "editui": links["editui"],
+            "editui": editui,
             "webui": webui,
             "edituiv2": editui,
             "context": "/wiki",
-            "self": links["self"],
-            "tinyui": links["tinyui"],
+            "self": self_url,
+            "tinyui": tinyui,
             "collection": "/rest/api/content",
             "base": f"{site}/wiki",
         }
-    # A search row's `content._links` is `webui`, `self` and `tinyui` when its `expand` names
-    # nothing under `content.`, and `self`, `tinyui`, `editui`, `webui` and `edituiv2` when it
-    # names anything there: on the same site and day, nine pages under `content.space` and three
-    # under each of `content.unknown`, `content.body.storage` and `content.version`.
-    if search and not wanted:
-        links = {"webui": webui, "self": links["self"], "tinyui": links["tinyui"]}
+    elif search and not wanted:
+        links = {"webui": webui, "self": self_url, "tinyui": tinyui}
+    else:
+        links = {
+            "self": self_url,
+            "tinyui": tinyui,
+            "editui": editui,
+            "webui": webui,
+            "edituiv2": editui,
+        }
     page["_links"] = links
 
     # The representations this server renders for a `body` expansion, in the order they are served.
@@ -6658,28 +6700,74 @@ def _confluence_page(
     for name in ("space", "container", "children", "descendants"):
         if name in page:
             expandable.pop(name)
+
     # A property that is served leaves `_expandable`: on the bare read real's `_expandable` lists
     # `body` and none of the three that read expanded, measured on 2026-10-23.
+    #
+    # Beside `number`, `when`, `by`, `minorEdit` and `message`, real's `version` carries
+    # `friendlyWhen`, the date of `when` as `Mon DD, YYYY`, `contentTypeModified` as `false`, an
+    # `_expandable` of `collaborators` as `""` and `content` as `/rest/api/content/{id}`, and a
+    # `_links.self` of `{site}/wiki/rest/api/content/{id}/version/{number}`. Measured on Confluence
+    # Cloud on the content read on 2026-10-31, 2026-11-28 and 2026-12-07, on a listing's rows on
+    # 2026-10-31, and on a search's rows (`expand=content.version`) on 2026-12-08, over 9 pages.
+    # Each page's `when` fell on 2026-09-03 or 2026-09-15 between 05:42 and 06:12 UTC, so the form
+    # `friendlyWhen` takes for a `when` closer to the reading than six weeks, and the timezone
+    # whose date it gives, were not settled. `confRev`, `ncsStepVersion` and `ncsStepVersionSource`
+    # are not served.
+    def version_obj() -> dict:
+        return {
+            "number": vnum,
+            "when": synth.rfc3339_millis(updated),
+            "friendlyWhen": synth.utc_datetime(updated).strftime("%b %d, %Y"),
+            "by": _conf_user(author, site),
+            "minorEdit": bool(row["minor_edit"]),
+            "message": row["version_message"] or "",
+            "contentTypeModified": False,
+            "_expandable": {"collaborators": "", "content": f"/rest/api/content/{cid}"},
+            "_links": {"self": f"{site}/wiki/rest/api/content/{cid}/version/{vnum}"},
+        }
+
     if "history" in wanted:
         expandable.pop("history")
         # A `history` serves `lastUpdated` first and only to an `expand` that names it
-        # (`history.lastUpdated`), then `latest`, `createdBy` and `createdDate`, an `_expandable`
-        # naming the six members below, each empty, less each one `expand` names under `history.`,
-        # and a `_links.self` to the history. Measured on Confluence Cloud on 2026-12-07 on the
-        # content read, a listing row, a child listing's row, a `children.page` row and a search
-        # row's `content`, each at version 1; a name real does not know (`history.bogus`) takes
-        # none away. Real serves `contributors` and `ownedBy` to an `expand` that names them, and
-        # this server does not.
+        # (`history.lastUpdated`), then `latest`, `createdBy`, `ownedBy` when named, `createdDate`,
+        # `contributors` when named, an `_expandable` naming the six members below, each empty,
+        # less each one `expand` names under `history.`, and a `_links.self` to the history.
+        # Measured on Confluence Cloud on 2026-12-07 on the content read, a listing row, a child
+        # listing's row, a `children.page` row and a search row's `content`, each at version 1; a
+        # name real does not know (`history.bogus`) takes none away. Measured on 2026-12-15 on
+        # eight pages at version 1: `lastUpdated` carries `version_obj`'s members in
+        # `_confluence_version_by_first`'s order (with `confRev` on real, omitted here because no
+        # rule for its suffix is known), `ownedBy` equals `createdBy` (a corpus names no owner),
+        # and `contributors` is `{"_expandable": {"publishers": ""}}`, or under
+        # `history.contributors.publishers` the author's account id in `userAccountIds` with
+        # `_expandable: {"users": ""}`.
+        created_by = _conf_user(author, site)
         history = {}
         if "lastUpdated" in wanted["history"]:
-            history["lastUpdated"] = {
-                "when": synth.rfc3339_millis(updated),
-                "by": _conf_user(author, _site(request)),
-                "number": vnum,
-            }
+            history["lastUpdated"] = _confluence_version_by_first(version_obj())
         history["latest"] = True
-        history["createdBy"] = _conf_user(author, _site(request))
+        history["createdBy"] = created_by
+        if "ownedBy" in wanted["history"]:
+            history["ownedBy"] = _conf_user(author, site)
         history["createdDate"] = synth.rfc3339_millis(created)
+        if "contributors" in wanted["history"]:
+            publishers_named = any(
+                len(parts := term.split(".")) >= 3
+                and parts[0] == "history"
+                and parts[1] == "contributors"
+                and parts[2] == "publishers"
+                for term in (expand or "").split(",")
+            )
+            if publishers_named:
+                history["contributors"] = {
+                    "publishers": {
+                        "userAccountIds": [created_by["accountId"]],
+                        "_expandable": {"users": ""},
+                    }
+                }
+            else:
+                history["contributors"] = {"_expandable": {"publishers": ""}}
         history["_expandable"] = {
             name: ""
             for name in (
@@ -6692,31 +6780,11 @@ def _confluence_page(
             )
             if name not in wanted["history"]
         }
-        history["_links"] = {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/history"}
+        history["_links"] = {"self": f"{site}/wiki/rest/api/content/{cid}/history"}
         page["history"] = history
     if "version" in wanted:
         expandable.pop("version")
-        # Beside `number`, `when`, `by`, `minorEdit` and `message`, real's `version` carries
-        # `friendlyWhen`, the date of `when` as `Mon DD, YYYY`, `contentTypeModified` as `false`, an
-        # `_expandable` of `collaborators` as `""` and `content` as `/rest/api/content/{id}`, and a
-        # `_links.self` of `{site}/wiki/rest/api/content/{id}/version/{number}`. Measured on
-        # Confluence Cloud on the content read on 2026-10-31, 2026-11-28 and 2026-12-07, on a
-        # listing's rows on 2026-10-31, and on a search's rows (`expand=content.version`) on
-        # 2026-12-08, over 9 pages. Each page's `when` fell on 2026-09-03 or 2026-09-15 between
-        # 05:42 and 06:12 UTC, so the form `friendlyWhen` takes for a `when` closer to the reading
-        # than six weeks, and the timezone whose date it gives, were not settled. `confRev`,
-        # `ncsStepVersion` and `ncsStepVersionSource` are not served.
-        page["version"] = {
-            "number": vnum,
-            "when": synth.rfc3339_millis(updated),
-            "friendlyWhen": synth.utc_datetime(updated).strftime("%b %d, %Y"),
-            "by": _conf_user(author, _site(request)),
-            "minorEdit": bool(row["minor_edit"]),
-            "message": row["version_message"] or "",
-            "contentTypeModified": False,
-            "_expandable": {"collaborators": "", "content": f"/rest/api/content/{cid}"},
-            "_links": {"self": f"{_site(request)}/wiki/rest/api/content/{cid}/version/{vnum}"},
-        }
+        page["version"] = version_obj()
     if "body" in wanted:
         expandable.pop("body")
         body = {}
@@ -6849,6 +6917,9 @@ def _confluence_page(
                 break
             pcid = prow["id"]
             ptype = prow["subtype"] or "page"
+            pcreated = (
+                prow["created_ts"] if prow["created_ts"] is not None else synth.epoch(str(pcid))
+            )
             ancestor_links = {
                 "container": f"/rest/api/space/{key}",
                 "children": f"/rest/api/content/{pcid}/child",
@@ -6883,9 +6954,9 @@ def _confluence_page(
                     or {name: ancestor_links.get(name, "") for name in many},
                     "_links": {
                         "self": f"{site}/wiki/rest/api/content/{pcid}",
-                        "tinyui": f"/x/{pcid}",
+                        "tinyui": _confluence_tinyui(pcid),
                         "editui": f"/spaces/{key}/pages/edit-v2/{pcid}",
-                        "webui": f"/spaces/{key}/pages/{pcid}",
+                        "webui": _confluence_webui(request, conn, prow, key, ptype, pcreated),
                         "edituiv2": f"/spaces/{key}/pages/edit-v2/{pcid}",
                     },
                 },
@@ -9305,69 +9376,23 @@ def _cql_cursor(served: list, matched: list, position: int) -> str | None:
     return quote(f"_t_{payload}_h_W10=", safe="")
 
 
-def _confluence_carried(
-    request: Request,
-    *,
-    first: tuple[str, ...] = ("expand",),
-    own: tuple[str, ...] = (),
-    head: tuple[str, ...] = (),
-    marked: tuple[str, ...] = (),
-    trail_first: tuple[str, ...] = (),
-) -> tuple[str, str, str, str]:
-    """The request's other parameters, split into what leads everything else in a page link, what
-    leads `limit`/`start`, what follows a link's marker and what trails `start`.
+def _confluence_sent(request: Request) -> dict[str, list[str]]:
+    """The request's parameters as a page link carries them: each name to its values, as the request
+    spelt both in the raw query string.
 
-    Measured 2026-09-17 and 2026-09-22: `expand` leads `limit`/`start`, and on `prev` it leads the
-    marker as well. Where a name real does not read lands is a Java map's iteration order rather
-    than a rule — `bogus` after the marker, `zebra` ahead of it, `nonce` and `cql` after `start`,
-    each on its own request — so the names in ``first`` lead and everything else trails in the
-    order the caller sent it, which reproduces the `cql` and `nonce` cases and not the other two.
-
-    ``head`` names what a route's links carry ahead of all of that, the marker and `expand`
-    included: `space` carries `spaceKey` there, on `next`, `prev` and `self` alike, whichever order
-    it was sent in beside `expand` (measured 2026-10-12).
-
-    ``own`` names what the route writes into its links itself, so it is not carried as well.
-
-    ``marked`` names what rides after a link's marker and the names in ``first``, ahead of
-    `limit`, and ``trail_first`` what leads the parameters after `start`, in that order whichever
-    order they were sent in. Both are `content`'s, measured on 2026-12-08: its `next` carried
-    `spaceKey`, the marker, `expand`, `postingDay`, `limit`, `start`, `orderby`, `type`, and its
-    `prev` `spaceKey`, `expand`, the marker, `postingDay`, `limit`, `start`, `orderby`, `type`,
-    with `orderby`, `type` and `spaceKey` sent in other orders too. On 2026-12-09 its `self`
-    carried `spaceKey`, `expand`, `postingDay`, `orderby`, `type`, `status`, sent in the opposite
-    order, and its `next` and `self` `orderby`, `title`, `type`, `status`, sent as `title`,
-    `type`, `orderby`, `status`.
-
-    Each parameter is carried as the request spelt it, name and value, from the raw query string.
     Measured on `content` and `space` on 2026-10-15: a bare or escaped comma, a lower-case `%2c`,
     `+`, `%7E`, `~`, `;` and an escaped name (`%65xpand`) came back as sent, a name sent without
-    `=` came back with one, and an empty part or name was dropped. The names compared here are the
-    spelt ones too, as real's are: `l%69mit=1` is read as `limit` and still carried, and
-    `%65xpand` and `sp%61ceKey`, read as `expand` and `spaceKey`, land where other names do
-    (measured 2026-10-16).
+    `=` came back with one, and an empty part or name was dropped. A name is the spelt one, as
+    real's is: `l%69mit=1` is read as `limit` and still carried, and `%65xpand` and `sp%61ceKey`,
+    read as `expand` and `spaceKey`, are not placed as those are (measured 2026-10-16). A name sent
+    twice has its values together (measured 2026-12-16).
     """
-    front, lead, after_marker, trail = [], [], [], []
+    sent: dict[str, list[str]] = {}
     for part in request.scope["query_string"].decode("latin-1").split("&"):
         name, _, value = part.partition("=")
-        if not name or name in ("limit", "start", "next", "prev", *own):
-            continue
-        if name in head:
-            front.append(f"{name}={value}")
-        elif name in first:
-            lead.append(f"{name}={value}")
-        elif name in marked:
-            after_marker.append(f"{name}={value}")
-        else:
-            trail.append(f"{name}={value}")
-    order = {name: i for i, name in enumerate(trail_first)}
-    trail.sort(key=lambda part: order.get(part.partition("=")[0], len(order)))
-    return (
-        "&".join(front) + "&" if front else "",
-        "&".join(lead) + "&" if lead else "",
-        "&".join(after_marker) + "&" if after_marker else "",
-        "&".join(trail),
-    )
+        if name:
+            sent.setdefault(name, []).append(value)
+    return sent
 
 
 def _confluence_envelope(
@@ -9381,9 +9406,6 @@ def _confluence_envelope(
     cursor: str | None = None,
     sent_cursor: str | None = None,
     reached: int | None = None,
-    head: tuple[str, ...] = (),
-    marked: tuple[str, ...] = (),
-    trail_first: tuple[str, ...] = (),
 ) -> dict:
     """`_links` as every paged Confluence listing answers it: `base`, `context` and `self` on every
     page, plus `next`/`prev` from :func:`backlot.pagination.confluence_page_links`.
@@ -9400,38 +9422,38 @@ def _confluence_envelope(
     three hops at `limit=0`, `1` and `2`: the sent one is not carried the way other parameters are,
     so `self` holds no cursor and `next` the new one alone, and `prev` is where it goes back out.
 
-    ``head``, ``marked`` and ``trail_first`` are passed to :func:`_confluence_carried`, which says
-    where those parameters ride. `self` carries them where `next` does, without the marker,
-    `limit` and `start`.
+    `self` has its parameters in the order the page's own `next`, or else its `prev`, has them, the
+    names that link adds counted in the size of the map. The CQL search's `next` can hold a `cursor`
+    its `prev` does not, and which of the two sizes real's `self` has there is not known. A page
+    with neither had 32 buckets from 12 names on, `start` counted where it was sent and `limit` not
+    (measured 2026-12-16). The map grows at 13 names, so that is its order with a marker beside them.
     """
-    own = () if sent_cursor is None else ("cursor",)
-    front, lead, after_marker, trail = _confluence_carried(
-        request, own=own, head=head, marked=marked, trail_first=trail_first
+    written = ("limit", "start", "next", "prev", *(() if sent_cursor is None else ("cursor",)))
+    sent = _confluence_sent(request)
+    carried = {name: values for name, values in sent.items() if name not in written}
+    links = confluence_page_links(
+        route,
+        start,
+        limit,
+        size,
+        total,
+        carried,
+        cursor,
+        quote(sent_cursor, safe="") if sent_cursor else None,
+        reached,
     )
-    query = "&".join(p.rstrip("&") for p in (front, lead, after_marker, trail) if p)
-    links = {
+    if links:
+        placed = next(iter(links.values())).partition("?")[2]
+    else:
+        beside = {"start": sent["start"]} if "start" in sent else {}
+        placed = confluence_link_query({**carried, **beside, "next": ["true"]})
+    query = "&".join(part for part in placed.split("&") if part.partition("=")[0] in carried)
+    return {
         "base": f"{_site(request)}/wiki",
         "context": "/wiki",
         "self": f"{_site(request)}/wiki{route}" + (f"?{query}" if query else ""),
+        **links,
     }
-    sent = quote(sent_cursor, safe="") if sent_cursor else None
-    links.update(
-        confluence_page_links(
-            route,
-            start,
-            limit,
-            size,
-            total,
-            lead,
-            trail,
-            cursor,
-            sent,
-            reached,
-            head=front,
-            marked=after_marker,
-        )
-    )
-    return links
 
 
 def _refuse_a_malformed_escape(request: Request, *, absolute_uri: bool = False) -> None:
@@ -9559,28 +9581,13 @@ unmatched_router = APIRouter(prefix="/atlassian", include_in_schema=False)
 _PACKAGE = Path(__file__).resolve().parent.parent
 
 
-def _operations(rows) -> tuple[tuple[str, re.Pattern[str]], ...]:
-    """(method, vendor-path pattern) for each `METHOD /path` row, each `{}` one path segment."""
-    operations = []
-    for row in rows:
-        method, path = row.split(" ", 1)
-        pattern = "[^/]+".join(re.escape(part) for part in path.split("{}"))
-        operations.append((method, re.compile(pattern)))
-    return tuple(operations)
-
-
-def _published_not_served(source: str) -> tuple[tuple[str, re.Pattern[str]], ...]:
-    """The operations the vendor publishes and no route here serves: the baseline's ``missing``
-    operations, read off the file as ``backlot.published`` reads them, so an operation the vendor
-    adds reaches :func:`unmatched_path` once the baseline acknowledges it; a route added here wins
-    over :func:`unmatched_path` whatever the file says."""
-    baseline = _PACKAGE / "fidelity" / "baseline" / f"{source}.json"
-    entries = json.loads(baseline.read_text(encoding="utf-8"))["operations"]
-    return _operations(e["operation"] for e in entries if e["status"] == "missing")
-
-
-_JIRA_PUBLISHED = _published_not_served("jira") + _operations(errors_atlassian.JIRA_V2_SPELLINGS)
-_CONFLUENCE_PUBLISHED = _published_not_served("confluence")
+#: The operations the vendor publishes and no route here serves: each baseline's ``missing``
+#: operations, so an operation the vendor adds reaches :func:`unmatched_path` once the baseline
+#: acknowledges it; a route added here wins over :func:`unmatched_path` whatever the file says.
+_JIRA_PUBLISHED = published.not_served("jira") + published.operations(
+    errors_atlassian.JIRA_V2_SPELLINGS
+)
+_CONFLUENCE_PUBLISHED = published.not_served("confluence")
 #: What real answers before each Jira operation of those runs, operation by operation;
 #: ``scripts/gen_jira_unserved.py`` writes the file from Jira's documents and says how that was
 #: measured. A `/rest/api/2` spelling of a ``refused`` row is refused as its row is; the generator
@@ -9597,7 +9604,9 @@ _JIRA_REFUSED = {
 _JIRA_ENTRIES = {**_JIRA_REFUSED, **_JIRA_UNSERVED["run"]}
 _JIRA_OPERATIONS = tuple(
     (row, method, pattern)
-    for row, (method, pattern) in zip(_JIRA_ENTRIES, _operations(_JIRA_ENTRIES), strict=True)
+    for row, (method, pattern) in zip(
+        _JIRA_ENTRIES, published.operations(_JIRA_ENTRIES), strict=True
+    )
 )
 #: The operations at a served route's path whose own lookup real runs next: an issue's `PUT` and
 #: `DELETE` and its comments' `POST` reach :func:`_require_issue`, and a project role's three writes
@@ -9686,8 +9695,8 @@ _CONFLUENCE_JAXRS_WRITES = tuple(
         ("DELETE", "atlassian-connect/1/app/module/dynamic"),
     )
 )
-_CONFLUENCE_JAXRS = _operations(_CONFLUENCE_JAXRS_WRITES)
-_CONFLUENCE_JAXRS_UNTYPED = _operations(
+_CONFLUENCE_JAXRS = published.operations(_CONFLUENCE_JAXRS_WRITES)
+_CONFLUENCE_JAXRS_UNTYPED = published.operations(
     row for row in _CONFLUENCE_JAXRS_WRITES if "/settings/lookandfeel" in row
 )
 #: The JAX-RS GETs of :data:`_CONFLUENCE_NOT_PERMITTED_GETS` and the two `contentbody/convert`
@@ -9697,7 +9706,7 @@ _CONFLUENCE_JAXRS_UNTYPED = _operations(
 #: is Tomcat's 400 page, each with no credential and with one. The one is `settings/lookandfeel`,
 #: untyped on its GET as on its writes (:data:`_CONFLUENCE_JAXRS_UNTYPED`): any type reaches the
 #: caller check, and only the header Jersey cannot read is refused.
-_CONFLUENCE_JAXRS_GETS = _operations(
+_CONFLUENCE_JAXRS_GETS = published.operations(
     [
         *(f"GET /wiki/rest/{path}" for path in _CONFLUENCE_NOT_PERMITTED_GETS),
         # measured 2026-10-22: `text/plain` was the empty 415 and `foo` Tomcat's 400 page on both,
@@ -9706,12 +9715,30 @@ _CONFLUENCE_JAXRS_GETS = _operations(
         "GET /wiki/rest/api/contentbody/convert/async/bulk/tasks",
     ]
 )
-_CONFLUENCE_JAXRS_GETS_UNTYPED = _operations(["GET /wiki/rest/api/settings/lookandfeel"])
+_CONFLUENCE_JAXRS_GETS_UNTYPED = published.operations(["GET /wiki/rest/api/settings/lookandfeel"])
 #: The two of them that ran with no credential: `[]` at 200 and a 404 for an id naming nothing.
 _CONFLUENCE_JAXRS_RUN = tuple(row for row in _CONFLUENCE_JAXRS_WRITES if "/contentbody/" in row)
 #: ``_CONFLUENCE_JAXRS_RUN`` as operations, for :func:`unmatched_path`: real runs these writes, so a
 #: route serving the GET on their path is no reason to answer them with a 405.
-_CONFLUENCE_CONVERSION_WRITES = _operations(_CONFLUENCE_JAXRS_RUN)
+_CONFLUENCE_CONVERSION_WRITES = published.operations(_CONFLUENCE_JAXRS_RUN)
+#: The methods a Confluence JAX-RS path does not take, with the `Allow` its empty 405 names the
+#: ones it does in. Measured 2026-10-13 on `settings/lookandfeel/custom` with `PUT` and
+#: `Content-Type: application/json`, with no credential and with one, and with `GET` and no
+#: credential, and on `user/watch/space/NOPESUCHZZ` with that `PUT` and no credential; and
+#: 2026-11-10 with no credential and no `Content-Type` on `user/watch` with `GET` and `POST` and on
+#: `contentbody/convert` with `GET`, each `GET` with a slash after the path too, where
+#: `GET user/watch/content` and `GET user/watch/space/` were the JAX-RS 404. Each answer had no
+#: body and no `content-type`. A `Content-Type` Jersey cannot read was Tomcat's 400 page instead:
+#: `foo` on the first `PUT`, and `text/plain;charset=` on each request of 2026-11-10.
+_CONFLUENCE_JAXRS_NOT_TAKEN = tuple(
+    (published.operations(f"{method} /wiki/rest/api/{path}" for method in methods), allow)
+    for methods, path, allow in (
+        (("GET", "PUT"), "settings/lookandfeel/custom", "DELETE,POST,OPTIONS"),
+        (("PUT",), "user/watch/space/{}", "HEAD,DELETE,POST,GET,OPTIONS"),
+        (("GET", "POST"), "user/watch", "OPTIONS"),
+        (("GET",), "contentbody/convert", "OPTIONS"),
+    )
+)
 
 #: The Confluence services whose refusal of a caller with no credential is
 #: ``errors.atlassian.CONFLUENCE_NOT_PERMITTED_BODY`` rather than the one every other operation
@@ -9720,7 +9747,7 @@ _CONFLUENCE_CONVERSION_WRITES = _operations(_CONFLUENCE_JAXRS_RUN)
 #: that body, 42 the other, and two ran (:data:`_CONFLUENCE_RUN_ANONYMOUSLY`); and the JAX-RS
 #: writes (:data:`_CONFLUENCE_JAXRS_WRITES`) answered it too. No field of the vendor's document
 #: separates the two refusals, so the services are named.
-_CONFLUENCE_NOT_PERMITTED = _operations(
+_CONFLUENCE_NOT_PERMITTED = published.operations(
     [
         *(f"GET /wiki/rest/{path}" for path in _CONFLUENCE_NOT_PERMITTED_GETS),
         *(row for row in _CONFLUENCE_JAXRS_WRITES if row not in _CONFLUENCE_JAXRS_RUN),
@@ -9732,7 +9759,7 @@ _CONFLUENCE_CONNECT_MODULES = "/wiki/rest/atlassian-connect/1/app/module/dynamic
 #: reads answered 200 with one, on 2026-09-30; the three writes, which a 405 here names in its
 #: `Allow` (``errors.atlassian.method_not_allowed``), answered the refusal with a JSON body, a
 #: `text/plain` one and none alike on 2026-10-13, and were sent with no credential alone.
-_CONFLUENCE_OUTSIDE_THE_DOCUMENT = _operations(
+_CONFLUENCE_OUTSIDE_THE_DOCUMENT = published.operations(
     (
         *(
             f"GET /wiki/rest/api/{path}"
@@ -9765,13 +9792,13 @@ _CONFLUENCE_OUTSIDE_THE_DOCUMENT = _operations(
 #: under `text/html`, of a non-administrator's 415 for a `text/plain` body and 403; under
 #: `/rest/api/3`, so were `text/*`, `application/problem+json` and `application/x-json`, and an
 #: `OPTIONS` under `text/html` or `application/xml` was not refused.
-_JIRA_OUTSIDE_THE_DOCUMENT = _operations(errors_atlassian.JIRA_OUTSIDE_THE_DOCUMENT)
+_JIRA_OUTSIDE_THE_DOCUMENT = published.operations(errors_atlassian.JIRA_OUTSIDE_THE_DOCUMENT)
 #: The `Allow` real sends on that `OPTIONS`, spelt as all thirteen sent it on 2026-12-17; the one of
 #: 2026-10-13 sent `PUT,DELETE,OPTIONS`.
 _JIRA_OUTSIDE_THE_DOCUMENT_OPTIONS_ALLOW = "DELETE,PUT,OPTIONS"
 #: The two GETs the same sweep found running with no credential, a 200 with `[]` and a 400 for an
 #: id that does not match the service's pattern, and the two JAX-RS writes beside them.
-_CONFLUENCE_RUN_ANONYMOUSLY = _operations(
+_CONFLUENCE_RUN_ANONYMOUSLY = published.operations(
     (
         "GET /wiki/rest/api/contentbody/convert/async/bulk/tasks",
         "GET /wiki/rest/api/contentbody/convert/async/{}",
@@ -9816,14 +9843,14 @@ _CONFLUENCE_CONSUMES = tuple(
             ("application/json",),
         ),
     )
-    for method, pattern in _operations(rows)
+    for method, pattern in published.operations(rows)
 )
 
 #: The three Confluence attachment writes a credentialled caller reaches past the caller's refusal,
 #: which ``errors.atlassian.refuse_a_credentialled_attachment_write`` answers. They are the
 #: `multipart/form-data` rows of :data:`_CONFLUENCE_CONSUMES`, named here because the refusal is
 #: theirs alone, not every operation that consumes the type.
-_CONFLUENCE_ATTACHMENT_WRITES = _operations(
+_CONFLUENCE_ATTACHMENT_WRITES = published.operations(
     [
         "POST /wiki/rest/api/content/{}/child/attachment",
         "PUT /wiki/rest/api/content/{}/child/attachment",
@@ -9838,7 +9865,7 @@ _CONFLUENCE_ATTACHMENT_WRITES = _operations(
 #: the 63 the baseline lists and the six of :data:`_CONFLUENCE_OUTSIDE_THE_DOCUMENT`, this one did,
 #: the 21 JAX-RS ones :data:`_CONFLUENCE_NOT_PERMITTED` and :data:`_CONFLUENCE_RUN_ANONYMOUSLY` name
 #: answered the 406 with no body, and the other 47 Tomcat's page.
-_CONFLUENCE_REFUSED_BY_ACCEPT = _operations(
+_CONFLUENCE_REFUSED_BY_ACCEPT = published.operations(
     f"{method} /wiki/rest/api/space/{{}}/label" for method in ("GET", "POST", "DELETE")
 )
 
@@ -9941,7 +9968,7 @@ def _confluence_refusal(request: Request, vendor_path: str) -> Response | None:
 #: :data:`_CONFLUENCE_OUTSIDE_THE_DOCUMENT` names drew a 406 for `application/json` that day.
 _CONFLUENCE_PRODUCES = tuple(
     (method, pattern, ("application/zip", "text/csv"))
-    for method, pattern in _operations(["GET /wiki/rest/api/audit/export"])
+    for method, pattern in published.operations(["GET /wiki/rest/api/audit/export"])
 )
 
 
@@ -10516,9 +10543,10 @@ def _confluence_plugins_answer(request: Request, vendor_path: str) -> Response |
 
 
 def _confluence_not_found(request: Request) -> Response:
-    """Confluence's answer for a path it serves nothing at: the page, JAX-RS's own 404, or the
-    plugins REST API's refusal at its mount (:func:`_confluence_plugins_answer`). None is Spring's
-    to write, which the request is marked with for :func:`spring_write_failure`."""
+    """Confluence's answer for a path it serves nothing at: the page, JAX-RS's own 404, its empty
+    405 for a method a path does not take (:data:`_CONFLUENCE_JAXRS_NOT_TAKEN`), or the plugins REST
+    API's refusal at its mount (:func:`_confluence_plugins_answer`). None is Spring's to write,
+    which the request is marked with for :func:`spring_write_failure`."""
     request.scope["atlassian_outside_spring"] = True
     vendor_path = _vendor_path(_echoed_path(request))
     if _confluence_serves_html(vendor_path):
@@ -10543,6 +10571,11 @@ def _confluence_not_found(request: Request) -> Response:
         # blank member and `;foo`, with a credential and without one, and 2026-10-16 with U+00A0
         request.state.answered_5xx = True  # the vendor's own answer, not this server's
         return Response(b"", status_code=500)
+    # the path as routed, which a slash after it is no part of
+    routed = _vendor_path(request.scope["path"])
+    for operations, allow in _CONFLUENCE_JAXRS_NOT_TAKEN:
+        if _is(operations, request.method, routed):
+            return Response(status_code=405, headers={"Allow": allow})
     url = f"{_site(request)}{vendor_path}"
     # the query as it arrived, for the reason `normalise_the_slashes_in_an_atlassian_path` reads
     # the path from the scope
@@ -10663,6 +10696,31 @@ def _search_options(request: Request) -> Response:
 #: whose script tags name the deploy; the status and the media type are what this copies.
 _JIRA_WEB_PAGE = "<!DOCTYPE html><html><head><title>Jira</title></head><body></body></html>"
 
+#: A stub for the Confluence web app's own page, which real serves under `/wiki/spaces/` as an
+#: 842,933-byte client-side shell; the status and the media type are what this copies.
+_CONFLUENCE_WEB_PAGE = (
+    "<!DOCTYPE html><html><head><title>Confluence</title></head><body></body></html>"
+)
+
+
+def _confluence_web_app_page(request: Request, vendor_path: str) -> Response | None:
+    """The Confluence web app's page where real serves it to a `GET` under `/wiki/spaces/`, or None
+    where it does not.
+
+    Measured on Confluence Cloud on 2026-10-13: with a credential `spaces/NOSUCH` and
+    `spaces/MFS/overview` answered 200 on `text/html; charset="utf-8"` with the same page shell,
+    whatever the key. With no credential `spaces/NOSUCH` was the login redirect
+    :func:`unmatched_path` gives, and `spaces/NO%2FSUCH` and `spaces/A%5CB`, a path holding an
+    encoded slash or backslash, answered the page.
+    """
+    if request.method != "GET" or not vendor_path.startswith("/wiki/spaces/"):
+        return None
+    # as sent, where an encoded slash can still be told from a decoded one
+    sent = _vendor_path(_echoed_path(request)).lower()
+    if auth.atlassian_caller(request).is_anonymous and "%2f" not in sent and "%5c" not in sent:
+        return None
+    return Response(_CONFLUENCE_WEB_PAGE, headers={"Content-Type": 'text/html; charset="utf-8"'})
+
 
 def unsupported_browser_redirect(request: Request) -> Response:
     """Jira's answer to a request from a browser it does not support
@@ -10752,12 +10810,15 @@ async def unmatched_path(request: Request, rest: str) -> Response:
     served = _some_atlassian_route_matches(request)
     if served and request.method == "OPTIONS":
         return _options_answer(request)
-    published = await _published_answer(request, vendor_path)
-    if published is not None:
-        return published
+    answer = await _published_answer(request, vendor_path)
+    if answer is not None:
+        return answer
     if served and not _is(_CONFLUENCE_CONVERSION_WRITES, request.method, vendor_path):
         raise errors_atlassian.method_not_allowed(_echoed_path(request), request.method)
     if errors_atlassian.is_confluence(path):
+        web_app = _confluence_web_app_page(request, vendor_path)
+        if web_app is not None:
+            return web_app
         if (
             auth.atlassian_caller(request).is_anonymous
             and vendor_path.startswith("/wiki/")

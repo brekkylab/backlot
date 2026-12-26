@@ -6626,6 +6626,13 @@ def test_github_raw_media_type_returns_the_bytes(gh_client, gh_admin_h, gh_org):
         for accept in _RAW_ACCEPT
         for url, (ctype, body) in endpoints.items()
     }
+    # Contents is the exception to the uppercase VND refusal (see `_unwritable_accept`).
+    accept = "application/VND.github.raw"
+    r = c.get(
+        f"/github/repos/{gh_org}/codebase/contents/src/main.py",
+        headers={**gh_admin_h, "Accept": accept},
+    )
+    assert (r.status_code, r.text) == (200, _MAIN_PY)
 
 
 def test_github_raw_accept_leaves_the_json_envelope_alone(gh_client, gh_admin_h, gh_org):
@@ -7391,13 +7398,78 @@ def test_github_media_type_header_names_the_representation_accept_selects(
         ("GET", "/slack/api/nosuchroute", None, {}, 200, None),
         ("GET", "/notion/nosuchroute", None, {}, 400, None),
     ]
+    # The refusal precedes the version and the missing credential, but not a bad credential.
+    # Its route coverage, case distinctions and exact envelope are measured in `_unwritable_accept`.
+    repo = f"/github/repos/{gh_org}/codebase"
+    pull = f"/github/repos/{gh_org}/gateway/pulls/{synth.github_number('gh-pr-1')}"
+    blob = f"{repo}/git/blobs/{hashlib.sha1(_MAIN_PY.encode()).hexdigest()}"
+    refused_paths = (
+        repo,
+        issue,
+        f"{repo}/issues",
+        f"{repo}/contents",
+        f"{repo}/contents/README.md",
+        f"{repo}/readme",
+        blob,
+        pull,
+        f"/github/orgs/{gh_org}",
+        "/github/rate_limit",
+        "/github/search/issues?q=is:open",
+        "/github/user/repos",
+        "/github/zen",
+        f"{repo}/issues/99999999",
+        f"/github/repos/{gh_org}/ghost-zz-9876",
+    )
+    rows += [("GET", path, "application/xml", gh_admin_h, 415, "unknown") for path in refused_paths]
+    rows += [
+        ("GET", repo, accept, gh_admin_h, 415, "unknown")
+        for accept in (
+            "text/html",
+            "text/plain",
+            "image/png",
+            "TEXT/HTML",
+            "text/html;q=0.5",
+            "text/html, application/xml",
+        )
+    ]
+    rows += [
+        (
+            "GET",
+            repo,
+            "text/html",
+            {**gh_admin_h, "X-GitHub-Api-Version": "1999-01-01"},
+            415,
+            "unknown",
+        ),
+        ("GET", repo, "text/html", {}, 415, "unknown"),
+        ("GET", "/github/user/repos", "text/html", {}, 415, "unknown"),
+        ("GET", "/github/zen", "text/html", {}, 415, "unknown"),
+        ("GET", "/github/zen", "application/xml", {"Authorization": "Bearer nope"}, 401, default),
+        ("GET", repo, "application/json;q=0, text/html", gh_admin_h, 200, "unknown, github.v3"),
+        ("GET", pull, "application/VND.github.diff", gh_admin_h, 415, "unknown"),
+        ("GET", f"{repo}/readme", "application/VND.github.raw", gh_admin_h, 415, "unknown"),
+        ("GET", blob, "APPLICATION/VND.GITHUB.RAW", gh_admin_h, 415, "unknown"),
+        (
+            "GET",
+            f"{repo}/contents",
+            "text/html, application/json",
+            gh_admin_h,
+            200,
+            "unknown, github.v3",
+        ),
+        ("GET", repo, ("text/html", "application/xml"), gh_admin_h, 415, "unknown"),
+        ("GET", repo, ("text/html", "application/json"), gh_admin_h, 200, "unknown, github.v3"),
+    ]
     got, expected = {}, {}
     for i, (method, path, accept, headers, status, want) in enumerate(rows):
+        accepts = (accept,) if isinstance(accept, str) else accept or ()
         request = c.build_request(
-            method, path, headers={**headers, **({"Accept": accept} if accept is not None else {})}
+            method, path, headers=[*headers.items(), *(("Accept", value) for value in accepts)]
         )
         if accept is None:
             request.headers.pop("accept", None)
+        elif isinstance(accept, tuple):
+            assert request.headers.get_list("accept") == list(accept)
         response = c.send(request)
         if path == "/github/rate_limit/x":
             assert response.text == "404 Not Found"
@@ -7409,6 +7481,27 @@ def test_github_media_type_header_names_the_representation_accept_selects(
                 if method == "HEAD"
                 else response.json()["message"] == "Not Found"
             ), (method, path, accept, response.status_code, response.text)
+        if status == 415:
+            assert (
+                response.status_code,
+                response.json(),
+                response.headers.get("content-type"),
+                response.headers.get("x-github-api-version-selected"),
+                response.headers.get("vary"),
+            ) == (
+                415,
+                {
+                    "message": (
+                        f"Unsupported 'Accept' header: "
+                        f"'{', '.join(accepts)}'. Must accept 'application/json'."
+                    ),
+                    "documentation_url": "https://docs.github.com/v3/media",
+                    "status": "415",
+                },
+                "application/json; charset=utf-8",
+                None,
+                "Accept-Encoding, Accept, X-Requested-With",
+            ), (path, accept)
         got[i] = response.status_code, response.headers.get("x-github-media-type")
         expected[i] = status, want
     assert got == expected, (

@@ -13899,11 +13899,10 @@ def test_confluence_space_expansions_add_their_member_and_leave_expandable(clien
 
 def test_confluence_space_expands_typesettings_and_the_two_recent_connections(client, admin_h):
     """As `_SPACE_TYPE_SETTINGS` and `_space_members` record real answering `space/{key}`:
-    `typeSettings` stands after `status` and holds `enabledContentTypes` and
-    `enabledFeatures`; each of `metadata.recentWatcherConnection` and
-    `metadata.recentCommenterConnection` adds that member to `metadata` beside an
-    `_expandable` of the other two names. A corpus has no watchers and dates no comment as
-    recent, so each connection is the empty one real served on a space without."""
+    `typeSettings` stands after `status` and holds `enabledContentTypes` and `enabledFeatures`; each
+    of `metadata.recentWatcherConnection` and `metadata.recentCommenterConnection` adds that member
+    to `metadata` beside an `_expandable` of the other two names. A corpus has no watchers and dates
+    no comment as recent, so each connection is the empty one real served on a space without."""
     api = "/atlassian/wiki/rest/api"
     key = client.get(f"{api}/space", headers=admin_h).json()["results"][0]["key"]
 
@@ -13911,7 +13910,7 @@ def test_confluence_space_expands_typesettings_and_the_two_recent_connections(cl
         return client.get(f"{api}/space/{key}", params={"expand": expand}, headers=admin_h).json()
 
     settings = read("typeSettings")["typeSettings"]
-    # The global space's values, as measured in issue #1898.
+    # The global space's values, as `_SPACE_TYPE_SETTINGS` records them.
     expected = {
         "enabledContentTypes": {
             "isBlogsEnabled": False,

@@ -4471,14 +4471,11 @@ def _space_members(
       whose `modificationDate` is in the second the space was created.
     - `metadata`: an `_expandable` of `recentWatcherConnection`, `recentCommenterConnection` and
       `labels`. `metadata.labels` serves `labels` ahead of it and takes its name off it. Backlot
-      serves no labelled spaces (:func:`confluence_spaces`' `label`), so `results` is empty. Real
-      serves the other two to an `expand` that names them, so does this server: measured on
-      2026-12-15, `metadata.recentWatcherConnection` and `metadata.recentCommenterConnection` each
-      add that member, `{"results": [], "size": 0}` on a space without one, and take its name off
-      the `_expandable`. Which comments count as recent was not measured, so both are empty
-      here. The global space's real `recentCommenterConnection` held one user, which this server
-      does not serve: the notion of "recent" is unmeasured, so the connection is served empty, as
-      on a personal space.
+      serves no labelled spaces (:func:`confluence_spaces`' `label`), so `results` is empty.
+      `metadata.recentWatcherConnection` and `metadata.recentCommenterConnection` each add that
+      member and take its name off the `_expandable`. On the global space the second held one user
+      (measured on 2026-12-15). Which comments count as recent was not measured, so both are served
+      as `{"results": [], "size": 0}`, as real answered them on the personal space.
     - `typeSettings`: :data:`_SPACE_TYPE_SETTINGS`.
     - `history`: `createdBy` and `createdDate`. A corpus dates no space, so they are those of the
       home page the caller is served (:func:`_space_homepage`): on the three spaces of the site the

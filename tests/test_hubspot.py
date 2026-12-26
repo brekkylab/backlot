@@ -476,6 +476,96 @@ def test_hubspot_reads_a_contact_by_its_email_for_a_caller_who_may_read_it(tmp_p
             assert (missing.status_code, missing.content) == (404, _MISSING_RECORD_PAGE)
 
 
+def test_hubspot_batch_read_contacts_by_id_property(tmp_path):
+    """The contacts batch/read matches primary email and its uppercase spelling, not arbitrary
+    properties or record ids supplied under a property, as
+    ``backlot.routers.hubspot.batch_read`` records. The email lookup is still scoped to the caller."""
+    email = "sia@example.com"
+    missing = "missing@example.com"
+    props = {"email": email, "firstname": "Sia", "lastname": "Smith", "company": "Acme"}
+    records = [
+        {
+            "source_type": "hubspot",
+            "doc_id": "batch-sealed",
+            "object_type": "contacts",
+            "title": "Sia",
+            "content": "Readers only.",
+            "author_email": "rep@acme.com",
+            "readers": ["bo@acme.com"],
+            "properties": props,
+        },
+        {
+            "source_type": "hubspot",
+            "doc_id": "batch-public",
+            "object_type": "contacts",
+            "title": "Mia",
+            "content": "Public contact.",
+            "author_email": "mia@acme.com",
+            "visibility": "public",
+            "properties": {"email": "mia@acme.com"},
+        },
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        users = {u["email"]: u["token"] for u in client.get("/_meta/users").json()["users"]}
+        admin, bo, mia = (
+            {"Authorization": f"Bearer {token}"}
+            for token in (settings.admin_token, users["bo@acme.com"], users["mia@acme.com"])
+        )
+        root = "/hubspot/crm/v3/objects/contacts"
+        listed = client.get(root, headers=admin).json()["results"]
+        contact = next(row for row in listed if row["properties"]["email"] == email)
+        opened = next(row for row in listed if row["properties"]["email"] == "mia@acme.com")
+        rid = contact["id"]
+        rows = [
+            (admin, {}, [{"id": rid}], [contact], []),
+            (admin, {"idProperty": "hs_object_id"}, [{"id": rid}], [contact], []),
+            (admin, {"idProperty": "email"}, [{"id": email}], [contact], []),
+            (admin, {"idProperty": "email"}, [{"id": email.upper()}], [contact], []),
+            (admin, {"idProperty": "email"}, [email], [contact], []),
+            (admin, {"idProperty": "email"}, [{"id": rid}], [], [rid]),
+            (admin, {"idProperty": "hs_additional_emails"}, [email], [contact], []),
+            (admin, {"idProperty": "hs_additional_emails"}, [missing], [], [missing]),
+            (admin, {"idProperty": "hs_unique_creation_key"}, ["no-key"], [], ["no-key"]),
+            (admin, {"idProperty": "firstname"}, ["Sia"], [], ["Sia"]),
+            (admin, {"idProperty": "lastname"}, ["Smith"], [], ["Smith"]),
+            (admin, {"idProperty": "company"}, ["Acme"], [], ["Acme"]),
+            (admin, {"idProperty": "phone"}, ["123456789"], [], ["123456789"]),
+            (admin, {"idProperty": "firstname"}, [rid], [], [rid]),
+            (admin, {"idProperty": "Email"}, [email], [], [email]),
+            (admin, {"idProperty": "EMAIL"}, [email], [], [email]),
+            (admin, {"idProperty": "HS_OBJECT_ID"}, [rid], [], [rid]),
+            (admin, {"idProperty": "bogus"}, [rid], [], [rid]),
+            (admin, {"idProperty": ""}, [rid], [], [rid]),
+            (admin, {"idProperty": 5}, [rid], [], [rid]),
+            (bo, {"idProperty": "email"}, [email], [contact], []),
+            (mia, {"idProperty": "email"}, [email], [], [email]),
+            (mia, {"idProperty": "hs_additional_emails"}, [email], [], [email]),
+            (admin, {"idProperty": "email"}, [email, missing], [contact], [missing]),
+            (mia, {"idProperty": "email"}, [email, "mia@acme.com"], [opened], [email]),
+        ]
+        answered, expected = [], []
+        for headers, options, inputs, results, missed in rows:
+            r = client.post(
+                root + "/batch/read", headers=headers, json={"inputs": inputs, **options}
+            )
+            body = _batch_body(r)
+            response = {"status": "COMPLETE", "results": results}
+            if missed:
+                response["errors"] = [
+                    {
+                        "status": "error",
+                        "category": "OBJECT_NOT_FOUND",
+                        "message": "Could not get some CONTACT objects, they may be deleted or "
+                        "not exist. Check that ids are valid.",
+                        "context": {"ids": missed},
+                    }
+                ]
+                response["numErrors"] = 1
+            answered.append((r.status_code, body))
+            expected.append((207 if missed else 200, response))
+        assert answered == expected
+
+
 def _each_route(client, company: str, headers: dict) -> list:
     """One request to each HubSpot route: the listing, a record, search, batch/read and the
     record's associations."""
@@ -3427,6 +3517,7 @@ _BATCH_BODY_ROWS = [
     _br("after-the-credential", '{"inputs":"x"}', 401, authed=False),
     _br("null-inputs", '{"inputs":null}', 200),
     _br("absent-inputs", '{}', 200),
+    _br("idProperty-array", '{"inputs":[{"id":"1"}],"idProperty":[]}', _json_refusal(37, _ARRAY), object_type="contacts"),
     _br("null-properties", _ONE + '"properties":null}', 207),
     _br("number-in-properties", _ONE + '"properties":[5]}', 207),
     _br("boolean-in-properties", _ONE + '"properties":[true]}', 207),

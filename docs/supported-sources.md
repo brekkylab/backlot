@@ -593,7 +593,7 @@ the live Drive, Gmail, Sheets, Docs and Slides APIs on 2026-10-11.
 | `v3/objects/{objectType}` | `limit` max 100, `after`, `properties`, `archived` |
 | `v3/objects/{objectType}/{id}` | Contacts also accept `idProperty=email` or `hs_additional_emails` to read by email |
 | `POST v3/objects/{objectType}/search` | `filterGroups` OR-ed, `filters` AND-ed, 13 operators over any property |
-| `POST v3/objects/{objectType}/batch/read` | |
+| `POST v3/objects/{objectType}/batch/read` | Contacts support `idProperty=email` or `hs_additional_emails` by primary email; `hs_object_id` by record id |
 | `v4/objects/{type}/{id}/associations/{toType}` | |
 | `v3/owners` | `limit` max 500, `after`, `email`, `archived` |
 | `v3/owners/{ownerId}` | `idProperty` selects `id` or `userId`; `archived` |

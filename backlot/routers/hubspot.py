@@ -1774,7 +1774,9 @@ def _refuse_a_batch_read_shape(
     `propertiesWithHistory` in body order and stops at the first that is neither null nor a list, or
     at the first element of `inputs` that is neither an object nor a string, naming where that value
     starts. An object or array in an input's `id` or either properties list is named where it
-    starts too. A missing or null `id` is refused at the input's closing brace. A string
+    starts too. An array in `idProperty` is likewise refused where it starts (2026-10-11); the
+    shape of that parameter is a string. A missing or null `id` is refused at the input's closing
+    brace. A string
     `properties` or `propertiesWithHistory` is echoed trimmed (`_TRIM`), and one that trims to
     nothing is named by its field alone. A null element of either properties list, and a null
     element of `inputs`, are deferred until after the other value refusals. Then `properties`
@@ -1785,6 +1787,12 @@ def _refuse_a_batch_read_shape(
     null_input = False
     null_properties = set()
     for key, value in body.items():
+        if key == "idProperty":
+            if isinstance(value, (dict, list)):
+                if not _ahead(raw, (key,), before):
+                    return None
+                return _invalid_at(raw, (key,), _mismatched(value))
+            continue
         if key not in ("inputs", "properties", "propertiesWithHistory") or value is None:
             continue
         if not isinstance(value, list):
@@ -2965,11 +2973,21 @@ async def batch_read(object_type: str, request: Request):
         return _error(400, _HUBSPOT_BATCH_TOO_MANY)
     conn, visible = auth.conn(request), auth.visible_ids(request, caller)
     keep = _keep(body.get("properties"))
+    prop = body.get("idProperty")
     results, missing = [], []
     for rid in ids:
-        # One ACL-scoped query, not a resolve followed by a get_document refetch of the same
-        # row -- see get_object's comment for why the collapse is safe.
-        row = store.hubspot_by_id(conn, rid, visible)
+        # Measured against api.hubapi.com on contacts' batch/read, 2026-10-11 and 2026-10-31:
+        # `email` finds a contact by its address in either letter case, `hs_additional_emails`
+        # finds it by its primary email, and `hs_object_id` reads the record id. The property
+        # name is case-sensitive. `firstname`, `lastname`, `company`, an unknown or empty
+        # property and a number do not fall back to a record id. Custom unique property
+        # lookups and an actual secondary address are not modeled.
+        if prop is None or prop == "hs_object_id":
+            row = store.hubspot_by_id(conn, rid, visible)
+        elif _canonical(object_type) == "contacts" and prop in ("email", "hs_additional_emails"):
+            row = _contact_by_email(conn, spellings, rid, visible)
+        else:
+            row = None
         if (
             row is None
             or row["object_type"] not in _aliases(object_type)

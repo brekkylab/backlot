@@ -3441,6 +3441,18 @@ async def _object_encryption_refusal(
     return None
 
 
+async def _annotation_name_refusal(
+    request: Request, bucket: str, key: str, visible
+) -> Response | None:
+    """Real's 400 for a `PUT` or a `DELETE` of one annotation whose `annotationName` is empty, which
+    it answers once the bucket is found (``object_method_refusal``), or ``None``."""
+    if _first(request.query_params, "annotationName", None) == "":
+        return _error(
+            "UserAnnotationNameMustBeSpecified", "You must specify a user annotation name."
+        )
+    return None
+
+
 # Which of those each path's writes run, by selector and method.
 _WRITE_CHECKS = {
     ("restore", "POST"): _restore_without_a_key,
@@ -3650,6 +3662,15 @@ async def object_method_refusal(request: Request, bucket: str, key: str) -> Resp
     a V2 header lacking its date and an expired V2 query kept their credential refusals; beside
     `acl` each was the conflict, as was `annotation&website=x` unsigned at both paths.
 
+    Signed with Signature Version 4, `?annotation` with an `annotationName` names one annotation,
+    whose resource type is `OBJECT_ANNOTATION` and which takes `DELETE`, `GET` and `PUT`. `POST` and
+    `PATCH` are its 405, with `Allow: DELETE, GET, PUT`, whatever the bucket and for an empty name
+    as for `x`. `PUT` and `DELETE` are its operations: `NoSuchBucket` at 404 in a bucket nobody
+    owns, for an empty name too, and at the public object 400 `UserAnnotationNameMustBeSpecified`
+    for an empty name. Measured 2026-10-15 at the same two keys, with an empty body, signed by an
+    IAM user that owns neither bucket; a tampered signature was 403 `SignatureDoesNotMatch` on each.
+    A `PUT` or a `DELETE` that passes both checks is a write, and gets the 501 every write gets.
+
     A write reads its selectors as a GET does, through ``_key_selected``, and answers two of them
     with the conflict ahead of a valued `website`: `acl&website=x` is "acl, website". Measured
     2026-10-17 at the same two keys on `PUT`, `POST`, `DELETE` and `PATCH`: 17 queries naming
@@ -3688,6 +3709,12 @@ async def object_method_refusal(request: Request, bucket: str, key: str) -> Resp
         refused = _sigv4_only_refusal(request)
         if refused is not None:
             return refused
+        if "annotationName" in q:
+            if method in ("PATCH", "POST"):
+                return _method_refusal(request, "OBJECT_ANNOTATION", {"Allow": "DELETE, GET, PUT"})
+            return await _refuse_write(
+                request, bucket, method, validate=_annotation_name_refusal, key=key
+            )
     if selected == ["uploadId"] and "partNumber" in q:
         selected = ["PART"]
     refused = _website_refusal(q)

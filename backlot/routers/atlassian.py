@@ -10696,6 +10696,31 @@ def _search_options(request: Request) -> Response:
 #: whose script tags name the deploy; the status and the media type are what this copies.
 _JIRA_WEB_PAGE = "<!DOCTYPE html><html><head><title>Jira</title></head><body></body></html>"
 
+#: A stub for the Confluence web app's own page, which real serves under `/wiki/spaces/` as an
+#: 842,933-byte client-side shell; the status and the media type are what this copies.
+_CONFLUENCE_WEB_PAGE = (
+    "<!DOCTYPE html><html><head><title>Confluence</title></head><body></body></html>"
+)
+
+
+def _confluence_web_app_page(request: Request, vendor_path: str) -> Response | None:
+    """The Confluence web app's page where real serves it to a `GET` under `/wiki/spaces/`, or None
+    where it does not.
+
+    Measured on Confluence Cloud on 2026-10-13: with a credential `spaces/NOSUCH` and
+    `spaces/MFS/overview` answered 200 on `text/html; charset="utf-8"` with the same page shell,
+    whatever the key. With no credential `spaces/NOSUCH` was the login redirect
+    :func:`unmatched_path` gives, and `spaces/NO%2FSUCH` and `spaces/A%5CB`, a path holding an
+    encoded slash or backslash, answered the page.
+    """
+    if request.method != "GET" or not vendor_path.startswith("/wiki/spaces/"):
+        return None
+    # as sent, where an encoded slash can still be told from a decoded one
+    sent = _vendor_path(_echoed_path(request)).lower()
+    if auth.atlassian_caller(request).is_anonymous and "%2f" not in sent and "%5c" not in sent:
+        return None
+    return Response(_CONFLUENCE_WEB_PAGE, headers={"Content-Type": 'text/html; charset="utf-8"'})
+
 
 def unsupported_browser_redirect(request: Request) -> Response:
     """Jira's answer to a request from a browser it does not support
@@ -10791,6 +10816,9 @@ async def unmatched_path(request: Request, rest: str) -> Response:
     if served and not _is(_CONFLUENCE_CONVERSION_WRITES, request.method, vendor_path):
         raise errors_atlassian.method_not_allowed(_echoed_path(request), request.method)
     if errors_atlassian.is_confluence(path):
+        web_app = _confluence_web_app_page(request, vendor_path)
+        if web_app is not None:
+            return web_app
         if (
             auth.atlassian_caller(request).is_anonymous
             and vendor_path.startswith("/wiki/")

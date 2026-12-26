@@ -557,6 +557,88 @@ def _version(request: Request) -> str:
     return selected_api_version(request) or DEFAULT_API_VERSION
 
 
+# The GET route families for which api.github.com measured a 415; code search uses a
+# different backend and still returns its own answer under application/xml.
+_ACCEPT_REFUSAL_ROUTES = frozenset(
+    {
+        "/github/repos/{owner}/{repo}",
+        "/github/repos/{owner}/{repo}/issues",
+        "/github/repos/{owner}/{repo}/issues/{number}",
+        "/github/repos/{owner}/{repo}/pulls/{number}",
+        "/github/repos/{owner}/{repo}/contents",
+        "/github/repos/{owner}/{repo}/contents/{path:path}",
+        "/github/repos/{owner}/{repo}/readme",
+        "/github/repos/{owner}/{repo}/git/blobs/{sha}",
+        "/github/orgs/{org}",
+        "/github/rate_limit",
+        "/github/search/issues",
+        "/github/user/repos",
+        "/github/zen",
+    }
+)
+
+
+def _unwritable_accept(request: Request) -> str | None:
+    """The unsupported header on measured routes, or None when a member is writable.
+
+    On api.github.com (2026-10-19 and 2026-11-28), a repository, its pull, issue/listing,
+    contents, org, blob, rate_limit, search/issues, user/repos and zen refused an Accept
+    of application/xml or text/html before an unsupported version or missing credential;
+    an unresolved bearer still received 401. Wildcards, JSON (even q=0) and GitHub vendor
+    media types, including an unknown representation, allowed the normal answer. On
+    2026-10-21 the pull, readme and blob refused uppercase `VND` where contents served it;
+    the entirely uppercase DIFF on a pull was JSON instead. The unrelated code search and
+    unrouted paths did not negotiate this header. On 2026-12-26 anonymous GETs of
+    psf/requests and zen confirmed the refusal, JSON mixed with text/html remained 200,
+    and a nonexistent route remained 404. On the pull, fully uppercase RAW and DIFF returned
+    JSON; uppercase VND on a readme was refused while that spelling on contents served raw bytes.
+    On the same date, anonymous GETs of the root contents listing refused application/xml and
+    accepted text/html mixed with application/json. Two Accept fields on the repository, text/html
+    then application/xml, produced the 415 with both values echoed as `text/html, application/xml`;
+    replacing the second field by application/json gave the normal 200.
+    """
+    route = getattr(request.scope.get("route"), "path", request.scope["path"])
+    if request.method != "GET" or getattr(request.state, "answering_head", False):
+        return None
+    if route not in _ACCEPT_REFUSAL_ROUTES:
+        return None
+    members = [member[1] for member in _accept_members(request)]
+    if not members:
+        return None
+    for media in members:
+        lower = media.lower()
+        if lower in ("application/json", "application/*", "text/*", "*/*"):
+            return None
+        if not lower.startswith("application/vnd.github"):
+            continue
+        if route.endswith(("/pulls/{number}", "/readme", "/git/blobs/{sha}")):
+            if media.split("/", 1)[1].startswith("vnd."):
+                return None
+            if route.endswith("/pulls/{number}") and media == media.upper():
+                return None
+        else:
+            return None
+    return ", ".join(request.headers.getlist("accept"))
+
+
+async def _validate_accept(request: Request) -> None:
+    accept = _unwritable_accept(request)
+    if accept is None:
+        return
+    message = f"Unsupported 'Accept' header: '{accept}'. Must accept 'application/json'."
+    exc = HTTPException(
+        status_code=415,
+        detail=message,
+        headers={"Vary": "Accept-Encoding, Accept, X-Requested-With"},
+    )
+    exc.github_body = {
+        "message": message,
+        "documentation_url": "https://docs.github.com/v3/media",
+        "status": "415",
+    }
+    raise exc
+
+
 async def _validate_api_version(request: Request) -> None:
     """400 a pinned version that does not exist — ahead of a missing credential and the owner check.
 
@@ -1536,6 +1618,9 @@ async def refuse_an_unserved_operation(request: Request) -> None:
     """
     if not is_an_unserved_operation(request.method, request.scope["path"]):
         return
+    if request.scope["path"] == "/github/zen" and _unwritable_accept(request) is not None:
+        await _validate_bad_credential(request)
+        await _validate_accept(request)
     if _deletes_the_installation_token(request):
         request.state.github_unserved_refusal = "reported"
         await _validate_bad_credential(request)
@@ -2601,10 +2686,10 @@ router = APIRouter(
     prefix="/github",
     tags=["github"],
     # Order is the answering order: real resolves a credential that arrived before it looks at the
-    # version or the path, refuses a request line or path too long for it next, and then an
-    # unsupported API version as a malformed request — ahead of a MISSING credential and of the
-    # owner the path names — and the repo's spelling is resolved last, so never for a request that
-    # fails one of the four ahead of it. A path no route matches is 404 ahead of the credential, the
+    # version or the path, refuses a request line or path too long for it next, then an unwritable
+    # Accept on the measured routes, and then an unsupported API version as a malformed request —
+    # ahead of a MISSING credential and of the owner the path names. The repo's spelling is resolved
+    # last, never for a request refused earlier. A path no route matches is 404 ahead of the credential, the
     # version and the owner on real (measured 2026-09-17 on an unrouted path and on a nonexistent
     # subresource) and ahead of a long request line (2026-10-29, a target of 8,191 bytes), and a
     # router-wide dependency does not run for one either.
@@ -2612,6 +2697,7 @@ router = APIRouter(
         Depends(_refuse_an_anonymous_caller),
         Depends(_validate_bad_credential),
         Depends(_refuse_a_long_line_or_path),
+        Depends(_validate_accept),
         Depends(_validate_api_version),
         Depends(_validate_path_owner),
         Depends(_canonical_path_repo),
@@ -2805,6 +2891,8 @@ def media_type_header(request: Request, status_code: int) -> str | None:
     token; it keeps none, as do code search's other answers and the other statuses this server
     answers.
     """
+    if status_code == 415:
+        return "unknown"
     if (
         request.method == "OPTIONS"
         or request.url.path == CODE_SEARCH_PATH

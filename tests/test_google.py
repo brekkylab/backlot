@@ -5539,6 +5539,28 @@ def test_no_google_baseline_acknowledges_a_system_parameter():
             )
 
 
+def test_the_unserved_operations_are_read_through_backlot_published():
+    """``_PUBLISHED_NOT_SERVED`` is the `gmail` and `google_drive` baselines' ``missing``
+    operations as ``backlot.published`` reads them, each editor API's under the prefix Backlot
+    mounts it on, then Drive v2's `about`, and the router keeps no reader of its own beside that
+    module's."""
+    from backlot import published
+    from backlot.routers import google
+
+    def mounted(row):
+        method, path = row.split(" ", 1)
+        mount = next((m for spelled, m in google._EDITOR_MOUNTS if path.startswith(spelled)), "")
+        return f"{method} {mount}{path}"
+
+    rows = [
+        mounted(row)
+        for source in ("gmail", "google_drive")
+        for row in published.missing_operations(source)
+    ]
+    assert google._PUBLISHED_NOT_SERVED == published.operations([*rows, "GET /drive/v2/about"])
+    assert not hasattr(google, "_published_not_served")
+
+
 # A request with no credential per row: the method, the path, what real answered it with no
 # `Authorization` (403 an unregistered caller, 401 a missing credential, as
 # `errors.google._UNREGISTERED_CALLER_OPERATIONS` records), and what the admin token gets on the
@@ -16684,6 +16706,81 @@ def test_gmail_a_negated_word_leaves_out_the_messages_holding_it(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_UNQUOTED_THE_ROWS = [
+    ("review", ["both", "review"]),
+    ("the review", ["both", "review"]),
+    ("review the", ["both", "review"]),
+    ('the "review"', ["both", "review"]),
+    ("(the )review", ["both", "review"]),
+    ("(review ) the", ["both", "review"]),
+    ("THE review", ["both", "review"]),
+    ("The review", ["both", "review"]),
+    ("review the.", ["both", "review"]),
+    ("the review -lunch", ["both", "review"]),
+    ("review the NOT lunch", ["both", "review"]),
+    ("-lunch the review", ["both", "review"]),
+    ("review -lunch the", ["both"]),
+    ("review NOT lunch the", ["both"]),
+    ('review "on the notes"', ["both"]),
+    ('"on the notes" review', ["both"]),
+    ('review "the"', ["both"]),
+    ("review -the", ["review"]),
+    ("the", ["both", "the"]),
+    ("the -review", ["the"]),
+    ("review NOT -the", ["both"]),
+    ("the NOT -review", ["both"]),
+    ("the NOT review", ["the"]),
+    ("{review the}", ["both", "review", "the"]),
+    ("(the )", ["both", "the"]),
+    ("the)", ["both", "the"]),
+]
+
+
+def test_gmail_an_unquoted_the_beside_another_word_is_left_out(tmp_path):
+    """Each row is how `_parse_gmail_q` reads a `the`, by the measurements in its comment there;
+    no message holds `lunch`."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "to": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "visibility": "public",
+            **r,
+        }
+        for r in [
+            {
+                "doc_id": "both",
+                "title": "Review",
+                "content": "on the notes",
+                "label_ids": ["INBOX"],
+                "author_email": "bob@acme.com",
+                "created": "2026-03-01T09:00:00Z",
+            },
+            {
+                "doc_id": "review",
+                "title": "Review",
+                "content": "on notes",
+                "label_ids": ["INBOX"],
+                "author_email": "bob@acme.com",
+                "created": "2026-03-02T09:00:00Z",
+            },
+            {
+                "doc_id": "the",
+                "title": "Notes",
+                "content": "the",
+                "label_ids": ["INBOX"],
+                "author_email": "bob@acme.com",
+                "created": "2026-03-03T09:00:00Z",
+            },
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_UNQUOTED_THE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 _GMAIL_CATEGORY_LABEL_ROWS = [
     ("label:promotions", ["lunch"]),
     ("label:PROMOTIONS", ["lunch"]),
@@ -16829,6 +16926,53 @@ _GMAIL_LONG_RUN_ROWS = [
     ),
     (
         "larger:" + "9" * 600,
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    # sizes with a unit, in the operators `_GMAIL_RUN_SIZE_IN` names
+    ("larger:" + "0" * 600 + "1M", []),
+    ("larger:" + "0" * 600 + "100K", []),
+    ("size:" + "0" * 600 + "100kb", []),
+    ("smaller:" + "0" * 600 + "100K", ["plan", "lunch", "reply"]),
+    (
+        "larger:" + "9" * 521 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600 + "K",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "smaller:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "size:" + "9" * 600 + "MB",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "-larger:" + "9" * 600 + "M",
         {
             "messages": (400, _GMAIL_FAILED_PRECONDITION),
             "threads": (400, _GMAIL_FAILED_PRECONDITION),
@@ -17142,7 +17286,7 @@ _GMAIL_UNKNOWN_VALUE_ROWS = [
 
 
 def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
-    """Each row is how the comments at `_GMAIL_SEPARATOR_ONLY`, `_GMAIL_REL_UNIT` and
+    """Each row is how the comments at `_GMAIL_SEPARATOR_ONLY`, `_GMAIL_REL` and
     `_GMAIL_HAS_VALUES`, those in `_gmail_group_items`, `_parse_gmail_q` and `_gmail_op_match`, and
     the docstrings of `_gmail_subject_value` and `_gmail_subject_has` read its query, over both
     listings."""
@@ -17187,6 +17331,79 @@ def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_UNKNOWN_VALUE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+#: An age whose day falls before 0001-01-01, one with more digits than `int` reads, one that is 81
+#: years back when its year is read in the 1900s and so names a day in the 2000s, and one that is
+#: 80 — each as the docstring of `_gmail_rel_secs`, the comment at `_GMAIL_REL` and the age comment
+#: in `_parse_gmail_q` read it. The corpus holds `plan`, `lunch` and `after` older than 30 days and
+#: `recent` within them.
+_GMAIL_LONG_AGE_ROWS = [
+    ("newer_than:1000000d", []),
+    ("older_than:1000000d", []),
+    ("-newer_than:1000000d", ["plan", "lunch", "after", "recent"]),
+    ("-older_than:1000000d", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:" + "9" * 15 + "d", []),
+    ("older_than:" + "9" * 15 + "d", []),
+    ("-newer_than:" + "9" * 15 + "d", ["plan", "lunch", "after", "recent"]),
+    ("-older_than:" + "9" * 15 + "d", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:" + "0" * 4300 + "30d", ["recent"]),
+    ("older_than:" + "0" * 4300 + "30d", ["plan", "lunch", "after"]),
+    ("newer_than:" + "9" * 4301 + "d", []),
+    ("newer_than:723545d", []),
+    ("older_than:723545d", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:723180d", ["plan", "lunch", "after", "recent"]),
+    ("older_than:723180d", []),
+]
+
+
+def test_gmail_an_age_reaching_before_the_first_year_or_into_the_first_century(tmp_path):
+    """Each row is how the docstring of `_gmail_rel_secs`, the comment at `_GMAIL_REL` and the age
+    comment in `_parse_gmail_q` read its query, over both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": content,
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for doc_id, title, content in [
+            ("plan", "Rollout plan", "the rollout is attached"),
+            ("lunch", "Lunch", "Friday?"),
+            ("after", "R&D sync", "see after the meeting"),
+        ]
+    ]
+    # The message within 30 days, dated from now so the row never goes stale.
+    records.append(
+        {
+            "source_type": "gmail",
+            "doc_id": "recent",
+            "mailbox": "ava",
+            "title": "Soon",
+            "content": "bring snacks",
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": (
+                datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    )
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    # 24311 in December 2026: the months back to January of the year 1, which grow with the clock
+    now = datetime.datetime.now(datetime.timezone.utc)
+    months = now.year * 12 + now.month - 13
+    rows = [
+        *_GMAIL_LONG_AGE_ROWS,
+        (f"newer_than:{months}m", ["plan", "lunch", "after", "recent"]),
+        (f"newer_than:{months + 1}m", []),
+        (f"older_than:{months + 1}m", []),
+    ]
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
@@ -28845,3 +29062,57 @@ def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_RFC822MSGID_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+_ESF_THREE = ("0", "SAMEORIGIN", "nosniff")
+
+
+@pytest.mark.parametrize(
+    "method,target,headers,server",
+    [
+        ("GET", "/drive/v3/about", {}, "ESF"),
+        ("GET", "/drive/v3/about", {"Authorization": "Bearer x"}, "ESF"),
+        ("GET", "/drive/v3/about?$.xgafv=x", {}, "ESF"),
+        ("GET", "/drive/v3/about", {"Content-Encoding": "zz"}, "ESF"),
+        ("GET", "/drive/v3/about?callback=a.b", {}, "ESF"),
+        ("GET", "/drive/v3/about/", {}, "ESF"),
+        ("GET", "/drive/v3/files/", "admin", "ESF"),
+        ("HEAD", "/drive/v3/files", "admin", "ESF"),
+        ("GET", "/gmail/v1/users/me/profile/", {}, "ESF"),
+        ("GET", "/gmail/v1/users/me/profile", {}, "ESF"),
+        ("GET", "/drive/v3/nope?x=1", {}, "ESF"),
+        ("GET", "/gmail/v1/nope", {}, "ESF"),
+        ("GET", "/drive/v3/files", "admin", "ESF"),
+        ("GET", "/docs/v1/documents/nope", "admin", "ESF"),
+        ("GET", "/sheets/v4/spreadsheets/nope", "admin", "ESF"),
+        ("GET", "/gmail/v1/users/me/profile", "admin", "ESF"),
+        ("GET", "/drive", {}, None),
+        ("GET", "/upload/drive/v3/files", {}, "UploadServer"),
+    ],
+)
+def test_an_answer_real_names_esf_carries_the_headers_beside_it(
+    client, admin_h, method, target, headers, server
+):
+    """``backlot.main._NameGooglesFrontEnd``, where the measurement is: the answers naming no
+    `Server` or `UploadServer` have none of the three."""
+    r = client.request(method, target, headers=admin_h if headers == "admin" else headers)
+    three = tuple(
+        r.headers.get(name)
+        for name in ("x-xss-protection", "x-frame-options", "x-content-type-options")
+    )
+    assert r.headers.get("server") == server
+    assert three == (_ESF_THREE if server == "ESF" else (None, None, None))
+
+
+def test_a_batch_names_esf_on_itself_and_on_none_of_its_parts(client, admin_h):
+    """``backlot.main._NameGooglesFrontEnd``, where the measurement is."""
+    body = "--b\r\nContent-Type: application/http\r\n\r\nGET /drive/v3/about\r\n\r\n--b--\r\n"
+    r = client.post(
+        "/batch/drive/v3",
+        content=body,
+        headers={**admin_h, "content-type": "multipart/mixed; boundary=b"},
+    )
+    assert r.status_code == 200
+    assert r.headers["server"] == "ESF"
+    assert r.headers.get_list("x-content-type-options") == ["nosniff"]
+    assert "ESF" not in r.text and "nosniff" not in r.text

@@ -187,8 +187,13 @@ def evaluate(records: list[dict], answer_key: list[dict], retrieve: Retriever) -
     """Ask every question as each of its callers.
 
     A caller's gold set is the question's answers that caller may read. When it is empty there is
-    nothing to find, so the question is not scored for them, but what comes back is still checked."""
+    nothing to find, so the question is not scored for them, but what comes back is still
+    checked."""
     by_address = {address_of(r): r for r in records}
+    if len(by_address) != len(records):
+        # A leak of one would be looked up as the other, and pass.
+        shared = [a for a, n in Counter(map(address_of, records)).items() if n > 1]
+        raise ValueError(f"more than one record at the same address: {shared}")
     by_id = {r["doc_id"]: r for r in records}
     rows, leaks = [], []
     for entry in answer_key:

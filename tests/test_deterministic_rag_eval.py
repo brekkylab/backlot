@@ -1,5 +1,5 @@
-"""`examples/deterministic-rag-eval/` gives the scores worked out by hand here, gives them again on a
-second run and after a second import, and fails a retriever that returns a document its caller may
+"""`examples/deterministic-rag-eval/` gives the scores worked out by hand here, gives them again on
+a second run and after a second import, and fails a retriever that returns a document its caller may
 not read. Skipped unless the two SDKs it crawls with (``.[eval]``) are installed.
 """
 
@@ -22,7 +22,8 @@ AVA, OMAR, HANA = "ava@acme.com", "omar@acme.com", "hana@acme.com"
 
 
 def _load():
-    """`run.py` as a module. It goes in `sys.modules` first, where `dataclass` looks its module up."""
+    """`run.py` as a module. It goes in `sys.modules` first, where `dataclass` looks its module
+    up."""
     spec = importlib.util.spec_from_file_location("deterministic_rag_eval", EXAMPLE / "run.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -195,15 +196,20 @@ def test_a_useless_retriever_scores_zero():
 
 def test_an_index_built_as_the_admin_fails_the_run(server):
     """Every document Ava is served that she may not read is named, a question she has no answers to
-    included, and no average is left to compare."""
+    included, none of those questions is scored, and no average is left to compare."""
     report = _run(server, index_as_admin=True)
     assert [(leak["caller"], leak["doc_id"]) for leak in report["leaks"]] == [
         (AVA, "accelerator-change"),
         (AVA, "board-notes"),
         (AVA, "salary-bands"),
     ]
+    asked = {leak["query"] for leak in report["leaks"]}
+    leaking = [r for r in report["rows"] if r["caller"] == AVA and r["query"] in asked]
+    assert [r["scores"] for r in leaking] == [None, None, None]
     assert report["means"] is None
-    assert "FAILED: 3 result(s) the caller may not read" in example.render(report)
+    printed = example.render(report)
+    assert "commission-plan *, accelerator-change (MAY NOT READ), discount-policy" in printed
+    assert "FAILED: 3 result(s) the caller may not read" in printed
 
 
 def test_a_forbidden_document_past_k_still_fails_the_run():
@@ -217,6 +223,14 @@ def test_a_document_returned_twice_is_refused():
     """Counted twice, one answer would raise recall and precision."""
     with pytest.raises(ValueError, match="returned twice"):
         example.evaluate(RECORDS, ANSWER_KEY, _returning("team-lunch", "team-lunch"))
+
+
+def test_two_records_at_one_address_are_refused():
+    """Two Slack threads begun in one channel in the same second have the same address, and a leak
+    of one would pass as the other."""
+    twin = {**RECORDS[0], "doc_id": "twin"}
+    with pytest.raises(ValueError, match="same address"):
+        example.evaluate([*RECORDS, twin], ANSWER_KEY, _returning())
 
 
 def test_the_script_exits_1_on_a_leak_and_says_when_nothing_was_scored(capsys):

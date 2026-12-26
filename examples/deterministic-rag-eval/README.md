@@ -18,8 +18,8 @@ python -m pytest tests/test_deterministic_rag_eval.py            # with the `dev
 | `run.py` | Crawl, index, ask, score |
 
 `run.py` crawls both sources through `slack_sdk` and `boto3` as each caller, indexes what that
-caller could read with a BM25 of about thirty lines, and returns three documents per question. To
-score your own retriever, pass `evaluate()` any function that takes a caller and a question and
+caller could read with a BM25 of about thirty lines, and returns up to three documents per question.
+To score your own retriever, pass `evaluate()` any function that takes a caller and a question and
 returns documents.
 
 ## What the numbers count
@@ -60,4 +60,7 @@ with its arithmetic.
   differently on another day, so nothing here is graded by a model.
 - A hosted embedding model or an approximate index brings its own variation. Swap one in and the
   corpus and the gold sets still hold still; the ranking may not.
+- `may_read` reads `readers`, and there only users written `user:<email>`, as this corpus writes
+  them. Extend it before loading a corpus that sets `visibility`: a private record that leaked would
+  pass.
 - Eleven documents show how the scoring works. They do not say how a retriever does on yours.

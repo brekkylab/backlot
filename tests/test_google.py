@@ -16563,6 +16563,11 @@ _GMAIL_FROM_TO_ROWS = [
     ("ava", "-from:bob from:mia", ["lunch"]),
     ("ava", '-from:""', ["plan", "lunch", "reply"]),
     ("ava", "from:-", ["plan", "lunch", "reply"]),
+    ("ava", "-from:bob+rollout", ["reply"]),
+    ("ava", "from:-bob+rollout", ["plan", "lunch", "reply"]),
+    ("ava", "to:-lena+rollout", ["plan", "lunch", "reply"]),
+    ("ava", "cc:-dev+rollout", ["plan", "lunch", "reply"]),
+    ("ava", "bcc:-ava+rollout", ["plan", "lunch", "reply"]),
     ("admin", "-from:me", ["plan", "lunch", "reply"]),
 ]
 

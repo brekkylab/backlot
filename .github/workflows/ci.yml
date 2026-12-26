@@ -89,6 +89,26 @@ jobs:
           uv run --no-sync python scripts/linear_sdk_fragments.py
           examples/using-official-sdk/linear/node_modules/@linear/sdk/dist/index.mjs
 
+  eval:
+    # The retrieval evaluation, on the install its README names: no secrets, and nothing dialled but
+    # the server it starts. The script fails on a document served to the wrong caller, the tests on
+    # any score that moves.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - name: Install
+        run: uv sync --extra dev --extra eval --locked --python 3.13
+      - name: Score the retriever
+        run: uv run --no-sync python examples/deterministic-rag-eval/run.py
+      - name: Hold the scores and the controls
+        run: uv run --no-sync pytest -rs tests/test_deterministic_rag_eval.py
+
   lint:
     runs-on: ubuntu-latest
     steps:

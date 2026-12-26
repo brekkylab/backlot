@@ -69,7 +69,7 @@ dependencies = [
 # report names a `file://` url and marks it direct). `tests/test_packaging.py` holds this list
 # to the extras defined below, so the one place that decides what CI installs cannot fall out
 # of step with them.
-all = ["backlot[dev,official-sdk,mcp,llamaindex,mirage,fsspec]"]
+all = ["backlot[dev,official-sdk,mcp,llamaindex,mirage,fsspec,eval]"]
 dev = [
     "pytest>=8.4",
     "pytest-xdist>=3.6",
@@ -170,6 +170,12 @@ fsspec = [
     "google-api-python-client>=2.198",
     "google-auth>=2.55",
     "pandas>=2.2",
+]
+# The retrieval evaluation (examples/deterministic-rag-eval/): the two SDKs it crawls with. Its
+# index and its scores are standard library, so nothing else is needed to run it.
+eval = [
+    "slack_sdk>=3.43",
+    "boto3>=1.34",
 ]
 
 [project.scripts]

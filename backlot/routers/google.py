@@ -1200,10 +1200,12 @@ _GMAIL_NEGATED_DATE = re.compile(r"(?<!\S)-(after|before|newer|older): *(\S+)", 
 # `-from:-<word>`, `--from:<word>`, `from:--<word>`, `-FROM:<word>`, `-from:"<word>"`, a whole
 # address, an `@<domain>` and `me`; `from:"-<word>"` answered as `from:<word>`, and `-from:`,
 # `from:-`, `-from:-`, `from:--` and `-from:""` every message. `label:` keeps the `-` in its value:
-# `label:-` answered nothing. Not modelled: `from:-<word>+update` answered every message, where
-# `-from:<word>+update` answered the messages of `+update` that `from:<word>` leaves out. A negated
-# value is stored under its key with a `-` in front.
+# `label:-` answered nothing. `from:-<word>+update` answered every message, for three words on each
+# of the four operators on 2026-10-18 and 2026-10-19, where `-from:<word>+update` answered the
+# messages of `+update` that `from:<word>` leaves out. A negated value is stored under its key with
+# a `-` in front.
 _GMAIL_NEGATED_ADDRESS = re.compile(r"(?<!\S)-+(from|to|cc|bcc):\s*", re.IGNORECASE)
+_GMAIL_NEGATED_VALUE_PLUS = re.compile(r"(?<!\S)(?:from|to|cc|bcc):-\w+\+\w+(?!\S)", re.IGNORECASE)
 # A `-` in front of `subject:`, `label:` or `in:` negates it, and so does a `-` in front of its
 # value after whitespace or a pair of quotes; a `-` touching the colon negates `subject:` and stays
 # in the value of `label:` and `in:`. A `-` standing alone is no search term. Measured on a
@@ -2666,6 +2668,9 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
     q = _GMAIL_NOT.sub(_gmail_not, q)
     q = _GMAIL_NEGATED_EMPTY.sub("-", q)
     q = _GMAIL_NEGATED_DATE.sub(_gmail_negated_date, q)
+    q = _GMAIL_NEGATED_VALUE_PLUS.sub(
+        lambda m: m.group(0) if m.string.count('"', 0, m.start()) % 2 else " ", q
+    )
     q = _GMAIL_NEGATED_ADDRESS.sub(lambda m: f"{m.group(1)}:-", q)
     free = re.sub(r"[^\S\xa0]+", " ", _GMAIL_OP.sub(_take, q)).strip(" \t\n\r\f\v")
     # A `+` or a `-` standing alone is no search term, and a word ending in a `+` matches nothing

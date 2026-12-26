@@ -3806,9 +3806,8 @@ def test_atlassian_comment_ids_are_numeric_on_the_wire(tmp_path):
             "base64EncodedAri",
             "status",
             "title",
-            "body",
-            "version",
             "extensions",
+            "_expandable",
             "_links",
         ]
         assert cc["ari"] == ari
@@ -5524,7 +5523,7 @@ def test_confluence_listings_declare_the_parameters_they_read(client):
         ),
         (
             "/atlassian/wiki/rest/api/content/{content_id}/child/comment",
-            {"content_id", "location", "parentVersion", "limit", "start"},
+            {"content_id", "expand", "location", "parentVersion", "limit", "start"},
         ),
     ]
     declared, expected = {}, {}
@@ -6819,7 +6818,8 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
 def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_path):
     """`children.attachment`, `children.comment`, `descendants.attachment`, and
     `descendants.comment` add their listing in place of their name under `_expandable`, with each
-    comment listing holding only the page's own comments."""
+    comment listing holding only the page's own comments, each the row `child/comment` serves for
+    the same `expand`."""
     records = _page_tree()
     records[0]["version_number"] = 2
     settings = tiny_corpus(tmp_path, records)
@@ -6900,6 +6900,93 @@ def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_p
                 single[member_name]["_expandable"][other]
                 == f"/rest/api/content/{pid}/{route}/{other}"
             )
+
+        # A `child/comment` row by `expand`, as `_confluence_comment` records it: the members
+        # between `title` and `extensions`, each of which leaves `_expandable`.
+        def page_row(expand):
+            query = {"title": "parent", "expand": expand}
+            return c.get(f"{api}/content", headers=h, params=query).json()["results"][0]
+
+        space, cid = page_row("space")["space"], own[0]["id"]
+        links = {
+            "container": f"/rest/api/content/{pid}",
+            "metadata": "",
+            "restrictions": f"/rest/api/content/{cid}/restriction/byOperation",
+            "history": f"/rest/api/content/{cid}/history",
+            "body": "",
+            "version": "",
+            "descendants": f"/rest/api/content/{cid}/descendant",
+            "space": f"/rest/api/space/{space['key']}",
+            "childTypes": "",
+            "schedulePublishInfo": "",
+            "operations": "",
+            "schedulePublishDate": "",
+            "children": f"/rest/api/content/{cid}/child",
+            "ancestors": "",
+            "draftVersion": "",
+        }
+        expand_rows = (
+            (None, []),
+            ("", []),
+            ("bogus", []),
+            ("version", ["version"]),
+            ("body.storage", ["body"]),
+            ("body.view", ["body"]),
+            ("body.storage,version", ["version", "body"]),
+            ("container", ["container"]),
+            ("container.version", ["container"]),
+            ("space", ["space"]),
+            ("body", ["body"]),
+            ("history,ancestors, version", []),
+            ("body.export_view,container,version,space", ["space", "version", "container", "body"]),
+        )
+        got, expected, by_expand = [], [], {}
+        for expand, members in expand_rows:
+            query = {} if expand is None else {"expand": expand}
+            listed = c.get(f"{api}/content/{pid}/child/comment", headers=h, params=query)
+            (row,) = listed.json()["results"]
+            by_expand[expand] = row
+            names = list(row)
+            got.append((expand, names[names.index("title") + 1 :], row["_expandable"]))
+            expected.append(
+                (
+                    expand,
+                    [*members, "extensions", "_expandable", "_links"],
+                    {name: link for name, link in links.items() if name not in members},
+                )
+            )
+            if expand:
+                terms = [
+                    f"{m}.comment.{t}"
+                    for m in ("children", "descendants")
+                    for t in expand.split(",")
+                ]
+                nested = c.get(
+                    f"{api}/content/{pid}", headers=h, params={"expand": ",".join(terms)}
+                ).json()
+                got += [nested[m]["comment"]["results"] for m in ("children", "descendants")]
+                expected += [[row], [row]]
+        assert got == expected
+        assert list(by_expand[None]["_expandable"]) == list(links)
+        assert by_expand["container"]["container"] == page_row("")
+        assert by_expand["container.version"]["container"] == page_row("version")
+        assert by_expand["space"]["space"] == space
+        assert by_expand["version"]["version"]["number"] == 1
+        assert {
+            expand: [name for name in row["body"] if name != "_expandable"]
+            for expand, row in by_expand.items()
+            if "body" in row
+        } == {
+            "body.storage": ["storage"],
+            "body.view": ["view"],
+            "body.storage,version": ["storage"],
+            "body": [],
+            "body.export_view,container,version,space": ["export_view"],
+        }
+        for row in by_expand.values():
+            if "body" in row:
+                assert len(row["body"]["_expandable"]) == 11 - len(row["body"])
+                assert not row["body"]["_expandable"].keys() & row["body"].keys()
 
 
 @pytest.mark.parametrize(

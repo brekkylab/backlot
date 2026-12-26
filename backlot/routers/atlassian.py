@@ -247,13 +247,14 @@ _P_SPACE = {
     ]
 }
 # The four listings under `content/{id}`, which read the same pair with their own defaults and
-# caps. `child/page` is the one of them this router also reads an `expand` on.
+# caps. This router also reads an `expand` on `child/page` and `child/comment`.
 _P_CONTENT_CHILD = {"parameters": [qp("limit", "integer"), qp("start", "integer")]}
 _P_CHILD_PAGE = {
     "parameters": [qp("expand"), qp("parentVersion", "integer"), *_P_CONTENT_CHILD["parameters"]]
 }
 _P_CHILD_COMMENT = {
     "parameters": [
+        qp("expand"),
         qp("parentVersion", "integer"),
         qp("location", description="Comma-separated comment locations."),
         *_P_CONTENT_CHILD["parameters"],
@@ -5594,7 +5595,13 @@ async def confluence_child_pages(content_id: str, request: Request):
 _CONFLUENCE_COMMENT_LOCATION = "footer"
 
 
-def _confluence_comment(conn, request: Request, page, comment) -> dict:
+def _confluence_comment(conn, request: Request, page, comment, expand: str) -> dict:
+    """One comment of ``page``, as `child/comment` lists it.
+
+    Measured on Confluence Cloud on 2026-12-16 on `child/comment`: `version`, `container` (the
+    page's own row) and `body` are served where `expand` names them, `body` after `version`, and a
+    name not served stays under `_expandable`. `space` stands where a page's row has it.
+    """
     ts = (
         comment["created_ts"]
         if comment["created_ts"] is not None
@@ -5602,26 +5609,45 @@ def _confluence_comment(conn, request: Request, page, comment) -> dict:
     )
     author = comment["author_email"] or "unknown"
     cid = synth.atlassian_comment_id(comment["id"])
-    return {
+    named = {term.partition(".")[0] for term in expand.split(",")}
+    row = {
         "id": cid,
         "type": "comment",
         **_confluence_content_aris(cid, "comment"),
         "status": "current",
         "title": f"Re: {page['id']}",
-        "body": {
-            "storage": {"value": _storage(comment["body"]), "representation": "storage"},
-            "view": {"value": _view(comment["body"]), "representation": "view"},
-        },
-        "version": {
+    }
+    if "space" in named:
+        tail = _confluence_expand_tail(expand, "space")
+        row["space"] = _space(request, conn, page["space"], tail, listed=True)
+    if "version" in named:
+        row["version"] = {
             "number": 1,
             "when": synth.rfc3339_millis(ts),
             "by": _conf_user(author, _site(request)),
             "minorEdit": False,
             "message": "",
-        },
-        "extensions": {"location": _CONFLUENCE_COMMENT_LOCATION},
-        "_links": _confluence_comment_links(conn, request, page, cid),
-    }
+        }
+    if "container" in named:
+        tail = _confluence_expand_tail(expand, "container")
+        row["container"] = _confluence_page(conn, request, page, tail)
+    if "body" in named:
+        terms = _confluence_expand_tail(expand, "body").split(",")
+        body_named = {term.partition(".")[0] for term in terms}
+        body = {
+            name: {"value": write(), "representation": name}
+            for name, write in _confluence_body_writers(comment["body"]).items()
+            if name in body_named
+        }
+        unexpanded = [name for name in _CONFLUENCE_BODY_REPRESENTATIONS if name not in body]
+        row["body"] = {**body, "_expandable": dict.fromkeys(unexpanded, "")}
+    row["extensions"] = {"location": _CONFLUENCE_COMMENT_LOCATION}
+    served = row.keys() & {"space", "version", "container", "body"}
+    key = synth.confluence_space_key(page["space"])
+    listed = _confluence_expandable(cid, f"/rest/api/content/{page['id']}", key, len(served))
+    row["_expandable"] = {name: link for name, link in listed.items() if name not in served}
+    row["_links"] = _confluence_comment_links(conn, request, page, cid)
+    return row
 
 
 def _confluence_comment_links(conn, request: Request, page, cid) -> dict:
@@ -5651,6 +5677,7 @@ async def confluence_comments(content_id: str, request: Request):
         raise errors_atlassian.content_not_found("child/comment", content_id)
     current_version = _confluence_children_at_current_version(parent, parent_version)
     _refuse_a_start_past_java_int(limit, start)
+    expand = _str_param(request, "expand", "") or ""
     # Confluence Cloud child/comment on 2026-12-16 split a lone `location` at its commas and trimmed
     # each member, and took the values of a repeated one whole and untrimmed: `inline` beside
     # `bogus,footer` kept the inline comments alone, and `bogus` beside ` footer` none. A lone empty
@@ -5666,7 +5693,8 @@ async def confluence_comments(content_id: str, request: Request):
         else []
     )
     results = [
-        _confluence_comment(conn, request, parent, c) for c in comments[start : start + limit]
+        _confluence_comment(conn, request, parent, c, expand)
+        for c in comments[start : start + limit]
     ]
     return {
         "results": results,
@@ -6361,6 +6389,91 @@ def _confluence_webui(request: Request, conn, row, key: str, ctype: str, created
     return f"/spaces/{key}/{ctype}s/{cid}{suffix}"
 
 
+def _confluence_expand_tail(expand: str, member: str) -> str:
+    """What the terms of ``expand`` name after `<member>.`, as an `expand` of the member's own."""
+    parts = (term.partition(".") for term in expand.split(","))
+    return ",".join(dict.fromkeys(tail for head, _, tail in parts if head == member))
+
+
+#: The representations real names under `body._expandable`, in real's order, measured on
+#: Confluence Cloud on 2026-11-03: the four `_confluence_body_writers` renders plus six this server
+#: does not render, which a `body.editor` expansion leaves unexpanded.
+_CONFLUENCE_BODY_REPRESENTATIONS = (
+    "editor",
+    "atlas_doc_format",
+    "view",
+    "export_view",
+    "styled_view",
+    "markdown",
+    "dynamic",
+    "storage",
+    "editor2",
+    "anonymous_export_view",
+)
+
+
+def _confluence_body_writers(text: str) -> dict:
+    """The representations this server renders for a `body` expansion, in the order they are
+    served."""
+    return {
+        "storage": lambda: _storage(text),
+        "view": lambda: _view(text),
+        "export_view": lambda: _export_view(text),
+        "atlas_doc_format": lambda: json.dumps(_adf(text)),
+    }
+
+
+def _confluence_expandable(cid, container: str, key: str, served: int) -> dict:
+    """The fifteen names a content row lists under `_expandable`, with their values, in the order
+    real gives them when ``served`` of them are expanded; the caller takes those off.
+    :func:`_confluence_page` records the measurements, and :func:`_confluence_comment` a comment's
+    row, whose ``container`` is its page."""
+    links = {
+        "container": container,
+        "children": f"/rest/api/content/{cid}/child",
+        "restrictions": f"/rest/api/content/{cid}/restriction/byOperation",
+        "history": f"/rest/api/content/{cid}/history",
+        "descendants": f"/rest/api/content/{cid}/descendant",
+        "space": f"/rest/api/space/{key}",
+    }
+    few = (
+        "childTypes",
+        "container",
+        "schedulePublishInfo",
+        "metadata",
+        "operations",
+        "schedulePublishDate",
+        "children",
+        "restrictions",
+        "history",
+        "ancestors",
+        "body",
+        "version",
+        "draftVersion",
+        "descendants",
+        "space",
+    )
+    many = (
+        "container",
+        "metadata",
+        "restrictions",
+        "history",
+        "body",
+        "version",
+        "descendants",
+        "space",
+        "childTypes",
+        "schedulePublishInfo",
+        "operations",
+        "schedulePublishDate",
+        "children",
+        "ancestors",
+        "draftVersion",
+    )
+    order = few if len(few) - served <= 12 else many
+    return {name: links.get(name, "") for name in order}
+
+
 def _confluence_page(
     conn, request: Request, row, expand: str, search: bool = False, single: bool = False
 ) -> dict:
@@ -6433,13 +6546,7 @@ def _confluence_page(
     # `description` and `icon` and left twelve names under `_expandable`, and `space.bogus` was
     # answered as `space`.
     def space_obj(member: str) -> dict:
-        tails = ",".join(
-            dict.fromkeys(
-                term.partition(".")[2]
-                for term in (expand or "").split(",")
-                if term.partition(".")[0] == member
-            )
-        )
+        tails = _confluence_expand_tail(expand or "", member)
         return _space(request, conn, row["space"], tails, listed=True)
 
     page = {
@@ -6484,12 +6591,13 @@ def _confluence_page(
     # `children.attachment`, `children.comment`, `descendants.attachment` and `descendants.comment`
     # each add a listing of that type in place of its name, of `limit` 25, its `_links.self` the
     # member's `child/<type>` or `descendant/<type>` listing. The comment listing holds the page's
-    # own comments under `descendants` too, each the row `child/comment` serves, and the attachment
-    # listing is empty, as `child/attachment` serves, a corpus record stating no attachment. On
-    # Confluence Cloud on 2026-12-06, `children` served `attachment`, `comment` and `page` in that
-    # order and `descendants` `comment` before `page`, whichever term came first, and a page with no
-    # comment of its own and a child with one listed no comment in either member, as
-    # `descendant/comment` did, while the child listed its comment in both.
+    # own comments under `descendants` too, each the row `child/comment` serves for an `expand` of
+    # what the term names after `comment.`, and the attachment listing is empty, as
+    # `child/attachment` serves, a corpus record stating no attachment. On Confluence Cloud on
+    # 2026-12-06, `children` served `attachment`, `comment` and `page` in that order and
+    # `descendants` `comment` before `page`, whichever term came first, and a page with no comment
+    # of its own and a child with one listed no comment in either member, as `descendant/comment`
+    # did, while the child listed its comment in both.
     expanded_child_types: dict[str, set[str]] = {}
     pages_named: dict[str, list[str]] = {}
     for term in (expand or "").split(","):
@@ -6517,8 +6625,12 @@ def _confluence_page(
             out["attachment"] = listing([], f"{route}/attachment")
         if "comment" in named:
             comments = store.doc_comments(conn, "confluence", cid)[:25]
+            row_expand = _confluence_expand_tail(
+                _confluence_expand_tail(expand or "", name), "comment"
+            )
             out["comment"] = listing(
-                [_confluence_comment(conn, request, row, c) for c in comments], f"{route}/comment"
+                [_confluence_comment(conn, request, row, c, row_expand) for c in comments],
+                f"{route}/comment",
             )
         if "page" in named and kids is not None:
             row_expand = ",".join(term for term in pages_named.get(name, ()) if term)
@@ -6584,39 +6696,14 @@ def _confluence_page(
         }
     page["_links"] = links
 
-    # The representations this server renders for a `body` expansion, in the order they are served.
-    def atlas_doc_format() -> str:
-        import json as _json
-
-        return _json.dumps(_adf(row["content"]))
-
-    body_writers = {
-        "storage": lambda: _storage(row["content"]),
-        "view": lambda: _view(row["content"]),
-        "export_view": lambda: _export_view(row["content"]),
-        "atlas_doc_format": atlas_doc_format,
-    }
+    body_writers = _confluence_body_writers(row["content"])
     body_named = [name for name in body_writers if name in wanted.get("body", ())]
-    # The representations real names under `body._expandable`, in real's order, measured on
-    # Confluence Cloud on 2026-11-03: the four rendered above plus six this server does not
-    # render, which a `body.editor` expansion leaves unexpanded.
-    body_representations = (
-        "editor",
-        "atlas_doc_format",
-        "view",
-        "export_view",
-        "styled_view",
-        "markdown",
-        "dynamic",
-        "storage",
-        "editor2",
-        "anonymous_export_view",
-    )
     # The names real lists under `_expandable`, with their values, measured on Confluence Cloud on
     # 2026-11-03: a search row's eleven, and a content read's fifteen less those an `expand`
     # serves. Real orders a content read's by how many are left: twelve or fewer in `few`'s order,
     # as on the bare read and after `expand=body,metadata,ancestors`, and thirteen or more in
-    # `many`'s, as on a listing row and after `expand=body,metadata` (2026-11-03 and 2026-11-09).
+    # `many`'s, as on a listing row and after `expand=body,metadata` (2026-11-03 and 2026-11-09);
+    # `_confluence_expandable` holds the two.
     # A search row whose `expand` names anything under `content.`, served or not (`content.unknown`,
     # `content.space `), lists a content read's names in place of the eleven, measured on
     # 2026-11-18.
@@ -6638,48 +6725,6 @@ def _confluence_page(
         # on Confluence Cloud on page, blog post, comment and attachment rows on 2026-11-12.
         page.update(childTypes={}, macroRenderedOutput={}, restrictions={})
     else:
-        links = {
-            "container": f"/rest/api/space/{key}",
-            "children": f"/rest/api/content/{cid}/child",
-            "restrictions": f"/rest/api/content/{cid}/restriction/byOperation",
-            "history": f"/rest/api/content/{cid}/history",
-            "descendants": f"/rest/api/content/{cid}/descendant",
-            "space": f"/rest/api/space/{key}",
-        }
-        few = (
-            "childTypes",
-            "container",
-            "schedulePublishInfo",
-            "metadata",
-            "operations",
-            "schedulePublishDate",
-            "children",
-            "restrictions",
-            "history",
-            "ancestors",
-            "body",
-            "version",
-            "draftVersion",
-            "descendants",
-            "space",
-        )
-        many = (
-            "container",
-            "metadata",
-            "restrictions",
-            "history",
-            "body",
-            "version",
-            "descendants",
-            "space",
-            "childTypes",
-            "schedulePublishInfo",
-            "operations",
-            "schedulePublishDate",
-            "children",
-            "ancestors",
-            "draftVersion",
-        )
         # The twelve an `expand` serves, each of which leaves `_expandable` below.
         served = wanted.keys() & {
             "space",
@@ -6693,8 +6738,7 @@ def _confluence_page(
             "ancestors",
         }
         served |= {name for name in ("operations", "childTypes", "restrictions") if extra[name]}
-        order = few if len(few) - len(served) <= 12 else many
-        expandable = {name: links.get(name, "") for name in order}
+        expandable = _confluence_expandable(cid, f"/rest/api/space/{key}", key, len(served))
     # `space`, `container`, `children` and `descendants` were served above, before this dict
     # existed, so they leave `_expandable` here.
     for name in ("space", "container", "children", "descendants"):
@@ -6830,7 +6874,7 @@ def _confluence_page(
                     "content": f"/rest/api/content/{cid}",
                 }
             body[name] = rep
-        unexpanded = [name for name in body_representations if name not in body_named]
+        unexpanded = [name for name in _CONFLUENCE_BODY_REPRESENTATIONS if name not in body_named]
         body["_expandable"] = dict.fromkeys(unexpanded, "")
         page["body"] = body
     # `metadata` holds an `_expandable` of eleven names, each "", and a term naming `labels` under
@@ -6920,14 +6964,6 @@ def _confluence_page(
             pcreated = (
                 prow["created_ts"] if prow["created_ts"] is not None else synth.epoch(str(pcid))
             )
-            ancestor_links = {
-                "container": f"/rest/api/space/{key}",
-                "children": f"/rest/api/content/{pcid}/child",
-                "restrictions": f"/rest/api/content/{pcid}/restriction/byOperation",
-                "history": f"/rest/api/content/{pcid}/history",
-                "descendants": f"/rest/api/content/{pcid}/descendant",
-                "space": f"/rest/api/space/{key}",
-            }
             own: dict = {}
             if named and store.get_document(conn, "confluence", pid, visible_ids=readable):
                 own = _confluence_page(conn, request, prow, ",".join(past_ancestors))
@@ -6951,7 +6987,7 @@ def _confluence_page(
                     "extensions": {},
                     **members(("restrictions",)),
                     "_expandable": own.get("_expandable")
-                    or {name: ancestor_links.get(name, "") for name in many},
+                    or _confluence_expandable(pcid, f"/rest/api/space/{key}", key, 0),
                     "_links": {
                         "self": f"{site}/wiki/rest/api/content/{pcid}",
                         "tinyui": _confluence_tinyui(pcid),

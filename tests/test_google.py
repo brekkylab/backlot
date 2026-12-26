@@ -16706,6 +16706,81 @@ def test_gmail_a_negated_word_leaves_out_the_messages_holding_it(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_UNQUOTED_THE_ROWS = [
+    ("review", ["both", "review"]),
+    ("the review", ["both", "review"]),
+    ("review the", ["both", "review"]),
+    ('the "review"', ["both", "review"]),
+    ("(the )review", ["both", "review"]),
+    ("(review ) the", ["both", "review"]),
+    ("THE review", ["both", "review"]),
+    ("The review", ["both", "review"]),
+    ("review the.", ["both", "review"]),
+    ("the review -lunch", ["both", "review"]),
+    ("review the NOT lunch", ["both", "review"]),
+    ("-lunch the review", ["both", "review"]),
+    ("review -lunch the", ["both"]),
+    ("review NOT lunch the", ["both"]),
+    ('review "on the notes"', ["both"]),
+    ('"on the notes" review', ["both"]),
+    ('review "the"', ["both"]),
+    ("review -the", ["review"]),
+    ("the", ["both", "the"]),
+    ("the -review", ["the"]),
+    ("review NOT -the", ["both"]),
+    ("the NOT -review", ["both"]),
+    ("the NOT review", ["the"]),
+    ("{review the}", ["both", "review", "the"]),
+    ("(the )", ["both", "the"]),
+    ("the)", ["both", "the"]),
+]
+
+
+def test_gmail_an_unquoted_the_beside_another_word_is_left_out(tmp_path):
+    """Each row is how `_parse_gmail_q` reads a `the`, by the measurements in its comment there;
+    no message holds `lunch`."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "to": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "visibility": "public",
+            **r,
+        }
+        for r in [
+            {
+                "doc_id": "both",
+                "title": "Review",
+                "content": "on the notes",
+                "label_ids": ["INBOX"],
+                "author_email": "bob@acme.com",
+                "created": "2026-03-01T09:00:00Z",
+            },
+            {
+                "doc_id": "review",
+                "title": "Review",
+                "content": "on notes",
+                "label_ids": ["INBOX"],
+                "author_email": "bob@acme.com",
+                "created": "2026-03-02T09:00:00Z",
+            },
+            {
+                "doc_id": "the",
+                "title": "Notes",
+                "content": "the",
+                "label_ids": ["INBOX"],
+                "author_email": "bob@acme.com",
+                "created": "2026-03-03T09:00:00Z",
+            },
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_UNQUOTED_THE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 _GMAIL_CATEGORY_LABEL_ROWS = [
     ("label:promotions", ["lunch"]),
     ("label:PROMOTIONS", ["lunch"]),
@@ -17211,7 +17286,7 @@ _GMAIL_UNKNOWN_VALUE_ROWS = [
 
 
 def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
-    """Each row is how the comments at `_GMAIL_SEPARATOR_ONLY`, `_GMAIL_REL_UNIT` and
+    """Each row is how the comments at `_GMAIL_SEPARATOR_ONLY`, `_GMAIL_REL` and
     `_GMAIL_HAS_VALUES`, those in `_gmail_group_items`, `_parse_gmail_q` and `_gmail_op_match`, and
     the docstrings of `_gmail_subject_value` and `_gmail_subject_has` read its query, over both
     listings."""
@@ -17256,6 +17331,79 @@ def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_UNKNOWN_VALUE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+#: An age whose day falls before 0001-01-01, one with more digits than `int` reads, one that is 81
+#: years back when its year is read in the 1900s and so names a day in the 2000s, and one that is
+#: 80 — each as the docstring of `_gmail_rel_secs`, the comment at `_GMAIL_REL` and the age comment
+#: in `_parse_gmail_q` read it. The corpus holds `plan`, `lunch` and `after` older than 30 days and
+#: `recent` within them.
+_GMAIL_LONG_AGE_ROWS = [
+    ("newer_than:1000000d", []),
+    ("older_than:1000000d", []),
+    ("-newer_than:1000000d", ["plan", "lunch", "after", "recent"]),
+    ("-older_than:1000000d", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:" + "9" * 15 + "d", []),
+    ("older_than:" + "9" * 15 + "d", []),
+    ("-newer_than:" + "9" * 15 + "d", ["plan", "lunch", "after", "recent"]),
+    ("-older_than:" + "9" * 15 + "d", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:" + "0" * 4300 + "30d", ["recent"]),
+    ("older_than:" + "0" * 4300 + "30d", ["plan", "lunch", "after"]),
+    ("newer_than:" + "9" * 4301 + "d", []),
+    ("newer_than:723545d", []),
+    ("older_than:723545d", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:723180d", ["plan", "lunch", "after", "recent"]),
+    ("older_than:723180d", []),
+]
+
+
+def test_gmail_an_age_reaching_before_the_first_year_or_into_the_first_century(tmp_path):
+    """Each row is how the docstring of `_gmail_rel_secs`, the comment at `_GMAIL_REL` and the age
+    comment in `_parse_gmail_q` read its query, over both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": content,
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for doc_id, title, content in [
+            ("plan", "Rollout plan", "the rollout is attached"),
+            ("lunch", "Lunch", "Friday?"),
+            ("after", "R&D sync", "see after the meeting"),
+        ]
+    ]
+    # The message within 30 days, dated from now so the row never goes stale.
+    records.append(
+        {
+            "source_type": "gmail",
+            "doc_id": "recent",
+            "mailbox": "ava",
+            "title": "Soon",
+            "content": "bring snacks",
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": (
+                datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    )
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    # 24311 in December 2026: the months back to January of the year 1, which grow with the clock
+    now = datetime.datetime.now(datetime.timezone.utc)
+    months = now.year * 12 + now.month - 13
+    rows = [
+        *_GMAIL_LONG_AGE_ROWS,
+        (f"newer_than:{months}m", ["plan", "lunch", "after", "recent"]),
+        (f"newer_than:{months + 1}m", []),
+        (f"older_than:{months + 1}m", []),
+    ]
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 

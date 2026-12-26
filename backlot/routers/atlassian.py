@@ -5005,8 +5005,8 @@ async def confluence_cql_search(request: Request):
     # keyword-search set; the other atoms read their fields as the readers above do (an absent field
     # passes a negated clause, a space key resolves through `_space_container_for_key`, an
     # unresolvable positive space key matches nothing). The rows read are the matches of the
-    # leftmost positive `~` atom on the query's top-level `and`s, in its keyword-search order, where
-    # there is one, and the full ACL-visible corpus otherwise, so a lone negated `~` answers every
+    # leftmost positive `~` atom on the query's top-level `and`s, where there is one, and the full
+    # ACL-visible corpus otherwise, so a lone negated `~` answers every
     # row but the term's matches, as real does. An atom this route does not read passes, negated or
     # not, and a query with no atom it reads answers no row. Beside an `id in (...)` naming three
     # pages made that day, real answered `lastmodified > 2020-01-01`, `created >= "2020-01-01"`,
@@ -5141,11 +5141,22 @@ async def confluence_cql_search(request: Request):
     if statuses and all(status.lower() in ("draft", "archived") for status in statuses):
         matched = []
 
+    # Measured against Confluence Cloud on 2026-10-04 and 2026-10-31: text searches and
+    # type lists with no explicit order serve content in descending order of its id as a string,
+    # independent of relevance; the number after `att` is used for an attachment. The content
+    # rows served here store their numeric id, and this does not change explicit orders.
+    default_order = not any(
+        a[0] == b[0] == "WORD" and a[1].lower() == "order" and b[1].lower() == "by"
+        for a, b in zip(tokens, tokens[1:])
+    )
+    if default_order:
+        matched.sort(key=_cql_sort_value, reverse=True)
+
     # An empty `cursor` is none, and of a repeated one the first is read, measured 2026-10-04.
     sent_cursor = (request.query_params.getlist("cursor") or [None])[0]
     after = _cql_search_after(sent_cursor) if sent_cursor else None
     total = len(matched)
-    position = _cql_position(matched, after[0]) if after else 0
+    position = _cql_position(matched, after[0], default_order=default_order) if after else 0
     rows = matched[position : position + limit]
     reached = position + max(len(rows), 1)
     if reached < total and start + max(len(rows), 1) > 2**31 - 1:
@@ -9300,19 +9311,23 @@ def _cql_token_part(part: str):
         return _NO_JSON
 
 
-def _cql_position(matched: list, sort_value) -> int:
+def _cql_sort_value(row) -> str:
+    """The part of a search row's default sort value that orders its numeric content id as text."""
+    return f"\t{row['id']}"
+
+
+def _cql_position(matched: list, sort_value, *, default_order: bool = True) -> int:
     """Where in ``matched`` the CQL search's page starts, given the value a sent cursor carries
     (:func:`_cql_search_after`): after the row whose id follows the tab a string value opens with,
-    after every row for `null`, and at the first match for any other value.
+    after every row for `null`, and at the first match for non-string, non-null values.
 
     Measured 2026-10-04 on a nine-page site: `start` is echoed and advanced in the links but never
     positions the page, so `?limit=1&start=100001` serves the first match, and a cursor naming the
     second match serves the third onwards at any `start`. Real's own value is `"\\t<id> …"`, and it
-    serves the rows whose value sorts after the one sent, in the descending order of those values it
-    answers in, which puts a number, `true`, `false` and `null` where the summary above does. This
-    server's matches are in an order of its own, so a string naming none of them starts at the first
-    match, where real may answer an empty page or one from the middle (`"\\t3"` started at the sixth
-    of nine).
+    serves rows whose value sorts after the one sent, in descending order. A hand-made `"\\t3"`
+    started at the sixth of nine, a value above every row at the first, and a value below every
+    row at the end. Compare that value against only the caller's sorted matches, even if no row
+    has the named id. Other cursor spellings and explicitly ordered queries retain their reading.
     """
     if sort_value is None:
         return len(matched)
@@ -9320,6 +9335,10 @@ def _cql_position(matched: list, sort_value) -> int:
     for i, row in enumerate(matched if named else ()):
         if str(row["id"]) == named.group(1):
             return i + 1
+    if default_order and isinstance(sort_value, str) and sort_value.startswith("\t"):
+        return next(
+            (i for i, row in enumerate(matched) if _cql_sort_value(row) < sort_value), len(matched)
+        )
     return 0
 
 

@@ -3941,7 +3941,7 @@ def _confluence_envelope(status_code: int, message: str) -> dict:
     return {"statusCode": status_code, "message": message}
 
 
-def http_body(path: str, exc, query=None) -> dict:
+def http_body(path: str, exc, query=None, method: str = "GET") -> dict:
     """The refusal body for a served route, in the product's own envelope — Confluence's two members
     (:func:`_confluence_envelope`) under `/wiki`, Jira's two (:func:`_jira_envelope`) elsewhere.
     ``query`` is unused: no Atlassian refusal is selected by a query parameter the way Google's is

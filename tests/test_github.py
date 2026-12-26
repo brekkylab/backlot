@@ -2853,6 +2853,145 @@ def test_github_branch_and_commit_resolve_tree(gh_client, gh_admin_h, gh_org):
     assert {e["path"] for e in tree["tree"]}
 
 
+def test_github_branch_and_commit_routes_leave_published_subresources_unserved(
+    gh_client, gh_admin_h, gh_org
+):
+    """Published sub-resources under `branches/{branch}/` and `commits/{sha}/` are left to
+    :func:`backlot.routers.github.refuse_an_unserved_operation` and the router's 404 (or 405 on
+    the served `…/protection` path), while slashed branch names and non-published suffixes still
+    reach :func:`backlot.routers.github.get_branch` and :func:`backlot.routers.github.get_commit`
+    (see :class:`backlot.routers.github._GreedyPathRoute`).
+    """
+    c, _ = gh_client
+    repo = f"/github/repos/{gh_org}/stated-repo"
+    sha = c.get(f"{repo}/branches/trunk", headers=gh_admin_h).json()["commit"]["sha"]
+
+    unserved_404 = (
+        404,
+        {
+            "message": "Not Found",
+            "documentation_url": "https://docs.github.com/rest",
+            "status": "404",
+        },
+    )
+    branch_404 = (
+        404,
+        {
+            "message": "Branch not found",
+            "documentation_url": "https://docs.github.com/rest/branches/branches#get-a-branch",
+            "status": "404",
+        },
+    )
+    method_405 = (405, {"detail": "Method Not Allowed"})
+
+    protection_reads = (
+        "enforce_admins",
+        "required_pull_request_reviews",
+        "required_signatures",
+        "required_status_checks",
+        "required_status_checks/contexts",
+        "restrictions",
+        "restrictions/apps",
+        "restrictions/teams",
+        "restrictions/users",
+    )
+    commit_reads = (
+        "branches-where-head",
+        "check-runs",
+        "check-suites",
+        "comments",
+        "pulls",
+        "status",
+        "statuses",
+    )
+    protection_writes = (
+        ("enforce_admins", ("DELETE", "POST")),
+        ("required_pull_request_reviews", ("DELETE", "PATCH")),
+        ("required_signatures", ("DELETE", "POST")),
+        ("required_status_checks", ("DELETE", "PATCH")),
+        ("required_status_checks/contexts", ("DELETE", "POST", "PUT")),
+        ("restrictions", ("DELETE",)),
+        ("restrictions/apps", ("DELETE", "POST", "PUT")),
+        ("restrictions/teams", ("DELETE", "POST", "PUT")),
+        ("restrictions/users", ("DELETE", "POST", "PUT")),
+    )
+
+    rows = [
+        *(
+            ("GET", f"/branches/{branch}/protection/{sub}", unserved_404)
+            for branch in ("trunk", "release/2026-03")
+            for sub in protection_reads
+        ),
+        *(
+            ("GET", f"/commits/{ref}/{sub}", unserved_404)
+            for ref in (sha, "release/2026-03")
+            for sub in commit_reads
+        ),
+        *(
+            (method, f"/branches/{branch}/protection/{sub}", unserved_404)
+            for branch in ("trunk", "release/2026-03")
+            for sub, methods in protection_writes
+            for method in methods
+        ),
+        *(
+            ("POST", f"/branches/{branch}/rename", unserved_404)
+            for branch in ("trunk", "release/2026-03")
+        ),
+        *(("POST", f"/commits/{ref}/comments", unserved_404) for ref in (sha, "release/2026-03")),
+        *(
+            (method, f"/branches/{branch}/protection", method_405)
+            for branch in ("trunk", "release/2026-03")
+            for method in ("DELETE", "PUT")
+        ),
+        ("GET", "/branches/release/2026-03/nosuchthing", branch_404),
+        ("GET", "/branches/trunk/rename", branch_404),
+        ("GET", "/branches/release/2026-03/rename", branch_404),
+        ("GET", "/branches/release/2026-03/protection/nosuch", branch_404),
+        ("GET", "/branches/trunk/protection/ENFORCE_ADMINS", branch_404),
+        (
+            "GET",
+            "/commits/release/2026-03/nosuchthing",
+            (
+                422,
+                {
+                    "message": "No commit found for SHA: release/2026-03/nosuchthing",
+                    "documentation_url": "https://docs.github.com/rest/commits/commits#get-a-commit",
+                    "status": "422",
+                },
+            ),
+        ),
+    ]
+
+    answered = {}
+    expected = {}
+    for method, path, want in rows:
+        r = c.request(method, repo + path, headers=gh_admin_h)
+        answered[(method, path)] = (r.status_code, r.json())
+        expected[(method, path)] = want
+    assert answered == expected
+
+    # Existing slashed branch and commit refs still resolve.
+    assert c.get(f"{repo}/branches/release/2026-03", headers=gh_admin_h).status_code == 200
+    assert c.get(f"{repo}/commits/release/2026-03", headers=gh_admin_h).status_code == 200
+
+    # The 16 unserved reads are refused for a missing credential ahead of the API version.
+    bad_version = {"X-GitHub-Api-Version": "1999-01-01"}
+    anon_answered = {}
+    anon_expected = {}
+    for path in (
+        *(f"/branches/release/2026-03/protection/{sub}" for sub in protection_reads),
+        *(f"/commits/release/2026-03/{sub}" for sub in commit_reads),
+    ):
+        r = c.get(repo + path, headers=bad_version)
+        anon_answered[path] = (
+            r.status_code,
+            r.json()["message"],
+            "x-github-api-version-selected" in r.headers,
+        )
+        anon_expected[path] = (401, "Requires authentication", False)
+    assert anon_answered == anon_expected
+
+
 def test_github_readme_real_content(gh_client, gh_admin_h, gh_org):
     c, _ = gh_client
     body = c.get(f"/github/repos/{gh_org}/codebase/readme", headers=gh_admin_h).json()
@@ -4479,7 +4618,12 @@ _UNSERVED_ROWS = [
     ("GET", "/github/repos/{org}/codebase/compare/a...b/c", True, 404),
     ("GET", "/github/repos/{org}/codebase/rules/branches/a/b", True, 404),
     *(
-        (method, "/github/repos/{org}/codebase/branches/a/b/protection" + rest, True, 405)
+        (
+            method,
+            "/github/repos/{org}/codebase/branches/a/b/protection" + rest,
+            True,
+            405 if not rest else 404,
+        )
         for rest, methods in (
             ("", ("DELETE", "PUT")),
             ("/enforce_admins", ("DELETE", "POST")),
@@ -4494,8 +4638,8 @@ _UNSERVED_ROWS = [
         )
         for method in methods
     ),
-    ("POST", "/github/repos/{org}/codebase/branches/a/b/rename", True, 405),
-    ("POST", "/github/repos/{org}/codebase/commits/a/b/comments", True, 405),
+    ("POST", "/github/repos/{org}/codebase/branches/a/b/rename", True, 404),
+    ("POST", "/github/repos/{org}/codebase/commits/a/b/comments", True, 404),
     ("GET", "/github/agents/automations/available-tools", True, 404),
     ("GET", "/github/agents/automations/1/tasks", True, 404),
     ("GET", "/github/repos/{org}/codebase/actions/artifacts/1/tar", False, 404),

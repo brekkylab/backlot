@@ -2515,7 +2515,11 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool, highlight: boo
     """Shared message-search core for search.messages and search.all. Returns (query, block,
     counts) or (error_dict, None, None). `empty_sort_dir_ok` is search.messages' half of the rule on
     `_SORT_DIRS`; `highlight` marks what the search matched in each match's text
-    (`_marked_texts`)."""
+    (`_marked_texts`).
+
+    Slack counts past 1,000: measured against slack.com/api on 2026-12-23 with `count=100`, both
+    `search.messages` and `search.all` (page 11, 100 matches, no warning) returned `total: 2360`
+    and `pages: 24`. Whether real Slack stops counting above 2,360 was not measured."""
     conn = auth.conn(request)
     caller, err = _caller_or_error(request)
     if err is not None:
@@ -2535,7 +2539,14 @@ def _messages_block(request: Request, *, empty_sort_dir_ok: bool, highlight: boo
     terms, container, phrase = _parse_slack_query(query)
     ids = auth.visible_ids(request, caller)  # results are scoped to the caller's ACL
     count = counts["count"]
-    total = store.count_search(conn, terms, "slack", ids, container=container, phrase=phrase)
+    total = store.count_search(
+        conn,
+        terms,
+        "slack",
+        ids,
+        container=container,
+        phrase=phrase,
+    )
     # Honor Slack's sort: "score" (default) = relevance; "timestamp" = by message time. sort_dir
     # defaults to desc (newest first). Previously Backlot always ranked by relevance regardless.
     sort = (_param(request, "sort") or "score").lower()

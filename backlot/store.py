@@ -1981,9 +1981,10 @@ def list_hubspot_objects(
 ) -> list[sqlite3.Row]:
     """One page of a CRM object type, keyset-paginated by ``id``.
 
-    HubSpot's ``after`` cursor IS the record id this table is keyed on, so the bound is a keyset
-    rather than an OFFSET and needs no translation on the way in. ``archived`` splits the two views
-    the API exposes.
+    ``after_id`` is the record id the router reads out of HubSpot's ``after`` cursor, so the bound
+    is a keyset rather than an OFFSET. ``archived`` splits the two views the API exposes: the
+    archived one runs from the highest id down (api.hubapi.com, contacts, 2026-12-15), with ids
+    compared as numbers, so ``after_id`` need not name a record.
 
     ``object_type`` may be several spellings of ONE type — HubSpot answers a standard object under
     its singular as well as its plural, and a corpus states whichever it likes, so the listing
@@ -2004,10 +2005,11 @@ def list_hubspot_objects(
         params += fparams
     sql += " AND archived IS NOT NULL" if archived else " AND archived IS NULL"
     if after_id:
-        sql += " AND id > ?"
+        sql += " AND CAST(id AS INTEGER) < CAST(? AS INTEGER)" if archived else " AND id > ?"
         params.append(after_id)
     clause, cparams = _acl_clause("hubspot", visible_ids=visible_ids)
-    sql += clause + " ORDER BY id LIMIT ?"
+    order = "CAST(id AS INTEGER) DESC" if archived else "id"
+    sql += clause + f" ORDER BY {order} LIMIT ?"
     params += cparams + [limit]
     return conn.execute(sql, params).fetchall()
 
@@ -4063,7 +4065,7 @@ def search_documents(
         if not hits:
             # The rank is only wanted to merge against, so with nothing to merge the query is
             # the one every source ran before writes existed -- no extra column, and no dict
-            # copy per row to strip it again. Confluence asks for 100,000 rows at a time and has
+            # copy per row to strip it again. Confluence asks for every match at once and has
             # no overlay at all.
             return conn.execute(_select(""), [*params, cap, offset]).fetchall()
         sql = _select(f", {fts}.rank AS _rank")
@@ -4107,11 +4109,8 @@ def search_documents(
     return conn.execute(sql, params).fetchall()
 
 
-def count_search(
-    conn, query, source_type, visible_ids=None, cap=1000, container=None, phrase=False
-) -> int:
-    """Count matches for a search (ACL-filtered), bounded by ``cap`` so a very common term
-    doesn't scan the whole corpus — mirrors real search APIs capping the reported total.
+def count_search(conn, query, source_type, visible_ids=None, container=None, phrase=False) -> int:
+    """Count every ACL-filtered match for a search.
     ``phrase`` must match the corresponding ``search_documents`` call so the reported total is
     consistent with the rows returned (an AND-count would overstate a phrase search)."""
     tbl = table(source_type)
@@ -4131,26 +4130,26 @@ def count_search(
         src = merged_source(conn, source_type, alias="t", corpus_only=True)
         fresh = _corpus_not_reindexed(conn, source_type, "t")
         sql = (
-            f"SELECT COUNT(*) FROM (SELECT 1 FROM {fts} JOIN {src} "
+            f"SELECT COUNT(*) FROM {fts} JOIN {src} "
             f"ON {on} WHERE {fts} MATCH ?"
-            f"{cont_sql.format(a='t')}{clause}{fresh} LIMIT ?)"
+            f"{cont_sql.format(a='t')}{clause}{fresh}"
         )
-        total = conn.execute(sql, [m, *cont_p, *cparams, cap]).fetchone()[0]
+        total = conn.execute(sql, [m, *cont_p, *cparams]).fetchone()[0]
         # A total the pages contradict is worse than no total: search.messages reports it verbatim
         # as `total` and derives its page count from it. `_overlay_match` is what keeps the two
         # agreeing, since the page and this count ask it the same question.
         written = _overlay_hit_count(
             conn, source_type, query, visible_ids, container=container, phrase=phrase
         )
-        return min(total + written, cap)
+        return total + written
     like = f"%{query}%"
     clause, cparams = _acl_clause(source_type, visible_ids=visible_ids)
     sql = (
-        f"SELECT COUNT(*) FROM (SELECT 1 FROM {merged_source(conn, source_type)} WHERE "
+        f"SELECT COUNT(*) FROM {merged_source(conn, source_type)} WHERE "
         f"({title_expr(source_type)} LIKE ? OR content LIKE ?)"
-        f"{cont_sql.format(a=tbl)}{clause} LIMIT ?)"
+        f"{cont_sql.format(a=tbl)}{clause}"
     )
-    return conn.execute(sql, [like, like, *cont_p, *cparams, cap]).fetchone()[0]
+    return conn.execute(sql, [like, like, *cont_p, *cparams]).fetchone()[0]
 
 
 def children(

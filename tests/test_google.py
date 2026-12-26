@@ -2806,6 +2806,20 @@ _BATCH_ROWS = [
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{doc}/export?mimeType=text/plain&callback=a%20b", None, None), 302, None, "download/drive/v3/files/{doc}/export?mimeType=text/plain&callback=a%20b&quotaUser=7"),
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{pdf}?alt=media&callback=a%20b", None, None), 302, None, "download/drive/v3/files/{pdf}?alt=media&callback=a%20b&quotaUser=7"),
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{doc}/export?mimeType=text/plain&callback=a%20b&$.xgafv=9", None, None), 400, None, None),
+    # each parameter of the batch's query a part does not name is read as the part's own, ahead of
+    # the download it is read as; the part keeps the value of one it names
+    (_DRIVE_BATCH + "&alt=media", ("GET", "/drive/v3/files/{pdf}", None, None), 302, 200, "download/drive/v3/files/{pdf}?quotaUser=7&alt=media"),
+    (_DRIVE_BATCH + "&alt=media", ("GET", "/drive/v3/files/{pdf}?alt=json", None, None), 200, 200, None),
+    (_DRIVE_BATCH + "&a=b=c", ("GET", "/drive/v3/files/{pdf}?alt=media", None, None), 302, 200, "download/drive/v3/files/{pdf}?alt=media&quotaUser=7&a=b=c"),
+    ("/batch/drive/v3?fields=bogus", ("GET", "/drive/v3/files/{doc}", None, None), 400, 200, "Invalid field selection bogus"),
+    ("/batch/drive/v3?fields=bogus", ("GET", "/drive/v3/files/{doc}?fields=id", None, None), 200, 200, None),
+    ("/batch/drive/v3?fields=bogus", ("GET", "/drive/v3/files/{doc}#x", None, None), 400, 200, "Invalid field selection bogus"),
+    # an escape the redirect keeps as sent, on the batch's query and on the part's own
+    (_DRIVE_BATCH + "&x=%80", ("GET", "/drive/v3/files/{pdf}?alt=media", None, None), 302, 200, "download/drive/v3/files/{pdf}?alt=media&quotaUser=7&x=%80"),
+    (_DRIVE_BATCH, ("GET", "/drive/v3/files/{pdf}?alt=media&x=%00", None, None), 302, 200, "download/drive/v3/files/{pdf}?alt=media&x=%00&quotaUser=7"),
+    ("/batch/drive/v3?acknowledgeAbuse=true", ("GET", "/drive/v3/files/{doc}", None, None), 403, 200, None),
+    ("/batch/drive/v3?acknowledgeAbuse=true", ("GET", "/drive/v3/files/{nope}", None, None), 403, 404, None),
+    ("/batch/drive/v3?acknowledgeAbuse=true", ("GET", "/drive/v3/files/{doc}?acknowledgeAbuse=false", None, None), 200, 200, None),
     # what is not a download is answered as it is on its own, the one part of its batch here (a part
     # beside others is in `_BATCH_ACK_ROWS`)
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{pdf}?alt=json&alt=media", None, None), 200, 200, None),
@@ -2993,33 +3007,40 @@ def test_google_drive_batch_cuts_every_part_path_at_a_semicolon(client, admin_h)
 
 _ACK = "/drive/v3/files/{doc}?acknowledgeAbuse=true&fields=id"
 _ACK_NOPE = "/drive/v3/files/{nope}?acknowledgeAbuse=true"
+_ACK_BATCH = "/batch/drive/v3?acknowledgeAbuse=true"
+_READ = "/drive/v3/files/{doc}?fields=id"
+_READ_NOPE = "/drive/v3/files/{nope}"
 _DOWNLOAD = "/drive/v3/files/{pdf}?alt=media"
 _EXPORT = "/drive/v3/files/{doc}/export?mimeType=text/plain"
 _ABOUT = "/drive/v3/about?fields=user"
 _SHARED = "/drive/v3/files?pageSize=1&includeItemsFromAllDrives=true"
 
 # Batches of several parts, one or two of them asking `acknowledgeAbuse` on a read that downloads
-# nothing, with the status of each part as real answered it. The flag is checked where its part is
-# the one part of the batch that is not a download (`drive_files_get`).
+# nothing, or the batch's own query asking it, with the status of each part as real answered it. The
+# flag is checked where its part is the one part of the batch that is not a download
+# (`drive_files_get`).
 _BATCH_ACK_ROWS = [
-    ([_ACK, _ABOUT], [200, 200]),
-    ([_ABOUT, _ACK], [200, 200]),
-    ([_ACK, _ACK], [200, 200]),
-    ([_ACK_NOPE, _ABOUT], [404, 200]),
-    ([_SHARED, _ACK], [403, 200]),
-    ([_DOWNLOAD, _ACK, _ACK], [302, 200, 200]),
-    ([_ABOUT, _DOWNLOAD, _ACK], [200, 302, 200]),
-    ([_DOWNLOAD, _ACK], [302, 403]),
-    ([_ACK, _DOWNLOAD], [403, 302]),
-    ([_EXPORT, _ACK], [302, 403]),
-    ([_DOWNLOAD, _ACK_NOPE], [302, 403]),
-    ([_DOWNLOAD, _DOWNLOAD, _ACK], [302, 302, 403]),
+    (_DRIVE_BATCH, [_ACK, _ABOUT], [200, 200]),
+    (_DRIVE_BATCH, [_ABOUT, _ACK], [200, 200]),
+    (_DRIVE_BATCH, [_ACK, _ACK], [200, 200]),
+    (_DRIVE_BATCH, [_ACK_NOPE, _ABOUT], [404, 200]),
+    (_DRIVE_BATCH, [_SHARED, _ACK], [403, 200]),
+    (_DRIVE_BATCH, [_DOWNLOAD, _ACK, _ACK], [302, 200, 200]),
+    (_DRIVE_BATCH, [_ABOUT, _DOWNLOAD, _ACK], [200, 302, 200]),
+    (_DRIVE_BATCH, [_DOWNLOAD, _ACK], [302, 403]),
+    (_DRIVE_BATCH, [_ACK, _DOWNLOAD], [403, 302]),
+    (_DRIVE_BATCH, [_EXPORT, _ACK], [302, 403]),
+    (_DRIVE_BATCH, [_DOWNLOAD, _ACK_NOPE], [302, 403]),
+    (_DRIVE_BATCH, [_DOWNLOAD, _DOWNLOAD, _ACK], [302, 302, 403]),
+    (_ACK_BATCH, [_READ, _ABOUT], [200, 200]),
+    (_ACK_BATCH, [_READ, _READ], [200, 200]),
+    (_ACK_BATCH, [_READ_NOPE, _ABOUT], [404, 200]),
 ]
 
 
-@pytest.mark.parametrize("targets, statuses", _BATCH_ACK_ROWS)
+@pytest.mark.parametrize("uri, targets, statuses", _BATCH_ACK_ROWS)
 def test_google_batch_checks_acknowledge_abuse_on_its_one_part_that_is_not_a_download(
-    client, admin_h, targets, statuses
+    client, admin_h, uri, targets, statuses
 ):
     """The rows `_BATCH_ACK_ROWS` records. A function of its own: a row is a batch of several
     parts, where a `_BATCH_ROWS` row is one part."""
@@ -3034,12 +3055,51 @@ def test_google_batch_checks_acknowledge_abuse_on_its_one_part_that_is_not_a_dow
         for i, target in enumerate(targets)
     )
     r = client.post(
-        _DRIVE_BATCH,
+        uri,
         headers={**admin_h, "Content-Type": "multipart/mixed; boundary=b"},
         content=payload + "--b--\r\n",
     )
     assert r.status_code == 200, r.text
     assert [int(code) for code in re.findall(r"^HTTP/1\.1 (\d+)", r.text, re.M)] == statuses
+
+
+_NO_NAME = "Invalid query parameters. Empty query parameter names are not allowed."
+_XGAFV_9 = "Invalid query parameters. Invalid value '9' for system query parameter : $.xgafv"
+
+
+@pytest.mark.parametrize(
+    "query, content_type, message",
+    [
+        ("=x", "multipart/mixed; boundary=b", _NO_NAME),
+        ("quotaUser=1&=x", "multipart/mixed; boundary=b", _NO_NAME),
+        ("$.xgafv=9&=x", "multipart/mixed; boundary=b", _NO_NAME),
+        ("=x", "text/plain", _NO_NAME),
+        ("$.xgafv=9", "multipart/mixed; boundary=b", _XGAFV_9),
+        ("$.xgafv=1&$.xgafv=9", "multipart/mixed; boundary=b", _XGAFV_9),
+        ("$.xgafv=9&$.xgafv=8", "multipart/mixed; boundary=b", _XGAFV_9),
+        ("$.xgafv=9", "text/plain", _XGAFV_9),
+    ],
+)
+def test_google_drive_batch_refuses_its_own_query(client, admin_h, query, content_type, message):
+    """As `_drive_batch_refusal` records. The whole batch is refused, so there is no part to be a
+    row of `_BATCH_ROWS`, and the part here names a `$.xgafv` real takes."""
+    r = client.post(
+        f"/batch/drive/v3?{query}",
+        headers={**admin_h, "Content-Type": content_type},
+        content="--b\r\nContent-Type: application/http\r\n\r\n"
+        "GET /drive/v3/about?fields=user&$.xgafv=1 HTTP/1.1\r\n\r\n--b--\r\n",
+    )
+    assert r.status_code == 400, r.text
+    assert r.json() == [
+        {
+            "error": {
+                "code": 400,
+                "message": message,
+                "errors": [{"message": message, "domain": "global", "reason": "badRequest"}],
+                "status": "INVALID_ARGUMENT",
+            }
+        }
+    ]
 
 
 def test_user_cannot_fetch_others_private_gmail(client, tokens_yaml, admin_h, ro_conn):
@@ -5477,6 +5537,28 @@ def test_no_google_baseline_acknowledges_a_system_parameter():
                 source,
                 name,
             )
+
+
+def test_the_unserved_operations_are_read_through_backlot_published():
+    """``_PUBLISHED_NOT_SERVED`` is the `gmail` and `google_drive` baselines' ``missing``
+    operations as ``backlot.published`` reads them, each editor API's under the prefix Backlot
+    mounts it on, then Drive v2's `about`, and the router keeps no reader of its own beside that
+    module's."""
+    from backlot import published
+    from backlot.routers import google
+
+    def mounted(row):
+        method, path = row.split(" ", 1)
+        mount = next((m for spelled, m in google._EDITOR_MOUNTS if path.startswith(spelled)), "")
+        return f"{method} {mount}{path}"
+
+    rows = [
+        mounted(row)
+        for source in ("gmail", "google_drive")
+        for row in published.missing_operations(source)
+    ]
+    assert google._PUBLISHED_NOT_SERVED == published.operations([*rows, "GET /drive/v2/about"])
+    assert not hasattr(google, "_published_not_served")
 
 
 # A request with no credential per row: the method, the path, what real answered it with no
@@ -16764,6 +16846,20 @@ def test_gmail_label_and_in_read_a_category_by_the_word_after_its_prefix(tmp_pat
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_FAILED_PRECONDITION = {
+    "error": {
+        "code": 400,
+        "message": "Precondition check failed.",
+        "errors": [
+            {
+                "message": "Precondition check failed.",
+                "domain": "global",
+                "reason": "failedPrecondition",
+            }
+        ],
+        "status": "FAILED_PRECONDITION",
+    }
+}
 _GMAIL_LONG_RUN_ROWS = [
     ("x" * 522, ["plan", "lunch", "reply"]),
     ("1" * 522, ["plan", "lunch", "reply"]),
@@ -16809,6 +16905,79 @@ _GMAIL_LONG_RUN_ROWS = [
     ("-after:" + "x" * 522, ["plan", "reply"]),
     ("x" * 522 + " FROM:me", ["reply"]),
     ("newer:" + "x" * 522, []),
+    # numbers in the operators `_GMAIL_RUN_DIGIT_IN` names, by it and `_gmail_size_unreadable`
+    ("after:" + "0" * 600 + "1700000000", ["plan", "lunch", "reply"]),
+    ("newer:" + "0" * 600 + "1700000000", ["plan", "lunch", "reply"]),
+    ("larger:" + "0" * 600 + "100000", []),
+    ("larger:" + "0" * 4400 + "100000", []),
+    ("larger:0", ["plan", "lunch", "reply"]),
+    ("larger:0M", ["plan", "lunch", "reply"]),
+    ("larger:-" + "9" * 309, ["plan", "lunch", "reply"]),
+    ("larger:1" + "0" * 308, []),
+    ("after:" + "9" * 5000, []),
+    ("after:" + "0" * 4400 + "2026/03/02", ["lunch", "reply"]),
+    ("after:" + "9" * 5000 + "/10/01", []),
+    (
+        "larger:" + "9" * 309,
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600,
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    # sizes with a unit, in the operators `_GMAIL_RUN_SIZE_IN` names
+    ("larger:" + "0" * 600 + "1M", []),
+    ("larger:" + "0" * 600 + "100K", []),
+    ("size:" + "0" * 600 + "100kb", []),
+    ("smaller:" + "0" * 600 + "100K", ["plan", "lunch", "reply"]),
+    (
+        "larger:" + "9" * 521 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "larger:" + "9" * 600 + "K",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "smaller:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "size:" + "9" * 600 + "MB",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
+    (
+        "-larger:" + "9" * 600 + "M",
+        {
+            "messages": (400, _GMAIL_FAILED_PRECONDITION),
+            "threads": (400, _GMAIL_FAILED_PRECONDITION),
+        },
+    ),
     ("x" * 521, []),
     ("x" * 522 + " rollout", []),
     ("x" * 522 + ' "rollout"', []),
@@ -17117,7 +17286,7 @@ _GMAIL_UNKNOWN_VALUE_ROWS = [
 
 
 def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
-    """Each row is how the comments at `_GMAIL_SEPARATOR_ONLY`, `_GMAIL_REL_UNIT` and
+    """Each row is how the comments at `_GMAIL_SEPARATOR_ONLY`, `_GMAIL_REL` and
     `_GMAIL_HAS_VALUES`, those in `_gmail_group_items`, `_parse_gmail_q` and `_gmail_op_match`, and
     the docstrings of `_gmail_subject_value` and `_gmail_subject_has` read its query, over both
     listings."""
@@ -17162,6 +17331,79 @@ def test_gmail_an_unknown_operator_value_matches_nothing(tmp_path):
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_UNKNOWN_VALUE_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+#: An age whose day falls before 0001-01-01, one with more digits than `int` reads, one that is 81
+#: years back when its year is read in the 1900s and so names a day in the 2000s, and one that is
+#: 80 — each as the docstring of `_gmail_rel_secs`, the comment at `_GMAIL_REL` and the age comment
+#: in `_parse_gmail_q` read it. The corpus holds `plan`, `lunch` and `after` older than 30 days and
+#: `recent` within them.
+_GMAIL_LONG_AGE_ROWS = [
+    ("newer_than:1000000d", []),
+    ("older_than:1000000d", []),
+    ("-newer_than:1000000d", ["plan", "lunch", "after", "recent"]),
+    ("-older_than:1000000d", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:" + "9" * 15 + "d", []),
+    ("older_than:" + "9" * 15 + "d", []),
+    ("-newer_than:" + "9" * 15 + "d", ["plan", "lunch", "after", "recent"]),
+    ("-older_than:" + "9" * 15 + "d", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:" + "0" * 4300 + "30d", ["recent"]),
+    ("older_than:" + "0" * 4300 + "30d", ["plan", "lunch", "after"]),
+    ("newer_than:" + "9" * 4301 + "d", []),
+    ("newer_than:723545d", []),
+    ("older_than:723545d", ["plan", "lunch", "after", "recent"]),
+    ("newer_than:723180d", ["plan", "lunch", "after", "recent"]),
+    ("older_than:723180d", []),
+]
+
+
+def test_gmail_an_age_reaching_before_the_first_year_or_into_the_first_century(tmp_path):
+    """Each row is how the docstring of `_gmail_rel_secs`, the comment at `_GMAIL_REL` and the age
+    comment in `_parse_gmail_q` read its query, over both listings."""
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": content,
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for doc_id, title, content in [
+            ("plan", "Rollout plan", "the rollout is attached"),
+            ("lunch", "Lunch", "Friday?"),
+            ("after", "R&D sync", "see after the meeting"),
+        ]
+    ]
+    # The message within 30 days, dated from now so the row never goes stale.
+    records.append(
+        {
+            "source_type": "gmail",
+            "doc_id": "recent",
+            "mailbox": "ava",
+            "title": "Soon",
+            "content": "bring snacks",
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": (
+                datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    )
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    # 24311 in December 2026: the months back to January of the year 1, which grow with the clock
+    now = datetime.datetime.now(datetime.timezone.utc)
+    months = now.year * 12 + now.month - 13
+    rows = [
+        *_GMAIL_LONG_AGE_ROWS,
+        (f"newer_than:{months}m", ["plan", "lunch", "after", "recent"]),
+        (f"newer_than:{months + 1}m", []),
+        (f"older_than:{months + 1}m", []),
+    ]
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
@@ -28532,20 +28774,6 @@ _GMAIL_RFC822MSGID_RECORDS = [
 ]
 
 
-_GMAIL_FAILED_PRECONDITION = {
-    "error": {
-        "code": 400,
-        "message": "Precondition check failed.",
-        "errors": [
-            {
-                "message": "Precondition check failed.",
-                "domain": "global",
-                "reason": "failedPrecondition",
-            }
-        ],
-        "status": "FAILED_PRECONDITION",
-    }
-}
 _GMAIL_RFC822MSGID_ROWS = [
     ("rfc822msgid:<plan-2026-02-01@acme.com>", ["plan"]),
     ("rfc822msgid:plan-2026-02-01@acme.com", ["plan"]),
@@ -28631,6 +28859,16 @@ _GMAIL_RFC822MSGID_ROWS = [
     ('-{rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
     ('-{rfc822msgid:plan-2026-02-01@acme.com rfc822msgid:""}', ["lunch", "bare"]),
     ('-{rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com}', ["lunch", "bare"]),
+    # an empty quoted value beside a Message-ID no message has, or two that no one message has, is
+    # answered, as `_gmail_msgids_alone` reads it
+    ('{ rfc822msgid:"" rfc822msgid:nope@example.com }', []),
+    (
+        '{ rfc822msgid:"" (rfc822msgid:plan-2026-02-01@acme.com '
+        "rfc822msgid:lunch-2026-02-02@acme.com) }",
+        [],
+    ),
+    ('{rfc822msgid:"" OR rfc822msgid:nope@example.com}', []),
+    ('-{rfc822msgid:"" rfc822msgid:nope@example.com}', ["plan", "lunch", "bare"]),
     # an empty quoted value beside a top-level `OR`, as `_gmail_or_groups` reads it
     ('rfc822msgid:"" OR rfc822msgid:plan-2026-02-01@acme.com', ["plan"]),
     ('rfc822msgid:plan-2026-02-01@acme.com OR rfc822msgid:""', ["plan"]),
@@ -28640,6 +28878,7 @@ _GMAIL_RFC822MSGID_ROWS = [
         'rfc822msgid:"" OR subject:zzzq',
         {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
     ),
+    ('rfc822msgid:"" OR rfc822msgid:nope@example.com', []),
     # a negated parenthesis group holding an empty value answers every message but the ones its
     # other terms name, as `_gmail_drop_empty_msgid` reads it
     ('-(rfc822msgid:"" rfc822msgid:plan-2026-02-01@acme.com)', ["lunch", "bare"]),
@@ -28685,6 +28924,32 @@ _GMAIL_RFC822MSGID_ROWS = [
     ),
     (
         '{rfc822msgid:"" OR subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    # an empty quoted value beside a term of another kind is refused however much those terms
+    # find, as `_gmail_msgids_alone` reads it
+    (
+        '{ rfc822msgid:"" -subject:zzzq }',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '{ rfc822msgid:"" subject:zzzq rfc822msgid:plan-2026-02-01@acme.com }',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-{rfc822msgid:"" -subject:zzzq}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        '-{rfc822msgid:"" subject:zzzq rfc822msgid:plan-2026-02-01@acme.com}',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        'rfc822msgid:"" OR -subject:zzzq',
+        {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
+    ),
+    (
+        'rfc822msgid:"" OR subject:zzzq OR rfc822msgid:plan-2026-02-01@acme.com',
         {"messages": (400, _GMAIL_FAILED_PRECONDITION), "threads": []},
     ),
     (
@@ -28797,3 +29062,57 @@ def test_gmail_rfc822msgid_finds_the_message_by_its_message_id(tmp_path):
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_RFC822MSGID_ROWS
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+_ESF_THREE = ("0", "SAMEORIGIN", "nosniff")
+
+
+@pytest.mark.parametrize(
+    "method,target,headers,server",
+    [
+        ("GET", "/drive/v3/about", {}, "ESF"),
+        ("GET", "/drive/v3/about", {"Authorization": "Bearer x"}, "ESF"),
+        ("GET", "/drive/v3/about?$.xgafv=x", {}, "ESF"),
+        ("GET", "/drive/v3/about", {"Content-Encoding": "zz"}, "ESF"),
+        ("GET", "/drive/v3/about?callback=a.b", {}, "ESF"),
+        ("GET", "/drive/v3/about/", {}, "ESF"),
+        ("GET", "/drive/v3/files/", "admin", "ESF"),
+        ("HEAD", "/drive/v3/files", "admin", "ESF"),
+        ("GET", "/gmail/v1/users/me/profile/", {}, "ESF"),
+        ("GET", "/gmail/v1/users/me/profile", {}, "ESF"),
+        ("GET", "/drive/v3/nope?x=1", {}, "ESF"),
+        ("GET", "/gmail/v1/nope", {}, "ESF"),
+        ("GET", "/drive/v3/files", "admin", "ESF"),
+        ("GET", "/docs/v1/documents/nope", "admin", "ESF"),
+        ("GET", "/sheets/v4/spreadsheets/nope", "admin", "ESF"),
+        ("GET", "/gmail/v1/users/me/profile", "admin", "ESF"),
+        ("GET", "/drive", {}, None),
+        ("GET", "/upload/drive/v3/files", {}, "UploadServer"),
+    ],
+)
+def test_an_answer_real_names_esf_carries_the_headers_beside_it(
+    client, admin_h, method, target, headers, server
+):
+    """``backlot.main._NameGooglesFrontEnd``, where the measurement is: the answers naming no
+    `Server` or `UploadServer` have none of the three."""
+    r = client.request(method, target, headers=admin_h if headers == "admin" else headers)
+    three = tuple(
+        r.headers.get(name)
+        for name in ("x-xss-protection", "x-frame-options", "x-content-type-options")
+    )
+    assert r.headers.get("server") == server
+    assert three == (_ESF_THREE if server == "ESF" else (None, None, None))
+
+
+def test_a_batch_names_esf_on_itself_and_on_none_of_its_parts(client, admin_h):
+    """``backlot.main._NameGooglesFrontEnd``, where the measurement is."""
+    body = "--b\r\nContent-Type: application/http\r\n\r\nGET /drive/v3/about\r\n\r\n--b--\r\n"
+    r = client.post(
+        "/batch/drive/v3",
+        content=body,
+        headers={**admin_h, "content-type": "multipart/mixed; boundary=b"},
+    )
+    assert r.status_code == 200
+    assert r.headers["server"] == "ESF"
+    assert r.headers.get_list("x-content-type-options") == ["nosniff"]
+    assert "ESF" not in r.text and "nosniff" not in r.text

@@ -23,7 +23,7 @@ import pytest
 import yaml
 from starlette.requests import Request
 
-from backlot import store, synth
+from backlot import published, store, synth
 from backlot.errors import atlassian as errors_atlassian
 from backlot.routers import atlassian as routers_atlassian
 from tests._helpers import (
@@ -2876,6 +2876,55 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         assert len(looked_up) == 1
 
 
+def test_jira_text_search_pages_past_a_thousand_issues(tmp_path):
+    """Each row is a JQL that every issue of the corpus matches, so its pages hold all of them,
+    the newest first."""
+    count = 1_001
+    corpus = [
+        {
+            "source_type": "jira",
+            "key": f"BIG-{n}",
+            "project": "big",
+            "title": f"note {n}",
+            "content": "needle",
+            "author_email": "ava@x.com",
+            "visibility": "public",
+            "issuetype": "Task",
+            "status": "To Do",
+            "labels": ["new"],
+            "created": datetime.fromtimestamp(1_767_225_600 + 60 * n, timezone.utc).isoformat(),
+        }
+        for n in range(1, count + 1)
+    ]
+    rows = [
+        'text ~ "needle"',
+        'summary ~ "note"',
+        'project = big AND text ~ "needle"',
+        'text ~ "needle" AND labels = new',
+        "project = big",
+    ]
+    answers = {}
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        for jql in rows:
+            params, found = {"jql": jql, "fields": "summary", "maxResults": 100}, []
+            while True:
+                r = client.get(
+                    "/atlassian/rest/api/3/search/jql",
+                    headers={"Authorization": f"Bearer {admin}"},
+                    params=params,
+                )
+                assert r.status_code == 200, r.text
+                page = r.json()
+                found += [issue["key"] for issue in page["issues"]]
+                if page["isLast"]:
+                    break
+                params["nextPageToken"] = page["nextPageToken"]
+            answers[jql] = found
+    every = [f"BIG-{n}" for n in range(count, 0, -1)]
+    assert answers == {jql: every for jql in rows}
+
+
 def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
     """Each row is a clause after `project = pay AND` or `project = ops AND` and the summaries of
     the issues it keeps; what real was measured to keep is at `_date_from_jql`, `_jql_moment` and
@@ -3129,14 +3178,27 @@ def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
         ("created <= endOfYear(-50w)", ["dec", "oct", "old"]),
         ("created <= endOfYear(-12M)", ["dec", "oct", "old"]),
         ("created >= endOfYear(-1y)", ["jan31", "sunday", "today"]),
+        ("created >= startOfDay(-2147483647)", all_ops),
+        ("created >= startOfDay(-2147483648)", ["today"]),
+        ("created >= startOfDay(-2147483649)", ["today"]),
+        ("created >= startOfDay(-9223372036854775808)", ["today"]),
+        (f"created >= startOfDay(-{'9' * 100})", ["today"]),
+        ("created >= startOfMonth(-0000000000001)", ["jan31", "sunday", "today"]),
+        (f"created >= startOfMonth(-{'0' * 5000}1)", ["jan31", "sunday", "today"]),
+        ("created >= startOfMonth(-99999999)", all_ops),
+        ("created >= startOfYear(-99999999)", all_ops),
+        ("created >= startOfYear(-293000000)", []),
+        ("created >= startOfMonth(-2147483648)", ["sunday", "today"]),
+        ("created >= startOfMonth(-2147483649)", ["sunday", "today"]),
+        ("created <= endOfMonth(99999999)", all_ops),
         ("created >= startOfDay(foo)", []),
         ("created < startOfDay(foo)", []),
         ("created >= startOfDay(-1.5)", []),
         ('created >= startOfDay("")', []),
         ("created >= now(-2d)", []),
         ("created >= nosuch()", []),
-        (f"created >= startOfDay(-{'9' * 5000})", []),
-        (f'created >= startOfDay("-{"9" * 5000}")', []),
+        (f"created >= startOfDay(-{'9' * 5000})", ["today"]),
+        (f'created >= startOfDay("-{"9" * 5000}")', ["today"]),
         ('created in (startOfDay(), "2027-01-01")', ["today"]),
     ]
     rows = [(f"project = pay AND {clause}", want) for clause, want in pay] + [
@@ -3929,7 +3991,13 @@ def test_confluence_cql_search_result_carries_the_members_real_serves(client, ad
         (expanded,) = client.get(
             search, headers=admin_h, params={"cql": "type=page", "limit": 1, "expand": expand}
         ).json()["results"]
-        assert "editui" in expanded["content"]["_links"], expand
+        assert list(expanded["content"]["_links"]) == [
+            "self",
+            "tinyui",
+            "editui",
+            "webui",
+            "edituiv2",
+        ], expand
 
 
 def test_confluence_cql_search_filtered_by_each_structured_clause(tmp_path):
@@ -4449,6 +4517,63 @@ def test_confluence_cql_search_reads_its_rows_once_in_a_needed_terms_order(tmp_p
             titles = [x["title"] for x in r["results"]]
             answered[cql] = (titles, reads.count("list_documents"), reads.count("search_documents"))
     assert answered == {cql: tuple(answer) for cql, *answer in rows}
+
+
+def test_confluence_cql_search_keeps_and_counts_matches_past_100_000(tmp_path):
+    """One long page labelled `old` beside 100,000 short ones: it ranks last for `needle` and,
+    holding the highest id, is listed last. The short pages but one are copied in SQL, since
+    importing that many takes most of a minute."""
+    page = {
+        "source_type": "confluence",
+        "space": "eng",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                **page,
+                "doc_id": "short",
+                "content_id": 100_000,
+                "title": "note",
+                "content": "needle",
+            },
+            {
+                **page,
+                "doc_id": "old",
+                "content_id": 100_001,
+                "title": "plan",
+                "content": "needle " + "hay " * 500,
+                "labels": ["old"],
+            },
+        ],
+    )
+    conn = sqlite3.connect(settings.db_path)
+    columns = [c[1] for c in conn.execute("PRAGMA table_info(confluence_pages)") if c[1] != "id"]
+    names = ", ".join(columns)
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 99999) "
+        f"INSERT INTO confluence_pages (id, {names}) "
+        f"SELECT i, {names} FROM n, confluence_pages WHERE title = 'note'"
+    )
+    conn.commit()
+    assert store.build_fts(conn)
+    conn.close()
+    rows = {
+        "type = page": 100_001,
+        'text ~ "needle"': 100_001,
+        "label = old": 1,
+        'text ~ "needle" and label = old': 1,
+        'text ~ "hay" and not text ~ "needle"': 0,
+    }
+    with client_for(settings) as c:
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+        answered = {}
+        for cql in rows:
+            r = c.get("/atlassian/wiki/rest/api/search", headers=h, params={"cql": cql, "limit": 1})
+            answered[cql] = r.json()["totalSize"]
+    assert answered == rows
 
 
 _CQL_REQUIRED = {
@@ -7344,8 +7469,6 @@ def test_jira_status_category_and_fields(tmp_path):
 
 
 def test_confluence_body_and_version(tmp_path):
-    from backlot.routers.atlassian import _confluence_page
-
     s = tiny_corpus(
         tmp_path,
         [
@@ -7364,14 +7487,18 @@ def test_confluence_body_and_version(tmp_path):
             },
         ],
     )
-    conn = store.connect_ro(s.db_path)
-    row = store.get_document(conn, "confluence", served_id("confluence", "c1"))
-    page = _confluence_page(
-        conn,
-        bare_request(),
-        row,
-        "body.storage,body.view,body.export_view,version,metadata.labels,history",
-    )
+    with client_for(s, reload=True) as c:
+        h = {"Authorization": f"Bearer {s.admin_token}"}
+        page = c.get(
+            f"/atlassian/wiki/rest/api/content/{served_id('confluence', 'c1')}",
+            headers=h,
+            params={
+                "expand": (
+                    "body.storage,body.view,body.export_view,version,"
+                    "metadata.labels,history.lastUpdated"
+                )
+            },
+        ).json()
     # storage (XHTML source) and view (rendered) must differ
     assert page["body"]["storage"]["value"] != page["body"]["view"]["value"]
     # export_view (rendered, used by llama-index's ConfluenceReader) carries the same content
@@ -7392,6 +7519,14 @@ def test_confluence_body_and_version(tmp_path):
     }
     assert page["version"]["_links"]["self"].endswith(f"/wiki/rest/api/content/{cid}/version/2")
     assert page["history"]["createdDate"].startswith("2026-01-01")
+    last = page["history"]["lastUpdated"]
+    assert (last["number"], last["message"], last["minorEdit"], last["friendlyWhen"]) == (
+        2,
+        "edited",
+        True,
+        "Feb 01, 2026",
+    )
+    assert "confRev" not in last
     # labels reachable via expand=metadata.labels on the content object
     assert page["metadata"]["labels"]["results"][0]["name"] == "eng"
 
@@ -9853,7 +9988,7 @@ _CARRIED_ROWS = [
     (
         "/content?limit=1&bogus=x",
         "next",
-        "/rest/api/content?next=true&limit=1&start=1&bogus=x",
+        "/rest/api/content?next=true&bogus=x&limit=1&start=1",
         "/content?bogus=x",
     ),
     (
@@ -9895,13 +10030,13 @@ _CARRIED_ROWS = [
     (
         "/content?limit=1&bogus=a+b,%7E~;&flag&&=x",
         "next",
-        "/rest/api/content?next=true&limit=1&start=1&bogus=a+b,%7E~;&flag=",
+        "/rest/api/content?next=true&bogus=a+b,%7E~;&flag=&limit=1&start=1",
         "/content?bogus=a+b,%7E~;&flag=",
     ),
     (
         "/space?l%69mit=1",
         "next",
-        "/rest/api/space?next=true&limit=1&start=1&l%69mit=1",
+        "/rest/api/space?next=true&l%69mit=1&limit=1&start=1",
         "/space?l%69mit=1",
     ),
     (
@@ -9919,13 +10054,13 @@ _CARRIED_ROWS = [
     (
         "/content?%65xpand=version,space&limit=1",
         "next",
-        "/rest/api/content?next=true&limit=1&start=1&%65xpand=version,space",
+        "/rest/api/content?next=true&%65xpand=version,space&limit=1&start=1",
         "/content?%65xpand=version,space",
     ),
     (
         "/content?limit=1&bogus=a=b",
         "next",
-        "/rest/api/content?next=true&limit=1&start=1&bogus=a=b",
+        "/rest/api/content?next=true&bogus=a=b&limit=1&start=1",
         "/content?bogus=a=b",
     ),
     (
@@ -9989,6 +10124,82 @@ _CARRIED_ROWS = [
         "&type=page&status=current",
         "/content?orderby=title&title=Engineering%20Handbook&type=page&status=current",
     ),
+    (
+        "/content?nonce=1&bogus=1&zebra=1&limit=1&start=1",
+        "next",
+        "/rest/api/content?zebra=1&next=true&bogus=1&limit=1&start=2&nonce=1",
+        "/content?zebra=1&bogus=1&nonce=1",
+    ),
+    (
+        "/content?nonce=1&bogus=1&zebra=1&limit=1&start=1",
+        "prev",
+        "/rest/api/content?zebra=1&bogus=1&prev=true&limit=1&start=0&nonce=1",
+        "/content?zebra=1&bogus=1&nonce=1",
+    ),
+    (
+        "/content?foo=1&bar=2&foo=3&limit=1&start=1",
+        "next",
+        "/rest/api/content?next=true&bar=2&foo=1&foo=3&limit=1&start=2",
+        "/content?bar=2&foo=1&foo=3",
+    ),
+    ("/content?type=page&title=x&limit=1", None, None, "/content?type=page&title=x"),
+    # 12 names, the marker, `limit` and `start` among them, then 13
+    (
+        "/space?a=1&b=1&c=1&d=1&e=1&spaceKey={po},{hb}&expand=description&cql=1&zebra=1&limit=1",
+        "next",
+        "/rest/api/space?spaceKey={po},{hb}&zebra=1&next=true&a=1&b=1&expand=description&c=1&d=1"
+        "&e=1&limit=1&start=1&cql=1",
+        "/space?spaceKey={po},{hb}&zebra=1&a=1&b=1&expand=description&c=1&d=1&e=1&cql=1",
+    ),
+    (
+        "/space?a=1&b=1&c=1&d=1&e=1&f=1&spaceKey={po},{hb}&expand=description&cql=1&zebra=1"
+        "&limit=1",
+        "next",
+        "/rest/api/space?zebra=1&next=true&a=1&b=1&c=1&d=1&e=1&f=1&start=1&spaceKey={po},{hb}"
+        "&expand=description&limit=1&cql=1",
+        "/space?zebra=1&a=1&b=1&c=1&d=1&e=1&f=1&spaceKey={po},{hb}&expand=description&cql=1",
+    ),
+    (
+        "/space?a=1&b=1&c=1&d=1&e=1&f=1&spaceKey={po},{hb}&expand=description&cql=1&zebra=1"
+        "&limit=1&start=1",
+        "prev",
+        "/rest/api/space?zebra=1&a=1&b=1&c=1&d=1&e=1&f=1&prev=true&start=0&spaceKey={po},{hb}"
+        "&expand=description&limit=1&cql=1",
+        "/space?zebra=1&a=1&b=1&c=1&d=1&e=1&f=1&spaceKey={po},{hb}&expand=description&cql=1",
+    ),
+    # the search's `next` holds 13 names, its `cursor` among them, and its `prev` 12
+    (
+        "/search?cql=type=page&a=1&b=1&c=1&d=1&e=1&f=1&g=1&spaceKey=x&limit=1&start=1",
+        "prev",
+        "/rest/api/search?spaceKey=x&a=1&b=1&c=1&d=1&e=1&f=1&g=1&prev=true&limit=1&start=0"
+        "&cql=type=page",
+        "/search?a=1&b=1&c=1&d=1&e=1&f=1&g=1&spaceKey=x&cql=type=page",
+    ),
+    (
+        "/content?cursor=x&limit=1",
+        "next",
+        "/rest/api/content?cursor=x&next=true&limit=1&start=1",
+        "/content?cursor=x",
+    ),
+    # neither link: 11 names, then 12 with the `start` sent, then 11 with a `limit`
+    (
+        "/space?a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1&spaceKey=zzqq",
+        None,
+        None,
+        "/space?spaceKey=zzqq&a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1",
+    ),
+    (
+        "/space?a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1&spaceKey=zzqq&start=0",
+        None,
+        None,
+        "/space?a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1&spaceKey=zzqq",
+    ),
+    (
+        "/space?a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1&spaceKey=zzqq&limit=1",
+        None,
+        None,
+        "/space?spaceKey=zzqq&a=1&b=1&c=1&d=1&e=1&f=1&g=1&h=1&i=1&j=1",
+    ),
 ]
 
 
@@ -9996,8 +10207,8 @@ _CARRIED_ROWS = [
 def test_confluence_a_carried_parameter_is_spelt_and_placed_as_measured(
     client, admin_h, request_path, which, link, self_path
 ):
-    """Each row's links as :func:`backlot.routers.atlassian._confluence_carried` spells and places
-    their parameters."""
+    """Each row's links as :func:`backlot.routers.atlassian._confluence_sent` spells their
+    parameters and :func:`backlot.pagination.confluence_link_query` places them."""
     api = "/atlassian/wiki/rest/api"
     links = client.get(api + request_path.format(**_SPACE_KEYS), headers=admin_h).json()["_links"]
     if which is None:
@@ -12734,7 +12945,8 @@ def test_confluence_space_reads_carry_the_identifiers_and_links_real_sends(clien
 
 def test_confluence_blog_post_links_take_the_forms_real_sends(tmp_path):
     """A blog post's `editui`, `edituiv2` and `webui`, on the content read, a listing row and a
-    search row; `_confluence_page` records the measurement."""
+    search row; `_confluence_page`, `_confluence_webui` and `_confluence_title_segment` record the
+    measurements."""
     from backlot import synth
 
     post = {
@@ -12791,6 +13003,212 @@ def test_confluence_blog_post_links_take_the_forms_real_sends(tmp_path):
     assert answered == expected
 
 
+def test_confluence_page_links_take_the_forms_real_sends(tmp_path):
+    """A page's `webui`, `tinyui` and `_links` order on the content read, listing, child listing,
+    nested `children.page` and `descendants.page`, ancestors and search rows; `_confluence_page`,
+    `_confluence_webui`, `_confluence_title_segment` and `_confluence_tinyui` record the
+    measurements."""
+    from backlot import synth
+    from backlot.routers.atlassian import _confluence_tinyui
+
+    base_page = {
+        "source_type": "confluence",
+        "space": "eng",
+        "subtype": "page",
+        "content": "Body.",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+    }
+    rows = [
+        # doc_id, title, created, parent, expected webui suffix after `/spaces/{key}`
+        ("home", "Home Page", "2024-01-01T00:00:00Z", None, "/overview"),
+        ("plain", "Plain Page", "2024-01-02T00:00:00Z", "home", "/pages/{id}/Plain+Page"),
+        (
+            "punct",
+            "  v1.2_rc-1 (draft)! ",
+            "2024-01-03T00:00:00Z",
+            None,
+            "/pages/{id}/v1.2_rc-1+draft",
+        ),
+        (
+            "mixed",
+            "Caf\u00e9\u2014menu + prices",
+            "2024-01-04T00:00:00Z",
+            None,
+            "/pages/{id}/Caf+menu+prices",
+        ),
+        ("korean", "\uc124\uce58 \uc548\ub0b4", "2024-01-05T00:00:00Z", None, "/pages/{id}"),
+    ]
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                **base_page,
+                "doc_id": doc_id,
+                "title": title,
+                "created": created,
+                "updated": created,
+                **({"parent": parent} if parent else {}),
+            }
+            for doc_id, title, created, parent, _ in rows
+        ],
+    )
+    key = synth.confluence_space_key("eng")
+    five = ["self", "tinyui", "editui", "webui", "edituiv2"]
+    answered, expected = [], []
+    with client_for(settings, reload=True) as c:
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        api = "/atlassian/wiki/rest/api"
+        listed = c.get(f"{api}/content", headers=headers, params={"type": "page"}).json()
+        by_title = {r["title"]: r for r in listed["results"]}
+        for _doc_id, title, _, parent, suffix in rows:
+            row = by_title[title]
+            cid = row["id"]
+            read = c.get(f"{api}/content/{cid}", headers=headers).json()
+            bare_found = c.get(
+                f"{api}/search", headers=headers, params={"cql": f"id={cid}"}
+            ).json()["results"][0]
+            exp_found = c.get(
+                f"{api}/search",
+                headers=headers,
+                params={"cql": f"id={cid}", "expand": "content.space"},
+            ).json()["results"][0]
+            tinyui = _confluence_tinyui(int(cid))
+            webui = f"/spaces/{key}" + suffix.format(id=cid)
+            answered.append(
+                (
+                    read["_links"]["webui"],
+                    read["_links"]["tinyui"],
+                    list(row["_links"]),
+                    row["_links"]["webui"],
+                    row["_links"]["tinyui"],
+                    bare_found["url"],
+                    list(bare_found["content"]["_links"]),
+                    bare_found["content"]["_links"]["webui"],
+                    bare_found["content"]["_links"]["tinyui"],
+                    list(exp_found["content"]["_links"]),
+                    exp_found["content"]["_links"]["webui"],
+                    exp_found["content"]["_links"]["tinyui"],
+                )
+            )
+            expected.append(
+                (
+                    webui,
+                    tinyui,
+                    five,
+                    webui,
+                    tinyui,
+                    webui,
+                    ["webui", "self", "tinyui"],
+                    webui,
+                    tinyui,
+                    five,
+                    webui,
+                    tinyui,
+                )
+            )
+            if parent:
+                anc = c.get(
+                    f"{api}/content/{cid}", headers=headers, params={"expand": "ancestors"}
+                ).json()["ancestors"][0]
+                home_id = by_title["Home Page"]["id"]
+                assert list(anc["_links"]) == five
+                assert anc["_links"]["webui"] == f"/spaces/{key}/overview"
+                assert anc["_links"]["tinyui"] == _confluence_tinyui(int(home_id))
+        home_id = by_title["Home Page"]["id"]
+        kids = c.get(f"{api}/content/{home_id}/child/page", headers=headers).json()["results"]
+        nested = c.get(
+            f"{api}/content/{home_id}",
+            headers=headers,
+            params={"expand": "children.page,descendants.page"},
+        ).json()
+        plain_id = by_title["Plain Page"]["id"]
+        plain_links = (
+            f"/spaces/{key}/pages/{plain_id}/Plain+Page",
+            _confluence_tinyui(int(plain_id)),
+        )
+        for row in (
+            kids[0],
+            nested["children"]["page"]["results"][0],
+            nested["descendants"]["page"]["results"][0],
+        ):
+            assert list(row["_links"]) == five
+            assert (row["_links"]["webui"], row["_links"]["tinyui"]) == plain_links
+    assert answered == expected
+    assert [_confluence_tinyui(i) for i in (3216806, 1, 251, 255)] == [
+        "/x/phUx",
+        "/x/AQ",
+        "/x/_w",
+        "/x/-w",
+    ]
+    for bad in (-1, 2**64):
+        with pytest.raises(OverflowError):
+            _confluence_tinyui(bad)
+
+
+@pytest.mark.parametrize("as_admin", [True, False])
+def test_confluence_homepage_webui_respects_caller_visibility(tmp_path, as_admin):
+    """A space's `/overview` `webui` follows the caller's own visible home page: a restricted
+    top-level page is `/overview` for admin and stays `/spaces/{key}/pages/{id}/{segment}` in a
+    scoped caller's `ancestors`."""
+    from backlot import synth
+
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            {
+                "source_type": "confluence",
+                "doc_id": "secret-home",
+                "space": "eng",
+                "subtype": "page",
+                "title": "Secret Home",
+                "content": "Admin only.",
+                "author_email": "ava@acme.com",
+                "created": "2024-01-01T00:00:00Z",
+                "visibility": "private",
+            },
+            {
+                "source_type": "confluence",
+                "doc_id": "public-child",
+                "space": "eng",
+                "subtype": "page",
+                "title": "Public Child",
+                "content": "Visible to all.",
+                "author_email": "bob@acme.com",
+                "created": "2024-01-02T00:00:00Z",
+                "parent": "secret-home",
+                "visibility": "public",
+            },
+        ],
+    )
+    key = synth.confluence_space_key("eng")
+    home_id = served_id("confluence", "secret-home")
+    child_id = served_id("confluence", "public-child")
+    with client_for(settings, reload=True) as c:
+        written = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        users = {u["email"]: u["token"] for u in written["users"]}
+        token = written["admin_token"] if as_admin else users["bob@acme.com"]
+        h = {"Authorization": f"Bearer {token}"}
+        api = "/atlassian/wiki/rest/api"
+        child = c.get(f"{api}/content/{child_id}", headers=h, params={"expand": "ancestors"}).json()
+        space_home = c.get(f"{api}/space/{key}", headers=h, params={"expand": "homepage"}).json()[
+            "homepage"
+        ]
+        if as_admin:
+            assert child["_links"]["webui"] == f"/spaces/{key}/pages/{child_id}/Public+Child"
+            assert child["ancestors"][0]["_links"]["webui"] == f"/spaces/{key}/overview"
+            assert space_home["id"] == str(home_id)
+        else:
+            assert c.get(f"{api}/content/{home_id}", headers=h).status_code == 404
+            assert child["_links"]["webui"] == f"/spaces/{key}/overview"
+            assert (
+                child["ancestors"][0]["_links"]["webui"]
+                == f"/spaces/{key}/pages/{home_id}/Secret+Home"
+            )
+            assert space_home["id"] == str(child_id)
+        assert space_home["_links"]["webui"] == f"/spaces/{key}/overview"
+
+
 def test_confluence_content_read_carries_the_links_and_history_real_sends(client, admin_h):
     """A content read's `_links`, and the `history` a read, a listing row and a search row serve,
     carry the members real sends in real's order; `_confluence_page` records the measurement."""
@@ -12799,8 +13217,11 @@ def test_confluence_content_read_carries_the_links_and_history_real_sends(client
     def read(**params):
         return client.get(f"/atlassian/wiki/rest/api/content/{cid}", headers=admin_h, params=params)
 
-    key = read(expand="space").json()["space"]["key"]
+    from backlot.routers.atlassian import _confluence_tinyui
 
+    detail = read(expand="space,version")
+    key = detail.json()["space"]["key"]
+    version = detail.json()["version"]
     links = read(expand="history.lastUpdated").json()["_links"]
     assert list(links) == [
         "editui",
@@ -12813,16 +13234,29 @@ def test_confluence_content_read_carries_the_links_and_history_real_sends(client
         "base",
     ]
     assert [
-        links[name] for name in ("editui", "edituiv2", "context", "self", "collection", "base")
+        links[name]
+        for name in (
+            "editui",
+            "webui",
+            "edituiv2",
+            "context",
+            "self",
+            "tinyui",
+            "collection",
+            "base",
+        )
     ] == [
         f"/spaces/{key}/pages/edit-v2/{cid}",
+        f"/spaces/{key}/overview",
         f"/spaces/{key}/pages/edit-v2/{cid}",
         "/wiki",
         f"http://testserver/wiki/rest/api/content/{cid}",
+        _confluence_tinyui(int(cid)),
         "/rest/api/content",
         "http://testserver/wiki",
     ]
 
+    five = ["self", "tinyui", "editui", "webui", "edituiv2"]
     listed = client.get(
         "/atlassian/wiki/rest/api/content", headers=admin_h, params={"expand": "history"}
     ).json()["results"][0]
@@ -12833,16 +13267,37 @@ def test_confluence_content_read_carries_the_links_and_history_real_sends(client
     ).json()["results"][0]["content"]
     assert listed["id"] == found["id"] == cid
     edit = f"/spaces/{key}/pages/edit-v2/{cid}"
+    assert list(listed["_links"]) == five
+    assert list(found["_links"]) == five
     assert [listed["_links"]["editui"], found["_links"]["editui"]] == [edit, edit]
+    fetched = {
+        param: read(expand=param).json()["history"]
+        for param in (
+            "history",
+            "history.bogus",
+            "history.lastUpdated",
+            "history.previousVersion",
+            "history.ownedBy",
+            "history.contributors",
+            "history.contributors.publishers",
+            "history.contributors.bogus",
+            "history.lastUpdated,history.ownedBy,history.contributors.publishers",
+        )
+    }
     got = [
         (list(history), list(history["_expandable"].items()), history["_links"])
         for history in (
-            read(expand="history").json()["history"],
+            fetched["history"],
             listed["history"],
             found["history"],
-            read(expand="history.bogus").json()["history"],
-            read(expand="history.lastUpdated").json()["history"],
-            read(expand="history.previousVersion").json()["history"],
+            fetched["history.bogus"],
+            fetched["history.lastUpdated"],
+            fetched["history.previousVersion"],
+            fetched["history.ownedBy"],
+            fetched["history.contributors"],
+            fetched["history.contributors.publishers"],
+            fetched["history.contributors.bogus"],
+            fetched["history.lastUpdated,history.ownedBy,history.contributors.publishers"],
         )
     ]
     six = [
@@ -12882,7 +13337,105 @@ def test_confluence_content_read_carries_the_links_and_history_real_sends(client
             ],
             to_history,
         ),
+        (
+            ["latest", "createdBy", "ownedBy", "createdDate", "_expandable", "_links"],
+            [
+                ("lastUpdated", ""),
+                ("previousVersion", ""),
+                ("lastOwnedBy", ""),
+                ("contributors", ""),
+                ("nextVersion", ""),
+            ],
+            to_history,
+        ),
+        (
+            ["latest", "createdBy", "createdDate", "contributors", "_expandable", "_links"],
+            [
+                ("lastUpdated", ""),
+                ("previousVersion", ""),
+                ("lastOwnedBy", ""),
+                ("nextVersion", ""),
+                ("ownedBy", ""),
+            ],
+            to_history,
+        ),
+        (
+            ["latest", "createdBy", "createdDate", "contributors", "_expandable", "_links"],
+            [
+                ("lastUpdated", ""),
+                ("previousVersion", ""),
+                ("lastOwnedBy", ""),
+                ("nextVersion", ""),
+                ("ownedBy", ""),
+            ],
+            to_history,
+        ),
+        (
+            ["latest", "createdBy", "createdDate", "contributors", "_expandable", "_links"],
+            [
+                ("lastUpdated", ""),
+                ("previousVersion", ""),
+                ("lastOwnedBy", ""),
+                ("nextVersion", ""),
+                ("ownedBy", ""),
+            ],
+            to_history,
+        ),
+        (
+            [
+                "lastUpdated",
+                "latest",
+                "createdBy",
+                "ownedBy",
+                "createdDate",
+                "contributors",
+                "_expandable",
+                "_links",
+            ],
+            [("previousVersion", ""), ("lastOwnedBy", ""), ("nextVersion", "")],
+            to_history,
+        ),
     ]
+    full_history = fetched["history.lastUpdated,history.ownedBy,history.contributors.publishers"]
+    last = full_history["lastUpdated"]
+    assert list(last) == [
+        "by",
+        "when",
+        "friendlyWhen",
+        "message",
+        "number",
+        "minorEdit",
+        "contentTypeModified",
+        "_expandable",
+        "_links",
+    ]
+    assert "confRev" not in last
+    assert last == {
+        k: version[k]
+        for k in (
+            "by",
+            "when",
+            "friendlyWhen",
+            "message",
+            "number",
+            "minorEdit",
+            "contentTypeModified",
+            "_expandable",
+            "_links",
+        )
+    }
+    assert full_history["ownedBy"] == full_history["createdBy"]
+    assert fetched["history.contributors"]["contributors"] == {"_expandable": {"publishers": ""}}
+    assert fetched["history.contributors.bogus"]["contributors"] == {
+        "_expandable": {"publishers": ""}
+    }
+    assert full_history["contributors"] == {
+        "publishers": {
+            "userAccountIds": [full_history["createdBy"]["accountId"]],
+            "_expandable": {"users": ""},
+        }
+    }
+    assert found["history"] == fetched["history"]
 
 
 def test_confluence_expands_permissions_with_one_entry_per_grant(tmp_path):
@@ -14152,6 +14705,19 @@ def test_jira_unserved_agrees_with_the_baseline_and_the_script(monkeypatch):
     del published["paths"][path][method.lower()]
     with pytest.raises(SystemExit, match=re.escape(repr([unserved[0]]))):
         script["build"]()
+
+
+def test_the_published_operations_are_read_through_backlot_published():
+    """``_JIRA_PUBLISHED`` and ``_CONFLUENCE_PUBLISHED`` are their baselines' ``missing``
+    operations as ``backlot.published`` reads them, Jira's with
+    ``errors.atlassian.JIRA_V2_SPELLINGS`` after them, and the router keeps no reader of its own
+    beside that module's."""
+    assert routers_atlassian._JIRA_PUBLISHED == published.not_served("jira") + published.operations(
+        errors_atlassian.JIRA_V2_SPELLINGS
+    )
+    assert routers_atlassian._CONFLUENCE_PUBLISHED == published.not_served("confluence")
+    own = ("_operations", "_published_not_served")
+    assert [name for name in own if hasattr(routers_atlassian, name)] == []
 
 
 _UNCLAIMED_SEGMENTS = [
@@ -15834,6 +16400,35 @@ _OPERATION_REFUSALS = [
     ("GET", "/wiki/rest/api/nosuch", None, "foo", 400, errors_atlassian.tomcat_page(400).encode()),
     ("GET", "/wiki/rest/api/nosuch", None, "", 400, errors_atlassian.tomcat_page(400).encode()),
     ("GET", "/wiki/rest/api/nosuch", None, "text/plain", 404, None),
+    # a method a JAX-RS path does not take: the empty 405 naming the ones it does, with a
+    # credential or without one, behind the 400 page for a header Jersey cannot read
+    ("PUT", "/wiki/rest/api/settings/lookandfeel/custom", None, _JSON_TYPE, 405, b"")
+    + ("DELETE,POST,OPTIONS",),
+    ("PUT", "/wiki/rest/api/settings/lookandfeel/custom", "admin", _JSON_TYPE, 405, b"")
+    + ("DELETE,POST,OPTIONS",),
+    ("GET", "/wiki/rest/api/settings/lookandfeel/custom", None, None, 405, b"")
+    + ("DELETE,POST,OPTIONS",),
+    ("PUT", "/wiki/rest/api/user/watch/space/NOPESUCHZZ", None, _JSON_TYPE, 405, b"")
+    + ("HEAD,DELETE,POST,GET,OPTIONS",),
+    ("PUT", "/wiki/rest/api/settings/lookandfeel/custom", None, "foo", 400)
+    + (errors_atlassian.tomcat_page(400).encode(),),
+    *(
+        (method, f"/wiki/rest/api/{path}", None, ctype, *answer)
+        for method, path in (
+            ("GET", "user/watch"),
+            ("GET", "user/watch/"),
+            ("POST", "user/watch"),
+            ("GET", "contentbody/convert"),
+            ("GET", "contentbody/convert/"),
+        )
+        for ctype, answer in (
+            (None, (405, b"", "OPTIONS")),
+            ("text/plain;charset=", (400, errors_atlassian.tomcat_page(400).encode())),
+        )
+    ),
+    # a path beside them that takes no method stays the 404
+    ("GET", "/wiki/rest/api/user/watch/content", None, None, 404, None),
+    ("GET", "/wiki/rest/api/user/watch/space/", None, None, 404, None),
     # the two `contentbody/convert` reads, which ``_CONFLUENCE_JAXRS_GETS`` names as well
     ("GET", "/wiki/rest/api/contentbody/convert/async/1", None, "text/plain", 415, b""),
     ("GET", "/wiki/rest/api/contentbody/convert/async/bulk/tasks", None, "application/xml")
@@ -15931,7 +16526,9 @@ _OPERATION_REFUSALS = [
 ]
 
 
-def _operation_refusal(client, method, vendor_path, authorization, ctype, status, body):
+def _operation_refusal(
+    client, admin_h, method, vendor_path, authorization, ctype, status, body, allow=None
+):
     """With no credential real refuses each operation these rows name, published or served outside
     the document, before it runs, in the order and shape ``_published_answer``,
     ``_CONFLUENCE_CONSUMES``, ``_CONFLUENCE_JAXRS_WRITES``, ``_CONFLUENCE_NOT_PERMITTED_GETS`` and
@@ -15939,15 +16536,19 @@ def _operation_refusal(client, method, vendor_path, authorization, ctype, status
     A 415's ``body`` is the reason Spring gives; the 401's is Tomcat's page, as real's is. An
     `OPTIONS` at a published write's path is the 404 real answers it, not a refusal, and
     `/wiki/rest/api/nosuch`, at which no operation is, the 404 or the 400 page
-    ``_confluence_not_found`` gives. A ``ctype`` of two values sends the header twice."""
+    ``_confluence_not_found`` gives, or its empty 405 for a method a JAX-RS path does not take,
+    whose ``allow`` names the ones it does. A ``ctype`` of two values sends the header twice, and
+    ``"admin"`` is the admin's token."""
     ctypes = () if ctype is None else (ctype,) if isinstance(ctype, str) else ctype
     headers = [("Content-Type", value) for value in ctypes]
     if authorization is not None:
-        headers.append(("Authorization", authorization))
+        token = admin_h["Authorization"] if authorization == "admin" else authorization
+        headers.append(("Authorization", token))
     r = sent_as(
         client, method, f"/atlassian{vendor_path}", headers, content=b"x" if ctype else None
     )
     assert r.status_code == status, r.text
+    assert r.headers.get("allow") == allow
     if isinstance(body, str):
         reason = body if body.startswith("Invalid") else f"Content type {body} not supported"
         assert r.json() == {
@@ -15966,8 +16567,8 @@ def _operation_refusal(client, method, vendor_path, authorization, ctype, status
         )
 
 
-def test_confluence_answers_an_operation_before_it_runs(client):
-    assert _failures(_operation_refusal, _OPERATION_REFUSALS, client) == {}
+def test_confluence_answers_an_operation_before_it_runs(client, admin_h):
+    assert _failures(_operation_refusal, _OPERATION_REFUSALS, client, admin_h) == {}
 
 
 _UPLOAD = "/wiki/rest/api/content/abc123/child/attachment"

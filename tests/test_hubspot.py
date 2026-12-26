@@ -6,6 +6,7 @@ or call the response builder directly.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import uuid
@@ -249,9 +250,80 @@ def test_hubspot_archived_refusal_follows_authentication_and_cursor_validation(
     url = "/hubspot/crm/v3/objects/meetings"
     h = admin_h if headers == "admin" else {}
     r = client.get(url, headers=h, params={"archived": "true", "after": "abc"})
-    control = client.get(url, headers=h, params={"after": "abc"})
-    assert r.status_code == control.status_code == (400 if h else 401)
-    assert _body(r) == _body(control)
+    assert r.status_code == (400 if h else 401)
+    if h:
+        assert _body(r)["message"] == "Invalid paging token provided."
+    else:
+        assert _body(r) == _body(client.get(url, headers=h, params={"after": "abc"}))
+
+
+def test_hubspot_archived_listing_pages_by_token_from_the_highest_id(tmp_path):
+    contacts = [
+        {
+            "source_type": "hubspot",
+            "object_type": "contacts",
+            "record_id": rid,
+            "title": rid,
+            "content": "x",
+            "author_email": "rep@acme.com",
+            "visibility": "public",
+            "archived": True,
+        }
+        # "99" sorts above "103" as text and below it as a number.
+        for rid in ("101", "99", "103")
+    ]
+
+    def token(raw):
+        return base64.b64encode(raw.encode()).decode()
+
+    after_102 = token("102-0")
+    assert after_102.endswith("=")
+    values = {
+        "padded": after_102,
+        "percent": after_102.replace("=", "%3D"),
+        "bare": after_102.rstrip("="),
+        "above": token("500-1"),
+        "zero": token("0-1"),
+    }
+    refused = ["101", "1", "0", "abc", ""] + [
+        token(raw) for raw in ("1", "abc", "abc-1", "-5-1", "123-", "101-x", "101-1-2")
+    ]
+    with corpus_client(tmp_path, contacts) as (client, settings):
+        url = "/hubspot/crm/v3/objects/contacts"
+        h = {"Authorization": f"Bearer {settings.admin_token}"}
+
+        def get(**params):
+            return client.get(url, headers=h, params={"archived": "true", **params})
+
+        walked, cursors, params = [], [], {"limit": 1}
+        while True:
+            body = get(**params).json()
+            walked += [r["id"] for r in body["results"]]
+            if "paging" not in body:
+                break
+            params["after"] = body["paging"]["next"]["after"]
+            cursors.append(base64.b64decode(params["after"].replace("%3D", "=")).split(b"-")[0])
+        assert walked == ["103", "101", "99"]
+        assert cursors == [b"103", b"101"]
+
+        served = {
+            name: [r["id"] for r in get(after=v).json()["results"]] for name, v in values.items()
+        }
+        assert served == {
+            "padded": ["101", "99"],
+            "percent": ["101", "99"],
+            "bare": ["101", "99"],
+            "above": ["103", "101", "99"],
+            "zero": [],
+        }
+
+        answers = {v: (get(after=v).status_code, get(after=v).json()) for v in refused}
+        assert {v: (status, b["message"], b["context"]) for v, (status, b) in answers.items()} == {
+            v: (400, "Invalid paging token provided.", {"after": [f"Optional[{v}]"]})
+            for v in refused
+        }
+        live = client.get(url, headers=h, params={"after": token("101-1")})
+        assert live.status_code == 400
 
 
 def test_hubspot_list_cursor_pages_without_overlap(client, admin_h):
@@ -741,10 +813,45 @@ def test_hubspot_unresolvable_cursor_is_400(client, admin_h):
 
 
 def test_hubspot_missing_record_is_404(client, admin_h):
-    assert (
-        client.get("/hubspot/crm/v3/objects/companies/999999999999", headers=admin_h).status_code
-        == 404
-    )
+    answered, expected = [], []
+    for path, sniff in [
+        ("/crm/v3/objects/companies/999999999999", None),
+        ("/crm/v3/objects/contacts/1", None),
+        ("/crm/v3/owners/999999999", "nosniff"),
+    ]:
+        for accept in (None, "*/*", "application/json"):
+            request = client.build_request("GET", "/hubspot" + path, headers=admin_h)
+            if accept is None:
+                del request.headers["Accept"]
+            else:
+                request.headers["Accept"] = accept
+            r = client.send(request)
+            answered.append(
+                (
+                    path,
+                    accept,
+                    r.status_code,
+                    r.content,
+                    r.headers.get("content-type"),
+                    r.headers.get("cache-control"),
+                    r.headers.get("x-content-type-options"),
+                    r.headers.get("x-hubspot-notfound"),
+                )
+            )
+            page = accept != "application/json"
+            expected.append(
+                (
+                    path,
+                    accept,
+                    404,
+                    _MISSING_RECORD_PAGE if page else b"",
+                    _PAGE_TYPE if page else None,
+                    "must-revalidate,no-cache,no-store",
+                    sniff,
+                    "true",
+                )
+            )
+    assert answered == expected
 
 
 _MISSING_RECORD_PAGE = (
@@ -1517,6 +1624,9 @@ _FORBIDDEN_ROWS = [
     ("PUT", _RECORD, True, "text/html", 405, "DELETE,GET,OPTIONS,PATCH", False, False, False),
     ("POST", _RECORD, False, None, 405, "DELETE,GET,OPTIONS,PATCH", True, False, True),
     ("PUT", _LISTING, True, None, 405, "POST,GET,OPTIONS", False, False, False),
+    ("DELETE", "/crm/v3/owners", True, None, 405, "GET,OPTIONS", False, True, False),
+    ("DELETE", "/crm/v3/owners", True, "*/*", 405, "GET,OPTIONS", False, True, False),
+    ("DELETE", "/crm/v3/owners", True, "application/json", 405, "GET,OPTIONS", False, True, False),
     ("DELETE", _LISTING, True, None, 405, "POST,GET,OPTIONS", False, False, False),
     ("PUT", _V4, True, None, 405, "GET,OPTIONS", False, False, False),
     ("GET", _MERGE, False, None, 405, "POST,OPTIONS", True, False, True),

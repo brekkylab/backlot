@@ -88,7 +88,10 @@ raised its status with no body. A path no route serves is JAX-RS's own 404 — J
 `application/json` is the first type `Accept` names that JSON or XML matches, ordered by `q` and
 then by how specific each is, the `<status>` XML document otherwise — and a path below `space/` or
 `content/`, or anything under `/wiki` outside the API mount, is the product's HTML 404 page instead;
-a caller with no credential is sent from `/wiki/…` outside `/wiki/rest` to log in. An operation
+a caller with no credential is sent from `/wiki/…` outside `/wiki/rest` to log in. A method a
+JAX-RS path does not take is an empty 405 whose `Allow` names the ones it does, where that was
+measured: `settings/lookandfeel/custom`, `user/watch/space/{key}`, `user/watch` and
+`contentbody/convert`. An operation
 Confluence publishes that no route here serves answers a `Content-Type` it does not take with its
 415 (or, from the JAX-RS services, with Tomcat's 400 for one they cannot read), whoever the caller
 is; past that it refuses a caller with no credential with a served route's 403, or from a few
@@ -411,7 +414,7 @@ because that is where Google puts them.
 | Endpoint | Notes |
 |---|---|
 | `POST /oauth2/token` | Turns a Google-style client credential into a bearer token the rest of Backlot already understands. Two grants: `refresh_token`, where the refresh token *is* the user's token from `/_meta/users`, and a signed service-account JWT assertion, whose `sub` claim selects the impersonated user under domain-wide delegation. A bare service account with no `sub` resolves to the admin/service identity. Expiry is cosmetic — a re-refresh returns the same token, so a long crawl never breaks |
-| `POST /batch`, `POST /batch/{api}/{version}` | Google's `multipart/mixed` batch envelope: each part is an `application/http` sub-request, answered in order with its `Content-ID` preserved. The outer credential applies to any sub-request that does not carry its own, as real Google does. As in real's Drive batch, a Drive download (`files.export` with no `alt`, an empty one or `alt=media`, or `files.get` with `alt=media`) is a 302 to the same path under `/download`, which this server does not serve, after `$.xgafv` and after any credential on the part (a part with none, on it or on the batch, is redirected too), unless its query or the batch's names a token, which is the 400 of a download sent on its own, and ahead of `callback` and the typed, lookup, `fields` and `mimeType` refusals; as in real's Sheets batch, a Sheets read is 501 `UNIMPLEMENTED` |
+| `POST /batch`, `POST /batch/{api}/{version}` | Google's `multipart/mixed` batch envelope: each part is an `application/http` sub-request, answered in order with its `Content-ID` preserved. The outer credential applies to any sub-request that does not carry its own, as real Google does. As in real's Drive batch, each parameter in the query of `/batch/drive/{version}` applies to every part that does not name it, and one with no name (`=x`) or a `$.xgafv` other than `1` or `2` is a 400 for the whole batch, whatever its body. As in real's Drive batch too, a Drive download (`files.export` with no `alt`, an empty one or `alt=media`, or `files.get` with `alt=media`) is a 302 to the same path under `/download`, which this server does not serve, after `$.xgafv` and after any credential on the part (a part with none, on it or on the batch, is redirected too), unless its query or the batch's names a token, which is the 400 of a download sent on its own, and ahead of `callback` and the typed, lookup, `fields` and `mimeType` refusals; as in real's Sheets batch, a Sheets read is 501 `UNIMPLEMENTED` |
 
 `/batch` is Google-shaped but not Google-scoped — sub-requests are dispatched against the whole
 app, so a batch may target any endpoint this server serves, not only Google Drive's.

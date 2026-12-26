@@ -3582,6 +3582,53 @@ _TOMCAT_REFUSED_IN_A_QUERY = re.compile(r'["<>\[\\\]^`{|}]')
 #: with no slash at the end (:func:`front_door`).
 _WEB_APP_PAGES = (WIKI, f"{WIKI}/home", f"{WIKI}/search")
 
+#: The nineteen Jira top-level prefixes that answer an encoded backslash (`%5C`) as they answer
+#: the path without one rather than with Tomcat's 400 page (:func:`front_door`). Measured on Jira
+#: Cloud on 2026-10-31 (UTC) across 143 prefixes (107 then 36), under `Accept: */*`,
+#: `application/json` and with no credential: 124 answered Tomcat's 400 and these 19 did not.
+#: Followed by `/`, six match in any case sent (upper, title and mixed measured) and the other
+#: thirteen in lower case alone; followed straight away by `%5C`, `apps` and `analytics` match in
+#: any case sent and `healthcheck` and `robots.txt` in lower case alone, while the other fifteen
+#: answer Tomcat's 400.
+_JIRA_BACKSLASH_ANY_CASE = (
+    "/jira/",
+    "/browse/",
+    "/dashboards/",
+    "/welcome/",
+    "/apps/",
+    "/analytics/",
+    "/apps%5c",
+    "/analytics%5c",
+)
+_JIRA_BACKSLASH_LOWER = (
+    "/people/",
+    "/compass/",
+    "/whiteboards/",
+    "/admin/",
+    "/home/",
+    "/assets/",
+    "/jsw/",
+    "/goals/",
+    "/healthcheck/",
+    "/login/",
+    "/logout/",
+    "/robots.txt/",
+    "/cgraphql/",
+    "/healthcheck%5C",
+    "/healthcheck%5c",
+    "/robots.txt%5C",
+    "/robots.txt%5c",
+)
+
+
+def _jira_keeps_encoded_backslash(collapsed: str) -> bool:
+    """Whether a Jira path (``collapsed``, slashes already collapsed) sits under one of the
+    nineteen prefixes that answer `%5C` as they answer the path without one (:func:`front_door`)."""
+    vendor_path = _instance(collapsed)
+    return vendor_path.lower().startswith(_JIRA_BACKSLASH_ANY_CASE) or vendor_path.startswith(
+        _JIRA_BACKSLASH_LOWER
+    )
+
 
 def front_door(
     method: str, raw_path: str, raw_query: str, accept: str | None = None
@@ -3611,7 +3658,9 @@ def front_door(
     Confluence's Tomcat answers an encoded slash anywhere under `/wiki/` with 400, for every method,
     every credential and the `Accept` values `*/*`, `application/json`, `application/xml` and none,
     where Jira decodes one and routes the decoded path; an encoded backslash is the same 400
-    (2026-10-13), and on Jira's API the same page under both values measured (2026-10-18).
+    (2026-10-13), and on Jira the same page everywhere measured (2026-10-18 on the API; 2026-10-19
+    and 2026-10-31 outside it, under `Accept: */*`, `application/json` and with no credential)
+    outside the nineteen prefixes :func:`_jira_keeps_encoded_backslash` keeps.
     `/wiki/spaces/` is the exception, in any case (`/wiki/SPACES/`), the web app's own pages, which
     answered both with 200 (2026-10-13). Each layer's answer is the same whatever the credential,
     and the gateway's Connect-token 403 comes after all of them. Which product a path is the
@@ -3662,7 +3711,7 @@ def front_door(
     tomcat = collapsed.startswith(f"{WIKI}/") and not encoded.startswith(f"{WIKI}/spaces/")
     if (
         (tomcat and ("%2f" in encoded or "%5c" in encoded))
-        or (serves_the_jira_api(collapsed) and "%5c" in encoded)
+        or (not confluence and "%5c" in encoded and not _jira_keeps_encoded_backslash(collapsed))
         or (not confluence and not utf8_escapes.decodes(raw_path))
         or (
             tomcat

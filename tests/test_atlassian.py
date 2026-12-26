@@ -15728,10 +15728,61 @@ _FRONT_DOOR_ROWS = [
     ("GET", "/wiki/rest/api/nope%2Fthing", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("GET", "/wiki/rest/api/space%2F", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("GET", "/wiki/display/A%2FB", 400, _TOMCAT_400, _TOMCAT_PAGE),
-    # and on Jira's API an encoded backslash, at a path no route matches and at served ones
+    # and on Jira an encoded backslash, on its API and off it, outside the nineteen prefixes
+    # ``errors.atlassian.front_door`` keeps
     ("GET", "/rest/api/3/nope%5Cx", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("GET", "/rest/api/3/issue/A%5CB", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("GET", "/rest/api/3/issue/A%5CB/comment?maxResults=abc", 400, _TOMCAT_400, _TOMCAT_PAGE),
+    *[
+        ("GET", path, 400, _TOMCAT_400, _TOMCAT_PAGE)
+        for path in (
+            *("/x%5Cy", "/x%5cy", "/%5C", "/x/%5C/y", "//x%5Cy"),
+            *("/secure/x%5Cy", "/secure/Dashboard.jspa%5Cy", "/projects/x%5Cy", "/issues/x%5Cy"),
+            *("/plugins/x%5Cy", "/s/x%5Cy", "/servicedesk/x%5Cy", "/gateway/x%5Cy"),
+            *("/login.jsp%5Cy", "/status%5Cy", "/rest%5Cy", "/restx%5Cy"),
+            *(
+                f"/{prefix}%5Cy"
+                for prefix in (
+                    "jira",
+                    "browse",
+                    "dashboards",
+                    "welcome",
+                    "people",
+                    "compass",
+                    "whiteboards",
+                    "admin",
+                    "home",
+                    "assets",
+                    "jsw",
+                    "goals",
+                    "login",
+                    "logout",
+                    "cgraphql",
+                )
+            ),
+            *(
+                f"/{prefix.upper()}/x%5Cy"
+                for prefix in (
+                    "people",
+                    "compass",
+                    "whiteboards",
+                    "admin",
+                    "home",
+                    "assets",
+                    "jsw",
+                    "goals",
+                    "healthcheck",
+                    "login",
+                    "logout",
+                    "robots.txt",
+                    "cgraphql",
+                )
+            ),
+            *("/People/x%5Cy", "/pEoPlE/x%5Cy", "/Cgraphql/x%5Cy", "/cGrApHqL/x%5Cy"),
+            *("/HEALTHCHECK%5Cy", "/Healthcheck%5Cy", "/ROBOTS.TXT%5Cy", "/Robots.txt%5Cy"),
+            *("/appsx%5Cy", "/analyticsx%5Cy", "/healthcheckx%5Cy", "/robots.txtx%5Cy"),
+        )
+    ],
     # and on Jira, on its API and off it, an escape that does not decode to UTF-8, on each method
     # Tomcat answers and beside a backslash
     *[
@@ -15828,6 +15879,7 @@ _FRONT_DOOR_ROWS = [
     # a `HEAD` is the page's status and length with no body
     ("HEAD", "/rest/api/3/nope<script>", 403, _CLOUDFRONT_BLOCKED, _EDGE_PAGE),
     ("HEAD", "/wiki/rest/api/space/NO%2FSUCH", 400, _TOMCAT_400, _TOMCAT_PAGE),
+    ("HEAD", "/x%5Cy", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("HEAD", "/rest/api/3/nope;x", 400, _EDGE_400, _EDGE_PAGE),
     ("HEAD", "/rest/api/3/nope%253Bx", 400, _EDGE_400, _EDGE_PAGE),
     ("HEAD", "/wiki/rest/api/space?b=[x", 400, _TOMCAT_400, _TOMCAT_PAGE),
@@ -15889,6 +15941,77 @@ _FRONT_DOOR_ROWS = [
     # and under `SPACES/` is not copied)
     ("GET", "/wiki/spaces/NO%2FSUCH", 200, None, 'text/html; charset="utf-8"'),
     ("GET", "/wiki/SPACES/NO%2FSUCH", 404, None, "text/html;charset=UTF-8"),
+    # Jira's nineteen prefixes that answer an encoded backslash as they answer the path without
+    # one (``errors.atlassian.front_door``): six in any case sent and thirteen in lower case alone,
+    # with `apps` and `analytics` (any case) and `healthcheck` and `robots.txt` (lower case alone)
+    # kept with the backslash straight after the prefix as well
+    *[
+        ("GET", path, 200, None, "text/html; charset=utf-8")
+        for path in ("/browse/A%5C1", "/browse/A-1%5Cy", "/browse/A%5c1", "//browse/A%5C1")
+    ],
+    *[
+        ("GET", path, 404, None, errors_atlassian.JIRA_SITE_HTML_MEDIA_TYPE)
+        for path in (
+            *(
+                f"/{prefix}/x%5Cy"
+                for prefix in (
+                    "jira",
+                    "dashboards",
+                    "welcome",
+                    "apps",
+                    "analytics",
+                    "people",
+                    "compass",
+                    "whiteboards",
+                    "admin",
+                    "home",
+                    "assets",
+                    "jsw",
+                    "goals",
+                    "healthcheck",
+                    "login",
+                    "logout",
+                    "robots.txt",
+                    "cgraphql",
+                )
+            ),
+            *(
+                f"/{prefix}/x%5Cy"
+                for prefix in (
+                    "JIRA",
+                    "Jira",
+                    "jIrA",
+                    "BROWSE",
+                    "Browse",
+                    "bRoWsE",
+                    "DASHBOARDS",
+                    "Dashboards",
+                    "WELCOME",
+                    "Welcome",
+                    "APPS",
+                    "Apps",
+                    "aPpS",
+                    "ANALYTICS",
+                    "Analytics",
+                    "aNaLyTiCs",
+                )
+            ),
+            *(
+                f"/{prefix}%5Cy"
+                for prefix in (
+                    "apps",
+                    "APPS",
+                    "Apps",
+                    "analytics",
+                    "ANALYTICS",
+                    "Analytics",
+                    "healthcheck",
+                    "robots.txt",
+                )
+            ),
+            *("/apps%5cy", "/analytics%5cy", "/healthcheck%5cy", "/robots.txt%5cy"),
+        )
+    ],
 ]
 
 

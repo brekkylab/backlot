@@ -3444,6 +3444,209 @@ def test_github_issue_search_reads_a_qualifier_as_real_does(
     )
 
 
+def _not_a_date(value):
+    return (
+        f'"{value}" is not a recognized date/time format. Please provide an ISO 8601 date/time '
+        "value, such as YYYY-MM-DD."
+    )
+
+
+def _not_a_number(value):
+    return f'"{value}" is not a numeric value - please provide an integer value'
+
+
+_NO_SUCH_USERS = (
+    "The listed users cannot be searched either because the users do not exist or you do not have "
+    "permission to view the users."
+)
+_NO_SUCH_PROJECT = "An invalid project was specified."
+_NO_SUCH_STATUS = "Unknown issue status. Use an exact status name or category key."
+_NO_SUCH_LINK = "Unsupported type for the closing reference filter."
+# An issue search's `q`, and the numbers it finds or the `message` of its 422, over the four rows of
+# the test below. Number 4 is private to its author.
+_ISSUE_SEARCH_VALUES = {
+    "created:2026-01-01": [1, 2],
+    "created:>2026-01-01": [3, 4],
+    "created:2026-01-01..2026-01-02": [1, 2, 3],
+    "created:2026-01-01T23:59:59Z": [2],
+    "created:>2026-01-02T08:59:59+09:00": [3, 4],
+    "created:>2026-01-01 created:2026-01-01..2026-01-02": [3],
+    "updated:>2026-02-28": [1],
+    "closed:>2000-01-01": [2, 4],
+    "closed:2026-02-01": [2],
+    "comments:>=0": [1, 2, 3, 4],
+    "comments:>1": [2, 4],
+    "comments:>=2": [2, 4],
+    "comments:0": [1],
+    # the line comment on the pull is not one of the `comments` its item counts
+    "comments:1": [3],
+    "assignee:ava": [2],
+    "assignee:BOB": [2, 3],
+    "assignee:*": [2, 3, 4],
+    "assignee:ava assignee:bob": [2],
+    "assignee:dan": [],
+    "milestone:v1": [2],
+    'milestone:"next one"': [3],
+    "milestone:nope": [],
+    "no:assignee": [1],
+    "no:label": [2, 4],
+    "no:milestone": [1],
+    "no:bogus": [1, 2, 3, 4],
+    # the others that narrow nothing
+    "archived:false": [1, 2, 3, 4],
+    "archived:bogus": [1, 2, 3, 4],
+    "language:python": [1, 2, 3, 4],
+    "sort:updated": [1, 2, 3, 4],
+    "sort:bogus": [1, 2, 3, 4],
+    "has:label": [1, 2, 3, 4],
+    "has:bogus": [1, 2, 3, 4],
+    # beside free text and the qualifiers read before
+    "pool created:>2026-01-01": [3, 4],
+    "pool is:issue closed:>2000-01-01 no:label sort:updated": [2, 4],
+    # what is not read stays free text
+    "created:<2026-01-02": [],
+    "created:>=2026-01-01": [],
+    "created:2026": [],
+    "created:bogus..2026-01-02": [],
+    "-created:2026-01-01": [],
+    "-assignee:ava": [],
+    "comments:0..5": [],
+    "merged:>2020-01-01": [],
+    "reactions:>0": [],
+    "commenter:ava": [],
+    "team:{org}/eng": [],
+    "status:success": [],
+    "linked:pr": [],
+    "assignee:@me": [],
+    "author:@me": [],
+    # a value real refuses
+    "created:bogus": _not_a_date("bogus"),
+    "updated:bogus": _not_a_date("bogus"),
+    "closed:bogus": _not_a_date("bogus"),
+    "merged:bogus": _not_a_date("bogus"),
+    "created:>bogus": _not_a_date("bogus"),
+    "-created:bogus": _not_a_date("bogus"),
+    "created:2020-13-01": _not_a_date("2020-13-01"),
+    "created:": _not_a_date(""),
+    "created: pool": _not_a_date(""),
+    "comments:abc": _not_a_number("abc"),
+    "reactions:abc": _not_a_number("abc"),
+    "interactions:abc": _not_a_number("abc"),
+    "comments:": _not_a_number(""),
+    "author:nosuchuser": _NO_SUCH_USERS,
+    "assignee:nosuchuser": _NO_SUCH_USERS,
+    "commenter:nosuchuser": _NO_SUCH_USERS,
+    "team:{org}/core": '"{org}/core" is not a valid team name.',
+    "team:bogus": '"bogus" is not a valid team name.',
+    "project:{org}/1": _NO_SUCH_PROJECT,
+    "project:bogus": _NO_SUCH_PROJECT,
+    "status:bogus": _NO_SUCH_STATUS,
+    "linked:bogus": _NO_SUCH_LINK,
+}
+
+
+@pytest.mark.parametrize("admin", [True, False])
+def test_github_issue_search_reads_a_qualifiers_value(tmp_path, admin, monkeypatch):
+    """Each `q` answered as :func:`backlot.routers.github._issue_value_tests` and
+    :func:`backlot.routers.github._issue_value_refusal` record real answering it. Only the private
+    row names cleo, so to a caller who cannot read it nobody has that login."""
+    from backlot.routers import github as gh
+
+    said = {"author_email": "ava@acme.com", "content": "seen"}
+    line_comment = {**said, "path": "a.py", "line": 1}
+
+    def record(n, created, comments, **stated):
+        return {
+            "source_type": "github",
+            "doc_id": f"i{n}",
+            "repo": "app",
+            "group": "eng",
+            "number": n,
+            "title": "Pool",
+            "content": "Size",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": created,
+            "state": "open",
+            "comments": comments,
+            **stated,
+        }
+
+    records = [
+        record(1, "2026-01-01T00:00:00Z", [], updated="2026-03-01T00:00:00Z", labels=["bug"]),
+        record(
+            2,
+            "2026-01-01T23:59:59Z",
+            [said, said],
+            state="closed",
+            closed_at="2026-02-01T12:00:00Z",
+            assignees=["ava@acme.com", "bob@acme.com"],
+            milestone="v1",
+        ),
+        record(
+            3,
+            "2026-01-02T00:00:00Z",
+            [said, line_comment],
+            subtype="pull_request",
+            author_email="dan@acme.com",
+            assignees=["bob@acme.com"],
+            milestone="next one",
+            labels=["bug"],
+        ),
+        record(
+            4,
+            "2026-01-03T00:00:00Z",
+            [said, said, said],
+            visibility="private",
+            state="closed",
+            assignees=["cleo@acme.com"],
+            milestone="secret",
+        ),
+        record(
+            5, "2026-01-03T00:00:00Z", [], subtype="file", path="a.py", author_email="bob@acme.com"
+        ),
+    ]
+    with corpus_client(tmp_path, records) as (c, settings):
+        # one search per entry, past real's 30-a-minute cap
+        monkeypatch.setattr(gh.get_settings(), "github_enforce_rate_limits", False)
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        token = settings.admin_token if admin else tok(tokens, "bob@acme.com")
+        org = c.get("/_meta/users").json()["org"]
+        expected = {
+            q.replace("{org}", org): want.replace("{org}", org)
+            if isinstance(want, str)
+            else [n for n in want if admin or n != 4]
+            for q, want in _ISSUE_SEARCH_VALUES.items()
+        }
+        expected["assignee:cleo"] = [4] if admin else _NO_SUCH_USERS
+        expected["milestone:secret"] = [4] if admin else []
+        answered, refusals = {}, []
+        for q in expected:
+            r = c.get(
+                "/github/search/issues",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"q": q},
+            )
+            body = r.json()
+            if r.status_code == 422:
+                answered[q] = body["errors"][0]["message"]
+                refusals.append(body)
+            else:
+                answered[q] = sorted(i["number"] for i in body["items"])
+                assert body["total_count"] == len(body["items"]), q
+    assert answered == expected
+    assert refusals == [
+        {
+            "message": "Validation Failed",
+            "errors": [{"message": message, "resource": "Search", "field": "q", "code": "invalid"}],
+            "documentation_url": "https://docs.github.com/v3/search/",
+            "status": "422",
+        }
+        for message in expected.values()
+        if isinstance(message, str)
+    ]
+
+
 @pytest.mark.parametrize("admin", [True, False])
 @pytest.mark.parametrize("indexed", [True, False])
 def test_github_issue_search_fields(tmp_path, admin, indexed, monkeypatch):

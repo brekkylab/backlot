@@ -1329,6 +1329,15 @@ _GMAIL_NOT_ANY = "-{}"
 _GMAIL_DASHED_WORD = re.compile(r'-+(?:"([^"]*)"|([^ ]+))\Z')
 # A free-text term: a quoted stretch, spaces and all, with what touches it, or a run of other
 # characters between spaces.
+# The words real leaves out of a search beside another word, with punctuation at either end. Those
+# past `the` were measured against gmail.googleapis.com on 2026-12-24, comparing `messages.list` id
+# sets on a mailbox of 1,049 messages: `<word> x` answered the ids of `x`, including those that do
+# not hold the word, for each of them, where 50 other common words (`all`, `not`, `will`, `you`)
+# were searched. ASCII only in matching a word, so that `ı` is no `i`.
+_GMAIL_COMMON_WORD = re.compile(
+    r'[^\w&"+]*(?ai:a|about|an|and|are|as|at|be|by|de|en|for|from|how|i|in|is|it|la|of|on|or|that'
+    r'|the|this|to|und|was|what|when|where|which|who|why|with|www)[^\w&"+]*'
+)
 _GMAIL_FREE_TERM = re.compile(r'[^ "]*"[^"]*"[^ "]*|[^ ]+')
 # A free-text term with no letter, digit, `_` or `&` is no term: `.`, `@`, `,`, `!` and `...` each
 # answered every message on a Workspace mailbox on 2026-11-22, as no `q` does, and so did `?`, `#`,
@@ -2693,8 +2702,8 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
             and not _GMAIL_SEPARATOR_ONLY.fullmatch(t)
         ]
         words = ["not" if _GMAIL_NOT_GLUE.fullmatch(t) else t for t in words]
-        # An unquoted `the`, in any case, is left out where another word stands in the same run of
-        # words, which a `NOT`, the term after one and a term with a `-` in front end. Measured
+        # An unquoted common word (`_GMAIL_COMMON_WORD`), in any case, is left out where a word
+        # that is not one stands in the same run of words, which a `NOT`, the term after one and a term with a `-` in front end. Measured
         # against gmail.googleapis.com, comparing `messages.list` id sets. On 2026-12-17 `the x`,
         # `x the`, `the "x"`, `(x ) the`, `(x the`, `("x" the)` and `(the )x` answered the ids of
         # `x`, where `the`, `x "the"`, `x -the`, `the -x`, `x NOT -the`, `the NOT -x`, `the NOT x`,
@@ -2702,7 +2711,9 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
         # `x 'the'` answered the ids of `x`; `the x -y`, `x the -y`, `-y the x` and `the x NOT y`
         # those of `x -y`; and `x -y the`, `the -y x`, `x NOT y the`, `x NOT -y the` and
         # `x "a the b"` searched it. An operator, a `{…}` or a `-(…)` between the two ends the run
-        # as well (`x in:inbox the` searched it), and is out of the words read here.
+        # as well (`x in:inbox the` searched it), and is out of the words read here. The other
+        # common words go by the same rule: on 2026-12-24 `x of the` answered the ids of `x`,
+        # `x -y of` searched `of`, and `the of` and `of the` asked for both words.
         terms = _GMAIL_FREE_TERM.findall(" ".join(words))
         ends = [
             i
@@ -2713,7 +2724,7 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
         words = []
         for start, end in zip([0, *(i + 1 for i in ends)], [*ends, len(terms)]):
             run = terms[start:end]
-            others = [t for t in run if not re.fullmatch(r'[^\w&"+]*the[^\w&"+]*', t, re.I)]
+            others = [t for t in run if not _GMAIL_COMMON_WORD.fullmatch(t)]
             words += (others or run) + terms[end : end + 1]
         words, nothing = _gmail_not_words(words)
         if nothing:

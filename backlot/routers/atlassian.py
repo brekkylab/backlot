@@ -5594,7 +5594,7 @@ async def confluence_child_pages(content_id: str, request: Request):
 _CONFLUENCE_COMMENT_LOCATION = "footer"
 
 
-def _confluence_comment(request: Request, content_id: str, comment) -> dict:
+def _confluence_comment(conn, request: Request, page, comment) -> dict:
     ts = (
         comment["created_ts"]
         if comment["created_ts"] is not None
@@ -5607,7 +5607,7 @@ def _confluence_comment(request: Request, content_id: str, comment) -> dict:
         "type": "comment",
         **_confluence_content_aris(cid, "comment"),
         "status": "current",
-        "title": f"Re: {content_id}",
+        "title": f"Re: {page['id']}",
         "body": {
             "storage": {"value": _storage(comment["body"]), "representation": "storage"},
             "view": {"value": _view(comment["body"]), "representation": "view"},
@@ -5620,7 +5620,20 @@ def _confluence_comment(request: Request, content_id: str, comment) -> dict:
             "message": "",
         },
         "extensions": {"location": _CONFLUENCE_COMMENT_LOCATION},
-        "_links": {"webui": f"/spaces/x/pages/{content_id}?focusedCommentId={cid}"},
+        "_links": _confluence_comment_links(conn, request, page, cid),
+    }
+
+
+def _confluence_comment_links(conn, request: Request, page, cid) -> dict:
+    """A comment's `_links`: the `webui` of its page or blog post with `focusedCommentId`, then
+    `self`. Measured on Confluence Cloud on 2026-12-16 on 351 `child/comment` rows under 62 pages
+    and 8 blog posts."""
+    key = synth.confluence_space_key(page["space"])
+    created = page["created_ts"] if page["created_ts"] is not None else synth.epoch(str(page["id"]))
+    webui = _confluence_webui(request, conn, page, key, page["subtype"] or "page", created)
+    return {
+        "webui": f"{webui}?focusedCommentId={cid}",
+        "self": f"{_site(request)}/wiki/rest/api/content/{cid}",
     }
 
 
@@ -5652,7 +5665,9 @@ async def confluence_comments(content_id: str, request: Request):
         if current_version and include_footer
         else []
     )
-    results = [_confluence_comment(request, content_id, c) for c in comments[start : start + limit]]
+    results = [
+        _confluence_comment(conn, request, parent, c) for c in comments[start : start + limit]
+    ]
     return {
         "results": results,
         "start": start,
@@ -6503,7 +6518,7 @@ def _confluence_page(
         if "comment" in named:
             comments = store.doc_comments(conn, "confluence", cid)[:25]
             out["comment"] = listing(
-                [_confluence_comment(request, cid, c) for c in comments], f"{route}/comment"
+                [_confluence_comment(conn, request, row, c) for c in comments], f"{route}/comment"
             )
         if "page" in named and kids is not None:
             row_expand = ",".join(term for term in pages_named.get(name, ()) if term)

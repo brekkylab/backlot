@@ -3786,11 +3786,15 @@ def test_atlassian_comment_ids_are_numeric_on_the_wire(tmp_path):
         (jc,) = c.get("/atlassian/rest/api/3/issue/PAY-7/comment", headers=h).json()["comments"]
         assert jc["id"].isdigit() and jc["self"].endswith(f"/comment/{jc['id']}")
         page = served_id("confluence", "cf-c")
-        (cc,) = c.get(f"/atlassian/wiki/rest/api/content/{page}/child/comment", headers=h).json()[
-            "results"
-        ]
+        listed = c.get(f"/atlassian/wiki/rest/api/content/{page}/child/comment", headers=h).json()
+        (cc,) = listed["results"]
         assert cc["id"].isdigit()
-        assert cc["_links"]["webui"].endswith(f"focusedCommentId={cc['id']}")
+        of_page = c.get(f"/atlassian/wiki/rest/api/content/{page}", headers=h).json()["_links"]
+        # The comment's links are its page's `webui` and its own `self`, in that order.
+        assert list(cc["_links"].items()) == [
+            ("webui", f"{of_page['webui']}?focusedCommentId={cc['id']}"),
+            ("self", f"{listed['_links']['base']}/rest/api/content/{cc['id']}"),
+        ]
         space = synth.confluence_space_key("handbook")
         prefix = c.get(f"/atlassian/wiki/rest/api/space/{space}", headers=h).json()["ari"]
         prefix = prefix.partition(":space/")[0]

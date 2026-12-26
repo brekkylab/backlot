@@ -88,10 +88,11 @@ def test_jira_processes_a_credential_it_cannot_resolve_as_anonymous(client, admi
     the signed-in body less `serverTime`, on v2 and v3 (see `jira_server_info`)."""
     projects = client.get("/atlassian/rest/api/3/project/search", headers=headers)
     assert projects.status_code == 200 and projects.json()["values"] == []
-    found = client.get(
-        "/atlassian/rest/api/3/search/jql", headers=headers, params={"jql": "project = payments"}
-    )
-    assert found.status_code == 200 and found.json()["issues"] == []
+    found = {}
+    for jql in ("project = payments", "NOT project = nosuch", "project = nosuch OR text ~ latency"):
+        r = client.get("/atlassian/rest/api/3/search/jql", headers=headers, params={"jql": jql})
+        found[jql] = (r.status_code, r.json()["issues"])
+    assert found == {jql: (200, []) for jql in found}
     issue = client.get("/atlassian/rest/api/3/issue/ABC-1", headers=headers)
     assert issue.status_code == 404
     # Jira's own envelope, two members and no more (`errors.atlassian.http_body`)
@@ -2265,9 +2266,23 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         (f"reporter != {ann} AND reporter != {cy}", []),
         ("creator is not EMPTY AND creator = currentUser()", ["bo's"]),
         (f"assignee is not EMPTY AND assignee = {ann}", ["ann's"]),
-        # a clause beside a `NOT` is not read, and the words `text ~` searches for are no clause
         ("NOT (reporter = nobody)", ["ann's", "bo's", "nobody's"]),
         ("NOT creator = nobody", ["ann's", "bo's", "nobody's"]),
+        # a `NOT` keeps what the negated operator keeps, on each reader's fields
+        (f"NOT assignee = {ann}", ["bo's"]),
+        (f"NOT assignee not in ({ann})", ["ann's"]),
+        ("NOT assignee is EMPTY", ["ann's", "bo's"]),
+        (f"NOT reporter = {ann}", ["bo's"]),
+        ("NOT creator != currentUser()", ["bo's"]),
+        ("NOT key in ({ann_key}, {bo_key})", ["nobody's"]),
+        ("NOT status = Done", ["ann's", "bo's"]),
+        ("NOT priority < High", ["ann's", "bo's"]),
+        ("NOT labels = v2", ["nobody's"]),
+        ("NOT component is not EMPTY", ["nobody's"]),
+        ("NOT (assignee = currentUser() OR status = Done)", ["ann's"]),
+        ("(assignee is EMPTY OR labels = v2)", ["ann's", "nobody's"]),
+        ("(priority > High OR resolution = Done)", ["bo's", "nobody's"]),
+        # the words `text ~` searches for are no clause
         ('text ~ "creator is null"', ["ann's"]),
         ("key = {ann_key}", ["ann's"]),
         ("key = {ann_key_lower}", ["ann's"]),
@@ -2743,9 +2758,15 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         ("status = Done AND assignee was currentUser()", ["created bo's"]),
         ("status = Done AND assignee was not currentUser()", []),
         ("(assignee was currentUser() AND status = Done)", ["created bo's"]),
-        # left unread, so every issue stays: an `OR` or a `NOT`, a time or an author
-        ("(assignee was currentUser() OR assignee was EMPTY)", everyone),
-        ("NOT assignee was currentUser()", everyone),
+        (
+            "(assignee was currentUser() OR assignee was EMPTY)",
+            order(*set(was_bo) | set(was_empty)),
+        ),
+        ("NOT assignee was currentUser()", never_bo),
+        ("NOT assignee was not in (currentUser())", was_bo),
+        ("NOT assignee changed", order(*set(everyone) - set(changed))),
+        # left unread, so every issue stays, under a `NOT` too: a time or an author
+        ("NOT assignee changed by nosuchuser", everyone),
         ("assignee was currentUser() by nosuchuser", everyone),
         ("assignee was in (currentUser()) by nosuchuser", everyone),
         ('assignee was currentUser() after "2026-11-29"', everyone),
@@ -2872,8 +2893,13 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         for clause in ("status = Done", 'assignee = "bo.kim@x.com"', "assignee was currentUser()"):
             search(clause, tokens["bo.kim@x.com"])
         assert looked_up == []
-        search("assignee was nosuchuser AND assignee changed to other", tokens["bo.kim@x.com"])
-        assert len(looked_up) == 1
+        for joined in ("AND", "OR"):
+            looked_up.clear()
+            search(
+                f"(assignee was nosuchuser {joined} assignee changed to other)",
+                tokens["bo.kim@x.com"],
+            )
+            assert len(looked_up) == 1
 
 
 def test_jira_text_search_pages_past_a_thousand_issues(tmp_path):
@@ -3051,7 +3077,9 @@ def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
         ('created >= "16/Nov/26"', []),
         ('created < "2026-11-01" AND summary ~ september', ["september"]),
         ('created < "2026-11-01" AND summary ~ november', []),
-        ('(created < "2026-02-01" OR updated < "2026-02-01")', every),
+        ('(created < "2026-02-01" OR updated < "2026-02-01")', []),
+        ('(created < "2026-11-01" OR updated >= -3h)', ["recent", "september"]),
+        ('NOT created < "2026-11-01"', ["november", "recent"]),
         ('NOT created < "2026-02-01"', every),
         ('summary ~ "created < 2026"', []),
     ]
@@ -3230,7 +3258,8 @@ def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
 def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals(tmp_path):
     """Each row is a whole `jql` and the summaries of the issues it keeps; real reads the field
     name in quotes or in capitals as bare, as `_jql_field` records. What each operator and a
-    project's id keep is at `_project_from_jql`."""
+    project's id keep is at `_project_from_jql`, and what `OR`, `NOT` and `!~` do at
+    `_jql_tree_test`."""
     pay_id, ops_id = synth.github_user_id("pay"), synth.github_user_id("ops")
     corpus = [
         {
@@ -3270,7 +3299,39 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
         (f"project in ({ops_id}, nosuch)", ["in ops"]),
         (f"project != {pay_id}", ["in misc", "in ops"]),
         ("project = 99999", []),
-        ("project = pay AND (labels = a OR labels = b)", ["in pay"]),
+        ("project = pay AND (labels = a OR labels = b)", []),
+        ("project = nosuch OR project = pay", ["in pay"]),
+        ("project = pay || project = ops", ["in ops", "in pay"]),
+        ("project = pay OR text ~ ops", ["in ops", "in pay"]),
+        ("text ~ ops OR project = pay", ["in ops", "in pay"]),
+        ("project = nosuch OR text ~ ops", ["in ops"]),
+        ("project = nosuch OR summary ~ ops", ["in ops"]),
+        ("project in (pay, ops) AND (text ~ pay OR text ~ misc)", ["in pay"]),
+        ("project in (pay, ops) AND (summary ~ ops OR summary ~ pay)", ["in ops", "in pay"]),
+        ("NOT project = pay", ["in misc", "in ops"]),
+        ("!project = pay", ["in misc", "in ops"]),
+        ("NOT project = nosuch", ["in misc", "in ops", "in pay"]),
+        ("NOT NOT project = pay", ["in pay"]),
+        ("NOT (project = pay OR project = ops)", ["in misc"]),
+        ("NOT (project = pay AND summary ~ pay)", ["in misc", "in ops"]),
+        ("NOT (project = pay OR NOT (project = ops OR summary ~ misc))", ["in misc", "in ops"]),
+        ("project = ops OR project = pay AND summary ~ misc", ["in ops"]),
+        ("project = pay AND summary ~ misc OR project = ops", ["in ops"]),
+        ("(project = ops OR project = pay) AND summary ~ misc", []),
+        ("project in (pay, ops) AND NOT summary ~ ops", ["in pay"]),
+        ("project in (pay, ops) AND summary !~ ops", ["in pay"]),
+        ('"summary" !~ "ops" ORDER BY key', ["in misc", "in pay"]),
+        ("NOT summary !~ ops", ["in ops"]),
+        # a negated `text` clause keeps nothing, where a negated `summary` one keeps the rest
+        ("project in (pay, ops) AND NOT text ~ ops", []),
+        ("project in (pay, ops) AND text !~ ops", []),
+        ("project = pay OR text !~ ops", ["in pay"]),
+        ("NOT text !~ ops", ["in ops"]),
+        # a clause that is not read only widens the answer, on either side and under a `NOT`
+        ("project = pay AND votes > 3", ["in pay"]),
+        ("project = pay AND NOT votes > 3", ["in pay"]),
+        ("project = pay OR votes > 3", ["in misc", "in ops", "in pay"]),
+        ("NOT (project = pay OR votes > 3)", ["in misc", "in ops"]),
         ("project is not EMPTY", ["in misc", "in ops", "in pay"]),
         ('summary ~ "project != pay"', []),
     ]
@@ -3289,21 +3350,24 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
 
         # Two projects of the three are kept from the whole match set before the page is cut, so
         # pages of one issue hold one each and the last carries no `nextPageToken`.
-        pages, token = [], None
-        for _ in range(3):
-            params = {"jql": "project in (pay, ops)", "maxResults": 1, "fields": "summary"}
-            if token:
-                params["nextPageToken"] = token
-            page = client.get(
-                "/atlassian/rest/api/3/search/jql",
-                headers={"Authorization": f"Bearer {admin}"},
-                params=params,
-            ).json()
-            pages.append([i["fields"]["summary"] for i in page["issues"]])
-            token = page.get("nextPageToken")
-            if token is None:
-                break
-        assert sorted(pages) == [["in ops"], ["in pay"]] and token is None
+        paged = {}
+        for jql in ("project in (pay, ops)", "project = pay OR summary ~ ops"):
+            pages, token = [], None
+            for _ in range(3):
+                params = {"jql": jql, "maxResults": 1, "fields": "summary"}
+                if token:
+                    params["nextPageToken"] = token
+                page = client.get(
+                    "/atlassian/rest/api/3/search/jql",
+                    headers={"Authorization": f"Bearer {admin}"},
+                    params=params,
+                ).json()
+                pages.append([i["fields"]["summary"] for i in page["issues"]])
+                token = page.get("nextPageToken")
+                if token is None:
+                    break
+            paged[jql] = (sorted(pages), token)
+        assert paged == {jql: ([["in ops"], ["in pay"]], None) for jql in paged}
 
 
 def _service(status, exception, message):

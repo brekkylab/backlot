@@ -1774,9 +1774,8 @@ def _refuse_a_batch_read_shape(
     `propertiesWithHistory` in body order and stops at the first that is neither null nor a list, or
     at the first element of `inputs` that is neither an object nor a string, naming where that value
     starts. An object or array in an input's `id` or either properties list is named where it
-    starts too. An array in `idProperty` is likewise refused where it starts (2026-10-11); the
-    shape of that parameter is a string. A missing or null `id` is refused at the input's closing
-    brace. A string
+    starts too, and so is one in `idProperty`, measured on 2026-10-11 for an array and on 2026-12-26
+    for an object. A missing or null `id` is refused at the input's closing brace. A string
     `properties` or `propertiesWithHistory` is echoed trimmed (`_TRIM`), and one that trims to
     nothing is named by its field alone. A null element of either properties list, and a null
     element of `inputs`, are deferred until after the other value refusals. Then `properties`
@@ -2974,7 +2973,7 @@ async def batch_read(object_type: str, request: Request):
     conn, visible = auth.conn(request), auth.visible_ids(request, caller)
     keep = _keep(body.get("properties"))
     prop = body.get("idProperty")
-    results, missing = [], []
+    results, missing, served = [], [], set()
     for rid in ids:
         # Measured against api.hubapi.com on contacts' batch/read, 2026-10-11 and 2026-10-31:
         # `email` finds a contact by its address in either letter case, `hs_additional_emails`
@@ -2995,6 +2994,13 @@ async def batch_read(object_type: str, request: Request):
         ):
             missing.append(rid)
             continue
+        # Measured against api.hubapi.com on 2026-12-26: a contact asked for under two
+        # spellings of its email is one result and the other spelling a missing id.
+        # Real's choice did not follow input order; here the first spelling serves the contact.
+        if row["id"] in served:
+            missing.append(rid)
+            continue
+        served.add(row["id"])
         results.append(_record(row, keep))
     # The keys in real's order, `startedAt` and `completedAt` in UTC with milliseconds and the first
     # not after the second, as in every 200 and 207 batch/read answer api.hubapi.com gave on

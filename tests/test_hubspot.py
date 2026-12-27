@@ -478,8 +478,8 @@ def test_hubspot_reads_a_contact_by_its_email_for_a_caller_who_may_read_it(tmp_p
 
 def test_hubspot_batch_read_contacts_by_id_property(tmp_path):
     """The contacts batch/read matches primary email and its uppercase spelling, not arbitrary
-    properties or record ids supplied under a property, as
-    ``backlot.routers.hubspot.batch_read`` records. The email lookup is still scoped to the caller."""
+    properties or record ids supplied under a property, as ``backlot.routers.hubspot.batch_read``
+    records. Two spellings of one address yield one result. The lookup is scoped to the caller."""
     email = "sia@example.com"
     missing = "missing@example.com"
     props = {"email": email, "firstname": "Sia", "lastname": "Smith", "company": "Acme"}
@@ -541,6 +541,12 @@ def test_hubspot_batch_read_contacts_by_id_property(tmp_path):
             (mia, {"idProperty": "email"}, [email], [], [email]),
             (mia, {"idProperty": "hs_additional_emails"}, [email], [], [email]),
             (admin, {"idProperty": "email"}, [email, missing], [contact], [missing]),
+            (admin, {"idProperty": "email"}, [email, email.upper()], [contact], [email.upper()]),
+            (admin, {"idProperty": "email"}, [email, " " + email], [contact], [" " + email]),
+            (admin, {"idProperty": "email"}, [email, email], [contact], []),
+            (bo, {"idProperty": "email"}, [email.upper(), email], [contact], [email]),
+            (mia, {"idProperty": "email"}, [email, email.upper()], [], [email, email.upper()]),
+            (admin, {"idProperty": "email"}, [email, "mia@acme.com"], [contact, opened], []),
             (mia, {"idProperty": "email"}, [email, "mia@acme.com"], [opened], [email]),
         ]
         answered, expected = [], []
@@ -3518,6 +3524,7 @@ _BATCH_BODY_ROWS = [
     _br("null-inputs", '{"inputs":null}', 200),
     _br("absent-inputs", '{}', 200),
     _br("idProperty-array", '{"inputs":[{"id":"1"}],"idProperty":[]}', _json_refusal(37, _ARRAY), object_type="contacts"),
+    _br("idProperty-object", '{"inputs":[{"id":"1"}],"idProperty":{}}', _json_refusal(37, _OBJECT), object_type="contacts"),
     _br("null-properties", _ONE + '"properties":null}', 207),
     _br("number-in-properties", _ONE + '"properties":[5]}', 207),
     _br("boolean-in-properties", _ONE + '"properties":[true]}', 207),

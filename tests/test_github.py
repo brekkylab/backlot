@@ -2856,10 +2856,10 @@ def test_github_branch_and_commit_resolve_tree(gh_client, gh_admin_h, gh_org):
 def test_github_branch_and_commit_routes_leave_published_subresources_unserved(
     gh_client, gh_admin_h, gh_org
 ):
-    """Published sub-resources under `branches/{branch}/` and `commits/{sha}/` are left to
-    :func:`backlot.routers.github.refuse_an_unserved_operation` and the router's 404 (or 405 on
-    the served `…/protection` path), while slashed branch names and non-published suffixes still
-    reach :func:`backlot.routers.github.get_branch` and :func:`backlot.routers.github.get_commit`
+    """Published operations under `branches/{branch}/` and `commits/{sha}/` are left to
+    :func:`backlot.routers.github.refuse_an_unserved_operation` and the router's 404, while slashed
+    branch names and non-published suffixes still reach
+    :func:`backlot.routers.github.get_branch` and :func:`backlot.routers.github.get_commit`
     (see :class:`backlot.routers.github._GreedyPathRoute`).
     """
     c, _ = gh_client
@@ -2882,7 +2882,6 @@ def test_github_branch_and_commit_routes_leave_published_subresources_unserved(
             "status": "404",
         },
     )
-    method_405 = (405, {"detail": "Method Not Allowed"})
 
     protection_reads = (
         "enforce_admins",
@@ -2939,7 +2938,7 @@ def test_github_branch_and_commit_routes_leave_published_subresources_unserved(
         ),
         *(("POST", f"/commits/{ref}/comments", unserved_404) for ref in (sha, "release/2026-03")),
         *(
-            (method, f"/branches/{branch}/protection", method_405)
+            (method, f"/branches/{branch}/protection", unserved_404)
             for branch in ("trunk", "release/2026-03")
             for method in ("DELETE", "PUT")
         ),
@@ -4622,7 +4621,7 @@ _UNSERVED_ROWS = [
             method,
             "/github/repos/{org}/codebase/branches/a/b/protection" + rest,
             True,
-            405 if not rest else 404,
+            404,
         )
         for rest, methods in (
             ("", ("DELETE", "PUT")),

@@ -6137,7 +6137,6 @@ async def list_tags(
     return _paged(request, len(names), {}, body, page, per_page)
 
 
-@router.get("/repos/{owner}/{repo}/branches/{branch:path}/protection")
 async def get_branch_protection(owner: str, repo: str, branch: str, request: Request):
     """Where `protection_url` points: real's 404 for a caller without repo-admin rights.
 
@@ -6146,7 +6145,7 @@ async def get_branch_protection(owner: str, repo: str, branch: str, request: Req
     state — `Branch not protected`, or a 200 carrying the classic configuration — so nothing here
     resolves; the credential and the owner are still the router-wide dependencies'.
 
-    Declared above :func:`get_branch` so the trailing `/protection` beats a name that could
+    Registered above :func:`get_branch` so the trailing `/protection` beats a name that could
     swallow it, which is real's precedence: `/branches/bug/5671/protection` on psf/requests, where
     `bug/5671` IS a branch, answers this anchor and not get-a-branch's. A branch actually named
     `…/protection` is therefore unreachable on both.
@@ -6155,20 +6154,21 @@ async def get_branch_protection(owner: str, repo: str, branch: str, request: Req
 
 
 class _GreedyPathRoute(APIRoute):
-    """A route whose trailing `:path` parameter yields to any operation of
-    :data:`_PUBLISHED_NOT_SERVED` on the same method and path.
+    """A route whose `:path` parameter yields to any operation of :data:`_PUBLISHED_NOT_SERVED` on
+    the same method and path.
 
-    `GET /repos/{owner}/{repo}/branches/{branch:path}` and
+    `GET /repos/{owner}/{repo}/branches/{branch:path}`, its `/protection` and
     `GET /repos/{owner}/{repo}/commits/{sha:path}` take a slash so a slashed branch or ref name
-    such as `bug/5671` resolves, while still leaving the published sub-resources under
-    `branches/{branch}/` and `commits/{sha}/` to :func:`refuse_an_unserved_operation` and the
-    router's 404. Measured against api.github.com on 2026-12-26 on `psf/requests`: `GET` of each of
-    the nine `branches/bug/5671/protection/<sub>` sub-resources answered its own
-    `branch-protection#…` 404 and each of the seven `commits/bug/5671/<sub>` sub-resources answered
-    200, while `GET …/branches/bug/5671/nosuchthing`, `…/branches/bug/5671/rename`,
-    `…/branches/main/rename`, `…/branches/bug/5671/protection/nosuch` and
-    `…/branches/main/protection/ENFORCE_ADMINS` were `get-a-branch`'s 404 "Branch not found", and
-    `GET …/commits/bug/5671/nosuchthing` was `get-a-commit`'s 422.
+    such as `bug/5671` resolves, while still leaving the published operations under
+    `branches/{branch}/` and `commits/{sha}/`, `PUT` and `DELETE` of `/protection` among them, to
+    :func:`refuse_an_unserved_operation` and the router's 404. Measured against api.github.com on
+    2026-12-26 on `psf/requests`: `GET` of each of the nine `branches/bug/5671/protection/<sub>`
+    sub-resources answered its own `branch-protection#…` 404 and each of the seven
+    `commits/bug/5671/<sub>` sub-resources answered 200, while
+    `GET …/branches/bug/5671/nosuchthing`, `…/branches/bug/5671/rename`, `…/branches/main/rename`,
+    `…/branches/bug/5671/protection/nosuch` and `…/branches/main/protection/ENFORCE_ADMINS` were
+    `get-a-branch`'s 404 "Branch not found", and `GET …/commits/bug/5671/nosuchthing` was
+    `get-a-commit`'s 422.
     """
 
     def matches(self, scope: Scope) -> tuple[Match, Scope]:
@@ -6236,6 +6236,13 @@ async def get_branch(owner: str, repo: str, branch: str, request: Request):
         "protection_url": f"{self_url}/protection",
     }
 
+
+router.add_api_route(
+    "/repos/{owner}/{repo}/branches/{branch:path}/protection",
+    get_branch_protection,
+    methods=["GET"],
+    route_class_override=_GreedyPathRoute,
+)
 
 router.add_api_route(
     "/repos/{owner}/{repo}/branches/{branch:path}",

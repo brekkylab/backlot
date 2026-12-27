@@ -13795,6 +13795,9 @@ _SPACE_MEMBER_ROWS = [
     ("permissions", "permissions", "status"),
     ("settings", "settings", "_expandable"),
     ("history", "history", "_expandable"),
+    ("typeSettings", "typeSettings", "_expandable"),
+    ("metadata.recentWatcherConnection", "metadata", "status"),
+    ("metadata.recentCommenterConnection", "metadata", "status"),
     ("theme", None, None),
 ]
 
@@ -13919,6 +13922,53 @@ def test_confluence_space_expansions_add_their_member_and_leave_expandable(clien
         ("createdBy", home["createdBy"]),
         ("createdDate", home["createdDate"]),
     ]
+
+
+def test_confluence_space_expands_typesettings_and_the_two_recent_connections(client, admin_h):
+    """As `_SPACE_TYPE_SETTINGS` and `_space_members` record real answering `space/{key}`:
+    `typeSettings` stands after `status` and holds `enabledContentTypes` and `enabledFeatures`; each
+    of `metadata.recentWatcherConnection` and `metadata.recentCommenterConnection` adds that member
+    to `metadata` beside an `_expandable` of the other two names. A corpus has no watchers and dates
+    no comment as recent, so each connection is the empty one real served on a space without."""
+    api = "/atlassian/wiki/rest/api"
+    key = client.get(f"{api}/space", headers=admin_h).json()["results"][0]["key"]
+
+    def read(expand):
+        return client.get(f"{api}/space/{key}", params={"expand": expand}, headers=admin_h).json()
+
+    settings = read("typeSettings")["typeSettings"]
+    # The global space's values, as `_SPACE_TYPE_SETTINGS` records them.
+    expected = {
+        "enabledContentTypes": {
+            "isBlogsEnabled": False,
+            "isDatabasesEnabled": True,
+            "isLivePagesEnabled": True,
+            "isWhiteboardsEnabled": True,
+            "isSlidesEnabled": True,
+            "isEmbedsEnabled": True,
+            "isFoldersEnabled": True,
+            "isSmartFoldersEnabled": False,
+        },
+        "enabledFeatures": {
+            "isAnalyticsEnabled": False,
+            "isAutomationEnabled": False,
+            "isCalendarsEnabled": False,
+            "isQuestionsEnabled": False,
+            "isShortcutsEnabled": False,
+            "isAppsEnabled": True,
+            "isContentManagerEnabled": False,
+        },
+    }
+    assert settings == expected
+    assert [list(g) for g in settings.values()] == [list(g) for g in expected.values()]
+    for name, others in (
+        ("recentWatcherConnection", ["recentCommenterConnection", "labels"]),
+        ("recentCommenterConnection", ["recentWatcherConnection", "labels"]),
+    ):
+        metadata = read(f"metadata.{name}")["metadata"]
+        assert list(metadata) == [name, "_expandable"], name
+        assert metadata[name] == {"results": [], "size": 0}
+        assert list(metadata["_expandable"]) == others, name
 
 
 def test_confluence_refuses_the_permission_read_before_it_resolves_the_key(client, admin_h):

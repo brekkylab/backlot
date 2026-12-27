@@ -3770,7 +3770,8 @@ def _jql_tree_test(conn, parser: _JqlParser, caller: Caller, request: Request, i
                 return lambda row: True
             if field == "text" and operator == "!~":
                 return lambda row: False
-            found = store.search_documents(conn, term, "jira", ids, limit=None)
+            column = {"summary": "title", "description": "content"}.get(field)
+            found = store.search_documents(conn, term, "jira", ids, limit=None, column=column)
             keys = {row["key"] for row in found}
             return lambda row: (row["key"] in keys) == (operator == "~")
         clause = f"{tokens[start][0]} {operator} {value}"

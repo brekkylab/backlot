@@ -3322,6 +3322,11 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
         ("project in (pay, ops) AND summary !~ ops", ["in pay"]),
         ('"summary" !~ "ops" ORDER BY key', ["in misc", "in pay"]),
         ("NOT summary !~ ops", ["in ops"]),
+        ("project = pay AND summary !~ c", ["in pay"]),
+        ("project = nosuch OR summary ~ c", []),
+        ("project = pay AND description !~ c", []),
+        ("project = pay AND NOT description ~ ops", ["in pay"]),
+        ("project = nosuch OR description ~ ops", []),
         # a negated `text` clause keeps nothing, where a negated `summary` one keeps the rest
         ("project in (pay, ops) AND NOT text ~ ops", []),
         ("project in (pay, ops) AND text !~ ops", []),

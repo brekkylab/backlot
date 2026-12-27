@@ -3322,6 +3322,7 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
         ("project in (pay, ops) AND summary !~ ops", ["in pay"]),
         ('"summary" !~ "ops" ORDER BY key', ["in misc", "in pay"]),
         ("NOT summary !~ ops", ["in ops"]),
+        # `summary` reads the title and `description` the body: `c` is in every body and no title
         ("project = pay AND summary !~ c", ["in pay"]),
         ("project = nosuch OR summary ~ c", []),
         ("project = pay AND description !~ c", []),

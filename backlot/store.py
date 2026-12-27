@@ -4015,8 +4015,8 @@ def search_documents(
     ``sort=score``), ``"recency"``/``"recency_asc"`` = the doc's own timestamp
     (``sort=timestamp``).
 
-    A limit of None returns every match past offset. The optional column limits a search
-    on a read-only source to its title or content.
+    A ``limit`` of ``None`` returns every match past ``offset``. ``column`` limits the search of a
+    read-only source to its ``title`` or its ``content``.
 
     Rows come back from the FTS path as plain mappings rather than ``sqlite3.Row``: the query
     carries an internal rank column that :func:`_without` strips, and a ``Row`` cannot be rebuilt
@@ -4032,8 +4032,7 @@ def search_documents(
         if not m:
             return []
         if column is not None:
-            field = {"title": "title", "content": "content"}[column]
-            m = f"{field} : ({m})"
+            m = f"{column} : ({m})"
         clause, cparams = _acl_clause(source_type, "t", visible_ids)
         fts = _fts_table(source_type)
         on = _fts_join(source_type, "t")

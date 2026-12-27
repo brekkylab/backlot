@@ -88,10 +88,11 @@ def test_jira_processes_a_credential_it_cannot_resolve_as_anonymous(client, admi
     the signed-in body less `serverTime`, on v2 and v3 (see `jira_server_info`)."""
     projects = client.get("/atlassian/rest/api/3/project/search", headers=headers)
     assert projects.status_code == 200 and projects.json()["values"] == []
-    found = client.get(
-        "/atlassian/rest/api/3/search/jql", headers=headers, params={"jql": "project = payments"}
-    )
-    assert found.status_code == 200 and found.json()["issues"] == []
+    found = {}
+    for jql in ("project = payments", "NOT project = nosuch", "project = nosuch OR text ~ latency"):
+        r = client.get("/atlassian/rest/api/3/search/jql", headers=headers, params={"jql": jql})
+        found[jql] = (r.status_code, r.json()["issues"])
+    assert found == {jql: (200, []) for jql in found}
     issue = client.get("/atlassian/rest/api/3/issue/ABC-1", headers=headers)
     assert issue.status_code == 404
     # Jira's own envelope, two members and no more (`errors.atlassian.http_body`)
@@ -2265,9 +2266,23 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         (f"reporter != {ann} AND reporter != {cy}", []),
         ("creator is not EMPTY AND creator = currentUser()", ["bo's"]),
         (f"assignee is not EMPTY AND assignee = {ann}", ["ann's"]),
-        # a clause beside a `NOT` is not read, and the words `text ~` searches for are no clause
         ("NOT (reporter = nobody)", ["ann's", "bo's", "nobody's"]),
         ("NOT creator = nobody", ["ann's", "bo's", "nobody's"]),
+        # a `NOT` keeps what the negated operator keeps, on each reader's fields
+        (f"NOT assignee = {ann}", ["bo's"]),
+        (f"NOT assignee not in ({ann})", ["ann's"]),
+        ("NOT assignee is EMPTY", ["ann's", "bo's"]),
+        (f"NOT reporter = {ann}", ["bo's"]),
+        ("NOT creator != currentUser()", ["bo's"]),
+        ("NOT key in ({ann_key}, {bo_key})", ["nobody's"]),
+        ("NOT status = Done", ["ann's", "bo's"]),
+        ("NOT priority < High", ["ann's", "bo's"]),
+        ("NOT labels = v2", ["nobody's"]),
+        ("NOT component is not EMPTY", ["nobody's"]),
+        ("NOT (assignee = currentUser() OR status = Done)", ["ann's"]),
+        ("(assignee is EMPTY OR labels = v2)", ["ann's", "nobody's"]),
+        ("(priority > High OR resolution = Done)", ["bo's", "nobody's"]),
+        # the words `text ~` searches for are no clause
         ('text ~ "creator is null"', ["ann's"]),
         ("key = {ann_key}", ["ann's"]),
         ("key = {ann_key_lower}", ["ann's"]),
@@ -2743,9 +2758,15 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         ("status = Done AND assignee was currentUser()", ["created bo's"]),
         ("status = Done AND assignee was not currentUser()", []),
         ("(assignee was currentUser() AND status = Done)", ["created bo's"]),
-        # left unread, so every issue stays: an `OR` or a `NOT`, a time or an author
-        ("(assignee was currentUser() OR assignee was EMPTY)", everyone),
-        ("NOT assignee was currentUser()", everyone),
+        (
+            "(assignee was currentUser() OR assignee was EMPTY)",
+            order(*set(was_bo) | set(was_empty)),
+        ),
+        ("NOT assignee was currentUser()", never_bo),
+        ("NOT assignee was not in (currentUser())", was_bo),
+        ("NOT assignee changed", order(*set(everyone) - set(changed))),
+        # left unread, so every issue stays, under a `NOT` too: a time or an author
+        ("NOT assignee changed by nosuchuser", everyone),
         ("assignee was currentUser() by nosuchuser", everyone),
         ("assignee was in (currentUser()) by nosuchuser", everyone),
         ('assignee was currentUser() after "2026-11-29"', everyone),
@@ -2872,8 +2893,13 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         for clause in ("status = Done", 'assignee = "bo.kim@x.com"', "assignee was currentUser()"):
             search(clause, tokens["bo.kim@x.com"])
         assert looked_up == []
-        search("assignee was nosuchuser AND assignee changed to other", tokens["bo.kim@x.com"])
-        assert len(looked_up) == 1
+        for joined in ("AND", "OR"):
+            looked_up.clear()
+            search(
+                f"(assignee was nosuchuser {joined} assignee changed to other)",
+                tokens["bo.kim@x.com"],
+            )
+            assert len(looked_up) == 1
 
 
 def test_jira_text_search_pages_past_a_thousand_issues(tmp_path):
@@ -3051,7 +3077,9 @@ def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
         ('created >= "16/Nov/26"', []),
         ('created < "2026-11-01" AND summary ~ september', ["september"]),
         ('created < "2026-11-01" AND summary ~ november', []),
-        ('(created < "2026-02-01" OR updated < "2026-02-01")', every),
+        ('(created < "2026-02-01" OR updated < "2026-02-01")', []),
+        ('(created < "2026-11-01" OR updated >= -3h)', ["recent", "september"]),
+        ('NOT created < "2026-11-01"', ["november", "recent"]),
         ('NOT created < "2026-02-01"', every),
         ('summary ~ "created < 2026"', []),
     ]
@@ -3230,7 +3258,8 @@ def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
 def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals(tmp_path):
     """Each row is a whole `jql` and the summaries of the issues it keeps; real reads the field
     name in quotes or in capitals as bare, as `_jql_field` records. What each operator and a
-    project's id keep is at `_project_from_jql`."""
+    project's id keep is at `_project_from_jql`, and what `OR`, `NOT` and `!~` do at
+    `_jql_tree_test`."""
     pay_id, ops_id = synth.github_user_id("pay"), synth.github_user_id("ops")
     corpus = [
         {
@@ -3270,7 +3299,45 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
         (f"project in ({ops_id}, nosuch)", ["in ops"]),
         (f"project != {pay_id}", ["in misc", "in ops"]),
         ("project = 99999", []),
-        ("project = pay AND (labels = a OR labels = b)", ["in pay"]),
+        ("project = pay AND (labels = a OR labels = b)", []),
+        ("project = nosuch OR project = pay", ["in pay"]),
+        ("project = pay || project = ops", ["in ops", "in pay"]),
+        ("project = pay OR text ~ ops", ["in ops", "in pay"]),
+        ("text ~ ops OR project = pay", ["in ops", "in pay"]),
+        ("project = nosuch OR text ~ ops", ["in ops"]),
+        ("project = nosuch OR summary ~ ops", ["in ops"]),
+        ("project in (pay, ops) AND (text ~ pay OR text ~ misc)", ["in pay"]),
+        ("project in (pay, ops) AND (summary ~ ops OR summary ~ pay)", ["in ops", "in pay"]),
+        ("NOT project = pay", ["in misc", "in ops"]),
+        ("!project = pay", ["in misc", "in ops"]),
+        ("NOT project = nosuch", ["in misc", "in ops", "in pay"]),
+        ("NOT NOT project = pay", ["in pay"]),
+        ("NOT (project = pay OR project = ops)", ["in misc"]),
+        ("NOT (project = pay AND summary ~ pay)", ["in misc", "in ops"]),
+        ("NOT (project = pay OR NOT (project = ops OR summary ~ misc))", ["in misc", "in ops"]),
+        ("project = ops OR project = pay AND summary ~ misc", ["in ops"]),
+        ("project = pay AND summary ~ misc OR project = ops", ["in ops"]),
+        ("(project = ops OR project = pay) AND summary ~ misc", []),
+        ("project in (pay, ops) AND NOT summary ~ ops", ["in pay"]),
+        ("project in (pay, ops) AND summary !~ ops", ["in pay"]),
+        ('"summary" !~ "ops" ORDER BY key', ["in misc", "in pay"]),
+        ("NOT summary !~ ops", ["in ops"]),
+        # `summary` reads the title and `description` the body: `c` is in every body and no title
+        ("project = pay AND summary !~ c", ["in pay"]),
+        ("project = nosuch OR summary ~ c", []),
+        ("project = pay AND description !~ c", []),
+        ("project = pay AND NOT description ~ ops", ["in pay"]),
+        ("project = nosuch OR description ~ ops", []),
+        # a negated `text` clause keeps nothing, where a negated `summary` one keeps the rest
+        ("project in (pay, ops) AND NOT text ~ ops", []),
+        ("project in (pay, ops) AND text !~ ops", []),
+        ("project = pay OR text !~ ops", ["in pay"]),
+        ("NOT text !~ ops", ["in ops"]),
+        # a clause that is not read only widens the answer, on either side and under a `NOT`
+        ("project = pay AND votes > 3", ["in pay"]),
+        ("project = pay AND NOT votes > 3", ["in pay"]),
+        ("project = pay OR votes > 3", ["in misc", "in ops", "in pay"]),
+        ("NOT (project = pay OR votes > 3)", ["in misc", "in ops"]),
         ("project is not EMPTY", ["in misc", "in ops", "in pay"]),
         ('summary ~ "project != pay"', []),
     ]
@@ -3289,21 +3356,24 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
 
         # Two projects of the three are kept from the whole match set before the page is cut, so
         # pages of one issue hold one each and the last carries no `nextPageToken`.
-        pages, token = [], None
-        for _ in range(3):
-            params = {"jql": "project in (pay, ops)", "maxResults": 1, "fields": "summary"}
-            if token:
-                params["nextPageToken"] = token
-            page = client.get(
-                "/atlassian/rest/api/3/search/jql",
-                headers={"Authorization": f"Bearer {admin}"},
-                params=params,
-            ).json()
-            pages.append([i["fields"]["summary"] for i in page["issues"]])
-            token = page.get("nextPageToken")
-            if token is None:
-                break
-        assert sorted(pages) == [["in ops"], ["in pay"]] and token is None
+        paged = {}
+        for jql in ("project in (pay, ops)", "project = pay OR summary ~ ops"):
+            pages, token = [], None
+            for _ in range(3):
+                params = {"jql": jql, "maxResults": 1, "fields": "summary"}
+                if token:
+                    params["nextPageToken"] = token
+                page = client.get(
+                    "/atlassian/rest/api/3/search/jql",
+                    headers={"Authorization": f"Bearer {admin}"},
+                    params=params,
+                ).json()
+                pages.append([i["fields"]["summary"] for i in page["issues"]])
+                token = page.get("nextPageToken")
+                if token is None:
+                    break
+            paged[jql] = (sorted(pages), token)
+        assert paged == {jql: ([["in ops"], ["in pay"]], None) for jql in paged}
 
 
 def _service(status, exception, message):
@@ -3806,9 +3876,8 @@ def test_atlassian_comment_ids_are_numeric_on_the_wire(tmp_path):
             "base64EncodedAri",
             "status",
             "title",
-            "body",
-            "version",
             "extensions",
+            "_expandable",
             "_links",
         ]
         assert cc["ari"] == ari
@@ -3954,7 +4023,8 @@ def test_confluence_cql_search_result_carries_the_members_real_serves(client, ad
     after `searchDuration`, and the row's `content._links` with and without an `expand` under
     `content.`; `confluence_cql_search` and `_confluence_page` record the measurement."""
     search = "/atlassian/wiki/rest/api/search"
-    body = client.get(search, headers=admin_h, params={"cql": "type=page", "limit": 1}).json()
+    cql = 'type=page and title = "Engineering Handbook"'
+    body = client.get(search, headers=admin_h, params={"cql": cql, "limit": 1}).json()
     assert list(body) == [
         "results",
         "start",
@@ -3993,7 +4063,7 @@ def test_confluence_cql_search_result_carries_the_members_real_serves(client, ad
     assert list(row["content"]["_links"]) == ["webui", "self", "tinyui"]
     for expand in ("content.space", "content.unknown"):
         (expanded,) = client.get(
-            search, headers=admin_h, params={"cql": "type=page", "limit": 1, "expand": expand}
+            search, headers=admin_h, params={"cql": cql, "limit": 1, "expand": expand}
         ).json()["results"]
         assert list(expanded["content"]["_links"]) == [
             "self",
@@ -4469,11 +4539,11 @@ def test_confluence_cql_search_reads_creator_and_contributor(tmp_path):
     assert refused == _CQL_PREFIX + _CQL_FILESIZE + accounts["ava"]
 
 
-def test_confluence_cql_search_reads_its_rows_once_in_a_needed_terms_order(tmp_path, monkeypatch):
+def test_confluence_cql_search_reads_needed_rows_once_and_sorts_by_id(tmp_path, monkeypatch):
     """The rows :func:`backlot.routers.atlassian.confluence_cql_search` reads for each query, as
     the comment above its evaluator gives them, and their order. Each page says `alpha` and `beta`
-    a different number of times, so the two terms rank the four pages in opposite orders, and
-    neither is the order they are listed in."""
+    a different number of times, so the terms rank the four pages in opposite orders, but real
+    serves either query in descending order of each id as a string, as the route records."""
     page = {
         "source_type": "confluence",
         "space": "eng",
@@ -4481,22 +4551,29 @@ def test_confluence_cql_search_reads_its_rows_once_in_a_needed_terms_order(tmp_p
         "visibility": "public",
     }
     words = {n: " ".join(["alpha"] * n + ["beta"] * (5 - n)) for n in (2, 4, 1, 3)}
+    page_ids = {1: 100, 2: 7, 3: 99, 4: 10}
     settings = tiny_corpus(
         tmp_path,
         [
-            {**page, "doc_id": f"rank-{n}", "title": f"P{n}", "content": text}
+            {
+                **page,
+                "doc_id": f"rank-{n}",
+                "content_id": page_ids[n],
+                "title": f"P{n}",
+                "content": text,
+            }
             for n, text in words.items()
         ],
     )
     rows = [
         # cql, the titles in the order served, and how many times the corpus is listed and a
         # term searched
-        ('text ~ "alpha"', ["P4", "P3", "P2", "P1"], 0, 1),
-        ('text ~ "beta"', ["P1", "P2", "P3", "P4"], 0, 1),
-        ('text ~ "alpha" and text ~ "beta"', ["P4", "P3", "P2", "P1"], 0, 2),
-        ('type = page and text ~ "beta"', ["P1", "P2", "P3", "P4"], 0, 1),
-        ('text ~ "alpha" or type = page', ["P4", "P1", "P2", "P3"], 1, 1),
-        ("type = page", ["P4", "P1", "P2", "P3"], 1, 0),
+        ('text ~ "alpha"', ["P3", "P2", "P1", "P4"], 0, 1),
+        ('text ~ "beta"', ["P3", "P2", "P1", "P4"], 0, 1),
+        ('text ~ "alpha" and text ~ "beta"', ["P3", "P2", "P1", "P4"], 0, 2),
+        ('type = page and text ~ "beta"', ["P3", "P2", "P1", "P4"], 0, 1),
+        ('text ~ "alpha" or type = page', ["P3", "P2", "P1", "P4"], 1, 1),
+        ("type = page", ["P3", "P2", "P1", "P4"], 1, 0),
     ]
     reads = []
 
@@ -4520,7 +4597,26 @@ def test_confluence_cql_search_reads_its_rows_once_in_a_needed_terms_order(tmp_p
             r = c.get("/atlassian/wiki/rest/api/search", headers=h, params={"cql": cql}).json()
             titles = [x["title"] for x in r["results"]]
             answered[cql] = (titles, reads.count("list_documents"), reads.count("search_documents"))
+        # A real, hand-made cursor's value can name no row: one above all matches starts the
+        # first page, one between them starts there, and one below all matches ends the search.
+        paged = {}
+        for value in ("~", "8", "3", "0"):
+            r = c.get(
+                '/atlassian/wiki/rest/api/search?cql=text~"alpha"&limit=2&cursor=' + _token(value),
+                headers=h,
+            ).json()
+            nxt = r["_links"].get("next")
+            paged[value] = (
+                [x["content"]["id"] for x in r["results"]],
+                _named_row(_cursors(nxt)[0]) if nxt else None,
+            )
     assert answered == {cql: tuple(answer) for cql, *answer in rows}
+    assert paged == {
+        "~": (["99", "7"], "7"),
+        "8": (["7", "100"], "100"),
+        "3": (["100", "10"], None),
+        "0": ([], None),
+    }
 
 
 def test_confluence_cql_search_keeps_and_counts_matches_past_100_000(tmp_path):
@@ -5524,7 +5620,7 @@ def test_confluence_listings_declare_the_parameters_they_read(client):
         ),
         (
             "/atlassian/wiki/rest/api/content/{content_id}/child/comment",
-            {"content_id", "location", "parentVersion", "limit", "start"},
+            {"content_id", "expand", "location", "parentVersion", "limit", "start"},
         ),
     ]
     declared, expected = {}, {}
@@ -6819,7 +6915,8 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
 def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_path):
     """`children.attachment`, `children.comment`, `descendants.attachment`, and
     `descendants.comment` add their listing in place of their name under `_expandable`, with each
-    comment listing holding only the page's own comments."""
+    comment listing holding only the page's own comments, each the row `child/comment` serves for
+    the same `expand`."""
     records = _page_tree()
     records[0]["version_number"] = 2
     settings = tiny_corpus(tmp_path, records)
@@ -6900,6 +6997,111 @@ def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_p
                 single[member_name]["_expandable"][other]
                 == f"/rest/api/content/{pid}/{route}/{other}"
             )
+
+        # A `child/comment` row by `expand`, as `_confluence_comment` records it: the members
+        # between `title` and `extensions`, each of which leaves `_expandable`.
+        def page_row(expand):
+            query = {"title": "parent", "expand": expand}
+            return c.get(f"{api}/content", headers=h, params=query).json()["results"][0]
+
+        space, cid = page_row("space")["space"], own[0]["id"]
+        links = {
+            "container": f"/rest/api/content/{pid}",
+            "metadata": "",
+            "restrictions": f"/rest/api/content/{cid}/restriction/byOperation",
+            "history": f"/rest/api/content/{cid}/history",
+            "body": "",
+            "version": "",
+            "descendants": f"/rest/api/content/{cid}/descendant",
+            "space": f"/rest/api/space/{space['key']}",
+            "childTypes": "",
+            "schedulePublishInfo": "",
+            "operations": "",
+            "schedulePublishDate": "",
+            "children": f"/rest/api/content/{cid}/child",
+            "ancestors": "",
+            "draftVersion": "",
+        }
+        expand_rows = (
+            (None, []),
+            ("", []),
+            ("bogus", []),
+            ("version", ["version"]),
+            ("body.storage", ["body"]),
+            ("body.view", ["body"]),
+            ("body.storage,version", ["version", "body"]),
+            ("container", ["container"]),
+            ("container.version", ["container"]),
+            ("space", ["space"]),
+            ("body", ["body"]),
+            ("history,ancestors, version", []),
+            ("body.export_view,container,version,space", ["space", "version", "container", "body"]),
+        )
+        got, expected, by_expand = [], [], {}
+        for expand, members in expand_rows:
+            query = {} if expand is None else {"expand": expand}
+            listed = c.get(f"{api}/content/{pid}/child/comment", headers=h, params=query)
+            (row,) = listed.json()["results"]
+            by_expand[expand] = row
+            names = list(row)
+            got.append((expand, names[names.index("title") + 1 :], row["_expandable"]))
+            expected.append(
+                (
+                    expand,
+                    [*members, "extensions", "_expandable", "_links"],
+                    {name: link for name, link in links.items() if name not in members},
+                )
+            )
+            if expand:
+                terms = [
+                    f"{m}.comment.{t}"
+                    for m in ("children", "descendants")
+                    for t in expand.split(",")
+                ]
+                nested = c.get(
+                    f"{api}/content/{pid}", headers=h, params={"expand": ",".join(terms)}
+                ).json()
+                got += [nested[m]["comment"]["results"] for m in ("children", "descendants")]
+                expected += [[row], [row]]
+        assert got == expected
+        assert list(by_expand[None]["_expandable"]) == list(links)
+        refused = _bare(
+            400, "java.lang.IllegalArgumentException: Cannot recursively expand : container"
+        )
+        requests = [
+            (f"{pid}/child/comment", "container.container", refused),
+            (f"{pid}/child/comment", "container.space.homepage.container", refused),
+            (f"{pid}/child/comment", "version,container.children.comment.container", refused),
+            (pid, "children.comment.container.container", refused),
+            (f"{pid}/child/comment", "container.children.comment.version", 200),
+            (pid, "children.comment.container.children.comment.version", 200),
+        ]
+        responses = []
+        for path, expand, _ in requests:
+            response = c.get(f"{api}/content/{path}", headers=h, params={"expand": expand})
+            responses.append(
+                200 if response.is_success else (response.status_code, response.json())
+            )
+        assert responses == [answer for _, _, answer in requests]
+        assert by_expand["container"]["container"] == page_row("")
+        assert by_expand["container.version"]["container"] == page_row("version")
+        assert by_expand["space"]["space"] == space
+        assert by_expand["version"]["version"]["number"] == 1
+        assert {
+            expand: [name for name in row["body"] if name != "_expandable"]
+            for expand, row in by_expand.items()
+            if "body" in row
+        } == {
+            "body.storage": ["storage"],
+            "body.view": ["view"],
+            "body.storage,version": ["storage"],
+            "body": [],
+            "body.export_view,container,version,space": ["export_view"],
+        }
+        for row in by_expand.values():
+            if "body" in row:
+                assert len(row["body"]["_expandable"]) == 11 - len(row["body"])
+                assert not row["body"]["_expandable"].keys() & row["body"].keys()
 
 
 @pytest.mark.parametrize(
@@ -10512,16 +10714,16 @@ def test_confluence_cql_cursor_nested_deeper_than_the_json_reader_recurses_is_th
 
 def test_confluence_cql_cursor_finds_out_no_page_the_caller_cannot_see(tmp_path):
     """A cursor is positioned among the caller's own matches, so one naming a page a scoped token
-    cannot see answers as no cursor does, where the admin is served the rows after it. The pages
-    say the term three times, twice and once, so the hidden one ranks between the two seen."""
+    cannot see and one naming no page both use the supplied sort value, with no lookup of the
+    hidden page. The hidden id sorts between the visible ones, and pagination is ACL-scoped."""
     page = {"source_type": "confluence", "space": "handbook", "author_email": "ava@acme.com"}
     seen_pages = {"author_groups": ["engineering"], "visibility": "public"}
     records = [
-        {**page, **seen_pages, "doc_id": "cf-rollout-3", "title": "Rollout three",
+        {**page, **seen_pages, "doc_id": "cf-rollout-3", "content_id": 9, "title": "Rollout three",
          "content": "rollout rollout rollout steps"},
-        {**page, **seen_pages, "doc_id": "cf-rollout-1", "title": "Rollout one",
+        {**page, **seen_pages, "doc_id": "cf-rollout-1", "content_id": 2, "title": "Rollout one",
          "content": "rollout steps"},
-        {**page, "doc_id": "cf-rollout-pay", "space": "people-ops", "title": "Rollout pay",
+        {**page, "doc_id": "cf-rollout-pay", "content_id": 5, "space": "people-ops", "title": "Rollout pay",
          "content": "rollout rollout steps", "author_email": "hana@acme.com",
          "author_groups": ["people"], "visibility": "group"},
     ]  # fmt: skip
@@ -10542,7 +10744,7 @@ def test_confluence_cql_cursor_finds_out_no_page_the_caller_cannot_see(tmp_path)
         every, seen = served(admin_h), served(ava_h)
         hidden = next(row for row in every if row not in seen)
         assert len(seen) == 2 and every.index(hidden) == 1
-        assert served(ava_h, hidden) == seen
+        assert served(ava_h, hidden) == served(ava_h, "6") == seen[1:]
         assert served(admin_h, hidden) == every[2:]
 
 
@@ -13768,6 +13970,9 @@ _SPACE_MEMBER_ROWS = [
     ("permissions", "permissions", "status"),
     ("settings", "settings", "_expandable"),
     ("history", "history", "_expandable"),
+    ("typeSettings", "typeSettings", "_expandable"),
+    ("metadata.recentWatcherConnection", "metadata", "status"),
+    ("metadata.recentCommenterConnection", "metadata", "status"),
     ("theme", None, None),
 ]
 
@@ -13892,6 +14097,53 @@ def test_confluence_space_expansions_add_their_member_and_leave_expandable(clien
         ("createdBy", home["createdBy"]),
         ("createdDate", home["createdDate"]),
     ]
+
+
+def test_confluence_space_expands_typesettings_and_the_two_recent_connections(client, admin_h):
+    """As `_SPACE_TYPE_SETTINGS` and `_space_members` record real answering `space/{key}`:
+    `typeSettings` stands after `status` and holds `enabledContentTypes` and `enabledFeatures`; each
+    of `metadata.recentWatcherConnection` and `metadata.recentCommenterConnection` adds that member
+    to `metadata` beside an `_expandable` of the other two names. A corpus has no watchers and dates
+    no comment as recent, so each connection is the empty one real served on a space without."""
+    api = "/atlassian/wiki/rest/api"
+    key = client.get(f"{api}/space", headers=admin_h).json()["results"][0]["key"]
+
+    def read(expand):
+        return client.get(f"{api}/space/{key}", params={"expand": expand}, headers=admin_h).json()
+
+    settings = read("typeSettings")["typeSettings"]
+    # The global space's values, as `_SPACE_TYPE_SETTINGS` records them.
+    expected = {
+        "enabledContentTypes": {
+            "isBlogsEnabled": False,
+            "isDatabasesEnabled": True,
+            "isLivePagesEnabled": True,
+            "isWhiteboardsEnabled": True,
+            "isSlidesEnabled": True,
+            "isEmbedsEnabled": True,
+            "isFoldersEnabled": True,
+            "isSmartFoldersEnabled": False,
+        },
+        "enabledFeatures": {
+            "isAnalyticsEnabled": False,
+            "isAutomationEnabled": False,
+            "isCalendarsEnabled": False,
+            "isQuestionsEnabled": False,
+            "isShortcutsEnabled": False,
+            "isAppsEnabled": True,
+            "isContentManagerEnabled": False,
+        },
+    }
+    assert settings == expected
+    assert [list(g) for g in settings.values()] == [list(g) for g in expected.values()]
+    for name, others in (
+        ("recentWatcherConnection", ["recentCommenterConnection", "labels"]),
+        ("recentCommenterConnection", ["recentWatcherConnection", "labels"]),
+    ):
+        metadata = read(f"metadata.{name}")["metadata"]
+        assert list(metadata) == [name, "_expandable"], name
+        assert metadata[name] == {"results": [], "size": 0}
+        assert list(metadata["_expandable"]) == others, name
 
 
 def test_confluence_refuses_the_permission_read_before_it_resolves_the_key(client, admin_h):
@@ -15728,10 +15980,61 @@ _FRONT_DOOR_ROWS = [
     ("GET", "/wiki/rest/api/nope%2Fthing", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("GET", "/wiki/rest/api/space%2F", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("GET", "/wiki/display/A%2FB", 400, _TOMCAT_400, _TOMCAT_PAGE),
-    # and on Jira's API an encoded backslash, at a path no route matches and at served ones
+    # and on Jira an encoded backslash, on its API and off it, outside the nineteen prefixes
+    # ``errors.atlassian.front_door`` keeps
     ("GET", "/rest/api/3/nope%5Cx", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("GET", "/rest/api/3/issue/A%5CB", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("GET", "/rest/api/3/issue/A%5CB/comment?maxResults=abc", 400, _TOMCAT_400, _TOMCAT_PAGE),
+    *[
+        ("GET", path, 400, _TOMCAT_400, _TOMCAT_PAGE)
+        for path in (
+            *("/x%5Cy", "/x%5cy", "/%5C", "/x/%5C/y", "//x%5Cy"),
+            *("/secure/x%5Cy", "/secure/Dashboard.jspa%5Cy", "/projects/x%5Cy", "/issues/x%5Cy"),
+            *("/plugins/x%5Cy", "/s/x%5Cy", "/servicedesk/x%5Cy", "/gateway/x%5Cy"),
+            *("/login.jsp%5Cy", "/status%5Cy", "/rest%5Cy", "/restx%5Cy"),
+            *(
+                f"/{prefix}%5Cy"
+                for prefix in (
+                    "jira",
+                    "browse",
+                    "dashboards",
+                    "welcome",
+                    "people",
+                    "compass",
+                    "whiteboards",
+                    "admin",
+                    "home",
+                    "assets",
+                    "jsw",
+                    "goals",
+                    "login",
+                    "logout",
+                    "cgraphql",
+                )
+            ),
+            *(
+                f"/{prefix.upper()}/x%5Cy"
+                for prefix in (
+                    "people",
+                    "compass",
+                    "whiteboards",
+                    "admin",
+                    "home",
+                    "assets",
+                    "jsw",
+                    "goals",
+                    "healthcheck",
+                    "login",
+                    "logout",
+                    "robots.txt",
+                    "cgraphql",
+                )
+            ),
+            *("/People/x%5Cy", "/pEoPlE/x%5Cy", "/Cgraphql/x%5Cy", "/cGrApHqL/x%5Cy"),
+            *("/HEALTHCHECK%5Cy", "/Healthcheck%5Cy", "/ROBOTS.TXT%5Cy", "/Robots.txt%5Cy"),
+            *("/appsx%5Cy", "/analyticsx%5Cy", "/healthcheckx%5Cy", "/robots.txtx%5Cy"),
+        )
+    ],
     # and on Jira, on its API and off it, an escape that does not decode to UTF-8, on each method
     # Tomcat answers and beside a backslash
     *[
@@ -15828,6 +16131,7 @@ _FRONT_DOOR_ROWS = [
     # a `HEAD` is the page's status and length with no body
     ("HEAD", "/rest/api/3/nope<script>", 403, _CLOUDFRONT_BLOCKED, _EDGE_PAGE),
     ("HEAD", "/wiki/rest/api/space/NO%2FSUCH", 400, _TOMCAT_400, _TOMCAT_PAGE),
+    ("HEAD", "/x%5Cy", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("HEAD", "/rest/api/3/nope;x", 400, _EDGE_400, _EDGE_PAGE),
     ("HEAD", "/rest/api/3/nope%253Bx", 400, _EDGE_400, _EDGE_PAGE),
     ("HEAD", "/wiki/rest/api/space?b=[x", 400, _TOMCAT_400, _TOMCAT_PAGE),
@@ -15889,6 +16193,77 @@ _FRONT_DOOR_ROWS = [
     # and under `SPACES/` is not copied)
     ("GET", "/wiki/spaces/NO%2FSUCH", 200, None, 'text/html; charset="utf-8"'),
     ("GET", "/wiki/SPACES/NO%2FSUCH", 404, None, "text/html;charset=UTF-8"),
+    # Jira's nineteen prefixes that answer an encoded backslash as they answer the path without
+    # one (``errors.atlassian.front_door``): six in any case sent and thirteen in lower case alone,
+    # with `apps` and `analytics` (any case) and `healthcheck` and `robots.txt` (lower case alone)
+    # kept with the backslash straight after the prefix as well
+    *[
+        ("GET", path, 200, None, "text/html; charset=utf-8")
+        for path in ("/browse/A%5C1", "/browse/A-1%5Cy", "/browse/A%5c1", "//browse/A%5C1")
+    ],
+    *[
+        ("GET", path, 404, None, errors_atlassian.JIRA_SITE_HTML_MEDIA_TYPE)
+        for path in (
+            *(
+                f"/{prefix}/x%5Cy"
+                for prefix in (
+                    "jira",
+                    "dashboards",
+                    "welcome",
+                    "apps",
+                    "analytics",
+                    "people",
+                    "compass",
+                    "whiteboards",
+                    "admin",
+                    "home",
+                    "assets",
+                    "jsw",
+                    "goals",
+                    "healthcheck",
+                    "login",
+                    "logout",
+                    "robots.txt",
+                    "cgraphql",
+                )
+            ),
+            *(
+                f"/{prefix}/x%5Cy"
+                for prefix in (
+                    "JIRA",
+                    "Jira",
+                    "jIrA",
+                    "BROWSE",
+                    "Browse",
+                    "bRoWsE",
+                    "DASHBOARDS",
+                    "Dashboards",
+                    "WELCOME",
+                    "Welcome",
+                    "APPS",
+                    "Apps",
+                    "aPpS",
+                    "ANALYTICS",
+                    "Analytics",
+                    "aNaLyTiCs",
+                )
+            ),
+            *(
+                f"/{prefix}%5Cy"
+                for prefix in (
+                    "apps",
+                    "APPS",
+                    "Apps",
+                    "analytics",
+                    "ANALYTICS",
+                    "Analytics",
+                    "healthcheck",
+                    "robots.txt",
+                )
+            ),
+            *("/apps%5cy", "/analytics%5cy", "/healthcheck%5cy", "/robots.txt%5cy"),
+        )
+    ],
 ]
 
 

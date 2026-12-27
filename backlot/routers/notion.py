@@ -282,6 +282,8 @@ _B_QUERY_DATABASE = _query_extra("versions up to and including 2022-06-28", "202
 # --------------------------------------------------------------------------- helpers
 
 
+#: The name of the integration the service token belongs to.
+_INTEGRATION_NAME = "backlot"
 _BEARER_REQUIRED = 'Authorization header must use the format "Bearer <token>".'
 _TOKEN_INVALID = "API token is invalid."
 
@@ -451,23 +453,53 @@ def _path_id(request: Request, value: str) -> str:
     return unquote(value) if request.scope.get("notion_path_as_sent") else value
 
 
+def _bad_path_id(request: Request, member: str, value: str) -> JSONResponse | None:
+    """The 400 for a path id that is not a uuid, or None. Measured 2026-09-30 on ``pages/nope`` and
+    ``blocks/nope/children``, whose refusals name ``path.page_id`` and ``path.block_id``, and on
+    ``users/nope``. The shapes read as a uuid are ``users/{id}``'s of 2026-11-04 (`req.Uuid` with
+    ``dashless``): `nope`, a dashless id in upper case and an id in braces were each this 400, and
+    a dashed id in upper case was looked up."""
+    problems = req.Uuid(dashless=True).check(value, ("path", member))
+    if not problems:
+        return None
+    return _error(request, 400, "validation_error", req.refusal_message("path", problems))
+
+
+#: What follows `Could not find <kind> with ID: <id>.` in a 404, by kind.
+_SHARE_IT = (
+    " Make sure the relevant pages and databases are shared with your integration "
+    f'"{_INTEGRATION_NAME}".'
+)
+_READ_USERS = (
+    " Make sure your integration has capabilities to read user information. With those"
+    " capabilities, only members and guests in the integration's workspace are visible."
+)
+
+
+def _not_found(request: Request, kind: str, object_id: str) -> JSONResponse:
+    """The 404 for an id that names nothing the caller sees, with the id echoed as sent. Measured
+    2026-09-30 with the nil uuid on ``pages``, ``blocks``, ``blocks/{id}/children``, ``databases``,
+    ``data_sources`` (the retrieve and the query, both spelt `data_source`) and ``users``: each
+    names the integration in ``additional_data`` and follows the id with one more sentence."""
+    advice = _READ_USERS if kind == "user" else _SHARE_IT
+    return _error(
+        request,
+        404,
+        "object_not_found",
+        f"Could not find {kind} with ID: {object_id}.{advice}",
+        {"integration_id": synth.notion_id("integration:backlot")},
+    )
+
+
 def _norm(nid: str) -> str:
     """Notion accepts an id dashed or dashless, and does not fold its case: a dashed id in upper
     case was a 404 on ``pages/{id}`` (measured 2026-09-30) and on ``comments`` (2026-10-02), where
-    a dashless one in upper case was not read as a uuid at all. Folding case here serves an id
-    real does not. Canonicalize to the dashed lowercase form the stored ``id`` /
-    ``data_source_id`` columns actually hold (see ``synth._uuid_from``) rather than to a dashless
-    key: a UUID's dashes sit at fixed offsets (8-4-4-4-12), so reconstructing them is
+    a dashless one in upper case was not read as a uuid at all. Canonicalize to the dashed form the
+    stored ``id`` / ``data_source_id`` columns actually hold (see ``synth._uuid_from``) rather than
+    to a dashless key: a UUID's dashes sit at fixed offsets (8-4-4-4-12), so reconstructing them is
     deterministic, and the column's job is to hold the value the API reports, not a lookup key a
-    reader has to rebuild dashes from.
-
-    Malformed input (the wrong length once dashes are stripped) comes back unchanged, which
-    matches no stored id. Real refuses a malformed id with a 400 before it looks anything up;
-    ``list_comments`` checks its ``block_id`` that way first and :func:`get_user` its ``user_id``,
-    and the other path routes answer it the 404 an unknown id gets."""
-    h = (nid or "").replace("-", "").lower()
-    if len(h) != 32:
-        return h
+    reader has to rebuild dashes from."""
+    h = nid.replace("-", "")
     return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
 
 
@@ -726,6 +758,25 @@ def _user_obj(conn, email: str) -> dict:
         # latter `true` for the one person measured (2026-10-13). The corpus records no
         # verification, so every person is served `true`.
         "person": {"email": email, "email_verified": True},
+    }
+
+
+def _bot_obj(request: Request) -> dict:
+    """The integration's own user, as ``users/me`` and ``users/{its id}`` answer it."""
+    org_name = auth.acl(request).org_name
+    return {
+        "object": "user",
+        "id": synth.notion_user_id("bot:backlot"),
+        "name": _INTEGRATION_NAME,
+        "avatar_url": None,
+        "type": "bot",
+        "bot": {
+            "owner": {"type": "workspace", "workspace": True},
+            "workspace_name": org_name,
+            "workspace_id": _workspace_id(org_name),
+            # 5242880 on the free workspace measured on 2026-10-20.
+            "workspace_limits": {"max_file_upload_size_in_bytes": 5 * 1024 * 1024},
+        },
     }
 
 
@@ -1030,13 +1081,21 @@ async def get_page(page_id: str, request: Request):
     query, refusal = _get(request, req.PAGE_QUERY, reads_filter_properties=True)
     if refusal is not None:
         return refusal
+    if (refusal := _bad_path_id(request, "page_id", page_id)) is not None:
+        return refusal
     conn = auth.conn(request)
     # One ACL-scoped query, not a resolve followed by a get_document refetch of the same row:
     # `id` is the PRIMARY KEY, so the ACL clause can only narrow "found" to "not found", never
     # redirect to a different row (see store.notion_by_id).
     row = store.notion_by_id(conn, _norm(page_id), auth.visible_ids(request, caller))
-    if row is None or row["subtype"] == "database":
-        return _error(request, 404, "object_not_found", f"Could not find page with ID: {page_id}.")
+    if row is None:
+        return _not_found(request, "page", page_id)
+    if row["subtype"] == "database":  # measured 2026-09-30
+        message = (
+            f"Provided ID {page_id} is a database, not a page. Use the retrieve database API"
+            " instead."
+        )
+        return _error(request, 400, "validation_error", message)
     page = _page_obj(conn, row, _version(request))
     # A page outside a database keeps its title whatever `filter_properties` lists, `nope`
     # included (api.notion.com, 2026-11-28 and 2026-12-05).
@@ -1057,15 +1116,15 @@ async def get_block(block_id: str, request: Request):
         return refusal
     if (refusal := _get(request, req.NOTHING)[1]) is not None:
         return refusal
+    if (refusal := _bad_path_id(request, "block_id", block_id)) is not None:
+        return refusal
     conn = auth.conn(request)
     visible = auth.visible_ids(request, caller)
     row = store.notion_by_id(conn, _norm(block_id), visible)
     if row is None:
         found = _page_block(conn, visible, _norm(block_id))
         if found is None:
-            return _error(
-                request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
-            )
+            return _not_found(request, "block", block_id)
         return _answer(request, _block_child(conn, *found, _version(request)))
     bid = row["id"]
     version = _version(request)
@@ -1105,14 +1164,14 @@ async def get_block_children(block_id: str, request: Request):
     query, refusal = _get(request, req.CHILDREN_QUERY)
     if refusal is not None:
         return refusal
+    if (refusal := _bad_path_id(request, "block_id", block_id)) is not None:
+        return refusal
     conn = auth.conn(request)
     visible = auth.visible_ids(request, caller)
     row = store.notion_by_id(conn, _norm(block_id), visible)
     if row is None:
         if _page_block(conn, visible, _norm(block_id)) is None:
-            return _error(
-                request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
-            )
+            return _not_found(request, "block", block_id)
         blocks = []
     # A database's rows are pages reached through the query route, not blocks: on api.notion.com
     # (2026-10-04, three databases, Notion-Version 2022-06-28 and 2025-09-03) its children are the
@@ -1143,12 +1202,18 @@ async def get_database(database_id: str, request: Request):
         return refusal
     if (refusal := _get(request, req.NOTHING)[1]) is not None:
         return refusal
+    if (refusal := _bad_path_id(request, "database_id", database_id)) is not None:
+        return refusal
     conn = auth.conn(request)
     row = store.notion_by_id(conn, _norm(database_id), auth.visible_ids(request, caller))
-    if row is None or row["subtype"] != "database":
-        return _error(
-            request, 404, "object_not_found", f"Could not find database with ID: {database_id}."
+    if row is None:
+        return _not_found(request, "database", database_id)
+    if row["subtype"] != "database":  # measured 2026-09-30
+        message = (
+            f"Provided database_id {database_id} is a page, not a database. Use the pages API"
+            " instead, or pass the ID of the database itself."
         )
+        return _error(request, 400, "validation_error", message)
     return _answer(request, _database_obj(conn, row, _version(request)))
 
 
@@ -1162,6 +1227,8 @@ async def get_data_source(data_source_id: str, request: Request):
         return refusal
     if (refusal := _get(request, req.NOTHING)[1]) is not None:
         return refusal
+    if (refusal := _bad_path_id(request, "data_source_id", data_source_id)) is not None:
+        return refusal
     conn = auth.conn(request)
     # No subtype check needed here, unlike get_database's lookup by `id` (which spans both pages
     # and databases): served_data_source_id is populated only for subtype='database' rows, and the
@@ -1171,12 +1238,7 @@ async def get_data_source(data_source_id: str, request: Request):
         conn, _norm(data_source_id), auth.visible_ids(request, caller)
     )
     if row is None:
-        return _error(
-            request,
-            404,
-            "object_not_found",
-            f"Could not find data source with ID: {data_source_id}.",
-        )
+        return _not_found(request, "data_source", data_source_id)
     return _answer(request, _data_source_obj(conn, row, _version(request)))
 
 
@@ -1304,6 +1366,9 @@ async def _query_rows(request: Request, row_id: str, *, data_sources: bool):
     body, refusal = _json_body(request, req.QUERY_BODY)
     if refusal is not None:
         return refusal
+    kind = "data_source" if data_sources else "database"
+    if (refusal := _bad_path_id(request, f"{kind}_id", row_id)) is not None:
+        return refusal
     db_id = (
         _db_doc_for_data_source(request, row_id) if data_sources else _existing_id(request, row_id)
     )
@@ -1311,6 +1376,8 @@ async def _query_rows(request: Request, row_id: str, *, data_sources: bool):
     visible = auth.visible_ids(request, caller)
     db = store.get_document(conn, "notion", db_id, visible_ids=visible) if db_id else None
     if db is None or db["subtype"] != "database":
+        if data_sources:
+            return _not_found(request, kind, row_id)
         return _error(request, 404, "object_not_found", "Could not find the requested database.")
     names = _property_names(db)
     for sort in body.get("sorts", []):
@@ -1496,23 +1563,7 @@ async def get_me(request: Request):
     if caller.email:  # a user token → that person
         return _answer(request, _user_obj(conn, caller.email))
     # admin/service token → the integration's bot user
-    return _answer(
-        request,
-        {
-            "object": "user",
-            "id": synth.notion_user_id("bot:backlot"),
-            "name": "backlot",
-            "avatar_url": None,
-            "type": "bot",
-            "bot": {
-                "owner": {"type": "workspace", "workspace": True},
-                "workspace_name": auth.acl(request).org_name,
-                "workspace_id": _workspace_id(auth.acl(request).org_name),
-                # 5242880 on the free workspace measured on 2026-10-20.
-                "workspace_limits": {"max_file_upload_size_in_bytes": 5 * 1024 * 1024},
-            },
-        },
-    )
+    return _answer(request, _bot_obj(request))
 
 
 @router.get("/users/{user_id}", response_model=NotionObject, openapi_extra=_params())
@@ -1527,15 +1578,16 @@ async def get_user(user_id: str, request: Request):
     # `dashless`: `me` spelled into the segment through an escape was the validator's 400 naming
     # `"me"` on 2026-10-28, and on 2026-11-04 so were `nope`, a dashless id in upper case and an id
     # in braces, where a dashed id in upper case was looked up.
-    problems = req.Uuid(dashless=True).check(user_id, ("path", "user_id"))
-    if problems:
-        return _error(request, 400, "validation_error", req.refusal_message("path", problems))
+    if (refusal := _bad_path_id(request, "user_id", user_id)) is not None:
+        return refusal
     conn = auth.conn(request)
     key = _norm(user_id)
+    if key == synth.notion_user_id("bot:backlot"):  # the bot `users/me` answers, 2026-09-30
+        return _answer(request, _bot_obj(request))
     for u in store.list_users(conn):
         if _norm(synth.notion_user_id(u["email"])) == key:
             return _answer(request, _user_obj(conn, u["email"]))
-    return _error(request, 404, "object_not_found", f"Could not find user with ID: {user_id}.")
+    return _not_found(request, "user", user_id)
 
 
 # --------------------------------------------------------------------------- comments

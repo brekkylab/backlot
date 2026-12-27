@@ -884,18 +884,114 @@ def test_notion_page_retrieve_and_blocks(client, notion_h):
     ]
 
 
-def test_notion_dashless_id_resolves(client, notion_h):
-    """Notion accepts a page id dashed, dashless, or in any case -- and all three spellings must
-    resolve to the SAME document, not merely 200: a normalization bug in `_norm` could still land
-    on a different (or no) row while a bare status-code check stayed green. Mutation-verified: see
-    the report -- both the dash-reinsertion and the case-fold in `routers.notion._norm` were
-    individually broken and each turned one of these spellings' response into a 404, then
-    restored."""
-    dashed = synth.notion_id("nt-runbook")
-    dashless = dashed.replace("-", "")
-    for spelling in (dashless, dashless.upper(), dashed.upper()):
-        r = client.get(f"/notion/v1/pages/{spelling}", headers=notion_h)
-        assert r.status_code == 200 and r.json()["id"] == dashed
+def test_notion_reads_a_path_id_as_real_does(client, notion_h):
+    """An id is read as a uuid, dashed or dashless, before it is looked up, its case is not
+    folded, a page's id and a database's are each refused on the other's route by name, and a 404
+    names the integration: the measurements are in `routers.notion._bad_path_id`, `_norm` and
+    `_not_found`."""
+    page, database = synth.notion_id("nt-runbook"), synth.notion_id("nt-tasks-db")
+    source = client.get(f"/notion/v1/databases/{database}", headers=notion_h).json()
+    source = source["data_sources"][0]["id"]
+    bot = client.get("/notion/v1/users/me", headers=notion_h).json()["id"]
+    shared = (
+        'Make sure the relevant pages and databases are shared with your integration "backlot".'
+    )
+    readable = (
+        "Make sure your integration has capabilities to read user information. With those "
+        "capabilities, only members and guests in the integration's workspace are visible."
+    )
+
+    def not_a_uuid(member, value):
+        message = f"path failed validation: path.{member} should be a valid uuid, instead was "
+        return 400, "validation_error", f'{message}`"{value}"`.', False
+
+    def missing(kind, value, advice=shared):
+        return 404, "object_not_found", f"Could not find {kind} with ID: {value}. {advice}", True
+
+    rows = [
+        # the id's shape
+        ("GET", "/pages/nope", not_a_uuid("page_id", "nope")),
+        ("GET", "/blocks/nope", not_a_uuid("block_id", "nope")),
+        ("GET", "/blocks/nope/children", not_a_uuid("block_id", "nope")),
+        ("GET", "/databases/nope", not_a_uuid("database_id", "nope")),
+        ("GET", "/data_sources/nope", not_a_uuid("data_source_id", "nope")),
+        ("POST", "/data_sources/nope/query", not_a_uuid("data_source_id", "nope")),
+        ("GET", "/users/nope", not_a_uuid("user_id", "nope")),
+        # its spelling
+        ("GET", f"/pages/{page}", (200, None, page, False)),
+        ("GET", f"/pages/{page.replace('-', '')}", (200, None, page, False)),
+        ("GET", f"/pages/{page.upper()}", missing("page", page.upper())),
+        (
+            "GET",
+            f"/pages/{page.replace('-', '').upper()}",
+            not_a_uuid("page_id", page.replace("-", "").upper()),
+        ),
+        # an id of another kind
+        (
+            "GET",
+            f"/pages/{database}",
+            (
+                400,
+                "validation_error",
+                f"Provided ID {database} is a database, not a page. Use the retrieve database API "
+                "instead.",
+                False,
+            ),
+        ),
+        (
+            "GET",
+            f"/databases/{page}",
+            (
+                400,
+                "validation_error",
+                f"Provided database_id {page} is a page, not a database. Use the pages API "
+                "instead, or pass the ID of the database itself.",
+                False,
+            ),
+        ),
+        ("GET", f"/pages/{source}", missing("page", source)),
+        ("GET", f"/databases/{source}", missing("database", source)),
+        ("GET", f"/blocks/{source}", missing("block", source)),
+        ("GET", f"/data_sources/{database}", missing("data_source", database)),
+        ("GET", f"/users/{database}", missing("user", database, readable)),
+        ("GET", f"/blocks/{database}", (200, None, database, False)),
+        # the integration's own user
+        ("GET", f"/users/{bot}", (200, None, bot, False)),
+        # an id that names nothing
+        ("GET", f"/pages/{_ZERO}", missing("page", _ZERO)),
+        ("GET", f"/blocks/{_ZERO}", missing("block", _ZERO)),
+        ("GET", f"/blocks/{_ZERO}/children", missing("block", _ZERO)),
+        ("GET", f"/databases/{_ZERO}", missing("database", _ZERO)),
+        ("GET", f"/data_sources/{_ZERO}", missing("data_source", _ZERO)),
+        ("POST", f"/data_sources/{_ZERO}/query", missing("data_source", _ZERO)),
+        ("GET", f"/users/{_ZERO}", missing("user", _ZERO, readable)),
+    ]
+    answered = []
+    for method, path, _ in rows:
+        r = client.request(method, f"/notion/v1{path}", headers=notion_h)
+        body = r.json()
+        named = body.get("additional_data", {}).get("integration_id") is not None
+        answered.append(
+            (
+                method,
+                path,
+                (r.status_code, body.get("code"), body.get("message", body.get("id")), named),
+            )
+        )
+    assert answered == rows
+
+
+@pytest.mark.parametrize("path", ["/pages/{}", "/blocks/{}", "/blocks/{}/children"])
+def test_notion_a_hidden_page_is_an_id_that_names_nothing(client, notion_h, tokens_yaml, path):
+    """The refusals above say what an id names, so a page the caller may not read has to answer as
+    one that does not exist, on the other kind's route too."""
+    scoped = {**notion_h, "Authorization": f"Bearer {tok(tokens_yaml, 'ava@acme.com')}"}
+    hidden = synth.notion_id("nt-secret")
+    assert client.get(f"/notion/v1{path.format(hidden)}", headers=notion_h).status_code == 200
+    r = client.get(f"/notion/v1{path.format(hidden)}", headers=scoped)
+    assert (r.status_code, r.json()["code"]) == (404, "object_not_found")
+    r = client.get(f"/notion/v1/databases/{hidden}", headers=scoped)
+    assert (r.status_code, r.json()["code"]) == (404, "object_not_found")
 
 
 def test_notion_search_and_comments(client, notion_h):

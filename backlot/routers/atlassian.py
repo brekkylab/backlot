@@ -4418,9 +4418,9 @@ _SPACE_KEYS = (
 
 # The type settings `expand=typeSettings` serves on a space. Measured on Confluence Cloud on
 # 2026-12-15 on a global space, in real's order. A corpus says nothing about which content types or
-# features a space enables, so every space is served these. A personal space measured differed in
-# four `true` features (`isBlogsEnabled`, `isAutomationEnabled`, `isCalendarsEnabled`,
-# `isShortcutsEnabled`); this server serves only global spaces, so it does not model those.
+# features a space enables, so every space is served these. The personal space measured differed in
+# four, each `True`: `isBlogsEnabled`, `isAutomationEnabled`, `isCalendarsEnabled` and
+# `isShortcutsEnabled`. This server serves only global spaces, so it does not model those.
 _SPACE_TYPE_SETTINGS = {
     "enabledContentTypes": {
         "isBlogsEnabled": False,

@@ -452,6 +452,10 @@ dev = [
     { name = "pytest-xdist" },
     { name = "ruff" },
 ]
+eval = [
+    { name = "boto3" },
+    { name = "slack-sdk" },
+]
 fsspec = [
     { name = "fsspec" },
     { name = "gdrive-fsspec" },
@@ -506,7 +510,8 @@ requires-dist = [
     { name = "anthropic", extras = ["mcp"], marker = "extra == 'mcp'", specifier = ">=0.40" },
     { name = "atlassian-python-api", marker = "extra == 'llamaindex'", specifier = ">=4.0" },
     { name = "atlassian-python-api", marker = "extra == 'official-sdk'", specifier = ">=3.41" },
-    { name = "backlot", extras = ["dev", "fsspec", "llamaindex", "mcp", "mirage", "official-sdk"], marker = "extra == 'all'" },
+    { name = "backlot", extras = ["dev", "eval", "fsspec", "llamaindex", "mcp", "mirage", "official-sdk"], marker = "extra == 'all'" },
+    { name = "boto3", marker = "extra == 'eval'", specifier = ">=1.34" },
     { name = "boto3", marker = "extra == 'llamaindex'", specifier = ">=1.40" },
     { name = "boto3", marker = "extra == 'official-sdk'", specifier = ">=1.34" },
     { name = "brotli", specifier = ">=1.2" },
@@ -557,6 +562,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.15.22,<0.18.0" },
     { name = "s3fs", marker = "extra == 'fsspec'", specifier = ">=2026.6" },
     { name = "s3fs", marker = "extra == 'llamaindex'", specifier = ">=2026.6" },
+    { name = "slack-sdk", marker = "extra == 'eval'", specifier = ">=3.43" },
     { name = "slack-sdk", marker = "extra == 'llamaindex'", specifier = ">=3.43" },
     { name = "slack-sdk", marker = "extra == 'official-sdk'", specifier = ">=3.43" },
     { name = "typer", specifier = ">=0.27" },
@@ -564,7 +570,7 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.29" },
     { name = "xxhash", specifier = ">=3.0" },
 ]
-provides-extras = ["all", "dev", "official-sdk", "mcp", "llamaindex", "mirage", "fsspec"]
+provides-extras = ["all", "dev", "official-sdk", "mcp", "llamaindex", "mirage", "fsspec", "eval"]
 
 [[package]]
 name = "backoff"

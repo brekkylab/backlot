@@ -65,7 +65,7 @@ Everything that runs on a `dev` install must pass for every change, and it needs
 network: the unit half covers synth, pagination, ACL, the schemas and the importer parsers, and the
 endpoint half covers full-crawl completeness, content round-trip and ACL enforcement. Tests that
 drive something outside the package **self-skip** when what they need is absent, so a `dev`-only run
-is quietly narrower than the suite — three of those gates sit at module level and take the whole
+is quietly narrower than the suite — four of those gates sit at module level and take the whole
 file with them:
 
 | Needs | Sits out without it |
@@ -76,6 +76,7 @@ file with them:
 | `.[mcp]` | all of `tests/test_mcp.py` |
 | `.[mirage]` | the shim tests in `tests/test_integrations.py` |
 | `.[fsspec]` — `fsspec` and `gdrive-fsspec` | the Google Drive and GitHub filesystem tests in `tests/test_integrations.py` |
+| `.[eval]` — `slack_sdk` and `boto3` | all of `tests/test_deterministic_rag_eval.py` |
 | Docker, `npx`, `uvx` | one `tests/test_mcp.py` test each — the Atlassian, Notion and AWS MCP servers |
 | `git` | the tests in `tests/test_github.py` that build a real repo, and the one in `tests/test_prose_check.py` |
 
@@ -94,8 +95,9 @@ uv pip install --no-deps "llama-index-readers-hubspot<0.6"
 
 CI runs the suite, ruff, and the Linear example on every push to `main` and every pull request (see
 `.github/workflows/ci.yml`), and runs `scripts/linear_sdk_fragments.py` over the `@linear/sdk` that
-example pins. On a pull request it also runs `scripts/prose_check.py`, whose findings show as
-warnings on the lines they name and do not fail the run. CI's `test` jobs set
+example pins. Its `eval` job runs `examples/deterministic-rag-eval/` and that example's tests on a
+`dev` and `eval` install alone. On a pull request it also runs `scripts/prose_check.py`, whose
+findings show as warnings on the lines they name and do not fail the run. CI's `test` jobs set
 `BACKLOT_TEST_REQUIRE_DOCKER=1`, under which the Atlassian MCP test fails where a local run without
 Docker skips it (`_require_linux_docker` in `tests/test_mcp.py`).
 

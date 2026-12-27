@@ -6973,6 +6973,8 @@ def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_p
         )
         requests = [
             (f"{pid}/child/comment", "container.container", refused),
+            (f"{pid}/child/comment", "container.space.homepage.container", refused),
+            (f"{pid}/child/comment", "version,container.children.comment.container", refused),
             (pid, "children.comment.container.container", refused),
             (f"{pid}/child/comment", "container.children.comment.version", 200),
             (pid, "children.comment.container.children.comment.version", 200),

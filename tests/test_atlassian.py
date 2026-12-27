@@ -3954,7 +3954,8 @@ def test_confluence_cql_search_result_carries_the_members_real_serves(client, ad
     after `searchDuration`, and the row's `content._links` with and without an `expand` under
     `content.`; `confluence_cql_search` and `_confluence_page` record the measurement."""
     search = "/atlassian/wiki/rest/api/search"
-    body = client.get(search, headers=admin_h, params={"cql": "type=page", "limit": 1}).json()
+    cql = 'type=page and title = "Engineering Handbook"'
+    body = client.get(search, headers=admin_h, params={"cql": cql, "limit": 1}).json()
     assert list(body) == [
         "results",
         "start",
@@ -3993,7 +3994,7 @@ def test_confluence_cql_search_result_carries_the_members_real_serves(client, ad
     assert list(row["content"]["_links"]) == ["webui", "self", "tinyui"]
     for expand in ("content.space", "content.unknown"):
         (expanded,) = client.get(
-            search, headers=admin_h, params={"cql": "type=page", "limit": 1, "expand": expand}
+            search, headers=admin_h, params={"cql": cql, "limit": 1, "expand": expand}
         ).json()["results"]
         assert list(expanded["content"]["_links"]) == [
             "self",
@@ -4469,11 +4470,11 @@ def test_confluence_cql_search_reads_creator_and_contributor(tmp_path):
     assert refused == _CQL_PREFIX + _CQL_FILESIZE + accounts["ava"]
 
 
-def test_confluence_cql_search_reads_its_rows_once_in_a_needed_terms_order(tmp_path, monkeypatch):
+def test_confluence_cql_search_reads_needed_rows_once_and_sorts_by_id(tmp_path, monkeypatch):
     """The rows :func:`backlot.routers.atlassian.confluence_cql_search` reads for each query, as
     the comment above its evaluator gives them, and their order. Each page says `alpha` and `beta`
-    a different number of times, so the two terms rank the four pages in opposite orders, and
-    neither is the order they are listed in."""
+    a different number of times, so the terms rank the four pages in opposite orders, but real
+    serves either query in descending order of each id as a string, as the route records."""
     page = {
         "source_type": "confluence",
         "space": "eng",
@@ -4481,22 +4482,29 @@ def test_confluence_cql_search_reads_its_rows_once_in_a_needed_terms_order(tmp_p
         "visibility": "public",
     }
     words = {n: " ".join(["alpha"] * n + ["beta"] * (5 - n)) for n in (2, 4, 1, 3)}
+    page_ids = {1: 100, 2: 7, 3: 99, 4: 10}
     settings = tiny_corpus(
         tmp_path,
         [
-            {**page, "doc_id": f"rank-{n}", "title": f"P{n}", "content": text}
+            {
+                **page,
+                "doc_id": f"rank-{n}",
+                "content_id": page_ids[n],
+                "title": f"P{n}",
+                "content": text,
+            }
             for n, text in words.items()
         ],
     )
     rows = [
         # cql, the titles in the order served, and how many times the corpus is listed and a
         # term searched
-        ('text ~ "alpha"', ["P4", "P3", "P2", "P1"], 0, 1),
-        ('text ~ "beta"', ["P1", "P2", "P3", "P4"], 0, 1),
-        ('text ~ "alpha" and text ~ "beta"', ["P4", "P3", "P2", "P1"], 0, 2),
-        ('type = page and text ~ "beta"', ["P1", "P2", "P3", "P4"], 0, 1),
-        ('text ~ "alpha" or type = page', ["P4", "P1", "P2", "P3"], 1, 1),
-        ("type = page", ["P4", "P1", "P2", "P3"], 1, 0),
+        ('text ~ "alpha"', ["P3", "P2", "P1", "P4"], 0, 1),
+        ('text ~ "beta"', ["P3", "P2", "P1", "P4"], 0, 1),
+        ('text ~ "alpha" and text ~ "beta"', ["P3", "P2", "P1", "P4"], 0, 2),
+        ('type = page and text ~ "beta"', ["P3", "P2", "P1", "P4"], 0, 1),
+        ('text ~ "alpha" or type = page', ["P3", "P2", "P1", "P4"], 1, 1),
+        ("type = page", ["P3", "P2", "P1", "P4"], 1, 0),
     ]
     reads = []
 
@@ -4520,7 +4528,26 @@ def test_confluence_cql_search_reads_its_rows_once_in_a_needed_terms_order(tmp_p
             r = c.get("/atlassian/wiki/rest/api/search", headers=h, params={"cql": cql}).json()
             titles = [x["title"] for x in r["results"]]
             answered[cql] = (titles, reads.count("list_documents"), reads.count("search_documents"))
+        # A real, hand-made cursor's value can name no row: one above all matches starts the
+        # first page, one between them starts there, and one below all matches ends the search.
+        paged = {}
+        for value in ("~", "8", "3", "0"):
+            r = c.get(
+                '/atlassian/wiki/rest/api/search?cql=text~"alpha"&limit=2&cursor=' + _token(value),
+                headers=h,
+            ).json()
+            nxt = r["_links"].get("next")
+            paged[value] = (
+                [x["content"]["id"] for x in r["results"]],
+                _named_row(_cursors(nxt)[0]) if nxt else None,
+            )
     assert answered == {cql: tuple(answer) for cql, *answer in rows}
+    assert paged == {
+        "~": (["99", "7"], "7"),
+        "8": (["7", "100"], "100"),
+        "3": (["100", "10"], None),
+        "0": ([], None),
+    }
 
 
 def test_confluence_cql_search_keeps_and_counts_matches_past_100_000(tmp_path):
@@ -10512,16 +10539,16 @@ def test_confluence_cql_cursor_nested_deeper_than_the_json_reader_recurses_is_th
 
 def test_confluence_cql_cursor_finds_out_no_page_the_caller_cannot_see(tmp_path):
     """A cursor is positioned among the caller's own matches, so one naming a page a scoped token
-    cannot see answers as no cursor does, where the admin is served the rows after it. The pages
-    say the term three times, twice and once, so the hidden one ranks between the two seen."""
+    cannot see and one naming no page both use the supplied sort value, with no lookup of the
+    hidden page. The hidden id sorts between the visible ones, and pagination is ACL-scoped."""
     page = {"source_type": "confluence", "space": "handbook", "author_email": "ava@acme.com"}
     seen_pages = {"author_groups": ["engineering"], "visibility": "public"}
     records = [
-        {**page, **seen_pages, "doc_id": "cf-rollout-3", "title": "Rollout three",
+        {**page, **seen_pages, "doc_id": "cf-rollout-3", "content_id": 9, "title": "Rollout three",
          "content": "rollout rollout rollout steps"},
-        {**page, **seen_pages, "doc_id": "cf-rollout-1", "title": "Rollout one",
+        {**page, **seen_pages, "doc_id": "cf-rollout-1", "content_id": 2, "title": "Rollout one",
          "content": "rollout steps"},
-        {**page, "doc_id": "cf-rollout-pay", "space": "people-ops", "title": "Rollout pay",
+        {**page, "doc_id": "cf-rollout-pay", "content_id": 5, "space": "people-ops", "title": "Rollout pay",
          "content": "rollout rollout steps", "author_email": "hana@acme.com",
          "author_groups": ["people"], "visibility": "group"},
     ]  # fmt: skip
@@ -10542,7 +10569,7 @@ def test_confluence_cql_cursor_finds_out_no_page_the_caller_cannot_see(tmp_path)
         every, seen = served(admin_h), served(ava_h)
         hidden = next(row for row in every if row not in seen)
         assert len(seen) == 2 and every.index(hidden) == 1
-        assert served(ava_h, hidden) == seen
+        assert served(ava_h, hidden) == served(ava_h, "6") == seen[1:]
         assert served(admin_h, hidden) == every[2:]
 
 
@@ -15778,10 +15805,61 @@ _FRONT_DOOR_ROWS = [
     ("GET", "/wiki/rest/api/nope%2Fthing", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("GET", "/wiki/rest/api/space%2F", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("GET", "/wiki/display/A%2FB", 400, _TOMCAT_400, _TOMCAT_PAGE),
-    # and on Jira's API an encoded backslash, at a path no route matches and at served ones
+    # and on Jira an encoded backslash, on its API and off it, outside the nineteen prefixes
+    # ``errors.atlassian.front_door`` keeps
     ("GET", "/rest/api/3/nope%5Cx", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("GET", "/rest/api/3/issue/A%5CB", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("GET", "/rest/api/3/issue/A%5CB/comment?maxResults=abc", 400, _TOMCAT_400, _TOMCAT_PAGE),
+    *[
+        ("GET", path, 400, _TOMCAT_400, _TOMCAT_PAGE)
+        for path in (
+            *("/x%5Cy", "/x%5cy", "/%5C", "/x/%5C/y", "//x%5Cy"),
+            *("/secure/x%5Cy", "/secure/Dashboard.jspa%5Cy", "/projects/x%5Cy", "/issues/x%5Cy"),
+            *("/plugins/x%5Cy", "/s/x%5Cy", "/servicedesk/x%5Cy", "/gateway/x%5Cy"),
+            *("/login.jsp%5Cy", "/status%5Cy", "/rest%5Cy", "/restx%5Cy"),
+            *(
+                f"/{prefix}%5Cy"
+                for prefix in (
+                    "jira",
+                    "browse",
+                    "dashboards",
+                    "welcome",
+                    "people",
+                    "compass",
+                    "whiteboards",
+                    "admin",
+                    "home",
+                    "assets",
+                    "jsw",
+                    "goals",
+                    "login",
+                    "logout",
+                    "cgraphql",
+                )
+            ),
+            *(
+                f"/{prefix.upper()}/x%5Cy"
+                for prefix in (
+                    "people",
+                    "compass",
+                    "whiteboards",
+                    "admin",
+                    "home",
+                    "assets",
+                    "jsw",
+                    "goals",
+                    "healthcheck",
+                    "login",
+                    "logout",
+                    "robots.txt",
+                    "cgraphql",
+                )
+            ),
+            *("/People/x%5Cy", "/pEoPlE/x%5Cy", "/Cgraphql/x%5Cy", "/cGrApHqL/x%5Cy"),
+            *("/HEALTHCHECK%5Cy", "/Healthcheck%5Cy", "/ROBOTS.TXT%5Cy", "/Robots.txt%5Cy"),
+            *("/appsx%5Cy", "/analyticsx%5Cy", "/healthcheckx%5Cy", "/robots.txtx%5Cy"),
+        )
+    ],
     # and on Jira, on its API and off it, an escape that does not decode to UTF-8, on each method
     # Tomcat answers and beside a backslash
     *[
@@ -15878,6 +15956,7 @@ _FRONT_DOOR_ROWS = [
     # a `HEAD` is the page's status and length with no body
     ("HEAD", "/rest/api/3/nope<script>", 403, _CLOUDFRONT_BLOCKED, _EDGE_PAGE),
     ("HEAD", "/wiki/rest/api/space/NO%2FSUCH", 400, _TOMCAT_400, _TOMCAT_PAGE),
+    ("HEAD", "/x%5Cy", 400, _TOMCAT_400, _TOMCAT_PAGE),
     ("HEAD", "/rest/api/3/nope;x", 400, _EDGE_400, _EDGE_PAGE),
     ("HEAD", "/rest/api/3/nope%253Bx", 400, _EDGE_400, _EDGE_PAGE),
     ("HEAD", "/wiki/rest/api/space?b=[x", 400, _TOMCAT_400, _TOMCAT_PAGE),
@@ -15939,6 +16018,77 @@ _FRONT_DOOR_ROWS = [
     # and under `SPACES/` is not copied)
     ("GET", "/wiki/spaces/NO%2FSUCH", 200, None, 'text/html; charset="utf-8"'),
     ("GET", "/wiki/SPACES/NO%2FSUCH", 404, None, "text/html;charset=UTF-8"),
+    # Jira's nineteen prefixes that answer an encoded backslash as they answer the path without
+    # one (``errors.atlassian.front_door``): six in any case sent and thirteen in lower case alone,
+    # with `apps` and `analytics` (any case) and `healthcheck` and `robots.txt` (lower case alone)
+    # kept with the backslash straight after the prefix as well
+    *[
+        ("GET", path, 200, None, "text/html; charset=utf-8")
+        for path in ("/browse/A%5C1", "/browse/A-1%5Cy", "/browse/A%5c1", "//browse/A%5C1")
+    ],
+    *[
+        ("GET", path, 404, None, errors_atlassian.JIRA_SITE_HTML_MEDIA_TYPE)
+        for path in (
+            *(
+                f"/{prefix}/x%5Cy"
+                for prefix in (
+                    "jira",
+                    "dashboards",
+                    "welcome",
+                    "apps",
+                    "analytics",
+                    "people",
+                    "compass",
+                    "whiteboards",
+                    "admin",
+                    "home",
+                    "assets",
+                    "jsw",
+                    "goals",
+                    "healthcheck",
+                    "login",
+                    "logout",
+                    "robots.txt",
+                    "cgraphql",
+                )
+            ),
+            *(
+                f"/{prefix}/x%5Cy"
+                for prefix in (
+                    "JIRA",
+                    "Jira",
+                    "jIrA",
+                    "BROWSE",
+                    "Browse",
+                    "bRoWsE",
+                    "DASHBOARDS",
+                    "Dashboards",
+                    "WELCOME",
+                    "Welcome",
+                    "APPS",
+                    "Apps",
+                    "aPpS",
+                    "ANALYTICS",
+                    "Analytics",
+                    "aNaLyTiCs",
+                )
+            ),
+            *(
+                f"/{prefix}%5Cy"
+                for prefix in (
+                    "apps",
+                    "APPS",
+                    "Apps",
+                    "analytics",
+                    "ANALYTICS",
+                    "Analytics",
+                    "healthcheck",
+                    "robots.txt",
+                )
+            ),
+            *("/apps%5cy", "/analytics%5cy", "/healthcheck%5cy", "/robots.txt%5cy"),
+        )
+    ],
 ]
 
 

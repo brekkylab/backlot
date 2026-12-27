@@ -14,6 +14,7 @@ import math
 import re
 import time
 import unicodedata
+from calendar import isleap, monthrange
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from email.utils import format_datetime, parsedate_to_datetime
@@ -3807,15 +3808,21 @@ _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 def _iso_span(text: str) -> tuple[int, int]:
-    """The Unix seconds from the first up to the second that ``text`` names: a UTC day, or the
-    second of a date with a time, UTC when it has no zone. ``ValueError`` holds a ``text`` that is
-    neither."""
+    """The half-open Unix timestamp range for a year, month, day, or ISO date-time."""
     try:
-        start = (date.fromisoformat(text) - _UNIX_EPOCH.date()).days * 86400
-        return start, start + 86400
-    except ValueError:
-        pass
-    try:
+        if form := re.fullmatch(r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?", text):
+            year, month, day = form.groups()
+            first = date(int(year), int(month or 1), int(day or 1))
+            start = (first - _UNIX_EPOCH.date()).days * 86400
+            if day:
+                days = 1
+            elif month:
+                days = monthrange(first.year, first.month)[1]
+            else:
+                days = 365 + isleap(first.year)
+            return start, start + days * 86400
+        if not re.match(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+            raise ValueError
         when = datetime.fromisoformat(text)
     except ValueError:
         raise ValueError(text) from None
@@ -3825,33 +3832,48 @@ def _iso_span(text: str) -> tuple[int, int]:
     return start, start + 1
 
 
-def _issue_date_span(value: str) -> tuple[float, float] | None:
-    """The Unix seconds from the first up to the second that a date qualifier keeps: a date, `>` and
-    a date, or two dates around `..`. ``None`` for a form not measured, and ``ValueError`` holds the
-    text real names in its 422 (see :func:`_issue_value_refusal`)."""
+def _integer_span(text: str) -> tuple[int, int]:
+    """The half-open range covering one integer count."""
+    if not re.fullmatch(r"[0-9]{1,18}", text):
+        raise ValueError(text)
+    value = int(text)
+    return value, value + 1
+
+
+def _issue_span(value: str, read: Callable[[str], tuple[int, int]]) -> tuple[float, float]:
+    """Read a single value, a comparison, or a range with optional open endpoints.
+
+    On api.github.com GET /search/issues (2026-12-26), date and count qualifiers
+    accepted both inclusive and exclusive comparisons and ranges with a star at one end.
+    An invalid endpoint was named in the 422 response.
+    """
     first, dots, last = value.partition("..")
-    if dots:
-        try:
-            return _iso_span(first)[0], _iso_span(last)[1]
-        except ValueError:
+    if dots and first and last:
+        start = float("-inf") if first == "*" else read(first)[0]
+        end = float("inf") if last == "*" else read(last)[1]
+        return start, end
+    sign = re.match(r"[<>]=?|", value)[0]
+    start, end = read(value[len(sign) :])
+    if not sign:
+        return start, end
+    edge = start if sign in ("<", ">=") else end
+    return (float("-inf"), edge) if sign[0] == "<" else (edge, float("inf"))
+
+
+def _issue_date_span(value: str) -> tuple[float, float] | None:
+    """Return the timestamp range, or None for date forms GitHub reads as free text."""
+    try:
+        return _issue_span(value, _iso_span)
+    except ValueError as unread:
+        # These forms answered 200 without filtering on api.github.com on 2026-12-26.
+        if re.fullmatch(r"=.*|[.]{2}.*|.*[.]{2}|[0-9]{5,}", str(unread)):
             return None
-    after = value.startswith(">")
-    text = value[after:]
-    if re.match(r"[<>=*]|[0-9]{4}(?:-[0-9]{2})?$", text):
-        return None
-    start, end = _iso_span(text)
-    return (end, float("inf")) if after else (start, end)
+        raise
 
 
-def _issue_count_span(value: str) -> tuple[float, float] | None:
-    """:func:`_issue_date_span` for a count: a number, or `>` or `>=` and one."""
-    form = re.fullmatch(r"(>=?)?([0-9]{1,18})", value)
-    if form:
-        start = int(form[2]) + (form[1] == ">")
-        return start, float("inf") if form[1] else start + 1
-    if re.search(r"[0-9<>=*]", value):
-        return None
-    raise ValueError(value)
+def _issue_count_span(value: str) -> tuple[float, float]:
+    """Return the count range for an issue search qualifier."""
+    return _issue_span(value, _integer_span)
 
 
 #: The date qualifiers an issue search filters by, each with the timestamp :func:`_shared_obj`
@@ -3875,7 +3897,7 @@ def _issue_qualifier_reads(name: str, value: str) -> bool:
         if name in _GH_ISSUE_DATES:
             return _issue_date_span(value.strip('"')) is not None
         if name == "comments":
-            return _issue_count_span(value.strip('"')) is not None
+            _issue_count_span(value.strip('"'))
     except ValueError:
         return False
     return True
@@ -3890,7 +3912,8 @@ def _issue_value_tests(conn, quals: dict) -> list[Callable[..., bool]]:
     `created:2020-01-01..2021-01-01` 51, `updated:>2020-01-01` 804, `closed:>2020-01-01` 240,
     `comments:>10` 209, `assignee:kennethreitz` 6, `assignee:*` 18, `milestone:nope` 0 and
     `no:label` 731. `no:bogus`, and `archived:`, `language:`, `sort:` and `has:` with each value
-    sent, answered the 843, so they ask nothing."""
+    sent, answered the 843, so they ask nothing. On 2026-12-26, `no:Label` also answered 731 and
+    `milestone:Backlog` and `milestone:bAcKlOg` beside `repo:microsoft/vscode is:issue` matched."""
     counts = cache(lambda repo: store.github_conversation_counts(conn, repo))
     tests: list[Callable[..., bool]] = []
 
@@ -3911,9 +3934,9 @@ def _issue_value_tests(conn, quals: dict) -> list[Callable[..., bool]]:
         within(lambda row: counts(row["repo"]).get(row["number"], 0), _issue_count_span(v))
     for v in quals.get("assignee", []):
         assigned(v.lower())
-    if titles := set(quals.get("milestone", [])):
-        tests.append(lambda row: titles == {row["milestone"]})
-    tests += [_GH_ISSUE_NO[v] for v in quals.get("no", []) if v in _GH_ISSUE_NO]
+    if titles := {value.lower() for value in quals.get("milestone", [])}:
+        tests.append(lambda row: titles == {(row["milestone"] or "").lower()})
+    tests += [_GH_ISSUE_NO[v] for v in map(str.lower, quals.get("no", [])) if v in _GH_ISSUE_NO]
     return tests
 
 

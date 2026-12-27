@@ -3843,10 +3843,10 @@ def _integer_span(text: str) -> tuple[int, int]:
 def _issue_span(value: str, read: Callable[[str], tuple[int, int]]) -> tuple[float, float]:
     """Read a single value, a comparison, or a range with optional open endpoints.
 
-    On api.github.com GET /search/issues (2026-12-26), date and count qualifiers
-    accepted both inclusive and exclusive comparisons and ranges with a star at one end.
-    An invalid endpoint was named in the 422 response.
-    """
+    A month or a year is compared whole: on api.github.com GET /search/issues (2026-12-26), beside
+    `repo:psf/requests timeout`, which alone answered 843, `created:2019-11` answered 8, `<` it 602,
+    `<=` it 610 and `>` it 233. A range took `*` at either end, and the 422 named the endpoint it
+    could not read."""
     first, dots, last = value.partition("..")
     if dots and first and last:
         start = float("-inf") if first == "*" else read(first)[0]
@@ -3865,7 +3865,8 @@ def _issue_date_span(value: str) -> tuple[float, float] | None:
     try:
         return _issue_span(value, _iso_span)
     except ValueError as unread:
-        # These forms answered 200 without filtering on api.github.com on 2026-12-26.
+        # `=2019-11-14`, `..2019-11-14`, `2019-11-14..` and `20191114` each answered 0 at 200 on
+        # api.github.com on 2026-12-26, where `2019-11-14` answered 1.
         if re.fullmatch(r"=.*|[.]{2}.*|.*[.]{2}|[0-9]{5,}", str(unread)):
             return None
         raise

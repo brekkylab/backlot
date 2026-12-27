@@ -11019,13 +11019,14 @@ def rate_limit_headers(request: Request, caller: Caller) -> dict[str, str]:
 #: space services give — including their 404s. Measured 2026-09-22: `content`, `content/{id}`,
 #: `child/comment`, `child/page`, `label`, `space`, `space/{key}` and the 404s for an unknown space
 #: and an unknown content id all carry them, and so do `child/attachment`, its 400 and an unknown
-#: id's 404, measured 2026-10-10; `search`, `restriction/byOperation`, the 405 at
-#: `space/{key}/permission`, the 403 an anonymous request gets and an `OPTIONS` on `space`,
-#: `space/{key}`, an unknown space and `permission` carry none, and neither does the 406 an `Accept`
+#: id's 404, measured 2026-10-10; `search`, the 405 at `space/{key}/permission`, the 403 an
+#: anonymous request gets and an `OPTIONS` on `space`, `space/{key}`, an unknown space and
+#: `permission` carry none, and neither does the 406 an `Accept`
 #: admitting no JSON draws (`content/{id}`, an unknown id and `space`, 2026-10-13). Nor does an
 #: answer the catch-all gives, measured 2026-09-30 over twenty of them on ten paths: the JAX-RS 404
 #: in both shapes and the product's HTML page, under `space/` and `content/` and outside the API
 #: mount. The dates are real's own, a removal date that has already passed.
+#: `restriction/byOperation` has a notice of its own, :data:`_BY_OPERATION_DEPRECATION`.
 CONFLUENCE_DEPRECATION = {
     "deprecation": "Wed, 1 Mar 2023 00:00:00 GMT",
     "link": (
@@ -11034,21 +11035,39 @@ CONFLUENCE_DEPRECATION = {
     ),
     "warning": '299 - "Deprecated API, will be removed on Mon, 31 Mar 2025 00:00:00 GMT"',
 }
-_NO_DEPRECATION = ("/wiki/rest/api/search", "/wiki/rest/api/content/{id}/restriction/byOperation")
+#: `restriction/byOperation`'s own three, with dates and a changelog entry of their own. Measured
+#: 2026-12-26 on four sites: its 200 carries them, and on the one read with an API token so do a
+#: `HEAD`, the 404 for an unknown content id and the 400 for a malformed one, where the 403 with no
+#: credential, the 406 and the 404 an `OPTIONS` gets do not.
+_BY_OPERATION_DEPRECATION = {
+    "deprecation": "Tue, 15 Dec 2026 00:00:00 GMT",
+    "link": (
+        "<https://developer.atlassian.com/cloud/confluence/changelog/#CHANGE-3693>; "
+        'rel="deprecation"'
+    ),
+    "warning": '299 - "Deprecated API, will be removed on Tue, 15 Jun 2027 00:00:00 GMT"',
+}
+_BY_OPERATION_PATTERN = errors_atlassian.route_regex(
+    "/wiki/rest/api/content/{id}/restriction/byOperation"
+)
 _NO_DEPRECATION_PATTERNS = tuple(
     errors_atlassian.route_regex(t)
-    for t in (*_NO_DEPRECATION, "/wiki/rest/api/space/{key}/permission")
+    for t in ("/wiki/rest/api/search", "/wiki/rest/api/space/{key}/permission")
 )
 
 
-def sends_deprecation(path: str, status_code: int) -> bool:
-    """Whether this Confluence answer carries the deprecation trio."""
+def deprecation_headers(path: str, status_code: int) -> dict[str, str]:
+    """The deprecation trio this Confluence answer carries, or none."""
     if not errors_atlassian.is_confluence(path):
-        return False
+        return {}
     if status_code in (401, 403, 406):
-        return False
+        return {}
     vendor_path = _vendor_path(path)
-    return not any(pattern.fullmatch(vendor_path) for pattern in _NO_DEPRECATION_PATTERNS)
+    if any(pattern.fullmatch(vendor_path) for pattern in _NO_DEPRECATION_PATTERNS):
+        return {}
+    if _BY_OPERATION_PATTERN.fullmatch(vendor_path):
+        return _BY_OPERATION_DEPRECATION
+    return CONFLUENCE_DEPRECATION
 
 
 #: What the edge puts on every answer that passes it, a gateway's own refusal included, and on the
@@ -11101,8 +11120,8 @@ def vendor_headers(request: Request, status_code: int) -> dict[str, str]:
         headers["x-confluence-request-time"] = str(int(time.time() * 1000))
         # the notice rides on what a v1 service answers: a route's own answer, not one given
         # around it
-        if sends_deprecation(path, status_code) and _a_route_answers(request):
-            headers.update(CONFLUENCE_DEPRECATION)
+        if _a_route_answers(request):
+            headers.update(deprecation_headers(path, status_code))
         return headers
     if request.scope.get("atlassian_unsupported_browser"):
         # The redirect is given ahead of the application: Jira's request id and

@@ -1327,11 +1327,11 @@ _GMAIL_NOT_WORD = "-w"
 _GMAIL_ANY = "{}"
 _GMAIL_NOT_ANY = "-{}"
 _GMAIL_DASHED_WORD = re.compile(r'-+(?:"([^"]*)"|([^ ]+))\Z')
-# The words real leaves out of a search beside another word, with punctuation at either end. Those
-# past `the` were measured against gmail.googleapis.com on 2026-12-24, comparing `messages.list` id
-# sets on a mailbox of 1,049 messages: `<word> x` answered the ids of `x`, including those that do
-# not hold the word, for each of them, where 50 other common words (`all`, `not`, `will`, `you`)
-# were searched. ASCII only in matching a word, so that `ı` is no `i`.
+# The words real leaves out of a search beside another word, with punctuation at either end. All but
+# `the` were measured against gmail.googleapis.com on 2026-12-24, comparing `messages.list` id sets
+# on a mailbox of 1,049 messages: `<word> x` answered the ids of `x`, including those that do not
+# hold the word, for each of them, where 50 other common words (`all`, `not`, `will`, `you` among
+# them) were searched. ASCII only in matching a word, so that `ı` is no `i`.
 _GMAIL_COMMON_WORD = re.compile(
     r'[^\w&"+]*(?ai:a|about|an|and|are|as|at|be|by|de|en|for|from|how|i|in|is|it|la|of|on|or|that'
     r'|the|this|to|und|was|what|when|where|which|who|why|with|www)[^\w&"+]*'

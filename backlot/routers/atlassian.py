@@ -5602,9 +5602,9 @@ def _confluence_comment(conn, request: Request, page, comment, expand: str) -> d
     page's own row) and `body` are served where `expand` names them, `body` after `version`, and a
     name not served stays under `_expandable`. `space` stands where a page's row has it.
 
-    Confluence Cloud (2026-12-26) refuses a comment expansion that names the container again
-    inside its own container. A listing with no comment rows still succeeds.
-    """
+    An item that names `container` again anywhere behind a leading `container` is a 400, as
+    `container.container` and `container.space.homepage.container` are; a page with no comments
+    answers `container.children.comment.container` at 200 (Confluence Cloud, 2026-12-26)."""
     for item in expand.split(","):
         head, *rest = item.split(".")
         if head == "container" and "container" in rest:
@@ -6710,10 +6710,9 @@ def _confluence_page(
     # serves. Real orders a content read's by how many are left: twelve or fewer in `few`'s order,
     # as on the bare read and after `expand=body,metadata,ancestors`, and thirteen or more in
     # `many`'s, as on a listing row and after `expand=body,metadata` (2026-11-03 and 2026-11-09);
-    # `_confluence_expandable` holds the two.
-    # A search row whose `expand` names anything under `content.`, served or not (`content.unknown`,
-    # `content.space `), lists a content read's names in place of the eleven, measured on
-    # 2026-11-18.
+    # `_confluence_expandable` holds the two. A search row whose `expand` names anything under
+    # `content.`, served or not (`content.unknown`, `content.space `), lists a content read's names
+    # in place of the eleven, measured on 2026-11-18.
     if search and not wanted:
         expandable = {
             "container": "",

@@ -46,7 +46,7 @@ Ordered as the table above, by `source_type`.
 | `content/{id}/restriction/byOperation` | |
 | `contentbody/convert/async/{id}` | Invalid ids get the pattern's 400; a valid id naming no task gets 401 anonymously or 403 authenticated |
 | `contentbody/convert/async/bulk/tasks` | One FAILED task per `ids` value in request order, or an empty list. No route starts conversions |
-| `search` | CQL, and `excerpt` in real's modes (`backlot.routers.atlassian._CQL_EXCERPT_MODES`) |
+| `search` | CQL with descending textual content ID order by default, and `excerpt` in real's modes (`backlot.routers.atlassian._CQL_EXCERPT_MODES`) |
 | `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `status` (any case; every space is `current`, so `archived` lists nothing, an empty `status` narrows nothing, and any other value or a repeated `status` is a 400), `favourite` (the first value, trimmed, in any case, as `true`, `yes`, `on` or `1` or as `false`, `no`, `off` or `0`; no space is a favourite, so `true` lists nothing, `false` and an empty value narrow nothing, and any other value is a 400), `expand=description,permissions` |
 | `space/{key}` | `expand=description,permissions` |
 
@@ -630,7 +630,7 @@ carry none and count against neither. Nothing is refused past either count.
 
 | Endpoint | Notes |
 |---|---|
-| `search/jql` | `GET` or `POST`. Without `fields`, each issue is its `id` alone. JQL `project` `=`\|`!=`\|`in`\|`not in`, `text`\|`summary`\|`description` `~`, `created`\|`updated`\|`resolved`\|`resolutiondate`\|`duedate`\|`due` `=`\|`!=`\|`<`\|`<=`\|`>`\|`>=`\|`in`\|`not in`\|`is`\|`is not` a date, `EMPTY`, `now()` or `startOf`\|`endOf` `Day()`\|`Week()`\|`Month()`\|`Year()` |
+| `search/jql` | `GET` or `POST`. Without `fields`, each issue is its `id` alone. JQL `project` `=`\|`!=`\|`in`\|`not in`, `text`\|`summary`\|`description` `~`\|`!~`, `created`\|`updated`\|`resolved`\|`resolutiondate`\|`duedate`\|`due` `=`\|`!=`\|`<`\|`<=`\|`>`\|`>=`\|`in`\|`not in`\|`is`\|`is not` a date, `EMPTY`, `now()` or `startOf`\|`endOf` `Day()`\|`Week()`\|`Month()`\|`Year()`; clauses are joined by `AND` and `OR`, negated by `NOT` and grouped by parentheses |
 | `issue/{key}` | `fields` |
 | `issue/{key}/comment` | `startAt`, `maxResults` (max 100), `orderBy` `created`/`+created`/`-created` |
 | `field` | |
@@ -677,8 +677,9 @@ two hex digits do not follow with a 400, each its own page. Behind those, and ah
 `PATCH`, a `;` anywhere in a path, bare or escaped, once (`%3B`) or more (`%253B`), is a 400 with
 `Access-Control-Allow-Origin: *`: `{"message":"","status":400}` where `Accept` holds
 `application/json` as written, a page otherwise. An encoded slash or backslash under `/wiki/` (but
-`/wiki/spaces/`) is Confluence's own 400, and an encoded backslash under `/atlassian/rest` the same
-page, where Jira takes an encoded slash apart and routes what it decodes to.
+`/wiki/spaces/`) is Confluence's own 400, and an encoded backslash on Jira the same page outside
+the nineteen top-level prefixes that keep it (such as `/browse/` and `/jira/`), where Jira takes
+an encoded slash apart and routes what it decodes to.
 
 A path no route serves is RFC 7807 at 404 with `No endpoint <METHOD> <path>.` where Jira publishes
 nothing at it, but a `[` or `]` in the path, escaped or bare, makes that 404 and a type-conversion

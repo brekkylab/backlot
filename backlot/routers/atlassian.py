@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import binascii
 import calendar
+import copy
 import hashlib
 import json
 import math
@@ -23,8 +24,9 @@ import time
 import unicodedata
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from html.entities import codepoint2name
-from operator import eq, ge, gt, le, lt
+from operator import and_, eq, ge, gt, le, lt, or_
 from pathlib import Path
 from urllib.parse import quote
 
@@ -1365,7 +1367,8 @@ async def jira_search(request: Request):
     if not jql.strip():
         raise errors_atlassian.unbounded_jql()
     try:
-        order_by = _JqlParser(jql).parse()
+        parser = _JqlParser(jql)
+        order_by = parser.parse()
     except _JqlTooDeep:
         # A `jql` nested past the depth real's parser answers with a 500 (see `_JqlParser`).
         raise errors_atlassian.jql_stack_overflow()
@@ -1383,40 +1386,24 @@ async def jira_search(request: Request):
         # Real answers this after the page token, the range and the JQL, and before it looks up
         # the project (measured 2026-10-11).
         raise errors_atlassian.reconcile_issues_null()
-    projects = _project_from_jql(conn, jql, request)
+    known = cache(lambda: _jira_known_users(conn, caller))
+    if _jql_needs_tree(parser):
+        projects, term = None, None
+        tests = [_jql_tree_test(conn, parser, caller, request, ids, known)]
+    else:
+        projects = _project_from_jql(conn, jql, request)
+        term = _text_from_jql(jql)
+        tests = _jql_tests(jql, caller, known)
     if projects is not None and not projects:
         # the project clauses keep no project: strict 0 matches, not the unfiltered corpus.
         return {"issues": [], "isLast": True}
     # One project is scoped in the query; several are kept from the whole match set below.
     container = next(iter(projects)) if projects and len(projects) == 1 else None
-    project_match = projects if projects and len(projects) > 1 else None
-    term = _text_from_jql(jql)
-    assignee_match = _person_from_jql(jql, caller, "assignee")
-    reporter_match = _person_from_jql(jql, caller, "reporter")
-    creator_match = _person_from_jql(jql, caller, "creator")
-    history_match = _assignee_history_from_jql(jql, caller, lambda: _jira_known_users(conn, caller))
-    key_match = _key_from_jql(jql)
-    name_match = _name_from_jql(jql)
-    rank_match = _priority_rank_from_jql(jql)
-    date_match = _date_from_jql(jql)
-    label_match = _labels_from_jql(jql)
-    member_match = _members_from_jql(jql)
-    matches = (
-        project_match,
-        assignee_match,
-        reporter_match,
-        creator_match,
-        history_match,
-        key_match,
-        name_match,
-        rank_match,
-        date_match,
-        label_match,
-        member_match,
-    )
-    if any(match is not None for match in matches):
-        # Several projects, or a clause read into one of `matches`, narrows the full match set
-        # before pagination so the cursor counts only issues the search keeps.
+    if projects and len(projects) > 1:
+        tests.append(lambda row: row["project"] in projects)
+    if tests:
+        # A clause read into one of `tests` narrows the full match set before pagination so the
+        # cursor counts only issues the search keeps.
         if term:
             matched = store.search_documents(
                 conn, term, "jira", ids, limit=None, container=container, jira_order=order_by
@@ -1425,21 +1412,7 @@ async def jira_search(request: Request):
             matched = store.list_documents(
                 conn, "jira", container, ids, limit=-1, jira_order=order_by
             )
-        kept = [
-            r
-            for r in matched
-            if (project_match is None or r["project"] in project_match)
-            and (assignee_match is None or assignee_match(r["assignee_email"]))
-            and (reporter_match is None or reporter_match(r["reporter_email"] or r["author_email"]))
-            and (creator_match is None or creator_match(r["author_email"]))
-            and (history_match is None or history_match(r))
-            and (key_match is None or key_match(r))
-            and (name_match is None or name_match(r))
-            and (rank_match is None or rank_match(r))
-            and (date_match is None or date_match(r))
-            and (label_match is None or label_match(r))
-            and (member_match is None or member_match(r))
-        ]
+        kept = [row for row in matched if all(test(row) for test in tests)]
         total = len(kept)
         rows = kept[offset : offset + limit]
     elif term:  # text ~ / summary ~ / description ~ → full-text search (FTS), scoped to project
@@ -2261,8 +2234,13 @@ class _JqlParser:
     real's sentence, measured on Jira Cloud between 2026-11-22 and 2026-11-25 in the rows of
     test_jira_search_reads_a_jql_as_real_does. A token is read when the parser first asks for it,
     so a parse error ahead of a character real refuses is the one it answers (`labels = = a@b`,
-    2026-11-24). Parentheses are counted rather than followed by recursion, and past
+    2026-11-24). Parentheses are stacked rather than followed by recursion, and past
     `_JQL_MAX_PARENS` of them real answers a 500, which `_JqlTooDeep` carries.
+
+    `steps` is the query in postfix order with each `NOT` carried down to the clauses under it: a
+    clause as its first token, the token past it and whether it is negated, and `and_` or `or_`,
+    each the other where it is under a `NOT`. `joined_by_and` is whether the query holds no `OR`
+    and no `NOT`.
     """
 
     def __init__(self, jql: str):
@@ -2270,6 +2248,8 @@ class _JqlParser:
         self.tokens: list[tuple[str, int, bool]] = []
         self.offset = 0
         self.pos = 0
+        self.steps: list = []
+        self.joined_by_and = True
 
     def _position(self, offset: int) -> tuple[int, int]:
         """The line and character of `offset`, the character counted in UTF-16 code units as real
@@ -2387,25 +2367,47 @@ class _JqlParser:
         return order
 
     def _parse_clause(self) -> None:
-        open_ = 0
+        groups: list[tuple[bool, list[bool]]] = []  # the enclosing groups' `negated` and `joins`
+        negated = flip = False  # whether this group is under a `NOT`, and the next operand is
+        joins: list[bool] = []  # this group's joins not yet in `steps`, each whether it is an `OR`
+
+        def close(while_: Callable[[bool], bool] = lambda is_or: True) -> None:
+            while joins and while_(joins[-1]):
+                self.steps.append(or_ if joins.pop() != negated else and_)
+
         while True:
             while self._is_word(tok := self._peek(), "not", "!", "("):
                 self._next()
                 if tok[0] == "(":
-                    open_ += 1
-                    if open_ > _JQL_MAX_PARENS:
+                    if len(groups) == _JQL_MAX_PARENS:
                         raise _JqlTooDeep
+                    groups.append((negated, joins))
+                    negated, flip, joins = negated != flip, False, []
+                else:
+                    flip = not flip
+                    self.joined_by_and = False
+            start = self.pos
             self._parse_predicate()
+            self.steps.append((start, self.pos, negated != flip))
+            flip = False
             while not self._is_word(self._peek(), "and", "&&", "&", "or", "||", "|"):
-                if not open_:
+                if not groups:
+                    close()
                     return
                 closer = self._next()
                 if closer is None:
                     raise _JqlParseError(_JQL_CLOSE_AT_END)
                 if closer[0] != ")":
                     raise self._or_and(closer)
-                open_ -= 1
-            self._next()
+                close()
+                negated, joins = groups.pop()
+            if self._is_word(self._next(), "or", "||", "|"):
+                self.joined_by_and = False
+                close()
+                joins.append(True)
+            else:
+                close(lambda is_or: not is_or)
+                joins.append(False)
 
     def _reserved_word(self, tok: tuple[str, int, bool]) -> None:
         """A reserved word where a field or a value goes, or at a token `_or_and` or
@@ -2712,8 +2714,7 @@ def _project_from_jql(conn, jql: str, request: Request | None = None) -> set[str
     `!=` with its name none.
 
     Read beyond those: a project that no value names is kept by `!=` and `not in`, and each clause
-    narrows the answer, as `AND` does. When ``jql`` joins its clauses with `OR` or negates one with
-    `NOT`, only its first `project =` is read. Left unread: `is` and a function call."""
+    narrows the answer, as `AND` does. Left unread: `is` and a function call."""
 
     def named(values: list[str]) -> set[str]:
         found = set()
@@ -2728,9 +2729,6 @@ def _project_from_jql(conn, jql: str, request: Request | None = None) -> set[str
         return found
 
     clauses = _jql_value_clauses(jql, ("project",), with_is=False)
-    if clauses is None:
-        m = re.search(_jql_field("project") + r"\s*=\s*[\"']?([A-Za-z0-9_]+)", jql, re.IGNORECASE)
-        return named([m.group(1)]) if m else None
     if not clauses:
         return None
     kept = {r["name"] for r in store.list_containers(conn, "jira")}
@@ -2767,8 +2765,7 @@ _JQL_PERSON_CLAUSES = {
 
 def _person_from_jql(jql: str, caller: Caller, field: str):
     """A test of a row's email for a ``field`` clause in ``jql`` (`assignee`, `reporter` or
-    `creator`), or ``None`` when it carries none, joins its clauses with `OR` or negates one with
-    `NOT`.
+    `creator`), or ``None`` when it carries none.
 
     The email is the row's `assignee_email` for `assignee`, its `reporter_email` or else its
     `author_email` for `reporter`, and its `author_email` for `creator`: the three people
@@ -2780,20 +2777,16 @@ def _person_from_jql(jql: str, caller: Caller, field: str):
     name nobody has matches nothing. `!=` and `not in` keep only issues that HAVE an assignee other
     than the ones named, so an unassigned issue is in neither `=` nor `!=`. `is EMPTY` keeps the
     unassigned issues and `is not EMPTY` the assigned ones. On 2026-11-30 `= EMPTY`, `= null`,
-    `= NULL` and `in (EMPTY)` kept the unassigned issues too, and `= "EMPTY"` none. Under an `OR`
-    the clause does not bound the answer (`assignee = currentUser() OR assignee is EMPTY` kept the
-    unassigned issues, 2026-11-30), so it is not read there.
+    `= NULL` and `in (EMPTY)` kept the unassigned issues too, and `= "EMPTY"` none, and
+    `assignee = currentUser() OR assignee is EMPTY` kept the unassigned issues.
 
     `reporter` and `creator` answered as `assignee` does on two Jira Cloud sites on 2026-12-15. The
     account id in upper case kept the person's issues on one of them and none on the other, so its
     case is read as `assignee` reads it. On 2026-12-16, for each of the three fields, two clauses
     joined by `AND` each narrowed the answer and a `NOT` ahead of a clause kept the issues of the
     people it does not name, and `text ~ "creator is null"` searched for the words. So a clause is
-    read where the query begins one, each narrows the answer, and none is read beside a `NOT`."""
-    found = _jql_clause_starts(jql, (field,))
-    if found is None:
-        return None
-    tokens, starts = found
+    read where the query begins one, and each narrows the answer."""
+    tokens, starts = _jql_clause_starts(jql, (field,))
     clauses = [_JQL_PERSON_CLAUSES[field].match(jql, tokens[i][1]) for i, _ in starts]
     tests = [_person_test(m, caller) for m in clauses if m]
     return (lambda email: all(test(email) for test in tests)) if tests else None
@@ -2894,7 +2887,7 @@ def _assignee_history_from_jql(
     jql: str, caller: Caller, known: Callable[[], set[str]] | None = None
 ):
     """A test of a row for the `assignee` clauses in ``jql`` that read its history, or ``None``
-    when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+    when it carries none.
 
     Measured on Jira Cloud on 2026-11-30 with `GET /rest/api/3/search/jql`, on a site of one
     project of six unassigned issues, one of which had its assignee set to the caller and cleared
@@ -2940,10 +2933,7 @@ def _assignee_history_from_jql(
     second `from` or `to`, `to` ahead of `from`, `was X from Y`), a function other than
     `currentUser()`, `null`, `EMPTY` under `was not`, `was (X)`, a list that is not closed, and a
     clause inside a value list or a function call."""
-    found = _jql_clause_starts(jql, ("assignee",))
-    if found is None:
-        return None
-    tokens, starts = found
+    tokens, starts = _jql_clause_starts(jql, ("assignee",))
     level = _jql_clause_level(tokens)
     me_id = me_name = None
     if caller.email:
@@ -3065,7 +3055,7 @@ _JQL_KEY_VALUE = {
 
 def _key_from_jql(jql: str):
     """A test of a row for the `key`, `issuekey` and `id` clauses in ``jql``, or ``None`` when it
-    carries none, joins its clauses with `OR` or negates one with `NOT`.
+    carries none.
 
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues: `key = K`,
     `key = k` (the key in lower case) and `issuekey = K` kept the issue keyed K, `id = N` the issue
@@ -3081,8 +3071,6 @@ def _key_from_jql(jql: str):
     `is`, a function call, and a value that is not a key under `key` or `issuekey` or not a number
     under `id` (`EMPTY` and `null` among them)."""
     clauses = _jql_value_clauses(jql, _JQL_KEY_VALUE)
-    if clauses is None:
-        return None
     tests = [
         (field == "id", values, negate)
         for field, values, negate in clauses
@@ -3107,9 +3095,8 @@ def _jql_word(tokens, i: int) -> str | None:
 
 
 def _jql_clause_starts(jql: str, fields):
-    """The tokens of ``jql`` and, for each clause on a field named in ``fields``, the index of the
-    token naming it with that name in lower case, or ``None`` when ``jql`` joins its clauses with
-    `OR` or negates one with `NOT`."""
+    """The tokens of ``jql``, one clause or several joined by `AND`, and, for each clause on a field
+    named in ``fields``, the index of the token naming it with that name in lower case."""
     parser = _JqlParser(jql)
     parser.parse()
     tokens = parser.tokens
@@ -3119,11 +3106,6 @@ def _jql_clause_starts(jql: str, fields):
 
     starts = []
     for i in range(len(tokens)):
-        text = _jql_word(tokens, i)
-        if text == "or" or tokens[i][0] in ("||", "|", "!"):
-            return None
-        if text == "not" and opens_clause(i):
-            return None
         # A field is read in quotes too, as `_jql_field` records.
         name = _jql_text(tokens[i][0]).lower() if tokens[i][2] else None
         if name in fields and opens_clause(i):
@@ -3133,15 +3115,11 @@ def _jql_clause_starts(jql: str, fields):
 
 def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, empty_as_none: bool = False):
     """The `=`, `!=`, `in`, `not in`, `is` and `is not` clauses ``jql`` puts on a field named in
-    ``fields``, each as the field, its values and whether it is negated, or ``None`` when ``jql``
-    joins its clauses with `OR` or negates one with `NOT`. A value is its text, unquoted, or
-    ``None`` in place of an unquoted `EMPTY` or `null` when ``empty_as_none`` is true. An `is`
-    clause is kept only when its value is `EMPTY` or `null` and ``with_is`` is true, and a clause
-    whose value is a function call is left out."""
-    found = _jql_clause_starts(jql, fields)
-    if found is None:
-        return None
-    tokens, starts = found
+    ``fields``, each as the field, its values and whether it is negated. A value is its text,
+    unquoted, or ``None`` in place of an unquoted `EMPTY` or `null` when ``empty_as_none`` is true.
+    An `is` clause is kept only when its value is `EMPTY` or `null` and ``with_is`` is true, and a
+    clause whose value is a function call is left out."""
+    tokens, starts = _jql_clause_starts(jql, fields)
 
     def word(i: int) -> str | None:
         return _jql_word(tokens, i)
@@ -3186,8 +3164,7 @@ def _jql_value_clauses(jql: str, fields, with_is: bool = True, *, empty_as_none:
 
 
 def _labels_from_jql(jql: str):
-    """A test of a row for the `labels` clauses in ``jql``, or ``None`` when it carries none, joins
-    its clauses with `OR` or negates one with `NOT`.
+    """A test of a row for the `labels` clauses in ``jql``, or ``None`` when it carries none.
 
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, one of which
     carried two labels, L and M: `labels = L`, `labels = "L"` and L in upper case kept that issue,
@@ -3268,7 +3245,7 @@ _JQL_MEMBER_FIELD = {
 
 def _members_from_jql(jql: str):
     """A test of a row for the `resolution`, `component` and `fixVersion` clauses in ``jql``, or
-    ``None`` when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+    ``None`` when it carries none.
 
     Measured on Jira Cloud on 2026-12-15, `GET /rest/api/3/search/jql` read anonymously on a public
     project of 73 issues, each answer compared with the issues read once with `fields=*all`. 9 had
@@ -3289,7 +3266,7 @@ def _members_from_jql(jql: str):
     rest is `_jql_members_test`. Left unread: `~`, a range operator, and a function call such as
     `unreleasedVersions()`."""
     clauses = _jql_value_clauses(jql, _JQL_MEMBER_FIELD, empty_as_none=True)
-    for field, values, _ in clauses or ():
+    for field, values, _ in clauses:
         if field == "resolution":
             values[:] = [None if (v or "").lower() == "unresolved" else v for v in values]
     return _jql_members_test(clauses, _JQL_MEMBER_FIELD)
@@ -3326,7 +3303,7 @@ def _jql_status_category(status: str) -> dict:
 
 def _name_from_jql(jql: str):
     """A test of a row for the status, status category, issue type and priority clauses in ``jql``,
-    or ``None`` when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+    or ``None`` when it carries none.
 
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, four `To Do` and
     two `In Progress`: `status = "To Do"` and `status = "to do"` kept the four `To Do` issues,
@@ -3386,7 +3363,7 @@ _JIRA_PRIORITY_RANK = ("lowest", "low", "medium", "high", "highest")
 
 def _priority_rank_from_jql(jql: str):
     """A test of a row for the `<`, `<=`, `>`, `>=` and `~` clauses on `priority` in ``jql``, or
-    ``None`` when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+    ``None`` when it carries none.
 
     On the project :func:`_name_from_jql` measured the priorities on, on 2026-12-15, the same
     endpoint kept the `High` and `Highest` issues for `priority > Medium` and `> 3`, the id of
@@ -3396,10 +3373,7 @@ def _priority_rank_from_jql(jql: str):
     So a value is a priority's name in any case or its id, and a comparison keeps the issues
     ranked on that side of it. A value that names none of the five, and `~`, keep nothing, and an
     issue whose priority is none of the five is kept by no comparison."""
-    found = _jql_clause_starts(jql, {"priority"})
-    if found is None:
-        return None
-    tokens, starts = found
+    tokens, starts = _jql_clause_starts(jql, {"priority"})
     by_id = {_jira_priority(name.title())["id"]: n for n, name in enumerate(_JIRA_PRIORITY_RANK)}
 
     def rank(name: str) -> int | None:
@@ -3592,7 +3566,7 @@ def _jql_date(row, field: str) -> float | None:
 
 def _date_from_jql(jql: str):
     """A test of a row for the `created`, `updated`, `resolved` and `duedate` clauses in ``jql``,
-    or ``None`` when it carries none, joins its clauses with `OR` or negates one with `NOT`.
+    or ``None`` when it carries none.
 
     Measured on Jira Cloud on 2026-11-28, on a site of one project of six issues, two created on
     2026-11-16 and four on 2026-09-03: `created >= "2026-03-01"` kept all six and
@@ -3637,10 +3611,7 @@ def _date_from_jql(jql: str):
     relative units "w", "d", "h" and "m" (read 2026-12-03).
 
     Left unread: `~`, `is` with another value, and the history operators."""
-    found = _jql_clause_starts(jql, _JQL_DATE_FIELDS)
-    if found is None:
-        return None
-    tokens, starts = found
+    tokens, starts = _jql_clause_starts(jql, _JQL_DATE_FIELDS)
     now = time.time()
 
     def raw(j: int) -> str | None:
@@ -3712,6 +3683,119 @@ def _date_from_jql(jql: str):
 
     def kept(row) -> bool:
         return all(hit(_jql_date(row, field), op, values) for field, op, values in tests)
+
+    return kept
+
+
+def _jql_tests(jql: str, caller: Caller, known: Callable[[], set[str]]) -> list:
+    """A test of a row for each reader of ``jql``, one clause or several joined by `AND`, that reads
+    a clause of it. `project` and the text fields, which the store narrows by, are not among them.
+    ``known`` is :func:`_assignee_history_from_jql`'s."""
+
+    def person(field: str, email: Callable):
+        test = _person_from_jql(jql, caller, field)
+        return test and (lambda row: test(email(row)))
+
+    tests = (
+        person("assignee", lambda row: row["assignee_email"]),
+        person("reporter", lambda row: row["reporter_email"] or row["author_email"]),
+        person("creator", lambda row: row["author_email"]),
+        _assignee_history_from_jql(jql, caller, known),
+        _key_from_jql(jql),
+        _name_from_jql(jql),
+        _priority_rank_from_jql(jql),
+        _date_from_jql(jql),
+        _labels_from_jql(jql),
+        _members_from_jql(jql),
+    )
+    return [test for test in tests if test is not None]
+
+
+_JQL_TEXT_FIELDS = ("text", "summary", "description")
+
+#: Each operator and the one that negates it. `CHANGED` has none.
+_JQL_NEGATED = {
+    **{"=": "!=", "~": "!~", "<": ">=", ">": "<="},
+    **{"in": "not in", "is": "is not", "was": "was not", "was in": "was not in"},
+}
+_JQL_NEGATED |= {negation: operator for operator, negation in _JQL_NEGATED.items()}
+
+
+def _jql_needs_tree(parser: _JqlParser) -> bool:
+    """Whether the parsed query is one for :func:`_jql_tree_test`: it holds an `OR`, a `NOT` or a
+    `!~` on a text field."""
+    tokens = parser.tokens
+    return not parser.joined_by_and or any(
+        tokens[step[0] + 1][0] == "!~" and _jql_text(tokens[step[0]][0]).lower() in _JQL_TEXT_FIELDS
+        for step in parser.steps
+        if isinstance(step, tuple)
+    )
+
+
+def _jql_tree_test(conn, parser: _JqlParser, caller: Caller, request: Request, ids, known):
+    """A test of a row for the whole parsed query, each clause read by the reader of its field.
+
+    Measured on Jira Cloud on 2026-11-30, `GET /rest/api/3/search/jql`, on a site of one project
+    (`SCRUM`) of six issues, `edited` in the summary of one and `backlot` in those of that one and
+    another: `project = ZZNOPE OR project = SCRUM` and `project = SCRUM OR text ~ edited`, its sides
+    in either order, kept all six, `project = ZZNOPE OR` with `text ~ edited` or `summary ~ edited`
+    the one, and `project = SCRUM AND (text ~ edited OR text ~ backlot)`, and the same with
+    `summary`, the two. `NOT project = SCRUM` kept none and `NOT project = ZZNOPE` all six;
+    `NOT summary ~ edited` and `summary !~ edited` the five others, and `NOT text ~ edited` and
+    `text !~ edited` none.
+
+    So a `NOT` turns each clause under it to the operator that negates its own, as Atlassian says of
+    `=`: "typing `field != value` is the same as typing `NOT field = value`"
+    (https://support.atlassian.com/jira-software-cloud/docs/jql-operators/, read 2026-12-26), and a
+    negated `text` clause keeps nothing. Read beyond those: `AND` binding tighter than `OR`, the
+    other operators turned as `=` is (`NOT labels = L` leaves out an issue with no label, as
+    `labels != L` does), `description` negated as `summary` is, and `changed`, which no operator
+    negates, by the issues it leaves out.
+
+    A clause no reader reads keeps every issue, under a `NOT` too, so it only widens the answer:
+    ``x OR unread`` and `NOT unread` keep every issue and ``x AND unread`` those of ``x``."""
+    tokens = parser.tokens
+
+    def clause_test(start: int, stop: int, negated: bool):
+        after = start + 1
+        while _jql_word(tokens, after) in ("not", "in", "is", "was"):
+            after += 1
+        after = max(after, start + 2)
+        operator = " ".join(token[0].lower() for token in tokens[start + 1 : after])
+        if negated and operator in _JQL_NEGATED:
+            operator, negated = _JQL_NEGATED[operator], False
+        value = " ".join(token[0] for token in tokens[after:stop])
+        field = _jql_text(tokens[start][0]).lower()
+        if field in _JQL_TEXT_FIELDS and operator in ("~", "!~"):
+            term = _text_from_jql(f"{field} ~ {value}")
+            if term is None:
+                return lambda row: True
+            if field == "text" and operator == "!~":
+                return lambda row: False
+            column = {"summary": "title", "description": "content"}.get(field)
+            found = store.search_documents(conn, term, "jira", ids, limit=None, column=column)
+            keys = {row["key"] for row in found}
+            return lambda row: (row["key"] in keys) == (operator == "~")
+        clause = f"{tokens[start][0]} {operator} {value}"
+        projects = _project_from_jql(conn, clause, request)
+        if projects is not None:
+            return lambda row: row["project"] in projects
+        tests = _jql_tests(clause, caller, known)
+        if not tests:
+            return lambda row: True
+        return lambda row: all(test(row) for test in tests) != negated
+
+    steps = [clause_test(*step) if isinstance(step, tuple) else step for step in parser.steps]
+
+    def kept(row) -> bool:
+        answers = []
+        for step in steps:
+            if step in (and_, or_):
+                right = answers.pop()
+                answers[-1] = step(answers[-1], right)
+            else:
+                answers.append(step(row))
+        return answers[0]
 
     return kept
 
@@ -4372,8 +4456,8 @@ def _space_description(container: str, subs: set[str]) -> dict:
     return out
 
 
-# The expansions a space serves here. Real serves three more, `lookAndFeel`, `roles` and
-# `typeSettings`; they add no member here and stay in `_expandable`.
+# The expansions a space serves here. Real serves two more, `lookAndFeel` and `roles`; they add no
+# member here and stay in `_expandable`.
 _SPACE_EXPANSIONS = frozenset(
     (
         "description",
@@ -4386,13 +4470,14 @@ _SPACE_EXPANSIONS = frozenset(
         "permissions",
         "settings",
         "theme",
+        "typeSettings",
     )
 )
 
 # The keys of a space in real's order, measured on Confluence Cloud on 2026-12-15 on one personal
 # and one global space, in the single read and in the listing, with every expansion together. Each
-# expansion alone put its member at the same place. The three members not served here stand after
-# `permissions` (`roles`), `settings` (`lookAndFeel`) and `history` (`typeSettings`).
+# expansion alone put its member at the same place. The two members not served here stand after
+# `permissions` (`roles`) and `settings` (`lookAndFeel`); `typeSettings` stands after `history`.
 _SPACE_KEYS = (
     "id",
     "ari",
@@ -4410,9 +4495,37 @@ _SPACE_KEYS = (
     "status",
     "settings",
     "history",
+    "typeSettings",
     "_expandable",
     "_links",
 )
+
+# The type settings `expand=typeSettings` serves on a space. Measured on Confluence Cloud on
+# 2026-12-15 on a global space, in real's order. A corpus says nothing about which content types or
+# features a space enables, so every space is served these. The personal space measured differed in
+# four, each `True`: `isBlogsEnabled`, `isAutomationEnabled`, `isCalendarsEnabled` and
+# `isShortcutsEnabled`. This server serves only global spaces, so it does not model those.
+_SPACE_TYPE_SETTINGS = {
+    "enabledContentTypes": {
+        "isBlogsEnabled": False,
+        "isDatabasesEnabled": True,
+        "isLivePagesEnabled": True,
+        "isWhiteboardsEnabled": True,
+        "isSlidesEnabled": True,
+        "isEmbedsEnabled": True,
+        "isFoldersEnabled": True,
+        "isSmartFoldersEnabled": False,
+    },
+    "enabledFeatures": {
+        "isAnalyticsEnabled": False,
+        "isAutomationEnabled": False,
+        "isCalendarsEnabled": False,
+        "isQuestionsEnabled": False,
+        "isShortcutsEnabled": False,
+        "isAppsEnabled": True,
+        "isContentManagerEnabled": False,
+    },
+}
 
 # The operations `expand=operations` serves on a space, in real's order. Measured on Confluence
 # Cloud on 2026-12-15 on a global space. They are what the caller may do there: on a personal space
@@ -4431,8 +4544,8 @@ _SPACE_OPERATIONS = (
 def _space_members(
     request: Request, container: str, key: str, space_id: int, home_row, wanted
 ) -> dict:
-    """The members `identifiers`, `icon`, `metadata`, `operations`, `settings` and `history` add to
-    a space, each named by ``wanted``. `theme` adds none, on real too.
+    """The members `identifiers`, `icon`, `metadata`, `operations`, `settings`, `history` and
+    `typeSettings` add to a space, each named by ``wanted``. `theme` adds none, on real too.
 
     Measured on Confluence Cloud on 2026-12-15 on `space/{key}`, on one personal and one global
     space:
@@ -4442,8 +4555,12 @@ def _space_members(
       whose `modificationDate` is in the second the space was created.
     - `metadata`: an `_expandable` of `recentWatcherConnection`, `recentCommenterConnection` and
       `labels`. `metadata.labels` serves `labels` ahead of it and takes its name off it. Backlot
-      serves no labelled spaces (:func:`confluence_spaces`' `label`), so `results` is empty. Real
-      serves the other two to an `expand` that names them, and this server does not.
+      serves no labelled spaces (:func:`confluence_spaces`' `label`), so `results` is empty.
+      `metadata.recentWatcherConnection` and `metadata.recentCommenterConnection` each add that
+      member and take its name off the `_expandable`. On the global space the second held one user
+      (measured on 2026-12-15). Which comments count as recent was not measured, so both are served
+      as `{"results": [], "size": 0}`, as real answered them on the personal space.
+    - `typeSettings`: :data:`_SPACE_TYPE_SETTINGS`.
     - `history`: `createdBy` and `createdDate`. A corpus dates no space, so they are those of the
       home page the caller is served (:func:`_space_homepage`): on the three spaces of the site the
       two had one creator and were created within two seconds. With no home page the caller can see,
@@ -4475,6 +4592,10 @@ def _space_members(
         if any(sub.partition(".")[0] == "labels" for sub in wanted["metadata"]):
             out["metadata"]["labels"] = {"results": [], "start": 0, "limit": 200, "size": 0}
             names.remove("labels")
+        for name in ("recentWatcherConnection", "recentCommenterConnection"):
+            if any(sub.partition(".")[0] == name for sub in wanted["metadata"]):
+                out["metadata"][name] = {"results": [], "size": 0}
+                names.remove(name)
         out["metadata"]["_expandable"] = dict.fromkeys(names, "")
     if "operations" in wanted:
         out["operations"] = [
@@ -4493,6 +4614,8 @@ def _space_members(
             "createdBy": _conf_user(author, site),
             "createdDate": synth.rfc3339_millis(created),
         }
+    if "typeSettings" in wanted:
+        out["typeSettings"] = copy.deepcopy(_SPACE_TYPE_SETTINGS)
     return out
 
 
@@ -5006,8 +5129,8 @@ async def confluence_cql_search(request: Request):
     # keyword-search set; the other atoms read their fields as the readers above do (an absent field
     # passes a negated clause, a space key resolves through `_space_container_for_key`, an
     # unresolvable positive space key matches nothing). The rows read are the matches of the
-    # leftmost positive `~` atom on the query's top-level `and`s, in its keyword-search order, where
-    # there is one, and the full ACL-visible corpus otherwise, so a lone negated `~` answers every
+    # leftmost positive `~` atom on the query's top-level `and`s, where there is one, and the full
+    # ACL-visible corpus otherwise, so a lone negated `~` answers every
     # row but the term's matches, as real does. An atom this route does not read passes, negated or
     # not, and a query with no atom it reads answers no row. Beside an `id in (...)` naming three
     # pages made that day, real answered `lastmodified > 2020-01-01`, `created >= "2020-01-01"`,
@@ -5142,11 +5265,22 @@ async def confluence_cql_search(request: Request):
     if statuses and all(status.lower() in ("draft", "archived") for status in statuses):
         matched = []
 
+    # Measured against Confluence Cloud on 2026-10-04 and 2026-10-31: text searches and
+    # type lists with no explicit order serve content in descending order of its id as a string,
+    # independent of relevance; the number after `att` is used for an attachment. The content
+    # rows served here store their numeric id, and this does not change explicit orders.
+    default_order = not any(
+        a[0] == b[0] == "WORD" and a[1].lower() == "order" and b[1].lower() == "by"
+        for a, b in zip(tokens, tokens[1:])
+    )
+    if default_order:
+        matched.sort(key=_cql_sort_value, reverse=True)
+
     # An empty `cursor` is none, and of a repeated one the first is read, measured 2026-10-04.
     sent_cursor = (request.query_params.getlist("cursor") or [None])[0]
     after = _cql_search_after(sent_cursor) if sent_cursor else None
     total = len(matched)
-    position = _cql_position(matched, after[0]) if after else 0
+    position = _cql_position(matched, after[0], default_order=default_order) if after else 0
     rows = matched[position : position + limit]
     reached = position + max(len(rows), 1)
     if reached < total and start + max(len(rows), 1) > 2**31 - 1:
@@ -9342,19 +9476,23 @@ def _cql_token_part(part: str):
         return _NO_JSON
 
 
-def _cql_position(matched: list, sort_value) -> int:
+def _cql_sort_value(row) -> str:
+    """The part of a search row's default sort value that orders its numeric content id as text."""
+    return f"\t{row['id']}"
+
+
+def _cql_position(matched: list, sort_value, *, default_order: bool = True) -> int:
     """Where in ``matched`` the CQL search's page starts, given the value a sent cursor carries
     (:func:`_cql_search_after`): after the row whose id follows the tab a string value opens with,
-    after every row for `null`, and at the first match for any other value.
+    after every row for `null`, and at the first match for non-string, non-null values.
 
     Measured 2026-10-04 on a nine-page site: `start` is echoed and advanced in the links but never
     positions the page, so `?limit=1&start=100001` serves the first match, and a cursor naming the
     second match serves the third onwards at any `start`. Real's own value is `"\\t<id> …"`, and it
-    serves the rows whose value sorts after the one sent, in the descending order of those values it
-    answers in, which puts a number, `true`, `false` and `null` where the summary above does. This
-    server's matches are in an order of its own, so a string naming none of them starts at the first
-    match, where real may answer an empty page or one from the middle (`"\\t3"` started at the sixth
-    of nine).
+    serves rows whose value sorts after the one sent, in descending order. A hand-made `"\\t3"`
+    started at the sixth of nine, a value above every row at the first, and a value below every
+    row at the end. Compare that value against only the caller's sorted matches, even if no row
+    has the named id. Other cursor spellings and explicitly ordered queries retain their reading.
     """
     if sort_value is None:
         return len(matched)
@@ -9362,6 +9500,10 @@ def _cql_position(matched: list, sort_value) -> int:
     for i, row in enumerate(matched if named else ()):
         if str(row["id"]) == named.group(1):
             return i + 1
+    if default_order and isinstance(sort_value, str) and sort_value.startswith("\t"):
+        return next(
+            (i for i, row in enumerate(matched) if _cql_sort_value(row) < sort_value), len(matched)
+        )
     return 0
 
 

@@ -6968,6 +6968,22 @@ def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_p
                 expected += [[row], [row]]
         assert got == expected
         assert list(by_expand[None]["_expandable"]) == list(links)
+        refused = _bare(
+            400, "java.lang.IllegalArgumentException: Cannot recursively expand : container"
+        )
+        requests = [
+            (f"{pid}/child/comment", "container.container", refused),
+            (pid, "children.comment.container.container", refused),
+            (f"{pid}/child/comment", "container.children.comment.version", 200),
+            (pid, "children.comment.container.children.comment.version", 200),
+        ]
+        responses = []
+        for path, expand, _ in requests:
+            response = c.get(f"{api}/content/{path}", headers=h, params={"expand": expand})
+            responses.append(
+                200 if response.is_success else (response.status_code, response.json())
+            )
+        assert responses == [answer for _, _, answer in requests]
         assert by_expand["container"]["container"] == page_row("")
         assert by_expand["container.version"]["container"] == page_row("version")
         assert by_expand["space"]["space"] == space

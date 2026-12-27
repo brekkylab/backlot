@@ -836,9 +836,8 @@ def unrecognized_space_status(status: str) -> AtlassianError:
 
 def cannot_recursively_expand(member: str = "content") -> AtlassianError:
     """The 400 for an `expand` item naming a page's `content` again inside its own `restrictions`,
-    or its `ancestors` again inside its `ancestors`: the bare exception string. Which items they
-    are, and the measurements, are ``routers.atlassian._expands_content_in_restrictions``'s and
-    the comment on a page's `ancestors` in ``routers.atlassian._confluence_page``."""
+    its ancestors again inside ancestors, or a comment's container again inside its container.
+    The respective expansion handlers record the measured cases."""
     return AtlassianError(
         400,
         {

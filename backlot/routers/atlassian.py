@@ -5601,7 +5601,14 @@ def _confluence_comment(conn, request: Request, page, comment, expand: str) -> d
     Measured on Confluence Cloud on 2026-12-16 on `child/comment`: `version`, `container` (the
     page's own row) and `body` are served where `expand` names them, `body` after `version`, and a
     name not served stays under `_expandable`. `space` stands where a page's row has it.
+
+    Confluence Cloud (2026-12-26) refuses a comment expansion that names the container again
+    inside its own container. A listing with no comment rows still succeeds.
     """
+    for item in expand.split(","):
+        head, *rest = item.split(".")
+        if head == "container" and "container" in rest:
+            raise errors_atlassian.cannot_recursively_expand("container")
     ts = (
         comment["created_ts"]
         if comment["created_ts"] is not None

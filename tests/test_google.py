@@ -16786,6 +16786,60 @@ def test_gmail_an_unquoted_the_beside_another_word_is_left_out(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+_GMAIL_UNQUOTED_COMMON_WORDS = (
+    "a about an and are as at be by de en for from how i in is it la of on or that the this to und "
+    "was what when where which who why with www"
+).split()
+_GMAIL_UNQUOTED_COMMON_ROWS = [
+    *((f"{word} review", ["every", "review"]) for word in _GMAIL_UNQUOTED_COMMON_WORDS),
+    ("review of", ["every", "review"]),
+    ("OF review", ["every", "review"]),
+    ("review Of.", ["every", "review"]),
+    ("review of the", ["every", "review"]),
+    ("of review -lunch", ["every", "review"]),
+    ("-lunch of review", ["every", "review"]),
+    ("review -lunch of", ["every"]),
+    ("of -lunch review", ["every"]),
+    ('review "of"', ["every"]),
+    ("of", ["every"]),
+    ("the of", ["every"]),
+    ("{of review}", ["every", "review"]),
+    ("all review", ["every"]),
+    ("review will", ["every"]),
+    ("\u0131s review", []),
+]
+
+
+def test_gmail_an_unquoted_common_word_beside_another_word_is_left_out(tmp_path):
+    """Each row is how `_parse_gmail_q` reads a word of `_GMAIL_COMMON_WORD`; `every` holds each
+    of them with `all` and `will`, `review` holds none, and no message holds `lunch`."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "to": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "visibility": "public",
+            "label_ids": ["INBOX"],
+            "author_email": "bob@acme.com",
+            "title": "Review",
+            **r,
+        }
+        for r in [
+            {
+                "doc_id": "every",
+                "content": " ".join([*_GMAIL_UNQUOTED_COMMON_WORDS, "all", "will"]),
+                "created": "2026-03-01T09:00:00Z",
+            },
+            {"doc_id": "review", "content": "notes", "created": "2026-03-02T09:00:00Z"},
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_UNQUOTED_COMMON_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 _GMAIL_CATEGORY_LABEL_ROWS = [
     ("label:promotions", ["lunch"]),
     ("label:PROMOTIONS", ["lunch"]),

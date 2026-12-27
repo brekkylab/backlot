@@ -11021,12 +11021,12 @@ def rate_limit_headers(request: Request, caller: Caller) -> dict[str, str]:
 #: and an unknown content id all carry them, and so do `child/attachment`, its 400 and an unknown
 #: id's 404, measured 2026-10-10; `search`, the 405 at `space/{key}/permission`, the 403 an
 #: anonymous request gets and an `OPTIONS` on `space`, `space/{key}`, an unknown space and
-#: `permission` carry none, and neither does the 406 an `Accept`
-#: admitting no JSON draws (`content/{id}`, an unknown id and `space`, 2026-10-13). Nor does an
-#: answer the catch-all gives, measured 2026-09-30 over twenty of them on ten paths: the JAX-RS 404
-#: in both shapes and the product's HTML page, under `space/` and `content/` and outside the API
-#: mount. The dates are real's own, a removal date that has already passed.
-#: `restriction/byOperation` has a notice of its own, :data:`_BY_OPERATION_DEPRECATION`.
+#: `permission` carry none, and neither does the 406 an `Accept` admitting no JSON draws
+#: (`content/{id}`, an unknown id and `space`, 2026-10-13). Nor does an answer the catch-all gives,
+#: measured 2026-09-30 over twenty of them on ten paths: the JAX-RS 404 in both shapes and the
+#: product's HTML page, under `space/` and `content/` and outside the API mount. The dates are
+#: real's own, a removal date that has already passed. `restriction/byOperation` has a notice of its
+#: own, :data:`_BY_OPERATION_DEPRECATION`.
 CONFLUENCE_DEPRECATION = {
     "deprecation": "Wed, 1 Mar 2023 00:00:00 GMT",
     "link": (

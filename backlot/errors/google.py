@@ -549,6 +549,13 @@ def invalid_start_history_id() -> GoogleError:
     )
 
 
+def invalid_label(label: str) -> GoogleError:
+    """Gmail messages.list and threads.list name the label they refuse."""
+    return GoogleError(
+        400, f"Invalid label: {label}", reason="invalidArgument", status="INVALID_ARGUMENT"
+    )
+
+
 def invalid_label_query() -> GoogleError:
     """Gmail `history.list`'s 400 for a `labelId` it does not read, as
     ``routers.google.gmail_history_list`` records it."""

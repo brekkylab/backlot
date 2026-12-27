@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import binascii
 import calendar
+import copy
 import hashlib
 import json
 import math
@@ -4454,8 +4455,8 @@ def _space_description(container: str, subs: set[str]) -> dict:
     return out
 
 
-# The expansions a space serves here. Real serves three more, `lookAndFeel`, `roles` and
-# `typeSettings`; they add no member here and stay in `_expandable`.
+# The expansions a space serves here. Real serves two more, `lookAndFeel` and `roles`; they add no
+# member here and stay in `_expandable`.
 _SPACE_EXPANSIONS = frozenset(
     (
         "description",
@@ -4468,13 +4469,14 @@ _SPACE_EXPANSIONS = frozenset(
         "permissions",
         "settings",
         "theme",
+        "typeSettings",
     )
 )
 
 # The keys of a space in real's order, measured on Confluence Cloud on 2026-12-15 on one personal
 # and one global space, in the single read and in the listing, with every expansion together. Each
-# expansion alone put its member at the same place. The three members not served here stand after
-# `permissions` (`roles`), `settings` (`lookAndFeel`) and `history` (`typeSettings`).
+# expansion alone put its member at the same place. The two members not served here stand after
+# `permissions` (`roles`) and `settings` (`lookAndFeel`); `typeSettings` stands after `history`.
 _SPACE_KEYS = (
     "id",
     "ari",
@@ -4492,9 +4494,37 @@ _SPACE_KEYS = (
     "status",
     "settings",
     "history",
+    "typeSettings",
     "_expandable",
     "_links",
 )
+
+# The type settings `expand=typeSettings` serves on a space. Measured on Confluence Cloud on
+# 2026-12-15 on a global space, in real's order. A corpus says nothing about which content types or
+# features a space enables, so every space is served these. The personal space measured differed in
+# four, each `True`: `isBlogsEnabled`, `isAutomationEnabled`, `isCalendarsEnabled` and
+# `isShortcutsEnabled`. This server serves only global spaces, so it does not model those.
+_SPACE_TYPE_SETTINGS = {
+    "enabledContentTypes": {
+        "isBlogsEnabled": False,
+        "isDatabasesEnabled": True,
+        "isLivePagesEnabled": True,
+        "isWhiteboardsEnabled": True,
+        "isSlidesEnabled": True,
+        "isEmbedsEnabled": True,
+        "isFoldersEnabled": True,
+        "isSmartFoldersEnabled": False,
+    },
+    "enabledFeatures": {
+        "isAnalyticsEnabled": False,
+        "isAutomationEnabled": False,
+        "isCalendarsEnabled": False,
+        "isQuestionsEnabled": False,
+        "isShortcutsEnabled": False,
+        "isAppsEnabled": True,
+        "isContentManagerEnabled": False,
+    },
+}
 
 # The operations `expand=operations` serves on a space, in real's order. Measured on Confluence
 # Cloud on 2026-12-15 on a global space. They are what the caller may do there: on a personal space
@@ -4513,8 +4543,8 @@ _SPACE_OPERATIONS = (
 def _space_members(
     request: Request, container: str, key: str, space_id: int, home_row, wanted
 ) -> dict:
-    """The members `identifiers`, `icon`, `metadata`, `operations`, `settings` and `history` add to
-    a space, each named by ``wanted``. `theme` adds none, on real too.
+    """The members `identifiers`, `icon`, `metadata`, `operations`, `settings`, `history` and
+    `typeSettings` add to a space, each named by ``wanted``. `theme` adds none, on real too.
 
     Measured on Confluence Cloud on 2026-12-15 on `space/{key}`, on one personal and one global
     space:
@@ -4524,8 +4554,12 @@ def _space_members(
       whose `modificationDate` is in the second the space was created.
     - `metadata`: an `_expandable` of `recentWatcherConnection`, `recentCommenterConnection` and
       `labels`. `metadata.labels` serves `labels` ahead of it and takes its name off it. Backlot
-      serves no labelled spaces (:func:`confluence_spaces`' `label`), so `results` is empty. Real
-      serves the other two to an `expand` that names them, and this server does not.
+      serves no labelled spaces (:func:`confluence_spaces`' `label`), so `results` is empty.
+      `metadata.recentWatcherConnection` and `metadata.recentCommenterConnection` each add that
+      member and take its name off the `_expandable`. On the global space the second held one user
+      (measured on 2026-12-15). Which comments count as recent was not measured, so both are served
+      as `{"results": [], "size": 0}`, as real answered them on the personal space.
+    - `typeSettings`: :data:`_SPACE_TYPE_SETTINGS`.
     - `history`: `createdBy` and `createdDate`. A corpus dates no space, so they are those of the
       home page the caller is served (:func:`_space_homepage`): on the three spaces of the site the
       two had one creator and were created within two seconds. With no home page the caller can see,
@@ -4557,6 +4591,10 @@ def _space_members(
         if any(sub.partition(".")[0] == "labels" for sub in wanted["metadata"]):
             out["metadata"]["labels"] = {"results": [], "start": 0, "limit": 200, "size": 0}
             names.remove("labels")
+        for name in ("recentWatcherConnection", "recentCommenterConnection"):
+            if any(sub.partition(".")[0] == name for sub in wanted["metadata"]):
+                out["metadata"][name] = {"results": [], "size": 0}
+                names.remove(name)
         out["metadata"]["_expandable"] = dict.fromkeys(names, "")
     if "operations" in wanted:
         out["operations"] = [
@@ -4575,6 +4613,8 @@ def _space_members(
             "createdBy": _conf_user(author, site),
             "createdDate": synth.rfc3339_millis(created),
         }
+    if "typeSettings" in wanted:
+        out["typeSettings"] = copy.deepcopy(_SPACE_TYPE_SETTINGS)
     return out
 
 
@@ -5088,8 +5128,8 @@ async def confluence_cql_search(request: Request):
     # keyword-search set; the other atoms read their fields as the readers above do (an absent field
     # passes a negated clause, a space key resolves through `_space_container_for_key`, an
     # unresolvable positive space key matches nothing). The rows read are the matches of the
-    # leftmost positive `~` atom on the query's top-level `and`s, in its keyword-search order, where
-    # there is one, and the full ACL-visible corpus otherwise, so a lone negated `~` answers every
+    # leftmost positive `~` atom on the query's top-level `and`s, where there is one, and the full
+    # ACL-visible corpus otherwise, so a lone negated `~` answers every
     # row but the term's matches, as real does. An atom this route does not read passes, negated or
     # not, and a query with no atom it reads answers no row. Beside an `id in (...)` naming three
     # pages made that day, real answered `lastmodified > 2020-01-01`, `created >= "2020-01-01"`,
@@ -5224,11 +5264,22 @@ async def confluence_cql_search(request: Request):
     if statuses and all(status.lower() in ("draft", "archived") for status in statuses):
         matched = []
 
+    # Measured against Confluence Cloud on 2026-10-04 and 2026-10-31: text searches and
+    # type lists with no explicit order serve content in descending order of its id as a string,
+    # independent of relevance; the number after `att` is used for an attachment. The content
+    # rows served here store their numeric id, and this does not change explicit orders.
+    default_order = not any(
+        a[0] == b[0] == "WORD" and a[1].lower() == "order" and b[1].lower() == "by"
+        for a, b in zip(tokens, tokens[1:])
+    )
+    if default_order:
+        matched.sort(key=_cql_sort_value, reverse=True)
+
     # An empty `cursor` is none, and of a repeated one the first is read, measured 2026-10-04.
     sent_cursor = (request.query_params.getlist("cursor") or [None])[0]
     after = _cql_search_after(sent_cursor) if sent_cursor else None
     total = len(matched)
-    position = _cql_position(matched, after[0]) if after else 0
+    position = _cql_position(matched, after[0], default_order=default_order) if after else 0
     rows = matched[position : position + limit]
     reached = position + max(len(rows), 1)
     if reached < total and start + max(len(rows), 1) > 2**31 - 1:
@@ -9383,19 +9434,23 @@ def _cql_token_part(part: str):
         return _NO_JSON
 
 
-def _cql_position(matched: list, sort_value) -> int:
+def _cql_sort_value(row) -> str:
+    """The part of a search row's default sort value that orders its numeric content id as text."""
+    return f"\t{row['id']}"
+
+
+def _cql_position(matched: list, sort_value, *, default_order: bool = True) -> int:
     """Where in ``matched`` the CQL search's page starts, given the value a sent cursor carries
     (:func:`_cql_search_after`): after the row whose id follows the tab a string value opens with,
-    after every row for `null`, and at the first match for any other value.
+    after every row for `null`, and at the first match for non-string, non-null values.
 
     Measured 2026-10-04 on a nine-page site: `start` is echoed and advanced in the links but never
     positions the page, so `?limit=1&start=100001` serves the first match, and a cursor naming the
     second match serves the third onwards at any `start`. Real's own value is `"\\t<id> …"`, and it
-    serves the rows whose value sorts after the one sent, in the descending order of those values it
-    answers in, which puts a number, `true`, `false` and `null` where the summary above does. This
-    server's matches are in an order of its own, so a string naming none of them starts at the first
-    match, where real may answer an empty page or one from the middle (`"\\t3"` started at the sixth
-    of nine).
+    serves rows whose value sorts after the one sent, in descending order. A hand-made `"\\t3"`
+    started at the sixth of nine, a value above every row at the first, and a value below every
+    row at the end. Compare that value against only the caller's sorted matches, even if no row
+    has the named id. Other cursor spellings and explicitly ordered queries retain their reading.
     """
     if sort_value is None:
         return len(matched)
@@ -9403,6 +9458,10 @@ def _cql_position(matched: list, sort_value) -> int:
     for i, row in enumerate(matched if named else ()):
         if str(row["id"]) == named.group(1):
             return i + 1
+    if default_order and isinstance(sort_value, str) and sort_value.startswith("\t"):
+        return next(
+            (i for i, row in enumerate(matched) if _cql_sort_value(row) < sort_value), len(matched)
+        )
     return 0
 
 

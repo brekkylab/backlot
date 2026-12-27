@@ -6626,13 +6626,22 @@ def test_github_raw_media_type_returns_the_bytes(gh_client, gh_admin_h, gh_org):
         for accept in _RAW_ACCEPT
         for url, (ctype, body) in endpoints.items()
     }
-    # Contents is the exception to the uppercase VND refusal (see `_unwritable_accept`).
-    accept = "application/VND.github.raw"
-    r = c.get(
-        f"/github/repos/{gh_org}/codebase/contents/src/main.py",
-        headers={**gh_admin_h, "Accept": accept},
-    )
-    assert (r.status_code, r.text) == (200, _MAIN_PY)
+    # The four routes accepting uppercase VND (see `_unwritable_accept`).
+    pulls = f"/github/repos/{gh_org}/gateway/pulls"
+    contents = f"/github/repos/{gh_org}/codebase/contents"
+    from backlot import synth
+
+    any_case = {
+        url: c.get(url, headers={**gh_admin_h, "Accept": "application/VND.github.raw"})
+        for url in (
+            pulls,
+            f"{pulls}/{synth.github_number('gh-pr-1')}",
+            contents,
+            f"{contents}/src/main.py",
+        )
+    }
+    assert {url: r.status_code for url, r in any_case.items()} == dict.fromkeys(any_case, 200)
+    assert any_case[f"{contents}/src/main.py"].text == _MAIN_PY
 
 
 def test_github_raw_accept_leaves_the_json_envelope_alone(gh_client, gh_admin_h, gh_org):
@@ -7412,6 +7421,10 @@ def test_github_media_type_header_names_the_representation_accept_selects(
         f"{repo}/readme",
         blob,
         pull,
+        f"{pull}/files",
+        f"/github/repos/{gh_org}/gateway/pulls",
+        f"{repo}/branches",
+        f"/github/orgs/{gh_org}/repos",
         f"/github/orgs/{gh_org}",
         "/github/rate_limit",
         "/github/search/issues?q=is:open",
@@ -7422,6 +7435,16 @@ def test_github_media_type_header_names_the_representation_accept_selects(
     )
     rows += [("GET", path, "application/xml", gh_admin_h, 415, "unknown") for path in refused_paths]
     rows += [
+        ("HEAD", path, "application/xml", gh_admin_h, 415, "unknown")
+        for path in (
+            repo,
+            f"{repo}/branches",
+            f"{repo}/contents/README.md",
+            "/github/zen",
+            "/github/rate_limit",
+        )
+    ]
+    rows += [
         ("GET", repo, accept, gh_admin_h, 415, "unknown")
         for accept in (
             "text/html",
@@ -7430,6 +7453,9 @@ def test_github_media_type_header_names_the_representation_accept_selects(
             "TEXT/HTML",
             "text/html;q=0.5",
             "text/html, application/xml",
+            "text/html, foo",
+            "application/vnd.api+json",
+            "application/VND.github+json",
         )
     ]
     rows += [
@@ -7446,7 +7472,8 @@ def test_github_media_type_header_names_the_representation_accept_selects(
         ("GET", "/github/zen", "text/html", {}, 415, "unknown"),
         ("GET", "/github/zen", "application/xml", {"Authorization": "Bearer nope"}, 401, default),
         ("GET", repo, "application/json;q=0, text/html", gh_admin_h, 200, "unknown, github.v3"),
-        ("GET", pull, "application/VND.github.diff", gh_admin_h, 415, "unknown"),
+        ("GET", pull, "application/VND.github.patch", gh_admin_h, 415, "unknown"),
+        ("GET", "/github/rate_limit", "application/VND.github+json", gh_admin_h, 415, "unknown"),
         ("GET", f"{repo}/readme", "application/VND.github.raw", gh_admin_h, 415, "unknown"),
         ("GET", blob, "APPLICATION/VND.GITHUB.RAW", gh_admin_h, 415, "unknown"),
         (
@@ -7460,6 +7487,8 @@ def test_github_media_type_header_names_the_representation_accept_selects(
         ("GET", repo, ("text/html", "application/xml"), gh_admin_h, 415, "unknown"),
         ("GET", repo, ("text/html", "application/json"), gh_admin_h, 200, "unknown, github.v3"),
     ]
+    for accept in ("foo", "*/json"):
+        assert c.get(repo, headers={**gh_admin_h, "Accept": accept}).status_code == 200, accept
     got, expected = {}, {}
     for i, (method, path, accept, headers, status, want) in enumerate(rows):
         accepts = (accept,) if isinstance(accept, str) else accept or ()
@@ -7484,13 +7513,15 @@ def test_github_media_type_header_names_the_representation_accept_selects(
         if status == 415:
             assert (
                 response.status_code,
-                response.json(),
+                response.content and response.json(),
                 response.headers.get("content-type"),
                 response.headers.get("x-github-api-version-selected"),
                 response.headers.get("vary"),
             ) == (
                 415,
-                {
+                b""
+                if method == "HEAD"
+                else {
                     "message": (
                         f"Unsupported 'Accept' header: "
                         f"'{', '.join(accepts)}'. Must accept 'application/json'."
@@ -8365,6 +8396,7 @@ _PULL_SERVED_AS = {
     "application/vnd.github.diff x;q=0, application/json": "diff",
     "application/vnd.github.DIFF": "json",
     "APPLICATION/VND.GITHUB.DIFF": "json",
+    "application/VND.github.diff": "diff",
     "Application/vnd.github.diff": "diff",
     "application/vnd.GitHub.diff": "diff",
     "application/vnd.github.V3.diff": "diff",

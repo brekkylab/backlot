@@ -557,68 +557,47 @@ def _version(request: Request) -> str:
     return selected_api_version(request) or DEFAULT_API_VERSION
 
 
-# The GET route families for which api.github.com measured a 415; code search uses a
-# different backend and still returns its own answer under application/xml.
-_ACCEPT_REFUSAL_ROUTES = frozenset(
+# Routes that read the vnd portion of GitHub media types in any letter case.
+_ANY_CASE_VND_ROUTES = frozenset(
     {
-        "/github/repos/{owner}/{repo}",
-        "/github/repos/{owner}/{repo}/issues",
-        "/github/repos/{owner}/{repo}/issues/{number}",
-        "/github/repos/{owner}/{repo}/pulls/{number}",
         "/github/repos/{owner}/{repo}/contents",
         "/github/repos/{owner}/{repo}/contents/{path:path}",
-        "/github/repos/{owner}/{repo}/readme",
-        "/github/repos/{owner}/{repo}/git/blobs/{sha}",
-        "/github/orgs/{org}",
-        "/github/rate_limit",
-        "/github/search/issues",
-        "/github/user/repos",
-        "/github/zen",
+        "/github/repos/{owner}/{repo}/pulls",
+        "/github/repos/{owner}/{repo}/pulls/{number}",
     }
 )
 
 
 def _unwritable_accept(request: Request) -> str | None:
-    """The unsupported header on measured routes, or None when a member is writable.
+    """The unsupported Accept header when no member is writable, or None.
 
-    On api.github.com (2026-10-19 and 2026-11-28), a repository, its pull, issue/listing,
-    contents, org, blob, rate_limit, search/issues, user/repos and zen refused an Accept
-    of application/xml or text/html before an unsupported version or missing credential;
-    an unresolved bearer still received 401. Wildcards, JSON (even q=0) and GitHub vendor
-    media types, including an unknown representation, allowed the normal answer. On
-    2026-10-21 the pull, readme and blob refused uppercase `VND` where contents served it;
-    the entirely uppercase DIFF on a pull was JSON instead. The unrelated code search and
-    unrouted paths did not negotiate this header. On 2026-12-26 anonymous GETs of
-    psf/requests and zen confirmed the refusal, JSON mixed with text/html remained 200,
-    and a nonexistent route remained 404. On the pull, fully uppercase RAW and DIFF returned
-    JSON; uppercase VND on a readme was refused while that spelling on contents served raw bytes.
-    On the same date, anonymous GETs of the root contents listing refused application/xml and
-    accepted text/html mixed with application/json. Two Accept fields on the repository, text/html
-    then application/xml, produced the 415 with both values echoed as `text/html, application/xml`;
-    replacing the second field by application/json gave the normal 200.
+    Per reviewer measurements on api.github.com on 2026-12-27 with a token, XML was refused
+    on 43 GET and six HEAD paths, with code search the exception. An invalid bearer is refused
+    before Accept; an unsupported version and a missing credential after it (2026-10-19 and
+    2026-11-28). JSON, */json, application/*, text/* and */* are writable even at q=0, as
+    is application/vnd.github with a suffix. A member without "/" is ignored: foo alone was
+    served, text/html with foo refused. Uppercase VND was accepted on the four routes above
+    and refused on 27 others; on a pull, uppercase VND with patch was refused while diff,
+    raw, html and unknown representation names were served. These results supersede the
+    older uppercase VND/diff refusal measurement for pulls on 2026-10-21.
+    Separate repeated Accept fields echo both values joined with comma-space in a 415
+    (anonymous repository GET, 2026-12-26).
     """
-    route = getattr(request.scope.get("route"), "path", request.scope["path"])
-    if request.method != "GET" or getattr(request.state, "answering_head", False):
+    if request.url.path == CODE_SEARCH_PATH:
         return None
-    if route not in _ACCEPT_REFUSAL_ROUTES:
-        return None
-    members = [member[1] for member in _accept_members(request)]
-    if not members:
-        return None
+    route = getattr(request.scope.get("route"), "path", None)
+    members = [member[1] for member in _accept_members(request) if "/" in member[1]]
     for media in members:
         lower = media.lower()
-        if lower in ("application/json", "application/*", "text/*", "*/*"):
+        if lower in ("application/json", "*/json", "application/*", "text/*", "*/*"):
             return None
-        if not lower.startswith("application/vnd.github"):
-            continue
-        if route.endswith(("/pulls/{number}", "/readme", "/git/blobs/{sha}")):
-            if media.split("/", 1)[1].startswith("vnd."):
-                return None
-            if route.endswith("/pulls/{number}") and media == media.upper():
-                return None
-        else:
+        if lower.startswith("application/vnd.github") and (
+            media.partition("/")[2].startswith("vnd")
+            or route in _ANY_CASE_VND_ROUTES
+            and not (route.endswith("/pulls/{number}") and lower.endswith(".patch"))
+        ):
             return None
-    return ", ".join(request.headers.getlist("accept"))
+    return ", ".join(request.headers.getlist("accept")) if members else None
 
 
 async def _validate_accept(request: Request) -> None:
@@ -2686,11 +2665,11 @@ router = APIRouter(
     prefix="/github",
     tags=["github"],
     # Order is the answering order: real resolves a credential that arrived before it looks at the
-    # version or the path, refuses a request line or path too long for it next, then an unwritable
-    # Accept on the measured routes, and then an unsupported API version as a malformed request —
-    # ahead of a MISSING credential and of the owner the path names. The repo's spelling is resolved
-    # last, never for a request refused earlier. A path no route matches is 404 ahead of the credential, the
-    # version and the owner on real (measured 2026-09-17 on an unrouted path and on a nonexistent
+    # version or the path, refuses a request line or path too long for it next, then an Accept it
+    # cannot write, and then an unsupported API version as a malformed request — ahead of a MISSING
+    # credential and of the owner the path names. The repo's spelling is resolved last, never for a
+    # request refused earlier. A path no route matches is 404 ahead of the credential, the version
+    # and the owner on real (measured 2026-09-17 on an unrouted path and on a nonexistent
     # subresource) and ahead of a long request line (2026-10-29, a target of 8,191 bytes), and a
     # router-wide dependency does not run for one either.
     dependencies=[

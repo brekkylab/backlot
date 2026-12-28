@@ -4237,7 +4237,16 @@ def list_slack_channel_messages(conn, channel, visible_ids=None) -> list[sqlite3
 
 
 def list_gmail_in_range(
-    conn, mailbox, ts_lo, ts_hi, visible_ids=None, limit=None, offset=0, roots_only=False
+    conn,
+    mailbox,
+    ts_lo,
+    ts_hi,
+    visible_ids=None,
+    limit=None,
+    offset=0,
+    roots_only=False,
+    *,
+    label_refs=False,
 ) -> list[sqlite3.Row]:
     """Gmail messages whose ``created_ts`` is in ``[ts_lo, ts_hi)`` (either bound may be None for
     open-ended), newest first, and all of them without a ``limit``. The SQL date filter for a
@@ -4245,8 +4254,11 @@ def list_gmail_in_range(
     WHOLE mailbox (~100k rows) and filtered in Python. gmail ``created_ts`` is fully populated, so
     this covers every message.
 
-    ``roots_only`` narrows it to one row per thread, which is what ``threads.list`` lists."""
-    sql = "SELECT * FROM gmail_messages WHERE 1=1"
+    ``roots_only`` narrows it to one row per thread. For a label filter each message can
+    contribute a label, but the listings need only ids and the first 200 characters of a
+    thread's snippet. ``label_refs`` leaves the bodies and attachments in the database."""
+    columns = "id, thread_id, label_ids, substr(content, 1, 200) AS content" if label_refs else "*"
+    sql = f"SELECT {columns} FROM gmail_messages WHERE 1=1"
     params: list = []
     if roots_only:
         sql += _GMAIL_ROOT

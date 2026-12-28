@@ -2385,6 +2385,12 @@ CONFLUENCE_NOT_ACCEPTABLE = (
 )
 
 
+def _v2_detail(path: str) -> dict:
+    """The `"detail":null` that ends an `errors` member under `/wiki/api/v2/`, and nothing for v1,
+    whose members have none (Confluence Cloud, 2026-12-28)."""
+    return {"detail": None} if _instance(path).startswith("/wiki/api/v2/") else {}
+
+
 def not_acceptable(
     path: str, accept: str | None, *, jaxrs: bool = False, produces: tuple[str, ...] = JSON_ONLY
 ) -> AtlassianError | None:
@@ -2426,7 +2432,12 @@ def not_acceptable(
             406,
             {
                 "errors": [
-                    {"status": 406, "code": "NOT_ACCEPTABLE", "title": CONFLUENCE_NOT_ACCEPTABLE}
+                    {
+                        "status": 406,
+                        "code": "NOT_ACCEPTABLE",
+                        "title": CONFLUENCE_NOT_ACCEPTABLE,
+                        **_v2_detail(path),
+                    }
                 ]
             },
         )
@@ -3212,6 +3223,7 @@ def method_not_allowed(path: str, method: str) -> AtlassianError:
                             "org.springframework.web.HttpRequestMethodNotSupportedException: "
                             f"Request method '{method}' not supported"
                         ),
+                        **_v2_detail(path),
                     }
                 ]
             },
@@ -3862,8 +3874,8 @@ CONFLUENCE_OPTIONS_NOT_FOUND = {
 _CONFLUENCE_UNREAD_OPTIONS_ALLOW = "GET, HEAD, POST, PUT, DELETE, TRACE, OPTIONS, PATCH"
 
 
-def confluence_options(accept: str | None) -> Response:
-    """What an `OPTIONS` on a Confluence route but `search` answers, by ``accept``.
+def confluence_options(path: str, accept: str | None) -> Response:
+    """What an `OPTIONS` at ``path``, a Confluence route but `search`, answers, by ``accept``.
 
     The 404 (:data:`CONFLUENCE_OPTIONS_NOT_FOUND`) in the shapes :func:`confluence_refusal` gives a
     refusal, but for two: an `Accept` naming neither JSON nor a `+json` type draws Tomcat's 403 page
@@ -3877,7 +3889,8 @@ def confluence_options(accept: str | None) -> Response:
         return Response(b"", status_code=404, headers={"Allow": _CONFLUENCE_UNREAD_OPTIONS_ALLOW})
     media_type = "application/json" if takes else _json_family(accept)
     if media_type is not None:
-        body = json.dumps(CONFLUENCE_OPTIONS_NOT_FOUND, separators=(",", ":")).encode()
+        member = {**CONFLUENCE_OPTIONS_NOT_FOUND["errors"][0], **_v2_detail(path)}
+        body = json.dumps({"errors": [member]}, separators=(",", ":")).encode()
         return Response(body, status_code=404, headers={"Content-Type": media_type})
     return Response(
         tomcat_page(403),
@@ -3912,7 +3925,8 @@ def head_content_length(request: Request, status_code: int) -> bool:
     cannot read declares one, on `search` as elsewhere: on 2026-11-09 a `HEAD` with
     `Authorization: Basic !!!` at `space`, `space/{key}`, `content`, `search` (with a `cql` and
     without), `user/current`, `nosuch` and `api/v2/spaces` answered 401 with `content-length: 437`,
-    the length of Tomcat's 401 page each `GET` sends.
+    the length of Tomcat's 401 page each `GET` sends. No 200 of `api/v2/pages/{id}` or
+    `api/v2/spaces/{id}` declares one (2026-12-28).
 
     ``request.state.confluence_plugins_406`` is set by
     ``routers.atlassian._confluence_plugins_answer``.
@@ -3926,6 +3940,8 @@ def head_content_length(request: Request, status_code: int) -> bool:
         return False
     if status_code == 406 and getattr(request.state, "confluence_plugins_406", False):
         return False
+    if _instance(path).startswith("/wiki/api/v2/"):
+        return status_code == 406
     return 200 <= status_code < 300 or status_code == 406
 
 
@@ -3951,22 +3967,26 @@ def v2_error(status: int, code: str, title: str, detail: str | None = None) -> A
     )
 
 
-def v2_not_found(kind: str, raw_id: str) -> AtlassianError:
-    """Confluence v2's 404 for a missing ``kind`` (``"page"`` or ``"space"``) id."""
-    return v2_error(404, "NOT_FOUND", f"Cannot find a {kind} with id [{raw_id}]")
+def v2_not_found(kind: str, number: int) -> AtlassianError:
+    """Confluence v2's 404 for a missing ``kind`` (``"page"`` or ``"space"``), naming the id as the
+    number it was read as: `pages/00099999999999` is `[99999999999]` (2026-12-28)."""
+    return v2_error(404, "NOT_FOUND", f"Cannot find a {kind} with id [{number}]")
 
 
 def v2_invalid_param(
-    name: str, value: str, expected_type: str, *, detail: str | None = None
+    name: str, value: str, expected_type: str, allowed: tuple[str, ...] = ()
 ) -> AtlassianError:
-    """Confluence v2's 400 for a path or query parameter that does not match ``expected_type``."""
-    return v2_error(
-        400,
-        "INVALID_REQUEST_PARAMETER",
+    """Confluence v2's 400 for a path or query parameter that does not match ``expected_type``. For
+    an enum, whose names are ``allowed``, the title has no full stop and ``detail`` lists the names;
+    for `long` the title has one and ``detail`` is null. Measured on 2026-12-28."""
+    title = (
         f"Provided value {{{value}}} for '{name}' is not the correct type. "
-        f"Expected type is {expected_type}.",
-        detail=detail,
+        f"Expected type is {expected_type}"
     )
+    if not allowed:
+        return v2_error(400, "INVALID_REQUEST_PARAMETER", f"{title}.")
+    detail = f"{expected_type} is one of [{', '.join(allowed)}]."
+    return v2_error(400, "INVALID_REQUEST_PARAMETER", title, detail)
 
 
 def http_body(path: str, exc, query=None, method: str = "GET") -> dict:

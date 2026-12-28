@@ -214,6 +214,8 @@ not one username and one password (an empty password included). Measured against
 Atlassian Cloud site and a private one on 2026-09-04, with a wrong password, an empty one, a value
 that is not base64, an unknown scheme, and no header at all.
 
+Under `/wiki/api/v2/` a `404` titled `Not Found` takes the place of that `403` (2026-12-28).
+
 ### Microsoft Teams — `Bearer`
 
 ```bash

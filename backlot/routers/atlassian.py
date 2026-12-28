@@ -4857,7 +4857,20 @@ async def confluence_space_get(key: str, request: Request):
 
 
 _P_V2_PAGE_GET = {"parameters": [qp("body-format")]}
-_V2_BODY_FORMATS = ("storage", "atlas_doc_format", "view", "export_view")
+_P_V2_SPACE_GET = {"parameters": [qp("description-format")]}
+# The values v2 takes for its two format parameters, in the order its 400 lists them (Confluence
+# Cloud, 2026-12-28).
+_V2_BODY_FORMATS = (
+    "STORAGE",
+    "ATLAS_DOC_FORMAT",
+    "VIEW",
+    "EXPORT_VIEW",
+    "ANONYMOUS_EXPORT_VIEW",
+    "STYLED_VIEW",
+    "EDITOR",
+    "MARKDOWN",
+)
+_V2_DESCRIPTION_FORMATS = ("PLAIN", "VIEW")
 
 
 def _v2_caller(request: Request) -> Caller:
@@ -4872,6 +4885,29 @@ def _v2_caller(request: Request) -> Caller:
     return caller
 
 
+def _v2_id(raw: str) -> int:
+    """An id in a v2 path as :func:`_java_long` reads it, or v2's 400: ` 5`, `+5` and `05` name 5,
+    and `0x10` names 16 (Confluence Cloud, 2026-12-28)."""
+    number = _java_long(raw)
+    if number is None:
+        raise errors_atlassian.v2_invalid_param("id", raw, "long")
+    return number
+
+
+def _v2_format(
+    request: Request, name: str, expected_type: str, allowed: tuple[str, ...]
+) -> str | None:
+    """The format parameter ``name`` in lower case, None where it is not sent, or v2's 400 for a
+    value that is none of ``allowed``, an empty one included. The first value counts where it
+    repeats, in any case and untrimmed (Confluence Cloud, 2026-12-28)."""
+    values = request.query_params.getlist(name)
+    if not values:
+        return None
+    if values[0].upper() not in allowed:
+        raise errors_atlassian.v2_invalid_param(name, values[0], expected_type, allowed)
+    return values[0].upper().lower()
+
+
 @router.get(
     "/wiki/api/v2/pages/{page_id}",
     response_model=ConfluencePage,
@@ -4879,23 +4915,24 @@ def _v2_caller(request: Request) -> Caller:
 )
 async def confluence_v2_page_get(
     request: Request,
+    response: Response,
     page_id: str = PathParameter(json_schema_extra={"type": "integer"}),
 ):
-    """Single-page fetch on the Confluence v2 REST API."""
+    """Single-page fetch on the Confluence v2 REST API. A `body-format` real renders and
+    :func:`_confluence_body_writers` does not leaves `body` empty."""
     caller = _v2_caller(request)
-    parsed_id = _parse_long(page_id)
-    if parsed_id is None:
-        raise errors_atlassian.v2_invalid_param("id", page_id, "long")
-    body_format = request.query_params.get("body-format")
-    if body_format is not None and body_format not in _V2_BODY_FORMATS:
-        raise errors_atlassian.v2_invalid_param(
-            "body-format", body_format, "PrimaryBodyRepresentationSingle"
-        )
+    parsed_id = _v2_id(page_id)
+    body_format = _v2_format(
+        request, "body-format", "PrimaryBodyRepresentationSingle", _V2_BODY_FORMATS
+    )
     conn = auth.conn(request)
     ids = auth.visible_ids(request, caller)
-    row = store.confluence_by_id(conn, parsed_id, visible_ids=ids)
+    row = store.confluence_by_id(conn, parsed_id)
     if row is None or (row["subtype"] or "page") != "page":
-        raise errors_atlassian.v2_not_found("page", page_id)
+        raise errors_atlassian.v2_not_found("page", parsed_id)
+    # A page the caller cannot view has a title of its own (Confluence Cloud, 2026-12-28).
+    if store.confluence_by_id(conn, parsed_id, visible_ids=ids) is None:
+        raise errors_atlassian.v2_error(404, "NOT_FOUND", "Not Found")
     created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
     updated = row["updated_ts"] if row["updated_ts"] is not None else created
     author_id = synth.atlassian_account_id(row["author_email"] or "unknown")
@@ -4905,22 +4942,15 @@ async def confluence_v2_page_get(
     site = _site(request)
     editui = f"/spaces/{key}/pages/edit-v2/{cid}"
     webui = _confluence_webui(request, conn, row, key, "page", created)
-    body = (
-        {}
-        if body_format is None
-        else {
-            body_format: {
-                "representation": body_format,
-                "value": _confluence_body_writers(row["content"])[body_format](),
-            }
-        }
-    )
-    # Key order measured on Confluence Cloud, 2026-12-28.
+    writer = _confluence_body_writers(row["content"]).get(body_format)
+    body = {body_format: {"representation": body_format, "value": writer()}} if writer else {}
+    response.headers["Link"] = f'<{site}/wiki>; rel="base"'
+    # Key order measured on Confluence Cloud, 2026-12-28. Only a live doc had a `subtype` there, and
+    # each page a number for `position`, which a corpus does not give.
     return {
         "authorId": author_id,
         "parentType": "page" if parent_id is not None else None,
         "parentId": str(parent_id) if parent_id is not None else None,
-        "subtype": None,
         "ownerId": author_id,
         "lastOwnerId": None,
         "createdAt": synth.rfc3339_millis(created),
@@ -4948,28 +4978,34 @@ async def confluence_v2_page_get(
     }
 
 
-@router.get("/wiki/api/v2/spaces/{space_id}", response_model=ConfluencePage)
+@router.get(
+    "/wiki/api/v2/spaces/{space_id}",
+    response_model=ConfluencePage,
+    openapi_extra=_P_V2_SPACE_GET,
+)
 async def confluence_v2_space_get(
     request: Request,
+    response: Response,
     space_id: str = PathParameter(json_schema_extra={"type": "integer"}),
 ):
     """Single-space fetch on the Confluence v2 REST API."""
     caller = _v2_caller(request)
-    parsed_id = _parse_long(space_id)
-    if parsed_id is None:
-        raise errors_atlassian.v2_invalid_param("id", space_id, "long")
+    parsed_id = _v2_id(space_id)
+    description_format = _v2_format(
+        request, "description-format", "SpaceDescriptionBodyRepresentation", _V2_DESCRIPTION_FORMATS
+    )
     conn = auth.conn(request)
     ids = auth.visible_ids(request, caller)
     container = next(
         (
             r["name"]
             for r in _reachable_spaces(conn, ids)
-            if str(synth.github_user_id(r["name"])) == str(parsed_id)
+            if synth.github_user_id(r["name"]) == parsed_id
         ),
         None,
     )
     if container is None:
-        raise errors_atlassian.v2_not_found("space", space_id)
+        raise errors_atlassian.v2_not_found("space", parsed_id)
     key = synth.confluence_space_key(container)
     home_row = _space_homepage_row(request, conn, container)
     if home_row is None:
@@ -4982,6 +5018,11 @@ async def confluence_v2_space_get(
         homepage_id = str(home_row["id"])
     account_id = synth.atlassian_account_id(author or "unknown")
     site = _site(request)
+    description = {}
+    if description_format:
+        text = _space_description(container, {description_format})[description_format]["value"]
+        description[description_format] = {"representation": description_format, "value": text}
+    response.headers["Link"] = f'<{site}/wiki>; rel="base"'
     # Key order measured on Confluence Cloud, 2026-12-28 (`icon` ahead of `name`).
     return {
         "spaceOwnerId": account_id,
@@ -4991,9 +5032,9 @@ async def confluence_v2_space_get(
         "icon": None,
         "name": container,
         "key": key,
-        "id": str(synth.github_user_id(container)),
+        "id": str(parsed_id),
         "type": "global",
-        "description": None,
+        "description": description,
         "status": "current",
         "_links": {
             "webui": f"/spaces/{key}",
@@ -10394,9 +10435,8 @@ def refuse_an_unreadable_confluence_basic(request: Request) -> Response | None:
         return None
     if _a_route_answers(request):
         return None
-    if not vendor_path.startswith("/wiki/api/v2/") and (
-        _is(_CONFLUENCE_PUBLISHED, request.method, vendor_path)
-        or _is(_CONFLUENCE_OUTSIDE_THE_DOCUMENT, request.method, vendor_path)
+    if _is(_CONFLUENCE_PUBLISHED, request.method, vendor_path) or _is(
+        _CONFLUENCE_OUTSIDE_THE_DOCUMENT, request.method, vendor_path
     ):
         return None
     realm = quote(f"{_site(request)}/wiki", safe="")
@@ -10527,13 +10567,9 @@ async def _published_answer(request: Request, vendor_path: str) -> Response | No
     # `request.url.path` here classifies the path by product and mount only; nothing echoes it (the
     # refusals below carry no path, and `_echoed_path` reads the raw spelling where one does)
     if errors_atlassian.is_confluence(request.url.path):
-        if (
-            method == "OPTIONS"
-            or vendor_path.startswith("/wiki/api/v2/")
-            or not (
-                _is(_CONFLUENCE_PUBLISHED, method, vendor_path)
-                or _is(_CONFLUENCE_OUTSIDE_THE_DOCUMENT, method, vendor_path)
-            )
+        if method == "OPTIONS" or not (
+            _is(_CONFLUENCE_PUBLISHED, method, vendor_path)
+            or _is(_CONFLUENCE_OUTSIDE_THE_DOCUMENT, method, vendor_path)
         ):
             return None
         if auth.basic_credential_kind(request) == auth.BASIC_UNPARSEABLE:
@@ -10948,7 +10984,7 @@ def _options_answer(request: Request) -> Response:
     if errors_atlassian.is_confluence(path):
         if _vendor_path(path) == errors_atlassian.CONFLUENCE_OPTIONS_BY_ACCEPT:
             return _search_options(request)
-        return errors_atlassian.confluence_options(request.headers.get("accept"))
+        return errors_atlassian.confluence_options(path, request.headers.get("accept"))
     if auth.atlassian_caller(request).is_anonymous:
         return _jira_unauthenticated(request)
     return _jira_options(errors_atlassian.jira_options_allow(path))
@@ -11380,7 +11416,7 @@ def deprecation_headers(path: str, status_code: int) -> dict[str, str]:
     if status_code in (401, 403, 406):
         return {}
     vendor_path = _vendor_path(path)
-    # Measured on Confluence Cloud, 2026-12-28: v2 responses carry none of the v1 deprecation headers.
+    # v2 answers carry none of v1's deprecation headers (Confluence Cloud, 2026-12-28).
     if vendor_path.startswith("/wiki/api/v2/"):
         return {}
     if any(pattern.fullmatch(vendor_path) for pattern in _NO_DEPRECATION_PATTERNS):
@@ -11413,9 +11449,10 @@ def vendor_headers(request: Request, status_code: int) -> dict[str, str]:
     at its path. An answer given in front of the application carries what
     ``errors.atlassian.FrontDoor`` names for its layer, and the gateway's Connect-token 403 what
     that names for the gateway. Confluence: the millisecond clock it stamps every answer with, the
-    deprecation trio where the v1 services send it, and the search's `cache-control` and `expires`.
-    Measured on Atlassian Cloud 2026-09-22 and 2026-09-30, the search's pair 2026-10-07; what is
-    deliberately not here is in `backlot.main.report_atlassian_headers`.
+    deprecation trio where the v1 services send it, and the `cache-control` and `expires` of the
+    search and of v2's `spaces/{id}`. Measured on Atlassian Cloud 2026-09-22 and 2026-09-30, the
+    search's pair 2026-10-07; what is deliberately not here is in
+    `backlot.main.report_atlassian_headers`.
     """
     path = request.url.path
     layer = request.scope.get("atlassian_front_door")
@@ -11435,6 +11472,11 @@ def vendor_headers(request: Request, status_code: int) -> dict[str, str]:
             and not request.scope.get("atlassian_accept_refused")
             and _vendor_path(path) == "/wiki/rest/api/search"
         ):
+            headers["cache-control"] = "no-cache, no-store, must-revalidate"
+            headers["expires"] = "Thu, 01 Jan 1970 00:00:00 GMT"
+        # Every answer measured at v2's `spaces/{id}` and `spaces/{id}/nope` carries the pair,
+        # Tomcat's 401 and the 406 included, and none at `pages/{id}` does (2026-12-28).
+        if _vendor_path(path).startswith("/wiki/api/v2/spaces/"):
             headers["cache-control"] = "no-cache, no-store, must-revalidate"
             headers["expires"] = "Thu, 01 Jan 1970 00:00:00 GMT"
         headers["x-confluence-request-time"] = str(int(time.time() * 1000))

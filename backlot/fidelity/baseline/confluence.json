@@ -1309,10 +1309,6 @@
       "id": "getSpaceById",
       "status": "implemented",
       "params": {
-        "description-format": {
-          "kind": "missing_param",
-          "severity": "gap"
-        },
         "include-icon": {
           "kind": "missing_param",
           "severity": "gap"

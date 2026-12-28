@@ -101,9 +101,10 @@ services with `Current user not permitted to use Confluence`, and a caller whose
 gets the 404 an unserved path gets, or at a served route's path its 405. Every answer Confluence
 itself gives carries `atl-request-id`, `atl-traceid` (the same value without its dashes),
 `x-confluence-request-time`, `x-content-type-options` and `x-xss-protection`, what the content and
-space services' routes answer adds the three headers that say the v1 REST API is deprecated, and
-what `search` answers a `GET` or `HEAD`, but for a 401 and a refusal of its `Accept`, adds the
-`cache-control` and 1970 `expires` that say not to cache it.
+space services' routes answer adds the three headers that say the v1 REST API is deprecated
+(`restriction/byOperation` with dates and a changelog link of its own), and what `search` answers a
+`GET` or `HEAD`, but for a 401 and a refusal of its `Accept`, adds the `cache-control` and 1970
+`expires` that say not to cache it.
 
 ### Fireflies — `/fireflies/graphql`
 

@@ -11187,11 +11187,13 @@ def rate_limit_headers(request: Request, caller: Caller) -> dict[str, str]:
 #: id's 404, measured 2026-10-10; `search`, the 405 at `space/{key}/permission`, the 403 an
 #: anonymous request gets and an `OPTIONS` on `space`, `space/{key}`, an unknown space and
 #: `permission` carry none, and neither does the 406 an `Accept` admitting no JSON draws
-#: (`content/{id}`, an unknown id and `space`, 2026-10-13). Nor does an answer the catch-all gives,
-#: measured 2026-09-30 over twenty of them on ten paths: the JAX-RS 404 in both shapes and the
-#: product's HTML page, under `space/` and `content/` and outside the API mount. The dates are
-#: real's own, a removal date that has already passed. `restriction/byOperation` has a notice of its
-#: own, :data:`_BY_OPERATION_DEPRECATION`.
+#: (`content/{id}`, an unknown id and `space`, 2026-10-13), nor the empty 500 for a charset Java
+#: cannot name (at each read above that carries them and at `restriction/byOperation`, 2026-12-28),
+#: nor either `contentbody/convert/async` read (a 200, 400, 406 or 500, 2026-12-28). Nor does an
+#: answer the catch-all gives, measured 2026-09-30 over twenty of them on ten paths: the JAX-RS 404
+#: in both shapes and the product's HTML page, under `space/` and `content/` and outside the API
+#: mount. The dates are real's own, a removal date that has already passed.
+#: `restriction/byOperation` has a notice of its own, :data:`_BY_OPERATION_DEPRECATION`.
 CONFLUENCE_DEPRECATION = {
     "deprecation": "Wed, 1 Mar 2023 00:00:00 GMT",
     "link": (
@@ -11217,7 +11219,12 @@ _BY_OPERATION_PATTERN = errors_atlassian.route_regex(
 )
 _NO_DEPRECATION_PATTERNS = tuple(
     errors_atlassian.route_regex(t)
-    for t in ("/wiki/rest/api/search", "/wiki/rest/api/space/{key}/permission")
+    for t in (
+        "/wiki/rest/api/search",
+        "/wiki/rest/api/space/{key}/permission",
+        "/wiki/rest/api/contentbody/convert/async/bulk/tasks",
+        "/wiki/rest/api/contentbody/convert/async/{task_id}",
+    )
 )
 
 
@@ -11225,7 +11232,7 @@ def deprecation_headers(path: str, status_code: int) -> dict[str, str]:
     """The deprecation trio this Confluence answer carries, or none."""
     if not errors_atlassian.is_confluence(path):
         return {}
-    if status_code in (401, 403, 406):
+    if status_code in (401, 403, 406, 500):
         return {}
     vendor_path = _vendor_path(path)
     if any(pattern.fullmatch(vendor_path) for pattern in _NO_DEPRECATION_PATTERNS):

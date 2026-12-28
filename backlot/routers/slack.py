@@ -708,11 +708,11 @@ def read_body(
     method: str | None = None,
     has_query: bool = False,
 ) -> tuple[dict[str, str], str | None]:
-    """:func:`read_post_body` for a request's verb: a `PUT`, `PATCH` or `DELETE` body is read as a
-    `POST`'s and refused only for a name, `invalid_arg_name` or `invalid_array_arg`. Measured
-    against slack.com/api on 2026-10-20: a form `token=<bogus>` under each of them is
-    `invalid_auth`, and a form `{}`, a body with no Content-Type and one under `text/html` are read
-    as no body.
+    """:func:`read_post_body` for a request's verb: a `PUT`, `PATCH`, `DELETE` or `OPTIONS` body is
+    read as a `POST`'s and refused only for a name, `invalid_arg_name` or `invalid_array_arg`.
+    Measured against slack.com/api on 2026-10-20: a form `token=<bogus>` under each of the first
+    three is `invalid_auth`, and a form `{}`, a body with no Content-Type and one under `text/html`
+    are read as no body. :func:`options_answer` dates the rows on `OPTIONS`.
 
     ``method`` is the Slack method the path names and ``has_query`` whether the URL has a query
     string, which :func:`read_post_body` reads a JSON body by."""
@@ -1152,8 +1152,38 @@ def _register(pairs: list[tuple[bytes, bytes | None]]) -> tuple[dict | None, str
 # measured against slack.com/api on 2026-09-28 and 2026-10-20.
 
 #: The HTTP methods real answers such a path for by the rules below, each as it answers a `GET` once
-#: its body is read (:func:`read_body`), but for `blocks.validate` (:data:`_ANSWERED_BY_ARGUMENTS`).
-UNSERVED_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+#: its body is read (:func:`read_body`), but for `blocks.validate` (:data:`_ANSWERED_BY_ARGUMENTS`)
+#: and `OPTIONS` (:func:`options_answer`).
+UNSERVED_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+
+#: Apache's page for a `TRACE` on a method, as slack.com/api answered it on 2026-10-20.
+TRACE_PAGE = (
+    b'<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head>\n'
+    b"<title>405 Method Not Allowed</title>\n</head><body>\n<h1>Method Not Allowed</h1>\n"
+    b"<p>The requested method TRACE is not allowed for this URL.</p>\n</body></html>\n"
+)
+
+
+def options_answer() -> Response:
+    """Real's answer to an `OPTIONS` on any name a method could have, whatever the credential.
+
+    Measured against slack.com/api: on 2026-10-20 on `auth.test`, `api.test`, `emoji.list`,
+    `nonexistent.method` and `conversations.list?limit=abc`, on 2026-11-28 for the headers, whose
+    two ids differ on each answer, and on 2026-12-28 on `api.test`, where a name or an array real
+    refuses in the query or the body was refused as on a `PUT`, `callback` and `pretty` shaped the
+    answer, and a form `{}` and a JSON `{` were no refusal."""
+    return JSONResponse(
+        {"ok": True},
+        headers={
+            "access-control-allow-origin": "*",
+            "access-control-expose-headers": "x-slack-req-id, retry-after",
+            "access-control-allow-headers": "slack-route, x-slack-version-ts, x-b3-traceid, "
+            "x-b3-spanid, x-b3-parentspanid, x-b3-sampled, x-b3-flags, x-background",
+            "x-slack-req-id": uuid.uuid4().hex,
+            "x-slack-unique-id": str(uuid.uuid4()),
+        },
+    )
+
 
 #: A path segment this server reads as a method's name once it is decoded (`a%2Eb` is `a.b`): ASCII
 #: letters, digits and `.`, but not `.` or `..` alone (:func:`method_name`); any other byte in it,
@@ -1463,6 +1493,8 @@ def unserved_answer(request: Request) -> Response | None:
     name = method_name(path)
     if name is None:
         return Response(_NOT_FOUND_PAGE, status_code=404, media_type="text/html; charset=utf-8")
+    if request.method == "OPTIONS":
+        return options_answer()
     if name in _ANSWERED_BY_ARGUMENTS:
         if name == "blocks.validate" and request.method == "GET":
             return _err("unsupported_http_method")

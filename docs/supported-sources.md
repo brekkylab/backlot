@@ -1057,7 +1057,9 @@ looks the bucket up first for those too; one refused for its shape is that refus
 
 ### Slack — `/slack/api`
 
-Each method answers on `GET` and `POST` alike, as the real Web API does.
+Each method answers on `GET` and `POST` alike, as the real Web API does, and `PUT`, `PATCH` and
+`DELETE` run it as a `POST` does. A `HEAD` is the `GET` with its body left off, an `OPTIONS` is
+`{"ok":true}` on any method name, whatever the credential, and a `TRACE` is Apache's 405 page.
 
 | Method | Notes |
 |---|---|
@@ -1138,7 +1140,7 @@ that does not resolve. Any other name is `unknown_method` with `req_method`, wha
 credential, `oauth.token` and the `apps.permissions` methods among them, and a path holding a byte
 other than an ASCII letter, a digit or `.` is real's HTML 404 page. A body real refuses is refused
 ahead of the credential and of `unknown_method`, and not read on a path that names no method. Under
-`PUT`, `PATCH` and `DELETE` a body is refused only for a name (`invalid_arg_name`,
+`PUT`, `PATCH`, `DELETE` and `OPTIONS` a body is refused only for a name (`invalid_arg_name`,
 `invalid_array_arg`).
 
 Real answers these otherwise. A caller whose token resolves is left to the router's

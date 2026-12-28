@@ -2079,14 +2079,15 @@ def _some_slack_route_matches(scope: Scope) -> bool:
     lambda scope: (
         scope["method"] in slack.UNSERVED_METHODS
         and scope["path"].startswith("/slack/api/")
-        and not _some_slack_route_matches(scope)
+        and (scope["method"] == "OPTIONS" or not _some_slack_route_matches(scope))
     )
 )
 async def answer_an_unserved_slack_method(request: Request, call_next):
     """A request to a `/slack/api/` path no Slack route matches, by one of
-    ``slack.UNSERVED_METHODS``, is answered as real answers it (``slack.unserved_answer``).
-    Registered before ``parse_slack_form``, which makes it the inner of the two: a query or a body
-    real refuses is refused first, as real refuses it, and a token sent in the body is read here."""
+    ``slack.UNSERVED_METHODS``, and an `OPTIONS` on one a route does, is answered as real answers it
+    (``slack.unserved_answer``). Registered before ``parse_slack_form``, which makes it the inner of
+    the two: a query or a body real refuses is refused first, as real refuses it, and a token sent
+    in the body is read here."""
     answer = slack.unserved_answer(request)
     if answer is not None:
         return answer
@@ -2111,7 +2112,11 @@ async def parse_slack_form(request: Request, call_next):
     `conversations.list` and a method no route here serves: a query name real does not take was
     refused under no token, a bogus one, a bogus `token` query parameter and a user token that
     resolves, and ahead of an unreadable `limit`; an array was refused under a bogus token and the
-    user token."""
+    user token.
+
+    A `PUT`, `PATCH` or `DELETE` then runs the method as a `POST` does (slack.com/api, 2026-10-20).
+    The routes declare `GET` and `POST` alone, so the scope says `POST` while the method runs and
+    the verb sent again after it, for the layers outside this one."""
     method = slack.method_name(request.scope["path"])
     _, error = slack.registered_query(request)
     if request.method != "GET" and error != "invalid_arg_name":
@@ -2142,7 +2147,12 @@ async def parse_slack_form(request: Request, call_next):
     if error is not None:
         request.state.slack_arguments_refused = True
         return JSONResponse({"ok": False, "error": error})
-    return await call_next(request)
+    sent = request.method
+    if sent in ("PUT", "PATCH", "DELETE"):
+        request.scope["method"] = "POST"
+    response = await call_next(request)
+    request.scope["method"] = sent
+    return response
 
 
 @_middleware(lambda scope: _url_path(scope).startswith("/slack/") and scope["method"] == "POST")
@@ -2433,6 +2443,22 @@ async def drop_what_slack_drops_off_the_end_of_a_path(request: Request, call_nex
     if answer is not None:
         return answer
     return await call_next(request)
+
+
+# A `HEAD` on Slack is the `GET` with its body left off, its `Content-Length` included: 163 on
+# `auth.test` under a valid token (slack.com/api, 2026-10-20), and on 2026-12-28 the 85 bytes of
+# `api.test?callback=f&pretty=1` and the 1736 of the 404 page. Registered here, outside the Slack
+# middlewares above, so that each of them reads a `GET`.
+_middleware(lambda scope: scope["method"] == "HEAD" and _url_path(scope).startswith("/slack/api/"))(
+    answer_head_as_the_get_without_its_body
+)
+
+
+@_middleware(lambda scope: scope["method"] == "TRACE" and scope["path"].startswith("/slack/api/"))
+async def refuse_a_trace_on_slack(request: Request, call_next):
+    """Answer a `TRACE` with Apache's 405 page (``slack.TRACE_PAGE``), ahead of the path."""
+    headers = {"Content-Type": "text/html; charset=iso-8859-1"}
+    return Response(slack.TRACE_PAGE, status_code=405, headers=headers)
 
 
 def _notion_brotli(scope: Scope) -> bool:

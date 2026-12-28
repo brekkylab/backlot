@@ -1,10 +1,221 @@
 {
   "source": "confluence",
   "endpoints": [
-    "https://developer.atlassian.com/cloud/confluence/swagger.v3.json"
+    "https://developer.atlassian.com/cloud/confluence/swagger.v3.json",
+    "https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json"
   ],
-  "measured": "2026-12-20",
+  "measured": "2026-12-28",
   "operations": [
+    {
+      "operation": "DELETE /admin-key",
+      "id": "disableAdminKey",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /app/properties/{}",
+      "id": "deleteForgeAppProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /attachments/{}",
+      "id": "deleteAttachment",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /attachments/{}/properties/{}",
+      "id": "deleteAttachmentPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /blogposts/{}",
+      "id": "deleteBlogPost",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /blogposts/{}/permissions",
+      "id": "deleteBlogPostPermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /blogposts/{}/properties/{}",
+      "id": "deleteBlogpostPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /comments/{}/properties/{}",
+      "id": "deleteCommentPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /custom-content/{}",
+      "id": "deleteCustomContent",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /custom-content/{}/properties/{}",
+      "id": "deleteCustomContentPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /databases/{}",
+      "id": "deleteDatabase",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /databases/{}/permissions",
+      "id": "deleteDatabasePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /databases/{}/properties/{}",
+      "id": "deleteDatabasePropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /embeds/{}",
+      "id": "deleteSmartLink",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /embeds/{}/properties/{}",
+      "id": "deleteSmartLinkPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /folders/{}",
+      "id": "deleteFolder",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /folders/{}/permissions",
+      "id": "deleteFolderPermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /folders/{}/properties/{}",
+      "id": "deleteFolderPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /footer-comments/{}",
+      "id": "deleteFooterComment",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /inline-comments/{}",
+      "id": "deleteInlineComment",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /pages/{}",
+      "id": "deletePage",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /pages/{}/permissions",
+      "id": "deletePagePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /pages/{}/properties/{}",
+      "id": "deletePagePropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /slides/{}/permissions",
+      "id": "deleteSlidePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /space-roles/{}",
+      "id": "deleteSpaceRole",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /spaces/{}/classification-level/default",
+      "id": "deleteSpaceDefaultClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /spaces/{}/properties/{}",
+      "id": "deleteSpacePropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /whiteboards/{}",
+      "id": "deleteWhiteboard",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /whiteboards/{}/permissions",
+      "id": "deleteWhiteboardPermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "DELETE /whiteboards/{}/properties/{}",
+      "id": "deleteWhiteboardPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
     {
       "operation": "DELETE /wiki/rest/api/content/{}/label",
       "id": "removeLabelFromContentUsingQueryParameter",
@@ -155,6 +366,1136 @@
     {
       "operation": "DELETE /wiki/rest/atlassian-connect/1/app/module/dynamic",
       "id": "removeModules",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /admin-key",
+      "id": "getAdminKey",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /app/properties",
+      "id": "getForgeAppProperties",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /app/properties/{}",
+      "id": "getForgeAppProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /attachments",
+      "id": "getAttachments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /attachments/{}",
+      "id": "getAttachmentById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /attachments/{}/footer-comments",
+      "id": "getAttachmentComments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /attachments/{}/labels",
+      "id": "getAttachmentLabels",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /attachments/{}/operations",
+      "id": "getAttachmentOperations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /attachments/{}/properties",
+      "id": "getAttachmentContentProperties",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /attachments/{}/properties/{}",
+      "id": "getAttachmentContentPropertiesById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /attachments/{}/thumbnail/download",
+      "id": "getAttachmentThumbnailById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /attachments/{}/versions",
+      "id": "getAttachmentVersions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /attachments/{}/versions/{}",
+      "id": "getAttachmentVersionDetails",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts",
+      "id": "getBlogPosts",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}",
+      "id": "getBlogPostById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/attachments",
+      "id": "getBlogpostAttachments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/classification-level",
+      "id": "getBlogPostClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/custom-content",
+      "id": "getCustomContentByTypeInBlogPost",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/footer-comments",
+      "id": "getBlogPostFooterComments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/inline-comments",
+      "id": "getBlogPostInlineComments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/labels",
+      "id": "getBlogPostLabels",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/likes/count",
+      "id": "getBlogPostLikeCount",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/likes/users",
+      "id": "getBlogPostLikeUsers",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/operations",
+      "id": "getBlogPostOperations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/permissions",
+      "id": "getBlogPostPermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/properties",
+      "id": "getBlogpostContentProperties",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/properties/{}",
+      "id": "getBlogpostContentPropertiesById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/restriction-state",
+      "id": "getBlogPostRestrictionState",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/versions",
+      "id": "getBlogPostVersions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /blogposts/{}/versions/{}",
+      "id": "getBlogPostVersionDetails",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /classification-levels",
+      "id": "getClassificationLevels",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /comments/{}/properties",
+      "id": "getCommentContentProperties",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /comments/{}/properties/{}",
+      "id": "getCommentContentPropertiesById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /custom-content",
+      "id": "getCustomContentByType",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /custom-content/{}",
+      "id": "getCustomContentById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /custom-content/{}/attachments",
+      "id": "getCustomContentAttachments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /custom-content/{}/children",
+      "id": "getChildCustomContent",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /custom-content/{}/footer-comments",
+      "id": "getCustomContentComments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /custom-content/{}/labels",
+      "id": "getCustomContentLabels",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /custom-content/{}/operations",
+      "id": "getCustomContentOperations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /custom-content/{}/properties",
+      "id": "getCustomContentContentProperties",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /custom-content/{}/properties/{}",
+      "id": "getCustomContentContentPropertiesById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /custom-content/{}/versions",
+      "id": "getCustomContentVersions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /custom-content/{}/versions/{}",
+      "id": "getCustomContentVersionDetails",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /data-policies/metadata",
+      "id": "getDataPolicyMetadata",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /data-policies/spaces",
+      "id": "getDataPolicySpaces",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}",
+      "id": "getDatabaseById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/ancestors",
+      "id": "getDatabaseAncestors",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/classification-level",
+      "id": "getDatabaseClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/descendants",
+      "id": "getDatabaseDescendants",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/direct-children",
+      "id": "getDatabaseDirectChildren",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/entries",
+      "id": "getDatabaseEntries",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/entries/{}",
+      "id": "getDatabaseEntryById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/fields",
+      "id": "getDatabaseFields",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/operations",
+      "id": "getDatabaseOperations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/permissions",
+      "id": "getDatabasePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/properties",
+      "id": "getDatabaseContentProperties",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/properties/{}",
+      "id": "getDatabaseContentPropertiesById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/restriction-state",
+      "id": "getDatabaseRestrictionState",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /databases/{}/views",
+      "id": "getDatabaseViews",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /embeds/{}",
+      "id": "getSmartLinkById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /embeds/{}/ancestors",
+      "id": "getSmartLinkAncestors",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /embeds/{}/descendants",
+      "id": "getSmartLinkDescendants",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /embeds/{}/direct-children",
+      "id": "getSmartLinkDirectChildren",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /embeds/{}/operations",
+      "id": "getSmartLinkOperations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /embeds/{}/properties",
+      "id": "getSmartLinkContentProperties",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /embeds/{}/properties/{}",
+      "id": "getSmartLinkContentPropertiesById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /folders/{}",
+      "id": "getFolderById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /folders/{}/ancestors",
+      "id": "getFolderAncestors",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /folders/{}/descendants",
+      "id": "getFolderDescendants",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /folders/{}/direct-children",
+      "id": "getFolderDirectChildren",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /folders/{}/operations",
+      "id": "getFolderOperations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /folders/{}/permissions",
+      "id": "getFolderPermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /folders/{}/properties",
+      "id": "getFolderContentProperties",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /folders/{}/properties/{}",
+      "id": "getFolderContentPropertiesById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /folders/{}/restriction-state",
+      "id": "getFolderRestrictionState",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /footer-comments",
+      "id": "getFooterComments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /footer-comments/{}",
+      "id": "getFooterCommentById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /footer-comments/{}/children",
+      "id": "getFooterCommentChildren",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /footer-comments/{}/likes/count",
+      "id": "getFooterLikeCount",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /footer-comments/{}/likes/users",
+      "id": "getFooterLikeUsers",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /footer-comments/{}/operations",
+      "id": "getFooterCommentOperations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /footer-comments/{}/versions",
+      "id": "getFooterCommentVersions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /footer-comments/{}/versions/{}",
+      "id": "getFooterCommentVersionDetails",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /inline-comments",
+      "id": "getInlineComments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /inline-comments/{}",
+      "id": "getInlineCommentById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /inline-comments/{}/children",
+      "id": "getInlineCommentChildren",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /inline-comments/{}/likes/count",
+      "id": "getInlineLikeCount",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /inline-comments/{}/likes/users",
+      "id": "getInlineLikeUsers",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /inline-comments/{}/operations",
+      "id": "getInlineCommentOperations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /inline-comments/{}/versions",
+      "id": "getInlineCommentVersions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /inline-comments/{}/versions/{}",
+      "id": "getInlineCommentVersionDetails",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /labels",
+      "id": "getLabels",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /labels/{}/attachments",
+      "id": "getLabelAttachments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /labels/{}/blogposts",
+      "id": "getLabelBlogPosts",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /labels/{}/pages",
+      "id": "getLabelPages",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages",
+      "id": "getPages",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}",
+      "id": "getPageById",
+      "status": "implemented",
+      "params": {
+        "get-draft": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-collaborators": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-direct-children": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-favorited-by-current-user-status": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-labels": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-likes": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-operations": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-properties": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-version": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-versions": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-webresources": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "status": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "version": {
+          "kind": "missing_param",
+          "severity": "gap"
+        }
+      }
+    },
+    {
+      "operation": "GET /pages/{}/ancestors",
+      "id": "getPageAncestors",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/attachments",
+      "id": "getPageAttachments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/children",
+      "id": "getChildPages",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/classification-level",
+      "id": "getPageClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/custom-content",
+      "id": "getCustomContentByTypeInPage",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/descendants",
+      "id": "getPageDescendants",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/direct-children",
+      "id": "getPageDirectChildren",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/footer-comments",
+      "id": "getPageFooterComments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/inline-comments",
+      "id": "getPageInlineComments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/labels",
+      "id": "getPageLabels",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/likes/count",
+      "id": "getPageLikeCount",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/likes/users",
+      "id": "getPageLikeUsers",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/operations",
+      "id": "getPageOperations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/permissions",
+      "id": "getPagePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/properties",
+      "id": "getPageContentProperties",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/properties/{}",
+      "id": "getPageContentPropertiesById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/restriction-state",
+      "id": "getPageRestrictionState",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/versions",
+      "id": "getPageVersions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /pages/{}/versions/{}",
+      "id": "getPageVersionDetails",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /slides/{}/permissions",
+      "id": "getSlidePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /slides/{}/restriction-state",
+      "id": "getSlideRestrictionState",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /space-permissions",
+      "id": "getAvailableSpacePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /space-permissions/transition/combinations",
+      "id": "listSpacePermissionCombinations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /space-permissions/transition/tasks/{}",
+      "id": "getSpacePermissionTransitionTaskStatus",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /space-role-mode",
+      "id": "getSpaceRoleMode",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /space-roles",
+      "id": "getAvailableSpaceRoles",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /space-roles/{}",
+      "id": "getSpaceRolesById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /spaces",
+      "id": "getSpaces",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /spaces/{}",
+      "id": "getSpaceById",
+      "status": "implemented",
+      "params": {
+        "description-format": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-icon": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-labels": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-operations": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-permissions": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-properties": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-role-assignments": {
+          "kind": "missing_param",
+          "severity": "gap"
+        }
+      }
+    },
+    {
+      "operation": "GET /spaces/{}/blogposts",
+      "id": "getBlogPostsInSpace",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /spaces/{}/classification-level/default",
+      "id": "getSpaceDefaultClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /spaces/{}/content/labels",
+      "id": "getSpaceContentLabels",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /spaces/{}/custom-content",
+      "id": "getCustomContentByTypeInSpace",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /spaces/{}/labels",
+      "id": "getSpaceLabels",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /spaces/{}/operations",
+      "id": "getSpaceOperations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /spaces/{}/pages",
+      "id": "getPagesInSpace",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /spaces/{}/permissions",
+      "id": "getSpacePermissionsAssignments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /spaces/{}/properties",
+      "id": "getSpaceProperties",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /spaces/{}/properties/{}",
+      "id": "getSpacePropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /spaces/{}/role-assignments",
+      "id": "getSpaceRoleAssignments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /tasks",
+      "id": "getTasks",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /tasks/{}",
+      "id": "getTaskById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /whiteboards/{}",
+      "id": "getWhiteboardById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /whiteboards/{}/ancestors",
+      "id": "getWhiteboardAncestors",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /whiteboards/{}/classification-level",
+      "id": "getWhiteboardClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /whiteboards/{}/descendants",
+      "id": "getWhiteboardDescendants",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /whiteboards/{}/direct-children",
+      "id": "getWhiteboardDirectChildren",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /whiteboards/{}/operations",
+      "id": "getWhiteboardOperations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /whiteboards/{}/permissions",
+      "id": "getWhiteboardPermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /whiteboards/{}/properties",
+      "id": "getWhiteboardContentProperties",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /whiteboards/{}/properties/{}",
+      "id": "getWhiteboardContentPropertiesById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "GET /whiteboards/{}/restriction-state",
+      "id": "getWhiteboardRestrictionState",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"
@@ -707,6 +2048,314 @@
       "severity": "gap"
     },
     {
+      "operation": "PATCH /databases/{}/entries",
+      "id": "updateDatabaseEntries",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /admin-key",
+      "id": "enableAdminKey",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /attachments/{}/properties",
+      "id": "createAttachmentProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /blogposts",
+      "id": "createBlogPost",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /blogposts/{}/classification-level/reset",
+      "id": "postBlogPostClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /blogposts/{}/permissions",
+      "id": "addBlogPostPermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /blogposts/{}/properties",
+      "id": "createBlogpostProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /blogposts/{}/redact",
+      "id": "postRedactBlog",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /comments/{}/properties",
+      "id": "createCommentProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /content/convert-ids-to-types",
+      "id": "convertContentIdsToContentTypes",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /custom-content",
+      "id": "createCustomContent",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /custom-content/{}/properties",
+      "id": "createCustomContentProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /databases",
+      "id": "createDatabase",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /databases/{}/classification-level/reset",
+      "id": "postDatabaseClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /databases/{}/entries",
+      "id": "createDatabaseEntries",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /databases/{}/permissions",
+      "id": "addDatabasePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /databases/{}/properties",
+      "id": "createDatabaseProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /embeds",
+      "id": "createSmartLink",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /embeds/{}/properties",
+      "id": "createSmartLinkProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /folders",
+      "id": "createFolder",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /folders/{}/permissions",
+      "id": "addFolderPermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /folders/{}/properties",
+      "id": "createFolderProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /footer-comments",
+      "id": "createFooterComment",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /inline-comments",
+      "id": "createInlineComment",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /pages",
+      "id": "createPage",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /pages/{}/classification-level/reset",
+      "id": "postPageClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /pages/{}/permissions",
+      "id": "addPagePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /pages/{}/properties",
+      "id": "createPageProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /pages/{}/redact",
+      "id": "postRedactPage",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /slides/{}/permissions",
+      "id": "addSlidePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /space-permissions/transition/access-removals",
+      "id": "bulkRemoveSpacePermissionAccess",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /space-permissions/transition/combinations",
+      "id": "generateSpacePermissionCombinations",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /space-permissions/transition/role-assignments",
+      "id": "bulkAssignSpacePermissionRoles",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /space-roles",
+      "id": "createSpaceRole",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /spaces",
+      "id": "createSpace",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /spaces/{}/properties",
+      "id": "createSpaceProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /spaces/{}/role-assignments",
+      "id": "setSpaceRoleAssignments",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /user/access/check-access-by-email",
+      "id": "checkAccessByEmail",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /user/access/invite-by-email",
+      "id": "inviteByEmail",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /users-bulk",
+      "id": "createBulkUserLookup",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /whiteboards",
+      "id": "createWhiteboard",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /whiteboards/{}/classification-level/reset",
+      "id": "postWhiteboardClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /whiteboards/{}/permissions",
+      "id": "addWhiteboardPermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "POST /whiteboards/{}/properties",
+      "id": "createWhiteboardProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
       "operation": "POST /wiki/rest/api/audit",
       "id": "createAuditRecord",
       "status": "missing",
@@ -891,6 +2540,258 @@
     {
       "operation": "POST /wiki/rest/atlassian-connect/1/app/module/dynamic",
       "id": "registerModules",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /app/properties/{}",
+      "id": "putForgeAppProperty",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /attachments/{}/properties/{}",
+      "id": "updateAttachmentPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /blogposts/{}",
+      "id": "updateBlogPost",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /blogposts/{}/classification-level",
+      "id": "putBlogPostClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /blogposts/{}/permissions",
+      "id": "setBlogPostPermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /blogposts/{}/properties/{}",
+      "id": "updateBlogpostPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /blogposts/{}/restriction-state",
+      "id": "setBlogPostRestrictionState",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /comments/{}/properties/{}",
+      "id": "updateCommentPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /custom-content/{}",
+      "id": "updateCustomContent",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /custom-content/{}/properties/{}",
+      "id": "updateCustomContentPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /databases/{}/classification-level",
+      "id": "putDatabaseClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /databases/{}/permissions",
+      "id": "setDatabasePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /databases/{}/properties/{}",
+      "id": "updateDatabasePropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /databases/{}/restriction-state",
+      "id": "setDatabaseRestrictionState",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /embeds/{}/properties/{}",
+      "id": "updateSmartLinkPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /folders/{}/permissions",
+      "id": "setFolderPermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /folders/{}/properties/{}",
+      "id": "updateFolderPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /folders/{}/restriction-state",
+      "id": "setFolderRestrictionState",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /footer-comments/{}",
+      "id": "updateFooterComment",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /inline-comments/{}",
+      "id": "updateInlineComment",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /pages/{}",
+      "id": "updatePage",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /pages/{}/classification-level",
+      "id": "putPageClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /pages/{}/permissions",
+      "id": "setPagePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /pages/{}/properties/{}",
+      "id": "updatePagePropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /pages/{}/restriction-state",
+      "id": "setPageRestrictionState",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /pages/{}/title",
+      "id": "updatePageTitle",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /slides/{}/permissions",
+      "id": "setSlidePermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /slides/{}/restriction-state",
+      "id": "setSlideRestrictionState",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /space-roles/{}",
+      "id": "updateSpaceRole",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /spaces/{}/classification-level/default",
+      "id": "putSpaceDefaultClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /spaces/{}/properties/{}",
+      "id": "updateSpacePropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /tasks/{}",
+      "id": "updateTask",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /whiteboards/{}/classification-level",
+      "id": "putWhiteboardClassificationLevel",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /whiteboards/{}/permissions",
+      "id": "setWhiteboardPermissions",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /whiteboards/{}/properties/{}",
+      "id": "updateWhiteboardPropertyById",
+      "status": "missing",
+      "kind": "missing_operation",
+      "severity": "gap"
+    },
+    {
+      "operation": "PUT /whiteboards/{}/restriction-state",
+      "id": "setWhiteboardRestrictionState",
       "status": "missing",
       "kind": "missing_operation",
       "severity": "gap"

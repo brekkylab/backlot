@@ -3942,6 +3942,33 @@ def _confluence_envelope(status_code: int, message: str) -> dict:
     return {"statusCode": status_code, "message": message}
 
 
+def v2_error(status: int, code: str, title: str, detail: str | None = None) -> AtlassianError:
+    """A Confluence v2 REST API error response in its ``errors`` envelope:
+    ``{"errors":[{"status":…,"code":…,"title":…,"detail":…}]}``, matching the shape measured on
+    Confluence Cloud 2026-10-25 and 2026-11-28 (see :func:`_multipart_failure`)."""
+    return AtlassianError(
+        status, {"errors": [{"status": status, "code": code, "title": title, "detail": detail}]}
+    )
+
+
+def v2_not_found(kind: str, raw_id: str) -> AtlassianError:
+    """Confluence v2's 404 for a missing ``kind`` (``"page"`` or ``"space"``) id."""
+    return v2_error(404, "NOT_FOUND", f"Cannot find a {kind} with id [{raw_id}]")
+
+
+def v2_invalid_param(
+    name: str, value: str, expected_type: str, *, detail: str | None = None
+) -> AtlassianError:
+    """Confluence v2's 400 for a path or query parameter that does not match ``expected_type``."""
+    return v2_error(
+        400,
+        "INVALID_REQUEST_PARAMETER",
+        f"Provided value {{{value}}} for '{name}' is not the correct type. "
+        f"Expected type is {expected_type}.",
+        detail=detail,
+    )
+
+
 def http_body(path: str, exc, query=None, method: str = "GET") -> dict:
     """The refusal body for a served route, in the product's own envelope — Confluence's two members
     (:func:`_confluence_envelope`) under `/wiki`, Jira's two (:func:`_jira_envelope`) elsewhere.

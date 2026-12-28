@@ -560,6 +560,68 @@ def _version(request: Request) -> str:
     return selected_api_version(request) or DEFAULT_API_VERSION
 
 
+# The routes that read the `vnd` of a GitHub media type in any letter case; the others read it in
+# lower case only (:func:`_unwritable_accept`).
+_ANY_CASE_VND_ROUTES = frozenset(
+    {
+        "/github/repos/{owner}/{repo}/contents",
+        "/github/repos/{owner}/{repo}/contents/{path:path}",
+        "/github/repos/{owner}/{repo}/pulls",
+        "/github/repos/{owner}/{repo}/pulls/{number}",
+    }
+)
+
+
+def _unwritable_accept(request: Request) -> str | None:
+    """``Accept`` as sent where no member of it is a type GitHub writes, or None.
+
+    Measured against api.github.com on 2026-12-27 with a token. `application/xml` was the 415 on a
+    `GET` of 43 paths, listings, single resources and searches among them, and on a `HEAD` of six;
+    code search served it. An `Authorization` that resolves to no one is refused ahead of it, and an
+    unsupported version and a missing credential after it (2026-10-19 and 2026-11-28).
+
+    GitHub writes `application/json`, `*/json`, `application/*`, `text/*` and `*/*`, at `q=0` too,
+    and `application/vnd.github` with anything after it. A member with no `/` is not read: `foo` was
+    served, and `text/html, foo` refused. `application/VND.github+json` was served on the routes of
+    :data:`_ANY_CASE_VND_ROUTES` and refused on 27 other paths; on a pull, `VND` with `patch` was
+    refused, where `diff`, `raw`, `html` and a name GitHub does not know were served. Two `Accept`
+    headers are named as one value, joined with a comma and a space (2026-12-28).
+    """
+    if request.url.path == CODE_SEARCH_PATH:
+        return None
+    route = getattr(request.scope.get("route"), "path", None)
+    members = [member[1] for member in _accept_members(request) if "/" in member[1]]
+    for media in members:
+        lower = media.lower()
+        if lower in ("application/json", "*/json", "application/*", "text/*", "*/*"):
+            return None
+        if lower.startswith("application/vnd.github") and (
+            media.partition("/")[2].startswith("vnd")
+            or route in _ANY_CASE_VND_ROUTES
+            and not (route.endswith("/pulls/{number}") and lower.endswith(".patch"))
+        ):
+            return None
+    return ", ".join(request.headers.getlist("accept")) if members else None
+
+
+async def _validate_accept(request: Request) -> None:
+    accept = _unwritable_accept(request)
+    if accept is None:
+        return
+    message = f"Unsupported 'Accept' header: '{accept}'. Must accept 'application/json'."
+    exc = HTTPException(
+        status_code=415,
+        detail=message,
+        headers={"Vary": "Accept-Encoding, Accept, X-Requested-With"},
+    )
+    exc.github_body = {
+        "message": message,
+        "documentation_url": "https://docs.github.com/v3/media",
+        "status": "415",
+    }
+    raise exc
+
+
 async def _validate_api_version(request: Request) -> None:
     """400 a pinned version that does not exist — ahead of a missing credential and the owner check.
 
@@ -1558,6 +1620,9 @@ async def refuse_an_unserved_operation(request: Request) -> None:
     """
     if not is_an_unserved_operation(request.method, request.scope["path"]):
         return
+    if request.scope["path"] == "/github/zen" and _unwritable_accept(request) is not None:
+        await _validate_bad_credential(request)
+        await _validate_accept(request)
     if _deletes_the_installation_token(request):
         request.state.github_unserved_refusal = "reported"
         await _validate_bad_credential(request)
@@ -2623,17 +2688,18 @@ router = APIRouter(
     prefix="/github",
     tags=["github"],
     # Order is the answering order: real resolves a credential that arrived before it looks at the
-    # version or the path, refuses a request line or path too long for it next, and then an
-    # unsupported API version as a malformed request — ahead of a MISSING credential and of the
-    # owner the path names — and the repo's spelling is resolved last, so never for a request that
-    # fails one of the four ahead of it. A path no route matches is 404 ahead of the credential, the
-    # version and the owner on real (measured 2026-09-17 on an unrouted path and on a nonexistent
+    # version or the path, refuses a request line or path too long for it next, then an `Accept` it
+    # cannot write, and then an unsupported API version as a malformed request — ahead of a MISSING
+    # credential and of the owner the path names. The repo's spelling is resolved last, never for a
+    # request refused earlier. A path no route matches is 404 ahead of the credential, the version
+    # and the owner on real (measured 2026-09-17 on an unrouted path and on a nonexistent
     # subresource) and ahead of a long request line (2026-10-29, a target of 8,191 bytes), and a
     # router-wide dependency does not run for one either.
     dependencies=[
         Depends(_refuse_an_anonymous_caller),
         Depends(_validate_bad_credential),
         Depends(_refuse_a_long_line_or_path),
+        Depends(_validate_accept),
         Depends(_validate_api_version),
         Depends(_validate_path_owner),
         Depends(_canonical_path_repo),
@@ -2827,6 +2893,8 @@ def media_type_header(request: Request, status_code: int) -> str | None:
     token; it keeps none, as do code search's other answers and the other statuses this server
     answers.
     """
+    if status_code == 415:
+        return "unknown"
     if (
         request.method == "OPTIONS"
         or request.url.path == CODE_SEARCH_PATH

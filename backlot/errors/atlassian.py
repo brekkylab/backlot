@@ -1160,6 +1160,15 @@ def start_too_large() -> AtlassianError:
     )
 
 
+def removed_endpoint() -> AtlassianError:
+    """The 410 of a v1 read Confluence has removed
+    (``backlot.routers.atlassian._refuse_a_removed_read`` says when), the body as Confluence Cloud
+    answered it on 2026-12-28."""
+    return _service_refusal(
+        410, "pagesmodes.GoneException", "This deprecated endpoint has been removed."
+    )
+
+
 def trashed_content_in_space() -> AtlassianError:
     """`content`'s 403 (``backlot.routers.atlassian.confluence_content_list`` says when), the body
     as Confluence Cloud answered it on 2026-12-09."""

@@ -6626,11 +6626,9 @@ def test_github_raw_media_type_returns_the_bytes(gh_client, gh_admin_h, gh_org):
         for accept in _RAW_ACCEPT
         for url, (ctype, body) in endpoints.items()
     }
-    # The four routes accepting uppercase VND (see `_unwritable_accept`).
+    # These four read `vnd` in any letter case (`_ANY_CASE_VND_ROUTES`).
     pulls = f"/github/repos/{gh_org}/gateway/pulls"
     contents = f"/github/repos/{gh_org}/codebase/contents"
-    from backlot import synth
-
     any_case = {
         url: c.get(url, headers={**gh_admin_h, "Accept": "application/VND.github.raw"})
         for url in (

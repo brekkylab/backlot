@@ -557,7 +557,8 @@ def _version(request: Request) -> str:
     return selected_api_version(request) or DEFAULT_API_VERSION
 
 
-# Routes that read the vnd portion of GitHub media types in any letter case.
+# The routes that read the `vnd` of a GitHub media type in any letter case; the others read it in
+# lower case only (:func:`_unwritable_accept`).
 _ANY_CASE_VND_ROUTES = frozenset(
     {
         "/github/repos/{owner}/{repo}/contents",
@@ -569,19 +570,19 @@ _ANY_CASE_VND_ROUTES = frozenset(
 
 
 def _unwritable_accept(request: Request) -> str | None:
-    """The unsupported Accept header when no member is writable, or None.
+    """``Accept`` as sent where no member of it is a type GitHub writes, or None.
 
-    Per reviewer measurements on api.github.com on 2026-12-27 with a token, XML was refused
-    on 43 GET and six HEAD paths, with code search the exception. An invalid bearer is refused
-    before Accept; an unsupported version and a missing credential after it (2026-10-19 and
-    2026-11-28). JSON, */json, application/*, text/* and */* are writable even at q=0, as
-    is application/vnd.github with a suffix. A member without "/" is ignored: foo alone was
-    served, text/html with foo refused. Uppercase VND was accepted on the four routes above
-    and refused on 27 others; on a pull, uppercase VND with patch was refused while diff,
-    raw, html and unknown representation names were served. These results supersede the
-    older uppercase VND/diff refusal measurement for pulls on 2026-10-21.
-    Separate repeated Accept fields echo both values joined with comma-space in a 415
-    (anonymous repository GET, 2026-12-26).
+    Measured against api.github.com on 2026-12-27 with a token. `application/xml` was the 415 on a
+    `GET` of 43 paths, listings, single resources and searches among them, and on a `HEAD` of six;
+    code search served it. An `Authorization` that resolves to no one is refused ahead of it, and an
+    unsupported version and a missing credential after it (2026-10-19 and 2026-11-28).
+
+    GitHub writes `application/json`, `*/json`, `application/*`, `text/*` and `*/*`, at `q=0` too,
+    and `application/vnd.github` with anything after it. A member with no `/` is not read: `foo` was
+    served, and `text/html, foo` refused. `application/VND.github+json` was served on the routes of
+    :data:`_ANY_CASE_VND_ROUTES` and refused on 27 other paths; on a pull, `VND` with `patch` was
+    refused, where `diff`, `raw`, `html` and a name GitHub does not know were served. Two `Accept`
+    headers are named as one value, joined with a comma and a space (2026-12-28).
     """
     if request.url.path == CODE_SEARCH_PATH:
         return None
@@ -2665,7 +2666,7 @@ router = APIRouter(
     prefix="/github",
     tags=["github"],
     # Order is the answering order: real resolves a credential that arrived before it looks at the
-    # version or the path, refuses a request line or path too long for it next, then an Accept it
+    # version or the path, refuses a request line or path too long for it next, then an `Accept` it
     # cannot write, and then an unsupported API version as a malformed request — ahead of a MISSING
     # credential and of the owner the path names. The repo's spelling is resolved last, never for a
     # request refused earlier. A path no route matches is 404 ahead of the credential, the version

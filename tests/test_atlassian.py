@@ -15494,21 +15494,23 @@ def _removed_read_answer(
     path = f"/atlassian/wiki/rest/api/{path.format(**keys)}"
 
     def answer():
-        r = client.request(method, path, headers={**authorization, **sent})
-        return r, {k: v for k, v in r.headers.items() if k != "x-confluence-request-time"}
+        return client.request(method, path, headers={**authorization, **sent})
 
-    before, before_headers = answer()
+    now = time.time()
     with monkeypatch.context() as patched:
+        # `date` and `x-confluence-request-time` read the clock
+        patched.setattr(time, "time", lambda: now)
+        before = answer()
         patched.setattr(routers_atlassian.get_settings(), "confluence_v1_reads_removed", True)
-        after, after_headers = answer()
+        after = answer()
     assert before.status_code == served, before.text
     if removed is None:
         assert (after.status_code, after.content) == (served, before.content)
-        assert after_headers == before_headers
+        assert after.headers == before.headers
         return
     assert after.status_code == 410, after.text
-    assert (after.content, after_headers.get("content-type")) == removed
-    assert not {"deprecation", "link", "warning"} & after_headers.keys()
+    assert (after.content, after.headers.get("content-type")) == removed
+    assert not {"deprecation", "link", "warning"} & after.headers.keys()
 
 
 def test_confluence_refuses_the_v1_reads_set_as_removed(client, admin_h, keys, monkeypatch):

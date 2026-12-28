@@ -4954,6 +4954,40 @@ def test_byo_a_jira_provider_appended_in_a_later_batch_is_refused(tmp_path):
 
 
 @pytest.mark.windows
+def test_byo_a_confluence_page_is_not_below_itself(tmp_path):
+    """Each row is a corpus as its pages' parents, and the start of the import's refusal."""
+    refusal = "confluence '{}': parent '{}' is the page itself or a page below it"
+    rows = [
+        ({"a": None, "b": "a", "c": "b", "d": "b"}, None),
+        ({"a": "a"}, refusal.format("a", "a")),
+        ({"a": "b", "b": "a"}, refusal.format("a", "b")),
+        ({"a": "b", "b": "c", "c": "a"}, refusal.format("a", "b")),
+        ({"a": None, "b": "a", "c": "d", "d": "d"}, refusal.format("d", "d")),
+    ]
+    page = {"source_type": "confluence", "space": "eng", "content": "c", "author_email": "a@x.com"}
+    got = []
+    for n, (parents, _) in enumerate(rows):
+        records = [
+            {**page, "doc_id": d, "title": d, **({"parent": p} if p else {})}
+            for d, p in parents.items()
+        ]
+        settings = Settings(data_dir=tmp_path / str(n))
+        try:
+            load(_write(tmp_path, records), settings)
+        except SystemExit as e:
+            got.append((parents, str(e).partition(", and")[0]))
+            continue
+        conn = store.connect_ro(settings.db_path)
+        served = conn.execute(
+            "SELECT kid.title, page.title FROM confluence_pages kid "
+            "LEFT JOIN confluence_pages page ON page.id = kid.parent_id"
+        ).fetchall()
+        conn.close()
+        got.append((dict(map(tuple, served)), None))
+    assert got == rows
+
+
+@pytest.mark.windows
 def test_byo_a_notion_parent_must_name_an_imported_page(tmp_path):
     """notion was the one hierarchy source that stored a parent without checking it: its id is a
     pure hash, which answers for a page that does not exist as readily as for one that does, so the

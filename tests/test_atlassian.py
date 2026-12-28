@@ -88,10 +88,11 @@ def test_jira_processes_a_credential_it_cannot_resolve_as_anonymous(client, admi
     the signed-in body less `serverTime`, on v2 and v3 (see `jira_server_info`)."""
     projects = client.get("/atlassian/rest/api/3/project/search", headers=headers)
     assert projects.status_code == 200 and projects.json()["values"] == []
-    found = client.get(
-        "/atlassian/rest/api/3/search/jql", headers=headers, params={"jql": "project = payments"}
-    )
-    assert found.status_code == 200 and found.json()["issues"] == []
+    found = {}
+    for jql in ("project = payments", "NOT project = nosuch", "project = nosuch OR text ~ latency"):
+        r = client.get("/atlassian/rest/api/3/search/jql", headers=headers, params={"jql": jql})
+        found[jql] = (r.status_code, r.json()["issues"])
+    assert found == {jql: (200, []) for jql in found}
     issue = client.get("/atlassian/rest/api/3/issue/ABC-1", headers=headers)
     assert issue.status_code == 404
     # Jira's own envelope, two members and no more (`errors.atlassian.http_body`)
@@ -2265,9 +2266,23 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         (f"reporter != {ann} AND reporter != {cy}", []),
         ("creator is not EMPTY AND creator = currentUser()", ["bo's"]),
         (f"assignee is not EMPTY AND assignee = {ann}", ["ann's"]),
-        # a clause beside a `NOT` is not read, and the words `text ~` searches for are no clause
         ("NOT (reporter = nobody)", ["ann's", "bo's", "nobody's"]),
         ("NOT creator = nobody", ["ann's", "bo's", "nobody's"]),
+        # a `NOT` keeps what the negated operator keeps, on each reader's fields
+        (f"NOT assignee = {ann}", ["bo's"]),
+        (f"NOT assignee not in ({ann})", ["ann's"]),
+        ("NOT assignee is EMPTY", ["ann's", "bo's"]),
+        (f"NOT reporter = {ann}", ["bo's"]),
+        ("NOT creator != currentUser()", ["bo's"]),
+        ("NOT key in ({ann_key}, {bo_key})", ["nobody's"]),
+        ("NOT status = Done", ["ann's", "bo's"]),
+        ("NOT priority < High", ["ann's", "bo's"]),
+        ("NOT labels = v2", ["nobody's"]),
+        ("NOT component is not EMPTY", ["nobody's"]),
+        ("NOT (assignee = currentUser() OR status = Done)", ["ann's"]),
+        ("(assignee is EMPTY OR labels = v2)", ["ann's", "nobody's"]),
+        ("(priority > High OR resolution = Done)", ["bo's", "nobody's"]),
+        # the words `text ~` searches for are no clause
         ('text ~ "creator is null"', ["ann's"]),
         ("key = {ann_key}", ["ann's"]),
         ("key = {ann_key_lower}", ["ann's"]),
@@ -2743,9 +2758,15 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         ("status = Done AND assignee was currentUser()", ["created bo's"]),
         ("status = Done AND assignee was not currentUser()", []),
         ("(assignee was currentUser() AND status = Done)", ["created bo's"]),
-        # left unread, so every issue stays: an `OR` or a `NOT`, a time or an author
-        ("(assignee was currentUser() OR assignee was EMPTY)", everyone),
-        ("NOT assignee was currentUser()", everyone),
+        (
+            "(assignee was currentUser() OR assignee was EMPTY)",
+            order(*set(was_bo) | set(was_empty)),
+        ),
+        ("NOT assignee was currentUser()", never_bo),
+        ("NOT assignee was not in (currentUser())", was_bo),
+        ("NOT assignee changed", order(*set(everyone) - set(changed))),
+        # left unread, so every issue stays, under a `NOT` too: a time or an author
+        ("NOT assignee changed by nosuchuser", everyone),
         ("assignee was currentUser() by nosuchuser", everyone),
         ("assignee was in (currentUser()) by nosuchuser", everyone),
         ('assignee was currentUser() after "2026-11-29"', everyone),
@@ -2872,8 +2893,13 @@ def test_jira_search_filters_on_the_assignee_history_clauses(tmp_path, monkeypat
         for clause in ("status = Done", 'assignee = "bo.kim@x.com"', "assignee was currentUser()"):
             search(clause, tokens["bo.kim@x.com"])
         assert looked_up == []
-        search("assignee was nosuchuser AND assignee changed to other", tokens["bo.kim@x.com"])
-        assert len(looked_up) == 1
+        for joined in ("AND", "OR"):
+            looked_up.clear()
+            search(
+                f"(assignee was nosuchuser {joined} assignee changed to other)",
+                tokens["bo.kim@x.com"],
+            )
+            assert len(looked_up) == 1
 
 
 def test_jira_text_search_pages_past_a_thousand_issues(tmp_path):
@@ -3051,7 +3077,9 @@ def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
         ('created >= "16/Nov/26"', []),
         ('created < "2026-11-01" AND summary ~ september', ["september"]),
         ('created < "2026-11-01" AND summary ~ november', []),
-        ('(created < "2026-02-01" OR updated < "2026-02-01")', every),
+        ('(created < "2026-02-01" OR updated < "2026-02-01")', []),
+        ('(created < "2026-11-01" OR updated >= -3h)', ["recent", "september"]),
+        ('NOT created < "2026-11-01"', ["november", "recent"]),
         ('NOT created < "2026-02-01"', every),
         ('summary ~ "created < 2026"', []),
     ]
@@ -3230,7 +3258,8 @@ def test_jira_search_filters_on_date_clauses(tmp_path, monkeypatch):
 def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals(tmp_path):
     """Each row is a whole `jql` and the summaries of the issues it keeps; real reads the field
     name in quotes or in capitals as bare, as `_jql_field` records. What each operator and a
-    project's id keep is at `_project_from_jql`."""
+    project's id keep is at `_project_from_jql`, and what `OR`, `NOT` and `!~` do at
+    `_jql_tree_test`."""
     pay_id, ops_id = synth.github_user_id("pay"), synth.github_user_id("ops")
     corpus = [
         {
@@ -3270,7 +3299,45 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
         (f"project in ({ops_id}, nosuch)", ["in ops"]),
         (f"project != {pay_id}", ["in misc", "in ops"]),
         ("project = 99999", []),
-        ("project = pay AND (labels = a OR labels = b)", ["in pay"]),
+        ("project = pay AND (labels = a OR labels = b)", []),
+        ("project = nosuch OR project = pay", ["in pay"]),
+        ("project = pay || project = ops", ["in ops", "in pay"]),
+        ("project = pay OR text ~ ops", ["in ops", "in pay"]),
+        ("text ~ ops OR project = pay", ["in ops", "in pay"]),
+        ("project = nosuch OR text ~ ops", ["in ops"]),
+        ("project = nosuch OR summary ~ ops", ["in ops"]),
+        ("project in (pay, ops) AND (text ~ pay OR text ~ misc)", ["in pay"]),
+        ("project in (pay, ops) AND (summary ~ ops OR summary ~ pay)", ["in ops", "in pay"]),
+        ("NOT project = pay", ["in misc", "in ops"]),
+        ("!project = pay", ["in misc", "in ops"]),
+        ("NOT project = nosuch", ["in misc", "in ops", "in pay"]),
+        ("NOT NOT project = pay", ["in pay"]),
+        ("NOT (project = pay OR project = ops)", ["in misc"]),
+        ("NOT (project = pay AND summary ~ pay)", ["in misc", "in ops"]),
+        ("NOT (project = pay OR NOT (project = ops OR summary ~ misc))", ["in misc", "in ops"]),
+        ("project = ops OR project = pay AND summary ~ misc", ["in ops"]),
+        ("project = pay AND summary ~ misc OR project = ops", ["in ops"]),
+        ("(project = ops OR project = pay) AND summary ~ misc", []),
+        ("project in (pay, ops) AND NOT summary ~ ops", ["in pay"]),
+        ("project in (pay, ops) AND summary !~ ops", ["in pay"]),
+        ('"summary" !~ "ops" ORDER BY key', ["in misc", "in pay"]),
+        ("NOT summary !~ ops", ["in ops"]),
+        # `summary` reads the title and `description` the body: `c` is in every body and no title
+        ("project = pay AND summary !~ c", ["in pay"]),
+        ("project = nosuch OR summary ~ c", []),
+        ("project = pay AND description !~ c", []),
+        ("project = pay AND NOT description ~ ops", ["in pay"]),
+        ("project = nosuch OR description ~ ops", []),
+        # a negated `text` clause keeps nothing, where a negated `summary` one keeps the rest
+        ("project in (pay, ops) AND NOT text ~ ops", []),
+        ("project in (pay, ops) AND text !~ ops", []),
+        ("project = pay OR text !~ ops", ["in pay"]),
+        ("NOT text !~ ops", ["in ops"]),
+        # a clause that is not read only widens the answer, on either side and under a `NOT`
+        ("project = pay AND votes > 3", ["in pay"]),
+        ("project = pay AND NOT votes > 3", ["in pay"]),
+        ("project = pay OR votes > 3", ["in misc", "in ops", "in pay"]),
+        ("NOT (project = pay OR votes > 3)", ["in misc", "in ops"]),
         ("project is not EMPTY", ["in misc", "in ops", "in pay"]),
         ('summary ~ "project != pay"', []),
     ]
@@ -3289,21 +3356,24 @@ def test_jira_search_reads_a_project_clause_whose_field_is_quoted_or_in_capitals
 
         # Two projects of the three are kept from the whole match set before the page is cut, so
         # pages of one issue hold one each and the last carries no `nextPageToken`.
-        pages, token = [], None
-        for _ in range(3):
-            params = {"jql": "project in (pay, ops)", "maxResults": 1, "fields": "summary"}
-            if token:
-                params["nextPageToken"] = token
-            page = client.get(
-                "/atlassian/rest/api/3/search/jql",
-                headers={"Authorization": f"Bearer {admin}"},
-                params=params,
-            ).json()
-            pages.append([i["fields"]["summary"] for i in page["issues"]])
-            token = page.get("nextPageToken")
-            if token is None:
-                break
-        assert sorted(pages) == [["in ops"], ["in pay"]] and token is None
+        paged = {}
+        for jql in ("project in (pay, ops)", "project = pay OR summary ~ ops"):
+            pages, token = [], None
+            for _ in range(3):
+                params = {"jql": jql, "maxResults": 1, "fields": "summary"}
+                if token:
+                    params["nextPageToken"] = token
+                page = client.get(
+                    "/atlassian/rest/api/3/search/jql",
+                    headers={"Authorization": f"Bearer {admin}"},
+                    params=params,
+                ).json()
+                pages.append([i["fields"]["summary"] for i in page["issues"]])
+                token = page.get("nextPageToken")
+                if token is None:
+                    break
+            paged[jql] = (sorted(pages), token)
+        assert paged == {jql: ([["in ops"], ["in pay"]], None) for jql in paged}
 
 
 def _service(status, exception, message):
@@ -3806,9 +3876,8 @@ def test_atlassian_comment_ids_are_numeric_on_the_wire(tmp_path):
             "base64EncodedAri",
             "status",
             "title",
-            "body",
-            "version",
             "extensions",
+            "_expandable",
             "_links",
         ]
         assert cc["ari"] == ari
@@ -5551,7 +5620,7 @@ def test_confluence_listings_declare_the_parameters_they_read(client):
         ),
         (
             "/atlassian/wiki/rest/api/content/{content_id}/child/comment",
-            {"content_id", "location", "parentVersion", "limit", "start"},
+            {"content_id", "expand", "location", "parentVersion", "limit", "start"},
         ),
     ]
     declared, expected = {}, {}
@@ -6846,7 +6915,8 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
 def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_path):
     """`children.attachment`, `children.comment`, `descendants.attachment`, and
     `descendants.comment` add their listing in place of their name under `_expandable`, with each
-    comment listing holding only the page's own comments."""
+    comment listing holding only the page's own comments, each the row `child/comment` serves for
+    the same `expand`."""
     records = _page_tree()
     records[0]["version_number"] = 2
     settings = tiny_corpus(tmp_path, records)
@@ -6927,6 +6997,111 @@ def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_p
                 single[member_name]["_expandable"][other]
                 == f"/rest/api/content/{pid}/{route}/{other}"
             )
+
+        # A `child/comment` row by `expand`, as `_confluence_comment` records it: the members
+        # between `title` and `extensions`, each of which leaves `_expandable`.
+        def page_row(expand):
+            query = {"title": "parent", "expand": expand}
+            return c.get(f"{api}/content", headers=h, params=query).json()["results"][0]
+
+        space, cid = page_row("space")["space"], own[0]["id"]
+        links = {
+            "container": f"/rest/api/content/{pid}",
+            "metadata": "",
+            "restrictions": f"/rest/api/content/{cid}/restriction/byOperation",
+            "history": f"/rest/api/content/{cid}/history",
+            "body": "",
+            "version": "",
+            "descendants": f"/rest/api/content/{cid}/descendant",
+            "space": f"/rest/api/space/{space['key']}",
+            "childTypes": "",
+            "schedulePublishInfo": "",
+            "operations": "",
+            "schedulePublishDate": "",
+            "children": f"/rest/api/content/{cid}/child",
+            "ancestors": "",
+            "draftVersion": "",
+        }
+        expand_rows = (
+            (None, []),
+            ("", []),
+            ("bogus", []),
+            ("version", ["version"]),
+            ("body.storage", ["body"]),
+            ("body.view", ["body"]),
+            ("body.storage,version", ["version", "body"]),
+            ("container", ["container"]),
+            ("container.version", ["container"]),
+            ("space", ["space"]),
+            ("body", ["body"]),
+            ("history,ancestors, version", []),
+            ("body.export_view,container,version,space", ["space", "version", "container", "body"]),
+        )
+        got, expected, by_expand = [], [], {}
+        for expand, members in expand_rows:
+            query = {} if expand is None else {"expand": expand}
+            listed = c.get(f"{api}/content/{pid}/child/comment", headers=h, params=query)
+            (row,) = listed.json()["results"]
+            by_expand[expand] = row
+            names = list(row)
+            got.append((expand, names[names.index("title") + 1 :], row["_expandable"]))
+            expected.append(
+                (
+                    expand,
+                    [*members, "extensions", "_expandable", "_links"],
+                    {name: link for name, link in links.items() if name not in members},
+                )
+            )
+            if expand:
+                terms = [
+                    f"{m}.comment.{t}"
+                    for m in ("children", "descendants")
+                    for t in expand.split(",")
+                ]
+                nested = c.get(
+                    f"{api}/content/{pid}", headers=h, params={"expand": ",".join(terms)}
+                ).json()
+                got += [nested[m]["comment"]["results"] for m in ("children", "descendants")]
+                expected += [[row], [row]]
+        assert got == expected
+        assert list(by_expand[None]["_expandable"]) == list(links)
+        refused = _bare(
+            400, "java.lang.IllegalArgumentException: Cannot recursively expand : container"
+        )
+        requests = [
+            (f"{pid}/child/comment", "container.container", refused),
+            (f"{pid}/child/comment", "container.space.homepage.container", refused),
+            (f"{pid}/child/comment", "version,container.children.comment.container", refused),
+            (pid, "children.comment.container.container", refused),
+            (f"{pid}/child/comment", "container.children.comment.version", 200),
+            (pid, "children.comment.container.children.comment.version", 200),
+        ]
+        responses = []
+        for path, expand, _ in requests:
+            response = c.get(f"{api}/content/{path}", headers=h, params={"expand": expand})
+            responses.append(
+                200 if response.is_success else (response.status_code, response.json())
+            )
+        assert responses == [answer for _, _, answer in requests]
+        assert by_expand["container"]["container"] == page_row("")
+        assert by_expand["container.version"]["container"] == page_row("version")
+        assert by_expand["space"]["space"] == space
+        assert by_expand["version"]["version"]["number"] == 1
+        assert {
+            expand: [name for name in row["body"] if name != "_expandable"]
+            for expand, row in by_expand.items()
+            if "body" in row
+        } == {
+            "body.storage": ["storage"],
+            "body.view": ["view"],
+            "body.storage,version": ["storage"],
+            "body": [],
+            "body.export_view,container,version,space": ["export_view"],
+        }
+        for row in by_expand.values():
+            if "body" in row:
+                assert len(row["body"]["_expandable"]) == 11 - len(row["body"])
+                assert not row["body"]["_expandable"].keys() & row["body"].keys()
 
 
 @pytest.mark.parametrize(

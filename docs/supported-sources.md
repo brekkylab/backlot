@@ -40,7 +40,7 @@ Ordered as the table above, by `source_type`.
 | `content` | `spaceKey`, `type` (`page` or `blogpost`), `title` (the whole title, ignoring ASCII case), `status` (all content is `current`, so an empty value or one naming `current` or `any` lists it, any other value lists nothing, and `trashed` alone beside a `spaceKey` is real's 403). An unknown `spaceKey`, one the caller cannot reach and a repeated one are real's 404, and each other `type` gets real's answer (`backlot.routers.atlassian._CONTENT_TYPES`) |
 | `content/{id}` | `status` and `version` (`backlot.routers.atlassian.confluence_content_get`): a `version` above the page's current one, `draft` and a `status` holding neither `current` nor `any` are real's 404s, and `historical` with no `version`, a `status` real does not fetch by `version` beside one, and a `version` that is no integer are its 400s. A lower `version` serves the current page |
 | `content/{id}/child/attachment` | always the empty page: a record states no attachment |
-| `content/{id}/child/comment` | |
+| `content/{id}/child/comment` | `expand=body,version,space,container` |
 | `content/{id}/child/page` | |
 | `content/{id}/label` | |
 | `content/{id}/restriction/byOperation` | |
@@ -151,7 +151,7 @@ Field names are snake_case, as Fireflies' own schema has them. Full introspectio
 
 | Endpoint | Notes |
 |---|---|
-| `search/issues` | `q`: free text over the title, the body and the comments (the conversation, review bodies and the line comments on files the caller can read), words with no space between them (`timeout-connection`) all in one of the three, + `in:title` `in:body` `in:comments` `repo:` `is:` `state:` `type:` `label:` `author:`, and a `-` before `label:`, `author:`, `state:`, `is:merged`, `is:unmerged` or `is:draft` narrowing the search as real does; `search_type`: `semantic` and `hybrid` are answered as real answers them, over lexical matches |
+| `search/issues` | `q`: free text over the title, the body and the comments (the conversation, review bodies and the line comments on files the caller can read), words with no space between them (`timeout-connection`) all in one of the three, + `in:title` `in:body` `in:comments` `repo:` `is:` `state:` `type:` `label:` `author:` `assignee:` `milestone:` `no:label` `no:assignee` `no:milestone`, `created:` `updated:` `closed:` with a date, month or year, `comments:` with a number, each alone or with `>` `>=` `<` `<=` or `..` (use `*` for an open end), and a `-` before `label:`, `author:`, `state:`, `is:merged`, `is:unmerged` or `is:draft` narrowing the search as real does; `archived:` `language:` `sort:` `has:` and any other `no:` narrow nothing, and every other qualifier or form is free text; a date, number, login, `team:`, `project:`, `status:` or `linked:` value real refuses is its 422; `search_type`: `semantic` and `hybrid` are answered as real answers them, over lexical matches |
 | `search/code` | `q`: free text over a file's body and path + `repo:` `path:` `filename:` `extension:` `in:file`/`in:path` |
 | `orgs/{org}` | |
 | `orgs/{org}/repos` | `type`, `sort`, `direction`: real's enums and defaults, each direction as measured; `created`, `updated` and `pushed` are one derived order here |
@@ -630,7 +630,7 @@ carry none and count against neither. Nothing is refused past either count.
 
 | Endpoint | Notes |
 |---|---|
-| `search/jql` | `GET` or `POST`. Without `fields`, each issue is its `id` alone. JQL `project` `=`\|`!=`\|`in`\|`not in`, `text`\|`summary`\|`description` `~`, `created`\|`updated`\|`resolved`\|`resolutiondate`\|`duedate`\|`due` `=`\|`!=`\|`<`\|`<=`\|`>`\|`>=`\|`in`\|`not in`\|`is`\|`is not` a date, `EMPTY`, `now()` or `startOf`\|`endOf` `Day()`\|`Week()`\|`Month()`\|`Year()` |
+| `search/jql` | `GET` or `POST`. Without `fields`, each issue is its `id` alone. JQL `project` `=`\|`!=`\|`in`\|`not in`, `text`\|`summary`\|`description` `~`\|`!~`, `created`\|`updated`\|`resolved`\|`resolutiondate`\|`duedate`\|`due` `=`\|`!=`\|`<`\|`<=`\|`>`\|`>=`\|`in`\|`not in`\|`is`\|`is not` a date, `EMPTY`, `now()` or `startOf`\|`endOf` `Day()`\|`Week()`\|`Month()`\|`Year()`; clauses are joined by `AND` and `OR`, negated by `NOT` and grouped by parentheses |
 | `issue/{key}` | `fields` |
 | `issue/{key}/comment` | `startAt`, `maxResults` (max 100), `orderBy` `created`/`+created`/`-created` |
 | `field` | |

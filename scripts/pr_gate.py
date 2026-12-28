@@ -10,10 +10,11 @@ and items 5, 6 and 8 comment on one:
   an older open pull request already closes is closed with a comment that names that pull request.
   Which issues a pull request closes is read from the closing keywords in its description.
 - The title and the description (items 5 and 6), and whether maintainers can push to the branch
-  (item 8). What does not follow them is listed in one comment, which the next edit updates and a
-  passing edit deletes. The run still passes: none of the three holds up the review. GitHub sends
-  ``edited`` for the title, the description and the base branch, so checking the box of item 8
-  leaves the comment as it is until one of those is edited.
+  (item 8). What does not follow them is listed in one comment, which the next edit or push
+  updates, or deletes when nothing is left to list. The run still passes: none of the three holds
+  up the review. GitHub sends ``edited`` for the title, the description and the base branch and
+  ``synchronize`` for a push, so checking the box of item 8 leaves the comment as it is until one
+  of those.
 
 A pull request a maintainer reopens is left open by both rules of item 7. The pull request's title
 and body are read from the event and never executed, and nothing from the pull request's branch is
@@ -225,15 +226,17 @@ def run(repo: str, action: str, pr: dict, sender: str, write: bool) -> int:
         problems.append(
             'Check "Allow edits and access to secrets by maintainers" in the sidebar, so a '
             "maintainer can bring the branch up to date with `main` for the merge, or merge `main` "
-            "in yourself each time it moves."
+            "in yourself each time it moves. Once the box is checked, the next push or edit "
+            "removes this line."
         )
     previous = next((c for c in comments if c["body"].startswith(FORMAT_MARKER)), None)
     if problems:
         note = (
             f"{FORMAT_MARKER}\nTo look at before this merges, from "
             f"[Pull requests](https://github.com/{repo}/blob/main/CONTRIBUTING.md#pull-requests), "
-            "items 5, 6 and 8. This does not hold up the review; editing the title or description "
-            "updates this comment.\n\n" + "\n".join(f"- {p}" for p in problems)
+            "items 5, 6 and 8. This does not hold up the review; editing the title or description, "
+            "or pushing to the branch, updates this comment.\n\n"
+            + "\n".join(f"- {p}" for p in problems)
         )
         if previous is None:
             say("POST", f"/repos/{repo}/issues/{number}/comments", {"body": note})

@@ -8,7 +8,7 @@ name: PR gate
 
 on:
   pull_request_target:
-    types: [opened, reopened, edited]
+    types: [opened, reopened, edited, synchronize]
 
 permissions:
   contents: read

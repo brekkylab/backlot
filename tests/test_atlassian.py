@@ -8143,6 +8143,54 @@ def test_confluence_refuses_an_expand_term_of_ten_or_more_names_on_the_content_r
             assert message in get(url)[1]["message"], url
 
 
+def test_confluence_ancestors_stop_where_a_stored_chain_loops(tmp_path, monkeypatch):
+    """An import refuses a loop, so each row writes its parents into the database."""
+    page = {
+        "source_type": "confluence",
+        "space": "eng",
+        "content": "body",
+        "author_email": "ava@acme.com",
+        "visibility": "public",
+        "created": "2026-10-01T09:00:00Z",
+    }
+    settings = tiny_corpus(tmp_path, [{**page, "doc_id": d, "title": d} for d in "abc"])
+    ids = {d: served_id("confluence", d) for d in "abc"}
+    # the parents of a, b and c, and the ancestors a is served with
+    rows = [
+        ("bc-", ["c", "b"]),
+        ("a--", []),
+        ("ba-", ["b"]),
+        ("bca", ["c", "b"]),
+        ("bb-", ["b"]),
+        ("bcb", ["c", "b"]),
+    ]
+    read, reads = store.get_document, []
+
+    def get_document(*args, **kwargs):
+        reads.append(args)
+        assert len(reads) < 100, "the chain has no end"
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(store, "get_document", get_document)
+    got = []
+    with client_for(settings) as c:
+        for parents, _ in rows:
+            conn = sqlite3.connect(settings.db_path)
+            conn.executemany(
+                "UPDATE confluence_pages SET parent_id = ? WHERE id = ?",
+                [(ids.get(p), ids[d]) for d, p in zip("abc", parents, strict=True)],
+            )
+            conn.commit()
+            conn.close()
+            r = c.get(
+                f"/atlassian/wiki/rest/api/content/{ids['a']}?expand=ancestors",
+                headers={"Authorization": f"Bearer {settings.admin_token}"},
+            )
+            got.append((parents, [a["title"] for a in r.json()["ancestors"]]))
+            reads.clear()
+    assert got == rows
+
+
 def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tmp_path):
     """What an item names past `ancestors.` is served as the ancestor's own read expands it, and
     one naming `ancestors` again is real's 400, on each answer that serves a page's `ancestors`."""

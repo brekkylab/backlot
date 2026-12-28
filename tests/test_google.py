@@ -274,6 +274,8 @@ def test_gmail_label_ids_and_fields(tmp_path):
     plan, reply, both, star = (served_id("gmail", k) for k in ("plan", "reply", "both", "star"))
     pair = "labelIds=INBOX&labelIds=SENT"
     minimal = f"messages/{plan}?format=minimal&fields="
+    starred = "messages?labelIds=STARRED&fields="
+    whole = {"messages": [{"id": star, "threadId": star}], "resultSizeEstimate": 1}
     empty = (204, b"", "application/json; charset=UTF-8")
     rows = {
         "messages?labelIds=SENT&fields=messages(id)": {"messages": [{"id": both}, {"id": reply}]},
@@ -299,6 +301,27 @@ def test_gmail_label_ids_and_fields(tmp_path):
         "messages?q=absent&fields=nextPageToken": empty,
         "threads?q=absent&fields=threads(id)": empty,
         **{minimal + key: empty for key in ("raw", "payload", "payload(headers)")},
+        # an entry the mask leaves empty is dropped, and a body with nothing left is the 204
+        starred + "messages(payload)": empty,
+        starred + "resultSizeEstimate,messages(payload)": {"resultSizeEstimate": 1},
+        "threads?labelIds=STARRED&fields=threads(id,messages)": {"threads": [{"id": star}]},
+        "labels?fields=labels(color)": empty,
+        # an entry with nothing in it is skipped, and `x()` selects nothing
+        starred + "messages(id),": {"messages": [{"id": star}]},
+        starred + "messages(,id)": {"messages": [{"id": star}]},
+        starred + "messages(id,threadId())": {"messages": [{"id": star}]},
+        starred + "messages(),resultSizeEstimate": {"resultSizeEstimate": 1},
+        **{starred + mask: whole for mask in ("", " ", ",", "()", "messages()", "nope()", "*")},
+        # the separators, and a field named whole beside a name below it
+        starred + "messages.id": {"messages": [{"id": star}]},
+        starred + "mess ages( id )": {"messages": [{"id": star}]},
+        starred + "messages(id)resultSizeEstimate": {
+            "messages": [{"id": star}],
+            "resultSizeEstimate": 1,
+        },
+        starred + "messages(id),messages": {"messages": whole["messages"]},
+        starred + "messages,messages(id)": {"messages": whole["messages"]},
+        starred + "messages&fields=nope": {"messages": whole["messages"]},
     }
     for listing in ("messages", "threads"):
         for label in ("NOPE", "inbox", "Sent"):
@@ -315,8 +338,45 @@ def test_gmail_label_ids_and_fields(tmp_path):
         ("profile?fields=a%F4%90%80%80b", "ab"),
         ("profile?fields=a%00b", "a%00b"),
         ("profile?fields=a%C3%A9b", "aéb"),
+        # the first name the mask cannot take, a field that holds no names among them
+        (starred + "messages(id),,nope", "nope"),
+        (starred + "messages(),nope", "nope"),
+        (starred + "messages(id,nope", "nope"),
+        (starred + "messages(id(x))", "id"),
+        (starred + "messages(id)/threadId", ""),
+        (starred + "messages//id", ""),
+        (minimal + "labelIds/x", "labelIds"),
+        ("profile?fields=historyId/", "historyId"),
+        ("profile?fields=historyId%09", "historyId\t"),
+        # ahead of what the request asks for
+        ("messages?labelIds=NOPE&fields=nope", "nope"),
+        ("messages?pageToken=bogus&fields=nope", "nope"),
+        ("messages?maxResults=0&fields=nope", "nope"),
+        ("threads?maxResults=0&fields=nope", "nope"),
+        ("drafts?pageToken=bogus&fields=nope", "nope"),
+        ("history?fields=nope", "nope"),
+        ("messages/zzz?fields=nope", "nope"),
+        ("messages/zzz/attachments/zzz?fields=nope", "nope"),
+        ("threads/zzz?fields=nope", "nope"),
+        ("drafts/zzz?fields=nope", "nope"),
+        ("labels/NOPE?fields=nope", "nope"),
     ]:
         rows[url] = (400, f"Invalid field selection {name}", "invalidParameter", "INVALID_ARGUMENT")
+    for mask, unmatched in [
+        ("messages(id", "')' for all '('"),
+        ("nope(", "')' for all '('"),
+        ("messages(id))", "'(' for all ')'"),
+        ("messages(id)),nope", "'(' for all ')'"),
+    ]:
+        message = f"Invalid FieldMask '{mask}'. Cannot find matching {unmatched}."
+        rows[starred + mask] = (400, message, "invalidParameter", "INVALID_ARGUMENT")
+    # behind a value the proto layer types
+    rows["messages?maxResults=abc&fields=nope"] = (
+        400,
+        "Invalid value at 'max_results' (TYPE_UINT32), \"abc\"",
+        "invalid",
+        "INVALID_ARGUMENT",
+    )
 
     with client_for(settings, reload=True) as client:
 

@@ -9,9 +9,11 @@ envelope, one module each (:mod:`backlot.errors.atlassian`, :mod:`backlot.errors
 A module in ``_ENVELOPES`` provides:
 
 - ``owns(path)`` — whether this vendor shapes errors for that path.
-- ``http_body(path, exc, query)`` — the body for an ``HTTPException``. The exception itself,
-  because a vendor may carry its extra fields as attributes on it (Google does), and the request's
-  query parameters, because one vendor's envelope depends on one (Google's `$.xgafv`).
+- ``http_body(path, exc, query, method)`` — the body for an ``HTTPException``. The exception
+  itself, because a vendor may carry its extra fields as attributes on it (Google does), the
+  request's query parameters, because one vendor's envelope depends on one (Google's `$.xgafv`),
+  and the request method, because a GitHub greedy `:path` route yields to an unserved write on its
+  sub-resource path.
 - ``validation_body(path, errors)`` — the status and body for a request-validation failure, or
   ``None`` to keep FastAPI's own 422. Google is the one that keeps it: its editor APIs answer a bad
   *parameter* through a router-raised ``GoogleError``, so the validator is not the path that
@@ -80,12 +82,12 @@ from backlot.errors import atlassian, github, google, msgraph, notion, s3
 _ENVELOPES = (atlassian, github, google, msgraph, notion, s3)
 
 
-def http_body(path: str, exc, query=None) -> dict | None:
+def http_body(path: str, exc, query=None, method: str = "GET") -> dict | None:
     """The vendor-shaped body for an ``HTTPException`` on ``path``, or ``None`` for FastAPI's.
-    ``query`` is the request's query parameters, read by the envelope that needs them."""
+    ``query`` and ``method`` are the request's, read by the envelopes that need them."""
     for envelope in _ENVELOPES:
         if envelope.owns(path):
-            return envelope.http_body(path, exc, query)
+            return envelope.http_body(path, exc, query, method)
     return None
 
 

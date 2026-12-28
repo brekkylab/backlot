@@ -25,7 +25,9 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, BeforeValidator, ConfigDict
+from starlette.routing import Match
 from starlette.types import Scope
 
 from backlot import auth, odata, published, store, synth
@@ -647,12 +649,15 @@ async def _canonical_path_repo(request: Request) -> None:
 #: administrator's among them for the `GET`, where `GET …/dependabot/secrets` on the same public
 #: repository was 401 for the first two. `{path}` on `contents`, `{ref}` on `git/refs`,
 #: `git/matching-refs`, `tarball` and `zipball`, `{basehead}` on `compare`, `{branch}` on
-#: `rules/branches`, `branches/rename` and the writes to `branches/{}/protection` and its
-#: sub-resources, and `{commit_sha}` on `commits/comments` take several segments (`{+}`):
-#: `Bearer nope` was 401 "Bad credentials" for a value of two segments as for one (2026-10-14 on
-#: `PUT …/contents`, `DELETE …/git/refs` and `zipball`, 2026-11-10 on the other thirty-one), where
-#: `DELETE …/hooks/1/2`, `DELETE /gists/1/2`, `DELETE …/releases/1/2`, `GET …/git/commits/a/b` and
-#: `GET …/dependency-graph/compare/a...b/c` were the 404.
+#: `rules/branches`, `branches/rename` and the reads and writes to `branches/{}/protection` and its
+#: sub-resources, and `{commit_sha}` / `{ref}` on `commits/comments` and the seven commit
+#: sub-resource reads take several segments (`{+}`): `Bearer nope` was 401 "Bad credentials" for a
+#: value of two segments as for one (2026-10-14 on `PUT …/contents`, `DELETE …/git/refs` and
+#: `zipball`, 2026-11-10 on the other thirty-one), and on 2026-12-26 on `psf/requests` each of the
+#: nine `GET …/branches/bug/5671/protection/<sub>` sub-resources answered its own
+#: `branch-protection#…` 404 and each of the seven `GET …/commits/bug/5671/<sub>` sub-resources
+#: answered 200, where `DELETE …/hooks/1/2`, `DELETE /gists/1/2`, `DELETE …/releases/1/2`,
+#: `GET …/git/commits/a/b` and `GET …/dependency-graph/compare/a...b/c` were the 404.
 _ROUTED_AS = {
     "GET /repos/{}/{}/actions/artifacts/{}/{}": "GET /repos/{}/{}/actions/artifacts/{}/zip",
     "DELETE /repos/{}/{}/contents/{}": "DELETE /repos/{}/{}/contents/{+}",
@@ -664,6 +669,22 @@ _ROUTED_AS = {
     "GET /repos/{}/{}/zipball/{}": "GET /repos/{}/{}/zipball/{+}",
     "GET /repos/{}/{}/compare/{}": "GET /repos/{}/{}/compare/{+}",
     "GET /repos/{}/{}/rules/branches/{}": "GET /repos/{}/{}/rules/branches/{+}",
+    "GET /repos/{}/{}/branches/{}/protection/enforce_admins": "GET /repos/{}/{}/branches/{+}/protection/enforce_admins",
+    "GET /repos/{}/{}/branches/{}/protection/required_pull_request_reviews": "GET /repos/{}/{}/branches/{+}/protection/required_pull_request_reviews",
+    "GET /repos/{}/{}/branches/{}/protection/required_signatures": "GET /repos/{}/{}/branches/{+}/protection/required_signatures",
+    "GET /repos/{}/{}/branches/{}/protection/required_status_checks": "GET /repos/{}/{}/branches/{+}/protection/required_status_checks",
+    "GET /repos/{}/{}/branches/{}/protection/required_status_checks/contexts": "GET /repos/{}/{}/branches/{+}/protection/required_status_checks/contexts",
+    "GET /repos/{}/{}/branches/{}/protection/restrictions": "GET /repos/{}/{}/branches/{+}/protection/restrictions",
+    "GET /repos/{}/{}/branches/{}/protection/restrictions/apps": "GET /repos/{}/{}/branches/{+}/protection/restrictions/apps",
+    "GET /repos/{}/{}/branches/{}/protection/restrictions/teams": "GET /repos/{}/{}/branches/{+}/protection/restrictions/teams",
+    "GET /repos/{}/{}/branches/{}/protection/restrictions/users": "GET /repos/{}/{}/branches/{+}/protection/restrictions/users",
+    "GET /repos/{}/{}/commits/{}/branches-where-head": "GET /repos/{}/{}/commits/{+}/branches-where-head",
+    "GET /repos/{}/{}/commits/{}/check-runs": "GET /repos/{}/{}/commits/{+}/check-runs",
+    "GET /repos/{}/{}/commits/{}/check-suites": "GET /repos/{}/{}/commits/{+}/check-suites",
+    "GET /repos/{}/{}/commits/{}/comments": "GET /repos/{}/{}/commits/{+}/comments",
+    "GET /repos/{}/{}/commits/{}/pulls": "GET /repos/{}/{}/commits/{+}/pulls",
+    "GET /repos/{}/{}/commits/{}/status": "GET /repos/{}/{}/commits/{+}/status",
+    "GET /repos/{}/{}/commits/{}/statuses": "GET /repos/{}/{}/commits/{+}/statuses",
     "POST /repos/{}/{}/commits/{}/comments": "POST /repos/{}/{}/commits/{+}/comments",
     "POST /repos/{}/{}/branches/{}/rename": "POST /repos/{}/{}/branches/{+}/rename",
     "DELETE /repos/{}/{}/branches/{}/protection": "DELETE /repos/{}/{}/branches/{+}/protection",
@@ -6376,7 +6397,6 @@ async def list_tags(
     return _paged(request, len(names), {}, body, page, per_page)
 
 
-@router.get("/repos/{owner}/{repo}/branches/{branch:path}/protection")
 async def get_branch_protection(owner: str, repo: str, branch: str, request: Request):
     """Where `protection_url` points: real's 404 for a caller without repo-admin rights.
 
@@ -6385,7 +6405,7 @@ async def get_branch_protection(owner: str, repo: str, branch: str, request: Req
     state — `Branch not protected`, or a 200 carrying the classic configuration — so nothing here
     resolves; the credential and the owner are still the router-wide dependencies'.
 
-    Declared above :func:`get_branch` so the trailing `/protection` beats a name that could
+    Registered above :func:`get_branch` so the trailing `/protection` beats a name that could
     swallow it, which is real's precedence: `/branches/bug/5671/protection` on psf/requests, where
     `bug/5671` IS a branch, answers this anchor and not get-a-branch's. A branch actually named
     `…/protection` is therefore unreachable on both.
@@ -6393,7 +6413,30 @@ async def get_branch_protection(owner: str, repo: str, branch: str, request: Req
     raise HTTPException(status_code=404, detail="Not Found")
 
 
-@router.get("/repos/{owner}/{repo}/branches/{branch:path}")
+class _GreedyPathRoute(APIRoute):
+    """A route whose `:path` parameter yields to any operation of :data:`_PUBLISHED_NOT_SERVED` on
+    the same method and path.
+
+    `GET /repos/{owner}/{repo}/branches/{branch:path}`, its `/protection` and
+    `GET /repos/{owner}/{repo}/commits/{sha:path}` take a slash so a slashed branch or ref name
+    such as `bug/5671` resolves, while still leaving the published operations under
+    `branches/{branch}/` and `commits/{sha}/`, `PUT` and `DELETE` of `/protection` among them, to
+    :func:`refuse_an_unserved_operation` and the router's 404. Measured against api.github.com on
+    2026-12-26 on `psf/requests`: `GET` of each of the nine `branches/bug/5671/protection/<sub>`
+    sub-resources answered its own `branch-protection#…` 404 and each of the seven
+    `commits/bug/5671/<sub>` sub-resources answered 200, while
+    `GET …/branches/bug/5671/nosuchthing`, `…/branches/bug/5671/rename`, `…/branches/main/rename`,
+    `…/branches/bug/5671/protection/nosuch` and `…/branches/main/protection/ENFORCE_ADMINS` were
+    `get-a-branch`'s 404 "Branch not found", and `GET …/commits/bug/5671/nosuchthing` was
+    `get-a-commit`'s 422.
+    """
+
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        if scope["type"] == "http" and is_an_unserved_operation(scope["method"], scope["path"]):
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
 async def get_branch(owner: str, repo: str, branch: str, request: Request):
     """One branch, if the listing holds it — 404 otherwise, as real answers for a name no branch
     has (measured on psf/requests).
@@ -6454,7 +6497,21 @@ async def get_branch(owner: str, repo: str, branch: str, request: Request):
     }
 
 
-@router.get("/repos/{owner}/{repo}/commits/{sha:path}")
+router.add_api_route(
+    "/repos/{owner}/{repo}/branches/{branch:path}/protection",
+    get_branch_protection,
+    methods=["GET"],
+    route_class_override=_GreedyPathRoute,
+)
+
+router.add_api_route(
+    "/repos/{owner}/{repo}/branches/{branch:path}",
+    get_branch,
+    methods=["GET"],
+    route_class_override=_GreedyPathRoute,
+)
+
+
 async def get_commit(owner: str, repo: str, sha: str, request: Request):
     """One commit, by sha or by a ref standing for one — real takes a branch name here and answers
     that branch's head (`/commits/main` and `git/trees/main` report the same sha on psf/requests),
@@ -6517,6 +6574,14 @@ async def get_commit(owner: str, repo: str, sha: str, request: Request):
         "url": f"{ab}/repos/{owner}/{repo}/commits/{sha}",
         "html_url": f"https://github.com/{owner}/{repo}/commit/{sha}",
     }
+
+
+router.add_api_route(
+    "/repos/{owner}/{repo}/commits/{sha:path}",
+    get_commit,
+    methods=["GET"],
+    route_class_override=_GreedyPathRoute,
+)
 
 
 #: The names a README is looked up by, the first the corpus holds winning. Measured 2026-10-07:

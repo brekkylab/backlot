@@ -5,6 +5,7 @@ The titles are taken, or edited, from ones pull requests here were opened with.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -178,27 +179,55 @@ def _pr(created_at: str, number: int, issues: list[int], login: str) -> dict:
 
 PERSONAL = {"owner": {"type": "User"}}
 ORGANIZATION = {"owner": {"type": "Organization"}}
+EDITS_PROBLEM = (
+    'Check "Allow edits and access to secrets by maintainers" in the sidebar, so a maintainer can '
+    "bring the branch up to date with `main` for the merge, or merge `main` in yourself each time "
+    "it moves. Once the box is checked, the next push or edit removes this line."
+)
+# The gate's comment when the box is all there is to point out, and one that lists something else.
+ASKED = (
+    f"{gate.FORMAT_MARKER}\nTo look at before this merges, from [Pull requests]"
+    "(https://github.com/brekkylab/backlot/blob/main/CONTRIBUTING.md#pull-requests), items 5, 6 "
+    "and 8. This does not hold up the review; editing the title or description, or pushing to the "
+    f"branch, updates this comment.\n\n- {EDITS_PROBLEM}"
+)
+OUTDATED = ASKED.replace(EDITS_PROBLEM, FIX_PROBLEM)
 
 
 @pytest.mark.parametrize(
-    ("number", "action", "sender", "edits", "fork", "closed", "asked"),
+    ("number", "action", "sender", "edits", "fork", "had", "closed", "asked", "comment"),
     [
-        (492, "opened", "first-author", True, PERSONAL, False, False),
-        (492, "opened", "first-author", False, PERSONAL, False, True),
-        (492, "edited", "first-author", False, PERSONAL, False, True),
-        (492, "opened", "first-author", False, ORGANIZATION, False, False),
+        (492, "opened", "first-author", True, PERSONAL, None, False, False, ""),
+        (492, "opened", "first-author", False, PERSONAL, None, False, True, "POST 492/comments"),
+        (492, "edited", "first-author", False, PERSONAL, None, False, True, "POST 492/comments"),
+        (492, "opened", "first-author", False, ORGANIZATION, None, False, False, ""),
         # The fork was deleted.
-        (492, "edited", "first-author", False, None, False, False),
-        (497, "opened", "second-author", False, PERSONAL, True, False),
-        (497, "reopened", "second-author", True, PERSONAL, True, False),
+        (492, "edited", "first-author", False, None, None, False, False, ""),
+        # The gate has commented before: what it listed has changed, has not, or is all settled.
+        (492, "edited", "first-author", False, PERSONAL, OUTDATED, False, True, "PATCH comments/7"),
+        (492, "synchronize", "first-author", False, PERSONAL, ASKED, False, False, ""),
+        (
+            492,
+            "synchronize",
+            "first-author",
+            True,
+            PERSONAL,
+            ASKED,
+            False,
+            False,
+            "DELETE comments/7",
+        ),
+        (497, "opened", "second-author", False, PERSONAL, None, True, False, "POST 497/comments"),
+        (497, "reopened", "second-author", True, PERSONAL, None, True, False, "POST 497/comments"),
         # A maintainer's reopening is left alone.
-        (497, "reopened", "a-maintainer", True, PERSONAL, False, False),
+        (497, "reopened", "a-maintainer", True, PERSONAL, None, False, False, ""),
     ],
 )
-def test_run(monkeypatch, capsys, number, action, sender, edits, fork, closed, asked):
+def test_run(monkeypatch, capsys, number, action, sender, edits, fork, had, closed, asked, comment):
     """A dry run, with the open pull requests and the API's answers served from here."""
     listed = [_pr(*FIRST, "first-author"), _pr(*SECOND, "second-author")]
-    monkeypatch.setattr(gate, "_pages", lambda path: listed if "/pulls?" in path else [])
+    comments = [{"id": 7, "body": had}] if had else []
+    monkeypatch.setattr(gate, "_pages", lambda path: listed if "/pulls?" in path else comments)
     monkeypatch.setattr(
         gate,
         "_api",
@@ -214,5 +243,6 @@ def test_run(monkeypatch, capsys, number, action, sender, edits, fork, closed, a
     out = capsys.readouterr().out
     assert (f"PATCH /repos/brekkylab/backlot/pulls/{number}" in out) is closed
     assert ("#492, opened before it, already closes #479," in out) is closed
-    assert ('Check "Allow edits and access to secrets by maintainers"' in out) is asked
-    assert (f"POST /repos/brekkylab/backlot/issues/{number}/comments" in out) is (closed or asked)
+    assert (EDITS_PROBLEM in out) is asked
+    written = re.findall(r"(\w+) /repos/brekkylab/backlot/issues/(\S+)", out)
+    assert ", ".join(f"{method} {path}" for method, path in written) == comment

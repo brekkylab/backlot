@@ -25,7 +25,9 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, BeforeValidator, ConfigDict
+from starlette.routing import Match
 from starlette.types import Scope
 
 from backlot import auth, odata, published, store, synth
@@ -558,6 +560,68 @@ def _version(request: Request) -> str:
     return selected_api_version(request) or DEFAULT_API_VERSION
 
 
+# The routes that read the `vnd` of a GitHub media type in any letter case; the others read it in
+# lower case only (:func:`_unwritable_accept`).
+_ANY_CASE_VND_ROUTES = frozenset(
+    {
+        "/github/repos/{owner}/{repo}/contents",
+        "/github/repos/{owner}/{repo}/contents/{path:path}",
+        "/github/repos/{owner}/{repo}/pulls",
+        "/github/repos/{owner}/{repo}/pulls/{number}",
+    }
+)
+
+
+def _unwritable_accept(request: Request) -> str | None:
+    """``Accept`` as sent where no member of it is a type GitHub writes, or None.
+
+    Measured against api.github.com on 2026-12-27 with a token. `application/xml` was the 415 on a
+    `GET` of 43 paths, listings, single resources and searches among them, and on a `HEAD` of six;
+    code search served it. An `Authorization` that resolves to no one is refused ahead of it, and an
+    unsupported version and a missing credential after it (2026-10-19 and 2026-11-28).
+
+    GitHub writes `application/json`, `*/json`, `application/*`, `text/*` and `*/*`, at `q=0` too,
+    and `application/vnd.github` with anything after it. A member with no `/` is not read: `foo` was
+    served, and `text/html, foo` refused. `application/VND.github+json` was served on the routes of
+    :data:`_ANY_CASE_VND_ROUTES` and refused on 27 other paths; on a pull, `VND` with `patch` was
+    refused, where `diff`, `raw`, `html` and a name GitHub does not know were served. Two `Accept`
+    headers are named as one value, joined with a comma and a space (2026-12-28).
+    """
+    if request.url.path == CODE_SEARCH_PATH:
+        return None
+    route = getattr(request.scope.get("route"), "path", None)
+    members = [member[1] for member in _accept_members(request) if "/" in member[1]]
+    for media in members:
+        lower = media.lower()
+        if lower in ("application/json", "*/json", "application/*", "text/*", "*/*"):
+            return None
+        if lower.startswith("application/vnd.github") and (
+            media.partition("/")[2].startswith("vnd")
+            or route in _ANY_CASE_VND_ROUTES
+            and not (route.endswith("/pulls/{number}") and lower.endswith(".patch"))
+        ):
+            return None
+    return ", ".join(request.headers.getlist("accept")) if members else None
+
+
+async def _validate_accept(request: Request) -> None:
+    accept = _unwritable_accept(request)
+    if accept is None:
+        return
+    message = f"Unsupported 'Accept' header: '{accept}'. Must accept 'application/json'."
+    exc = HTTPException(
+        status_code=415,
+        detail=message,
+        headers={"Vary": "Accept-Encoding, Accept, X-Requested-With"},
+    )
+    exc.github_body = {
+        "message": message,
+        "documentation_url": "https://docs.github.com/v3/media",
+        "status": "415",
+    }
+    raise exc
+
+
 async def _validate_api_version(request: Request) -> None:
     """400 a pinned version that does not exist — ahead of a missing credential and the owner check.
 
@@ -647,12 +711,15 @@ async def _canonical_path_repo(request: Request) -> None:
 #: administrator's among them for the `GET`, where `GET …/dependabot/secrets` on the same public
 #: repository was 401 for the first two. `{path}` on `contents`, `{ref}` on `git/refs`,
 #: `git/matching-refs`, `tarball` and `zipball`, `{basehead}` on `compare`, `{branch}` on
-#: `rules/branches`, `branches/rename` and the writes to `branches/{}/protection` and its
-#: sub-resources, and `{commit_sha}` on `commits/comments` take several segments (`{+}`):
-#: `Bearer nope` was 401 "Bad credentials" for a value of two segments as for one (2026-10-14 on
-#: `PUT …/contents`, `DELETE …/git/refs` and `zipball`, 2026-11-10 on the other thirty-one), where
-#: `DELETE …/hooks/1/2`, `DELETE /gists/1/2`, `DELETE …/releases/1/2`, `GET …/git/commits/a/b` and
-#: `GET …/dependency-graph/compare/a...b/c` were the 404.
+#: `rules/branches`, `branches/rename` and the reads and writes to `branches/{}/protection` and its
+#: sub-resources, and `{commit_sha}` / `{ref}` on `commits/comments` and the seven commit
+#: sub-resource reads take several segments (`{+}`): `Bearer nope` was 401 "Bad credentials" for a
+#: value of two segments as for one (2026-10-14 on `PUT …/contents`, `DELETE …/git/refs` and
+#: `zipball`, 2026-11-10 on the other thirty-one), and on 2026-12-26 on `psf/requests` each of the
+#: nine `GET …/branches/bug/5671/protection/<sub>` sub-resources answered its own
+#: `branch-protection#…` 404 and each of the seven `GET …/commits/bug/5671/<sub>` sub-resources
+#: answered 200, where `DELETE …/hooks/1/2`, `DELETE /gists/1/2`, `DELETE …/releases/1/2`,
+#: `GET …/git/commits/a/b` and `GET …/dependency-graph/compare/a...b/c` were the 404.
 _ROUTED_AS = {
     "GET /repos/{}/{}/actions/artifacts/{}/{}": "GET /repos/{}/{}/actions/artifacts/{}/zip",
     "DELETE /repos/{}/{}/contents/{}": "DELETE /repos/{}/{}/contents/{+}",
@@ -664,6 +731,22 @@ _ROUTED_AS = {
     "GET /repos/{}/{}/zipball/{}": "GET /repos/{}/{}/zipball/{+}",
     "GET /repos/{}/{}/compare/{}": "GET /repos/{}/{}/compare/{+}",
     "GET /repos/{}/{}/rules/branches/{}": "GET /repos/{}/{}/rules/branches/{+}",
+    "GET /repos/{}/{}/branches/{}/protection/enforce_admins": "GET /repos/{}/{}/branches/{+}/protection/enforce_admins",
+    "GET /repos/{}/{}/branches/{}/protection/required_pull_request_reviews": "GET /repos/{}/{}/branches/{+}/protection/required_pull_request_reviews",
+    "GET /repos/{}/{}/branches/{}/protection/required_signatures": "GET /repos/{}/{}/branches/{+}/protection/required_signatures",
+    "GET /repos/{}/{}/branches/{}/protection/required_status_checks": "GET /repos/{}/{}/branches/{+}/protection/required_status_checks",
+    "GET /repos/{}/{}/branches/{}/protection/required_status_checks/contexts": "GET /repos/{}/{}/branches/{+}/protection/required_status_checks/contexts",
+    "GET /repos/{}/{}/branches/{}/protection/restrictions": "GET /repos/{}/{}/branches/{+}/protection/restrictions",
+    "GET /repos/{}/{}/branches/{}/protection/restrictions/apps": "GET /repos/{}/{}/branches/{+}/protection/restrictions/apps",
+    "GET /repos/{}/{}/branches/{}/protection/restrictions/teams": "GET /repos/{}/{}/branches/{+}/protection/restrictions/teams",
+    "GET /repos/{}/{}/branches/{}/protection/restrictions/users": "GET /repos/{}/{}/branches/{+}/protection/restrictions/users",
+    "GET /repos/{}/{}/commits/{}/branches-where-head": "GET /repos/{}/{}/commits/{+}/branches-where-head",
+    "GET /repos/{}/{}/commits/{}/check-runs": "GET /repos/{}/{}/commits/{+}/check-runs",
+    "GET /repos/{}/{}/commits/{}/check-suites": "GET /repos/{}/{}/commits/{+}/check-suites",
+    "GET /repos/{}/{}/commits/{}/comments": "GET /repos/{}/{}/commits/{+}/comments",
+    "GET /repos/{}/{}/commits/{}/pulls": "GET /repos/{}/{}/commits/{+}/pulls",
+    "GET /repos/{}/{}/commits/{}/status": "GET /repos/{}/{}/commits/{+}/status",
+    "GET /repos/{}/{}/commits/{}/statuses": "GET /repos/{}/{}/commits/{+}/statuses",
     "POST /repos/{}/{}/commits/{}/comments": "POST /repos/{}/{}/commits/{+}/comments",
     "POST /repos/{}/{}/branches/{}/rename": "POST /repos/{}/{}/branches/{+}/rename",
     "DELETE /repos/{}/{}/branches/{}/protection": "DELETE /repos/{}/{}/branches/{+}/protection",
@@ -1537,6 +1620,9 @@ async def refuse_an_unserved_operation(request: Request) -> None:
     """
     if not is_an_unserved_operation(request.method, request.scope["path"]):
         return
+    if request.scope["path"] == "/github/zen" and _unwritable_accept(request) is not None:
+        await _validate_bad_credential(request)
+        await _validate_accept(request)
     if _deletes_the_installation_token(request):
         request.state.github_unserved_refusal = "reported"
         await _validate_bad_credential(request)
@@ -2602,17 +2688,18 @@ router = APIRouter(
     prefix="/github",
     tags=["github"],
     # Order is the answering order: real resolves a credential that arrived before it looks at the
-    # version or the path, refuses a request line or path too long for it next, and then an
-    # unsupported API version as a malformed request — ahead of a MISSING credential and of the
-    # owner the path names — and the repo's spelling is resolved last, so never for a request that
-    # fails one of the four ahead of it. A path no route matches is 404 ahead of the credential, the
-    # version and the owner on real (measured 2026-09-17 on an unrouted path and on a nonexistent
+    # version or the path, refuses a request line or path too long for it next, then an `Accept` it
+    # cannot write, and then an unsupported API version as a malformed request — ahead of a MISSING
+    # credential and of the owner the path names. The repo's spelling is resolved last, never for a
+    # request refused earlier. A path no route matches is 404 ahead of the credential, the version
+    # and the owner on real (measured 2026-09-17 on an unrouted path and on a nonexistent
     # subresource) and ahead of a long request line (2026-10-29, a target of 8,191 bytes), and a
     # router-wide dependency does not run for one either.
     dependencies=[
         Depends(_refuse_an_anonymous_caller),
         Depends(_validate_bad_credential),
         Depends(_refuse_a_long_line_or_path),
+        Depends(_validate_accept),
         Depends(_validate_api_version),
         Depends(_validate_path_owner),
         Depends(_canonical_path_repo),
@@ -2806,6 +2893,8 @@ def media_type_header(request: Request, status_code: int) -> str | None:
     token; it keeps none, as do code search's other answers and the other statuses this server
     answers.
     """
+    if status_code == 415:
+        return "unknown"
     if (
         request.method == "OPTIONS"
         or request.url.path == CODE_SEARCH_PATH
@@ -6376,7 +6465,6 @@ async def list_tags(
     return _paged(request, len(names), {}, body, page, per_page)
 
 
-@router.get("/repos/{owner}/{repo}/branches/{branch:path}/protection")
 async def get_branch_protection(owner: str, repo: str, branch: str, request: Request):
     """Where `protection_url` points: real's 404 for a caller without repo-admin rights.
 
@@ -6385,7 +6473,7 @@ async def get_branch_protection(owner: str, repo: str, branch: str, request: Req
     state — `Branch not protected`, or a 200 carrying the classic configuration — so nothing here
     resolves; the credential and the owner are still the router-wide dependencies'.
 
-    Declared above :func:`get_branch` so the trailing `/protection` beats a name that could
+    Registered above :func:`get_branch` so the trailing `/protection` beats a name that could
     swallow it, which is real's precedence: `/branches/bug/5671/protection` on psf/requests, where
     `bug/5671` IS a branch, answers this anchor and not get-a-branch's. A branch actually named
     `…/protection` is therefore unreachable on both.
@@ -6393,7 +6481,30 @@ async def get_branch_protection(owner: str, repo: str, branch: str, request: Req
     raise HTTPException(status_code=404, detail="Not Found")
 
 
-@router.get("/repos/{owner}/{repo}/branches/{branch:path}")
+class _GreedyPathRoute(APIRoute):
+    """A route whose `:path` parameter yields to any operation of :data:`_PUBLISHED_NOT_SERVED` on
+    the same method and path.
+
+    `GET /repos/{owner}/{repo}/branches/{branch:path}`, its `/protection` and
+    `GET /repos/{owner}/{repo}/commits/{sha:path}` take a slash so a slashed branch or ref name
+    such as `bug/5671` resolves, while still leaving the published operations under
+    `branches/{branch}/` and `commits/{sha}/`, `PUT` and `DELETE` of `/protection` among them, to
+    :func:`refuse_an_unserved_operation` and the router's 404. Measured against api.github.com on
+    2026-12-26 on `psf/requests`: `GET` of each of the nine `branches/bug/5671/protection/<sub>`
+    sub-resources answered its own `branch-protection#…` 404 and each of the seven
+    `commits/bug/5671/<sub>` sub-resources answered 200, while
+    `GET …/branches/bug/5671/nosuchthing`, `…/branches/bug/5671/rename`, `…/branches/main/rename`,
+    `…/branches/bug/5671/protection/nosuch` and `…/branches/main/protection/ENFORCE_ADMINS` were
+    `get-a-branch`'s 404 "Branch not found", and `GET …/commits/bug/5671/nosuchthing` was
+    `get-a-commit`'s 422.
+    """
+
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        if scope["type"] == "http" and is_an_unserved_operation(scope["method"], scope["path"]):
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
 async def get_branch(owner: str, repo: str, branch: str, request: Request):
     """One branch, if the listing holds it — 404 otherwise, as real answers for a name no branch
     has (measured on psf/requests).
@@ -6454,7 +6565,21 @@ async def get_branch(owner: str, repo: str, branch: str, request: Request):
     }
 
 
-@router.get("/repos/{owner}/{repo}/commits/{sha:path}")
+router.add_api_route(
+    "/repos/{owner}/{repo}/branches/{branch:path}/protection",
+    get_branch_protection,
+    methods=["GET"],
+    route_class_override=_GreedyPathRoute,
+)
+
+router.add_api_route(
+    "/repos/{owner}/{repo}/branches/{branch:path}",
+    get_branch,
+    methods=["GET"],
+    route_class_override=_GreedyPathRoute,
+)
+
+
 async def get_commit(owner: str, repo: str, sha: str, request: Request):
     """One commit, by sha or by a ref standing for one — real takes a branch name here and answers
     that branch's head (`/commits/main` and `git/trees/main` report the same sha on psf/requests),
@@ -6517,6 +6642,14 @@ async def get_commit(owner: str, repo: str, sha: str, request: Request):
         "url": f"{ab}/repos/{owner}/{repo}/commits/{sha}",
         "html_url": f"https://github.com/{owner}/{repo}/commit/{sha}",
     }
+
+
+router.add_api_route(
+    "/repos/{owner}/{repo}/commits/{sha:path}",
+    get_commit,
+    methods=["GET"],
+    route_class_override=_GreedyPathRoute,
+)
 
 
 #: The names a README is looked up by, the first the corpus holds winning. Measured 2026-10-07:

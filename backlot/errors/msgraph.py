@@ -424,7 +424,7 @@ def _inner(exc) -> dict:
     return body
 
 
-def http_body(path: str, exc: HTTPException, query=None) -> dict:
+def http_body(path: str, exc: HTTPException, query=None, method: str = "GET") -> dict:
     detail = exc.detail
     message = detail if isinstance(detail, str) else str(detail)
     code = getattr(exc, "code", None)

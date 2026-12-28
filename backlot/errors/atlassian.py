@@ -836,9 +836,10 @@ def unrecognized_space_status(status: str) -> AtlassianError:
 
 def cannot_recursively_expand(member: str = "content") -> AtlassianError:
     """The 400 for an `expand` item naming a page's `content` again inside its own `restrictions`,
-    or its `ancestors` again inside its `ancestors`: the bare exception string. Which items they
-    are, and the measurements, are ``routers.atlassian._expands_content_in_restrictions``'s and
-    the comment on a page's `ancestors` in ``routers.atlassian._confluence_page``."""
+    its `ancestors` again inside its `ancestors`, or a comment's `container` again inside its
+    `container`: the bare exception string. Which items they are, and the measurements, are
+    ``routers.atlassian._expands_content_in_restrictions``'s, the comment on a page's `ancestors` in
+    ``routers.atlassian._confluence_page`` and ``routers.atlassian._confluence_comment``'s."""
     return AtlassianError(
         400,
         {
@@ -3941,7 +3942,7 @@ def _confluence_envelope(status_code: int, message: str) -> dict:
     return {"statusCode": status_code, "message": message}
 
 
-def http_body(path: str, exc, query=None) -> dict:
+def http_body(path: str, exc, query=None, method: str = "GET") -> dict:
     """The refusal body for a served route, in the product's own envelope — Confluence's two members
     (:func:`_confluence_envelope`) under `/wiki`, Jira's two (:func:`_jira_envelope`) elsewhere.
     ``query`` is unused: no Atlassian refusal is selected by a query parameter the way Google's is

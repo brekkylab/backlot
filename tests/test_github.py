@@ -2853,6 +2853,144 @@ def test_github_branch_and_commit_resolve_tree(gh_client, gh_admin_h, gh_org):
     assert {e["path"] for e in tree["tree"]}
 
 
+def test_github_branch_and_commit_routes_leave_published_subresources_unserved(
+    gh_client, gh_admin_h, gh_org
+):
+    """Published operations under `branches/{branch}/` and `commits/{sha}/` are left to
+    :func:`backlot.routers.github.refuse_an_unserved_operation` and the router's 404, while slashed
+    branch names and non-published suffixes still reach
+    :func:`backlot.routers.github.get_branch` and :func:`backlot.routers.github.get_commit`
+    (see :class:`backlot.routers.github._GreedyPathRoute`).
+    """
+    c, _ = gh_client
+    repo = f"/github/repos/{gh_org}/stated-repo"
+    sha = c.get(f"{repo}/branches/trunk", headers=gh_admin_h).json()["commit"]["sha"]
+
+    unserved_404 = (
+        404,
+        {
+            "message": "Not Found",
+            "documentation_url": "https://docs.github.com/rest",
+            "status": "404",
+        },
+    )
+    branch_404 = (
+        404,
+        {
+            "message": "Branch not found",
+            "documentation_url": "https://docs.github.com/rest/branches/branches#get-a-branch",
+            "status": "404",
+        },
+    )
+
+    protection_reads = (
+        "enforce_admins",
+        "required_pull_request_reviews",
+        "required_signatures",
+        "required_status_checks",
+        "required_status_checks/contexts",
+        "restrictions",
+        "restrictions/apps",
+        "restrictions/teams",
+        "restrictions/users",
+    )
+    commit_reads = (
+        "branches-where-head",
+        "check-runs",
+        "check-suites",
+        "comments",
+        "pulls",
+        "status",
+        "statuses",
+    )
+    protection_writes = (
+        ("enforce_admins", ("DELETE", "POST")),
+        ("required_pull_request_reviews", ("DELETE", "PATCH")),
+        ("required_signatures", ("DELETE", "POST")),
+        ("required_status_checks", ("DELETE", "PATCH")),
+        ("required_status_checks/contexts", ("DELETE", "POST", "PUT")),
+        ("restrictions", ("DELETE",)),
+        ("restrictions/apps", ("DELETE", "POST", "PUT")),
+        ("restrictions/teams", ("DELETE", "POST", "PUT")),
+        ("restrictions/users", ("DELETE", "POST", "PUT")),
+    )
+
+    rows = [
+        *(
+            ("GET", f"/branches/{branch}/protection/{sub}", unserved_404)
+            for branch in ("trunk", "release/2026-03")
+            for sub in protection_reads
+        ),
+        *(
+            ("GET", f"/commits/{ref}/{sub}", unserved_404)
+            for ref in (sha, "release/2026-03")
+            for sub in commit_reads
+        ),
+        *(
+            (method, f"/branches/{branch}/protection/{sub}", unserved_404)
+            for branch in ("trunk", "release/2026-03")
+            for sub, methods in protection_writes
+            for method in methods
+        ),
+        *(
+            ("POST", f"/branches/{branch}/rename", unserved_404)
+            for branch in ("trunk", "release/2026-03")
+        ),
+        *(("POST", f"/commits/{ref}/comments", unserved_404) for ref in (sha, "release/2026-03")),
+        *(
+            (method, f"/branches/{branch}/protection", unserved_404)
+            for branch in ("trunk", "release/2026-03")
+            for method in ("DELETE", "PUT")
+        ),
+        ("GET", "/branches/release/2026-03/nosuchthing", branch_404),
+        ("GET", "/branches/trunk/rename", branch_404),
+        ("GET", "/branches/release/2026-03/rename", branch_404),
+        ("GET", "/branches/release/2026-03/protection/nosuch", branch_404),
+        ("GET", "/branches/trunk/protection/ENFORCE_ADMINS", branch_404),
+        (
+            "GET",
+            "/commits/release/2026-03/nosuchthing",
+            (
+                422,
+                {
+                    "message": "No commit found for SHA: release/2026-03/nosuchthing",
+                    "documentation_url": "https://docs.github.com/rest/commits/commits#get-a-commit",
+                    "status": "422",
+                },
+            ),
+        ),
+    ]
+
+    answered = {}
+    expected = {}
+    for method, path, want in rows:
+        r = c.request(method, repo + path, headers=gh_admin_h)
+        answered[(method, path)] = (r.status_code, r.json())
+        expected[(method, path)] = want
+    assert answered == expected
+
+    # Existing slashed branch and commit refs still resolve.
+    assert c.get(f"{repo}/branches/release/2026-03", headers=gh_admin_h).status_code == 200
+    assert c.get(f"{repo}/commits/release/2026-03", headers=gh_admin_h).status_code == 200
+
+    # The 16 unserved reads are refused for a missing credential ahead of the API version.
+    bad_version = {"X-GitHub-Api-Version": "1999-01-01"}
+    anon_answered = {}
+    anon_expected = {}
+    for path in (
+        *(f"/branches/release/2026-03/protection/{sub}" for sub in protection_reads),
+        *(f"/commits/release/2026-03/{sub}" for sub in commit_reads),
+    ):
+        r = c.get(repo + path, headers=bad_version)
+        anon_answered[path] = (
+            r.status_code,
+            r.json()["message"],
+            "x-github-api-version-selected" in r.headers,
+        )
+        anon_expected[path] = (401, "Requires authentication", False)
+    assert anon_answered == anon_expected
+
+
 def test_github_readme_real_content(gh_client, gh_admin_h, gh_org):
     c, _ = gh_client
     body = c.get(f"/github/repos/{gh_org}/codebase/readme", headers=gh_admin_h).json()
@@ -3442,6 +3580,232 @@ def test_github_issue_search_reads_a_qualifier_as_real_does(
         ]
         == 1
     )
+
+
+def _not_a_date(value):
+    return (
+        f'"{value}" is not a recognized date/time format. Please provide an ISO 8601 date/time '
+        "value, such as YYYY-MM-DD."
+    )
+
+
+def _not_a_number(value):
+    return f'"{value}" is not a numeric value - please provide an integer value'
+
+
+_NO_SUCH_USERS = (
+    "The listed users cannot be searched either because the users do not exist or you do not have "
+    "permission to view the users."
+)
+_NO_SUCH_PROJECT = "An invalid project was specified."
+_NO_SUCH_STATUS = "Unknown issue status. Use an exact status name or category key."
+_NO_SUCH_LINK = "Unsupported type for the closing reference filter."
+# An issue search's `q`, and the numbers it finds or the `message` of its 422, over the four rows of
+# the test below. Number 4 is private to its author.
+_ISSUE_SEARCH_VALUES = {
+    "created:2026-01-01": [1, 2],
+    "created:>2026-01-01": [3, 4],
+    "created:2026-01-01..2026-01-02": [1, 2, 3],
+    "created:2026-01-01T23:59:59Z": [2],
+    "created:>2026-01-02T08:59:59+09:00": [3, 4],
+    "created:>2026-01-01 created:2026-01-01..2026-01-02": [3],
+    "updated:>2026-02-28": [1],
+    "closed:>2000-01-01": [2, 4],
+    "closed:2026-02-01": [2],
+    "comments:>=0": [1, 2, 3, 4],
+    "comments:>1": [2, 4],
+    "comments:>=2": [2, 4],
+    "comments:0": [1],
+    # the line comment on the pull is not one of the `comments` its item counts
+    "comments:1": [3],
+    "created:2026": [1, 2, 3, 4],
+    "created:2025": [],
+    "created:2026-01": [1, 2, 3, 4],
+    "updated:<2026-03": [2, 3, 4],
+    "updated:>2026-02": [1],
+    "created:<2026-01-02": [1, 2],
+    "created:<=2026-01-02": [1, 2, 3],
+    "created:>=2026-01-02": [3, 4],
+    "created:2026-01-02..*": [3, 4],
+    "created:*..2026-01-02": [1, 2, 3],
+    "comments:<2": [1, 3],
+    "comments:<=2": [1, 2, 3],
+    "comments:0..1": [1, 3],
+    "comments:2..*": [2, 4],
+    "comments:*..2": [1, 2, 3],
+    "assignee:ava": [2],
+    "assignee:BOB": [2, 3],
+    "assignee:*": [2, 3, 4],
+    "assignee:ava assignee:bob": [2],
+    "assignee:dan": [],
+    "milestone:v1": [2],
+    "milestone:V1": [2],
+    'milestone:"next one"': [3],
+    "milestone:nope": [],
+    "no:assignee": [1],
+    "no:label": [2, 4],
+    "no:Label": [2, 4],
+    "no:milestone": [1],
+    "no:bogus": [1, 2, 3, 4],
+    # the others that narrow nothing
+    "archived:false": [1, 2, 3, 4],
+    "archived:bogus": [1, 2, 3, 4],
+    "language:python": [1, 2, 3, 4],
+    "sort:updated": [1, 2, 3, 4],
+    "sort:bogus": [1, 2, 3, 4],
+    "has:label": [1, 2, 3, 4],
+    "has:bogus": [1, 2, 3, 4],
+    # beside free text and the qualifiers read before
+    "pool created:>2026-01-01": [3, 4],
+    "pool is:issue closed:>2000-01-01 no:label sort:updated": [2, 4],
+    # what is not read stays free text
+    "created:20260101": [],
+    "created:=2026-01-01": [],
+    "created:2026-01-01..": [],
+    "-created:2026-01-01": [],
+    "-assignee:ava": [],
+    "merged:>2020-01-01": [],
+    "reactions:>0": [],
+    "commenter:ava": [],
+    "team:{org}/eng": [],
+    "status:success": [],
+    "linked:pr": [],
+    "assignee:@me": [],
+    "author:@me": [],
+    # a value real refuses
+    "created:bogus": _not_a_date("bogus"),
+    "updated:bogus": _not_a_date("bogus"),
+    "closed:bogus": _not_a_date("bogus"),
+    "merged:bogus": _not_a_date("bogus"),
+    "created:>bogus": _not_a_date("bogus"),
+    "-created:bogus": _not_a_date("bogus"),
+    "created:2020-13-01": _not_a_date("2020-13-01"),
+    "created:*": _not_a_date("*"),
+    "created:bogus..2026-01-02": _not_a_date("bogus"),
+    "created:2026-01-01..bogus": _not_a_date("bogus"),
+    "created:2026-13": _not_a_date("2026-13"),
+    "created:2026-W01-4": _not_a_date("2026-W01-4"),
+    "comments:=1": _not_a_number("=1"),
+    "comments:1..abc": _not_a_number("abc"),
+    "comments:*": _not_a_number("*"),
+    "created:": _not_a_date(""),
+    "created: pool": _not_a_date(""),
+    "comments:abc": _not_a_number("abc"),
+    "reactions:abc": _not_a_number("abc"),
+    "interactions:abc": _not_a_number("abc"),
+    "comments:": _not_a_number(""),
+    "author:nosuchuser": _NO_SUCH_USERS,
+    "assignee:nosuchuser": _NO_SUCH_USERS,
+    "commenter:nosuchuser": _NO_SUCH_USERS,
+    "team:{org}/core": '"{org}/core" is not a valid team name.',
+    "team:bogus": '"bogus" is not a valid team name.',
+    "project:{org}/1": _NO_SUCH_PROJECT,
+    "project:bogus": _NO_SUCH_PROJECT,
+    "status:bogus": _NO_SUCH_STATUS,
+    "linked:bogus": _NO_SUCH_LINK,
+}
+
+
+@pytest.mark.parametrize("admin", [True, False])
+def test_github_issue_search_reads_a_qualifiers_value(tmp_path, admin, monkeypatch):
+    """Each `q` answered as :func:`backlot.routers.github._issue_value_tests` and
+    :func:`backlot.routers.github._issue_value_refusal` record real answering it. Only the private
+    row names cleo, so to a caller who cannot read it nobody has that login."""
+    from backlot.routers import github as gh
+
+    said = {"author_email": "ava@acme.com", "content": "seen"}
+    line_comment = {**said, "path": "a.py", "line": 1}
+
+    def record(n, created, comments, **stated):
+        return {
+            "source_type": "github",
+            "doc_id": f"i{n}",
+            "repo": "app",
+            "group": "eng",
+            "number": n,
+            "title": "Pool",
+            "content": "Size",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "created": created,
+            "state": "open",
+            "comments": comments,
+            **stated,
+        }
+
+    records = [
+        record(1, "2026-01-01T00:00:00Z", [], updated="2026-03-01T00:00:00Z", labels=["bug"]),
+        record(
+            2,
+            "2026-01-01T23:59:59Z",
+            [said, said],
+            state="closed",
+            closed_at="2026-02-01T12:00:00Z",
+            assignees=["ava@acme.com", "bob@acme.com"],
+            milestone="v1",
+        ),
+        record(
+            3,
+            "2026-01-02T00:00:00Z",
+            [said, line_comment],
+            subtype="pull_request",
+            author_email="dan@acme.com",
+            assignees=["bob@acme.com"],
+            milestone="next one",
+            labels=["bug"],
+        ),
+        record(
+            4,
+            "2026-01-03T00:00:00Z",
+            [said, said, said],
+            visibility="private",
+            state="closed",
+            assignees=["cleo@acme.com"],
+            milestone="secret",
+        ),
+        record(
+            5, "2026-01-03T00:00:00Z", [], subtype="file", path="a.py", author_email="bob@acme.com"
+        ),
+    ]
+    with corpus_client(tmp_path, records) as (c, settings):
+        # one search per entry, past real's 30-a-minute cap
+        monkeypatch.setattr(gh.get_settings(), "github_enforce_rate_limits", False)
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        token = settings.admin_token if admin else tok(tokens, "bob@acme.com")
+        org = c.get("/_meta/users").json()["org"]
+        expected = {
+            q.replace("{org}", org): want.replace("{org}", org)
+            if isinstance(want, str)
+            else [n for n in want if admin or n != 4]
+            for q, want in _ISSUE_SEARCH_VALUES.items()
+        }
+        expected["assignee:cleo"] = [4] if admin else _NO_SUCH_USERS
+        expected["milestone:secret"] = [4] if admin else []
+        answered, refusals = {}, []
+        for q in expected:
+            r = c.get(
+                "/github/search/issues",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"q": q},
+            )
+            body = r.json()
+            if r.status_code == 422:
+                answered[q] = body["errors"][0]["message"]
+                refusals.append(body)
+            else:
+                answered[q] = sorted(i["number"] for i in body["items"])
+                assert body["total_count"] == len(body["items"]), q
+    assert answered == expected
+    assert refusals == [
+        {
+            "message": "Validation Failed",
+            "errors": [{"message": message, "resource": "Search", "field": "q", "code": "invalid"}],
+            "documentation_url": "https://docs.github.com/v3/search/",
+            "status": "422",
+        }
+        for message in expected.values()
+        if isinstance(message, str)
+    ]
 
 
 @pytest.mark.parametrize("admin", [True, False])
@@ -4479,7 +4843,12 @@ _UNSERVED_ROWS = [
     ("GET", "/github/repos/{org}/codebase/compare/a...b/c", True, 404),
     ("GET", "/github/repos/{org}/codebase/rules/branches/a/b", True, 404),
     *(
-        (method, "/github/repos/{org}/codebase/branches/a/b/protection" + rest, True, 405)
+        (
+            method,
+            "/github/repos/{org}/codebase/branches/a/b/protection" + rest,
+            True,
+            404,
+        )
         for rest, methods in (
             ("", ("DELETE", "PUT")),
             ("/enforce_admins", ("DELETE", "POST")),
@@ -4494,8 +4863,8 @@ _UNSERVED_ROWS = [
         )
         for method in methods
     ),
-    ("POST", "/github/repos/{org}/codebase/branches/a/b/rename", True, 405),
-    ("POST", "/github/repos/{org}/codebase/commits/a/b/comments", True, 405),
+    ("POST", "/github/repos/{org}/codebase/branches/a/b/rename", True, 404),
+    ("POST", "/github/repos/{org}/codebase/commits/a/b/comments", True, 404),
     ("GET", "/github/agents/automations/available-tools", True, 404),
     ("GET", "/github/agents/automations/1/tasks", True, 404),
     ("GET", "/github/repos/{org}/codebase/actions/artifacts/1/tar", False, 404),

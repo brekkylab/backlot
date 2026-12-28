@@ -574,7 +574,7 @@ TEAM = "/msgraph/v1.0/teams/778451ab-3734-4e45-beba-caf1bd343541"
                 "repos/get-commit-signature-protection",
                 "missing",
                 404,
-                "branch_not_found",
+                "not_found",
                 "unsupported",
             ),
         ),

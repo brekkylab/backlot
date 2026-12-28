@@ -23646,6 +23646,37 @@ def _in_segment(segment, request):
 # Paragraphs in no list after list items (`gdocs._Nesting`), and a list item's lines after its
 # first, each row's Doc read back as the `text/markdown` export (`markdown`) real gave of it
 _NESTED_MARKDOWN_ROWS = [
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "aa\nbb\n\tcc")],
+            [_bullets(1, 10)],
+            [_unbullet(4, 5)],
+            [_indent(4, 5, 0, 0)],
+        ],
+        "markdown",
+        "* aa\n\nbb\n\n* cc",
+        id="list-depth-after-paragraph",
+    ),
+    pytest.param(
+        "wr-text",
+        [[_del(1, 24)], [_ins(1, "aa\n\t\tbb\n\t\tcc")], [_bullets(1, 13)]],
+        "markdown",
+        "* aa  \n  * bb  \n    * cc",
+        id="list-depth-skipped-level",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "\taa\n\tbb\ncc")],
+            [_bullets(1, 11, "NUMBERED_DECIMAL_ALPHA_ROMAN")],
+        ],
+        "markdown",
+        "1. aa  \n   2. bb  \n2. cc",
+        id="list-depth-numbered",
+    ),
     # a paragraph in no list 36 PT in, one step, after an item goes under the item and joins it, and
     # a paragraph at no indent after it stands apart
     (

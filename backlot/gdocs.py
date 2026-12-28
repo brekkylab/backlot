@@ -3969,6 +3969,10 @@ class _Nesting:
         if kind == "item":
             self.list_id, self.closed, self.tight = paragraph["bullet"]["listId"], False, None
         else:
+            # A standalone paragraph ends the open items even if the next bullet
+            # reuses the list ID. Keep the top-level counter for that list.
+            if kind == "alone" and self.list_id:
+                del self.items.markers[self.list_id][1:]
             self.closed = self.closed or kind == "alone" or kind == "empty" and broken
             if kind == "table" or broken:
                 self.tight = False
@@ -4120,14 +4124,19 @@ def _list_marker(items: _Items, bullet: dict) -> str:
     that item's children and indented by its markers alone (levels 0, 3, 1, 2, 3 as `1.`, `   1.`,
     `   2.`, `      1.`, `         1.`), and an item of no lower level above it is counted among
     the list's first items."""
-    level, _, glyphs = items.item(bullet)
+    level, ordinal, glyphs = items.item(bullet)
     above = items.markers.setdefault(bullet["listId"], [(-1, "", [0])])
-    while above[-1][0] >= level:
+    # Drive export on 2026-11-10 nested levels 0, 2, 2 at depths 0, 1, 2.
+    # Only rendered ancestors occupy a step, even when a source level is skipped.
+    while len(above) - 1 > level:
         above.pop()
     counted = above[-1][2]
     counted[0] += 1
     if _numbered(glyphs):
-        marker = f"{counted[0]}{')' if glyphs['glyphFormat'].endswith(')') else '.'}"
+        # Levels 1, 1, 0 exported as 1., indented 2., 2. The second item
+        # retains its source number even though it is the first child.
+        number = max(counted[0], ordinal)
+        marker = f"{number}{')' if glyphs['glyphFormat'].endswith(')') else '.'}"
     elif "glyphSymbol" not in glyphs:
         marker = "- [ ]"
     else:

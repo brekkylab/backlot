@@ -27,7 +27,7 @@ def owns(path: str) -> bool:
     return path == PREFIX or path.startswith(f"{PREFIX}/")
 
 
-def http_body(path: str, exc, query=None) -> dict | None:
+def http_body(path: str, exc, query=None, method: str = "GET") -> dict | None:
     """None: Notion's refusals are ``JSONResponse`` the router builds, and an ``HTTPException``
     under ``/notion`` keeps FastAPI's body."""
     return None

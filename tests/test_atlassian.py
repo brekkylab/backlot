@@ -15380,44 +15380,63 @@ def test_jira_names_the_caller_and_counts_its_quota_once_a_credential_resolves(
         assert (name in r.headers) == quota, name
 
 
+#: The three things a Confluence deprecation notice says: since when, until when, and the changelog
+#: entry it links.
+_V1_NOTICE = ("Wed, 1 Mar 2023 00:00:00 GMT", "Mon, 31 Mar 2025", 864)
+_BY_OPERATION_NOTICE = ("Tue, 15 Dec 2026 00:00:00 GMT", "Tue, 15 Jun 2027", 3693)
+_BY_OPERATION = "/atlassian/wiki/rest/api/content/{}/restriction/byOperation"
+
+
 @pytest.mark.parametrize(
-    "method,path,anonymous,carries",
+    "method,path,anonymous,notice",
     [
-        ("GET", "/atlassian/wiki/rest/api/space", False, True),
-        ("GET", "/atlassian/wiki/rest/api/space/{space}", False, True),
-        ("GET", "/atlassian/wiki/rest/api/content", False, True),
-        ("GET", "/atlassian/wiki/rest/api/content/{content}/child/page", False, True),
-        ("GET", "/atlassian/wiki/rest/api/content/{content}/label", False, True),
-        ("GET", "/atlassian/wiki/rest/api/content/{content}/child/attachment", False, True),
-        ("GET", "/atlassian/wiki/rest/api/content/999999999/child/attachment", False, True),
-        ("GET", "/atlassian/wiki/rest/api/space/NOPESUCH", False, True),
-        ("HEAD", "/atlassian/wiki/rest/api/space", False, True),
-        ("GET", "/atlassian/wiki/rest/api/search?cql=type%3Dpage", False, False),
-        ("GET", "/atlassian/wiki/rest/api/content/{content}/restriction/byOperation", False, False),
-        ("GET", "/atlassian/wiki/rest/api/space/{space}/permission", False, False),
+        ("GET", "/atlassian/wiki/rest/api/space", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/space/{space}", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/content", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/content/{content}/child/page", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/content/{content}/label", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/content/{content}/child/attachment", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/content/999999999/child/attachment", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/space/NOPESUCH", False, _V1_NOTICE),
+        ("HEAD", "/atlassian/wiki/rest/api/space", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/search?cql=type%3Dpage", False, None),
+        ("GET", _BY_OPERATION.format("{content}"), False, _BY_OPERATION_NOTICE),
+        ("HEAD", _BY_OPERATION.format("{content}"), False, _BY_OPERATION_NOTICE),
+        ("GET", _BY_OPERATION.format("999999999"), False, _BY_OPERATION_NOTICE),
+        ("GET", _BY_OPERATION.format("abc"), False, _BY_OPERATION_NOTICE),
+        ("GET", _BY_OPERATION.format("{content}"), True, None),
+        ("OPTIONS", _BY_OPERATION.format("{content}"), False, None),
+        ("GET", "/atlassian/wiki/rest/api/space/{space}/permission", False, None),
         # the 403 an anonymous request gets never reached the service that stamps them
-        ("GET", "/atlassian/wiki/rest/api/space", True, False),
+        ("GET", "/atlassian/wiki/rest/api/space", True, None),
         # an `OPTIONS` is answered around the route, and a path no route serves by the catch-all
-        ("OPTIONS", "/atlassian/wiki/rest/api/space", False, False),
-        ("OPTIONS", "/atlassian/wiki/rest/api/space/{space}", False, False),
-        ("GET", "/atlassian/wiki/rest/api/nopesuchroute", False, False),
-        ("GET", "/atlassian/wiki/rest/api/space/{space}/nope", False, False),
-        ("GET", "/atlassian/wiki/nope", False, False),
+        ("OPTIONS", "/atlassian/wiki/rest/api/space", False, None),
+        ("OPTIONS", "/atlassian/wiki/rest/api/space/{space}", False, None),
+        ("GET", "/atlassian/wiki/rest/api/nopesuchroute", False, None),
+        ("GET", "/atlassian/wiki/rest/api/space/{space}/nope", False, None),
+        ("GET", "/atlassian/wiki/nope", False, None),
     ],
 )
 def test_confluence_says_its_v1_rest_api_is_deprecated(
-    client, admin_h, keys, method, path, anonymous, carries
+    client, admin_h, keys, method, path, anonymous, notice
 ):
-    """Pins where the comment on ``backlot.routers.atlassian.CONFLUENCE_DEPRECATION`` says the three
-    headers ride and where it says they do not, the ids and the clock riding on both."""
+    """Pins where the comments on ``backlot.routers.atlassian.CONFLUENCE_DEPRECATION`` and
+    ``_BY_OPERATION_DEPRECATION`` say the three headers ride, with which dates, and where they say
+    they do not, the ids and the clock riding on both."""
     r = client.request(method, path.format(**keys), headers={} if anonymous else admin_h)
     if anonymous:
         assert r.status_code == 403
     assert r.headers["atl-request-id"] and r.headers["x-confluence-request-time"]
-    if carries:
-        assert r.headers["deprecation"] == "Wed, 1 Mar 2023 00:00:00 GMT"
-        assert r.headers["warning"].startswith('299 - "Deprecated API')
-        assert 'rel="deprecation"' in r.headers["link"]
+    if notice:
+        deprecated, removed, change = notice
+        assert r.headers["deprecation"] == deprecated
+        assert r.headers["warning"] == (
+            f'299 - "Deprecated API, will be removed on {removed} 00:00:00 GMT"'
+        )
+        assert r.headers["link"] == (
+            "<https://developer.atlassian.com/cloud/confluence/changelog/"
+            f'#CHANGE-{change}>; rel="deprecation"'
+        )
     else:
         assert "deprecation" not in r.headers and "warning" not in r.headers
         assert 'rel="deprecation"' not in r.headers.get("link", "")

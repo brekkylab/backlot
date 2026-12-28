@@ -192,7 +192,7 @@ def _routes() -> list[tuple[object, str]]:
     ]
 
 
-def docs_url(path: str) -> str:
+def docs_url(path: str, method: str = "GET") -> str:
     """The anchor real names for the route ``path`` reaches, or the root for anything else.
 
     The root is also the honest answer for a path that matches no route: real has no endpoint
@@ -203,14 +203,14 @@ def docs_url(path: str) -> str:
     """
     from starlette.routing import Match
 
-    scope = {"type": "http", "path": path, "method": "GET", "path_params": {}, "headers": []}
+    scope = {"type": "http", "path": path, "method": method, "path_params": {}, "headers": []}
     for route, template in _routes():
         if route.matches(scope)[0] is not Match.NONE:
             return ROUTE_DOCS.get(template, DOCS_ROOT)
     return DOCS_ROOT
 
 
-def http_body(path: str, exc, query=None) -> dict | bytes | None:
+def http_body(path: str, exc, query=None, method: str = "GET") -> dict | bytes | None:
     """Render an exception into the envelope.
 
     An error the router shaped by hand carries its own body as ``github_body``, and that wins. Seven
@@ -243,7 +243,7 @@ def http_body(path: str, exc, query=None) -> dict | bytes | None:
     message = detail if isinstance(detail, str) else str(detail)
     return {
         "message": message,
-        "documentation_url": DOCS_ROOT if exc.status_code == 401 else docs_url(path),
+        "documentation_url": DOCS_ROOT if exc.status_code == 401 else docs_url(path, method),
         "status": str(exc.status_code),
     }
 

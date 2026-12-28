@@ -223,7 +223,7 @@ async def _http_exception_handler(request: Request, exc: StarletteHTTPException)
     headers = getattr(exc, "headers", None)
     # The path as routed: ``request.url.path`` drops what :data:`_REPARSED` matches, which would
     # take `/github/rate_limit%0A` for the route it does not reach.
-    body = errors.http_body(request.scope["path"], exc, request.query_params)
+    body = errors.http_body(request.scope["path"], exc, request.query_params, request.method)
     if body is None:
         body = {"detail": exc.detail}
     # A vendor may decide how the body reaches the wire as well as what is in it — Google's errors
@@ -680,6 +680,7 @@ async def echo_github_api_version(request: Request, call_next):
 
     A rejected version gets no added echo: ``selected_api_version`` returns `None`. The pull and
     contents backend's own empty echo is preserved (see ``github._validate_api_version``).
+    A 415 for an unwritable Accept also gets no echo (``github._unwritable_accept``).
     Code search gets no echo either, whatever it pinned: real's code search backend does not read
     the header, and neither does `/rate_limit` asked with no `Authorization` header (see
     ``github.honours_api_version``). Nor does a 404 for a path real does not route, whatever the
@@ -691,7 +692,8 @@ async def echo_github_api_version(request: Request, call_next):
     """
     response = await call_next(request)
     if (
-        github.honours_api_version(request)
+        response.status_code != 415
+        and github.honours_api_version(request)
         and _github_routes(request.scope)
         and not github.refused_a_credential(request)
         and (

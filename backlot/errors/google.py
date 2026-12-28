@@ -1194,7 +1194,9 @@ def has_errors_array(fam: str, value: str | None) -> bool:
     return value == "1"
 
 
-def http_body(path: str, exc: HTTPException, query: Mapping[str, str] | None = None) -> dict:
+def http_body(
+    path: str, exc: HTTPException, query: Mapping[str, str] | None = None, method: str = "GET"
+) -> dict:
     """Render an exception into its family's envelope.
 
     The EXCEPTION, not its ``detail``: a :class:`GoogleError` carries the reason / location / status

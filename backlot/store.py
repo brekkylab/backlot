@@ -4007,6 +4007,7 @@ def search_documents(
     phrase=False,
     order_by=None,
     jira_order=None,
+    column=None,
 ) -> list:
     """Keyword search over title + content within one source (FTS5-ranked; LIKE fallback), optionally
     scoped to one grouping unit. ``phrase=True`` matches the tokens adjacently and ranks a literal
@@ -4014,7 +4015,8 @@ def search_documents(
     ``sort=score``), ``"recency"``/``"recency_asc"`` = the doc's own timestamp
     (``sort=timestamp``).
 
-    A ``limit`` of ``None`` returns every match past ``offset``.
+    A ``limit`` of ``None`` returns every match past ``offset``. ``column`` limits the search of a
+    read-only source to its ``title`` or its ``content``.
 
     Rows come back from the FTS path as plain mappings rather than ``sqlite3.Row``: the query
     carries an internal rank column that :func:`_without` strips, and a ``Row`` cannot be rebuilt
@@ -4029,6 +4031,8 @@ def search_documents(
         m = _fts_match(query, phrase=phrase)
         if not m:
             return []
+        if column is not None:
+            m = f"{column} : ({m})"
         clause, cparams = _acl_clause(source_type, "t", visible_ids)
         fts = _fts_table(source_type)
         on = _fts_join(source_type, "t")
@@ -4094,8 +4098,10 @@ def search_documents(
     like = f"%{query}%"
     ttl = title_expr(source_type)
     src = merged_source(conn, source_type)
-    sql = f"SELECT * FROM {src} WHERE ({ttl} LIKE ? OR content LIKE ?){cont_sql.format(a=tbl)}"
-    params: list = [like, like, *cont_p]
+    predicates = {"title": f"{ttl} LIKE ?", "content": "content LIKE ?"}
+    where = " OR ".join(predicates.values()) if column is None else predicates[column]
+    params: list = [*[like] * (2 if column is None else 1), *cont_p]
+    sql = f"SELECT * FROM {src} WHERE ({where}){cont_sql.format(a=tbl)}"
     clause, cparams = _acl_clause(source_type, visible_ids=visible_ids)
     if jira_order is not None:
         sql += clause + f" ORDER BY {_jira_order_by(jira_order)} LIMIT ? OFFSET ?"
@@ -4902,6 +4908,18 @@ def github_comment_counts(conn, repo, visible_ids=None) -> dict[int, int]:
             " AND (c.path IS NULL OR EXISTS (SELECT 1 FROM github_items t WHERE t.repo = c.repo"
             " AND t.kind = 'file' AND t.path = c.path" + clause + ")) GROUP BY c.number",
             [repo, *cp],
+        ).fetchall()
+    )
+
+
+def github_conversation_counts(conn, repo) -> dict[int, int]:
+    """Document number -> its conversation comments, the number an issue serves as `comments`, for
+    every document of one repo that has any."""
+    return dict(
+        conn.execute(
+            "SELECT number, COUNT(*) FROM github_comments WHERE repo = ? AND path IS NULL"
+            " GROUP BY number",
+            (repo,),
         ).fetchall()
     )
 

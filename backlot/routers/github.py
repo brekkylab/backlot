@@ -14,6 +14,7 @@ import math
 import re
 import time
 import unicodedata
+from calendar import isleap, monthrange
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from email.utils import format_datetime, parsedate_to_datetime
@@ -3296,6 +3297,10 @@ def _updated_ts(row) -> int:
     return row["updated_ts"] or _created_ts(row) + 3600
 
 
+def _closed_ts(row) -> int | None:
+    return row["closed_ts"] or (_updated_ts(row) if row["state"] == "closed" else None)
+
+
 def _issue_sort_keys(
     conn, repo: str, sort: str, ids, *, updated_keeps_unsent: bool = False
 ) -> dict[str, Callable]:
@@ -3629,18 +3634,27 @@ _GH_Q_WS = re.compile(r"[^\S\x1c-\x1f]+")
 # inside it, as free text too (see :func:`search_issues`). The key may hold a `-`, so
 # `review-requested:` is read as one qualifier. No key the issue search applies has a `-`, so the
 # count can leave those qualifiers out (see :func:`_search_counted_chars`). A quoted value ends at
-# its closing `"` and any other at the next space. `%s` takes the keys read, and a word with
-# another key ends at any whitespace a qualifier may follow: beside `timeout`, real read the
-# `repo:` of `refill:tick` and of `LABEL:Bug`, a tab and `repo:psf/nope-zzqx`, a 422, and not the
-# one after `refill:tick` and U+00A0, at 0 (measured 2026-12-22, UTC).
+# its closing `"` and any other at the next space, and only a key read can have none, as in
+# `created:`. `%s` takes the keys read, and a word with another key ends at any whitespace a
+# qualifier may follow: beside `timeout`, real read the `repo:` of `refill:tick` and of `LABEL:Bug`,
+# a tab and `repo:psf/nope-zzqx`, a 422, and not the one after `refill:tick` and U+00A0, at 0
+# (measured 2026-12-22, UTC).
 _GH_OP = (
     r'((?<![^ \t\n\r\f\v])(?:"(?![^"]*"))?|"[^"]*")(-)?(?:(%s)|[\w-]+):'
-    r'("[^"]*"|(?(3)[^ ]+|[^ \t\n\r\f\v]+))|"[^"]*"'
+    r'("[^"]*"|(?(3)[^ ]*|[^ \t\n\r\f\v]+))|"[^"]*"'
 )
 # The quoted and bare runs :func:`_search_counted_chars` counts in an issue search.
 _GH_TERM = re.compile(r'"([^"]*)"|(\S+)')
+# The issue-search qualifiers read by :func:`_issue_value_tests`, with those that narrow nothing.
+# Their negation was not measured on a value real takes, and stays free text.
+_GH_ISSUE_VALUE_QUALS = set(
+    "created updated closed comments assignee milestone no archived language sort has".split()
+)
 # A key outside the issue-search vocabulary stays free text.
-_GH_ISSUE_QUALS = {"repo", "is", "state", "type", "label", "author", "in", "org", "user"}
+_GH_ISSUE_QUALS = {
+    *("repo", "is", "state", "type", "label", "author", "in", "org", "user"),
+    *_GH_ISSUE_VALUE_QUALS,
+}
 # The issue-search qualifiers whose negation is read as one (see :func:`_issue_negations`).
 _GH_ISSUE_NEGATABLE = {"is", "state", "type", "label", "author", "in"}
 # The negated qualifiers an issue search applies, each with how a value is compared with another:
@@ -3649,7 +3663,12 @@ _GH_ISSUE_NEGATION_FOLDS = {"label": str.lower, "author": str.lower, "state": st
 
 
 def _parse_q(
-    q: str, keys: set[str], negatable: set[str] = frozenset(), *, preserve_spacing=False
+    q: str,
+    keys: set[str],
+    negatable: set[str] = frozenset(),
+    *,
+    preserve_spacing=False,
+    reads: Callable[[str, str], bool] = lambda name, value: bool(value),
 ) -> tuple[str, dict]:
     """Split an issue search `q` into (free_text, qualifiers), honoring the keys in `keys` as
     written. Everything else is free text, matched full-text, a separator U+001C-U+001F among it:
@@ -3658,12 +3677,15 @@ def _parse_q(
 
     A `-` starting a qualifier whose key is in `negatable` negates it, and the value is kept
     under the key with a `-` before it (`-label:bug` as ``{"-label": ["bug"]}``). Under a key
-    outside `negatable` the `-` stays as free text and the qualifier is read as written."""
+    outside `negatable` the `-` stays as free text and the qualifier is read as written.
+
+    ``reads`` answers whether a qualifier, named with its `-`, is read with the value it has. One
+    that is not stays free text whole, and by default that is one with no value."""
     quals: dict[str, list[str]] = {}
 
     def _take(m):
         before, minus, key, value = m.groups()
-        if key is not None:
+        if key is not None and reads((minus or "") + key, value):
             negated = minus is not None
             name = "-" + key if negated and key in negatable else key
             quals.setdefault(name, []).append(value.strip('"'))
@@ -3677,7 +3699,7 @@ def _parse_q(
     return free, quals
 
 
-# The other qualifiers real reads in an issue search, which stay free text here. Each was served
+# The qualifiers real reads in an issue search that can stay free text here. Each was served
 # beside a word of 256 `a` (measured against api.github.com on 2026-12-16), so the count below
 # leaves them out. `field.priority:`, `blocked-by:`, `hash:`, `visibility:`, `locked:`, `app:`,
 # `title:` and `body:` were refused there, and are counted, and so was `LINKED:pr` (measured
@@ -3780,6 +3802,226 @@ def _issue_negations(quals: dict) -> dict:
             out[key] = [v for v in out.get(key, []) if fold(v) not in dropped]
             out["-" + key] = negated
     return out
+
+
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _iso_span(text: str) -> tuple[int, int]:
+    """The half-open Unix timestamp range for a year, month, day, or ISO date-time."""
+    try:
+        if form := re.fullmatch(r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?", text):
+            year, month, day = form.groups()
+            first = date(int(year), int(month or 1), int(day or 1))
+            start = (first - _UNIX_EPOCH.date()).days * 86400
+            if day:
+                days = 1
+            elif month:
+                days = monthrange(first.year, first.month)[1]
+            else:
+                days = 365 + isleap(first.year)
+            return start, start + days * 86400
+        if not re.match(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", text):
+            raise ValueError
+        when = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(text) from None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    start = (when - _UNIX_EPOCH) // timedelta(seconds=1)
+    return start, start + 1
+
+
+def _integer_span(text: str) -> tuple[int, int]:
+    """The half-open range covering one integer count."""
+    if not re.fullmatch(r"[0-9]{1,18}", text):
+        raise ValueError(text)
+    value = int(text)
+    return value, value + 1
+
+
+def _issue_span(value: str, read: Callable[[str], tuple[int, int]]) -> tuple[float, float]:
+    """Read a single value, a comparison, or a range with optional open endpoints.
+
+    A month or a year is compared whole: on api.github.com GET /search/issues (2026-12-26), beside
+    `repo:psf/requests timeout`, which alone answered 843, `created:2019-11` answered 8, `<` it 602,
+    `<=` it 610 and `>` it 233. A range took `*` at either end, and the 422 named the endpoint it
+    could not read."""
+    first, dots, last = value.partition("..")
+    if dots and first and last:
+        start = float("-inf") if first == "*" else read(first)[0]
+        end = float("inf") if last == "*" else read(last)[1]
+        return start, end
+    sign = re.match(r"[<>]=?|", value)[0]
+    start, end = read(value[len(sign) :])
+    if not sign:
+        return start, end
+    edge = start if sign in ("<", ">=") else end
+    return (float("-inf"), edge) if sign[0] == "<" else (edge, float("inf"))
+
+
+def _issue_date_span(value: str) -> tuple[float, float] | None:
+    """Return the timestamp range, or None for date forms GitHub reads as free text."""
+    try:
+        return _issue_span(value, _iso_span)
+    except ValueError as unread:
+        # `=2019-11-14`, `..2019-11-14`, `2019-11-14..` and `20191114` each answered 0 at 200 on
+        # api.github.com on 2026-12-26, where `2019-11-14` answered 1.
+        if re.fullmatch(r"=.*|[.]{2}.*|.*[.]{2}|[0-9]{5,}", str(unread)):
+            return None
+        raise
+
+
+def _issue_count_span(value: str) -> tuple[float, float]:
+    """Return the count range for an issue search qualifier."""
+    return _issue_span(value, _integer_span)
+
+
+#: The date qualifiers an issue search filters by, each with the timestamp :func:`_shared_obj`
+#: serves.
+_GH_ISSUE_DATES = {"created": _created_ts, "updated": _updated_ts, "closed": _closed_ts}
+#: The `no:` values an issue search filters by, each with the rows it keeps.
+_GH_ISSUE_NO: dict[str, Callable[..., bool]] = {
+    "assignee": lambda row: not store.jcol(row, "assignees"),
+    "label": lambda row: not store.jcol(row, "labels"),
+    "milestone": lambda row: not row["milestone"],
+}
+
+
+def _issue_qualifier_reads(name: str, value: str) -> bool:
+    """Whether an issue search reads this qualifier, rather than searching for it as text."""
+    if name.removeprefix("-") not in _GH_ISSUE_VALUE_QUALS:
+        return bool(value)
+    if name.startswith("-") or not value:
+        return False
+    try:
+        if name in _GH_ISSUE_DATES:
+            return _issue_date_span(value.strip('"')) is not None
+        if name == "comments":
+            _issue_count_span(value.strip('"'))
+    except ValueError:
+        return False
+    return True
+
+
+def _issue_value_tests(conn, quals: dict) -> list[Callable[..., bool]]:
+    """What `created:`, `updated:`, `closed:`, `comments:`, `assignee:`, `milestone:` and `no:` ask
+    of a row, by the values its item serves.
+
+    Measured against api.github.com GET /search/issues on 2026-12-16, beside
+    `repo:psf/requests timeout`, which alone answered 843: `created:>2020-01-01` answered 229,
+    `created:2020-01-01..2021-01-01` 51, `updated:>2020-01-01` 804, `closed:>2020-01-01` 240,
+    `comments:>10` 209, `assignee:kennethreitz` 6, `assignee:*` 18, `milestone:nope` 0 and
+    `no:label` 731. `no:bogus`, and `archived:`, `language:`, `sort:` and `has:` with each value
+    sent, answered the 843, so they ask nothing. On 2026-12-26, `no:Label` also answered 731 and
+    `milestone:Backlog` and `milestone:bAcKlOg` beside `repo:microsoft/vscode is:issue` matched."""
+    counts = cache(lambda repo: store.github_conversation_counts(conn, repo))
+    tests: list[Callable[..., bool]] = []
+
+    def within(served, span):
+        tests.append(lambda row: (at := served(row)) is not None and span[0] <= at < span[1])
+
+    def assigned(login):
+        def test(row):
+            logins = [synth.github_login(a).lower() for a in store.jcol(row, "assignees")]
+            return bool(logins) if login == "*" else login in logins
+
+        tests.append(test)
+
+    for key, served in _GH_ISSUE_DATES.items():
+        for v in quals.get(key, []):
+            within(served, _issue_date_span(v))
+    for v in quals.get("comments", []):
+        within(lambda row: counts(row["repo"]).get(row["number"], 0), _issue_count_span(v))
+    for v in quals.get("assignee", []):
+        assigned(v.lower())
+    if titles := {value.lower() for value in quals.get("milestone", [])}:
+        tests.append(lambda row: titles == {(row["milestone"] or "").lower()})
+    tests += [_GH_ISSUE_NO[v] for v in map(str.lower, quals.get("no", [])) if v in _GH_ISSUE_NO]
+    return tests
+
+
+def _team_slugs(conn) -> list[str]:
+    return [r[0] for r in conn.execute("SELECT id FROM principals WHERE type = 'group'")]
+
+
+def _account_logins(conn, owner: str, ids) -> set[str]:
+    """The logins that have an account here, in lower case: the org, the corpus's users and those
+    named on the GitHub rows the caller can see."""
+    emails = (*store.all_user_emails(conn), *store.github_named_emails(conn, ids))
+    return {login.lower() for login in (owner, *map(synth.github_login, emails))}
+
+
+_GH_ISSUE_COUNTS = {"comments", "reactions", "interactions"}
+#: The values of `status:` and `linked:` that are not refused: `success` and `pr` were served
+#: (measured 2026-12-16), and GitHub's documentation gives the others ("Searching issues and pull
+#: requests", docs.github.com, read 2026-12-26).
+_GH_ISSUE_STATUSES = {"success", "pending", "failure", "in_progress", "in progress"}
+_GH_ISSUE_LINKED = {"pr", "issue"}
+#: The qualifiers :func:`_issue_value_refusal` can refuse.
+_GH_ISSUE_REFUSABLE = {
+    *(*_GH_ISSUE_DATES, "merged", *_GH_ISSUE_COUNTS),
+    *("author", "assignee", "commenter", "team", "project", "status", "linked"),
+}
+
+
+def _issue_value_refusal(conn, q: str, org: str, ids) -> HTTPException | None:
+    """Real's 422 for the first qualifier of an issue search whose value it refuses.
+
+    Measured against api.github.com GET /search/issues on 2026-12-16, each a Validation Failed with
+    one error: `created:`, `updated:`, `closed:` and `merged:bogus`, `created:>bogus`,
+    `-created:bogus`, `created:2020-13-01` and `created:` with no value; `comments:`, `reactions:`
+    and `interactions:abc`, and `comments:` with no value; `assignee:`, `commenter:` and `author:`
+    with a login nobody has; `team:psf/core` and `team:bogus`; `project:psf/1` and `project:bogus`;
+    `status:bogus`; `linked:bogus`.
+
+    No project is served here, so each is refused, and a team is one `/orgs/{org}/teams` lists."""
+    keys = _GH_ISSUE_QUALS | _GH_ISSUE_REFUSABLE
+    _, quals = _parse_q(q, keys, keys, reads=lambda name, value: True)
+    accounts = cache(lambda: _account_logins(conn, org, ids))
+
+    def message(name: str, value: str) -> str | None:
+        try:
+            if name.removeprefix("-") in {*_GH_ISSUE_DATES, "merged"}:
+                _issue_date_span(value)
+        except ValueError as unread:
+            return (
+                f'"{unread}" is not a recognized date/time format. Please provide an ISO 8601 '
+                "date/time value, such as YYYY-MM-DD."
+            )
+        try:
+            if name in _GH_ISSUE_COUNTS:
+                _issue_count_span(value)
+        except ValueError as unread:
+            return f'"{unread}" is not a numeric value - please provide an integer value'
+        if not value:
+            return None
+        if name in ("author", "assignee", "commenter"):
+            # `@me`, `app/x` and an email address are no login, and were not measured.
+            if re.fullmatch(r"[A-Za-z0-9_-]+", value) and value.lower() not in accounts():
+                return (
+                    "The listed users cannot be searched either because the users do not exist or "
+                    "you do not have permission to view the users."
+                )
+        elif name == "team":
+            owner, _, slug = value.lower().rpartition("/")
+            if owner != org.lower() or slug not in map(str.lower, _team_slugs(conn)):
+                return f'"{value}" is not a valid team name.'
+        elif name == "project":
+            return "An invalid project was specified."
+        elif name == "status" and value.lower() not in _GH_ISSUE_STATUSES:
+            return "Unknown issue status. Use an exact status name or category key."
+        elif name == "linked" and value.lower() not in _GH_ISSUE_LINKED:
+            return "Unsupported type for the closing reference filter."
+        return None
+
+    for name, values in quals.items():
+        for value in values:
+            if refused := message(name, value):
+                exc = HTTPException(status_code=422, detail="Validation Failed")
+                exc.github_body = _search_invalid_q(refused)
+                return exc
+    return None
 
 
 def _issue_author_is(row, value: str) -> bool:
@@ -3950,7 +4192,9 @@ async def search_issues(
     per_page: PageParam = None,
 ):
     """Issues-and-PRs search (GitHub `GET /search/issues`): free text over title, body and comments
-    plus in:/repo:/is:/state:/type:/label:/author: qualifiers, ACL-scoped to the caller.
+    plus in:/repo:/is:/state:/type:/label:/author:/created:/updated:/closed:/comments:/assignee:/
+    milestone:/no: qualifiers, ACL-scoped to the caller. archived:/language:/sort:/has: narrow
+    nothing, and a value real refuses is its 422 (see :func:`_issue_value_refusal`).
 
     A missing or blank `q` is real's 422, field `q`, code `missing`, a value being blank when
     :func:`backlot.odata.strip_blanks` leaves nothing of it: a space, a tab, LF, VT, FF, CR,
@@ -3975,7 +4219,13 @@ async def search_issues(
     caller = _require(request)
     if not odata.strip_blanks(q):
         raise _search_validation_failed("q")
-    text, quals = _parse_q(q, _GH_ISSUE_QUALS, _GH_ISSUE_NEGATABLE, preserve_spacing=True)
+    text, quals = _parse_q(
+        q,
+        _GH_ISSUE_QUALS,
+        _GH_ISSUE_NEGATABLE,
+        preserve_spacing=True,
+        reads=_issue_qualifier_reads,
+    )
     free = _GH_Q_WS.sub(" ", text).strip(" ")
     quals = _issue_negations(quals)
     # The bound is the lexical search's. Where real runs the semantic search it was asked for, 250
@@ -3999,6 +4249,10 @@ async def search_issues(
     named = _qual_repos(conn, quals, owner, ids)
     if named is not None and not named:
         raise _search_unsearchable_repo()
+    # Its place among the other 422s is not measured, so it sits with the `repo:` one, whose
+    # envelope it has.
+    if refusal := _issue_value_refusal(conn, q, owner, ids):
+        raise refusal
     container = named[-1] if named else None
     page, per_page = _clamp(page, per_page)
     start = (page - 1) * per_page
@@ -4024,7 +4278,14 @@ async def search_issues(
     # The ACL read :func:`_repo_obj` makes for `private`, once per repository and only for a
     # search with `is:public` or `is:private`.
     private = cache(lambda repo: not store.container_has_public(conn, "github", repo))
-    matched = [r for r in cand if r["kind"] != "file" and _issue_qual_match(r, quals, private)]
+    tests = _issue_value_tests(conn, quals)
+    matched = [
+        r
+        for r in cand
+        if r["kind"] != "file"
+        and _issue_qual_match(r, quals, private)
+        and all(test(r) for test in tests)
+    ]
     ab = _api_base(request)
     items = [
         _search_hit(_issue_obj(conn, owner, r["repo"], r, ab, _version(request)))
@@ -4269,8 +4530,9 @@ def _search_validation_failed(field: str) -> HTTPException:
 
 def _search_invalid_q(message: str) -> dict:
     """Real's 422 envelope for a `q` it will not search, `code` `invalid`. One shape for the
-    unsearchable `repo:` and for free text past 256 characters, which differ by `message` alone
-    (measured against api.github.com on 2026-09-04 and 2026-12-15)."""
+    unsearchable `repo:`, for free text past 256 characters and for a value
+    :func:`_issue_value_refusal` refuses, which differ by `message` alone (measured against
+    api.github.com on 2026-09-04, 2026-12-15 and 2026-12-16)."""
     return {
         "message": "Validation Failed",
         "errors": [{"message": message, "resource": "Search", "field": "q", "code": "invalid"}],
@@ -5054,9 +5316,7 @@ async def list_issues(
                 in {synth.github_login(a).lower() for a in store.jcol(r, "assignees")}
             ]
             if not kept:
-                emails = (*store.all_user_emails(conn), *store.github_named_emails(conn, ids))
-                accounts = {owner, *map(synth.github_login, emails)}
-                if wanted_assignee not in {login.lower() for login in accounts}:
+                if wanted_assignee not in _account_logins(conn, owner, ids):
                     raise _invalid_issue_filter("assignee", assignee)
             all_rows = kept
     cutoff = _since(since)
@@ -7014,7 +7274,7 @@ def _shared_obj(conn, owner: str, repo: str, row, api_base: str, version: str) -
     ``comments_url`` is shared and shared in VALUE too: a pull's conversation comments are the
     issue's, and real points both objects at the same collection.
     """
-    created, updated = _created_ts(row), _updated_ts(row)
+    closed = _closed_ts(row)
     number = _issue_number(row)
     iid = synth.jira_numeric_id(_seed(row))  # a stable large numeric db id (≠ number)
     is_pr = row["kind"] == "pull_request"
@@ -7036,15 +7296,9 @@ def _shared_obj(conn, owner: str, repo: str, row, api_base: str, version: str) -
         "milestone": _milestone(row, owner, repo, api_base),
         "comments": len(store.github_comments(conn, row["repo"], row["number"], anchored=False)),
         "author_association": "MEMBER",
-        "created_at": synth.rfc3339(created),
-        "updated_at": synth.rfc3339(updated),
-        "closed_at": (
-            synth.rfc3339(row["closed_ts"])
-            if row["closed_ts"]
-            else synth.rfc3339(updated)
-            if state == "closed"
-            else None
-        ),
+        "created_at": synth.rfc3339(_created_ts(row)),
+        "updated_at": synth.rfc3339(_updated_ts(row)),
+        "closed_at": synth.rfc3339(closed) if closed is not None else None,
         "comments_url": f"{issue_url}/comments",
         "html_url": f"https://github.com/{owner}/{repo}/{'pull' if is_pr else 'issues'}/{number}",
     }

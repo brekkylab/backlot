@@ -4,7 +4,8 @@ door refuses it as well. :class:`backlot.protocol.Protocol` names the refusal in
 `Invalid HTTP request received.`; where :func:`answer` gives ``None`` that 400 stands.
 
 Each answer is written by :func:`backlot.head_bounds.written`, or is a body alone where the front
-door sent no status line; of a front door's other headers only GitHub's request id is sent.
+door sent no status line. The other headers sent here are GitHub's request id and, on Jira Cloud,
+CloudFront's four headers.
 :func:`answer` gives ``None`` where real reads the request on to the API, which answers it: S3
 `control`; GitHub `control` beside an `Authorization`, with a 400 reading `Bad Request` and the
 API's headers where the credential resolves and a 401 reading `Bad credentials` where it does not;
@@ -118,10 +119,12 @@ def _google(refused: Refused) -> bytes | None:
 
 def _atlassian(refused: Refused, raw_path: str) -> bytes | None:
     """The edge's page naming `http1.invalid_characters` for `control`, and the CDN's page, 400 for
-    `nul`, 501 for `blank` and 505 with no status line for `versionless`."""
+    `nul`, 501 for `blank` and 505 with no status line for `versionless`, each with CloudFront's
+    headers where it has a status line."""
     if refused.cause == "control":
         page = errors.atlassian.edge_page("http1.invalid_characters")
-        return head_bounds.written(_BAD_REQUEST, "text/html", page.encode())
+        headers = errors.atlassian.cloudfront_headers(400, refused.method, raw_path)
+        return head_bounds.written(_BAD_REQUEST, "text/html", page.encode(), headers)
     for cause, status, status_line in (
         ("nul", 400, _BAD_REQUEST),
         ("blank", 501, _NOT_IMPLEMENTED),
@@ -131,7 +134,8 @@ def _atlassian(refused: Refused, raw_path: str) -> bytes | None:
             page = errors.atlassian.cdn_page(status, refused.method, raw_path).encode()
             if status_line is None:
                 return page
-            return head_bounds.written(status_line, "text/html", page)
+            headers = errors.atlassian.cloudfront_headers(status, refused.method, raw_path)
+            return head_bounds.written(status_line, "text/html", page, headers)
     return None
 
 

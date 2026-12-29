@@ -31,7 +31,7 @@ from email.utils import formataddr, getaddresses
 from http import HTTPStatus
 from pathlib import Path
 from typing import NamedTuple
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
@@ -126,12 +126,17 @@ class GmailAttachment(_GLoose):
 
 
 _P_GMAIL_LIST = [
+    qp("fields"),
     qp("maxResults", "integer"),
     qp("pageToken"),
     qp("q"),
     qp("includeSpamTrash", "boolean"),
 ]
-_P_GMAIL_FORMAT = [qp("format"), qp("metadataHeaders")]
+_P_GMAIL_MESSAGES = [
+    *_P_GMAIL_LIST,
+    {**qp("labelIds"), "schema": {"type": "array", "items": {"type": "string"}}},
+]
+_P_GMAIL_FORMAT = [qp("format"), qp("metadataHeaders"), qp("fields")]
 
 
 class DriveFileList(_GLoose):
@@ -723,13 +728,6 @@ def _is_me(user_id: str) -> bool:
     return user_id.lower() == "me"
 
 
-def _mailbox_caller(request: Request, user_id: str) -> Caller:
-    """The caller, as `_require` gives it, refused by :func:`_refuse_another_mailbox`."""
-    caller = _require(request)
-    _refuse_another_mailbox(caller, user_id)
-    return caller
-
-
 def _refuse_another_mailbox(caller: Caller, user_id: str) -> None:
     """Refuse a user's token a `userId` that names a mailbox not its own.
 
@@ -742,11 +740,12 @@ def _refuse_another_mailbox(caller: Caller, user_id: str) -> None:
     refusal.
 
     Measured 2026-10-11 and 2026-10-12 on every Gmail route served here: the refusal comes after
-    `$.xgafv`, the credential and a `maxResults` the proto layer cannot read as a uint32
-    (:func:`_gmail_max_results`), and ahead of an unparseable message id or attachment token, a
-    missing message or label, a `maxResults` of 0 and a page token that does not parse. The admin
-    token stands for a domain-wide-delegated service account and reads any mailbox; real's answer
-    to one was not measured, since only a domain's administrator can grant the delegation."""
+    `$.xgafv`, the credential, a `maxResults` the proto layer cannot read as a uint32
+    (:func:`_gmail_max_results`) and a `fields` it cannot read (:func:`_gmail_mask`), and ahead of
+    an unparseable message id or attachment token, a missing message or label, a `maxResults` of 0
+    and a page token that does not parse. The admin token stands for a domain-wide-delegated
+    service account and reads any mailbox; real's answer to one was not measured, since only a
+    domain's administrator can grant the delegation."""
     if caller.email is None or _is_me(user_id) or user_id.lower() == caller.email.lower():
         return
     local, at, domain = user_id.partition("@")
@@ -804,21 +803,187 @@ def _mailbox_totals(conn, caller: Caller, user_id: str, ids) -> tuple[int, int]:
 _GMAIL_HISTORY_ID = 1
 
 
-@router.get("/gmail/v1/users/{user_id}/profile")
+# Gmail v1 discovery names. A mask can name a field absent from this response, even when
+# the response holds no entries from which to learn the field names.
+_GMAIL_BODY = frozenset({"attachmentId", "data", "size"})
+_GMAIL_PART = {
+    **dict.fromkeys(("partId", "mimeType", "filename"), frozenset()),
+    "body": _GMAIL_BODY,
+    "headers": frozenset({"name", "value"}),
+}
+_GMAIL_PART["parts"] = _GMAIL_PART
+_GMAIL_MESSAGE = {
+    **dict.fromkeys(
+        (
+            "id",
+            "threadId",
+            "labelIds",
+            "snippet",
+            "historyId",
+            "internalDate",
+            "sizeEstimate",
+            "raw",
+        ),
+        frozenset(),
+    ),
+    "payload": _GMAIL_PART,
+    "classificationLabelValues": {
+        "labelId": frozenset(),
+        "fields": frozenset({"fieldId", "selection"}),
+    },
+}
+_GMAIL_THREAD = {
+    **dict.fromkeys(("id", "snippet", "historyId"), frozenset()),
+    "messages": _GMAIL_MESSAGE,
+}
+_GMAIL_DRAFT = {"id": frozenset(), "message": _GMAIL_MESSAGE}
+_GMAIL_LABEL = {
+    **dict.fromkeys(
+        (
+            "id",
+            "name",
+            "type",
+            "messageListVisibility",
+            "labelListVisibility",
+            "messagesTotal",
+            "messagesUnread",
+            "threadsTotal",
+            "threadsUnread",
+        ),
+        frozenset(),
+    ),
+    "color": frozenset({"backgroundColor", "textColor"}),
+}
+_GMAIL_PROFILE = frozenset({"emailAddress", "historyId", "messagesTotal", "threadsTotal"})
+_GMAIL_PAGE = dict.fromkeys(("nextPageToken", "resultSizeEstimate"), frozenset())
+_GMAIL_HISTORY = {
+    "historyId": frozenset(),
+    "nextPageToken": frozenset(),
+    "history": {
+        "id": frozenset(),
+        "messages": _GMAIL_MESSAGE,
+        "messagesAdded": {"message": _GMAIL_MESSAGE},
+        "messagesDeleted": {"message": _GMAIL_MESSAGE},
+        "labelsAdded": {"message": _GMAIL_MESSAGE, "labelIds": frozenset()},
+        "labelsRemoved": {"message": _GMAIL_MESSAGE, "labelIds": frozenset()},
+    },
+}
+
+
+def _gmail_mask(request: Request, fields) -> dict | None:
+    """The names the `fields` of a Gmail read selects, each over the names it selects below it, or
+    None for the whole body. ``fields`` holds the names of the method's resource.
+
+    Measured on gmail.googleapis.com on 2026-12-28. The mask is read from left to right, and the
+    first name the resource does not hold is refused, ahead of a group left open. A space is dropped
+    wherever it stands, `.` separates names as `/` does, an entry with nothing in it is skipped, and
+    `x()` selects nothing, whatever `x` is. A name below a field that holds none is refused as the
+    field. A mask that selects nothing is no mask, and a field named whole stays whole beside a name
+    below it. Only the first `fields` is read.
+
+    A mask is refused after the credential and the parameters the proto layer types, and ahead of
+    another user's mailbox (2026-10-13), a `pageToken`, a `maxResults` of 0, a `labelIds`, a missing
+    `startHistoryId` and the id in the path."""
+    mask = gerr.first_repeat(request.query_params, "fields") or ""
+    # Gmail profile (2026-10-30) named a%80b as ab and a%00b as a%00b. Read the original
+    # bytes so a literal replacement character survives and only undecodable bytes drop out.
+    if "\ufffd" in mask or "\x00" in mask:
+        query = request.scope["query_string"].decode("latin-1")
+        mask = next(
+            value
+            for key, value in parse_qsl(query, keep_blank_values=True, errors="ignore")
+            if key == "fields"
+        )
+        mask = mask.replace("\x00", "%00")
+
+    def refused(message: str) -> gerr.GoogleError:
+        exc = gerr.invalid_parameter("fields", message)
+        exc.status = "INVALID_ARGUMENT"
+        return exc
+
+    def known(path: list[str]) -> tuple[str, ...]:
+        """``path`` up to a `*`, which selects all of what stands before it."""
+        held = fields
+        for i, name in enumerate(path):
+            if name == "*":
+                return tuple(path[:i])
+            if not held or name not in held:
+                raise refused(f"Invalid field selection {name if held else path[i - 1]}")
+            held = held[name] if isinstance(held, dict) else None
+        return tuple(path)
+
+    unmatched = f"Invalid FieldMask '{mask}'. Cannot find matching "
+    paths, groups, path = [], [[]], []
+    tokens = re.findall(r"[(),]|[^(),]+", mask.replace(" ", ""))
+    for token, after in zip(tokens, [*tokens[1:], ""]):
+        if token not in ("(", ")", ","):
+            path = groups[-1] + re.split("[/.]", token)
+            if after != "(":
+                paths.append(known(path))
+            continue
+        if token == "(":
+            groups.append(path)
+        elif token == ")":
+            groups.pop()
+            if not groups:
+                raise refused(unmatched + "'(' for all ')'.")
+        path = groups[-1]
+    if len(groups) > 1:
+        raise refused(unmatched + "')' for all '('.")
+    if not paths or () in paths:
+        return None
+    tree: dict = {}
+    for selected in sorted(paths, key=len):
+        branch = tree
+        for name in selected:
+            if branch.get(name) == {}:
+                break
+            branch = branch.setdefault(name, {})
+    return tree
+
+
+def _gmail_pick(tree: dict, value):
+    """``value`` cut to the names of ``tree``, without an object or an entry left with none."""
+    if not tree or not isinstance(value, (dict, list)):
+        return value
+    if isinstance(value, list):
+        return [kept for v in value if (kept := _gmail_pick(tree, v)) not in ({}, [])]
+    cut = {name: _gmail_pick(tree[name], v) for name, v in value.items() if name in tree}
+    return {name: v for name, v in cut.items() if v not in ({}, [])}
+
+
+def _gmail_response(body: dict, mask: dict | None):
+    """``body`` as the mask :func:`_gmail_mask` read cuts it. Where that leaves nothing the answer
+    is a 204: on 2026-12-15 `messages.list` and `threads.list` with no matches and `messages.get`
+    with `format=minimal`, and on 2026-12-28 `messages(payload)` over a listing of two."""
+    if mask is None:
+        return body
+    selected = _gmail_pick(mask, body)
+    if not selected:
+        return Response(status_code=204, media_type="application/json; charset=UTF-8")
+    return JSONResponse(selected)
+
+
+@router.get("/gmail/v1/users/{user_id}/profile", openapi_extra={"parameters": [qp("fields")]})
 async def gmail_profile(user_id: str, request: Request):
     conn = auth.conn(request)
-    caller = _mailbox_caller(request, user_id)
+    caller = _require(request)
+    mask = _gmail_mask(request, _GMAIL_PROFILE)
+    _refuse_another_mailbox(caller, user_id)
     # A concrete mailbox (``me`` -> caller.email, or an explicit address) if we have one;
     # otherwise the admin/service identity — never echo the raw ``me`` path segment.
     email = _mailbox_email(caller, user_id) or caller.email or _service_email(request)
     ids = auth.visible_ids(request, caller)
     messages, threads = _mailbox_totals(conn, caller, user_id, ids)
-    return {
-        "emailAddress": email,
-        "messagesTotal": messages,
-        "threadsTotal": threads,
-        "historyId": str(_GMAIL_HISTORY_ID),
-    }
+    return _gmail_response(
+        {
+            "emailAddress": email,
+            "messagesTotal": messages,
+            "threadsTotal": threads,
+            "historyId": str(_GMAIL_HISTORY_ID),
+        },
+        mask,
+    )
 
 
 # The label a message carries when the corpus states none — the one `messages.get` reports, so a
@@ -872,21 +1037,30 @@ def _label_obj(lid: str, counts: tuple[int, int] | None = None) -> dict:
     return obj
 
 
-@router.get("/gmail/v1/users/{user_id}/labels")
+@router.get("/gmail/v1/users/{user_id}/labels", openapi_extra={"parameters": [qp("fields")]})
 async def gmail_labels(user_id: str, request: Request):
-    _mailbox_caller(request, user_id)
-    return {"labels": [_label_obj(lid) for lid in _SYSTEM_LABELS]}
+    caller = _require(request)
+    mask = _gmail_mask(request, {"labels": _GMAIL_LABEL})
+    _refuse_another_mailbox(caller, user_id)
+    return _gmail_response({"labels": [_label_obj(lid) for lid in _SYSTEM_LABELS]}, mask)
 
 
-@router.get("/gmail/v1/users/{user_id}/labels/{label_id}")
+@router.get(
+    "/gmail/v1/users/{user_id}/labels/{label_id}", openapi_extra={"parameters": [qp("fields")]}
+)
 async def gmail_label_get(user_id: str, label_id: str, request: Request):
     conn = auth.conn(request)
-    caller = _mailbox_caller(request, user_id)
+    caller = _require(request)
+    mask = _gmail_mask(request, _GMAIL_LABEL)
+    _refuse_another_mailbox(caller, user_id)
     if label_id not in _SYSTEM_LABELS:
         raise gerr.not_found_entity()
     ids = auth.visible_ids(request, caller)
     messages, threads = _mailbox_totals(conn, caller, user_id, ids)
-    return _label_obj(label_id, (messages, threads) if label_id == _GMAIL_DEFAULT_LABEL else (0, 0))
+    return _gmail_response(
+        _label_obj(label_id, (messages, threads) if label_id == _GMAIL_DEFAULT_LABEL else (0, 0)),
+        mask,
+    )
 
 
 # The operators that read the word after whitespace as their value. Measured on a Workspace
@@ -3807,23 +3981,54 @@ def _gmail_message_search(request, caller, mailbox, ids, q):
     return _gmail_query(conn, mailbox, ids, searched, reader)
 
 
+def _gmail_labeled(conn, mailbox, ids, labels, searched, *, threads=False):
+    """Gmail messages.list (2026-09-30) and threads.list (2026-10-31) take case-sensitive
+    label ids. Of 550 threads, INBOX and SENT together listed the 34 holding a message under
+    each label. Only 15 held a single message under both. Count labels across the visible
+    mailbox even beside a search, so a label does not become invalid when the search misses."""
+    rows = store.list_gmail_in_range(conn, mailbox, None, None, ids, label_refs=True)
+    wanted = set(labels)
+    unknown = wanted.difference(_SYSTEM_LABELS)
+
+    def key(row):
+        return _gmail_ids(row)[1] if threads else row["id"]
+
+    held = {}
+    for row in rows:
+        names = store.jcol(row, "label_ids") or [_GMAIL_DEFAULT_LABEL]
+        unknown.difference_update(names)
+        matching = wanted.intersection(names)
+        if matching:
+            held.setdefault(key(row), set()).update(matching)
+    for label in labels:
+        if label in unknown:
+            raise gerr.invalid_label(label)
+    if searched is None:
+        searched = _by_thread(rows) if threads else rows
+    return [r for r in searched if held.get(key(r)) == wanted]
+
+
 @router.get(
     "/gmail/v1/users/{user_id}/messages",
     response_model=GmailMessageList,
     response_model_exclude_unset=True,
-    openapi_extra={"parameters": _P_GMAIL_LIST},
+    openapi_extra={"parameters": _P_GMAIL_MESSAGES},
 )
 async def gmail_messages_list(user_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
     sizes = _gmail_max_results(request)
+    mask = _gmail_mask(request, {**_GMAIL_PAGE, "messages": _GMAIL_MESSAGE})
     _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     mailbox = _mailbox_container(conn, caller, user_id)  # None = all mailboxes
     limit, offset = _gmail_page(request, "messages", sizes)
     q = request.query_params.get("q", "") or ""
-    if q.strip():  # search: filter the ACL-visible set by the query, then paginate
-        matched = _gmail_message_search(request, caller, mailbox, ids, q)
+    labels = request.query_params.getlist("labelIds")
+    if q.strip() or labels:
+        matched = _gmail_message_search(request, caller, mailbox, ids, q) if q.strip() else None
+        if labels:
+            matched = _gmail_labeled(conn, mailbox, ids, labels, matched)
         total = len(matched)
         rows = matched[offset : offset + limit]
     else:
@@ -3840,7 +4045,7 @@ async def gmail_messages_list(user_id: str, request: Request):
     token = next_page_token(offset, len(rows), total)
     if token:
         body["nextPageToken"] = token
-    return body
+    return _gmail_response(body, mask)
 
 
 @router.get(
@@ -3852,16 +4057,20 @@ async def gmail_messages_get(user_id: str, msg_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
     fmt = _gmail_format(request, "messages")
+    mask = _gmail_mask(request, _GMAIL_MESSAGE)
     _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     row = _gmail_doc(conn, ids, msg_id)
     if row is None:
         raise gerr.not_found_entity()
-    return _gmail_message(
-        row,
-        fmt,
-        caller.email,
-        request.query_params.getlist("metadataHeaders"),
+    return _gmail_response(
+        _gmail_message(
+            row,
+            fmt,
+            caller.email,
+            request.query_params.getlist("metadataHeaders"),
+        ),
+        mask,
     )
 
 
@@ -3877,6 +4086,7 @@ async def gmail_drafts_list(user_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
     sizes = _gmail_max_results(request)
+    mask = _gmail_mask(request, {**_GMAIL_PAGE, "drafts": _GMAIL_DRAFT})
     _refuse_another_mailbox(caller, user_id)
     limit, offset = _gmail_page(request, "messages", sizes)
     ids = auth.visible_ids(request, caller)
@@ -3901,19 +4111,20 @@ async def gmail_drafts_list(user_id: str, request: Request):
     token = next_page_token(offset, len(page), len(rows))
     if token:
         body["nextPageToken"] = token
-    return body
+    return _gmail_response(body, mask)
 
 
 @router.get(
     "/gmail/v1/users/{user_id}/drafts/{draft_id}",
     response_model=GmailDraft,
-    openapi_extra={"parameters": [qp("format")]},
+    openapi_extra={"parameters": [qp("format"), qp("fields")]},
 )
 async def gmail_drafts_get(user_id: str, draft_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
     # Gmail checks the message format even when the draft id is unknown.
     fmt = _gmail_format(request, "messages")
+    mask = _gmail_mask(request, _GMAIL_DRAFT)
     _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     mailbox = _mailbox_container(conn, caller, user_id)
@@ -3921,7 +4132,10 @@ async def gmail_drafts_get(user_id: str, draft_id: str, request: Request):
         if synth.gmail_draft_id(ref["id"]) == draft_id:
             row = store.gmail_by_id(conn, ref["id"], ids)
             if row is not None:
-                return {"id": draft_id, "message": _gmail_message(row, fmt, caller.email)}
+                return _gmail_response(
+                    {"id": draft_id, "message": _gmail_message(row, fmt, caller.email)},
+                    mask,
+                )
     raise gerr.not_found_entity()
 
 
@@ -3937,10 +4151,13 @@ def _byte_len(text: str) -> int:
 @router.get(
     "/gmail/v1/users/{user_id}/messages/{msg_id}/attachments/{att_id}",
     response_model=GmailAttachment,
+    openapi_extra={"parameters": [qp("fields")]},
 )
 async def gmail_attachment(user_id: str, msg_id: str, att_id: str, request: Request):
     conn = auth.conn(request)
-    caller = _mailbox_caller(request, user_id)
+    caller = _require(request)
+    mask = _gmail_mask(request, _GMAIL_BODY)
+    _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     # The path's message id plays no part in the answer, in real Gmail or here: an attachment id
     # is served under the message it belongs to, under another message's id, under a well-formed
@@ -3957,7 +4174,7 @@ async def gmail_attachment(user_id: str, msg_id: str, att_id: str, request: Requ
     message_id, i, att = found
     body = _att_content(message_id, i, att)
     # `{size, data}` alone: real names no `attachmentId` here, measured on 2026-09-30
-    return {"size": _byte_len(body), "data": _b64url(body)}
+    return _gmail_response({"size": _byte_len(body), "data": _b64url(body)}, mask)
 
 
 def _attachment(rows, att_id: str) -> tuple[str, int, dict] | None:
@@ -3977,12 +4194,13 @@ def _attachment(rows, att_id: str) -> tuple[str, int, dict] | None:
     "/gmail/v1/users/{user_id}/threads",
     response_model=GmailThreadList,
     response_model_exclude_unset=True,
-    openapi_extra={"parameters": _P_GMAIL_LIST},
+    openapi_extra={"parameters": _P_GMAIL_MESSAGES},
 )
 async def gmail_threads_list(user_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
     sizes = _gmail_max_results(request)
+    mask = _gmail_mask(request, {**_GMAIL_PAGE, "threads": _GMAIL_THREAD})
     _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     # The MAILBOX's threads, like messages.list and like real Gmail — not the threads the caller
@@ -3992,16 +4210,21 @@ async def gmail_threads_list(user_id: str, request: Request):
     mailbox = _mailbox_container(conn, caller, user_id)
     limit, offset = _gmail_page(request, "threads", sizes)
     q = request.query_params.get("q", "") or ""
-    if q.strip():
+    labels = request.query_params.getlist("labelIds")
+    if q.strip() or labels:
         # A search returns the THREADS its matches are in: Gmail lists a thread whose match is in a
         # reply, and lists it once even when several of its messages match.
-        searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
-        reader = caller.email or _service_email(request)
-        matched = (
-            []
-            if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(searched)
-            else _by_thread(_gmail_query(conn, mailbox, ids, searched, reader))
-        )
+        matched = None
+        if q.strip():
+            searched = _gmail_or_groups(_gmail_size_words(_gmail_long_runs(q)))
+            reader = caller.email or _service_email(request)
+            matched = (
+                []
+                if _gmail_msgid_empty(searched) or _gmail_group_msgid_empty(searched)
+                else _by_thread(_gmail_query(conn, mailbox, ids, searched, reader))
+            )
+        if labels:
+            matched = _gmail_labeled(conn, mailbox, ids, labels, matched, threads=True)
         total = len(matched)
         rows = matched[offset : offset + limit]
     else:
@@ -4023,7 +4246,7 @@ async def gmail_threads_list(user_id: str, request: Request):
     token = next_page_token(offset, len(rows), total)
     if token:
         body["nextPageToken"] = token
-    return body
+    return _gmail_response(body, mask)
 
 
 @router.get(
@@ -4035,6 +4258,7 @@ async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
     fmt = _gmail_format(request, "threads")
+    mask = _gmail_mask(request, _GMAIL_THREAD)
     _refuse_another_mailbox(caller, user_id)
     ids = auth.visible_ids(request, caller)
     thread_key = _gmail_resolve(thread_id)
@@ -4053,11 +4277,14 @@ async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
     # without `format=minimal` — measured on 2026-09-30. An id in uppercase, with zeros in front, or
     # both gets the answer the lowercase id without them gets, `id` included — measured on
     # 2026-10-03 and 2026-10-05.
-    return {
-        "id": _gmail_ids(msgs[0])[1],
-        "historyId": str(_GMAIL_HISTORY_ID),
-        "messages": [_gmail_message(m, fmt, caller.email, named) for m in msgs],
-    }
+    return _gmail_response(
+        {
+            "id": _gmail_ids(msgs[0])[1],
+            "historyId": str(_GMAIL_HISTORY_ID),
+            "messages": [_gmail_message(m, fmt, caller.email, named) for m in msgs],
+        },
+        mask,
+    )
 
 
 def _gmail_uint64(raw: str) -> int:
@@ -4106,6 +4333,7 @@ def _gmail_history_type(raw: str) -> str:
             qp("pageToken"),
             qp("labelId"),
             qp("historyTypes"),
+            qp("fields"),
         ]
     },
 )
@@ -4123,6 +4351,7 @@ async def gmail_history_list(user_id: str, request: Request):
     The refusals come in this order:
 
     - every value the typed parameters cannot be read as, in one 400 (:func:`_typed_query`);
+    - a `fields` that names no field (:func:`_gmail_mask`);
     - another user's mailbox (:func:`_refuse_another_mailbox`);
     - a `startHistoryId` not sent, or 2**63 or more;
     - `startHistoryId=0`, the 404;
@@ -4137,6 +4366,7 @@ async def gmail_history_list(user_id: str, request: Request):
         "historyTypes": _gmail_history_type,
     }
     typed = _typed_query(request, readers)
+    mask = _gmail_mask(request, _GMAIL_HISTORY)
     _refuse_another_mailbox(caller, user_id)
     starts = typed["startHistoryId"]
     if not starts or starts[-1] >= 2**63:
@@ -4156,7 +4386,7 @@ async def gmail_history_list(user_id: str, request: Request):
         raise gerr.invalid_label_query()
     if starts[-1] not in (_GMAIL_HISTORY_ID, _GMAIL_HISTORY_ID + 1):
         raise gerr.not_found_entity()
-    return {"historyId": str(_GMAIL_HISTORY_ID)}
+    return _gmail_response({"historyId": str(_GMAIL_HISTORY_ID)}, mask)
 
 
 def _att_id(message_id: str, i: int) -> str:

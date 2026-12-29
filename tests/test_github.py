@@ -2853,6 +2853,144 @@ def test_github_branch_and_commit_resolve_tree(gh_client, gh_admin_h, gh_org):
     assert {e["path"] for e in tree["tree"]}
 
 
+def test_github_branch_and_commit_routes_leave_published_subresources_unserved(
+    gh_client, gh_admin_h, gh_org
+):
+    """Published operations under `branches/{branch}/` and `commits/{sha}/` are left to
+    :func:`backlot.routers.github.refuse_an_unserved_operation` and the router's 404, while slashed
+    branch names and non-published suffixes still reach
+    :func:`backlot.routers.github.get_branch` and :func:`backlot.routers.github.get_commit`
+    (see :class:`backlot.routers.github._GreedyPathRoute`).
+    """
+    c, _ = gh_client
+    repo = f"/github/repos/{gh_org}/stated-repo"
+    sha = c.get(f"{repo}/branches/trunk", headers=gh_admin_h).json()["commit"]["sha"]
+
+    unserved_404 = (
+        404,
+        {
+            "message": "Not Found",
+            "documentation_url": "https://docs.github.com/rest",
+            "status": "404",
+        },
+    )
+    branch_404 = (
+        404,
+        {
+            "message": "Branch not found",
+            "documentation_url": "https://docs.github.com/rest/branches/branches#get-a-branch",
+            "status": "404",
+        },
+    )
+
+    protection_reads = (
+        "enforce_admins",
+        "required_pull_request_reviews",
+        "required_signatures",
+        "required_status_checks",
+        "required_status_checks/contexts",
+        "restrictions",
+        "restrictions/apps",
+        "restrictions/teams",
+        "restrictions/users",
+    )
+    commit_reads = (
+        "branches-where-head",
+        "check-runs",
+        "check-suites",
+        "comments",
+        "pulls",
+        "status",
+        "statuses",
+    )
+    protection_writes = (
+        ("enforce_admins", ("DELETE", "POST")),
+        ("required_pull_request_reviews", ("DELETE", "PATCH")),
+        ("required_signatures", ("DELETE", "POST")),
+        ("required_status_checks", ("DELETE", "PATCH")),
+        ("required_status_checks/contexts", ("DELETE", "POST", "PUT")),
+        ("restrictions", ("DELETE",)),
+        ("restrictions/apps", ("DELETE", "POST", "PUT")),
+        ("restrictions/teams", ("DELETE", "POST", "PUT")),
+        ("restrictions/users", ("DELETE", "POST", "PUT")),
+    )
+
+    rows = [
+        *(
+            ("GET", f"/branches/{branch}/protection/{sub}", unserved_404)
+            for branch in ("trunk", "release/2026-03")
+            for sub in protection_reads
+        ),
+        *(
+            ("GET", f"/commits/{ref}/{sub}", unserved_404)
+            for ref in (sha, "release/2026-03")
+            for sub in commit_reads
+        ),
+        *(
+            (method, f"/branches/{branch}/protection/{sub}", unserved_404)
+            for branch in ("trunk", "release/2026-03")
+            for sub, methods in protection_writes
+            for method in methods
+        ),
+        *(
+            ("POST", f"/branches/{branch}/rename", unserved_404)
+            for branch in ("trunk", "release/2026-03")
+        ),
+        *(("POST", f"/commits/{ref}/comments", unserved_404) for ref in (sha, "release/2026-03")),
+        *(
+            (method, f"/branches/{branch}/protection", unserved_404)
+            for branch in ("trunk", "release/2026-03")
+            for method in ("DELETE", "PUT")
+        ),
+        ("GET", "/branches/release/2026-03/nosuchthing", branch_404),
+        ("GET", "/branches/trunk/rename", branch_404),
+        ("GET", "/branches/release/2026-03/rename", branch_404),
+        ("GET", "/branches/release/2026-03/protection/nosuch", branch_404),
+        ("GET", "/branches/trunk/protection/ENFORCE_ADMINS", branch_404),
+        (
+            "GET",
+            "/commits/release/2026-03/nosuchthing",
+            (
+                422,
+                {
+                    "message": "No commit found for SHA: release/2026-03/nosuchthing",
+                    "documentation_url": "https://docs.github.com/rest/commits/commits#get-a-commit",
+                    "status": "422",
+                },
+            ),
+        ),
+    ]
+
+    answered = {}
+    expected = {}
+    for method, path, want in rows:
+        r = c.request(method, repo + path, headers=gh_admin_h)
+        answered[(method, path)] = (r.status_code, r.json())
+        expected[(method, path)] = want
+    assert answered == expected
+
+    # Existing slashed branch and commit refs still resolve.
+    assert c.get(f"{repo}/branches/release/2026-03", headers=gh_admin_h).status_code == 200
+    assert c.get(f"{repo}/commits/release/2026-03", headers=gh_admin_h).status_code == 200
+
+    # The 16 unserved reads are refused for a missing credential ahead of the API version.
+    bad_version = {"X-GitHub-Api-Version": "1999-01-01"}
+    anon_answered = {}
+    anon_expected = {}
+    for path in (
+        *(f"/branches/release/2026-03/protection/{sub}" for sub in protection_reads),
+        *(f"/commits/release/2026-03/{sub}" for sub in commit_reads),
+    ):
+        r = c.get(repo + path, headers=bad_version)
+        anon_answered[path] = (
+            r.status_code,
+            r.json()["message"],
+            "x-github-api-version-selected" in r.headers,
+        )
+        anon_expected[path] = (401, "Requires authentication", False)
+    assert anon_answered == anon_expected
+
+
 def test_github_readme_real_content(gh_client, gh_admin_h, gh_org):
     c, _ = gh_client
     body = c.get(f"/github/repos/{gh_org}/codebase/readme", headers=gh_admin_h).json()
@@ -4766,7 +4904,12 @@ _UNSERVED_ROWS = [
     ("GET", "/github/repos/{org}/codebase/compare/a...b/c", True, 404),
     ("GET", "/github/repos/{org}/codebase/rules/branches/a/b", True, 404),
     *(
-        (method, "/github/repos/{org}/codebase/branches/a/b/protection" + rest, True, 405)
+        (
+            method,
+            "/github/repos/{org}/codebase/branches/a/b/protection" + rest,
+            True,
+            404,
+        )
         for rest, methods in (
             ("", ("DELETE", "PUT")),
             ("/enforce_admins", ("DELETE", "POST")),
@@ -4781,8 +4924,8 @@ _UNSERVED_ROWS = [
         )
         for method in methods
     ),
-    ("POST", "/github/repos/{org}/codebase/branches/a/b/rename", True, 405),
-    ("POST", "/github/repos/{org}/codebase/commits/a/b/comments", True, 405),
+    ("POST", "/github/repos/{org}/codebase/branches/a/b/rename", True, 404),
+    ("POST", "/github/repos/{org}/codebase/commits/a/b/comments", True, 404),
     ("GET", "/github/agents/automations/available-tools", True, 404),
     ("GET", "/github/agents/automations/1/tasks", True, 404),
     ("GET", "/github/repos/{org}/codebase/actions/artifacts/1/tar", False, 404),
@@ -5129,6 +5272,168 @@ _MISSING_REPO_ID_BODY = {
     "documentation_url": "https://docs.github.com/rest/search/search#search-labels",
     "status": "422",
 }
+
+#: (method, path, message, `documentation_url`) — the answer a credential that resolves gets on
+#: each secret-scanning custom-pattern operation, as
+#: `backlot.routers.github.refuse_an_unserved_operation` serves it.
+_SECRET_SCANNING_CUSTOM_PATTERN_ROWS = (
+    (
+        "GET",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#list-repository-custom-patterns",
+    ),
+    (
+        "POST",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-create-repository-custom-patterns",
+    ),
+    (
+        "DELETE",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-delete-repository-custom-patterns",
+    ),
+    (
+        "GET",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns/dry-runs/1",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#get-bulk-dry-run-status-for-repository-custom-patterns",
+    ),
+    (
+        "DELETE",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns/dry-runs/1",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#cancel-bulk-dry-run-for-repository-custom-patterns",
+    ),
+    (
+        "POST",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns/dry-runs",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-dry-run-repository-custom-patterns",
+    ),
+    (
+        "PATCH",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns/1",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#update-a-repository-custom-pattern",
+    ),
+    (
+        "GET",
+        "/github/orgs/{org}/secret-scanning/custom-patterns",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#list-organization-custom-patterns",
+    ),
+    (
+        "POST",
+        "/github/orgs/{org}/secret-scanning/custom-patterns",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-create-organization-custom-patterns",
+    ),
+    (
+        "DELETE",
+        "/github/orgs/{org}/secret-scanning/custom-patterns",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-delete-organization-custom-patterns",
+    ),
+    (
+        "GET",
+        "/github/orgs/{org}/secret-scanning/custom-patterns/dry-runs/1",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#get-bulk-dry-run-status-for-organization-custom-patterns",
+    ),
+    (
+        "DELETE",
+        "/github/orgs/{org}/secret-scanning/custom-patterns/dry-runs/1",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#cancel-bulk-dry-run-for-organization-custom-patterns",
+    ),
+    (
+        "POST",
+        "/github/orgs/{org}/secret-scanning/custom-patterns/dry-runs",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-dry-run-organization-custom-patterns",
+    ),
+    (
+        "PATCH",
+        "/github/orgs/{org}/secret-scanning/custom-patterns/1",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#update-an-organization-custom-pattern",
+    ),
+)
+
+
+def test_github_custom_patterns_answer_a_token_with_the_404_of_the_missing_feature(
+    gh_client, gh_admin_h, gh_user_tokens, gh_org
+):
+    """Each secret-scanning custom-pattern operation answers a credential that resolves with the
+    404 a repository or an organization without GitHub Advanced Security gets, with the
+    operation's own `documentation_url`, the version echo and the five `x-ratelimit-*`, counted,
+    as :func:`backlot.routers.github.refuse_an_unserved_operation` serves it, and with the 404
+    `Not Found` on an organization or a repository the caller cannot see. A path beside them
+    that is no operation keeps the plain 404 `Not Found`, and a `Basic` value that names no token
+    keeps the refusal every baseline gap gets."""
+    c, _ = gh_client
+    answers = []
+    for method, path, message, documentation_url in _SECRET_SCANNING_CUSTOM_PATTERN_ROWS:
+        r = c.request(method, path.format(org=gh_org), headers=gh_admin_h)
+        answers.append((method, r.status_code, r.json(), r.headers, message, documentation_url))
+    for method, status, body, headers, message, documentation_url in answers:
+        assert (status, body) == (
+            404,
+            {"message": message, "documentation_url": documentation_url, "status": "404"},
+        ), method
+        assert headers["x-github-api-version-selected"] == "2022-11-28", method
+        assert headers["x-ratelimit-resource"] == "core", method
+    assert [int(headers["x-ratelimit-used"]) for _, _, _, headers, _, _ in answers] == list(
+        range(1, len(_SECRET_SCANNING_CUSTOM_PATTERN_ROWS) + 1)
+    )
+    # Another owner, a repository that does not exist, and one the caller cannot see
+    bob = {"Authorization": f"Bearer {gh_user_tokens['bob@acme.com']}"}
+    for method, path, _, documentation_url in _SECRET_SCANNING_CUSTOM_PATTERN_ROWS:
+        unseen = [(path.format(org="another-org"), gh_admin_h)]
+        if "/codebase/" in path:
+            path = path.format(org=gh_org)
+            unseen.append((path.replace("/codebase/", "/no-such-repo/"), gh_admin_h))
+            unseen.append((path.replace("/codebase/", "/vault/"), bob))
+        for named, headers in unseen:
+            r = c.request(method, named, headers=headers)
+            assert (r.status_code, r.json()) == (
+                404,
+                {"message": "Not Found", "documentation_url": documentation_url, "status": "404"},
+            ), (method, named)
+    beside = c.get(
+        f"/github/repos/{gh_org}/codebase/secret-scanning/custom-patternz", headers=gh_admin_h
+    )
+    assert (beside.status_code, beside.json()) == (
+        404,
+        {
+            "message": "Not Found",
+            "documentation_url": "https://docs.github.com/rest",
+            "status": "404",
+        },
+    )
+    shared = c.get(
+        f"/github/repos/{gh_org}/codebase/secret-scanning/custom-patterns",
+        headers={"Authorization": "Basic Zm9vOmJhcg=="},
+    )
+    assert shared.status_code == 401
+    assert shared.json()["message"] == "Requires authentication"
 
 
 @pytest.mark.parametrize("path", _UNSERVED_SEARCH_PATHS)
@@ -6913,6 +7218,20 @@ def test_github_raw_media_type_returns_the_bytes(gh_client, gh_admin_h, gh_org):
         for accept in _RAW_ACCEPT
         for url, (ctype, body) in endpoints.items()
     }
+    # These four read `vnd` in any letter case (`_ANY_CASE_VND_ROUTES`).
+    pulls = f"/github/repos/{gh_org}/gateway/pulls"
+    contents = f"/github/repos/{gh_org}/codebase/contents"
+    any_case = {
+        url: c.get(url, headers={**gh_admin_h, "Accept": "application/VND.github.raw"})
+        for url in (
+            pulls,
+            f"{pulls}/{synth.github_number('gh-pr-1')}",
+            contents,
+            f"{contents}/src/main.py",
+        )
+    }
+    assert {url: r.status_code for url, r in any_case.items()} == dict.fromkeys(any_case, 200)
+    assert any_case[f"{contents}/src/main.py"].text == _MAIN_PY
 
 
 def test_github_raw_accept_leaves_the_json_envelope_alone(gh_client, gh_admin_h, gh_org):
@@ -7678,13 +7997,98 @@ def test_github_media_type_header_names_the_representation_accept_selects(
         ("GET", "/slack/api/nosuchroute", None, {}, 200, None),
         ("GET", "/notion/nosuchroute", None, {}, 400, None),
     ]
+    # The refusal precedes the version and the missing credential, but not a bad credential.
+    # Its route coverage, case distinctions and exact envelope are measured in `_unwritable_accept`.
+    repo = f"/github/repos/{gh_org}/codebase"
+    pull = f"/github/repos/{gh_org}/gateway/pulls/{synth.github_number('gh-pr-1')}"
+    blob = f"{repo}/git/blobs/{hashlib.sha1(_MAIN_PY.encode()).hexdigest()}"
+    refused_paths = (
+        repo,
+        issue,
+        f"{repo}/issues",
+        f"{repo}/contents",
+        f"{repo}/contents/README.md",
+        f"{repo}/readme",
+        blob,
+        pull,
+        f"{pull}/files",
+        f"/github/repos/{gh_org}/gateway/pulls",
+        f"{repo}/branches",
+        f"/github/orgs/{gh_org}/repos",
+        f"/github/orgs/{gh_org}",
+        "/github/rate_limit",
+        "/github/search/issues?q=is:open",
+        "/github/user/repos",
+        "/github/zen",
+        f"{repo}/issues/99999999",
+        f"/github/repos/{gh_org}/ghost-zz-9876",
+    )
+    rows += [("GET", path, "application/xml", gh_admin_h, 415, "unknown") for path in refused_paths]
+    rows += [
+        ("HEAD", path, "application/xml", gh_admin_h, 415, "unknown")
+        for path in (
+            repo,
+            f"{repo}/branches",
+            f"{repo}/contents/README.md",
+            "/github/zen",
+            "/github/rate_limit",
+        )
+    ]
+    rows += [
+        ("GET", repo, accept, gh_admin_h, 415, "unknown")
+        for accept in (
+            "text/html",
+            "text/plain",
+            "image/png",
+            "TEXT/HTML",
+            "text/html;q=0.5",
+            "text/html, application/xml",
+            "text/html, foo",
+            "application/vnd.api+json",
+            "application/VND.github+json",
+        )
+    ]
+    rows += [
+        (
+            "GET",
+            repo,
+            "text/html",
+            {**gh_admin_h, "X-GitHub-Api-Version": "1999-01-01"},
+            415,
+            "unknown",
+        ),
+        ("GET", repo, "text/html", {}, 415, "unknown"),
+        ("GET", "/github/user/repos", "text/html", {}, 415, "unknown"),
+        ("GET", "/github/zen", "text/html", {}, 415, "unknown"),
+        ("GET", "/github/zen", "application/xml", {"Authorization": "Bearer nope"}, 401, default),
+        ("GET", repo, "application/json;q=0, text/html", gh_admin_h, 200, "unknown, github.v3"),
+        ("GET", pull, "application/VND.github.patch", gh_admin_h, 415, "unknown"),
+        ("GET", "/github/rate_limit", "application/VND.github+json", gh_admin_h, 415, "unknown"),
+        ("GET", f"{repo}/readme", "application/VND.github.raw", gh_admin_h, 415, "unknown"),
+        ("GET", blob, "APPLICATION/VND.GITHUB.RAW", gh_admin_h, 415, "unknown"),
+        (
+            "GET",
+            f"{repo}/contents",
+            "text/html, application/json",
+            gh_admin_h,
+            200,
+            "unknown, github.v3",
+        ),
+        ("GET", repo, ("text/html", "application/xml"), gh_admin_h, 415, "unknown"),
+        ("GET", repo, ("text/html", "application/json"), gh_admin_h, 200, "unknown, github.v3"),
+    ]
+    for accept in ("foo", "*/json"):
+        assert c.get(repo, headers={**gh_admin_h, "Accept": accept}).status_code == 200, accept
     got, expected = {}, {}
     for i, (method, path, accept, headers, status, want) in enumerate(rows):
+        accepts = (accept,) if isinstance(accept, str) else accept or ()
         request = c.build_request(
-            method, path, headers={**headers, **({"Accept": accept} if accept is not None else {})}
+            method, path, headers=[*headers.items(), *(("Accept", value) for value in accepts)]
         )
         if accept is None:
             request.headers.pop("accept", None)
+        elif isinstance(accept, tuple):
+            assert request.headers.get_list("accept") == list(accept)
         response = c.send(request)
         if path == "/github/rate_limit/x":
             assert response.text == "404 Not Found"
@@ -7696,6 +8100,29 @@ def test_github_media_type_header_names_the_representation_accept_selects(
                 if method == "HEAD"
                 else response.json()["message"] == "Not Found"
             ), (method, path, accept, response.status_code, response.text)
+        if status == 415:
+            assert (
+                response.status_code,
+                response.content and response.json(),
+                response.headers.get("content-type"),
+                response.headers.get("x-github-api-version-selected"),
+                response.headers.get("vary"),
+            ) == (
+                415,
+                b""
+                if method == "HEAD"
+                else {
+                    "message": (
+                        f"Unsupported 'Accept' header: "
+                        f"'{', '.join(accepts)}'. Must accept 'application/json'."
+                    ),
+                    "documentation_url": "https://docs.github.com/v3/media",
+                    "status": "415",
+                },
+                "application/json; charset=utf-8",
+                None,
+                "Accept-Encoding, Accept, X-Requested-With",
+            ), (path, accept)
         got[i] = response.status_code, response.headers.get("x-github-media-type")
         expected[i] = status, want
     assert got == expected, (
@@ -8559,6 +8986,7 @@ _PULL_SERVED_AS = {
     "application/vnd.github.diff x;q=0, application/json": "diff",
     "application/vnd.github.DIFF": "json",
     "APPLICATION/VND.GITHUB.DIFF": "json",
+    "application/VND.github.diff": "diff",
     "Application/vnd.github.diff": "diff",
     "application/vnd.GitHub.diff": "diff",
     "application/vnd.github.V3.diff": "diff",

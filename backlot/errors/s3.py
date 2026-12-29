@@ -36,7 +36,7 @@ def owns(path: str) -> bool:
     return path == "/s3" or path.startswith("/s3/")
 
 
-def http_body(path: str, exc, query=None) -> dict | None:
+def http_body(path: str, exc, query=None, method: str = "GET") -> dict | None:
     """No opinion: every other S3 refusal is a ``Response`` the router already built."""
     return None
 

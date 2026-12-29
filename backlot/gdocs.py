@@ -3969,6 +3969,10 @@ class _Nesting:
         if kind == "item":
             self.list_id, self.closed, self.tight = paragraph["bullet"]["listId"], False, None
         else:
+            # A paragraph in no list ends its list's open items and their numbering: the list's next
+            # item is at no indent, numbered by its place at its own level.
+            if kind == "alone" and self.list_id:
+                self.items.markers.pop(self.list_id, None)
             self.closed = self.closed or kind == "alone" or kind == "empty" and broken
             if kind == "table" or broken:
                 self.tight = False
@@ -4115,19 +4119,21 @@ def _list_marker(items: _Items, bullet: dict) -> str:
     first word of each level's marker above it, and a space. Measured 2026-11-03 on every preset: a
     numbered level is its number and `.`, or `)` where its glyph format ends with one, an arrow or a
     left triangle `-`, a checkbox `- [ ]` and any other glyph `*`; a level under `*` or `- [ ]` was
-    indented two spaces, and under `1.` three. Measured 2026-11-05 on items under a level no item
-    above them holds: an item nests under the last item above it of a lower level, numbered among
-    that item's children and indented by its markers alone (levels 0, 3, 1, 2, 3 as `1.`, `   1.`,
-    `   2.`, `      1.`, `         1.`), and an item of no lower level above it is counted among
-    the list's first items."""
-    level, _, glyphs = items.item(bullet)
+    indented two spaces, and under `1.` three. Measured 2026-11-05 and 2026-11-10 on items under a
+    level no item above them holds: an item is one step deeper than the item above it at the most,
+    indented by the markers it is under alone (levels 0, 3, 1, 2, 3 as `1.`, `   1.`, `   2.`,
+    `      1.`, `         1.`, and 0, 2, 2 as `*`, `  *`, `    *`), and its number is its place
+    among the items under the same one or its place at its own level, whichever is greater (levels
+    1, 1, 0 as `1.`, `   2.`, `2.`)."""
+    level, ordinal, glyphs = items.item(bullet)
     above = items.markers.setdefault(bullet["listId"], [(-1, "", [0])])
-    while above[-1][0] >= level:
+    while len(above) - 1 > level:
         above.pop()
     counted = above[-1][2]
     counted[0] += 1
     if _numbered(glyphs):
-        marker = f"{counted[0]}{')' if glyphs['glyphFormat'].endswith(')') else '.'}"
+        number = max(counted[0], ordinal)
+        marker = f"{number}{')' if glyphs['glyphFormat'].endswith(')') else '.'}"
     elif "glyphSymbol" not in glyphs:
         marker = "- [ ]"
     else:

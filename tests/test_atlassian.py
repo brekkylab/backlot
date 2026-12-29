@@ -15161,6 +15161,13 @@ def test_atlassian_headers_ride_every_answer_but_the_front_doors(client, admin_h
     answers = {}
     for label, method, path, refused in _ANSWERS:
         r = _spelled(client, method).request("GET", path, headers=admin_h)
+        expected = "Error" if r.status_code >= 400 else "Miss"
+        assert r.headers["x-cache"] == f"{expected} from cloudfront", label
+        assert re.fullmatch(
+            r"1\.1 [0-9a-f]{32}\.cloudfront\.net \(CloudFront\)", r.headers["via"]
+        ), label
+        assert r.headers["x-amz-cf-pop"] == "ICN53-P1", label
+        assert re.fullmatch(r"[A-Za-z0-9_-]{54}==", r.headers["x-amz-cf-id"]), label
         if refused is not None:
             status, layer = refused
             assert r.status_code == status, (label, r.text)
@@ -15194,11 +15201,9 @@ def test_atlassian_headers_ride_every_answer_but_the_front_doors(client, admin_h
             assert "timing-allow-origin" not in r.headers, label
             assert re.fullmatch(r"\d{13}", r.headers["x-confluence-request-time"]), label
     again = client.get("/atlassian/rest/api/3/serverInfo", headers=admin_h)
-    assert again.headers["atl-request-id"] == answers["jira 200"].headers["atl-request-id"]
-    assert (
-        answers["jira 200"].headers["atl-request-id"]
-        != answers["jira 404"].headers["atl-request-id"]
-    )
+    for name in ("atl-request-id", "via", "x-amz-cf-id"):
+        assert again.headers[name] == answers["jira 200"].headers[name]
+        assert again.headers[name] != answers["jira 404"].headers[name]
 
 
 @pytest.fixture
@@ -16318,6 +16323,8 @@ def _front_door(client, admin_h, method, vendor_path, status, page, media_type):
         return
     assert len(r.content) == length
     assert re.search(r"Request ID: [A-Za-z0-9_-]{54}==\n", r.text) or "Request ID" not in r.text
+    if "Request ID:" in r.text:
+        assert f"Request ID: {r.headers['x-amz-cf-id']}\n" in r.text
     normalised = re.sub(r"Request ID: \S+", "Request ID: <id>", r.text)
     assert hashlib.sha256(normalised.encode()).hexdigest() == digest
 

@@ -835,7 +835,8 @@ def printable_answer(scope: Scope) -> Response | None:
     first = _backslash_first(sent_path)
     if first == b"/atlassian":
         page = errors.atlassian.cdn_bad_request(scope["method"], sent_path.decode("latin-1"))
-        return _front_door(scope, "cdn", page, {})
+        # Seed the header from the same path as the page, including any fragment.
+        return _front_door({**scope, "raw_path": sent_path}, "cdn", page, {})
     if first in (b"/docs", b"/sheets", b"/slides"):
         return _page(GOOGLE_PAGE_1555, "text/html; charset=UTF-8", close=False)
     if first == b"/github":

@@ -11262,6 +11262,13 @@ def vendor_headers(request: Request, status_code: int) -> dict[str, str]:
     Measured on Atlassian Cloud 2026-09-22 and 2026-09-30, the search's pair 2026-10-07; what is
     deliberately not here is in `backlot.main.report_atlassian_headers`.
     """
+    raw_path = request.scope.get("raw_path") or request.url.path.encode()
+    return _origin_headers(request, status_code) | errors_atlassian.cloudfront_headers(
+        status_code, request.method, raw_path.decode("latin-1")
+    )
+
+
+def _origin_headers(request: Request, status_code: int) -> dict[str, str]:
     path = request.url.path
     layer = request.scope.get("atlassian_front_door")
     if layer is not None:

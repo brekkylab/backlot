@@ -23137,7 +23137,9 @@ _STYLE_DOC_ROWS = [
         ],
         "lists",
         {
-            "$3.0": {"listProperties": {"nestingLevels": gdocs.PRESETS["BULLET_DISC_CIRCLE_SQUARE"]}},
+            "$3.0": {
+                "listProperties": {"nestingLevels": gdocs.PRESETS["BULLET_DISC_CIRCLE_SQUARE"]}
+            },
             "$3.1": {
                 "listProperties": {"nestingLevels": gdocs.PRESETS["BULLET_DISC_CIRCLE_SQUARE"]}
             },

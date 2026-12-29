@@ -5212,6 +5212,168 @@ _MISSING_REPO_ID_BODY = {
     "status": "422",
 }
 
+#: (method, path, message, `documentation_url`) — the answer a credential that resolves gets on
+#: each secret-scanning custom-pattern operation, as
+#: `backlot.routers.github.refuse_an_unserved_operation` serves it.
+_SECRET_SCANNING_CUSTOM_PATTERN_ROWS = (
+    (
+        "GET",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#list-repository-custom-patterns",
+    ),
+    (
+        "POST",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-create-repository-custom-patterns",
+    ),
+    (
+        "DELETE",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-delete-repository-custom-patterns",
+    ),
+    (
+        "GET",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns/dry-runs/1",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#get-bulk-dry-run-status-for-repository-custom-patterns",
+    ),
+    (
+        "DELETE",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns/dry-runs/1",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#cancel-bulk-dry-run-for-repository-custom-patterns",
+    ),
+    (
+        "POST",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns/dry-runs",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-dry-run-repository-custom-patterns",
+    ),
+    (
+        "PATCH",
+        "/github/repos/{org}/codebase/secret-scanning/custom-patterns/1",
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#update-a-repository-custom-pattern",
+    ),
+    (
+        "GET",
+        "/github/orgs/{org}/secret-scanning/custom-patterns",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#list-organization-custom-patterns",
+    ),
+    (
+        "POST",
+        "/github/orgs/{org}/secret-scanning/custom-patterns",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-create-organization-custom-patterns",
+    ),
+    (
+        "DELETE",
+        "/github/orgs/{org}/secret-scanning/custom-patterns",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-delete-organization-custom-patterns",
+    ),
+    (
+        "GET",
+        "/github/orgs/{org}/secret-scanning/custom-patterns/dry-runs/1",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#get-bulk-dry-run-status-for-organization-custom-patterns",
+    ),
+    (
+        "DELETE",
+        "/github/orgs/{org}/secret-scanning/custom-patterns/dry-runs/1",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#cancel-bulk-dry-run-for-organization-custom-patterns",
+    ),
+    (
+        "POST",
+        "/github/orgs/{org}/secret-scanning/custom-patterns/dry-runs",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-dry-run-organization-custom-patterns",
+    ),
+    (
+        "PATCH",
+        "/github/orgs/{org}/secret-scanning/custom-patterns/1",
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#update-an-organization-custom-pattern",
+    ),
+)
+
+
+def test_github_custom_patterns_answer_a_token_with_the_404_of_the_missing_feature(
+    gh_client, gh_admin_h, gh_user_tokens, gh_org
+):
+    """Each secret-scanning custom-pattern operation answers a credential that resolves with the
+    404 a repository or an organization without GitHub Advanced Security gets, with the
+    operation's own `documentation_url`, the version echo and the five `x-ratelimit-*`, counted,
+    as :func:`backlot.routers.github.refuse_an_unserved_operation` serves it, and with the 404
+    `Not Found` on an organization or a repository the caller cannot see. A path beside them
+    that is no operation keeps the plain 404 `Not Found`, and a `Basic` value that names no token
+    keeps the refusal every baseline gap gets."""
+    c, _ = gh_client
+    answers = []
+    for method, path, message, documentation_url in _SECRET_SCANNING_CUSTOM_PATTERN_ROWS:
+        r = c.request(method, path.format(org=gh_org), headers=gh_admin_h)
+        answers.append((method, r.status_code, r.json(), r.headers, message, documentation_url))
+    for method, status, body, headers, message, documentation_url in answers:
+        assert (status, body) == (
+            404,
+            {"message": message, "documentation_url": documentation_url, "status": "404"},
+        ), method
+        assert headers["x-github-api-version-selected"] == "2022-11-28", method
+        assert headers["x-ratelimit-resource"] == "core", method
+    assert [int(headers["x-ratelimit-used"]) for _, _, _, headers, _, _ in answers] == list(
+        range(1, len(_SECRET_SCANNING_CUSTOM_PATTERN_ROWS) + 1)
+    )
+    # Another owner, a repository that does not exist, and one the caller cannot see
+    bob = {"Authorization": f"Bearer {gh_user_tokens['bob@acme.com']}"}
+    for method, path, _, documentation_url in _SECRET_SCANNING_CUSTOM_PATTERN_ROWS:
+        unseen = [(path.format(org="another-org"), gh_admin_h)]
+        if "/codebase/" in path:
+            path = path.format(org=gh_org)
+            unseen.append((path.replace("/codebase/", "/no-such-repo/"), gh_admin_h))
+            unseen.append((path.replace("/codebase/", "/vault/"), bob))
+        for named, headers in unseen:
+            r = c.request(method, named, headers=headers)
+            assert (r.status_code, r.json()) == (
+                404,
+                {"message": "Not Found", "documentation_url": documentation_url, "status": "404"},
+            ), (method, named)
+    beside = c.get(
+        f"/github/repos/{gh_org}/codebase/secret-scanning/custom-patternz", headers=gh_admin_h
+    )
+    assert (beside.status_code, beside.json()) == (
+        404,
+        {
+            "message": "Not Found",
+            "documentation_url": "https://docs.github.com/rest",
+            "status": "404",
+        },
+    )
+    shared = c.get(
+        f"/github/repos/{gh_org}/codebase/secret-scanning/custom-patterns",
+        headers={"Authorization": "Basic Zm9vOmJhcg=="},
+    )
+    assert shared.status_code == 401
+    assert shared.json()["message"] == "Requires authentication"
+
 
 @pytest.mark.parametrize("path", _UNSERVED_SEARCH_PATHS)
 def test_github_unserved_searches_refuse_missing_query_ahead_of_credential(

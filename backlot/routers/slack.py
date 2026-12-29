@@ -1466,6 +1466,86 @@ def drop_the_end(scope: Scope) -> Response | None:
     return None
 
 
+#: Percent-encoded `/` or `\` in a `/slack/api/` path, which real refuses with an empty 400.
+_REFUSED_SLASH_ESCAPE = re.compile(rb"%(?:2[Ff]|5[Cc])")
+#: Percent-encoded `?` in a `/slack/api/` path, which real refuses with Apache's 403 page.
+_REFUSED_QUERY_ESCAPE = re.compile(rb"%3[Ff]")
+#: Apache's 403 page in front of Slack's API: `text/html; charset=iso-8859-1`.
+FORBIDDEN_PAGE = (
+    b'<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head>\n'
+    b"<title>403 Forbidden</title>\n</head><body>\n<h1>Forbidden</h1>\n"
+    b"<p>You don't have permission to access this resource.</p>\n"
+    b"</body></html>\n"
+)
+#: Minimal stub for Slack's home page, served at `GET /api/..` (`200`).
+_HOME_PAGE = b"<!DOCTYPE html><html><head><title>Slack</title></head><body></body></html>"
+
+
+def needs_path_escape_or_redirect(scope: Scope) -> bool:
+    """Whether :func:`path_escape_or_redirect` may answer ``scope``."""
+    raw = scope.get("raw_path") or b""
+    if not raw.startswith(b"/slack/api/"):
+        return False
+    return (
+        b"%" in raw
+        or scope["path"].endswith(("/", ".", "\\"))
+        or raw.startswith((b"/slack/api//", b"/slack/api/\\"))
+    )
+
+
+def path_escape_or_redirect(request: Request) -> Response | None:
+    """Answer a `/slack/api/` path holding `%2F`, `%5C` or `%3F`, a trailing `/`, or a dot
+    segment as real answers it.
+
+    Measured against slack.com/api on 2026-10-20 and 2026-10-25 with `http.client`: `%2F` and
+    `%5C` before, inside or at the end of a name, after a literal `/` or doubled (`%2F%2F`),
+    answered `400` with no body and no `Content-Type`; `%3F` before, inside or at the end of a
+    name answered `403` with Apache's page (:data:`FORBIDDEN_PAGE`); a trailing `/` on a method's
+    path (served or not, by `GET` or `POST`, and behind a run of `/`s and `\\`s) answered `301`
+    with no body, `text/html`, and `Location` pointing at the method with the leading run merged
+    and the query string kept; a leading run with no name (`//`, `///`, `\\`), `.`, and `.` or
+    `..` behind a leading run answered the same `301` to `/api` with the query string; and `..`
+    straight after `/api/` answered `200` with Slack's home page (:data:`_HOME_PAGE` is a minimal
+    stub because only the status was recorded).
+
+    Escaped bytes are matched case-insensitively on ``scope["raw_path"]`` so `%2F` and `%5C` are
+    refused ahead of the trailing-slash redirect. `Location` uses the request's scheme and `Host`
+    so a client following the redirect stays on Backlot."""
+    raw = request.scope.get("raw_path") or b""
+    if not raw.startswith(b"/slack/api/"):
+        return None
+    if _REFUSED_SLASH_ESCAPE.search(raw):
+        return Response(b"", status_code=400)
+    if _REFUSED_QUERY_ESCAPE.search(raw):
+        return Response(
+            FORBIDDEN_PAGE,
+            status_code=403,
+            headers={"Content-Type": "text/html; charset=iso-8859-1"},
+        )
+    rest = request.scope["path"].removeprefix("/slack/api/")
+    if not rest:
+        return None
+    if rest == ".." and request.method == "GET":
+        return Response(_HOME_PAGE, status_code=200, media_type="text/html; charset=utf-8")
+    name = rest.lstrip("/\\")
+    target = None
+    if name in ("", ".") or (name == ".." and name != rest):
+        target = "/slack/api"
+    elif rest.endswith("/"):
+        stripped = name.rstrip("/")
+        if method_name(f"/slack/api/{stripped}") is not None:
+            target = f"/slack/api/{stripped}"
+    if target is None:
+        return None
+    host = request.headers.get("host") or request.url.netloc or "slack.com"
+    query = request.scope.get("query_string", b"").decode("latin-1")
+    suffix = f"?{query}" if query else ""
+    location = f"{request.url.scheme}://{host}{target}{suffix}"
+    return Response(
+        b"", status_code=301, headers={"Location": location, "Content-Type": "text/html"}
+    )
+
+
 def unserved_answer(request: Request) -> Response | None:
     """Real's answer to a request for a path no route here matches, or None for the router's 404:
     the method's credential refusal (``_caller_or_error``) for a method Slack has, ahead of whatever

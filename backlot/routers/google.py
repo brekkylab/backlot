@@ -2837,9 +2837,14 @@ def _parse_gmail_q(q: str) -> tuple[str, dict]:
         return " "
 
     q = _GMAIL_HYPHENED.sub(_hyphened, _GMAIL_BARE_LONE_QUOTE.sub("", q))
+    # A group can uncover a hyphenated term or put a minus on it. On 2026-10-22 Gmail's
+    # messages.list answered (probe-label:inbox), x(probe-label:inbox) and from:me followed
+    # by (probe-label:inbox) with no messages, and -(probe-label:inbox) with every message.
+    flat, groups = _gmail_groups(q)
+    if flat != q:
+        q = _GMAIL_HYPHENED.sub(_hyphened, flat)
     if hyphened:
         return "", {_GMAIL_NOTHING: hyphened}
-    q, groups = _gmail_groups(q)
     if groups:
         ops[_GMAIL_NOT_ALL] = groups
     if any_groups:

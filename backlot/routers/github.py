@@ -1230,6 +1230,102 @@ _BASIC_NO_TOKEN_NOT_FOUND = (
 )
 #: The one of those whose body real reads ahead of the 404 (:func:`_a_repository_update_refusal`).
 _REPOSITORY_UPDATE = published.operations(("PATCH /repos/{}/{}",))
+#: The secret-scanning custom-pattern operations, each answered for a credential that resolves
+#: with the 404 a repository or an organization without GitHub Advanced Security gets, with the
+#: operation's own `documentation_url`, the version echo and the five `x-ratelimit-*`, counted
+#: (:func:`refuse_an_unserved_operation`). Measured against api.github.com on 2026-12-10 on a
+#: public repository and its organization with a token carrying `repo` and `read:org`; each
+#: `documentation_url` is the operation's `externalDocs` in the vendor's published description
+#: (`github/rest-api-description`, `secret-scanning`). Re-measured there on 2026-12-29 on a public
+#: repository and its organization: the two lists and the dry-run read carried the echo and the
+#: five and moved `x-ratelimit-used` by one, and a path beside them that is no operation answered
+#: the plain 404 `Not Found`.
+_CUSTOM_PATTERN_OPERATIONS = (
+    (
+        published.operations(("GET /repos/{}/{}/secret-scanning/custom-patterns",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#list-repository-custom-patterns",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/secret-scanning/custom-patterns",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-create-repository-custom-patterns",
+    ),
+    (
+        published.operations(("DELETE /repos/{}/{}/secret-scanning/custom-patterns",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-delete-repository-custom-patterns",
+    ),
+    (
+        published.operations(("GET /repos/{}/{}/secret-scanning/custom-patterns/dry-runs/{}",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#get-bulk-dry-run-status-for-repository-custom-patterns",
+    ),
+    (
+        published.operations(("DELETE /repos/{}/{}/secret-scanning/custom-patterns/dry-runs/{}",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#cancel-bulk-dry-run-for-repository-custom-patterns",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/secret-scanning/custom-patterns/dry-runs",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-dry-run-repository-custom-patterns",
+    ),
+    (
+        published.operations(("PATCH /repos/{}/{}/secret-scanning/custom-patterns/{}",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#update-a-repository-custom-pattern",
+    ),
+    (
+        published.operations(("GET /orgs/{}/secret-scanning/custom-patterns",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#list-organization-custom-patterns",
+    ),
+    (
+        published.operations(("POST /orgs/{}/secret-scanning/custom-patterns",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-create-organization-custom-patterns",
+    ),
+    (
+        published.operations(("DELETE /orgs/{}/secret-scanning/custom-patterns",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-delete-organization-custom-patterns",
+    ),
+    (
+        published.operations(("GET /orgs/{}/secret-scanning/custom-patterns/dry-runs/{}",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#get-bulk-dry-run-status-for-organization-custom-patterns",
+    ),
+    (
+        published.operations(("DELETE /orgs/{}/secret-scanning/custom-patterns/dry-runs/{}",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#cancel-bulk-dry-run-for-organization-custom-patterns",
+    ),
+    (
+        published.operations(("POST /orgs/{}/secret-scanning/custom-patterns/dry-runs",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-dry-run-organization-custom-patterns",
+    ),
+    (
+        published.operations(("PATCH /orgs/{}/secret-scanning/custom-patterns/{}",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#update-an-organization-custom-pattern",
+    ),
+)
 #: The operations real answers a caller who sends no credential with the operation's own refusal,
 #: its status and `documentation_url`, when the last segment of the path is spelled with an escape
 #: (:func:`_an_escaped_operation_refusal`).
@@ -1542,7 +1638,12 @@ async def refuse_an_unserved_operation(request: Request) -> None:
     one that carries no credential (:func:`_a_header_without_a_credential`), then a credential that
     does not resolve, then a version real does not have, then a `Basic` value that names no token.
     A request none of those refuse goes on to the router's own 404 or 405, an operation Backlot
-    cannot run. With no credential, an escape in the last segment of an operation of
+    cannot run — but one family does not reach it for a credential that resolves: each operation
+    of :data:`_CUSTOM_PATTERN_OPERATIONS`, the secret-scanning custom-patterns, is answered with
+    the 404 a repository or an organization without GitHub Advanced Security gets, as real refuses
+    the feature to a caller it has no rule to serve, while a `Basic` value that names no token
+    keeps the shared refusal of the divergence the baseline records for them. With no credential,
+    an escape in the last segment of an operation of
     :data:`_ESCAPED_LAST_SEGMENT_REFUSED_AS_THE_OPERATION` is that operation's own refusal after the
     version, with the echo (:func:`_an_escaped_operation_refusal`).
 
@@ -1684,6 +1785,16 @@ async def refuse_an_unserved_operation(request: Request) -> None:
             }
             raise exc
     _require(request)
+    path = request.scope["path"].removeprefix("/github")
+    for operations, message, documentation_url in _CUSTOM_PATTERN_OPERATIONS:
+        if published.includes(operations, request.method, path):
+            exc = HTTPException(status_code=404, detail=message)
+            exc.github_body = {
+                "message": message,
+                "documentation_url": documentation_url,
+                "status": "404",
+            }
+            raise exc
 
 
 #: The served routes real refuses a caller with no credential on ahead of everything else, as it

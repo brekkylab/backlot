@@ -3509,7 +3509,7 @@ def waf_blocks(raw_path: str, raw_query: str) -> bool:
 
 class FrontDoor(NamedTuple):
     """An answer a layer in front of the application gives. ``layer`` names whose headers it
-    carries, not which layer answered: `cdn` adds no header of its own, `cdn edge` adds the edge's
+    carries above the four CloudFront headers: `cdn` adds nothing, `cdn edge` adds the edge's
     two, and `gateway` its two ids beside those, which Confluence's Tomcat 400 carries too
     (measured 2026-10-14)."""
 
@@ -3520,10 +3520,29 @@ class FrontDoor(NamedTuple):
     headers: dict[str, str]
 
 
-def _cloudfront(status: int, reason: str, method: str, raw_path: str) -> str:
+def cloudfront_id(method: str, raw_path: str) -> str:
+    """The CDN page and its X-Amz-Cf-Id header carry the same request id."""
     seed = hashlib.sha512(f"cf:{method} {raw_path}".encode()).digest()[:40]
-    request_id = base64.urlsafe_b64encode(seed).decode()
-    return _CLOUDFRONT_PAGE.format(status=status, reason=reason, request_id=request_id)
+    return base64.urlsafe_b64encode(seed).decode()
+
+
+def cloudfront_headers(status: int, method: str, raw_path: str) -> dict[str, str]:
+    """Measured on Jira and Confluence Cloud 2026-10-13: even the CDN's own refusals carry
+    all four. Use one observed edge and derive the changing values from the request."""
+    cf_id = cloudfront_id(method, raw_path)
+    via = hashlib.sha256(cf_id.encode()).hexdigest()[:32]
+    return {
+        "x-cache": "Error from cloudfront" if status >= 400 else "Miss from cloudfront",
+        "via": f"1.1 {via}.cloudfront.net (CloudFront)",
+        "x-amz-cf-pop": "ICN53-P1",
+        "x-amz-cf-id": cf_id,
+    }
+
+
+def _cloudfront(status: int, reason: str, method: str, raw_path: str) -> str:
+    return _CLOUDFRONT_PAGE.format(
+        status=status, reason=reason, request_id=cloudfront_id(method, raw_path)
+    )
 
 
 def cdn_bad_request(method: str, raw_path: str) -> str:

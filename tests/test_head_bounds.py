@@ -318,6 +318,10 @@ def _as_real(answer: tuple[str, dict[str, str], bytes]) -> tuple[str, str | None
     status_line, headers, body = answer
     assert headers["content-length"] == str(len(body))
     assert headers["connection"] == "close"
+    if page_id := re.search(rb"Request ID: (\S+)", body):
+        assert headers["x-amz-cf-id"] == page_id[1].decode()
+        assert headers["x-cache"] == "Error from cloudfront"
+        assert {"via", "x-amz-cf-pop"} <= headers.keys()
     body = re.sub(rb"Request ID: [^\n]*", b"Request ID: ", body)
     return status_line, headers.get("content-type"), len(body), hashlib.sha256(body).hexdigest()
 

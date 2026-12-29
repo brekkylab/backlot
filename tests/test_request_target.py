@@ -828,7 +828,7 @@ _PRINTABLE = [
     ),
     *(
         ("/atlassian", b"\\" + rest, "cloudfront")
-        for rest in (b"rest/api/3/nope", b"wiki/rest/api/nope")
+        for rest in (b"rest/api/3/nope", b"wiki/rest/api/nope", b"rest/api/3/nope#fragment")
     ),
     ("/atlassian", b"/\\rest/api/3/serverInfo", "as /rest/api/3/serverInfo"),
     ("/atlassian", b"/\\wiki/rest/api/space", "as /wiki/rest/api/space"),
@@ -1574,11 +1574,14 @@ def test_a_byte_an_escape_or_a_host_is_answered_as_the_vendors_front_door_answer
                 False,
                 "159" if answer == "github invalid" else "13",
             )
+        expected_status, media_type, page = _page(reading, method, target)
+        if reading in ("cloudfront", "cloudfront 403"):
+            extra = (extra, headers.get("x-amz-cf-id"))
+            want_extra = (want_extra, page.split(b"Request ID: ")[1].splitlines()[0].decode())
         got[row.id] = (headers.get("connection"), status, headers.get("content-type"), body, extra)
-        status, media_type, page = _page(reading, method, target)
         if method == b"HEAD":
             page = b""
-        expected[row.id] = (connection, status, media_type, page, want_extra)
+        expected[row.id] = (connection, expected_status, media_type, page, want_extra)
     assert got == expected
 
 

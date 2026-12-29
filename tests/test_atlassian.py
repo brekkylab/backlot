@@ -16361,7 +16361,15 @@ _SEMICOLON_ROWS = [
     # every `Accept` on the issue's path, and each shape on the other three
     if vendor_path.endswith("A;B") or row[0] in ("application/json", "APPLICATION/JSON")
 ]
-assert len(_SEMICOLON_ROWS) == 8 + 3 * 2
+_SEMICOLON_ROWS.append(
+    (
+        "text/html, application/json",
+        "application/json",
+        _EDGE_JSON,
+        "/wiki/rest/api/space/NO%3BSUCH",
+    )
+)
+assert len(_SEMICOLON_ROWS) == 8 + 3 * 2 + 1
 
 
 @pytest.mark.parametrize("accept,media_type,body,vendor_path", _SEMICOLON_ROWS)
@@ -19133,6 +19141,99 @@ _ACCEPT_ROWS += [
 ]
 
 
+# See `errors.atlassian.confluence_edge_error` for the Confluence Cloud measurements. The start of
+# the header decides even where its quality is lower or the service cannot parse it.
+_EDGE_ERROR_JSON = b'{"message": "Internal Server Error"}\n'
+_EDGE_ERROR_HEADERS = {
+    "server": "AtlassianEdge",
+    "x-cache": "Error from cloudfront",
+    "via": _PRESENT,
+    "content-length": "37",
+}
+_ACCEPT_ROWS += [
+    (method, path, "admin", accept, None, status, _JSON, _EDGE_ERROR_JSON, _EDGE_ERROR_HEADERS)
+    for method, path, accept, status in (
+        ("GET", _SPACES + "?limit=x", "text/html, application/json", 400),
+        ("GET", _SPACES + "?limit=x", "text/html;q=0.1, application/json", 400),
+        ("GET", _SPACES + "/NO%2FSUCH", "text/html, application/json", 400),
+        ("GET", _SPACES + "?limit=1", "text/html, application/json;Q=abc", 500),
+        ("GET", _CQL, "text/html, ,application/json", 400),
+        ("GET", _SPACES + "/NO%2FSUCH", "text/htmlx, application/json", 400),
+        ("GET", _SPACES + "/NO%2FSUCH", "text/html, application/jsonx", 400),
+        ("GET", "/atlassian/wiki/api/v2/pages/abc", "text/html, application/json", 400),
+        ("POST", _SPACES + "/NO%2FSUCH", "text/html, application/json", 400),
+        ("PUT", _SPACES + "/NO%2FSUCH", "text/html, application/json", 400),
+        ("DELETE", _SPACES + "/NO%2FSUCH", "text/html, application/json", 400),
+    )
+]
+_ACCEPT_ROWS += [
+    (method, path, "admin", accept, None, status, _HTML, "unavailable", {"server": "AtlassianEdge"})
+    for method, path, accept, status in (
+        ("GET", _SPACES + "/NO%2FSUCH", _HTML, 400),
+        ("GET", _SPACES + "?limit=1", "text/html, text/plain;Q=abc", 500),
+        ("OPTIONS", "/atlassian/wiki/rest/api/nopesuchroute", "text/html;Q=2", 500),
+        ("GET", _CQL, "text/html;q=2", 400),
+        ("GET", _SPACES + "/NO%2FSUCH", "text/html, APPLICATION/JSON", 400),
+    )
+]
+_ACCEPT_ROWS += [
+    ("GET", _SPACES + "/NO%2FSUCH", "admin", accept, sent, 400, _TOMCAT, "page", {})
+    for accept, sent in (
+        ("TEXT/HTML, application/json", None),
+        (", text/html, application/json", None),
+        ("text/html, application/json", (_JSON, None)),
+    )
+]
+_ACCEPT_ROWS += [
+    (
+        "HEAD",
+        _SPACES + "/NO%2FSUCH",
+        "admin",
+        "text/html, application/json",
+        None,
+        400,
+        _JSON,
+        b"",
+        _EDGE_ERROR_HEADERS,
+    ),
+    (
+        "GET",
+        _SPACES + "/NO%2FSUCH",
+        "admin",
+        "application/json, text/html",
+        None,
+        400,
+        _TOMCAT,
+        "page",
+        {},
+    ),
+    ("GET", _CQL, "admin", "application/json;q=2,text/html", None, 400, "text/plain", b"", {}),
+    (
+        "HEAD",
+        _CQL,
+        "admin",
+        "text/html, ,application/json",
+        None,
+        400,
+        _JSON,
+        b"",
+        _EDGE_ERROR_HEADERS,
+    ),
+    (
+        "GET",
+        _SPACES + "/NO%2FSUCH",
+        "admin",
+        "text/html, application/json",
+        ("", None),
+        400,
+        _JSON,
+        _EDGE_ERROR_JSON,
+        _EDGE_ERROR_HEADERS,
+    ),
+    ("HEAD", _CQL, "admin", "text/html;q=2", None, 400, _HTML, b"", {"content-length": _PRESENT}),
+]
+
+
 def _accept_answer(
     client, admin_h, keys, method, path, credential, accept, sent, status, media_type, body, headers
 ):
@@ -19155,6 +19256,9 @@ def _accept_answer(
     r = _send_as_latin1(client, request)
     assert r.status_code == status, r.text
     assert r.headers.get("content-type") == media_type
+    if body == "unavailable":
+        assert b"<title>Atlassian Cloud Notifications - Page Unavailable</title>" in r.content
+        body = None
     if body == "oops":
         trace = r.headers["atl-traceid"]
         assert f"TraceId: <strong>{trace}</strong>" in r.text

@@ -2064,6 +2064,7 @@ async def report_atlassian_headers(request: Request, call_next):
     not do.
     """
     response = await call_next(request)
+    response = errors.atlassian.confluence_edge_error(request, response)
     for name, value in atlassian.vendor_headers(request, response.status_code).items():
         response.headers[name] = value
     return response

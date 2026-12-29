@@ -2163,6 +2163,49 @@ def _jaxrs_members(accept: str) -> list[str]:
     return members
 
 
+def confluence_edge_error(request: Request, response: Response) -> Response:
+    """On Confluence Cloud the first media type, not its quality, decides whether the edge
+    replaces a 400 or 500. Measured on 2026-10-16 at GET space and GET and OPTIONS nopesuchroute,
+    and on 2026-12-19 at GET search, audit and longtask, even for a malformed Accept. A multipart
+    POST without a boundary keeps its own answer (:func:`_multipart_failure`).
+    """
+    if (
+        response.status_code not in (400, 500)
+        or request.method not in ("GET", "HEAD", "OPTIONS")
+        or not is_confluence(request.url.path)
+        # Of the refusals before the application only Tomcat's is replaced. An escaped
+        # semicolon draws the edge's own 400 with the same gateway headers as Tomcat's.
+        or (
+            request.scope.get("atlassian_front_door")
+            and response.headers.get("content-type") != TOMCAT_MEDIA_TYPE
+        )
+    ):
+        return response
+
+    members = _jaxrs_members(",".join(request.headers.getlist("accept")))
+    types = [member.partition(";")[0].strip(" \t").lower() for member in members]
+    if types[0] != "text/html":
+        return response
+
+    if "application/json" in types:
+        media_type = "application/json"
+        body = b'{"message": "Internal Server Error"}\n'
+    else:
+        # A short page with the title of the 94,173-byte original.
+        media_type = "text/html"
+        body = (
+            b"<!doctype html><html><head><title>Atlassian Cloud Notifications - Page Unavailable"
+            b"</title></head><body><h1>Page Unavailable</h1></body></html>"
+        )
+    headers = {"content-type": media_type, "server": "AtlassianEdge"}
+    answer = Response(body, status_code=response.status_code, headers=headers)
+    if request.method == "HEAD":
+        answer.body = b""
+        if "content-length" not in response.headers:
+            del answer.headers["content-length"]
+    return answer
+
+
 def _jaxrs_grammar(member: str) -> bool:
     """Whether ``member`` is one Jersey's grammar takes, its `q` aside: a type and subtype, `*`, or
     a token it passes over, then its parameters (:func:`_jaxrs_accept`)."""
@@ -2414,7 +2457,8 @@ def not_acceptable(
       parameters returned `Content-Length: 0`, as `foo`'s 406 did. Under a header whose first member
       is `text/html`, real's edge answers that 400 with its own body instead, a JSON "Internal
       Server Error" where the header names `application/json` and its "Page Unavailable" page where
-      it does not (2026-12-19 at `search`, `audit` and `longtask`), which is not copied.
+      it does not (2026-12-19 at `search`, `audit` and `longtask`), served by
+      :func:`confluence_edge_error`.
 
     An unreadable `Accept` is refused as well, its body left out (:func:`rendered`).
     """
@@ -3716,8 +3760,8 @@ def front_door(
     says where it stands among these).
 
     An `Accept` naming `text/html` first draws the edge's own "Page Unavailable" page in place of
-    Tomcat's, which is not copied. ``raw_path`` is the path as sent, prefix included, which is
-    where an encoded slash and `%00` can still be told from a decoded one.
+    Tomcat's (:func:`confluence_edge_error`). ``raw_path`` is the path as sent, prefix included,
+    which is where an encoded slash and `%00` can still be told from a decoded one.
     """
     door = cdn_refusal(method, raw_path, raw_query)
     if door is not None:

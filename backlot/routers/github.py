@@ -3800,14 +3800,14 @@ def _issue_negations(quals: dict) -> dict:
     `-has:` and `-sort:` keep nothing. Measured against api.github.com GET /search/issues on
     2026-12-26 beside `repo:psf/requests timeout` (843): `-created:>2020-01-01` answered 614,
     `-created:2019-11-14` 842, `-created:2020-01-01..2021-01-01` 792, `-updated:>2020-01-01` 39,
-    `-closed:>2020-01-01` 603, `-comments:>10` 634, `-comments:14` 828, `-assignee:kennethreitz` 837,
-    `-assignee:*` 825 and `-milestone:nope` 843, each the complement of its plain form;
+    `-closed:>2020-01-01` 603, `-comments:>10` 634, `-comments:14` 828, `-assignee:kennethreitz`
+    837, `-assignee:*` 825 and `-milestone:nope` 843, each the complement of its plain form;
     `-milestone:"3.0.0"` answered 4181 of 4209 on `repo:psf/requests is:issue`, and
     `-milestone:Backlog` and `-milestone:bAcKlOg` both answered 255 of 269 on
-    `repo:microsoft/vscode is:issue created:2020-01-01..2020-01-07`. `-created:>2020-01-01
-    -comments:>10` answered 421, and `-assignee:kennethreitz -assignee:Lukasa` 830. `-no:label`,
-    `-no:assignee`, `-no:milestone`, `-no:bogus`, `-has:label` and `-sort:updated` each answered
-    843, while `-archived:false` and `-language:python` answered 0."""
+    `repo:microsoft/vscode is:issue created:2020-01-01..2020-01-07`.
+    `-created:>2020-01-01 -comments:>10` answered 421, and `-assignee:kennethreitz -assignee:Lukasa`
+    830. `-no:label`, `-no:assignee`, `-no:milestone`, `-no:bogus`, `-has:label` and `-sort:updated`
+    each answered 843, while `-archived:false` and `-language:python` answered 0."""
     out = {
         k: v for k, v in quals.items() if not k.startswith("-") or k[1:] in _GH_ISSUE_VALUE_NEGATED
     }

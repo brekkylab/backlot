@@ -349,7 +349,9 @@ class _Head:
                 self._read_header(data[pos:end])
             self.line += end - pos
             self.size += end - pos
-            if (answer := self._over()) is not None or lf < 0:
+            # The LF that ends the request line can come in the piece that takes the line to its
+            # bound: the line has ended then, and its ` HTTP/1.1` and CR are not part of its target.
+            if (answer := self._over(lf >= 0)) is not None or lf < 0:
                 return answer
             empty = self.line == 0 or (self.line == 1 and self.first == b"\r")
             self.size += 1
@@ -421,10 +423,12 @@ class _Head:
         self.in_value = False
         self.value = b""
 
-    def _over(self) -> bytes | None:
+    def _over(self, ends_line: bool = False) -> bytes | None:
         """The front door's bound answer, including a request line refused ahead of the bound
         (:meth:`backlot.head_bounds.Bound.refused`), or S3's parse 400
-        (:func:`backlot.head_bounds.s3_leading_line`)."""
+        (:func:`backlot.head_bounds.s3_leading_line`). ``ends_line`` is whether the LF that ends
+        the line just read came in the piece being read: a request line has ended then, though
+        ``self.in_request_line`` still holds."""
         if not self.named and (
             not self.in_request_line or len(self.request_line) >= head_bounds.NAMED_WITHIN
         ):
@@ -439,7 +443,8 @@ class _Head:
         )
         if answer is not None:
             line = bytes(self.request_line)
-            return self.bound.refused(line, not self.in_request_line, self.blank) or answer
+            ended = ends_line or not self.in_request_line
+            return self.bound.refused(line, ended, self.blank) or answer
         # The heads measured for this answer ended well within S3's bound. One ``self.ahead`` marks
         # is answered at the bound's last byte too, the parser having none of it.
         if (

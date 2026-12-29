@@ -4045,11 +4045,13 @@ def _issue_value_refusal(conn, q: str, org: str, ids) -> HTTPException | None:
                 _issue_count_span(value)
         except ValueError as unread:
             return f'"{unread}" is not a numeric value - please provide an integer value'
-        if not value:
+        names_users = key in ("author", "assignee", "commenter")
+        if not value and not names_users:
             return None
-        if key in ("author", "assignee", "commenter"):
-            # `@me`, `app/x` and an email address are no login, and were not measured.
-            if re.fullmatch(r"[A-Za-z0-9_-]+", value) and value.lower() not in accounts():
+        if names_users:
+            # `@me`, `app/x` and an email address are no login, and were not measured. No value at
+            # all was this 422, with and without the `-` (2026-12-28).
+            if re.fullmatch(r"[A-Za-z0-9_-]*", value) and value.lower() not in accounts():
                 return (
                     "The listed users cannot be searched either because the users do not exist or "
                     "you do not have permission to view the users."

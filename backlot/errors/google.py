@@ -549,6 +549,13 @@ def invalid_start_history_id() -> GoogleError:
     )
 
 
+def invalid_label(label: str) -> GoogleError:
+    """Gmail messages.list and threads.list name the label they refuse."""
+    return GoogleError(
+        400, f"Invalid label: {label}", reason="invalidArgument", status="INVALID_ARGUMENT"
+    )
+
+
 def invalid_label_query() -> GoogleError:
     """Gmail `history.list`'s 400 for a `labelId` it does not read, as
     ``routers.google.gmail_history_list`` records it."""
@@ -1194,7 +1201,9 @@ def has_errors_array(fam: str, value: str | None) -> bool:
     return value == "1"
 
 
-def http_body(path: str, exc: HTTPException, query: Mapping[str, str] | None = None) -> dict:
+def http_body(
+    path: str, exc: HTTPException, query: Mapping[str, str] | None = None, method: str = "GET"
+) -> dict:
     """Render an exception into its family's envelope.
 
     The EXCEPTION, not its ``detail``: a :class:`GoogleError` carries the reason / location / status

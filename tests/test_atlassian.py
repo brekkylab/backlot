@@ -15380,44 +15380,63 @@ def test_jira_names_the_caller_and_counts_its_quota_once_a_credential_resolves(
         assert (name in r.headers) == quota, name
 
 
+#: The three things a Confluence deprecation notice says: since when, until when, and the changelog
+#: entry it links.
+_V1_NOTICE = ("Wed, 1 Mar 2023 00:00:00 GMT", "Mon, 31 Mar 2025", 864)
+_BY_OPERATION_NOTICE = ("Tue, 15 Dec 2026 00:00:00 GMT", "Tue, 15 Jun 2027", 3693)
+_BY_OPERATION = "/atlassian/wiki/rest/api/content/{}/restriction/byOperation"
+
+
 @pytest.mark.parametrize(
-    "method,path,anonymous,carries",
+    "method,path,anonymous,notice",
     [
-        ("GET", "/atlassian/wiki/rest/api/space", False, True),
-        ("GET", "/atlassian/wiki/rest/api/space/{space}", False, True),
-        ("GET", "/atlassian/wiki/rest/api/content", False, True),
-        ("GET", "/atlassian/wiki/rest/api/content/{content}/child/page", False, True),
-        ("GET", "/atlassian/wiki/rest/api/content/{content}/label", False, True),
-        ("GET", "/atlassian/wiki/rest/api/content/{content}/child/attachment", False, True),
-        ("GET", "/atlassian/wiki/rest/api/content/999999999/child/attachment", False, True),
-        ("GET", "/atlassian/wiki/rest/api/space/NOPESUCH", False, True),
-        ("HEAD", "/atlassian/wiki/rest/api/space", False, True),
-        ("GET", "/atlassian/wiki/rest/api/search?cql=type%3Dpage", False, False),
-        ("GET", "/atlassian/wiki/rest/api/content/{content}/restriction/byOperation", False, False),
-        ("GET", "/atlassian/wiki/rest/api/space/{space}/permission", False, False),
+        ("GET", "/atlassian/wiki/rest/api/space", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/space/{space}", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/content", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/content/{content}/child/page", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/content/{content}/label", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/content/{content}/child/attachment", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/content/999999999/child/attachment", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/space/NOPESUCH", False, _V1_NOTICE),
+        ("HEAD", "/atlassian/wiki/rest/api/space", False, _V1_NOTICE),
+        ("GET", "/atlassian/wiki/rest/api/search?cql=type%3Dpage", False, None),
+        ("GET", _BY_OPERATION.format("{content}"), False, _BY_OPERATION_NOTICE),
+        ("HEAD", _BY_OPERATION.format("{content}"), False, _BY_OPERATION_NOTICE),
+        ("GET", _BY_OPERATION.format("999999999"), False, _BY_OPERATION_NOTICE),
+        ("GET", _BY_OPERATION.format("abc"), False, _BY_OPERATION_NOTICE),
+        ("GET", _BY_OPERATION.format("{content}"), True, None),
+        ("OPTIONS", _BY_OPERATION.format("{content}"), False, None),
+        ("GET", "/atlassian/wiki/rest/api/space/{space}/permission", False, None),
         # the 403 an anonymous request gets never reached the service that stamps them
-        ("GET", "/atlassian/wiki/rest/api/space", True, False),
+        ("GET", "/atlassian/wiki/rest/api/space", True, None),
         # an `OPTIONS` is answered around the route, and a path no route serves by the catch-all
-        ("OPTIONS", "/atlassian/wiki/rest/api/space", False, False),
-        ("OPTIONS", "/atlassian/wiki/rest/api/space/{space}", False, False),
-        ("GET", "/atlassian/wiki/rest/api/nopesuchroute", False, False),
-        ("GET", "/atlassian/wiki/rest/api/space/{space}/nope", False, False),
-        ("GET", "/atlassian/wiki/nope", False, False),
+        ("OPTIONS", "/atlassian/wiki/rest/api/space", False, None),
+        ("OPTIONS", "/atlassian/wiki/rest/api/space/{space}", False, None),
+        ("GET", "/atlassian/wiki/rest/api/nopesuchroute", False, None),
+        ("GET", "/atlassian/wiki/rest/api/space/{space}/nope", False, None),
+        ("GET", "/atlassian/wiki/nope", False, None),
     ],
 )
 def test_confluence_says_its_v1_rest_api_is_deprecated(
-    client, admin_h, keys, method, path, anonymous, carries
+    client, admin_h, keys, method, path, anonymous, notice
 ):
-    """Pins where the comment on ``backlot.routers.atlassian.CONFLUENCE_DEPRECATION`` says the three
-    headers ride and where it says they do not, the ids and the clock riding on both."""
+    """Pins where the comments on ``backlot.routers.atlassian.CONFLUENCE_DEPRECATION`` and
+    ``_BY_OPERATION_DEPRECATION`` say the three headers ride, with which dates, and where they say
+    they do not, the ids and the clock riding on both."""
     r = client.request(method, path.format(**keys), headers={} if anonymous else admin_h)
     if anonymous:
         assert r.status_code == 403
     assert r.headers["atl-request-id"] and r.headers["x-confluence-request-time"]
-    if carries:
-        assert r.headers["deprecation"] == "Wed, 1 Mar 2023 00:00:00 GMT"
-        assert r.headers["warning"].startswith('299 - "Deprecated API')
-        assert 'rel="deprecation"' in r.headers["link"]
+    if notice:
+        deprecated, removed, change = notice
+        assert r.headers["deprecation"] == deprecated
+        assert r.headers["warning"] == (
+            f'299 - "Deprecated API, will be removed on {removed} 00:00:00 GMT"'
+        )
+        assert r.headers["link"] == (
+            "<https://developer.atlassian.com/cloud/confluence/changelog/"
+            f'#CHANGE-{change}>; rel="deprecation"'
+        )
     else:
         assert "deprecation" not in r.headers and "warning" not in r.headers
         assert 'rel="deprecation"' not in r.headers.get("link", "")
@@ -22993,3 +23012,418 @@ def test_jira_search_orders_by_priority_people_type_dates_and_status_category(tm
     assert answers == {suffix: [f"PAY-{n}" for n in keys] for suffix, keys in rows}
     assert len(served) == len(_STATUS_CATEGORY) + 1
     assert served == sorted(served, key=("To Do", "In Progress", "Done").index)
+
+
+def _v2_test_corpus() -> list[dict]:
+    return [
+        {
+            "source_type": "confluence",
+            "doc_id": "p-home",
+            "content_id": 101,
+            "space": "Engineering",
+            "title": "Eng Home",
+            "content": "<p>Home body</p>",
+            "author_email": "alice@example.com",
+            "visibility": "public",
+            "created": "2026-01-01T00:00:00Z",
+        },
+        {
+            "source_type": "confluence",
+            "doc_id": "p-child",
+            "content_id": 102,
+            "space": "Engineering",
+            "title": "Child Page",
+            "content": "<p>Child body</p>",
+            "author_email": "alice@example.com",
+            "visibility": "public",
+            "parent": "p-home",
+            "created": "2026-01-02T00:00:00Z",
+            "updated": "2026-01-03T00:00:00Z",
+            "version_number": 3,
+            "version_message": "Updated",
+            "minor_edit": True,
+        },
+        {
+            "source_type": "confluence",
+            "doc_id": "p-blog",
+            "content_id": 103,
+            "space": "Engineering",
+            "title": "Launch Post",
+            "content": "<p>Blog body</p>",
+            "subtype": "blogpost",
+            "author_email": "alice@example.com",
+            "visibility": "public",
+            "created": "2026-01-04T00:00:00Z",
+        },
+        {
+            "source_type": "confluence",
+            "doc_id": "p-secret",
+            "content_id": 201,
+            "space": "Secret",
+            "title": "Private Notes",
+            "content": "<p>Top secret</p>",
+            "author_email": "alice@example.com",
+            "visibility": "private",
+            "created": "2026-01-05T00:00:00Z",
+        },
+        {
+            "source_type": "confluence",
+            "doc_id": "p-bob",
+            "content_id": 104,
+            "space": "Engineering",
+            "title": "Bob Notes",
+            "content": "<p>Bob body</p>",
+            "author_email": "bob@example.com",
+            "visibility": "public",
+            "created": "2026-01-06T00:00:00Z",
+        },
+    ]
+
+
+def test_confluence_v2_pages_and_spaces_get_head_and_refusals(tmp_path):
+    """Covers Confluence v2 single-page and single-space reads: key order, string IDs, the base
+    `Link`, HEAD 200, v2 error envelopes (400/404), unauthenticated JSON 404 (see
+    ``routers_atlassian._v2_caller``), unparseable `Basic !!!` 401, Accept 406, absent v1
+    deprecation headers, and keeping unserved v2 paths out of v1's 403 handler."""
+    eng_id = str(synth.github_user_id("Engineering"))
+    unauth_404 = b'{"errors":[{"status":404,"code":"NOT_FOUND","title":"Not Found","detail":null}]}'
+    with corpus_client(tmp_path, _v2_test_corpus()) as (client, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        admin_h = {"Authorization": f"Bearer {tokens['admin_token']}"}
+        bob_h = {"Authorization": f"Bearer {tok(tokens, 'bob@example.com')}"}
+
+        # GET page (default empty body, parent/version/links/key order)
+        r_page = client.get("/atlassian/wiki/api/v2/pages/102?nosuch=1", headers=admin_h)
+        assert r_page.status_code == 200
+        page = r_page.json()
+        assert list(page.keys()) == [
+            "authorId",
+            "parentType",
+            "parentId",
+            "ownerId",
+            "lastOwnerId",
+            "createdAt",
+            "version",
+            "position",
+            "id",
+            "spaceId",
+            "body",
+            "status",
+            "title",
+            "_links",
+        ]
+        assert list(page["version"].keys()) == [
+            "number",
+            "message",
+            "minorEdit",
+            "authorId",
+            "createdAt",
+            "ncsStepVersion",
+        ]
+        assert list(page["_links"].keys()) == ["editui", "webui", "edituiv2", "tinyui", "base"]
+        assert page["id"] == "102" and page["spaceId"] == eng_id and page["parentId"] == "101"
+        assert page["parentType"] == "page"
+        assert page["body"] == {} and page["status"] == "current" and page["title"] == "Child Page"
+        assert page["version"]["number"] == 3 and page["version"]["message"] == "Updated"
+        assert page["version"]["minorEdit"] is True and page["version"]["ncsStepVersion"] is None
+        assert page["_links"]["base"].endswith("/wiki")
+        assert page["position"] is None and page["lastOwnerId"] is None
+        assert "deprecation" not in r_page.headers and "warning" not in r_page.headers
+        assert r_page.headers["link"] == '<http://testserver/wiki>; rel="base"'
+        assert r_page.headers["x-confluence-request-time"] and r_page.headers["atl-request-id"]
+
+        # GET space (string IDs, icon before name, currentActiveAlias)
+        r_space = client.get(f"/atlassian/wiki/api/v2/spaces/{eng_id}", headers=bob_h)
+        assert r_space.status_code == 200
+        sp = r_space.json()
+        space_keys = list(sp.keys())
+        assert space_keys == [
+            "spaceOwnerId",
+            "authorId",
+            "homepageId",
+            "createdAt",
+            "icon",
+            "name",
+            "key",
+            "id",
+            "type",
+            "description",
+            "status",
+            "_links",
+            "currentActiveAlias",
+        ]
+        assert space_keys.index("icon") < space_keys.index("name")
+        assert sp["id"] == eng_id and sp["homepageId"] == "101"
+        assert sp["name"] == "Engineering" and sp["currentActiveAlias"] == sp["key"]
+        assert sp["type"] == "global" and sp["status"] == "current" and sp["description"] == {}
+        assert list(sp["_links"].keys()) == ["webui", "base"]
+        assert sp["_links"]["base"].endswith("/wiki")
+        assert "deprecation" not in r_space.headers and "warning" not in r_space.headers
+        assert r_space.headers["link"] == '<http://testserver/wiki>; rel="base"'
+
+        # HEAD 200 on both
+        assert client.head("/atlassian/wiki/api/v2/pages/101", headers=admin_h).status_code == 200
+        assert (
+            client.head(f"/atlassian/wiki/api/v2/spaces/{eng_id}", headers=admin_h).status_code
+            == 200
+        )
+
+        # Refusals (table-driven)
+        refusal_rows = [
+            (
+                "GET",
+                "/atlassian/wiki/api/v2/pages/103",
+                admin_h,
+                404,
+                "NOT_FOUND",
+                "Cannot find a page with id [103]",
+            ),
+            (
+                "GET",
+                "/atlassian/wiki/api/v2/pages/999999",
+                admin_h,
+                404,
+                "NOT_FOUND",
+                "Cannot find a page with id [999999]",
+            ),
+            (
+                "GET",
+                "/atlassian/wiki/api/v2/spaces/999999",
+                admin_h,
+                404,
+                "NOT_FOUND",
+                "Cannot find a space with id [999999]",
+            ),
+            (
+                "GET",
+                "/atlassian/wiki/api/v2/pages/abc",
+                admin_h,
+                400,
+                "INVALID_REQUEST_PARAMETER",
+                "Provided value {abc} for 'id' is not the correct type. Expected type is long.",
+            ),
+            (
+                "GET",
+                "/atlassian/wiki/api/v2/pages/att5",
+                admin_h,
+                400,
+                "INVALID_REQUEST_PARAMETER",
+                "Provided value {att5} for 'id' is not the correct type. Expected type is long.",
+            ),
+            (
+                "GET",
+                "/atlassian/wiki/api/v2/pages/99999999999999999999",
+                admin_h,
+                400,
+                "INVALID_REQUEST_PARAMETER",
+                "Provided value {99999999999999999999} for 'id' is not the correct type. Expected type is long.",
+            ),
+            (
+                "GET",
+                "/atlassian/wiki/api/v2/spaces/abc",
+                admin_h,
+                400,
+                "INVALID_REQUEST_PARAMETER",
+                "Provided value {abc} for 'id' is not the correct type. Expected type is long.",
+            ),
+        ]
+        got_refusals = []
+        for method, path, hdrs, _status, _code, _title in refusal_rows:
+            rr = client.request(method, path, headers=hdrs)
+            assert "deprecation" not in rr.headers and "warning" not in rr.headers
+            assert 'rel="deprecation"' not in rr.headers.get("link", "")
+            err = rr.json()["errors"][0]
+            got_refusals.append(
+                (rr.status_code, err["status"], err["code"], err["title"], err["detail"])
+            )
+        assert got_refusals == [
+            (status, status, code, title, None)
+            for _method, _path, _hdrs, status, code, title in refusal_rows
+        ]
+
+        # Unauthenticated JSON 404 (no header and rejected Basic)
+        unauth_rows = [
+            ("/atlassian/wiki/api/v2/pages/101", {}),
+            ("/atlassian/wiki/api/v2/pages/101", FAILED_PAIR),
+            (f"/atlassian/wiki/api/v2/spaces/{eng_id}", {}),
+            (f"/atlassian/wiki/api/v2/spaces/{eng_id}", FAILED_PAIR),
+        ]
+        got_unauth = []
+        for path, hdrs in unauth_rows:
+            ru = client.get(path, headers=hdrs)
+            got_unauth.append((ru.status_code, ru.headers.get("content-type"), ru.content))
+        assert got_unauth == [(404, "application/json", unauth_404)] * len(unauth_rows)
+
+        # Unparseable Basic !!! returns Tomcat 401 on served and unserved v2 paths (not 302)
+        basic_bad = {"Authorization": "Basic !!!"}
+        bad_basic_paths = [
+            "/atlassian/wiki/api/v2/pages/101",
+            f"/atlassian/wiki/api/v2/spaces/{eng_id}",
+            "/atlassian/wiki/api/v2/pages",
+        ]
+        bad_basic_got = []
+        for path in bad_basic_paths:
+            rb = client.get(path, headers=basic_bad, follow_redirects=False)
+            bad_basic_got.append(
+                (rb.status_code, "OAuth realm=" in rb.headers.get("www-authenticate", ""))
+            )
+        assert bad_basic_got == [(401, True)] * len(bad_basic_paths)
+
+        # Accept: image/png returns 406 text/html;charset=utf-8
+        for path in ("/atlassian/wiki/api/v2/pages/101", f"/atlassian/wiki/api/v2/spaces/{eng_id}"):
+            ra = client.get(path, headers={**admin_h, "Accept": "image/png"})
+            assert ra.status_code == 406
+            assert ra.headers["content-type"] == "text/html;charset=utf-8"
+
+        # Unserved v2 path is NOT hijacked into v1's 403
+        r_unserved = client.get("/atlassian/wiki/api/v2/pages", follow_redirects=False)
+        assert r_unserved.status_code != 403
+
+        # v1 route still keeps its deprecation headers
+        r_v1 = client.get("/atlassian/wiki/rest/api/space", headers=admin_h)
+        assert r_v1.status_code == 200 and "deprecation" in r_v1.headers
+
+
+def test_confluence_v2_reads_its_format_parameters_as_real_does(tmp_path):
+    """The rows are ``backlot.routers.atlassian._v2_format``'s, and a `body-format` real renders
+    and Backlot does not leaves `body` empty."""
+    text = "&lt;p&gt;Home body&lt;/p&gt;"
+    layout = '<div class="contentLayout2"><div class="columnLayout single">{}</div></div>'
+    view = layout.format(f'<p class="auto-cursor-target">{text}</p>')
+    adf = {
+        "type": "doc",
+        "version": 1,
+        "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "<p>Home body</p>"}]}
+        ],
+    }
+    served = [
+        ("pages/101?body-format=storage", "storage", f"<p>{text}</p>"),
+        ("pages/101?body-format=view", "view", view),
+        ("pages/101?body-format=export_view", "export_view", layout.format(f"<p>{text}</p>")),
+        ("pages/101?body-format=atlas_doc_format", "atlas_doc_format", adf),
+        ("pages/101?body-format=Storage", "storage", f"<p>{text}</p>"),
+        ("pages/101?body-format=storage&body-format=bogus", "storage", f"<p>{text}</p>"),
+        ("spaces/{eng}?description-format=plain", "plain", "Engineering space"),
+        ("spaces/{eng}?description-format=VIEW", "view", "Engineering space"),
+    ]
+    unrendered = ["anonymous_export_view", "styled_view", "editor", "markdown"]
+    body = (
+        "PrimaryBodyRepresentationSingle",
+        "STORAGE, ATLAS_DOC_FORMAT, VIEW, EXPORT_VIEW, ANONYMOUS_EXPORT_VIEW, STYLED_VIEW, EDITOR, "
+        "MARKDOWN",
+    )
+    description = ("SpaceDescriptionBodyRepresentation", "PLAIN, VIEW")
+    refused = [
+        ("pages/101?body-format=", "", *body),
+        ("pages/101?body-format=bogus", "bogus", *body),
+        ("pages/101?body-format=%20storage", " storage", *body),
+        ("pages/101?body-format=bogus&body-format=view", "bogus", *body),
+        ("pages/999999?body-format=bogus", "bogus", *body),
+        ("spaces/{eng}?description-format=", "", *description),
+        ("spaces/999999?description-format=bogus", "bogus", *description),
+    ]
+    with corpus_client(tmp_path, _v2_test_corpus()) as (client, settings):
+        admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
+
+        def ask(path):
+            path = path.replace("{eng}", str(synth.github_user_id("Engineering")))
+            return client.get(f"/atlassian/wiki/api/v2/{path}", headers=admin_h)
+
+        for path, name, value in served:
+            got = ask(path).json()["body" if path.startswith("pages") else "description"]
+            if name == "atlas_doc_format":
+                got[name]["value"] = json.loads(got[name]["value"])
+            assert got == {name: {"representation": name, "value": value}}, path
+        for name in unrendered:
+            r = ask(f"pages/101?body-format={name}")
+            assert (r.status_code, r.json()["body"]) == (200, {}), name
+        for path, value, kind, names in refused:
+            r = ask(path)
+            name = path.split("?")[1].split("=")[0]
+            error = {
+                "status": 400,
+                "code": "INVALID_REQUEST_PARAMETER",
+                "title": f"Provided value {{{value}}} for '{name}' is not the correct type. "
+                f"Expected type is {kind}",
+                "detail": f"{kind} is one of [{names}].",
+            }
+            assert (r.status_code, r.json()) == (400, {"errors": [error]}), path
+
+
+def test_confluence_v2_reads_an_id_as_real_does(tmp_path):
+    """The spellings are ``backlot.routers.atlassian._v2_id``'s, and a 404 names the number read."""
+    eng = synth.github_user_id("Engineering")
+    with corpus_client(tmp_path, _v2_test_corpus()) as (client, settings):
+        admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
+        for kind, number in (("page", 101), ("space", eng)):
+            url = f"/atlassian/wiki/api/v2/{kind}s/"
+            for spelled in (f"0{number}", f"%2B{number}", f"%20{number}", hex(number)):
+                r = client.get(url + spelled, headers=admin_h)
+                assert (r.status_code, r.json().get("id")) == (200, str(number)), spelled
+            for spelled, named in (("00099999999999", 99999999999), ("0x10", 16), ("-1", -1)):
+                r = client.get(url + spelled, headers=admin_h)
+                title = f"Cannot find a {kind} with id [{named}]"
+                assert (r.status_code, r.json()["errors"][0]["title"]) == (404, title), spelled
+
+
+def test_confluence_v2_answers_carry_their_own_detail_and_headers(tmp_path):
+    """The refusals v2 shares with v1 end in `"detail":null`, `spaces/{id}` alone sends the caching
+    pair, and a `HEAD` declares a length on neither read."""
+    pair = ("no-cache, no-store, must-revalidate", "Thu, 01 Jan 1970 00:00:00 GMT")
+    rows = [
+        ("GET", {}, 200),
+        ("GET", {"Authorization": ""}, 404),
+        ("GET", {"Authorization": "Basic !!!"}, 401),
+        ("GET", {"Accept": "image/png"}, 406),
+        ("GET", {"Accept": "application/vnd.x+json"}, 406),
+        ("POST", {}, 405),
+        ("OPTIONS", {}, 404),
+        ("HEAD", {}, 200),
+    ]
+    with corpus_client(tmp_path, _v2_test_corpus()) as (client, settings):
+        admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
+        for read in ("pages/101", f"spaces/{synth.github_user_id('Engineering')}"):
+            for method, headers, status in rows:
+                r = client.request(
+                    method, f"/atlassian/wiki/api/v2/{read}", headers={**admin_h, **headers}
+                )
+                row = (read, method, headers)
+                assert r.status_code == status, row
+                sent = (r.headers.get("cache-control"), r.headers.get("expires"))
+                assert sent == (pair if read.startswith("spaces") else (None, None)), row
+                if method == "HEAD":
+                    assert r.content == b"" and "content-length" not in r.headers, row
+                elif status != 200 and r.headers["content-type"].endswith("json"):
+                    assert r.json()["errors"][0]["detail"] is None, row
+
+
+@pytest.mark.parametrize("kind", ["page", "space"])
+def test_confluence_v2_scoped_caller_cannot_read_private_resource(tmp_path, kind):
+    """A scoped token asking for an unreadable page or space gets v2's 404 NOT_FOUND."""
+    secret_space_id = str(synth.github_user_id("Secret"))
+    with corpus_client(tmp_path, _v2_test_corpus()) as (client, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        alice_h = {"Authorization": f"Bearer {tok(tokens, 'alice@example.com')}"}
+        bob_h = {"Authorization": f"Bearer {tok(tokens, 'bob@example.com')}"}
+        path, title = (
+            ("/atlassian/wiki/api/v2/pages/201", "Not Found")
+            if kind == "page"
+            else (
+                f"/atlassian/wiki/api/v2/spaces/{secret_space_id}",
+                f"Cannot find a space with id [{secret_space_id}]",
+            )
+        )
+        assert client.get(path, headers=alice_h).status_code == 200
+        denied = client.get(path, headers=bob_h)
+        assert denied.status_code == 404
+        assert denied.json() == {
+            "errors": [
+                {
+                    "status": 404,
+                    "code": "NOT_FOUND",
+                    "title": title,
+                    "detail": None,
+                }
+            ]
+        }

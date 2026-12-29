@@ -23661,6 +23661,19 @@ _NESTED_MARKDOWN_ROWS = [
     ),
     pytest.param(
         "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "aa\nbb\n\tcc")],
+            [_bullets(1, 10, "NUMBERED_DECIMAL_ALPHA_ROMAN")],
+            [_unbullet(4, 5)],
+            [_indent(4, 5, 0, 0)],
+        ],
+        "markdown",
+        "1. aa\n\nbb\n\n1. cc",
+        id="list-number-after-paragraph",
+    ),
+    pytest.param(
+        "wr-text",
         [[_del(1, 24)], [_ins(1, "aa\n\t\tbb\n\t\tcc")], [_bullets(1, 13)]],
         "markdown",
         "* aa  \n  * bb  \n    * cc",

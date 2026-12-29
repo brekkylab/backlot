@@ -1156,27 +1156,21 @@ def _register(pairs: list[tuple[bytes, bytes | None]]) -> tuple[dict | None, str
 #: and `OPTIONS` (:func:`options_answer`).
 UNSERVED_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 
-#: Apache's page for a `TRACE` on a method, as slack.com/api answered it on 2026-10-20.
-TRACE_PAGE = (
-    b'<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head>\n'
-    b"<title>405 Method Not Allowed</title>\n</head><body>\n<h1>Method Not Allowed</h1>\n"
-    b"<p>The requested method TRACE is not allowed for this URL.</p>\n</body></html>\n"
-)
-
 
 def options_answer() -> Response:
     """Real's answer to an `OPTIONS` on any name a method could have, whatever the credential.
 
     Measured against slack.com/api: on 2026-10-20 on `auth.test`, `api.test`, `emoji.list`,
-    `nonexistent.method` and `conversations.list?limit=abc`, on 2026-11-28 for the headers, whose
-    two ids differ on each answer, and on 2026-12-28 on `api.test`, where a name or an array real
-    refuses in the query or the body was refused as on a `PUT`, `callback` and `pretty` shaped the
-    answer, and a form `{}` and a JSON `{` were no refusal."""
+    `nonexistent.method` and `conversations.list?limit=abc`, and on 2026-12-28 for the headers,
+    whose two ids differ on each answer, and on `api.test`, where a name or an array real refuses in
+    the query or the body was refused as on a `PUT`, `callback` and `pretty` shaped the answer, and
+    a form `{}` and a JSON `{` were no refusal."""
     return JSONResponse(
         {"ok": True},
         headers={
             "access-control-allow-origin": "*",
-            "access-control-expose-headers": "x-slack-req-id, retry-after",
+            "access-control-expose-headers": "x-slack-req-id, retry-after, x-amz-cf-id, "
+            "x-amz-cf-pop",
             "access-control-allow-headers": "slack-route, x-slack-version-ts, x-b3-traceid, "
             "x-b3-spanid, x-b3-parentspanid, x-b3-sampled, x-b3-flags, x-background",
             "x-slack-req-id": uuid.uuid4().hex,

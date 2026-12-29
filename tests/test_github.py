@@ -5695,7 +5695,7 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
     Atlassian's, Notion's and Slack's `HEAD` are measured too and answered the same way (see
     ``test_atlassian_a_head_is_the_get_without_its_body``, which pins the `content-length` Jira and
     Confluence disagree about, ``test_notion_a_head_is_the_get_without_its_body`` and
-    ``test_slack_head_is_the_get_without_its_body_and_trace_is_apaches_page``).
+    ``test_slack_head_is_the_get_without_its_body_and_trace_is_cloudfronts_page``).
     """
     c, _ = gh_client
     codebase = f"/github/repos/{gh_org}/codebase"

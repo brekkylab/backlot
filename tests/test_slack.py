@@ -5401,7 +5401,9 @@ def test_slack_options_carries_reals_headers(client):
     first, second = (client.options("/slack/api/users.list").headers for _ in range(2))
     assert "allow" not in first
     assert first["access-control-allow-origin"] == "*"
-    assert first["access-control-expose-headers"] == "x-slack-req-id, retry-after"
+    assert first["access-control-expose-headers"] == (
+        "x-slack-req-id, retry-after, x-amz-cf-id, x-amz-cf-pop"
+    )
     assert first["access-control-allow-headers"] == (
         "slack-route, x-slack-version-ts, x-b3-traceid, x-b3-spanid, x-b3-parentspanid, "
         "x-b3-sampled, x-b3-flags, x-background"
@@ -5412,10 +5414,10 @@ def test_slack_options_carries_reals_headers(client):
         assert first[name] != second[name]
 
 
-def test_slack_head_is_the_get_without_its_body_and_trace_is_apaches_page(client, tokens):
+def test_slack_head_is_the_get_without_its_body_and_trace_is_cloudfronts_page(client, tokens):
     """A `HEAD` has the `GET`'s status, type and length and no body, on a served method, on names no
-    route serves and on a path that names no method; `TRACE` is Apache's 405 page
-    (``slack.TRACE_PAGE``)."""
+    route serves and on a path that names no method; `TRACE` is CloudFront's 405 page
+    (``backlot.main.refuse_a_trace_on_slack``)."""
     headers = {"Authorization": f"Bearer {tokens['ava@acme.com']}"}
     got, expected = {}, {}
     for path in (
@@ -5429,17 +5431,14 @@ def test_slack_head_is_the_get_without_its_body_and_trace_is_apaches_page(client
     ):
         get = client.get(f"/slack/api/{path}", headers=headers)
         head = client.head(f"/slack/api/{path}", headers=headers)
+        # each answer is dated as it is sent, so the two can be a second apart
+        del get.headers["date"], head.headers["date"]
         got[path] = (head.status_code, dict(head.headers), head.content)
         expected[path] = (get.status_code, dict(get.headers), b"")
     assert got == expected
     r = client.request("TRACE", "/slack/api/auth.test", headers=headers)
-    assert (r.status_code, r.headers["content-type"], r.content) == (
-        405,
-        "text/html; charset=iso-8859-1",
-        b'<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML 2.0//EN">\n<html><head>\n'
-        b"<title>405 Method Not Allowed</title>\n</head><body>\n<h1>Method Not Allowed</h1>\n"
-        b"<p>The requested method TRACE is not allowed for this URL.</p>\n</body></html>\n",
-    )
+    assert (r.status_code, r.headers["content-type"], len(r.content)) == (405, "text/html", 915)
+    assert b"<H1>405 ERROR</H1>\n" in r.content and b"\nBad request.\n" in r.content
 
 
 _SERVED_CASES = [

@@ -1059,7 +1059,7 @@ looks the bucket up first for those too; one refused for its shape is that refus
 
 Each method answers on `GET` and `POST` alike, as the real Web API does, and `PUT`, `PATCH` and
 `DELETE` run it as a `POST` does. A `HEAD` is the `GET` with its body left off, an `OPTIONS` is
-`{"ok":true}` on any method name, whatever the credential, and a `TRACE` is Apache's 405 page.
+`{"ok":true}` on any method name, whatever the credential, and a `TRACE` is CloudFront's 405 page.
 
 | Method | Notes |
 |---|---|

@@ -2446,9 +2446,9 @@ async def drop_what_slack_drops_off_the_end_of_a_path(request: Request, call_nex
 
 
 # A `HEAD` on Slack is the `GET` with its body left off, its `Content-Length` included: 163 on
-# `auth.test` under a valid token (slack.com/api, 2026-10-20), and on 2026-12-28 the 85 bytes of
-# `api.test?callback=f&pretty=1` and the 1736 of the 404 page. Registered here, outside the Slack
-# middlewares above, so that each of them reads a `GET`.
+# `auth.test` under a valid token (slack.com/api, 2026-10-20), and on 2026-12-28 the length of the
+# `GET` on `api.test?callback=f&pretty=1` and the 1736 of the 404 page. Registered here, outside the
+# Slack middlewares above, so that each of them reads a `GET`.
 _middleware(lambda scope: scope["method"] == "HEAD" and _url_path(scope).startswith("/slack/api/"))(
     answer_head_as_the_get_without_its_body
 )
@@ -2456,9 +2456,12 @@ _middleware(lambda scope: scope["method"] == "HEAD" and _url_path(scope).startsw
 
 @_middleware(lambda scope: scope["method"] == "TRACE" and scope["path"].startswith("/slack/api/"))
 async def refuse_a_trace_on_slack(request: Request, call_next):
-    """Answer a `TRACE` with Apache's 405 page (``slack.TRACE_PAGE``), ahead of the path."""
-    headers = {"Content-Type": "text/html; charset=iso-8859-1"}
-    return Response(slack.TRACE_PAGE, status_code=405, headers=headers)
+    """Answer a `TRACE` with the 405 page of the CDN in front of Slack, whatever the path names: 915
+    bytes of `text/html` on `api.test`, `auth.test`, `nonexistent.method` and `nonexistent-xyz`
+    (slack.com/api, 2026-12-28)."""
+    raw_path = request.scope["raw_path"].decode("latin-1")
+    page = errors.atlassian.cdn_page(405, "TRACE", raw_path)
+    return Response(page, status_code=405, headers={"Content-Type": "text/html"})
 
 
 def _notion_brotli(scope: Scope) -> bool:

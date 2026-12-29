@@ -336,6 +336,49 @@ def test_jira_link_types_match_measured_metadata(client, admin_h, host):
     }
 
 
+def test_atlassian_container_ids_round_trip_when_names_share_a_seed(tmp_path):
+    # See write_containers for the measurements. These two names start with
+    # the same numeric id, so lookup by that id would lose one row.
+    names = ["Project 144", "Project 1139"]
+    assert len({synth.github_user_id(name) for name in names}) == 1
+    records = [
+        {
+            "source_type": source,
+            "doc_id": f"{source}-{i}",
+            container: name,
+            "title": f"in {name}",
+            "content": "Body.",
+            "author_email": "ava@acme.com",
+        }
+        for source, container in (("jira", "project"), ("confluence", "space"))
+        for i, name in enumerate(names)
+    ]
+    with corpus_client(tmp_path, records) as (client, settings):
+        token = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        jira = "/atlassian/rest/api/3"
+        wiki = "/atlassian/wiki"
+        projects = client.get(f"{jira}/project/search", headers=headers).json()["values"]
+        spaces = client.get(f"{wiki}/rest/api/space", headers=headers).json()["results"]
+        assert len({p["id"] for p in projects}) == len({s["id"] for s in spaces}) == 2
+        results = {}
+        for project in projects:
+            pid = project["id"]
+            params = {"jql": f"project = {pid}", "fields": "project,summary"}
+            issues = client.get(f"{jira}/search/jql", headers=headers, params=params).json()[
+                "issues"
+            ]
+            results[project["name"]] = [
+                (issue["fields"]["project"]["id"], issue["fields"]["summary"]) for issue in issues
+            ]
+        assert results == {p["name"]: [(p["id"], f"in {p['name']}")] for p in projects}
+        fetched = {
+            s["name"]: client.get(f"{wiki}/api/v2/spaces/{s['id']}", headers=headers).json()["name"]
+            for s in spaces
+        }
+        assert fetched == {name: name for name in names}
+
+
 def test_atlassian_lists_only_the_containers_the_caller_can_open(tmp_path):
     """The anonymous listing is empty because a project is listed when the caller can see an issue
     in it, and that rule is not anonymous-only: a scoped caller who can open nothing in a project

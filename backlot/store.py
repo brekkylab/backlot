@@ -926,12 +926,14 @@ CREATE TABLE IF NOT EXISTS github_repos (
 -- real Jira guarantees IS the project's key. A container-level fact, one row per project, so it
 -- belongs on the container's own row for the same reason `linear_teams.served_key` does.
 CREATE TABLE IF NOT EXISTS jira_projects (
-    project TEXT PRIMARY KEY, key TEXT, group_id TEXT
+    project TEXT PRIMARY KEY, key TEXT, group_id TEXT, served_id INTEGER NOT NULL UNIQUE
 );
 -- A project key is unique across a Jira site, the same rule idx_jira_served enforces for the full
 -- issue key. Two projects claiming one prefix is an import error, not a last-writer-wins race.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_jira_projects_key ON jira_projects(key);
-CREATE TABLE IF NOT EXISTS confluence_spaces (space   TEXT PRIMARY KEY, group_id TEXT);
+CREATE TABLE IF NOT EXISTS confluence_spaces (
+    space TEXT PRIMARY KEY, group_id TEXT, served_id INTEGER NOT NULL UNIQUE
+);
 CREATE TABLE IF NOT EXISTS notion_teamspaces (teamspace TEXT PRIMARY KEY, group_id TEXT);
 CREATE TABLE IF NOT EXISTS s3_buckets        (bucket  TEXT PRIMARY KEY, group_id TEXT);
 CREATE TABLE IF NOT EXISTS hubspot_object_types (object_type TEXT PRIMARY KEY, group_id TEXT);
@@ -5055,6 +5057,21 @@ def iter_repo_file_snapshots(conn, repo, visible_ids=None) -> Iterator[sqlite3.R
 
 
 # --- grouping units (channels/mailboxes/folders/repos/projects/spaces) & principals ---
+
+
+def atlassian_container_id(conn, source_type: str, name: str) -> int:
+    """The numeric id assigned at import, including any adjustment for a shared seed."""
+    table, column = GROUPING[source_type]
+    return conn.execute(f"SELECT served_id FROM {table} WHERE {column} = ?", (name,)).fetchone()[0]
+
+
+def atlassian_container_by_id(conn, source_type: str, value: str) -> str | None:
+    """Look up an exact numeric id, without SQLite equating e.g. '01' to '1'."""
+    table, column = GROUPING[source_type]
+    row = conn.execute(
+        f"SELECT {column}, served_id FROM {table} WHERE served_id = ?", (value,)
+    ).fetchone()
+    return row[0] if row and str(row[1]) == value else None
 
 
 def jira_project_key(conn, project: str) -> str | None:

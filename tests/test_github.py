@@ -5318,12 +5318,13 @@ _SECRET_SCANNING_CUSTOM_PATTERN_ROWS = (
 
 
 def test_github_custom_patterns_answer_a_token_with_the_404_of_the_missing_feature(
-    gh_client, gh_admin_h, gh_org
+    gh_client, gh_admin_h, gh_user_tokens, gh_org
 ):
     """Each secret-scanning custom-pattern operation answers a credential that resolves with the
     404 a repository or an organization without GitHub Advanced Security gets, with the
     operation's own `documentation_url`, the version echo and the five `x-ratelimit-*`, counted,
-    as :func:`backlot.routers.github.refuse_an_unserved_operation` serves it. A path beside them
+    as :func:`backlot.routers.github.refuse_an_unserved_operation` serves it, and with the 404
+    `Not Found` on an organization or a repository the caller cannot see. A path beside them
     that is no operation keeps the plain 404 `Not Found`, and a `Basic` value that names no token
     keeps the refusal every baseline gap gets."""
     c, _ = gh_client
@@ -5341,6 +5342,20 @@ def test_github_custom_patterns_answer_a_token_with_the_404_of_the_missing_featu
     assert [int(headers["x-ratelimit-used"]) for _, _, _, headers, _, _ in answers] == list(
         range(1, len(_SECRET_SCANNING_CUSTOM_PATTERN_ROWS) + 1)
     )
+    # Another owner, a repository that does not exist, and one the caller cannot see
+    bob = {"Authorization": f"Bearer {gh_user_tokens['bob@acme.com']}"}
+    for method, path, _, documentation_url in _SECRET_SCANNING_CUSTOM_PATTERN_ROWS:
+        unseen = [(path.format(org="another-org"), gh_admin_h)]
+        if "/codebase/" in path:
+            path = path.format(org=gh_org)
+            unseen.append((path.replace("/codebase/", "/no-such-repo/"), gh_admin_h))
+            unseen.append((path.replace("/codebase/", "/vault/"), bob))
+        for named, headers in unseen:
+            r = c.request(method, named, headers=headers)
+            assert (r.status_code, r.json()) == (
+                404,
+                {"message": "Not Found", "documentation_url": documentation_url, "status": "404"},
+            ), (method, named)
     beside = c.get(
         f"/github/repos/{gh_org}/codebase/secret-scanning/custom-patternz", headers=gh_admin_h
     )

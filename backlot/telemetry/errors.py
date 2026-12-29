@@ -47,6 +47,7 @@ _GITHUB = [
     (r"^Not Found$", "not_found"),
     (r"^Requires authentication$", "requires_authentication"),
     (r"^Bad credentials$", "bad_credentials"),
+    (r"^Feature not available in this (repository|organization)\.$", "feature_not_available"),
     (r"^Validation Failed$", "validation_failed"),
     (
         r"^(Only the first 1000 search results|Cannot access beyond the first 1000)",

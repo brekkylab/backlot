@@ -1239,7 +1239,8 @@ _REPOSITORY_UPDATE = published.operations(("PATCH /repos/{}/{}",))
 #: (`github/rest-api-description`, `secret-scanning`). Re-measured there on 2026-12-29 on a public
 #: repository and its organization: the two lists and the dry-run read carried the echo and the
 #: five and moved `x-ratelimit-used` by one, and a path beside them that is no operation answered
-#: the plain 404 `Not Found`.
+#: the plain 404 `Not Found`. On a repository and an organization that do not exist, each of the
+#: fourteen was the 404 `Not Found` with its own `documentation_url` and the echo that day.
 _CUSTOM_PATTERN_OPERATIONS = (
     (
         published.operations(("GET /repos/{}/{}/secret-scanning/custom-patterns",)),
@@ -1638,12 +1639,10 @@ async def refuse_an_unserved_operation(request: Request) -> None:
     one that carries no credential (:func:`_a_header_without_a_credential`), then a credential that
     does not resolve, then a version real does not have, then a `Basic` value that names no token.
     A request none of those refuse goes on to the router's own 404 or 405, an operation Backlot
-    cannot run — but one family does not reach it for a credential that resolves: each operation
-    of :data:`_CUSTOM_PATTERN_OPERATIONS`, the secret-scanning custom-patterns, is answered with
-    the 404 a repository or an organization without GitHub Advanced Security gets, as real refuses
-    the feature to a caller it has no rule to serve, while a `Basic` value that names no token
-    keeps the shared refusal of the divergence the baseline records for them. With no credential,
-    an escape in the last segment of an operation of
+    cannot run, but for an operation of :data:`_CUSTOM_PATTERN_OPERATIONS`, which is the 404 a
+    repository or an organization without GitHub Advanced Security gets, or `Not Found` where the
+    caller sees no such repository or organization (:func:`_names_one_the_caller_sees`). With no
+    credential, an escape in the last segment of an operation of
     :data:`_ESCAPED_LAST_SEGMENT_REFUSED_AS_THE_OPERATION` is that operation's own refusal after the
     version, with the echo (:func:`_an_escaped_operation_refusal`).
 
@@ -1784,10 +1783,12 @@ async def refuse_an_unserved_operation(request: Request) -> None:
                 "status": str(status),
             }
             raise exc
-    _require(request)
+    caller = _require(request)
     path = request.scope["path"].removeprefix("/github")
     for operations, message, documentation_url in _CUSTOM_PATTERN_OPERATIONS:
         if published.includes(operations, request.method, path):
+            if not _names_one_the_caller_sees(request, caller, path):
+                message = "Not Found"
             exc = HTTPException(status_code=404, detail=message)
             exc.github_body = {
                 "message": message,
@@ -1795,6 +1796,21 @@ async def refuse_an_unserved_operation(request: Request) -> None:
                 "status": "404",
             }
             raise exc
+
+
+def _names_one_the_caller_sees(request: Request, caller: Caller, path: str) -> bool:
+    """Whether ``path``, an operation under `/orgs/{org}` or `/repos/{owner}/{repo}`, names the
+    organization served here and, under `/repos`, a repository of it the caller can see
+    (:func:`_repo_visible`), in any case, as :func:`_validate_path_owner` and
+    :func:`_canonical_path_repo` read a served route's."""
+    _, collection, owner, name, *_ = path.split("/")
+    if owner.lower() != _org(request).lower():
+        return False
+    if collection == "orgs":
+        return True
+    conn = auth.conn(request)
+    repo = store.container_spelling(conn, "github", name)
+    return repo is not None and _repo_visible(conn, repo, auth.visible_ids(request, caller))
 
 
 #: The served routes real refuses a caller with no credential on ahead of everything else, as it

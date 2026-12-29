@@ -1021,6 +1021,7 @@ OLD_VERSION = {"X-GitHub-Api-Version": "1999-01-01"}
         ("GET", f"{GITHUB}/commits/nosuchref", {}, "no_commit_for_sha"),
         ("GET", f"{GITHUB}/contents/README.md?ref=nosuchref", {}, "no_commit_for_ref"),
         ("GET", f"{GITHUB}/branches/nosuch", {}, "branch_not_found"),
+        ("GET", f"{GITHUB}/secret-scanning/custom-patterns", {}, "feature_not_available"),
         ("GET", GITHUB, {"headers": OLD_VERSION}, "unsupported_api_version"),
         (
             "GET",

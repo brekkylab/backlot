@@ -3825,9 +3825,23 @@ def _issue_negations(quals: dict) -> dict:
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
+#: The runs of digits a date qualifier takes besides a year, by length: each has to spell a day.
+_DAY_DIGITS = {5: "%y%j", 6: "%y%m%d", 8: "%Y%m%d"}
+
+
 def _iso_span(text: str) -> tuple[int, int]:
-    """The half-open Unix timestamp range for a year, month, day, or ISO date-time."""
+    """The half-open Unix timestamp range for a year, month, day, or ISO date-time.
+
+    A longer run of digits that spells a day is read as a count from 1970, so as a moment before any
+    issue: on api.github.com GET /search/issues (2026-12-28), beside `repo:psf/requests timeout`
+    (843), `created:>20191114`, `created:>200101` and `created:>19365` each answered 843,
+    `created:20191114`, `created:<20191114` and `created:2019-01-01..20191114` 0, and
+    `-created:20191114` 843. `20191314`, `19366`, `2020001` and `1577836800` were each the 422."""
     try:
+        if form := _DAY_DIGITS.get(len(text) if re.fullmatch(r"[0-9]+", text) else 0):
+            if datetime.strptime(text, form).strftime(form) != text:
+                raise ValueError
+            return int(text), int(text) + 1
         if form := re.fullmatch(r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?", text):
             year, month, day = form.groups()
             first = date(int(year), int(month or 1), int(day or 1))
@@ -3883,9 +3897,9 @@ def _issue_date_span(value: str) -> tuple[float, float] | None:
     try:
         return _issue_span(value, _iso_span)
     except ValueError as unread:
-        # `=2019-11-14`, `..2019-11-14`, `2019-11-14..` and `20191114` each answered 0 at 200 on
+        # `=2019-11-14`, `..2019-11-14` and `2019-11-14..` each answered 0 at 200 on
         # api.github.com on 2026-12-26, where `2019-11-14` answered 1.
-        if re.fullmatch(r"=.*|[.]{2}.*|.*[.]{2}|[0-9]{5,}", str(unread)):
+        if re.fullmatch(r"=.*|[.]{2}.*|.*[.]{2}", str(unread)):
             return None
         raise
 

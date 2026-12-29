@@ -23926,6 +23926,197 @@ _NESTED_MARKDOWN_ROWS = [
         "wr-text",
         [
             [_del(1, 24)],
+            [_ins(1, "\t\taa\n\tbb\ncc"), _bullets(1, 12, "NUMBERED_DECIMAL_ALPHA_ROMAN")],
+        ],
+        "markdown",
+        "1. aa  \n   2. bb  \n2. cc",
+        id="md-list-skipped-first",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "aa\n\t\t\tbb\n\t\tcc\n\tdd\nee"),
+                _bullets(1, 21, "NUMBERED_DECIMAL_ALPHA_ROMAN"),
+            ],
+        ],
+        "markdown",
+        "1. aa  \n   1. bb  \n      2. cc  \n   2. dd  \n2. ee",
+        id="md-list-skipped-middle",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "bb\n\tcc\ndd"),
+                _bullets(1, 3, "BULLET_ARROW_DIAMOND_DISC"),
+                _bullets(4, 10, "BULLET_CHECKBOX"),
+            ],
+        ],
+        "markdown",
+        "- bb  \n  - [ ] cc  \n- [ ] dd",
+        id="md-list-new-checkbox",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "bb\n\tcc\n\tdd\nee"),
+                _bullets(1, 3),
+                _bullets(4, 14, "NUMBERED_DECIMAL_ALPHA_ROMAN"),
+            ],
+        ],
+        "markdown",
+        "* bb  \n  1. cc  \n  2. dd  \n2. ee",
+        id="md-list-new-number",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "aa\n\tbb\n\t\tcc\ndd"),
+                _bullets(1, 7, "BULLET_ARROW_DIAMOND_DISC"),
+                _bullets(7, 14, "BULLET_CHECKBOX"),
+            ],
+        ],
+        "markdown",
+        "- aa  \n  * bb  \n    - [ ] cc  \n- [ ] dd",
+        id="md-list-new-deep",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "bb\n\tcc"),
+                _bullets(1, 3, "BULLET_ARROW_DIAMOND_DISC"),
+                _bullets(4, 7, "BULLET_CHECKBOX"),
+            ],
+        ],
+        "markdown",
+        "- bb  \n- [ ] cc",
+        id="md-list-new-flat",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, " \n\ncc"),
+                _bullets(1, 2, "NUMBERED_DECIMAL_ALPHA_ROMAN"),
+                _indent(3, 4, 0, 18),
+                _indent(4, 5, 18, 36),
+            ],
+        ],
+        "markdown",
+        "1.\n\n\n   cc",
+        id="md-list-marker",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "  \n\ncc"),
+                _bullets(1, 3, "NUMBERED_DECIMAL_ALPHA_ROMAN"),
+                _indent(4, 5, 0, 18),
+                _indent(5, 6, 18, 36),
+            ],
+        ],
+        "markdown",
+        "1. \n\n\n   cc",
+        id="md-list-spaces",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "bb  \n\ncc"),
+                _bullets(1, 5, "NUMBERED_DECIMAL_ALPHA_ROMAN"),
+                _indent(6, 7, 0, 18),
+                _indent(7, 8, 18, 36),
+            ],
+        ],
+        "markdown",
+        "1. bb\n\n\n   cc",
+        id="md-list-text",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "   \n\ncc"),
+                _bullets(1, 4, "NUMBERED_DECIMAL_ALPHA_ROMAN"),
+                _indent(5, 6, 0, 18),
+                _indent(6, 7, 18, 36),
+            ],
+        ],
+        "markdown",
+        "1.  \n\n\n   cc",
+        id="md-list-three",
+    ),
+    pytest.param(
+        "wr-text",
+        [[_del(1, 24)], [_ins(1, "bb  \n\ncc"), _bullets(1, 5, "NUMBERED_DECIMAL_ALPHA_ROMAN")]],
+        "markdown",
+        "1. bb  \n\ncc",
+        id="md-list-spaces-alone",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "aa\n\n\ncc"),
+                _bullets(1, 3),
+                _indent(4, 5, 54, 72),
+                _indent(5, 6, 0, 18),
+            ],
+        ],
+        "markdown",
+        "* aa\n\n\n  \ncc",
+        id="md-list-empties-under",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "\taa  \n\n\ncc"),
+                _bullets(1, 6, "BULLET_CHECKBOX"),
+                _indent(6, 7, 18, 18),
+                _indent(7, 8, 36, 36),
+                _indent(8, 9, 66, 66),
+            ],
+        ],
+        "markdown",
+        "- [ ] aa\n\n\n  \n\n  > cc",
+        id="md-list-spaces-under",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "aa  \n\n\ncc"),
+                _ps(1, 6, "namedStyleType", namedStyleType="HEADING_1"),
+                _ps(7, 11, "namedStyleType", namedStyleType="HEADING_1"),
+            ],
+        ],
+        "markdown",
+        "# aa\n\n\n# \n\n# cc",
+        id="md-heading-spaces",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
             [_ins(1, "aa\nbb\n\tcc")],
             [_bullets(1, 10)],
             [_unbullet(4, 5)],

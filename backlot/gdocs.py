@@ -3523,7 +3523,7 @@ def plain_text(doc: dict) -> str:
 # and each paragraph or table is joined to the one before it by a hard break or stands apart from
 # it by a blank line. Two or more breaks with nothing but empty lines between them are one blank
 # line.
-_BREAK, _BLOCK = object(), object()
+_BREAK, _BLOCK, _AFTER_ITEM = object(), object(), object()
 
 # Escaped wherever they stand. `+`, `-` and `=` are escaped at a word's start, after a space, a tab
 # or the start of a run; a run of digits there is escaped at the `.` or `)` that ends it before a
@@ -3967,7 +3967,14 @@ class _Nesting:
         blank line apart, and after a table a paragraph under it and the next item too, where with
         a heading in the table's place two such paragraphs were joined."""
         if kind == "item":
-            self.list_id, self.closed, self.tight = paragraph["bullet"]["listId"], False, None
+            list_id = paragraph["bullet"]["listId"]
+            # Drive files.export (2026-12-29): the first item of another list nests
+            # under the preceding markers too. It has its own numbering.
+            if list_id not in self.items.markers and not self.closed and self.open():
+                self.items.markers[list_id] = [(-1, "", [0])] + [
+                    (level, marker, [0]) for level, marker, _ in self.open()
+                ]
+            self.list_id, self.closed, self.tight = list_id, False, None
         else:
             # A paragraph in no list ends its list's open items and their numbering: the list's next
             # item is at no indent, numbered by its place at its own level.
@@ -4023,7 +4030,8 @@ def _markdown(
         if i:
             broken = any("sectionBreak" in el for el in content[at[i - 1] + 1 : at[i]])
             joined = nesting.joins(kind, step, bool(level or levels[i - 1]), broken)
-            tokens.append(_BREAK if joined else _BLOCK)
+            separator = _AFTER_ITEM if listed[i - 1] and kind == "empty" else _BLOCK
+            tokens.append(_BREAK if joined else separator)
         nesting.went(kind, step, joined, paragraph, broken)
         if level == "table":
             tokens.append(_table(paragraph["table"], notes, anchors))
@@ -4046,7 +4054,7 @@ def _markdown(
         ]
     lines, pending = [], []  # each line with the breaks before it
     for t in tokens:
-        if t is _BREAK or t is _BLOCK:
+        if t is _BREAK or t is _BLOCK or t is _AFTER_ITEM:
             pending.append(t)
         elif t:
             lines.append((pending, t))
@@ -4056,7 +4064,12 @@ def _markdown(
     while k < len(lines):
         before, line = lines[k]
         after = lines[k + 1][0] if k + 1 < len(lines) else []
-        if line == "  " and before and after[:1] == [_BLOCK]:
+        # Drive files.export (2026-12-29): before one empty paragraph between
+        # two block breaks, the last two spaces of an item become a newline.
+        if line.endswith("  ") and after == [_AFTER_ITEM, _BLOCK]:
+            out += _separator(before) + line[:-2] + "\n"
+            k += 1
+        elif line == "  " and before and after[:1] == [_BLOCK]:
             out += "\n\n\n" + lines[k + 1][1]
             k += 2
         else:
@@ -4126,6 +4139,11 @@ def _list_marker(items: _Items, bullet: dict) -> str:
     among the items under the same one or its place at its own level, whichever is greater (levels
     1, 1, 0 as `1.`, `   2.`, `2.`)."""
     level, ordinal, glyphs = items.item(bullet)
+    # Drive files.export (2026-12-29): Markdown counts one implicit item at
+    # each skipped level. Plain text counts only the items actually present.
+    counts = items.counts[bullet["listId"]]
+    for parent in range(level):
+        counts[parent] = max(1, counts[parent])
     above = items.markers.setdefault(bullet["listId"], [(-1, "", [0])])
     while len(above) - 1 > level:
         above.pop()

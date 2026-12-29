@@ -465,6 +465,11 @@ def test_fireflies_measured_validation_boundaries(fireflies_http, arguments):
 @pytest.mark.parametrize(
     "arguments",
     [
+        'fromDate: "10000"',
+        'fromDate: "100000"',
+        'fromDate: "275760"',
+        'fromDate: "+010000-01-01"',
+        'toDate: "275760"',
         "date: 253402300800000",
         "date: 8639999999999999",
         "date: -62167219200001",

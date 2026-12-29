@@ -52,7 +52,7 @@ SKILL_DOC = REPO / "skills" / "backlot" / "SKILL.md"
 
 # source_type -> (display name, URL prefixes). The only place this mapping exists.
 SOURCES: dict[str, tuple[str, tuple[str, ...]]] = {
-    "confluence": ("Confluence", ("/atlassian/wiki/rest/api",)),
+    "confluence": ("Confluence", ("/atlassian/wiki/rest/api", "/atlassian/wiki/api/v2")),
     "fireflies": ("Fireflies", ("/fireflies/graphql",)),
     "github": ("GitHub", ("/github",)),
     "gmail": ("Gmail", ("/gmail/v1",)),

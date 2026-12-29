@@ -70,22 +70,17 @@ def clamp_skip(value) -> int:
 
 
 def to_epoch_seconds(value) -> int | None:
-    """A `DateTime` argument -> unix seconds. Fireflies documents these as ISO 8601 but its own
-    `date` field is epoch MILLISECONDS, and clients pass back what they were given, so both are
-    accepted (and a bare seconds value too)."""
-    if value is None:
+    """Return the transcript range bound in Unix seconds, or None for no bound."""
+    # api.fireflies.ai (2026-10-21) accepted numeric fromDate and toDate without
+    # filtering, even for a transcript's millisecond timestamp. ISO strings filtered.
+    if not isinstance(value, str):
         return None
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        n = float(value)
-        # Anything past ~year 33658 in seconds is milliseconds. Same threshold both directions.
-        return int(n / 1000) if abs(n) > 1e11 else int(n)
-    s = str(value).strip()
+    s = value.strip()
     if not s:
         return None
     if s.lstrip("-").isdigit():
-        return to_epoch_seconds(int(s))
+        n = float(int(s))
+        return int(n / 1000) if abs(n) > 1e11 else int(n)
     try:
         dt = _dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
     except ValueError:

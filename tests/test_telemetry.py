@@ -360,6 +360,21 @@ def test_jerseys_out_of_bounds_500_carries_its_own_code():
             b'{"message":"No content found with id: ContentId{id=1}"}',
             "content_not_found",
         ),
+        ("confluence", 405, b'{"errors":[{"code":"METHOD_NOT_ALLOWED"}]}', "METHOD_NOT_ALLOWED"),
+        ("confluence", 404, b'{"errors":[{"code":"NOT_FOUND"}]}', "NOT_FOUND"),
+        (
+            "confluence",
+            500,
+            b'{"errors":[{"code":"INTERNAL_SERVER_ERROR"}]}',
+            "INTERNAL_SERVER_ERROR",
+        ),
+        ("confluence", 400, b'{"errors":[{"code":123}]}', ""),
+        (
+            "confluence",
+            404,
+            b'{"errors":[],"message":"No content found with id: 1"}',
+            "content_not_found",
+        ),
         ("confluence", 406, tomcat_page(406).encode(), ""),
         (
             "fireflies",
@@ -1021,6 +1036,7 @@ OLD_VERSION = {"X-GitHub-Api-Version": "1999-01-01"}
         ("GET", f"{GITHUB}/commits/nosuchref", {}, "no_commit_for_sha"),
         ("GET", f"{GITHUB}/contents/README.md?ref=nosuchref", {}, "no_commit_for_ref"),
         ("GET", f"{GITHUB}/branches/nosuch", {}, "branch_not_found"),
+        ("GET", f"{GITHUB}/secret-scanning/custom-patterns", {}, "feature_not_available"),
         ("GET", GITHUB, {"headers": OLD_VERSION}, "unsupported_api_version"),
         (
             "GET",
@@ -1251,7 +1267,7 @@ def test_a_spent_github_window_is_a_rate_limit(hello):
 # no credential, so that each place that marks one ``answered_5xx`` is reached.
 _VENDOR_5XX = [
     ("GET", f"{W}/space", "Content-Type", "text/plain;charset=", 500, None),
-    ("POST", f"{W}/content", "Content-Type", "multipart/form-data", 500, None),
+    ("POST", f"{W}/content", "Content-Type", "multipart/form-data", 500, "INTERNAL_SERVER_ERROR"),
     ("OPTIONS", f"{W}/space", "Content-Type", "text/plain;charset=", 500, None),
     ("GET", f"{W}/space", "Accept", "application/json;Q=abc, text/plain", 500, None),
     ("GET", f"{W}/nopesuchroute", "Accept", "application/json;q=2", 500, None),

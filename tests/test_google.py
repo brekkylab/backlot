@@ -235,6 +235,179 @@ def test_gmail_messages_list_serves_hex_ids(client, admin_h):
         assert not m["id"].startswith("dsid_")
 
 
+def test_gmail_label_ids_and_fields(tmp_path):
+    """One thread has a label on each message, another has both on one message. The newest
+    message has neither, so paging before filtering would leave the first page empty."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "content": "Proposal",
+            "created": f"2026-03-0{day}T09:00:00Z",
+            **row,
+        }
+        for day, row in enumerate(
+            [
+                {
+                    "doc_id": "plan",
+                    "title": "Plan",
+                    "messages": [
+                        {
+                            "doc_id": "reply",
+                            "author_email": "ava@acme.com",
+                            "content": "Ready",
+                            "label_ids": ["SENT"],
+                            "created": "2026-03-01T10:00:00Z",
+                        }
+                    ],
+                },
+                {"doc_id": "both", "title": "Notes", "label_ids": ["INBOX", "SENT", "Label_work"]},
+                {"doc_id": "star", "title": "Lunch", "label_ids": ["STARRED"]},
+            ],
+            1,
+        )
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    headers = {"Authorization": f"Bearer {settings.admin_token}"}
+    plan, reply, both, star = (served_id("gmail", k) for k in ("plan", "reply", "both", "star"))
+    pair = "labelIds=INBOX&labelIds=SENT"
+    minimal = f"messages/{plan}?format=minimal&fields="
+    starred = "messages?labelIds=STARRED&fields="
+    whole = {"messages": [{"id": star, "threadId": star}], "resultSizeEstimate": 1}
+    empty = (204, b"", "application/json; charset=UTF-8")
+    rows = {
+        "messages?labelIds=SENT&fields=messages(id)": {"messages": [{"id": both}, {"id": reply}]},
+        "messages?labelIds=STARRED&fields=messages(id)": {"messages": [{"id": star}]},
+        f"messages?{pair}": {"messages": [{"id": both, "threadId": both}], "resultSizeEstimate": 1},
+        f"threads?{pair}&fields=threads(id),resultSizeEstimate": {
+            "threads": [{"id": both}, {"id": plan}],
+            "resultSizeEstimate": 2,
+        },
+        "threads?labelIds=SENT&q=subject:plan&fields=threads(id)": {"threads": [{"id": plan}]},
+        "messages?labelIds=Label_work&fields=messages(id)": {"messages": [{"id": both}]},
+        "messages?labelIds=Label_work&q=subject:plan": {"resultSizeEstimate": 0},
+        "messages?maxResults=1&fields=resultSizeEstimate": {"resultSizeEstimate": 4},
+        "messages?maxResults=3&fields=messages(id)": {
+            "messages": [{"id": star}, {"id": both}, {"id": reply}]
+        },
+        minimal + "id": {"id": plan},
+        "profile?fields=historyId": {"historyId": "1"},
+        f"threads/{plan}?fields=messages(id)": {"messages": [{"id": plan}, {"id": reply}]},
+        "labels/INBOX?fields=id": {"id": "INBOX"},
+        "history?startHistoryId=1&fields=nextPageToken": empty,
+        "messages?q=absent&fields=messages(id)": empty,
+        "messages?q=absent&fields=nextPageToken": empty,
+        "threads?q=absent&fields=threads(id)": empty,
+        **{minimal + key: empty for key in ("raw", "payload", "payload(headers)")},
+        # an entry the mask leaves empty is dropped, and a body with nothing left is the 204
+        starred + "messages(payload)": empty,
+        starred + "resultSizeEstimate,messages(payload)": {"resultSizeEstimate": 1},
+        "threads?labelIds=STARRED&fields=threads(id,messages)": {"threads": [{"id": star}]},
+        "labels?fields=labels(color)": empty,
+        # an entry with nothing in it is skipped, and `x()` selects nothing
+        starred + "messages(id),": {"messages": [{"id": star}]},
+        starred + "messages(,id)": {"messages": [{"id": star}]},
+        starred + "messages(id,threadId())": {"messages": [{"id": star}]},
+        starred + "messages(),resultSizeEstimate": {"resultSizeEstimate": 1},
+        **{starred + mask: whole for mask in ("", " ", ",", "()", "messages()", "nope()", "*")},
+        # the separators, and a field named whole beside a name below it
+        starred + "messages.id": {"messages": [{"id": star}]},
+        starred + "mess ages( id )": {"messages": [{"id": star}]},
+        starred + "messages(id)resultSizeEstimate": {
+            "messages": [{"id": star}],
+            "resultSizeEstimate": 1,
+        },
+        starred + "messages(id),messages": {"messages": whole["messages"]},
+        starred + "messages,messages(id)": {"messages": whole["messages"]},
+        starred + "messages&fields=nope": {"messages": whole["messages"]},
+    }
+    for listing in ("messages", "threads"):
+        for label in ("NOPE", "inbox", "Sent"):
+            rows[f"{listing}?labelIds={label}"] = (
+                400,
+                f"Invalid label: {label}",
+                "invalidArgument",
+                "INVALID_ARGUMENT",
+            )
+    for url, name in [
+        ("messages?maxResults=1&fields=nope", "nope"),
+        ("profile?fields=a%80b", "ab"),
+        ("profile?fields=a%ED%A0%80b", "ab"),
+        ("profile?fields=a%F4%90%80%80b", "ab"),
+        ("profile?fields=a%00b", "a%00b"),
+        ("profile?fields=a%C3%A9b", "aéb"),
+        # the first name the mask cannot take, a field that holds no names among them
+        (starred + "messages(id),,nope", "nope"),
+        (starred + "messages(),nope", "nope"),
+        (starred + "messages(id,nope", "nope"),
+        (starred + "messages(id(x))", "id"),
+        (starred + "messages(id)/threadId", ""),
+        (starred + "messages//id", ""),
+        (minimal + "labelIds/x", "labelIds"),
+        ("profile?fields=historyId/", "historyId"),
+        ("profile?fields=historyId%09", "historyId\t"),
+        # ahead of what the request asks for
+        ("messages?labelIds=NOPE&fields=nope", "nope"),
+        ("messages?pageToken=bogus&fields=nope", "nope"),
+        ("messages?maxResults=0&fields=nope", "nope"),
+        ("threads?maxResults=0&fields=nope", "nope"),
+        ("drafts?pageToken=bogus&fields=nope", "nope"),
+        ("history?fields=nope", "nope"),
+        ("messages/zzz?fields=nope", "nope"),
+        ("messages/zzz/attachments/zzz?fields=nope", "nope"),
+        ("threads/zzz?fields=nope", "nope"),
+        ("drafts/zzz?fields=nope", "nope"),
+        ("labels/NOPE?fields=nope", "nope"),
+    ]:
+        rows[url] = (400, f"Invalid field selection {name}", "invalidParameter", "INVALID_ARGUMENT")
+    for mask, unmatched in [
+        ("messages(id", "')' for all '('"),
+        ("nope(", "')' for all '('"),
+        ("messages(id))", "'(' for all ')'"),
+        ("messages(id)),nope", "'(' for all ')'"),
+    ]:
+        message = f"Invalid FieldMask '{mask}'. Cannot find matching {unmatched}."
+        rows[starred + mask] = (400, message, "invalidParameter", "INVALID_ARGUMENT")
+    # behind a value the proto layer types
+    rows["messages?maxResults=abc&fields=nope"] = (
+        400,
+        "Invalid value at 'max_results' (TYPE_UINT32), \"abc\"",
+        "invalid",
+        "INVALID_ARGUMENT",
+    )
+
+    with client_for(settings, reload=True) as client:
+
+        def read(path):
+            return client.get(f"/gmail/v1/users/me/{path}", headers=headers)
+
+        rows["labels?fields=labels(id)"] = {
+            "labels": [{"id": item["id"]} for item in read("labels").json()["labels"]]
+        }
+        for listing in ("messages", "threads"):
+            page = f"{listing}?labelIds=SENT&maxResults=1"
+            token = read(page).json()["nextPageToken"]
+            rows[page + f"&fields={listing}(id),resultSizeEstimate"] = {
+                listing: [{"id": both}],
+                "resultSizeEstimate": 2,
+            }
+            last = reply if listing == "messages" else plan
+            rows[page + f"&pageToken={token}&fields={listing}(id)"] = {listing: [{"id": last}]}
+        answered = {}
+        for url in rows:
+            r = read(url)
+            if r.status_code == 204:
+                answered[url] = (204, r.content, r.headers.get("content-type"))
+            elif r.status_code == 400:
+                e = r.json()["error"]
+                answered[url] = (400, e["message"], e["errors"][0]["reason"], e["status"])
+            else:
+                answered[url] = r.json()
+    assert answered == rows
+
+
 def test_gmail_hex_id_resolves_to_the_same_document(client, admin_h, ro_conn):
     """The hex id maps back to its dsid, so the body a client reads by hex is the stored body. A
     one-way id would make every message unreadable."""
@@ -561,6 +734,8 @@ def test_gmail_drafts_list_and_get(draft_settings):
             "drafts?maxResults=1&maxResults=3": listing,
             "drafts?maxResults=501&includeSpamTrash=true&pageToken=": listing,
             "drafts?labelIds=NOPE": listing,
+            "drafts?fields=drafts(id)": {"drafts": [{"id": i} for i in ids]},
+            f"drafts/{ids[0]}?fields=message(id)": {"message": {"id": messages[0]["id"]}},
             "drafts?q=in:draft": listing,
             "drafts?q=in:sent": {"resultSizeEstimate": 0},
             "drafts?q=absent": {"resultSizeEstimate": 0},
@@ -610,6 +785,9 @@ def test_gmail_drafts_respect_the_acl(draft_settings, caller):
         if visible:
             expected["drafts"] = listing["drafts"][:visible]
         assert client.get(url, headers=headers).json() == expected
+        for kind in ("messages", "threads"):
+            labeled = f"/gmail/v1/users/me/{kind}?labelIds=DRAFT&fields=resultSizeEstimate"
+            assert client.get(labeled, headers=headers).json() == {"resultSizeEstimate": visible}
         for index, draft in enumerate(listing["drafts"]):
             result = client.get(f"{url}/{draft['id']}", headers=headers)
             if index >= visible:
@@ -23646,6 +23824,50 @@ def _in_segment(segment, request):
 # Paragraphs in no list after list items (`gdocs._Nesting`), and a list item's lines after its
 # first, each row's Doc read back as the `text/markdown` export (`markdown`) real gave of it
 _NESTED_MARKDOWN_ROWS = [
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "aa\nbb\n\tcc")],
+            [_bullets(1, 10)],
+            [_unbullet(4, 5)],
+            [_indent(4, 5, 0, 0)],
+        ],
+        "markdown",
+        "* aa\n\nbb\n\n* cc",
+        id="list-depth-after-paragraph",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "aa\nbb\n\tcc")],
+            [_bullets(1, 10, "NUMBERED_DECIMAL_ALPHA_ROMAN")],
+            [_unbullet(4, 5)],
+            [_indent(4, 5, 0, 0)],
+        ],
+        "markdown",
+        "1. aa\n\nbb\n\n1. cc",
+        id="list-number-after-paragraph",
+    ),
+    pytest.param(
+        "wr-text",
+        [[_del(1, 24)], [_ins(1, "aa\n\t\tbb\n\t\tcc")], [_bullets(1, 13)]],
+        "markdown",
+        "* aa  \n  * bb  \n    * cc",
+        id="list-depth-skipped-level",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "\taa\n\tbb\ncc")],
+            [_bullets(1, 11, "NUMBERED_DECIMAL_ALPHA_ROMAN")],
+        ],
+        "markdown",
+        "1. aa  \n   2. bb  \n2. cc",
+        id="list-depth-numbered",
+    ),
     # a paragraph in no list 36 PT in, one step, after an item goes under the item and joins it, and
     # a paragraph at no indent after it stands apart
     (

@@ -555,4 +555,5 @@ bucket configuration and object sub-resource tests for the `HEAD`s.
 
 Confluence is not yet fully covered: its reads now live in a v2 document whose paths are shaped
 differently from the v1 ones Backlot serves, so the eight reads Atlassian has removed from the v1
-document are acknowledged rather than compared.
+document are acknowledged rather than compared. The two v2 reads Backlot serves, `pages/{id}` and
+`spaces/{id}`, are compared.

@@ -483,6 +483,11 @@ def _shape(answer: bytes) -> tuple:
         assert headers["connection"] == "close"
         content_type = headers.get("content-type")
         request_id = "x-github-request-id" in headers
+        if b"CloudFront" in body or b'<meta name="details"' in body:
+            assert headers["x-cache"] == "Error from cloudfront"
+            assert {"via", "x-amz-cf-pop", "x-amz-cf-id"} <= headers.keys()
+        if page_id := re.search(rb"Request ID: (\S+)", body):
+            assert headers["x-amz-cf-id"] == page_id[1].decode()
     if details := re.search(rb'<meta name="details" content="([^"]*)"', body):
         return status_line, content_type, "details", details[1].decode(), request_id
     body = re.sub(rb"Request ID: [^\n]*", b"Request ID: ", body)

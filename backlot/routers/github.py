@@ -1230,6 +1230,103 @@ _BASIC_NO_TOKEN_NOT_FOUND = (
 )
 #: The one of those whose body real reads ahead of the 404 (:func:`_a_repository_update_refusal`).
 _REPOSITORY_UPDATE = published.operations(("PATCH /repos/{}/{}",))
+#: The secret-scanning custom-pattern operations, each answered for a credential that resolves
+#: with the 404 a repository or an organization without GitHub Advanced Security gets, with the
+#: operation's own `documentation_url`, the version echo and the five `x-ratelimit-*`, counted
+#: (:func:`refuse_an_unserved_operation`). Measured against api.github.com on 2026-12-10 on a
+#: public repository and its organization with a token carrying `repo` and `read:org`; each
+#: `documentation_url` is the operation's `externalDocs` in the vendor's published description
+#: (`github/rest-api-description`, `secret-scanning`). Re-measured there on 2026-12-29 on a public
+#: repository and its organization: the two lists and the dry-run read carried the echo and the
+#: five and moved `x-ratelimit-used` by one, and a path beside them that is no operation answered
+#: the plain 404 `Not Found`. On a repository and an organization that do not exist, each of the
+#: fourteen was the 404 `Not Found` with its own `documentation_url` and the echo that day.
+_CUSTOM_PATTERN_OPERATIONS = (
+    (
+        published.operations(("GET /repos/{}/{}/secret-scanning/custom-patterns",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#list-repository-custom-patterns",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/secret-scanning/custom-patterns",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-create-repository-custom-patterns",
+    ),
+    (
+        published.operations(("DELETE /repos/{}/{}/secret-scanning/custom-patterns",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-delete-repository-custom-patterns",
+    ),
+    (
+        published.operations(("GET /repos/{}/{}/secret-scanning/custom-patterns/dry-runs/{}",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#get-bulk-dry-run-status-for-repository-custom-patterns",
+    ),
+    (
+        published.operations(("DELETE /repos/{}/{}/secret-scanning/custom-patterns/dry-runs/{}",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#cancel-bulk-dry-run-for-repository-custom-patterns",
+    ),
+    (
+        published.operations(("POST /repos/{}/{}/secret-scanning/custom-patterns/dry-runs",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-dry-run-repository-custom-patterns",
+    ),
+    (
+        published.operations(("PATCH /repos/{}/{}/secret-scanning/custom-patterns/{}",)),
+        "Feature not available in this repository.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#update-a-repository-custom-pattern",
+    ),
+    (
+        published.operations(("GET /orgs/{}/secret-scanning/custom-patterns",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#list-organization-custom-patterns",
+    ),
+    (
+        published.operations(("POST /orgs/{}/secret-scanning/custom-patterns",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-create-organization-custom-patterns",
+    ),
+    (
+        published.operations(("DELETE /orgs/{}/secret-scanning/custom-patterns",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-delete-organization-custom-patterns",
+    ),
+    (
+        published.operations(("GET /orgs/{}/secret-scanning/custom-patterns/dry-runs/{}",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#get-bulk-dry-run-status-for-organization-custom-patterns",
+    ),
+    (
+        published.operations(("DELETE /orgs/{}/secret-scanning/custom-patterns/dry-runs/{}",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#cancel-bulk-dry-run-for-organization-custom-patterns",
+    ),
+    (
+        published.operations(("POST /orgs/{}/secret-scanning/custom-patterns/dry-runs",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#bulk-dry-run-organization-custom-patterns",
+    ),
+    (
+        published.operations(("PATCH /orgs/{}/secret-scanning/custom-patterns/{}",)),
+        "Feature not available in this organization.",
+        "https://docs.github.com/rest/secret-scanning/custom-patterns"
+        "#update-an-organization-custom-pattern",
+    ),
+)
 #: The operations real answers a caller who sends no credential with the operation's own refusal,
 #: its status and `documentation_url`, when the last segment of the path is spelled with an escape
 #: (:func:`_an_escaped_operation_refusal`).
@@ -1542,7 +1639,10 @@ async def refuse_an_unserved_operation(request: Request) -> None:
     one that carries no credential (:func:`_a_header_without_a_credential`), then a credential that
     does not resolve, then a version real does not have, then a `Basic` value that names no token.
     A request none of those refuse goes on to the router's own 404 or 405, an operation Backlot
-    cannot run. With no credential, an escape in the last segment of an operation of
+    cannot run, but for an operation of :data:`_CUSTOM_PATTERN_OPERATIONS`, which is the 404 a
+    repository or an organization without GitHub Advanced Security gets, or `Not Found` where the
+    caller sees no such repository or organization (:func:`_names_one_the_caller_sees`). With no
+    credential, an escape in the last segment of an operation of
     :data:`_ESCAPED_LAST_SEGMENT_REFUSED_AS_THE_OPERATION` is that operation's own refusal after the
     version, with the echo (:func:`_an_escaped_operation_refusal`).
 
@@ -1683,7 +1783,34 @@ async def refuse_an_unserved_operation(request: Request) -> None:
                 "status": str(status),
             }
             raise exc
-    _require(request)
+    caller = _require(request)
+    path = request.scope["path"].removeprefix("/github")
+    for operations, message, documentation_url in _CUSTOM_PATTERN_OPERATIONS:
+        if published.includes(operations, request.method, path):
+            if not _names_one_the_caller_sees(request, caller, path):
+                message = "Not Found"
+            exc = HTTPException(status_code=404, detail=message)
+            exc.github_body = {
+                "message": message,
+                "documentation_url": documentation_url,
+                "status": "404",
+            }
+            raise exc
+
+
+def _names_one_the_caller_sees(request: Request, caller: Caller, path: str) -> bool:
+    """Whether ``path``, an operation under `/orgs/{org}` or `/repos/{owner}/{repo}`, names the
+    organization served here and, under `/repos`, a repository of it the caller can see
+    (:func:`_repo_visible`), in any case, as :func:`_validate_path_owner` and
+    :func:`_canonical_path_repo` read a served route's."""
+    _, collection, owner, name, *_ = path.split("/")
+    if owner.lower() != _org(request).lower():
+        return False
+    if collection == "orgs":
+        return True
+    conn = auth.conn(request)
+    repo = store.container_spelling(conn, "github", name)
+    return repo is not None and _repo_visible(conn, repo, auth.visible_ids(request, caller))
 
 
 #: The served routes real refuses a caller with no credential on ahead of everything else, as it
@@ -3735,17 +3862,23 @@ _GH_OP = (
 # The quoted and bare runs :func:`_search_counted_chars` counts in an issue search.
 _GH_TERM = re.compile(r'"([^"]*)"|(\S+)')
 # The issue-search qualifiers read by :func:`_issue_value_tests`, with those that narrow nothing.
-# Their negation was not measured on a value real takes, and stays free text.
 _GH_ISSUE_VALUE_QUALS = set(
     "created updated closed comments assignee milestone no archived language sort has".split()
 )
+# The value qualifiers whose negation keeps what the plain form leaves out. `-no:`, `-has:` and
+# `-sort:` narrow nothing, and `-archived:` and `-language:` stay free text.
+_GH_ISSUE_VALUE_NEGATED = {"created", "updated", "closed", "comments", "assignee", "milestone"}
 # A key outside the issue-search vocabulary stays free text.
 _GH_ISSUE_QUALS = {
     *("repo", "is", "state", "type", "label", "author", "in", "org", "user"),
     *_GH_ISSUE_VALUE_QUALS,
 }
 # The issue-search qualifiers whose negation is read as one (see :func:`_issue_negations`).
-_GH_ISSUE_NEGATABLE = {"is", "state", "type", "label", "author", "in"}
+_GH_ISSUE_NEGATABLE = {
+    *("is", "state", "type", "label", "author", "in"),
+    *_GH_ISSUE_VALUE_NEGATED,
+    *("no", "has", "sort"),
+}
 # The negated qualifiers an issue search applies, each with how a value is compared with another:
 # in any case, or as written.
 _GH_ISSUE_NEGATION_FOLDS = {"label": str.lower, "author": str.lower, "state": str, "is": str.lower}
@@ -3879,9 +4012,21 @@ def _issue_negations(quals: dict) -> dict:
       `is:unmerged -is:unmerged` the 772, and `-is:unlocked`, `-type:open` and `-type:merged` 843
       (measured 2026-12-21, UTC)
 
-    So `-is:` keeps only the values of :data:`_GH_ISSUE_NOT_IS`, and `-type:` and `-in:` keep
-    nothing."""
-    out = {k: v for k, v in quals.items() if not k.startswith("-")}
+    So `-is:` keeps only the values of :data:`_GH_ISSUE_NOT_IS`, and `-type:`, `-in:`, `-no:`,
+    `-has:` and `-sort:` keep nothing. Measured against api.github.com GET /search/issues on
+    2026-12-26 beside `repo:psf/requests timeout` (843): `-created:>2020-01-01` answered 614,
+    `-created:2019-11-14` 842, `-created:2020-01-01..2021-01-01` 792, `-updated:>2020-01-01` 39,
+    `-closed:>2020-01-01` 603, `-comments:>10` 634, `-comments:14` 828, `-assignee:kennethreitz`
+    837, `-assignee:*` 825 and `-milestone:nope` 843, each the complement of its plain form;
+    `-milestone:"3.0.0"` answered 4181 of 4209 on `repo:psf/requests is:issue`, and
+    `-milestone:Backlog` and `-milestone:bAcKlOg` both answered 255 of 269 on
+    `repo:microsoft/vscode is:issue created:2020-01-01..2020-01-07`.
+    `-created:>2020-01-01 -comments:>10` answered 421, and `-assignee:kennethreitz -assignee:Lukasa`
+    830. `-no:label`, `-no:assignee`, `-no:milestone`, `-no:bogus`, `-has:label` and `-sort:updated`
+    each answered 843, while `-archived:false` and `-language:python` answered 0."""
+    out = {
+        k: v for k, v in quals.items() if not k.startswith("-") or k[1:] in _GH_ISSUE_VALUE_NEGATED
+    }
     for key, fold in _GH_ISSUE_NEGATION_FOLDS.items():
         negated = quals.get("-" + key, [])
         if key == "is":
@@ -3896,9 +4041,23 @@ def _issue_negations(quals: dict) -> dict:
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
+#: The runs of digits a date qualifier takes besides a year, by length: each has to spell a day.
+_DAY_DIGITS = {5: "%y%j", 6: "%y%m%d", 8: "%Y%m%d"}
+
+
 def _iso_span(text: str) -> tuple[int, int]:
-    """The half-open Unix timestamp range for a year, month, day, or ISO date-time."""
+    """The half-open Unix timestamp range for a year, month, day, or ISO date-time.
+
+    A longer run of digits that spells a day is read as a count from 1970, so as a moment before any
+    issue: on api.github.com GET /search/issues (2026-12-28), beside `repo:psf/requests timeout`
+    (843), `created:>20191114`, `created:>200101` and `created:>19365` each answered 843,
+    `created:20191114`, `created:<20191114` and `created:2019-01-01..20191114` 0, and
+    `-created:20191114` 843. `20191314`, `19366`, `2020001` and `1577836800` were each the 422."""
     try:
+        if form := _DAY_DIGITS.get(len(text) if re.fullmatch(r"[0-9]+", text) else 0):
+            if datetime.strptime(text, form).strftime(form) != text:
+                raise ValueError
+            return int(text), int(text) + 1
         if form := re.fullmatch(r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?", text):
             year, month, day = form.groups()
             first = date(int(year), int(month or 1), int(day or 1))
@@ -3954,9 +4113,9 @@ def _issue_date_span(value: str) -> tuple[float, float] | None:
     try:
         return _issue_span(value, _iso_span)
     except ValueError as unread:
-        # `=2019-11-14`, `..2019-11-14`, `2019-11-14..` and `20191114` each answered 0 at 200 on
+        # `=2019-11-14`, `..2019-11-14` and `2019-11-14..` each answered 0 at 200 on
         # api.github.com on 2026-12-26, where `2019-11-14` answered 1.
-        if re.fullmatch(r"=.*|[.]{2}.*|.*[.]{2}|[0-9]{5,}", str(unread)):
+        if re.fullmatch(r"=.*|[.]{2}.*|.*[.]{2}", str(unread)):
             return None
         raise
 
@@ -3978,15 +4137,20 @@ _GH_ISSUE_NO: dict[str, Callable[..., bool]] = {
 
 
 def _issue_qualifier_reads(name: str, value: str) -> bool:
-    """Whether an issue search reads this qualifier, rather than searching for it as text."""
-    if name.removeprefix("-") not in _GH_ISSUE_VALUE_QUALS:
+    """Whether an issue search reads this qualifier, rather than searching for it as text.
+
+    With no value, `-milestone:`, `no:`, `-no:`, `has:`, `-has:`, `sort:`, `-sort:`, `archived:`
+    and `language:` each answered 843 beside `repo:psf/requests timeout` (843), so each asks
+    nothing, and `milestone:` answered 0 (measured against api.github.com on 2026-12-28)."""
+    key = name.removeprefix("-")
+    if key not in _GH_ISSUE_VALUE_QUALS:
         return bool(value)
-    if name.startswith("-") or not value:
+    if name in ("-archived", "-language") or (name == "milestone" and not value):
         return False
     try:
-        if name in _GH_ISSUE_DATES:
+        if key in _GH_ISSUE_DATES:
             return _issue_date_span(value.strip('"')) is not None
-        if name == "comments":
+        if key == "comments":
             _issue_count_span(value.strip('"'))
     except ValueError:
         return False
@@ -4007,25 +4171,38 @@ def _issue_value_tests(conn, quals: dict) -> list[Callable[..., bool]]:
     counts = cache(lambda repo: store.github_conversation_counts(conn, repo))
     tests: list[Callable[..., bool]] = []
 
-    def within(served, span):
-        tests.append(lambda row: (at := served(row)) is not None and span[0] <= at < span[1])
-
-    def assigned(login):
+    def within(served, span, negated=False):
         def test(row):
-            logins = [synth.github_login(a).lower() for a in store.jcol(row, "assignees")]
-            return bool(logins) if login == "*" else login in logins
+            at = served(row)
+            hit = at is not None and span[0] <= at < span[1]
+            return not hit if negated else hit
 
         tests.append(test)
 
-    for key, served in _GH_ISSUE_DATES.items():
-        for v in quals.get(key, []):
-            within(served, _issue_date_span(v))
-    for v in quals.get("comments", []):
-        within(lambda row: counts(row["repo"]).get(row["number"], 0), _issue_count_span(v))
-    for v in quals.get("assignee", []):
-        assigned(v.lower())
+    def assigned(login, negated=False):
+        def test(row):
+            logins = [synth.github_login(a).lower() for a in store.jcol(row, "assignees")]
+            hit = bool(logins) if login == "*" else login in logins
+            return not hit if negated else hit
+
+        tests.append(test)
+
+    for prefix, negated in (("", False), ("-", True)):
+        for key, served in _GH_ISSUE_DATES.items():
+            for v in quals.get(prefix + key, []):
+                within(served, _issue_date_span(v), negated)
+        for v in quals.get(prefix + "comments", []):
+            within(
+                lambda row: counts(row["repo"]).get(row["number"], 0),
+                _issue_count_span(v),
+                negated,
+            )
+        for v in quals.get(prefix + "assignee", []):
+            assigned(v.lower(), negated)
     if titles := {value.lower() for value in quals.get("milestone", [])}:
         tests.append(lambda row: titles == {(row["milestone"] or "").lower()})
+    if excluded := {value.lower() for value in quals.get("-milestone", []) if value}:
+        tests.append(lambda row: (row["milestone"] or "").lower() not in excluded)
     tests += [_GH_ISSUE_NO[v] for v in map(str.lower, quals.get("no", [])) if v in _GH_ISSUE_NO]
     return tests
 
@@ -4070,8 +4247,9 @@ def _issue_value_refusal(conn, q: str, org: str, ids) -> HTTPException | None:
     accounts = cache(lambda: _account_logins(conn, org, ids))
 
     def message(name: str, value: str) -> str | None:
+        key = name.removeprefix("-")
         try:
-            if name.removeprefix("-") in {*_GH_ISSUE_DATES, "merged"}:
+            if key in {*_GH_ISSUE_DATES, "merged"}:
                 _issue_date_span(value)
         except ValueError as unread:
             return (
@@ -4079,15 +4257,17 @@ def _issue_value_refusal(conn, q: str, org: str, ids) -> HTTPException | None:
                 "date/time value, such as YYYY-MM-DD."
             )
         try:
-            if name in _GH_ISSUE_COUNTS:
+            if key in _GH_ISSUE_COUNTS:
                 _issue_count_span(value)
         except ValueError as unread:
             return f'"{unread}" is not a numeric value - please provide an integer value'
-        if not value:
+        names_users = key in ("author", "assignee", "commenter")
+        if not value and not names_users:
             return None
-        if name in ("author", "assignee", "commenter"):
-            # `@me`, `app/x` and an email address are no login, and were not measured.
-            if re.fullmatch(r"[A-Za-z0-9_-]+", value) and value.lower() not in accounts():
+        if names_users:
+            # `@me`, `app/x` and an email address are no login, and were not measured. No value at
+            # all was this 422, with and without the `-` (2026-12-28).
+            if re.fullmatch(r"[A-Za-z0-9_-]*", value) and value.lower() not in accounts():
                 return (
                     "The listed users cannot be searched either because the users do not exist or "
                     "you do not have permission to view the users."

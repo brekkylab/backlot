@@ -3521,9 +3521,12 @@ def plain_text(doc: dict) -> str:
 
 # Markdown. A paragraph is a line, a vertical tab in it a hard break (two spaces and a newline),
 # and each paragraph or table is joined to the one before it by a hard break or stands apart from
-# it by a blank line. Two or more breaks with nothing but empty lines between them are one blank
-# line.
-_BREAK, _BLOCK, _AFTER_ITEM = object(), object(), object()
+# it by a blank line. Two or more breaks with nothing between them are one blank line, and they are
+# looked for in the text once written: the last two spaces of a line and one newline of the blank
+# line after it are a break too. Measured on Drive files.export, 2026-12-29: an item `aa  `, an
+# empty paragraph and `cc` are `aa`, three newlines and `cc`.
+_BREAK, _BLOCK = object(), object()
+_BREAKS = re.compile(r"(?:  \n|\n\n){2,}")
 
 # Escaped wherever they stand. `+`, `-` and `=` are escaped at a word's start, after a space, a tab
 # or the start of a run; a run of digits there is escaped at the `.` or `)` that ends it before a
@@ -4004,14 +4007,13 @@ def _markdown(
     puts it, each block joined to the one before or apart from it as `_Nesting.joins` says, and a
     table as `_table` writes it. Measured 2026-11-15, a line after a vertical tab in a list item:
     `1. aa` and `- [ ] aa` were followed by `   z` and `  z`, `10. aa` by `    z`, and `   1. bb`,
-    under `1. aa`, by `      z`. A line of exactly two spaces, its prefix included, after another
-    line and with a blank line rather than a hard break first after it, is written as nothing, and
-    the breaks either side of it as three newlines, the line after it then written as it is: real
-    wrote a paragraph of two spaces so before a heading on 2026-11-01 and before a table, a list
-    item and a paragraph on 2026-11-09, and on 2026-11-10 a vertical tab's line of two spaces before
-    a heading, and of four paragraphs of two spaces each a blank line from the next, the first and
-    the third. Real kept a first line of two spaces, and one with a hard break first after it, on
-    2026-11-10. Nothing is trimmed, and nothing ends the last line."""
+    under `1. aa`, by `      z`. A line of exactly two spaces between two blank lines is written as
+    nothing, and the breaks either side of it as three newlines (`_BREAKS`): real wrote a paragraph
+    of two spaces so before a heading on 2026-11-01 and before a table, a list item and a paragraph
+    on 2026-11-09, and on 2026-11-10 a vertical tab's line of two spaces before a heading, and of
+    four paragraphs of two spaces each a blank line from the next, the first and the third. Real
+    kept a first line of two spaces, and one with a hard break first after it, on 2026-11-10.
+    Nothing is trimmed, and nothing ends the last line."""
     at = [k for k, el in enumerate(content) if "paragraph" in el or "table" in el]
     blocks = [content[k].get("paragraph", content[k]) for k in at]
     levels = ["table" if "table" in b else _MARKDOWN_LEVEL.get(_named(b)) for b in blocks]
@@ -4030,8 +4032,7 @@ def _markdown(
         if i:
             broken = any("sectionBreak" in el for el in content[at[i - 1] + 1 : at[i]])
             joined = nesting.joins(kind, step, bool(level or levels[i - 1]), broken)
-            separator = _AFTER_ITEM if listed[i - 1] and kind == "empty" else _BLOCK
-            tokens.append(_BREAK if joined else separator)
+            tokens.append(_BREAK if joined else _BLOCK)
         nesting.went(kind, step, joined, paragraph, broken)
         if level == "table":
             tokens.append(_table(paragraph["table"], notes, anchors))
@@ -4052,30 +4053,8 @@ def _markdown(
             (rest if n else prefix) + x if isinstance(x, str) and (x or not n) else x
             for n, x in enumerate(_inline(runs, named, notes))
         ]
-    lines, pending = [], []  # each line with the breaks before it
-    for t in tokens:
-        if t is _BREAK or t is _BLOCK or t is _AFTER_ITEM:
-            pending.append(t)
-        elif t:
-            lines.append((pending, t))
-            pending = []
-    lines.append((pending, ""))
-    out, k = "", 0
-    while k < len(lines):
-        before, line = lines[k]
-        after = lines[k + 1][0] if k + 1 < len(lines) else []
-        # Drive files.export (2026-12-29): before one empty paragraph between
-        # two block breaks, the last two spaces of an item become a newline.
-        if line.endswith("  ") and after == [_AFTER_ITEM, _BLOCK]:
-            out += _separator(before) + line[:-2] + "\n"
-            k += 1
-        elif line == "  " and before and after[:1] == [_BLOCK]:
-            out += "\n\n\n" + lines[k + 1][1]
-            k += 2
-        else:
-            out += _separator(before) + line
-            k += 1
-    return out
+    written = "".join("  \n" if t is _BREAK else "\n\n" if t is _BLOCK else t for t in tokens)
+    return _BREAKS.sub("\n\n", written)
 
 
 def _table(table: dict, notes: Iterator[int], anchors: dict[str, str]) -> str:
@@ -4139,8 +4118,8 @@ def _list_marker(items: _Items, bullet: dict) -> str:
     among the items under the same one or its place at its own level, whichever is greater (levels
     1, 1, 0 as `1.`, `   2.`, `2.`)."""
     level, ordinal, glyphs = items.item(bullet)
-    # Drive files.export (2026-12-29): Markdown counts one implicit item at
-    # each skipped level. Plain text counts only the items actually present.
+    # Drive files.export (2026-12-29): Markdown counts one implicit item at each skipped level.
+    # Plain text counts only the items actually present.
     counts = items.counts[bullet["listId"]]
     for parent in range(level):
         counts[parent] = max(1, counts[parent])
@@ -4159,10 +4138,3 @@ def _list_marker(items: _Items, bullet: dict) -> str:
     indent = _width(above[1:])
     above.append((level, marker, [0]))
     return " " * indent + marker + " "
-
-
-def _separator(breaks: list) -> str:
-    """What the breaks between two lines, with only empty lines between them, are written as."""
-    if not breaks:
-        return ""
-    return "  \n" if breaks == [_BREAK] else "\n\n"

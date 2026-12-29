@@ -23974,6 +23974,51 @@ _NESTED_MARKDOWN_ROWS = [
         "wr-text",
         [
             [_del(1, 24)],
+            [
+                _ins(1, "aa\n\n\ncc"),
+                _bullets(1, 3),
+                _indent(4, 5, 54, 72),
+                _indent(5, 6, 0, 18),
+            ],
+        ],
+        "markdown",
+        "* aa\n\n\n  \ncc",
+        id="md-list-empties-under",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "\taa  \n\n\ncc"),
+                _bullets(1, 6, "BULLET_CHECKBOX"),
+                _indent(6, 7, 18, 18),
+                _indent(7, 8, 36, 36),
+                _indent(8, 9, 66, 66),
+            ],
+        ],
+        "markdown",
+        "- [ ] aa\n\n\n  \n\n  > cc",
+        id="md-list-spaces-under",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "aa  \n\n\ncc"),
+                _ps(1, 6, "namedStyleType", namedStyleType="HEADING_1"),
+                _ps(7, 11, "namedStyleType", namedStyleType="HEADING_1"),
+            ],
+        ],
+        "markdown",
+        "# aa\n\n\n# \n\n# cc",
+        id="md-heading-spaces",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
             [_ins(1, "aa\nbb\n\tcc")],
             [_bullets(1, 10)],
             [_unbullet(4, 5)],

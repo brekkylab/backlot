@@ -1120,8 +1120,19 @@ def test_fireflies_date_selects_a_day_and_the_singular_email_filters_narrow(clie
     assert titles("date: 1775142000000") == {"Acme x Northwind — latency discovery"}
     # a day no meeting falls on
     assert titles("date: 1600000000000") == set()
-    # `date` narrows AGAINST a range rather than replacing it: a toDate before that day wins
-    assert titles("date: 1775836800000, toDate: 1775142000000") == set()
+    # A numeric range bound leaves all meetings visible, even when it is a transcript's
+    # own millisecond date. The same instant as an ISO string narrows the results.
+    meetings = titles("skip: 0")
+    ranges = {
+        "fromDate: 1775836800000": meetings,
+        "toDate: 1775142000": meetings,
+        "fromDate: 1775836800000.5": meetings,
+        'fromDate: "2026-04-10T16:00:00Z"': {"April all-hands", "Board pre-read walkthrough"},
+        'toDate: "2026-04-02T15:00:00Z"': {"Acme x Northwind — latency discovery"},
+        "date: 1775836800000, toDate: 1775142000000": {"April all-hands"},
+        'date: 1775836800000, toDate: "2026-04-02T15:00:00Z"': set(),
+    }
+    assert {args: titles(args) for args in ranges} == ranges
 
     assert titles('host_email: "ava@acme.com"') == {"Acme x Northwind — latency discovery"}
     assert titles('organizer_email: "ava@acme.com"') == {"Acme x Northwind — latency discovery"}

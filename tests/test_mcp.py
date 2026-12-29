@@ -972,7 +972,7 @@ _CALL_ROWS = [
         {"ConsistencyLevel": "eventual", "filter": "startswith(displayName,'A')"},
         json.loads,
         False,
-        {"result": 1},
+        1,
     ),
     (
         "gmail-xgafv",

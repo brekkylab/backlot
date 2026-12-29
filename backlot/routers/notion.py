@@ -477,18 +477,37 @@ _READ_USERS = (
 
 
 def _not_found(request: Request, kind: str, object_id: str) -> JSONResponse:
-    """The 404 for an id that names nothing the caller sees, with the id echoed as sent. Measured
-    2026-09-30 with the nil uuid on ``pages``, ``blocks``, ``blocks/{id}/children``, ``databases``,
-    ``data_sources`` (the retrieve and the query, both spelt `data_source`) and ``users``: each
-    names the integration in ``additional_data`` and follows the id with one more sentence."""
-    advice = _READ_USERS if kind == "user" else _SHARE_IT
+    """The 404 for an id that names nothing the caller sees. Measured 2026-09-30 with the nil uuid
+    on ``pages``, ``blocks``, ``blocks/{id}/children``, ``databases``, ``data_sources`` (the
+    retrieve and the query, both spelt `data_source`) and ``users``, and on 2026-12-28 on
+    ``comments``: each names the integration in ``additional_data`` and follows the id with one
+    more sentence. An id sent dashless is named dashed, except a user's, which is named as sent
+    (2026-12-28)."""
+    named, advice = (object_id, _READ_USERS) if kind == "user" else (_norm(object_id), _SHARE_IT)
     return _error(
         request,
         404,
         "object_not_found",
-        f"Could not find {kind} with ID: {object_id}.{advice}",
+        f"Could not find {kind} with ID: {named}.{advice}",
         {"integration_id": synth.notion_id("integration:backlot")},
     )
+
+
+def _page_not_database(request: Request, page_id: str) -> JSONResponse:
+    """The 400 for a page's id where a database's is read, the id named dashed. Measured 2026-09-30
+    under 2025-09-03, and on 2026-12-28 under 2022-06-28, whose sentence ends without a period, on
+    the retrieve and on the query."""
+    if _data_sources_model(_version(request)):
+        message = (
+            f"Provided database_id {_norm(page_id)} is a page, not a database. Use the pages API"
+            " instead, or pass the ID of the database itself."
+        )
+    else:
+        message = (
+            f"Provided ID {_norm(page_id)} is a page, not a database. Use the retrieve page API"
+            " instead"
+        )
+    return _error(request, 400, "validation_error", message)
 
 
 def _norm(nid: str) -> str:
@@ -1092,7 +1111,7 @@ async def get_page(page_id: str, request: Request):
         return _not_found(request, "page", page_id)
     if row["subtype"] == "database":  # measured 2026-09-30
         message = (
-            f"Provided ID {page_id} is a database, not a page. Use the retrieve database API"
+            f"Provided ID {row['id']} is a database, not a page. Use the retrieve database API"
             " instead."
         )
         return _error(request, 400, "validation_error", message)
@@ -1200,20 +1219,20 @@ async def get_database(database_id: str, request: Request):
     caller = auth.resolve_bearer(request)
     if (refusal := _refusal(request, caller)) is not None:
         return refusal
-    if (refusal := _get(request, req.NOTHING)[1]) is not None:
-        return refusal
-    if (refusal := _bad_path_id(request, "database_id", database_id)) is not None:
+    refusal = _get(request, req.NOTHING)[1] or _bad_path_id(request, "database_id", database_id)
+    # Before 2025-09-03 the id is looked up first: `nope` and an unknown id with `?bogus=1` were
+    # each the 404, a page's id with `?bogus=1` the 400 below, and a database's the 400 of the
+    # query (2026-12-28).
+    if refusal is not None and _data_sources_model(_version(request)):
         return refusal
     conn = auth.conn(request)
     row = store.notion_by_id(conn, _norm(database_id), auth.visible_ids(request, caller))
     if row is None:
         return _not_found(request, "database", database_id)
-    if row["subtype"] != "database":  # measured 2026-09-30
-        message = (
-            f"Provided database_id {database_id} is a page, not a database. Use the pages API"
-            " instead, or pass the ID of the database itself."
-        )
-        return _error(request, 400, "validation_error", message)
+    if row["subtype"] != "database":
+        return _page_not_database(request, database_id)
+    if refusal is not None:
+        return refusal
     return _answer(request, _database_obj(conn, row, _version(request)))
 
 
@@ -1348,37 +1367,39 @@ async def _query_rows(request: Request, row_id: str, *, data_sources: bool):
     the database's own under ``databases`` -- and is resolved only once the credential and the
     version have both been accepted, so a refused request never runs a lookup.
 
-    The query string and the body are refused ahead of the lookup, and what names a property or a
-    row after it, in this order (2026-10-21): an unknown data source with `{"sorts":[{}]}` or
-    `{"page_size":0}` is the 400, with `{"start_cursor":"bogus"}` or a filter on `Nope` the 404;
-    a sort on an unknown property comes ahead of a filter on one, a filter's ahead of a cursor,
-    and a cursor ahead of a `filter_properties` naming nothing. Neither `filter` nor `sorts` is
-    applied to the rows."""
+    A data source's query string and body are refused ahead of the lookup, a database's after it:
+    under 2022-06-28 an unknown database with `?bogus=1`, `{"sorts":[{}]}` or `{"page_size":0}`,
+    and `nope`, were each the 404, and a page's id with `{"bogus":1}` was the page's refusal
+    (2026-12-28). What names a property or a row comes after the lookup under both, in this order
+    (2026-10-21): an unknown data source with `{"sorts":[{}]}` or `{"page_size":0}` is the 400,
+    with `{"start_cursor":"bogus"}` or a filter on `Nope` the 404; a sort on an unknown property
+    comes ahead of a filter on one, a filter's ahead of a cursor, and a cursor ahead of a
+    `filter_properties` naming nothing. Neither `filter` nor `sorts` is applied to the rows."""
     caller = auth.resolve_bearer(request)
     if (refusal := _refusal(request, caller)) is not None:
         return refusal
     if (refusal := _unmounted_here(request, data_sources=data_sources)) is not None:
         return refusal
     query, refusal = _query(request, req.NOTHING, reads_filter_properties=True)
-    if refusal is not None:
-        return refusal
-    keep = query.get("filter_properties")
-    body, refusal = _json_body(request, req.QUERY_BODY)
-    if refusal is not None:
-        return refusal
-    kind = "data_source" if data_sources else "database"
-    if (refusal := _bad_path_id(request, f"{kind}_id", row_id)) is not None:
-        return refusal
+    if refusal is None:
+        body, refusal = _json_body(request, req.QUERY_BODY)
+    if data_sources:
+        refusal = refusal or _bad_path_id(request, "data_source_id", row_id)
+        if refusal is not None:
+            return refusal
     db_id = (
         _db_doc_for_data_source(request, row_id) if data_sources else _existing_id(request, row_id)
     )
     conn = auth.conn(request)
     visible = auth.visible_ids(request, caller)
     db = store.get_document(conn, "notion", db_id, visible_ids=visible) if db_id else None
-    if db is None or db["subtype"] != "database":
-        if data_sources:
-            return _not_found(request, kind, row_id)
-        return _error(request, 404, "object_not_found", "Could not find the requested database.")
+    if db is None:
+        return _not_found(request, "data_source" if data_sources else "database", row_id)
+    if db["subtype"] != "database":
+        return _page_not_database(request, row_id)
+    if refusal is not None:
+        return refusal
+    keep = query.get("filter_properties")
     names = _property_names(db)
     for sort in body.get("sorts", []):
         if "property" in sort and sort["property"] not in names:
@@ -1614,9 +1635,7 @@ async def list_comments(request: Request):
         # Backlot keeps no comment on a block of a page (see `_page_block`), so one the caller can
         # see is the empty list real answered on 2026-10-02.
         if _page_block(conn, visible, _norm(block_id)) is None:
-            return _error(
-                request, 404, "object_not_found", f"Could not find block with ID: {block_id}."
-            )
+            return _not_found(request, "block", block_id)
         if query.get("start_cursor") is not None:
             return _cursor_refusal(request, query["start_cursor"], comments=True)
         return _answer(request, _list_obj([], None, "comment"))

@@ -3,7 +3,8 @@
 An error code is the vendor's own identifier where its envelope has one: Slack's ``error``, S3's
 ``<Code>``, Google's ``reason`` or else its ``status``, Notion's ``code``, HubSpot's ``category``,
 Microsoft Graph's ``error.code``, a GraphQL error's ``extensions.code``, or the ``code`` Fireflies
-writes beside the message. GitHub, Jira, Confluence, Graph's OData validator and the Linear
+writes beside the message. Confluence can carry a code in ``errors[0].code`` or a message only.
+GitHub, Jira, message-only Confluence responses, Graph's OData validator and the Linear
 resolvers' refusals that carry no code answer with a message only; those messages are Backlot's own
 text, so each maps to a fixed slug here and the message itself, which can carry a key, a sha or a
 field name from the request, is never sent. A message this table does not know is ``unrecognized``.
@@ -191,6 +192,11 @@ def error_code(source: str, status: int, body: bytes) -> str:
         ]
         return _slug(messages[0] if messages else None, _JIRA) if any(messages) else ""
     if source == "confluence":
+        entries = doc.get("errors")
+        if isinstance(entries, list) and entries and isinstance(entries[0], dict):
+            code = entries[0].get("code")
+            if isinstance(code, str) and code:
+                return code
         message = doc.get("message") or doc.get("detail")
         return _slug(message, _CONFLUENCE) if message else ""
     return ""

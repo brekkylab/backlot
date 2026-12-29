@@ -11,8 +11,9 @@ bound's last gets past a head bound unless :attr:`Bound.refuses_its_end`; a line
 so a line holding that many bytes is refused whether its LF follows or not. A bound answer is the
 front door's status line, `Content-Type` and body, with `Content-Length` and `Connection: close`,
 and none of the front door's other headers (`Server`, `Date`, `Via`, `Cache-Control`,
-`Referrer-Policy`, `X-Cache`, `X-Amz-Cf-Pop` and the request ids). The S3 leading-line refusals
-below carry a request id, and the parse 400 the extended id and a chunked body.
+`Referrer-Policy` and the request ids), but on Jira Cloud, whose pages carry CloudFront's four
+(``backlot.errors.atlassian.cloudfront_headers``). The S3 leading-line refusals below carry a
+request id, and the parse 400 the extended id and a chunked body.
 
 Bytes are counted as the client sent them but for the prefix a path starts with here and real never
 receives (``backlot.request_target.front_door``): the head real gets is that much shorter. Where the
@@ -317,6 +318,7 @@ def bound(start: bytes) -> Bound | None:
                 status_line,
                 "text/html",
                 errors.atlassian.cdn_page(status, method.decode("latin-1"), path).encode(),
+                errors.atlassian.cloudfront_headers(status, method.decode("latin-1"), path),
             )
             for status, status_line in (
                 (414, "HTTP/1.1 414 Request-URI Too Large"),

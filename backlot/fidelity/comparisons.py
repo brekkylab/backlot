@@ -413,8 +413,15 @@ OPENAPI = {
         specs=(
             Spec(
                 spec_url="https://developer.atlassian.com/cloud/confluence/swagger.v3.json",
-                mount=("/atlassian/wiki",),
+                mount=("/atlassian/wiki/rest",),
                 strip="/atlassian",
+            ),
+            # Confluence Cloud publishes its v2 REST API separately, with `servers[0].url` ending
+            # in `/wiki/api/v2` and paths starting at `/pages/{id}` and `/spaces/{id}`.
+            Spec(
+                spec_url="https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json",
+                mount=("/atlassian/wiki/api/v2",),
+                strip="/atlassian/wiki/api/v2",
             ),
         ),
     ),

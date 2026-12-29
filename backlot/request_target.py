@@ -926,14 +926,14 @@ def printable_reading(scope: Scope) -> dict[str, object] | None:
 
 def refused_in_the_line(
     door: str, line: bytes, ended: bool, ahead: bool
-) -> tuple[str, str, bytes] | None:
-    """The status line, media type and body with which the front door ``door`` (:func:`front_door`'s
-    name) refuses the request line ``line``, the bytes before its LF, ahead of its bound, or
-    ``None``, where the caller sends the bound's page. ``ended`` is whether the LF came, and
-    ``ahead`` whether it came in a piece of the head before the piece the bound is reached in. The
-    target of a line that ended is the one :func:`encode_line` reads, and of one that has not, all
-    that follows the spaces after the method. Each refusal is the one real gave the same line with a
-    short head.
+) -> tuple[str, str, bytes] | tuple[str, str, bytes, dict[str, str]] | None:
+    """The status line, media type and body, and on Jira Cloud CloudFront's headers, with which the
+    front door ``door`` (:func:`front_door`'s name) refuses the request line ``line``, the bytes
+    before its LF, ahead of its bound, or ``None``, where the caller sends the bound's page.
+    ``ended`` is whether the LF came, and ``ahead`` whether it came in a piece of the head before
+    the piece the bound is reached in. The target of a line that ended is the one
+    :func:`encode_line` reads, and of one that has not, all that follows the spaces after the
+    method. Each refusal is the one real gave the same line with a short head.
 
     Measured on 2026-11-01 (UTC) over raw HTTP/1.1 on TLS, each request cache-busted and its head
     written at once in pieces of 16,384 bytes, on the paths of ``backlot.head_bounds``'
@@ -964,7 +964,8 @@ def refused_in_the_line(
     ):
         raw_path = _RAW.sub(lambda m: b"%%%02X" % m[0][0], path).decode("latin-1")
         page = errors.atlassian.cdn_bad_request(method.decode("latin-1"), raw_path)
-        return bad_request, "text/html", page.encode()
+        headers = errors.atlassian.cloudfront_headers(400, method.decode("latin-1"), raw_path)
+        return bad_request, "text/html", page.encode(), headers
     if door == "cloudflare":
         own = b"/" + path.partition(b"/")[2].partition(b"/")[2]
         if every & {"nul", "cr"} or ahead and refused_path(own, not mark):

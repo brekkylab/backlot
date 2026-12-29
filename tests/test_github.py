@@ -5915,10 +5915,10 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
     construction; each is asserted below so that the construction is not the only thing saying so.
     Real's description declares no `head` operation (none in the 2026-09-09 read) and neither does
     Backlot's OpenAPI document, so `backlot diff` and the MCP slice have no `HEAD` to read.
-    Atlassian's and Notion's `HEAD` are measured too and answered the same way (see
+    Atlassian's, Notion's and Slack's `HEAD` are measured too and answered the same way (see
     ``test_atlassian_a_head_is_the_get_without_its_body``, which pins the `content-length` Jira and
-    Confluence disagree about, and ``test_notion_a_head_is_the_get_without_its_body``); a vendor
-    whose `HEAD` is not measured answers it 405, Slack's below.
+    Confluence disagree about, ``test_notion_a_head_is_the_get_without_its_body`` and
+    ``test_slack_head_is_the_get_without_its_body_and_trace_is_cloudfronts_page``).
     """
     c, _ = gh_client
     codebase = f"/github/repos/{gh_org}/codebase"
@@ -5993,8 +5993,6 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
         body = b"".join(get.iter_raw())
     assert dict(start["headers"])[b"content-length"] == str(len(body)).encode()
     assert sum(len(m.get("body", b"")) for m in sent if m["type"] == "http.response.body") == 0
-    # a vendor whose `HEAD` is not measured is refused as before
-    assert c.head("/slack/api/auth.test", headers=gh_admin_h).status_code == 405
 
 
 #: A `HEAD` on an `/agents/automations` operation, and on an `/agents/repos` or `/agents/tasks`

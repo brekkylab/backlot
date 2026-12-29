@@ -430,12 +430,9 @@ def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
         b'/* */ f({\n    "ok": false,\n    "error": "unknown_method",\n'
         b'    "req_method": "nonexistent.method"\n});\n'
     )
-    # A `DELETE` to a served method is the router's framework 405, not a Slack answer, so
-    # it keeps its bare media type and is never wrapped.
+    # A `DELETE` runs a served method, so its answer is wrapped as a `GET`'s is.
     r = client.request("DELETE", "/slack/api/api.test?callback=f")
-    assert r.status_code == 405
-    assert r.headers["content-type"] == "application/json"
-    assert not r.content.startswith(b"/* */")
+    assert r.content == b'/* */ f({"ok":true,"args":{}});'
     r = client.request(
         "GET",
         "/slack/api/api.test",
@@ -466,11 +463,8 @@ def test_slack_callback_and_pretty_transform_every_json_answer(client, admin_h):
     assert r.content == b'{\n    "ok": true,\n    "args": {}\n}\n'
     r = client.get("/slack/api/api.test?pretty=%FF")
     assert r.content == b'{\n    "ok": true,\n    "args": {}\n}\n'
-    # outside the methods real shapes, the answer stays exactly as Backlot gives it: only
-    # the scope is pinned here, not a body this layer does not shape.
-    r = client.request("OPTIONS", "/slack/api/nonexistent.method?callback=f")
-    assert r.status_code == 404
-    assert not r.content.startswith(b"/* */")
+    r = client.request("OPTIONS", "/slack/api/api.test?callback=f&pretty=1")
+    assert r.content == b'/* */ f({\n    "ok": true\n});\n'
 
 
 #: A multipart body sending `callback=f` and `pretty=1`.
@@ -5043,7 +5037,6 @@ def test_slack_answers_a_query_string_as_real_does(client, tokens_yaml):
 
 _PAGE = "<real's 404 page>"
 _FILE_NOT_FOUND = "<Apache's 404 page>"
-_ROUTED = "<the route's answer>"
 _LEFT = "<the router's 404>"
 _RETIRED_MESSAGE = (
     "[ERROR] This method is retired and can no longer be used. Please use {} instead. Learn more: "
@@ -5137,7 +5130,6 @@ def _missing_scope_answer(name):
     }
 
 
-_ROUTED_ROWS = (("PUT", "api.test"), ("PATCH", "conversations.list"), ("DELETE", "auth.test"))
 _RETIRED = (
     "apps.permissions.info",
     "apps.permissions.request",
@@ -5277,8 +5269,6 @@ _NO_ROUTE_ROWS = [
     ("POST", "im.list", None, _FORM, b"", _LIST_RETIRED),
     ("GET", "channels.list", None, None, None, ("unknown_method", "channels.list")),
     ("GET", "im.open", "bogus", None, None, ("unknown_method", "im.open")),
-    # a method a route serves, for another HTTP method, is the route's to answer
-    *((verb, m, None, None, None, _ROUTED) for verb, m in _ROUTED_ROWS),
     # a name after two `/`s or a `\\` is the method it names (the dedicated test below pins
     # the served ones; these are the ones this layer answers)
     ("GET", "/nonexistent.method", None, None, None, ("unknown_method", "nonexistent.method")),
@@ -5290,7 +5280,7 @@ _NO_ROUTE_ROWS = [
     # a token that resolves on a method the measurement above covers is answered `missing_scope`,
     # and on one it did not measure is left to the router, as are a method of
     # `slack._ANSWERED_BY_ARGUMENTS`, a path ending in `/`, the dot segments, a name after a `/`
-    # or `\\` sent escaped, and a method outside `slack.UNSERVED_METHODS`, its body unread
+    # or `\\` sent escaped
     ("GET", "emoji.list", "admin", None, None, _missing_scope_answer("emoji.list")),
     ("GET", "files.getUploadURLExternal", "admin", None, None, _LEFT),
     ("POST", "blocks.validate", None, _FORM, b"", _LEFT),
@@ -5305,8 +5295,12 @@ _NO_ROUTE_ROWS = [
     ("GET", "/%2Fapi.test", None, None, None, _LEFT),
     ("POST", "%2E", None, None, b"{}", _LEFT),
     ("POST", "%2E%2E", None, None, b"{}", _LEFT),
-    ("OPTIONS", "nonexistent.method", None, None, None, _LEFT),
-    ("OPTIONS", "nonexistent.method", None, _FORM, b"a{=b", _LEFT),
+    # `OPTIONS` runs no method, and refuses a name in the query or the body as a `PUT` does
+    ("OPTIONS", "nonexistent.method", None, None, None, {"ok": True}),
+    ("OPTIONS", "emoji.list", "bogus", None, None, {"ok": True}),
+    ("OPTIONS", "blocks.validate", None, None, None, {"ok": True}),
+    ("OPTIONS", "nonexistent.method", None, _FORM, b"a{=b", "invalid_arg_name"),
+    ("OPTIONS", "nonexistent-xyz", None, None, None, _PAGE),
 ]
 
 
@@ -5315,8 +5309,8 @@ def test_slack_answers_a_path_no_route_serves_as_real_does(client, admin_h):
     comment above ``slack.UNSERVED_METHODS`` dates the measurement): ``want`` is the error, (error,
     `req_method`) for `unknown_method`, the whole answer, or one of real's two 404 pages. A `POST`
     with a JSON body carries the `missing_charset` warning, as each of real's answers to one did but
-    the pages. A ``_ROUTED`` row only says this layer leaves it be: real runs the method. A
-    ``_LEFT`` row is one this layer leaves to the router, which real answers otherwise."""
+    the pages. A ``_LEFT`` row is one this layer leaves to the router, which real answers
+    otherwise."""
     pages = {
         _PAGE: ("text/html; charset=utf-8", slack._NOT_FOUND_PAGE),
         _FILE_NOT_FOUND: ("text/html", slack.FILE_NOT_FOUND_PAGE),
@@ -5335,9 +5329,6 @@ def test_slack_answers_a_path_no_route_serves_as_real_does(client, admin_h):
             headers["Content-Type"] = content_type
         r = client.request(verb, url, headers=headers, content=body)
         key = f"{verb} {path} {credential} {content_type} {body!r}"
-        if want == _ROUTED:
-            got[key], expected[key] = b"unknown_method" in r.content, False
-            continue
         if want == _LEFT:
             got[key] = (r.status_code, r.content)
             expected[key] = (404, b'{"detail":"Not Found"}')
@@ -5361,6 +5352,93 @@ def test_slack_answers_a_path_no_route_serves_as_real_does(client, admin_h):
         expected[key] = (200, _JSON_TYPE, _compact(answer))
     assert len(got) == len(_NO_ROUTE_ROWS)
     assert got == expected
+
+
+_LIMIT_ABC = {
+    "ok": False,
+    "error": "invalid_arguments",
+    "response_metadata": {"messages": ["[ERROR] must provide a number [json-pointer:/limit]"]},
+}
+_RUN_THE_METHOD = ("PUT", "PATCH", "DELETE")
+#: (verbs, name and query, credential, Content-Type, body, the answer) of a method a route serves.
+#: None is the answer its `GET` gives.
+_OTHER_VERB_ROWS = [
+    (_RUN_THE_METHOD, "auth.test", None, None, None, {"ok": False, "error": "not_authed"}),
+    (_RUN_THE_METHOD, "auth.test", "ava", None, None, None),
+    (_RUN_THE_METHOD, "conversations.list?limit=abc", "ava", None, None, _LIMIT_ABC),
+    (_RUN_THE_METHOD, "api.test", None, _FORM, b"a=b", {"ok": True, "args": {"a": "b"}}),
+    (("PUT",), "api.test", None, _FORM, b"{}", {"ok": True, "args": {}}),
+    (("PUT",), "api.test", None, "text/html", b"{}", {"ok": True, "args": {}}),
+    (("OPTIONS",), "auth.test", None, None, None, {"ok": True}),
+    (("OPTIONS",), "auth.test", "ava", None, None, {"ok": True}),
+    (("OPTIONS",), "conversations.list?limit=abc", "ava", None, None, {"ok": True}),
+    (("OPTIONS",), "/api.test", None, None, None, {"ok": True}),
+]
+
+
+def test_slack_answers_a_served_method_by_each_other_verb_as_real_does(client, tokens):
+    """`PUT`, `PATCH` and `DELETE` run a served method, and `OPTIONS` is `{"ok":true}`, on each row
+    of `_OTHER_VERB_ROWS` (``backlot.main.parse_slack_form`` and ``slack.options_answer`` date the
+    measurements)."""
+    ava = {"Authorization": f"Bearer {tokens['ava@acme.com']}"}
+    got, expected = {}, {}
+    for verbs, path, credential, content_type, body, want in _OTHER_VERB_ROWS:
+        headers = dict(ava) if credential else {}
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+        url = f"/slack/api/{path}"
+        answer = _compact(want) if want else client.get(url, headers=headers).content
+        for verb in verbs:
+            r = client.request(verb, url, headers=headers, content=body)
+            key = f"{verb} {path} {credential} {content_type} {body!r}"
+            got[key] = (r.status_code, r.headers["content-type"], r.content)
+            expected[key] = (200, _JSON_TYPE, answer)
+    assert got == expected
+
+
+def test_slack_options_carries_reals_headers(client):
+    """The headers of ``slack.options_answer``, its two ids new on each answer."""
+    first, second = (client.options("/slack/api/users.list").headers for _ in range(2))
+    assert "allow" not in first
+    assert first["access-control-allow-origin"] == "*"
+    assert first["access-control-expose-headers"] == (
+        "x-slack-req-id, retry-after, x-amz-cf-id, x-amz-cf-pop"
+    )
+    assert first["access-control-allow-headers"] == (
+        "slack-route, x-slack-version-ts, x-b3-traceid, x-b3-spanid, x-b3-parentspanid, "
+        "x-b3-sampled, x-b3-flags, x-background"
+    )
+    assert re.fullmatch("[0-9a-f]{32}", first["x-slack-req-id"])
+    assert str(uuid.UUID(first["x-slack-unique-id"])) == first["x-slack-unique-id"]
+    for name in ("x-slack-req-id", "x-slack-unique-id"):
+        assert first[name] != second[name]
+
+
+def test_slack_head_is_the_get_without_its_body_and_trace_is_cloudfronts_page(client, tokens):
+    """A `HEAD` has the `GET`'s status, type and length and no body, on a served method, on names no
+    route serves and on a path that names no method; `TRACE` is CloudFront's 405 page
+    (``backlot.main.refuse_a_trace_on_slack``)."""
+    headers = {"Authorization": f"Bearer {tokens['ava@acme.com']}"}
+    got, expected = {}, {}
+    for path in (
+        "auth.test",
+        "api.test?callback=f&pretty=1",
+        "api.test?a{=b",
+        "/api.test",
+        "emoji.list",
+        "nonexistent.method",
+        "nonexistent-xyz",
+    ):
+        get = client.get(f"/slack/api/{path}", headers=headers)
+        head = client.head(f"/slack/api/{path}", headers=headers)
+        # each answer is dated as it is sent, so the two can be a second apart
+        del get.headers["date"], head.headers["date"]
+        got[path] = (head.status_code, dict(head.headers), head.content)
+        expected[path] = (get.status_code, dict(get.headers), b"")
+    assert got == expected
+    r = client.request("TRACE", "/slack/api/auth.test", headers=headers)
+    assert (r.status_code, r.headers["content-type"], len(r.content)) == (405, "text/html", 915)
+    assert b"<H1>405 ERROR</H1>\n" in r.content and b"\nBad request.\n" in r.content
 
 
 _SERVED_CASES = [

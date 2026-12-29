@@ -19073,11 +19073,14 @@ _ENTERED = {"valueInputOption": "USER_ENTERED"}
 def test_editor_requests_refuse_unknown_query_names_before_other_fields(wc, wh, wbook):
     """Sheets and Docs as measured for `_query_and_body`. An unreadable body drops out entirely."""
 
-    def unknown(name):
-        return (
-            f'Invalid JSON payload received. Unknown name "{name}": Cannot bind query parameter. '
-            f"Field '{name}' could not be found in request message."
-        )
+    def unknown(name, why=None):
+        why = why or f"Field '{name}' could not be found in request message."
+        head = f'Invalid JSON payload received. Unknown name "{name}": '
+        return f"{head}Cannot bind query parameter. {why}"
+
+    def message_type(name, last):
+        why = f"'{last}' is a message type. Parameters can only be bound to primitive types."
+        return unknown(name, why)
 
     read = wbook + "/values:batchGetByDataFilter"
     bogus = unknown("bogus")
@@ -19088,6 +19091,19 @@ def test_editor_requests_refuse_unknown_query_names_before_other_fields(wc, wh, 
         ("POST", read, "zork=2&bogus=1", b"{}", [unknown("zork"), bogus]),
         ("POST", read, "bogus=1", b"{", [bogus]),
         ("POST", read, "quotaUser=q&fields=*&_=1&uploadType=media", b"{}", [unknown("uploadType")]),
+        ("POST", read, "$alt=json&trace=1&userIp=1&prettyprint=true&bogus=1", b"{}", [bogus]),
+        (
+            "POST",
+            read,
+            "a.b=1&dataFilters=1&dataFilters.nope=1&dataFilters.a1Range=A1&majorDimension.x=1",
+            b"{}",
+            [
+                unknown("a.b", "Field 'a' could not be found in request message."),
+                message_type("dataFilters", "dataFilters"),
+                unknown("dataFilters.nope", "Field 'nope' could not be found in request message."),
+                unknown("majorDimension.x", "Field 'majorDimension' is not a message type."),
+            ],
+        ),
         (
             "POST",
             wbook + ":getByDataFilter",
@@ -19103,6 +19119,13 @@ def test_editor_requests_refuse_unknown_query_names_before_other_fields(wc, wh, 
             [bogus, extra, bad_bool],
         ),
         ("PUT", wbook + "/values/A1", "bogus=1", b'{"zzz":1}', [bogus, nested]),
+        (
+            "PUT",
+            wbook + "/values/A1",
+            "include_values_in_response=true&data.values=1",
+            b'{"zzz":1}',
+            [message_type("data.values", "values"), nested],
+        ),
         ("POST", wbook + "/values/A1:append", "bogus=1", b'{"zzz":1}', [bogus, nested]),
         ("POST", wbook + "/values:batchUpdate", "bogus=1", b'{"zzz":1}', [bogus, extra]),
         (
@@ -19114,6 +19137,7 @@ def test_editor_requests_refuse_unknown_query_names_before_other_fields(wc, wh, 
         ),
         ("POST", "/docs/v1/documents", "documentId=x&bogus=1", b'{"zzz":1}', [bogus, extra]),
     ]
+    fields = {bad_bool: "include_grid_data", nested: "data"}
     got = []
     expected = []
     for method, url, query, body, messages in rows:
@@ -19129,11 +19153,19 @@ def test_editor_requests_refuse_unknown_query_names_before_other_fields(wc, wh, 
                 "errors" in error,
             )
         )
-        violations = [{"description": text} for text in messages]
-        if bad_bool in messages:
-            violations[-1]["field"] = "include_grid_data"
+        violations = [
+            {"description": text, **({"field": fields[text]} if text in fields else {})}
+            for text in messages
+        ]
         expected.append((400, "\n".join(messages), "INVALID_ARGUMENT", violations, False))
     assert got == expected
+
+    empty = wc.post(f"{read}?bogus=1&=1", headers=wh["admin"], content=b"{}")
+    assert (empty.status_code, empty.json()["error"]["message"]) == (
+        400,
+        "Invalid query parameters. Empty query parameter names are not allowed.",
+    )
+    assert "details" not in empty.json()["error"]
 
 
 def _read_back(wc, h, wbook, rng, **params):

@@ -8053,22 +8053,42 @@ def _typed_query(request: Request, readers: dict) -> dict[str, list]:
     return parsed
 
 
-# The system parameters from the measurement at `_query_and_body`. key is a
-# credential parameter, not an unknown name. uploadType, unlike upload_protocol,
-# is unknown. Keep accepting the cache buster _ seen on the editor reads.
+# The query names every editor request takes beside its own, matched in the case written: measured
+# 2026-12-29 on Sheets `values:batchGetByDataFilter`, where `uploadType`, `$access_token`, `$.alt`,
+# `pretty_print` and `quotauser` were unknown names. A bad `key` or `$key` is refused as a
+# credential instead.
 _EDITOR_SYSTEM_PARAMS = {
-    "$.xgafv",
-    "_",
-    "access_token",
-    "alt",
-    "callback",
-    "fields",
-    "key",
-    "oauth_token",
-    "prettyPrint",
-    "quotaUser",
-    "upload_protocol",
+    *("$.xgafv", "$alt", "$callback", "$ct", "$fields", "$httpHeaders", "$key", "$pp"),
+    *("$prettyPrint", "$quotaUser", "$trace", "$unique", "$upload_protocol", "$userIp"),
+    *("_", "access_token", "alt", "bearer_token", "callback", "fields", "key", "oauth_token", "pp"),
+    *("prettyPrint", "prettyprint", "quotaUser", "trace", "upload_protocol", "userIp"),
 }
+_LIST_VALUE = protojson.Message("google.protobuf.ListValue", ())
+
+
+def _query_name_refusal(name: str, options: set[str], message: protojson.Message) -> str | None:
+    """Why real cannot bind the query name ``name``, or None where it can: to a system parameter, to
+    one of the request's own scalar ``options``, or to a scalar field of ``message``, a `.` stepping
+    into a message field. Measured 2026-12-29 on the routes of `_query_and_body`: `data.values`, a
+    list of lists, is a message, and an empty step (`bogus.`) is passed over."""
+    if name in _EDITOR_SYSTEM_PARAMS:
+        return None
+    at: protojson.Message | None = message
+    last = ""
+    for step in filter(None, name.split(".")):
+        if at is None:
+            return f"Field '{last}' is not a message type."
+        field = at.find(step)
+        if field is not None:
+            at = _LIST_VALUE if field.kind == "rows" else field.message
+        elif at is message and step in options:
+            at = None
+        else:
+            return f"Field '{step}' could not be found in request message."
+        last = step
+    if at is None:
+        return None
+    return f"'{last}' is a message type. Parameters can only be bound to primitive types."
 
 
 async def _query_and_body(
@@ -8089,27 +8109,24 @@ async def _query_and_body(
     ``Invalid value at 'include_values_in_response' (TYPE_BOOL), "on"`` -- an unknown body name
     among them; with both set, the query's value is the one used.
 
-    Measured 2026-10-31 on those seven routes: unknown names come first in query order,
-    and alone if the body cannot be parsed. Pass the fields bound by the path on these
-    routes only. A dotted name can bind below a message field, as on Docs create."""
+    Measured 2026-10-31 and 2026-12-29 on those seven routes: a query name real cannot bind
+    (`_query_name_refusal`) comes before both, and alone where the body is refused as a whole. Real
+    lists several in no order the query shows, and here they come in the query's. An empty name is
+    refused alone. ``path_fields`` are the fields the path binds, and None leaves the names
+    unchecked."""
     unknown = []
     if path_fields is not None:
+        snake = (re.sub("[A-Z]", lambda c: "_" + c[0].lower(), name) for name in readers)
+        options = {*readers, *snake, *path_fields}
         for name in request.query_params:
-            root = name.partition(".")[0]
-            if (
-                name in _EDITOR_SYSTEM_PARAMS
-                or root in readers
-                or root in path_fields
-                or message.find(root)
-            ):
-                continue
-            unknown.append(
-                (
-                    None,
-                    f'Invalid JSON payload received. Unknown name "{name}": '
-                    f"Cannot bind query parameter. Field '{name}' could not be found in request message.",
+            if not name:
+                raise gerr.invalid_argument(
+                    "Invalid query parameters. Empty query parameter names are not allowed."
                 )
-            )
+            why = _query_name_refusal(name, options, message)
+            if why is not None:
+                text = f'Invalid JSON payload received. Unknown name "{name}": '
+                unknown.append((None, f"{text}Cannot bind query parameter. {why}"))
 
     raw = await request.body()
     parsed = {}

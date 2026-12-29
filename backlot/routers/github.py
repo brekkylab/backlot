@@ -3862,17 +3862,23 @@ _GH_OP = (
 # The quoted and bare runs :func:`_search_counted_chars` counts in an issue search.
 _GH_TERM = re.compile(r'"([^"]*)"|(\S+)')
 # The issue-search qualifiers read by :func:`_issue_value_tests`, with those that narrow nothing.
-# Their negation was not measured on a value real takes, and stays free text.
 _GH_ISSUE_VALUE_QUALS = set(
     "created updated closed comments assignee milestone no archived language sort has".split()
 )
+# The value qualifiers whose negation keeps what the plain form leaves out. `-no:`, `-has:` and
+# `-sort:` narrow nothing, and `-archived:` and `-language:` stay free text.
+_GH_ISSUE_VALUE_NEGATED = {"created", "updated", "closed", "comments", "assignee", "milestone"}
 # A key outside the issue-search vocabulary stays free text.
 _GH_ISSUE_QUALS = {
     *("repo", "is", "state", "type", "label", "author", "in", "org", "user"),
     *_GH_ISSUE_VALUE_QUALS,
 }
 # The issue-search qualifiers whose negation is read as one (see :func:`_issue_negations`).
-_GH_ISSUE_NEGATABLE = {"is", "state", "type", "label", "author", "in"}
+_GH_ISSUE_NEGATABLE = {
+    *("is", "state", "type", "label", "author", "in"),
+    *_GH_ISSUE_VALUE_NEGATED,
+    *("no", "has", "sort"),
+}
 # The negated qualifiers an issue search applies, each with how a value is compared with another:
 # in any case, or as written.
 _GH_ISSUE_NEGATION_FOLDS = {"label": str.lower, "author": str.lower, "state": str, "is": str.lower}
@@ -4006,9 +4012,21 @@ def _issue_negations(quals: dict) -> dict:
       `is:unmerged -is:unmerged` the 772, and `-is:unlocked`, `-type:open` and `-type:merged` 843
       (measured 2026-12-21, UTC)
 
-    So `-is:` keeps only the values of :data:`_GH_ISSUE_NOT_IS`, and `-type:` and `-in:` keep
-    nothing."""
-    out = {k: v for k, v in quals.items() if not k.startswith("-")}
+    So `-is:` keeps only the values of :data:`_GH_ISSUE_NOT_IS`, and `-type:`, `-in:`, `-no:`,
+    `-has:` and `-sort:` keep nothing. Measured against api.github.com GET /search/issues on
+    2026-12-26 beside `repo:psf/requests timeout` (843): `-created:>2020-01-01` answered 614,
+    `-created:2019-11-14` 842, `-created:2020-01-01..2021-01-01` 792, `-updated:>2020-01-01` 39,
+    `-closed:>2020-01-01` 603, `-comments:>10` 634, `-comments:14` 828, `-assignee:kennethreitz`
+    837, `-assignee:*` 825 and `-milestone:nope` 843, each the complement of its plain form;
+    `-milestone:"3.0.0"` answered 4181 of 4209 on `repo:psf/requests is:issue`, and
+    `-milestone:Backlog` and `-milestone:bAcKlOg` both answered 255 of 269 on
+    `repo:microsoft/vscode is:issue created:2020-01-01..2020-01-07`.
+    `-created:>2020-01-01 -comments:>10` answered 421, and `-assignee:kennethreitz -assignee:Lukasa`
+    830. `-no:label`, `-no:assignee`, `-no:milestone`, `-no:bogus`, `-has:label` and `-sort:updated`
+    each answered 843, while `-archived:false` and `-language:python` answered 0."""
+    out = {
+        k: v for k, v in quals.items() if not k.startswith("-") or k[1:] in _GH_ISSUE_VALUE_NEGATED
+    }
     for key, fold in _GH_ISSUE_NEGATION_FOLDS.items():
         negated = quals.get("-" + key, [])
         if key == "is":
@@ -4023,9 +4041,23 @@ def _issue_negations(quals: dict) -> dict:
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
+#: The runs of digits a date qualifier takes besides a year, by length: each has to spell a day.
+_DAY_DIGITS = {5: "%y%j", 6: "%y%m%d", 8: "%Y%m%d"}
+
+
 def _iso_span(text: str) -> tuple[int, int]:
-    """The half-open Unix timestamp range for a year, month, day, or ISO date-time."""
+    """The half-open Unix timestamp range for a year, month, day, or ISO date-time.
+
+    A longer run of digits that spells a day is read as a count from 1970, so as a moment before any
+    issue: on api.github.com GET /search/issues (2026-12-28), beside `repo:psf/requests timeout`
+    (843), `created:>20191114`, `created:>200101` and `created:>19365` each answered 843,
+    `created:20191114`, `created:<20191114` and `created:2019-01-01..20191114` 0, and
+    `-created:20191114` 843. `20191314`, `19366`, `2020001` and `1577836800` were each the 422."""
     try:
+        if form := _DAY_DIGITS.get(len(text) if re.fullmatch(r"[0-9]+", text) else 0):
+            if datetime.strptime(text, form).strftime(form) != text:
+                raise ValueError
+            return int(text), int(text) + 1
         if form := re.fullmatch(r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?", text):
             year, month, day = form.groups()
             first = date(int(year), int(month or 1), int(day or 1))
@@ -4081,9 +4113,9 @@ def _issue_date_span(value: str) -> tuple[float, float] | None:
     try:
         return _issue_span(value, _iso_span)
     except ValueError as unread:
-        # `=2019-11-14`, `..2019-11-14`, `2019-11-14..` and `20191114` each answered 0 at 200 on
+        # `=2019-11-14`, `..2019-11-14` and `2019-11-14..` each answered 0 at 200 on
         # api.github.com on 2026-12-26, where `2019-11-14` answered 1.
-        if re.fullmatch(r"=.*|[.]{2}.*|.*[.]{2}|[0-9]{5,}", str(unread)):
+        if re.fullmatch(r"=.*|[.]{2}.*|.*[.]{2}", str(unread)):
             return None
         raise
 
@@ -4105,15 +4137,20 @@ _GH_ISSUE_NO: dict[str, Callable[..., bool]] = {
 
 
 def _issue_qualifier_reads(name: str, value: str) -> bool:
-    """Whether an issue search reads this qualifier, rather than searching for it as text."""
-    if name.removeprefix("-") not in _GH_ISSUE_VALUE_QUALS:
+    """Whether an issue search reads this qualifier, rather than searching for it as text.
+
+    With no value, `-milestone:`, `no:`, `-no:`, `has:`, `-has:`, `sort:`, `-sort:`, `archived:`
+    and `language:` each answered 843 beside `repo:psf/requests timeout` (843), so each asks
+    nothing, and `milestone:` answered 0 (measured against api.github.com on 2026-12-28)."""
+    key = name.removeprefix("-")
+    if key not in _GH_ISSUE_VALUE_QUALS:
         return bool(value)
-    if name.startswith("-") or not value:
+    if name in ("-archived", "-language") or (name == "milestone" and not value):
         return False
     try:
-        if name in _GH_ISSUE_DATES:
+        if key in _GH_ISSUE_DATES:
             return _issue_date_span(value.strip('"')) is not None
-        if name == "comments":
+        if key == "comments":
             _issue_count_span(value.strip('"'))
     except ValueError:
         return False
@@ -4134,25 +4171,38 @@ def _issue_value_tests(conn, quals: dict) -> list[Callable[..., bool]]:
     counts = cache(lambda repo: store.github_conversation_counts(conn, repo))
     tests: list[Callable[..., bool]] = []
 
-    def within(served, span):
-        tests.append(lambda row: (at := served(row)) is not None and span[0] <= at < span[1])
-
-    def assigned(login):
+    def within(served, span, negated=False):
         def test(row):
-            logins = [synth.github_login(a).lower() for a in store.jcol(row, "assignees")]
-            return bool(logins) if login == "*" else login in logins
+            at = served(row)
+            hit = at is not None and span[0] <= at < span[1]
+            return not hit if negated else hit
 
         tests.append(test)
 
-    for key, served in _GH_ISSUE_DATES.items():
-        for v in quals.get(key, []):
-            within(served, _issue_date_span(v))
-    for v in quals.get("comments", []):
-        within(lambda row: counts(row["repo"]).get(row["number"], 0), _issue_count_span(v))
-    for v in quals.get("assignee", []):
-        assigned(v.lower())
+    def assigned(login, negated=False):
+        def test(row):
+            logins = [synth.github_login(a).lower() for a in store.jcol(row, "assignees")]
+            hit = bool(logins) if login == "*" else login in logins
+            return not hit if negated else hit
+
+        tests.append(test)
+
+    for prefix, negated in (("", False), ("-", True)):
+        for key, served in _GH_ISSUE_DATES.items():
+            for v in quals.get(prefix + key, []):
+                within(served, _issue_date_span(v), negated)
+        for v in quals.get(prefix + "comments", []):
+            within(
+                lambda row: counts(row["repo"]).get(row["number"], 0),
+                _issue_count_span(v),
+                negated,
+            )
+        for v in quals.get(prefix + "assignee", []):
+            assigned(v.lower(), negated)
     if titles := {value.lower() for value in quals.get("milestone", [])}:
         tests.append(lambda row: titles == {(row["milestone"] or "").lower()})
+    if excluded := {value.lower() for value in quals.get("-milestone", []) if value}:
+        tests.append(lambda row: (row["milestone"] or "").lower() not in excluded)
     tests += [_GH_ISSUE_NO[v] for v in map(str.lower, quals.get("no", [])) if v in _GH_ISSUE_NO]
     return tests
 
@@ -4197,8 +4247,9 @@ def _issue_value_refusal(conn, q: str, org: str, ids) -> HTTPException | None:
     accounts = cache(lambda: _account_logins(conn, org, ids))
 
     def message(name: str, value: str) -> str | None:
+        key = name.removeprefix("-")
         try:
-            if name.removeprefix("-") in {*_GH_ISSUE_DATES, "merged"}:
+            if key in {*_GH_ISSUE_DATES, "merged"}:
                 _issue_date_span(value)
         except ValueError as unread:
             return (
@@ -4206,15 +4257,17 @@ def _issue_value_refusal(conn, q: str, org: str, ids) -> HTTPException | None:
                 "date/time value, such as YYYY-MM-DD."
             )
         try:
-            if name in _GH_ISSUE_COUNTS:
+            if key in _GH_ISSUE_COUNTS:
                 _issue_count_span(value)
         except ValueError as unread:
             return f'"{unread}" is not a numeric value - please provide an integer value'
-        if not value:
+        names_users = key in ("author", "assignee", "commenter")
+        if not value and not names_users:
             return None
-        if name in ("author", "assignee", "commenter"):
-            # `@me`, `app/x` and an email address are no login, and were not measured.
-            if re.fullmatch(r"[A-Za-z0-9_-]+", value) and value.lower() not in accounts():
+        if names_users:
+            # `@me`, `app/x` and an email address are no login, and were not measured. No value at
+            # all was this 422, with and without the `-` (2026-12-28).
+            if re.fullmatch(r"[A-Za-z0-9_-]*", value) and value.lower() not in accounts():
                 return (
                     "The listed users cannot be searched either because the users do not exist or "
                     "you do not have permission to view the users."

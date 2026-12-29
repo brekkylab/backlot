@@ -154,7 +154,7 @@ Field names are snake_case, as Fireflies' own schema has them. Full introspectio
 
 | Endpoint | Notes |
 |---|---|
-| `search/issues` | `q`: free text over the title, the body and the comments (the conversation, review bodies and the line comments on files the caller can read), words with no space between them (`timeout-connection`) all in one of the three, + `in:title` `in:body` `in:comments` `repo:` `is:` `state:` `type:` `label:` `author:` `assignee:` `milestone:` `no:label` `no:assignee` `no:milestone`, `created:` `updated:` `closed:` with a date, month or year, `comments:` with a number, each alone or with `>` `>=` `<` `<=` or `..` (use `*` for an open end), and a `-` before `label:`, `author:`, `state:`, `is:merged`, `is:unmerged` or `is:draft` narrowing the search as real does; `archived:` `language:` `sort:` `has:` and any other `no:` narrow nothing, and every other qualifier or form is free text; a date, number, login, `team:`, `project:`, `status:` or `linked:` value real refuses is its 422; `search_type`: `semantic` and `hybrid` are answered as real answers them, over lexical matches |
+| `search/issues` | `q`: free text over the title, the body and the comments (the conversation, review bodies and the line comments on files the caller can read), words with no space between them (`timeout-connection`) all in one of the three, + `in:title` `in:body` `in:comments` `repo:` `is:` `state:` `type:` `label:` `author:` `assignee:` `milestone:` `no:label` `no:assignee` `no:milestone`, `created:` `updated:` `closed:` with a date, month or year, `comments:` with a number, each alone or with `>` `>=` `<` `<=` or `..` (use `*` for an open end), and a `-` before `label:`, `author:`, `state:`, `created:`, `updated:`, `closed:`, `comments:`, `assignee:`, `milestone:`, `is:merged`, `is:unmerged` or `is:draft` narrowing the search as real does; `archived:` `language:` `sort:` `has:` `-no:` `-has:` `-sort:` and any other `no:` narrow nothing, and every other qualifier or form is free text; a date, number, login (each with or without a `-`), `team:`, `project:`, `status:` or `linked:` value real refuses is its 422; `search_type`: `semantic` and `hybrid` are answered as real answers them, over lexical matches |
 | `search/code` | `q`: free text over a file's body and path + `repo:` `path:` `filename:` `extension:` `in:file`/`in:path` |
 | `orgs/{org}` | |
 | `orgs/{org}/repos` | `type`, `sort`, `direction`: real's enums and defaults, each direction as measured; `created`, `updated` and `pushed` are one derived order here |
@@ -1059,7 +1059,9 @@ looks the bucket up first for those too; one refused for its shape is that refus
 
 ### Slack — `/slack/api`
 
-Each method answers on `GET` and `POST` alike, as the real Web API does.
+Each method answers on `GET` and `POST` alike, as the real Web API does, and `PUT`, `PATCH` and
+`DELETE` run it as a `POST` does. A `HEAD` is the `GET` with its body left off, an `OPTIONS` is
+`{"ok":true}` on any method name, whatever the credential, and a `TRACE` is CloudFront's 405 page.
 
 | Method | Notes |
 |---|---|
@@ -1140,7 +1142,7 @@ that does not resolve. Any other name is `unknown_method` with `req_method`, wha
 credential, `oauth.token` and the `apps.permissions` methods among them, and a path holding a byte
 other than an ASCII letter, a digit or `.` is real's HTML 404 page. A body real refuses is refused
 ahead of the credential and of `unknown_method`, and not read on a path that names no method. Under
-`PUT`, `PATCH` and `DELETE` a body is refused only for a name (`invalid_arg_name`,
+`PUT`, `PATCH`, `DELETE` and `OPTIONS` a body is refused only for a name (`invalid_arg_name`,
 `invalid_array_arg`).
 
 Real answers these otherwise. A caller whose token resolves is left to the router's

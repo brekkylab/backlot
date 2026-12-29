@@ -2164,14 +2164,17 @@ def _jaxrs_members(accept: str) -> list[str]:
 
 
 def confluence_edge_error(request: Request, response: Response) -> Response:
-    """On Confluence Cloud the first media type, not its quality, decides whether the edge
-    replaces a 400 or 500. Measured on 2026-10-16 at GET space and GET and OPTIONS nopesuchroute,
-    and on 2026-12-19 at GET search, audit and longtask, even for a malformed Accept. A multipart
-    POST without a boundary keeps its own answer (:func:`_multipart_failure`).
-    """
+    """``response``, or the edge's own body under the same status where Confluence Cloud's edge puts
+    one: on a 400 or a 500, to a request naming no `Content-Type` whose first `Accept` line starts
+    with `text/html`. The body is JSON where that line holds `application/json` and a page where it
+    does not. Both are read as text, in the case written: measured 2026-12-29,
+    `text/htmlx, application/json` and `text/html, application/jsonx` drew the JSON,
+    `text/html, APPLICATION/JSON` the page, and `TEXT/HTML` and `, text/html` the service's own
+    answer. A POST, PUT or DELETE of `space/NO%2FSUCH` drew the JSON without a `Content-Type` and
+    Tomcat's page with one, with a body or without."""
     if (
         response.status_code not in (400, 500)
-        or request.method not in ("GET", "HEAD", "OPTIONS")
+        or request.headers.get("content-type")
         or not is_confluence(request.url.path)
         # Of the refusals before the application only Tomcat's is replaced. An escaped
         # semicolon draws the edge's own 400 with the same gateway headers as Tomcat's.
@@ -2182,12 +2185,11 @@ def confluence_edge_error(request: Request, response: Response) -> Response:
     ):
         return response
 
-    members = _jaxrs_members(",".join(request.headers.getlist("accept")))
-    types = [member.partition(";")[0].strip(" \t").lower() for member in members]
-    if types[0] != "text/html":
+    accept = (request.headers.get("accept") or "").strip(" \t")
+    if not accept.startswith("text/html"):
         return response
 
-    if "application/json" in types:
+    if "application/json" in accept:
         media_type = "application/json"
         body = b'{"message": "Internal Server Error"}\n'
     else:
@@ -2201,8 +2203,6 @@ def confluence_edge_error(request: Request, response: Response) -> Response:
     answer = Response(body, status_code=response.status_code, headers=headers)
     if request.method == "HEAD":
         answer.body = b""
-        if "content-length" not in response.headers:
-            del answer.headers["content-length"]
     return answer
 
 
@@ -2454,11 +2454,9 @@ def not_acceptable(
       parse (:func:`_jaxrs_accept`) an empty 400 under `text/plain`. Measured on Confluence Cloud on
       2026-12-16 at `search`, `audit`, `settings/lookandfeel`, `longtask` and
       `/wiki/rest/plugins/1.0/x` with and without credentials: malformed media ranges and quality
-      parameters returned `Content-Length: 0`, as `foo`'s 406 did. Under a header whose first member
-      is `text/html`, real's edge answers that 400 with its own body instead, a JSON "Internal
-      Server Error" where the header names `application/json` and its "Page Unavailable" page where
-      it does not (2026-12-19 at `search`, `audit` and `longtask`), served by
-      :func:`confluence_edge_error`.
+      parameters returned `Content-Length: 0`, as `foo`'s 406 did. Where the header starts with
+      `text/html`, real's edge answers that 400 with its own body instead
+      (:func:`confluence_edge_error`), measured 2026-12-19 at `search`, `audit` and `longtask`.
 
     An unreadable `Accept` is refused as well, its body left out (:func:`rendered`).
     """
@@ -3759,9 +3757,9 @@ def front_door(
     Under `/wiki/rest/mywork` the gateway answers its own 404 (:data:`OPENRESTY_NOT_FOUND`, which
     says where it stands among these).
 
-    An `Accept` naming `text/html` first draws the edge's own "Page Unavailable" page in place of
-    Tomcat's (:func:`confluence_edge_error`). ``raw_path`` is the path as sent, prefix included,
-    which is where an encoded slash and `%00` can still be told from a decoded one.
+    An `Accept` starting with `text/html` draws the edge's own body in place of Tomcat's page
+    (:func:`confluence_edge_error`). ``raw_path`` is the path as sent, prefix included, which is
+    where an encoded slash and `%00` can still be told from a decoded one.
     """
     door = cdn_refusal(method, raw_path, raw_query)
     if door is not None:

@@ -19141,8 +19141,8 @@ _ACCEPT_ROWS += [
 ]
 
 
-# See errors_atlassian.confluence_edge_error for the Confluence Cloud measurements. The first
-# member decides even when its quality is lower or the service cannot parse the header.
+# See `errors.atlassian.confluence_edge_error` for the Confluence Cloud measurements. The start of
+# the header decides even where its quality is lower or the service cannot parse it.
 _EDGE_ERROR_JSON = b'{"message": "Internal Server Error"}\n'
 _EDGE_ERROR_HEADERS = {
     "server": "AtlassianEdge",
@@ -19158,6 +19158,12 @@ _ACCEPT_ROWS += [
         ("GET", _SPACES + "/NO%2FSUCH", "text/html, application/json", 400),
         ("GET", _SPACES + "?limit=1", "text/html, application/json;Q=abc", 500),
         ("GET", _CQL, "text/html, ,application/json", 400),
+        ("GET", _SPACES + "/NO%2FSUCH", "text/htmlx, application/json", 400),
+        ("GET", _SPACES + "/NO%2FSUCH", "text/html, application/jsonx", 400),
+        ("GET", "/atlassian/wiki/api/v2/pages/abc", "text/html, application/json", 400),
+        ("POST", _SPACES + "/NO%2FSUCH", "text/html, application/json", 400),
+        ("PUT", _SPACES + "/NO%2FSUCH", "text/html, application/json", 400),
+        ("DELETE", _SPACES + "/NO%2FSUCH", "text/html, application/json", 400),
     )
 ]
 _ACCEPT_ROWS += [
@@ -19167,6 +19173,15 @@ _ACCEPT_ROWS += [
         ("GET", _SPACES + "?limit=1", "text/html, text/plain;Q=abc", 500),
         ("OPTIONS", "/atlassian/wiki/rest/api/nopesuchroute", "text/html;Q=2", 500),
         ("GET", _CQL, "text/html;q=2", 400),
+        ("GET", _SPACES + "/NO%2FSUCH", "text/html, APPLICATION/JSON", 400),
+    )
+]
+_ACCEPT_ROWS += [
+    ("GET", _SPACES + "/NO%2FSUCH", "admin", accept, sent, 400, _TOMCAT, "page", {})
+    for accept, sent in (
+        ("TEXT/HTML, application/json", None),
+        (", text/html, application/json", None),
+        ("text/html, application/json", (_JSON, None)),
     )
 ]
 _ACCEPT_ROWS += [
@@ -19193,7 +19208,29 @@ _ACCEPT_ROWS += [
         {},
     ),
     ("GET", _CQL, "admin", "application/json;q=2,text/html", None, 400, "text/plain", b"", {}),
-    ("HEAD", _CQL, "admin", "text/html;q=2", None, 400, _HTML, b"", {"content-length": None}),
+    (
+        "HEAD",
+        _CQL,
+        "admin",
+        "text/html, ,application/json",
+        None,
+        400,
+        _JSON,
+        b"",
+        _EDGE_ERROR_HEADERS,
+    ),
+    (
+        "GET",
+        _SPACES + "/NO%2FSUCH",
+        "admin",
+        "text/html, application/json",
+        ("", None),
+        400,
+        _JSON,
+        _EDGE_ERROR_JSON,
+        _EDGE_ERROR_HEADERS,
+    ),
+    ("HEAD", _CQL, "admin", "text/html;q=2", None, 400, _HTML, b"", {"content-length": _PRESENT}),
 ]
 
 

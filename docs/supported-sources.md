@@ -15,7 +15,7 @@ Generated from `backlot/schemas/*.schema.json` and the app's own `/openapi.json`
 <!-- generated:sources start -->
 | `source_type` | Service | URL prefix | Endpoints | Record schema | What one record is |
 |---|---|---|---|---|---|
-| `confluence` | Confluence | `/atlassian/wiki/rest/api` `/atlassian/wiki/api/v2` | 14 | [`confluence.schema.json`](../backlot/schemas/confluence.schema.json) | A Confluence page or blogpost. |
+| `confluence` | Confluence | `/atlassian/wiki/rest/api` `/atlassian/wiki/api/v2` | 18 | [`confluence.schema.json`](../backlot/schemas/confluence.schema.json) | A Confluence page or blogpost. |
 | `fireflies` | Fireflies | `/fireflies/graphql` | GraphQL (one endpoint, `POST` or `GET`) | [`fireflies.schema.json`](../backlot/schemas/fireflies.schema.json) | A Fireflies.ai meeting transcript. |
 | `github` | GitHub | `/github` | 35 | [`github.schema.json`](../backlot/schemas/github.schema.json) | A GitHub issue, pull request, file, or the repository itself. |
 | `gmail` | Gmail | `/gmail/v1` | 11 | [`gmail.schema.json`](../backlot/schemas/gmail.schema.json) | A Gmail message. |
@@ -49,8 +49,12 @@ Ordered as the table above, by `source_type`.
 | `search` | CQL with descending textual content ID order by default, and `excerpt` in real's modes (`backlot.routers.atlassian._CQL_EXCERPT_MODES`) |
 | `space` | `spaceKey` (one or more keys, any case; a key naming no space lists nothing), `type` (any case; every space is `global`, so any other value or a repeated `type` lists nothing), `status` (any case; every space is `current`, so `archived` lists nothing, an empty `status` narrows nothing, and any other value or a repeated `status` is a 400), `favourite` (the first value, trimmed, in any case, as `true`, `yes`, `on` or `1` or as `false`, `no`, `off` or `0`; no space is a favourite, so `true` lists nothing, `false` and an empty value narrow nothing, and any other value is a 400), `expand=description,permissions` |
 | `space/{key}` | `expand=description,permissions` |
+| `/atlassian/wiki/api/v2/pages` | `id`, `space-id`, `status`, `title` (whole title, ignoring case), `body-format` (`storage`, `atlas_doc_format` or `markdown`; `view` is a 400), `sort` (validated, ascending `id` order served), `cursor`, `limit` (default 25, max 250) |
 | `/atlassian/wiki/api/v2/pages/{id}` | `body-format`: `storage`, `atlas_doc_format`, `view` or `export_view`, in any case. Without it `body` is `{}`, and so it is for the four real renders and Backlot does not (`anonymous_export_view`, `styled_view`, `editor` and `markdown`). `position` is `null`, as a corpus gives none. A blogpost's id is a 404 here |
+| `/atlassian/wiki/api/v2/spaces` | `ids`, `keys` (ignoring case), `type`, `status`, `sort` (validated, ascending `id` order served), `description-format` (`plain` or `view`; without it `description` is `null`), `cursor`, `limit` (default 25, max 250) |
 | `/atlassian/wiki/api/v2/spaces/{id}` | `description-format`: `plain` or `view`, in any case. Without it `description` is `{}`. `icon` is `null`, as `include-icon` is not served |
+| `/atlassian/wiki/api/v2/spaces/{id}/pages` | `depth` (`all` or `root`), `status`, `title`, `body-format` (`storage`, `atlas_doc_format` or `markdown`), `sort` (validated, ascending `id` order served), `cursor`, `limit` (default 25, max 250). Missing or unreadable space returns `404` `Could not find space with id {id}` |
+| `/atlassian/wiki/api/v2/blogposts` | `id`, `space-id`, `status`, `title`, `body-format` (`storage`, `atlas_doc_format` or `markdown`), `sort` (validated, ascending `id` order served), `cursor`, `limit` (default 25, max 250). Rows omit `parentType`, `parentId`, `ownerId`, `lastOwnerId` and `position` |
 
 On `content`, `orderby` takes `title` or `history.createdDate`, optionally followed by a space and
 then `asc`, `desc` or nothing. Any other value but an empty one gets real's refusal, and so does a

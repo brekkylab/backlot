@@ -4008,6 +4008,30 @@ def v2_invalid_param(
     return v2_error(400, "INVALID_REQUEST_PARAMETER", title, detail)
 
 
+def v2_limit_out_of_range(value: int, *, minimum: int = 0, maximum: int = 250) -> AtlassianError:
+    """Confluence v2's 400 for a `limit` outside ``minimum``..``maximum`` (2026-12-29)."""
+    if value > maximum:
+        title = f"Provided size {{{value}}} for 'limit' is greater than the max allowed: {maximum}"
+    else:
+        title = f"Provided size {{{value}}} for 'limit' is smaller than the min allowed: {minimum}"
+    return v2_error(400, "INVALID_REQUEST_PARAMETER", title)
+
+
+def v2_space_not_found(number: int) -> AtlassianError:
+    """Confluence v2's 404 on `spaces/{id}/pages` for a missing or unreadable space (2026-12-29)."""
+    return v2_error(404, "NOT_FOUND", f"Could not find space with id {{{number}}}")
+
+
+def v2_invalid_cursor() -> AtlassianError:
+    """Confluence v2's 400 for an empty, malformed, or incompatible listing cursor (2026-12-29)."""
+    return v2_error(400, "INVALID_REQUEST_PARAMETER", "Invalid cursor")
+
+
+def v2_internal_error() -> AtlassianError:
+    """Confluence v2's 500 when a content cursor is sent to `spaces` (2026-12-29)."""
+    return v2_error(500, "INTERNAL_SERVER_ERROR", "Internal Server Error")
+
+
 def http_body(path: str, exc, query=None, method: str = "GET") -> dict:
     """The refusal body for a served route, in the product's own envelope — Confluence's two members
     (:func:`_confluence_envelope`) under `/wiki`, Jira's two (:func:`_jira_envelope`) elsewhere.

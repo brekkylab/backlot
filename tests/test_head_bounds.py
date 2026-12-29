@@ -664,6 +664,37 @@ def test_a_head_that_ends_is_read_to_the_bound_real_read_it_to(
     assert _as_real(answer) == _REAL[refused]
 
 
+#: The prefix, the path and the target length at which each front door answers 414 to a request
+#: line that ends past its bound, measured 2026-12-29 (UTC) with raw HTTP/1.1 on a TLS socket, no
+#: credential, a cache-buster in the query and the whole head in one write (#2158).
+_LINES_ENDING_PAST_THE_BOUND = [
+    ("/atlassian", "/rest/api/3/myself", 33_000),
+    ("/github", "/user", 69_552),
+    ("/msgraph", "/v1.0/me", 41_960),
+    ("/notion", "/v1/users/me", 132_072),
+]
+
+
+@pytest.mark.parametrize("mount, path, length", _LINES_ENDING_PAST_THE_BOUND)
+def test_a_line_that_ends_past_its_bound_is_answered_as_the_bound_answers_it(
+    live_server, mount, path, length
+):
+    """A request line whose LF comes in the piece that takes the line to its bound has ended, and
+    the bound's page is its answer. Read as a line that has not, its own ` HTTP/1.1` and CR are part
+    of the target, and the line's 400 came where real answered the bound's 414 (#2158). The line cut
+    at its bound is the same request without the version and CR that the complete one carries, so
+    the two draw the same page."""
+    base_url, _ = live_server
+    target = f"{mount}{path}?x=".ljust(4 + len(mount) + length, "a")
+    with _connect(base_url) as c:
+        c.sendall(f"GET {target} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        whole = _as_real(_until_closed(c))
+    with _connect(base_url) as c:
+        c.sendall(f"GET {target}".encode())
+        cut = _as_real(_until_closed(c))
+    assert whole == cut
+
+
 def test_the_request_line_of_a_path_no_vendor_owns_is_not_kept():
     """Once its first bytes name no vendor, a request line is not kept for a bound to read: a read
     of 1 MiB after them leaves the line as they were."""

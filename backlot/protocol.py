@@ -349,7 +349,11 @@ class _Head:
                 self._read_header(data[pos:end])
             self.line += end - pos
             self.size += end - pos
-            if (answer := self._over()) is not None or lf < 0:
+            # The LF that ends the request line can come in the piece that takes the line to its
+            # bound, and the line has ended all the same: read as one that has not, its own
+            # ` HTTP/1.1` and CR are part of the target, and a bound reached there drew the line's
+            # 400 where real answered the bound's 414 (#2158).
+            if (answer := self._over(lf >= 0)) is not None or lf < 0:
                 return answer
             empty = self.line == 0 or (self.line == 1 and self.first == b"\r")
             self.size += 1
@@ -421,10 +425,12 @@ class _Head:
         self.in_value = False
         self.value = b""
 
-    def _over(self) -> bytes | None:
+    def _over(self, ends_line: bool = False) -> bytes | None:
         """The front door's bound answer, including a request line refused ahead of the bound
         (:meth:`backlot.head_bounds.Bound.refused`), or S3's parse 400
-        (:func:`backlot.head_bounds.s3_leading_line`)."""
+        (:func:`backlot.head_bounds.s3_leading_line`). ``ends_line`` is whether the LF that ends
+        the line just read came in the piece being read, so a request line reached at its bound in
+        that same piece is refused as one that ended (#2158)."""
         if not self.named and (
             not self.in_request_line or len(self.request_line) >= head_bounds.NAMED_WITHIN
         ):
@@ -439,7 +445,8 @@ class _Head:
         )
         if answer is not None:
             line = bytes(self.request_line)
-            return self.bound.refused(line, not self.in_request_line, self.blank) or answer
+            ended = ends_line or not self.in_request_line
+            return self.bound.refused(line, ended, self.blank) or answer
         # The heads measured for this answer ended well within S3's bound. One ``self.ahead`` marks
         # is answered at the bound's last byte too, the parser having none of it.
         if (

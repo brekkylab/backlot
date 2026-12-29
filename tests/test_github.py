@@ -3662,8 +3662,50 @@ _ISSUE_SEARCH_VALUES = {
     "created:20260101": [],
     "created:=2026-01-01": [],
     "created:2026-01-01..": [],
-    "-created:2026-01-01": [],
-    "-assignee:ava": [],
+    "-created:20260101": [1, 2, 3, 4],
+    "created:>20260101": [1, 2, 3, 4],
+    "created:<20260101": [],
+    "created:2025-01-01..20260101": [],
+    "created:>260101": [1, 2, 3, 4],
+    "created:>26001": [1, 2, 3, 4],
+    "-created:=2026-01-01": [],
+    "-created:2026-01-01..": [],
+    "-archived:false": [],
+    "-language:python": [],
+    # negated value qualifiers keep what the plain form leaves out; `-no:`, `-has:` and `-sort:`
+    # narrow nothing
+    "-created:2026-01-01": [3, 4],
+    "-created:>2026-01-01": [1, 2],
+    "-created:2026-01-01..2026-01-02": [4],
+    "-updated:>2026-02-28": [2, 3, 4],
+    "-closed:>2000-01-01": [1, 3],
+    "-comments:>1": [1, 3],
+    "-comments:1": [1, 2, 4],
+    "-assignee:ava": [1, 3, 4],
+    "-assignee:*": [1],
+    "-assignee:ava -assignee:bob": [1, 4],
+    "-milestone:v1": [1, 3, 4],
+    "-milestone:V1": [1, 3, 4],
+    '-milestone:"next one"': [1, 2, 4],
+    "-milestone:nope": [1, 2, 3, 4],
+    "-created:>2026-01-01 -comments:>1": [1],
+    "-no:assignee": [1, 2, 3, 4],
+    "-no:label": [1, 2, 3, 4],
+    "-no:milestone": [1, 2, 3, 4],
+    "-no:bogus": [1, 2, 3, 4],
+    "-has:label": [1, 2, 3, 4],
+    "-sort:updated": [1, 2, 3, 4],
+    # with no value
+    "-milestone:": [1, 2, 3, 4],
+    "no:": [1, 2, 3, 4],
+    "-no:": [1, 2, 3, 4],
+    "has:": [1, 2, 3, 4],
+    "-has:": [1, 2, 3, 4],
+    "sort:": [1, 2, 3, 4],
+    "-sort:": [1, 2, 3, 4],
+    "archived:": [1, 2, 3, 4],
+    "language:": [1, 2, 3, 4],
+    "milestone:": [],
     "merged:>2020-01-01": [],
     "reactions:>0": [],
     "commenter:ava": [],
@@ -3690,13 +3732,30 @@ _ISSUE_SEARCH_VALUES = {
     "comments:*": _not_a_number("*"),
     "created:": _not_a_date(""),
     "created: pool": _not_a_date(""),
+    "-created:20261301": _not_a_date("20261301"),
+    "created:>26366": _not_a_date("26366"),
+    "created:2026001": _not_a_date("2026001"),
+    "created:>1577836800": _not_a_date("1577836800"),
     "comments:abc": _not_a_number("abc"),
+    "-comments:abc": _not_a_number("abc"),
     "reactions:abc": _not_a_number("abc"),
+    "-reactions:abc": _not_a_number("abc"),
     "interactions:abc": _not_a_number("abc"),
+    "-interactions:abc": _not_a_number("abc"),
     "comments:": _not_a_number(""),
+    "-comments:": _not_a_number(""),
     "author:nosuchuser": _NO_SUCH_USERS,
+    "-author:nosuchuser": _NO_SUCH_USERS,
     "assignee:nosuchuser": _NO_SUCH_USERS,
+    "-assignee:nosuchuser": _NO_SUCH_USERS,
     "commenter:nosuchuser": _NO_SUCH_USERS,
+    "-commenter:nosuchuser": _NO_SUCH_USERS,
+    "author:": _NO_SUCH_USERS,
+    "-author:": _NO_SUCH_USERS,
+    "assignee:": _NO_SUCH_USERS,
+    "-assignee:": _NO_SUCH_USERS,
+    "commenter:": _NO_SUCH_USERS,
+    "-commenter:": _NO_SUCH_USERS,
     "team:{org}/core": '"{org}/core" is not a valid team name.',
     "team:bogus": '"bogus" is not a valid team name.',
     "project:{org}/1": _NO_SUCH_PROJECT,
@@ -3780,7 +3839,9 @@ def test_github_issue_search_reads_a_qualifiers_value(tmp_path, admin, monkeypat
             for q, want in _ISSUE_SEARCH_VALUES.items()
         }
         expected["assignee:cleo"] = [4] if admin else _NO_SUCH_USERS
+        expected["-assignee:cleo"] = [1, 2, 3] if admin else _NO_SUCH_USERS
         expected["milestone:secret"] = [4] if admin else []
+        expected["-milestone:secret"] = [1, 2, 3]
         answered, refusals = {}, []
         for q in expected:
             r = c.get(
@@ -5854,10 +5915,10 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
     construction; each is asserted below so that the construction is not the only thing saying so.
     Real's description declares no `head` operation (none in the 2026-09-09 read) and neither does
     Backlot's OpenAPI document, so `backlot diff` and the MCP slice have no `HEAD` to read.
-    Atlassian's and Notion's `HEAD` are measured too and answered the same way (see
+    Atlassian's, Notion's and Slack's `HEAD` are measured too and answered the same way (see
     ``test_atlassian_a_head_is_the_get_without_its_body``, which pins the `content-length` Jira and
-    Confluence disagree about, and ``test_notion_a_head_is_the_get_without_its_body``); a vendor
-    whose `HEAD` is not measured answers it 405, Slack's below.
+    Confluence disagree about, ``test_notion_a_head_is_the_get_without_its_body`` and
+    ``test_slack_head_is_the_get_without_its_body_and_trace_is_cloudfronts_page``).
     """
     c, _ = gh_client
     codebase = f"/github/repos/{gh_org}/codebase"
@@ -5932,8 +5993,6 @@ def test_github_a_head_is_the_get_with_the_body_left_off(gh_client, gh_admin_h, 
         body = b"".join(get.iter_raw())
     assert dict(start["headers"])[b"content-length"] == str(len(body)).encode()
     assert sum(len(m.get("body", b"")) for m in sent if m["type"] == "http.response.body") == 0
-    # a vendor whose `HEAD` is not measured is refused as before
-    assert c.head("/slack/api/auth.test", headers=gh_admin_h).status_code == 405
 
 
 #: A `HEAD` on an `/agents/automations` operation, and on an `/agents/repos` or `/agents/tasks`

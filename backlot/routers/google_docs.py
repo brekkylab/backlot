@@ -445,7 +445,7 @@ async def docs_create(request: Request):
       neither `comments` nor a member a tab also carries is refused beside them;
     * a title past `_DOCS_TITLE_UNITS` is refused last."""
     caller = _require(request)
-    query, body = await _query_and_body(request, _DOCS_CREATE_QUERY, _PJ_DOCUMENT)
+    query, body = await _query_and_body(request, _DOCS_CREATE_QUERY, _PJ_DOCUMENT, path_fields=())
     tree, _ = _gmask_select(gerr.first_repeat(request.query_params, "fields"), "docs.Document")
     if _BATCH_OUTER.get() is not None:
         raise gerr.unimplemented()

@@ -19070,6 +19070,72 @@ _RAW = {"valueInputOption": "RAW"}
 _ENTERED = {"valueInputOption": "USER_ENTERED"}
 
 
+def test_editor_requests_refuse_unknown_query_names_before_other_fields(wc, wh, wbook):
+    """Sheets and Docs as measured for `_query_and_body`. An unreadable body drops out entirely."""
+
+    def unknown(name):
+        return (
+            f'Invalid JSON payload received. Unknown name "{name}": Cannot bind query parameter. '
+            f"Field '{name}' could not be found in request message."
+        )
+
+    read = wbook + "/values:batchGetByDataFilter"
+    bogus = unknown("bogus")
+    extra = 'Invalid JSON payload received. Unknown name "zzz": Cannot find field.'
+    nested = extra.replace('"zzz"', "\"zzz\" at 'data'")
+    bad_bool = "Invalid value at 'include_grid_data' (TYPE_BOOL), \"nope\""
+    rows = [
+        ("POST", read, "zork=2&bogus=1", b"{}", [unknown("zork"), bogus]),
+        ("POST", read, "bogus=1", b"{", [bogus]),
+        ("POST", read, "quotaUser=q&fields=*&_=1&uploadType=media", b"{}", [unknown("uploadType")]),
+        (
+            "POST",
+            wbook + ":getByDataFilter",
+            "includeGridData=nope&bogus=1",
+            b"{}",
+            [bogus, bad_bool],
+        ),
+        (
+            "POST",
+            wbook + ":getByDataFilter",
+            "includeGridData=nope&bogus=1",
+            b'{"zzz":1}',
+            [bogus, extra, bad_bool],
+        ),
+        ("PUT", wbook + "/values/A1", "bogus=1", b'{"zzz":1}', [bogus, nested]),
+        ("POST", wbook + "/values/A1:append", "bogus=1", b'{"zzz":1}', [bogus, nested]),
+        ("POST", wbook + "/values:batchUpdate", "bogus=1", b'{"zzz":1}', [bogus, extra]),
+        (
+            "POST",
+            wbook + "/values:batchUpdateByDataFilter",
+            "bogus=1",
+            b'{"zzz":1}',
+            [bogus, extra],
+        ),
+        ("POST", "/docs/v1/documents", "documentId=x&bogus=1", b'{"zzz":1}', [bogus, extra]),
+    ]
+    got = []
+    expected = []
+    for method, url, query, body, messages in rows:
+        response = wc.request(method, f"{url}?{query}", headers=wh["admin"], content=body)
+        error = response.json().get("error", {})
+        details = error.get("details", [{}])[0].get("fieldViolations", [])
+        got.append(
+            (
+                response.status_code,
+                error.get("message"),
+                error.get("status"),
+                details,
+                "errors" in error,
+            )
+        )
+        violations = [{"description": text} for text in messages]
+        if bad_bool in messages:
+            violations[-1]["field"] = "include_grid_data"
+        expected.append((400, "\n".join(messages), "INVALID_ARGUMENT", violations, False))
+    assert got == expected
+
+
 def _read_back(wc, h, wbook, rng, **params):
     r = wc.get(f"{wbook}/values/{quote(rng, safe='')}", headers=h, params=params)
     assert r.status_code == 200, r.text

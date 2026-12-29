@@ -362,7 +362,8 @@ class _Writer:
     Errors go to ``errors`` as ``(location or None, message)`` in the order they happen, which is
     the body's."""
 
-    def __init__(self, root: Message):
+    def __init__(self, root: Message, body_field: str | None = None):
+        self.body_field = body_field
         self.root = root
         self.result: dict = {}
         self.stack: list[_Frame] = []
@@ -372,6 +373,11 @@ class _Writer:
     def _invalid_name(self, location: str, name: str, message: str) -> None:
         at = f" at '{location}'" if location else ""
         text = f'Invalid JSON payload received. Unknown name "{name}"{at}: {message}'
+        # On Sheets update and append the message names the wrapper, but an unknown
+        # name at the root of the supplied body has no field in the violation
+        # (the measurements at `_query_and_body`).
+        if self.body_field == location == "data" and message == "Cannot find field.":
+            location = ""
         self.errors.append((location or None, text))
 
     def _invalid_value(self, location: str, type_name: str, value: str) -> None:
@@ -973,7 +979,7 @@ def read(body: bytes, message: Message, *, field: str | None = None) -> dict:
         # A request whose body is one of its fields (`body: "data"` in the discovery document):
         # real names that field in every refusal, `Unknown name "bogus" at 'data'`.
         tree = _Members([(field, tree)])
-    writer = _Writer(message)
+    writer = _Writer(message, body_field=field)
     _walk(writer, tree)
     if writer.errors:
         raise gerr.invalid_field_values(writer.errors)

@@ -8053,8 +8053,31 @@ def _typed_query(request: Request, readers: dict) -> dict[str, list]:
     return parsed
 
 
+# The system parameters from the measurement at `_query_and_body`. key is a
+# credential parameter, not an unknown name. uploadType, unlike upload_protocol,
+# is unknown. Keep accepting the cache buster _ seen on the editor reads.
+_EDITOR_SYSTEM_PARAMS = {
+    "$.xgafv",
+    "_",
+    "access_token",
+    "alt",
+    "callback",
+    "fields",
+    "key",
+    "oauth_token",
+    "prettyPrint",
+    "quotaUser",
+    "upload_protocol",
+}
+
+
 async def _query_and_body(
-    request: Request, readers: dict, message: protojson.Message, *, field: str | None = None
+    request: Request,
+    readers: dict,
+    message: protojson.Message,
+    *,
+    field: str | None = None,
+    path_fields: tuple[str, ...] | None = None,
 ) -> tuple[dict, dict]:
     """``(query, body)`` of an editor POST or PUT: each typed query parameter in ``readers`` by
     its last repeat (``None`` when absent), and the body read into ``message``.
@@ -8064,22 +8087,51 @@ async def _query_and_body(
     getByDataFilter, and 2026-10-28 on Docs' create: with both refused, one 400 lists the body's
     refusals and then the query's -- ``Invalid value at 'data.values' (…), "x"`` then
     ``Invalid value at 'include_values_in_response' (TYPE_BOOL), "on"`` -- an unknown body name
-    among them; with both set, the query's value is the one used. A body refused as a whole
-    (`protojson.whole`) is answered alone."""
+    among them; with both set, the query's value is the one used.
+
+    Measured 2026-10-31 on those seven routes: unknown names come first in query order,
+    and alone if the body cannot be parsed. Pass the fields bound by the path on these
+    routes only. A dotted name can bind below a message field, as on Docs create."""
+    unknown = []
+    if path_fields is not None:
+        for name in request.query_params:
+            root = name.partition(".")[0]
+            if (
+                name in _EDITOR_SYSTEM_PARAMS
+                or root in readers
+                or root in path_fields
+                or message.find(root)
+            ):
+                continue
+            unknown.append(
+                (
+                    None,
+                    f'Invalid JSON payload received. Unknown name "{name}": '
+                    f"Cannot bind query parameter. Field '{name}' could not be found in request message.",
+                )
+            )
+
     raw = await request.body()
+    parsed = {}
+    refused = []
     try:
         parsed = _typed_query(request, readers)
     except gerr.GoogleError as exc:
         refused = gerr.field_violations(exc)
-        try:
-            protojson.read(raw, message, field=field)
-        except gerr.GoogleError as body_exc:
-            if protojson.whole(body_exc):
-                raise body_exc from None
-            raise gerr.invalid_field_values(gerr.field_violations(body_exc) + refused) from None
-        raise
+    try:
+        body = protojson.read(raw, message, field=field)
+    except gerr.GoogleError as exc:
+        if protojson.whole(exc):
+            if unknown:
+                raise gerr.invalid_field_values(unknown) from None
+            raise
+        if not unknown and not refused:
+            raise
+        raise gerr.invalid_field_values(unknown + gerr.field_violations(exc) + refused) from None
+    if unknown or refused:
+        raise gerr.invalid_field_values(unknown + refused)
     query = {name: (values[-1] if values else None) for name, values in parsed.items()}
-    return query, protojson.read(raw, message, field=field)
+    return query, body
 
 
 # The typed booleans each Drive method Backlot serves declares, as the proto field its refusal

@@ -1604,7 +1604,12 @@ async def sheets_values_batch_get_by_data_filter(spreadsheet_id: str, request: R
     `dateTimeRenderOption` number it does not declare reads as `SERIAL_NUMBER`."""
     _sheets_alt(request)
     _require(request)
-    query, body = await _query_and_body(request, _SHEETS_VALUES_FLAGS, _PJ_BATCH_GET_BY_FILTER)
+    query, body = await _query_and_body(
+        request,
+        _SHEETS_VALUES_FLAGS,
+        _PJ_BATCH_GET_BY_FILTER,
+        path_fields=("spreadsheetId", "spreadsheet_id"),
+    )
     tree, _ = _sheets_mask(request, "sheets.BatchGetValuesByDataFilterResponse")
     _row, sheets = _workbook(request, spreadsheet_id)
     render = query["valueRenderOption"]
@@ -1680,7 +1685,12 @@ async def sheets_get_by_data_filter(spreadsheet_id: str, request: Request):
     query's wins (`_query_and_body`)."""
     _sheets_alt(request)
     caller = _require(request)
-    query, body = await _query_and_body(request, _SHEETS_GET_FLAGS, _PJ_GET_BY_FILTER)
+    query, body = await _query_and_body(
+        request,
+        _SHEETS_GET_FLAGS,
+        _PJ_GET_BY_FILTER,
+        path_fields=("spreadsheetId", "spreadsheet_id"),
+    )
     tree, named = _sheets_mask(request, "sheets.Spreadsheet")
     row, sheets = _workbook(request, spreadsheet_id)
     selections = _sheets_selections(body.get("data_filters", []), sheets, values_level=False)
@@ -1811,7 +1821,13 @@ async def _sheets_write_request(
 ) -> tuple[dict, dict]:
     """``(query options, body)`` of a write (`_sheets_write_readers`)."""
     return await _query_and_body(
-        request, _sheets_write_readers(append=append), message, field=field
+        request,
+        _sheets_write_readers(append=append),
+        message,
+        field=field,
+        path_fields=("spreadsheetId", "spreadsheet_id", "range")
+        if field
+        else ("spreadsheetId", "spreadsheet_id"),
     )
 
 

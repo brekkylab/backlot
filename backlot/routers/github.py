@@ -3921,11 +3921,15 @@ _GH_ISSUE_NO: dict[str, Callable[..., bool]] = {
 
 
 def _issue_qualifier_reads(name: str, value: str) -> bool:
-    """Whether an issue search reads this qualifier, rather than searching for it as text."""
+    """Whether an issue search reads this qualifier, rather than searching for it as text.
+
+    With no value, `-milestone:`, `no:`, `-no:`, `has:`, `-has:`, `sort:`, `-sort:`, `archived:`
+    and `language:` each answered 843 beside `repo:psf/requests timeout` (843), so each asks
+    nothing, and `milestone:` answered 0 (measured against api.github.com on 2026-12-28)."""
     key = name.removeprefix("-")
     if key not in _GH_ISSUE_VALUE_QUALS:
         return bool(value)
-    if not value or (name.startswith("-") and key in ("archived", "language")):
+    if name in ("-archived", "-language") or (name == "milestone" and not value):
         return False
     try:
         if key in _GH_ISSUE_DATES:
@@ -3981,7 +3985,7 @@ def _issue_value_tests(conn, quals: dict) -> list[Callable[..., bool]]:
             assigned(v.lower(), negated)
     if titles := {value.lower() for value in quals.get("milestone", [])}:
         tests.append(lambda row: titles == {(row["milestone"] or "").lower()})
-    if excluded := {value.lower() for value in quals.get("-milestone", [])}:
+    if excluded := {value.lower() for value in quals.get("-milestone", []) if value}:
         tests.append(lambda row: (row["milestone"] or "").lower() not in excluded)
     tests += [_GH_ISSUE_NO[v] for v in map(str.lower, quals.get("no", [])) if v in _GH_ISSUE_NO]
     return tests

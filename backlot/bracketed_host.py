@@ -178,7 +178,9 @@ def answer(scope: Scope) -> Response | None:
     if errors.atlassian.owns(path):
         raw_path = scope["raw_path"].decode("latin-1")
         page = errors.atlassian.cdn_refused_host(scope["method"], raw_path)
-        return _page(403, page.encode(), "text/html", close=False)
+        response = _page(403, page.encode(), "text/html", close=False)
+        response.headers.update(errors.atlassian.cloudfront_headers(403, scope["method"], raw_path))
+        return response
     if errors.google.owns(path) or _under(path, "/batch"):
         return _page(400, request_target.GOOGLE_PAGE_1555, "text/html; charset=UTF-8", close=False)
     if any(_under(path, p) for p in ("/notion", "/hubspot", "/linear", "/fireflies")):

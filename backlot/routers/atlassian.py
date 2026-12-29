@@ -723,7 +723,7 @@ def _jira_project_kept(
 
 def _jira_listed_project(request: Request, conn, ids, r, key: str, expand: set[str]) -> dict:
     """One project as `project/search` lists it, with the members `expand` names."""
-    project_id = _jira_project_id(r["name"])
+    project_id = _jira_project_id(conn, r["name"])
     # The members real answers for a classic project with no category, in the order it lists
     # them. Measured 2026-12-02 on the 100 projects ecosystem.atlassian.net lists anonymously:
     # every one classic, with this `expand` and an empty `properties` and with no `entityId` or
@@ -882,9 +882,9 @@ def _project_search_link(request: Request, start: int, limit: int) -> str:
     return f"{_site(request)}/rest/api/3/project/search?{query}"
 
 
-def _jira_project_id(container: str) -> str:
+def _jira_project_id(conn, container: str) -> str:
     """A project's id: the one `project/search` lists and an issue's `fields.project.id` carries."""
-    return str(synth.github_user_id(container))
+    return str(store.atlassian_container_id(conn, "jira", container))
 
 
 def _require_project(request: Request, conn, key: str) -> str:
@@ -907,10 +907,10 @@ def _require_project(request: Request, conn, key: str) -> str:
     """
     ids = auth.visible_ids(request, _jira_caller(request))
     kind = "id" if re.fullmatch(r"[1-9][0-9]{0,17}", key) else "key"
-    rows = store.list_containers(conn, "jira")
     if kind == "id":
-        container = next((r["name"] for r in rows if _jira_project_id(r["name"]) == key), None)
+        container = store.atlassian_container_by_id(conn, "jira", key)
     else:
+        rows = store.list_containers(conn, "jira")
         container = next((r["name"] for r in rows if _project_key(conn, r["name"]) == key), None)
     # The `ids is None` short-circuit mirrors `github._repo_visible`, where it is load-bearing: a
     # `subtype: repo` record creates a container holding no document, and the admin keeps the repo
@@ -954,7 +954,8 @@ def _jira_role_link(request: Request, container: str) -> str:
     the request names the project. Measured with an administrator's credential for a project keyed
     `SCRUM`: real's role list linked `…/project/10000/role/10005` on 2026-10-14, and its read of
     `project/SCRUM/role/10005` gave that same `self` on 2026-10-16."""
-    return f"{_site(request)}/rest/api/3/project/{_jira_project_id(container)}/role/{_JIRA_ROLE}"
+    pid = _jira_project_id(auth.conn(request), container)
+    return f"{_site(request)}/rest/api/3/project/{pid}/role/{_JIRA_ROLE}"
 
 
 @router.get("/rest/api/3/project/{key}/role")
@@ -1103,7 +1104,7 @@ async def jira_project_role(
         "id": role,
         "description": _JIRA_ROLE_DESCRIPTION,
         "actors": actors,
-        "scope": {"type": "PROJECT", "project": {"id": _jira_project_id(container)}},
+        "scope": {"type": "PROJECT", "project": {"id": _jira_project_id(conn, container)}},
     }
 
 
@@ -2721,9 +2722,7 @@ def _project_from_jql(conn, jql: str, request: Request | None = None) -> set[str
         for value in values:
             container = _jira_container_for_key(conn, value, request)
             if container is None:
-                rows = store.list_containers(conn, "jira")
-                ids = {_jira_project_id(r["name"]): r["name"] for r in rows}
-                container = ids.get(value)
+                container = store.atlassian_container_by_id(conn, "jira", value)
             if container is not None:
                 found.add(container)
         return found
@@ -4015,7 +4014,7 @@ def _jira_issue(
     site = _site(request)
     created, updated = _jira_times(row)
     pkey = _project_key(conn, row["project"])
-    project_id = _jira_project_id(row["project"])
+    project_id = _jira_project_id(conn, row["project"])
     reporter = _jira_actor(row["reporter_email"] or row["author_email"], site)
     creator = _jira_actor(row["author_email"], site)
     assignee = _jira_actor(row["assignee_email"], site) if row["assignee_email"] else None
@@ -4658,11 +4657,12 @@ def _space(request: Request, conn, container: str, expand: str, *, listed: bool)
     expanded = _SPACE_EXPANSIONS & wanted.keys()
     if home_row is None:
         expanded -= {"homepage"}
+    space_id = store.atlassian_container_id(conn, "confluence", container)
     space = {
-        "id": synth.github_user_id(container),
+        "id": space_id,
         "ari": (
             f"ari:cloud:confluence:{synth.atlassian_cloud_id(get_settings().org_name)}"
-            f":space/{synth.github_user_id(container)}"
+            f":space/{space_id}"
         ),
         "key": key,
         "alias": key,
@@ -4964,7 +4964,7 @@ async def confluence_v2_page_get(
         },
         "position": None,
         "id": str(cid),
-        "spaceId": str(synth.github_user_id(row["space"])),
+        "spaceId": str(store.atlassian_container_id(conn, "confluence", row["space"])),
         "body": body,
         "status": "current",
         "title": row["title"],
@@ -4996,15 +4996,8 @@ async def confluence_v2_space_get(
     )
     conn = auth.conn(request)
     ids = auth.visible_ids(request, caller)
-    container = next(
-        (
-            r["name"]
-            for r in _reachable_spaces(conn, ids)
-            if synth.github_user_id(r["name"]) == parsed_id
-        ),
-        None,
-    )
-    if container is None:
+    container = store.atlassian_container_by_id(conn, "confluence", str(parsed_id))
+    if container is None or not any(r["name"] == container for r in _reachable_spaces(conn, ids)):
         raise errors_atlassian.v2_not_found("space", parsed_id)
     key = synth.confluence_space_key(container)
     home_row = _space_homepage_row(request, conn, container)

@@ -3124,6 +3124,24 @@ class _Loader:
         surface reads it from (``store.linear_team_keys``). It is also what the next
         ``--append`` seeds its prefix maps from, which is the only record of what this run decided
         -- an identifier cannot say whether its prefix was the corpus's or Backlot's."""
+        # Jira Cloud project/search and Confluence Cloud v2 spaces (2026-12-28)
+        # list distinct numeric ids within each service. Keep ids already issued
+        # on earlier imports, even when only some of those names occur again.
+        atlassian_ids = {}
+        for source in ("jira", "confluence"):
+            table, column = store.GROUPING[source]
+            ids = dict(self.conn.execute(f"SELECT {column}, served_id FROM {table}"))
+            taken = set(ids.values())
+            for src, name in self.containers:
+                if src != source or name in ids:
+                    continue
+                candidate = synth.github_user_id(name)
+                while candidate in taken:
+                    candidate += 1
+                ids[name] = candidate
+                taken.add(candidate)
+            atlassian_ids[source] = ids
+
         for (src, name), group_id in self.containers.items():
             gtable, gcol = store.GROUPING[src]
             if src == "linear":
@@ -3171,9 +3189,20 @@ class _Loader:
                 # (idx_jira_projects_key) that OR REPLACE would resolve by deleting the other
                 # project's row.
                 self.conn.execute(
-                    f"INSERT INTO {gtable}({gcol}, key, group_id) VALUES (?,?,?) "
+                    f"INSERT INTO {gtable}({gcol}, key, group_id, served_id) VALUES (?,?,?,?) "
                     f"ON CONFLICT({gcol}) DO UPDATE SET key=excluded.key, group_id=excluded.group_id",
-                    (name, self.jira_prefixes.get(name) or synth.jira_project_key(name), group_id),
+                    (
+                        name,
+                        self.jira_prefixes.get(name) or synth.jira_project_key(name),
+                        group_id,
+                        atlassian_ids[src][name],
+                    ),
+                )
+            elif src == "confluence":
+                self.conn.execute(
+                    f"INSERT INTO {gtable}({gcol}, group_id, served_id) VALUES (?,?,?) "
+                    f"ON CONFLICT({gcol}) DO UPDATE SET group_id=excluded.group_id",
+                    (name, group_id, atlassian_ids[src][name]),
                 )
             else:
                 self.conn.execute(

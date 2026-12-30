@@ -17693,6 +17693,8 @@ _GMAIL_STRAY_QUOTE_ROWS = [
     ("x(probe-label:inbox)", []),
     ("from:me (probe-label:inbox)", []),
     ("-(probe-label:inbox)", ["plan", "lunch"]),
+    ("(NOT probe-label:inbox)", ["plan", "lunch"]),
+    ("-(from:me probe-label:inbox)", ["plan", "lunch"]),
     ('probe-subject:" from:me', []),
     ("probe-(from:me)", []),
     ('from:" from:me', ["lunch"]),

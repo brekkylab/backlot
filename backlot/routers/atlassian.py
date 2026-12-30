@@ -3045,11 +3045,7 @@ def _assignee_history_from_jql(
 
 #: What a value of each field is read as: a key of letters, digits and `_`, a `-` and a number, or
 #: a numeric id. A value of another shape leaves its clause unread.
-_JQL_KEY_VALUE = {
-    "key": re.compile(r"[A-Za-z][A-Za-z0-9_]*-[0-9]+", re.ASCII),
-    "issuekey": re.compile(r"[A-Za-z][A-Za-z0-9_]*-[0-9]+", re.ASCII),
-    "id": re.compile(r"[0-9]+", re.ASCII),
-}
+_JQL_KEY_VALUE = re.compile(r"(?:[A-Za-z][A-Za-z0-9_]*-)?[0-9]+", re.ASCII)
 
 
 def _key_from_jql(jql: str):
@@ -3065,25 +3061,25 @@ def _key_from_jql(jql: str):
     its number, or `0N`, none; `key not in (K)` and `id not in (N)` kept the five others, and
     `issuekey not in (K, L)` the four others.
 
-    So a key value is compared upper-cased, as stored keys are, and an id value as spelled. Read
-    beyond those: each clause narrows the answer, as `AND` does. Left unread: the range operators,
-    `is`, a function call, and a value that is not a key under `key` or `issuekey` or not a number
-    under `id` (`EMPTY` and `null` among them)."""
-    clauses = _jql_value_clauses(jql, _JQL_KEY_VALUE)
-    tests = [
-        (field == "id", values, negate)
-        for field, values, negate in clauses
-        if all(_JQL_KEY_VALUE[field].fullmatch(value) for value in values)
-    ]
-    if not tests:
-        return None
+    On 2026-12-01, `key = 10006` and `id = SCRUM-7` both kept SCRUM-7, whose id was 10006.
+    `key is EMPTY`, `key = EMPTY` and `key = null` kept none and `key is not EMPTY` all six.
 
-    def named(row, by_id: bool, values: list[str]) -> bool:
-        if by_id:
-            return str(row["numeric_id"]) in values
-        return row["key"] in (value.upper() for value in values)
+    Each issue has both a key and an id. Compare keys without case and ids as spelled. Leave
+    range operators, function calls and values of other shapes unread."""
 
-    return lambda row: all(named(row, by_id, values) != negate for by_id, values, negate in tests)
+    def names(row):
+        return {row["key"].lower(), str(row["numeric_id"])}
+
+    fields = dict.fromkeys(("key", "issuekey", "id"), names)
+    clauses = _jql_value_clauses(jql, fields, empty_as_none=True)
+    return _jql_members_test(
+        [
+            clause
+            for clause in clauses
+            if all(v is None or _JQL_KEY_VALUE.fullmatch(v) for v in clause[1])
+        ],
+        fields,
+    )
 
 
 def _jql_word(tokens, i: int) -> str | None:

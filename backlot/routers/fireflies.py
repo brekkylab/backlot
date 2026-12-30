@@ -128,6 +128,7 @@ def _auth_failed(seen: dict[str, str], message: str) -> Response:
 
 _FRIENDLY = {
     "invalid_arguments": True,
+    "service_unavailable": True,
     "INTERNAL_SERVER_ERROR": False,
     "not_in_team": True,
     "object_not_found": True,

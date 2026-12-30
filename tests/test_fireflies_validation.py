@@ -478,35 +478,37 @@ def test_fireflies_measured_validation_boundaries(fireflies_http, arguments):
         'channel_id: "x", date: 300000000000000',
     ],
 )
-def test_fireflies_date_outside_the_years_0_to_9999_is_an_internal_error(fireflies_http, arguments):
+def test_fireflies_date_outside_the_years_0_to_9999_returns_service_unavailable(
+    fireflies_http, arguments
+):
     response = _query(fireflies_http, arguments)
     assert response.status_code == 200
     body = response.json()
     assert body["data"]["transcripts"] is None
     (error,) = body["errors"]
     assert list(error) == ["friendly", "message", "locations", "path", "code", "extensions"]
-    assert list(error["extensions"]) == ["code", "correlationId", "status"]
+    assert list(error["extensions"]) == ["code", "correlationId", "status", "helpUrls"]
     assert re.fullmatch(r"[A-Za-z0-9]{8}", error["extensions"].pop("correlationId"))
     assert error == {
-        "friendly": False,
-        "message": "Something unexpected happened. Please try again",
+        "friendly": True,
+        "message": "A required service is temporarily unavailable. Please try again later.",
         "locations": [{"line": 1, "column": 3}],
         "path": ["transcripts"],
-        "code": "INTERNAL_SERVER_ERROR",
-        "extensions": {"code": "INTERNAL_SERVER_ERROR", "status": 500},
+        "code": "service_unavailable",
+        "extensions": {"code": "service_unavailable", "status": 503, "helpUrls": []},
     }
 
 
-def test_fireflies_empty_address_in_a_plural_filter_is_an_internal_error(fireflies_http):
-    """A member that is exactly ``""`` is the 500 where nothing is refused; a blank one, and an
+def test_fireflies_empty_address_in_a_plural_filter_returns_service_unavailable(fireflies_http):
+    """A member that is exactly ``""`` is the 503 where nothing is refused; a blank one, and an
     empty one beside an address that is not one, are refused as ``_validate_transcripts`` records."""
-    internal = (False, "INTERNAL_SERVER_ERROR", 500, None)
+    unavailable = (True, "service_unavailable", 503, None)
     rows = [
-        ('organizers: [""]', internal),
-        ('participants: [""]', internal),
-        ('organizers: ["", "a@b.co"]', internal),
-        ('organizers: ["a@b.co", ""]', internal),
-        ('organizers: [""], participants: [""]', internal),
+        ('organizers: [""]', unavailable),
+        ('participants: [""]', unavailable),
+        ('organizers: ["", "a@b.co"]', unavailable),
+        ('organizers: ["a@b.co", ""]', unavailable),
+        ('organizers: [""], participants: [""]', unavailable),
         ('organizers: [" "]', "organizers"),
         ('organizers: ["", "nope"]', "organizers"),
         ('organizers: ["nope", ""]', "organizers"),
@@ -529,14 +531,15 @@ def test_fireflies_empty_address_in_a_plural_filter_is_an_internal_error(firefli
                 error["message"],
                 error["locations"],
                 error["path"],
-                list(extensions)[:3],
+                list(extensions),
+                extensions["helpUrls"],
                 extensions["code"] == error["code"],
                 bool(re.fullmatch(r"[A-Za-z0-9]{8}", extensions["correlationId"])),
             )
         )
     assert answers == [
         expected
-        if expected is internal
+        if expected is unavailable
         else (True, "invalid_arguments", 400, {"fields": [_field(expected, _email(expected))]})
         for _arguments, expected in rows
     ]
@@ -545,12 +548,17 @@ def test_fireflies_empty_address_in_a_plural_filter_is_an_internal_error(firefli
             200,
             {"transcripts": None},
             ["friendly", "message", "locations", "path", "code", "extensions"],
-            "Something unexpected happened. Please try again"
-            if expected is internal
+            "A required service is temporarily unavailable. Please try again later."
+            if expected is unavailable
             else "Invalid argument(s) were provided",
             [{"line": 1, "column": 3}],
             ["transcripts"],
-            ["code", "correlationId", "status"],
+            ["code", "correlationId", "status", "helpUrls"]
+            if expected is unavailable
+            else ["code", "correlationId", "status", "metadata", "helpUrls"],
+            []
+            if expected is unavailable
+            else ["https://docs.fireflies.ai/miscellaneous/error-codes#invalid_arguments"],
             True,
             True,
         )

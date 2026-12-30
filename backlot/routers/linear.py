@@ -51,6 +51,7 @@ from backlot import auth, express_http
 from backlot.config import get_settings
 from backlot.graphql import apollo_http, engine, node_utf8, v8_json
 from backlot.graphql import body as request_body
+from backlot.graphql.linear_complexity import complexity
 from backlot.graphql.linear_resolvers import build_engine
 from backlot.routers import sent_path
 
@@ -325,7 +326,11 @@ async def _apollo_server(request: Request) -> Response:
     if caller is None:
         if _introspection_only(resolved):
             return _answer(
-                seen, ENGINE.run(resolved, variables_in_a_plain_object=True), payload, request
+                seen,
+                ENGINE.run(resolved, variables_in_a_plain_object=True),
+                payload,
+                request,
+                operation=resolved,
             )
         return _answer(seen, None, payload)
     key = auth.api_key_token(request)
@@ -349,6 +354,7 @@ async def _apollo_server(request: Request) -> Response:
         payload,
         request,
         key,
+        resolved,
     )
 
 
@@ -613,6 +619,7 @@ def _answer(
     payload: Any,
     request: Request | None = None,
     key: str | None = None,
+    operation: engine.Operation | None = None,
 ) -> Response:
     """Apollo Server's answer to ``result`` in Linear's envelope (:func:`_envelope`), or Linear's
     401 where ``result`` is ``None``, in the media type
@@ -621,8 +628,10 @@ def _answer(
     them did from api.linear.app on 2026-10-25 and 2026-10-26 (UTC). ``request``, passed where
     ``result`` is a run, is given ``result.raised`` as ``graphql_raised``, and the answer takes one
     from the :class:`RequestBudget` of ``key``, the API key that resolved, or of the address with
-    none, and reports it, but for the 406, which carried no `x-ratelimit-requests-*` header on any
-    of the 29 api.linear.app answered on 2026-10-25 and 2026-10-26 (UTC)."""
+    none, and the :func:`~backlot.graphql.linear_complexity.complexity` of ``operation`` where it
+    ran rather than had its variables refused, and reports both, but for the 406, which carried no
+    `x-ratelimit-requests-*` header on any of the 29 api.linear.app answered on 2026-10-25 and
+    2026-10-26 (UTC)."""
     if request is not None:
         request.state.graphql_raised = result.raised
     media_type = apollo_http.response_type(seen.get("accept"))
@@ -641,7 +650,8 @@ def _answer(
         media_type=_as_express_sends(media_type or apollo_http.JSON),
     )
     if request is not None and not not_acceptable:
-        response.headers.update(RequestBudget.of(request.app).take(request, key))
+        cost = None if result.refusals else complexity(ENGINE.schema, operation)
+        response.headers.update(RequestBudget.of(request.app).take(request, key, cost))
     return response
 
 
@@ -649,6 +659,8 @@ def _answer(
 #: `x-ratelimit-requests-limit` read on 2026-10-25 and 2026-10-26 (UTC). Linear's rate-limiting
 #: page says 2,500 and 600.
 _REQUESTS_AN_HOUR = {True: 2500, False: 1200}
+#: The points an hour, as `x-ratelimit-complexity-limit` read on 2026-10-26 (UTC).
+_COMPLEXITY_AN_HOUR = {True: 3_000_000, False: 100_000}
 
 
 class RequestBudget:
@@ -664,11 +676,18 @@ class RequestBudget:
     which the measurement did not vary. Past the limit api.linear.app answers a 429 that takes
     nothing: once the bucket of a caller with no credential was spent, ten more requests drew it,
     and one sent 13.8 seconds after the last served was served with `x-ratelimit-requests-remaining`
-    3, on 2026-10-27 (UTC). This serves past the limit, so the level stops at 0."""
+    3, on 2026-10-27 (UTC). This serves past the limit, so the level stops at 0.
+
+    A second bucket holds the caller's points, from which each answer to a document Linear ran takes
+    its `x-complexity`. api.linear.app's `x-ratelimit-complexity-remaining` fell by it on each of 95
+    answers with a key on 2026-10-31 (UTC), and rose by 833 or 834 about once a second, 3,000,000 an
+    hour, where `x-ratelimit-requests-remaining` rose by one at a time: this one refills as the
+    clock's second turns. Its reset was the requests' own."""
 
     def __init__(self, clock: Callable[[], float] = time.time):
         self.clock = clock
         self._buckets: dict[str, tuple[float, float]] = {}
+        self._points: dict[str, tuple[float, float]] = {}
 
     @staticmethod
     def of(app) -> "RequestBudget":
@@ -678,21 +697,46 @@ class RequestBudget:
             budget = app.state.linear_requests = RequestBudget()
         return budget
 
-    def take(self, request: Request, key: str | None) -> dict[str, str]:
+    def take(
+        self, request: Request, key: str | None, complexity: int | None = None
+    ) -> dict[str, str]:
         """The three `x-ratelimit-requests-*` headers once one request is taken from the bucket of
-        the API key ``key``, or where it is None, of the address ``request`` came from."""
+        the API key ``key``, or where it is None, of the address ``request`` came from, and
+        `x-complexity` and the three `x-ratelimit-complexity-*` once ``complexity`` is taken from
+        its points, unless it is None."""
         limit = _REQUESTS_AN_HOUR[key is not None]
         address = request.client.host if request.client else ""
         caller = key if key is not None else f"address:{address}"
         now = self.clock()
-        level, then = self._buckets.get(caller, (float(limit), now))
-        level = min(float(limit), level + (now - then) * limit / 3600) - 1
-        self._buckets[caller] = (max(level, 0.0), now)
-        return {
+        reset = str(int((now + 3600) * 1000))
+        headers = {
             "x-ratelimit-requests-limit": str(limit),
-            "x-ratelimit-requests-remaining": str(max(math.floor(level), 0)),
-            "x-ratelimit-requests-reset": str(int((now + 3600) * 1000)),
+            "x-ratelimit-requests-remaining": self._taken(self._buckets, caller, limit, 1, now),
+            "x-ratelimit-requests-reset": reset,
         }
+        if complexity is not None:
+            limit = _COMPLEXITY_AN_HOUR[key is not None]
+            second = math.floor(now)
+            headers |= {
+                "x-complexity": str(complexity),
+                "x-ratelimit-complexity-limit": str(limit),
+                "x-ratelimit-complexity-remaining": self._taken(
+                    self._points, caller, limit, complexity, second
+                ),
+                "x-ratelimit-complexity-reset": reset,
+            }
+        return headers
+
+    @staticmethod
+    def _taken(
+        buckets: dict[str, tuple[float, float]], caller: str, limit: int, cost: int, now: float
+    ) -> str:
+        """The level of ``caller``'s bucket, rounded down, once it has refilled to ``now`` and
+        ``cost`` is taken."""
+        level, then = buckets.get(caller, (float(limit), now))
+        level = max(min(float(limit), level + (now - then) * limit / 3600) - cost, 0.0)
+        buckets[caller] = (level, now)
+        return str(math.floor(level))
 
 
 def _variables_read(payload: Any) -> Any:

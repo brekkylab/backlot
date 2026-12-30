@@ -1145,7 +1145,8 @@ answers a token that belongs to no Enterprise organization.
 does not list, answer `method_deprecated` with real's message, and `invalid_auth` to a credential
 that does not resolve. Any other name is `unknown_method` with `req_method`, whatever the
 credential, `oauth.token` and the `apps.permissions` methods among them, and a path holding a byte
-other than an ASCII letter, a digit or `.` is real's HTML 404 page. A body real refuses is refused
+other than an ASCII letter, a digit or `.` is real's HTML 404 page, but for the escapes and the path
+endings `backlot.routers.slack.path_escape_or_redirect` answers. A body real refuses is refused
 ahead of the credential and of `unknown_method`, and not read on a path that names no method. Under
 `PUT`, `PATCH`, `DELETE` and `OPTIONS` a body is refused only for a name (`invalid_arg_name`,
 `invalid_array_arg`).
@@ -1155,11 +1156,9 @@ Real answers these otherwise. A caller whose token resolves is left to the route
 scopes or organization, but for those that answer `invalid_code`. `blocks.validate`, `oauth.v2.exchange` and
 `tooling.tokens.rotate`, whose answer turns on the arguments sent, are left to the router, but for a
 credential sent that does not resolve, which the first and last refuse as any method does, and a
-`GET` of `blocks.validate`, which is `unsupported_http_method`; so are a path ending in `/`, the
-names `.` and `..`, and a name after two `/`s or a `\`, which real reads as that name. A name
-holding a byte real's front end answers itself, or ending in one real drops from a name's end, gets
-real's 404 page (`backlot.routers.slack._METHOD_NAME` lists those measured), but for a `%2F` or
-`%5C` before a method's name, and a `%2F` at its end, which leave the path to the router.
+`GET` of `blocks.validate`, which is `unsupported_http_method`. A `.` or `..` segment ahead of a
+method's name gets real's 404 page, where real reads the path with the segment resolved, and
+`/api/..` gets a page with nothing on it, where real serves Slack's home page.
 
 A POST whose form or multipart type names a charset is answered with real's `superfluous_charset`
 warning, and one with a body under any other type that names none with `missing_charset`, each in

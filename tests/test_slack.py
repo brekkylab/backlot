@@ -5037,6 +5037,9 @@ def test_slack_answers_a_query_string_as_real_does(client, tokens_yaml):
 
 _PAGE = "<real's 404 page>"
 _FILE_NOT_FOUND = "<Apache's 404 page>"
+_FORBIDDEN = "<Apache's 403 page>"
+_EMPTY_400 = "<empty 400>"
+_HOME = "<Slack's home page>"
 _LEFT = "<the router's 404>"
 _RETIRED_MESSAGE = (
     "[ERROR] This method is retired and can no longer be used. Please use {} instead. Learn more: "
@@ -5279,22 +5282,60 @@ _NO_ROUTE_ROWS = [
     ("POST", "/nonexistent.method", None, _FORM, b"{}", "invalid_form_data"),
     # a token that resolves on a method the measurement above covers is answered `missing_scope`,
     # and on one it did not measure is left to the router, as are a method of
-    # `slack._ANSWERED_BY_ARGUMENTS`, a path ending in `/`, the dot segments, a name after a `/`
-    # or `\\` sent escaped
+    # `slack._ANSWERED_BY_ARGUMENTS`
     ("GET", "emoji.list", "admin", None, None, _missing_scope_answer("emoji.list")),
     ("GET", "files.getUploadURLExternal", "admin", None, None, _LEFT),
     ("POST", "blocks.validate", None, _FORM, b"", _LEFT),
     *((verb, "blocks.validate", None, None, None, _LEFT) for verb in ("PUT", "PATCH", "DELETE")),
     ("POST", "tooling.tokens.rotate", None, _FORM, b"refresh_token=xoxe-1-bogus", _LEFT),
     ("GET", "oauth.v2.exchange", "bogus", None, None, _LEFT),
-    ("GET", "emoji.list/", None, None, None, _LEFT),
-    ("GET", "%2E", None, None, None, _LEFT),
-    ("GET", "%2E%2E", None, None, None, _LEFT),
-    ("GET", "%2Fapi.test", None, None, None, _LEFT),
-    ("GET", "%5Capi.test", None, None, None, _LEFT),
-    ("GET", "/%2Fapi.test", None, None, None, _LEFT),
-    ("POST", "%2E", None, None, b"{}", _LEFT),
-    ("POST", "%2E%2E", None, None, b"{}", _LEFT),
+    # trailing slash, dot segments and runs with no name (`slack.path_escape_or_redirect`)
+    ("GET", "emoji.list/", None, None, None, (301, "/slack/api/emoji.list")),
+    ("GET", "auth.test/?a=1", None, None, None, (301, "/slack/api/auth.test?a=1")),
+    ("POST", "api.test/?a=1", None, _FORM, b"", (301, "/slack/api/api.test?a=1")),
+    ("GET", "nonexistent.method/", None, None, None, (301, "/slack/api/nonexistent.method")),
+    ("GET", "//api.test/?a=1", None, None, None, (301, "/slack/api/api.test?a=1")),
+    ("GET", "///api.test/", None, None, None, (301, "/slack/api/api.test")),
+    ("GET", "\\api.test/", None, None, None, (301, "/slack/api/api.test")),
+    ("POST", "//api.test/", None, _FORM, b"", (301, "/slack/api/api.test")),
+    ("GET", "//nonexistent.method/", None, None, None, (301, "/slack/api/nonexistent.method")),
+    ("GET", "//?a=1", None, None, None, (301, "/slack/api?a=1")),
+    ("GET", "///", None, None, None, (301, "/slack/api")),
+    ("GET", "\\", None, None, None, (301, "/slack/api")),
+    ("GET", "%2E?a=1", None, None, None, (301, "/slack/api?a=1")),
+    ("POST", "%2E", None, None, b"{}", (301, "/slack/api")),
+    ("GET", "//%2E", None, None, None, (301, "/slack/api")),
+    ("GET", "//%2E%2E", None, None, None, (301, "/slack/api")),
+    ("GET", "a-b/", None, None, None, (301, "/slack/api/a-b")),
+    ("GET", "a/b.c/", None, None, None, (301, "/slack/api/a/b.c")),
+    ("GET", "", None, None, None, (301, "/slack/api")),
+    ("GET", "api.test/%2E", None, None, None, (301, "/slack/api/api.test")),
+    ("GET", "api.test/%2E%2E", None, None, None, (301, "/slack/api")),
+    ("GET", "api.test\\", None, None, None, (301, "/slack/api/api.test")),
+    ("GET", "%2E%2E/x/", None, None, None, (301, "/slack/x")),
+    ("GET", "a%0Db/", None, None, None, _PAGE),
+    *((verb, "%2E%2E", None, None, None, _HOME) for verb in ("GET", "POST", "PUT", "DELETE")),
+    ("GET", "%2E%2E/", None, None, None, _HOME),
+    # `%2F`, `%5C` and `%3F` in a path (`slack.path_escape_or_redirect`)
+    *(
+        ("GET", path, None, None, None, _EMPTY_400)
+        for path in (
+            "%2Fapi.test",
+            "/%2Fapi.test",
+            "%2F%2Fapi.test",
+            "a%2Fb.c",
+            "api.test%2F",
+            "api.test%2f",
+            "%5Capi.test",
+            "a%5Cb.c",
+            "api.test%5C",
+            "api.test%5c",
+        )
+    ),
+    *(
+        ("GET", path, None, None, None, _FORBIDDEN)
+        for path in ("%3Fapi.test", "a%3Fb.c", "api.test%3F", "api.test%3f")
+    ),
     # `OPTIONS` runs no method, and refuses a name in the query or the body as a `PUT` does
     ("OPTIONS", "nonexistent.method", None, None, None, {"ok": True}),
     ("OPTIONS", "emoji.list", "bogus", None, None, {"ok": True}),
@@ -5327,11 +5368,32 @@ def test_slack_answers_a_path_no_route_serves_as_real_does(client, admin_h):
             url += "?token=xoxb-not-a-real-token"
         if content_type is not None:
             headers["Content-Type"] = content_type
-        r = client.request(verb, url, headers=headers, content=body)
+        r = client.request(verb, url, headers=headers, content=body, follow_redirects=False)
         key = f"{verb} {path} {credential} {content_type} {body!r}"
         if want == _LEFT:
             got[key] = (r.status_code, r.content)
             expected[key] = (404, b'{"detail":"Not Found"}')
+            continue
+        if want == _EMPTY_400:
+            got[key] = (r.status_code, r.headers.get("content-type"), r.content)
+            expected[key] = (400, None, b"")
+            continue
+        if want == _FORBIDDEN:
+            got[key] = (r.status_code, r.headers.get("content-type"), r.content)
+            expected[key] = (403, "text/html; charset=iso-8859-1", slack.FORBIDDEN_PAGE)
+            continue
+        if want == _HOME:
+            got[key] = (r.status_code, r.headers.get("content-type"), r.content)
+            expected[key] = (200, "text/html; charset=utf-8", slack._HOME_PAGE)
+            continue
+        if isinstance(want, tuple) and want[0] == 301:
+            got[key] = (
+                r.status_code,
+                r.headers.get("content-type"),
+                r.headers.get("location"),
+                r.content,
+            )
+            expected[key] = (301, "text/html", f"http://testserver{want[1]}", b"")
             continue
         if want in (_PAGE, _FILE_NOT_FOUND):
             got[key] = (r.status_code, r.headers["content-type"], r.content)
@@ -5428,9 +5490,12 @@ def test_slack_head_is_the_get_without_its_body_and_trace_is_cloudfronts_page(cl
         "emoji.list",
         "nonexistent.method",
         "nonexistent-xyz",
+        "auth.test/",
+        "a%2Fb.c",
+        "a%3Fb.c",
     ):
-        get = client.get(f"/slack/api/{path}", headers=headers)
-        head = client.head(f"/slack/api/{path}", headers=headers)
+        get = client.get(f"/slack/api/{path}", headers=headers, follow_redirects=False)
+        head = client.head(f"/slack/api/{path}", headers=headers, follow_redirects=False)
         # each answer is dated as it is sent, so the two can be a second apart
         del get.headers["date"], head.headers["date"]
         got[path] = (head.status_code, dict(head.headers), head.content)

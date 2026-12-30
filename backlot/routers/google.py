@@ -1167,9 +1167,11 @@ _GMAIL_TRAILING_OPERATOR = re.compile(
 # answers, and `probe-(label:inbox)`, `probe-(in:inbox)` and `probe-(label:inbox` what
 # `label:inbox probe` answers, where `probe-(label:inbox from:me)`, `probe-(label:inbox to:me)`,
 # `probe-(label:inbox -subject:probe)` and `probe-(label:inbox NOT from:me)` answered nothing.
+# On 2026-12-30, `probe-(label:"inbox")` answered nothing too, and `-probe-(label:"inbox")`,
+# `NOT probe-(label:"inbox")`, `-probe-(in:"inbox")` and `-probe-(has:"attachment")` every message.
 _GMAIL_HYPHENED = re.compile(
     r"(?<!\S)((?:NOT[ \t]+(?:-+[ \t]+)*)*)(-*)"
-    r"(?:\w+-+\((?=[^)]*(?<![^\s(])-*(?i:from|to|cc|bcc|subject):)[^)]*\)?"
+    r'(?:\w+-+\((?=[^)]*(?<![^\s(])-*(?i:(?:from|to|cc|bcc|subject):|(?:label|in|has):"))[^)]*\)?'
     r"|(?:\w+-+(?i:from|to|cc|bcc|subject)"
     r"|\w*[^\W\d]\w*-+(?i:label|in|has|after|before|newer|older|newer_than|older_than))"
     r':(?:"[^"]*"?|\S*))'
@@ -1497,14 +1499,19 @@ _GMAIL_GROUP_PIECE = re.compile(
 # for `in:inbox`, `has:attachment`, `is:unread` and `category:promotions`, and for
 # `"probe"-(label:inbox)`, `probe--(label:inbox)`, `probe-(-label:inbox)` and
 # `probe-( label:inbox )`. `--probe-(label:inbox)` answered like `-probe-(label:inbox)`, and
-# `-backlot-probe-(label:inbox)` left out the messages of `label:inbox backlot-probe`. Read the
-# operator first in this group, so a leading minus negates both terms together and NOT flips just
-# the operator. Leave quoted text alone.
+# `-backlot-probe-(label:inbox)` left out the messages of `label:inbox backlot-probe`. The same
+# held for a second pair of brackets (`probe-((label:inbox))`), a missing `)` (`probe-(label:inbox`)
+# and several operators (`-probe-(is:unread label:inbox)` left out those matching all three,
+# `NOT probe-(is:unread label:inbox)` answered `probe label:inbox -label:unread`, and likewise for
+# `probe-(label:inbox has:attachment)`). Read the group's operators first, so a leading minus
+# negates both terms together and NOT flips just the first operator. Leave quoted text alone.
 _GMAIL_JOINED_GROUP = re.compile(
     r'"[^"]*"?|(?<![^ \t\n\r\f\v])(\(*(?:-+|NOT[ \t]+)(?:\([ \t]*)*)(?!NOT-|OR-)'
     r'("[^"]+"|\w+(?:-\w+)*)-+'
-    r"\([ \t]*-*((?i:label|in|has|is|category):[\w-]+)[ \t]*\)(?=[ )\t\n\r\f\v]|$)"
+    r"\([ \t]*-*"
 )
+_GMAIL_JOINED_INNER = re.compile(r"(?:[ \t()]|-*(?i:label|in|has|is|category):[\w-]+)+")
+_GMAIL_JOINED_OP = re.compile(r"(?i:label|in|has|is|category):[\w-]+")
 # The `ops` key holding the inner text of each `-(…)` group of more than one term, whose messages
 # `_gmail_query` leaves out. No operator can be named this, since `_GMAIL_OP` reads a name of word
 # characters.
@@ -2071,12 +2078,44 @@ def _gmail_braces(q: str) -> tuple[str, list[str], list[str]]:
     return "".join(out), any_groups, not_groups
 
 
+def _gmail_rewrite_joined_groups(q: str) -> str:
+    """Rewrite negated word-hyphen-group terms so the group's operators precede the word,
+    including nested brackets, an unclosed group, and several `label:`/`in:`/`has:`/`is:`/
+    `category:` operators (:data:`_GMAIL_JOINED_GROUP`)."""
+    out: list[str] = []
+    pos = 0
+    while (m := _GMAIL_JOINED_GROUP.search(q, pos)) is not None:
+        if m[1] is None:
+            out.append(q[pos : m.end()])
+            pos = m.end()
+            continue
+        open_at = q.index("(", m.end(2))
+        close = _gmail_matching(q, open_at, ")")
+        if close is not None and close < len(q) and q[close] not in " )\t\n\r\f\v":
+            out.append(q[pos : m.end()])
+            pos = m.end()
+            continue
+        inner = q[m.end() :] if close is None else q[m.end() : close - 1]
+        if not (_GMAIL_JOINED_INNER.fullmatch(inner) and _GMAIL_JOINED_OP.search(inner)):
+            out.append(q[pos : m.end()])
+            pos = m.end()
+            continue
+        end = len(q) if close is None else close
+        tail = "" if close is None else ")"
+        inner = inner.rstrip(" \t")
+        out.append(q[pos : m.start()])
+        out.append(f"{m[1]}({inner} {m[2]}{tail}")
+        pos = end
+    out.append(q[pos:])
+    return "".join(out)
+
+
 def _gmail_groups(q: str) -> tuple[str, list[str]]:
     """``q`` with its `(…)` groups read (`_gmail_flatten`), and the inner text of each `-(…)` of
     several terms."""
     if "(" not in q and ")" not in q:
         return q, []
-    q = _GMAIL_JOINED_GROUP.sub(lambda m: m[0] if m[1] is None else f"{m[1]}({m[3]} {m[2]})", q)
+    q = _gmail_rewrite_joined_groups(q)
     out: list[str] = []
     negated: list[str] = []
     _gmail_flatten(_gmail_group_items(q), out, negated)

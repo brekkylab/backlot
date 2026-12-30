@@ -16847,6 +16847,17 @@ _GMAIL_NEGATED_WORD_ROWS = [
     ("NOT plan--(label:inbox)", ["reply"]),
     ("NOT plan-(-label:inbox)", ["reply"]),
     ("NOT plan-( label:inbox )", ["reply"]),
+    ('plan-(label:"inbox")', []),
+    ('-plan-(label:"inbox")', ["plan", "lunch", "reply"]),
+    ('NOT plan-(label:"inbox")', ["plan", "lunch", "reply"]),
+    ('-plan-(in:"inbox")', ["plan", "lunch", "reply"]),
+    ('-plan-(has:"attachment")', ["plan", "lunch", "reply"]),
+    ("plan-((label:inbox))", ["plan"]),
+    ("-plan-((label:inbox))", ["lunch", "reply"]),
+    ("NOT plan-((label:inbox))", ["reply"]),
+    ("plan-(label:inbox", ["plan"]),
+    ("-plan-(label:inbox", ["lunch", "reply"]),
+    ("NOT plan-(label:inbox", ["reply"]),
     ("NOT (plan label:inbox)", []),
     ("label:inbox -plan", []),
     ("label:sent", ["lunch", "reply"]),
@@ -16910,6 +16921,65 @@ def test_gmail_a_negated_word_leaves_out_the_messages_holding_it(tmp_path):
     settings = tiny_corpus(tmp_path, records)
     token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
     rows = _GMAIL_NEGATED_WORD_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
+def test_gmail_a_joined_group_of_several_operators(tmp_path):
+    """A word joined by a hyphen to a group of several `label:`/`in:`/`has:`/`is:`/`category:`
+    operators reads a leading `-` as negating the word and every operator together, and `NOT` as
+    negating only the group's first operator (`_gmail_rewrite_joined_groups`)."""
+    records = [
+        {
+            "source_type": "gmail",
+            "mailbox": "ava",
+            "author_email": "bob@acme.com",
+            "to": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "visibility": "public",
+            **r,
+        }
+        for r in [
+            {
+                "doc_id": "unread",
+                "title": "Unread",
+                "content": "probe note",
+                "label_ids": ["INBOX", "UNREAD"],
+                "created": "2026-10-11T09:00:00Z",
+            },
+            {
+                "doc_id": "read",
+                "title": "Read",
+                "content": "probe file",
+                "label_ids": ["INBOX"],
+                "attachments": [{"filename": "a.txt", "mime": "text/plain", "content": "a"}],
+                "created": "2026-10-12T09:00:00Z",
+            },
+            {
+                "doc_id": "sent",
+                "title": "Sent",
+                "content": "probe copy",
+                "label_ids": ["SENT"],
+                "attachments": [{"filename": "b.txt", "mime": "text/plain", "content": "b"}],
+                "created": "2026-10-13T09:00:00Z",
+            },
+            {
+                "doc_id": "other",
+                "title": "Other",
+                "content": "agenda",
+                "label_ids": ["INBOX", "UNREAD"],
+                "created": "2026-10-14T09:00:00Z",
+            },
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = [
+        ("probe-(is:unread label:inbox)", ["unread"]),
+        ("-probe-(is:unread label:inbox)", ["read", "sent", "other"]),
+        ("NOT probe-(is:unread label:inbox)", ["read"]),
+        ("-probe-(label:inbox has:attachment)", ["unread", "sent", "other"]),
+        ("NOT probe-(label:inbox has:attachment)", ["sent"]),
+    ]
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 

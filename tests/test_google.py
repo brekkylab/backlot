@@ -2808,7 +2808,7 @@ def test_google_batch_dispatches_subrequests(client, admin_h, ro_conn):
     parts = parsed.get_payload()
     assert len(parts) == len(ids)
     for i, (mid, part) in enumerate(zip(ids, parts)):
-        assert part["Content-ID"] == f"<base + {i}>"  # echoed so the client can pair them
+        assert part["Content-ID"] == f"<response-base + {i}>"
         sub = part.get_payload(decode=False)
         assert sub.startswith("HTTP/1.1 200")  # dispatched with the admin token, not 401
         assert mid in sub  # the message JSON came back
@@ -3101,14 +3101,70 @@ def test_google_batch_redirects_a_drive_download_and_refuses_a_sheets_read(
         assert sent.status_code == alone, sent.text
 
 
+def test_google_batch_answers_each_part_for_the_api_the_batch_names(client, admin_h):
+    """A foreign part fails on its own. The shared batch still sends both families' requests."""
+    from email.parser import BytesParser
+
+    drive = "/drive/v3/files/" + _drive_find(client, admin_h, "Brand")["id"]
+    gmail = "/gmail/v1/users/me/profile"
+    targets = [
+        drive,
+        gmail,
+        "/v4/spreadsheets/nosuchid/values/A1",
+        "/sheets/v4/spreadsheets/nosuchid/values/A1",
+        "/drive/v3",
+        "/gmail/v1",
+    ]
+    ids = ["<p0>", "<p1>", "<p2>", "<p3>", "<p4>", "p5"]
+    answered = ["<response-p0>", "<response-p1>", "<response-p2>", "<response-p3>"]
+    answered += ["<response-p4>", "response-p5"]
+    got, expected = [], []
+    for uri, statuses in (
+        (_DRIVE_BATCH, [200, 404, 404, 404, 404, 404]),
+        ("/batch/gmail/v1?quotaUser=7", [404, 200, 404, 404, 404, 404]),
+        ("/batch", [200, 200]),
+    ):
+        payload = "".join(
+            f"--b\r\nContent-Type: application/http\r\nContent-ID: {ids[i]}\r\n\r\n"
+            f"GET {target} HTTP/1.1\r\n\r\n"
+            for i, target in enumerate(targets[: len(statuses)])
+        )
+        r = client.post(
+            uri,
+            headers={**admin_h, "Content-Type": "multipart/mixed; boundary=b"},
+            content=payload + "--b--\r\n",
+        )
+        assert r.status_code == 200, r.text
+        parsed = BytesParser().parsebytes(
+            b"Content-Type: " + r.headers["content-type"].encode() + b"\r\n\r\n" + r.content
+        )
+        for part in parsed.get_payload():
+            head, _, body = part.get_payload().partition("\r\n\r\n")
+            status = int(head.split()[1])
+            got.append(
+                (uri, part["Content-ID"], status, json.loads(body) if status == 404 else None)
+            )
+        for i, status in enumerate(statuses):
+            error = None
+            if status == 404:
+                message = f"URL path: {targets[i]}?quotaUser=7 could not be resolved. Maybe there is an error parsing the batch item."
+                error = {"error": {"code": 404, "message": message, "status": "NOT_FOUND"}}
+                if uri == _DRIVE_BATCH:
+                    error["error"]["errors"] = [
+                        {"message": message, "domain": "global", "reason": "notFound"}
+                    ]
+            expected.append((uri, answered[i], status, error))
+    assert got == expected
+
+
 def test_google_batch_passes_on_no_location_on_the_host_it_sends_parts_to(client, admin_h):
     """`batch` sends its parts to a host nothing answers, so a redirect a route builds from it is
     passed on without its `Location`. A function of its own: a GitHub part is no answer real's
-    Drive batch gives, so it is no row of `_BATCH_ROWS`."""
+    Drive batch gives, so only the shared `/batch` dispatches it."""
     target = "/github/repos/acme/gateway/contents/src/"
     alone = client.get(target, headers=admin_h, follow_redirects=False)
     assert (alone.status_code, "location" in alone.headers) == (302, True)
-    status, lines, _ = _batch_answer(client, admin_h, _DRIVE_BATCH, "GET", target, None, None)
+    status, lines, _ = _batch_answer(client, admin_h, "/batch", "GET", target, None, None)
     assert (status, lines) == (302, ["Content-Type: text/html;charset=utf-8"])
 
 

@@ -1,8 +1,8 @@
 """Atlassian Cloud APIs (read-only): Jira (``/rest/api/3``) and Confluence
 (``/wiki/rest/api``). Client base_url: ``http://<host>/atlassian``.
 
-Auth: HTTP Basic ``email:api_token`` (or Bearer). Jira issue descriptions are ADF;
-Confluence bodies are storage-format XHTML — matching the real APIs.
+Auth: HTTP Basic ``email:api_token`` (or Bearer). Jira issue descriptions are ADF,
+and text under ``/rest/api/2``; Confluence bodies are storage-format XHTML — matching the real APIs.
 
 Beside the routes, this module answers what the two products answer AROUND them: what they refuse
 before a route runs (:func:`_checked_before_the_route`), an `OPTIONS`, a path neither serves and a
@@ -397,6 +397,44 @@ def _adf(content: str) -> dict:
         "version": 1,
         "content": [{"type": "paragraph", "content": [{"type": "text", "text": p}]} for p in paras],
     }
+
+
+#: The macro openings `/rest/api/2` escapes in a body, `{<name>}` and `{<name>:…}` for a name that
+#: starts with one of six macros' in any case, and the `!…!` pairs it escapes as images (see
+#: :func:`_jira_text`).
+_JIRA_ESCAPED_MACRO = re.compile(
+    r"\{(?=(?:code|noformat|quote|panel|color|anchor)\w*(?::[^{}]*)?\})", re.IGNORECASE
+)
+_JIRA_ESCAPED_IMAGE = re.compile(r"!([^ !]+)!")
+
+
+def _jira_text(content: str) -> str:
+    """The text `/rest/api/2` writes for the document :func:`_adf` builds from ``content``.
+
+    Measured on Jira Cloud on 2026-10-25, on 127 comment bodies each read under `/rest/api/2` and
+    `/rest/api/3`: the paragraphs' texts joined by a blank line, and `""` for a document with no
+    content. The `{` of `{code}`, `{Code}`, `{codeblock}`, `{color:#fff}` and `{anchor:x}` has a
+    `\\` before it, and so has each `!` of `!img!` and of `!a.png!`, the pairs taken from the left
+    (`!!x!!` is `!\\!x\\!!`). `{code` with no `}`, `{jira}`, `{{x}}`, `!a b!` and wiki markup such as
+    `*b*`, `[a|b]` and `h1. Title` are as written, and a `\\` already in the text is written once.
+    """
+    paras = [p for p in content.split("\n\n") if p.strip()] or [content]
+    return "\n\n".join(
+        _JIRA_ESCAPED_IMAGE.sub(r"\\!\1\\!", _JIRA_ESCAPED_MACRO.sub(r"\\{", p)) for p in paras
+    )
+
+
+def _jira_api(request: Request) -> str:
+    """The URL of the API version the request came in on, which every link in an issue and a comment
+    is under: `/rest/api/2` from a `/rest/api/2` read and `/rest/api/3` from a `/rest/api/3` one
+    (Jira Cloud, 2026-10-25)."""
+    mount = _JIRA_MOUNT.search(request.url.path)
+    return _site(request) + (mount.group().rstrip("/") if mount else "/rest/api/3")
+
+
+def _jira_body(api: str, content: str) -> dict | str:
+    """A description or a comment's body: text under `/rest/api/2`, ADF under `/rest/api/3`."""
+    return _jira_text(content) if api.endswith("/2") else _adf(content)
 
 
 def _project_key(conn, container: str) -> str:
@@ -1542,12 +1580,12 @@ async def jira_issue_comments(key: str, request: Request):
         # `seq` breaks a tie, so two comments written in the same second keep a stable order
         # instead of one that depends on the rows coming back the same way twice.
         cs = sorted(cs, key=lambda c: (c["created_ts"], c["seq"]), reverse=desc)
-    site = _site(request)
+    api = _jira_api(request)
     return {
         "startAt": start,
         "maxResults": limit,
         "total": len(cs),
-        "comments": [_jira_comment(c, site) for c in cs[start : start + limit]],
+        "comments": [_jira_comment(c, api, row["numeric_id"]) for c in cs[start : start + limit]],
     }
 
 
@@ -1565,13 +1603,12 @@ def _jira_link_type(request: Request, type_id: str) -> dict:
     """One link type, members in real's order, its `self` under the mount the request came in on:
     `/rest/api/2/` from the v2 list, measured 2026-10-15."""
     name, inward, outward = _JIRA_LINK_TYPES[type_id]
-    mount = _JIRA_MOUNT.search(request.url.path).group()
     return {
         "id": type_id,
         "name": name,
         "inward": inward,
         "outward": outward,
-        "self": f"{_site(request)}{mount}issueLinkType/{type_id}",
+        "self": f"{_jira_api(request)}/issueLinkType/{type_id}",
     }
 
 
@@ -3832,7 +3869,7 @@ def _jira_status(status: str) -> dict:
     }
 
 
-def _jira_actor(email: str, site: str = "") -> dict:
+def _jira_actor(email: str, api: str = "") -> dict:
     email = email or "unknown"
     display = email.split("@")[0].replace(".", " ").replace("_", " ").title()
     aid = synth.atlassian_account_id(email)
@@ -3844,7 +3881,7 @@ def _jira_actor(email: str, site: str = "") -> dict:
         "emailAddress": email,
         "avatarUrls": synth.avatar_urls(aid),
         "timeZone": "UTC",
-        "self": f"{site}/rest/api/3/user?accountId={aid}" if site else None,
+        "self": f"{api}/user?accountId={aid}" if api else None,
     }
 
 
@@ -3863,12 +3900,12 @@ def _issue_key(request: Request, row) -> str:
     return row["key"]
 
 
-def _jira_ref(request: Request, row, site: str = "") -> dict:
+def _jira_ref(request: Request, row) -> dict:
     status = row["status"]
     return {
         "id": row["numeric_id"],
         "key": _issue_key(request, row),
-        "self": f"{site}/rest/api/3/issue/{row['numeric_id']}" if site else None,
+        "self": f"{_jira_api(request)}/issue/{row['numeric_id']}",
         "fields": {
             "summary": row["title"],
             "status": {
@@ -3882,15 +3919,16 @@ def _jira_ref(request: Request, row, site: str = "") -> dict:
     }
 
 
-def _jira_comment(c, site: str = "") -> dict:
+def _jira_comment(c, api: str, issue_id: int) -> dict:
     ts = c["created_ts"] if c["created_ts"] is not None else synth.epoch(str(c["id"]))
-    actor = _jira_actor(c["author_email"], site)
+    actor = _jira_actor(c["author_email"], api)
     cid = synth.atlassian_comment_id(c["id"])
     return {
         "id": cid,
-        "self": f"{site}/rest/api/3/issue/comment/{cid}" if site else None,
+        # The numeric ids of the issue and the comment (Jira Cloud, `/2` and `/3`, 2026-10-25).
+        "self": f"{api}/issue/{issue_id}/comment/{cid}",
         "author": actor,
-        "body": _adf(c["body"]),
+        "body": _jira_body(api, c["body"]),
         "updateAuthor": actor,
         "created": synth.jira_datetime(ts),
         "updated": synth.jira_datetime(ts),
@@ -4007,13 +4045,13 @@ def _jira_issue(
     fields_only: bool = False,
     fields_request: list[str] | None = None,
 ) -> dict:
-    site = _site(request)
+    site, api = _site(request), _jira_api(request)
     created, updated = _jira_times(row)
     pkey = _project_key(conn, row["project"])
     project_id = _jira_project_id(conn, row["project"])
-    reporter = _jira_actor(row["reporter_email"] or row["author_email"], site)
-    creator = _jira_actor(row["author_email"], site)
-    assignee = _jira_actor(row["assignee_email"], site) if row["assignee_email"] else None
+    reporter = _jira_actor(row["reporter_email"] or row["author_email"], api)
+    creator = _jira_actor(row["author_email"], api)
+    assignee = _jira_actor(row["assignee_email"], api) if row["assignee_email"] else None
     status = row["status"]
     resolution = (
         None
@@ -4026,11 +4064,11 @@ def _jira_issue(
     )
     fields = {
         "summary": row["title"],
-        "description": _adf(row["content"]),
+        "description": _jira_body(api, row["content"]),
         "issuetype": _issuetype(row["issuetype"], row["key"]),
         "project": {
             # Jira Cloud issue/{key} and search/jql (2026-12-02) put self first and use the id.
-            "self": f"{site}/rest/api/3/project/{project_id}",
+            "self": f"{api}/project/{project_id}",
             "id": project_id,
             "key": pkey,
             "name": row["project"],
@@ -4048,7 +4086,7 @@ def _jira_issue(
             {
                 "id": str(synth.github_user_id("comp:" + c)),
                 "name": c,
-                "self": f"{site}/rest/api/3/component/{synth.github_user_id('comp:' + c)}",
+                "self": f"{api}/component/{synth.github_user_id('comp:' + c)}",
             }
             for c in store.jcol(row, "components")
         ],
@@ -4077,18 +4115,18 @@ def _jira_issue(
         # same fields on `search/jql` as on `issue/{key}`, and `fields=comment` the comment on both.
         cs = store.doc_comments(conn, "jira", row["key"])
         fields["comment"] = {
-            "comments": [_jira_comment(c, site) for c in cs],
+            "comments": [_jira_comment(c, api, row["numeric_id"]) for c in cs],
             "maxResults": len(cs),
             "total": len(cs),
             "startAt": 0,
         }
         fields["issuelinks"] = store.jcol(row, "issuelinks")
         subs = store.children(conn, "jira", row["key"])
-        fields["subtasks"] = [_jira_ref(request, s, site) for s in subs]
+        fields["subtasks"] = [_jira_ref(request, s) for s in subs]
         if row["parent_id"]:
             prow = store.get_document(conn, "jira", row["parent_id"])
             if prow:
-                fields["parent"] = _jira_ref(request, prow, site)
+                fields["parent"] = _jira_ref(request, prow)
         # The system fields a Jira Cloud GET issue also served on a task with no time logged:
         # `statusCategory` equal to `status.statusCategory`, the progress and time-tracking numbers
         # empty, and `statuscategorychangedate` a datetime (measured 2026-11-28, and on 2026-12-03
@@ -4129,7 +4167,7 @@ def _jira_issue(
         "expand": _JIRA_ISSUE_EXPAND,
         "id": str(nid),
         "key": _issue_key(request, row),
-        "self": f"{site}/rest/api/3/issue/{nid}",
+        "self": f"{api}/issue/{nid}",
     }
     if not fields_only:
         # Jira Cloud put both maps before `fields`, and served `"names": {}` for ` names` and

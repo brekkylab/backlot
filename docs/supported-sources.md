@@ -647,7 +647,8 @@ carry none and count against neither. Nothing is refused past either count.
 | `serverInfo` | |
 
 `search/jql`, `issue/{key}`, `issue/{key}/comment`, `field`, `issueLinkType[/{id}]` and
-`serverInfo` are served under `rest/api/2` as well as `/3`.
+`serverInfo` are served under `rest/api/2` as well as `/3`. Under `/2` an issue's `description` and a
+comment's `body` are text rather than ADF, and every link is under `/2`.
 
 Issue and comment reads accept the key or the exact numeric `id` reported by search and issue
 responses. Numeric ids are assigned uniquely at import, including when keys hash alike, and remain

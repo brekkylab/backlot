@@ -4,7 +4,7 @@
     "https://developer.atlassian.com/cloud/confluence/swagger.v3.json",
     "https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json"
   ],
-  "measured": "2026-12-28",
+  "measured": "2026-12-30",
   "operations": [
     {
       "operation": "DELETE /admin-key",
@@ -464,9 +464,13 @@
     {
       "operation": "GET /blogposts",
       "id": "getBlogPosts",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented",
+      "params": {
+        "sort": {
+          "kind": "missing_param",
+          "severity": "gap"
+        }
+      }
     },
     {
       "operation": "GET /blogposts/{}",
@@ -1045,9 +1049,17 @@
     {
       "operation": "GET /pages",
       "id": "getPages",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented",
+      "params": {
+        "sort": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "subtype": {
+          "kind": "missing_param",
+          "severity": "gap"
+        }
+      }
     },
     {
       "operation": "GET /pages/{}",
@@ -1300,9 +1312,29 @@
     {
       "operation": "GET /spaces",
       "id": "getSpaces",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented",
+      "params": {
+        "favorited-by": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "include-icon": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "labels": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "not-favorited-by": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
+        "sort": {
+          "kind": "missing_param",
+          "severity": "gap"
+        }
+      }
     },
     {
       "operation": "GET /spaces/{}",
@@ -1380,9 +1412,13 @@
     {
       "operation": "GET /spaces/{}/pages",
       "id": "getPagesInSpace",
-      "status": "missing",
-      "kind": "missing_operation",
-      "severity": "gap"
+      "status": "implemented",
+      "params": {
+        "sort": {
+          "kind": "missing_param",
+          "severity": "gap"
+        }
+      }
     },
     {
       "operation": "GET /spaces/{}/permissions",

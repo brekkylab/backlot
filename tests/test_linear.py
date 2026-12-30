@@ -8886,7 +8886,7 @@ def test_linears_complexity_budget_falls_by_each_cost_and_refills_once_a_second(
 
 _NO_ISSUE = "00000000-0000-0000-0000-000000000000"
 _ISSUE = f'issue(id: "{_NO_ISSUE}")'
-# The `x-complexity` api.linear.app answered each document with, as
+# The `x-complexity` api.linear.app answered each document with, None where it sent none, as
 # `backlot.graphql.linear_complexity` records.
 _COMPLEXITY_MEASURED = [
     ("{ __typename }", 1),
@@ -8934,6 +8934,25 @@ _COMPLEXITY_MEASURED = [
     ("{ documents(first: 1) { nodes { id subscribers(first: 50) { nodes { id } } } } }", 3),
     ("{ teams(first: 0) { nodes { id } } }", 10),
     ("{ teams(first: 80) { nodes { issues(first: 50) { nodes { id title } } } } }", 4880),
+    ("{ teams(first: 50) { nodes { id __typename } } }", 60),
+    ("{ teams(first: 50) { nodes { name } } }", 56),
+    ("{ teams(first: 50) { nodes { x: id } } }", 10),
+    ("{ teams(first: 50) { nodes { id x: id } } }", 60),
+    ("{ teams(first: 50) { nodes { ... on Team { id } } } }", 56),
+    ("{ teams(first: 50) { nodes { ... { id } } } }", 56),
+    ("{ teams(first: 50) { nodes { id @include(if: true) } } }", 10),
+    ("{ teams(first: 50) { nodes { id @skip(if: true) } } }", 5),
+    ("{ teams(first: 50) { nodes { id name @skip(if: true) } } }", 56),
+    ("{ teams(first: 50) { nodes { name @skip(if: true) } } }", 50),
+    ("{ viewer { id name } teams(first: 50) @skip(if: true) { nodes { id } } }", 2),
+    ("{ viewer { ...U } } fragment U on User { id }", 2),
+    ("{ teams(last: 100) { nodes { id } } }", 20),
+    ("{ teams(last: 5) { nodes { id } } }", 1),
+    ("{ teams(first: null, last: 100) { nodes { id } } }", 20),
+    ("{ issues(last: 100) { nodes { id } } }", 2),
+    (f"{{ {_ISSUE} {{ team {{ issues(first: 49990) {{ nodes {{ id }} }} }} }} }}", 10000),
+    ("{ teams @skip(if: true) { nodes { id } } }", None),
+    ("{ teams @include(if: false) { nodes { id } } }", None),
 ]
 # Each paginated field of the schema, selecting `(first: 50) { nodes { id } }` in the document that
 # reaches its type, and the `x-complexity` where Linear multiplies by `first` and where it does not.
@@ -8972,24 +8991,18 @@ _COMPLEXITY_BY_FIELD = {
         *_ON_AN_ISSUE,
     ),
 }
-# Documents that were not measured, at what the rule of the measured ones gives: an object under an
-# object, and a page large enough that rounding hides no tenth. A fragment costs what it selects
-# where it is spread, `first` is its variable's value, and `last`, `@skip` and `@include` change
-# nothing.
+# Requests that were not measured, at what the rule of the measured ones gives: an object under an
+# object, a fragment on the root, `first` from its variable, and the operation that `operationName`
+# picks. The last four were measured, and answered no `x-complexity`: two give null to a non-null
+# argument, and Linear refused two as `Query too complex`, one of 10000.1 and one past what a double
+# holds.
 _COMPLEXITY_OF_A_REQUEST = [
     ({"query": "{ teams { nodes { id name } } }"}, 60),
-    ({"query": "{ teams { nodes { id __typename } } }"}, 55),
-    ({"query": "{ teams { nodes { ... on Team { id } } } }"}, 10),
-    ({"query": "{ teams { nodes { ... { id } } } }"}, 10),
     ({"query": f"{{ {_ISSUE} {{ id team {{ id }} }} }}"}, 2),
     ({"query": f"{{ {_ISSUE} {{ team {{ id name }} }} }}"}, 3),
-    ({"query": "{ viewer { ...U } } fragment U on User { id }"}, 1),
     ({"query": "{ viewer { ...U } } fragment U on User { id name }"}, 2),
     ({"query": "{ viewer { ... on User { id name } } }"}, 2),
     ({"query": "{ ...Q } fragment Q on Query { teams { nodes { id } } }"}, 10),
-    ({"query": "{ teams(last: 100) { nodes { id } } }"}, 10),
-    ({"query": "{ teams @skip(if: true) { nodes { id } } }"}, 10),
-    ({"query": "{ teams @include(if: false) { nodes { id } } }"}, 10),
     (
         {
             "query": "query($n: Int) { teams(first: $n) { nodes { id } } }",
@@ -9013,13 +9026,44 @@ _COMPLEXITY_OF_A_REQUEST = [
         },
         1,
     ),
+    (
+        {
+            "query": "query($v: Boolean = true) { viewer { id @include(if: $v) } }",
+            "variables": {"v": None},
+        },
+        None,
+    ),
+    (
+        {
+            "query": 'query($x: String = "a") { teams { nodes { id } } team(id: $x) { id } }',
+            "variables": {"x": None},
+        },
+        None,
+    ),
+    (
+        {
+            "query": f"{{ __typename {_ISSUE} "
+            "{ team { issues(first: 49990) { nodes { id } } } } }"
+        },
+        None,
+    ),
+    (
+        {
+            "query": f"{{ {_ISSUE} {{ team "
+            + "{ issues(first: 2147483647) { nodes { team " * 34
+            + "{ id }"
+            + " } } }" * 34
+            + " } }"
+        },
+        None,
+    ),
 ]
 
 
 def test_linear_x_complexity_is_what_real_charges_for_the_document(client, admin_h):
-    """Each document costs what `backlot.graphql.linear_complexity` records. The
-    documents measured on `issueLabels`, `User.organization` and `edges`, which Backlot's schema does
-    not have, are left out."""
+    """Each document costs what `backlot.graphql.linear_complexity` records. The documents measured
+    on `issueLabels`, `User.organization` and `edges`, which Backlot's schema does not have, are
+    left out."""
     from backlot.routers.linear import ENGINE
 
     rows = [({"query": query}, complexity) for query, complexity in _COMPLEXITY_MEASURED]
@@ -9034,7 +9078,7 @@ def test_linear_x_complexity_is_what_real_charges_for_the_document(client, admin
     for body, complexity in rows:
         r = client.post("/linear/graphql", headers=admin_h, json=body)
         answered[json.dumps(body)] = (r.status_code, r.headers.get("x-complexity"))
-        expected[json.dumps(body)] = (200, str(complexity))
+        expected[json.dumps(body)] = (200, complexity and str(complexity))
     assert answered == expected
     assert fields == {
         f"{type_.name}.{name}"

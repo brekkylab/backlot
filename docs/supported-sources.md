@@ -736,7 +736,8 @@ the answer. One to a document Linear ran also carries `x-complexity`, what the d
 `x-ratelimit-complexity-limit` (3,000,000 points an hour under an API key, 100,000 with no
 credential), `x-ratelimit-complexity-remaining` and `x-ratelimit-complexity-reset`. Linear's
 rate-limiting page does not give the cost Linear charges, which is the one served here
-(`backlot.graphql.linear_complexity`). A spent budget is not refused.
+(`backlot.graphql.linear_complexity`). A document of more than 10,000 points, which Linear refuses,
+is run and carries none of the four. A spent budget is not refused.
 
 Root `Query` fields:
 

@@ -1494,11 +1494,16 @@ _GMAIL_GROUP_PIECE = re.compile(
 # Gmail messages.list on 2026-12-30: `-probe-(label:inbox)` and `-(probe-(label:inbox))`
 # left out the messages matching both terms. `NOT probe-(label:inbox)` and
 # `NOT (probe-(label:inbox))` answered like `probe -label:inbox`. The same distinction held
-# for `in:inbox` and `has:attachment`. Read the operator first in this group, so a leading
-# minus negates both terms together and NOT flips just the operator. Leave quoted text alone.
+# for `in:inbox`, `has:attachment`, `is:unread` and `category:promotions`, and for
+# `"probe"-(label:inbox)`, `probe--(label:inbox)`, `probe-(-label:inbox)` and
+# `probe-( label:inbox )`. `--probe-(label:inbox)` answered like `-probe-(label:inbox)`, and
+# `-backlot-probe-(label:inbox)` left out the messages of `label:inbox backlot-probe`. Read the
+# operator first in this group, so a leading minus negates both terms together and NOT flips just
+# the operator. Leave quoted text alone.
 _GMAIL_JOINED_GROUP = re.compile(
-    r'"[^"]*"?|(?<![^ \t\n\r\f\v])(\(*(?:-|NOT[ \t]+)\(*)(?!NOT-|OR-)(\w+)-'
-    r"\(((?i:label|in|has):\w+)\)(?=[ )\t\n\r\f\v]|$)"
+    r'"[^"]*"?|(?<![^ \t\n\r\f\v])(\(*(?:-+|NOT[ \t]+)(?:\([ \t]*)*)(?!NOT-|OR-)'
+    r'("[^"]+"|\w+(?:-\w+)*)-+'
+    r"\([ \t]*-*((?i:label|in|has|is|category):[\w-]+)[ \t]*\)(?=[ )\t\n\r\f\v]|$)"
 )
 # The `ops` key holding the inner text of each `-(…)` group of more than one term, whose messages
 # `_gmail_query` leaves out. No operator can be named this, since `_GMAIL_OP` reads a name of word

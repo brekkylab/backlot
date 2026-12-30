@@ -23559,19 +23559,16 @@ def test_confluence_v2_answers_carry_their_own_detail_and_headers(tmp_path):
 
 @pytest.mark.parametrize("kind", ["page", "space"])
 def test_confluence_v2_scoped_caller_cannot_read_private_resource(tmp_path, kind):
-    """A scoped token asking for an unreadable page or space gets v2's 404 NOT_FOUND."""
+    """A scoped token asking for an unreadable page or space gets v2's 404 Not Found."""
     secret_space_id = str(synth.github_user_id("Secret"))
     with corpus_client(tmp_path, _v2_test_corpus()) as (client, settings):
         tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
         alice_h = {"Authorization": f"Bearer {tok(tokens, 'alice@example.com')}"}
         bob_h = {"Authorization": f"Bearer {tok(tokens, 'bob@example.com')}"}
-        path, title = (
-            ("/atlassian/wiki/api/v2/pages/201", "Not Found")
+        path = (
+            "/atlassian/wiki/api/v2/pages/201"
             if kind == "page"
-            else (
-                f"/atlassian/wiki/api/v2/spaces/{secret_space_id}",
-                f"Cannot find a space with id [{secret_space_id}]",
-            )
+            else f"/atlassian/wiki/api/v2/spaces/{secret_space_id}"
         )
         assert client.get(path, headers=alice_h).status_code == 200
         denied = client.get(path, headers=bob_h)
@@ -23581,8 +23578,427 @@ def test_confluence_v2_scoped_caller_cannot_read_private_resource(tmp_path, kind
                 {
                     "status": 404,
                     "code": "NOT_FOUND",
-                    "title": title,
+                    "title": "Not Found",
                     "detail": None,
                 }
             ]
         }
+
+
+def _v2_listings_corpus() -> list[dict]:
+    return [
+        *_v2_test_corpus(),
+        {
+            "source_type": "confluence",
+            "doc_id": "p-eng-3",
+            "content_id": 105,
+            "space": "Engineering",
+            "title": "Alpha Guide",
+            "content": "<p>Alpha</p>",
+            "author_email": "alice@example.com",
+            "visibility": "public",
+            "created": "2026-01-07T00:00:00Z",
+        },
+        {
+            "source_type": "confluence",
+            "doc_id": "b-eng-2",
+            "content_id": 106,
+            "space": "Engineering",
+            "title": "Release Two",
+            "content": "<p>Second post</p>",
+            "subtype": "blogpost",
+            "author_email": "alice@example.com",
+            "visibility": "public",
+            "created": "2026-01-08T00:00:00Z",
+        },
+        {
+            "source_type": "confluence",
+            "doc_id": "p-ops-1",
+            "content_id": 301,
+            "space": "Operations",
+            "title": "Runbook",
+            "content": "<p>Ops body</p>",
+            "author_email": "alice@example.com",
+            "visibility": "public",
+            "created": "2026-01-09T00:00:00Z",
+        },
+    ]
+
+
+def test_confluence_v2_listings_pagination_cursors_and_headers(tmp_path):
+    """Covers v2 listings (`spaces`, `pages`, `spaces/{id}/pages`, `blogposts`): limit parsing,
+    full cursor walks, query preservation and `Link` headers, cross-listing cursor reuse and
+    refusals, HEAD/Accept/deprecation headers, unauthenticated 404 ahead of bad `limit`, and row
+    shapes (see ``routers_atlassian._v2_decode_cursor`` and ``_v2_blogpost_row``)."""
+    eng_id = synth.github_user_id("Engineering")
+    unauth_404 = {
+        "errors": [{"status": 404, "code": "NOT_FOUND", "title": "Not Found", "detail": None}]
+    }
+    with corpus_client(tmp_path, _v2_listings_corpus()) as (client, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        admin_h = {"Authorization": f"Bearer {tokens['admin_token']}"}
+        bob_h = {"Authorization": f"Bearer {tok(tokens, 'bob@example.com')}"}
+
+        # HEAD 200 (no content-length), Accept 406, no v1 deprecation headers, unauth 404 > bad limit
+        for path in ("spaces", "pages", f"spaces/{eng_id}/pages", "blogposts"):
+            head = client.head(f"/atlassian/wiki/api/v2/{path}", headers=admin_h)
+            assert head.status_code == 200 and head.content == b""
+            assert "content-length" not in head.headers
+            assert "deprecation" not in head.headers and "warning" not in head.headers
+            unauth = client.get(f"/atlassian/wiki/api/v2/{path}?limit=251")
+            assert (unauth.status_code, unauth.json()) == (404, unauth_404)
+            bad_accept = client.get(
+                f"/atlassian/wiki/api/v2/{path}", headers={**admin_h, "Accept": "image/png"}
+            )
+            assert bad_accept.status_code == 406
+            assert bad_accept.headers["content-type"] == "text/html;charset=utf-8"
+
+        # limit edge cases
+        r0 = client.get("/atlassian/wiki/api/v2/pages?limit=0", headers=admin_h)
+        assert r0.status_code == 200 and r0.json()["results"] == []
+        assert "next" not in r0.json()["_links"] and 'rel="next"' not in r0.headers["link"]
+        assert (
+            len(
+                client.get("/atlassian/wiki/api/v2/pages?limit=", headers=admin_h).json()["results"]
+            )
+            == 6
+        )
+        assert (
+            len(
+                client.get("/atlassian/wiki/api/v2/pages?limit=0x2", headers=admin_h).json()[
+                    "results"
+                ]
+            )
+            == 2
+        )
+        assert (
+            len(
+                client.get("/atlassian/wiki/api/v2/pages?limit=%201", headers=admin_h).json()[
+                    "results"
+                ]
+            )
+            == 1
+        )
+        assert (
+            len(
+                client.get("/atlassian/wiki/api/v2/pages?limit=1&limit=2", headers=admin_h).json()[
+                    "results"
+                ]
+            )
+            == 1
+        )
+        limit_errors = [
+            (
+                "pages?limit=251",
+                "Provided size {251} for 'limit' is greater than the max allowed: 250",
+            ),
+            (
+                "pages?limit=-1",
+                "Provided size {-1} for 'limit' is smaller than the min allowed: 0",
+            ),
+            (
+                "pages?limit=abc",
+                "Provided value {abc} for 'limit' is not the correct type. Expected type is int.",
+            ),
+        ]
+        got_limit = []
+        for path, _title in limit_errors:
+            rl = client.get(f"/atlassian/wiki/api/v2/{path}", headers=admin_h)
+            err = rl.json()["errors"][0]
+            got_limit.append((rl.status_code, err["code"], err["title"], err["detail"]))
+        assert got_limit == [
+            (400, "INVALID_REQUEST_PARAMETER", title, None) for _, title in limit_errors
+        ]
+
+        # Full cursor walk on pages (limit=2) + Link / query preservation + cursor replacement
+        seen_ids: list[str] = []
+        url = "/wiki/api/v2/pages?limit=2&sort=id"
+        pages_cursor = None
+        first_next = None
+        second_next = None
+        while url:
+            rp = client.get(f"/atlassian{url}", headers=admin_h)
+            assert rp.status_code == 200
+            data = rp.json()
+            for row in data["results"]:
+                seen_ids.append(row["id"])
+                assert "base" not in row["_links"]
+                assert "subtype" not in row
+            nxt = data["_links"].get("next")
+            if first_next is None:
+                first_next = nxt
+                assert nxt.startswith("/wiki/api/v2/pages?limit=2&sort=id&cursor=")
+                assert f'<{nxt}>; rel="next"' in rp.headers["link"]
+                pages_cursor = nxt.split("cursor=", 1)[1]
+            elif second_next is None and nxt:
+                second_next = nxt
+                # Replaced cursor moves to the front of the query string
+                assert nxt.startswith("/wiki/api/v2/pages?cursor=")
+                assert "&limit=2&sort=id" in nxt
+            url = nxt
+        assert seen_ids == ["101", "102", "104", "105", "201", "301"]
+        assert second_next is not None
+
+        # Cross-listing cursor reuse: pages cursor on spaces/{id}/pages & blogposts, sort ignored
+        r_cross_sp = client.get(
+            f"/atlassian/wiki/api/v2/spaces/{eng_id}/pages?cursor={pages_cursor}&sort=-title&limit=10",
+            headers=admin_h,
+        )
+        assert r_cross_sp.status_code == 200
+        assert [r["id"] for r in r_cross_sp.json()["results"]] == ["104", "105"]
+        r_cross_bp = client.get(
+            f"/atlassian/wiki/api/v2/blogposts?cursor={pages_cursor}", headers=admin_h
+        )
+        assert r_cross_bp.status_code == 200
+        assert [r["id"] for r in r_cross_bp.json()["results"]] == ["103", "106"]
+        bp = r_cross_bp.json()["results"][0]
+        for absent in ("parentType", "parentId", "ownerId", "lastOwnerId", "position"):
+            assert absent not in bp
+        assert (
+            bp["_links"]["editui"]
+            == f"/spaces/{synth.confluence_space_key('Engineering')}/blog/edit-v2/103"
+        )
+        assert "base" not in bp["_links"]
+
+        # pages cursor on spaces -> 500; spaces cursor on pages -> 400; empty cursor= -> 400
+        r_500 = client.get(f"/atlassian/wiki/api/v2/spaces?cursor={pages_cursor}", headers=admin_h)
+        assert r_500.status_code == 500
+        assert r_500.json() == {
+            "errors": [
+                {
+                    "status": 500,
+                    "code": "INTERNAL_SERVER_ERROR",
+                    "title": "Internal Server Error",
+                    "detail": None,
+                }
+            ]
+        }
+        r_sp1 = client.get("/atlassian/wiki/api/v2/spaces?limit=1", headers=admin_h)
+        assert r_sp1.status_code == 200
+        assert r_sp1.json()["results"][0]["description"] is None
+        assert "base" not in r_sp1.json()["results"][0]["_links"]
+        spaces_cursor = r_sp1.json()["_links"]["next"].split("cursor=", 1)[1]
+        assert (
+            client.get(
+                f"/atlassian/wiki/api/v2/pages?cursor={spaces_cursor}", headers=admin_h
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get("/atlassian/wiki/api/v2/pages?cursor=", headers=admin_h).status_code == 400
+        )
+        assert (
+            client.get("/atlassian/wiki/api/v2/spaces?cursor=", headers=admin_h).status_code == 400
+        )
+
+        # Scoped caller visibility on spaces/{id}/pages, pages?space-id=, spaces?ids=
+        secret_id = synth.github_user_id("Secret")
+        r_sp_denied = client.get(f"/atlassian/wiki/api/v2/spaces/{secret_id}/pages", headers=bob_h)
+        assert r_sp_denied.status_code == 404
+        assert (
+            r_sp_denied.json()["errors"][0]["title"]
+            == f"Could not find space with id {{{secret_id}}}"
+        )
+        r_pg_denied = client.get(
+            f"/atlassian/wiki/api/v2/pages?space-id={secret_id}", headers=bob_h
+        )
+        assert (r_pg_denied.status_code, r_pg_denied.json()["results"]) == (200, [])
+        r_spaces_denied = client.get(
+            f"/atlassian/wiki/api/v2/spaces?ids={secret_id}", headers=bob_h
+        )
+        assert (r_spaces_denied.status_code, r_spaces_denied.json()["results"]) == (200, [])
+
+
+def test_confluence_v2_spaces_cursor_handles_colliding_space_ids(tmp_path):
+    """Two spaces sharing one hashed id are both returned when a `spaces` page splits them."""
+    names = ["Project 144", "Project 1139"]
+    assert synth.github_user_id(names[0]) == synth.github_user_id(names[1])
+    corpus = [
+        {
+            "source_type": "confluence",
+            "doc_id": f"doc-{n}",
+            "content_id": 500 + i,
+            "space": n,
+            "title": f"In {n}",
+            "content": "<p>body</p>",
+            "author_email": "alice@example.com",
+            "visibility": "public",
+            "created": "2026-01-01T00:00:00Z",
+        }
+        for i, n in enumerate(names)
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+        admin_h = {"Authorization": f"Bearer {tokens['admin_token']}"}
+        seen = []
+        url = "/wiki/api/v2/spaces?limit=1"
+        while url:
+            r = client.get(f"/atlassian{url}", headers=admin_h)
+            assert r.status_code == 200
+            data = r.json()
+            seen.extend(row["name"] for row in data["results"])
+            url = data["_links"].get("next")
+        assert sorted(seen) == sorted(names)
+
+
+def test_confluence_v2_listings_filters_and_refusal_precedence(tmp_path):
+    """Covers comma/repeated filters, case-insensitive `keys`/`title`, listing `body-format`,
+    `depth`, empty-value no-ops, and each listing's refusal precedence order."""
+    eng_id = synth.github_user_id("Engineering")
+    ops_id = synth.github_user_id("Operations")
+    ops_key = synth.confluence_space_key("Operations")
+    with corpus_client(tmp_path, _v2_listings_corpus()) as (client, settings):
+        admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
+
+        # Filters
+        r_ids = client.get("/atlassian/wiki/api/v2/pages?id=101,105&id=102", headers=admin_h)
+        assert [r["id"] for r in r_ids.json()["results"]] == ["101", "102", "105"]
+        r_sp = client.get(f"/atlassian/wiki/api/v2/pages?space-id={ops_id}", headers=admin_h)
+        assert [r["id"] for r in r_sp.json()["results"]] == ["301"]
+        r_keys = client.get(
+            f"/atlassian/wiki/api/v2/spaces?keys={ops_key.lower()}&description-format=plain",
+            headers=admin_h,
+        )
+        assert [r["name"] for r in r_keys.json()["results"]] == ["Operations"]
+        assert r_keys.json()["results"][0]["description"]["plain"]["value"] == "Operations space"
+        r_title = client.get("/atlassian/wiki/api/v2/pages?title=alpha%20guide", headers=admin_h)
+        assert [r["id"] for r in r_title.json()["results"]] == ["105"]
+        r_partial = client.get("/atlassian/wiki/api/v2/pages?title=alpha", headers=admin_h)
+        assert r_partial.json()["results"] == []
+        r_root = client.get(
+            f"/atlassian/wiki/api/v2/spaces/{eng_id}/pages?depth=root", headers=admin_h
+        )
+        assert "102" not in [r["id"] for r in r_root.json()["results"]]
+        assert "101" in [r["id"] for r in r_root.json()["results"]]
+        # Empty filters are no-ops
+        r_empty = client.get("/atlassian/wiki/api/v2/pages?id=&space-id=&status=", headers=admin_h)
+        assert len(r_empty.json()["results"]) == 6
+        r_sp_empty = client.get("/atlassian/wiki/api/v2/spaces?ids=&keys=", headers=admin_h)
+        assert len(r_sp_empty.json()["results"]) == 3
+
+        # Listing body-format: storage/atlas_doc_format/markdown succeed, view -> 400
+        for fmt in ("storage", "atlas_doc_format", "markdown"):
+            rf = client.get(f"/atlassian/wiki/api/v2/pages?body-format={fmt}", headers=admin_h)
+            assert rf.status_code == 200
+            body = rf.json()["results"][0]["body"]
+            assert (body == {}) if fmt == "markdown" else (fmt in body)
+        r_view = client.get("/atlassian/wiki/api/v2/pages?body-format=view", headers=admin_h)
+        assert r_view.status_code == 400
+        assert "MARKDOWN" in r_view.json()["errors"][0]["detail"]
+
+        # Refusal precedence (each pair verifies the earlier param wins)
+        precedence_rows = [
+            # pages: status, id, space-id, sort, cursor, non-int limit, body-format, limit>250
+            ("pages?id=abc&status=bogus", "status"),
+            ("pages?space-id=abc&id=abc", "id"),
+            ("pages?sort=bogus&space-id=abc", "space-id"),
+            ("pages?cursor=&sort=bogus", "sort"),
+            ("pages?limit=abc&cursor=", "cursor"),
+            ("pages?body-format=view&limit=abc", "limit"),
+            ("pages?limit=251&body-format=view", "body-format"),
+            # blogposts: same order as pages
+            ("blogposts?id=abc&status=bogus", "status"),
+            ("blogposts?limit=251&body-format=view", "body-format"),
+            # spaces/{id}/pages: path id, status, depth, sort, cursor, non-int limit, body-format, limit>250, missing space
+            ("spaces/abc/pages?limit=abc&status=bogus", "id"),
+            (f"spaces/{eng_id}/pages?depth=bogus&status=bogus", "status"),
+            (f"spaces/{eng_id}/pages?sort=bogus&depth=bogus", "depth"),
+            ("spaces/999999/pages?limit=251&body-format=view", "body-format"),
+            ("spaces/999999/pages?limit=251", "limit"),
+            # spaces: cursor, non-int limit, ids, type, status, sort, description-format, limit>250
+            ("spaces?limit=abc&cursor=", "cursor"),
+            ("spaces?ids=abc&limit=abc", "limit"),
+            ("spaces?type=bogus&ids=abc", "ids"),
+            ("spaces?status=bogus&type=bogus", "type"),
+            ("spaces?sort=bogus&status=bogus", "status"),
+            ("spaces?description-format=bogus&sort=bogus", "sort"),
+            ("spaces?limit=251&description-format=bogus", "description-format"),
+        ]
+        got = []
+        for path, _expected in precedence_rows:
+            r = client.get(f"/atlassian/wiki/api/v2/{path}", headers=admin_h)
+            err = r.json()["errors"][0]
+            got.append((r.status_code, err["title"]))
+        for (path, expected), (status, title) in zip(precedence_rows, got, strict=True):
+            assert status == 400, (path, status, title)
+            assert f"'{expected}'" in title, (path, expected, title)
+
+
+def test_confluence_v2_listings_word_a_refusal_as_real_does(tmp_path):
+    """Each 400 names the parameter's type and lists its values as Confluence Cloud does, and the
+    spellings it takes are taken."""
+    eng_id = synth.github_user_id("Engineering")
+    ops_key = synth.confluence_space_key("Operations")
+    cursor_detail = (
+        "The provided cursor was not valid. You can get a new valid cursor by making the original "
+        "pagination request again."
+    )
+    past_a_long = base64.urlsafe_b64encode(
+        json.dumps({"k": "c", "s": "id", "id": 2**63}).encode()
+    ).decode()
+    refused = [
+        ("pages?cursor=abc", "abc", "cursor", "Cursor.", cursor_detail),
+        ("spaces?cursor=", "", "cursor", "Cursor.", cursor_detail),
+        (f"pages?cursor={past_a_long}", past_a_long, "cursor", "Cursor.", cursor_detail),
+        ("pages?id=101,abc", "101,abc", "id", "List.", None),
+        ("pages?space-id=abc", "abc", "space-id", "List.", None),
+        ("spaces?ids=abc", "abc", "ids", "List.", None),
+        ("pages?sort=", "", "sort", "AbstractPageSortOrder", ""),
+        ("blogposts?sort=bogus", "bogus", "sort", "AbstractPageSortOrder", ""),
+        ("spaces?sort=title", "title", "sort", "SpaceSortOrder", ""),
+    ]
+    enums = [
+        (
+            "pages?status=draft",
+            "draft",
+            "BulkFetchAllowedPageStatus",
+            "ARCHIVED, CURRENT, DELETED, TRASHED",
+        ),
+        (
+            "blogposts?status=archived",
+            "archived",
+            "BulkFetchAllowedBlogPostStatus",
+            "CURRENT, DELETED, TRASHED",
+        ),
+        ("spaces?status=", "", "SpaceStatusEnum", "current, archived, trashed"),
+        (
+            "spaces?type=bogus",
+            "bogus",
+            "SpaceTypeEnum",
+            "global, personal, system, collaboration, knowledge_base, onboarding, xflow_sample_space",
+        ),
+        (f"spaces/{eng_id}/pages?depth=bogus", "bogus", "ContentDepth", "all, root"),
+    ]
+    for path, value, expected_type, names in enums:
+        name = path.split("?")[1].split("=")[0]
+        refused.append((path, value, name, expected_type, f"{expected_type} is one of [{names}]."))
+    taken = [
+        ("pages?sort=ID", 6),
+        ("blogposts?sort=title", 2),
+        ("pages?status=%20current", 6),
+        ("pages?title=", 0),
+        (f"spaces?keys=nosuch,%20{ops_key}", 1),
+        (f"spaces/{eng_id}/pages?depth=", 4),
+    ]
+    with corpus_client(tmp_path, _v2_listings_corpus()) as (client, settings):
+        admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
+
+        def get(path):
+            return client.get(f"/atlassian/wiki/api/v2/{path}", headers=admin_h)
+
+        for path, value, name, expected_type, detail in refused:
+            r = get(path)
+            title = (
+                f"Provided value {{{value}}} for '{name}' is not the correct type. "
+                f"Expected type is {expected_type}"
+            )
+            error = {"status": 400, "code": "INVALID_REQUEST_PARAMETER"}
+            assert (r.status_code, r.json()) == (
+                400,
+                {"errors": [{**error, "title": title, "detail": detail}]},
+            ), path
+        got = [(path, len(get(path).json().get("results", "refused"))) for path, _rows in taken]
+        assert got == taken
+        # `next` spells the path as it was sent
+        spelled = get(f"spaces/%20{eng_id}/pages?limit=1").json()["_links"]["next"]
+        assert spelled.startswith(f"/wiki/api/v2/spaces/%20{eng_id}/pages?limit=1&cursor=")

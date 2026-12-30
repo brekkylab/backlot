@@ -2187,6 +2187,13 @@ class Body:
             "bullet": bullet | {"textStyle": text_style},
         }
 
+    def move_lists(self, list_ids: set[str], made: str) -> None:
+        """Make every item of ``list_ids`` an item of ``made``, its level, indents and bullet's text
+        style kept."""
+        for p, props in enumerate(self.paragraphs):
+            if props.get("bullet", {}).get("listId") in list_ids:
+                self.paragraphs[p] = props | {"bullet": props["bullet"] | {"listId": made}}
+
     def drop_bullet(self, p: int) -> None:
         """Take paragraph ``p`` out of its list, indented as far as its level was: measured
         2026-11-03, an item at level 2 was left indented 72 PT, first line and start alike, and one

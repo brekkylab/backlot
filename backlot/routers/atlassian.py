@@ -4864,7 +4864,6 @@ _P_V2_SPACES = {
         qp("keys"),
         qp("type"),
         qp("status"),
-        qp("sort"),
         qp("description-format"),
         qp("cursor"),
         qp("limit", "integer"),
@@ -4874,7 +4873,6 @@ _P_V2_PAGES = {
     "parameters": [
         qp("id"),
         qp("space-id"),
-        qp("sort"),
         qp("status"),
         qp("title"),
         qp("body-format"),
@@ -4885,7 +4883,6 @@ _P_V2_PAGES = {
 _P_V2_SPACE_PAGES = {
     "parameters": [
         qp("depth"),
-        qp("sort"),
         qp("status"),
         qp("title"),
         qp("body-format"),
@@ -4897,7 +4894,6 @@ _P_V2_BLOGPOSTS = {
     "parameters": [
         qp("id"),
         qp("space-id"),
-        qp("sort"),
         qp("status"),
         qp("title"),
         qp("body-format"),
@@ -4920,19 +4916,20 @@ _V2_BODY_FORMATS = (
 # Listings accept only this subset; `view` is a 400 (Confluence Cloud, 2026-12-29).
 _V2_LIST_BODY_FORMATS = ("STORAGE", "ATLAS_DOC_FORMAT", "MARKDOWN")
 _V2_DESCRIPTION_FORMATS = ("PLAIN", "VIEW")
-_V2_PAGE_STATUSES = ("CURRENT", "ARCHIVED", "DELETED", "TRASHED")
+# In the order and the case each 400 lists them (Confluence Cloud, 2026-12-29).
+_V2_PAGE_STATUSES = ("ARCHIVED", "CURRENT", "DELETED", "TRASHED")
 _V2_BLOGPOST_STATUSES = ("CURRENT", "DELETED", "TRASHED")
-_V2_SPACE_STATUSES = ("CURRENT", "ARCHIVED", "TRASHED")
+_V2_SPACE_STATUSES = ("current", "archived", "trashed")
 _V2_SPACE_TYPES = (
-    "GLOBAL",
-    "COLLABORATION",
-    "KNOWLEDGE_BASE",
-    "PERSONAL",
-    "SYSTEM",
-    "ONBOARDING",
-    "XFLOW_SAMPLE_SPACE",
+    "global",
+    "personal",
+    "system",
+    "collaboration",
+    "knowledge_base",
+    "onboarding",
+    "xflow_sample_space",
 )
-_V2_DEPTHS = ("ALL", "ROOT")
+_V2_DEPTHS = ("all", "root")
 _V2_PAGE_SORTS = (
     "id",
     "-id",
@@ -4942,14 +4939,6 @@ _V2_PAGE_SORTS = (
     "-modified-date",
     "title",
     "-title",
-)
-_V2_BLOGPOST_SORTS = (
-    "id",
-    "-id",
-    "created-date",
-    "-created-date",
-    "modified-date",
-    "-modified-date",
 )
 _V2_SPACE_SORTS = ("id", "-id", "key", "-key", "name", "-name")
 
@@ -4991,30 +4980,33 @@ def _v2_format(
         return None
     if allow_empty and values[0] == "":
         return None
-    if values[0].upper() not in allowed:
+    if values[0].upper() not in {member.upper() for member in allowed}:
         raise errors_atlassian.v2_invalid_param(name, values[0], expected_type, allowed)
     return values[0].upper().lower()
 
 
 def _v2_list_values(request: Request, name: str) -> list[str]:
-    """Comma-separated or repeated query values for ``name``, dropping empty items."""
+    """Comma-separated or repeated query values for ``name``, trimmed, dropping empty items."""
     return [
-        item for raw in request.query_params.getlist(name) for item in raw.split(",") if item != ""
+        item
+        for raw in request.query_params.getlist(name)
+        for item in (part.strip(_JAVA_TRIMMED) for part in raw.split(","))
+        if item != ""
     ]
 
 
 def _v2_id_list(request: Request, name: str) -> set[int] | None:
-    """Parse ``name`` as a list of Java longs, or None when absent/empty."""
-    items = _v2_list_values(request, name)
-    if not items:
-        return None
+    """Parse ``name`` as a list of Java longs, or None when absent/empty. The refusal of an item
+    names the whole value the item came in (Confluence Cloud, 2026-12-29)."""
     parsed: set[int] = set()
-    for raw in items:
-        number = _java_long(raw)
-        if number is None:
-            raise errors_atlassian.v2_invalid_param(name, raw, "long")
-        parsed.add(number)
-    return parsed
+    for raw in request.query_params.getlist(name):
+        for item in raw.split(","):
+            number = _java_long(item)
+            if number is not None:
+                parsed.add(number)
+            elif item != "":
+                raise errors_atlassian.v2_invalid_param(name, raw, "List")
+    return parsed or None
 
 
 def _v2_status_list(request: Request, expected_type: str, allowed: tuple[str, ...]) -> list[str]:
@@ -5029,13 +5021,15 @@ def _v2_status_list(request: Request, expected_type: str, allowed: tuple[str, ..
 
 
 def _v2_sort(request: Request, expected_type: str, allowed: tuple[str, ...]) -> str:
-    """Validate ``sort`` (first value wins, empty defaults to ``id``)."""
+    """Validate ``sort``: the first value counts, in any case, and an empty one is refused
+    (Confluence Cloud, 2026-12-29)."""
     values = request.query_params.getlist("sort")
-    if not values or values[0] == "":
+    if not values:
         return "id"
-    if values[0] not in allowed:
-        raise errors_atlassian.v2_invalid_param("sort", values[0], expected_type, allowed)
-    return values[0]
+    order = values[0].strip(_JAVA_TRIMMED).lower()
+    if order not in allowed:
+        raise errors_atlassian.v2_invalid_sort(values[0], expected_type)
+    return order
 
 
 def _v2_limit_parse(request: Request) -> int:
@@ -5076,24 +5070,25 @@ def _v2_decode_cursor(request: Request, *, expected_kind: str) -> dict | None:
         return None
     raw = values[0]
     if not raw:
-        raise errors_atlassian.v2_invalid_cursor()
+        raise errors_atlassian.v2_invalid_cursor(raw)
     try:
         data = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        raise errors_atlassian.v2_invalid_cursor() from None
+    except (ValueError, RecursionError):
+        raise errors_atlassian.v2_invalid_cursor(raw) from None
     if (
         not isinstance(data, dict)
         or data.get("k") not in ("c", "s")
         or type(data.get("id")) is not int
+        or not -(2**63) <= data["id"] < 2**63
         or not isinstance(data.get("s"), str)
         or (data["k"] == "s" and not isinstance(data.get("n"), str))
     ):
-        raise errors_atlassian.v2_invalid_cursor()
+        raise errors_atlassian.v2_invalid_cursor(raw)
     if expected_kind == "s" and data["k"] == "c":
         request.state.answered_5xx = True
         raise errors_atlassian.v2_internal_error()
     if data["k"] != expected_kind:
-        raise errors_atlassian.v2_invalid_cursor()
+        raise errors_atlassian.v2_invalid_cursor(raw)
     return data
 
 
@@ -5101,7 +5096,8 @@ def _v2_next_url(request: Request, cursor: str) -> str:
     """Relative ``next`` link preserving original query parameters.
 
     Measured on Confluence Cloud (2026-12-29): ``cursor`` is appended when absent, or replaces
-    the existing ``cursor`` at the front of the query string."""
+    the existing ``cursor`` at the front of the query string, and the path is spelled as sent
+    (`spaces/%205/pages`)."""
     raw_qs = request.scope.get("query_string", b"").decode("latin-1")
     had_cursor = False
     kept: list[str] = []
@@ -5115,7 +5111,8 @@ def _v2_next_url(request: Request, cursor: str) -> str:
         kept.insert(0, cursor_pair)
     else:
         kept.append(cursor_pair)
-    return f"{_vendor_path(request.url.path)}?{'&'.join(kept)}"
+    path = (request.scope.get("raw_path") or request.url.path.encode()).decode("latin-1")
+    return f"{_vendor_path(path)}?{'&'.join(kept)}"
 
 
 def _v2_list_response(
@@ -5283,8 +5280,8 @@ async def confluence_v2_spaces(request: Request, response: Response):
     cursor = _v2_decode_cursor(request, expected_kind="s")
     limit = _v2_limit_parse(request)
     wanted_ids = _v2_id_list(request, "ids")
-    space_type = _v2_format(request, "type", "SpaceType", _V2_SPACE_TYPES, allow_empty=True)
-    status = _v2_format(request, "status", "SpaceStatus", _V2_SPACE_STATUSES, allow_empty=True)
+    space_type = _v2_format(request, "type", "SpaceTypeEnum", _V2_SPACE_TYPES)
+    status = _v2_format(request, "status", "SpaceStatusEnum", _V2_SPACE_STATUSES)
     sort = _v2_sort(request, "SpaceSortOrder", _V2_SPACE_SORTS)
     description_format = _v2_format(
         request, "description-format", "SpaceDescriptionBodyRepresentation", _V2_DESCRIPTION_FORMATS
@@ -5332,10 +5329,10 @@ async def confluence_v2_pages(request: Request, response: Response):
     caller = _v2_caller(request)
     # Measured refusal precedence (2026-12-29): status, id, space-id, sort, cursor, non-int limit,
     # body-format, limit range.
-    statuses = _v2_status_list(request, "ContentStatus", _V2_PAGE_STATUSES)
+    statuses = _v2_status_list(request, "BulkFetchAllowedPageStatus", _V2_PAGE_STATUSES)
     wanted_ids = _v2_id_list(request, "id")
     wanted_space_ids = _v2_id_list(request, "space-id")
-    sort = _v2_sort(request, "PageSortOrder", _V2_PAGE_SORTS)
+    sort = _v2_sort(request, "AbstractPageSortOrder", _V2_PAGE_SORTS)
     cursor = _v2_decode_cursor(request, expected_kind="c")
     limit = _v2_limit_parse(request)
     body_format = _v2_format(
@@ -5356,7 +5353,7 @@ async def confluence_v2_pages(request: Request, response: Response):
             for r in _reachable_spaces(conn, ids)
             if synth.github_user_id(r["name"]) in wanted_space_ids
         ]
-    title = request.query_params.get("title") or None
+    title = request.query_params.get("title")
     rows = store.list_confluence_v2(
         conn,
         "page",
@@ -5391,9 +5388,9 @@ async def confluence_v2_space_pages(
     # Measured refusal precedence (2026-12-29): path id, status, depth, sort, cursor, non-int
     # limit, body-format, limit range, missing/unreadable space.
     parsed_id = _v2_id(space_id)
-    statuses = _v2_status_list(request, "ContentStatus", _V2_PAGE_STATUSES)
-    depth = _v2_format(request, "depth", "Depth", _V2_DEPTHS) or "all"
-    sort = _v2_sort(request, "PageSortOrder", _V2_PAGE_SORTS)
+    statuses = _v2_status_list(request, "BulkFetchAllowedPageStatus", _V2_PAGE_STATUSES)
+    depth = _v2_format(request, "depth", "ContentDepth", _V2_DEPTHS, allow_empty=True) or "all"
+    sort = _v2_sort(request, "AbstractPageSortOrder", _V2_PAGE_SORTS)
     cursor = _v2_decode_cursor(request, expected_kind="c")
     limit = _v2_limit_parse(request)
     body_format = _v2_format(
@@ -5414,7 +5411,7 @@ async def confluence_v2_space_pages(
         return _v2_list_response(
             request, response, [], limit=limit, has_more=False, next_cursor=None
         )
-    title = request.query_params.get("title") or None
+    title = request.query_params.get("title")
     rows = store.list_confluence_v2(
         conn,
         "page",
@@ -5444,10 +5441,10 @@ async def confluence_v2_blogposts(request: Request, response: Response):
     caller = _v2_caller(request)
     # Measured refusal precedence (2026-12-29): status, id, space-id, sort, cursor, non-int limit,
     # body-format, limit range.
-    statuses = _v2_status_list(request, "BlogPostContentStatus", _V2_BLOGPOST_STATUSES)
+    statuses = _v2_status_list(request, "BulkFetchAllowedBlogPostStatus", _V2_BLOGPOST_STATUSES)
     wanted_ids = _v2_id_list(request, "id")
     wanted_space_ids = _v2_id_list(request, "space-id")
-    sort = _v2_sort(request, "BlogPostSortOrder", _V2_BLOGPOST_SORTS)
+    sort = _v2_sort(request, "AbstractPageSortOrder", _V2_PAGE_SORTS)
     cursor = _v2_decode_cursor(request, expected_kind="c")
     limit = _v2_limit_parse(request)
     body_format = _v2_format(
@@ -5468,7 +5465,7 @@ async def confluence_v2_blogposts(request: Request, response: Response):
             for r in _reachable_spaces(conn, ids)
             if synth.github_user_id(r["name"]) in wanted_space_ids
         ]
-    title = request.query_params.get("title") or None
+    title = request.query_params.get("title")
     rows = store.list_confluence_v2(
         conn,
         "blogpost",

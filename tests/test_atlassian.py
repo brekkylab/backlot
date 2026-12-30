@@ -23721,7 +23721,7 @@ def test_confluence_v2_listings_filters_and_refusal_precedence(tmp_path):
         # Empty filters are no-ops
         r_empty = client.get("/atlassian/wiki/api/v2/pages?id=&space-id=&status=", headers=admin_h)
         assert len(r_empty.json()["results"]) == 6
-        r_sp_empty = client.get("/atlassian/wiki/api/v2/spaces?ids=&keys=&status=", headers=admin_h)
+        r_sp_empty = client.get("/atlassian/wiki/api/v2/spaces?ids=&keys=", headers=admin_h)
         assert len(r_sp_empty.json()["results"]) == 3
 
         # Listing body-format: storage/atlas_doc_format/markdown succeed, view -> 400
@@ -23769,7 +23769,84 @@ def test_confluence_v2_listings_filters_and_refusal_precedence(tmp_path):
             got.append((r.status_code, err["title"]))
         for (path, expected), (status, title) in zip(precedence_rows, got, strict=True):
             assert status == 400, (path, status, title)
-            if expected == "cursor":
-                assert title == "Invalid cursor", (path, title)
-            else:
-                assert f"'{expected}'" in title, (path, expected, title)
+            assert f"'{expected}'" in title, (path, expected, title)
+
+
+def test_confluence_v2_listings_word_a_refusal_as_real_does(tmp_path):
+    """Each 400 names the parameter's type and lists its values as Confluence Cloud does, and the
+    spellings it takes are taken."""
+    eng_id = synth.github_user_id("Engineering")
+    ops_key = synth.confluence_space_key("Operations")
+    cursor_detail = (
+        "The provided cursor was not valid. You can get a new valid cursor by making the original "
+        "pagination request again."
+    )
+    past_a_long = base64.urlsafe_b64encode(
+        json.dumps({"k": "c", "s": "id", "id": 2**63}).encode()
+    ).decode()
+    refused = [
+        ("pages?cursor=abc", "abc", "cursor", "Cursor.", cursor_detail),
+        ("spaces?cursor=", "", "cursor", "Cursor.", cursor_detail),
+        (f"pages?cursor={past_a_long}", past_a_long, "cursor", "Cursor.", cursor_detail),
+        ("pages?id=101,abc", "101,abc", "id", "List.", None),
+        ("pages?space-id=abc", "abc", "space-id", "List.", None),
+        ("spaces?ids=abc", "abc", "ids", "List.", None),
+        ("pages?sort=", "", "sort", "AbstractPageSortOrder", ""),
+        ("blogposts?sort=bogus", "bogus", "sort", "AbstractPageSortOrder", ""),
+        ("spaces?sort=title", "title", "sort", "SpaceSortOrder", ""),
+    ]
+    enums = [
+        (
+            "pages?status=draft",
+            "draft",
+            "BulkFetchAllowedPageStatus",
+            "ARCHIVED, CURRENT, DELETED, TRASHED",
+        ),
+        (
+            "blogposts?status=archived",
+            "archived",
+            "BulkFetchAllowedBlogPostStatus",
+            "CURRENT, DELETED, TRASHED",
+        ),
+        ("spaces?status=", "", "SpaceStatusEnum", "current, archived, trashed"),
+        (
+            "spaces?type=bogus",
+            "bogus",
+            "SpaceTypeEnum",
+            "global, personal, system, collaboration, knowledge_base, onboarding, xflow_sample_space",
+        ),
+        (f"spaces/{eng_id}/pages?depth=bogus", "bogus", "ContentDepth", "all, root"),
+    ]
+    for path, value, expected_type, names in enums:
+        name = path.split("?")[1].split("=")[0]
+        refused.append((path, value, name, expected_type, f"{expected_type} is one of [{names}]."))
+    taken = [
+        ("pages?sort=ID", 6),
+        ("blogposts?sort=title", 2),
+        ("pages?status=%20current", 6),
+        ("pages?title=", 0),
+        (f"spaces?keys=nosuch,%20{ops_key}", 1),
+        (f"spaces/{eng_id}/pages?depth=", 4),
+    ]
+    with corpus_client(tmp_path, _v2_listings_corpus()) as (client, settings):
+        admin_h = {"Authorization": f"Bearer {settings.admin_token}"}
+
+        def get(path):
+            return client.get(f"/atlassian/wiki/api/v2/{path}", headers=admin_h)
+
+        for path, value, name, expected_type, detail in refused:
+            r = get(path)
+            title = (
+                f"Provided value {{{value}}} for '{name}' is not the correct type. "
+                f"Expected type is {expected_type}"
+            )
+            error = {"status": 400, "code": "INVALID_REQUEST_PARAMETER"}
+            assert (r.status_code, r.json()) == (
+                400,
+                {"errors": [{**error, "title": title, "detail": detail}]},
+            ), path
+        got = [(path, len(get(path).json().get("results", "refused"))) for path, _rows in taken]
+        assert got == taken
+        # `next` spells the path as it was sent
+        spelled = get(f"spaces/%20{eng_id}/pages?limit=1").json()["_links"]["next"]
+        assert spelled.startswith(f"/wiki/api/v2/spaces/%20{eng_id}/pages?limit=1&cursor=")

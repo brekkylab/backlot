@@ -4,7 +4,7 @@
     "https://developer.atlassian.com/cloud/confluence/swagger.v3.json",
     "https://dac-static.atlassian.com/cloud/confluence/openapi-v2.v3.json"
   ],
-  "measured": "2026-12-29",
+  "measured": "2026-12-30",
   "operations": [
     {
       "operation": "DELETE /admin-key",
@@ -464,7 +464,13 @@
     {
       "operation": "GET /blogposts",
       "id": "getBlogPosts",
-      "status": "implemented"
+      "status": "implemented",
+      "params": {
+        "sort": {
+          "kind": "missing_param",
+          "severity": "gap"
+        }
+      }
     },
     {
       "operation": "GET /blogposts/{}",
@@ -1045,6 +1051,10 @@
       "id": "getPages",
       "status": "implemented",
       "params": {
+        "sort": {
+          "kind": "missing_param",
+          "severity": "gap"
+        },
         "subtype": {
           "kind": "missing_param",
           "severity": "gap"
@@ -1319,6 +1329,10 @@
         "not-favorited-by": {
           "kind": "missing_param",
           "severity": "gap"
+        },
+        "sort": {
+          "kind": "missing_param",
+          "severity": "gap"
         }
       }
     },
@@ -1398,7 +1412,13 @@
     {
       "operation": "GET /spaces/{}/pages",
       "id": "getPagesInSpace",
-      "status": "implemented"
+      "status": "implemented",
+      "params": {
+        "sort": {
+          "kind": "missing_param",
+          "severity": "gap"
+        }
+      }
     },
     {
       "operation": "GET /spaces/{}/permissions",

@@ -4022,9 +4022,26 @@ def v2_space_not_found(number: int) -> AtlassianError:
     return v2_error(404, "NOT_FOUND", f"Could not find space with id {{{number}}}")
 
 
-def v2_invalid_cursor() -> AtlassianError:
+def v2_invalid_cursor(value: str) -> AtlassianError:
     """Confluence v2's 400 for an empty, malformed, or incompatible listing cursor (2026-12-29)."""
-    return v2_error(400, "INVALID_REQUEST_PARAMETER", "Invalid cursor")
+    return v2_error(
+        400,
+        "INVALID_REQUEST_PARAMETER",
+        f"Provided value {{{value}}} for 'cursor' is not the correct type. "
+        "Expected type is Cursor.",
+        "The provided cursor was not valid. You can get a new valid cursor by making the original "
+        "pagination request again.",
+    )
+
+
+def v2_invalid_sort(value: str, expected_type: str) -> AtlassianError:
+    """Confluence v2's 400 for a ``sort`` that names no order: ``detail`` is empty rather than null
+    and lists no names (2026-12-29)."""
+    title = (
+        f"Provided value {{{value}}} for 'sort' is not the correct type. "
+        f"Expected type is {expected_type}"
+    )
+    return v2_error(400, "INVALID_REQUEST_PARAMETER", title, "")
 
 
 def v2_internal_error() -> AtlassianError:

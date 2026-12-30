@@ -4897,7 +4897,7 @@ def list_confluence_v2(
         params.append(limit)
         return conn.execute(sql, params).fetchall()
     target = title.lower()
-    rows = [r for r in conn.execute(sql, params).fetchall() if r["title"].lower() == target]
+    rows = [r for r in conn.execute(sql, params) if r["title"].lower() == target]
     return rows[:limit]
 
 

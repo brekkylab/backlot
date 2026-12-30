@@ -16825,6 +16825,29 @@ _GMAIL_NEGATED_WORD_ROWS = [
     ("plan -plan", []),
     ("not plan", []),
     ("label:inbox", ["plan"]),
+    ("plan-(label:inbox)", ["plan"]),
+    ("-plan-(label:inbox)", ["lunch", "reply"]),
+    ("-(plan-(label:inbox))", ["lunch", "reply"]),
+    ("(-plan-(label:inbox))", ["lunch", "reply"]),
+    ("-plan-(in:inbox)", ["lunch", "reply"]),
+    ("-plan-(label:inbox) from:me", ["reply"]),
+    ("-plan-(has:attachment)", ["plan", "lunch", "reply"]),
+    ("NOT plan-(label:inbox)", ["reply"]),
+    ("NOT (plan-(label:inbox))", ["reply"]),
+    ("NOT plan-(in:inbox)", ["reply"]),
+    ("NOT plan-(has:attachment)", ["plan", "reply"]),
+    ("--plan-(label:inbox)", ["lunch", "reply"]),
+    ('-"plan"-(label:inbox)', ["lunch", "reply"]),
+    ("-plan--(label:inbox)", ["lunch", "reply"]),
+    ("-plan-(-label:inbox)", ["lunch", "reply"]),
+    ("-plan-( label:inbox )", ["lunch", "reply"]),
+    ('NOT "plan"-(label:inbox)', ["reply"]),
+    ("-plan-(is:unread)", ["plan", "lunch", "reply"]),
+    ("NOT plan-(is:unread)", ["plan", "reply"]),
+    ("NOT plan--(label:inbox)", ["reply"]),
+    ("NOT plan-(-label:inbox)", ["reply"]),
+    ("NOT plan-( label:inbox )", ["reply"]),
+    ("NOT (plan label:inbox)", []),
     ("label:inbox -plan", []),
     ("label:sent", ["lunch", "reply"]),
     ("label:sent -plan", ["lunch"]),
@@ -16846,7 +16869,8 @@ _GMAIL_NEGATED_WORD_ROWS = [
 def test_gmail_a_negated_word_leaves_out_the_messages_holding_it(tmp_path):
     """A `-` or a capital `NOT` in front of a word, and `-(…)` around one word, leave out the
     messages that word answers (`_gmail_take_negated_words`), over both listings. `not` in lower
-    case stays a word, so `not plan` searches for both."""
+    case stays a word, so `not plan` searches for both. With a word joined to a group, a minus
+    and `NOT` leave out different messages (`_GMAIL_JOINED_GROUP`)."""
     records = [
         {
             "source_type": "gmail",

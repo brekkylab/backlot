@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/brekkylab/backlot/schemas/jira.schema.json",
   "title": "BYO corpus record — jira",
-  "description": "A Jira issue. Title -> summary, content -> description (ADF). `container` is the project. Use `parent` for subtasks.",
+  "description": "A Jira issue. Title -> summary, content -> description (ADF, and text under `/rest/api/2`). `container` is the project. Use `parent` for subtasks.",
   "type": "object",
   "properties": {
     "source_type": {

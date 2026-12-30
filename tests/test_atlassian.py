@@ -3902,7 +3902,10 @@ def test_atlassian_comment_ids_are_numeric_on_the_wire(tmp_path):
     with client_for(s, reload=True) as c:
         h = {"Authorization": f"Bearer {s.admin_token}"}
         (jc,) = c.get("/atlassian/rest/api/3/issue/PAY-7/comment", headers=h).json()["comments"]
-        assert jc["id"].isdigit() and jc["self"].endswith(f"/comment/{jc['id']}")
+        issue = c.get("/atlassian/rest/api/3/issue/PAY-7", headers=h).json()
+        assert jc["id"].isdigit() and issue["id"].isdigit()
+        link = f"http://testserver/rest/api/3/issue/{issue['id']}/comment/{jc['id']}"
+        assert jc["self"] == issue["fields"]["comment"]["comments"][0]["self"] == link
         page = served_id("confluence", "cf-c")
         listed = c.get(f"/atlassian/wiki/rest/api/content/{page}/child/comment", headers=h).json()
         (cc,) = listed["results"]
@@ -9222,6 +9225,147 @@ def test_jira_get_issue_serves_the_progress_time_tracking_and_status_category_fi
         assert name in fields and fields[name] is None, name
     assert fields["statusCategory"] == fields["status"]["statusCategory"]
     assert fields["statuscategorychangedate"] == fields["created"]
+
+
+#: A body and the text Jira Cloud's `/rest/api/2` wrote for it (see `_jira_text`).
+_JIRA_TEXT_ROWS = (
+    ("one paragraph", "one paragraph"),
+    ("first\n\nsecond", "first\n\nsecond"),
+    (" line one\nline two \n", " line one\nline two \n"),
+    ("café 😀 한글", "café 😀 한글"),
+    *(
+        (text, text)
+        for text in (
+            r"* _ - -- + ^ ~ ? ?? # | [ ] [a|b] & < > ` ' \" @ $ % \ \{ \! :) (x) (/)",
+            "h1. Title",
+            "bq. quote",
+            "----",
+            "- item",
+            "**bold** <b>tag</b>",
+            "{ } a{b {{x}} {{ }} {} { } { code} {code code}",
+            "{foo} {x} {1} {a-b} {a_b} {é} {cheese} {html} {jira} {status} {toc} {info} {note}",
+            "{tip} {warning} {section} {column} {expand} {latex} {loremipsum} {bgcolor} {table}",
+            "{div} {span} {img} {image} {link}",
+            "!",
+            "!!",
+            "!x",
+            "x!",
+            "Hello!",
+            "a!b",
+            "!a b!",
+            "! img!",
+            "!img !",
+        )
+    ),
+    *(
+        (macro, "\\" + macro)
+        for macro in (
+            *("{code}", "{noformat}", "{quote}", "{panel}", "{color}", "{anchor}"),
+            *("{color:red}", "{color:#fff}", "{code:java}", "{anchor:x}"),
+            *("{codeblock}", "{code1}", "{quote2}", "{noformat2}", "{panelx}", "{Code}", "{CODE}"),
+        )
+    ),
+    ("{code}{code}", r"\{code}\{code}"),
+    ("a {code} b", r"a \{code} b"),
+    ("x{quote}", r"x\{quote}"),
+    *((f"!{name}!", rf"\!{name}\!") for name in ("img", "a.png", "i", "1", "-", "é")),
+    ("x!img!", r"x\!img\!"),
+    ("!img!x", r"\!img\!x"),
+    ("a !img! b", r"a \!img\! b"),
+    ("!img!.", r"\!img\!."),
+    ("!x!y!", r"\!x\!y!"),
+    ("!!x!!", r"!\!x\!!"),
+    ("!img!!", r"\!img\!!"),
+)
+
+
+def test_jira_v2_serves_text_bodies_and_links_under_its_own_version(tmp_path):
+    """One issue with a parent, a subtask, a component and a comment per row of
+    :data:`_JIRA_TEXT_ROWS`, read under both versions. Under `/rest/api/2` the description and each
+    comment's body are text and every link is under `/rest/api/2`; under `/rest/api/3` they are ADF
+    and `/rest/api/3`. Nothing else differs (see `_jira_api`)."""
+
+    def issue(key, **members):
+        return {
+            "source_type": "jira",
+            "doc_id": key,
+            "project": "payments",
+            "title": key,
+            "content": "c",
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+            "key": key,
+            **members,
+        }
+
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            issue("PAY-1"),
+            issue(
+                "PAY-2",
+                content="first paragraph\n\nsee {code} and !img!",
+                parent="PAY-1",
+                assignee="bob@acme.com",
+                components=["api"],
+                comments=[
+                    {"content": text, "author_email": "ava@acme.com"} for text, _ in _JIRA_TEXT_ROWS
+                ],
+            ),
+            issue("PAY-3", parent="PAY-2"),
+        ],
+    )
+
+    def links(value):
+        if isinstance(value, dict):
+            return [v for k, v in value.items() if k == "self"] + links(list(value.values()))
+        return [link for v in value for link in links(v)] if isinstance(value, list) else []
+
+    def without_bodies(value):
+        if isinstance(value, dict):
+            return {
+                k: without_bodies(v) for k, v in value.items() if k not in ("description", "body")
+            }
+        return [without_bodies(v) for v in value] if isinstance(value, list) else value
+
+    with client_for(settings, reload=True) as client:
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+
+        def read(version):
+            api = f"/atlassian/rest/api/{version}"
+            query = {"jql": "key = PAY-2", "fields": ["*all"]}
+            answers = [
+                client.get(f"{api}/issue/PAY-2", headers=headers),
+                client.get(f"{api}/issue/PAY-2/comment", headers=headers),
+                client.post(f"{api}/search/jql", headers=headers, json=query),
+            ]
+            assert [r.status_code for r in answers] == [200] * 3, [r.text for r in answers]
+            return [r.json() for r in answers]
+
+        served = {version: read(version) for version in ("2", "3")}
+
+    for version, answers in served.items():
+        for answer in answers:
+            named = links(answer)
+            assert named
+            assert [
+                u for u in named if not u.startswith(f"http://testserver/rest/api/{version}/")
+            ] == []
+    # the bodies and the links are the only members the versions differ by
+    as_v3 = json.loads(json.dumps(served["2"]).replace("/rest/api/2/", "/rest/api/3/"))
+    assert without_bodies(as_v3) == without_bodies(served["3"])
+
+    issue_v2, page_v2, search_v2 = served["2"]
+    (found,) = search_v2["issues"]
+    for one in (issue_v2, found):
+        assert one["fields"]["description"] == "first paragraph\n\nsee \\{code} and \\!img\\!"
+        assert one["fields"]["parent"]["key"] == "PAY-1"
+        assert [s["key"] for s in one["fields"]["subtasks"]] == ["PAY-3"]
+    want = [text for _, text in _JIRA_TEXT_ROWS]
+    for comments in (page_v2, issue_v2["fields"]["comment"], found["fields"]["comment"]):
+        assert [c["body"] for c in comments["comments"]] == want
+    assert {c["body"]["type"] for c in served["3"][1]["comments"]} == {"doc"}
+    assert served["3"][0]["fields"]["description"]["type"] == "doc"
 
 
 def _bodies(d):

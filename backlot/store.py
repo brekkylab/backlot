@@ -4859,6 +4859,50 @@ def confluence_space_homepage(conn, space: str, visible_ids=None) -> sqlite3.Row
     ).fetchone()
 
 
+def list_confluence_v2(
+    conn,
+    subtype: str,
+    *,
+    visible_ids=None,
+    ids: set[int] | None = None,
+    spaces: list[str] | None = None,
+    title: str | None = None,
+    root_only: bool = False,
+    after_id: int | None = None,
+    limit: int = 26,
+) -> list[sqlite3.Row]:
+    """Confluence pages or blogposts ordered by ascending ``id`` for the v2 listing endpoints."""
+    sql = "SELECT * FROM confluence_pages WHERE COALESCE(subtype, 'page') = ?"
+    params: list = [subtype]
+    if ids is not None:
+        if not ids:
+            return []
+        marks = ",".join("?" for _ in ids)
+        sql += f" AND id IN ({marks})"
+        params.extend(sorted(ids))
+    if spaces is not None:
+        if not spaces:
+            return []
+        marks = ",".join("?" for _ in spaces)
+        sql += f" AND space IN ({marks})"
+        params.extend(spaces)
+    if root_only:
+        sql += " AND parent_id IS NULL"
+    if after_id is not None:
+        sql += " AND id > ?"
+        params.append(after_id)
+    clause, cp = _acl_clause("confluence", visible_ids=visible_ids)
+    sql += f"{clause} ORDER BY id ASC"
+    params.extend(cp)
+    if title is None:
+        sql += " LIMIT ?"
+        params.append(limit)
+        return conn.execute(sql, params).fetchall()
+    target = title.lower()
+    rows = [r for r in conn.execute(sql, params) if r["title"].lower() == target]
+    return rows[:limit]
+
+
 def notion_by_id(conn, page_id, visible_ids=None) -> sqlite3.Row | None:
     """One page or database by the id the API reports -- a dashed lowercase UUID. The caller
     canonicalizes a dashless or mixed-case spelling to that same form before calling (see

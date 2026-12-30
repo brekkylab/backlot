@@ -4858,6 +4858,49 @@ async def confluence_space_get(key: str, request: Request):
 
 _P_V2_PAGE_GET = {"parameters": [qp("body-format")]}
 _P_V2_SPACE_GET = {"parameters": [qp("description-format")]}
+_P_V2_SPACES = {
+    "parameters": [
+        qp("ids"),
+        qp("keys"),
+        qp("type"),
+        qp("status"),
+        qp("description-format"),
+        qp("cursor"),
+        qp("limit", "integer"),
+    ]
+}
+_P_V2_PAGES = {
+    "parameters": [
+        qp("id"),
+        qp("space-id"),
+        qp("status"),
+        qp("title"),
+        qp("body-format"),
+        qp("cursor"),
+        qp("limit", "integer"),
+    ]
+}
+_P_V2_SPACE_PAGES = {
+    "parameters": [
+        qp("depth"),
+        qp("status"),
+        qp("title"),
+        qp("body-format"),
+        qp("cursor"),
+        qp("limit", "integer"),
+    ]
+}
+_P_V2_BLOGPOSTS = {
+    "parameters": [
+        qp("id"),
+        qp("space-id"),
+        qp("status"),
+        qp("title"),
+        qp("body-format"),
+        qp("cursor"),
+        qp("limit", "integer"),
+    ]
+}
 # The values v2 takes for its two format parameters, in the order its 400 lists them (Confluence
 # Cloud, 2026-12-28).
 _V2_BODY_FORMATS = (
@@ -4870,7 +4913,34 @@ _V2_BODY_FORMATS = (
     "EDITOR",
     "MARKDOWN",
 )
+# Listings accept only this subset; `view` is a 400 (Confluence Cloud, 2026-12-29).
+_V2_LIST_BODY_FORMATS = ("STORAGE", "ATLAS_DOC_FORMAT", "MARKDOWN")
 _V2_DESCRIPTION_FORMATS = ("PLAIN", "VIEW")
+# In the order and the case each 400 lists them (Confluence Cloud, 2026-12-29).
+_V2_PAGE_STATUSES = ("ARCHIVED", "CURRENT", "DELETED", "TRASHED")
+_V2_BLOGPOST_STATUSES = ("CURRENT", "DELETED", "TRASHED")
+_V2_SPACE_STATUSES = ("current", "archived", "trashed")
+_V2_SPACE_TYPES = (
+    "global",
+    "personal",
+    "system",
+    "collaboration",
+    "knowledge_base",
+    "onboarding",
+    "xflow_sample_space",
+)
+_V2_DEPTHS = ("all", "root")
+_V2_PAGE_SORTS = (
+    "id",
+    "-id",
+    "created-date",
+    "-created-date",
+    "modified-date",
+    "-modified-date",
+    "title",
+    "-title",
+)
+_V2_SPACE_SORTS = ("id", "-id", "key", "-key", "name", "-name")
 
 
 def _v2_caller(request: Request) -> Caller:
@@ -4895,17 +4965,524 @@ def _v2_id(raw: str) -> int:
 
 
 def _v2_format(
-    request: Request, name: str, expected_type: str, allowed: tuple[str, ...]
+    request: Request,
+    name: str,
+    expected_type: str,
+    allowed: tuple[str, ...],
+    *,
+    allow_empty: bool = False,
 ) -> str | None:
     """The format parameter ``name`` in lower case, None where it is not sent, or v2's 400 for a
-    value that is none of ``allowed``, an empty one included. The first value counts where it
-    repeats, in any case and untrimmed (Confluence Cloud, 2026-12-28)."""
+    value that is none of ``allowed``, an empty one included unless ``allow_empty``. The first
+    value counts where it repeats, in any case and untrimmed (Confluence Cloud, 2026-12-28)."""
     values = request.query_params.getlist(name)
     if not values:
         return None
-    if values[0].upper() not in allowed:
+    if allow_empty and values[0] == "":
+        return None
+    if values[0].upper() not in {member.upper() for member in allowed}:
         raise errors_atlassian.v2_invalid_param(name, values[0], expected_type, allowed)
     return values[0].upper().lower()
+
+
+def _v2_list_values(request: Request, name: str) -> list[str]:
+    """Comma-separated or repeated query values for ``name``, trimmed, dropping empty items."""
+    return [
+        item
+        for raw in request.query_params.getlist(name)
+        for item in (part.strip(_JAVA_TRIMMED) for part in raw.split(","))
+        if item != ""
+    ]
+
+
+def _v2_id_list(request: Request, name: str) -> set[int] | None:
+    """Parse ``name`` as a list of Java longs, or None when absent/empty. The refusal of an item
+    names the whole value the item came in (Confluence Cloud, 2026-12-29)."""
+    parsed: set[int] = set()
+    for raw in request.query_params.getlist(name):
+        for item in raw.split(","):
+            number = _java_long(item)
+            if number is not None:
+                parsed.add(number)
+            elif item != "":
+                raise errors_atlassian.v2_invalid_param(name, raw, "List")
+    return parsed or None
+
+
+def _v2_status_list(request: Request, expected_type: str, allowed: tuple[str, ...]) -> list[str]:
+    """Parse comma-separated or repeated ``status`` values; an empty list filters nothing."""
+    items = _v2_list_values(request, "status")
+    out: list[str] = []
+    for raw in items:
+        if raw.upper() not in allowed:
+            raise errors_atlassian.v2_invalid_param("status", raw, expected_type, allowed)
+        out.append(raw.upper().lower())
+    return out
+
+
+def _v2_sort(request: Request, expected_type: str, allowed: tuple[str, ...]) -> str:
+    """Validate ``sort``: the first value counts, in any case, and an empty one is refused
+    (Confluence Cloud, 2026-12-29)."""
+    values = request.query_params.getlist("sort")
+    if not values:
+        return "id"
+    order = values[0].strip(_JAVA_TRIMMED).lower()
+    if order not in allowed:
+        raise errors_atlassian.v2_invalid_sort(values[0], expected_type)
+    return order
+
+
+def _v2_limit_parse(request: Request) -> int:
+    """Parse ``limit`` as a Java ``int`` (first value wins, empty/absent defaults to 25)."""
+    values = request.query_params.getlist("limit")
+    if not values or values[0] == "":
+        return 25
+    number = _java_long(values[0], (-(2**31), 2**31 - 1))
+    if number is None:
+        raise errors_atlassian.v2_invalid_param("limit", values[0], "int")
+    return number
+
+
+def _v2_limit_check(limit: int) -> int:
+    """Refuse ``limit`` outside 0..250 (checked after format parameters per Confluence Cloud)."""
+    if limit < 0 or limit > 250:
+        raise errors_atlassian.v2_limit_out_of_range(limit)
+    return limit
+
+
+def _v2_encode_cursor(kind: str, sort: str, last_id: int, name: str | None = None) -> str:
+    """Opaque cursor for Confluence v2 listings; ``kind`` is ``"c"`` (content) or ``"s"`` (spaces).
+    Space cursors carry ``name`` so colliding space ids do not skip rows across pages."""
+    payload: dict = {"k": kind, "s": sort, "id": last_id}
+    if name is not None:
+        payload["n"] = name
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(encoded).decode("ascii")
+
+
+def _v2_decode_cursor(request: Request, *, expected_kind: str) -> dict | None:
+    """Decode ``cursor`` for a v2 listing.
+
+    Measured on Confluence Cloud (2026-12-29): empty ``cursor=`` and a ``spaces`` cursor sent to
+    content listings return 400; a content cursor sent to ``spaces`` returns 500."""
+    values = request.query_params.getlist("cursor")
+    if not values:
+        return None
+    raw = values[0]
+    if not raw:
+        raise errors_atlassian.v2_invalid_cursor(raw)
+    try:
+        data = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise errors_atlassian.v2_invalid_cursor(raw) from None
+    if (
+        not isinstance(data, dict)
+        or data.get("k") not in ("c", "s")
+        or type(data.get("id")) is not int
+        or not -(2**63) <= data["id"] < 2**63
+        or not isinstance(data.get("s"), str)
+        or (data["k"] == "s" and not isinstance(data.get("n"), str))
+    ):
+        raise errors_atlassian.v2_invalid_cursor(raw)
+    if expected_kind == "s" and data["k"] == "c":
+        request.state.answered_5xx = True
+        raise errors_atlassian.v2_internal_error()
+    if data["k"] != expected_kind:
+        raise errors_atlassian.v2_invalid_cursor(raw)
+    return data
+
+
+def _v2_next_url(request: Request, cursor: str) -> str:
+    """Relative ``next`` link preserving original query parameters.
+
+    Measured on Confluence Cloud (2026-12-29): ``cursor`` is appended when absent, or replaces
+    the existing ``cursor`` at the front of the query string, and the path is spelled as sent
+    (`spaces/%205/pages`)."""
+    raw_qs = request.scope.get("query_string", b"").decode("latin-1")
+    had_cursor = False
+    kept: list[str] = []
+    for pair in raw_qs.split("&") if raw_qs else ():
+        if pair.split("=", 1)[0] == "cursor":
+            had_cursor = True
+            continue
+        kept.append(pair)
+    cursor_pair = f"cursor={quote(cursor, safe='-_.')}"
+    if had_cursor:
+        kept.insert(0, cursor_pair)
+    else:
+        kept.append(cursor_pair)
+    path = (request.scope.get("raw_path") or request.url.path.encode()).decode("latin-1")
+    return f"{_vendor_path(path)}?{'&'.join(kept)}"
+
+
+def _v2_list_response(
+    request: Request,
+    response: Response,
+    results: list[dict],
+    *,
+    limit: int,
+    has_more: bool,
+    next_cursor: str | None,
+) -> dict:
+    site = _site(request)
+    base = f"{site}/wiki"
+    links: dict[str, str] = {}
+    if limit > 0 and has_more and next_cursor is not None:
+        next_url = _v2_next_url(request, next_cursor)
+        links["next"] = next_url
+        response.headers["Link"] = f'<{next_url}>; rel="next", <{base}>; rel="base"'
+    else:
+        response.headers["Link"] = f'<{base}>; rel="base"'
+    links["base"] = base
+    return {"results": results, "_links": links}
+
+
+def _v2_page_row(
+    conn, request: Request, row, body_format: str | None, *, single: bool = False
+) -> dict:
+    created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
+    updated = row["updated_ts"] if row["updated_ts"] is not None else created
+    author_id = synth.atlassian_account_id(row["author_email"] or "unknown")
+    parent_id = row["parent_id"]
+    key = synth.confluence_space_key(row["space"])
+    cid = row["id"]
+    editui = f"/spaces/{key}/pages/edit-v2/{cid}"
+    webui = _confluence_webui(request, conn, row, key, "page", created)
+    writer = _confluence_body_writers(row["content"]).get(body_format)
+    body = {body_format: {"representation": body_format, "value": writer()}} if writer else {}
+    links = {
+        "editui": editui,
+        "webui": webui,
+        "edituiv2": editui,
+        "tinyui": _confluence_tinyui(cid),
+    }
+    if single:
+        links["base"] = f"{_site(request)}/wiki"
+    # Key order measured on Confluence Cloud, 2026-12-28. Only a live doc had a `subtype` there, and
+    # each page a number for `position`, which a corpus does not give.
+    return {
+        "authorId": author_id,
+        "parentType": "page" if parent_id is not None else None,
+        "parentId": str(parent_id) if parent_id is not None else None,
+        "ownerId": author_id,
+        "lastOwnerId": None,
+        "createdAt": synth.rfc3339_millis(created),
+        "version": {
+            "number": _confluence_version(row),
+            "message": row["version_message"] or "",
+            "minorEdit": bool(row["minor_edit"]),
+            "authorId": author_id,
+            "createdAt": synth.rfc3339_millis(updated),
+            "ncsStepVersion": None,
+        },
+        "position": None,
+        "id": str(cid),
+        "spaceId": str(store.atlassian_container_id(conn, "confluence", row["space"])),
+        "body": body,
+        "status": "current",
+        "title": row["title"],
+        "_links": links,
+    }
+
+
+def _v2_blogpost_row(conn, request: Request, row, body_format: str | None) -> dict:
+    """A Confluence v2 blogpost listing row: omits ``parentType``, ``parentId``, ``ownerId``,
+    ``lastOwnerId``, and ``position``, and links ``editui`` under ``/blog/edit-v2/{id}``
+    (Confluence Cloud, 2026-12-29)."""
+    created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
+    updated = row["updated_ts"] if row["updated_ts"] is not None else created
+    author_id = synth.atlassian_account_id(row["author_email"] or "unknown")
+    key = synth.confluence_space_key(row["space"])
+    cid = row["id"]
+    editui = f"/spaces/{key}/blog/edit-v2/{cid}"
+    webui = _confluence_webui(request, conn, row, key, "blogpost", created)
+    writer = _confluence_body_writers(row["content"]).get(body_format)
+    body = {body_format: {"representation": body_format, "value": writer()}} if writer else {}
+    return {
+        "authorId": author_id,
+        "createdAt": synth.rfc3339_millis(created),
+        "version": {
+            "number": _confluence_version(row),
+            "message": row["version_message"] or "",
+            "minorEdit": bool(row["minor_edit"]),
+            "authorId": author_id,
+            "createdAt": synth.rfc3339_millis(updated),
+            "ncsStepVersion": None,
+        },
+        "id": str(cid),
+        "spaceId": str(store.atlassian_container_id(conn, "confluence", row["space"])),
+        "body": body,
+        "status": "current",
+        "title": row["title"],
+        "_links": {
+            "editui": editui,
+            "webui": webui,
+            "edituiv2": editui,
+            "tinyui": _confluence_tinyui(cid),
+        },
+    }
+
+
+def _v2_space_row(
+    conn,
+    request: Request,
+    container: str,
+    parsed_id: int,
+    description_format: str | None,
+    *,
+    single: bool = False,
+) -> dict:
+    key = synth.confluence_space_key(container)
+    home_row = _space_homepage_row(request, conn, container)
+    if home_row is None:
+        created, author = synth.epoch(f"space:{container}"), None
+        homepage_id = None
+    else:
+        created, author = home_row["created_ts"], home_row["author_email"]
+        if created is None:
+            created = synth.epoch(str(home_row["id"]))
+        homepage_id = str(home_row["id"])
+    account_id = synth.atlassian_account_id(author or "unknown")
+    if description_format:
+        text = _space_description(container, {description_format})[description_format]["value"]
+        description: dict | None = {
+            description_format: {"representation": description_format, "value": text}
+        }
+    else:
+        description = {} if single else None
+    links = {"webui": f"/spaces/{key}"}
+    if single:
+        links["base"] = f"{_site(request)}/wiki"
+    # Key order measured on Confluence Cloud, 2026-12-28 (`icon` ahead of `name`).
+    return {
+        "spaceOwnerId": account_id,
+        "authorId": account_id,
+        "homepageId": homepage_id,
+        "createdAt": synth.rfc3339_millis(created),
+        "icon": None,
+        "name": container,
+        "key": key,
+        "id": str(parsed_id),
+        "type": "global",
+        "description": description,
+        "status": "current",
+        "_links": links,
+        "currentActiveAlias": key,
+    }
+
+
+@router.get("/wiki/api/v2/spaces", response_model=ConfluenceResults, openapi_extra=_P_V2_SPACES)
+async def confluence_v2_spaces(request: Request, response: Response):
+    """Paged Confluence v2 space listing."""
+    caller = _v2_caller(request)
+    # Measured refusal precedence (2026-12-29): cursor, non-int limit, ids, type, status, sort,
+    # description-format, limit range.
+    cursor = _v2_decode_cursor(request, expected_kind="s")
+    limit = _v2_limit_parse(request)
+    wanted_ids = _v2_id_list(request, "ids")
+    space_type = _v2_format(request, "type", "SpaceTypeEnum", _V2_SPACE_TYPES)
+    status = _v2_format(request, "status", "SpaceStatusEnum", _V2_SPACE_STATUSES)
+    sort = _v2_sort(request, "SpaceSortOrder", _V2_SPACE_SORTS)
+    description_format = _v2_format(
+        request, "description-format", "SpaceDescriptionBodyRepresentation", _V2_DESCRIPTION_FORMATS
+    )
+    _v2_limit_check(limit)
+    active_sort = cursor["s"] if cursor is not None else sort
+    if limit == 0 or (space_type and space_type != "global") or (status and status != "current"):
+        return _v2_list_response(
+            request, response, [], limit=limit, has_more=False, next_cursor=None
+        )
+    conn = auth.conn(request)
+    ids = auth.visible_ids(request, caller)
+    wanted_keys = {k.lower() for k in _v2_list_values(request, "keys")}
+    rows = []
+    for r in _reachable_spaces(conn, ids):
+        name = r["name"]
+        sid = store.atlassian_container_id(conn, "confluence", name)
+        if wanted_ids is not None and sid not in wanted_ids:
+            continue
+        if wanted_keys and synth.confluence_space_key(name).lower() not in wanted_keys:
+            continue
+        if cursor is not None and (sid, name) <= (cursor["id"], cursor["n"]):
+            continue
+        rows.append((sid, name))
+    rows.sort()
+    page = rows[:limit]
+    has_more = len(rows) > limit
+    results = [
+        _v2_space_row(conn, request, name, sid, description_format, single=False)
+        for sid, name in page
+    ]
+    next_cur = (
+        _v2_encode_cursor("s", active_sort, page[-1][0], name=page[-1][1])
+        if has_more and page
+        else None
+    )
+    return _v2_list_response(
+        request, response, results, limit=limit, has_more=has_more, next_cursor=next_cur
+    )
+
+
+@router.get("/wiki/api/v2/pages", response_model=ConfluenceResults, openapi_extra=_P_V2_PAGES)
+async def confluence_v2_pages(request: Request, response: Response):
+    """Paged Confluence v2 page listing."""
+    caller = _v2_caller(request)
+    # Measured refusal precedence (2026-12-29): status, id, space-id, sort, cursor, non-int limit,
+    # body-format, limit range.
+    statuses = _v2_status_list(request, "BulkFetchAllowedPageStatus", _V2_PAGE_STATUSES)
+    wanted_ids = _v2_id_list(request, "id")
+    wanted_space_ids = _v2_id_list(request, "space-id")
+    sort = _v2_sort(request, "AbstractPageSortOrder", _V2_PAGE_SORTS)
+    cursor = _v2_decode_cursor(request, expected_kind="c")
+    limit = _v2_limit_parse(request)
+    body_format = _v2_format(
+        request, "body-format", "PrimaryBodyRepresentation", _V2_LIST_BODY_FORMATS
+    )
+    _v2_limit_check(limit)
+    active_sort = cursor["s"] if cursor is not None else sort
+    if limit == 0 or (statuses and "current" not in statuses):
+        return _v2_list_response(
+            request, response, [], limit=limit, has_more=False, next_cursor=None
+        )
+    conn = auth.conn(request)
+    ids = auth.visible_ids(request, caller)
+    spaces: list[str] | None = None
+    if wanted_space_ids is not None:
+        spaces = [
+            r["name"]
+            for r in _reachable_spaces(conn, ids)
+            if store.atlassian_container_id(conn, "confluence", r["name"]) in wanted_space_ids
+        ]
+    title = request.query_params.get("title")
+    rows = store.list_confluence_v2(
+        conn,
+        "page",
+        visible_ids=ids,
+        ids=wanted_ids,
+        spaces=spaces,
+        title=title,
+        after_id=cursor["id"] if cursor is not None else None,
+        limit=limit + 1,
+    )
+    page = rows[:limit]
+    has_more = len(rows) > limit
+    results = [_v2_page_row(conn, request, r, body_format, single=False) for r in page]
+    next_cur = _v2_encode_cursor("c", active_sort, page[-1]["id"]) if has_more and page else None
+    return _v2_list_response(
+        request, response, results, limit=limit, has_more=has_more, next_cursor=next_cur
+    )
+
+
+@router.get(
+    "/wiki/api/v2/spaces/{space_id}/pages",
+    response_model=ConfluenceResults,
+    openapi_extra=_P_V2_SPACE_PAGES,
+)
+async def confluence_v2_space_pages(
+    request: Request,
+    response: Response,
+    space_id: str = PathParameter(json_schema_extra={"type": "integer"}),
+):
+    """Paged Confluence v2 listing of pages in a single space."""
+    caller = _v2_caller(request)
+    # Measured refusal precedence (2026-12-29): path id, status, depth, sort, cursor, non-int
+    # limit, body-format, limit range, missing/unreadable space.
+    parsed_id = _v2_id(space_id)
+    statuses = _v2_status_list(request, "BulkFetchAllowedPageStatus", _V2_PAGE_STATUSES)
+    depth = _v2_format(request, "depth", "ContentDepth", _V2_DEPTHS, allow_empty=True) or "all"
+    sort = _v2_sort(request, "AbstractPageSortOrder", _V2_PAGE_SORTS)
+    cursor = _v2_decode_cursor(request, expected_kind="c")
+    limit = _v2_limit_parse(request)
+    body_format = _v2_format(
+        request, "body-format", "PrimaryBodyRepresentation", _V2_LIST_BODY_FORMATS
+    )
+    _v2_limit_check(limit)
+    conn = auth.conn(request)
+    ids = auth.visible_ids(request, caller)
+    spaces = [
+        r["name"]
+        for r in _reachable_spaces(conn, ids)
+        if store.atlassian_container_id(conn, "confluence", r["name"]) == parsed_id
+    ]
+    if not spaces:
+        raise errors_atlassian.v2_space_not_found(parsed_id)
+    active_sort = cursor["s"] if cursor is not None else sort
+    if limit == 0 or (statuses and "current" not in statuses):
+        return _v2_list_response(
+            request, response, [], limit=limit, has_more=False, next_cursor=None
+        )
+    title = request.query_params.get("title")
+    rows = store.list_confluence_v2(
+        conn,
+        "page",
+        visible_ids=ids,
+        spaces=spaces,
+        title=title,
+        root_only=depth == "root",
+        after_id=cursor["id"] if cursor is not None else None,
+        limit=limit + 1,
+    )
+    page = rows[:limit]
+    has_more = len(rows) > limit
+    results = [_v2_page_row(conn, request, r, body_format, single=False) for r in page]
+    next_cur = _v2_encode_cursor("c", active_sort, page[-1]["id"]) if has_more and page else None
+    return _v2_list_response(
+        request, response, results, limit=limit, has_more=has_more, next_cursor=next_cur
+    )
+
+
+@router.get(
+    "/wiki/api/v2/blogposts",
+    response_model=ConfluenceResults,
+    openapi_extra=_P_V2_BLOGPOSTS,
+)
+async def confluence_v2_blogposts(request: Request, response: Response):
+    """Paged Confluence v2 blogpost listing."""
+    caller = _v2_caller(request)
+    # Measured refusal precedence (2026-12-29): status, id, space-id, sort, cursor, non-int limit,
+    # body-format, limit range.
+    statuses = _v2_status_list(request, "BulkFetchAllowedBlogPostStatus", _V2_BLOGPOST_STATUSES)
+    wanted_ids = _v2_id_list(request, "id")
+    wanted_space_ids = _v2_id_list(request, "space-id")
+    sort = _v2_sort(request, "AbstractPageSortOrder", _V2_PAGE_SORTS)
+    cursor = _v2_decode_cursor(request, expected_kind="c")
+    limit = _v2_limit_parse(request)
+    body_format = _v2_format(
+        request, "body-format", "PrimaryBodyRepresentation", _V2_LIST_BODY_FORMATS
+    )
+    _v2_limit_check(limit)
+    active_sort = cursor["s"] if cursor is not None else sort
+    if limit == 0 or (statuses and "current" not in statuses):
+        return _v2_list_response(
+            request, response, [], limit=limit, has_more=False, next_cursor=None
+        )
+    conn = auth.conn(request)
+    ids = auth.visible_ids(request, caller)
+    spaces: list[str] | None = None
+    if wanted_space_ids is not None:
+        spaces = [
+            r["name"]
+            for r in _reachable_spaces(conn, ids)
+            if store.atlassian_container_id(conn, "confluence", r["name"]) in wanted_space_ids
+        ]
+    title = request.query_params.get("title")
+    rows = store.list_confluence_v2(
+        conn,
+        "blogpost",
+        visible_ids=ids,
+        ids=wanted_ids,
+        spaces=spaces,
+        title=title,
+        after_id=cursor["id"] if cursor is not None else None,
+        limit=limit + 1,
+    )
+    page = rows[:limit]
+    has_more = len(rows) > limit
+    results = [_v2_blogpost_row(conn, request, r, body_format) for r in page]
+    next_cur = _v2_encode_cursor("c", active_sort, page[-1]["id"]) if has_more and page else None
+    return _v2_list_response(
+        request, response, results, limit=limit, has_more=has_more, next_cursor=next_cur
+    )
 
 
 @router.get(
@@ -4933,49 +5510,8 @@ async def confluence_v2_page_get(
     # A page the caller cannot view has a title of its own (Confluence Cloud, 2026-12-28).
     if store.confluence_by_id(conn, parsed_id, visible_ids=ids) is None:
         raise errors_atlassian.v2_error(404, "NOT_FOUND", "Not Found")
-    created = row["created_ts"] if row["created_ts"] is not None else synth.epoch(str(row["id"]))
-    updated = row["updated_ts"] if row["updated_ts"] is not None else created
-    author_id = synth.atlassian_account_id(row["author_email"] or "unknown")
-    parent_id = row["parent_id"]
-    key = synth.confluence_space_key(row["space"])
-    cid = row["id"]
-    site = _site(request)
-    editui = f"/spaces/{key}/pages/edit-v2/{cid}"
-    webui = _confluence_webui(request, conn, row, key, "page", created)
-    writer = _confluence_body_writers(row["content"]).get(body_format)
-    body = {body_format: {"representation": body_format, "value": writer()}} if writer else {}
-    response.headers["Link"] = f'<{site}/wiki>; rel="base"'
-    # Key order measured on Confluence Cloud, 2026-12-28. Only a live doc had a `subtype` there, and
-    # each page a number for `position`, which a corpus does not give.
-    return {
-        "authorId": author_id,
-        "parentType": "page" if parent_id is not None else None,
-        "parentId": str(parent_id) if parent_id is not None else None,
-        "ownerId": author_id,
-        "lastOwnerId": None,
-        "createdAt": synth.rfc3339_millis(created),
-        "version": {
-            "number": _confluence_version(row),
-            "message": row["version_message"] or "",
-            "minorEdit": bool(row["minor_edit"]),
-            "authorId": author_id,
-            "createdAt": synth.rfc3339_millis(updated),
-            "ncsStepVersion": None,
-        },
-        "position": None,
-        "id": str(cid),
-        "spaceId": str(store.atlassian_container_id(conn, "confluence", row["space"])),
-        "body": body,
-        "status": "current",
-        "title": row["title"],
-        "_links": {
-            "editui": editui,
-            "webui": webui,
-            "edituiv2": editui,
-            "tinyui": _confluence_tinyui(cid),
-            "base": f"{site}/wiki",
-        },
-    }
+    response.headers["Link"] = f'<{_site(request)}/wiki>; rel="base"'
+    return _v2_page_row(conn, request, row, body_format, single=True)
 
 
 @router.get(
@@ -4997,44 +5533,13 @@ async def confluence_v2_space_get(
     conn = auth.conn(request)
     ids = auth.visible_ids(request, caller)
     container = store.atlassian_container_by_id(conn, "confluence", str(parsed_id))
-    if container is None or not any(r["name"] == container for r in _reachable_spaces(conn, ids)):
+    if container is None:
         raise errors_atlassian.v2_not_found("space", parsed_id)
-    key = synth.confluence_space_key(container)
-    home_row = _space_homepage_row(request, conn, container)
-    if home_row is None:
-        created, author = synth.epoch(f"space:{container}"), None
-        homepage_id = None
-    else:
-        created, author = home_row["created_ts"], home_row["author_email"]
-        if created is None:
-            created = synth.epoch(str(home_row["id"]))
-        homepage_id = str(home_row["id"])
-    account_id = synth.atlassian_account_id(author or "unknown")
-    site = _site(request)
-    description = {}
-    if description_format:
-        text = _space_description(container, {description_format})[description_format]["value"]
-        description[description_format] = {"representation": description_format, "value": text}
-    response.headers["Link"] = f'<{site}/wiki>; rel="base"'
-    # Key order measured on Confluence Cloud, 2026-12-28 (`icon` ahead of `name`).
-    return {
-        "spaceOwnerId": account_id,
-        "authorId": account_id,
-        "homepageId": homepage_id,
-        "createdAt": synth.rfc3339_millis(created),
-        "icon": None,
-        "name": container,
-        "key": key,
-        "id": str(parsed_id),
-        "type": "global",
-        "description": description,
-        "status": "current",
-        "_links": {
-            "webui": f"/spaces/{key}",
-            "base": f"{site}/wiki",
-        },
-        "currentActiveAlias": key,
-    }
+    # A space the caller cannot view has a title of its own (Confluence Cloud, 2026-12-29).
+    if not any(r["name"] == container for r in _reachable_spaces(conn, ids)):
+        raise errors_atlassian.v2_error(404, "NOT_FOUND", "Not Found")
+    response.headers["Link"] = f'<{_site(request)}/wiki>; rel="base"'
+    return _v2_space_row(conn, request, container, parsed_id, description_format, single=True)
 
 
 def _cql_context(value: str) -> dict | None:

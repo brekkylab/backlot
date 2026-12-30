@@ -166,7 +166,7 @@ DRIVE_FOLDER_MIME = "application/vnd.google-apps.folder"
 # sub-request (which carries, or inherits from the outer request, its own Authorization). Google
 # runs each and returns a multipart/mixed of application/http sub-responses matched by Content-ID.
 # We emulate that by dispatching each sub-request in-process through this app (normal auth + routers)
-# and reassembling the response, echoing each Content-ID so the client can pair them.
+# and reassembling the response, prefixing each Content-ID so the client can pair them.
 _BATCH_BOUNDARY = "erb_batch_boundary_9f2a7c"
 _BATCH_DROP_HEADERS = {"host", "content-length", "content-transfer-encoding", "connection"}
 
@@ -276,6 +276,31 @@ def _drive_batch_refusal(query: str) -> gerr.GoogleError | None:
     return None
 
 
+def _batch_part_refusal(api: str, version: str, target: str) -> Response | None:
+    """A part outside the API the batch names is a 404, without dispatching it.
+
+    Measured against Google's /batch/drive/v3 on 2026-10-04 and 2026-10-31 and /batch/gmail/v1
+    on 2026-10-31. Only Drive's 404 carries an errors array. The shared /batch stands for
+    several hosts here, so it still dispatches every part.
+    """
+    import httpx
+
+    if (api, version) not in {("drive", "v3"), ("gmail", "v1")}:
+        return None
+    prefix = f"/{api}/{version}"
+    path = httpx.URL(target).path
+    if path == prefix or path.startswith(prefix + "/"):
+        return None
+    message = (
+        f"URL path: {target} could not be resolved. Maybe there is an error parsing the batch item."
+    )
+    error = gerr.GoogleError(404, message, reason="notFound", status="NOT_FOUND")
+    body = gerr.http_body(prefix, error)
+    if api == "gmail":
+        del body["error"]["errors"]
+    return gerr.respond(body, status_code=404)
+
+
 def _batch_sub_response(r, base: str) -> str:
     """One part's answer as the `application/http` payload a batch carries, `base` being the batch
     request's base URL. The download redirect (:func:`gerr.download_redirect`), the 302 whose
@@ -299,7 +324,8 @@ def _batch_sub_response(r, base: str) -> str:
     lines.append(f"Content-Type: {r.headers.get('content-type', 'application/json')}")
     if redirect:
         lines.append(f"Location: {location}")
-    return "\r\n".join(lines) + f"\r\n\r\n{r.text}"
+    text = r.body.decode() if isinstance(r, Response) else r.text
+    return "\r\n".join(lines) + f"\r\n\r\n{text}"
 
 
 @router.post("/batch")
@@ -361,6 +387,8 @@ async def batch(request: Request, api: str = "", version: str = "") -> Response:
                     sub_headers["Authorization"] = outer_auth
                 if not method or not target:
                     sub_resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nmalformed sub-request"
+                elif (refused := _batch_part_refusal(api, version, target)) is not None:
+                    sub_resp = _batch_sub_response(refused, str(request.base_url))
                 else:
                     r = await client.request(
                         method,
@@ -377,7 +405,8 @@ async def batch(request: Request, api: str = "", version: str = "") -> Response:
     for cid, sub_resp in out_parts:
         body += f"--{_BATCH_BOUNDARY}\r\nContent-Type: application/http\r\n"
         if cid:
-            body += f"Content-ID: {cid}\r\n"
+            # Google's batch replies put response- inside the brackets (2026-10-04 and 2026-10-31).
+            body += f"Content-ID: <response-{cid.removeprefix('<').removesuffix('>')}>\r\n"
         body += "\r\n" + sub_resp + "\r\n"
     body += f"--{_BATCH_BOUNDARY}--\r\n"
     return Response(content=body, media_type=f'multipart/mixed; boundary="{_BATCH_BOUNDARY}"')

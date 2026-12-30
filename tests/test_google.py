@@ -23118,6 +23118,328 @@ _STYLE_DOC_ROWS = [
             },
         },
     ),
+    # a second call's paragraphs go under the items above them in the list they join: a paragraph
+    # after an item at level 1 is placed at level 1, its tabs less the fewest any new paragraph of
+    # the call has
+    pytest.param(
+        "wr-text",
+        [[_del(1, 24)], [_ins(1, "aa\n\tbb\ncc")], [_bullets(1, 6), _bullets(7, 9)]],
+        "paragraphs",
+        [
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$3.0", "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 54, "unit": "PT"},
+                    "indentStart": {"magnitude": 72, "unit": "PT"},
+                },
+                {"listId": "$3.0", "nestingLevel": 1, "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 54, "unit": "PT"},
+                    "indentStart": {"magnitude": 72, "unit": "PT"},
+                },
+                {"listId": "$3.0", "nestingLevel": 1, "textStyle": {"underline": False}},
+            ),
+        ],
+        id="list-item-above-its-level-added",
+    ),
+    # the item above may be inside the call's own range, and the items the call makes do not
+    # count as the item above: `cc` of one tab goes under `bb` at level 1, and `dd` after it
+    # counts `bb` too, not the `cc` the call placed at level 2
+    pytest.param(
+        "wr-text",
+        [[_del(1, 24)], [_ins(1, "aa\n\tbb\n\tcc\ndd")], [_bullets(1, 6), _bullets(4, 12)]],
+        "paragraphs",
+        [
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$3.0", "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 54, "unit": "PT"},
+                    "indentStart": {"magnitude": 72, "unit": "PT"},
+                },
+                {"listId": "$3.0", "nestingLevel": 1, "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 90, "unit": "PT"},
+                    "indentStart": {"magnitude": 108, "unit": "PT"},
+                },
+                {"listId": "$3.0", "nestingLevel": 2, "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 54, "unit": "PT"},
+                    "indentStart": {"magnitude": 72, "unit": "PT"},
+                },
+                {"listId": "$3.0", "nestingLevel": 1, "textStyle": {"underline": False}},
+            ),
+        ],
+        id="list-item-inside-the-range-its-level-added",
+    ),
+    # a list the range holds an item of wins over the list of the paragraph right above the
+    # range: `cc` joins the arrow list `dd` is an item of, which takes the disc glyphs, and `bb`
+    # being in another list, its level is not added to `cc`
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "aa\n\tbb\ncc\ndd")],
+            [_bullets(1, 6), _bullets(10, 12, "BULLET_ARROW_DIAMOND_DISC"), _bullets(7, 12)],
+        ],
+        "paragraphs",
+        [
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$3.0", "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 54, "unit": "PT"},
+                    "indentStart": {"magnitude": 72, "unit": "PT"},
+                },
+                {"listId": "$3.0", "nestingLevel": 1, "textStyle": {"underline": False}},
+            ),
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$3.1", "textStyle": {"underline": False}},
+            ),
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$3.1", "textStyle": {"underline": False}},
+            ),
+        ],
+        id="list-of-an-item-in-the-range-wins",
+    ),
+    # the arrow list the call joins takes the disc glyphs
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "aa\n\tbb\ncc\ndd")],
+            [_bullets(1, 6), _bullets(10, 12, "BULLET_ARROW_DIAMOND_DISC"), _bullets(7, 12)],
+        ],
+        "lists",
+        {
+            "$3.0": {
+                "listProperties": {"nestingLevels": gdocs.PRESETS["BULLET_DISC_CIRCLE_SQUARE"]}
+            },
+            "$3.1": {
+                "listProperties": {"nestingLevels": gdocs.PRESETS["BULLET_DISC_CIRCLE_SQUARE"]}
+            },
+        },
+        id="list-of-an-item-in-the-range-takes-the-preset",
+    ),
+    # the list the call joins keeps its indents: a call over a list and a paragraph of one tab
+    # above it does not move the list a tab further in, and `cc` loses its tab for nothing
+    pytest.param(
+        "wr-text",
+        [[_del(1, 24)], [_ins(1, "\tcc\ndd\n\tee")], [_bullets(5, 11), _bullets(1, 10)]],
+        "paragraphs",
+        [
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$3.0", "textStyle": {"underline": False}},
+            ),
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$3.0", "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 54, "unit": "PT"},
+                    "indentStart": {"magnitude": 72, "unit": "PT"},
+                },
+                {"listId": "$3.0", "nestingLevel": 1, "textStyle": {"underline": False}},
+            ),
+        ],
+        id="list-keeps-its-indents",
+    ),
+    # the list the call joins keeps indents it was already shifted by: a call that holds an
+    # item of a list made a tab further in, and adds a paragraph of no tab to it, leaves the
+    # list where it was and places the paragraph under the item
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "\tdd\n\t\tee\nff\n")],
+            [_bullets(1, 9)],
+            [_bullets(4, 9)],
+        ],
+        "lists",
+        {
+            "$3.0": {
+                "listProperties": {
+                    "nestingLevels": [
+                        {
+                            **level,
+                            "indentFirstLine": {
+                                "magnitude": level["indentFirstLine"]["magnitude"] + 36,
+                                "unit": "PT",
+                            },
+                            "indentStart": {
+                                "magnitude": level["indentStart"]["magnitude"] + 36,
+                                "unit": "PT",
+                            },
+                        }
+                        for level in gdocs.PRESETS["BULLET_DISC_CIRCLE_SQUARE"]
+                    ]
+                }
+            }
+        },
+        id="list-keeps-a-shift-it-already-had",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "\tdd\n\t\tee\nff\n")],
+            [_bullets(1, 9)],
+            [_bullets(4, 9)],
+        ],
+        "paragraphs",
+        [
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 54, "unit": "PT"},
+                    "indentStart": {"magnitude": 72, "unit": "PT"},
+                },
+                {"listId": "$3.0", "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 90, "unit": "PT"},
+                    "indentStart": {"magnitude": 108, "unit": "PT"},
+                },
+                {"listId": "$3.0", "nestingLevel": 1, "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 90, "unit": "PT"},
+                    "indentStart": {"magnitude": 108, "unit": "PT"},
+                },
+                {"listId": "$3.0", "nestingLevel": 1, "textStyle": {"underline": False}},
+            ),
+            "$REST",
+        ],
+        id="list-keeps-a-shift-its-items-too",
+    ),
+    # the item right before the range counts for a range that holds no item only: `cc`, called with
+    # the item `dd` after it, is at level 0 under `bb` at level 1
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "aa\n\tbb\ncc\n\tdd"),
+                _bullets(1, 15),
+                {"deleteParagraphBullets": {"range": {"startIndex": 7, "endIndex": 9}}},
+                _bullets(7, 12),
+            ],
+        ],
+        "paragraphs",
+        [
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$2.0", "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 54, "unit": "PT"},
+                    "indentStart": {"magnitude": 72, "unit": "PT"},
+                },
+                {"listId": "$2.0", "nestingLevel": 1, "textStyle": {"underline": False}},
+            ),
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$2.0", "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 54, "unit": "PT"},
+                    "indentStart": {"magnitude": 72, "unit": "PT"},
+                },
+                {"listId": "$2.0", "nestingLevel": 1, "textStyle": {"underline": False}},
+            ),
+        ],
+        id="list-item-before-the-range-not-counted-with-one-inside",
+    ),
+    # the disc list of `dd` joins the arrow list of `cc` whole, `aa` outside the range with it. The
+    # items keep what they had: `dd` its indents, and `cc` a bullet that is not bold, its newline
+    # made bold after it was listed
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "aa\nbb\ncc\ndd"),
+                _bullets(1, 12),
+                {"deleteParagraphBullets": {"range": {"startIndex": 4, "endIndex": 9}}},
+                _bullets(7, 9, "BULLET_ARROW_DIAMOND_DISC"),
+                _ts(9, 10, "bold", bold=True),
+                _ps(
+                    10,
+                    12,
+                    "indentFirstLine,indentStart",
+                    indentFirstLine={"magnitude": 100, "unit": "PT"},
+                    indentStart={"magnitude": 118, "unit": "PT"},
+                ),
+                _bullets(7, 12),
+            ],
+        ],
+        "paragraphs",
+        [
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$2.1", "textStyle": {"underline": False}},
+            ),
+            ({"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT"}, None),
+            (
+                {"namedStyleType": "NORMAL_TEXT", "direction": "LEFT_TO_RIGHT", **_DISC},
+                {"listId": "$2.1", "textStyle": {"underline": False}},
+            ),
+            (
+                {
+                    "namedStyleType": "NORMAL_TEXT",
+                    "direction": "LEFT_TO_RIGHT",
+                    "indentFirstLine": {"magnitude": 100, "unit": "PT"},
+                    "indentStart": {"magnitude": 118, "unit": "PT"},
+                },
+                {"listId": "$2.1", "textStyle": {"underline": False}},
+            ),
+        ],
+        id="list-of-another-item-in-the-range-joins-whole",
+    ),
     # a bullet styled as its newline, then as a style over its whole paragraph, and its named
     # style's members taken off with it
     (

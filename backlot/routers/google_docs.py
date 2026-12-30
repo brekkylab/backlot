@@ -2179,15 +2179,27 @@ def _docs_create_bullets(doc: gdocs.Document, req: dict) -> tuple[dict, bool]:
 
     Measured too: each paragraph not in a list loses the tabs it opens with, its level being how
     many it had and the stops its first line is indented past (`_docs_stops`), at most 8, less the
-    fewest any such paragraph of the request had, and a list the request makes indents each level
-    that many tabs further (paragraphs of seven tabs made a list indented 252 PT more than its
-    preset). The paragraphs join the list of the paragraph right before them
-    (`gdocs.Body.follows_paragraph`; measured 2026-11-03, two cells listed one after the other in
-    one preset made two lists) when that list's glyphs are the preset's, else the list of the first
-    of them already in one, which takes the preset whole, else one new list. A paragraph is indented
-    as its list's level is. Measured 2026-11-04, a paragraph already in a list keeps its level and
-    its tabs: one of another list joined the first one's list, and that other list kept its
-    glyphs."""
+    fewest any such paragraph of the request had, plus the level of the last item above it in the
+    range, the sum at most 8. Only a range that holds no item counts from the item right before it,
+    when the call joins that item's list. Measured 2026-12-29: under an item at level 1 two
+    paragraphs of one tab and none came out at levels 2 and 1, and under one at level 7 paragraphs
+    of no tab, one and two at 7, 8 and 8; a paragraph right under an item at level 1, called with
+    the item after it, came out at level 0.
+
+    A list the range holds an item of is the one the call joins, the first such item's, before the
+    list of the paragraph right before the range (`gdocs.Body.follows_paragraph`; measured
+    2026-11-03, two cells listed one after the other in one preset made two lists) when that
+    list's glyphs are the preset's: the joined list takes the preset's glyphs whole and keeps its
+    indents (measured 2026-12-29, a list already 36 PT further in than its preset kept that), else
+    one new list is made, indented each level that many tabs of 36 PT further (paragraphs of seven
+    tabs made a list indented 252 PT more than its preset). A new item is indented as its list's
+    level is.
+
+    Measured 2026-11-04 and 2026-12-29, a paragraph already in a list keeps its level, its tabs,
+    its indents and its bullet's text style, one indented 100 PT and one whose newline had since
+    been made bold among them; and every other list the range holds an item of joins the first
+    one's whole, its items outside the range too (`gdocs.Body.move_lists`), and keeps its glyphs in
+    the tab's `lists`."""
     tab, _, body, start, end = _docs_range(doc, req.get("range"), _DOCS_NO_INDEX)
     preset = req.get("bullet_preset", 0)
     if not 0 < preset < len(_DOCS_BULLET_PRESET.names):
@@ -2204,18 +2216,36 @@ def _docs_create_bullets(doc: gdocs.Document, req: dict) -> tuple[dict, bool]:
     fewest = min((n for n, own in zip(tabs, owns) if own is None), default=0)
     levels = _docs_shifted(_DOCS_PRESETS[_DOCS_BULLET_PRESET.names[preset]], fewest)
     before = body.bullet(paragraphs[0] - 1) if body.follows_paragraph(paragraphs[0]) else None
+    # a list the range holds an item of wins over the list right above the range
     made = next((own["listId"] for own in owns if own is not None), None)
-    if made is not None:
-        tab["lists"][made]["listProperties"]["nestingLevels"] = levels
-    if before is not None and _docs_glyphs(_docs_levels(tab, before["listId"])) == _docs_glyphs(
-        levels
+    under = 0
+    if (
+        made is None
+        and before is not None
+        and _docs_glyphs(_docs_levels(tab, before["listId"])) == _docs_glyphs(levels)
     ):
-        made = before["listId"]
-    made = made or doc.new_list(tab, levels)
+        made, under = before["listId"], before.get("nestingLevel", 0)
+    if made is not None:
+        # the joined list takes the preset's glyphs and keeps its indents
+        kept = _docs_levels(tab, made)
+        kept[:] = [
+            {
+                **copy.deepcopy(glyph),
+                "indentFirstLine": copy.deepcopy(level["indentFirstLine"]),
+                "indentStart": copy.deepcopy(level["indentStart"]),
+            }
+            for level, glyph in zip(kept, _docs_glyphs(levels))
+        ]
+    else:
+        made = doc.new_list(tab, levels)
     for p, n, own in zip(paragraphs, tabs, owns):
-        level = n - fewest if own is None else own.get("nestingLevel", 0)
+        if own is not None:
+            under = own.get("nestingLevel", 0)
+            continue
+        level = min(n - fewest + under, _DOCS_LIST_DEPTH)
         at = _docs_levels(tab, made)[level]
         body.set_bullet(p, made, level, (at["indentFirstLine"], at["indentStart"]))
+    body.move_lists({own["listId"] for own in owns if own is not None} - {made}, made)
     return {}, False
 
 

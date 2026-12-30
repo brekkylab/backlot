@@ -349,13 +349,12 @@ _EXCLUSIVE = (
     "mine, userId, hostEmail, organizerEmail, participantEmail"
 )
 # The request-context slot for the one `correlationId` every `invalid_arguments` and
-# `INTERNAL_SERVER_ERROR` error in a response carries (the two shared it in one response on
-# api.fireflies.ai, 2026-10-22), and what it is drawn from.
+# `service_unavailable` error in a response carries (api.fireflies.ai, 2026-12-30).
 _CORRELATION_ID = "_ff_correlation_id"
 _ALNUM = string.ascii_letters + string.digits
 # `date` in milliseconds (api.fireflies.ai, 2026-10-22): real refuses a value past `_DATE_BOUNDS`
 # with `max` or `min`, adding `isNumber` for an infinite one, and answers one inside them with
-# `_internal_error` when, its fraction cut toward zero, it falls outside `_DATE_SERVED`,
+# `_service_unavailable` when, its fraction cut toward zero, it falls outside `_DATE_SERVED`,
 # 0000-01-01T00:00:00.000Z to 9999-12-31T23:59:59.999Z.
 _DATE_BOUNDS = (-8_640_000_000_000_000, 8_639_999_999_999_999)
 _DATE_SERVED = (-62_167_219_200_000, 253_402_300_799_999)
@@ -366,14 +365,17 @@ def _correlation_id(context) -> str:
     return context.setdefault(_CORRELATION_ID, "".join(secrets.choice(_ALNUM) for _ in range(8)))
 
 
-def _internal_error(context) -> GraphQLError:
-    """Real's ``INTERNAL_SERVER_ERROR``, a field error at 200."""
+def _service_unavailable(context) -> GraphQLError:
+    """On 2026-12-30 api.fireflies.ai answered a year past 9999 and an empty address in
+    ``organizers`` or ``participants`` with this field error at HTTP 200. A query for 2027
+    succeeded alongside the refused years."""
     return GraphQLError(
-        "Something unexpected happened. Please try again",
+        "A required service is temporarily unavailable. Please try again later.",
         extensions={
-            "code": "INTERNAL_SERVER_ERROR",
+            "code": "service_unavailable",
             "correlationId": _correlation_id(context),
-            "status": 500,
+            "status": 503,
+            "helpUrls": [],
         },
     )
 
@@ -550,7 +552,7 @@ def _validate_transcripts(arguments):
 
     A member of a plural filter that is exactly ``""`` is not refused as an address, alone or
     beside another refusal, the plural's own ``exclusiveFields`` included. Where nothing is
-    refused, one raises :func:`_internal_error`, alone, either side of an address or in both
+    refused, one raises :func:`_service_unavailable`, alone, either side of an address or in both
     plurals; ``" "`` and ``"nope"`` beside a ``""`` are refused (api.fireflies.ai, 2026-10-22)."""
     fields = {}
     empty = False
@@ -621,7 +623,7 @@ def _validate_transcripts(arguments):
             },
         )
     if empty:
-        raise _internal_error(arguments["info"].context)
+        raise _service_unavailable(arguments["info"].context)
 
 
 def resolve_transcripts(
@@ -669,13 +671,13 @@ def resolve_transcripts(
     participants = [*(participants or []), *([participant_email] if participant_email else [])]
 
     if _past_last_year(fromDate) or _past_last_year(toDate):
-        raise _internal_error(ctx)
+        raise _service_unavailable(ctx)
     from_ts = to_epoch_seconds(fromDate)
     to_ts = to_epoch_seconds(toDate)
     if date is not None:
         ms = math.trunc(date)
         if not _DATE_SERVED[0] <= ms <= _DATE_SERVED[1]:
-            raise _internal_error(ctx)
+            raise _service_unavailable(ctx)
         # `date` selects a DAY, not an instant: the real API returns every meeting sharing the
         # calendar day of the value passed, and that day is UTC — a value anywhere in the day
         # before or after returns nothing, whichever zone the caller is in. Narrowed against any
@@ -692,7 +694,7 @@ def resolve_transcripts(
     # An empty `channel_id` is read as none: real answered `""` with the page it answers with no
     # `channel_id` and `x` with `Channel not found`, but `x` beside `limit: 51` with the `limit`
     # error (api.fireflies.ai, 2026-10-28) and beside a `date` past `_DATE_SERVED` with
-    # `_internal_error` (2026-10-30). A channel holding no meeting this caller can read draws
+    # the date error (2026-10-30). A channel holding no meeting this caller can read draws
     # `Channel not found` too, as a transcript the caller cannot read draws `Transcript not found`.
     channel_id = channel_id or None
     if channel_id is not None and not store.fireflies_channel_exists(

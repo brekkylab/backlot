@@ -6621,6 +6621,46 @@ def test_the_two_alt_refusals_quote_different_spellings(base, admin_h, sheet_id,
     assert _gerr(r)["message"] == message
 
 
+def test_drive_gmail_docs_and_slides_refuse_the_alt_real_refuses(base, admin_h, tokens):
+    """As `gerr.validate_system_parameters` and `gerr.refuse_media_alt` record: an `alt` naming no
+    format is refused ahead of the credential, on Gmail ahead of the other-mailbox refusal too, and
+    `media` on a read that serves no bytes behind it. `errors[]` is Drive's and Gmail's alone."""
+    doc, _ = _drive_by_mime(base, admin_h, "application/vnd.google-apps.document")
+    deck, _ = _drive_by_mime(base, admin_h, "application/vnd.google-apps.presentation")
+    mia = {"Authorization": f"Bearer {tokens['mia@acme.com']}"}
+    media = 'Unsupported alt type "media" for non byte stream request.'
+    unknown = "Invalid value \"{}\" for query parameter 'alt'".format
+    drive, gmail = "/drive/v3/files", "/gmail/v1/users/me"
+    docs, slides = f"/docs/v1/documents/{doc}", f"/slides/v1/presentations/{deck}"
+    other = "/gmail/v1/users/someone@elsewhere.com/profile"
+    rows = [
+        (drive, {"alt": "zzz"}, admin_h, 400, unknown("zzz"), True),
+        (drive, {"alt": "zzz"}, {}, 400, unknown("zzz"), True),
+        (f"{gmail}/profile", {"alt": "ZZZ"}, admin_h, 400, unknown("ZZZ"), True),
+        (other, {"alt": "bogus"}, mia, 400, unknown("bogus"), True),
+        (docs, {"alt": "zzz"}, {}, 400, unknown("zzz"), False),
+        (slides, {"alt": "zzz"}, admin_h, 400, unknown("zzz"), False),
+        (drive, {"alt": "media"}, admin_h, 400, media, True),
+        (drive, {"alt": "media", "fields": " "}, admin_h, 400, media, True),
+        (f"{gmail}/profile", {"alt": "media"}, admin_h, 400, media, True),
+        (f"{gmail}/messages", {"alt": "MEDIA"}, admin_h, 400, media, True),
+        (f"{gmail}/labels", {"alt": "media"}, admin_h, 400, media, True),
+        (docs, {"alt": "media"}, admin_h, 400, media, False),
+        (slides, {"alt": "media"}, admin_h, 400, media, False),
+    ]
+    got, want = [], []
+    for path, params, headers, status, message, array in rows:
+        r = httpx.get(f"{base}{path}", headers=headers, params=params)
+        error = r.json().get("error", {})
+        got.append((path, params, r.status_code, error.get("message"), "errors" in error))
+        want.append((path, params, status, message, array))
+    assert got == want
+    anonymous = [drive, f"{gmail}/profile", docs, slides]
+    assert [
+        httpx.get(f"{base}{path}", params={"alt": "media"}).status_code for path in anonymous
+    ] == [403, 401, 401, 401]
+
+
 def test_a_repeated_callback_is_answered_through_the_first_one(base, admin_h, sheet_id):
     """`$.xgafv` is the system parameter real reads LAST; `callback` and `alt` it reads FIRST.
     Measured 2026-09-15: `cb&dd` calls `cb`, `dd&cb` calls `dd`, an empty first repeat is no
@@ -15091,7 +15131,7 @@ def test_pretty_print_indents_by_default_and_is_compact_to_the_byte_when_off(gc,
     ],
 )
 def test_alt_serves_json_and_refuses_anything_else(gc, gh, book, alt, message):
-    """`NOPE` is refused ahead of the credential and `media` behind it (`_sheets_alt`)."""
+    """`NOPE` is refused ahead of the credential and `media` behind it (`gerr.refuse_media_alt`)."""
     url = f"/sheets/v4/spreadsheets/{book}/values/Summary!A1:A1"
     assert gc.get(url, headers=gh, params={"alt": "json"}).status_code == 200
     r = gc.get(url, headers=gh, params={"alt": alt})
@@ -16165,7 +16205,7 @@ _INCLUDE = {"commentsViewMode": "COMMENTS_VIEW_MODE_INCLUDED"}
 def test_a_sheets_read_answers_its_refusals_in_reals_order(
     gc, gh, book, method, url, params, body, status, message
 ):
-    """Each pair of refusals as real ordered them (`_sheets_alt`, `_sheets_mask`,
+    """Each pair of refusals as real ordered them (`gerr.validate_system_parameters`, `_sheets_mask`,
     `_sheets_comments_view`), `message` the start of the one it gave, or the proto field a typed
     refusal names."""
     url = url.format(book=book, missing="1nonexistentAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")

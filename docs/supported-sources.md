@@ -480,6 +480,12 @@ across the four non-Sheets families next, and the escape set and the case-insens
 the download refusals on 2026-10-04, 2026-10-05, 2026-10-07 and 2026-10-08, and a token named in the
 query on 2026-10-13.
 
+**An `alt` other than `json`, `media` or `proto` is a 400** on all five families, ahead of the
+credential. `alt=media` is a 400 behind it on Sheets, Drive's `files.list`, a Docs read, a Slides
+read and Gmail's `profile`, `messages.list` and `labels.list`, which serve no bytes; on the other
+JSON reads it was not measured and is served. Measured against the five live APIs between
+2026-09-22 and 2026-10-31.
+
 **A repeated query parameter is read from the end real reads it from**, which is the first for some
 parameters and the last for others. The first repeat decides `fields`, `q`, `pageSize`, `pageToken`
 and `orderBy` on Drive's `files.list`, `pageSize` and `pageToken` on `permissions.list`, `pageToken`

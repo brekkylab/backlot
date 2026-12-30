@@ -116,22 +116,6 @@ def _gmask_wants_grid(tree: dict | None, include_grid_data: bool) -> bool:
     return under is not None and (not under or "data" in under)
 
 
-def _sheets_alt(request: Request) -> None:
-    """Refuse an `alt` that names no format, ahead of everything else a Sheets read checks: measured
-    2026-10-22, `alt=zzz` answered its 400 with no credential, with a bad one, beside a bad
-    `includeGridData`, a bad body and a `fields` mask naming nothing, and for a spreadsheet that
-    does not exist. An `alt` that names one is `_sheets_respond`'s, after the read has run."""
-    alt = gerr.alt_format(request.query_params)
-    if alt and alt not in ("json", "media", "proto"):
-        # Through the spelling that arrived, not the folded one: measured 2026-09-17 on Sheets,
-        # `alt=ZZZ` answers `Invalid value "ZZZ"`.
-        raise gerr.invalid_argument(
-            "Invalid value \"{}\" for query parameter 'alt'".format(
-                gerr.first_repeat(request.query_params, gerr.ALT)
-            )
-        )
-
-
 def _sheets_mask(request: Request, message: str) -> tuple[dict | None, dict]:
     """`_gmask_select` over this request's ``fields``. A read checks it once its typed values and
     body are read and before the spreadsheet is looked up: measured 2026-10-22 on the five reads, a
@@ -158,18 +142,13 @@ def _sheets_respond(request: Request, body: dict, tree: dict | None) -> Response
     # see one `alt` in both places.
     alt = gerr.alt_format(request.query_params)
     if alt and alt != "json":
-        # `media` or `proto`, `_sheets_alt` having refused the rest. `media` gets its own sentence,
-        # the format lowercased: measured 2026-09-17 on Sheets, `alt=MEDIA` answers `Unsupported
-        # alt type "media"`. `proto` gets the one `_sheets_alt` gives: real answers it with a
-        # protobuf body ("Proto over HTTP is not allowed for service …") under
+        # `media` or `proto`, `gerr.validate_system_parameters` having refused the rest. `media`
+        # gets its own sentence, the format lowercased: measured 2026-09-17 on Sheets, `alt=MEDIA`
+        # answers `Unsupported alt type "media"`. `proto` gets the unknown value's: real answers it
+        # with a protobuf body ("Proto over HTTP is not allowed for service …") under
         # `application/x-protobuf`, a format this module does not serve.
-        raise gerr.invalid_argument(
-            f'Unsupported alt type "{alt}" for non byte stream request.'
-            if alt == "media"
-            else "Invalid value \"{}\" for query parameter 'alt'".format(
-                gerr.first_repeat(request.query_params, gerr.ALT)
-            )
-        )
+        gerr.refuse_media_alt(request)
+        raise gerr.invalid_alt(request.query_params)
     if tree is not None:
         body = _gmask_apply(tree, body)
     # Measured 2026-09-23, twenty spellings one request each: `false` and `0` turn it off and the
@@ -209,9 +188,8 @@ async def sheets_get(spreadsheet_id: str, request: Request):
     whole grid would hand a reader cells the real API never would, so the document it assembles
     would differ between the two backends. With the flag, ``ranges`` scopes the returned rows
     (measured: 5.7 MB -> 11 KB for ``A1:B2``)."""
-    # `alt` (`_sheets_alt`), the credential and the typed values (`_typed_query`), the mask
-    # (`_sheets_mask`), then the lookup.
-    _sheets_alt(request)
+    # `alt` (`gerr.validate_system_parameters`), the credential and the typed values
+    # (`_typed_query`), the mask (`_sheets_mask`), then the lookup.
     caller = _require(request)
     flags = _typed_query(request, _SHEETS_GET_FLAGS)
     tree, named = _sheets_mask(request, "sheets.Spreadsheet")
@@ -1141,7 +1119,6 @@ async def sheets_values_batch_get(spreadsheet_id: str, request: Request):
     With no ``ranges`` at all, nothing is selected and ``valueRanges`` is omitted. NOTE: that is
     the natural reading of a parameter with no default, NOT a response diffed against real
     Sheets — unlike the rest of this module's behaviour, it is unverified."""
-    _sheets_alt(request)
     _require(request)
     major, render, date_time = _sheets_options(request)
     tree, _ = _sheets_mask(request, "sheets.BatchGetValuesResponse")
@@ -1161,7 +1138,6 @@ async def sheets_values_batch_get(spreadsheet_id: str, request: Request):
 )
 async def sheets_values_get(spreadsheet_id: str, a1_range: str, request: Request):
     """One range of a spreadsheet, ACL-enforced through the same lookup as ``spreadsheets.get``."""
-    _sheets_alt(request)
     _require(request)
     major, render, date_time = _sheets_options(request)
     tree, _ = _sheets_mask(request, "sheets.ValueRange")
@@ -1597,12 +1573,11 @@ async def sheets_values_batch_get_by_data_filter(spreadsheet_id: str, request: R
     `dateTimeRenderOption` may come in the query too, which wins (`_query_and_body`).
 
     In the order real answers, measured 2026-10-04 with two wrong at once: an `alt` naming no format
-    (`_sheets_alt`), the credential, then the body (``protojson.read``), then the `fields` mask
-    (`_sheets_mask`), then the spreadsheet's lookup, then a `valueRenderOption` number the
-    enum does not declare (a 400 of the service's own), then an empty filter list, then the filters
+    (`gerr.validate_system_parameters`), the credential, then the body (``protojson.read``), then
+    the `fields` mask (`_sheets_mask`), then the spreadsheet's lookup, then a `valueRenderOption`
+    number the enum does not declare (a 400 of the service's own), then an empty filter list, then the filters
     (:func:`_sheets_selections`), then a `majorDimension` number it does not declare (a 500). A
     `dateTimeRenderOption` number it does not declare reads as `SERIAL_NUMBER`."""
-    _sheets_alt(request)
     _require(request)
     query, body = await _query_and_body(
         request,
@@ -1683,7 +1658,6 @@ async def sheets_get_by_data_filter(spreadsheet_id: str, request: Request):
     order its sibling's docstring gives. `includeGridData`, `excludeTablesInBandedRanges` and
     `commentsViewMode` may come in the query too, read as `spreadsheets.get` reads them, and the
     query's wins (`_query_and_body`)."""
-    _sheets_alt(request)
     caller = _require(request)
     query, body = await _query_and_body(
         request,
@@ -2086,7 +2060,6 @@ async def sheets_values_update(spreadsheet_id: str, a1_range: str, request: Requ
     `data!a1:b1` and `'Data'!A1:B1` against `Data!A1:B1` are each ``Request range[Data!A1:B1] does
     not match value's range[data!a1:b1]``. Where a mismatched `range` and an unparseable URL range
     fall relative to each other was not measured."""
-    _sheets_alt(request)
     _require(request)
     opts, body = await _sheets_write_request(request, _PJ_UPDATE, field="data")
     body = body.get("data", {})
@@ -2126,7 +2099,6 @@ async def sheets_values_batch_update(spreadsheet_id: str, request: Request):
     cells per sheet across the whole batch (one cell written twice totals 1), and
     ``totalUpdatedSheets`` every sheet an entry names, one that wrote nothing included. With no
     entries the answer is ``spreadsheetId`` alone."""
-    _sheets_alt(request)
     _require(request)
     query, body = await _sheets_write_request(request, _PJ_BATCH_UPDATE)
     tree, _ = _sheets_mask(request, "sheets.BatchUpdateValuesResponse")
@@ -2210,7 +2182,6 @@ async def sheets_values_clear(spreadsheet_id: str, a1_range: str, request: Reque
     """``spreadsheets.values.clear``: ``{spreadsheetId, clearedRange}``, the range as resolved.
     Its body is an empty message, so any name in it is ``Unknown name "bogus": Cannot find
     field.``, with no location, measured."""
-    _sheets_alt(request)
     _require(request)
     protojson.read(await request.body(), _PJ_CLEAR)
     tree, _ = _sheets_mask(request, "sheets.ClearValuesResponse")
@@ -2299,7 +2270,6 @@ async def sheets_values_append(spreadsheet_id: str, a1_range: str, request: Requ
     many even far from its edge; ``OVERWRITE``, the default, writes over what is there.
     ``updatedData`` reads back ``updatedRange`` (`_sheets_updated_data`).
     Refused in an update's order (`sheets_values_update`)."""
-    _sheets_alt(request)
     _require(request)
     opts, body = await _sheets_write_request(request, _PJ_UPDATE, field="data", append=True)
     body = body.get("data", {})
@@ -2352,7 +2322,6 @@ async def sheets_values_batch_clear(spreadsheet_id: str, request: Request):
     """``spreadsheets.values.batchClear``: ``clearedRanges`` in the order sent, each as resolved,
     and nothing cleared when one range is refused -- ``Invalid range[1]: Unable to parse range:
     Nope!A1``. With no ranges the answer is ``spreadsheetId`` alone. Measured."""
-    _sheets_alt(request)
     _require(request)
     body = protojson.read(await request.body(), _PJ_BATCH_CLEAR)
     tree, _ = _sheets_mask(request, "sheets.BatchClearValuesResponse")
@@ -2663,7 +2632,6 @@ async def sheets_create(request: Request):
     * the Drive file's ``parents`` is the caller's root, and its one permission the owner's.
 
     What a request states and this does not keep is listed in `docs/write-overlay.md`."""
-    _sheets_alt(request)
     caller = _require(request)
     body = protojson.read(await request.body(), _PJ_CREATE, field="spreadsheet").get(
         "spreadsheet", {}
@@ -2754,7 +2722,6 @@ async def sheets_copy_to(spreadsheet_id: str, sheet_id: str, request: Request):
     exist is 400 ``Invalid destinationSpreadsheetId [<id>]``. The copy goes last, with an id of
     its own, the source's properties and cells, and a title in the DESTINATION's language
     (`gsheets.Workbook.copy_title`). Copying into the same workbook is allowed."""
-    _sheets_alt(request)
     _require(request)
     body = protojson.read(await request.body(), _PJ_COPY_TO)
     tree, _ = _sheets_mask(request, "sheets.SheetProperties")
@@ -2877,7 +2844,6 @@ async def sheets_values_batch_update_by_data_filter(spreadsheet_id: str, request
     is written. A developer metadata lookup matches nothing and leaves no entry. Each entry echoes
     its filter and carries no ``spreadsheetId``, and a refusal names the entry as
     ``Invalid dataFilterValueRange[<n>]: ``."""
-    _sheets_alt(request)
     _require(request)
     query, body = await _sheets_write_request(request, _PJ_BATCH_UPDATE_BY_FILTER)
     tree, _ = _sheets_mask(request, "sheets.BatchUpdateValuesByDataFilterResponse")
@@ -2951,7 +2917,6 @@ async def sheets_values_batch_clear_by_data_filter(spreadsheet_id: str, request:
     nothing, an open grid range clears the whole sheet, and a refusal names the filter as
     ``Invalid dataFilter[<n>]: ``. An empty grid range clears nothing and is named in its place
     as ``(empty) A!Z950:Z949``, measured 2026-10-27."""
-    _sheets_alt(request)
     _require(request)
     body = protojson.read(await request.body(), _PJ_BATCH_CLEAR_BY_FILTER)
     tree, _ = _sheets_mask(request, "sheets.BatchClearValuesByDataFilterResponse")

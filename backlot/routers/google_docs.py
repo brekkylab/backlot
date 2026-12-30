@@ -271,6 +271,7 @@ async def docs_get(document_id: str, request: Request):
         "COMMENTS_VIEW_MODE_INCLUDED" if asks_comments and owned else "COMMENTS_VIEW_MODE_OMITTED"
     )
 
+    gerr.refuse_media_alt(request)
     conn = auth.conn(request)
     stored = _docs_stored(conn, row)
     written = store.gdrive_doc_revision(conn, document_id)

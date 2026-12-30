@@ -5282,15 +5282,13 @@ _NO_ROUTE_ROWS = [
     ("POST", "/nonexistent.method", None, _FORM, b"{}", "invalid_form_data"),
     # a token that resolves on a method the measurement above covers is answered `missing_scope`,
     # and on one it did not measure is left to the router, as are a method of
-    # `slack._ANSWERED_BY_ARGUMENTS` and the unmeasured shapes below
+    # `slack._ANSWERED_BY_ARGUMENTS`
     ("GET", "emoji.list", "admin", None, None, _missing_scope_answer("emoji.list")),
     ("GET", "files.getUploadURLExternal", "admin", None, None, _LEFT),
     ("POST", "blocks.validate", None, _FORM, b"", _LEFT),
     *((verb, "blocks.validate", None, None, None, _LEFT) for verb in ("PUT", "PATCH", "DELETE")),
     ("POST", "tooling.tokens.rotate", None, _FORM, b"refresh_token=xoxe-1-bogus", _LEFT),
     ("GET", "oauth.v2.exchange", "bogus", None, None, _LEFT),
-    ("POST", "%2E%2E", None, None, b"{}", _LEFT),
-    ("GET", "a-b/", None, None, None, _LEFT),
     # trailing slash, dot segments and runs with no name (`slack.path_escape_or_redirect`)
     ("GET", "emoji.list/", None, None, None, (301, "/slack/api/emoji.list")),
     ("GET", "auth.test/?a=1", None, None, None, (301, "/slack/api/auth.test?a=1")),
@@ -5308,7 +5306,16 @@ _NO_ROUTE_ROWS = [
     ("POST", "%2E", None, None, b"{}", (301, "/slack/api")),
     ("GET", "//%2E", None, None, None, (301, "/slack/api")),
     ("GET", "//%2E%2E", None, None, None, (301, "/slack/api")),
-    ("GET", "%2E%2E", None, None, None, _HOME),
+    ("GET", "a-b/", None, None, None, (301, "/slack/api/a-b")),
+    ("GET", "a/b.c/", None, None, None, (301, "/slack/api/a/b.c")),
+    ("GET", "", None, None, None, (301, "/slack/api")),
+    ("GET", "api.test/%2E", None, None, None, (301, "/slack/api/api.test")),
+    ("GET", "api.test/%2E%2E", None, None, None, (301, "/slack/api")),
+    ("GET", "api.test\\", None, None, None, (301, "/slack/api/api.test")),
+    ("GET", "%2E%2E/x/", None, None, None, (301, "/slack/x")),
+    ("GET", "a%0Db/", None, None, None, _PAGE),
+    *((verb, "%2E%2E", None, None, None, _HOME) for verb in ("GET", "POST", "PUT", "DELETE")),
+    ("GET", "%2E%2E/", None, None, None, _HOME),
     # `%2F`, `%5C` and `%3F` in a path (`slack.path_escape_or_redirect`)
     *(
         ("GET", path, None, None, None, _EMPTY_400)

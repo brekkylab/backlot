@@ -1180,11 +1180,11 @@ def options_answer() -> Response:
 
 
 #: A path segment this server reads as a method's name once it is decoded (`a%2Eb` is `a.b`): ASCII
-#: letters, digits and `.`, but not `.` or `..` alone (:func:`method_name`); any other byte in it,
-#: where :func:`unserved_answer` does not leave the path to the router, is answered with real's 404
-#: page. Real answers `-`, `_` and the bytes past ASCII so, but refuses `%00`, `%2F`, `%3F`, `%5C`
-#: and a `%` that starts no escape at its front end, and reads the end of the path as
-#: :func:`drop_the_end` says.
+#: letters, digits and `.`, but not `.` or `..` alone (:func:`method_name`); any other byte in it is
+#: answered with real's 404 page (:func:`unserved_answer`), in a path
+#: :func:`path_escape_or_redirect` does not answer first. Real answers `-`, `_` and the bytes past
+#: ASCII so, but refuses `%00`, `%2F`, `%3F`, `%5C` and a `%` that starts no escape at its front
+#: end, and reads the end of the path as :func:`drop_the_end` says.
 _METHOD_NAME = re.compile(r"[0-9A-Za-z.]+")
 #: The Slack baseline's ``missing`` operations (``backlot.published``): the methods Slack's
 #: reference index lists that no route here serves, by name. Measured with no token and with a
@@ -1477,7 +1477,11 @@ FORBIDDEN_PAGE = (
     b"<p>You don't have permission to access this resource.</p>\n"
     b"</body></html>\n"
 )
-#: Minimal stub for Slack's home page, served at `GET /api/..` (`200`).
+#: A byte no header value holds. A path with one is left out of the redirect: real's answer to
+#: `a%0Db/` was its 404 page (2026-12-30).
+_NO_HEADER_BYTE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+#: Minimal stub for Slack's home page, served where the dot segments of a path lead above `/api`
+#: (`200`).
 _HOME_PAGE = b"<!DOCTYPE html><html><head><title>Slack</title></head><body></body></html>"
 
 
@@ -1499,14 +1503,18 @@ def path_escape_or_redirect(request: Request) -> Response | None:
 
     Measured against slack.com/api on 2026-10-20 and 2026-10-25 with `http.client`: `%2F` and
     `%5C` before, inside or at the end of a name, after a literal `/` or doubled (`%2F%2F`),
-    answered `400` with no body and no `Content-Type`; `%3F` before, inside or at the end of a
-    name answered `403` with Apache's page (:data:`FORBIDDEN_PAGE`); a trailing `/` on a method's
-    path (served or not, by `GET` or `POST`, and behind a run of `/`s and `\\`s) answered `301`
-    with no body, `text/html`, and `Location` pointing at the method with the leading run merged
-    and the query string kept; a leading run with no name (`//`, `///`, `\\`), `.`, and `.` or
-    `..` behind a leading run answered the same `301` to `/api` with the query string; and `..`
-    straight after `/api/` answered `200` with Slack's home page (:data:`_HOME_PAGE` is a minimal
-    stub because only the status was recorded).
+    answered `400` with no body and no `Content-Type`; and `%3F` before, inside or at the end of a
+    name answered `403` with Apache's page (:data:`FORBIDDEN_PAGE`).
+
+    A path whose last segment is empty, `.` or `..`, a `\\` parting segments as a `/` does, answered
+    `301` with no body, `text/html`, and `Location` pointing at the path with its segments resolved
+    and the query string kept: `.` left out, `..` taking out the segment before it, an empty one
+    included, and then the empty ones left out. Measured on 2026-12-30 with no token, whatever the
+    name (`a-b/`, `a/b.c/`, `%C3%A9/`), and on `api.test/` by `HEAD` and each of
+    :data:`UNSERVED_METHODS`: `api.test//`, `api.test/.` and `api.test\\` went to `/api/api.test`,
+    `/api/`, `/api//`, `/api//..` and `api.test/..` to `/api`, and `../x/` to `/x`. `..`, by the
+    same methods, `../` and `a/../../` lead to `/` and answered `200` with Slack's home page
+    (:data:`_HOME_PAGE` is a minimal stub of it).
 
     Escaped bytes are matched case-insensitively on ``scope["raw_path"]`` so `%2F` and `%5C` are
     refused ahead of the trailing-slash redirect. `Location` uses the request's scheme and `Host`
@@ -1523,20 +1531,19 @@ def path_escape_or_redirect(request: Request) -> Response | None:
             headers={"Content-Type": "text/html; charset=iso-8859-1"},
         )
     rest = request.scope["path"].removeprefix("/slack/api/")
-    if not rest:
+    segments = re.split(r"[/\\]", rest)
+    if segments[-1] not in ("", ".", "..") or _NO_HEADER_BYTE.search(rest):
         return None
-    if rest == ".." and request.method == "GET":
+    kept = ["api"]
+    for segment in segments:
+        if segment != "..":
+            kept.append(segment)
+        elif kept:
+            kept.pop()
+    names = [segment for segment in kept if segment not in ("", ".")]
+    if not names:
         return Response(_HOME_PAGE, status_code=200, media_type="text/html; charset=utf-8")
-    name = rest.lstrip("/\\")
-    target = None
-    if name in ("", ".") or (name == ".." and name != rest):
-        target = "/slack/api"
-    elif rest.endswith("/"):
-        stripped = name.rstrip("/")
-        if method_name(f"/slack/api/{stripped}") is not None:
-            target = f"/slack/api/{stripped}"
-    if target is None:
-        return None
+    target = "/".join(["/slack", *names]).encode().decode("latin-1")
     host = request.headers.get("host") or request.url.netloc or "slack.com"
     query = request.scope.get("query_string", b"").decode("latin-1")
     suffix = f"?{query}" if query else ""
@@ -1554,17 +1561,8 @@ def unserved_answer(request: Request) -> Response | None:
     no method. A credential that resolves, on a method :data:`_OTHER_ANSWERS` does not hold, is
     answered `not_an_enterprise` where :data:`_NOT_AN_ENTERPRISE` holds it, `missing_scope` where
     :data:`_MISSING_SCOPE` holds the scope it needs, and left to the router otherwise, and so is a
-    method of :data:`_ANSWERED_BY_ARGUMENTS` but for the answers its comment gives here, and so are
-    an empty name, the names `.` and `..`, a path ending in `/`, and a name after an escaped run,
-    which ``backlot.main.merge_slashes_before_a_slack_method_name`` does not merge."""
-    path = request.scope["path"]
-    rest = path.removeprefix("/slack/api/")
-    if rest in ("", ".", "..") or path.endswith("/"):
-        return None
-    lead = rest.replace("\\", "/")
-    if lead.startswith("/") and _METHOD_NAME.fullmatch(lead.lstrip("/")):
-        return None
-    name = method_name(path)
+    method of :data:`_ANSWERED_BY_ARGUMENTS` but for the answers its comment gives here."""
+    name = method_name(request.scope["path"])
     if name is None:
         return Response(_NOT_FOUND_PAGE, status_code=404, media_type="text/html; charset=utf-8")
     if request.method == "OPTIONS":

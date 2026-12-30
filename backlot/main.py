@@ -2436,8 +2436,7 @@ async def merge_slashes_before_a_slack_method_name(request: Request, call_next):
 
 @_middleware(slack.needs_path_escape_or_redirect)
 async def answer_a_slack_path_escape_or_redirect(request: Request, call_next):
-    """Answer a `/slack/api/` path holding `%2F`, `%5C` or `%3F`, a trailing `/`, or a dot
-    segment as real answers it (``slack.path_escape_or_redirect``, which has the measurement).
+    """Give a request the answer ``slack.path_escape_or_redirect`` has for it, if it has one.
     Registered inside :func:`drop_what_slack_drops_off_the_end_of_a_path` and outside
     :func:`merge_slashes_before_a_slack_method_name`, so a trailing LF is gone before the slash is
     checked and a leading run of `/`s and `\\`s is still visible for the redirect's target."""

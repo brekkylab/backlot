@@ -906,8 +906,9 @@ The three OAuth client endpoints among them, `POST oauth/token`, `oauth/introspe
 `oauth/revoke`, answer `{"error":"invalid_client"}` at 401 instead, whatever the credential, as
 Backlot registers no OAuth client. One trailing slash is not part of a URL (`users/me/` is served
 as `users/me`, where a second slash is a segment and gets the 400), and a `HEAD` is the `GET` with
-the body left off. A path in another case is the 400 here, where real routes it as the lower-case
-path, and `PROPFIND` or `QUERY` is the framework's 405 here, where real answers the URL's 400. A
+the body left off. A path in another case, `USERS/ME` for one, is the 400 here, where real gives a
+missing or unresolved credential the lower-case path's 401 and only a token that resolves the 400,
+and `PROPFIND` or `QUERY` is the framework's 405 here, where real answers the URL's 400. A
 credential that is not `Bearer <token>` (no header, no scheme, `Basic`, GitHub's legacy
 `token <t>`, or a bearer with a second word after its token) is refused by naming the format, where
 a bearer whose token does not resolve is `API token is invalid.`, with `additional_data`

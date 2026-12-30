@@ -1815,11 +1815,12 @@ async def unmatched_path(request: Request, rest: str) -> JSONResponse:
     before routing, so a slashed spelling of a served path does not land here
     (`backlot.main.serve_a_slashed_notion_path_as_the_path_without_it`).
 
-    Not reproduced here: a path in another case, which real routes as the lower-case one
-    (`GET /V1/USERS/ME` and `PATCH /v1/Pages/{id}` were each the format's 401 on 2026-09-28) and
-    this answers the URL's 400; and a method outside the six that the front door passes on to the
-    API, `PROPFIND` and `QUERY` among them, which real answered the URL's 400 on 2026-09-28 and the
-    root's redirect on 2026-10-31 (:func:`root`), and this answers the framework's 405.
+    Not reproduced here: the credential's refusal of a published path in another case. Real answers
+    `GET /v1/USERS/ME` the lower-case path's 401 with no header and with `Bearer nope`, and the
+    URL's 400 with a token that resolves (2026-12-30), where this answers all three that 400. Nor is
+    a method outside the six that the front door passes on to the API, `PROPFIND` and `QUERY` among
+    them, which real answered the URL's 400 on 2026-09-28 and the root's redirect on 2026-10-31
+    (:func:`root`), and this answers the framework's 405.
     """
     path = request.url.path.removeprefix("/notion")
     if published.includes(_PUBLISHED_NOT_SERVED, request.method, path):

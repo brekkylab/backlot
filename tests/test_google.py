@@ -3112,15 +3112,20 @@ def test_google_batch_answers_each_part_for_the_api_the_batch_names(client, admi
         gmail,
         "/v4/spreadsheets/nosuchid/values/A1",
         "/sheets/v4/spreadsheets/nosuchid/values/A1",
+        "/drive/v3",
+        "/gmail/v1",
     ]
+    ids = ["<p0>", "<p1>", "<p2>", "<p3>", "<p4>", "p5"]
+    answered = ["<response-p0>", "<response-p1>", "<response-p2>", "<response-p3>"]
+    answered += ["<response-p4>", "response-p5"]
     got, expected = [], []
     for uri, statuses in (
-        ("/batch/drive/v3?quotaUser=7", [200, 404, 404, 404]),
-        ("/batch/gmail/v1", [404, 200, 404, 404]),
+        (_DRIVE_BATCH, [200, 404, 404, 404, 404, 404]),
+        ("/batch/gmail/v1?quotaUser=7", [404, 200, 404, 404, 404, 404]),
         ("/batch", [200, 200]),
     ):
         payload = "".join(
-            f"--b\r\nContent-Type: application/http\r\nContent-ID: <p{i}>\r\n\r\n"
+            f"--b\r\nContent-Type: application/http\r\nContent-ID: {ids[i]}\r\n\r\n"
             f"GET {target} HTTP/1.1\r\n\r\n"
             for i, target in enumerate(targets[: len(statuses)])
         )
@@ -3142,14 +3147,13 @@ def test_google_batch_answers_each_part_for_the_api_the_batch_names(client, admi
         for i, status in enumerate(statuses):
             error = None
             if status == 404:
-                path = targets[i] + ("?quotaUser=7" if uri == _DRIVE_BATCH else "")
-                message = f"URL path: {path} could not be resolved. Maybe there is an error parsing the batch item."
+                message = f"URL path: {targets[i]}?quotaUser=7 could not be resolved. Maybe there is an error parsing the batch item."
                 error = {"error": {"code": 404, "message": message, "status": "NOT_FOUND"}}
                 if uri == _DRIVE_BATCH:
                     error["error"]["errors"] = [
                         {"message": message, "domain": "global", "reason": "notFound"}
                     ]
-            expected.append((uri, f"<response-p{i}>", status, error))
+            expected.append((uri, answered[i], status, error))
     assert got == expected
 
 

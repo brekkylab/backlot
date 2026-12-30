@@ -276,21 +276,22 @@ def _drive_batch_refusal(query: str) -> gerr.GoogleError | None:
     return None
 
 
-def _batch_part_refusal(api: str, version: str, target: str) -> Response | None:
+def _batch_part_refusal(api: str, version: str, target: str, query: str) -> Response | None:
     """A part outside the API the batch names is a 404, without dispatching it.
 
     Measured against Google's /batch/drive/v3 on 2026-10-04 and 2026-10-31 and /batch/gmail/v1
-    on 2026-10-31. Only Drive's 404 carries an errors array. The shared /batch stands for
-    several hosts here, so it still dispatches every part.
+    on 2026-10-31, and both on 2026-12-30: the message quotes the part's target with the batch's
+    query added. Both reject the bare API prefix, too. Only Drive's 404 carries an errors array.
+    The shared /batch stands for several hosts here, so it still dispatches every part.
     """
     import httpx
 
     if (api, version) not in {("drive", "v3"), ("gmail", "v1")}:
         return None
     prefix = f"/{api}/{version}"
-    path = httpx.URL(target).path
-    if path == prefix or path.startswith(prefix + "/"):
+    if httpx.URL(target).path.startswith(prefix + "/"):
         return None
+    target = _drive_batch_merge_query(target, query)
     message = (
         f"URL path: {target} could not be resolved. Maybe there is an error parsing the batch item."
     )
@@ -387,7 +388,9 @@ async def batch(request: Request, api: str = "", version: str = "") -> Response:
                     sub_headers["Authorization"] = outer_auth
                 if not method or not target:
                     sub_resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\r\nmalformed sub-request"
-                elif (refused := _batch_part_refusal(api, version, target)) is not None:
+                elif (
+                    refused := _batch_part_refusal(api, version, target, request.url.query)
+                ) is not None:
                     sub_resp = _batch_sub_response(refused, str(request.base_url))
                 else:
                     r = await client.request(
@@ -405,8 +408,10 @@ async def batch(request: Request, api: str = "", version: str = "") -> Response:
     for cid, sub_resp in out_parts:
         body += f"--{_BATCH_BOUNDARY}\r\nContent-Type: application/http\r\n"
         if cid:
-            # Google's batch replies put response- inside the brackets (2026-10-04 and 2026-10-31).
-            body += f"Content-ID: <response-{cid.removeprefix('<').removesuffix('>')}>\r\n"
+            # Google's batch replies put response- inside the brackets (2026-10-04 and 2026-10-31),
+            # and in front of an ID sent without them (2026-12-30).
+            bracket = "<" if cid.startswith("<") else ""
+            body += f"Content-ID: {bracket}response-{cid.removeprefix('<')}\r\n"
         body += "\r\n" + sub_resp + "\r\n"
     body += f"--{_BATCH_BOUNDARY}--\r\n"
     return Response(content=body, media_type=f'multipart/mixed; boundary="{_BATCH_BOUNDARY}"')

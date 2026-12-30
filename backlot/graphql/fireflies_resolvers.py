@@ -78,6 +78,12 @@ def to_epoch_seconds(value) -> int | None:
     s = value.strip()
     if not s:
         return None
+    # On api.fireflies.ai, transcripts read a four-digit string as January 1 of that year
+    # (2026-10-21, fromDate "2027" and toDate "2026"). Python's datetime starts at year 1.
+    if s == "0000":
+        return _DATE_SERVED[0] // 1000
+    if re.fullmatch(r"[0-9]{4}", s):
+        s += "-01-01"
     if s.lstrip("-").isdigit():
         n = float(int(s))
         return int(n / 1000) if abs(n) > 1e11 else int(n)
@@ -86,6 +92,23 @@ def to_epoch_seconds(value) -> int | None:
     except ValueError:
         return None
     return int((dt if dt.tzinfo else dt.replace(tzinfo=_dt.timezone.utc)).timestamp())
+
+
+def _past_last_year(value) -> bool:
+    """On api.fireflies.ai, transcripts answered a field error for fromDate "10000",
+    "100000", "275760" and "+010000-01-01" and toDate "275760", but served "9999" and
+    "9999-12-31" (2026-10-21). The last day V8 can represent is +275760-09-13.
+    """
+    if not isinstance(value, str):
+        return False
+    s = value.strip()
+    if re.fullmatch(r"[0-9]+", s):
+        digits = s.lstrip("0")
+        return 5 <= len(digits) <= 6 and int(digits) <= 275760
+    return bool(
+        re.fullmatch(r"\+[0-9]{6}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])", s)
+        and "+010000-01-01" <= s <= "+275760-09-13"
+    )
 
 
 def _millis(ts) -> float | None:
@@ -494,7 +517,7 @@ def _not_a_js_date(value) -> bool:
     V8's ``new Date()`` reads as an Invalid Date and no number or boolean. This tells the two kinds
     of string that need no date parser: one with no ASCII digit, which V8 never reads, and one of
     ASCII digits only, which it reads as a year when it has four and otherwise by value. Any other
-    string is left to :func:`to_epoch_seconds`."""
+    string is left to :func:`_past_last_year` and :func:`to_epoch_seconds`."""
     if not isinstance(value, str):
         return False
     if not re.search("[0-9]", value):
@@ -645,6 +668,8 @@ def resolve_transcripts(
     organizers = [*(organizers or []), *([organizer_email] if organizer_email else [])]
     participants = [*(participants or []), *([participant_email] if participant_email else [])]
 
+    if _past_last_year(fromDate) or _past_last_year(toDate):
+        raise _internal_error(ctx)
     from_ts = to_epoch_seconds(fromDate)
     to_ts = to_epoch_seconds(toDate)
     if date is not None:

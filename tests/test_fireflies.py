@@ -1125,6 +1125,12 @@ def test_fireflies_date_selects_a_day_and_the_singular_email_filters_narrow(clie
     meetings = titles("skip: 0")
     ranges = {
         "fromDate: 1775836800000": meetings,
+        'fromDate: "2027"': set(),
+        'toDate: "2026"': set(),
+        'fromDate: "2026"': meetings,
+        'toDate: "2027"': meetings,
+        'fromDate: "9999"': set(),
+        'fromDate: "9999-12-31"': set(),
         "toDate: 1775142000": meetings,
         "fromDate: 1775836800000.5": meetings,
         'fromDate: "2026-04-10T16:00:00Z"': {"April all-hands", "Board pre-read walkthrough"},

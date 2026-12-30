@@ -437,15 +437,13 @@ def test_fireflies_skip_is_never_negative():
     assert clamp_skip("nope") == 0
 
 
-def test_fireflies_datetime_arguments_accept_iso_and_epoch():
-    """Fireflies documents these as ISO 8601 but returns `date` as epoch MILLISECONDS, and
-    clients pass back what they were handed — so both have to coerce to the same instant."""
+def test_fireflies_datetime_bounds_ignore_numbers_and_parse_iso_strings():
     from backlot.graphql.fireflies_resolvers import to_epoch_seconds
 
     assert to_epoch_seconds("2026-04-02T15:00:00Z") == 1775142000
     assert to_epoch_seconds("2026-04-02T15:00:00+00:00") == 1775142000
-    assert to_epoch_seconds(1775142000) == 1775142000  # seconds
-    assert to_epoch_seconds(1775142000000) == 1775142000  # milliseconds
+    assert to_epoch_seconds(1775142000) is None  # seconds
+    assert to_epoch_seconds(1775142000000) is None  # milliseconds
     assert to_epoch_seconds("1775142000") == 1775142000
     assert to_epoch_seconds(None) is None
     assert to_epoch_seconds("not a date") is None

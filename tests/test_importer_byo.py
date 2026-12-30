@@ -3982,6 +3982,48 @@ def test_byo_a_repeated_document_may_restate_its_own_tracker_id(tmp_path):
     assert [(r["title"], r["key"]) for r in rows] == [(rec["title"], "PAY-7")]
 
 
+def test_atlassian_container_ids_survive_append(tmp_path):
+    settings = Settings(data_dir=tmp_path / "d")
+    names = ["Project 144", "Project 1139"]
+    sources = {"jira": "project", "confluence": "space"}
+
+    def shard(i, name, key):
+        records = [
+            _jira_rec(f"issue-{i}", name, key),
+            {
+                "source_type": "confluence",
+                "doc_id": f"page-{i}",
+                "space": name,
+                "content_id": 100 + i,
+            },
+        ]
+        return _write(tmp_path, records, f"shard-{i}.jsonl")
+
+    def ids():
+        with closing(store.connect_ro(settings.db_path)) as conn:
+            return {
+                source: [store.atlassian_container_id(conn, source, name) for name in names]
+                for source in sources
+            }
+
+    load(shard(0, names[0], "ONE-1"), settings)
+    load(shard(1, names[1], "TWO-1"), settings, reset=False)
+    before = ids()
+    for first, second in before.values():
+        assert first == synth.github_user_id(names[0])
+        assert first != second
+    load(shard(2, names[1], "TWO-2"), settings, reset=False)
+    assert ids() == before
+    with closing(store.connect_rw(settings.db_path)) as conn:
+        for source, column in sources.items():
+            table = store.GROUPING[source][0]
+            with pytest.raises(sqlite3.IntegrityError, match="served_id"):
+                conn.execute(
+                    f"UPDATE {table} SET served_id = ? WHERE {column} = ?",
+                    (before[source][0], names[1]),
+                )
+
+
 def test_byo_a_tracker_id_claim_survives_append(tmp_path):
     """`tracker_ids` lives on a `_Loader` that `load_records` builds fresh per invocation, so
     without seeding it from the DB the whole check ended at the shard boundary: two shards

@@ -358,7 +358,7 @@ def test_no_blanket_replace_writes_a_table_with_a_non_pk_unique_index(tmp_path):
       `insert` upserts on `ON CONFLICT(<the served key>) DO UPDATE`, and the comment insert excludes
       `served_id` from its column list. Not re-verified here.
     - `write_containers`' `else` branch runs one blanket `INSERT OR REPLACE` for every `GROUPING`
-      table it does not special-case (currently only `linear`). A grouping table that gains a non-PK
+      table it does not special-case. A grouping table that gains a non-PK
       unique index without joining that set is caught here at the SCHEMA level.
     - A table with its own one-off write (currently just `fireflies_users`) is the one case a
       literal-name grep is reliable for, since such a write has no reason to interpolate its name.
@@ -387,10 +387,8 @@ def test_no_blanket_replace_writes_a_table_with_a_non_pk_unique_index(tmp_path):
 
     # `write_containers`: every grouping table except its declared special cases must have NO
     # non-PK unique index, or its generic `else` branch's blanket OR REPLACE reaches it.
-    # `jira` joined `linear` here when jira_projects gained its own `key` column and its UNIQUE
-    # index -- this guard is what flagged that the generic branch
-    # would have reached it, and it now has its own scoped upsert in write_containers.
-    write_containers_special_cases = {"linear", "jira"}
+    # Jira and Confluence both upsert on the container name, preserving the served id.
+    write_containers_special_cases = {"linear", "jira", "confluence"}
     for src, (gtable, _gcol) in store.GROUPING.items():
         if src in write_containers_special_cases:
             continue

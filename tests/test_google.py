@@ -19070,6 +19070,104 @@ _RAW = {"valueInputOption": "RAW"}
 _ENTERED = {"valueInputOption": "USER_ENTERED"}
 
 
+def test_editor_requests_refuse_unknown_query_names_before_other_fields(wc, wh, wbook):
+    """Sheets and Docs as measured for `_query_and_body`. An unreadable body drops out entirely."""
+
+    def unknown(name, why=None):
+        why = why or f"Field '{name}' could not be found in request message."
+        head = f'Invalid JSON payload received. Unknown name "{name}": '
+        return f"{head}Cannot bind query parameter. {why}"
+
+    def message_type(name, last):
+        why = f"'{last}' is a message type. Parameters can only be bound to primitive types."
+        return unknown(name, why)
+
+    read = wbook + "/values:batchGetByDataFilter"
+    bogus = unknown("bogus")
+    extra = 'Invalid JSON payload received. Unknown name "zzz": Cannot find field.'
+    nested = extra.replace('"zzz"', "\"zzz\" at 'data'")
+    bad_bool = "Invalid value at 'include_grid_data' (TYPE_BOOL), \"nope\""
+    rows = [
+        ("POST", read, "zork=2&bogus=1", b"{}", [unknown("zork"), bogus]),
+        ("POST", read, "bogus=1", b"{", [bogus]),
+        ("POST", read, "quotaUser=q&fields=*&_=1&uploadType=media", b"{}", [unknown("uploadType")]),
+        ("POST", read, "$alt=json&trace=1&userIp=1&prettyprint=true&bogus=1", b"{}", [bogus]),
+        (
+            "POST",
+            read,
+            "a.b=1&dataFilters=1&dataFilters.nope=1&dataFilters.a1Range=A1&majorDimension.x=1",
+            b"{}",
+            [
+                unknown("a.b", "Field 'a' could not be found in request message."),
+                message_type("dataFilters", "dataFilters"),
+                unknown("dataFilters.nope", "Field 'nope' could not be found in request message."),
+                unknown("majorDimension.x", "Field 'majorDimension' is not a message type."),
+            ],
+        ),
+        (
+            "POST",
+            wbook + ":getByDataFilter",
+            "includeGridData=nope&bogus=1",
+            b"{}",
+            [bogus, bad_bool],
+        ),
+        (
+            "POST",
+            wbook + ":getByDataFilter",
+            "includeGridData=nope&bogus=1",
+            b'{"zzz":1}',
+            [bogus, extra, bad_bool],
+        ),
+        ("PUT", wbook + "/values/A1", "bogus=1", b'{"zzz":1}', [bogus, nested]),
+        (
+            "PUT",
+            wbook + "/values/A1",
+            "include_values_in_response=true&data.values=1",
+            b'{"zzz":1}',
+            [message_type("data.values", "values"), nested],
+        ),
+        ("POST", wbook + "/values/A1:append", "bogus=1", b'{"zzz":1}', [bogus, nested]),
+        ("POST", wbook + "/values:batchUpdate", "bogus=1", b'{"zzz":1}', [bogus, extra]),
+        (
+            "POST",
+            wbook + "/values:batchUpdateByDataFilter",
+            "bogus=1",
+            b'{"zzz":1}',
+            [bogus, extra],
+        ),
+        ("POST", "/docs/v1/documents", "documentId=x&bogus=1", b'{"zzz":1}', [bogus, extra]),
+    ]
+    fields = {bad_bool: "include_grid_data", nested: "data"}
+    got = []
+    expected = []
+    for method, url, query, body, messages in rows:
+        response = wc.request(method, f"{url}?{query}", headers=wh["admin"], content=body)
+        error = response.json().get("error", {})
+        details = error.get("details", [{}])[0].get("fieldViolations", [])
+        got.append(
+            (
+                response.status_code,
+                error.get("message"),
+                error.get("status"),
+                details,
+                "errors" in error,
+            )
+        )
+        violations = [
+            {"description": text, **({"field": fields[text]} if text in fields else {})}
+            for text in messages
+        ]
+        expected.append((400, "\n".join(messages), "INVALID_ARGUMENT", violations, False))
+    assert got == expected
+
+    empty = wc.post(f"{read}?bogus=1&=1", headers=wh["admin"], content=b"{}")
+    assert (empty.status_code, empty.json()["error"]["message"]) == (
+        400,
+        "Invalid query parameters. Empty query parameter names are not allowed.",
+    )
+    assert "details" not in empty.json()["error"]
+
+
 def _read_back(wc, h, wbook, rng, **params):
     r = wc.get(f"{wbook}/values/{quote(rng, safe='')}", headers=h, params=params)
     assert r.status_code == 200, r.text
@@ -23824,6 +23922,197 @@ def _in_segment(segment, request):
 # Paragraphs in no list after list items (`gdocs._Nesting`), and a list item's lines after its
 # first, each row's Doc read back as the `text/markdown` export (`markdown`) real gave of it
 _NESTED_MARKDOWN_ROWS = [
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [_ins(1, "\t\taa\n\tbb\ncc"), _bullets(1, 12, "NUMBERED_DECIMAL_ALPHA_ROMAN")],
+        ],
+        "markdown",
+        "1. aa  \n   2. bb  \n2. cc",
+        id="md-list-skipped-first",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "aa\n\t\t\tbb\n\t\tcc\n\tdd\nee"),
+                _bullets(1, 21, "NUMBERED_DECIMAL_ALPHA_ROMAN"),
+            ],
+        ],
+        "markdown",
+        "1. aa  \n   1. bb  \n      2. cc  \n   2. dd  \n2. ee",
+        id="md-list-skipped-middle",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "bb\n\tcc\ndd"),
+                _bullets(1, 3, "BULLET_ARROW_DIAMOND_DISC"),
+                _bullets(4, 10, "BULLET_CHECKBOX"),
+            ],
+        ],
+        "markdown",
+        "- bb  \n  - [ ] cc  \n- [ ] dd",
+        id="md-list-new-checkbox",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "bb\n\tcc\n\tdd\nee"),
+                _bullets(1, 3),
+                _bullets(4, 14, "NUMBERED_DECIMAL_ALPHA_ROMAN"),
+            ],
+        ],
+        "markdown",
+        "* bb  \n  1. cc  \n  2. dd  \n2. ee",
+        id="md-list-new-number",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "aa\n\tbb\n\t\tcc\ndd"),
+                _bullets(1, 7, "BULLET_ARROW_DIAMOND_DISC"),
+                _bullets(7, 14, "BULLET_CHECKBOX"),
+            ],
+        ],
+        "markdown",
+        "- aa  \n  * bb  \n    - [ ] cc  \n- [ ] dd",
+        id="md-list-new-deep",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "bb\n\tcc"),
+                _bullets(1, 3, "BULLET_ARROW_DIAMOND_DISC"),
+                _bullets(4, 7, "BULLET_CHECKBOX"),
+            ],
+        ],
+        "markdown",
+        "- bb  \n- [ ] cc",
+        id="md-list-new-flat",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, " \n\ncc"),
+                _bullets(1, 2, "NUMBERED_DECIMAL_ALPHA_ROMAN"),
+                _indent(3, 4, 0, 18),
+                _indent(4, 5, 18, 36),
+            ],
+        ],
+        "markdown",
+        "1.\n\n\n   cc",
+        id="md-list-marker",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "  \n\ncc"),
+                _bullets(1, 3, "NUMBERED_DECIMAL_ALPHA_ROMAN"),
+                _indent(4, 5, 0, 18),
+                _indent(5, 6, 18, 36),
+            ],
+        ],
+        "markdown",
+        "1. \n\n\n   cc",
+        id="md-list-spaces",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "bb  \n\ncc"),
+                _bullets(1, 5, "NUMBERED_DECIMAL_ALPHA_ROMAN"),
+                _indent(6, 7, 0, 18),
+                _indent(7, 8, 18, 36),
+            ],
+        ],
+        "markdown",
+        "1. bb\n\n\n   cc",
+        id="md-list-text",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "   \n\ncc"),
+                _bullets(1, 4, "NUMBERED_DECIMAL_ALPHA_ROMAN"),
+                _indent(5, 6, 0, 18),
+                _indent(6, 7, 18, 36),
+            ],
+        ],
+        "markdown",
+        "1.  \n\n\n   cc",
+        id="md-list-three",
+    ),
+    pytest.param(
+        "wr-text",
+        [[_del(1, 24)], [_ins(1, "bb  \n\ncc"), _bullets(1, 5, "NUMBERED_DECIMAL_ALPHA_ROMAN")]],
+        "markdown",
+        "1. bb  \n\ncc",
+        id="md-list-spaces-alone",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "aa\n\n\ncc"),
+                _bullets(1, 3),
+                _indent(4, 5, 54, 72),
+                _indent(5, 6, 0, 18),
+            ],
+        ],
+        "markdown",
+        "* aa\n\n\n  \ncc",
+        id="md-list-empties-under",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "\taa  \n\n\ncc"),
+                _bullets(1, 6, "BULLET_CHECKBOX"),
+                _indent(6, 7, 18, 18),
+                _indent(7, 8, 36, 36),
+                _indent(8, 9, 66, 66),
+            ],
+        ],
+        "markdown",
+        "- [ ] aa\n\n\n  \n\n  > cc",
+        id="md-list-spaces-under",
+    ),
+    pytest.param(
+        "wr-text",
+        [
+            [_del(1, 24)],
+            [
+                _ins(1, "aa  \n\n\ncc"),
+                _ps(1, 6, "namedStyleType", namedStyleType="HEADING_1"),
+                _ps(7, 11, "namedStyleType", namedStyleType="HEADING_1"),
+            ],
+        ],
+        "markdown",
+        "# aa\n\n\n# \n\n# cc",
+        id="md-heading-spaces",
+    ),
     pytest.param(
         "wr-text",
         [

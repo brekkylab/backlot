@@ -1173,14 +1173,15 @@ _LONG_BODY_NAMES = (
 )
 
 
-def bounds_the_body(path: str) -> bool:
-    """Whether real takes no more than :data:`MAX_BODY_BYTES` of body on ``path``: any path under
+def bounds_the_body(scope: Scope) -> bool:
+    """Whether real takes no more than :data:`MAX_BODY_BYTES` of body on the path: any path under
     `/slack/api/`, one that names no method included, but where the name after a run of `/`s and
-    `\\`s starts with one of :data:`_LONG_BODY_NAMES`."""
-    if not path.startswith("/slack/api/"):
+    `\\`s starts with one of :data:`_LONG_BODY_NAMES`. The run is read off the bytes sent: with a
+    `%2F` or a `%5C` ahead of it, `chat.postMessage` had the 413 (slack.com/api, 2026-12-30)."""
+    if not scope["path"].startswith("/slack/api/"):
         return False
-    name = path.removeprefix("/slack/api/").lstrip("/\\")
-    return not name.startswith(_LONG_BODY_NAMES)
+    sent = scope["raw_path"].decode("latin-1").removeprefix("/slack/api/").lstrip("/\\")
+    return not urllib.parse.unquote(sent).startswith(_LONG_BODY_NAMES)
 
 
 def payload_too_large() -> Response:

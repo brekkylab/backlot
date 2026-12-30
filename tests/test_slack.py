@@ -5524,6 +5524,8 @@ def test_slack_refuses_a_body_past_2_mib_but_on_the_five_names_real_leaves_out(c
                 "api.test/",
                 "api%0Atest",
                 "\\api.test",
+                "%2Fchat.postMessage",
+                "%5Cchat.postMessage",
                 "",
             )
         ),

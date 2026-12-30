@@ -2476,7 +2476,7 @@ class _RefuseASlackBodyPastTheLimit:
         if not (
             scope["type"] == "http"
             and scope["method"] in slack.UNSERVED_METHODS
-            and slack.bounds_the_body(scope["path"])
+            and slack.bounds_the_body(scope)
         ):
             await self.app(scope, receive, send)
             return

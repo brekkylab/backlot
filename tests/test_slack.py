@@ -7,6 +7,7 @@ or call the response builder directly.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
 import sqlite3
@@ -14,6 +15,7 @@ import time
 import urllib.parse
 import uuid
 
+import httpx
 import pytest
 import yaml
 
@@ -5504,6 +5506,83 @@ def test_slack_head_is_the_get_without_its_body_and_trace_is_cloudfronts_page(cl
     r = client.request("TRACE", "/slack/api/auth.test", headers=headers)
     assert (r.status_code, r.headers["content-type"], len(r.content)) == (405, "text/html", 915)
     assert b"<H1>405 ERROR</H1>\n" in r.content and b"\nBad request.\n" in r.content
+
+
+def test_slack_refuses_a_body_past_2_mib_but_on_the_five_names_real_leaves_out(client, live_server):
+    """A body of 2097153 bytes is envoy's 413 by each verb, whether or not the path names a method,
+    and the method's own answer on the five names real takes it on (``slack.bounds_the_body``)."""
+    limit = 2 * 1024 * 1024
+    form = b"a=" + b"x" * (limit - 1)
+    rows = [
+        *((verb, "api.test") for verb in ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")),
+        *(
+            ("POST", name)
+            for name in (
+                "chat.postmessage",
+                "no.such.method",
+                "a-b",
+                "api.test/",
+                "api%0Atest",
+                "\\api.test",
+                "",
+            )
+        ),
+    ]
+    exempt = [
+        "chat.postMessage",
+        "chat%2EpostMessage",
+        "chat.postMessageX",
+        "//chat.postMessage",
+        "\\chat.postMessage",
+        "chat.update",
+        "files.upload",
+        "files.completeUploadExternal",
+        "chat.unfurl",
+    ]
+    got, expected = {}, {}
+    refusal = (413, "text/plain", "envoy", "envoy-www", "close", b"Payload Too Large")
+    names = ("content-type", "server", "x-edge-backend", "connection")
+    for verb, path in rows:
+        r = client.request(
+            verb, f"/slack/api/{path}", headers={"Content-Type": _FORM}, content=form
+        )
+        got[verb, path] = (r.status_code, *(r.headers.get(n) for n in names), r.content)
+        expected[verb, path] = refusal
+    for path in exempt:
+        url = f"/slack/api/{path}"
+        big = client.post(url, headers={"Content-Type": _FORM}, content=form)
+        small = client.post(url, headers={"Content-Type": _FORM}, content=b"a=x")
+        got[path] = (big.status_code, _unstamped(big.json()))
+        expected[path] = (small.status_code, _unstamped(small.json()))
+    head = client.request("HEAD", "/slack/api/api.test", content=form)
+    got["HEAD"] = (head.status_code, head.content)
+    expected["HEAD"] = (413, b"")
+    # the bytes are counted, not the `Content-Length` that declares them
+    declared = client.post(
+        "/slack/api/api.test",
+        headers={"Content-Type": _FORM, "Content-Length": str(limit + 1)},
+        content=b"a=x",
+    )
+    got["declared"], expected["declared"] = declared.status_code, 200
+    # over a real server the body arrives in pieces, and at the limit the method gets every one
+    base_url, _ = live_server
+    at_limit = httpx.post(
+        f"{base_url}/slack/api/api.test", headers={"Content-Type": _FORM}, content=form[:-1]
+    )
+    got["at the limit"] = (
+        at_limit.status_code,
+        at_limit.json()["args"] == {"a": "x" * (limit - 2)},
+    )
+    expected["at the limit"] = (200, True)
+    assert got == expected
+    # past the limit the 413 does not wait for the rest of the body, which is never sent here
+    conn = http.client.HTTPConnection(urllib.parse.urlsplit(base_url).netloc, timeout=60)
+    conn.putrequest("POST", "/slack/api/api.test")
+    conn.putheader("Content-Type", _FORM)
+    conn.putheader("Content-Length", str(2 * limit))
+    conn.endheaders(form)
+    assert conn.getresponse().status == 413
+    conn.close()
 
 
 _SERVED_CASES = [

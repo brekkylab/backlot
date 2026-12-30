@@ -1157,6 +1157,48 @@ def _register(pairs: list[tuple[bytes, bytes | None]]) -> tuple[dict | None, str
 UNSERVED_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 
 
+#: The most bytes of body real takes under `/api/`, found to the byte on `api.test` (slack.com/api,
+#: 2026-10-20). On 2026-11-15 a form body of 2097152 bytes was echoed whole there, and a JSON body
+#: and a chunked form one with no `Content-Length` were the 413 at 2097153.
+MAX_BODY_BYTES = 2 * 1024 * 1024
+#: The names real takes a longer body on, each matched at the start of the decoded name with its
+#: case as sent: `chat%2EpostMessage` and `chat.postMessageX` had no 413 and `chat.postmessage` had
+#: one. Measured with no token on 2026-11-15 and 2026-11-23, on the methods served here and others.
+_LONG_BODY_NAMES = (
+    "chat.postMessage",
+    "chat.update",
+    "files.upload",
+    "files.completeUploadExternal",
+    "chat.unfurl",
+)
+
+
+def bounds_the_body(path: str) -> bool:
+    """Whether real takes no more than :data:`MAX_BODY_BYTES` of body on ``path``: any path under
+    `/slack/api/`, one that names no method included, but where the name after a run of `/`s and
+    `\\`s starts with one of :data:`_LONG_BODY_NAMES`."""
+    if not path.startswith("/slack/api/"):
+        return False
+    name = path.removeprefix("/slack/api/").lstrip("/\\")
+    return not name.startswith(_LONG_BODY_NAMES)
+
+
+def payload_too_large() -> Response:
+    """envoy's answer to a body past :data:`MAX_BODY_BYTES` (slack.com/api, 2026-10-20), by
+    `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS` alike (2026-11-15 and
+    2026-11-23)."""
+    return Response(
+        b"Payload Too Large",
+        status_code=413,
+        headers={
+            "Content-Type": "text/plain",
+            "server": "envoy",
+            "x-edge-backend": "envoy-www",
+            "connection": "close",
+        },
+    )
+
+
 def options_answer() -> Response:
     """Real's answer to an `OPTIONS` on any name a method could have, whatever the credential.
 

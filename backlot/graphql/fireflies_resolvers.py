@@ -352,10 +352,10 @@ _EXCLUSIVE = (
 # `service_unavailable` error in a response carries (api.fireflies.ai, 2026-12-30).
 _CORRELATION_ID = "_ff_correlation_id"
 _ALNUM = string.ascii_letters + string.digits
-# `date` in milliseconds (api.fireflies.ai, 2026-10-22): real refuses a value past `_DATE_BOUNDS`
-# with `max` or `min`, adding `isNumber` for an infinite one, and answers one inside them with
+# `date` in milliseconds: real refuses a value past `_DATE_BOUNDS` with `max` or `min`, adding
+# `isNumber` for an infinite one (api.fireflies.ai, 2026-10-22), and answers one inside them with
 # `_service_unavailable` when, its fraction cut toward zero, it falls outside `_DATE_SERVED`,
-# 0000-01-01T00:00:00.000Z to 9999-12-31T23:59:59.999Z.
+# 0000-01-01T00:00:00.000Z to 9999-12-31T23:59:59.999Z (2026-12-30).
 _DATE_BOUNDS = (-8_640_000_000_000_000, 8_639_999_999_999_999)
 _DATE_SERVED = (-62_167_219_200_000, 253_402_300_799_999)
 _DATE_MESSAGE = "date must be a valid timestamp in milliseconds"
@@ -551,9 +551,10 @@ def _validate_transcripts(arguments):
     (2026-11-10).
 
     A member of a plural filter that is exactly ``""`` is not refused as an address, alone or
-    beside another refusal, the plural's own ``exclusiveFields`` included. Where nothing is
-    refused, one raises :func:`_service_unavailable`, alone, either side of an address or in both
-    plurals; ``" "`` and ``"nope"`` beside a ``""`` are refused (api.fireflies.ai, 2026-10-22)."""
+    beside another refusal, the plural's own ``exclusiveFields`` included (api.fireflies.ai,
+    2026-10-22). Where nothing is refused, one raises :func:`_service_unavailable`, alone, either
+    side of an address or in both plurals; ``" "`` and ``"nope"`` beside a ``""`` are refused
+    (2026-12-30)."""
     fields = {}
     empty = False
 

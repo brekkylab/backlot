@@ -16852,6 +16852,10 @@ _GMAIL_NEGATED_WORD_ROWS = [
     ('NOT plan-(label:"inbox")', ["plan", "lunch", "reply"]),
     ('-plan-(in:"inbox")', ["plan", "lunch", "reply"]),
     ('-plan-(has:"attachment")', ["plan", "lunch", "reply"]),
+    ('plan-(is:"unread")', []),
+    ('-plan-(is:"unread")', ["plan", "lunch", "reply"]),
+    ('plan-(category:"updates")', []),
+    ('-plan-(category:"updates")', ["plan", "lunch", "reply"]),
     ("plan-((label:inbox))", ["plan"]),
     ("-plan-((label:inbox))", ["lunch", "reply"]),
     ("NOT plan-((label:inbox))", ["reply"]),
@@ -16979,6 +16983,12 @@ def test_gmail_a_joined_group_of_several_operators(tmp_path):
         ("NOT probe-(is:unread label:inbox)", ["read"]),
         ("-probe-(label:inbox has:attachment)", ["unread", "sent", "other"]),
         ("NOT probe-(label:inbox has:attachment)", ["sent"]),
+        ("-probe-(label:inbox -is:unread)", ["read", "sent", "other"]),
+        ("-probe-(label:inbox-is:unread)", ["read", "unread", "sent", "other"]),
+        ("NOT probe-(label:inbox-is:unread)", ["read", "unread", "sent"]),
+        ("-probe-(label:inbox!)", ["read", "unread", "sent", "other"]),
+        # A long run of operators, which is read once.
+        (f"-probe-({'-'.join(['label:inbox'] * 200)}!)", ["read", "unread", "sent", "other"]),
     ]
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 

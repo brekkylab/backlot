@@ -1575,9 +1575,9 @@ async def sheets_values_batch_get_by_data_filter(spreadsheet_id: str, request: R
     In the order real answers, measured 2026-10-04 with two wrong at once: an `alt` naming no format
     (`gerr.validate_system_parameters`), the credential, then the body (``protojson.read``), then
     the `fields` mask (`_sheets_mask`), then the spreadsheet's lookup, then a `valueRenderOption`
-    number the enum does not declare (a 400 of the service's own), then an empty filter list, then the filters
-    (:func:`_sheets_selections`), then a `majorDimension` number it does not declare (a 500). A
-    `dateTimeRenderOption` number it does not declare reads as `SERIAL_NUMBER`."""
+    number the enum does not declare (a 400 of the service's own), then an empty filter list, then
+    the filters (:func:`_sheets_selections`), then a `majorDimension` number it does not declare (a
+    500). A `dateTimeRenderOption` number it does not declare reads as `SERIAL_NUMBER`."""
     _require(request)
     query, body = await _query_and_body(
         request,

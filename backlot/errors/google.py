@@ -1095,8 +1095,15 @@ def alt_format(query: Mapping[str, str] | None) -> str:
     caller keeps the sent one: `alt=MEDIA` and `alt=Media` answer ``Unsupported alt type "media"``
     with the format lowercased, while `alt=ZZZ` answers ``Invalid value "ZZZ"`` through the
     spelling it received.
+
+    `json;enum-encoding=int`, in any case, is JSON with each enum as its number, and is served here
+    with their names. Measured 2026-12-30 (UTC) with a token on Drive's `files.list`, a Docs read
+    and a Sheets read, it answered 200, wrapped beside a `callback` on Drive, where
+    `json;enum-encoding=string`, `json;foo=bar`, `json;` and `media;enum-encoding=int` on
+    `files.list` were each the ``Invalid value`` 400.
     """
-    return (first_repeat(query, ALT) or "").casefold()
+    value = (first_repeat(query, ALT) or "").casefold()
+    return "json" if value == "json;enum-encoding=int" else value
 
 
 def jsonp_callback(request: Request) -> str | None:

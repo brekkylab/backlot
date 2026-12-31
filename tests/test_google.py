@@ -6640,6 +6640,9 @@ def test_drive_gmail_docs_and_slides_refuse_the_alt_real_refuses(base, admin_h, 
         (other, {"alt": "bogus"}, mia, 400, unknown("bogus"), True),
         (docs, {"alt": "zzz"}, {}, 400, unknown("zzz"), False),
         (slides, {"alt": "zzz"}, admin_h, 400, unknown("zzz"), False),
+        (drive, {"alt": "json;enum-encoding=int"}, admin_h, 200, None, False),
+        (docs, {"alt": "JSON;Enum-Encoding=int"}, admin_h, 200, None, False),
+        (drive, {"alt": "json;foo=bar"}, admin_h, 400, unknown("json;foo=bar"), True),
         (drive, {"alt": "media"}, admin_h, 400, media, True),
         (drive, {"alt": "media", "fields": " "}, admin_h, 400, media, True),
         (f"{gmail}/profile", {"alt": "media"}, admin_h, 400, media, True),
@@ -16205,9 +16208,9 @@ _INCLUDE = {"commentsViewMode": "COMMENTS_VIEW_MODE_INCLUDED"}
 def test_a_sheets_read_answers_its_refusals_in_reals_order(
     gc, gh, book, method, url, params, body, status, message
 ):
-    """Each pair of refusals as real ordered them (`gerr.validate_system_parameters`, `_sheets_mask`,
-    `_sheets_comments_view`), `message` the start of the one it gave, or the proto field a typed
-    refusal names."""
+    """Each pair of refusals as real ordered them (`gerr.validate_system_parameters`,
+    `_sheets_mask`, `_sheets_comments_view`), `message` the start of the one it gave, or the proto
+    field a typed refusal names."""
     url = url.format(book=book, missing="1nonexistentAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
     r = gc.request(method, f"/sheets/v4/spreadsheets/{url}", headers=gh, params=params, json=body)
     assert r.status_code == status, r.text

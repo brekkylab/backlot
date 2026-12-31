@@ -6130,7 +6130,27 @@ def test_an_issue_id_of_neither_shape_is_an_argument_validation_error(fclient):
     assert r.status_code == 200
     err = r.json()["errors"][0]
     assert err["message"] == "Argument Validation Error"
-    assert err["extensions"]["code"] == "INVALID_INPUT"
+    assert err["extensions"] == {
+        "code": "INVALID_INPUT",
+        "validationErrors": [
+            {
+                "target": {"id": {"eq": "not-a-uuid"}},
+                "value": {"eq": "not-a-uuid"},
+                "property": "id",
+                "children": [
+                    {
+                        "target": {"eq": "not-a-uuid"},
+                        "value": "not-a-uuid",
+                        "property": "eq",
+                        "children": [],
+                        "constraints": {"isUuid": "eq must be a UUID"},
+                    }
+                ],
+            }
+        ],
+        "type": "invalid input",
+        "userError": True,
+    }
     assert ids(fclient, '{id: {eq: "ENG-999"}}') == []
     assert ids(fclient, '{id: {in: ["ENG-1", "ZZZ-1"]}}') == ["ENG-1"]
     # Linear also refuses a non-numeric suffix (`BRE-x`, measured); Backlot does so only for a value
@@ -6149,23 +6169,24 @@ def test_an_issue_id_of_neither_shape_is_an_argument_validation_error(fclient):
     assert ids(fclient, "{id: {nin: null}}") == ALL
 
 
-def test_a_team_id_that_is_not_a_uuid_is_refused_before_the_lookup(fclient):
-    """`TeamFilter.id` refuses an operand `TEAM_UUID` does not take before the lookup, with the
-    refusal `_team_id_validation_error` records, and a null `in` or `nin` with Linear's
+def test_a_team_or_assignee_id_that_is_not_a_uuid_is_refused_before_the_lookup(fclient):
+    """`TeamFilter.id`, and `assignee`'s `id`, refuse an operand `TEAM_UUID` does not take before
+    the lookup, with the refusal `id_validation_error` records, and a null `in` or `nin` with Linear's
     `Internal server error`, where an id no team has is an empty page and `eq: null` and
     `neq: null` stay conditions (`_Comparator.render`)."""
     nil = "00000000-0000-0000-0000-000000000000"  # the validator takes it
     unknown = "AAAABBBB-CCCC-4DDD-8EEE-FFFF00001111"  # well-shaped; no team has it
     got, expected = {}, {}
-    for op, raw, message in (
-        ("eq", "not-a-uuid", "eq must be a UUID"),
-        ("eq", "", "eq must be a UUID"),
-        ("neq", "", "neq must be a UUID"),
-        ("in", [""], "each value in in must be a UUID"),
-        ("eq", "aaaabbbb-cccc-0ddd-8eee-ffff00001111", "eq must be a UUID"),  # version 0
-        ("eq", "aaaabbbb-cccc-4ddd-ceee-ffff00001111", "eq must be a UUID"),  # variant c
+    for relation, op, raw, message in (
+        ("team", "eq", "not-a-uuid", "eq must be a UUID"),
+        ("team", "eq", "", "eq must be a UUID"),
+        ("team", "neq", "", "neq must be a UUID"),
+        ("team", "in", [""], "each value in in must be a UUID"),
+        ("team", "eq", "aaaabbbb-cccc-0ddd-8eee-ffff00001111", "eq must be a UUID"),  # version 0
+        ("team", "eq", "aaaabbbb-cccc-4ddd-ceee-ffff00001111", "eq must be a UUID"),  # variant c
+        ("assignee", "eq", "nope", "eq must be a UUID"),
     ):
-        literal = f"{{team: {{id: {{{op}: {json.dumps(raw)}}}}}}}"
+        literal = f"{{{relation}: {{id: {{{op}: {json.dumps(raw)}}}}}}}"
         comparator = {op: raw}
         err = post(
             fclient, "{ issues(first: 50, filter: %s) { nodes { identifier } } }" % literal
@@ -6177,9 +6198,9 @@ def test_a_team_id_that_is_not_a_uuid_is_refused_before_the_lookup(fclient):
                 "code": "INVALID_INPUT",
                 "validationErrors": [
                     {
-                        "target": {"team": {"id": comparator}},
+                        "target": {relation: {"id": comparator}},
                         "value": {"id": comparator},
-                        "property": "team",
+                        "property": relation,
                         "children": [
                             {
                                 "target": {"id": comparator},
@@ -6227,6 +6248,7 @@ def test_a_team_id_that_is_not_a_uuid_is_refused_before_the_lookup(fclient):
     assert (
         ids(fclient, '{team: {id: {eq: "%s"}}}' % unknown.lower()) == []
     )  # an id in either case names no team either
+    assert ids(fclient, '{assignee: {id: {eq: "%s"}}}' % unknown) == []
     assert ids(fclient, '{team: {id: {eq: "%s"}}}' % nil) == []  # the nil UUID: a page
 
 
@@ -7058,6 +7080,130 @@ def test_linear_backward_pages_name_the_served_nodes(backward_pages, root):
             backward = page("last: 3, before: " + lit(backward["pageInfo"]["endCursor"]))
         assert seen == forward[::-1]
         assert len(seen) == len(set(seen))
+
+
+def test_page_arguments_linear_refuses_are_an_argument_validation_error(backward_pages):
+    """The refusals ``linear_resolvers._refuse_page_arguments`` records, on `issues`, on the other
+    roots measured and on a connection under an issue, beside the page sizes and the cursor that are
+    served."""
+    settings = backward_pages
+    min_first = ("first", {"min": "first must not be less than 1"})
+    max_first = ("first", {"max": "first must not be greater than 250"})
+    needs_first = {"CannotUseWithoutAny": "after cannot be used without at least one of first."}
+    needs_last = {"CannotUseWithoutAny": "before cannot be used without at least one of last."}
+    not_after = {"customValidation": "after is not a valid pagination cursor identifier"}
+    not_before = {"customValidation": "before is not a valid pagination cursor identifier"}
+    after_beside = {"CannotUseWith": "after cannot be used with before, last."}
+    before_beside = {"CannotUseWith": "before cannot be used with after, first."}
+    first_beside = ("first", {"CannotUseWith": "first cannot be used with before, last."})
+    last_beside = ("last", {"CannotUseWith": "last cannot be used with after, first."})
+    refused = (
+        ("issues", {"first": 0}, [min_first]),
+        ("issues", {"first": -1}, [min_first]),
+        ("issues", {"first": 251}, [max_first]),
+        ("issues", {"last": 0}, [("last", {"min": "last must not be less than 1"})]),
+        ("teams", {"first": 0}, [min_first]),
+        ("users", {"first": 300}, [max_first]),
+        ("issue comments", {"first": 0}, [min_first]),
+        ("issues", {"after": "CURSOR"}, [("after", needs_first)]),
+        ("issues", {"after": "bogus"}, [("after", not_after | needs_first)]),
+        ("issues", {"after": ""}, [("after", not_after | needs_first)]),
+        ("issues", {"first": 1, "after": "bogus"}, [("after", not_after)]),
+        ("issues", {"before": "CURSOR"}, [("before", needs_last)]),
+        (
+            "issues",
+            {"first": 1, "before": "x"},
+            [("before", not_before | before_beside | needs_last), first_beside],
+        ),
+        (
+            "issues",
+            {"last": 3, "after": "CURSOR"},
+            [("after", after_beside | needs_first), last_beside],
+        ),
+        (
+            "issues",
+            {"first": 3, "before": "CURSOR"},
+            [("before", before_beside | needs_last), first_beside],
+        ),
+        ("issues", {"first": 1, "last": 1}, [first_beside, last_beside]),
+    )
+    unknown = "11111111-1111-4111-8111-111111111111"
+    got, expected = {}, {}
+    with client_for(settings) as client:
+
+        def ask(root, sent):
+            query, _path = _BACKWARD_ROOTS[root]
+            args = ", ".join(f"{name}: {json.dumps(value)}" for name, value in sent.items())
+            response = gql(
+                client,
+                query % (args, "nodes { id } pageInfo { endCursor }"),
+                {"Authorization": settings.admin_token},
+            )
+            assert response.status_code == 200
+            return response.json()
+
+        cursor = ask("issues", {"first": 3})["data"]["issues"]["pageInfo"]["endCursor"]
+        for root, args, entries in refused:
+            sent = {k: cursor if v == "CURSOR" else v for k, v in args.items()}
+            body = ask(root, sent)
+            key = (root, json.dumps(args))
+            got[key] = (
+                body["data"],
+                [(e["message"], e["extensions"]) for e in body.get("errors", [])],
+            )
+            presentable = next(iter(entries[0][1].values())).rstrip(".") + "."
+            expected[key] = (
+                None,
+                [
+                    (
+                        "Argument Validation Error",
+                        {
+                            "code": "INVALID_INPUT",
+                            "validationErrors": [
+                                {
+                                    "target": sent,
+                                    "value": sent[name],
+                                    "property": name,
+                                    "children": [],
+                                    "constraints": constraints,
+                                }
+                                for name, constraints in entries
+                            ],
+                            "type": "invalid input",
+                            "userError": True,
+                            "userPresentableMessage": presentable,
+                        },
+                    )
+                ],
+            )
+        body = ask("issues", {"first": 3, "after": unknown})
+        got["a UUID"] = (
+            body["data"],
+            [(e["message"], e["extensions"]) for e in body.get("errors", [])],
+        )
+        expected["a UUID"] = (
+            None,
+            [
+                (
+                    "cursor not found",
+                    {
+                        "type": "invalid input",
+                        "code": "INPUT_ERROR",
+                        "statusCode": 400,
+                        "userError": True,
+                    },
+                )
+            ],
+        )
+        for sent, count in (
+            ({"first": 1}, 1),
+            ({"first": 250}, 15),
+            ({"last": 250}, 15),
+            ({"first": 1, "after": cursor}, 1),
+        ):
+            got[str(sent)] = len(ask("issues", sent)["data"]["issues"]["nodes"])
+            expected[str(sent)] = count
+    assert got == expected
 
 
 # --- the load balancer, Express, cors and Apollo Server in front of Linear's GraphQL --------------

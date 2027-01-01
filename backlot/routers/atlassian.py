@@ -6502,7 +6502,12 @@ def _confluence_comment(conn, request: Request, page, comment, expand: str) -> d
         }
         unexpanded = [name for name in _CONFLUENCE_BODY_REPRESENTATIONS if name not in body]
         row["body"] = {**body, "_expandable": dict.fromkeys(unexpanded, "")}
-    row["extensions"] = {"location": _CONFLUENCE_COMMENT_LOCATION}
+    # Confluence Cloud, 2026-10-23: these are present even without an expand term.
+    row["macroRenderedOutput"] = {}
+    row["extensions"] = {
+        "location": _CONFLUENCE_COMMENT_LOCATION,
+        "_expandable": {"resolution": ""},
+    }
     served = row.keys() & {"space", "version", "container", "body"}
     key = synth.confluence_space_key(page["space"])
     listed = _confluence_expandable(cid, f"/rest/api/content/{page['id']}", key, len(served))
@@ -7335,6 +7340,19 @@ def _confluence_expandable(cid, container: str, key: str, served: int) -> dict:
     return {name: links.get(name, "") for name in order}
 
 
+def _confluence_position(conn, request: Request, row) -> int:
+    """Cloud returned increasing positions among siblings on 2026-10-31. A corpus has only
+    creation times, so number visible siblings from zero, breaking ties by served id."""
+    positions = getattr(request.state, "confluence_positions", None)
+    if positions is None:
+        positions = request.state.confluence_positions = {}
+    if row["id"] not in positions:
+        ids = auth.visible_ids(request, auth.atlassian_caller(request))
+        siblings = store.confluence_sibling_ids(conn, row["space"], row["parent_id"], ids)
+        positions.update({cid: index for index, cid in enumerate(siblings)})
+    return positions[row["id"]]
+
+
 def _confluence_page(
     conn, request: Request, row, expand: str, search: bool = False, single: bool = False
 ) -> dict:
@@ -7931,6 +7949,9 @@ def _confluence_page(
     for name in ("operations", "childTypes", "restrictions"):
         if extra[name]:
             expandable.pop(name)
+    if not search and ctype == "page":
+        page["macroRenderedOutput"] = {}
+        page["extensions"] = {"position": _confluence_position(conn, request, row)}
     # Real serves what an `expand` names in this order, the same with all eight named in two
     # orders, measured on Confluence Cloud on 2026-11-19, and with twelve named in two orders on
     # 2026-12-13. A search row whose `expand` names anything under `content.` carries
@@ -7952,6 +7973,7 @@ def _confluence_page(
             "macroRenderedOutput",
             "body",
             "metadata",
+            "extensions",
             "restrictions",
         ):
             if name in page:

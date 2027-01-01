@@ -3927,6 +3927,7 @@ def test_atlassian_comment_ids_are_numeric_on_the_wire(tmp_path):
             "base64EncodedAri",
             "status",
             "title",
+            "macroRenderedOutput",
             "extensions",
             "_expandable",
             "_links",
@@ -6113,9 +6114,7 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
             "ancestors",
             "draftVersion",
         ]
-        # (`expand`, the properties served after `title`, the names left under `_expandable`), less
-        # the members this server does not serve on a content read (`macroRenderedOutput` and
-        # `extensions`).
+        # (`expand`, the properties it adds, the names left under `_expandable`).
         expansions = [
             (
                 "container",
@@ -6341,9 +6340,21 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
             for expand, _members, _names in expansions
         ]
         first = ["id", "type", "ari", "base64EncodedAri", "status", "title"]
+
+        def page_keys(members):
+            keys = list(members)
+            before_body = next(
+                (i for i, key in enumerate(keys) if key in ("body", "metadata", "restrictions")),
+                len(keys),
+            )
+            keys.insert(before_body, "macroRenderedOutput")
+            keys.insert(
+                keys.index("restrictions") if "restrictions" in keys else len(keys), "extensions"
+            )
+            return [*first, *keys, "_expandable", "_links"]
+
         assert [(list(j), list(j["_expandable"])) for j in reads] == [
-            ([*first, *members, "_expandable", "_links"], names)
-            for _expand, members, names in expansions
+            (page_keys(members), names) for _expand, members, names in expansions
         ]
         # What `childTypes`, `operations` and `restrictions` hold: the page has a child page and
         # no comment, and its `read` restrictions are what `restriction/byOperation` serves.
@@ -6564,12 +6575,13 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
                 f"{prefix}:content/{content['id']}"
             )
         last = ["_expandable", "_links"]
+        page_tail = ["macroRenderedOutput", "extensions", *last]
         searched = ["childTypes", "macroRenderedOutput", "restrictions"]
         aris = ["ari", "base64EncodedAri"]
         assert [list(bare), list(spaced), list(paged_row), list(hit)] == [
-            ["id", "type", *aris, "status", "title", "space", "history", "version", *last],
-            ["id", "type", *aris, "status", "title", "space", "version", *last],
-            ["id", "type", *aris, "status", "title", *last],
+            [*first, "space", "history", "version", *page_tail],
+            [*first, "space", "version", *page_tail],
+            [*first, *page_tail],
             ["id", "type", "status", "title", *searched, *last],
         ]
         assert hit["childTypes"] == hit["macroRenderedOutput"] == hit["restrictions"] == {}
@@ -6720,6 +6732,14 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
     add a `page` listing to it, each result the row `child/page` serves (see `_confluence_page`)."""
     records = _page_tree()
     records[0]["version_number"] = 2
+    # Make creation order the reverse of id order to distinguish the two.
+    earlier, later = sorted(
+        (r for r in records if r.get("parent") == "p"),
+        key=lambda r: int(served_id("confluence", r["doc_id"])),
+        reverse=True,
+    )
+    later["created"] = "2026-10-02T09:00:00Z"
+    positions = {earlier["title"]: 0, later["title"]: 1}
     settings = tiny_corpus(tmp_path, records)
     pid, lone = served_id("confluence", "p"), served_id("confluence", "lone")
     c1, g = served_id("confluence", "c1"), served_id("confluence", "g")
@@ -6797,7 +6817,7 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
             )
         assert got == [
             (
-                served,
+                [*served, "macroRenderedOutput", "extensions"],
                 members,
                 pages,
                 sorted(k for k in ("children", "descendants") if k not in served),
@@ -6821,12 +6841,18 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
             pages.append((r.status_code, r.json()["size"], r.json()["results"]))
         listed = pages[0][2]
         assert pages == [(200, 2, listed)] * 4 + [(200, 0, [])]
+        for child in listed:
+            direct = c.get(f"{api}/content/{child['id']}", headers=h).json()
+            for page in (child, direct):
+                assert page["macroRenderedOutput"] == {}
+                assert page["extensions"] == {"position": positions[child["title"]]}
         below = c.get(f"{api}/content/{c1}/child/page", headers=h).json()["results"]
         # The children are the rows `child/page` lists, and the descendants those, then the level
         # below them.
         assert both["children"]["page"]["results"] == listed
         assert both["descendants"]["page"]["results"] == listed + below
         assert [r["id"] for r in below] == [str(g)]
+        assert below[0]["extensions"] == {"position": 0}
         assert [list(both[k]["page"]) for k in ("children", "descendants")] == [
             ["results", "start", "limit", "size", "_links"]
         ] * 2
@@ -7050,7 +7076,7 @@ def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_p
             )
 
         # A `child/comment` row by `expand`, as `_confluence_comment` records it: the members
-        # between `title` and `extensions`, each of which leaves `_expandable`.
+        # added by the expansion leave `_expandable`; the final four are always present.
         def page_row(expand):
             query = {"title": "parent", "expand": expand}
             return c.get(f"{api}/content", headers=h, params=query).json()["results"][0]
@@ -7094,12 +7120,14 @@ def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_p
             listed = c.get(f"{api}/content/{pid}/child/comment", headers=h, params=query)
             (row,) = listed.json()["results"]
             by_expand[expand] = row
+            assert row["macroRenderedOutput"] == {}
+            assert row["extensions"] == {"location": "footer", "_expandable": {"resolution": ""}}
             names = list(row)
             got.append((expand, names[names.index("title") + 1 :], row["_expandable"]))
             expected.append(
                 (
                     expand,
-                    [*members, "extensions", "_expandable", "_links"],
+                    [*members, "macroRenderedOutput", "extensions", "_expandable", "_links"],
                     {name: link for name, link in links.items() if name not in members},
                 )
             )
@@ -7182,6 +7210,9 @@ def test_confluence_children_page_and_descendants_page_list_only_visible_pages(
         k: sorted(r["title"] for r in j[k]["page"]["results"]) for k in ("children", "descendants")
     }
     assert titles == {"children": children, "descendants": descendants}
+    assert sorted(r["extensions"]["position"] for r in j["children"]["page"]["results"]) == list(
+        range(len(children))
+    )
     assert [j[k]["page"]["size"] for k in ("children", "descendants")] == [
         len(children),
         len(descendants),

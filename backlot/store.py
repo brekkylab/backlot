@@ -4842,6 +4842,18 @@ def confluence_by_id(conn, page_id, visible_ids=None) -> sqlite3.Row | None:
     ).fetchone()
 
 
+def confluence_sibling_ids(conn, space: str, parent_id: int | None, visible_ids=None) -> list[int]:
+    """Visible pages of one parent in creation order, including roots when the parent is null."""
+    clause, params = _acl_clause("confluence", visible_ids=visible_ids)
+    rows = conn.execute(
+        "SELECT id FROM confluence_pages WHERE space = ? AND parent_id IS ? "
+        "AND COALESCE(subtype, 'page') = 'page'"
+        f"{clause} ORDER BY created_ts, id",
+        [space, parent_id, *params],
+    )
+    return [row["id"] for row in rows]
+
+
 def confluence_space_homepage(conn, space: str, visible_ids=None) -> sqlite3.Row | None:
     """The page Backlot serves as ``space``'s home page for a caller.
 

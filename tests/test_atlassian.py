@@ -19575,6 +19575,11 @@ def _days_from_today(year, month, day):
     return (datetime(year + 1, month, day).date() - today).days + cycles * 146_097
 
 
+def _years_from_now(year):
+    """How many years from this one, in UTC, ``year`` is."""
+    return year - datetime.now(timezone.utc).year
+
+
 # What real answered each `cql` with on Confluence Cloud, as `_CQL_TOKEN`, `_cql_written_back`
 # and `_cql_refusal` in `backlot.routers.atlassian` record it: the `cqlQuery` of a 200, or the
 # message of a 400 after `_CQL_PREFIX`, or of a 500 after `_CQL_FAILED_PREFIX` unless it names a
@@ -20093,8 +20098,8 @@ _CQL_PARSE_ROWS = [
             ('created > now("2147483647h")', _REFUSED),
             ('created > now("2147483647w")', _REFUSED),
             ('created > now("2147483647M")', _REFUSED),
-            ('created > now("292276967y")', _REFUSED),
-            ('created > now("-292277080y")', _REFUSED),
+            (f'created > now("{_years_from_now(292_278_993)}y")', _REFUSED),
+            (f'created > now("{_years_from_now(-292_275_054)}y")', _REFUSED),
             (f'created > now("{_days_from_today(10000, 1, 2)}d")', _REFUSED),
             (f'created > now("{_days_from_today(-9999, 10, 14)}d")', _REFUSED),
             ('created > now("\u20031d")', "Invalid relative date : \u20031d"),
@@ -22961,8 +22966,8 @@ _CQL_PARSE_ROWS = [
             ("type = now(9999999999)", _CQL_DATE_FAILED),
             ('type = now("10")', _CQL_DATE_FAILED),
             ('created > now("1x") and id = abc', _CQL_DATE_FAILED),
-            ('created > now("292276968y")', _CQL_DATE_FAILED),
-            ('created > now("-292277081y")', _CQL_DATE_FAILED),
+            (f'created > now("{_years_from_now(292_278_994)}y")', _CQL_DATE_FAILED),
+            (f'created > now("{_years_from_now(-292_275_055)}y")', _CQL_DATE_FAILED),
             ('created > now("300000000y")', _CQL_DATE_FAILED),
             ('created > now("-2147483648y")', _CQL_DATE_FAILED),
             ('created > now("")', _CQL_EMPTY_DATE),

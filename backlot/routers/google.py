@@ -1004,6 +1004,7 @@ async def gmail_profile(user_id: str, request: Request):
     caller = _require(request)
     mask = _gmail_mask(request, _GMAIL_PROFILE)
     _refuse_another_mailbox(caller, user_id)
+    gerr.refuse_media_alt(request)
     # A concrete mailbox (``me`` -> caller.email, or an explicit address) if we have one;
     # otherwise the admin/service identity — never echo the raw ``me`` path segment.
     email = _mailbox_email(caller, user_id) or caller.email or _service_email(request)
@@ -1076,6 +1077,7 @@ async def gmail_labels(user_id: str, request: Request):
     caller = _require(request)
     mask = _gmail_mask(request, {"labels": _GMAIL_LABEL})
     _refuse_another_mailbox(caller, user_id)
+    gerr.refuse_media_alt(request)
     return _gmail_response({"labels": [_label_obj(lid) for lid in _SYSTEM_LABELS]}, mask)
 
 
@@ -4083,6 +4085,7 @@ async def gmail_messages_list(user_id: str, request: Request):
     ids = auth.visible_ids(request, caller)
     mailbox = _mailbox_container(conn, caller, user_id)  # None = all mailboxes
     limit, offset = _gmail_page(request, "messages", sizes)
+    gerr.refuse_media_alt(request)
     q = request.query_params.get("q", "") or ""
     labels = request.query_params.getlist("labelIds")
     if q.strip() or labels:
@@ -6778,6 +6781,7 @@ async def drive_files_list(request: Request):
     if mask is not None and not mask.strip(" \t"):
         # The blank mask `_drive_project_one` describes; on a listing it drops `kind` and
         # `files` too, so the typed response model is bypassed.
+        gerr.refuse_media_alt(request)
         return JSONResponse({})
     list_paths = _drive_mask(mask)
     if list_paths is not None:  # 400 on a name the listing or its files do not have
@@ -6789,6 +6793,7 @@ async def drive_files_list(request: Request):
             _DRIVE_FILE_UNSERVED,
             _DRIVE_FILE_SUBFIELDS,
         )
+    gerr.refuse_media_alt(request)
     # A query naming `appDataFolder` lists no files, under `not` or `or` too, unless it names a
     # root parent as well. Real answered 200 with empty `files`, no `nextPageToken` and
     # `incompleteSearch: false` to `not 'appDataFolder' in parents`, alone or with
@@ -7712,6 +7717,7 @@ def _gmask_trim_rows(block: dict) -> None:
 async def slides_get(presentation_id: str, request: Request):
     """The presentation as slides: one ``TEXT_BOX`` slide per blank-line-separated block of text."""
     row = _editor_doc(request, presentation_id, expect="presentation")
+    gerr.refuse_media_alt(request)
     chunks = [c for c in (row["content"] or "").split("\n\n") if c.strip()] or [
         row["content"] or ""
     ]

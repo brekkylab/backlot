@@ -1095,8 +1095,15 @@ def alt_format(query: Mapping[str, str] | None) -> str:
     caller keeps the sent one: `alt=MEDIA` and `alt=Media` answer ``Unsupported alt type "media"``
     with the format lowercased, while `alt=ZZZ` answers ``Invalid value "ZZZ"`` through the
     spelling it received.
+
+    `json;enum-encoding=int`, in any case, is JSON with each enum as its number, and is served here
+    with their names. Measured 2026-12-30 (UTC) with a token on Drive's `files.list`, a Docs read
+    and a Sheets read, it answered 200, wrapped beside a `callback` on Drive, where
+    `json;enum-encoding=string`, `json;foo=bar`, `json;` and `media;enum-encoding=int` on
+    `files.list` were each the ``Invalid value`` 400.
     """
-    return (first_repeat(query, ALT) or "").casefold()
+    value = (first_repeat(query, ALT) or "").casefold()
+    return "json" if value == "json;enum-encoding=int" else value
 
 
 def jsonp_callback(request: Request) -> str | None:
@@ -1128,9 +1135,7 @@ def jsonp_callback(request: Request) -> str | None:
     request out of the JSONP path along with the JSON one.
     That suppression is not Sheets' own: measured 2026-09-16, `alt=media` and `alt=zzz` beside a
     `callback` answer unwrapped on Drive, Gmail, Docs and Slides too, which is why `alt` is read
-    for every family here rather than only where ``routers.google_sheets._sheets_respond`` refuses
-    the value. Refusing it is still Sheets-only, and the four families that accept a format they
-    cannot render where real answers a 400 are a gap of their own.
+    for every family here rather than only where a route refuses the value.
 
     A Drive byte-stream read is out of the JSONP path for a third reason, and one this function is
     not asked to decide: a `callback` on a download is neither refused nor wrapped by the JSONP
@@ -1156,9 +1161,31 @@ def jsonp_callback(request: Request) -> str | None:
     return first_repeat(query, CALLBACK) or None
 
 
+def invalid_alt(query: Mapping[str, str]) -> GoogleError:
+    """An `alt` real does not take, quoted through the spelling that arrived, not the folded one:
+    measured 2026-09-17 on Sheets, `alt=ZZZ` answers `Invalid value "ZZZ"`."""
+    return invalid_argument(
+        f"Invalid value \"{first_repeat(query, ALT)}\" for query parameter 'alt'"
+    )
+
+
+def refuse_media_alt(request: Request) -> None:
+    """Refuse `alt=media` on a read that serves no bytes, once the route's own refusals are done:
+    measured with a token on Sheets, Drive's `files.list`, a Docs read, Gmail's `profile`,
+    `messages.list` and `labels.list`, and a Slides read (2026-09-22 to 2026-10-31). With no
+    credential each family answers its credential refusal instead."""
+    if alt_format(request.query_params) == "media":
+        raise invalid_argument('Unsupported alt type "media" for non byte stream request.')
+
+
 def validate_system_parameters(request: Request, *, callback: bool = True) -> None:
-    """Refuse a `$.xgafv` other than `1` or `2`, or a `callback` that cannot be a JavaScript name,
-    on a Google-family path, before the route runs.
+    """Refuse a `$.xgafv` other than `1` or `2`, an `alt` naming no format, or a `callback` that
+    cannot be a JavaScript name, on a Google-family path, before the route runs.
+
+    `alt` other than `json`, `media` or `proto` is refused on all five families ahead of the
+    credential, measured with and without one between 2026-09-22 and 2026-10-31, and on Sheets on
+    2026-10-22 ahead of a bad `includeGridData`, a bad body, a `fields` mask naming nothing and a
+    spreadsheet that does not exist. `media` is left to the route (:func:`refuse_media_alt`).
 
     A router-level dependency, so it is the first thing a request meets: measured, real answers the
     `$.xgafv` 400 ahead of a bad token, a missing credential and an unparseable range, and the
@@ -1181,6 +1208,8 @@ def validate_system_parameters(request: Request, *, callback: bool = True) -> No
     value = xgafv(request.query_params)
     if value is not None and value not in XGAFV_VALUES:
         raise bad_system_parameter(XGAFV, value)
+    if alt_format(request.query_params) not in ("", "json", "media", "proto"):
+        raise invalid_alt(request.query_params)
     if not callback:
         return
     name = jsonp_callback(request)

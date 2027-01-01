@@ -1174,8 +1174,9 @@ def refuse_media_alt(request: Request) -> None:
     measured with a token on Sheets, Drive's `files.list`, a Docs read, Gmail's `profile`,
     `messages.list` and `labels.list`, and a Slides read (2026-09-22 to 2026-10-31). On 2026-12-30
     Gmail also refused it on `messages.get`, `messages.attachments.get`, `threads.list`,
-    `threads.get`, `drafts.list`, `drafts.get`, `labels.get` and `history.list`. With no
-    credential each family answers its credential refusal instead."""
+    `threads.get`, `drafts.list`, `drafts.get`, `labels.get` and `history.list`, and Drive on
+    `about`, `drives.list` and `permissions.list`. With no credential each family answers its
+    credential refusal instead."""
     if alt_format(request.query_params) == "media":
         raise invalid_argument('Unsupported alt type "media" for non byte stream request.')
 

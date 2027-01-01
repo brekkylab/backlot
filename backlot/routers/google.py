@@ -6655,6 +6655,7 @@ async def drive_about(request: Request):
     # 400s on an absent or unknown mask
     mask = gerr.first_repeat(request.query_params, "fields")
     _drive_about_field_keys(mask)
+    gerr.refuse_media_alt(request)
     ids = auth.visible_ids(request, caller)
     # A caller with no mailbox of their own is the admin/service token; real Drive reports a
     # concrete address here either way, as gmail.users.getProfile already does.
@@ -6714,6 +6715,7 @@ async def drive_shared_drives(request: Request):
     projected = _drive_project_listing(
         body, mask, "drives", _DRIVE_DRIVE_FIELDS, _DRIVE_DRIVE_DEFAULT
     )
+    gerr.refuse_media_alt(request)
     return body if projected is None else projected
 
 
@@ -7175,6 +7177,7 @@ async def drive_files_permissions(file_id: str, request: Request):
     projected = _drive_project_listing(
         body, mask, "permissions", _DRIVE_PERMISSION_FIELDS, _DRIVE_PERMISSION_DEFAULT
     )
+    gerr.refuse_media_alt(request)
     return body if projected is None else JSONResponse(projected)
 
 

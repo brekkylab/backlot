@@ -6717,6 +6717,41 @@ def test_drive_gmail_docs_and_slides_refuse_the_alt_real_refuses(base, admin_h, 
         (drive, {"alt": "json;foo=bar"}, admin_h, 400, unknown("json;foo=bar"), True),
         (drive, {"alt": "media"}, admin_h, 400, media, True),
         (drive, {"alt": "media", "fields": " "}, admin_h, 400, media, True),
+        ("/drive/v3/about", {"alt": "media", "fields": "kind"}, admin_h, 400, media, True),
+        (
+            "/drive/v3/about",
+            {"alt": "media"},
+            admin_h,
+            400,
+            "The 'fields' parameter is required for this method.",
+            True,
+        ),
+        ("/drive/v3/drives", {"alt": "media"}, admin_h, 400, media, True),
+        (
+            "/drive/v3/drives",
+            {"alt": "media", "fields": "bogus"},
+            admin_h,
+            400,
+            "Invalid field selection bogus",
+            True,
+        ),
+        (f"{drive}/{doc}/permissions", {"alt": "media", "fields": "*"}, admin_h, 400, media, True),
+        (
+            f"{drive}/{doc}/permissions",
+            {"alt": "media", "fields": "bogus"},
+            admin_h,
+            400,
+            "Invalid field selection bogus",
+            True,
+        ),
+        (
+            f"{drive}/does-not-exist/permissions",
+            {"alt": "media"},
+            admin_h,
+            404,
+            "File not found: does-not-exist.",
+            True,
+        ),
         (f"{gmail}/profile", {"alt": "media"}, admin_h, 400, media, True),
         (f"{gmail}/messages", {"alt": "MEDIA"}, admin_h, 400, media, True),
         (f"{gmail}/labels", {"alt": "media"}, admin_h, 400, media, True),
@@ -6744,10 +6779,18 @@ def test_drive_gmail_docs_and_slides_refuse_the_alt_real_refuses(base, admin_h, 
         got.append((path, params, r.status_code, error.get("message"), "errors" in error))
         want.append((path, params, status, message, array))
     assert got == want
-    anonymous = [drive, f"{gmail}/profile", docs, slides]
+    anonymous = [
+        drive,
+        "/drive/v3/about",
+        "/drive/v3/drives",
+        f"{drive}/{doc}/permissions",
+        f"{gmail}/profile",
+        docs,
+        slides,
+    ]
     assert [
         httpx.get(f"{base}{path}", params={"alt": "media"}).status_code for path in anonymous
-    ] == [403, 401, 401, 401]
+    ] == [403, 401, 401, 401, 401, 401, 401]
 
 
 def test_a_repeated_callback_is_answered_through_the_first_one(base, admin_h, sheet_id):

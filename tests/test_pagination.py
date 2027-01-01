@@ -303,6 +303,82 @@ def test_confluence_page_links():
     }
 
 
+def test_hubspot_search_reads_a_records_id_and_times(tmp_path):
+    """The two ways a client reads on from where it stopped, the records past an id and those
+    modified since a time, and the other filters and sorts on what a record holds outside its stored
+    properties. `_searched` in `backlot.routers.hubspot` says what was measured."""
+    from tests._helpers import client_for, tiny_corpus
+
+    march = [f"2026-03-0{day}T09:00:00Z" for day in range(1, 7)]
+    records = [
+        {
+            "source_type": "hubspot",
+            "object_type": kind,
+            "record_id": record_id,
+            "content": record_id,
+            "author_email": "rep@example.com",
+            "visibility": "public",
+            "properties": {"lastname": kind, **stated},
+            "created": created,
+            **({"updated": updated} if updated else {}),
+        }
+        for kind, record_id, created, updated, stated in (
+            ("contacts", "3001", march[2], march[3], {}),
+            ("contacts", "1001", march[0], march[5], {}),
+            ("contacts", "20001", "2004-05-04T00:12:00.535Z", None, {}),
+            ("companies", "7001", march[0], march[0], {"createdate": "soon"}),
+            ("deals", "4001", march[0], march[4], {"createdate": None}),
+            ("deals", "4002", march[1], march[1], {"createdate": "2020-01-01"}),
+            ("deals", "4003", march[2], march[2], {"createdate": "1583020800000"}),
+            ("notes", "5001", march[0], march[4], {}),
+        )
+    ]
+    fourth, sixth = "1772582400000", "1772755200000"  # midnight UTC, 2026-03-04 and 2026-03-06
+    everyone = ["20001", "1001", "3001"]  # oldest first, as a search with no sort answers
+
+    def only(name, operator, **values):
+        return {
+            "filterGroups": [{"filters": [{"propertyName": name, "operator": operator, **values}]}]
+        }
+
+    past_1001 = only("hs_object_id", "GT", value="1001") | {"sorts": ["hs_object_id"]}
+    first_to_third = {"value": "2026-03-01T09:00:00", "highValue": "2026-03-03T09:00:00"}
+    before_fourth = only("createdate", "LT", value=fourth) | {"sorts": ["createdate"]}
+    rows = [
+        ("contacts", only("hs_object_id", "EQ", value="3001"), ["3001"]),
+        ("contacts", only("hs_object_id", "IN", values=["3001", "1001"]), ["1001", "3001"]),
+        ("contacts", past_1001, ["3001", "20001"]),
+        ("contacts", only("createdate", "GT", value="2000-01-01T00:00:00Z"), everyone),
+        ("contacts", only("createdate", "LT", value="2026-03-01T08:30:00-01:00"), everyone[:2]),
+        ("contacts", only("createdate", "BETWEEN", **first_to_third), ["1001", "3001"]),
+        ("contacts", only("createdate", "EQ", value="1083629520535"), ["20001"]),
+        ("contacts", only("createdate", "IN", values=["2026-03-01T10:00:00+01:00"]), ["1001"]),
+        ("contacts", only("lastmodifieddate", "HAS_PROPERTY"), everyone),
+        ("contacts", only("lastmodifieddate", "NOT_HAS_PROPERTY"), []),
+        ("contacts", only("lastmodifieddate", "GTE", value=fourth), ["1001", "3001"]),
+        ("contacts", only("hs_lastmodifieddate", "HAS_PROPERTY"), []),
+        ("contacts", {"sorts": ["-createdate"]}, ["3001", "1001", "20001"]),
+        ("contacts", {"sorts": ["-lastmodifieddate"]}, ["1001", "3001", "20001"]),
+        # a stated value that is no time is compared as the text it is
+        ("companies", only("createdate", "EQ", value="never"), []),
+        ("companies", only("createdate", "IN", values=["never", "Soon"]), ["7001"]),
+        ("deals", only("hs_lastmodifieddate", "BETWEEN", value=fourth, highValue=sixth), ["4001"]),
+        ("deals", before_fourth, ["4002", "4003", "4001"]),
+        ("notes", only("hs_createdate", "LT", value=fourth), ["5001"]),
+        ("notes", only("createdate", "HAS_PROPERTY"), []),
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    answered = []
+    with client_for(settings) as client:
+        headers = {"Authorization": f"Bearer {settings.admin_token}"}
+        for kind, body, _ in rows:
+            url = f"/hubspot/crm/v3/objects/{kind}/search"
+            r = client.post(url, headers=headers, json=body).json()
+            assert r["total"] == len(r["results"])
+            answered.append((kind, body, [x["id"] for x in r["results"]]))
+    assert answered == rows
+
+
 # --- Linear: Relay connections ----------------------------------------------------
 # Linear pages a Relay connection (`first`/`after` -> `{nodes, pageInfo}`) rather than the
 # offset/token schemes above. The cursor underneath is this module's opaque offset cursor, so

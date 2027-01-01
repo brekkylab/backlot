@@ -9714,7 +9714,7 @@ def _cql_apply_offset(
     `2026 + 2147483647` (2026-12-01), and on 2026-12-13 `created > now(x)` failed with the other for
     `"292276968y"`, `"-292277081y"`, `"300000000y"` and `"-2147483648y"`, where `"-292277080y"` and
     `"292276967y"`, which reach the first and the last of those years, were the search's to
-    refuse."""
+    refuse. On 2027-01-01 the last two were `"-292277081y"` and `"292276966y"`."""
     if unit not in ("M", "y"):
         return moment + amount * _CQL_UNIT_SECONDS[unit], None
     shift = int(tz.utcoffset(None).total_seconds())

@@ -7,6 +7,7 @@ or call the response builder directly.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
 import sqlite3
@@ -14,6 +15,7 @@ import time
 import urllib.parse
 import uuid
 
+import httpx
 import pytest
 import yaml
 
@@ -5229,6 +5231,7 @@ _NO_ROUTE_ROWS = [
             "auth.test%0A/",
             "auth.test%0A+",
             "auth.test%0D%0Ax",
+            "a%0Ab%23c",
         )
     ),
     ("POST", "nonexistent-xyz", None, "application/json", b"{}", _PAGE),
@@ -5316,6 +5319,13 @@ _NO_ROUTE_ROWS = [
     ("GET", "a%0Db/", None, None, None, _PAGE),
     *((verb, "%2E%2E", None, None, None, _HOME) for verb in ("GET", "POST", "PUT", "DELETE")),
     ("GET", "%2E%2E/", None, None, None, _HOME),
+    # a dot segment ahead of the last
+    # (`backlot.main.resolve_dot_segments_before_a_slack_method_name`)
+    ("GET", "%2E/nosuch.method", None, None, None, ("unknown_method", "nosuch.method")),
+    ("GET", "%2E%2E/api.test", None, None, None, _PAGE),
+    ("GET", "%2E/a-b", None, None, None, _PAGE),
+    ("GET", "%2E/api.test/", None, None, None, (301, "/slack/api/api.test")),
+    ("GET", "x/%2E%2E/api.test/%2E", None, None, None, (301, "/slack/api/api.test")),
     # `%2F`, `%5C` and `%3F` in a path (`slack.path_escape_or_redirect`)
     *(
         ("GET", path, None, None, None, _EMPTY_400)
@@ -5330,12 +5340,31 @@ _NO_ROUTE_ROWS = [
             "a%5Cb.c",
             "api.test%5C",
             "api.test%5c",
+            "x%2F..%2Fapi.test",
+            ".%2Fapi.test",
+            "a%0Ab%2Fc",
+            "a%2Fb%0Ac",
+            "%0Aa%2Fb",
+            "a%0A%2F",
+            "a%0Ab%5Cc",
+            "a%5Cb%0Ac",
+            "a%0Ab%2F%3Fc",
         )
     ),
+    ("POST", "a%0Ab%2Fc", None, None, b"", _EMPTY_400),
     *(
         ("GET", path, None, None, None, _FORBIDDEN)
-        for path in ("%3Fapi.test", "a%3Fb.c", "api.test%3F", "api.test%3f")
+        for path in (
+            "%3Fapi.test",
+            "a%3Fb.c",
+            "api.test%3F",
+            "api.test%3f",
+            "a%0Ab%3Fc",
+            "a%3Fb%0Ac",
+            "api.test%0A%3F",
+        )
     ),
+    ("POST", "a%0Ab%3Fc", None, None, b"", _FORBIDDEN),
     # `OPTIONS` runs no method, and refuses a name in the query or the body as a `PUT` does
     ("OPTIONS", "nonexistent.method", None, None, None, {"ok": True}),
     ("OPTIONS", "emoji.list", "bogus", None, None, {"ok": True}),
@@ -5506,6 +5535,85 @@ def test_slack_head_is_the_get_without_its_body_and_trace_is_cloudfronts_page(cl
     assert b"<H1>405 ERROR</H1>\n" in r.content and b"\nBad request.\n" in r.content
 
 
+def test_slack_refuses_a_body_past_2_mib_but_on_the_five_names_real_leaves_out(client, live_server):
+    """A body of 2097153 bytes is envoy's 413 by each verb, whether or not the path names a method,
+    and the method's own answer on the five names real takes it on (``slack.bounds_the_body``)."""
+    limit = 2 * 1024 * 1024
+    form = b"a=" + b"x" * (limit - 1)
+    rows = [
+        *((verb, "api.test") for verb in ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")),
+        *(
+            ("POST", name)
+            for name in (
+                "chat.postmessage",
+                "no.such.method",
+                "a-b",
+                "api.test/",
+                "api%0Atest",
+                "\\api.test",
+                "%2Fchat.postMessage",
+                "%5Cchat.postMessage",
+                "",
+            )
+        ),
+    ]
+    exempt = [
+        "chat.postMessage",
+        "chat%2EpostMessage",
+        "chat.postMessageX",
+        "//chat.postMessage",
+        "\\chat.postMessage",
+        "chat.update",
+        "files.upload",
+        "files.completeUploadExternal",
+        "chat.unfurl",
+    ]
+    got, expected = {}, {}
+    refusal = (413, "text/plain", "envoy", "envoy-www", "close", b"Payload Too Large")
+    names = ("content-type", "server", "x-edge-backend", "connection")
+    for verb, path in rows:
+        r = client.request(
+            verb, f"/slack/api/{path}", headers={"Content-Type": _FORM}, content=form
+        )
+        got[verb, path] = (r.status_code, *(r.headers.get(n) for n in names), r.content)
+        expected[verb, path] = refusal
+    for path in exempt:
+        url = f"/slack/api/{path}"
+        big = client.post(url, headers={"Content-Type": _FORM}, content=form)
+        small = client.post(url, headers={"Content-Type": _FORM}, content=b"a=x")
+        got[path] = (big.status_code, _unstamped(big.json()))
+        expected[path] = (small.status_code, _unstamped(small.json()))
+    head = client.request("HEAD", "/slack/api/api.test", content=form)
+    got["HEAD"] = (head.status_code, head.content)
+    expected["HEAD"] = (413, b"")
+    # the bytes are counted, not the `Content-Length` that declares them
+    declared = client.post(
+        "/slack/api/api.test",
+        headers={"Content-Type": _FORM, "Content-Length": str(limit + 1)},
+        content=b"a=x",
+    )
+    got["declared"], expected["declared"] = declared.status_code, 200
+    # over a real server the body arrives in pieces, and at the limit the method gets every one
+    base_url, _ = live_server
+    at_limit = httpx.post(
+        f"{base_url}/slack/api/api.test", headers={"Content-Type": _FORM}, content=form[:-1]
+    )
+    got["at the limit"] = (
+        at_limit.status_code,
+        at_limit.json()["args"] == {"a": "x" * (limit - 2)},
+    )
+    expected["at the limit"] = (200, True)
+    assert got == expected
+    # past the limit the 413 does not wait for the rest of the body, which is never sent here
+    conn = http.client.HTTPConnection(urllib.parse.urlsplit(base_url).netloc, timeout=60)
+    conn.putrequest("POST", "/slack/api/api.test")
+    conn.putheader("Content-Type", _FORM)
+    conn.putheader("Content-Length", str(2 * limit))
+    conn.endheaders(form)
+    assert conn.getresponse().status == 413
+    conn.close()
+
+
 _SERVED_CASES = [
     ("GET", "api.test", None, None),
     ("GET", "api.test", "bogus", None),
@@ -5535,6 +5643,16 @@ _AMID_ROWS = [
     *(("", "%0A", *case) for case in _SERVED_CASES),
     *(("", end, "GET", "conversations.list", "ava", None) for end in _DROPPED_ENDS),
     ("/", "%0A", "GET", "conversations.list", "ava", None),
+    *(
+        (run, "", *case)
+        for run in ("%2E/", "x/%2E%2E/", "%2E\\", "x\\%2E%2E\\")
+        for case in _SERVED_CASES
+    ),
+    *(
+        (run, "", "GET", "conversations.list", "ava", None)
+        for run in ("%2E/%2E/", "/%2E/", "%2E//", "/%2E%2E/", "%2E%2E/api/", "\\%2E/")
+    ),
+    ("%2E/", "%0A", "GET", "conversations.list", "ava", None),
 ]
 
 
@@ -5543,10 +5661,11 @@ def test_slack_a_method_amid_what_real_reads_past_is_the_method(
     client, admin_h, tokens, credential
 ):
     """Each row of `_AMID_ROWS` sent with ``credential``: a served method's name after a run of `/`s
-    and `\\`s, in any mix, or ahead of a run real drops off the end of the path, is answered as the
-    name on its own spelling, with its credential pair, and with what the admin token and a scoped
-    one each see (``backlot.main.merge_slashes_before_a_slack_method_name`` and
-    ``slack.drop_the_end`` have the measurement)."""
+    and `\\`s, in any mix, after dot segments, or ahead of a run real drops off the end of the path,
+    is answered as the name on its own spelling, with its credential pair, and with what the admin
+    token and a scoped one each see (``backlot.main.merge_slashes_before_a_slack_method_name``,
+    ``backlot.main.resolve_dot_segments_before_a_slack_method_name`` and ``slack.drop_the_end`` have
+    the measurement)."""
     rows = [row for row in _AMID_ROWS if row[4] == credential]
     got, expected = {}, {}
     for before, after, verb, name, _, body in rows:
@@ -5566,6 +5685,15 @@ def test_slack_a_method_amid_what_real_reads_past_is_the_method(
         expected[key] = (200, 200, True)
     assert len(got) == len(rows)
     assert got == expected
+
+
+def test_slack_dot_segments_ahead_of_the_slash_after_api_are_resolved(client):
+    """A function of its own: each row of `_AMID_ROWS` starts after `/slack/api/`."""
+    want = client.get("/slack/api/api.test")
+    assert want.status_code == 200
+    for path in ("%2E/api/api.test", "x/%2E%2E/api/api.test", "api\\%2E\\api.test"):
+        r = client.get(f"/slack/{path}")
+        assert (path, r.status_code, r.content) == (path, 200, want.content)
 
 
 # The three answers here where they are not `not_authed`, `invalid_auth` and the router's 404:

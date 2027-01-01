@@ -7328,7 +7328,16 @@ _EXPOSED = (
     "x-request-id,cf-ray,cf-cache-status,Retry-After"
 )
 _REQUEST_ID = Matching(r"[0-9a-f]{16}-ICN")
-_NOT_COUNTED = {"x-ratelimit-requests-limit": None, "x-ratelimit-requests-remaining": None}
+_NO_COMPLEXITY = {
+    "x-complexity": None,
+    "x-ratelimit-complexity-limit": None,
+    "x-ratelimit-complexity-remaining": None,
+    "x-ratelimit-complexity-reset": None,
+}
+_NOT_COUNTED = {
+    "x-ratelimit-requests-limit": None,
+    "x-ratelimit-requests-remaining": None,
+} | _NO_COMPLEXITY
 
 
 def _sent(etag, **more):
@@ -7345,11 +7354,20 @@ def _sent(etag, **more):
     } | {name.replace("_", "-"): value for name, value in more.items()}
 
 
-def _counted(limit):
-    return {
+def _counted(limit, complexity="1"):
+    """The budget headers of an answer to a document of ``complexity``, None for one not run."""
+    requests = {
         "x-ratelimit-requests-limit": str(limit),
         "x-ratelimit-requests-remaining": Matching(r"[0-9]+"),
         "x-ratelimit-requests-reset": Matching(r"[0-9]{13}"),
+    }
+    if complexity is None:
+        return requests | _NO_COMPLEXITY
+    return requests | {
+        "x-complexity": complexity,
+        "x-ratelimit-complexity-limit": {2500: "3000000", 1200: "100000"}[limit],
+        "x-ratelimit-complexity-remaining": Matching(r"[0-9]+"),
+        "x-ratelimit-complexity-reset": Matching(r"[0-9]{13}"),
     }
 
 
@@ -8558,7 +8576,7 @@ _LINEAR_HTTP = [
         _JSON_UTF8,
         b'{"data":{"__schema":{"queryType":{"name":"Query"}}}}\n',
         id="introspection, no credential",
-        answered=_sent('W/"35-JB5+8RfqjQXUu2SN0MW5BgcE+BU"') | _counted(1200),
+        answered=_sent('W/"35-JB5+8RfqjQXUu2SN0MW5BgcE+BU"') | _counted(1200, "3"),
     ),
     http_row(
         "POST",
@@ -8570,7 +8588,7 @@ _LINEAR_HTTP = [
         _GRAPHQL_RESPONSE,
         b'{"errors":[{"message":"Variable \\"$b\\" of required type \\"Boolean!\\" was not provided.","locations":[{"line":1,"column":7}],"extensions":{"code":"BAD_USER_INPUT","type":"graphql error","userError":true}}]}\n',
         id="a variable not provided",
-        answered=_sent('W/"ce-VUG9Oahq4m/rKQGebfuTeJHpOEU"') | _counted(2500),
+        answered=_sent('W/"ce-VUG9Oahq4m/rKQGebfuTeJHpOEU"') | _counted(2500, None),
     ),
     http_row(
         "POST",
@@ -8958,40 +8976,290 @@ def test_linears_request_budget_keeps_a_bucket_per_caller_refilled_at_its_limit_
 
 
 def test_linears_request_budget_takes_one_for_a_run_and_none_for_a_refusal(client, tokens_yaml):
-    """A document refused as it validates takes nothing from the bucket, and the 1,200 of a caller
-    with no credential is a bucket of its own."""
+    """A document refused as it validates takes nothing from either bucket, and the 1,200 requests
+    and 100,000 points of a caller with no credential are buckets of its own. One whose variables
+    are refused takes a request and no points."""
     from backlot.routers.linear import RequestBudget
 
     client.app.state.linear_requests = RequestBudget(clock=lambda: 1_793_022_495.115)
     key = (("Authorization", tokens_yaml["admin_token"]),)
     introspection = b'{"query":"{ __schema { queryType { name } } }"}'
+    no_variable = b'{"query":"query($b: Boolean!) { __typename @include(if: $b) }"}'
     sent = [
         (key, _TYPENAME),
         (key, b'{"query":"{ nosuch }"}'),
         ((), introspection),
+        (key, no_variable),
         (key, b'{"query":"{ nosuch }"}'),
         (key, _TYPENAME),
         ((), introspection),
     ]
-    remaining = []
+    named = [
+        "x-ratelimit-requests-limit",
+        "x-ratelimit-requests-remaining",
+        "x-ratelimit-requests-reset",
+        "x-complexity",
+        "x-ratelimit-complexity-limit",
+        "x-ratelimit-complexity-remaining",
+        "x-ratelimit-complexity-reset",
+    ]
+    answered = []
     for credential, body in sent:
         r = sent_as(client, "POST", "/linear/graphql", (*_J, *credential), content=body, bare=True)
-        remaining.append(
-            (
-                r.headers.get("x-ratelimit-requests-limit"),
-                r.headers.get("x-ratelimit-requests-remaining"),
-                r.headers.get("x-ratelimit-requests-reset"),
-            )
-        )
+        answered.append(tuple(r.headers.get(name) for name in named))
     reset = "1793026095115"
-    assert remaining == [
-        ("2500", "2499", reset),
-        (None, None, None),
-        ("1200", "1199", reset),
-        (None, None, None),
-        ("2500", "2498", reset),
-        ("1200", "1198", reset),
+    assert answered == [
+        ("2500", "2499", reset, "1", "3000000", "2999999", reset),
+        (None,) * 7,
+        ("1200", "1199", reset, "3", "100000", "99997", reset),
+        ("2500", "2498", reset, None, None, None, None),
+        (None,) * 7,
+        ("2500", "2497", reset, "1", "3000000", "2999998", reset),
+        ("1200", "1198", reset, "3", "100000", "99994", reset),
     ]
+
+
+# What one caller spends on documents (the second, the caller's address, its API key, None for
+# none, the `x-complexity`), and the limit and `x-ratelimit-complexity-remaining` on the last. The
+# clock starts 0.115 seconds into a second.
+_COMPLEXITY_BUDGET = [
+    ([(0.0, "a", "k", 4880)], "3000000", "2995120", "one"),
+    ([(0.0, "a", "k", 4880)] * 2, "3000000", "2990240", "two at once"),
+    ([(0.0, "a", "k", 4880), (0.5, "a", "k", 1)], "3000000", "2995119", "within the second"),
+    ([(0.0, "a", "k", 4880), (0.9, "a", "k", 1)], "3000000", "2995952", "into the next second"),
+    ([(0.0, "a", "k", 4880), (2.0, "a", "k", 1)], "3000000", "2996785", "two seconds on"),
+    ([(0.0, "a", "k", 4880), (11.6, "a", "k", 1)], "3000000", "2999999", "full again"),
+    ([(0.0, "a", "k", 4880), (0.0, "a", "j", 1)], "3000000", "2999999", "another key"),
+    ([(0.0, "a", None, 4880), (1.0, "a", None, 1)], "100000", "95146", "no key, a second on"),
+    ([(0.0, "a", None, 4880), (0.0, "b", None, 1)], "100000", "99999", "another address"),
+    ([(0.0, "a", None, 100_001)], "100000", "0", "past the limit"),
+    ([(0.0, "a", None, 200_000), (1.0, "a", None, 1)], "100000", "26", "a second past the limit"),
+]
+
+
+def test_linears_complexity_budget_falls_by_each_cost_and_refills_once_a_second():
+    from types import SimpleNamespace
+
+    from backlot.routers.linear import RequestBudget
+
+    answered, expected = {}, {}
+    for taken, limit, remaining, name in _COMPLEXITY_BUDGET:
+        now = [0.0]
+        budget = RequestBudget(clock=lambda: 1_793_022_495.115 + now[0])
+        for now[0], host, key, complexity in taken:
+            caller = SimpleNamespace(client=SimpleNamespace(host=host))
+            headers = budget.take(caller, key, complexity)
+        answered[name] = (
+            headers["x-complexity"],
+            headers["x-ratelimit-complexity-limit"],
+            headers["x-ratelimit-complexity-remaining"],
+        )
+        expected[name] = (str(taken[-1][3]), limit, remaining)
+    assert answered == expected
+
+
+_NO_ISSUE = "00000000-0000-0000-0000-000000000000"
+_ISSUE = f'issue(id: "{_NO_ISSUE}")'
+# The `x-complexity` api.linear.app answered each document with, None where it sent none, as
+# `backlot.graphql.linear_complexity` records.
+_COMPLEXITY_MEASURED = [
+    ("{ __typename }", 1),
+    ("{ viewer { id } }", 1),
+    ("{ viewer { id name } }", 2),
+    ("{ viewer { id name email active admin } }", 2),
+    ("{ a: viewer { id } b: viewer { id } }", 1),
+    ("{ viewer { id } __typename }", 1),
+    ("{ viewer { id __typename } }", 2),
+    ("{ issues(first: 1) { nodes { id } } }", 2),
+    ("{ issues(first: 250) { nodes { id } } }", 2),
+    ("{ issues { nodes { id } } }", 2),
+    ("{ issues(first: 10) { nodes { id title } } }", 3),
+    ("{ issues(first: 100) { nodes { id title description } } }", 3),
+    ("{ teams(first: 3) { nodes { id } } }", 1),
+    ("{ teams { nodes { id } } }", 10),
+    ("{ teams(first: 3) { nodes { id issues(first: 4) { nodes { id } } } } }", 6),
+    ("{ teams(first: 3) { nodes { id issues(first: 4) { nodes { id title } } } } }", 18),
+    ("{ users { nodes { id } } }", 10),
+    ("{ viewer { assignedIssues(first: 5) { nodes { id } } } }", 2),
+    ("{ viewer { assignedIssues { nodes { id } } } }", 11),
+    ("{ viewer { createdIssues(first: 5) { nodes { id } } } }", 2),
+    ("{ viewer { createdIssues { nodes { id } } } }", 11),
+    ("{ viewer { createdIssues(first: 50) { nodes { id title } } } }", 61),
+    ("{ __schema { queryType { name } } }", 3),
+    (f"{{ {_ISSUE} {{ id }} }}", 1),
+    ("{ teams(first: 5) { nodes { id } } }", 1),
+    ("{ teams(first: 10) { nodes { id } } }", 2),
+    ("{ teams(first: 20) { nodes { id } } }", 4),
+    ("{ teams(first: 50) { nodes { id } } }", 10),
+    ("{ teams(first: 100) { nodes { id } } }", 20),
+    ("{ teams(first: 250) { nodes { id } } }", 50),
+    ("{ teams(first: 50) { nodes { id name } } }", 60),
+    ("{ teams(first: 50) { nodes { id name key description } } }", 70),
+    ("{ teams(first: 3) { pageInfo { hasNextPage } } }", 4),
+    ("{ teams(first: 3) { nodes { id __typename } } }", 4),
+    ("{ a: teams(first: 50) { nodes { id } } b: teams(first: 50) { nodes { id } } }", 20),
+    ("{ teams(first: 1) { nodes { issues(first: 50) { nodes { id } } } } }", 11),
+    ("{ issues(first: 50) { nodes { id comments(first: 50) { nodes { id } } } } }", 4),
+    ('{ searchIssues(term: "a", first: 50) { nodes { id } } }', 2),
+    (f"{{ {_ISSUE} {{ id relations(first: 50) {{ nodes {{ id }} }} }} }}", 12),
+    (f"{{ {_ISSUE} {{ id labels(first: 50) {{ nodes {{ id }} }} }} }}", 3),
+    (f"{{ {_ISSUE} {{ id children(first: 50) {{ nodes {{ id }} }} }} }}", 3),
+    ("{ documents(first: 1) { nodes { id comments(first: 50) { nodes { id } } } } }", 12),
+    ("{ documents(first: 1) { nodes { id subscribers(first: 50) { nodes { id } } } } }", 3),
+    ("{ teams(first: 0) { nodes { id } } }", 10),
+    ("{ teams(first: 80) { nodes { issues(first: 50) { nodes { id title } } } } }", 4880),
+    ("{ teams(first: 50) { nodes { id __typename } } }", 60),
+    ("{ teams(first: 50) { nodes { name } } }", 56),
+    ("{ teams(first: 50) { nodes { x: id } } }", 10),
+    ("{ teams(first: 50) { nodes { id x: id } } }", 60),
+    ("{ teams(first: 50) { nodes { ... on Team { id } } } }", 56),
+    ("{ teams(first: 50) { nodes { ... { id } } } }", 56),
+    ("{ teams(first: 50) { nodes { id @include(if: true) } } }", 10),
+    ("{ teams(first: 50) { nodes { id @skip(if: true) } } }", 5),
+    ("{ teams(first: 50) { nodes { id name @skip(if: true) } } }", 56),
+    ("{ teams(first: 50) { nodes { name @skip(if: true) } } }", 50),
+    ("{ viewer { id name } teams(first: 50) @skip(if: true) { nodes { id } } }", 2),
+    ("{ viewer { ...U } } fragment U on User { id }", 2),
+    ("{ teams(last: 100) { nodes { id } } }", 20),
+    ("{ teams(last: 5) { nodes { id } } }", 1),
+    ("{ teams(first: null, last: 100) { nodes { id } } }", 20),
+    ("{ issues(last: 100) { nodes { id } } }", 2),
+    (f"{{ {_ISSUE} {{ team {{ issues(first: 49990) {{ nodes {{ id }} }} }} }} }}", 10000),
+    ("{ teams @skip(if: true) { nodes { id } } }", None),
+    ("{ teams @include(if: false) { nodes { id } } }", None),
+]
+# Each paginated field of the schema, selecting `(first: 50) { nodes { id } }` in the document that
+# reaches its type, and the `x-complexity` where Linear multiplies by `first` and where it does not.
+_ON_AN_ISSUE = (
+    "relations inverseRelations releases".split(),
+    "labels comments children attachments".split(),
+)
+_COMPLEXITY_BY_FIELD = {
+    "Query": (
+        "{ %s }",
+        10,
+        2,
+        "teams comments users documents teamMemberships".split(),
+        ["issues"],
+    ),
+    "Team": (
+        '{ team(id: "x") { %s } }',
+        11,
+        3,
+        "issues members memberships states labels projects cycles".split(),
+        [],
+    ),
+    "User": (
+        "{ viewer { %s } }",
+        11,
+        3,
+        "teamMemberships teams assignedIssues createdIssues".split(),
+        [],
+    ),
+    "Document": ("{ documents(first: 1) { nodes { %s } } }", 11, 3, ["comments"], ["subscribers"]),
+    "Issue": (f"{{ {_ISSUE} {{ %s }} }}", 11, 3, *_ON_AN_ISSUE),
+    "IssueSearchResult": (
+        '{ searchIssues(term: "a", first: 1) { nodes { %s } } }',
+        12,
+        4,
+        *_ON_AN_ISSUE,
+    ),
+}
+# Requests that were not measured, at what the rule of the measured ones gives: an object under an
+# object, a fragment on the root, `first` from its variable, and the operation that `operationName`
+# picks. The last four were measured, and answered no `x-complexity`: two give null to a non-null
+# argument, and Linear refused two as `Query too complex`, one of 10000.1 and one past what a double
+# holds.
+_COMPLEXITY_OF_A_REQUEST = [
+    ({"query": "{ teams { nodes { id name } } }"}, 60),
+    ({"query": f"{{ {_ISSUE} {{ id team {{ id }} }} }}"}, 2),
+    ({"query": f"{{ {_ISSUE} {{ team {{ id name }} }} }}"}, 3),
+    ({"query": "{ viewer { ...U } } fragment U on User { id name }"}, 2),
+    ({"query": "{ viewer { ... on User { id name } } }"}, 2),
+    ({"query": "{ ...Q } fragment Q on Query { teams { nodes { id } } }"}, 10),
+    (
+        {
+            "query": "query($n: Int) { teams(first: $n) { nodes { id } } }",
+            "variables": {"n": 100},
+        },
+        20,
+    ),
+    ({"query": "query($n: Int = 100) { teams(first: $n) { nodes { id } } }"}, 20),
+    ({"query": "query($n: Int) { teams(first: $n) { nodes { id } } }"}, 10),
+    (
+        {
+            "query": "query($n: Int) { teams(first: $n) { nodes { id } } }",
+            "variables": {"n": None},
+        },
+        10,
+    ),
+    (
+        {
+            "query": "query A { viewer { id } } query B { teams { nodes { id } } }",
+            "operationName": "A",
+        },
+        1,
+    ),
+    (
+        {
+            "query": "query($v: Boolean = true) { viewer { id @include(if: $v) } }",
+            "variables": {"v": None},
+        },
+        None,
+    ),
+    (
+        {
+            "query": 'query($x: String = "a") { teams { nodes { id } } team(id: $x) { id } }',
+            "variables": {"x": None},
+        },
+        None,
+    ),
+    (
+        {
+            "query": f"{{ __typename {_ISSUE} "
+            "{ team { issues(first: 49990) { nodes { id } } } } }"
+        },
+        None,
+    ),
+    (
+        {
+            "query": f"{{ {_ISSUE} {{ team "
+            + "{ issues(first: 2147483647) { nodes { team " * 34
+            + "{ id }"
+            + " } } }" * 34
+            + " } }"
+        },
+        None,
+    ),
+]
+
+
+def test_linear_x_complexity_is_what_real_charges_for_the_document(client, admin_h):
+    """Each document costs what `backlot.graphql.linear_complexity` records. The documents measured
+    on `issueLabels`, `User.organization` and `edges`, which Backlot's schema does not have, are
+    left out."""
+    from backlot.routers.linear import ENGINE
+
+    rows = [({"query": query}, complexity) for query, complexity in _COMPLEXITY_MEASURED]
+    fields = {"Query.searchIssues"}
+    for parent, (document, times, flat, multiplied, not_multiplied) in _COMPLEXITY_BY_FIELD.items():
+        for name in (*multiplied, *not_multiplied):
+            fields.add(f"{parent}.{name}")
+            query = document % f"{name}(first: 50) {{ nodes {{ id }} }}"
+            rows.append(({"query": query}, times if name in multiplied else flat))
+    rows += _COMPLEXITY_OF_A_REQUEST
+    answered, expected = {}, {}
+    for body, complexity in rows:
+        r = client.post("/linear/graphql", headers=admin_h, json=body)
+        answered[json.dumps(body)] = (r.status_code, r.headers.get("x-complexity"))
+        expected[json.dumps(body)] = (200, complexity and str(complexity))
+    assert answered == expected
+    assert fields == {
+        f"{type_.name}.{name}"
+        for type_ in ENGINE.schema.type_map.values()
+        for name, field in getattr(type_, "fields", {}).items()
+        if "first" in getattr(field, "args", {})
+    }
 
 
 # A path httpx would resolve or escape before sending it, written as it is to `backlot serve` with

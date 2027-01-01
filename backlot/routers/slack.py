@@ -1157,6 +1157,49 @@ def _register(pairs: list[tuple[bytes, bytes | None]]) -> tuple[dict | None, str
 UNSERVED_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 
 
+#: The most bytes of body real takes under `/api/`, found to the byte on `api.test` (slack.com/api,
+#: 2026-10-20). On 2026-11-15 a form body of 2097152 bytes was echoed whole there, and a JSON body
+#: and a chunked form one with no `Content-Length` were the 413 at 2097153.
+MAX_BODY_BYTES = 2 * 1024 * 1024
+#: The names real takes a longer body on, each matched at the start of the decoded name with its
+#: case as sent: `chat%2EpostMessage` and `chat.postMessageX` had no 413 and `chat.postmessage` had
+#: one. Measured with no token on 2026-11-15 and 2026-11-23, on the methods served here and others.
+_LONG_BODY_NAMES = (
+    "chat.postMessage",
+    "chat.update",
+    "files.upload",
+    "files.completeUploadExternal",
+    "chat.unfurl",
+)
+
+
+def bounds_the_body(scope: Scope) -> bool:
+    """Whether real takes no more than :data:`MAX_BODY_BYTES` of body on the path: any path under
+    `/slack/api/`, one that names no method included, but where the name after a run of `/`s and
+    `\\`s starts with one of :data:`_LONG_BODY_NAMES`. The run is read off the bytes sent: with a
+    `%2F` or a `%5C` ahead of it, `chat.postMessage` had the 413 (slack.com/api, 2026-12-30)."""
+    if not scope["path"].startswith("/slack/api/"):
+        return False
+    sent = scope["raw_path"].decode("latin-1").removeprefix("/slack/api/").lstrip("/\\")
+    return not urllib.parse.unquote(sent).startswith(_LONG_BODY_NAMES)
+
+
+def payload_too_large() -> Response:
+    """envoy's answer to a body past :data:`MAX_BODY_BYTES` (slack.com/api, 2026-10-20), by
+    `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` and `OPTIONS` alike (2026-11-15 and
+    2026-11-23)."""
+    return Response(
+        b"Payload Too Large",
+        status_code=413,
+        headers={
+            "Content-Type": "text/plain",
+            "server": "envoy",
+            "x-edge-backend": "envoy-www",
+            "connection": "close",
+        },
+    )
+
+
 def options_answer() -> Response:
     """Real's answer to an `OPTIONS` on any name a method could have, whatever the credential.
 
@@ -1449,7 +1492,8 @@ def drops_an_end(path: str) -> bool:
 def drop_the_end(scope: Scope) -> Response | None:
     """Take the run :data:`_DROPPED_END` matches off the end of a `/slack/api/` path and leave the
     rest to be read as it would be without it; or answer a path holding an LF anywhere else with
-    :data:`FILE_NOT_FOUND_PAGE`'s 404.
+    :data:`FILE_NOT_FOUND_PAGE`'s 404, or with :func:`_escape_refusal` where it holds one of those
+    escapes too.
 
     Measured against slack.com/api on 2026-10-30 (UTC): `auth.test` followed by `%09`, `%0A`, `%0B`,
     `%0D`, `%20`, `%2B`, `+`, `%0D%0A`, `%0D%0D`, `%20%0A`, `%09%0D%0A`, `%2B%0A`, `++%0A` or
@@ -1461,6 +1505,9 @@ def drop_the_end(scope: Scope) -> Response | None:
     :data:`FILE_NOT_FOUND_PAGE`'s 404, from a server real names `Apache`."""
     path = scope["path"]
     if "\n" in path[:-1]:
+        refusal = _escape_refusal(scope.get("raw_path") or b"")
+        if refusal is not None:
+            return refusal
         return Response(FILE_NOT_FOUND_PAGE, status_code=404, headers={"Content-Type": "text/html"})
     scope["path"] = _DROPPED_END.sub("", path, 1)
     return None
@@ -1485,6 +1532,26 @@ _NO_HEADER_BYTE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
 _HOME_PAGE = b"<!DOCTYPE html><html><head><title>Slack</title></head><body></body></html>"
 
 
+def _escape_refusal(raw: bytes) -> Response | None:
+    """Real's refusal of a `/slack/api/` path sent as ``raw`` with `%2F`, `%5C` or `%3F` in it, or
+    None for a path with none of them.
+
+    Measured against slack.com/api on 2026-10-20 and 2026-10-25 with `http.client`: `%2F` and
+    `%5C` before, inside or at the end of a name, after a literal `/` or doubled (`%2F%2F`),
+    answered `400` with no body and no `Content-Type`; and `%3F` before, inside or at the end of a
+    name answered `403` with Apache's page (:data:`FORBIDDEN_PAGE`). On 2026-12-30 they answered the
+    same before or after an LF in the name, and `a%0Ab%2F%3Fc`, which holds both, was the `400`."""
+    if _REFUSED_SLASH_ESCAPE.search(raw):
+        return Response(b"", status_code=400)
+    if _REFUSED_QUERY_ESCAPE.search(raw):
+        return Response(
+            FORBIDDEN_PAGE,
+            status_code=403,
+            headers={"Content-Type": "text/html; charset=iso-8859-1"},
+        )
+    return None
+
+
 def needs_path_escape_or_redirect(scope: Scope) -> bool:
     """Whether :func:`path_escape_or_redirect` may answer ``scope``."""
     raw = scope.get("raw_path") or b""
@@ -1498,13 +1565,8 @@ def needs_path_escape_or_redirect(scope: Scope) -> bool:
 
 
 def path_escape_or_redirect(request: Request) -> Response | None:
-    """Answer a `/slack/api/` path holding `%2F`, `%5C` or `%3F`, a trailing `/`, or a dot
-    segment as real answers it.
-
-    Measured against slack.com/api on 2026-10-20 and 2026-10-25 with `http.client`: `%2F` and
-    `%5C` before, inside or at the end of a name, after a literal `/` or doubled (`%2F%2F`),
-    answered `400` with no body and no `Content-Type`; and `%3F` before, inside or at the end of a
-    name answered `403` with Apache's page (:data:`FORBIDDEN_PAGE`).
+    """Answer a `/slack/api/` path that :func:`_escape_refusal` refuses, or one that ends in a `/`
+    or a dot segment, as real answers it.
 
     A path whose last segment is empty, `.` or `..`, a `\\` parting segments as a `/` does, answered
     `301` with no body, `text/html`, and `Location` pointing at the path with its segments resolved
@@ -1522,14 +1584,9 @@ def path_escape_or_redirect(request: Request) -> Response | None:
     raw = request.scope.get("raw_path") or b""
     if not raw.startswith(b"/slack/api/"):
         return None
-    if _REFUSED_SLASH_ESCAPE.search(raw):
-        return Response(b"", status_code=400)
-    if _REFUSED_QUERY_ESCAPE.search(raw):
-        return Response(
-            FORBIDDEN_PAGE,
-            status_code=403,
-            headers={"Content-Type": "text/html; charset=iso-8859-1"},
-        )
+    refusal = _escape_refusal(raw)
+    if refusal is not None:
+        return refusal
     rest = request.scope["path"].removeprefix("/slack/api/")
     segments = re.split(r"[/\\]", rest)
     if segments[-1] not in ("", ".", "..") or _NO_HEADER_BYTE.search(rest):
@@ -1551,6 +1608,30 @@ def path_escape_or_redirect(request: Request) -> Response | None:
     return Response(
         b"", status_code=301, headers={"Location": location, "Content-Type": "text/html"}
     )
+
+
+#: A `.` or `..` segment with another segment after it. It is read off the bytes sent, because a `/`
+#: or `\` sent escaped parts no segments: real refused `x%2F..%2Fapi.test` (2026-12-30).
+_DOT_SEGMENT = re.compile(rb"[/\\](?:\.|%2[Ee]){1,2}(?=[/\\])")
+
+
+def has_a_dot_segment(scope: Scope) -> bool:
+    """Whether :func:`resolve_dot_segments` has anything to do with ``scope``'s path: one under
+    `/slack/` with a `.` or `..` segment ahead of its last."""
+    raw = scope.get("raw_path") or b""
+    return raw.startswith(b"/slack/") and _DOT_SEGMENT.search(raw) is not None
+
+
+def resolve_dot_segments(path: str) -> str:
+    """``path`` with each `.` segment left out and each `..` taking out the segment before it, a
+    `\\` parting segments as a `/` does."""
+    kept: list[str] = []
+    for segment in re.split(r"[/\\]", path):
+        if segment not in (".", ".."):
+            kept.append(segment)
+        elif segment == ".." and len(kept) > 1:
+            kept.pop()
+    return "/".join(kept)
 
 
 def unserved_answer(request: Request) -> Response | None:

@@ -481,6 +481,13 @@ across the four non-Sheets families next, and the escape set and the case-insens
 the download refusals on 2026-10-04, 2026-10-05, 2026-10-07 and 2026-10-08, and a token named in the
 query on 2026-10-13.
 
+**An `alt` other than `json`, `media` or `proto` is a 400** on all five families, ahead of the
+credential. `alt=media` is a 400 behind it on Sheets, Drive's `files.list`, a Docs read, a Slides
+read and Gmail's `profile`, `messages.list` and `labels.list`, which serve no bytes; on the other
+JSON reads it is served. Measured against the five live APIs between 2026-09-22 and 2026-10-31.
+`alt=json;enum-encoding=int` is read as `json`, and enums keep their names where real gives their
+numbers, measured on Drive, Docs and Sheets on 2026-12-30.
+
 **A repeated query parameter is read from the end real reads it from**, which is the first for some
 parameters and the last for others. The first repeat decides `fields`, `q`, `pageSize`, `pageToken`
 and `orderBy` on Drive's `files.list`, `pageSize` and `pageToken` on `permissions.list`, `pageToken`
@@ -732,8 +739,12 @@ whose `If-None-Match` names that `ETag`, or is `*`, draws Express's 304, without
 in `Vary`. Apollo Server's JSON ends in a newline. An answer to a document Linear ran, or whose
 variables it refused, carries `x-ratelimit-requests-limit` (2,500 an hour under an API key, 1,200
 with no credential), `x-ratelimit-requests-remaining` and `x-ratelimit-requests-reset`, an hour past
-the answer. `x-complexity` and the four `x-ratelimit-complexity-*` headers are not sent, and a spent
-budget is not refused.
+the answer. One to a document Linear ran also carries `x-complexity`, what the document cost, and
+`x-ratelimit-complexity-limit` (3,000,000 points an hour under an API key, 100,000 with no
+credential), `x-ratelimit-complexity-remaining` and `x-ratelimit-complexity-reset`. Linear's
+rate-limiting page does not give the cost Linear charges, which is the one served here
+(`backlot.graphql.linear_complexity`). A document of more than 10,000 points, which Linear refuses,
+is run and carries none of the four. A spent budget is not refused.
 
 Root `Query` fields:
 
@@ -1158,13 +1169,17 @@ Real answers these otherwise. A caller whose token resolves is left to the route
 scopes or organization, but for those that answer `invalid_code`. `blocks.validate`, `oauth.v2.exchange` and
 `tooling.tokens.rotate`, whose answer turns on the arguments sent, are left to the router, but for a
 credential sent that does not resolve, which the first and last refuse as any method does, and a
-`GET` of `blocks.validate`, which is `unsupported_http_method`. A `.` or `..` segment ahead of a
-method's name gets real's 404 page, where real reads the path with the segment resolved, and
-`/api/..` gets a page with nothing on it, where real serves Slack's home page.
+`GET` of `blocks.validate`, which is `unsupported_http_method`. `/api/..` gets a page with nothing
+on it, where real serves Slack's home page.
 
 A POST whose form or multipart type names a charset is answered with real's `superfluous_charset`
 warning, and one with a body under any other type that names none with `missing_charset`, each in
 `warning` and in `response_metadata.warnings`. A body refused as above carries neither.
+
+A body past 2,097,152 bytes to a path under `/slack/api/` is real's `413 Payload Too Large`, by any
+of those verbs and by `HEAD`, whether or not the path names a method. As on real, a name starting
+with `chat.postMessage`, `chat.update`, `files.upload`, `files.completeUploadExternal` or
+`chat.unfurl` takes a longer one.
 
 ## Backlot's own endpoints
 

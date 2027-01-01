@@ -2362,6 +2362,24 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         ("(key = {ann_key} || key != {ann_key})", ["ann's", "bo's", "nobody's"]),
         ("NOT (key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
         ("!(key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("key = {ann_key}()", []),
+        ("key = nosuch()", []),
+        ("key = currentUser()", []),
+        ("key in ({ann_key}())", []),
+        ("key in (nosuch())", []),
+        ("key in (currentUser())", []),
+        ("key != {ann_key}()", ["ann's", "bo's", "nobody's"]),
+        ("key != currentUser()", ["ann's", "bo's", "nobody's"]),
+        ("key not in ({ann_key}())", ["ann's", "bo's", "nobody's"]),
+        ("key not in (currentUser())", ["ann's", "bo's", "nobody's"]),
+        ("key in ({ann_key}, {bo_key}())", ["ann's"]),
+        ("key not in ({ann_key}, {bo_key}())", ["bo's", "nobody's"]),
+        ("key > nosuch()", []),
+        ("key <= {ann_key}()", []),
+        ("key > NOPE-1", []),
+        ("key < NOPE-1", []),
+        ("key > EMPTY", []),
+        ("key > {ann_key_zero}", []),
         ('summary ~ "key = NOPE-1"', []),
         ('status = "To Do"', ["ann's"]),
         ('status = "to do"', ["ann's"]),
@@ -2589,6 +2607,202 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         token = page["nextPageToken"]
         second, page = titles(key_clause, admin, maxResults=1, nextPageToken=token)
         assert sorted(first + second) == ["bo's", "nobody's"] and page["isLast"] is True
+
+
+def test_jira_search_filters_on_key_ranges_functions_and_linked_issues(tmp_path):
+    """Each row is a whole JQL and the keys of the issues it keeps; what ranges, function calls and
+    linkedIssues were measured to keep is at `_key_from_jql`. The corpus has HCANN issues 1, 2, 3,
+    9, 10, 99, 100, 101 and 110, HHH issues 1, 2, 3, 4, 5, 78 and 848, and HBX issues 5, 44, 95,
+    777, 778, 818 and 884. HBX-95 links outward to HHH-848 as a duplicate and inward from HBX-777
+    and HBX-778 as relates; HBX-818 links outward to HBX-95 as relates and HBX-884 as blocks; the
+    links on HBX-95 include malformed entries, one reference is below its key's case and one names
+    its issue only by id. In a row, `{hcann99_id}` and `{hbx95_id}` are the served ids of HCANN-99
+    and HBX-95."""
+    all_keys = sorted(
+        [
+            *(f"HCANN-{n}" for n in (1, 2, 3, 9, 10, 99, 100, 101, 110)),
+            *(f"HHH-{n}" for n in (1, 2, 3, 4, 5, 78, 848)),
+            "HBX-5",
+            "HBX-44",
+            "HBX-95",
+            "HBX-777",
+            "HBX-778",
+            "HBX-818",
+            "HBX-884",
+        ]
+    )
+    relates = {"name": "Relates", "inward": "relates to", "outward": "relates to"}
+    duplicate = {"name": "Duplicate", "inward": "is duplicated by", "outward": "duplicates"}
+    blocks = {"name": "Blocks", "inward": "is blocked by", "outward": "blocks"}
+    links = {
+        "HBX-95": [
+            {"id": "1", "type": duplicate, "outwardIssue": {"key": "HHH-848"}},
+            {"id": "2", "type": relates, "inwardIssue": {"key": "hbx-777"}},
+            {
+                "id": "3",
+                "type": relates,
+                "inwardIssue": {"id": str(synth.jira_numeric_id("HBX-778"))},
+            },
+            {"type": None, "outwardIssue": {"key": None, "id": {}}},
+            {"type": "junk", "inwardIssue": "junk", "outwardIssue": []},
+        ],
+        "HBX-818": [{"id": "4", "type": relates, "outwardIssue": {"key": "HBX-95"}}],
+        "HBX-884": [{"id": "5", "type": blocks, "outwardIssue": {"key": "HBX-95"}}],
+    }
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": key.lower(),
+            "project": key.split("-")[0],
+            "key": key,
+            "title": key,
+            "content": "c",
+            "author_email": "ann.lee@x.com",
+            "status": "To Do",
+            "issuetype": "Task",
+            **({"issuelinks": links[key]} if key in links else {}),
+        }
+        for key in all_keys
+    ]
+    above99 = ["HCANN-100", "HCANN-101", "HCANN-110"]
+    linked = ["HBX-777", "HBX-778", "HBX-818", "HBX-884", "HHH-848"]
+    rows = [
+        ("key > HCANN-99", above99),
+        ("key >= HCANN-101", ["HCANN-101", "HCANN-110"]),
+        ("key < HCANN-3", ["HCANN-1", "HCANN-2"]),
+        ("key <= HCANN-3", ["HCANN-1", "HCANN-2", "HCANN-3"]),
+        ("key >= HCANN-101 AND key <= HCANN-110", ["HCANN-101", "HCANN-110"]),
+        ("key > HCANN-9", ["HCANN-10", "HCANN-99", "HCANN-100", "HCANN-101", "HCANN-110"]),
+        ("key >= HCANN-9 AND key <= HCANN-10", ["HCANN-9", "HCANN-10"]),
+        ("key > HCANN-9 AND key < HCANN-100", ["HCANN-10", "HCANN-99"]),
+        ("issuekey > HCANN-99", above99),
+        ("issuekey >= HCANN-101 AND issuekey <= HCANN-110", ["HCANN-101", "HCANN-110"]),
+        ("issuekey < HCANN-3", ["HCANN-1", "HCANN-2"]),
+        ("id > HCANN-99", above99),
+        ("id >= HCANN-101", ["HCANN-101", "HCANN-110"]),
+        ("id <= HCANN-3", ["HCANN-1", "HCANN-2", "HCANN-3"]),
+        ("id < HCANN-3", ["HCANN-1", "HCANN-2"]),
+        ("key > {hcann99_id}", above99),
+        ("id > {hcann99_id}", above99),
+        ("issuekey > {hcann99_id}", above99),
+        ('key > "HCANN-99"', above99),
+        ("key > hcann-99", above99),
+        ("KEY > HCANN-99", above99),
+        ("key > NOPE-1", []),
+        ("key < NOPE-1", []),
+        ("key >= NOPE-1", []),
+        ("key <= NOPE-1", []),
+        ("key > 99999999", []),
+        ("key > 99", []),
+        ("key > 070406", []),
+        ("key > 0{hcann99_id}", []),
+        ("key > HCANN-099", []),
+        ("key > HCANN-99x", []),
+        ("key > HCANN", []),
+        ("key > HCANN-99.5", []),
+        ("key > EMPTY", []),
+        ("key > null", []),
+        ("key < EMPTY", []),
+        ("key > HCANN-99 AND key < HHH-5", []),
+        ("project in (HCANN, HHH) AND key < HHH-3", ["HHH-1", "HHH-2"]),
+        (
+            "project in (HCANN, HHH) AND key >= HHH-1",
+            [f"HHH-{n}" for n in (1, 2, 3, 4, 5, 78, 848)],
+        ),
+        ("project = HHH AND key > HCANN-99", []),
+        ("project = HCANN AND key > HHH-5", []),
+        ("key > HHH-2 AND key <= HHH-5", ["HHH-3", "HHH-4", "HHH-5"]),
+        ("project = HCANN AND key > HCANN-99", above99),
+        (
+            "NOT key > HCANN-99 AND project = HCANN",
+            [f"HCANN-{n}" for n in (1, 2, 3, 9, 10, 99)],
+        ),
+        (
+            "NOT key <= HCANN-3 AND project = HCANN",
+            [f"HCANN-{n}" for n in (9, 10, 99, 100, 101, 110)],
+        ),
+        ("key = HCANN-99()", []),
+        ("key = nosuch()", []),
+        ("key = currentUser()", []),
+        ('key = "HCANN-99"()', []),
+        ("id = {hcann99_id}()", []),
+        ("key in (HCANN-99())", []),
+        ("key in (nosuch())", []),
+        ("key in (currentUser())", []),
+        ("key in (HCANN-99(), nosuch())", []),
+        ("key in issueHistory()", []),
+        ("key != HCANN-99()", all_keys),
+        ("key != nosuch()", all_keys),
+        ("key != currentUser()", all_keys),
+        ("key not in (HCANN-99())", all_keys),
+        ("key not in (nosuch())", all_keys),
+        ("key not in (currentUser())", all_keys),
+        ("key not in (HCANN-99, HCANN-98())", [k for k in all_keys if k != "HCANN-99"]),
+        ("key > HCANN-99()", []),
+        ("key <= HCANN-99()", []),
+        ("key < HCANN-99()", []),
+        ("key > nosuch()", []),
+        ("key >= currentUser()", []),
+        ("key in (HCANN-99, HCANN-98())", ["HCANN-99"]),
+        ("key in (HHH-2, HCANN-2())", ["HHH-2"]),
+        ("key in (HCANN-99, nosuch())", ["HCANN-99"]),
+        ("key in (HCANN-99, currentUser())", ["HCANN-99"]),
+        ("key in currentUser()", []),
+        ("key in linkedIssues(HBX-95)", linked),
+        ("issuekey in linkedIssues(HBX-95)", linked),
+        ("id in linkedIssues(HBX-95)", linked),
+        ("key = linkedIssues(HBX-95)", linked),
+        ("key in (linkedIssues(HBX-95))", linked),
+        ("key in linkedIssues(HHH-848)", ["HBX-95"]),
+        ("key in linkedIssues(HBX-777)", ["HBX-95"]),
+        ("key in linkedIssues(HBX-778)", ["HBX-95"]),
+        ("key in linkedIssues(HBX-5)", []),
+        ("key in linkedIssues(hbx-95)", linked),
+        ("key in LINKEDISSUES(HBX-95)", linked),
+        ("key in linkedIssues({hbx95_id})", linked),
+        ("key in (HBX-5, linkedIssues(HBX-95))", sorted(["HBX-5", *linked])),
+        ("key not in linkedIssues(HBX-95)", [k for k in all_keys if k not in linked]),
+        ("key in linkedIssues()", []),
+        ("key in linkedIssues(NOPE-1)", []),
+        ("key > linkedIssues(HBX-95)", []),
+        ("key in linkedIssues(HBX-95, duplicates)", ["HHH-848"]),
+        ("key in linkedIssues(HBX-95, Duplicates)", ["HHH-848"]),
+        ('key in linkedIssues(HHH-848, "is duplicated by")', ["HBX-95"]),
+        ('key in linkedIssues(HBX-95, "relates to")', ["HBX-777", "HBX-778", "HBX-818"]),
+        ('key in linkedIssues(HBX-95, "is blocked by")', ["HBX-884"]),
+        ('key in linkedIssues(HBX-95, "blocks")', []),
+        (
+            'key in linkedIssues(HBX-95, "relates to", duplicates)',
+            ["HBX-777", "HBX-778", "HBX-818", "HHH-848"],
+        ),
+        ("key in linkedIssues(HBX-95, Duplicate)", []),
+        ("key in linkedIssues(HBX-95, duplicate)", []),
+        ("key in linkedIssues(HBX-95, relates)", []),
+        ("key in linkedIssues(HBX-95, nosuchtype)", []),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+
+        def search(jql):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params={"jql": jql, "maxResults": 50, "fields": "key"},
+            )
+            assert r.status_code == 200, r.text
+            return r.json()["issues"]
+
+        served = {issue["key"]: issue for issue in search("project in (HCANN, HHH, HBX)")}
+        assert sorted(served) == all_keys
+        names = {
+            "hcann99_id": served["HCANN-99"]["id"],
+            "hbx95_id": served["HBX-95"]["id"],
+        }
+        answers = {
+            clause.format(**names): sorted(issue["key"] for issue in search(clause.format(**names)))
+            for clause, _ in rows
+        }
+        assert answers == {clause.format(**names): sorted(want) for clause, want in rows}
 
 
 def test_jira_search_ranks_priorities_in_comparisons(tmp_path):

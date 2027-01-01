@@ -6025,7 +6025,7 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
         ]
         own = c.get(f"{api}/content/{pid}", headers=h, params={"expand": "bogus"}).json()
         assert ancestor["ari"] == own["ari"]
-        assert (ancestor["macroRenderedOutput"], ancestor["extensions"]) == ({}, {})
+        assert (ancestor["macroRenderedOutput"], ancestor["extensions"]) == ({}, {"position": 0})
         assert list(ancestor["_expandable"].items()) == list(own["_expandable"].items())
         edit = f"/spaces/{own['_expandable']['space'].rpartition('/')[2]}/pages/edit-v2/{pid}"
         assert list(ancestor["_links"].items()) == [
@@ -6843,6 +6843,8 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
         assert pages == [(200, 2, listed)] * 4 + [(200, 0, [])]
         for child in listed:
             direct = c.get(f"{api}/content/{child['id']}", headers=h).json()
+            v2 = c.get(f"/atlassian/wiki/api/v2/pages/{child['id']}", headers=h).json()
+            assert v2["position"] == positions[child["title"]]
             for page in (child, direct):
                 assert page["macroRenderedOutput"] == {}
                 assert page["extensions"] == {"position": positions[child["title"]]}
@@ -8269,7 +8271,7 @@ def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tm
             out.update({n: own[n] for n in after_title if n in named})
             out["macroRenderedOutput"] = {}
             out.update({n: own[n] for n in ("body", "metadata") if n in named})
-            out["extensions"] = {}
+            out["extensions"] = {"position": 0}
             out.update({n: own[n] for n in ("restrictions",) if n in named})
             out["_expandable"] = own["_expandable"]
             out["_links"] = bare["_links"]
@@ -14157,6 +14159,8 @@ def test_confluence_space_expand_homepage_serves_the_page_in_reals_order(client,
     # `restriction/byOperation?expand=read.content.space.homepage` renders the page's space the
     # same way.
     cid = single["homepage"]["id"]
+    direct = client.get(f"/atlassian/wiki/rest/api/content/{cid}", headers=admin_h).json()
+    assert single["homepage"]["extensions"] == direct["extensions"]
     restr = client.get(
         f"/atlassian/wiki/rest/api/content/{cid}/restriction/byOperation"
         "?expand=read.content.space.homepage",
@@ -23466,7 +23470,7 @@ def test_confluence_v2_pages_and_spaces_get_head_and_refusals(tmp_path):
         assert page["version"]["number"] == 3 and page["version"]["message"] == "Updated"
         assert page["version"]["minorEdit"] is True and page["version"]["ncsStepVersion"] is None
         assert page["_links"]["base"].endswith("/wiki")
-        assert page["position"] is None and page["lastOwnerId"] is None
+        assert page["position"] == 0 and page["lastOwnerId"] is None
         assert "deprecation" not in r_page.headers and "warning" not in r_page.headers
         assert r_page.headers["link"] == '<http://testserver/wiki>; rel="base"'
         assert r_page.headers["x-confluence-request-time"] and r_page.headers["atl-request-id"]

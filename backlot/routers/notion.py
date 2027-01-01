@@ -1488,6 +1488,11 @@ async def search(request: Request):
     cursor = body.get("start_cursor")
     size = _size(body.get("page_size"))
 
+    # On api.notion.com on 2026-10-21, an omitted sort and descending both returned the
+    # newest edits first. Leave relevance in corpus order rather than sorting it by time.
+    sort = body.get("sort", {})
+    edited_desc = None if "property" in sort else sort.get("direction") != "ascending"
+
     def read(window: int) -> tuple[list, bool]:
         """The results among the first ``window`` documents, and whether there were that many."""
         if text:
@@ -1495,11 +1500,12 @@ async def search(request: Request):
             # (`store._title_has_word_prefixes`). No index reads titles that way, so the window
             # is all of them.
             window = -1
+        rows = store.list_documents(
+            conn, "notion", visible_ids=visible, limit=window, notion_edited_desc=edited_desc
+        )
+        if text:
             words = store._title_word_prefix_tokens(text)
-            rows = store.list_documents(conn, "notion", visible_ids=visible, limit=-1, offset=0)
             rows = [r for r in rows if store._title_has_word_prefixes(r["title"], words)]
-        else:
-            rows = store.list_documents(conn, "notion", visible_ids=visible, limit=window, offset=0)
         picked = [
             r
             for r in rows

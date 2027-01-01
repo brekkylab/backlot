@@ -1831,6 +1831,7 @@ def list_documents(
     newest_first=False,
     jira_order=None,
     not_kind=None,
+    notion_edited_desc: bool | None = None,
 ) -> list[sqlite3.Row]:
     # state: only valid for source_type="github" — it's the only items table with a `state`
     # column; passing it for any other source_type raises sqlite3.OperationalError. Likewise trash
@@ -1859,6 +1860,11 @@ def list_documents(
     clause, cparams = _acl_clause(source_type, visible_ids=visible_ids)
     if jira_order is not None:
         order = _jira_order_by(jira_order)
+    elif notion_edited_desc is not None:
+        # Match the last_edited_time the Notion page and data source serve (updated or
+        # created). Order before LIMIT and break ties by id so the next cursor stays stable.
+        direction = "DESC" if notion_edited_desc else "ASC"
+        order = f"COALESCE(NULLIF(updated_ts, 0), created_ts) {direction}, id"
     else:
         order = f"{DRIVE_MODIFIED} DESC, id" if newest_first else _order_by(source_type)
     sql += clause + f" ORDER BY {order} LIMIT ? OFFSET ?"

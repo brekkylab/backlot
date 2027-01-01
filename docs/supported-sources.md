@@ -1158,9 +1158,8 @@ Real answers these otherwise. A caller whose token resolves is left to the route
 scopes or organization, but for those that answer `invalid_code`. `blocks.validate`, `oauth.v2.exchange` and
 `tooling.tokens.rotate`, whose answer turns on the arguments sent, are left to the router, but for a
 credential sent that does not resolve, which the first and last refuse as any method does, and a
-`GET` of `blocks.validate`, which is `unsupported_http_method`. A `.` or `..` segment ahead of a
-method's name gets real's 404 page, where real reads the path with the segment resolved, and
-`/api/..` gets a page with nothing on it, where real serves Slack's home page.
+`GET` of `blocks.validate`, which is `unsupported_http_method`. `/api/..` gets a page with nothing
+on it, where real serves Slack's home page.
 
 A POST whose form or multipart type names a charset is answered with real's `superfluous_charset`
 warning, and one with a body under any other type that names none with `missing_charset`, each in

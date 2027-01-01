@@ -2434,6 +2434,27 @@ async def merge_slashes_before_a_slack_method_name(request: Request, call_next):
     return await call_next(request)
 
 
+@_middleware(slack.has_a_dot_segment)
+async def resolve_dot_segments_before_a_slack_method_name(request: Request, call_next):
+    """Serve a `/slack/api/` path with a `.` or `..` segment ahead of its last as the path it
+    resolves to, because real does: measured against slack.com on 2026-12-30 (UTC) with no token,
+    `api.test` by `GET` after `/api/./`, `/api/././`, `/api/%2e/`, `/api/x/../`, `/api//../`,
+    `/api/../api/`, `/api/.\\`, `/api/x\\..\\`, `/./api/` and `/x/../api/`, and by `POST` after
+    `/api/./`, `/api/.\\` and `/api/x/../`, answered as on its own spelling, and
+    `/api/./nosuch.method` was `nosuch.method`'s `unknown_method`. A path that resolves to one
+    outside `/api/` goes on as sent: real's answer to `/api/../api.test` is the 404 page
+    ``slack.unserved_answer`` gives a path that names no method.
+
+    Registered inside :func:`answer_a_slack_path_escape_or_redirect`, so a path with an escaped `/`
+    or `\\` is refused and one that ends in a dot segment is redirected first, and outside
+    :func:`merge_slashes_before_a_slack_method_name`, which merges the run `/api/.//` leaves."""
+    resolved = slack.resolve_dot_segments(request.scope["path"])
+    if resolved.startswith("/slack/api/"):
+        request.scope["path"] = resolved
+        request.scope["raw_path"] = resolved.encode()
+    return await call_next(request)
+
+
 @_middleware(slack.needs_path_escape_or_redirect)
 async def answer_a_slack_path_escape_or_redirect(request: Request, call_next):
     """Give a request the answer ``slack.path_escape_or_redirect`` has for it, if it has one.
@@ -2449,7 +2470,7 @@ async def answer_a_slack_path_escape_or_redirect(request: Request, call_next):
 @_middleware(lambda scope: slack.drops_an_end(scope["path"]))
 async def drop_what_slack_drops_off_the_end_of_a_path(request: Request, call_next):
     """Read a `/slack/api/` path as real does without the run at its end it drops, or answer one
-    holding an LF elsewhere with its 404 page (``slack.drop_the_end``, which has the measurement).
+    holding an LF elsewhere as real does (``slack.drop_the_end``, which has the measurement).
     Registered after :func:`merge_slashes_before_a_slack_method_name`, which makes it the outer of
     the two, so that a run of `/`s before the name is merged once the end is gone."""
     answer = slack.drop_the_end(request.scope)

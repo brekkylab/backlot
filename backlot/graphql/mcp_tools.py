@@ -34,7 +34,8 @@ choose. The rules, in full:
   is a product with no page and no way to say it was cut. So ``transcripts`` omits
   ``Transcript.sentences`` while ``transcript(id:)`` selects it in full, the same cut
   ``examples/using-official-sdk/fireflies.py`` writes by hand for those two queries. A connection
-  is exempt: its page is bounded and ``pageInfo`` says whether it was.
+  is exempt: its page is bounded, to :data:`NESTED_PAGE_SIZE` there, and ``pageInfo`` says whether
+  it was cut.
 * An object field is followed while a **depth budget** remains, and each level spends one. The
   default is 2, which is what Fireflies needs to reach ``transcript.analytics.sentiments`` —
   ``Analytics`` has no leaf fields of its own, so a shallower selection drops the node whole. One
@@ -84,6 +85,11 @@ DEFAULT_DEPTH = 2
 #: Rows a list-returning tool asks for when the caller names no page size of its own. Small on
 #: purpose: this is the exploratory first call, and the caller can widen it.
 DEFAULT_PAGE_SIZE = 10
+
+#: Rows each nested connection of a repeated result asks for. Linear charges a page size times the
+#: pages around it and refuses a document past 10,000 points, which its own default of 50 puts
+#: `teams` and `users` past (`backlot.graphql.linear_complexity`).
+NESTED_PAGE_SIZE = 25
 
 # Paging arguments, by the role each plays. Matched by name against both conventions, Relay's and
 # the offset style's, because nothing in a GraphQL schema marks an argument as paging.
@@ -376,7 +382,9 @@ def _selection(
             named["name"], types, budget - 1, path, indent + 1, many=many or repeated
         )
         if sub is not None:
-            parts.append(f"{field['name']} {sub}")
+            paging = _paging(field, types) if many else None
+            page = f"({paging.size}: {NESTED_PAGE_SIZE})" if paging and paging.size else ""
+            parts.append(f"{field['name']}{page} {sub}")
     return _block(parts, indent) if parts else None
 
 

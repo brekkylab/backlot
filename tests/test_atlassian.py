@@ -2805,6 +2805,58 @@ def test_jira_search_filters_on_key_ranges_functions_and_linked_issues(tmp_path)
         assert answers == {clause.format(**names): sorted(want) for clause, want in rows}
 
 
+def test_jira_search_key_operand_the_caller_cannot_read_names_no_issue(tmp_path):
+    """An issue private to ann, as the operand of a range or of linkedIssues, answers bo what a key
+    no issue has does, so bo learns neither that PAY-2 exists nor what it links to."""
+    relates = {"name": "Relates", "inward": "relates to", "outward": "relates to"}
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": f"p{n}",
+            "project": "PAY",
+            "key": f"PAY-{n}",
+            "title": f"PAY-{n}",
+            "content": "c",
+            "author_email": author,
+            "visibility": visibility,
+            "status": "To Do",
+            "issuetype": "Task",
+            **extra,
+        }
+        for n, author, visibility, extra in (
+            (1, "bo.kim@x.com", "public", {}),
+            (
+                2,
+                "ann.lee@x.com",
+                "private",
+                {"issuelinks": [{"id": "1", "type": relates, "outwardIssue": {"key": "PAY-3"}}]},
+            ),
+            (3, "bo.kim@x.com", "public", {}),
+        )
+    ]
+    clauses = ("key > {}", "key <= {}", "key in linkedIssues({})")
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+
+        def keys(token, operand):
+            kept = []
+            for clause in clauses:
+                r = client.get(
+                    "/atlassian/rest/api/3/search/jql",
+                    headers={"Authorization": f"Bearer {token}"},
+                    params={"jql": clause.format(operand), "fields": "key"},
+                )
+                assert r.status_code == 200, r.text
+                kept.append(sorted(issue["key"] for issue in r.json()["issues"]))
+            return kept
+
+        hidden_id = str(synth.jira_numeric_id("PAY-2"))
+        admin, bo = tokens["admin_token"], tok(tokens, "bo.kim@x.com")
+        assert keys(admin, "PAY-2") == [["PAY-3"], ["PAY-1", "PAY-2"], ["PAY-3"]]
+        assert keys(admin, hidden_id) == keys(admin, "PAY-2")
+        assert [keys(bo, o) for o in ("PAY-2", hidden_id, "PAY-9")] == [[[], [], []]] * 3
+
+
 def test_jira_search_ranks_priorities_in_comparisons(tmp_path):
     """Each row is a comparison after `project = pay AND` and the summaries of the issues it keeps;
     the measurement and the rule the rows follow are at `_priority_rank_from_jql`. An issue's

@@ -5508,6 +5508,54 @@ def test_notion_search_starts_at_a_database_by_the_ids_its_version_reads(
             assert r.status_code == 400 and r.json()["message"].endswith(db)
 
 
+def test_notion_search_orders_by_last_edit_before_paging(tmp_path, monkeypatch):
+    """Order the whole result before taking the first window of ids. Tied edits keep id order."""
+    from backlot.routers import notion as notion_routes
+
+    monkeypatch.setattr(notion_routes, "_OVERFETCH", 1)
+    parent, child, database, row = _PARENT_RECORDS
+    # The database was created before the two tied pages but edited after them.
+    tied = "2026-03-03T10:20:00Z"
+    settings = tiny_corpus(
+        tmp_path,
+        [
+            parent,
+            {**child, "created": tied, "updated": tied},
+            database,
+            {**row, "created": tied, "updated": tied},
+        ],
+    )
+    oldest = synth.notion_id("nf-parent")
+    newest = synth.notion_data_source_id("nf-db")
+    middle = sorted([synth.notion_id("nf-child"), synth.notion_id("nf-row")])
+    descending = [newest, *middle, oldest]
+    ascending = [oldest, *middle, newest]
+    cases = [(None, descending), ("descending", descending), ("ascending", ascending)]
+    got = []
+    with client_for(settings) as client:
+        h = {
+            "Authorization": f"Bearer {settings.admin_token}",
+            "Notion-Version": DATA_SOURCES_VERSION,
+        }
+        for direction, expected in cases:
+            body = {}
+            if direction:
+                body["sort"] = {"timestamp": "last_edited_time", "direction": direction}
+            for _ in expected:
+                page = client.post(
+                    "/notion/v1/search", json={**body, "page_size": 1}, headers=h
+                ).json()
+                got.append(([r["id"] for r in page["results"]], page["next_cursor"]))
+                if page["next_cursor"] is None:
+                    break
+                body["start_cursor"] = page["next_cursor"]
+    assert got == [
+        ([item], following)
+        for _, ids in cases
+        for item, following in zip(ids, [*ids[1:], None], strict=True)
+    ]
+
+
 _JS_TRIMMED = [
     # a `query` of each, and whether real answered every result or none
     ("\n", True),

@@ -3712,17 +3712,25 @@ def test_slack_deactivation_changes_every_slack_answer_about_a_member_and_nothin
         assert info["deleted"] is True
         assert active_only.isdisjoint(info) and "has_2fa" not in info
 
-        # Both members keep their avatars and empty status. See _user_obj for
-        # the contact card and profile fields on active and deactivated people.
+        # See _user_obj for the fields that differ between an active person, a deactivated one and
+        # a bot, here the service account.
         active = by_email["bo@acme.com"]
-        assert active["is_email_confirmed"] is False
-        assert active["who_can_share_contact_card"] == "EVERYONE"
-        assert active["profile"]["always_active"] is False
-        assert active["profile"]["fields"] == {}
-        assert active["profile"]["huddle_state_expiration_ts"] == 0
-        assert info["profile"]["huddle_state"] == "default_unset"
-        assert {"always_active", "fields", "huddle_state_expiration_ts"}.isdisjoint(info["profile"])
-        for member in (active, by_email["ava@acme.com"]):
+        bot = client.get(
+            "/slack/api/users.info", headers=admin_h, params={"user": "USERVICE0"}
+        ).json()["user"]
+        assert [
+            (m.get("is_email_confirmed"), m.get("who_can_share_contact_card"))
+            for m in (active, info, bot)
+        ] == [(True, "EVERYONE"), (None, None), (False, "EVERYONE")]
+        varying = ("always_active", "fields", "huddle_state", "huddle_state_expiration_ts")
+        assert [
+            {k: m["profile"][k] for k in varying if k in m["profile"]} for m in (active, info, bot)
+        ] == [
+            {"huddle_state": "default_unset", "huddle_state_expiration_ts": 0},
+            {"huddle_state": "default_unset"},
+            {"always_active": False},
+        ]
+        for member in (active, by_email["ava@acme.com"], bot):
             profile = member["profile"]
             assert profile["team"] == member["team_id"]
             assert profile["status_text_canonical"] == ""

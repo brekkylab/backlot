@@ -1981,26 +1981,30 @@ def _user_obj(conn, email: str, caller: Caller) -> dict:
             "avatar_hash": synth._digest(email)[:12],
         },
     }
-    # Slack users.list and users.info, 2026-09-21: both active and deactivated
-    # people kept the six profile images and status fields. A roster supplies
-    # neither an avatar nor a status, so use synthetic URLs and an empty status.
-    if not is_bot:
-        profile = obj["profile"]
-        profile.update(
-            team=TEAM_ID,
-            status_text_canonical="",
-            status_emoji_display_info=[],
-            status_expiration=0,
-        )
-        for size in (24, 32, 48, 72, 192, 512):
-            profile[f"image_{size}"] = f"https://avatar.example.com/{obj['id']}/{size}"
-        if deactivated:
-            profile["huddle_state"] = "default_unset"
-        else:
-            # Email confirmation varied across accounts. The roster makes no
-            # such claim. Only active accounts had a huddle expiry (2026-09-17).
-            obj.update(is_email_confirmed=False, who_can_share_contact_card="EVERYONE")
-            profile.update(always_active=False, fields={}, huddle_state_expiration_ts=0)
+    # Measured on slack.com/api on 2027-01-01 (`users.list`): every member carried `team`, the
+    # status fields and the six images, bots and deactivated people included. A roster supplies
+    # neither an avatar nor a status, so the URLs are synthetic and the status is empty.
+    # `always_active` was on each bot and on no person. `huddle_state` was on 3 of 6 active people,
+    # each time beside `huddle_state_expiration_ts`, on 8 of 12 deactivated ones, 5 of them without
+    # it, and on no bot.
+    profile = obj["profile"]
+    profile.update(
+        team=TEAM_ID,
+        status_text_canonical="",
+        status_emoji_display_info=[],
+        status_expiration=0,
+    )
+    for size in (24, 32, 48, 72, 192, 512):
+        profile[f"image_{size}"] = f"https://avatar.example.com/{obj['id']}/{size}"
+    if is_bot:
+        profile["always_active"] = False
+    else:
+        profile["huddle_state"] = "default_unset"
+        if not deactivated:
+            profile["huddle_state_expiration_ts"] = 0
+    if not deactivated:
+        # `is_email_confirmed` was true on the 6 active people and false on the 7 active bots.
+        obj.update(is_email_confirmed=not is_bot, who_can_share_contact_card="EVERYONE")
     # Measured live against a real workspace, 2026-09-21 (`users.list`, `users.info`): a
     # deactivated member drops `real_name`, `color`, the admin/ownership/restriction flags and the
     # tz fields entirely — not `false`/empty, absent. All 9 deactivated members carried none of

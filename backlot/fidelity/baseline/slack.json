@@ -3,7 +3,7 @@
   "endpoints": [
     "https://docs.slack.dev/reference/methods.md"
   ],
-  "measured": "2026-12-14",
+  "measured": "2027-01-02",
   "operations": [
     {
       "operation": "admin.analytics.channels.activity",
@@ -3955,6 +3955,10 @@
           "kind": "missing_field",
           "severity": "gap"
         },
+        "user.profile.always_active": {
+          "kind": "missing_field",
+          "severity": "gap"
+        },
         "user.profile.api_app_id": {
           "kind": "missing_field",
           "severity": "gap"
@@ -3963,15 +3967,15 @@
           "kind": "missing_field",
           "severity": "gap"
         },
+        "user.profile.fields": {
+          "kind": "missing_field",
+          "severity": "gap"
+        },
         "user.profile.guest_expiration_ts": {
           "kind": "missing_field",
           "severity": "gap"
         },
         "user.profile.guest_invited_by": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.profile.huddle_state": {
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -4157,6 +4161,10 @@
           "kind": "missing_field",
           "severity": "gap"
         },
+        "members[].profile.always_active": {
+          "kind": "missing_field",
+          "severity": "gap"
+        },
         "members[].profile.api_app_id": {
           "kind": "missing_field",
           "severity": "gap"
@@ -4165,15 +4173,15 @@
           "kind": "missing_field",
           "severity": "gap"
         },
+        "members[].profile.fields": {
+          "kind": "missing_field",
+          "severity": "gap"
+        },
         "members[].profile.guest_expiration_ts": {
           "kind": "missing_field",
           "severity": "gap"
         },
         "members[].profile.guest_invited_by": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].profile.huddle_state": {
           "kind": "missing_field",
           "severity": "gap"
         },

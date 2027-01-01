@@ -739,8 +739,12 @@ whose `If-None-Match` names that `ETag`, or is `*`, draws Express's 304, without
 in `Vary`. Apollo Server's JSON ends in a newline. An answer to a document Linear ran, or whose
 variables it refused, carries `x-ratelimit-requests-limit` (2,500 an hour under an API key, 1,200
 with no credential), `x-ratelimit-requests-remaining` and `x-ratelimit-requests-reset`, an hour past
-the answer. `x-complexity` and the four `x-ratelimit-complexity-*` headers are not sent, and a spent
-budget is not refused.
+the answer. One to a document Linear ran also carries `x-complexity`, what the document cost, and
+`x-ratelimit-complexity-limit` (3,000,000 points an hour under an API key, 100,000 with no
+credential), `x-ratelimit-complexity-remaining` and `x-ratelimit-complexity-reset`. Linear's
+rate-limiting page does not give the cost Linear charges, which is the one served here
+(`backlot.graphql.linear_complexity`). A document of more than 10,000 points, which Linear refuses,
+is run and carries none of the four. A spent budget is not refused.
 
 Root `Query` fields:
 

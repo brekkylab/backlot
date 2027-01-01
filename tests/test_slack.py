@@ -5229,6 +5229,7 @@ _NO_ROUTE_ROWS = [
             "auth.test%0A/",
             "auth.test%0A+",
             "auth.test%0D%0Ax",
+            "a%0Ab%23c",
         )
     ),
     ("POST", "nonexistent-xyz", None, "application/json", b"{}", _PAGE),
@@ -5316,6 +5317,13 @@ _NO_ROUTE_ROWS = [
     ("GET", "a%0Db/", None, None, None, _PAGE),
     *((verb, "%2E%2E", None, None, None, _HOME) for verb in ("GET", "POST", "PUT", "DELETE")),
     ("GET", "%2E%2E/", None, None, None, _HOME),
+    # a dot segment ahead of the last
+    # (`backlot.main.resolve_dot_segments_before_a_slack_method_name`)
+    ("GET", "%2E/nosuch.method", None, None, None, ("unknown_method", "nosuch.method")),
+    ("GET", "%2E%2E/api.test", None, None, None, _PAGE),
+    ("GET", "%2E/a-b", None, None, None, _PAGE),
+    ("GET", "%2E/api.test/", None, None, None, (301, "/slack/api/api.test")),
+    ("GET", "x/%2E%2E/api.test/%2E", None, None, None, (301, "/slack/api/api.test")),
     # `%2F`, `%5C` and `%3F` in a path (`slack.path_escape_or_redirect`)
     *(
         ("GET", path, None, None, None, _EMPTY_400)
@@ -5330,12 +5338,31 @@ _NO_ROUTE_ROWS = [
             "a%5Cb.c",
             "api.test%5C",
             "api.test%5c",
+            "x%2F..%2Fapi.test",
+            ".%2Fapi.test",
+            "a%0Ab%2Fc",
+            "a%2Fb%0Ac",
+            "%0Aa%2Fb",
+            "a%0A%2F",
+            "a%0Ab%5Cc",
+            "a%5Cb%0Ac",
+            "a%0Ab%2F%3Fc",
         )
     ),
+    ("POST", "a%0Ab%2Fc", None, None, b"", _EMPTY_400),
     *(
         ("GET", path, None, None, None, _FORBIDDEN)
-        for path in ("%3Fapi.test", "a%3Fb.c", "api.test%3F", "api.test%3f")
+        for path in (
+            "%3Fapi.test",
+            "a%3Fb.c",
+            "api.test%3F",
+            "api.test%3f",
+            "a%0Ab%3Fc",
+            "a%3Fb%0Ac",
+            "api.test%0A%3F",
+        )
     ),
+    ("POST", "a%0Ab%3Fc", None, None, b"", _FORBIDDEN),
     # `OPTIONS` runs no method, and refuses a name in the query or the body as a `PUT` does
     ("OPTIONS", "nonexistent.method", None, None, None, {"ok": True}),
     ("OPTIONS", "emoji.list", "bogus", None, None, {"ok": True}),
@@ -5535,6 +5562,16 @@ _AMID_ROWS = [
     *(("", "%0A", *case) for case in _SERVED_CASES),
     *(("", end, "GET", "conversations.list", "ava", None) for end in _DROPPED_ENDS),
     ("/", "%0A", "GET", "conversations.list", "ava", None),
+    *(
+        (run, "", *case)
+        for run in ("%2E/", "x/%2E%2E/", "%2E\\", "x\\%2E%2E\\")
+        for case in _SERVED_CASES
+    ),
+    *(
+        (run, "", "GET", "conversations.list", "ava", None)
+        for run in ("%2E/%2E/", "/%2E/", "%2E//", "/%2E%2E/", "%2E%2E/api/", "\\%2E/")
+    ),
+    ("%2E/", "%0A", "GET", "conversations.list", "ava", None),
 ]
 
 
@@ -5543,10 +5580,11 @@ def test_slack_a_method_amid_what_real_reads_past_is_the_method(
     client, admin_h, tokens, credential
 ):
     """Each row of `_AMID_ROWS` sent with ``credential``: a served method's name after a run of `/`s
-    and `\\`s, in any mix, or ahead of a run real drops off the end of the path, is answered as the
-    name on its own spelling, with its credential pair, and with what the admin token and a scoped
-    one each see (``backlot.main.merge_slashes_before_a_slack_method_name`` and
-    ``slack.drop_the_end`` have the measurement)."""
+    and `\\`s, in any mix, after dot segments, or ahead of a run real drops off the end of the path,
+    is answered as the name on its own spelling, with its credential pair, and with what the admin
+    token and a scoped one each see (``backlot.main.merge_slashes_before_a_slack_method_name``,
+    ``backlot.main.resolve_dot_segments_before_a_slack_method_name`` and ``slack.drop_the_end`` have
+    the measurement)."""
     rows = [row for row in _AMID_ROWS if row[4] == credential]
     got, expected = {}, {}
     for before, after, verb, name, _, body in rows:
@@ -5566,6 +5604,15 @@ def test_slack_a_method_amid_what_real_reads_past_is_the_method(
         expected[key] = (200, 200, True)
     assert len(got) == len(rows)
     assert got == expected
+
+
+def test_slack_dot_segments_ahead_of_the_slash_after_api_are_resolved(client):
+    """A function of its own: each row of `_AMID_ROWS` starts after `/slack/api/`."""
+    want = client.get("/slack/api/api.test")
+    assert want.status_code == 200
+    for path in ("%2E/api/api.test", "x/%2E%2E/api/api.test", "api\\%2E\\api.test"):
+        r = client.get(f"/slack/{path}")
+        assert (path, r.status_code, r.content) == (path, 200, want.content)
 
 
 # The three answers here where they are not `not_authed`, `invalid_auth` and the router's 404:

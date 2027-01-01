@@ -427,7 +427,7 @@ def test_fireflies_datetime_bounds_ignore_numbers_and_parse_iso_strings():
     assert to_epoch_seconds("0000") == -62167219200
     assert to_epoch_seconds("0001") == -62135596800
     assert to_epoch_seconds("1970") == 0
-    assert to_epoch_seconds("1775142000") == 1775142000
+    assert to_epoch_seconds("1775142000") is None  # no date, which real refuses
     assert to_epoch_seconds(None) is None
     assert to_epoch_seconds("not a date") is None
 

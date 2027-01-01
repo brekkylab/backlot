@@ -271,6 +271,9 @@ def test_fireflies_measured_compound_refusal(fireflies_http, arguments, fields):
         ('fromDate: "275761"', "fromDate", "isDate", "fromDate must be a Date instance"),
         ('fromDate: ""', "fromDate", "isDate", "fromDate must be a Date instance"),
         ('fromDate: "Jan"', "fromDate", "isDate", "fromDate must be a Date instance"),
+        ('fromDate: "2026-13-01"', "fromDate", "isDate", "fromDate must be a Date instance"),
+        ('fromDate: "Sep 20 2026 x"', "fromDate", "isDate", "fromDate must be a Date instance"),
+        ('toDate: "Sep 20 2026 x"', "toDate", "isDate", "toDate must be a Date instance"),
         ('fromDate: "\\uff11\\uff12"', "fromDate", "isDate", "fromDate must be a Date instance"),
         pytest.param(
             f'fromDate: "{"9" * 4301}"',
@@ -470,6 +473,7 @@ def test_fireflies_measured_validation_boundaries(fireflies_http, arguments):
         'fromDate: "275760"',
         'fromDate: "+010000-01-01"',
         'toDate: "275760"',
+        'fromDate: "Jan 1 10000"',
         "date: 253402300800000",
         "date: 8639999999999999",
         "date: -62167219200001",

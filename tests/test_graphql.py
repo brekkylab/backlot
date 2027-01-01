@@ -13,12 +13,14 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import random
 import shutil
 import sqlite3
 import struct
 import subprocess
 import zlib
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi import APIRouter, FastAPI, Request
@@ -27,7 +29,7 @@ from graphql import GraphQLError, GraphQLID, parse, validate
 from graphql.type.scalars import coerce_id
 
 from backlot import auth, pagination, store
-from backlot.graphql import apollo_http, engine, mcp_tools, node_utf8, v8_json
+from backlot.graphql import apollo_http, engine, mcp_tools, node_utf8, v8_date, v8_json
 from backlot.graphql import body as request_body
 from tests._helpers import TestClient, selected_fields
 
@@ -664,6 +666,106 @@ def test_v8_json_words_each_refusal_as_node_does():
     assert len(node) == len(texts)
     for text, expected in zip(texts, node, strict=True):
         assert v8_json.error(text) == expected, text
+
+
+# What `new Date()` reads in Node 18, 20, 22 and 24 under TZ=UTC, None for an Invalid Date.
+_V8_DATES = {
+    "2026-02-30": "2026-03-02T00:00:00",
+    "2026-04": "2026-04-01T00:00:00",
+    "2026-04-02t24:00:00.0Z": "2026-04-03T00:00:00",
+    "2026-04-02T24:00:00.0001Z": None,
+    "2026-04-02T15:00:00.5+0530": "2026-04-02T09:30:00.500000",
+    "2026-04-02T15": None,
+    "2026-04-02 15:00 -01:30": "2026-04-02T16:30:00",
+    "2026-4-2": "2026-04-02T00:00:00",
+    "2026-13-01": None,
+    "20260402": None,
+    "0099": "0099-01-01T00:00:00",
+    "0099:": "1999-01-01T00:00:00",
+    "-000000-04-02": "2001-04-02T00:00:00",
+    "+275760-09-14": None,
+    "12": "2001-12-01T00:00:00",
+    "13": None,
+    "32": "2032-01-01T00:00:00",
+    "4/2/2026": "2026-04-02T00:00:00",
+    "13/4/2026": None,
+    "4/2/49": "2049-04-02T00:00:00",
+    "4/2/50": "1950-04-02T00:00:00",
+    "4/2/2026/1": None,
+    "Apr 2": "2001-04-02T00:00:00",
+    "April 2026": "2026-04-01T00:00:00",
+    "2-apr-2026": "2026-04-02T00:00:00",
+    "Apr 32 2026": None,
+    "Thu, 02 Apr 2026 15:00:00 GMT": "2026-04-02T15:00:00",
+    "Thu Apr 02 2026 15:00:00 GMT+0530 (India (Standard) Time)": "2026-04-02T09:30:00",
+    "Apr 2 2026 15:00 PDT": "2026-04-02T22:00:00",
+    "Apr 2 2026 15:00 CET": None,
+    "Apr 2 2026 3:00 pm": "2026-04-02T15:00:00",
+    "Apr 2 2026 12:00 AM": "2026-04-02T00:00:00",
+    "Apr 2 2026 13:00 PM": None,
+    "Apr 2 2026 3:00pm": None,
+    "Apr 2 2026 3::": "2026-04-02T03:00:00",
+    "Apr 2 2026 15:00:00.25": "2026-04-02T15:00:00.250000",
+    "Apr 2 2026 15:60": "2026-04-02T15:00:00",
+    "4/2/2026 15:60": None,
+    "Apr 2 2026 -": None,
+    "Apr 2 2026)": None,
+    "Apr 2 2026 x": None,
+    "x Apr 2 2026": "2026-04-02T00:00:00",
+    "x2 Apr 2026": None,
+    "\u00a0Apr\u202f2\ufeff2026": "2026-04-02T00:00:00",
+    "Apr 2 2026\0x": "2026-04-02T00:00:00",
+    "\uff12 Apr": None,
+    "": None,
+}
+
+
+def test_v8_date_reads_a_string_as_new_date_does():
+    read = {text: v8_date.parse(text) for text in _V8_DATES}
+    epoch = datetime(1970, 1, 1)
+    assert {
+        text: None if ms is None else (epoch + timedelta(milliseconds=ms)).isoformat()
+        for text, ms in read.items()
+    } == _V8_DATES
+    limits = {"+275760-09-13": 8.64e15, "-271821-04-20": -8.64e15, "-271821-04-19": None}
+    assert {text: v8_date.parse(text) for text in limits} == limits
+
+
+def _date_texts():
+    """The table's texts, random runs of the pieces a date is made of, and the table's texts with
+    a piece put in or a character taken out."""
+    rng = random.Random(20261021)
+    pieces = "0 1 9 12 24 31 32 60 99 1999 2026 002026 10000 1234567890 Jan sept Mon AM pm Z utc"
+    pieces = pieces.split() + "EST T x 10:00 23:59:59 24:00 +0530 -01:00 \u00e9 (a(1)) ( )".split()
+    pieces += [" ", "-", ":", "/", ",", ".", "+", "\t", "\u00a0", "\0"] * 3
+    yield from _V8_DATES
+    for _ in range(10000):
+        yield "".join(rng.choices(pieces, k=rng.randint(1, 8)))
+        text = rng.choice(list(_V8_DATES))
+        i = rng.randrange(len(text) + 1)
+        yield rng.choice([text[:i] + rng.choice(pieces) + text[i:], text[:i] + text[i + 1 :]])
+
+
+# What `new Date` reads each text on stdin as, in milliseconds, `null` for an Invalid Date.
+_NODE_DATE = """
+const texts = JSON.parse(require("fs").readFileSync(0, "utf8"));
+process.stdout.write(JSON.stringify(texts.map((text) => new Date(text).getTime())));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not available")
+def test_v8_date_reads_each_text_as_node_does():
+    texts = list(_date_texts())
+    run = subprocess.run(
+        ["node", "-e", _NODE_DATE],
+        input=json.dumps(texts),
+        capture_output=True,
+        encoding="utf-8",
+        check=True,
+        env={**os.environ, "TZ": "UTC"},
+    )
+    for text, expected in zip(texts, json.loads(run.stdout), strict=True):
+        assert v8_date.parse(text) == expected, text
 
 
 def _numbers():

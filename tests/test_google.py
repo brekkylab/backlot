@@ -525,6 +525,15 @@ def test_gmail_threads_list_is_the_mailbox_searched_or_not(client, tokens):
     )
 
 
+_MEDIA_MESSAGE = 'Unsupported alt type "media" for non byte stream request.'
+_GMAIL_MEDIA_ERROR = {
+    "code": 400,
+    "message": _MEDIA_MESSAGE,
+    "errors": [{"message": _MEDIA_MESSAGE, "domain": "global", "reason": "badRequest"}],
+    "status": "INVALID_ARGUMENT",
+}
+
+
 def test_gmail_attachment_errors(client, admin_h, ro_conn):
     """Under each of the four message ids, an attachment id gets the answer it gets under its own
     message: 200 with its bytes when a message holds it, 400 when none does, as the comment in
@@ -554,6 +563,10 @@ def test_gmail_attachment_errors(client, admin_h, ro_conn):
         f"/gmail/v1/users/me/messages/{hexid}/attachments/{valid_att}", headers=admin_h
     ).json()
     assert owned["size"] > 0
+    media = client.get(
+        f"/gmail/v1/users/me/messages/{hexid}/attachments/{valid_att}?alt=media", headers=admin_h
+    )
+    assert (media.status_code, media.json()) == (400, {"error": _GMAIL_MEDIA_ERROR})
     refused = {
         "error": {
             "code": 400,
@@ -751,6 +764,8 @@ def test_gmail_drafts_list_and_get(draft_settings):
             "drafts?maxResults=0": _GMAIL_RANGE,
             "drafts?maxResults=2147483648": _GMAIL_RANGE,
             "drafts?pageToken=zzz&maxResults=0": _GMAIL_TOKEN,
+            "drafts?alt=media": _GMAIL_MEDIA_ERROR,
+            f"drafts/{ids[0]}?alt=media": _GMAIL_MEDIA_ERROR,
             "drafts?pageToken=zzz": _GMAIL_TOKEN,
             "drafts?includeSpamTrash=zzz": _gmail_bool_refusal("zzz"),
             "drafts/zzz?format=zzz": _gmail_format_refusal("messages", "zzz"),
@@ -6684,11 +6699,12 @@ def test_drive_gmail_docs_and_slides_refuse_the_alt_real_refuses(base, admin_h, 
     doc, _ = _drive_by_mime(base, admin_h, "application/vnd.google-apps.document")
     deck, _ = _drive_by_mime(base, admin_h, "application/vnd.google-apps.presentation")
     mia = {"Authorization": f"Bearer {tokens['mia@acme.com']}"}
-    media = 'Unsupported alt type "media" for non byte stream request.'
+    media = _MEDIA_MESSAGE
     unknown = "Invalid value \"{}\" for query parameter 'alt'".format
     drive, gmail = "/drive/v3/files", "/gmail/v1/users/me"
     docs, slides = f"/docs/v1/documents/{doc}", f"/slides/v1/presentations/{deck}"
     other = "/gmail/v1/users/someone@elsewhere.com/profile"
+    message = httpx.get(f"{base}{gmail}/messages", headers=admin_h).json()["messages"][0]
     rows = [
         (drive, {"alt": "zzz"}, admin_h, 400, unknown("zzz"), True),
         (drive, {"alt": "zzz"}, {}, 400, unknown("zzz"), True),
@@ -6704,6 +6720,20 @@ def test_drive_gmail_docs_and_slides_refuse_the_alt_real_refuses(base, admin_h, 
         (f"{gmail}/profile", {"alt": "media"}, admin_h, 400, media, True),
         (f"{gmail}/messages", {"alt": "MEDIA"}, admin_h, 400, media, True),
         (f"{gmail}/labels", {"alt": "media"}, admin_h, 400, media, True),
+        (f"{gmail}/messages/{message['id']}", {"alt": "media"}, admin_h, 400, media, True),
+        (f"{gmail}/messages/zzz", {"alt": "media"}, admin_h, 400, "Invalid id value", True),
+        (f"{gmail}/threads", {"alt": "media"}, admin_h, 400, media, True),
+        (f"{gmail}/threads/{message['threadId']}", {"alt": "media"}, admin_h, 400, media, True),
+        (f"{gmail}/labels/INBOX", {"alt": "media"}, admin_h, 400, media, True),
+        (f"{gmail}/history", {"alt": "media", "startHistoryId": "1"}, admin_h, 400, media, True),
+        (
+            f"{gmail}/history",
+            {"alt": "media", "startHistoryId": "0"},
+            admin_h,
+            404,
+            _GMAIL_NOT_FOUND_ERROR["message"],
+            True,
+        ),
         (docs, {"alt": "media"}, admin_h, 400, media, False),
         (slides, {"alt": "media"}, admin_h, 400, media, False),
     ]

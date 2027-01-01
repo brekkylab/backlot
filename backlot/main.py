@@ -1911,6 +1911,24 @@ async def answer_an_atlassian_write_that_fails(request: Request, call_next):
 
 
 @_middleware(
+    lambda scope: errors.atlassian.is_encoded_wiki_rest(
+        (scope.get("raw_path") or scope["path"].encode()).decode("latin-1")
+    )
+)
+async def answer_encoded_wiki_rest_as_jira(request: Request, call_next):
+    """Answer a request whose path as sent begins ``/wiki%2Frest`` or ``/wiki%2frest`` with Jira's
+    web app 401 page (``atlassian.encoded_wiki_rest_unauthenticated``), ahead of the Confluence
+    routes and Confluence-only middlewares.
+
+    Registered inside :func:`answer_at_the_atlassian_front_door` so front-door refusals still run
+    first, and inside :func:`answer_head_as_the_get_without_its_body` so a ``HEAD`` carries the
+    body's ``content-length`` with no body.
+    """
+    request.scope["atlassian_encoded_wiki_rest"] = True
+    return atlassian.encoded_wiki_rest_unauthenticated(request)
+
+
+@_middleware(
     lambda scope: (
         scope["method"] == "HEAD"
         and _at_or_under(_url_path(scope), _HEAD_IS_THE_GET_WITHOUT_ITS_BODY)

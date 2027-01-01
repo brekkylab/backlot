@@ -22,6 +22,7 @@ from graphql import GraphQLError
 from backlot import pagination, store, synth
 from backlot.graphql import node_utf8
 from backlot.graphql.linear_filters import (
+    CURSOR_UUID,
     SCALARS,
     TEAM_UUID,
     UUID_SHAPE,
@@ -29,6 +30,7 @@ from backlot.graphql.linear_filters import (
     as_served_id,
     compile_comment_filter,
     compile_issue_filter,
+    id_validation_error,
     matches_boolean,
     user_flags,
 )
@@ -95,28 +97,95 @@ def _reject_sort_with_order_by(sort, order_by) -> None:
         )
 
 
-def _slice(first, after, last, before) -> tuple[int | None, int, int]:
-    """Relay ``first``/``after`` (forward) or ``last``/``before`` (backward) ->
-    ``(offset, limit, floor)``.
+def _slice(first, after, last, before) -> tuple[int | None, int]:
+    """Relay ``first``/``after`` (forward) or ``last``/``before`` (backward) -> ``(offset, limit)``,
+    once :func:`_refuse_page_arguments` has let them through.
 
     ``offset is None`` means "count back from the END of the result set" — the caller resolves it
     with :func:`_from_end` once it knows the total. That case is ``last:`` with no ``before:``,
     and it is why this returns an OPTIONAL offset rather than an int: an absent ``before`` read as
-    offset 0 would serve the first n rows to a client asking for the last n.
-
-    ``floor`` is the lower bound a from-the-end offset may not cross, so ``after`` still applies
-    when combined with ``last`` (Relay applies ``after`` first, then takes the last n of the rest).
-    Asking for both ``first`` and ``last`` is a client bug the spec says to reject."""
-    if first is not None and last is not None:
-        raise argument_validation_error()
-    start = pagination.decode_cursor(after) if after else 0
-    if _backward(first, last, before):
-        limit = pagination.clamp_limit(last, PAGE_DEFAULT, PAGE_MAX)
+    offset 0 would serve the first n rows to a client asking for the last n."""
+    _refuse_page_arguments(first, after, last, before)
+    if last is not None:
         if before is None:
-            return None, limit, start  # resolved against the total by _from_end
+            return None, last  # resolved against the total by _from_end
         end = max(0, pagination.decode_cursor(before) - 1)
-        return max(start, end - limit), min(limit, max(0, end - start)), start
-    return start, pagination.clamp_limit(first, PAGE_DEFAULT, PAGE_MAX), start
+        return max(0, end - last), min(last, end)
+    return pagination.decode_cursor(after), PAGE_DEFAULT if first is None else first
+
+
+def _refuse_page_arguments(first, after, last, before) -> None:
+    """Raise Linear's refusal of a connection's page arguments, if any.
+
+    Measured on api.linear.app on 2026-09-30 and 2026-10-21, on `issues`, and on `teams` and `users`
+    for the page size: a page size outside 1 to 250, a cursor that is not one, a cursor without its
+    own direction's page size and an argument beside one of the other direction are each a 200 with
+    `Argument Validation Error` and `data: null`. Its `validationErrors` hold an entry per refused
+    argument, in the order `before`, `after`, `first`, `last` (2027-01-01), and
+    `userPresentableMessage` is the first constraint with a full stop. Real's `target` also holds
+    the `sort`, `orderBy` and `includeArchived` sent, and a page argument sent as null, which this
+    one leaves out.
+
+    A UUID (:data:`CURSOR_UUID`) is a cursor to that validation, since real's cursors are node ids,
+    and one that is no node of the listing was `cursor not found` (2026-10-03). Backlot's cursors
+    are positions, so every UUID is that here."""
+    sent = {
+        name: value
+        for name, value in (("before", before), ("after", after), ("first", first), ("last", last))
+        if value is not None
+    }
+    errors = []
+    for name, size, others in (
+        ("before", "last", ("after", "first")),
+        ("after", "first", ("before", "last")),
+        ("first", None, ("before", "last")),
+        ("last", None, ("after", "first")),
+    ):
+        if name not in sent:
+            continue
+        value, constraints = sent[name], {}
+        if size is not None and (
+            not value
+            or (
+                pagination.decode_cursor_or_none(value) is None and not CURSOR_UUID.fullmatch(value)
+            )
+        ):
+            constraints["customValidation"] = f"{name} is not a valid pagination cursor identifier"
+        if any(other in sent for other in others):
+            constraints["CannotUseWith"] = f"{name} cannot be used with {', '.join(others)}."
+        if size is not None and size not in sent:
+            constraints["CannotUseWithoutAny"] = (
+                f"{name} cannot be used without at least one of {size}."
+            )
+        if size is None and value < 1:
+            constraints["min"] = f"{name} must not be less than 1"
+        elif size is None and value > PAGE_MAX:
+            constraints["max"] = f"{name} must not be greater than {PAGE_MAX}"
+        if constraints:
+            errors.append(
+                {
+                    "target": sent,
+                    "value": value,
+                    "property": name,
+                    "children": [],
+                    "constraints": constraints,
+                }
+            )
+    if errors:
+        message = next(iter(errors[0]["constraints"].values()))
+        raise argument_validation_error(errors, presentable=message.removesuffix(".") + ".")
+    for cursor in (after, before):
+        if cursor is not None and pagination.decode_cursor_or_none(cursor) is None:
+            raise GraphQLError(
+                "cursor not found",
+                extensions={
+                    "type": "invalid input",
+                    "code": "INPUT_ERROR",
+                    "statusCode": 400,
+                    "userError": True,
+                    "userPresentableMessage": f"Could not find cursor '{cursor}'.",
+                },
+            )
 
 
 def _page_arguments(_info, *, first=None, after=None, last=None, before=None, **_ignored):
@@ -124,15 +193,9 @@ def _page_arguments(_info, *, first=None, after=None, last=None, before=None, **
     return _slice(first, after, last, before)
 
 
-def _backward(first, last, before) -> bool:
-    """Whether a page is asked for from its end (``last:``, or ``before:`` without ``first:``), the
-    test :func:`_slice` makes."""
-    return last is not None or (before is not None and first is None)
-
-
-def _from_end(offset: int | None, limit: int, floor: int, total: int) -> int:
+def _from_end(offset: int | None, limit: int, total: int) -> int:
     """Resolve a from-the-end slice now that the total is known."""
-    return max(floor, total - limit) if offset is None else offset
+    return max(0, total - limit) if offset is None else offset
 
 
 def _connection(nodes: list, offset: int, has_next: bool, *, backward: bool = False) -> dict:
@@ -142,7 +205,7 @@ def _connection(nodes: list, offset: int, has_next: bool, *, backward: bool = Fa
     api.linear.app on 2026-10-05 and 2026-10-21: `after:` a `first: 3` page's `startCursor` serves
     from its second node on, and `before:` a `last: 3` page's `endCursor` the three nodes before it.
 
-    ``backward`` is :func:`_backward`, which every resolver passes. A backward page is served last
+    ``backward`` is whether the page was asked for with ``last``. A backward page is served last
     node first, as real does on each connection measured: `issues`, `Team.issues`, `users` and
     `Issue.children` on 2026-10-05, and on 2026-10-21 `comments`, `Issue.comments`, `Issue.labels`,
     `Issue.attachments`, `Issue.relations` and `Issue.inverseRelations`, over issues made to hold
@@ -181,13 +244,13 @@ def _connection(nodes: list, offset: int, has_next: bool, *, backward: bool = Fa
 
 def _list_page(nodes: list, first, after, last, before) -> dict:
     """A connection page sliced out of a list already in hand."""
-    offset, limit, floor = _slice(first, after, last, before)
-    offset = _from_end(offset, limit, floor, len(nodes))
+    offset, limit = _slice(first, after, last, before)
+    offset = _from_end(offset, limit, len(nodes))
     return _connection(
         nodes[offset : offset + limit],
         offset,
         offset + limit < len(nodes),
-        backward=_backward(first, last, before),
+        backward=last is not None,
     )
 
 
@@ -1016,8 +1079,9 @@ def _comment(row, info) -> dict:
 _LINEAR_IDENTIFIER_SHAPE = re.compile(r"^[A-Za-z0-9]+-\d+$")
 
 
-def _resolve_one_issue_id(conn, value: str) -> str:
-    """Translate one filter value -- a served UUID or a human identifier -- to an issue id. A miss
+def _resolve_one_issue_id(conn, value: str, op: str, raw) -> str:
+    """Translate one filter value -- a served UUID or a human identifier -- to an issue id. ``op``
+    and ``raw`` are the operator it came under and that operator's whole operand. A miss
     returns the sentinel ``"\\x00none"``, which matches no row, so the filter narrows to nothing
     rather than being silently dropped (see ``_resolve_issue_ids``).
 
@@ -1041,7 +1105,7 @@ def _resolve_one_issue_id(conn, value: str) -> str:
     if row is not None:
         return row["id"]
     if not (UUID_SHAPE.match(value) or _LINEAR_IDENTIFIER_SHAPE.match(value)):
-        raise argument_validation_error()
+        raise id_validation_error(("id",), op, raw)
     return "\x00none"
 
 
@@ -1061,11 +1125,11 @@ def _resolve_issue_ids(info, flt):
             # for the comparator to render; every other operand resolves to an id.
             out[k] = {
                 op: (
-                    [_resolve_one_issue_id(conn, str(x)) for x in val]
+                    [_resolve_one_issue_id(conn, str(x), op, val) for x in val]
                     if isinstance(val, list)
                     else None
                     if val is None and op in ("in", "nin")
-                    else _resolve_one_issue_id(conn, str(val))
+                    else _resolve_one_issue_id(conn, str(val), op, val)
                 )
                 for op, val in v.items()
             }
@@ -1121,7 +1185,7 @@ def _issue_page(
 ) -> dict:
     ctx = _ctx(info)
     conn, visible = ctx["conn"], ctx["visible_ids"]
-    (offset, limit, floor), prefilter = _issue_arguments(
+    (offset, limit), prefilter = _issue_arguments(
         info,
         first=first,
         after=after,
@@ -1137,7 +1201,6 @@ def _issue_page(
         offset = _from_end(
             None,
             limit,
-            floor,
             store.count_linear_issues(
                 conn, team, visible_ids=visible, prefilter=prefilter, archived=includeArchived
             ),
@@ -1154,9 +1217,7 @@ def _issue_page(
         archived=includeArchived,
     )
     rows, has_next = _page(rows, limit)
-    return _connection(
-        [_issue(r, info) for r in rows], offset, has_next, backward=_backward(first, last, before)
-    )
+    return _connection([_issue(r, info) for r in rows], offset, has_next, backward=last is not None)
 
 
 def resolve_issues(_root, info, **kwargs) -> dict:
@@ -1430,15 +1491,15 @@ def _visible_teams(info) -> list[str]:
 def resolve_teams(
     _root, info, first=None, after=None, last=None, before=None, filter=None, **_ignored
 ) -> dict:
-    offset, limit, floor = _slice(first, after, last, before)
+    offset, limit = _slice(first, after, last, before)
     names = [n for n in _visible_teams(info) if _match_team(n, filter, info)]
-    offset = _from_end(offset, limit, floor, len(names))
+    offset = _from_end(offset, limit, len(names))
     page = names[offset : offset + limit]
     return _connection(
         [_team(n, info) for n in page],
         offset,
         offset + limit < len(names),
-        backward=_backward(first, last, before),
+        backward=last is not None,
     )
 
 
@@ -1447,13 +1508,12 @@ def resolve_comments(
 ) -> dict:
     ctx = _ctx(info)
     conn, visible = ctx["conn"], ctx["visible_ids"]
-    offset, limit, floor = _slice(first, after, last, before)
+    offset, limit = _slice(first, after, last, before)
     prefilter = compile_comment_filter(conn, filter)
     if offset is None:
         offset = _from_end(
             None,
             limit,
-            floor,
             store.count_linear_comments(conn, visible_ids=visible, prefilter=prefilter),
         )
     rows = store.list_linear_comments(
@@ -1461,7 +1521,7 @@ def resolve_comments(
     )
     rows, has_next = _page(rows, limit)
     return _connection(
-        [_comment(r, info) for r in rows], offset, has_next, backward=_backward(first, last, before)
+        [_comment(r, info) for r in rows], offset, has_next, backward=last is not None
     )
 
 
@@ -1934,14 +1994,13 @@ def resolve_issue_comments(
 ) -> dict:
     ctx = _ctx(info)
     conn, visible = ctx["conn"], ctx["visible_ids"]
-    offset, limit, floor = _slice(first, after, last, before)
+    offset, limit = _slice(first, after, last, before)
     issue_id = issue["_row"]["id"]
     prefilter = compile_comment_filter(conn, filter)
     if offset is None:
         offset = _from_end(
             None,
             limit,
-            floor,
             store.count_linear_comments(
                 conn, issue_id=issue_id, visible_ids=visible, prefilter=prefilter
             ),
@@ -1956,7 +2015,7 @@ def resolve_issue_comments(
     )
     rows, has_next = _page(rows, limit)
     return _connection(
-        [_comment(r, info) for r in rows], offset, has_next, backward=_backward(first, last, before)
+        [_comment(r, info) for r in rows], offset, has_next, backward=last is not None
     )
 
 
@@ -1995,14 +2054,13 @@ def resolve_issue_children(
     ``store.linear_children`` records."""
     ctx = _ctx(info)
     conn, visible = ctx["conn"], ctx["visible_ids"]
-    offset, limit, floor = _slice(first, after, last, before)
+    offset, limit = _slice(first, after, last, before)
     issue_id = issue["_row"]["id"]
     prefilter = _compile_issue_filter(info, filter)
     if offset is None:
         offset = _from_end(
             None,
             limit,
-            floor,
             len(
                 store.linear_children(
                     conn,
@@ -2024,21 +2082,18 @@ def resolve_issue_children(
         order_by=orderBy,
     )
     rows, has_next = _page(rows, limit)
-    return _connection(
-        [_issue(r, info) for r in rows], offset, has_next, backward=_backward(first, last, before)
-    )
+    return _connection([_issue(r, info) for r in rows], offset, has_next, backward=last is not None)
 
 
 def _relations_page(issue, info, *, inverse, first, after, last, before) -> dict:
     ctx = _ctx(info)
     conn, visible = ctx["conn"], ctx["visible_ids"]
-    offset, limit, floor = _slice(first, after, last, before)
+    offset, limit = _slice(first, after, last, before)
     issue_id = issue["_row"]["id"]
     if offset is None:
         offset = _from_end(
             None,
             limit,
-            floor,
             len(
                 store.linear_relations(
                     conn, issue_id, inverse=inverse, visible_ids=visible, limit=PAGE_MAX
@@ -2053,7 +2108,7 @@ def _relations_page(issue, info, *, inverse, first, after, last, before) -> dict
         [_relation(r, info) for r in rows],
         offset,
         has_next,
-        backward=_backward(first, last, before),
+        backward=last is not None,
     )
 
 
@@ -2099,19 +2154,19 @@ def resolve_issue_attachments(
     url through ``filter: {url: {eq: …}}``, which ``_match_attachment`` evaluates."""
     ctx = _ctx(info)
     conn, visible = ctx["conn"], ctx["visible_ids"]
-    offset, limit, floor = _slice(first, after, last, before)
+    offset, limit = _slice(first, after, last, before)
     issue_id = issue["_row"]["id"]
     nodes = [
         _attachment(r, info)
         for r in store.linear_attachments(conn, issue_id, visible_ids=visible, limit=PAGE_MAX)
     ]
     nodes = [n for n in nodes if _match_attachment(n, filter)]
-    offset = _from_end(offset, limit, floor, len(nodes))
+    offset = _from_end(offset, limit, len(nodes))
     return _connection(
         nodes[offset : offset + limit],
         offset,
         offset + limit < len(nodes),
-        backward=_backward(first, last, before),
+        backward=last is not None,
     )
 
 
@@ -2123,15 +2178,15 @@ def resolve_issue_releases(
     issue, info, first=None, after=None, last=None, before=None, filter=None, **_ignored
 ) -> dict:
     """An issue names at most one release in the corpus, but Linear models it as a connection."""
-    offset, limit, floor = _slice(first, after, last, before)
+    offset, limit = _slice(first, after, last, before)
     rel = _release(issue["_row"]["release"], info)
     nodes = [n for n in ([rel] if rel else []) if _match_release(n, filter)]
-    offset = _from_end(offset, limit, floor, len(nodes))
+    offset = _from_end(offset, limit, len(nodes))
     return _connection(
         nodes[offset : offset + limit],
         offset,
         offset + limit < len(nodes),
-        backward=_backward(first, last, before),
+        backward=last is not None,
     )
 
 
@@ -2140,14 +2195,14 @@ def resolve_issue_labels(
 ) -> dict:
     """Labels are a JSON column on the issue, so the whole set is already in hand; the page is a
     slice of it rather than another query."""
-    offset, limit, floor = _slice(first, after, last, before)
+    offset, limit = _slice(first, after, last, before)
     nodes = [n for n in _label_nodes(issue["_row"]) if _match_label(n, filter)]
-    offset = _from_end(offset, limit, floor, len(nodes))
+    offset = _from_end(offset, limit, len(nodes))
     return _connection(
         nodes[offset : offset + limit],
         offset,
         offset + limit < len(nodes),
-        backward=_backward(first, last, before),
+        backward=last is not None,
     )
 
 

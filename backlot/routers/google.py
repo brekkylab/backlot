@@ -1091,6 +1091,7 @@ async def gmail_label_get(user_id: str, label_id: str, request: Request):
     _refuse_another_mailbox(caller, user_id)
     if label_id not in _SYSTEM_LABELS:
         raise gerr.not_found_entity()
+    gerr.refuse_media_alt(request)
     ids = auth.visible_ids(request, caller)
     messages, threads = _mailbox_totals(conn, caller, user_id, ids)
     return _gmail_response(
@@ -4167,6 +4168,7 @@ async def gmail_messages_get(user_id: str, msg_id: str, request: Request):
     row = _gmail_doc(conn, ids, msg_id)
     if row is None:
         raise gerr.not_found_entity()
+    gerr.refuse_media_alt(request)
     return _gmail_response(
         _gmail_message(
             row,
@@ -4202,6 +4204,7 @@ async def gmail_drafts_list(user_id: str, request: Request):
         # Intersect after parsing so an OR in q cannot admit a non-draft.
         hits = {r["id"] for r in _gmail_message_search(request, caller, mailbox, ids, q)}
         rows = [r for r in rows if r["id"] in hits]
+    gerr.refuse_media_alt(request)
     page = rows[offset : offset + limit]
     body: dict = {"resultSizeEstimate": len(rows)}
     if page:
@@ -4236,6 +4239,7 @@ async def gmail_drafts_get(user_id: str, draft_id: str, request: Request):
         if synth.gmail_draft_id(ref["id"]) == draft_id:
             row = store.gmail_by_id(conn, ref["id"], ids)
             if row is not None:
+                gerr.refuse_media_alt(request)
                 return _gmail_response(
                     {"id": draft_id, "message": _gmail_message(row, fmt, caller.email)},
                     mask,
@@ -4275,6 +4279,7 @@ async def gmail_attachment(user_id: str, msg_id: str, att_id: str, request: Requ
     )
     if found is None:
         raise gerr.invalid_attachment_token()
+    gerr.refuse_media_alt(request)
     message_id, i, att = found
     body = _att_content(message_id, i, att)
     # `{size, data}` alone: real names no `attachmentId` here, measured on 2026-09-30
@@ -4350,6 +4355,7 @@ async def gmail_threads_list(user_id: str, request: Request):
     token = next_page_token(offset, len(rows), total)
     if token:
         body["nextPageToken"] = token
+    gerr.refuse_media_alt(request)
     return _gmail_response(body, mask)
 
 
@@ -4376,6 +4382,7 @@ async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
         if row is None or _gmail_ids(row)[0] != _gmail_ids(row)[1]:
             raise gerr.not_found_entity()
         msgs = [row]
+    gerr.refuse_media_alt(request)
     named = request.query_params.getlist("metadataHeaders")
     # No `snippet`: real serves one on a `threads.list` entry and not on `threads.get`, with or
     # without `format=minimal` — measured on 2026-09-30. An id in uppercase, with zeros in front, or
@@ -4490,6 +4497,7 @@ async def gmail_history_list(user_id: str, request: Request):
         raise gerr.invalid_label_query()
     if starts[-1] not in (_GMAIL_HISTORY_ID, _GMAIL_HISTORY_ID + 1):
         raise gerr.not_found_entity()
+    gerr.refuse_media_alt(request)
     return _gmail_response({"historyId": str(_GMAIL_HISTORY_ID)}, mask)
 
 

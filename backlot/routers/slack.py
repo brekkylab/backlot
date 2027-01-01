@@ -1176,12 +1176,20 @@ _LONG_BODY_NAMES = (
 def bounds_the_body(scope: Scope) -> bool:
     """Whether real takes no more than :data:`MAX_BODY_BYTES` of body on the path: any path under
     `/slack/api/`, one that names no method included, but where the name after a run of `/`s and
-    `\\`s starts with one of :data:`_LONG_BODY_NAMES`. The run is read off the bytes sent: with a
-    `%2F` or a `%5C` ahead of it, `chat.postMessage` had the 413 (slack.com/api, 2026-12-30)."""
+    `\\`s starts with one of :data:`_LONG_BODY_NAMES`. An escaped `/` or `\\` parts nothing: with a
+    `%2F` or a `%5C` ahead of it, `chat.postMessage` had the 413 (slack.com/api, 2026-12-30). The
+    name is read off the path the dot segments resolve to: `chat.postMessage` had no 413 after
+    `/api/./`, `/api/x/../`, `/api/%2e/` or `/api/.\\`, and `/api/chat.postMessage/../api.test` had
+    one (slack.com/api, 2027-01-01)."""
     if not scope["path"].startswith("/slack/api/"):
         return False
-    sent = scope["raw_path"].decode("latin-1").removeprefix("/slack/api/").lstrip("/\\")
-    return not urllib.parse.unquote(sent).startswith(_LONG_BODY_NAMES)
+    sent = scope["raw_path"].decode("latin-1").removeprefix("/slack/api/")
+    name = urllib.parse.unquote(re.sub("%(?=2[Ff]|5[Cc])", "%25", sent))
+    if has_a_dot_segment(scope):
+        resolved = resolve_dot_segments(f"/slack/api/{name}")
+        if resolved.startswith("/slack/api/"):
+            name = resolved.removeprefix("/slack/api/")
+    return not name.lstrip("/\\").startswith(_LONG_BODY_NAMES)
 
 
 def payload_too_large() -> Response:

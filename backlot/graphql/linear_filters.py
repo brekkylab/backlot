@@ -227,13 +227,20 @@ _UUID_LIKE = re.compile(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
 # where version 0 or 9, variant c, no dashes and a trailing space were refused, and on 2026-12-07
 # and 2026-12-08 on `team: {id: {eq: …}}`, where version 0 or 9, variant 1 or c, no dashes, braces,
 # a letter past `f`, a last group of 11 digits, `"not-a-uuid"` and `""` were refused. The issue id's
-# comparator refuses the nil UUID (`UUID_SHAPE`), so the two shapes differ. `assignee`'s `id`, whose
-# comparator is `team`'s `IDComparator`, and a page's cursor are held to this shape too: of
-# those, only `"nope"` and `"bogus"` and the like, which are refused, and v4 UUIDs were sent to real.
+# comparator refuses the nil UUID (`UUID_SHAPE`), so the two shapes differ. `assignee`'s and
+# `creator`'s `id` take this one: on 2027-01-01 `assignee` refused version 0 and looked up the nil
+# UUID, and `creator` refused version 0 and looked up a v4.
 TEAM_UUID = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
     r"|0{8}-0{4}-0{4}-0{4}-0{12}|f{8}-f{4}-f{4}-f{4}-f{12}",
     re.IGNORECASE,
+)
+
+# A UUID as a page's `after` and `before` take it. Measured 2027-01-01 on `issues`: versions 1 to 5
+# were `cursor not found`, and versions 0 and 6 to 9, variants 7 and c, the nil UUID, the all-`f`
+# one, one without dashes and one with a trailing space were refused as no cursor.
+CURSOR_UUID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", re.IGNORECASE
 )
 
 
@@ -291,42 +298,46 @@ def _refuse_malformed_project_ids(spec: dict | None) -> None:
 def id_validation_error(path: tuple[str, ...], op: str, raw) -> GraphQLError:
     """The refusal of ``raw`` under ``op`` of the id comparator at ``path``, as api.linear.app
     answered `team: {id: {eq: "not-a-uuid"}}`, `{eq: ""}`, `{neq: ""}` and `{in: [""]}` on
-    2026-12-07, and `assignee: {id: {eq: "nope"}}` and `id: {eq: "nope"}` on 2026-09-30:
-    `Argument Validation Error` with code `INVALID_INPUT` and a `validationErrors` tree nested down
-    ``path``, then the operator, whose leaf holds the `isUuid` constraint, `{op} must be a UUID` or,
-    on a list, `each value in {op} must be a UUID`. Beside the tree are `type` and `userError`, and
-    no `userPresentableMessage`."""
-    subject = f"each value in {op}" if op in ("in", "nin") else op
+    2026-12-07, `assignee: {id: {eq: "nope"}}` on 2026-09-30 and `creator: {id: {eq: "nope"}}` on
+    2027-01-01: `Argument Validation Error` with code `INVALID_INPUT` and a `validationErrors` tree
+    nested down ``path``, then the operator, whose leaf holds the `isUuid` constraint,
+    `{op} must be a UUID` or, on a list, `each value in {op} must be a UUID`. Beside the tree are
+    `type` and `userError`, and no `userPresentableMessage`.
+
+    The issue's own `id` has a comparator that takes an identifier too. On 2027-01-01 its refusal of
+    `"nope"` under `eq`, `neq` and `nin`, and of a UUID and `"nope"` under `in`, held the leaf
+    twice, with the `isUUIDOrIssueIdentifier` constraint."""
     value = {op: raw}
-    error = {
-        "target": value,
-        "value": raw,
-        "property": op,
-        "children": [],
-        "constraints": {"isUuid": f"{subject} must be a UUID"},
-    }
+    leaf = {"target": value, "value": raw, "property": op, "children": []}
+    if path == ("id",):
+        message = f'{op} must be either a valid UUID or issue identifier (e.g. "TEAM-123")'
+        errors = [leaf | {"constraints": {"isUUIDOrIssueIdentifier": message}}] * 2
+    else:
+        subject = f"each value in {op}" if op in ("in", "nin") else op
+        errors = [leaf | {"constraints": {"isUuid": f"{subject} must be a UUID"}}]
     for key in reversed(path):
         target = {key: value}
-        error = {"target": target, "value": value, "property": key, "children": [error]}
+        errors = [{"target": target, "value": value, "property": key, "children": errors}]
         value = target
-    return argument_validation_error([error])
+    return argument_validation_error(errors)
 
 
 def _refuse_non_uuid_ids(relation: str, spec: dict | None) -> None:
-    """The `isUuid` gate over every ``id`` the filter of ``relation`` (``team`` or ``assignee``)
-    reaches, the nested ones included (``_through_and_or``, as ``_refuse_malformed_project_ids``
-    reads a ``ProjectFilter``). A value :data:`TEAM_UUID` does not take is refused with
-    :func:`id_validation_error`, so an id of that shape nothing has stays an empty page. ``eq: null``
-    and ``neq: null`` are conditions like any comparator's null operand (``_Comparator.render``),
-    but ``in: null`` and ``nin: null`` are api.linear.app's `Internal server error` (measured on
-    `team` 2026-12-07), not a condition at all."""
+    """The `isUuid` gate over every ``id`` the filter of ``relation`` (``team``, ``assignee`` or
+    ``creator``) reaches, the nested ones included (``_through_and_or``, as
+    ``_refuse_malformed_project_ids`` reads a ``ProjectFilter``). A value :data:`TEAM_UUID` does not
+    take is refused with :func:`id_validation_error`, so an id of that shape nothing has stays an
+    empty page. ``eq: null`` and ``neq: null`` are conditions like any comparator's null operand
+    (``_Comparator.render``), but on ``team`` ``in: null`` and ``nin: null`` are api.linear.app's
+    `Internal server error` (measured 2026-12-07), not a condition at all. On ``assignee`` and
+    ``creator`` both were served (2027-01-01)."""
     for sub in _through_and_or(spec):
         id_spec = sub.get("id") if isinstance(sub, dict) else None
         if not isinstance(id_spec, dict):
             continue
         for op, raw in id_spec.items():
             if raw is None:
-                if op in ("in", "nin"):
+                if relation == "team" and op in ("in", "nin"):
                     raise GraphQLError(
                         "Internal server error",
                         extensions={
@@ -1042,8 +1053,7 @@ def _issue_parts(
         elif key in ("assignee", "creator"):
             email_col = "assignee_email" if key == "assignee" else "author_email"
             name_col = "assignee_display" if key == "assignee" else "owner_display"
-            if key == "assignee":
-                _refuse_non_uuid_ids(key, spec)
+            _refuse_non_uuid_ids(key, spec)
             add(
                 *_sub_filter(
                     conn,

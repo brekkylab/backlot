@@ -6143,9 +6143,13 @@ def test_an_issue_id_of_neither_shape_is_an_argument_validation_error(fclient):
                         "value": "not-a-uuid",
                         "property": "eq",
                         "children": [],
-                        "constraints": {"isUuid": "eq must be a UUID"},
+                        "constraints": {
+                            "isUUIDOrIssueIdentifier": "eq must be either a valid UUID or issue "
+                            'identifier (e.g. "TEAM-123")'
+                        },
                     }
-                ],
+                ]
+                * 2,  # the entry twice, as `id_validation_error` records
             }
         ],
         "type": "invalid input",
@@ -6169,11 +6173,11 @@ def test_an_issue_id_of_neither_shape_is_an_argument_validation_error(fclient):
     assert ids(fclient, "{id: {nin: null}}") == ALL
 
 
-def test_a_team_or_assignee_id_that_is_not_a_uuid_is_refused_before_the_lookup(fclient):
-    """`TeamFilter.id`, and `assignee`'s `id`, refuse an operand `TEAM_UUID` does not take before
-    the lookup, with the refusal `id_validation_error` records, and a null `in` or `nin` with Linear's
-    `Internal server error`, where an id no team has is an empty page and `eq: null` and
-    `neq: null` stay conditions (`_Comparator.render`)."""
+def test_a_team_or_user_id_that_is_not_a_uuid_is_refused_before_the_lookup(fclient):
+    """`TeamFilter.id`, and the `id` of `assignee` and `creator`, refuse an operand `TEAM_UUID` does
+    not take before the lookup, with the refusal `id_validation_error` records, where an id nothing
+    has is an empty page and `eq: null` and `neq: null` stay conditions (`_Comparator.render`). A
+    null `in` or `nin` is Linear's `Internal server error` on `team` and a page on the other two."""
     nil = "00000000-0000-0000-0000-000000000000"  # the validator takes it
     unknown = "AAAABBBB-CCCC-4DDD-8EEE-FFFF00001111"  # well-shaped; no team has it
     got, expected = {}, {}
@@ -6185,6 +6189,8 @@ def test_a_team_or_assignee_id_that_is_not_a_uuid_is_refused_before_the_lookup(f
         ("team", "eq", "aaaabbbb-cccc-0ddd-8eee-ffff00001111", "eq must be a UUID"),  # version 0
         ("team", "eq", "aaaabbbb-cccc-4ddd-ceee-ffff00001111", "eq must be a UUID"),  # variant c
         ("assignee", "eq", "nope", "eq must be a UUID"),
+        ("creator", "eq", "nope", "eq must be a UUID"),
+        ("creator", "nin", ["nope"], "each value in nin must be a UUID"),
     ):
         literal = f"{{{relation}: {{id: {{{op}: {json.dumps(raw)}}}}}}}"
         comparator = {op: raw}
@@ -6248,7 +6254,11 @@ def test_a_team_or_assignee_id_that_is_not_a_uuid_is_refused_before_the_lookup(f
     assert (
         ids(fclient, '{team: {id: {eq: "%s"}}}' % unknown.lower()) == []
     )  # an id in either case names no team either
-    assert ids(fclient, '{assignee: {id: {eq: "%s"}}}' % unknown) == []
+    for relation in ("assignee", "creator"):
+        assert ids(fclient, '{%s: {id: {eq: "%s"}}}' % (relation, unknown)) == []
+        for op in ("in", "nin"):
+            query = "{ issues(filter: {%s: {id: {%s: null}}}) { nodes { id } } }" % (relation, op)
+            assert "errors" not in post(fclient, query).json()
     assert ids(fclient, '{team: {id: {eq: "%s"}}}' % nil) == []  # the nil UUID: a page
 
 
@@ -7097,6 +7107,7 @@ def test_page_arguments_linear_refuses_are_an_argument_validation_error(backward
     before_beside = {"CannotUseWith": "before cannot be used with after, first."}
     first_beside = ("first", {"CannotUseWith": "first cannot be used with before, last."})
     last_beside = ("last", {"CannotUseWith": "last cannot be used with after, first."})
+    version_7 = "11111111-1111-7111-8111-111111111111"
     refused = (
         ("issues", {"first": 0}, [min_first]),
         ("issues", {"first": -1}, [min_first]),
@@ -7115,6 +7126,22 @@ def test_page_arguments_linear_refuses_are_an_argument_validation_error(backward
             {"first": 1, "before": "x"},
             [("before", not_before | before_beside | needs_last), first_beside],
         ),
+        (
+            "issues",
+            {"first": 1, "last": 1, "after": "bogus", "before": "bogus"},
+            [
+                ("before", not_before | before_beside),
+                ("after", not_after | after_beside),
+                first_beside,
+                last_beside,
+            ],
+        ),
+        (
+            "issues",
+            {"first": 0, "last": 1},
+            [("first", first_beside[1] | min_first[1]), last_beside],
+        ),
+        ("issues", {"first": 1, "after": version_7}, [("after", not_after)]),
         (
             "issues",
             {"last": 3, "after": "CURSOR"},
@@ -7191,6 +7218,7 @@ def test_page_arguments_linear_refuses_are_an_argument_validation_error(backward
                         "code": "INPUT_ERROR",
                         "statusCode": 400,
                         "userError": True,
+                        "userPresentableMessage": f"Could not find cursor '{unknown}'.",
                     },
                 )
             ],

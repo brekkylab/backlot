@@ -22,6 +22,7 @@ from graphql import GraphQLError
 from backlot import pagination, store, synth
 from backlot.graphql import node_utf8
 from backlot.graphql.linear_filters import (
+    CURSOR_UUID,
     SCALARS,
     TEAM_UUID,
     UUID_SHAPE,
@@ -97,8 +98,8 @@ def _reject_sort_with_order_by(sort, order_by) -> None:
 
 
 def _slice(first, after, last, before) -> tuple[int | None, int]:
-    """Relay ``first``/``after`` (forward) or ``last``/``before`` (backward) ->
-    ``(offset, limit)``, once :func:`_refuse_page_arguments` has let them through.
+    """Relay ``first``/``after`` (forward) or ``last``/``before`` (backward) -> ``(offset, limit)``,
+    once :func:`_refuse_page_arguments` has let them through.
 
     ``offset is None`` means "count back from the END of the result set" — the caller resolves it
     with :func:`_from_end` once it knows the total. That case is ``last:`` with no ``before:``,
@@ -120,34 +121,34 @@ def _refuse_page_arguments(first, after, last, before) -> None:
     for the page size: a page size outside 1 to 250, a cursor that is not one, a cursor without its
     own direction's page size and an argument beside one of the other direction are each a 200 with
     `Argument Validation Error` and `data: null`. Its `validationErrors` hold an entry per refused
-    argument, a cursor's ahead of a page size's, and `userPresentableMessage` is the first
-    constraint with a full stop.
+    argument, in the order `before`, `after`, `first`, `last` (2027-01-01), and
+    `userPresentableMessage` is the first constraint with a full stop. Real's `target` also holds
+    the `sort`, `orderBy` and `includeArchived` sent, and a page argument sent as null, which this
+    one leaves out.
 
-    A UUID is a cursor to that validation, since real's cursors are node ids, and one that is no
-    node of the listing was `cursor not found` (2026-10-03). Backlot's cursors are positions, so
-    every UUID is that here."""
+    A UUID (:data:`CURSOR_UUID`) is a cursor to that validation, since real's cursors are node ids,
+    and one that is no node of the listing was `cursor not found` (2026-10-03). Backlot's cursors
+    are positions, so every UUID is that here."""
     sent = {
         name: value
-        for name, value in (("first", first), ("after", after), ("last", last), ("before", before))
+        for name, value in (("before", before), ("after", after), ("first", first), ("last", last))
         if value is not None
     }
     errors = []
     for name, size, others in (
-        ("after", "first", ("before", "last")),
         ("before", "last", ("after", "first")),
+        ("after", "first", ("before", "last")),
         ("first", None, ("before", "last")),
         ("last", None, ("after", "first")),
     ):
         if name not in sent:
             continue
         value, constraints = sent[name], {}
-        if size is None:
-            if value < 1:
-                constraints["min"] = f"{name} must not be less than 1"
-            elif value > PAGE_MAX:
-                constraints["max"] = f"{name} must not be greater than {PAGE_MAX}"
-        elif not value or (
-            pagination.decode_cursor_or_none(value) is None and not TEAM_UUID.fullmatch(value)
+        if size is not None and (
+            not value
+            or (
+                pagination.decode_cursor_or_none(value) is None and not CURSOR_UUID.fullmatch(value)
+            )
         ):
             constraints["customValidation"] = f"{name} is not a valid pagination cursor identifier"
         if any(other in sent for other in others):
@@ -156,6 +157,10 @@ def _refuse_page_arguments(first, after, last, before) -> None:
             constraints["CannotUseWithoutAny"] = (
                 f"{name} cannot be used without at least one of {size}."
             )
+        if size is None and value < 1:
+            constraints["min"] = f"{name} must not be less than 1"
+        elif size is None and value > PAGE_MAX:
+            constraints["max"] = f"{name} must not be greater than {PAGE_MAX}"
         if constraints:
             errors.append(
                 {
@@ -169,16 +174,18 @@ def _refuse_page_arguments(first, after, last, before) -> None:
     if errors:
         message = next(iter(errors[0]["constraints"].values()))
         raise argument_validation_error(errors, presentable=message.removesuffix(".") + ".")
-    if any(c is not None and pagination.decode_cursor_or_none(c) is None for c in (after, before)):
-        raise GraphQLError(
-            "cursor not found",
-            extensions={
-                "type": "invalid input",
-                "code": "INPUT_ERROR",
-                "statusCode": 400,
-                "userError": True,
-            },
-        )
+    for cursor in (after, before):
+        if cursor is not None and pagination.decode_cursor_or_none(cursor) is None:
+            raise GraphQLError(
+                "cursor not found",
+                extensions={
+                    "type": "invalid input",
+                    "code": "INPUT_ERROR",
+                    "statusCode": 400,
+                    "userError": True,
+                    "userPresentableMessage": f"Could not find cursor '{cursor}'.",
+                },
+            )
 
 
 def _page_arguments(_info, *, first=None, after=None, last=None, before=None, **_ignored):
@@ -198,8 +205,8 @@ def _connection(nodes: list, offset: int, has_next: bool, *, backward: bool = Fa
     api.linear.app on 2026-10-05 and 2026-10-21: `after:` a `first: 3` page's `startCursor` serves
     from its second node on, and `before:` a `last: 3` page's `endCursor` the three nodes before it.
 
-    ``backward`` is whether the page was asked for with ``last``. A backward page is served last node
-    first, as real does on each connection measured: `issues`, `Team.issues`, `users` and
+    ``backward`` is whether the page was asked for with ``last``. A backward page is served last
+    node first, as real does on each connection measured: `issues`, `Team.issues`, `users` and
     `Issue.children` on 2026-10-05, and on 2026-10-21 `comments`, `Issue.comments`, `Issue.labels`,
     `Issue.attachments`, `Issue.relations` and `Issue.inverseRelations`, over issues made to hold
     three of each.

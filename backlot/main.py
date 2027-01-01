@@ -2479,6 +2479,49 @@ async def drop_what_slack_drops_off_the_end_of_a_path(request: Request, call_nex
     return await call_next(request)
 
 
+class _RefuseASlackBodyPastTheLimit:
+    """Answer a body past ``slack.MAX_BODY_BYTES`` with ``slack.payload_too_large``'s 413, where
+    real bounds it (``slack.bounds_the_body``), and hand any other on as it arrived. The bytes are
+    counted as they come and the `Content-Length` is not read: sent the headers of a `POST` or a
+    `PUT` of 2097153 bytes alone, real answered nothing in 5 seconds, and the 413 once the body came
+    (slack.com/api, 2026-11-23).
+
+    An ASGI layer rather than one of :func:`_middleware`'s, so that it stops reading once the body
+    is past the limit. Registered outside the Slack middlewares above, so that none of them reads
+    such a body first, and inside the one that answers a `HEAD` as its `GET`."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if not (
+            scope["type"] == "http"
+            and scope["method"] in slack.UNSERVED_METHODS
+            and slack.bounds_the_body(scope)
+        ):
+            await self.app(scope, receive, send)
+            return
+        messages: list[Message] = []
+        length = 0
+        more = True
+        while more:
+            message = await receive()
+            messages.append(message)
+            length += len(message.get("body", b""))
+            if length > slack.MAX_BODY_BYTES:
+                await slack.payload_too_large()(scope, receive, send)
+                return
+            more = message.get("more_body", False)
+
+        async def receive_again() -> Message:
+            return messages.pop(0) if messages else await receive()
+
+        await self.app(scope, receive_again, send)
+
+
+app.add_middleware(_RefuseASlackBodyPastTheLimit)
+
+
 # A `HEAD` on Slack is the `GET` with its body left off, its `Content-Length` included: 163 on
 # `auth.test` under a valid token (slack.com/api, 2026-10-20), and on 2026-12-28 the length of the
 # `GET` on `api.test?callback=f&pretty=1` and the 1736 of the 404 page. Registered here, outside the

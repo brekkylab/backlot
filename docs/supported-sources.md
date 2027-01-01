@@ -1176,6 +1176,11 @@ A POST whose form or multipart type names a charset is answered with real's `sup
 warning, and one with a body under any other type that names none with `missing_charset`, each in
 `warning` and in `response_metadata.warnings`. A body refused as above carries neither.
 
+A body past 2,097,152 bytes to a path under `/slack/api/` is real's `413 Payload Too Large`, by any
+of those verbs and by `HEAD`, whether or not the path names a method. As on real, a name starting
+with `chat.postMessage`, `chat.update`, `files.upload`, `files.completeUploadExternal` or
+`chat.unfurl` takes a longer one.
+
 ## Backlot's own endpoints
 
 Not part of any vendor's API — Backlot's own.

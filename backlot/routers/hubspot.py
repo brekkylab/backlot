@@ -14,7 +14,7 @@ delete are not.
 
 One contract deserves calling out because getting it wrong hangs clients rather than erroring: the
 official client's ``fetch_all`` loops until a page has **no** ``paging.next``, so the last page must
-omit it. :func:`_page` is the single place that decides this.
+omit it. :func:`_page` decides this for a listing and :func:`search_objects` for a search.
 """
 
 from __future__ import annotations
@@ -52,6 +52,9 @@ router = APIRouter(prefix="/hubspot", tags=["hubspot"])
 # official client pages at 100 (PAGE_MAX_SIZE).
 _PAGE_MAX = 100
 _SEARCH_PAGE_MAX = 200
+# "The search endpoints are limited to 10,000 total results for any given query", and paging beyond
+# them is a 400 (developers.hubspot.com, Search the CRM).
+_SEARCH_RESULTS_MAX = 10_000
 # The associations endpoint pages at 500 per request, like the vendor's.
 _ASSOC_PAGE_MAX = 500
 
@@ -679,38 +682,43 @@ def _assoc_limit(request: Request) -> int | JSONResponse:
     return n
 
 
-def _unreadable_limit(raw: bytes, value, occurrences: dict | None = None) -> JSONResponse | None:
-    """Real's 400 for a search body `limit` it cannot read as a Java `int`, or None. Measured
-    against api.hubapi.com on 2026-11-13: it names a boolean, an array or an object where it
-    starts; a number outside Java's int (`2147483648`, `1e10`, `-2147483649.0`) just past it, with
-    no `category` (`_past_int`); and a string that, trimmed (`_TRIM`), is not empty, not `null`
-    and not read by `Integer.parseInt` (`_java_int`), such as `abc`, `1.5`, `+` and `2147483648`,
-    by its field, echoed trimmed (`_unreadable_field`)."""
+def _unreadable_int(
+    raw: bytes, key: str, value, occurrences: dict | None = None
+) -> JSONResponse | None:
+    """Real's 400 for a search body `limit` or `after` it cannot read as a Java `int`, or None.
+    Measured on `limit` against api.hubapi.com on 2026-11-13: it names a boolean, an array or an
+    object where it starts; a number outside Java's int (`2147483648`, `1e10`, `-2147483649.0`)
+    just past it, with no `category` (`_past_int`); and a string that, trimmed (`_TRIM`), is not
+    empty, not `null` and not read by `Integer.parseInt` (`_java_int`), such as `abc`, `1.5`, `+`
+    and `2147483648`, by its field, echoed trimmed (`_unreadable_field`). An `after` of `bogus`
+    (2026-09-30) and of `abc` (2026-11-12) got that last 400; its other values, and which refusal
+    a body with another unreadable value gets, are unmeasured and answered as `limit`'s."""
     if isinstance(value, (bool, list, dict)):
         kind, token = _json_kind(value)
         text = (
             f"Cannot deserialize value of type `int` from {kind} value (token `JsonToken.{token}`)"
         )
-        return _invalid_at(raw, ("limit",), text, occurrences)
+        return _invalid_at(raw, (key,), text, occurrences)
     if isinstance(value, (int, float)) and not -(2**31) <= value <= 2**31 - 1:
-        return _past_int(raw, ("limit",), occurrences)
+        return _past_int(raw, (key,), occurrences)
     if isinstance(value, str):
         text = value.strip(_TRIM)
         if text not in ("", "null") and _java_int(text) is None:
-            return _unreadable_field(("limit",), text)
+            return _unreadable_field((key,), text)
     return None
 
 
-def _search_limit(body: dict) -> int:
-    """The search body's `limit` as real reads one `_unreadable_limit` passes: 10 when the body has
-    none, 0 for `null` and for a string that trims to nothing or to `null`, a float cut toward
-    zero, and a string as `_java_int` reads it trimmed. Measured against api.hubapi.com on
-    2026-11-13: `null`, `""`, `"  "`, `"null"`, `-0.5` and `"-0"` answered the empty page `0` does
-    and `1.5` the page `1` does; `"5"`, `" 5"`, `"+5"`, `"05"` and `"٥"` were served; `"201"` and
-    `"0201"` got the range 400 for 201, and `300.5` and `-1.5` the one for 300 and -1."""
-    if "limit" not in body:
-        return 10
-    value = body["limit"]
+def _search_int(body: dict, key: str, default: int) -> int:
+    """The search body's `limit` or `after` as real reads one `_unreadable_int` passes: `default`
+    when the body has none, 0 for `null` and for a string that trims to nothing or to `null`, a
+    float cut toward zero, and a string as `_java_int` reads it trimmed. Measured on `limit`
+    against api.hubapi.com on 2026-11-13: `null`, `""`, `"  "`, `"null"`, `-0.5` and `"-0"`
+    answered the empty page `0` does and `1.5` the page `1` does; `"5"`, `" 5"`, `"+5"`, `"05"` and
+    `"٥"` were served; `"201"` and `"0201"` got the range 400 for 201, and `300.5` and `-1.5` the
+    one for 300 and -1. Measured on `after` on 2026-09-30: `1` and `"1"` are the same offset."""
+    if key not in body:
+        return default
+    value = body[key]
     if isinstance(value, str):
         value = value.strip(_TRIM)
         return 0 if value in ("", "null") else _java_int(value)
@@ -827,10 +835,7 @@ def _page(rows, limit: int, keep: list[str] | None, associations=None, cursor=No
     out: dict = {
         "results": [_record(r, keep, associations(r) if associations else None) for r in rows]
     }
-    # This cursor comes from the last row served, so a page of `limit` 0 has no `paging`. Real's
-    # search answered `{"limit": 0}` with `paging.next.after` "0" and `{"limit": 0, "after": "2"}`
-    # with "2" (2026-11-13), an offset.
-    if has_more and rows:
+    if has_more:
         after = cursor(rows[-1]) if cursor else rows[-1]["id"]
         out["paging"] = {"next": {"after": after, "link": f"?after={after}"}}
     return out
@@ -1919,11 +1924,11 @@ def _refuse_a_search_shape(
     null nor a list (`_not_a_list`), an element of `sorts` that is neither a string nor an object
     (`_mismatched`), an element of `filterGroups` or `filters` that is not an object
     (`_unbuildable`), a filter member `_unreadable_member` refuses, a `query` that is an array or an
-    object, or a `limit` `_unreadable_limit` refuses. A sort object whose `direction` is a string
-    other than `ASCENDING` and `DESCENDING`, or that has no string `propertyName`, is refused at its
-    closing brace, the direction first; a `direction` the object repeats is read by its last value,
-    so `{"direction": "x", "direction": "ASCENDING"}` was served on 2026-11-16. A null element is
-    named at the closing brace of the object holding its list, the body's for `sorts` and
+    object, or a `limit` or `after` `_unreadable_int` refuses. A sort object whose `direction` is a
+    string other than `ASCENDING` and `DESCENDING`, or that has no string `propertyName`, is refused
+    at its closing brace, the direction first; a `direction` the object repeats is read by its last
+    value, so `{"direction": "x", "direction": "ASCENDING"}` was served on 2026-11-16. A null
+    element is named at the closing brace of the object holding its list, the body's for `sorts` and
     `filterGroups` and the group's for `filters`: after that object's other values and ahead of a
     later element, `query` or non-standard token. With a null in both `sorts` and `filterGroups`,
     the `filterGroups` one is named, whichever comes first. A null `sorts`, `filterGroups`,
@@ -1956,8 +1961,8 @@ def _refuse_a_search_shape(
                 position = _token_at(raw, (key,), at)
                 return named(position, _invalid(position, _mismatched(value)))
             continue
-        if key == "limit":
-            refusal = _unreadable_limit(raw, value, at)
+        if key in ("limit", "after"):
+            refusal = _unreadable_int(raw, key, value, at)
             if refusal is not None:
                 return named(_token_at(raw, (key,), at), refusal)
             continue
@@ -2853,9 +2858,9 @@ async def search_objects(object_type: str, request: Request):
     before, refused = _non_standard_number(raw)
     pairs = _in_order(raw)
     at, unreadable = _refuse_a_search_shape(raw, pairs, before)
-    # Before `after`: real refuses the operator first when the cursor is one it can parse but
-    # names no record (measured 2026-10-06), and a `filterGroups` or `query` it cannot read ahead of
-    # such a cursor (2026-11-09). The operator is named when it starts ahead of the value the shape
+    # Before the range of `after`: real refuses the operator ahead of an `after` of "10000"
+    # (measured 2026-10-06), and a `filterGroups` or `query` it cannot read ahead of one
+    # (2026-11-09). The operator is named when it starts ahead of the value the shape
     # refusal names, that value when it starts ahead of the non-standard token. A filter of more
     # than 100 distinct values is named when it closes ahead of that value or token, and an
     # operator when it starts ahead of that filter's closing brace (2026-11-17).
@@ -2870,7 +2875,7 @@ async def search_objects(object_type: str, request: Request):
     if refused is not None:
         return refused
     body = _scalars_as_text(raw, body)
-    limit = _search_limit(body)
+    limit, offset = _search_int(body, "limit", 10), _search_int(body, "after", 0)
     # After the whole body is read: real named the `query` of `{"limit": 201, "query": ["x"]}` and
     # the `filterGroups` of `{"limit": 201, "filterGroups": "x"}` (2026-11-13).
     if not 0 <= limit <= _SEARCH_PAGE_MAX:
@@ -2878,17 +2883,18 @@ async def search_objects(object_type: str, request: Request):
         return _limit_out_of_range(message, limit)
     visible = auth.visible_ids(request, caller)
     conn = auth.conn(request)
-    after_doc, err = _resolve_cursor(request, body.get("after"))
     # Real counts each property and direction once, however often and in whichever form `sorts`
-    # names it, and refuses more than one ahead of a cursor it can parse that names no record
-    # (contacts search, 2026-11-12).
+    # names it, and refuses more than one ahead of an `after` of "10000" (contacts search,
+    # 2026-11-12).
     sorts = body.get("sorts")
     fields = dict.fromkeys(_sort_field(s) for s in (sorts if isinstance(sorts, list) else []))
     fields.pop(None, None)
     if len(fields) > 1:
         return _error(400, f"too many sorts (count: {len(fields)}, max allowed: 1)")
-    if err is not None:
-        return err
+    # Real refused an `after` of "10000" over five contacts (2026-09-30). Whether a lower one is too
+    # when its page runs past 10,000, and a negative one, are unmeasured.
+    if not 0 <= offset < _SEARCH_RESULTS_MAX:
+        return _bare_error(400, {"message": "There was a problem with the request."})
 
     # Filters may name ANY property, so they are evaluated over the JSON column rather than compiled
     # to SQL; the object-type and ACL predicates stay in SQL. The whole object type is matched on
@@ -2898,7 +2904,7 @@ async def search_objects(object_type: str, request: Request):
     # Read only the columns the scan will actually use. `title`/`content` are needed solely to match
     # a free-text `query`, and `content` is the widest column there is (a note's whole body), so
     # pulling it for every row of a 69k-row object type dwarfs the filtering itself.
-    # `id` rides along as the row's identity, which is also what `after` pages on.
+    # `id` rides along as the row's identity.
     cols = "id, object_type, properties, archived, created_ts, updated_ts, owner_display" + (
         ", title, content" if (body.get("query") or "").strip() else ""
     )
@@ -2930,12 +2936,13 @@ async def search_objects(object_type: str, request: Request):
         # so real's order for a tie is unknown.
         hits.sort(key=lambda r: r["created_ts"])
 
-    if after_doc is not None:
-        ids = [r["id"] for r in hits]
-        if after_doc not in ids:
-            return _error(400, f"Invalid 'after' cursor: {body.get('after')}")
-        hits = hits[ids.index(after_doc) + 1 :]
-    out = _page(hits, limit, _keep(body.get("properties")))
+    keep = _keep(body.get("properties"))
+    end = offset + limit
+    out: dict = {"results": [_record(r, keep) for r in hits[offset:end]]}
+    # The offset the next page starts at, with no `link` (2026-09-30): a `limit` of 0 answered "0",
+    # and "2" beside an `after` of "2" (2026-11-13).
+    if end < total:
+        out["paging"] = {"next": {"after": str(end)}}
     out["total"] = total
     return out
 

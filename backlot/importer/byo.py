@@ -3654,6 +3654,7 @@ class _Loader:
         naming it did not outlive that import, and writing the link anyway would leave `children`
         silently empty for a page that serves a `parent`.
         """
+        self._refuse_a_page_below_itself(self._parent_seeds.get("confluence", {}))
         for src, parents in self._parent_seeds.items():
             col, tbl = store.id_column(src), store.table(src)
             for did, parent_seed in parents.items():
@@ -3681,6 +3682,28 @@ class _Loader:
                 self.conn.execute(
                     f"UPDATE {tbl} SET parent_id = ? WHERE {col} = ?", (target[-1], key[-1])
                 )
+
+    @staticmethod
+    def _refuse_a_page_below_itself(parents: dict[str, str]) -> None:
+        """Refuse a Confluence page whose parent is the page itself or a page below it.
+
+        ``parents`` is each page's parent, both by dataset id. On 2026-12-28 Confluence Cloud
+        answered 400 to the page itself, `Can not set page as its own parent.`, and to a page one,
+        two or three below it, `Cannot move the content here as it creates a parent-child loop.`
+        """
+        clear: set[str] = set()
+        for did in parents:
+            chain: set[str] = set()
+            while did in parents and did not in clear:
+                if did in chain:
+                    raise SystemExit(
+                        f"confluence {did!r}: parent {parents[did]!r} is the page itself or a page "
+                        "below it, and Confluence refuses both. Drop the parent, or name a page "
+                        "that is not below this one."
+                    )
+                chain.add(did)
+                did = parents[did]
+            clear |= chain
 
 
 def _check_id_map_destination(path: Path) -> None:

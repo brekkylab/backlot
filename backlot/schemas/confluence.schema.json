@@ -79,7 +79,7 @@
     },
     "parent": {
       "type": "string",
-      "description": "doc_id of the parent page (hierarchy)."
+      "description": "doc_id of the parent page (hierarchy). Parents that form a loop are refused."
     },
     "labels": {
       "type": "array",

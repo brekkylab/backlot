@@ -8009,7 +8009,11 @@ def _confluence_page(
         unserved = named & {"schedulePublishInfo", "schedulePublishDate", "draftVersion"}
         readable = auth.visible_ids(request, auth.atlassian_caller(request))
         ancestors, pid = [], row["parent_id"]
-        while pid:
+        # An import refuses a page below itself, and a database written without that check can hold
+        # one: its chain stops where it comes back to the page or to an ancestor already listed.
+        seen = {row["id"]}
+        while pid and pid not in seen:
+            seen.add(pid)
             prow = store.get_document(conn, "confluence", pid)
             if prow is None:
                 break

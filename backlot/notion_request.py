@@ -109,13 +109,16 @@ def quoted(value: Any) -> str:
     (2026-10-04 on `comments?block_id=` and `Notion-Version`, 2026-10-21 on `users?foo=`), and a
     cut can fall between the two halves of a character past U+FFFF, which leaves the first half on
     its own: 53 `x` and U+1F600 came back as the `x`s, `\\ud83d` and `...`, 52 of them with the
-    whole character (2026-10-21)."""
+    whole character (2026-10-21). A backtick in the value is escaped with a backslash, measured
+    against api.notion.com on 2026-10-31 (UTC) on `GET /v1/users?b=` with a backtick and `x`."""
     if value is MISSING:
         return "undefined"
     units = stringify(value).encode("utf-16-le", "surrogatepass")
     if len(units) <= 2 * _QUOTE_LIMIT:
-        return units.decode("utf-16-le", "surrogatepass")
-    return units[: 2 * _QUOTE_LIMIT].decode("utf-16-le", "surrogatepass") + "..."
+        text = units.decode("utf-16-le", "surrogatepass")
+    else:
+        text = units[: 2 * _QUOTE_LIMIT].decode("utf-16-le", "surrogatepass") + "..."
+    return text.replace("`", "\\`")
 
 
 # --------------------------------------------------------------------------- the query string

@@ -5876,6 +5876,51 @@ _NO_CREDENTIAL_ROWS = [
 # fmt: on
 
 
+def _missing_rpc_details(path):
+    """The `ErrorInfo` real names on a missing credential for the operations it was measured on."""
+    rpc = {
+        "/drive/v2/about": (
+            "google.apps.drive.v2.DriveAbout.Get",
+            "drive.googleapis.com",
+        ),
+        "/gmail/v1/users/me/profile": (
+            "caribou.api.proto.MailboxService.GetProfile",
+            "gmail.googleapis.com",
+        ),
+        "/docs/v1/documents/x:batchUpdate": (
+            "google.apps.docs.v1.DocumentsService.BatchUpdateDocument",
+            "docs.googleapis.com",
+        ),
+        "/sheets/v4/spreadsheets/x/values:batchGetByDataFilter": (
+            "google.apps.sheets.v4.SpreadsheetsService.BatchGetValuesByDataFilter",
+            "sheets.googleapis.com",
+        ),
+        "/sheets/v4/spreadsheets/x:getByDataFilter": (
+            "google.apps.sheets.v4.SpreadsheetsService.GetSpreadsheetByDataFilter",
+            "sheets.googleapis.com",
+        ),
+        "/sheets/v4/spreadsheets/x:batchUpdate": (
+            "google.apps.sheets.v4.SpreadsheetsService.BatchUpdateSpreadsheet",
+            "sheets.googleapis.com",
+        ),
+        "/sheets/v4/spreadsheets/x/developerMetadata/1": (
+            "google.apps.sheets.v4.SpreadsheetsService.GetDeveloperMetadata",
+            "sheets.googleapis.com",
+        ),
+    }.get(path)
+    if rpc is None:
+        return None
+    method, service = rpc
+    return [
+        {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "CREDENTIALS_MISSING",
+            "domain": "googleapis.com",
+            "metadata": {"service": service, "method": method},
+        }
+    ]
+
+
 def test_a_missing_credential_is_answered_by_operation(client, admin_h, drive_check_ids):
     """The rows `_NO_CREDENTIAL_ROWS` records: no `Authorization` at all is answered per operation
     rather than per family, a published operation Backlot does not serve included. Every 401 carries
@@ -5893,8 +5938,16 @@ def test_a_missing_credential_is_answered_by_operation(client, admin_h, drive_ch
             return (r.status_code, bad.status_code, as_admin.status_code)
         e = _gerr(r)
         service = e["details"][0]["metadata"]["service"] if r.status_code == 403 else None
+        details = e.get("details") if r.status_code == 401 else None
         return (
-            (r.status_code, e["message"], e["status"], r.headers.get("www-authenticate"), service),
+            (
+                r.status_code,
+                e["message"],
+                e["status"],
+                r.headers.get("www-authenticate"),
+                service,
+                details,
+            ),
             (bad.status_code, bad.headers["www-authenticate"]),
             None if admin is None else as_admin.status_code,
         )
@@ -5906,9 +5959,23 @@ def test_a_missing_credential_is_answered_by_operation(client, admin_h, drive_ch
             service = (
                 "sheets.googleapis.com" if path.startswith("/sheets/") else "drive.googleapis.com"
             )
-            shown = (403, gerr.UNREGISTERED_CALLER_MESSAGE, "PERMISSION_DENIED", None, service)
+            shown = (
+                403,
+                gerr.UNREGISTERED_CALLER_MESSAGE,
+                "PERMISSION_DENIED",
+                None,
+                service,
+                None,
+            )
         else:
-            shown = (code, gerr.MISSING_CREDENTIALS_MESSAGE, "UNAUTHENTICATED", _CHALLENGE, None)
+            shown = (
+                code,
+                gerr.MISSING_CREDENTIALS_MESSAGE,
+                "UNAUTHENTICATED",
+                _CHALLENGE,
+                None,
+                _missing_rpc_details(path),
+            )
         return (shown, (401, _CHALLENGED), admin)
 
     assert {

@@ -16078,6 +16078,61 @@ _WEB_APP = 'text/html; charset="utf-8"'
         ),
         ("/atlassian/wiki/spaces/NO%2FSUCH", True, 200, _WEB_APP, None, None),
         ("/atlassian/wiki/spaces/A%5CB", True, 200, _WEB_APP, None, None),
+        # the web app's own pages, by credential
+        ("/atlassian/wiki", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/home", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/HOME", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/home/", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/search", False, 200, _WEB_APP, None, None),
+        (
+            "/atlassian/wiki",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki",
+            None,
+        ),
+        (
+            "/atlassian/wiki/",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2F",
+            None,
+        ),
+        (
+            "/atlassian/wiki/home",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2Fhome",
+            None,
+        ),
+        (
+            "/atlassian/wiki/HOME",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2FHOME",
+            None,
+        ),
+        (
+            "/atlassian/wiki/home/",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2Fhome%2F",
+            None,
+        ),
+        (
+            "/atlassian/wiki/search",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2Fsearch",
+            None,
+        ),
         # an escape in the path, and an escaped `?` beside a query (``unmatched_path``)
         (
             "/atlassian/wiki/nope%20x",
@@ -16660,12 +16715,15 @@ _FRONT_DOOR_ROWS = [
     # the query, and under `spaces/` in the path too, and an escape that decodes to no `;`
     ("GET", "/rest/api/3/serverInfo?b=[x", 200, None, errors_atlassian.JIRA_JSON_MEDIA_TYPE),
     *[
-        ("GET", path, 404, None, "text/html;charset=UTF-8")
+        ("GET", path, 200, None, 'text/html; charset="utf-8"')
         for path in (
             *("/wiki?b=[x", "/wiki/?b=[x", "/wiki/home?b=[x", "/wiki/HOME?b=[x"),
-            *("/wiki/home/?b=[x", "/wiki/search?b=[x", "/wiki/Search?b=[x"),
-            *("/wiki/SPACES/X?b=[x", "/wiki/SPACES/X[x"),
+            *("/wiki/home/?b=[x", "/wiki/search?b=[x"),
         )
+    ],
+    *[
+        ("GET", path, 404, None, "text/html;charset=UTF-8")
+        for path in ("/wiki/Search?b=[x", "/wiki/SPACES/X?b=[x", "/wiki/SPACES/X[x")
     ],
     *[
         ("GET", path, 200, None, 'text/html; charset="utf-8"')

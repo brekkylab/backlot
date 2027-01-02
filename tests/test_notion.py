@@ -2159,6 +2159,7 @@ def test_notion_refuses_a_version_it_does_not_publish(client, admin_h):
     # The value comes back as every refusal quotes one (``notion_request.quoted``).
     for sent, quoted in (
         ('a"b', '"a\\"b"'),
+        ("`x", '"\\`x"'),
         ("x" * 53, '"' + "x" * 53 + '"'),
         ("x" * 60, '"' + "x" * 54 + "..."),
     ):
@@ -3185,6 +3186,8 @@ _REQUEST_ROWS = [
         _foo('"' + chr(0x2060) + '1"'),
     ),
     ("a quote", "GET", "/users", "foo=x%22y", None, {}, 400, _foo('"x\\"y"')),
+    ("a backtick", "GET", "/users", "foo=`x", None, {}, 400, _foo('"\\`x"')),
+    ("an escaped backtick", "GET", "/users", "foo=%60x", None, {}, 400, _foo('"\\`x"')),
     ("a bad escape", "GET", "/users", "foo=%ZZ", None, {}, 400, _foo('"%ZZ"')),
     (
         "a bad escape, then a good one",

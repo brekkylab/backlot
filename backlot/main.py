@@ -1198,6 +1198,23 @@ async def serve_a_slashed_hubspot_path_as_the_path_without_it(request: Request, 
     return await call_next(request)
 
 
+def _a_hubspot_record_id_holding_an_escaped_slash(scope: Scope) -> bool:
+    raw = scope.get("raw_path") or b""
+    return raw.startswith(b"/hubspot/") and hubspot.record_id_path_as_sent(raw) is not None
+
+
+@_middleware(_a_hubspot_record_id_holding_an_escaped_slash)
+async def route_a_hubspot_record_id_with_an_escaped_slash(request: Request, call_next):
+    """Route a `%2F` in a HubSpot record id as part of the id, where a bare `/` still splits the
+    path: measured against api.hubapi.com on 2026-10-31 (UTC), `GET
+    /crm/v3/objects/contacts/nope%2Fx` answered the record 404 naming `nope/x` in `context.id`,
+    while `nope/x` unescaped was the 197-byte not-found page. The route captures the id as sent,
+    and ``hubspot.record_id_from_path`` decodes it once."""
+    request.scope["path"] = hubspot.record_id_path_as_sent(request.scope["raw_path"])
+    request.scope[hubspot.RECORD_ID_AS_SENT] = True
+    return await call_next(request)
+
+
 _GRAPHQL_ENDPOINTS = ("/linear/graphql", "/fireflies/graphql")
 
 

@@ -11809,20 +11809,30 @@ _CONFLUENCE_WEB_PAGE = (
 
 
 def _confluence_web_app_page(request: Request, vendor_path: str) -> Response | None:
-    """The Confluence web app's page where real serves it to a `GET` under `/wiki/spaces/`, or None
-    where it does not.
+    """The Confluence web app's page where real serves it to a `GET` under `/wiki/spaces/` or at
+    one of its own paths, or None where it does not.
 
     Measured on Confluence Cloud on 2026-10-13: with a credential `spaces/NOSUCH` and
     `spaces/MFS/overview` answered 200 on `text/html; charset="utf-8"` with the same page shell,
     whatever the key. With no credential `spaces/NOSUCH` was the login redirect
     :func:`unmatched_path` gives, and `spaces/NO%2FSUCH` and `spaces/A%5CB`, a path holding an
-    encoded slash or backslash, answered the page.
+    encoded slash or backslash, answered the page. Measured on Confluence Cloud on 2026-10-31
+    (UTC): with a credential `GET /wiki`, `/wiki/`, `/wiki/home`, `/wiki/HOME`, `/wiki/home/` and
+    `/wiki/search` answered the same 200 page, and with none `/wiki/` and `/wiki/home` were the
+    login redirect.
     """
-    if request.method != "GET" or not vendor_path.startswith("/wiki/spaces/"):
+    spaces = vendor_path.startswith("/wiki/spaces/")
+    if request.method != "GET" or not (
+        spaces
+        or vendor_path
+        in ("/wiki", "/wiki/", "/wiki/home", "/wiki/HOME", "/wiki/home/", "/wiki/search")
+    ):
         return None
     # as sent, where an encoded slash can still be told from a decoded one
     sent = _vendor_path(_echoed_path(request)).lower()
-    if auth.atlassian_caller(request).is_anonymous and "%2f" not in sent and "%5c" not in sent:
+    if auth.atlassian_caller(request).is_anonymous and (
+        not spaces or ("%2f" not in sent and "%5c" not in sent)
+    ):
         return None
     return Response(_CONFLUENCE_WEB_PAGE, headers={"Content-Type": 'text/html; charset="utf-8"'})
 
@@ -11924,10 +11934,9 @@ async def unmatched_path(request: Request, rest: str) -> Response:
         web_app = _confluence_web_app_page(request, vendor_path)
         if web_app is not None:
             return web_app
-        if (
-            auth.atlassian_caller(request).is_anonymous
-            and vendor_path.startswith("/wiki/")
-            and not vendor_path.startswith("/wiki/rest")
+        if auth.atlassian_caller(request).is_anonymous and (
+            vendor_path == "/wiki"
+            or (vendor_path.startswith("/wiki/") and not vendor_path.startswith("/wiki/rest"))
         ):
             # the web app, not an API: a caller with no credential is sent to log in (`/wiki/nope`,
             # measured 2026-09-30; with a credential it is the page below), `dest-url` quoting the

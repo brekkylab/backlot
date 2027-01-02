@@ -16595,6 +16595,68 @@ def test_atlassian_front_door_answers_under_atlassian_alone(client, admin_h, met
         assert layer not in r.text, (layer, r.status_code)
 
 
+def test_encoded_wiki_rest_answers_jiras_401_page(client, admin_h):
+    """A path sent with ``wiki%2Frest`` or ``wiki%2frest`` as its first segment is routed to Jira
+    rather than Confluence and answered with Jira's web app 401 page for either caller, carrying
+    ``x-arequestid`` and Jira's ``WWW-Authenticate`` (``errors.atlassian.is_encoded_wiki_rest``),
+    behind the front door's own refusals and without changing nearby paths."""
+    realm = 'OAuth realm="http%3A%2F%2Ftestserver"'
+    jira_401 = (401, "text/html;charset=utf-8", realm, True, True, False, False, False)
+    rows = [
+        ("GET", "/wiki%2Frest/api/space", {}, jira_401),
+        ("GET", "/wiki%2Frest/api/space", admin_h, jira_401),
+        ("GET", "/wiki%2frest/api/space", {}, jira_401),
+        ("GET", "/wiki%2frest/api/space", admin_h, jira_401),
+        ("GET", "//wiki%2Frest/api/space", admin_h, jira_401),
+        ("GET", "/wiki%2Frest", {}, jira_401),
+        ("GET", "/wiki%2Frest/", admin_h, jira_401),
+        ("GET", "/wiki%2Frest/api/space", {"Accept": "application/json"}, jira_401),
+        ("GET", "/wiki%2Frest/api/space", {"Authorization": "Basic !!!"}, jira_401),
+        ("GET", "/wiki%2Frest/api/space", {"Authorization": "Bearer usr-nope"}, jira_401),
+        ("HEAD", "/wiki%2Frest/api/space", admin_h, jira_401),
+        # Controls that must keep reaching their own handler or front-door refusal.
+        ("GET", "/rest%2Fapi/3/serverInfo", {}, (200, "application/json;charset=UTF-8")),
+        ("GET", "/wiki/rest/api/space", {}, (403, "application/json")),
+        ("GET", "/wiki/rest/api/space", admin_h, (200, "application/json")),
+        ("GET", "/wiki%2Frestx/api/space", admin_h, (404, "text/html;charset=UTF-8")),
+        ("GET", "/wiki%2Fnope", {}, (302, None)),
+        ("GET", "/WIKI%2Frest/api/space", admin_h, (404, "text/html;charset=utf-8")),
+        ("GET", "/wiki%2Frest/api/space%5Cx", admin_h, (400, _TOMCAT_PAGE)),
+        ("GET", "/wiki%2Frest/api/space;x", admin_h, (400, _EDGE_PAGE)),
+    ]
+    expected = {
+        (method, path, tuple(headers.items())): want for method, path, headers, want in rows
+    }
+    got = {}
+    lengths = {}
+    for method, path, headers, want in rows:
+        r = client.request(method, f"/atlassian{path}", headers=headers, follow_redirects=False)
+        if len(want) == 2:
+            got[method, path, tuple(headers.items())] = (
+                r.status_code,
+                r.headers.get("content-type"),
+            )
+            continue
+        got[method, path, tuple(headers.items())] = (
+            r.status_code,
+            r.headers.get("content-type"),
+            r.headers.get("www-authenticate"),
+            "x-arequestid" in r.headers,
+            r.headers.get("timing-allow-origin") == "*",
+            "x-confluence-request-time" in r.headers,
+            "x-aaccountid" in r.headers,
+            "x-ratelimit-limit" in r.headers,
+        )
+        if method == "HEAD":
+            assert r.content == b""
+            lengths["HEAD"] = r.headers.get("content-length")
+        elif method == "GET" and path == "/wiki%2Frest/api/space" and headers == admin_h:
+            lengths["GET"] = str(len(r.content))
+            assert r.content
+    assert got == expected
+    assert lengths["HEAD"] == lengths["GET"]
+
+
 # --- a write on a served path: the operation's own answer, not a 405 -------------------------
 
 

@@ -10810,6 +10810,28 @@ def _jira_unauthenticated(request: Request) -> Response:
     )
 
 
+_JIRA_WEB_UNAUTHORIZED = (
+    "<!DOCTYPE html><html><head><title>Unauthorized</title></head>"
+    "<body><p>Authentication is required to access this resource.</p></body></html>"
+)
+
+
+def encoded_wiki_rest_unauthenticated(request: Request) -> Response:
+    """Jira's web app 401 for a path sent with ``wiki%2Frest`` or ``wiki%2frest`` as its first
+    segment (``errors.atlassian.is_encoded_wiki_rest`` records the measurement): 401
+    ``text/html;charset=utf-8`` with Jira's ``WWW-Authenticate`` and a short page of Backlot's own
+    in place of real's 66,774-byte one."""
+    realm = quote(_site(request), safe="")
+    return Response(
+        _JIRA_WEB_UNAUTHORIZED,
+        status_code=401,
+        headers={
+            "Content-Type": errors_atlassian.JIRA_SITE_HTML_MEDIA_TYPE,
+            "WWW-Authenticate": f'OAuth realm="{realm}"',
+        },
+    )
+
+
 def _jira_media_refusal(
     request: Request, operation: str | None
 ) -> errors_atlassian.AtlassianError | None:
@@ -11803,7 +11825,9 @@ def request_ids(request: Request) -> dict[str, str]:
     seed = f"atl:{request.method} {request.url.path}?{request.url.query}"
     request_id = synth._uuid_from(seed)
     ids = {"atl-request-id": request_id, "atl-traceid": request_id.replace("-", "")}
-    if not errors_atlassian.is_confluence(request.url.path):
+    if not errors_atlassian.is_confluence(request.url.path) or request.scope.get(
+        "atlassian_encoded_wiki_rest"
+    ):
         ids["x-arequestid"] = synth._digest("arequestid:" + seed)[:32]
     return ids
 
@@ -12002,6 +12026,10 @@ def _origin_headers(request: Request, status_code: int) -> dict[str, str]:
             return _gateway_headers(request)
         return dict(_EDGE) if layer == "cdn edge" else {}
     headers = {**request_ids(request), **_EDGE}
+    if request.scope.get("atlassian_encoded_wiki_rest"):
+        # Answered ahead of the application as Jira's web app: Jira's request id and
+        # `timing-allow-origin` beside the gateway's, with no Confluence or route-quota headers.
+        return {**headers, "timing-allow-origin": "*"}
     if errors_atlassian.is_confluence(path):
         # The search's GET/HEAD 200, 400, 403 and 404 carry the pair; Tomcat's 401 and the
         # refusal of an `Accept` do not (2026-10-13).

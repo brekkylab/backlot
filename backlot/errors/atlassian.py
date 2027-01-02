@@ -223,6 +223,23 @@ def is_confluence(path: str) -> bool:
     return path == WIKI or path.startswith(f"{WIKI}/")
 
 
+def is_encoded_wiki_rest(raw_path: str) -> bool:
+    """Whether ``raw_path`` as sent has ``wiki%2Frest`` or ``wiki%2frest`` as its first segment
+    under ``/atlassian``.
+
+    Measured on Atlassian Cloud on 2026-10-13 over ``http.client``: ``GET /wiki%2Frest/api/space``
+    (with no credential and with one) and ``GET /wiki%2frest/api/space`` (with one) go to Jira
+    rather than Confluence because the gateway reads the path as sent, and Jira answers them with
+    its web app's 401 page (``text/html;charset=utf-8``, ``x-arequestid`` and Jira's
+    ``WWW-Authenticate``).
+    """
+    collapsed = re.sub("/{2,}", "/", raw_path)
+    if not owns(collapsed):
+        return False
+    first = _instance(collapsed).removeprefix("/").split("/", 1)[0]
+    return first in ("wiki%2Frest", "wiki%2frest")
+
+
 #: What real Jira puts on a JSON body. Measured on a live Jira Cloud site, 2026-09-15 and
 #: 2026-09-18: `serverInfo` (with and without a credential), `issueLinkType`, `project/search`, the
 #: 404 for an unknown issue under both mounts, the 400 for an unparseable JQL. No space after the

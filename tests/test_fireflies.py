@@ -1140,6 +1140,7 @@ def test_fireflies_date_selects_a_day_and_the_singular_email_filters_narrow(clie
         "toDate: 1775142000": meetings,
         "fromDate: 1775836800000.5": meetings,
         'fromDate: "2026-04-10T16:00:00Z"': {"April all-hands", "Board pre-read walkthrough"},
+        'fromDate: "2026-04-10T16:00:00.001Z"': {"Board pre-read walkthrough"},
         'toDate: "2026-04-02T15:00:00Z"': {"Acme x Northwind — latency discovery"},
         "date: 1775836800000, toDate: 1775142000000": {"April all-hands"},
         'date: 1775836800000, toDate: "2026-04-02T15:00:00Z"': set(),

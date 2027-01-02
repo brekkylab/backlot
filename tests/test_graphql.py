@@ -716,6 +716,8 @@ _V8_DATES = {
     "\u00a0Apr\u202f2\ufeff2026": "2026-04-02T00:00:00",
     "Apr 2 2026\0x": "2026-04-02T00:00:00",
     "\uff12 Apr": None,
+    "Apr 2 2026\u2028": None,
+    "\u2029Apr 2 2026": None,
     "": None,
 }
 
@@ -737,7 +739,7 @@ def _date_texts():
     rng = random.Random(20261021)
     pieces = "0 1 9 12 24 31 32 60 99 1999 2026 002026 10000 1234567890 Jan sept Mon AM pm Z utc"
     pieces = pieces.split() + "EST T x 10:00 23:59:59 24:00 +0530 -01:00 \u00e9 (a(1)) ( )".split()
-    pieces += [" ", "-", ":", "/", ",", ".", "+", "\t", "\u00a0", "\0"] * 3
+    pieces += [" ", "-", ":", "/", ",", ".", "+", "\t", "\u00a0", "\u2028", "\0"] * 3
     yield from _V8_DATES
     for _ in range(10000):
         yield "".join(rng.choices(pieces, k=rng.randint(1, 8)))

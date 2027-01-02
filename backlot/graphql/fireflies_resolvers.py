@@ -68,21 +68,13 @@ def clamp_skip(value) -> int:
     return max(0, n)
 
 
-def to_epoch_seconds(value) -> int | None:
-    """Return the transcript range bound in Unix seconds, or None for no bound.
+def to_epoch_millis(value) -> int | None:
+    """Return the transcript range bound in Unix milliseconds, or None for no bound.
 
-    On 2026-10-21 api.fireflies.ai accepted numeric fromDate and toDate without filtering, even for
-    a transcript's millisecond timestamp, and read a string as V8's ``new Date()`` does ("2027",
-    "Jan 1 2027", "Sep 20 2026"). The zone it reads one that names none in was not measured."""
-    ms = v8_date.parse(value) if isinstance(value, str) else None
-    return None if ms is None else ms // 1000
-
-
-def _past_last_year(ts: int | None) -> bool:
-    """On api.fireflies.ai, transcripts answered a field error for fromDate "10000",
-    "100000", "275760" and "+010000-01-01" and toDate "275760", but served "9999" and
-    "9999-12-31" (2026-10-21)."""
-    return ts is not None and ts > _DATE_SERVED[1] // 1000
+    api.fireflies.ai accepted numeric fromDate and toDate without filtering, even for a
+    transcript's millisecond timestamp (2026-10-21), and reads a string as V8's ``new Date()``
+    does, ISO 8601 or not, in UTC where it names no zone (2027-01-02)."""
+    return v8_date.parse(value) if isinstance(value, str) else None
 
 
 def _millis(ts) -> float | None:
@@ -488,10 +480,15 @@ def _utf8_len(units: str) -> int | None:
     return len(text.encode("utf-8"))
 
 
-def _not_a_js_date(value) -> bool:
-    """Whether real refuses ``value`` as a date. On 2026-10-21 api.fireflies.ai refused the strings
-    V8's ``new Date()`` reads as an Invalid Date, 37 of the 98 sent, and no number or boolean."""
-    return isinstance(value, str) and v8_date.parse(value) is None
+def _not_a_search_date(value) -> bool:
+    """Whether real refuses ``value`` as fromDate or toDate: a string V8's ``new Date()`` reads as
+    an Invalid Date, or as an instant outside the UTC years 0000 to 9999. "-000001-12-31", "10000"
+    and "9999-12-31T23:59:59-01:00" were refused, and "0000-01-01" and "9999-12-31T23:59:59.999Z"
+    served, as every number and boolean was (api.fireflies.ai, 2027-01-02)."""
+    if not isinstance(value, str):
+        return False
+    ms = v8_date.parse(value)
+    return ms is None or not _DATE_SERVED[0] <= ms <= _DATE_SERVED[1]
 
 
 _SCOPE_ENUM = "scope must be one of the following values: title, sentences, all"
@@ -540,8 +537,9 @@ def _validate_transcripts(arguments):
         if math.isinf(date):
             add("date", "isNumber", "date must be a number conforming to the specified constraints")
     for name in ("fromDate", "toDate"):
-        if _not_a_js_date(arguments[name]):
-            add(name, "isDate", f"{name} must be a Date instance")
+        if _not_a_search_date(arguments[name]):
+            message = f"{name} must be a valid date with a four-digit UTC year"
+            add(name, "IsTranscriptSearchDate", message)
     limit, skip = arguments["limit"], arguments["skip"]
     if limit is not None:
         if limit <= 0:
@@ -635,10 +633,11 @@ def resolve_transcripts(
     organizers = [*(organizers or []), *([organizer_email] if organizer_email else [])]
     participants = [*(participants or []), *([participant_email] if participant_email else [])]
 
-    from_ts = to_epoch_seconds(fromDate)
-    to_ts = to_epoch_seconds(toDate)
-    if _past_last_year(from_ts) or _past_last_year(to_ts):
-        raise _service_unavailable(ctx)
+    # Transcripts are stored by the second, so `fromDate` rounds up: real served the one at T for
+    # T and not for a millisecond after it (2027-01-02).
+    from_ms, to_ms = to_epoch_millis(fromDate), to_epoch_millis(toDate)
+    from_ts = None if from_ms is None else -(-from_ms // 1000)
+    to_ts = None if to_ms is None else to_ms // 1000
     if date is not None:
         ms = math.trunc(date)
         if not _DATE_SERVED[0] <= ms <= _DATE_SERVED[1]:
@@ -887,5 +886,5 @@ __all__ = [
     "PAGE_MAX",
     "clamp_limit",
     "clamp_skip",
-    "to_epoch_seconds",
+    "to_epoch_millis",
 ]

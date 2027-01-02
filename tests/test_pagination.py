@@ -418,18 +418,18 @@ def test_fireflies_skip_is_never_negative():
 
 
 def test_fireflies_datetime_bounds_ignore_numbers_and_parse_iso_strings():
-    from backlot.graphql.fireflies_resolvers import to_epoch_seconds
+    from backlot.graphql.fireflies_resolvers import to_epoch_millis
 
-    assert to_epoch_seconds("2026-04-02T15:00:00Z") == 1775142000
-    assert to_epoch_seconds("2026-04-02T15:00:00+00:00") == 1775142000
-    assert to_epoch_seconds(1775142000) is None  # seconds
-    assert to_epoch_seconds(1775142000000) is None  # milliseconds
-    assert to_epoch_seconds("0000") == -62167219200
-    assert to_epoch_seconds("0001") == -62135596800
-    assert to_epoch_seconds("1970") == 0
-    assert to_epoch_seconds("1775142000") is None  # no date, which real refuses
-    assert to_epoch_seconds(None) is None
-    assert to_epoch_seconds("not a date") is None
+    assert to_epoch_millis("2026-04-02T15:00:00Z") == 1775142000000
+    assert to_epoch_millis("2026-04-02T15:00:00+00:00") == 1775142000000
+    assert to_epoch_millis(1775142000) is None  # seconds
+    assert to_epoch_millis(1775142000000) is None  # milliseconds
+    assert to_epoch_millis("0000") == -62167219200000
+    assert to_epoch_millis("0001") == -62135596800000
+    assert to_epoch_millis("1970") == 0
+    assert to_epoch_millis("1775142000") is None  # no date, which real refuses
+    assert to_epoch_millis(None) is None
+    assert to_epoch_millis("not a date") is None
 
 
 def test_fireflies_offset_walk_visits_every_transcript_once(db):

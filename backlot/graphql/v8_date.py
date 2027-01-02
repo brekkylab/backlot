@@ -14,7 +14,8 @@ import re
 from backlot.graphql.body import JS_SPACE
 
 _LAST_MS = 8_640_000_000_000_000  # either side of 1970, the last instant a JavaScript date holds
-_SPACE = re.compile(f"[{JS_SPACE}]")
+# JavaScript's white space but the line and paragraph separators, which V8 reads as part of a word.
+_SPACE = re.compile(rf"(?![\u2028\u2029])[{JS_SPACE}]")
 
 # An ISO 8601 date, each number of it a whole run of digits, and what may follow it to the end.
 _ISO_DATE = re.compile(

@@ -5725,3 +5725,551 @@ def test_notion_search_matches_a_prefix_of_a_title_word(tmp_path):
         "cursor": (200, [sprint]),
         "Pay for ava": (200, []),
     }
+
+
+def test_notion_data_source_query_applies_filter_and_sorts(tmp_path):
+    db_rec = {
+        "source_type": "notion",
+        "doc_id": "nq-db",
+        "teamspace": "engineering",
+        "group": "engineering",
+        "title": "Tasks",
+        "subtype": "database",
+        "content": "Tasks",
+        "properties": {
+            "Name": {"title": {}},
+            "Status": {"select": {"options": [{"name": "Todo"}, {"name": "Done"}]}},
+            "Points": {"number": {}},
+            "Done": {"checkbox": {}},
+            "Tags": {"type": "multi_select"},
+            "Due": {"type": "date"},
+            "Created": {"type": "created_time"},
+            "Author": {"type": "created_by"},
+        },
+        "created": "2026-01-01T00:00:00Z",
+        "updated": "2026-01-01T00:00:00Z",
+        "visibility": "public",
+        "author_email": "ava@acme.com",
+        "author_name": "Ava",
+        "author_groups": ["engineering"],
+    }
+
+    def row(doc_id, title, props, created, updated=None, author="ava@acme.com"):
+        return {
+            "source_type": "notion",
+            "doc_id": doc_id,
+            "teamspace": "engineering",
+            "group": "engineering",
+            "title": title,
+            "subtype": "page",
+            "parent": "nq-db",
+            "content": title,
+            "properties": props,
+            "created": created,
+            "updated": updated or created,
+            "visibility": "public",
+            "author_email": author,
+            "author_name": author,
+            "author_groups": ["engineering"],
+        }
+
+    records = [
+        db_rec,
+        row(
+            "nq-a",
+            "Alpha fix",
+            {"Status": "Todo", "Points": 5, "Done": False, "Tags": ["backend"], "Due": -86400},
+            "2026-01-02T00:00:00Z",
+        ),
+        row(
+            "nq-b",
+            "Beta doc",
+            {"Status": "Done", "Points": 3, "Done": True, "Tags": ["docs", "backend"]},
+            "2026-01-04T00:00:00Z",
+            author="hana@acme.com",
+        ),
+        row(
+            "nq-c",
+            "Gamma task",
+            {"Status": "Todo", "Points": 8, "Done": False, "Tags": [], "Due": "2026-01-03"},
+            "2026-01-03T00:00:30Z",
+        ),
+        row(
+            "nq-d",
+            "Delta empty",
+            {"Status": "Done"},
+            "2026-01-05T00:00:00Z",
+        ),
+        row(
+            "nq-e",
+            "Epsilon zero",
+            {"Points": 0, "Done": False},
+            "2026-01-06T00:00:00Z",
+        ),
+    ]
+    a, b, c, d, e = (synth.notion_id(x) for x in ("nq-a", "nq-b", "nq-c", "nq-d", "nq-e"))
+    ds = synth.notion_data_source_id("nq-db")
+    db_id = synth.notion_id("nq-db")
+    ava_id = synth.notion_user_id("ava@acme.com")
+    cases = [
+        ("select miss", {"filter": {"property": "Status", "select": {"equals": "Nope"}}}, []),
+        (
+            "select equals null",
+            {"filter": {"property": "Status", "select": {"equals": None}}},
+            [],
+        ),
+        ("select hit", {"filter": {"property": "Status", "select": {"equals": "Todo"}}}, [a, c]),
+        (
+            "select does_not_equal",
+            {"filter": {"property": "Status", "select": {"does_not_equal": "Todo"}}},
+            [d, b, e],
+        ),
+        (
+            "number equals",
+            {"filter": {"property": "Points", "number": {"equals": 5}}},
+            [a],
+        ),
+        (
+            "number zero equals",
+            {"filter": {"property": "Points", "number": {"equals": 0}}},
+            [e],
+        ),
+        (
+            "number zero is_empty false",
+            {"filter": {"property": "Points", "number": {"is_empty": True}}},
+            [d],
+        ),
+        (
+            "number zero is_not_empty",
+            {"filter": {"property": "Points", "number": {"is_not_empty": True, "equals": 0}}},
+            [e],
+        ),
+        (
+            "number gte",
+            {"filter": {"property": "Points", "number": {"greater_than_or_equal_to": 5}}},
+            [a, c],
+        ),
+        (
+            "title by key",
+            {"filter": {"property": "title", "title": {"starts_with": "Alpha"}}},
+            [a],
+        ),
+        (
+            "title by Name",
+            {"filter": {"property": "Name", "title": {"contains": "Beta"}}},
+            [b],
+        ),
+        (
+            "checkbox true",
+            {"filter": {"property": "Done", "checkbox": {"equals": True}}},
+            [b],
+        ),
+        (
+            "checkbox false not empty",
+            {"filter": {"property": "Done", "checkbox": {"is_not_empty": True, "equals": False}}},
+            [a, c, e],
+        ),
+        (
+            "multi_select contains",
+            {"filter": {"property": "Tags", "multi_select": {"contains": "backend"}}},
+            [a, b],
+        ),
+        (
+            "multi_select does_not_contain",
+            {"filter": {"property": "Tags", "multi_select": {"does_not_contain": "backend"}}},
+            [d, c, e],
+        ),
+        (
+            "multi_select is_empty",
+            {"filter": {"property": "Tags", "multi_select": {"is_empty": True}}},
+            [d, c, e],
+        ),
+        (
+            "date pre-1970 epoch",
+            {"filter": {"property": "Due", "date": {"before": "1970-01-01T00:00:00Z"}}},
+            [a],
+        ),
+        (
+            "date is_empty with bogus fails closed",
+            {"filter": {"property": "Due", "date": {"is_empty": True, "bogus": 1}}},
+            [],
+        ),
+        (
+            "date is_not_empty combined with after",
+            {"filter": {"property": "Due", "date": {"is_empty": False, "after": "2026-01-01"}}},
+            [c],
+        ),
+        (
+            "nested compound",
+            {
+                "filter": {
+                    "and": [
+                        {"property": "Status", "select": {"equals": "Todo"}},
+                        {
+                            "or": [
+                                {"property": "Points", "number": {"greater_than": 6}},
+                                {"property": "Name", "title": {"equals": "Alpha fix"}},
+                            ]
+                        },
+                    ]
+                }
+            },
+            [a, c],
+        ),
+        (
+            "compound ignores sibling property",
+            {
+                "filter": {
+                    "and": [{"property": "Points", "number": {"equals": 5}}],
+                    "property": "Nope",
+                }
+            },
+            [a],
+        ),
+        (
+            "compound and plus or",
+            {
+                "filter": {
+                    "and": [{"property": "Status", "select": {"equals": "Todo"}}],
+                    "or": [{"property": "Points", "number": {"equals": 5}}],
+                }
+            },
+            [a],
+        ),
+        (
+            "timestamp minute-truncated equals",
+            {
+                "filter": {
+                    "timestamp": "created_time",
+                    "created_time": {"equals": "2026-01-03T00:00:00Z"},
+                }
+            },
+            [c],
+        ),
+        (
+            "timestamp date-only equals",
+            {
+                "filter": {
+                    "timestamp": "created_time",
+                    "created_time": {"equals": "2026-01-03"},
+                }
+            },
+            [c],
+        ),
+        (
+            "timestamp offset equals",
+            {
+                "filter": {
+                    "timestamp": "created_time",
+                    "created_time": {"equals": "2026-01-03T02:00:00+02:00"},
+                }
+            },
+            [c],
+        ),
+        (
+            "timestamp after excludes sub-minute row",
+            {
+                "filter": {
+                    "timestamp": "created_time",
+                    "created_time": {"after": "2026-01-03T00:00:00Z"},
+                }
+            },
+            [d, b, e],
+        ),
+        (
+            "property created_time",
+            {
+                "filter": {
+                    "property": "Created",
+                    "created_time": {"equals": "2026-01-03T00:00:00Z"},
+                }
+            },
+            [c],
+        ),
+        (
+            "property created_by",
+            {
+                "filter": {
+                    "property": "Author",
+                    "created_by": {"contains": ava_id},
+                }
+            },
+            [d, a, c, e],
+        ),
+        (
+            "empty and",
+            {"filter": {"and": []}},
+            [d, a, c, b, e],
+        ),
+        (
+            "empty or",
+            {"filter": {"or": []}},
+            [],
+        ),
+        (
+            "sort Points desc missing last",
+            {"sorts": [{"property": "Points", "direction": "descending"}]},
+            [c, a, b, e, d],
+        ),
+        (
+            "sort Points asc missing last",
+            {"sorts": [{"property": "Points", "direction": "ascending"}]},
+            [e, b, a, c, d],
+        ),
+        (
+            "sort created_time asc",
+            {"sorts": [{"timestamp": "created_time", "direction": "ascending"}]},
+            [a, c, b, d, e],
+        ),
+        (
+            "multi sort Status asc Points desc",
+            {
+                "sorts": [
+                    {"property": "Status", "direction": "ascending"},
+                    {"property": "Points", "direction": "descending"},
+                ]
+            },
+            [b, d, c, a, e],
+        ),
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    with client_for(settings) as client:
+        headers = {
+            "Authorization": f"Bearer {settings.admin_token}",
+            "Notion-Version": DATA_SOURCES_VERSION,
+        }
+        legacy_headers = {
+            "Authorization": f"Bearer {settings.admin_token}",
+            "Notion-Version": "2022-06-28",
+        }
+        answered = {}
+        for label, body, _want in cases:
+            r = client.post(f"/notion/v1/data_sources/{ds}/query", json=body, headers=headers)
+            answered[label] = (r.status_code, [item["id"] for item in r.json()["results"]])
+        legacy = client.post(
+            f"/notion/v1/databases/{db_id}/query",
+            json={
+                "filter": {"property": "Status", "select": {"equals": "Todo"}},
+                "sorts": [{"property": "Points", "direction": "descending"}],
+            },
+            headers=legacy_headers,
+        )
+        answered["legacy databases query"] = (
+            legacy.status_code,
+            [item["id"] for item in legacy.json()["results"]],
+        )
+        p1 = client.post(
+            f"/notion/v1/data_sources/{ds}/query?filter_properties=title",
+            json={"sorts": [{"property": "Points", "direction": "descending"}], "page_size": 2},
+            headers=headers,
+        ).json()
+        p2 = client.post(
+            f"/notion/v1/data_sources/{ds}/query",
+            json={
+                "sorts": [{"property": "Points", "direction": "descending"}],
+                "page_size": 2,
+                "start_cursor": p1["next_cursor"],
+            },
+            headers=headers,
+        ).json()
+        bare = client.post(
+            f"/notion/v1/data_sources/{ds}/query",
+            json={
+                "filter": {"property": "Status", "select": {"equals": "Todo"}},
+                "sorts": [{"property": "Points", "direction": "descending"}],
+                "start_cursor": a,
+            },
+            headers=headers,
+        ).json()
+        answered["paged"] = (
+            [x["id"] for x in p1["results"]],
+            p1["has_more"],
+            [x["id"] for x in p2["results"]],
+            p2["has_more"],
+            [x["id"] for x in bare["results"]],
+        )
+    assert answered == {
+        **{label: (200, want) for label, _body, want in cases},
+        "legacy databases query": (200, [c, a]),
+        "paged": ([c, a], True, [b, e], True, [a]),
+    }
+
+
+def test_notion_query_sort_and_name_precedence_edge_cases(tmp_path):
+    from backlot.routers import notion as notion_router
+
+    big = 10**310
+    p53 = 2**53
+    records = [
+        {
+            "source_type": "notion",
+            "doc_id": "ne-db",
+            "subtype": "database",
+            "title": "Mixed",
+            "properties": {
+                "Name": {"type": "rich_text"},
+                "Val": {"type": "number"},
+                "Due": {"type": "date"},
+            },
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        },
+        {
+            "source_type": "notion",
+            "doc_id": "ne-1",
+            "parent": "ne-db",
+            "title": "TitleOne",
+            "properties": {"Name": "zeta"},
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        },
+        {
+            "source_type": "notion",
+            "doc_id": "ne-2",
+            "parent": "ne-db",
+            "title": "TitleTwo",
+            "properties": {"Name": "Beta", "Val": False, "Due": 1e20},
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        },
+        {
+            "source_type": "notion",
+            "doc_id": "ne-3",
+            "parent": "ne-db",
+            "title": "TitleThree",
+            "properties": {"Name": "alpha", "Val": 1},
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        },
+        {
+            "source_type": "notion",
+            "doc_id": "ne-4",
+            "parent": "ne-db",
+            "title": "TitleFour",
+            "properties": {"Name": "gamma", "Val": True},
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        },
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    ds = synth.notion_data_source_id("ne-db")
+    n1, n2, n3, n4 = (synth.notion_id(x) for x in ("ne-1", "ne-2", "ne-3", "ne-4"))
+    with client_for(settings) as client:
+        headers = {
+            "Authorization": f"Bearer {settings.admin_token}",
+            "Notion-Version": DATA_SOURCES_VERSION,
+        }
+        mixed_sort = client.post(
+            f"/notion/v1/data_sources/{ds}/query",
+            json={"sorts": [{"property": "Val", "direction": "ascending"}]},
+            headers=headers,
+        )
+        name_filter = client.post(
+            f"/notion/v1/data_sources/{ds}/query?filter_properties=Name",
+            json={
+                "filter": {"property": "Name", "rich_text": {"equals": "Beta"}},
+                "sorts": [{"property": "Name", "direction": "ascending"}],
+            },
+            headers=headers,
+        )
+        bad_date = client.post(
+            f"/notion/v1/data_sources/{ds}/query",
+            json={"filter": {"property": "Due", "date": {"after": "2020-01-01"}}},
+            headers=headers,
+        )
+    assert mixed_sort.status_code == 200
+    assert [x["id"] for x in mixed_sort.json()["results"]] == [n2, n4, n3, n1]
+    assert name_filter.status_code == 200
+    assert [(x["id"], list(x["properties"])) for x in name_filter.json()["results"]] == [
+        (n2, ["Name"])
+    ]
+    assert bad_date.status_code == 200 and bad_date.json()["results"] == []
+    assert notion_router._parse_date_value(float("nan")) is None
+    assert notion_router._parse_date_value(1e20) is None
+    assert sorted([big, p53 + 1, p53], key=notion_router._sort_key) == [p53, p53 + 1, big]
+    db_row = {"properties": '{"Name": {"type": "rich_text"}, "Val": {"type": "number"}}'}
+    nan_rows = [
+        {
+            "id": "a",
+            "title": "a",
+            "properties": '{"Name": "zeta", "Val": 5}',
+            "created_ts": 0,
+            "updated_ts": 0,
+        },
+        {
+            "id": "b",
+            "title": "b",
+            "properties": '{"Name": "Beta", "Val": NaN}',
+            "created_ts": 0,
+            "updated_ts": 0,
+        },
+        {
+            "id": "c",
+            "title": "c",
+            "properties": '{"Name": "alpha", "Val": 1}',
+            "created_ts": 0,
+            "updated_ts": 0,
+        },
+    ]
+    assert [
+        r["id"]
+        for r in notion_router._filter_and_sort_rows(
+            nan_rows, None, [{"property": "Val", "direction": "ascending"}], db_row
+        )
+    ] == ["c", "a", "b"]
+    assert [
+        r["id"]
+        for r in notion_router._filter_and_sort_rows(
+            nan_rows, None, [{"property": "Name", "direction": "ascending"}], db_row
+        )
+    ] == ["c", "b", "a"]
+
+
+@pytest.mark.parametrize("principal", ["admin", "ava@acme.com"])
+def test_notion_query_filter_and_sorts_keeps_private_rows_behind_acl(tmp_path, principal):
+    records = [
+        {
+            "source_type": "notion",
+            "doc_id": "acl-db",
+            "subtype": "database",
+            "title": "Tasks",
+            "properties": {"Status": {"type": "select"}, "Points": {"type": "number"}},
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        },
+        {
+            "source_type": "notion",
+            "doc_id": "acl-pub",
+            "parent": "acl-db",
+            "title": "Public",
+            "properties": {"Status": "Todo", "Points": 1},
+            "author_email": "ava@acme.com",
+            "visibility": "public",
+        },
+        {
+            "source_type": "notion",
+            "doc_id": "acl-priv",
+            "parent": "acl-db",
+            "title": "Private",
+            "properties": {"Status": "Todo", "Points": 9},
+            "author_email": "hana@acme.com",
+            "visibility": "private",
+        },
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+    token = settings.admin_token if principal == "admin" else tok(tokens, principal)
+    ds = synth.notion_data_source_id("acl-db")
+    pub_id, priv_id = synth.notion_id("acl-pub"), synth.notion_id("acl-priv")
+    with client_for(settings) as client:
+        r = client.post(
+            f"/notion/v1/data_sources/{ds}/query",
+            json={
+                "filter": {"property": "Status", "select": {"equals": "Todo"}},
+                "sorts": [{"property": "Points", "direction": "descending"}],
+            },
+            headers={"Authorization": f"Bearer {token}", "Notion-Version": DATA_SOURCES_VERSION},
+        )
+    assert r.status_code == 200
+    want = [priv_id, pub_id] if principal == "admin" else [pub_id]
+    assert [item["id"] for item in r.json()["results"]] == want

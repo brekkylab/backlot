@@ -342,6 +342,15 @@ async def batch(request: Request, api: str = "", version: str = "") -> Response:
     # the email parser needs the Content-Type (with the boundary) as a header to split the parts
     parsed = BytesParser().parsebytes(b"Content-Type: " + ctype.encode() + b"\r\n\r\n" + raw)
     if not parsed.is_multipart():
+        if api == "drive" and version == "v3":
+            # Measured on www.googleapis.com on 2026-10-30 (UTC): a Drive batch body holding no
+            # part answered this 400 on `application/json; charset=UTF-8`, 387 bytes.
+            message = (
+                "Failed to parse batch request, error:  0 items. "
+                f"Received batch body: ({len(raw)}) bytes redacted"
+            )
+            error = gerr.GoogleError(400, message, reason="invalidQuery", status="INVALID_ARGUMENT")
+            return gerr.respond(gerr.http_body("/drive/v3", error), status_code=400)
         return Response("not multipart/mixed", status_code=400)
 
     import httpx  # lazy: keep httpx out of app-import so a runtime image lacking it degrades only
@@ -762,7 +771,7 @@ def _is_me(user_id: str) -> bool:
     return user_id.lower() == "me"
 
 
-def _refuse_another_mailbox(caller: Caller, user_id: str) -> None:
+def _refuse_another_mailbox(request: Request, caller: Caller, user_id: str) -> None:
     """Refuse a user's token a `userId` that names a mailbox not its own.
 
     A user's token reads its own mailbox only, named `me` (:func:`_is_me`) or by its own address in
@@ -780,6 +789,15 @@ def _refuse_another_mailbox(caller: Caller, user_id: str) -> None:
     and a page token that does not parse. The admin token stands for a domain-wide-delegated
     service account and reads any mailbox; real's answer to one was not measured, since only a
     domain's administrator can grant the delegation."""
+    # Measured on gmail.googleapis.com, 2026-10-30 (UTC), with a token carrying `gmail.readonly`:
+    # a `userId` holding an escape that does not decode to UTF-8, `nope%80x` and `me%80`, answered
+    # 403 `Invalid user id specified in request/Delegation denied` with reason `forbidden`.
+    raw = request.scope.get("raw_path") or b""
+    prefix = b"/gmail/v1/users/"
+    if raw.startswith(prefix):
+        sent = raw[len(prefix) :].split(b"/", 1)[0]
+        if sent and not utf8_escapes.decodes(sent):
+            raise gerr.invalid_user_id()
     if caller.email is None or _is_me(user_id) or user_id.lower() == caller.email.lower():
         return
     local, at, domain = user_id.partition("@")
@@ -1003,7 +1021,7 @@ async def gmail_profile(user_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
     mask = _gmail_mask(request, _GMAIL_PROFILE)
-    _refuse_another_mailbox(caller, user_id)
+    _refuse_another_mailbox(request, caller, user_id)
     gerr.refuse_media_alt(request)
     # A concrete mailbox (``me`` -> caller.email, or an explicit address) if we have one;
     # otherwise the admin/service identity — never echo the raw ``me`` path segment.
@@ -1076,7 +1094,7 @@ def _label_obj(lid: str, counts: tuple[int, int] | None = None) -> dict:
 async def gmail_labels(user_id: str, request: Request):
     caller = _require(request)
     mask = _gmail_mask(request, {"labels": _GMAIL_LABEL})
-    _refuse_another_mailbox(caller, user_id)
+    _refuse_another_mailbox(request, caller, user_id)
     gerr.refuse_media_alt(request)
     return _gmail_response({"labels": [_label_obj(lid) for lid in _SYSTEM_LABELS]}, mask)
 
@@ -1088,7 +1106,7 @@ async def gmail_label_get(user_id: str, label_id: str, request: Request):
     conn = auth.conn(request)
     caller = _require(request)
     mask = _gmail_mask(request, _GMAIL_LABEL)
-    _refuse_another_mailbox(caller, user_id)
+    _refuse_another_mailbox(request, caller, user_id)
     if label_id not in _SYSTEM_LABELS:
         raise gerr.not_found_entity()
     gerr.refuse_media_alt(request)
@@ -4123,7 +4141,7 @@ async def gmail_messages_list(user_id: str, request: Request):
     caller = _require(request)
     sizes = _gmail_max_results(request)
     mask = _gmail_mask(request, {**_GMAIL_PAGE, "messages": _GMAIL_MESSAGE})
-    _refuse_another_mailbox(caller, user_id)
+    _refuse_another_mailbox(request, caller, user_id)
     ids = auth.visible_ids(request, caller)
     mailbox = _mailbox_container(conn, caller, user_id)  # None = all mailboxes
     limit, offset = _gmail_page(request, "messages", sizes)
@@ -4163,7 +4181,7 @@ async def gmail_messages_get(user_id: str, msg_id: str, request: Request):
     caller = _require(request)
     fmt = _gmail_format(request, "messages")
     mask = _gmail_mask(request, _GMAIL_MESSAGE)
-    _refuse_another_mailbox(caller, user_id)
+    _refuse_another_mailbox(request, caller, user_id)
     ids = auth.visible_ids(request, caller)
     row = _gmail_doc(conn, ids, msg_id)
     if row is None:
@@ -4193,7 +4211,7 @@ async def gmail_drafts_list(user_id: str, request: Request):
     caller = _require(request)
     sizes = _gmail_max_results(request)
     mask = _gmail_mask(request, {**_GMAIL_PAGE, "drafts": _GMAIL_DRAFT})
-    _refuse_another_mailbox(caller, user_id)
+    _refuse_another_mailbox(request, caller, user_id)
     limit, offset = _gmail_page(request, "messages", sizes)
     ids = auth.visible_ids(request, caller)
     mailbox = _mailbox_container(conn, caller, user_id)
@@ -4232,7 +4250,7 @@ async def gmail_drafts_get(user_id: str, draft_id: str, request: Request):
     # Gmail checks the message format even when the draft id is unknown.
     fmt = _gmail_format(request, "messages")
     mask = _gmail_mask(request, _GMAIL_DRAFT)
-    _refuse_another_mailbox(caller, user_id)
+    _refuse_another_mailbox(request, caller, user_id)
     ids = auth.visible_ids(request, caller)
     mailbox = _mailbox_container(conn, caller, user_id)
     for ref in store.gmail_drafts(conn, mailbox, ids):
@@ -4265,7 +4283,7 @@ async def gmail_attachment(user_id: str, msg_id: str, att_id: str, request: Requ
     conn = auth.conn(request)
     caller = _require(request)
     mask = _gmail_mask(request, _GMAIL_BODY)
-    _refuse_another_mailbox(caller, user_id)
+    _refuse_another_mailbox(request, caller, user_id)
     ids = auth.visible_ids(request, caller)
     # The path's message id plays no part in the answer, in real Gmail or here: an attachment id
     # is served under the message it belongs to, under another message's id, under a well-formed
@@ -4310,7 +4328,7 @@ async def gmail_threads_list(user_id: str, request: Request):
     caller = _require(request)
     sizes = _gmail_max_results(request)
     mask = _gmail_mask(request, {**_GMAIL_PAGE, "threads": _GMAIL_THREAD})
-    _refuse_another_mailbox(caller, user_id)
+    _refuse_another_mailbox(request, caller, user_id)
     ids = auth.visible_ids(request, caller)
     # The MAILBOX's threads, like messages.list and like real Gmail — not the threads the caller
     # happens to have written in. Scoping by author served a mailbox owner none of the mail they
@@ -4369,7 +4387,7 @@ async def gmail_thread_get(user_id: str, thread_id: str, request: Request):
     caller = _require(request)
     fmt = _gmail_format(request, "threads")
     mask = _gmail_mask(request, _GMAIL_THREAD)
-    _refuse_another_mailbox(caller, user_id)
+    _refuse_another_mailbox(request, caller, user_id)
     ids = auth.visible_ids(request, caller)
     thread_key = _gmail_resolve(thread_id)
     msgs = store.gmail_thread(conn, thread_key, visible_ids=ids)
@@ -4478,7 +4496,7 @@ async def gmail_history_list(user_id: str, request: Request):
     }
     typed = _typed_query(request, readers)
     mask = _gmail_mask(request, _GMAIL_HISTORY)
-    _refuse_another_mailbox(caller, user_id)
+    _refuse_another_mailbox(request, caller, user_id)
     starts = typed["startHistoryId"]
     if not starts or starts[-1] >= 2**63:
         raise gerr.invalid_start_history_id()
@@ -7476,24 +7494,35 @@ def _query_enum(raw: str, field: str, enum: protojson.Enum) -> str:
         raise gerr.invalid_field_value(field, _enum_error(field, enum, raw)) from None
 
 
-# --- the `fields` mask the Sheets and Docs reads apply --------------------------------------------
+# --- the `fields` mask the Sheets, Docs and Slides reads apply ------------------------------------
 
 
 def _google_types() -> dict[str, dict[str, str | None]]:
-    """The messages a Sheets or Docs read answers with and every message they reach, each as its
-    fields and the message each holds (`None` for a scalar, an enum, a map or a list of lists): the
-    `types` `backlot diff` records in the `google_drive` baseline from the discovery documents. A
-    field only Backlot serves is not one a mask may name."""
+    """The messages a Sheets, Docs or Slides read answers with and every message they reach, each
+    as its fields and the message each holds (`None` for a scalar, an enum, a map or a list of
+    lists): the `types` `backlot diff` records in the `google_drive` baseline from the discovery
+    documents, and the Slides discovery document's messages in `data/slides_types.json`. A field
+    only Backlot serves is not one a mask may name."""
     types = json.loads((_BASELINES / "google_drive.json").read_text(encoding="utf-8"))["types"]
+    slides = json.loads(
+        (Path(__file__).resolve().parent.parent / "data" / "slides_types.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    all_types = {**types, **slides}
 
     def held(type_: str) -> str | None:
         name = type_.strip("[]")
-        return name if name in types else None
+        return name if name in all_types else None
 
-    return {
+    fields = {
         name: {f: held(m["type"]) for f, m in entry.get("fields", {}).items() if "type" in m}
         for name, entry in types.items()
     }
+    fields.update(
+        {name: {f: held(t) for f, t in members.items()} for name, members in slides.items()}
+    )
+    return fields
 
 
 _GOOGLE_FIELDS = _google_types()
@@ -7765,9 +7794,21 @@ def _gmask_trim_rows(block: dict) -> None:
         del block["rowData"]
 
 
-@router.get("/slides/v1/presentations/{presentation_id}")
+@router.get(
+    "/slides/v1/presentations/{presentation_id}",
+    openapi_extra={"parameters": [qp("fields")]},
+)
 async def slides_get(presentation_id: str, request: Request):
-    """The presentation as slides: one ``TEXT_BOX`` slide per blank-line-separated block of text."""
+    """The presentation as slides: one ``TEXT_BOX`` slide per blank-line-separated block of text,
+    cut to the `fields` mask it names.
+
+    Measured on slides.googleapis.com, 2026-10-31 (with a Workspace member's `presentations`
+    token): `fields=presentationId` answered the id alone, `fields=nope(` the syntax 400 and
+    `fields=nope` the unknown-path 400, both ahead of a path that does not decode."""
+    _require(request)
+    tree, _ = _gmask_select(
+        gerr.first_repeat(request.query_params, "fields"), "slides.Presentation"
+    )
     row = _editor_doc(request, presentation_id, expect="presentation")
     gerr.refuse_media_alt(request)
     chunks = [c for c in (row["content"] or "").split("\n\n") if c.strip()] or [
@@ -7791,7 +7832,7 @@ async def slides_get(presentation_id: str, request: Request):
         }
         for i, chunk in enumerate(chunks)
     ]
-    return {
+    presentation = {
         "presentationId": presentation_id,
         "title": row["title"],
         "pageSize": {
@@ -7800,6 +7841,7 @@ async def slides_get(presentation_id: str, request: Request):
         },
         "slides": slides,
     }
+    return presentation if tree is None else _gmask_apply(tree, presentation)
 
 
 # Google Workspace native types: subtype -> (mimeType, webView path segment, export content-type)

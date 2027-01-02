@@ -28,6 +28,20 @@ def decodes(raw: str | bytes) -> bool:
     return True
 
 
+_SURROGATE = re.compile(rb"\xed[\xa0-\xbf][\x80-\xbf]")
+
+
+def decode_path(raw: str | bytes) -> str:
+    """A path with each escape read as its byte and decoded to UTF-8, a UTF-8 surrogate sequence
+    written as one U+FFFD.
+
+    Confluence echoes a path value it cannot use in its refusal: measured on Confluence Cloud,
+    2026-10-30 (UTC), ``content/nope%ED%A0%80x`` and ``space/nope%ED%A0%80x`` wrote ``nope\\ufffdx``
+    with one U+FFFD for the three bytes, where ``urllib.parse.unquote`` writes one for each."""
+    decoded = _SURROGATE.sub(b"\xef\xbf\xbd", urllib.parse.unquote_to_bytes(raw))
+    return decoded.decode("utf-8", "replace")
+
+
 def _as_google_reads(run: re.Match[bytes]) -> bytes:
     """A run of escapes spelled as Drive and the editors read it: each byte that is not part of a
     UTF-8 sequence as `%20`, `%00` as the three characters `%00` (`%2500`), and every other

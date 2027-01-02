@@ -1297,6 +1297,25 @@ async def route_a_google_path_the_way_google_does(request: Request, call_next):
     return await call_next(request)
 
 
+def _a_drive_batch_subpath(scope: Scope) -> bool:
+    """Whether this scope is a ``POST`` below Drive's batch endpoint, which real reads as the
+    endpoint itself."""
+    return scope["method"] == "POST" and _url_path(scope).startswith("/batch/drive/v3/")
+
+
+@_middleware(_a_drive_batch_subpath)
+async def route_a_drive_batch_subpath_as_the_endpoint(request: Request, call_next):
+    """Read a ``POST`` to any path below ``/batch/drive/v3/`` as that endpoint, as
+    www.googleapis.com did on 2026-10-30 (UTC): ``/batch/drive/v3/nopex``,
+    ``/batch/drive/v3/nope%80x``, ``/batch/drive/v3/nope%C3%A9x`` and ``/batch/drive/v3/`` each
+    answered the batch endpoint with its part, not the router's 404 or a redirect to the
+    slash-free path."""
+    request.scope["path"] = "/batch/drive/v3"
+    if "raw_path" in request.scope:
+        request.scope["raw_path"] = b"/batch/drive/v3"
+    return await call_next(request)
+
+
 #: The prefixes of the Drive and Gmail batch endpoints of www.googleapis.com.
 _BATCH_ENDPOINTS = ("/batch/drive/", "/batch/gmail/")
 
@@ -1397,7 +1416,9 @@ async def normalise_the_slashes_in_an_atlassian_path(request: Request, call_next
     # the decoded path as the server parsed it rather than `request.url`'s (:data:`_REPARSED`): an
     # escaped `#` would hide a trailing slash after it (`POST /rest/api/3/issue/A%23B/` is real's
     # 405, 2026-10-17)
-    path = request.scope["path"]
+    original = request.scope["path"]
+    raw = request.scope.get("raw_path") or original.encode()
+    path = utf8_escapes.decode_path(raw) if errors.atlassian.is_confluence(original) else original
     collapsed = re.sub("/{2,}", "/", path)
     routed = collapsed.rstrip("/")
     # `/atlassian/` is the mount itself rather than a path under it: stripping its slash leaves a
@@ -1405,13 +1426,13 @@ async def normalise_the_slashes_in_an_atlassian_path(request: Request, call_next
     # It keeps its slash and reaches the catch-all like any other unserved path.
     if routed == errors.atlassian.PREFIX:
         routed = collapsed
-    raw = request.scope.get("raw_path") or path.encode()
     request.scope["atlassian_echo_path"] = errors.atlassian.echoed_spelling(
         raw.decode("latin-1"), confluence=errors.atlassian.is_confluence(path)
     )
     if routed != path:
-        request.scope["path"] = routed
         request.scope["raw_path"] = routed.encode()
+    if routed != original:
+        request.scope["path"] = routed
     return await call_next(request)
 
 
@@ -2901,13 +2922,14 @@ async def answer_a_github_request_target_past_its_bound(request: Request, call_n
 # `Get`, `HEAD` or `head`. On Drive's `about`, Gmail's `labels.list` and Sheets' `values.get`,
 # `\xa0GET`, `\x85GET` and two `X-HTTP-Method-Override` headers, `GET` both times among them, were
 # not read. On 2026-11-28 (UTC), with no credential, Drive v2's `about` read `GET`, `get`, `HEAD`
-# and `hEAD`.
+# and `hEAD`. Slides' `presentations.get` read `GET` on 2026-10-31 (UTC).
 _GOOGLE_READ_OVERRIDES = {
     "/drive/v3": ("GET", "HEAD"),
     "/drive/v2": ("GET", "HEAD"),
     "/gmail/v1": ("GET", "HEAD"),
     "/docs/v1": ("GET",),
     "/sheets/v4": ("GET",),
+    "/slides/v1": ("GET",),
 }
 _GOOGLE_OVERRIDE_IN_ANY_CASE = ("/drive/v3", "/drive/v2")
 _FORM_MEDIA_TYPE = "application/x-www-form-urlencoded"

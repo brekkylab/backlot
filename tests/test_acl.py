@@ -6,9 +6,18 @@ import pytest
 import yaml
 
 from backlot import store
+from backlot.acl import Acl
 from tests._helpers import client_for, gql
 
 _ADMIN = "admin-service-token"
+
+
+@pytest.mark.parametrize("text", ["not-a-mapping\n", "- one\n- two\n"])
+def test_tokens_yaml_requires_a_mapping(text, tmp_path):
+    path = tmp_path / "tokens.yaml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match="YAML root must be a mapping"):
+        Acl.load(path, _ADMIN, "example")
 
 
 def _sent(client, path, query, authorization, via, **variables):

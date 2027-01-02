@@ -86,7 +86,9 @@ class Oauth:
     def load(cls, path: Path) -> "Oauth | None":
         if not Path(path).exists():
             return None
-        data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        from backlot.config import load_yaml_mapping
+
+        data = load_yaml_mapping(Path(path))
         if not data.get("oauth_client"):
             return None
         return cls(data)
@@ -151,10 +153,8 @@ if __name__ == "__main__":
     from backlot.config import get_settings
 
     s = get_settings()
-    org = (
-        (yaml.safe_load(s.tokens_path.read_text(encoding="utf-8")) or {}).get("org")
-        if s.tokens_path.exists()
-        else None
-    )
+    from backlot.config import load_yaml_mapping
+
+    org = load_yaml_mapping(s.tokens_path).get("org") if s.tokens_path.exists() else None
     generate(s, org=org)
     print(f"wrote {s.credentials_path} (org={org or s.org_name})")

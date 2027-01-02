@@ -350,6 +350,14 @@ def serve(
             err=True,
         )
         raise typer.Exit(2)
+    if settings.tokens_path.exists():
+        from backlot.config import load_yaml_mapping
+
+        try:
+            load_yaml_mapping(settings.tokens_path)
+        except ValueError as exc:
+            typer.echo(f"invalid {settings.tokens_path.name}: {exc}", err=True)
+            raise typer.Exit(2) from exc
 
     if exit_on_stdin_close:
         _stop_at_stdin_eof()
@@ -674,6 +682,14 @@ def status(data_dir: DataDir = None) -> None:
         typer.echo(f"corpus:   none ({settings.db_path.name} is missing)")
         typer.echo("Build one with `backlot import --bundled` or `backlot import <corpus.jsonl>`.")
         raise typer.Exit(1)
+    if settings.tokens_path.exists():
+        from backlot.config import load_yaml_mapping
+
+        try:
+            load_yaml_mapping(settings.tokens_path)
+        except ValueError as exc:
+            typer.echo(f"tokens:   invalid {settings.tokens_path.name}: {exc}", err=True)
+            raise typer.Exit(1) from exc
 
     from backlot import store
 
@@ -713,9 +729,9 @@ def status(data_dir: DataDir = None) -> None:
         typer.echo(f"  (no documents: {', '.join(empty)})")
 
     if settings.tokens_path.exists():
-        import yaml
+        from backlot.config import load_yaml_mapping
 
-        data = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")) or {}
+        data = load_yaml_mapping(settings.tokens_path)
         users = data.get("users") or {}
         typer.echo(
             f"tokens:   {len(users)} in {settings.tokens_path.name}, org {data.get('org', '?')}"

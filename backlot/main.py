@@ -21,7 +21,6 @@ import uuid
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 
-import yaml
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -78,7 +77,9 @@ async def lifespan(app: FastAPI):
     # Adopt the corpus-derived org a BYO import recorded, so the routers (which read these off
     # settings) agree with the ACL. A roster-built tokens.yaml has no org; the defaults then stand.
     if settings.tokens_path.exists():
-        data = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")) or {}
+        from backlot.config import load_yaml_mapping
+
+        data = load_yaml_mapping(settings.tokens_path)
         if data.get("org"):
             settings.org_name = data["org"]
         if data.get("org_domain"):

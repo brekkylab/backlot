@@ -871,7 +871,9 @@ def load_roster(path) -> dict:
     `author_email` / `readers` become references into it, and an address absent from it (a Slack
     handle, an outside sender) stays a plain address instead of becoming an account with a token.
     """
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    from backlot.config import load_yaml_mapping
+
+    data = load_yaml_mapping(Path(path))
 
     def _slugs(raw) -> list[str]:
         """One roster field — ``group:`` or ``groups:`` — in any shape, as group ids.
@@ -4034,7 +4036,9 @@ def _load_records_into(
     token_org, token_domain = org_name, org_domain
     token_admin = settings.admin_token
     if not reset and settings.tokens_path.exists():
-        prev = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")) or {}
+        from backlot.config import load_yaml_mapping
+
+        prev = load_yaml_mapping(settings.tokens_path)
         token_org = prev.get("org", token_org)
         token_domain = prev.get("org_domain", token_domain)
         token_admin = prev.get("admin_token", settings.admin_token)

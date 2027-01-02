@@ -94,11 +94,12 @@ raised its status with no body. A path no route serves is JAX-RS's own 404 — J
 `application/json` is the first type `Accept` names that JSON or XML matches, ordered by `q` and
 then by how specific each is, the `<status>` XML document otherwise — and a path below `space/` or
 `content/`, or anything under `/wiki` outside the API mount, is the product's HTML 404 page instead;
-a caller with no credential is sent from `/wiki/…` outside `/wiki/rest` to log in. A `GET` under
-`/wiki/spaces/` is the web app's page instead, a stub at 200 on `text/html; charset="utf-8"`: for a
-caller with a credential whatever the key, and for one with none where the path holds an encoded
-slash or backslash. A method a JAX-RS path does not take is an empty 405 whose `Allow` names the
-ones it does, where that was measured: `settings/lookandfeel/custom`, `user/watch/space/{key}`,
+a caller with no credential is sent from `/wiki` and `/wiki/…` outside `/wiki/rest` to log in. A
+`GET` under `/wiki/spaces/` is the web app's page instead, a stub at 200 on
+`text/html; charset="utf-8"`: for a caller with a credential whatever the key, and for one with none
+where the path holds an encoded slash or backslash. So is a `GET` of `/wiki`, `/wiki/home` or
+`/wiki/search`, in any case, for a caller with a credential. A method a JAX-RS path does not take
+is an empty 405 whose `Allow` names the ones it does, where that was measured: `settings/lookandfeel/custom`, `user/watch/space/{key}`,
 `user/watch` and `contentbody/convert`. An operation
 Confluence publishes that no route here serves answers a `Content-Type` it does not take with its
 415 (or, from the JAX-RS services, with Tomcat's 400 for one they cannot read), whoever the caller
@@ -607,7 +608,7 @@ the live Drive, Gmail, Sheets, Docs and Slides APIs on 2026-10-11.
 |---|---|
 | `v3/objects/{objectType}` | `limit` max 100, `after`, `properties`, `archived` |
 | `v3/objects/{objectType}/{id}` | Contacts also accept `idProperty=email` or `hs_additional_emails` to read by email |
-| `POST v3/objects/{objectType}/search` | `filterGroups` OR-ed, `filters` AND-ed, 13 operators over any property |
+| `POST v3/objects/{objectType}/search` | `filterGroups` OR-ed, `filters` AND-ed, 13 operators over any property; `limit` max 200, `after` an offset, the two at most 10,000 together |
 | `POST v3/objects/{objectType}/batch/read` | Contacts support `idProperty=email` or `hs_additional_emails` by primary email; `hs_object_id` by record id |
 | `v4/objects/{type}/{id}/associations/{toType}` | |
 | `v3/owners` | `limit` max 500, `after`, `email`, `archived` |
@@ -743,8 +744,9 @@ the answer. One to a document Linear ran also carries `x-complexity`, what the d
 `x-ratelimit-complexity-limit` (3,000,000 points an hour under an API key, 100,000 with no
 credential), `x-ratelimit-complexity-remaining` and `x-ratelimit-complexity-reset`. Linear's
 rate-limiting page does not give the cost Linear charges, which is the one served here
-(`backlot.graphql.linear_complexity`). A document of more than 10,000 points, which Linear refuses,
-is run and carries none of the four. A spent budget is not refused.
+(`backlot.graphql.linear_complexity`). A document of more than 10,000 points is refused before it
+runs with Linear's 400 `Query too complex`, which carries none of these headers. A spent budget is
+not refused.
 
 Root `Query` fields:
 

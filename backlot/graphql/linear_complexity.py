@@ -15,13 +15,10 @@ page size, 50 by default. api.linear.app follows it in part, on 2026-10-26, 2026
 - The sum over the document is rounded up once. It is a double, so 50 times 1.1 is charged 56.
 - A document that costs 0, every field of it left out, was answered with no complexity header, and
   so was one whose variable gives null to a non-null argument of a field or directive it runs.
-  One that costs more than 10,000 before rounding was refused with a 400 `Query too complex`, and
-  is run here, with no complexity header either.
+  One that costs more than 10,000 before rounding was refused with a 400 `Query too complex`.
 """
 
 from __future__ import annotations
-
-import math
 
 from graphql import (
     FieldNode,
@@ -38,8 +35,9 @@ from graphql.type.introspection import SchemaMetaFieldDef, TypeMetaFieldDef
 
 from backlot.graphql.engine import Operation
 
+#: The most a document Linear runs costs, before rounding.
+MOST_A_DOCUMENT_COSTS = 10_000
 _DEFAULT_PAGE_SIZE = 50
-_MOST_A_DOCUMENT_COSTS = 10_000
 _META_FIELDS = {"__schema": SchemaMetaFieldDef, "__type": TypeMetaFieldDef}
 _ON_AN_ISSUE = ("labels", "comments", "children", "attachments")
 
@@ -56,20 +54,21 @@ _ONE_ITEM = frozenset(
 )
 
 
-def complexity(schema: GraphQLSchema, operation: Operation) -> int | None:
-    """The `x-complexity` of ``operation``, a valid one whose variables ``schema`` accepts, or None
-    where Linear sends none."""
+def complexity(schema: GraphQLSchema, operation: Operation) -> float | None:
+    """What ``operation``, a valid one, costs before it is rounded up to its `x-complexity`, or None
+    where it costs 0, or its variables or an argument it gives null to are refused instead."""
     definition = operation.operation
     variables = get_variable_values(
         schema, list(definition.variable_definitions), operation.variables or {}
     )
-    document = _Document(schema, operation, variables if isinstance(variables, dict) else {})
+    if isinstance(variables, list):  # The refusals of the variables.
+        return None
+    document = _Document(schema, operation, variables)
     root = schema.get_root_type(definition.operation)
     try:
-        cost = document.selected(root, definition.selection_set)
+        return document.selected(root, definition.selection_set) or None
     except GraphQLError:  # A null for a non-null argument.
         return None
-    return math.ceil(cost) if 0 < cost <= _MOST_A_DOCUMENT_COSTS else None
 
 
 class _Document:
@@ -99,14 +98,16 @@ class _Document:
                 cost += self.fragment(node.name.value)
             else:
                 on = node.type_condition
-                type_ = self.schema.type_map[on.name.value] if on else parent
+                # A root type added by `_with_roots` is absent from `schema.type_map` and can
+                # select only `__typename`, just as `root` above is `None` for it.
+                type_ = self.schema.type_map.get(on.name.value) if on else parent
                 cost += self.selected(type_, node.selection_set)
         return cost
 
     def fragment(self, name: str) -> float:
         if name not in self.read:
             definition = self.fragments[name]
-            type_ = self.schema.type_map[definition.type_condition.name.value]
+            type_ = self.schema.type_map.get(definition.type_condition.name.value)
             self.read[name] = self.selected(type_, definition.selection_set)
         return self.read[name]
 

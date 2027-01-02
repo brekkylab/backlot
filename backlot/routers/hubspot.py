@@ -14,7 +14,7 @@ delete are not.
 
 One contract deserves calling out because getting it wrong hangs clients rather than erroring: the
 official client's ``fetch_all`` loops until a page has **no** ``paging.next``, so the last page must
-omit it. :func:`_page` is the single place that decides this.
+omit it. :func:`_page` decides this for a listing and :func:`search_objects` for a search.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ import re
 import secrets
 import time
 import unicodedata
+import urllib.parse
 import uuid
 from collections import deque
 from collections.abc import Callable
@@ -52,6 +53,9 @@ router = APIRouter(prefix="/hubspot", tags=["hubspot"])
 # official client pages at 100 (PAGE_MAX_SIZE).
 _PAGE_MAX = 100
 _SEARCH_PAGE_MAX = 200
+# "The search endpoints are limited to 10,000 total results for any given query", and paging beyond
+# them is a 400 (developers.hubspot.com, Search the CRM).
+_SEARCH_RESULTS_MAX = 10_000
 # The associations endpoint pages at 500 per request, like the vendor's.
 _ASSOC_PAGE_MAX = 500
 
@@ -595,6 +599,43 @@ def _record_id(record_id: str) -> str | JSONResponse:
     )
 
 
+#: The scope key set where a record id was sent with an escaped slash, so the route receives the
+#: id as sent and decodes it once (:func:`record_id_from_path`).
+RECORD_ID_AS_SENT = "hubspot_record_id_as_sent"
+
+
+def record_id_path_as_sent(raw_path: bytes) -> str | None:
+    """The routed path for a HubSpot record id holding an escaped slash, or None for any other
+    path. A `%2F` in the record id stays in it while a bare `/` still splits the path, so the
+    record route captures the whole id; the handler decodes the escapes once
+    (:func:`record_id_from_path`). The bare slashes at the end of the path are dropped, as they are
+    from every other HubSpot path: on 2027-01-02 (UTC) `nope%2Fx/` was the 404 naming `nope/x`."""
+    sent = raw_path.decode("latin-1").rstrip("/")
+    parts = sent.split("/")
+    if len(parts) == 7 and parts[1:5] == ["hubspot", "crm", "v3", "objects"]:
+        record = 6
+    elif (
+        len(parts) == 9
+        and parts[1:5] == ["hubspot", "crm", "v4", "objects"]
+        and parts[7] == "associations"
+    ):
+        record = 6
+    else:
+        return None
+    if re.search(r"%2[fF]", parts[record]) is None:
+        return None
+    decoded = [urllib.parse.unquote(part) if i != record else part for i, part in enumerate(parts)]
+    return "/".join(decoded)
+
+
+def record_id_from_path(request: Request, record_id: str) -> str:
+    """``record_id`` as the route captured it, decoded once where the route was given the path as
+    sent because the id held an escaped slash (:func:`record_id_path_as_sent`)."""
+    if request.scope.get(RECORD_ID_AS_SENT):
+        return urllib.parse.unquote(record_id)
+    return record_id
+
+
 def _existing_id(request: Request, record_id: str) -> str | None:
     """``record_id`` if a record holds it, else None -- a PRIMARY KEY lookup (see
     store.hubspot_by_id). All it does is confirm a row holds that id.
@@ -679,38 +720,44 @@ def _assoc_limit(request: Request) -> int | JSONResponse:
     return n
 
 
-def _unreadable_limit(raw: bytes, value, occurrences: dict | None = None) -> JSONResponse | None:
-    """Real's 400 for a search body `limit` it cannot read as a Java `int`, or None. Measured
-    against api.hubapi.com on 2026-11-13: it names a boolean, an array or an object where it
-    starts; a number outside Java's int (`2147483648`, `1e10`, `-2147483649.0`) just past it, with
-    no `category` (`_past_int`); and a string that, trimmed (`_TRIM`), is not empty, not `null`
-    and not read by `Integer.parseInt` (`_java_int`), such as `abc`, `1.5`, `+` and `2147483648`,
-    by its field, echoed trimmed (`_unreadable_field`)."""
+def _unreadable_int(
+    raw: bytes, key: str, value, occurrences: dict | None = None
+) -> JSONResponse | None:
+    """Real's 400 for a search body `limit` or `after` it cannot read as a Java `int`, or None.
+    Measured on `limit` against api.hubapi.com on 2026-11-13: it names a boolean, an array or an
+    object where it starts; a number outside Java's int (`2147483648`, `1e10`, `-2147483649.0`)
+    just past it, with no `category` (`_past_int`); and a string that, trimmed (`_TRIM`), is not
+    empty, not `null` and not read by `Integer.parseInt` (`_java_int`), such as `abc`, `1.5`, `+`
+    and `2147483648`, by its field, echoed trimmed (`_unreadable_field`). An `after` of `bogus`
+    (2026-09-30) and of `abc` (2026-11-12) got that last 400, and one of `true`, `[]`, `{}`,
+    `2147483648` and `"2147483648"` the one `limit` gets (2027-01-01)."""
     if isinstance(value, (bool, list, dict)):
         kind, token = _json_kind(value)
         text = (
             f"Cannot deserialize value of type `int` from {kind} value (token `JsonToken.{token}`)"
         )
-        return _invalid_at(raw, ("limit",), text, occurrences)
+        return _invalid_at(raw, (key,), text, occurrences)
     if isinstance(value, (int, float)) and not -(2**31) <= value <= 2**31 - 1:
-        return _past_int(raw, ("limit",), occurrences)
+        return _past_int(raw, (key,), occurrences)
     if isinstance(value, str):
         text = value.strip(_TRIM)
         if text not in ("", "null") and _java_int(text) is None:
-            return _unreadable_field(("limit",), text)
+            return _unreadable_field((key,), text)
     return None
 
 
-def _search_limit(body: dict) -> int:
-    """The search body's `limit` as real reads one `_unreadable_limit` passes: 10 when the body has
-    none, 0 for `null` and for a string that trims to nothing or to `null`, a float cut toward
-    zero, and a string as `_java_int` reads it trimmed. Measured against api.hubapi.com on
-    2026-11-13: `null`, `""`, `"  "`, `"null"`, `-0.5` and `"-0"` answered the empty page `0` does
-    and `1.5` the page `1` does; `"5"`, `" 5"`, `"+5"`, `"05"` and `"٥"` were served; `"201"` and
-    `"0201"` got the range 400 for 201, and `300.5` and `-1.5` the one for 300 and -1."""
-    if "limit" not in body:
-        return 10
-    value = body["limit"]
+def _search_int(body: dict, key: str, default: int) -> int:
+    """The search body's `limit` or `after` as real reads one `_unreadable_int` passes: `default`
+    when the body has none, 0 for `null` and for a string that trims to nothing or to `null`, a
+    float cut toward zero, and a string as `_java_int` reads it trimmed. Measured on `limit`
+    against api.hubapi.com on 2026-11-13: `null`, `""`, `"  "`, `"null"`, `-0.5` and `"-0"`
+    answered the empty page `0` does and `1.5` the page `1` does; `"5"`, `" 5"`, `"+5"`, `"05"` and
+    `"٥"` were served; `"201"` and `"0201"` got the range 400 for 201, and `300.5` and `-1.5` the
+    one for 300 and -1. Measured on `after`: `1` and `"1"` are the same offset (2026-09-30), and
+    `null` and `""` are 0 and `1.5` is 1 (2027-01-01)."""
+    if key not in body:
+        return default
+    value = body[key]
     if isinstance(value, str):
         value = value.strip(_TRIM)
         return 0 if value in ("", "null") else _java_int(value)
@@ -827,10 +874,7 @@ def _page(rows, limit: int, keep: list[str] | None, associations=None, cursor=No
     out: dict = {
         "results": [_record(r, keep, associations(r) if associations else None) for r in rows]
     }
-    # This cursor comes from the last row served, so a page of `limit` 0 has no `paging`. Real's
-    # search answered `{"limit": 0}` with `paging.next.after` "0" and `{"limit": 0, "after": "2"}`
-    # with "2" (2026-11-13), an offset.
-    if has_more and rows:
+    if has_more:
         after = cursor(rows[-1]) if cursor else rows[-1]["id"]
         out["paging"] = {"next": {"after": after, "link": f"?after={after}"}}
     return out
@@ -1919,11 +1963,11 @@ def _refuse_a_search_shape(
     null nor a list (`_not_a_list`), an element of `sorts` that is neither a string nor an object
     (`_mismatched`), an element of `filterGroups` or `filters` that is not an object
     (`_unbuildable`), a filter member `_unreadable_member` refuses, a `query` that is an array or an
-    object, or a `limit` `_unreadable_limit` refuses. A sort object whose `direction` is a string
-    other than `ASCENDING` and `DESCENDING`, or that has no string `propertyName`, is refused at its
-    closing brace, the direction first; a `direction` the object repeats is read by its last value,
-    so `{"direction": "x", "direction": "ASCENDING"}` was served on 2026-11-16. A null element is
-    named at the closing brace of the object holding its list, the body's for `sorts` and
+    object, or a `limit` or `after` `_unreadable_int` refuses. A sort object whose `direction` is a
+    string other than `ASCENDING` and `DESCENDING`, or that has no string `propertyName`, is refused
+    at its closing brace, the direction first; a `direction` the object repeats is read by its last
+    value, so `{"direction": "x", "direction": "ASCENDING"}` was served on 2026-11-16. A null
+    element is named at the closing brace of the object holding its list, the body's for `sorts` and
     `filterGroups` and the group's for `filters`: after that object's other values and ahead of a
     later element, `query` or non-standard token. With a null in both `sorts` and `filterGroups`,
     the `filterGroups` one is named, whichever comes first. A null `sorts`, `filterGroups`,
@@ -1956,8 +2000,8 @@ def _refuse_a_search_shape(
                 position = _token_at(raw, (key,), at)
                 return named(position, _invalid(position, _mismatched(value)))
             continue
-        if key == "limit":
-            refusal = _unreadable_limit(raw, value, at)
+        if key in ("limit", "after"):
+            refusal = _unreadable_int(raw, key, value, at)
             if refusal is not None:
                 return named(_token_at(raw, (key,), at), refusal)
             continue
@@ -2794,6 +2838,7 @@ async def get_object(object_type: str, record_id: str, request: Request):
     caller = _caller(request)
     if caller is None:
         return _unauthenticated()
+    record_id = record_id_from_path(request, record_id)
     # The type is resolved ahead of the record: on api.hubapi.com, `/crm/v3/objects/nosuch/{id}`
     # answered `Unable to infer object type from: nosuch` for a contact's id (2026-09-30) and for a
     # non-numeric and a negative one (2026-10-12).
@@ -2853,9 +2898,9 @@ async def search_objects(object_type: str, request: Request):
     before, refused = _non_standard_number(raw)
     pairs = _in_order(raw)
     at, unreadable = _refuse_a_search_shape(raw, pairs, before)
-    # Before `after`: real refuses the operator first when the cursor is one it can parse but
-    # names no record (measured 2026-10-06), and a `filterGroups` or `query` it cannot read ahead of
-    # such a cursor (2026-11-09). The operator is named when it starts ahead of the value the shape
+    # Before the range of `after`: real refuses the operator ahead of an `after` of "10000"
+    # (measured 2026-10-06), and a `filterGroups` or `query` it cannot read ahead of one
+    # (2026-11-09). The operator is named when it starts ahead of the value the shape
     # refusal names, that value when it starts ahead of the non-standard token. A filter of more
     # than 100 distinct values is named when it closes ahead of that value or token, and an
     # operator when it starts ahead of that filter's closing brace (2026-11-17).
@@ -2870,25 +2915,45 @@ async def search_objects(object_type: str, request: Request):
     if refused is not None:
         return refused
     body = _scalars_as_text(raw, body)
-    limit = _search_limit(body)
+    limit, offset = _search_int(body, "limit", 10), _search_int(body, "after", 0)
     # After the whole body is read: real named the `query` of `{"limit": 201, "query": ["x"]}` and
     # the `filterGroups` of `{"limit": 201, "filterGroups": "x"}` (2026-11-13).
+    refusals = []
     if not 0 <= limit <= _SEARCH_PAGE_MAX:
         message = f"limit must be in range [0..{_SEARCH_PAGE_MAX}] (actual value: {limit})"
-        return _limit_out_of_range(message, limit)
+        refusals.append({"message": message, "context": {"limit": [str(limit)]}})
+    if offset > _SEARCH_RESULTS_MAX:
+        message = (
+            f"This endpoint is limited to {_SEARCH_RESULTS_MAX} total results for any given query. "
+            "Try adding filters or updating your query to return fewer results."
+        )
+        refusals.append({"message": message, "context": {"after": [str(offset)]}})
     visible = auth.visible_ids(request, caller)
     conn = auth.conn(request)
-    after_doc, err = _resolve_cursor(request, body.get("after"))
     # Real counts each property and direction once, however often and in whichever form `sorts`
-    # names it, and refuses more than one ahead of a cursor it can parse that names no record
-    # (contacts search, 2026-11-12).
+    # names it, and refuses more than one ahead of an `after` of "10000" (contacts search,
+    # 2026-11-12).
     sorts = body.get("sorts")
     fields = dict.fromkeys(_sort_field(s) for s in (sorts if isinstance(sorts, list) else []))
     fields.pop(None, None)
     if len(fields) > 1:
-        return _error(400, f"too many sorts (count: {len(fields)}, max allowed: 1)")
-    if err is not None:
-        return err
+        refusals.append({"message": f"too many sorts (count: {len(fields)}, max allowed: 1)"})
+    # Two or three of these came as one 400 listing them in this order: `limit` and `sorts` on
+    # 2026-11-12, and `after` with either and with both on 2027-01-01.
+    if refusals:
+        content, category = refusals[0], "VALIDATION_ERROR"
+        if len(refusals) > 1:
+            content = {"message": "Error validating request.", "errors": refusals}
+        elif offset > _SEARCH_RESULTS_MAX:
+            category = "API_LIMIT"
+        return JSONResponse(
+            status_code=400, content={"status": "error", **content, "category": category}
+        )
+    # Over five contacts on 2027-01-01, real served `after` 9800 with `limit` 200, 9900 with 100,
+    # 9999 with 1 and 10000 with 0, and gave this 400 to 9801 with 200, 9901 with 100, 9990 with 30,
+    # 9999 and 10000 with no `limit`, and -1. 10001 got the one above with a `limit` of 0 too.
+    if offset < 0 or offset + limit > _SEARCH_RESULTS_MAX:
+        return _bare_error(400, {"message": "There was a problem with the request."})
 
     # Filters may name ANY property, so they are evaluated over the JSON column rather than compiled
     # to SQL; the object-type and ACL predicates stay in SQL. The whole object type is matched on
@@ -2898,7 +2963,7 @@ async def search_objects(object_type: str, request: Request):
     # Read only the columns the scan will actually use. `title`/`content` are needed solely to match
     # a free-text `query`, and `content` is the widest column there is (a note's whole body), so
     # pulling it for every row of a 69k-row object type dwarfs the filtering itself.
-    # `id` rides along as the row's identity, which is also what `after` pages on.
+    # `id` rides along as the row's identity.
     cols = "id, object_type, properties, archived, created_ts, updated_ts, owner_display" + (
         ", title, content" if (body.get("query") or "").strip() else ""
     )
@@ -2930,12 +2995,13 @@ async def search_objects(object_type: str, request: Request):
         # so real's order for a tie is unknown.
         hits.sort(key=lambda r: r["created_ts"])
 
-    if after_doc is not None:
-        ids = [r["id"] for r in hits]
-        if after_doc not in ids:
-            return _error(400, f"Invalid 'after' cursor: {body.get('after')}")
-        hits = hits[ids.index(after_doc) + 1 :]
-    out = _page(hits, limit, _keep(body.get("properties")))
+    keep = _keep(body.get("properties"))
+    end = offset + limit
+    out: dict = {"results": [_record(r, keep) for r in hits[offset:end]]}
+    # The offset the next page starts at, with no `link` (2026-09-30): a `limit` of 0 answered "0",
+    # and "2" beside an `after` of "2" (2026-11-13).
+    if end < total:
+        out["paging"] = {"next": {"after": str(end)}}
     out["total"] = total
     return out
 
@@ -3045,6 +3111,7 @@ async def list_associations(
     caller = _caller(request)
     if caller is None:
         return _unauthenticated()
+    record_id = record_id_from_path(request, record_id)
     # In the order real answers them (api.hubapi.com, 2026-09-30 for the types and the empty page,
     # 2026-10-12 and 2026-10-14 for the rest): a type real cannot infer is its 400 on either side of
     # the path, the source's when both are; a record id it won't look up is the 404 `_record_id`

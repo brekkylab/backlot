@@ -3652,9 +3652,10 @@ def cdn_refusal(method: str, raw_path: str, raw_query: str) -> FrontDoor | None:
 #: (:func:`front_door`).
 _TOMCAT_REFUSED_IN_A_QUERY = re.compile(r'["<>\[\\\]^`{|}]')
 
-#: The web app's pages under `/wiki/` that leave those characters to the page, in lower case and
-#: with no slash at the end (:func:`front_door`).
-_WEB_APP_PAGES = (WIKI, f"{WIKI}/home", f"{WIKI}/search")
+#: The web app's pages under `/wiki/` that leave those characters to the page (:func:`front_door`),
+#: in lower case and with no slash at the end. Confluence Cloud reads each in any case and with a
+#: slash after it, `/wiki/Home`, `/wiki/SEARCH` and `/wiki/hOmE/` among them (2027-01-02 UTC).
+WEB_APP_PAGES = (WIKI, f"{WIKI}/home", f"{WIKI}/search")
 
 #: The nineteen Jira top-level prefixes that answer an encoded backslash (`%5C`) as they answer
 #: the path without one rather than with Tomcat's 400 page (:func:`front_door`). Measured on Jira
@@ -3747,12 +3748,12 @@ def front_door(
     edge's `;` and the gateway's `PATCH` and beside an encoded backslash, and for a `GET` with no
     token or under an `Accept` of `text/html`. Confluence's Tomcat answers the same 400 for a `[` or
     a `]` sent unescaped in the path and for one of :data:`_TOMCAT_REFUSED_IN_A_QUERY` in the query,
-    under `/wiki/` but on the web app's pages (:data:`_WEB_APP_PAGES` and paths under
+    under `/wiki/` but on the web app's pages (:data:`WEB_APP_PAGES` and paths under
     `/wiki/spaces/`), which answered a `[` with 200, where Jira reads each of the eleven in a query
     value on: measured on 2026-10-31 (UTC), at the paths and behind the refusals
-    ``tests/test_atlassian.py::_FRONT_DOOR_ROWS`` holds. This server serves none of the web app's
-    pages but a stub under `/wiki/spaces/` (``backlot.routers.atlassian._confluence_web_app_page``),
-    and answers a `[` on one as it answers that path with no `[`.
+    ``tests/test_atlassian.py::_FRONT_DOOR_ROWS`` holds. This server serves a stub for those pages
+    (``backlot.routers.atlassian._confluence_web_app_page``), and answers a `[` on one as it answers
+    that path with no `[`.
 
     Under `/wiki/rest/mywork` the gateway answers its own 404 (:data:`OPENRESTY_NOT_FOUND`, which
     says where it stands among these).
@@ -3789,7 +3790,7 @@ def front_door(
         or (not confluence and not utf8_escapes.decodes(raw_path))
         or (
             tomcat
-            and encoded.removesuffix("/") not in _WEB_APP_PAGES
+            and encoded.removesuffix("/") not in WEB_APP_PAGES
             and (
                 re.search(r"[\[\]]", raw_path) is not None
                 or _TOMCAT_REFUSED_IN_A_QUERY.search(raw_query) is not None

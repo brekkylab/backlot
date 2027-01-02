@@ -2919,6 +2919,11 @@ _CHALLENGED = f'{_CHALLENGE}, error="invalid_token"'  # one that names a token t
 # `_query_credential` and `_workbook` record the rules.
 # fmt: off
 _BATCH_ROWS = [
+    # a path below Drive's batch endpoint is the endpoint itself
+    ("/batch/drive/v3/nopex", ("GET", "/drive/v3/about?fields=user", None, None), 200, 200, None),
+    ("/batch/drive/v3/nope%80x", ("GET", "/drive/v3/about?fields=user", None, None), 200, 200, None),
+    ("/batch/drive/v3/nope%C3%A9x", ("GET", "/drive/v3/about?fields=user", None, None), 200, 200, None),
+    ("/batch/drive/v3/", ("GET", "/drive/v3/about?fields=user", None, None), 200, 200, None),
     # a Drive download is redirected ahead of the lookup and the typed, `fields` and `mimeType`
     # refusals
     (_DRIVE_BATCH, ("GET", "/drive/v3/files/{sheet}/export?mimeType=text/csv", None, None), 302, 200, "download/drive/v3/files/{sheet}/export?mimeType=text/csv&quotaUser=7"),
@@ -3349,6 +3354,82 @@ def test_google_drive_batch_refuses_its_own_query(client, admin_h, query, conten
             }
         }
     ]
+
+
+_BATCH_SUBPATH_ESCAPES = (
+    "%80",
+    "%E9",
+    "%FF",
+    "%e9",
+    "%C3",
+    "%C0%80",
+    "%ED%A0%80",
+    "%F4%90%80%80",
+    "%E2%82",
+    "%C3%A9",
+    "%3F",
+)
+
+
+def _drive_batch_400(message):
+    """The bytes of a Drive batch's own 400: the error between `[` and `]`, no space around it."""
+    error = {
+        "code": 400,
+        "message": message,
+        "errors": [{"message": message, "domain": "global", "reason": "badRequest"}],
+        "status": "INVALID_ARGUMENT",
+    }
+    return ("[" + json.dumps({"error": error}, indent=2) + "\n]").encode()
+
+
+_NO_PARTS = _drive_batch_400(
+    "Failed to parse batch request, error:  0 items. Received batch body: (0) bytes redacted"
+)
+_NO_BOUNDARY = _drive_batch_400("Failed to get multipart boundary.")
+
+
+@pytest.mark.parametrize(
+    "content_type, content, expected, length",
+    [
+        ("multipart/mixed; boundary=b", b"", _NO_PARTS, 387),
+        ("multipart/mixed; boundary=b", b"hello", _NO_PARTS, 387),
+        ("multipart/mixed; boundary=b", b"x" * 220, _NO_PARTS, 387),
+        ("multipart/mixed", b"", _NO_BOUNDARY, 279),
+        ("application/json", b"{}", _NO_BOUNDARY, 279),
+        ("text/plain", b"", _NO_BOUNDARY, 279),
+        (None, b"", _NO_BOUNDARY, 279),
+    ],
+)
+def test_google_drive_batch_with_no_part_to_read(
+    client, admin_h, content_type, content, expected, length
+):
+    """Byte for byte what `batch` in `backlot.routers.google` records of real."""
+    headers = {**admin_h, **({"Content-Type": content_type} if content_type else {})}
+    r = client.post("/batch/drive/v3", headers=headers, content=content)
+    assert (r.status_code, r.headers["content-type"], r.content) == (
+        400,
+        "application/json; charset=UTF-8",
+        expected,
+    )
+    assert len(r.content) == length
+
+
+def test_google_drive_batch_subpaths_answer_an_empty_body_as_the_endpoint(client, admin_h):
+    """Every path below Drive's batch endpoint, with a body holding no part, answers the batch
+    endpoint's 400, `Server: ESF` and the three headers that come with it included."""
+    paths = [
+        "/batch/drive/v3/",
+        "/batch/drive/v3/nopex",
+        "/batch/drive/v3/nope%C3%A9x",
+        *(f"/batch/drive/v3/nope{escape}x" for escape in _BATCH_SUBPATH_ESCAPES),
+    ]
+    headers = {**admin_h, "Content-Type": "multipart/mixed; boundary=b"}
+    got = {path: client.post(path, headers=headers) for path in paths}
+    named = ("server", "x-xss-protection", "x-frame-options", "x-content-type-options")
+    assert {
+        path: (r.status_code, r.content, *(r.headers.get(name) for name in named))
+        for path, r in got.items()
+    } == {path: (400, _NO_PARTS, "ESF", *_ESF_THREE) for path in paths}
 
 
 def test_user_cannot_fetch_others_private_gmail(client, tokens_yaml, admin_h, ro_conn):
@@ -5876,6 +5957,51 @@ _NO_CREDENTIAL_ROWS = [
 # fmt: on
 
 
+def _missing_rpc_details(path):
+    """The `ErrorInfo` real names on a missing credential for the operations it was measured on."""
+    rpc = {
+        "/drive/v2/about": (
+            "google.apps.drive.v2.DriveAbout.Get",
+            "drive.googleapis.com",
+        ),
+        "/gmail/v1/users/me/profile": (
+            "caribou.api.proto.MailboxService.GetProfile",
+            "gmail.googleapis.com",
+        ),
+        "/docs/v1/documents/x:batchUpdate": (
+            "google.apps.docs.v1.DocumentsService.BatchUpdateDocument",
+            "docs.googleapis.com",
+        ),
+        "/sheets/v4/spreadsheets/x/values:batchGetByDataFilter": (
+            "google.apps.sheets.v4.SpreadsheetsService.BatchGetValuesByDataFilter",
+            "sheets.googleapis.com",
+        ),
+        "/sheets/v4/spreadsheets/x:getByDataFilter": (
+            "google.apps.sheets.v4.SpreadsheetsService.GetSpreadsheetByDataFilter",
+            "sheets.googleapis.com",
+        ),
+        "/sheets/v4/spreadsheets/x:batchUpdate": (
+            "google.apps.sheets.v4.SpreadsheetsService.BatchUpdateSpreadsheet",
+            "sheets.googleapis.com",
+        ),
+        "/sheets/v4/spreadsheets/x/developerMetadata/1": (
+            "google.apps.sheets.v4.SpreadsheetsService.GetDeveloperMetadata",
+            "sheets.googleapis.com",
+        ),
+    }.get(path)
+    if rpc is None:
+        return None
+    method, service = rpc
+    return [
+        {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "CREDENTIALS_MISSING",
+            "domain": "googleapis.com",
+            "metadata": {"service": service, "method": method},
+        }
+    ]
+
+
 def test_a_missing_credential_is_answered_by_operation(client, admin_h, drive_check_ids):
     """The rows `_NO_CREDENTIAL_ROWS` records: no `Authorization` at all is answered per operation
     rather than per family, a published operation Backlot does not serve included. Every 401 carries
@@ -5893,8 +6019,16 @@ def test_a_missing_credential_is_answered_by_operation(client, admin_h, drive_ch
             return (r.status_code, bad.status_code, as_admin.status_code)
         e = _gerr(r)
         service = e["details"][0]["metadata"]["service"] if r.status_code == 403 else None
+        details = e.get("details") if r.status_code == 401 else None
         return (
-            (r.status_code, e["message"], e["status"], r.headers.get("www-authenticate"), service),
+            (
+                r.status_code,
+                e["message"],
+                e["status"],
+                r.headers.get("www-authenticate"),
+                service,
+                details,
+            ),
             (bad.status_code, bad.headers["www-authenticate"]),
             None if admin is None else as_admin.status_code,
         )
@@ -5906,9 +6040,23 @@ def test_a_missing_credential_is_answered_by_operation(client, admin_h, drive_ch
             service = (
                 "sheets.googleapis.com" if path.startswith("/sheets/") else "drive.googleapis.com"
             )
-            shown = (403, gerr.UNREGISTERED_CALLER_MESSAGE, "PERMISSION_DENIED", None, service)
+            shown = (
+                403,
+                gerr.UNREGISTERED_CALLER_MESSAGE,
+                "PERMISSION_DENIED",
+                None,
+                service,
+                None,
+            )
         else:
-            shown = (code, gerr.MISSING_CREDENTIALS_MESSAGE, "UNAUTHENTICATED", _CHALLENGE, None)
+            shown = (
+                code,
+                gerr.MISSING_CREDENTIALS_MESSAGE,
+                "UNAUTHENTICATED",
+                _CHALLENGE,
+                None,
+                _missing_rpc_details(path),
+            )
         return (shown, (401, _CHALLENGED), admin)
 
     assert {
@@ -6107,6 +6255,9 @@ _MAILBOX_ROWS = [
     ("mia", "someone@example.com", "history?startHistoryId=1", 403, _DENIED),
     ("mia", "me", "history?startHistoryId=1", 200, None),
     ("mia", "bob", "profile", 403, _NOT_AN_ADDRESS),
+    ("mia", "nope%80x", "profile", 403, _NOT_AN_ADDRESS),
+    ("mia", "me%80", "profile", 403, _NOT_AN_ADDRESS),
+    ("mia", "nope%ED%A0%80x", "profile", 403, _NOT_AN_ADDRESS),
     ("mia", "@", "profile", 403, _NOT_AN_ADDRESS),
     ("mia", "mia@", "profile", 403, _NOT_AN_ADDRESS),
     ("mia", "@acme.com", "profile", 403, _NOT_AN_ADDRESS),
@@ -6131,6 +6282,8 @@ _MAILBOX_ROWS = [
     ("mia", "someone@example.com", "messages?pageToken=zzz", 403, _DENIED),
     # the admin token reads any mailbox (`_refuse_another_mailbox` says what it stands for)
     ("admin", "someone@example.com", "profile", 200, None),
+    ("admin", "nope%80x", "profile", 403, _NOT_AN_ADDRESS),
+    ("admin", "me%80", "profile", 403, _NOT_AN_ADDRESS),
 ]
 # fmt: on
 
@@ -6717,6 +6870,41 @@ def test_drive_gmail_docs_and_slides_refuse_the_alt_real_refuses(base, admin_h, 
         (drive, {"alt": "json;foo=bar"}, admin_h, 400, unknown("json;foo=bar"), True),
         (drive, {"alt": "media"}, admin_h, 400, media, True),
         (drive, {"alt": "media", "fields": " "}, admin_h, 400, media, True),
+        ("/drive/v3/about", {"alt": "media", "fields": "kind"}, admin_h, 400, media, True),
+        (
+            "/drive/v3/about",
+            {"alt": "media"},
+            admin_h,
+            400,
+            "The 'fields' parameter is required for this method.",
+            True,
+        ),
+        ("/drive/v3/drives", {"alt": "media"}, admin_h, 400, media, True),
+        (
+            "/drive/v3/drives",
+            {"alt": "media", "fields": "bogus"},
+            admin_h,
+            400,
+            "Invalid field selection bogus",
+            True,
+        ),
+        (f"{drive}/{doc}/permissions", {"alt": "media", "fields": "*"}, admin_h, 400, media, True),
+        (
+            f"{drive}/{doc}/permissions",
+            {"alt": "media", "fields": "bogus"},
+            admin_h,
+            400,
+            "Invalid field selection bogus",
+            True,
+        ),
+        (
+            f"{drive}/does-not-exist/permissions",
+            {"alt": "media"},
+            admin_h,
+            404,
+            "File not found: does-not-exist.",
+            True,
+        ),
         (f"{gmail}/profile", {"alt": "media"}, admin_h, 400, media, True),
         (f"{gmail}/messages", {"alt": "MEDIA"}, admin_h, 400, media, True),
         (f"{gmail}/labels", {"alt": "media"}, admin_h, 400, media, True),
@@ -6744,10 +6932,18 @@ def test_drive_gmail_docs_and_slides_refuse_the_alt_real_refuses(base, admin_h, 
         got.append((path, params, r.status_code, error.get("message"), "errors" in error))
         want.append((path, params, status, message, array))
     assert got == want
-    anonymous = [drive, f"{gmail}/profile", docs, slides]
+    anonymous = [
+        drive,
+        "/drive/v3/about",
+        "/drive/v3/drives",
+        f"{drive}/{doc}/permissions",
+        f"{gmail}/profile",
+        docs,
+        slides,
+    ]
     assert [
         httpx.get(f"{base}{path}", params={"alt": "media"}).status_code for path in anonymous
-    ] == [403, 401, 401, 401]
+    ] == [403, 401, 401, 401, 401, 401, 401]
 
 
 def test_a_repeated_callback_is_answered_through_the_first_one(base, admin_h, sheet_id):
@@ -7164,7 +7360,7 @@ def test_a_target_the_front_end_answers_is_answered_as_it_does(client):
     }
     # a `POST` is the batch endpoint's own
     posted = client.post("/batch/drive/v3", content=b"x", headers={"Content-Type": "text/plain"})
-    assert (posted.status_code, posted.text) == (400, "expected multipart/mixed")
+    assert (posted.status_code, posted.content) == (400, _NO_BOUNDARY)
     # the uploads' 405 has an id of its own on each answer
     ids = {client.get("/upload/drive/v3/files").headers["x-guploader-uploadid"] for _ in range(3)}
     assert len(ids) == 3
@@ -10534,6 +10730,30 @@ def test_slides_get_returns_slides(base, admin_h):
     assert "Slide 1" in text
 
 
+def test_slides_get_reads_a_fields_mask(client, admin_h):
+    """The presentation cut to the `fields` names, in the response's own shape."""
+    files = client.get("/drive/v3/files", headers=admin_h, params={"pageSize": 1000}).json()[
+        "files"
+    ]
+    deck = next(
+        f["id"] for f in files if f["mimeType"] == "application/vnd.google-apps.presentation"
+    )
+    url = f"/slides/v1/presentations/{deck}"
+    full = client.get(url, headers=admin_h).json()
+    rows = [
+        ("fields=presentationId", {"presentationId": deck}),
+        ("alt=json&fields=title", {"title": full["title"]}),
+        ("fields=pageSize", {"pageSize": full["pageSize"]}),
+        (
+            "fields=slides.objectId",
+            {"slides": [{"objectId": slide["objectId"]} for slide in full["slides"]]},
+        ),
+        ("fields=*", full),
+    ]
+    got = {query: client.get(f"{url}?{query}", headers=admin_h).json() for query, _ in rows}
+    assert got == {query: expected for query, expected in rows}
+
+
 # The three refusals below were MEASURED against the live Google APIs (docs.googleapis.com,
 # sheets.googleapis.com, slides.googleapis.com) with real OAuth credentials, one call per cell:
 #
@@ -11008,6 +11228,17 @@ _EDITOR_MASK = _editor_refused(
     "INVALID_ARGUMENT",
     [("nope(", "Invalid FieldMask 'nope('. Cannot find matching ')' for all '('.")],
 )
+_SLIDES_UNKNOWN_MASK = _editor_refused(
+    400,
+    INVALID_ARG,
+    "INVALID_ARGUMENT",
+    [
+        (
+            "nope",
+            "Error expanding 'fields' parameter. Cannot find matching fields for path 'nope'.",
+        )
+    ],
+)
 _UNDECODED = ("%80", "%e9", "%C3", "%C0%80", "%E2%82", "%ED%A0%80", "%F4%90%80%80")
 _DOCS_INSERT = '{"requests": [{"insertText": {"text": "a", "location": {"index": 1}}}]}'
 _UNKNOWN_NOPE = _editor_refused(
@@ -11042,6 +11273,10 @@ _EDITOR_ESCAPE_ROWS = [
     ("/sheets/v4/spreadsheets/{sheet}/values/A1%80:B2", "", _EDITOR_PATH_400),
     ("/docs/v1/documents/nope%80x", "fields=nope(", _EDITOR_MASK),
     ("/sheets/v4/spreadsheets/nope%80x", "fields=nope(", _EDITOR_MASK),
+    ("/slides/v1/presentations/nope%80x", "fields=nope(", _EDITOR_MASK),
+    ("/slides/v1/presentations/{deck}", "fields=nope(", _EDITOR_MASK),
+    ("/slides/v1/presentations/{deck}", "fields=nope", _SLIDES_UNKNOWN_MASK),
+    ("/slides/v1/presentations/nope%80x", "fields=nope", _SLIDES_UNKNOWN_MASK),
     ("/sheets/v4/spreadsheets/nope%80x", "alt=nope",
      _editor_refused(400, "Invalid value \"nope\" for query parameter 'alt'", "INVALID_ARGUMENT")),
     ("/docs/v1/documents/nope%80x", "suggestionsViewMode=nope",
@@ -18461,6 +18696,54 @@ _OVERRIDE_ROWS = [
         _FORM,
         "GET",
     ),
+    (
+        "/slides/v1/presentations/{deck}",
+        "fields=presentationId",
+        "",
+        "fields=presentationId",
+        _FORM,
+        "GET",
+    ),
+    (
+        "/slides/v1/presentations/{deck}",
+        "fields=a%80b",
+        "",
+        "fields=a%80b",
+        _FORM,
+        "GET",
+    ),
+    (
+        "/slides/v1/presentations/{deck}",
+        "fields=a%e9b",
+        "",
+        "fields=a%e9b",
+        _FORM,
+        "GET",
+    ),
+    (
+        "/slides/v1/presentations/{deck}",
+        "fields=a%C3%A9b",
+        "",
+        "fields=a%C3%A9b",
+        _FORM,
+        "GET",
+    ),
+    (
+        "/slides/v1/presentations/{deck}",
+        "fields=a%00b",
+        "",
+        "fields=a%00b",
+        _FORM,
+        "GET",
+    ),
+    (
+        "/slides/v1/presentations/nope%80x",
+        "fields=id",
+        "",
+        "fields=id",
+        _FORM,
+        "GET",
+    ),
 ]
 
 
@@ -18506,6 +18789,12 @@ _OVERRIDE_IDS = [
     "docs-form-escape-not-utf-8",
     "docs-form-nul-escape",
     "sheets-form-escape-not-utf-8",
+    "slides",
+    "slides-form-escape-not-utf-8",
+    "slides-form-lowercase-e9",
+    "slides-form-utf-8",
+    "slides-form-nul-escape",
+    "slides-mask-before-path",
 ]
 
 
@@ -18515,6 +18804,7 @@ def test_google_read_sent_as_a_post_with_a_get_override_is_the_get(client, admin
     files = client.get("/drive/v3/files", headers=admin_h, params={"pageSize": "100"}).json()
     sheet = next(f["id"] for f in files["files"] if f["mimeType"].endswith("spreadsheet"))
     doc = next(f["id"] for f in files["files"] if f["mimeType"].endswith("document"))
+    deck = next(f["id"] for f in files["files"] if f["mimeType"].endswith("presentation"))
 
     def posted(url, headers, body):
         r = client.post(url, headers=headers, content=body)
@@ -18523,7 +18813,7 @@ def test_google_read_sent_as_a_post_with_a_get_override_is_the_get(client, admin
     got, expected = {}, {}
     rows = zip(_OVERRIDE_IDS, _OVERRIDE_ROWS, strict=True)
     for row, (path, get, query, body, content_type, override) in rows:
-        url = path.format(file=files["files"][0]["id"], sheet=sheet, doc=doc)
+        url = path.format(file=files["files"][0]["id"], sheet=sheet, doc=doc, deck=deck)
         headers = {**admin_h, "X-HTTP-Method-Override": override}
         if content_type is not None:
             headers["Content-Type"] = content_type
@@ -18548,6 +18838,8 @@ def test_google_read_sent_as_a_post_with_a_get_override_is_the_get(client, admin
         ("POST", "/docs/v1/documents/{doc}", ["get"]),
         ("POST", "/sheets/v4/spreadsheets/{sheet}", ["HEAD"]),
         ("POST", "/sheets/v4/spreadsheets/{sheet}", ["Get"]),
+        ("POST", "/slides/v1/presentations/{doc}", ["HEAD"]),
+        ("POST", "/slides/v1/presentations/{doc}", ["get"]),
         ("PUT", "/drive/v3/about", ["GET"]),
         ("DELETE", "/drive/v3/about", ["GET"]),
     ],
@@ -18564,6 +18856,8 @@ def test_google_read_sent_as_a_post_with_a_get_override_is_the_get(client, admin
         "docs-lower-case-get",
         "sheets-head",
         "sheets-mixed-case-get",
+        "slides-head",
+        "slides-lower-case-get",
         "drive-put",
         "drive-delete",
     ],

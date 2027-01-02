@@ -1043,6 +1043,24 @@ _CORRELATED = [
     ("GET", "/crm/v3/objects/contacts/-1", "key", None, 404, _JSON, {_ID, _NOT_FOUND}),
     (
         "GET",
+        "/crm/v3/objects/contacts/nope%2Fx",
+        "key",
+        None,
+        404,
+        _JSON,
+        {_ID, _NOT_FOUND},
+    ),
+    (
+        "GET",
+        "/crm/v4/objects/contacts/nope%2Fx/associations/companies",
+        "key",
+        None,
+        404,
+        _JSON,
+        {_ID, _NOT_FOUND},
+    ),
+    (
+        "GET",
         "/crm/v4/objects/contacts/abc/associations/companies",
         "key",
         None,
@@ -2075,6 +2093,23 @@ _OBJECT_TYPE_ROWS = [
     (_assoc("abc") + "?after=bogus", 404, _not_looked_up("abc", "numeric")),
     ("/crm/v3/objects/contacts/0{ava}", 200, "/crm/v3/objects/contacts/{ava}"),
     ("/crm/v3/objects/contacts/abc", 404, _not_looked_up("abc", "numeric")),
+    ("/crm/v3/objects/contacts/nope%2Fx", 404, _not_looked_up("nope/x", "numeric")),
+    ("/crm/v3/objects/contacts/nope%2fx", 404, _not_looked_up("nope/x", "numeric")),
+    ("/crm/v3/objects/contacts/nope%2Fx/", 404, _not_looked_up("nope/x", "numeric")),
+    ("/crm/v3/objects/contacts/{ava}%2F", 404, _not_looked_up("{ava}/", "numeric")),
+    ("/crm/v3/objects/contacts/{ava}%2F/", 404, _not_looked_up("{ava}/", "numeric")),
+    ("/crm/v3/objects/contacts/%2F/", 404, _not_looked_up("/", "numeric")),
+    ("/crm/v3/objects/contacts/nope/x", 404, {"detail": "Not Found"}),
+    (
+        "/crm/v4/objects/contacts/nope%2Fx/associations/companies",
+        404,
+        _not_looked_up("nope/x", "numeric"),
+    ),
+    (
+        "/crm/v4/objects/contacts/nope%2Fx/associations/companies/",
+        404,
+        _not_looked_up("nope/x", "numeric"),
+    ),
     ("/crm/v3/objects/contacts/1.0", 404, _not_looked_up("1.0", "numeric")),
     ("/crm/v3/objects/contacts/+1", 404, _not_looked_up("+1", "numeric")),
     ("/crm/v3/objects/contacts/\u0661", 404, _not_looked_up("\u0661", "numeric")),
@@ -2133,6 +2168,7 @@ def test_hubspot_object_types_resolve_as_real_resolves_them(client, admin_h, ava
             answered[path] = (r.status_code, list(_body(r).items()), control != _EMPTY)
             expected[path] = (status, list(control.items()), True)
         else:
+            want = json.loads(json.dumps(want).replace("{ava}", ava))
             answered[path] = (r.status_code, list(_body(r).items()))
             expected[path] = (status, list(want.items()))
     assert answered == expected
@@ -2608,6 +2644,24 @@ def _limit_refusal(message: str, n: str, category: str = "VALIDATION_ERROR") -> 
 
 def _limit_range(n: int) -> dict:
     return _limit_refusal(f"limit must be in range [0..200] (actual value: {n})", str(n))
+
+
+def _past_the_results(n: int) -> dict:
+    message = (
+        "This endpoint is limited to 10000 total results for any given query. "
+        "Try adding filters or updating your query to return fewer results."
+    )
+    context = {"after": [str(n)]}
+    return {"status": "error", "message": message, "context": context, "category": "API_LIMIT"}
+
+
+def _several_refusals(*refusals: dict) -> dict:
+    return {
+        "status": "error",
+        "message": "Error validating request.",
+        "errors": [{k: r[k] for k in ("message", "context") if k in r} for r in refusals],
+        "category": "VALIDATION_ERROR",
+    }
 
 
 def _enum_refusal(line: int, column: int) -> dict:
@@ -3955,6 +4009,13 @@ _SEARCH_BODY_ROWS = [
     _sb("two-sorts-repeated", '{"sorts": ["lastname", "lastname", "lastname", "email", "email"]}', _too_many_sorts(2)),
     _sb("three-sorts", '{"sorts": ["email", "lastname", "firstname"]}', _too_many_sorts(3)),
     _sb("two-sorts-then-after", '{"sorts": ["email", "lastname"], "after": "10000"}', _too_many_sorts(2)),
+    _sb("limit-201-and-after-10000", '{"after": "10000", "limit": 201}', _limit_range(201)),
+    _sb("after-10001", '{"after": "10001"}', _past_the_results(10001)),
+    # several refusals of one body
+    _sb("two-sorts-and-limit-1000", '{"sorts": ["email", "lastname"], "limit": 1000}', _several_refusals(_limit_range(1000), _too_many_sorts(2))),
+    _sb("after-10001-and-two-sorts", '{"after": "10001", "sorts": ["email", "lastname"]}', _several_refusals(_past_the_results(10001), _too_many_sorts(2))),
+    _sb("after-10001-and-limit-201", '{"after": "10001", "limit": 201}', _several_refusals(_limit_range(201), _past_the_results(10001))),
+    _sb("after-10001-limit-201-and-two-sorts", '{"after": "10001", "limit": 201, "sorts": ["email", "lastname"]}', _several_refusals(_limit_range(201), _past_the_results(10001), _too_many_sorts(2))),
     # bodies with a null element, named where `_refuse_a_search_shape` says
     _sb("null-group-then-string-group", '{"filterGroups": [null, "x"]}', _json_refusal(25, _no_creator("String", "String value ('x')"))),
     _sb("null-group-then-query-array", '{"filterGroups": [null], "query": ["x"]}', _json_refusal(35, _ARRAY)),

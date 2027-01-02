@@ -2362,6 +2362,24 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         ("(key = {ann_key} || key != {ann_key})", ["ann's", "bo's", "nobody's"]),
         ("NOT (key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
         ("!(key = NOPE-1)", ["ann's", "bo's", "nobody's"]),
+        ("key = {ann_key}()", []),
+        ("key = nosuch()", []),
+        ("key = currentUser()", []),
+        ("key in ({ann_key}())", []),
+        ("key in (nosuch())", []),
+        ("key in (currentUser())", []),
+        ("key != {ann_key}()", ["ann's", "bo's", "nobody's"]),
+        ("key != currentUser()", ["ann's", "bo's", "nobody's"]),
+        ("key not in ({ann_key}())", ["ann's", "bo's", "nobody's"]),
+        ("key not in (currentUser())", ["ann's", "bo's", "nobody's"]),
+        ("key in ({ann_key}, {bo_key}())", ["ann's"]),
+        ("key not in ({ann_key}, {bo_key}())", ["bo's", "nobody's"]),
+        ("key > nosuch()", []),
+        ("key <= {ann_key}()", []),
+        ("key > NOPE-1", []),
+        ("key < NOPE-1", []),
+        ("key > EMPTY", []),
+        ("key > {ann_key_zero}", []),
         ('summary ~ "key = NOPE-1"', []),
         ('status = "To Do"', ["ann's"]),
         ('status = "to do"', ["ann's"]),
@@ -2589,6 +2607,254 @@ def test_jira_search_filters_on_assignee_key_status_type_and_label_clauses(tmp_p
         token = page["nextPageToken"]
         second, page = titles(key_clause, admin, maxResults=1, nextPageToken=token)
         assert sorted(first + second) == ["bo's", "nobody's"] and page["isLast"] is True
+
+
+def test_jira_search_filters_on_key_ranges_functions_and_linked_issues(tmp_path):
+    """Each row is a whole JQL and the keys of the issues it keeps; what ranges, function calls and
+    linkedIssues were measured to keep is at `_key_from_jql`. The corpus has HCANN issues 1, 2, 3,
+    9, 10, 99, 100, 101 and 110, HHH issues 1, 2, 3, 4, 5, 78 and 848, and HBX issues 5, 44, 95,
+    777, 778, 818 and 884. HBX-95 links outward to HHH-848 as a duplicate and inward from HBX-777
+    and HBX-778 as relates; HBX-818 links outward to HBX-95 as relates and HBX-884 as blocks; the
+    links on HBX-95 include malformed entries, one reference is below its key's case and one names
+    its issue only by id. In a row, `{hcann99_id}` and `{hbx95_id}` are the served ids of HCANN-99
+    and HBX-95."""
+    all_keys = sorted(
+        [
+            *(f"HCANN-{n}" for n in (1, 2, 3, 9, 10, 99, 100, 101, 110)),
+            *(f"HHH-{n}" for n in (1, 2, 3, 4, 5, 78, 848)),
+            "HBX-5",
+            "HBX-44",
+            "HBX-95",
+            "HBX-777",
+            "HBX-778",
+            "HBX-818",
+            "HBX-884",
+        ]
+    )
+    relates = {"name": "Relates", "inward": "relates to", "outward": "relates to"}
+    duplicate = {"name": "Duplicate", "inward": "is duplicated by", "outward": "duplicates"}
+    blocks = {"name": "Blocks", "inward": "is blocked by", "outward": "blocks"}
+    links = {
+        "HBX-95": [
+            {"id": "1", "type": duplicate, "outwardIssue": {"key": "HHH-848"}},
+            {"id": "2", "type": relates, "inwardIssue": {"key": "hbx-777"}},
+            {
+                "id": "3",
+                "type": relates,
+                "inwardIssue": {"id": str(synth.jira_numeric_id("HBX-778"))},
+            },
+            {"type": None, "outwardIssue": {"key": None, "id": {}}},
+            {"type": "junk", "inwardIssue": "junk", "outwardIssue": []},
+        ],
+        "HBX-818": [{"id": "4", "type": relates, "outwardIssue": {"key": "HBX-95"}}],
+        "HBX-884": [{"id": "5", "type": blocks, "outwardIssue": {"key": "HBX-95"}}],
+    }
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": key.lower(),
+            "project": key.split("-")[0],
+            "key": key,
+            "title": key,
+            "content": "c",
+            "author_email": "ann.lee@x.com",
+            "status": "To Do",
+            "issuetype": "Task",
+            **({"issuelinks": links[key]} if key in links else {}),
+        }
+        for key in all_keys
+    ]
+    above99 = ["HCANN-100", "HCANN-101", "HCANN-110"]
+    linked = ["HBX-777", "HBX-778", "HBX-818", "HBX-884", "HHH-848"]
+    rows = [
+        ("key > HCANN-99", above99),
+        ("key >= HCANN-101", ["HCANN-101", "HCANN-110"]),
+        ("key < HCANN-3", ["HCANN-1", "HCANN-2"]),
+        ("key <= HCANN-3", ["HCANN-1", "HCANN-2", "HCANN-3"]),
+        ("key >= HCANN-101 AND key <= HCANN-110", ["HCANN-101", "HCANN-110"]),
+        ("key > HCANN-9", ["HCANN-10", "HCANN-99", "HCANN-100", "HCANN-101", "HCANN-110"]),
+        ("key >= HCANN-9 AND key <= HCANN-10", ["HCANN-9", "HCANN-10"]),
+        ("key > HCANN-9 AND key < HCANN-100", ["HCANN-10", "HCANN-99"]),
+        ("issuekey > HCANN-99", above99),
+        ("issuekey >= HCANN-101 AND issuekey <= HCANN-110", ["HCANN-101", "HCANN-110"]),
+        ("issuekey < HCANN-3", ["HCANN-1", "HCANN-2"]),
+        ("id > HCANN-99", above99),
+        ("id >= HCANN-101", ["HCANN-101", "HCANN-110"]),
+        ("id <= HCANN-3", ["HCANN-1", "HCANN-2", "HCANN-3"]),
+        ("id < HCANN-3", ["HCANN-1", "HCANN-2"]),
+        ("key > {hcann99_id}", above99),
+        ("id > {hcann99_id}", above99),
+        ("issuekey > {hcann99_id}", above99),
+        ('key > "HCANN-99"', above99),
+        ("key > hcann-99", above99),
+        ("KEY > HCANN-99", above99),
+        ("key > NOPE-1", []),
+        ("key < NOPE-1", []),
+        ("key >= NOPE-1", []),
+        ("key <= NOPE-1", []),
+        ("key > 99999999", []),
+        ("key > 99", []),
+        ("key > 070406", []),
+        ("key > 0{hcann99_id}", []),
+        ("key > HCANN-099", []),
+        ("key > HCANN-99x", []),
+        ("key > HCANN", []),
+        ("key > HCANN-99.5", []),
+        ("key > EMPTY", []),
+        ("key > null", []),
+        ("key < EMPTY", []),
+        ("key > HCANN-99 AND key < HHH-5", []),
+        ("project in (HCANN, HHH) AND key < HHH-3", ["HHH-1", "HHH-2"]),
+        (
+            "project in (HCANN, HHH) AND key >= HHH-1",
+            [f"HHH-{n}" for n in (1, 2, 3, 4, 5, 78, 848)],
+        ),
+        ("project = HHH AND key > HCANN-99", []),
+        ("project = HCANN AND key > HHH-5", []),
+        ("key > HHH-2 AND key <= HHH-5", ["HHH-3", "HHH-4", "HHH-5"]),
+        ("project = HCANN AND key > HCANN-99", above99),
+        (
+            "NOT key > HCANN-99 AND project = HCANN",
+            [f"HCANN-{n}" for n in (1, 2, 3, 9, 10, 99)],
+        ),
+        (
+            "NOT key <= HCANN-3 AND project = HCANN",
+            [f"HCANN-{n}" for n in (9, 10, 99, 100, 101, 110)],
+        ),
+        ("key = HCANN-99()", []),
+        ("key = nosuch()", []),
+        ("key = currentUser()", []),
+        ('key = "HCANN-99"()', []),
+        ("id = {hcann99_id}()", []),
+        ("key in (HCANN-99())", []),
+        ("key in (nosuch())", []),
+        ("key in (currentUser())", []),
+        ("key in (HCANN-99(), nosuch())", []),
+        ("key in issueHistory()", []),
+        ("key != HCANN-99()", all_keys),
+        ("key != nosuch()", all_keys),
+        ("key != currentUser()", all_keys),
+        ("key not in (HCANN-99())", all_keys),
+        ("key not in (nosuch())", all_keys),
+        ("key not in (currentUser())", all_keys),
+        ("key not in (HCANN-99, HCANN-98())", [k for k in all_keys if k != "HCANN-99"]),
+        ("key > HCANN-99()", []),
+        ("key <= HCANN-99()", []),
+        ("key < HCANN-99()", []),
+        ("key > nosuch()", []),
+        ("key >= currentUser()", []),
+        ("key in (HCANN-99, HCANN-98())", ["HCANN-99"]),
+        ("key in (HHH-2, HCANN-2())", ["HHH-2"]),
+        ("key in (HCANN-99, nosuch())", ["HCANN-99"]),
+        ("key in (HCANN-99, currentUser())", ["HCANN-99"]),
+        ("key in currentUser()", []),
+        ("key in linkedIssues(HBX-95)", linked),
+        ("issuekey in linkedIssues(HBX-95)", linked),
+        ("id in linkedIssues(HBX-95)", linked),
+        ("key = linkedIssues(HBX-95)", linked),
+        ("key in (linkedIssues(HBX-95))", linked),
+        ("key in linkedIssues(HHH-848)", ["HBX-95"]),
+        ("key in linkedIssues(HBX-777)", ["HBX-95"]),
+        ("key in linkedIssues(HBX-778)", ["HBX-95"]),
+        ("key in linkedIssues(HBX-5)", []),
+        ("key in linkedIssues(hbx-95)", linked),
+        ("key in LINKEDISSUES(HBX-95)", linked),
+        ("key in linkedIssues({hbx95_id})", linked),
+        ("key in (HBX-5, linkedIssues(HBX-95))", sorted(["HBX-5", *linked])),
+        ("key not in linkedIssues(HBX-95)", [k for k in all_keys if k not in linked]),
+        ("key in linkedIssues()", []),
+        ("key in linkedIssues(NOPE-1)", []),
+        ("key > linkedIssues(HBX-95)", []),
+        ("key in linkedIssues(HBX-95, duplicates)", ["HHH-848"]),
+        ("key in linkedIssues(HBX-95, Duplicates)", ["HHH-848"]),
+        ('key in linkedIssues(HHH-848, "is duplicated by")', ["HBX-95"]),
+        ('key in linkedIssues(HBX-95, "relates to")', ["HBX-777", "HBX-778", "HBX-818"]),
+        ('key in linkedIssues(HBX-95, "is blocked by")', ["HBX-884"]),
+        ('key in linkedIssues(HBX-95, "blocks")', []),
+        (
+            'key in linkedIssues(HBX-95, "relates to", duplicates)',
+            ["HBX-777", "HBX-778", "HBX-818", "HHH-848"],
+        ),
+        ("key in linkedIssues(HBX-95, Duplicate)", []),
+        ("key in linkedIssues(HBX-95, duplicate)", []),
+        ("key in linkedIssues(HBX-95, relates)", []),
+        ("key in linkedIssues(HBX-95, nosuchtype)", []),
+    ]
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        admin = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))["admin_token"]
+
+        def search(jql):
+            r = client.get(
+                "/atlassian/rest/api/3/search/jql",
+                headers={"Authorization": f"Bearer {admin}"},
+                params={"jql": jql, "maxResults": 50, "fields": "key"},
+            )
+            assert r.status_code == 200, r.text
+            return r.json()["issues"]
+
+        served = {issue["key"]: issue for issue in search("project in (HCANN, HHH, HBX)")}
+        assert sorted(served) == all_keys
+        names = {
+            "hcann99_id": served["HCANN-99"]["id"],
+            "hbx95_id": served["HBX-95"]["id"],
+        }
+        answers = {
+            clause.format(**names): sorted(issue["key"] for issue in search(clause.format(**names)))
+            for clause, _ in rows
+        }
+        assert answers == {clause.format(**names): sorted(want) for clause, want in rows}
+
+
+def test_jira_search_key_operand_the_caller_cannot_read_names_no_issue(tmp_path):
+    """An issue private to ann, as the operand of a range or of linkedIssues, answers bo what a key
+    no issue has does, so bo learns neither that PAY-2 exists nor what it links to."""
+    relates = {"name": "Relates", "inward": "relates to", "outward": "relates to"}
+    corpus = [
+        {
+            "source_type": "jira",
+            "doc_id": f"p{n}",
+            "project": "PAY",
+            "key": f"PAY-{n}",
+            "title": f"PAY-{n}",
+            "content": "c",
+            "author_email": author,
+            "visibility": visibility,
+            "status": "To Do",
+            "issuetype": "Task",
+            **extra,
+        }
+        for n, author, visibility, extra in (
+            (1, "bo.kim@x.com", "public", {}),
+            (
+                2,
+                "ann.lee@x.com",
+                "private",
+                {"issuelinks": [{"id": "1", "type": relates, "outwardIssue": {"key": "PAY-3"}}]},
+            ),
+            (3, "bo.kim@x.com", "public", {}),
+        )
+    ]
+    clauses = ("key > {}", "key <= {}", "key in linkedIssues({})")
+    with corpus_client(tmp_path, corpus) as (client, settings):
+        tokens = yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8"))
+
+        def keys(token, operand):
+            kept = []
+            for clause in clauses:
+                r = client.get(
+                    "/atlassian/rest/api/3/search/jql",
+                    headers={"Authorization": f"Bearer {token}"},
+                    params={"jql": clause.format(operand), "fields": "key"},
+                )
+                assert r.status_code == 200, r.text
+                kept.append(sorted(issue["key"] for issue in r.json()["issues"]))
+            return kept
+
+        hidden_id = str(synth.jira_numeric_id("PAY-2"))
+        admin, bo = tokens["admin_token"], tok(tokens, "bo.kim@x.com")
+        assert keys(admin, "PAY-2") == [["PAY-3"], ["PAY-1", "PAY-2"], ["PAY-3"]]
+        assert keys(admin, hidden_id) == keys(admin, "PAY-2")
+        assert [keys(bo, o) for o in ("PAY-2", hidden_id, "PAY-9")] == [[[], [], []]] * 3
 
 
 def test_jira_search_ranks_priorities_in_comparisons(tmp_path):
@@ -3927,6 +4193,7 @@ def test_atlassian_comment_ids_are_numeric_on_the_wire(tmp_path):
             "base64EncodedAri",
             "status",
             "title",
+            "macroRenderedOutput",
             "extensions",
             "_expandable",
             "_links",
@@ -5714,6 +5981,25 @@ def test_confluence_single_space_get(client, admin_h):
         }, sent
 
 
+def test_confluence_echoes_a_surrogate_escape_as_one_replacement_character(client, admin_h):
+    """A UTF-8 surrogate escape in the path is echoed with one U+FFFD for its three bytes, as
+    Confluence Cloud echoes it."""
+    refused = {
+        "errors": [
+            {
+                "status": 400,
+                "code": "INVALID_REQUEST_PARAMETER",
+                "title": "Provided value {nope\ufffdx} for 'id' is not the correct type. "
+                "Expected type is long.",
+                "detail": None,
+            }
+        ]
+    }
+    for collection in ("pages", "spaces"):
+        r = client.get(f"/atlassian/wiki/api/v2/{collection}/nope%ED%A0%80x", headers=admin_h)
+        assert (r.status_code, r.json()) == (400, refused), collection
+
+
 def test_confluence_writes_a_character_past_the_bmp_as_surrogate_escapes(tmp_path):
     """Pins the bytes of Confluence's answers on the raw body, since ``.json()`` decodes both
     writings to one string."""
@@ -6024,7 +6310,7 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
         ]
         own = c.get(f"{api}/content/{pid}", headers=h, params={"expand": "bogus"}).json()
         assert ancestor["ari"] == own["ari"]
-        assert (ancestor["macroRenderedOutput"], ancestor["extensions"]) == ({}, {})
+        assert (ancestor["macroRenderedOutput"], ancestor["extensions"]) == ({}, {"position": 0})
         assert list(ancestor["_expandable"].items()) == list(own["_expandable"].items())
         edit = f"/spaces/{own['_expandable']['space'].rpartition('/')[2]}/pages/edit-v2/{pid}"
         assert list(ancestor["_links"].items()) == [
@@ -6113,9 +6399,7 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
             "ancestors",
             "draftVersion",
         ]
-        # (`expand`, the properties served after `title`, the names left under `_expandable`), less
-        # the members this server does not serve on a content read (`macroRenderedOutput` and
-        # `extensions`).
+        # (`expand`, the properties it adds, the names left under `_expandable`).
         expansions = [
             (
                 "container",
@@ -6341,9 +6625,21 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
             for expand, _members, _names in expansions
         ]
         first = ["id", "type", "ari", "base64EncodedAri", "status", "title"]
+
+        def page_keys(members):
+            keys = list(members)
+            before_body = next(
+                (i for i, key in enumerate(keys) if key in ("body", "metadata", "restrictions")),
+                len(keys),
+            )
+            keys.insert(before_body, "macroRenderedOutput")
+            keys.insert(
+                keys.index("restrictions") if "restrictions" in keys else len(keys), "extensions"
+            )
+            return [*first, *keys, "_expandable", "_links"]
+
         assert [(list(j), list(j["_expandable"])) for j in reads] == [
-            ([*first, *members, "_expandable", "_links"], names)
-            for _expand, members, names in expansions
+            (page_keys(members), names) for _expand, members, names in expansions
         ]
         # What `childTypes`, `operations` and `restrictions` hold: the page has a child page and
         # no comment, and its `read` restrictions are what `restriction/byOperation` serves.
@@ -6564,12 +6860,13 @@ def test_confluence_content_expands_exactly_what_expand_names(tmp_path):
                 f"{prefix}:content/{content['id']}"
             )
         last = ["_expandable", "_links"]
+        page_tail = ["macroRenderedOutput", "extensions", *last]
         searched = ["childTypes", "macroRenderedOutput", "restrictions"]
         aris = ["ari", "base64EncodedAri"]
         assert [list(bare), list(spaced), list(paged_row), list(hit)] == [
-            ["id", "type", *aris, "status", "title", "space", "history", "version", *last],
-            ["id", "type", *aris, "status", "title", "space", "version", *last],
-            ["id", "type", *aris, "status", "title", *last],
+            [*first, "space", "history", "version", *page_tail],
+            [*first, "space", "version", *page_tail],
+            [*first, *page_tail],
             ["id", "type", "status", "title", *searched, *last],
         ]
         assert hit["childTypes"] == hit["macroRenderedOutput"] == hit["restrictions"] == {}
@@ -6720,6 +7017,14 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
     add a `page` listing to it, each result the row `child/page` serves (see `_confluence_page`)."""
     records = _page_tree()
     records[0]["version_number"] = 2
+    # Make creation order the reverse of id order to distinguish the two.
+    earlier, later = sorted(
+        (r for r in records if r.get("parent") == "p"),
+        key=lambda r: int(served_id("confluence", r["doc_id"])),
+        reverse=True,
+    )
+    later["created"] = "2026-10-02T09:00:00Z"
+    positions = {earlier["title"]: 0, later["title"]: 1}
     settings = tiny_corpus(tmp_path, records)
     pid, lone = served_id("confluence", "p"), served_id("confluence", "lone")
     c1, g = served_id("confluence", "c1"), served_id("confluence", "g")
@@ -6797,7 +7102,7 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
             )
         assert got == [
             (
-                served,
+                [*served, "macroRenderedOutput", "extensions"],
                 members,
                 pages,
                 sorted(k for k in ("children", "descendants") if k not in served),
@@ -6821,12 +7126,20 @@ def test_confluence_children_page_and_descendants_page_list_the_pages_below(tmp_
             pages.append((r.status_code, r.json()["size"], r.json()["results"]))
         listed = pages[0][2]
         assert pages == [(200, 2, listed)] * 4 + [(200, 0, [])]
+        for child in listed:
+            direct = c.get(f"{api}/content/{child['id']}", headers=h).json()
+            v2 = c.get(f"/atlassian/wiki/api/v2/pages/{child['id']}", headers=h).json()
+            assert v2["position"] == positions[child["title"]]
+            for page in (child, direct):
+                assert page["macroRenderedOutput"] == {}
+                assert page["extensions"] == {"position": positions[child["title"]]}
         below = c.get(f"{api}/content/{c1}/child/page", headers=h).json()["results"]
         # The children are the rows `child/page` lists, and the descendants those, then the level
         # below them.
         assert both["children"]["page"]["results"] == listed
         assert both["descendants"]["page"]["results"] == listed + below
         assert [r["id"] for r in below] == [str(g)]
+        assert below[0]["extensions"] == {"position": 0}
         assert [list(both[k]["page"]) for k in ("children", "descendants")] == [
             ["results", "start", "limit", "size", "_links"]
         ] * 2
@@ -7050,7 +7363,7 @@ def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_p
             )
 
         # A `child/comment` row by `expand`, as `_confluence_comment` records it: the members
-        # between `title` and `extensions`, each of which leaves `_expandable`.
+        # added by the expansion leave `_expandable`; the final four are always present.
         def page_row(expand):
             query = {"title": "parent", "expand": expand}
             return c.get(f"{api}/content", headers=h, params=query).json()["results"][0]
@@ -7094,12 +7407,14 @@ def test_confluence_children_and_descendants_list_attachments_and_comments(tmp_p
             listed = c.get(f"{api}/content/{pid}/child/comment", headers=h, params=query)
             (row,) = listed.json()["results"]
             by_expand[expand] = row
+            assert row["macroRenderedOutput"] == {}
+            assert row["extensions"] == {"location": "footer", "_expandable": {"resolution": ""}}
             names = list(row)
             got.append((expand, names[names.index("title") + 1 :], row["_expandable"]))
             expected.append(
                 (
                     expand,
-                    [*members, "extensions", "_expandable", "_links"],
+                    [*members, "macroRenderedOutput", "extensions", "_expandable", "_links"],
                     {name: link for name, link in links.items() if name not in members},
                 )
             )
@@ -7182,6 +7497,9 @@ def test_confluence_children_page_and_descendants_page_list_only_visible_pages(
         k: sorted(r["title"] for r in j[k]["page"]["results"]) for k in ("children", "descendants")
     }
     assert titles == {"children": children, "descendants": descendants}
+    assert sorted(r["extensions"]["position"] for r in j["children"]["page"]["results"]) == list(
+        range(len(children))
+    )
     assert [j[k]["page"]["size"] for k in ("children", "descendants")] == [
         len(children),
         len(descendants),
@@ -8238,7 +8556,7 @@ def test_confluence_ancestors_carry_the_member_an_expand_item_names_past_them(tm
             out.update({n: own[n] for n in after_title if n in named})
             out["macroRenderedOutput"] = {}
             out.update({n: own[n] for n in ("body", "metadata") if n in named})
-            out["extensions"] = {}
+            out["extensions"] = {"position": 0}
             out.update({n: own[n] for n in ("restrictions",) if n in named})
             out["_expandable"] = own["_expandable"]
             out["_links"] = bare["_links"]
@@ -14126,6 +14444,8 @@ def test_confluence_space_expand_homepage_serves_the_page_in_reals_order(client,
     # `restriction/byOperation?expand=read.content.space.homepage` renders the page's space the
     # same way.
     cid = single["homepage"]["id"]
+    direct = client.get(f"/atlassian/wiki/rest/api/content/{cid}", headers=admin_h).json()
+    assert single["homepage"]["extensions"] == direct["extensions"]
     restr = client.get(
         f"/atlassian/wiki/rest/api/content/{cid}/restriction/byOperation"
         "?expand=read.content.space.homepage",
@@ -15777,6 +16097,74 @@ _WEB_APP = 'text/html; charset="utf-8"'
         ),
         ("/atlassian/wiki/spaces/NO%2FSUCH", True, 200, _WEB_APP, None, None),
         ("/atlassian/wiki/spaces/A%5CB", True, 200, _WEB_APP, None, None),
+        # the web app's own pages, by credential
+        ("/atlassian/wiki", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/home", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/HOME", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/home/", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/search", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/Home", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/hOmE/", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/SEARCH", False, 200, _WEB_APP, None, None),
+        ("/atlassian/wiki/homex", False, 404, _PAGE, None, None),
+        ("/atlassian/wiki/search/x", False, 404, _PAGE, None, None),
+        (
+            "/atlassian/wiki",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2F",
+            None,
+        ),
+        (
+            "/atlassian/wiki?b=1",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2F%3Fb%3D1",
+            None,
+        ),
+        (
+            "/atlassian/wiki/",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2F",
+            None,
+        ),
+        (
+            "/atlassian/wiki/home",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2Fhome",
+            None,
+        ),
+        (
+            "/atlassian/wiki/HOME",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2FHOME",
+            None,
+        ),
+        (
+            "/atlassian/wiki/home/",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2Fhome%2F",
+            None,
+        ),
+        (
+            "/atlassian/wiki/search",
+            True,
+            302,
+            None,
+            "{site}/login?application=confluence&dest-url=%2Fwiki%2Fsearch",
+            None,
+        ),
         # an escape in the path, and an escaped `?` beside a query (``unmatched_path``)
         (
             "/atlassian/wiki/nope%20x",
@@ -16359,12 +16747,15 @@ _FRONT_DOOR_ROWS = [
     # the query, and under `spaces/` in the path too, and an escape that decodes to no `;`
     ("GET", "/rest/api/3/serverInfo?b=[x", 200, None, errors_atlassian.JIRA_JSON_MEDIA_TYPE),
     *[
-        ("GET", path, 404, None, "text/html;charset=UTF-8")
+        ("GET", path, 200, None, 'text/html; charset="utf-8"')
         for path in (
             *("/wiki?b=[x", "/wiki/?b=[x", "/wiki/home?b=[x", "/wiki/HOME?b=[x"),
             *("/wiki/home/?b=[x", "/wiki/search?b=[x", "/wiki/Search?b=[x"),
-            *("/wiki/SPACES/X?b=[x", "/wiki/SPACES/X[x"),
         )
+    ],
+    *[
+        ("GET", path, 404, None, "text/html;charset=UTF-8")
+        for path in ("/wiki/SPACES/X?b=[x", "/wiki/SPACES/X[x")
     ],
     *[
         ("GET", path, 200, None, 'text/html; charset="utf-8"')
@@ -23435,7 +23826,7 @@ def test_confluence_v2_pages_and_spaces_get_head_and_refusals(tmp_path):
         assert page["version"]["number"] == 3 and page["version"]["message"] == "Updated"
         assert page["version"]["minorEdit"] is True and page["version"]["ncsStepVersion"] is None
         assert page["_links"]["base"].endswith("/wiki")
-        assert page["position"] is None and page["lastOwnerId"] is None
+        assert page["position"] == 0 and page["lastOwnerId"] is None
         assert "deprecation" not in r_page.headers and "warning" not in r_page.headers
         assert r_page.headers["link"] == '<http://testserver/wiki>; rel="base"'
         assert r_page.headers["x-confluence-request-time"] and r_page.headers["atl-request-id"]

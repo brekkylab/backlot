@@ -1176,12 +1176,20 @@ _LONG_BODY_NAMES = (
 def bounds_the_body(scope: Scope) -> bool:
     """Whether real takes no more than :data:`MAX_BODY_BYTES` of body on the path: any path under
     `/slack/api/`, one that names no method included, but where the name after a run of `/`s and
-    `\\`s starts with one of :data:`_LONG_BODY_NAMES`. The run is read off the bytes sent: with a
-    `%2F` or a `%5C` ahead of it, `chat.postMessage` had the 413 (slack.com/api, 2026-12-30)."""
+    `\\`s starts with one of :data:`_LONG_BODY_NAMES`. An escaped `/` or `\\` parts nothing: with a
+    `%2F` or a `%5C` ahead of it, `chat.postMessage` had the 413 (slack.com/api, 2026-12-30). The
+    name is read off the path the dot segments resolve to: `chat.postMessage` had no 413 after
+    `/api/./`, `/api/x/../`, `/api/%2e/` or `/api/.\\`, and `/api/chat.postMessage/../api.test` had
+    one (slack.com/api, 2027-01-01)."""
     if not scope["path"].startswith("/slack/api/"):
         return False
-    sent = scope["raw_path"].decode("latin-1").removeprefix("/slack/api/").lstrip("/\\")
-    return not urllib.parse.unquote(sent).startswith(_LONG_BODY_NAMES)
+    sent = scope["raw_path"].decode("latin-1").removeprefix("/slack/api/")
+    name = urllib.parse.unquote(re.sub("%(?=2[Ff]|5[Cc])", "%25", sent))
+    if has_a_dot_segment(scope):
+        resolved = resolve_dot_segments(f"/slack/api/{name}")
+        if resolved.startswith("/slack/api/"):
+            name = resolved.removeprefix("/slack/api/")
+    return not name.lstrip("/\\").startswith(_LONG_BODY_NAMES)
 
 
 def payload_too_large() -> Response:
@@ -1981,6 +1989,30 @@ def _user_obj(conn, email: str, caller: Caller) -> dict:
             "avatar_hash": synth._digest(email)[:12],
         },
     }
+    # Measured on slack.com/api on 2027-01-01 (`users.list`): every member carried `team`, the
+    # status fields and the six images, bots and deactivated people included. A roster supplies
+    # neither an avatar nor a status, so the URLs are synthetic and the status is empty.
+    # `always_active` was on each bot and on no person. `huddle_state` was on 3 of 6 active people,
+    # each time beside `huddle_state_expiration_ts`, on 8 of 12 deactivated ones, 5 of them without
+    # it, and on no bot.
+    profile = obj["profile"]
+    profile.update(
+        team=TEAM_ID,
+        status_text_canonical="",
+        status_emoji_display_info=[],
+        status_expiration=0,
+    )
+    for size in (24, 32, 48, 72, 192, 512):
+        profile[f"image_{size}"] = f"https://avatar.example.com/{obj['id']}/{size}"
+    if is_bot:
+        profile["always_active"] = False
+    else:
+        profile["huddle_state"] = "default_unset"
+        if not deactivated:
+            profile["huddle_state_expiration_ts"] = 0
+    if not deactivated:
+        # `is_email_confirmed` was true on the 6 active people and false on the 7 active bots.
+        obj.update(is_email_confirmed=not is_bot, who_can_share_contact_card="EVERYONE")
     # Measured live against a real workspace, 2026-09-21 (`users.list`, `users.info`): a
     # deactivated member drops `real_name`, `color`, the admin/ownership/restriction flags and the
     # tz fields entirely — not `false`/empty, absent. All 9 deactivated members carried none of

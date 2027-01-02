@@ -3,7 +3,7 @@
   "endpoints": [
     "https://docs.slack.dev/reference/methods.md"
   ],
-  "measured": "2026-12-14",
+  "measured": "2027-01-02",
   "operations": [
     {
       "operation": "admin.analytics.channels.activity",
@@ -3923,10 +3923,6 @@
           "kind": "missing_field",
           "severity": "gap"
         },
-        "user.is_email_confirmed": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
         "user.is_external": {
           "kind": "missing_field",
           "severity": "gap"
@@ -3983,10 +3979,6 @@
           "kind": "missing_field",
           "severity": "gap"
         },
-        "user.profile.huddle_state": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
         "user.profile.huddle_state_call_id": {
           "kind": "missing_field",
           "severity": "gap"
@@ -3995,35 +3987,7 @@
           "kind": "missing_field",
           "severity": "gap"
         },
-        "user.profile.huddle_state_expiration_ts": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
         "user.profile.image_1024": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.profile.image_192": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.profile.image_24": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.profile.image_32": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.profile.image_48": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.profile.image_512": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.profile.image_72": {
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -4083,22 +4047,6 @@
           "kind": "missing_field",
           "severity": "gap"
         },
-        "user.profile.status_emoji_display_info": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.profile.status_expiration": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.profile.status_text_canonical": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.profile.team": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
         "user.profile.updated": {
           "kind": "missing_field",
           "severity": "gap"
@@ -4136,10 +4084,6 @@
           "severity": "gap"
         },
         "user.two_factor_type": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "user.who_can_share_contact_card": {
           "kind": "missing_field",
           "severity": "gap"
         }
@@ -4182,10 +4126,6 @@
           "severity": "gap"
         },
         "members[].is_agentforce_bot": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].is_email_confirmed": {
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -4245,10 +4185,6 @@
           "kind": "missing_field",
           "severity": "gap"
         },
-        "members[].profile.huddle_state": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
         "members[].profile.huddle_state_call_id": {
           "kind": "missing_field",
           "severity": "gap"
@@ -4257,35 +4193,7 @@
           "kind": "missing_field",
           "severity": "gap"
         },
-        "members[].profile.huddle_state_expiration_ts": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
         "members[].profile.image_1024": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].profile.image_192": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].profile.image_24": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].profile.image_32": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].profile.image_48": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].profile.image_512": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].profile.image_72": {
           "kind": "missing_field",
           "severity": "gap"
         },
@@ -4345,22 +4253,6 @@
           "kind": "missing_field",
           "severity": "gap"
         },
-        "members[].profile.status_emoji_display_info": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].profile.status_expiration": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].profile.status_text_canonical": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].profile.team": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
         "members[].profile.updated": {
           "kind": "missing_field",
           "severity": "gap"
@@ -4398,10 +4290,6 @@
           "severity": "gap"
         },
         "members[].two_factor_type": {
-          "kind": "missing_field",
-          "severity": "gap"
-        },
-        "members[].who_can_share_contact_card": {
           "kind": "missing_field",
           "severity": "gap"
         }

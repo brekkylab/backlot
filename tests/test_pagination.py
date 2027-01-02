@@ -445,3 +445,54 @@ def test_fireflies_offset_walk_visits_every_transcript_once(db):
         seen += [r["id"] for r in page]
         skip += 2
     assert len(seen) == total == len(set(seen))
+
+
+def test_hubspot_search_after_is_an_offset(client, admin_h):
+    """A HubSpot search's `after` is how many matches come before the page, where a listing's is an
+    id. `_unreadable_int`, `_search_int` and `search_objects` in `backlot.routers.hubspot` say what
+    was measured."""
+    url = "/hubspot/crm/v3/objects/companies/search"
+    every = [r["id"] for r in client.post(url, headers=admin_h, json={}).json()["results"]]
+    assert len(every) == 3
+    unread = 'Invalid input JSON: unable to deserialize field "after". Invalid value: '
+    unread_at = "Invalid input JSON on line 1, column "
+    not_an_int = (
+        "Cannot deserialize value of type `int` from Array value (token `JsonToken.START_ARRAY`)"
+    )
+    past_int = "Numeric value (2147483648) out of range of int (-2147483648 - 2147483647)"
+    problem = "There was a problem with the request."
+    past_cap = (
+        "This endpoint is limited to 10000 total results for any given query. "
+        "Try adding filters or updating your query to return fewer results."
+    )
+    rows = [
+        ({"limit": 1}, every[:1], {"next": {"after": "1"}}),
+        ({"limit": 1, "after": "0"}, every[:1], {"next": {"after": "1"}}),
+        ({"limit": 1, "after": "1"}, every[1:2], {"next": {"after": "2"}}),
+        ({"limit": 1, "after": 1}, every[1:2], {"next": {"after": "2"}}),
+        ({"limit": 1, "after": "2"}, every[2:], None),
+        ({"limit": 2, "after": "1"}, every[1:], None),
+        ({"after": "3"}, [], None),
+        ({"after": "9990"}, [], None),
+        ({"limit": 0, "after": "10000"}, [], None),
+        ({"limit": 0}, [], {"next": {"after": "0"}}),
+        ({"limit": 0, "after": "2"}, [], {"next": {"after": "2"}}),
+        ({"after": "bogus"}, unread + "bogus", "VALIDATION_ERROR"),
+        ({"after": "9991"}, problem, None),
+        ({"limit": 0, "after": "10001"}, past_cap, "API_LIMIT"),
+        ({"after": "-1"}, problem, None),
+        ({"after": []}, unread_at + "10: " + not_an_int, "VALIDATION_ERROR"),
+        ({"after": 2147483648}, unread_at + "20: " + past_int, None),
+        ({"sorts": ["name", "domain"], "after": "abc"}, unread + "abc", "VALIDATION_ERROR"),
+    ]
+    answered = []
+    for body, _, _ in rows:
+        r = client.post(url, headers=admin_h, json=body)
+        j = r.json()
+        if r.status_code == 200:
+            assert j["total"] == 3
+            answered.append((body, [x["id"] for x in j["results"]], j.get("paging")))
+        else:
+            assert r.status_code == 400
+            answered.append((body, j["message"], j.get("category")))
+    assert answered == rows

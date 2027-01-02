@@ -637,7 +637,7 @@ def missing_credentials(rpc: tuple[str, str] | None = None) -> GoogleError:
                 "@type": "type.googleapis.com/google.rpc.ErrorInfo",
                 "reason": "CREDENTIALS_MISSING",
                 "domain": "googleapis.com",
-                "metadata": {"method": rpc[0], "service": rpc[1]},
+                "metadata": {"service": rpc[1], "method": rpc[0]},
             }
         ]
     return GoogleError(
@@ -715,10 +715,16 @@ _UNREGISTERED_CALLER_OPERATIONS = tuple(
 # The RPC each operation's missing-credential 401 names, by its HTTP method and path, measured
 # 2026-10-26 on `sheets.googleapis.com`, on 2026-10-27 for the last three, which are not served
 # and answer this 401 all the same, and on 2026-10-28 and 2026-10-29 on `docs.googleapis.com`; on
-# 2026-11-27 (UTC) on `www.googleapis.com` for Drive v2's `about`, which is not served either.
+# 2026-11-27 (UTC) on `www.googleapis.com` for Drive v2's `about`, which is not served either; and
+# on 2026-10-31 (UTC) on Gmail's profile read.
 _SHEETS_RPC = "google.apps.sheets.v4.SpreadsheetsService"
 _DOCS_RPC = "google.apps.docs.v1.DocumentsService"
 _RPC_METHODS = (
+    (
+        "GET",
+        re.compile(r"/gmail/v1/users/[^/]+/profile"),
+        ("caribou.api.proto.MailboxService.GetProfile", "gmail.googleapis.com"),
+    ),
     (
         "GET",
         re.compile(r"/drive/v2/about"),
@@ -1174,8 +1180,9 @@ def refuse_media_alt(request: Request) -> None:
     measured with a token on Sheets, Drive's `files.list`, a Docs read, Gmail's `profile`,
     `messages.list` and `labels.list`, and a Slides read (2026-09-22 to 2026-10-31). On 2026-12-30
     Gmail also refused it on `messages.get`, `messages.attachments.get`, `threads.list`,
-    `threads.get`, `drafts.list`, `drafts.get`, `labels.get` and `history.list`. With no
-    credential each family answers its credential refusal instead."""
+    `threads.get`, `drafts.list`, `drafts.get`, `labels.get` and `history.list`, and Drive on
+    `about`, `drives.list` and `permissions.list`. With no credential each family answers its
+    credential refusal instead."""
     if alt_format(request.query_params) == "media":
         raise invalid_argument('Unsupported alt type "media" for non byte stream request.')
 

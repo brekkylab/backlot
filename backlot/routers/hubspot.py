@@ -598,20 +598,6 @@ def _record_id(record_id: str) -> str | JSONResponse:
     )
 
 
-def _existing_id(request: Request, record_id: str) -> str | None:
-    """``record_id`` if a record holds it, else None -- a PRIMARY KEY lookup (see
-    store.hubspot_by_id). All it does is confirm a row holds that id.
-
-    Unscoped by ACL on purpose: used only by _resolve_cursor, which needs the id to drive a
-    further, separately ACL-scoped query (list_hubspot_objects/hubspot_associations,
-    keyset-paginated past it) rather than to serve this row itself.
-
-    ``columns="id"``: this runs on every paged listing/association request's ``after``, and the row
-    it would otherwise pull in full is never used for anything but its existence."""
-    row = store.hubspot_by_id(auth.conn(request), record_id, columns="id")
-    return row["id"] if row is not None else None
-
-
 def _query_limit(request: Request, default: int) -> int | JSONResponse:
     """The first `limit` in the query as real's listings read it: ``default`` when there is none or
     `trim()` empties it, and otherwise `Integer.parseInt` of the value as sent (`_java_int`), or a
@@ -824,13 +810,14 @@ def _record(row, keep: list[str] | None = None, associations: dict | None = None
     return out
 
 
-def _page(rows, limit: int, keep: list[str] | None, associations=None, cursor=None) -> dict:
+def _page(rows, limit: int, keep: list[str] | None, associations=None, cursor=None, link=None) -> dict:
     """A paged listing. ``rows`` is limit+1 rows when a further page exists — the extra row is the
     only evidence needed, and it is dropped from the response. ``paging.next`` is emitted ONLY
     when it exists: the official client's fetch_all treats its absence as "done", so a server that
     always emits it makes a real client loop forever. ``associations``, when given, maps a row to
     the member its read carries (see :func:`_association_member`). ``cursor`` maps the last row
-    to its `after`; without it that is the row's id."""
+    to its `after`; without it that is the row's id. ``link`` builds the `paging.next.link` from
+    the `after`; without it the link is relative as an archived listing's token link is."""
     has_more = len(rows) > limit
     rows = rows[:limit]
     out: dict = {
@@ -838,7 +825,8 @@ def _page(rows, limit: int, keep: list[str] | None, associations=None, cursor=No
     }
     if has_more:
         after = cursor(rows[-1]) if cursor else rows[-1]["id"]
-        out["paging"] = {"next": {"after": after, "link": f"?after={after}"}}
+        href = link(after) if link else f"?after={after}"
+        out["paging"] = {"next": {"after": after, "link": href}}
     return out
 
 
@@ -891,6 +879,64 @@ _ASSOCIATION_TWIN_PAIRS = frozenset(
         ("tickets", "companies"),
     }
 )
+
+
+# Real's standard v4 association types, by ordered canonical type pair (api.hubapi.com,
+# 2026-09-30): (labelled type id, its label, unlabelled type id). The last is None where real
+# answered only one type for the pair. For the six primary-company pairs a labelled link answers
+# both the labelled type and its unlabelled twin, in either order.
+_ASSOCIATION_TYPES = {
+    ("contacts", "companies"): (1, "Primary", 279),
+    ("companies", "contacts"): (2, "Contact with Primary Company", 280),
+    ("deals", "companies"): (5, "Primary", 341),
+    ("companies", "deals"): (6, "Deal with Primary Company", 342),
+    ("tickets", "companies"): (26, "Primary", 339),
+    ("companies", "tickets"): (25, "Ticket with Primary Company", 340),
+    ("contacts", "deals"): (4, None, None),
+    ("deals", "contacts"): (3, None, None),
+    ("contacts", "tickets"): (15, None, None),
+    ("tickets", "contacts"): (16, None, None),
+    ("contacts", "notes"): (201, None, None),
+    ("notes", "contacts"): (202, None, None),
+    ("companies", "notes"): (189, None, None),
+    ("notes", "companies"): (190, None, None),
+    ("deals", "notes"): (213, None, None),
+    ("notes", "deals"): (214, None, None),
+    ("contacts", "tasks"): (203, None, None),
+    ("tasks", "contacts"): (204, None, None),
+}
+
+
+def _association_type_entries(r) -> list[dict]:
+    """The ``associationTypes`` entries real sends for one stored association row. Real's standard
+    ids and labels replace the stored hash (2026-09-30); each entry also carries real's
+    ``fromObjectTypeId`` and ``toObjectTypeId``, both null. A link on a primary-company pair with a
+    label answers both its labelled type and its unlabelled twin, as real did on 2026-10-15 (the two
+    orders varied between runs, so the labelled one is put first here). A pair outside the measured
+    table keeps the stored id and label."""
+    from_type = _canonical(r["from_type"]) or r["from_type"]
+    to_type = _canonical(r["to_type"]) or r["to_type"]
+    spec = _ASSOCIATION_TYPES.get((from_type, to_type))
+    if spec is None:
+        entries = [(r["assoc_type_id"], r["label"])]
+    else:
+        labelled, label, unlabelled = spec
+        if unlabelled is None:
+            entries = [(labelled, label)]
+        elif r["label"] is not None:
+            entries = [(labelled, label), (unlabelled, None)]
+        else:
+            entries = [(unlabelled, None)]
+    return [
+        {
+            "category": r["assoc_category"],
+            "typeId": type_id,
+            "label": label,
+            "fromObjectTypeId": None,
+            "toObjectTypeId": None,
+        }
+        for type_id, label in entries
+    ]
 
 
 def _association_side(object_type: str) -> str:
@@ -1256,23 +1302,35 @@ def _validate_associations(request: Request) -> JSONResponse | None:
             return JSONResponse(status_code=400, content={"status": "error", "message": message})
 
 
-def _resolve_cursor(request: Request, after: str | None):
-    """(record id, error) for an ``after`` cursor. A cursor that names no record is an error rather
-    than a silent restart — a client resuming with a stale cursor would otherwise re-read the whole
-    object type as though it were the first page.
+_AFTER_NUMBER = re.compile(r"[+-]?[0-9]+")
 
-    An existence oracle, called out rather than closed: `_existing_id` is unscoped by ACL, so an
-    `after` naming a record the caller cannot see resolves (400 only for an id that names NOTHING),
-    while the same id as a `GET .../objects/{type}/{id}` path segment is 404 either way. So a caller
-    who knows an id is restricted can still learn it EXISTS by passing it as `after` and getting a
-    200 instead of a 400. Closing it is a deliberate change of its own — give `_resolve_cursor` a
-    `visible_ids` narrowing, like every other reader here."""
-    if not after:
-        return None, None
-    rid = _existing_id(request, after)
-    if rid is None:
-        return None, _error(400, f"Invalid 'after' cursor: {after}")
-    return rid, None
+
+def _after_number(raw: str) -> int | None:
+    """``raw`` read as a numeric listing or association cursor, or None when it is not an ASCII
+    integer. A value too wide to need exact arithmetic beyond any record id is kept as a sentinel
+    of the right sign, so an arbitrarily long digit string is still read as a bound."""
+    if not _AFTER_NUMBER.fullmatch(raw):
+        return None
+    sign = -1 if raw.startswith("-") else 1
+    digits = raw.lstrip("+-").lstrip("0") or "0"
+    if len(digits) > 24:
+        return sign * 10**24
+    return sign * int(digits)
+
+
+def _invalid_association_after(raw: str) -> JSONResponse:
+    """Real's 400 for an associations listing's `after` it cannot read (api.hubapi.com,
+    2026-11-28): an empty value and `bogus` got this message, which differs from the object
+    listing's `Invalid paging token provided.`."""
+    return _EscapedJSONResponse(
+        status_code=400,
+        content={
+            "status": "error",
+            "message": f"Given invalid after value {raw}",
+            "context": {"after": [f"Optional[{raw}]"]},
+            "category": "VALIDATION_ERROR",
+        },
+    )
 
 
 # --------------------------------------------------------------------------- search filters
@@ -2738,9 +2796,18 @@ async def list_objects(object_type: str, request: Request):
         if after is not None and after_doc is None:
             return _invalid_paging_token(after)
     else:
-        after_doc, err = _resolve_cursor(request, qp.get("after"))
-        if err is not None:
-            return err
+        after = _first_query(qp, "after")
+        if after is None:
+            after_doc = None
+        else:
+            bound = _after_number(after)
+            if bound is None:
+                return _invalid_paging_token(after)
+            # Real's listing `after` is an inclusive lower bound on the numeric record id (measured
+            # 2026-09-30): the last id served answers that record, id + 1 answers the next, and any
+            # number is read as a bound. An inclusive bound is the store's exclusive keyset at
+            # bound - 1.
+            after_doc = str(bound - 1)
     type_label = _NO_ARCHIVED_PAGING.get(_canonical(object_type))
     if archived and type_label is not None:
         return _error(
@@ -2757,12 +2824,19 @@ async def list_objects(object_type: str, request: Request):
         archived=archived,
     )
     asked = _asked_associations(request)
+    page_type = _canonical(object_type) or object_type
     return _page(
         rows,
         limit,
         _keep(qp.get("properties")),
         (lambda row: _association_member(request, row, asked, visible)) if asked else None,
-        _archived_token if archived else None,
+        (lambda row: str(int(row["id"]) + 1)) if not archived else _archived_token,
+        None
+        if archived
+        else (
+            lambda after: f"https://api.hubapi.com/crm/objects/v3/{page_type}"
+            f"?limit={limit}&after={after}"
+        ),
     )
 
 
@@ -3088,9 +3162,13 @@ async def list_associations(
     limit = _assoc_limit(request)
     if isinstance(limit, JSONResponse):
         return limit
-    after_to, err = _resolve_cursor(request, request.query_params.get("after"))
-    if err is not None:
-        return err
+    after_raw = request.query_params.get("after")
+    if after_raw is not None:
+        after_to = _after_number(after_raw)
+        if after_to is None:
+            return _invalid_association_after(after_raw)
+    else:
+        after_to = None
     # One ACL-scoped query, not a resolve followed by a get_document refetch of the same row --
     # see get_object's comment for why the collapse is safe.
     row = store.hubspot_by_id(conn, record_id, visible)
@@ -3117,23 +3195,22 @@ async def list_associations(
                 # while the v3 `id` beside it is a string, and the official python client models
                 # it as an int — a typed SDK rejects the string the TEXT column holds.
                 "toObjectId": int(r["to_id"]),
-                "associationTypes": [
-                    {
-                        "category": r["assoc_category"],
-                        "typeId": r["assoc_type_id"],
-                        "label": r["label"],
-                    }
-                ],
+                "associationTypes": _association_type_entries(r),
             }
             for r in rows
         ]
     }
-    # Real answered `limit=0` with `paging.next.after` "0" and a `link` to it, and `after=0` with
-    # the first page (2026-11-13); `_resolve_cursor` refuses an `after` that names no record, so an
-    # empty page here has no `paging`.
-    if has_more and out["results"]:
-        after = out["results"][-1]["toObjectId"]
-        out["paging"] = {"next": {"after": after, "link": f"?after={after}"}}
+    # Real's associations `after` is an exclusive bound on `toObjectId` (2026-11-28); `limit=0`
+    # still answers the `paging.next` real did, with `after` "0" (2026-11-13 and 2026-11-28).
+    if has_more:
+        after = "0" if limit == 0 else out["results"][-1]["toObjectId"]
+        from_type = _canonical(object_type) or object_type
+        to_type = _canonical(to_object_type) or to_object_type
+        link = (
+            f"https://api.hubapi.com/crm/v4/objects/{from_type}/{row['id']}"
+            f"/associations/{to_type}?limit={limit}&after={after}"
+        )
+        out["paging"] = {"next": {"after": after, "link": link}}
     return out
 
 

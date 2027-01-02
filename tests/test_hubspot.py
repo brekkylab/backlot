@@ -900,12 +900,11 @@ def test_hubspot_standard_type_with_no_records_is_an_empty_page(client, admin_h)
 
 
 def test_hubspot_unresolvable_cursor_is_400(client, admin_h):
-    """An `after` that names no record must fail, not silently restart from the first page — a
-    client resuming with a stale cursor would otherwise re-read the whole type as if it were new."""
-    r = client.get(
-        "/hubspot/crm/v3/objects/companies", headers=admin_h, params={"after": "0000000000"}
-    )
-    assert r.status_code == 400
+    """A listing's `after` is a numeric inclusive lower bound, so `0` is the first page and a value
+    that is not a number is real's invalid paging token 400."""
+    url = "/hubspot/crm/v3/objects/companies"
+    assert client.get(url, headers=admin_h, params={"after": "0000000000"}).status_code == 200
+    assert client.get(url, headers=admin_h, params={"after": "bogus"}).status_code == 400
 
 
 def test_hubspot_missing_record_is_404(client, admin_h):
@@ -3217,8 +3216,10 @@ def test_hubspot_associations_page_past_the_first_page(client, admin_h):
         after = nxt["after"]
         assert pages < 10, "association paging did not terminate"
     assert len(seen) == len(set(seen)) >= 1
-    # a cursor naming no record must fail rather than silently restart
-    assert client.get(url, headers=admin_h, params={"after": "0000000000"}).status_code == 400
+    # an association cursor is an exclusive numeric bound, so 0 gives the first page and a
+    # non-numeric value is refused
+    assert client.get(url, headers=admin_h, params={"after": "0000000000"}).status_code == 200
+    assert client.get(url, headers=admin_h, params={"after": "bogus"}).status_code == 400
 
 
 def test_hubspot_batch_read_partial_is_207(client, admin_h):

@@ -3693,6 +3693,8 @@ def test_slack_deactivation_changes_every_slack_answer_about_a_member_and_nothin
             "is_primary_owner",
             "is_restricted",
             "is_ultra_restricted",
+            "is_email_confirmed",
+            "who_can_share_contact_card",
             "tz",
             "tz_label",
             "tz_offset",
@@ -3709,6 +3711,36 @@ def test_slack_deactivation_changes_every_slack_answer_about_a_member_and_nothin
         ).json()["user"]
         assert info["deleted"] is True
         assert active_only.isdisjoint(info) and "has_2fa" not in info
+
+        # See _user_obj for the fields that differ between an active person, a deactivated one and
+        # a bot, here the service account.
+        active = by_email["bo@acme.com"]
+        bot = client.get(
+            "/slack/api/users.info", headers=admin_h, params={"user": "USERVICE0"}
+        ).json()["user"]
+        assert [
+            (m.get("is_email_confirmed"), m.get("who_can_share_contact_card"))
+            for m in (active, info, bot)
+        ] == [(True, "EVERYONE"), (None, None), (False, "EVERYONE")]
+        varying = ("always_active", "fields", "huddle_state", "huddle_state_expiration_ts")
+        assert [
+            {k: m["profile"][k] for k in varying if k in m["profile"]} for m in (active, info, bot)
+        ] == [
+            {"huddle_state": "default_unset", "huddle_state_expiration_ts": 0},
+            {"huddle_state": "default_unset"},
+            {"always_active": False},
+        ]
+        for member in (active, by_email["ava@acme.com"], bot):
+            profile = member["profile"]
+            assert profile["team"] == member["team_id"]
+            assert profile["status_text_canonical"] == ""
+            assert profile["status_emoji_display_info"] == []
+            assert profile["status_expiration"] == 0
+            for size in (24, 32, 48, 72, 192, 512):
+                assert (
+                    profile[f"image_{size}"] == f"https://avatar.example.com/{member['id']}/{size}"
+                )
+        assert by_email["ava@acme.com"] == info
 
         listed = {
             c["name"]: c
@@ -3738,6 +3770,8 @@ def test_slack_deactivation_changes_every_slack_answer_about_a_member_and_nothin
             extra = {} if sent is None else {"include_locale": sent}
             answer = client.get(f"/slack/api/{method}", headers=admin_h, params=params | extra)
             obj = answer.json()["user" if method == "users.info" else "channel"]
+            if method == "users.info" and sent is None:
+                assert obj == active
             got.append((method, params, sent, obj.get("locale")))
         assert got == rows
         members = client.get(

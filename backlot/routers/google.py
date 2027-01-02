@@ -3483,9 +3483,13 @@ def _gmail_filename_match(filename: object, value: str) -> bool:
     )
 
 
-# The letters and digits of the Latin script: ASCII, the Latin-1 and Latin Extended-A and -B
-# blocks, and Latin Extended Additional.
-_GMAIL_SUBJECT_LATIN = "0-9A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff"
+# The letters of the Latin script (ASCII, the Latin-1 and Latin Extended-A and -B blocks, and
+# Latin Extended Additional), and those letters with the digits.
+_GMAIL_SUBJECT_LATIN_LETTER = "A-Za-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u1e00-\u1eff"
+_GMAIL_SUBJECT_LATIN = "0-9" + _GMAIL_SUBJECT_LATIN_LETTER
+# A Hangul syllable with a Latin letter right after it, which a value may not hold
+# (`_gmail_subject_has`).
+_GMAIL_SUBJECT_HANGUL_LATIN = re.compile(f"[\uac00-\ud7a3][{_GMAIL_SUBJECT_LATIN_LETTER}]")
 # A value that starts or ends in one of those or in `&` or `_` may not meet, at that end, one of
 # those, an `&` or `_` with one of those beyond it, or, when the value's own character there is a
 # digit, a `.` or `,` with a digit beyond it (`_gmail_subject_has`).
@@ -3514,16 +3518,20 @@ def _gmail_subject_has(title: object, value: str) -> bool:
     value did match at a `.` between two letters or between a digit and a letter, at a `:`, `/` or
     `-` between two digits and at a `'` between two letters. On the same day,
     `subject:backlot-probe` and `subject:"backlot probe"` each answered the messages of both
-    spellings, as `subject:probe` answered. Hangul is matched as a substring is here, though a value
-    of one Hangul syllable answered fewer messages than a substring match finds (the values of two
-    syllables measured answered as many), and a value running from Hangul into Latin letters
-    answered none where its Latin part answered one. On 2026-12-06 between 18:44 and 18:45 UTC, over
-    a mailbox of 935 messages, `messages.list` answered `subject:"a b"` and `subject:a-b` with the
-    message in each of the 22 cases measured where its subject holds two words `a` and `b` joined by
-    a space, a `-`, a `.`, a `:` or `,` with a space after it, or a `-`, `|` or en dash with a space
-    either side, and in none of the three where `_` joins them."""
+    spellings, as `subject:probe` answered. A value running from Hangul into Latin letters matches
+    no subject: one of one syllable and two letters, which one subject holds run together, answered
+    none where the two letters alone answered that subject's message. Other Hangul is matched as a
+    substring is here, though a value of one Hangul syllable answered fewer messages than a
+    substring match finds (the values of two syllables measured answered as many). On 2026-12-06
+    between 18:44 and 18:45 UTC, over a mailbox of 935 messages, `messages.list` answered
+    `subject:"a b"` and `subject:a-b` with the message in each of the 22 cases measured where its
+    subject holds two words `a` and `b` joined by a space, a `-`, a `.`, a `:` or `,` with a space
+    after it, or a `-`, `|` or en dash with a space either side, and in none of the three where `_`
+    joins them."""
     if not isinstance(title, str):
         return not value
+    if _GMAIL_SUBJECT_HANGUL_LATIN.search(value):
+        return False
     chars = []
     for i, ch in enumerate(value):
         if (

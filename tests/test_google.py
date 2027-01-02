@@ -18574,6 +18574,41 @@ def test_gmail_subject_hyphen_and_space_answer_alike(tmp_path):
     assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
 
 
+#: Rows for how `_gmail_subject_has` reads a value running from a Hangul syllable into Latin
+#: letters, beside the Latin letters and the Hangul word that find the same subjects.
+_GMAIL_SUBJECT_HANGUL_LATIN_ROWS = [
+    ("subject:가ab", []),
+    ('subject:"가AB"', []),
+    ("-subject:가ab", ["autumn", "leave", "latin"]),
+    ("subject:ab", ["latin"]),
+    ("subject:일정", ["autumn", "leave", "latin"]),
+]
+
+
+def test_gmail_subject_running_from_hangul_into_latin_matches_nothing(tmp_path):
+    records = [
+        {
+            "source_type": "gmail",
+            "doc_id": doc_id,
+            "mailbox": "ava",
+            "title": title,
+            "content": "probe",
+            "author_email": "ava@acme.com",
+            "readers": ["ava@acme.com"],
+            "created": "2026-03-01T09:00:00Z",
+        }
+        for doc_id, title in [
+            ("autumn", "가을 일정"),
+            ("leave", "휴가 일정"),
+            ("latin", "가AB 일정"),
+        ]
+    ]
+    settings = tiny_corpus(tmp_path, records)
+    token = tok(yaml.safe_load(settings.tokens_path.read_text(encoding="utf-8")), "ava@acme.com")
+    rows = _GMAIL_SUBJECT_HANGUL_LATIN_ROWS
+    assert _gmail_searched(settings, token, records, rows) == _gmail_listed(rows)
+
+
 _GMAIL_HYPHENATED_ROWS = [
     ("from:no-reply", {"joined", "hyphen"}),
     ("from:noreply", {"joined"}),

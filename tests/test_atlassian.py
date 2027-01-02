@@ -15905,6 +15905,8 @@ _BY_OPERATION = "/atlassian/wiki/rest/api/content/{}/restriction/byOperation"
         ("GET", _BY_OPERATION.format("{content}"), True, None),
         ("OPTIONS", _BY_OPERATION.format("{content}"), False, None),
         ("GET", "/atlassian/wiki/rest/api/space/{space}/permission", False, None),
+        ("GET", "/atlassian/wiki/rest/api/contentbody/convert/async/bulk/tasks", False, None),
+        ("GET", "/atlassian/wiki/rest/api/contentbody/convert/async/1", False, None),
         # the 403 an anonymous request gets never reached the service that stamps them
         ("GET", "/atlassian/wiki/rest/api/space", True, None),
         # an `OPTIONS` is answered around the route, and a path no route serves by the catch-all
@@ -17892,6 +17894,7 @@ def _spring_charset(client, admin_h, method, vendor_path, ctype, authorization, 
     assert r.status_code == status, r.text[:200]
     if status == 500:
         assert (r.content, r.headers.get("content-type")) == (b"", None)
+        assert "deprecation" not in r.headers
     elif status == 400:
         assert (r.text, r.headers.get("content-type")) == (
             errors_atlassian.tomcat_page(400),

@@ -73,6 +73,11 @@ and on a comment's row in `content/{id}/child/comment`. Both carry the cloud id 
 carries: a page's `ari` names `page/{id}` and its `base64EncodedAri` encodes `content/{id}`, and a
 comment's two name `comment/{id}`.
 
+[`BACKLOT_CONFLUENCE_V1_READS_REMOVED`](configuration.md#confluence) turns `space`, `space/{key}`,
+`content`, `content/{id}`, `child/page`, `child/comment`, `child/attachment` and `label` into the
+410 real gives where it has removed them, with none of the deprecation headers below. `search`,
+`restriction/byOperation` and the two `contentbody/convert/async` reads are served either way.
+
 A JSON body is the bare `application/json` on every Confluence route served. The charset Jira names
 is Jira's alone.
 

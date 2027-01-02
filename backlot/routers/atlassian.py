@@ -62,7 +62,8 @@ async def _checked_before_the_route(request: Request) -> None:
     unbounded query's 400, a parameter's 400 and the route's own answer. `space/{key}/permission` is
     the one route this asks the 401 alone of: the 405 it answers comes before the 406. On `search`
     and the conversion-task reads, a `Content-Type` their JAX-RS service will not read is
-    refused between the 401 and the 406 (:func:`_refuse_the_search_media_type`).
+    refused between the 401 and the 406 (:func:`_refuse_the_search_media_type`). The 410 of a
+    v1 read set as removed is the last of these (:func:`_refuse_a_removed_read`).
     """
     endpoint = getattr(request.scope.get("route"), "endpoint", None)
     jaxrs = False
@@ -87,6 +88,34 @@ async def _checked_before_the_route(request: Request) -> None:
             _echoed_path(request), request.headers.get("accept"), jaxrs=jaxrs
         ),
     )
+    _refuse_a_removed_read(request, endpoint)
+
+
+def _refuse_a_removed_read(request: Request, endpoint: Callable | None) -> None:
+    """The 410 Confluence Cloud gives the v1 content and space reads where it has removed them, on
+    the eight served here, while :attr:`backlot.config.Settings.confluence_v1_reads_removed` is on.
+
+    Real answers them both ways. On 2026-12-28 a site read with an API token gave each of the eight
+    this 410, and 25 public sites read with no credential still served `space` and `content`.
+    Whether the site or the credential decides was not measured: the site with the token refuses a
+    read with no credential. The 410 came after the 401 for an unreadable Basic value, the 406, that
+    anonymous 403 and the empty 500 for a charset Java cannot name, and ahead of the 404 for an id
+    or a key naming nothing and of the 400s for an id that is no number and for a parameter. A
+    `HEAD` got it with no body.
+    """
+    removed = (
+        confluence_spaces,
+        confluence_space_get,
+        confluence_content_list,
+        confluence_content_get,
+        confluence_child_pages,
+        confluence_comments,
+        confluence_attachments,
+        confluence_labels,
+    )
+    if endpoint in removed and get_settings().confluence_v1_reads_removed:
+        _confluence_caller(request)  # its 403
+        raise errors_atlassian.removed_endpoint()
 
 
 def _refuse_the_accept(request: Request, refused: errors_atlassian.AtlassianError | None) -> None:
@@ -12108,11 +12137,12 @@ def rate_limit_headers(request: Request, caller: Caller) -> dict[str, str]:
 #: id's 404, measured 2026-10-10; `search`, the 405 at `space/{key}/permission`, the 403 an
 #: anonymous request gets and an `OPTIONS` on `space`, `space/{key}`, an unknown space and
 #: `permission` carry none, and neither does the 406 an `Accept` admitting no JSON draws
-#: (`content/{id}`, an unknown id and `space`, 2026-10-13). Nor does an answer the catch-all gives,
-#: measured 2026-09-30 over twenty of them on ten paths: the JAX-RS 404 in both shapes and the
-#: product's HTML page, under `space/` and `content/` and outside the API mount. The dates are
-#: real's own, a removal date that has already passed. `restriction/byOperation` has a notice of its
-#: own, :data:`_BY_OPERATION_DEPRECATION`.
+#: (`content/{id}`, an unknown id and `space`, 2026-10-13), nor the 410 of a removed read
+#: (:func:`_refuse_a_removed_read`). Nor does an answer the catch-all gives, measured 2026-09-30
+#: over twenty of them on ten paths: the JAX-RS 404 in both shapes and the product's HTML page,
+#: under `space/` and `content/` and outside the API mount. The dates are real's own, a removal date
+#: that has already passed. `restriction/byOperation` has a notice of its own,
+#: :data:`_BY_OPERATION_DEPRECATION`.
 CONFLUENCE_DEPRECATION = {
     "deprecation": "Wed, 1 Mar 2023 00:00:00 GMT",
     "link": (
@@ -12146,7 +12176,7 @@ def deprecation_headers(path: str, status_code: int) -> dict[str, str]:
     """The deprecation trio this Confluence answer carries, or none."""
     if not errors_atlassian.is_confluence(path):
         return {}
-    if status_code in (401, 403, 406):
+    if status_code in (401, 403, 406, 410):
         return {}
     vendor_path = _vendor_path(path)
     # v2 answers carry none of v1's deprecation headers (Confluence Cloud, 2026-12-28).

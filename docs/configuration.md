@@ -5,7 +5,7 @@
 Every setting is an env var with a `BACKLOT_` prefix but `DO_NOT_TRACK`, which is the cross-tool
 convention's own name, and a `.env` file in the working directory is read too — copy
 [`.env.example`](../.env.example) and edit. Defaults are what the server uses when the var is unset.
-There are sixteen, and this page is all of them.
+There are seventeen, and this page is all of them.
 
 ## Corpus and identity
 
@@ -50,6 +50,12 @@ gets 1000 rows from a call the real API caps at 100 is a client that breaks in p
 | Env var | Default | What it does |
 |---|---|---|
 | `BACKLOT_HUBSPOT_PER_DAY` | `250000` | The requests a key may send in a day, a free portal's, which `x-hubspot-ratelimit-daily` reports and `-daily-remaining` counts down from. HubSpot's other plans publish other limits. Nothing is refused past it |
+
+## Confluence
+
+| Env var | Default | What it does |
+|---|---|---|
+| `BACKLOT_CONFLUENCE_V1_READS_REMOVED` | `false` | Refuse eight v1 content and space reads, which [supported-sources.md](supported-sources.md#confluence--atlassianwikirestapi) names, with a 410, as a Confluence Cloud site they were removed from does. Turn it on to see what a client does there. Off, they are served, as other sites still serve them: Backlot has no REST v2 read to put in their place |
 
 ## Telemetry
 

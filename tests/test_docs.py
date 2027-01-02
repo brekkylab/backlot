@@ -309,9 +309,9 @@ def test_configuration_page_names_exactly_the_settings():
         field.validation_alias or f"BACKLOT_{name.upper()}"
         for name, field in Settings.model_fields.items()
     }
-    named = set(re.findall(r"BACKLOT_[A-Z_]+", page)) | {n for n in expected if n in page}
+    named = set(re.findall(r"BACKLOT_[A-Z0-9_]+", page)) | {n for n in expected if n in page}
     assert named == expected
-    rows = re.findall(r"^\| `([A-Z_]+)`", page, re.M)
+    rows = re.findall(r"^\| `([A-Z0-9_]+)`", page, re.M)
     assert sorted(rows) == sorted(expected)
     stated = re.search(r"There are (\w+), and this page is all of them", page)
     assert stated, "the page no longer says how many settings there are"
@@ -329,7 +329,7 @@ def test_env_example_names_only_real_settings():
     from backlot.config import Settings
 
     listed = set(
-        re.findall(r"BACKLOT_[A-Z_]+", (REPO / ".env.example").read_text(encoding="utf-8"))
+        re.findall(r"BACKLOT_[A-Z0-9_]+", (REPO / ".env.example").read_text(encoding="utf-8"))
     )
     real = {f"BACKLOT_{name.upper()}" for name in Settings.model_fields}
     assert listed <= real, sorted(listed - real)

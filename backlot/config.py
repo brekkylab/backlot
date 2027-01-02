@@ -90,6 +90,11 @@ class Settings(BaseSettings):
     # api.hubapi.com sent on 2026-10-18 and 2026-11-07. HubSpot's other plans publish other limits.
     hubspot_per_day: int = 250000
 
+    # --- confluence ---
+    # Turns on the 410 of ``backlot.routers.atlassian._refuse_a_removed_read``. Off by default
+    # because Backlot serves no `/wiki/api/v2` read to move to.
+    confluence_v1_reads_removed: bool = False
+
     # --- usage telemetry (backlot.telemetry; docs/telemetry.md says what is sent) ---
     telemetry: bool = True
     # The `DO_NOT_TRACK` convention many developer tools honour, read without the prefix, from the

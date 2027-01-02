@@ -15940,6 +15940,82 @@ def test_confluence_says_its_v1_rest_api_is_deprecated(
         assert 'rel="deprecation"' not in r.headers.get("link", "")
 
 
+#: The body and type of the 410 Confluence gives a read it has removed.
+_REMOVED = (
+    b'{"statusCode":410,"data":{"authorized":true,"valid":true,"errors":[],"successful":true},'
+    b'"message":"com.atlassian.confluence.api.service.exceptions.pagesmodes.GoneException: '
+    b'This deprecated endpoint has been removed."}',
+    "application/json",
+)
+
+_REMOVED_READ_ROWS = [
+    # (method, path, credential, headers sent, status while the reads are served, and the 410's
+    # body and type once they are removed, or None where the answer stays)
+    ("GET", "space", "admin", {}, 200, _REMOVED),
+    ("GET", "space/{space}", "admin", {}, 200, _REMOVED),
+    ("GET", "content", "admin", {}, 200, _REMOVED),
+    ("GET", "content/{content}", "admin", {}, 200, _REMOVED),
+    ("GET", "content/{content}/child/page", "admin", {}, 200, _REMOVED),
+    ("GET", "content/{content}/child/comment", "admin", {}, 200, _REMOVED),
+    ("GET", "content/{content}/child/attachment", "admin", {}, 200, _REMOVED),
+    ("GET", "content/{content}/label", "admin", {}, 200, _REMOVED),
+    ("HEAD", "space", "admin", {}, 200, (b"", "application/json")),
+    # ahead of what the route refuses
+    ("GET", "space/NOPESUCH", "admin", {}, 404, _REMOVED),
+    ("GET", "content/999999999/label", "admin", {}, 404, _REMOVED),
+    ("GET", "content/abc", "admin", {}, 400, _REMOVED),
+    ("GET", "content?limit=abc", "admin", {}, 400, _REMOVED),
+    # an `Accept` real refuses in no body under
+    ("GET", "content/999999999", "admin", {"accept": "application/json;Q=2"}, 404, (b"", None)),
+    # behind what is refused before the route
+    ("GET", "space", "unparseable-basic", {}, 401, None),
+    ("GET", "space", "none", {}, 403, None),
+    ("GET", "space", "none", {"accept": "image/png"}, 406, None),
+    ("GET", "space", "admin", {"content-type": "application/json;charset="}, 500, None),
+    # another method at a removed read's path, and the reads that are not removed
+    ("OPTIONS", "space", "admin", {}, 404, None),
+    ("PUT", "space", "admin", {}, 405, None),
+    ("GET", "search?cql=type%3Dpage", "admin", {}, 200, None),
+    ("GET", "content/{content}/restriction/byOperation", "admin", {}, 200, None),
+    ("GET", "contentbody/convert/async/bulk/tasks?ids=1", "admin", {}, 200, None),
+    ("GET", "contentbody/convert/async/1", "admin", {}, 400, None),
+    ("GET", "space/{space}/permission", "admin", {}, 405, None),
+]
+
+
+def _removed_read_answer(
+    client, admin_h, keys, monkeypatch, method, path, credential, sent, served, removed
+):
+    """Pins ``backlot.routers.atlassian._refuse_a_removed_read``: the request sent under the
+    settings' defaults, and again with the reads set as removed."""
+    authorization = admin_h if credential == "admin" else _ACCEPT_CREDENTIALS[credential]
+    path = f"/atlassian/wiki/rest/api/{path.format(**keys)}"
+
+    def answer():
+        return client.request(method, path, headers={**authorization, **sent})
+
+    now = time.time()
+    with monkeypatch.context() as patched:
+        # `date` and `x-confluence-request-time` read the clock
+        patched.setattr(time, "time", lambda: now)
+        before = answer()
+        patched.setattr(routers_atlassian.get_settings(), "confluence_v1_reads_removed", True)
+        after = answer()
+    assert before.status_code == served, before.text
+    if removed is None:
+        assert (after.status_code, after.content) == (served, before.content)
+        assert after.headers == before.headers
+        return
+    assert after.status_code == 410, after.text
+    assert (after.content, after.headers.get("content-type")) == removed
+    assert not {"deprecation", "link", "warning"} & after.headers.keys()
+
+
+def test_confluence_refuses_the_v1_reads_set_as_removed(client, admin_h, keys, monkeypatch):
+    rows = _REMOVED_READ_ROWS
+    assert _failures(_removed_read_answer, rows, client, admin_h, keys, monkeypatch) == {}
+
+
 @pytest.mark.parametrize(
     "path",
     [

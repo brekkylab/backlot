@@ -1164,7 +1164,9 @@ def test_linear_mcp_tools_derive_from_the_served_introspection(client, admin_h):
     `examples/using-mcp-with-agents/linear.py` drives the bridge at depth 1, and the ceiling below
     is why: a second level pulls `Issue.cycle.team` and its siblings in with all their
     configuration leaves. The ceiling is well clear at depth 1 and well under a depth-2 selection,
-    so if a schema addition pushes it over, check what the new fields cost before raising it.
+    so if a schema addition pushes it over, check what the new fields cost before raising it. Each
+    is sent with the page the bridge fills in, and Linear refuses none of them as `Query too
+    complex`.
     """
     intro = gql(client, mcp_tools.INTROSPECTION_QUERY, admin_h).json()
     schema = build_client_schema(intro["data"])
@@ -1173,6 +1175,13 @@ def test_linear_mcp_tools_derive_from_the_served_introspection(client, admin_h):
     assert {t.name for t in tools} == set(schema.query_type.fields)
     for tool in tools:
         assert not validate(schema, parse(tool.document)), tool.name
+    answered = {}
+    for tool in tools:
+        sent = mcp_tools.with_page_default(
+            tool, {name: "x" for name in tool.input_schema.get("required", ())}
+        )
+        answered[tool.name] = gql(client, tool.document, admin_h, **sent).status_code
+    assert answered == {tool.name: 200 for tool in tools}
 
     issues = next(t for t in tools if t.name == "issues")
     assert selected_field_count(issues.document) < 600
@@ -5686,7 +5695,9 @@ def test_a_users_issue_connections_list_and_count_the_issues_that_name_the_user(
         }
 
     nobody = {"createdIssueCount": 0, "createdIssues": answer([]), "assignedIssues": answer([])}
-    others = "users(filter: {email: {neq: %s}}) { nodes { createdIssueCount createdIssues %s"
+    others = (
+        "users(first: 9, filter: {email: {neq: %s}}) { nodes { createdIssueCount createdIssues %s"
+    )
     others = (others + " assignedIssues %s } }") % (lit("ava@acme.com"), page, page)
     rows = [
         ("viewer { createdIssueCount }", 200, 4),
@@ -5772,7 +5783,7 @@ def test_linear_team_membership_is_the_teams_group(tmp_path, ava_groups):
         users = client.get("/_meta/users").json()["users"]
         h = {"Authorization": next(u["token"] for u in users if u["email"] == "ava@acme.com")}
         q = (
-            "{ viewer { id createdAt } teams { nodes { key id createdAt viewerCanJoin"
+            "{ viewer { id createdAt } teams(first: 9) { nodes { key id createdAt viewerCanJoin"
             " viewerCanLeave members { nodes { email createdAt id } }"
             " viewerMembership { %s } } } }" % _MEMBERSHIP
         )
@@ -5813,9 +5824,9 @@ def test_linear_team_membership_is_the_teams_group(tmp_path, ava_groups):
         # Everyone's memberships, by team, by user and in all, newest first, each found by id;
         # hana's in blackops stays out of sight with its team.
         q = (
-            "{ teams { nodes { key memberships { nodes { %s } } } }"
+            "{ teams(first: 9) { nodes { key memberships { nodes { %s } } } }"
             " teamMemberships { nodes { %s } }"
-            " users { nodes { email teamMemberships { nodes { id } } teams { nodes { key } }"
+            " users(first: 9) { nodes { email teamMemberships { nodes { id } } teams { nodes { key } }"
             ' eng: teams(filter: {key: {eq: "ENG"}}) { nodes { key } } } } }'
         ) % (_MEMBERSHIP, _MEMBERSHIP)
         d = gql(client, q, h).json()["data"]
@@ -8976,9 +8987,9 @@ def test_linears_request_budget_keeps_a_bucket_per_caller_refilled_at_its_limit_
 
 
 def test_linears_request_budget_takes_one_for_a_run_and_none_for_a_refusal(client, tokens_yaml):
-    """A document refused as it validates takes nothing from either bucket, and the 1,200 requests
-    and 100,000 points of a caller with no credential are buckets of its own. One whose variables
-    are refused takes a request and no points."""
+    """A document refused as it validates or for what it costs takes nothing from either bucket, and
+    the 1,200 requests and 100,000 points of a caller with no credential are buckets of its own. One
+    whose variables are refused takes a request and no points."""
     from backlot.routers.linear import RequestBudget
 
     client.app.state.linear_requests = RequestBudget(clock=lambda: 1_793_022_495.115)
@@ -8990,7 +9001,7 @@ def test_linears_request_budget_takes_one_for_a_run_and_none_for_a_refusal(clien
         (key, b'{"query":"{ nosuch }"}'),
         ((), introspection),
         (key, no_variable),
-        (key, b'{"query":"{ nosuch }"}'),
+        (key, b'{"query":"{ teams(first: 100000) { nodes { id } } }"}'),
         (key, _TYPENAME),
         ((), introspection),
     ]
@@ -9124,6 +9135,8 @@ _COMPLEXITY_MEASURED = [
     ("{ teams(last: 5) { nodes { id } } }", 1),
     ("{ teams(first: null, last: 100) { nodes { id } } }", 20),
     ("{ issues(last: 100) { nodes { id } } }", 2),
+    ("{ teams(first: 50000) { nodes { id } } }", 10000),
+    (f"{{ {_ISSUE} {{ team {{ issues(first: 49989) {{ nodes {{ id }} }} }} }} }}", 10000),
     (f"{{ {_ISSUE} {{ team {{ issues(first: 49990) {{ nodes {{ id }} }} }} }} }}", 10000),
     ("{ teams @skip(if: true) { nodes { id } } }", None),
     ("{ teams @include(if: false) { nodes { id } } }", None),
@@ -9167,9 +9180,8 @@ _COMPLEXITY_BY_FIELD = {
 }
 # Requests that were not measured, at what the rule of the measured ones gives: an object under an
 # object, a fragment on the root, `first` from its variable, and the operation that `operationName`
-# picks. The last four were measured, and answered no `x-complexity`: two give null to a non-null
-# argument, and Linear refused two as `Query too complex`, one of 10000.1 and one past what a double
-# holds.
+# picks. The last two were measured, and answered no `x-complexity`: they give null to a non-null
+# argument.
 _COMPLEXITY_OF_A_REQUEST = [
     ({"query": "{ teams { nodes { id name } } }"}, 60),
     ({"query": f"{{ {_ISSUE} {{ id team {{ id }} }} }}"}, 2),
@@ -9214,23 +9226,6 @@ _COMPLEXITY_OF_A_REQUEST = [
         },
         None,
     ),
-    (
-        {
-            "query": f"{{ __typename {_ISSUE} "
-            "{ team { issues(first: 49990) { nodes { id } } } } }"
-        },
-        None,
-    ),
-    (
-        {
-            "query": f"{{ {_ISSUE} {{ team "
-            + "{ issues(first: 2147483647) { nodes { team " * 34
-            + "{ id }"
-            + " } } }" * 34
-            + " } }"
-        },
-        None,
-    ),
 ]
 
 
@@ -9260,6 +9255,101 @@ def test_linear_x_complexity_is_what_real_charges_for_the_document(client, admin
         for name, field in getattr(type_, "fields", {}).items()
         if "first" in getattr(field, "args", {})
     }
+
+
+def _pages(depth):
+    """``depth`` nested pages of 2,147,483,647 issues each."""
+    return (
+        f"{{ {_ISSUE} {{ team "
+        + "{ issues(first: 2147483647) { nodes { team " * depth
+        + "{ id }"
+        + " } } }" * depth
+        + " } }"
+    )
+
+
+_TOO_MANY_TEAMS = "teams(first: 100000) { nodes { id } }"
+_ONE_OF_TWO = f"query A {{ __typename }} query B {{ {_TOO_MANY_TEAMS} }}"
+# Requests holding a document past 10,000 points before rounding, and the cost api.linear.app named
+# in its `Query too complex`, as `backlot.routers.linear._too_complex` records.
+_TOO_COMPLEX = [
+    ({"query": f"{{ {_TOO_MANY_TEAMS} }}"}, "20000"),
+    (
+        {
+            "query": f"{{ __typename {_ISSUE} "
+            "{ team { issues(first: 49990) { nodes { id } } } } }"
+        },
+        "10000.1",
+    ),
+    ({"query": "{ teams(first: 2147483647) { nodes { id } } }"}, "429496729.40000004"),
+    ({"query": _pages(5)}, "5.480631131483829e+46"),
+    ({"query": _pages(34)}, "Infinity"),
+    ({"query": _ONE_OF_TWO, "operationName": "B"}, "20000"),
+]
+# Requests holding such a document that api.linear.app answered with something else: whether the key
+# is sent, and the status, the message and the code.
+_TOO_COMPLEX_BUT = [
+    (True, {"query": _ONE_OF_TWO, "operationName": "A"}, 200, None, None),
+    (
+        True,
+        {"query": f"{{ nosuch {_TOO_MANY_TEAMS} }}"},
+        400,
+        'Cannot query field "nosuch" on type "Query".',
+        "GRAPHQL_VALIDATION_FAILED",
+    ),
+    (
+        True,
+        {"query": f"query($x: String!) {{ {_TOO_MANY_TEAMS} team(id: $x) {{ id }} }}"},
+        400,
+        'Variable "$x" of required type "String!" was not provided.',
+        "BAD_USER_INPUT",
+    ),
+    (
+        True,
+        {
+            "query": f'query($x: String = "a") {{ {_TOO_MANY_TEAMS} team(id: $x) {{ id }} }}',
+            "variables": {"x": None},
+        },
+        200,
+        "Internal server error",
+        "INTERNAL_SERVER_ERROR",
+    ),
+    (
+        False,
+        {"query": "{ teams(first: 2147483647) { nodes { id } } }"},
+        401,
+        "Authentication required, not authenticated",
+        "AUTHENTICATION_ERROR",
+    ),
+]
+
+
+def test_linear_refuses_a_document_past_10000_points_before_it_runs(client, admin_h):
+    """By `POST` and by `GET`, with none of the complexity and request-limit headers, and after the
+    refusals of the document, the credential and a variable."""
+    answered, expected = {}, {}
+    for body, cost in _TOO_COMPLEX:
+        for method, sent in (("POST", {"json": body}), ("GET", {"params": body})):
+            headers = admin_h | {"Content-Type": "application/json"}
+            r = client.request(method, "/linear/graphql", headers=headers, **sent)
+            limits = [
+                name for name in r.headers if name.startswith(("x-complexity", "x-ratelimit"))
+            ]
+            answered[method, json.dumps(body)] = (r.status_code, r.text, limits)
+            refusal = (
+                '{"errors":[{"message":"Query too complex","extensions":{"type":"invalid input",'
+                '"code":"INPUT_ERROR","statusCode":400,"userError":true,"userPresentableMessage":'
+                f'"The query is too complex. Complexity: {cost}. Maximum allowed complexity: '
+                '10000.","http":{"status":400}}}]}\n'
+            )
+            expected[method, json.dumps(body)] = (400, refusal, [])
+    for key, body, status, message, code in _TOO_COMPLEX_BUT:
+        r = client.post("/linear/graphql", headers=admin_h if key else {}, json=body)
+        error = r.json().get("errors", [{}])[0]
+        code_sent = error.get("extensions", {}).get("code")
+        answered[key, json.dumps(body)] = (r.status_code, error.get("message"), code_sent)
+        expected[key, json.dumps(body)] = (status, message, code)
+    assert answered == expected
 
 
 # A path httpx would resolve or escape before sending it, written as it is to `backlot serve` with

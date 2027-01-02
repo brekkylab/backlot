@@ -51,7 +51,7 @@ from backlot import auth, express_http
 from backlot.config import get_settings
 from backlot.graphql import apollo_http, engine, node_utf8, v8_json
 from backlot.graphql import body as request_body
-from backlot.graphql.linear_complexity import complexity
+from backlot.graphql.linear_complexity import MOST_A_DOCUMENT_COSTS, complexity
 from backlot.graphql.linear_resolvers import build_engine
 from backlot.routers import sent_path
 
@@ -62,6 +62,8 @@ _JSON = "application/json; charset=utf-8"
 
 # Linear's code for a body with no query, where Apollo Server's is `BAD_REQUEST`.
 _INVALID_INPUT = "INVALID_INPUT"
+# Linear's code for a document its own checks refuse.
+_INPUT_ERROR = "INPUT_ERROR"
 
 # Built once at import: the SDL is parsed and validated and the resolver map bound, so a broken
 # schema fails at startup instead of on the first request.
@@ -273,9 +275,10 @@ async def graphql(request: Request):
     The layers answer in this order, each measured against api.linear.app on 2026-10-25 (UTC) with
     the one after it wrong too: those of :func:`_front`, ``body-parser`` (:func:`_has_body`,
     :func:`~backlot.graphql.body.express_reads_json`), Apollo Server
-    (:mod:`backlot.graphql.apollo_http`) up to the choice of operation, then the credential and the
-    run (:func:`_answer`). Each answer of Express's carries what :func:`_express_sent` adds, and any
-    answer at a path the load balancer reads as `/` carries `nosniff` (:func:`_at_the_root`)."""
+    (:mod:`backlot.graphql.apollo_http`) up to the choice of operation, then the credential, the
+    document's cost (:func:`_too_complex`) and the run (:func:`_answer`). Each answer of Express's
+    carries what :func:`_express_sent` adds, and any answer at a path the load balancer reads as `/`
+    carries `nosniff` (:func:`_at_the_root`)."""
     response = _front(request)
     if response is None:
         response = _express_sent(request, await _apollo_server(request))
@@ -330,9 +333,12 @@ async def _apollo_server(request: Request) -> Response:
                 ENGINE.run(resolved, variables_in_a_plain_object=True),
                 payload,
                 request,
-                operation=resolved,
+                cost=complexity(ENGINE.schema, resolved),
             )
         return _answer(seen, None, payload)
+    cost = complexity(ENGINE.schema, resolved)
+    if cost is not None and cost > MOST_A_DOCUMENT_COSTS:
+        return _answer(seen, engine.refused(_too_complex(cost)), payload)
     key = auth.api_key_token(request)
     state = request.app.state
     context = {
@@ -354,7 +360,7 @@ async def _apollo_server(request: Request) -> Response:
         payload,
         request,
         key,
-        resolved,
+        cost,
     )
 
 
@@ -619,7 +625,7 @@ def _answer(
     payload: Any,
     request: Request | None = None,
     key: str | None = None,
-    operation: engine.Operation | None = None,
+    cost: float | None = None,
 ) -> Response:
     """Apollo Server's answer to ``result`` in Linear's envelope (:func:`_envelope`), or Linear's
     401 where ``result`` is ``None``, in the media type
@@ -628,10 +634,9 @@ def _answer(
     them did from api.linear.app on 2026-10-25 and 2026-10-26 (UTC). ``request``, passed where
     ``result`` is a run, is given ``result.raised`` as ``graphql_raised``, and the answer takes one
     from the :class:`RequestBudget` of ``key``, the API key that resolved, or of the address with
-    none, and the :func:`~backlot.graphql.linear_complexity.complexity` of ``operation`` where it
-    ran rather than had its variables refused, and reports both, but for the 406, which carried no
-    `x-ratelimit-requests-*` header on any of the 29 api.linear.app answered on 2026-10-25 and
-    2026-10-26 (UTC)."""
+    none, and ``cost``, its :func:`~backlot.graphql.linear_complexity.complexity`, rounded up, and
+    reports both, but for the 406, which carried no `x-ratelimit-requests-*` header on any of the 29
+    api.linear.app answered on 2026-10-25 and 2026-10-26 (UTC)."""
     if request is not None:
         request.state.graphql_raised = result.raised
     media_type = apollo_http.response_type(seen.get("accept"))
@@ -650,8 +655,10 @@ def _answer(
         media_type=_as_express_sends(media_type or apollo_http.JSON),
     )
     if request is not None and not not_acceptable:
-        cost = None if result.refusals else complexity(ENGINE.schema, operation)
-        response.headers.update(RequestBudget.of(request.app).take(request, key, cost))
+        # Introspection with no credential, past the limit, was not measured: it runs, uncharged.
+        charged = cost is not None and cost <= MOST_A_DOCUMENT_COSTS
+        points = math.ceil(cost) if charged else None
+        response.headers.update(RequestBudget.of(request.app).take(request, key, points))
     return response
 
 
@@ -789,6 +796,31 @@ def _internal(error: dict) -> dict:
     return entry
 
 
+def _input_error(message: str, presentable: str) -> dict:
+    return {
+        "message": message,
+        "extensions": {
+            "type": "invalid input",
+            "code": _INPUT_ERROR,
+            "statusCode": 400,
+            "userError": True,
+            "userPresentableMessage": presentable,
+            "http": {"status": 400},
+        },
+    }
+
+
+def _too_complex(cost: float) -> engine.Refusal:
+    """Linear's refusal of a document of ``cost``, past :data:`MOST_A_DOCUMENT_COSTS`, as
+    api.linear.app answered it on 2026-12-30 (UTC): after the document's validation, the credential
+    and the refusal of a variable, and with no `x-complexity` or `x-ratelimit-*` header."""
+    return engine.Refusal(
+        f"The query is too complex. Complexity: {request_body.Double(cost)}. "
+        f"Maximum allowed complexity: {MOST_A_DOCUMENT_COSTS}.",
+        _INPUT_ERROR,
+    )
+
+
 def _operation_missing(name: Any) -> dict:
     """Linear's own refusal of a document whose operation cannot be chosen, two operations and no
     ``operationName`` or a name no operation has, in the words api.linear.app used on 2026-10-25
@@ -798,32 +830,25 @@ def _operation_missing(name: Any) -> dict:
         if name
         else "The operation does not exist on the query."
     )
-    return {
-        "message": "operation does not exist",
-        "extensions": {
-            "type": "invalid input",
-            "code": "INPUT_ERROR",
-            "statusCode": 400,
-            "userError": True,
-            "userPresentableMessage": presentable,
-            "http": {"status": 400},
-        },
-    }
+    return _input_error("operation does not exist", presentable)
 
 
 def _envelope(result: engine.Result, payload: Any) -> dict:
     """``result`` as Linear writes it: a request error in Linear's members (:func:`_apollo`), but a
     body with no query under Linear's ``INVALID_INPUT``, a persisted query refused for its version
     or its hash as Linear's ``Internal server error``, an operation that cannot be chosen as
-    :func:`_operation_missing`, and the request error after fifty refused variables, to which
-    Apollo Server gives no code of its own, as :func:`_internal` (api.linear.app, 2026-10-26
-    UTC); each error in ``result.assigned`` as :func:`_internal`, and each other field error in
-    Linear's member order (:func:`_in_linears_order`)."""
+    :func:`_operation_missing`, a document :func:`_too_complex` refuses as `Query too complex`, and
+    the request error after fifty refused variables, to which Apollo Server gives no code of its
+    own, as :func:`_internal` (api.linear.app, 2026-10-26 UTC); each error in ``result.assigned`` as
+    :func:`_internal`, and each other field error in Linear's member order
+    (:func:`_in_linears_order`)."""
     if result.refusals:
         errors = []
         for refusal in result.refusals:
             if refusal.code == engine.OPERATION_RESOLUTION_FAILURE:
                 errors.append(_operation_missing(payload.get("operationName")))
+            elif refusal.code == _INPUT_ERROR:
+                errors.append(_input_error("Query too complex", refusal.message))
             elif refusal.message in (
                 engine.PERSISTED_QUERY_VERSION,
                 engine.PERSISTED_QUERY_MISMATCH,

@@ -1402,7 +1402,7 @@ _LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
 def _operator(f: dict):
     """The operator filter `f` reads as: an index (`_OPERATORS_BY_INDEX`) as the operator at that
     position, and a name trimmed (`_TRIM`). A filter with no operator or a null one reads as EQ;
-    real refuses it, which this router does not model (`_unreadable_member`)."""
+    `_incomplete_filter` refuses it."""
     op = f.get("operator")
     if isinstance(op, int):
         return _OPERATORS_BY_INDEX[op]
@@ -1856,6 +1856,35 @@ def _refuse_a_batch_read_shape(
 _TEXT_MEMBERS = ("propertyName", "value", "highValue")
 
 
+def _incomplete_filter(f: dict) -> str | None:
+    """What real's 400 says after the column for a filter that lacks a member it needs, or that asks
+    `HAS_PROPERTY` or `NOT_HAS_PROPERTY` with a `value`, or None for any other filter.
+
+    Measured against api.hubapi.com on 2026-09-30, 2026-10-03 and 2026-11-09, contacts search. A
+    null `propertyName`, `operator` or `value` is one the filter lacks. A `BETWEEN` with neither
+    `value` nor `highValue` got `Error validating request.` in place of the two texts.
+
+    Not measured, and refused by the same rule: a filter with neither `propertyName` nor `operator`,
+    a `BETWEEN` with a `highValue` alone or a null one, a `NOT_HAS_PROPERTY` with a `value`, a
+    `HAS_PROPERTY` with an empty one, and a null `values`. Nor is the order against another refusal
+    in the body: it is the one `_refuse_too_many_in_values` was measured to have, by position."""
+    unset = [name for name in ("propertyName", "operator") if f.get(name) is None]
+    if unset:
+        return f". Some required fields were not set: [{', '.join(unset)}]"
+    op = _operator(f)
+    if op in ("HAS_PROPERTY", "NOT_HAS_PROPERTY"):
+        wrong = [] if f.get("value") is None else ["no value"]
+    elif op in ("IN", "NOT_IN"):
+        wrong = ["values"] if f.get("values") is None else []
+    else:
+        wrong = ["a value"] if f.get("value") is None else []
+        if op == "BETWEEN" and f.get("highValue") is None:
+            wrong.append("a highValue")
+    if len(wrong) > 1:
+        return ": Error validating request."
+    return f": operator {op} requires {wrong[0]}" if wrong else None
+
+
 def _unreadable_member(
     raw: bytes, path: tuple, f: _InOrder, occurrences: dict
 ) -> tuple[tuple[int, int], JSONResponse] | tuple[None, None]:
@@ -1876,10 +1905,8 @@ def _unreadable_member(
     `"operator": [], "operator": "EQ"` (2026-11-10) and in `"value": [], "value": "x"`, and the `5`
     in `"values": 5, "values": ["x"]` (2026-11-15).
 
-    Real also refuses, at the filter's closing brace, a filter with no `propertyName` or `operator`
-    or a null one, one whose operator needs a `value`, `values` or `highValue` it lacks, and one
-    with a `value` its operator takes none of, and it refuses a null element of `values` with a 400
-    of its own. This router models none of those."""
+    Real also refuses a null element of `values` with a 400 of its own, which this router does not
+    model."""
 
     def refused(at: tuple, text: str, at_occurrences: dict):
         position = _token_at(raw, at, at_occurrences)
@@ -1925,7 +1952,8 @@ def _refuse_a_search_shape(
     null nor a list (`_not_a_list`), an element of `sorts` that is neither a string nor an object
     (`_mismatched`), an element of `filterGroups` or `filters` that is not an object
     (`_unbuildable`), a filter member `_unreadable_member` refuses, a `query` that is an array or an
-    object, or a `limit` or `after` `_unreadable_int` refuses. A sort object whose `direction` is a
+    object, or a `limit` or `after` `_unreadable_int` refuses. A filter `_incomplete_filter` names
+    is refused at its closing brace. A sort object whose `direction` is a
     string other than `ASCENDING` and `DESCENDING`, or that has no string `propertyName`, is refused
     at its closing brace, the direction first; a `direction` the object repeats is read by its last
     value, so `{"direction": "x", "direction": "ASCENDING"}` was served on 2026-11-16. A null
@@ -2042,6 +2070,12 @@ def _refuse_a_search_shape(
                     position, response = _unreadable_member(raw, path, f, filters_at)
                     if response is not None:
                         return named(position, response)
+                    incomplete = _incomplete_filter(f)
+                    if incomplete is not None:
+                        position = _closing_at(raw, path, filters_at)
+                        line, column = position
+                        message = f"Invalid input JSON on line {line}, column {column}{incomplete}"
+                        return named(position, _error(400, message))
             if null_filter:
                 position = _closing_at(raw, (key, i), at)
                 return named(position, _invalid(position, "filters element"))
@@ -2899,6 +2933,11 @@ async def search_objects(object_type: str, request: Request):
     fields.pop(None, None)
     if len(fields) > 1:
         refusals.append({"message": f"too many sorts (count: {len(fields)}, max allowed: 1)"})
+    # An `IN` whose `values` is empty, with no column (2026-10-03). A `NOT_IN` with one, and this
+    # beside a refused `limit`, `after` or `sorts`, are not measured.
+    filters = [f for g in body.get("filterGroups") or [] for f in g.get("filters") or []]
+    if any(_operator(f) in ("IN", "NOT_IN") and f.get("values") == [] for f in filters):
+        refusals.append({"message": "filters are invalid"})
     # Two or three of these came as one 400 listing them in this order: `limit` and `sorts` on
     # 2026-11-12, and `after` with either and with both on 2027-01-01.
     if refusals:

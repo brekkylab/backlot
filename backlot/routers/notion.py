@@ -41,8 +41,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import uuid
+from datetime import UTC, datetime
+from typing import Any
 from urllib.parse import unquote
 
 from fastapi import APIRouter, Request
@@ -949,6 +952,12 @@ def _schema_props(row) -> dict:
     schema = json.loads(row["properties"]) if row["properties"] else {}
     out = {"title": {"id": "title", "name": "Name", "type": "title", "title": {}}}
     for k, v in schema.items():
+        if (
+            k == "Name"
+            and isinstance(v, dict)
+            and (v.get("type") == "title" or ("title" in v and "type" not in v))
+        ):
+            continue
         t = v.get("type", "rich_text") if isinstance(v, dict) else "rich_text"
         out[k] = {"id": k, "name": k, "type": t, t: {}}
     return out
@@ -1361,6 +1370,218 @@ def _unknown_filter_property(flt, names: set[str]) -> str | None:
     return None if prop in names else prop
 
 
+_TEXT_OPS = {
+    "equals": lambda a, b: a == b,
+    "does_not_equal": lambda a, b: a != b,
+    "contains": lambda a, b: b in a,
+    "does_not_contain": lambda a, b: b not in a,
+    "starts_with": lambda a, b: a.startswith(b),
+    "ends_with": lambda a, b: a.endswith(b),
+}
+_NUMBER_OPS = {
+    "equals": lambda a, b: a == b,
+    "does_not_equal": lambda a, b: a != b,
+    "greater_than": lambda a, b: a > b,
+    "less_than": lambda a, b: a < b,
+    "greater_than_or_equal_to": lambda a, b: a >= b,
+    "less_than_or_equal_to": lambda a, b: a <= b,
+}
+_BOOL_OPS = {
+    "equals": lambda a, b: a is b,
+    "does_not_equal": lambda a, b: a is not b,
+}
+_SELECT_OPS = {
+    "equals": lambda a, b: a == b,
+    "does_not_equal": lambda a, b: a != b,
+}
+_CONTAINS_OPS = {
+    "contains": lambda a, b: b in a,
+    "does_not_contain": lambda a, b: b not in a,
+}
+_DATE_OPS = {
+    "equals": lambda a, b: a == b,
+    "before": lambda a, b: a < b,
+    "after": lambda a, b: a > b,
+    "on_or_before": lambda a, b: a <= b,
+    "on_or_after": lambda a, b: a >= b,
+}
+
+
+def _prop_map(db) -> dict[str, tuple[str, str]]:
+    """Map each property id/name to ``(key, type)`` with the same last-wins precedence as
+    :func:`_named_properties`."""
+    return {
+        name: (k, v["type"])
+        for k, v in _schema_props(db).items()
+        for name in (k, v["id"], v["name"])
+    }
+
+
+def _row_ts(row, kind: str) -> int:
+    ts = row["created_ts"] if kind == "created_time" else (row["updated_ts"] or row["created_ts"])
+    # Match the minute-truncated form _page_obj serves via synth.rfc3339_minute.
+    return int(ts) // 60 * 60
+
+
+def _parse_iso_dt(value: str) -> datetime | None:
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _parse_date_value(value: Any) -> datetime | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return synth.utc_datetime(value)
+        except (OverflowError, ValueError):
+            return None
+    if isinstance(value, str):
+        return _parse_iso_dt(value)
+    return None
+
+
+def _match_condition(ftype: str, value: Any, cond: Any) -> bool:
+    if not isinstance(cond, dict) or not cond:
+        return True
+    empty = value is None or value == "" or value == []
+    if "is_empty" in cond and empty is not bool(cond["is_empty"]):
+        return False
+    if "is_not_empty" in cond and (not empty) is not bool(cond["is_not_empty"]):
+        return False
+    checks = [(op, target) for op, target in cond.items() if op not in ("is_empty", "is_not_empty")]
+    if not checks:
+        return True
+    if ftype in ("date", "created_time", "last_edited_time"):
+        actual = _parse_date_value(value)
+        if actual is None:
+            return False
+        parsed = []
+        for op, target in checks:
+            want = _parse_iso_dt(target) if isinstance(target, str) else None
+            if want is None:
+                return False
+            parsed.append((op, want))
+        return all(
+            (fn := _DATE_OPS.get(op)) is not None and fn(actual, want) for op, want in parsed
+        )
+    if ftype in ("title", "rich_text", "url", "email", "phone_number"):
+        text = "" if value is None else str(value)
+        return all(
+            isinstance(t, str) and (fn := _TEXT_OPS.get(op)) is not None and fn(text, t)
+            for op, t in checks
+        )
+    if ftype == "number":
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return False
+        return all(
+            isinstance(t, (int, float))
+            and not isinstance(t, bool)
+            and (fn := _NUMBER_OPS.get(op)) is not None
+            and fn(value, t)
+            for op, t in checks
+        )
+    if ftype == "checkbox":
+        if not isinstance(value, bool):
+            return False
+        return all(
+            isinstance(t, bool) and (fn := _BOOL_OPS.get(op)) is not None and fn(value, t)
+            for op, t in checks
+        )
+    if ftype in ("select", "status"):
+        sel = value if isinstance(value, str) else None
+        return all(
+            isinstance(t, str) and (fn := _SELECT_OPS.get(op)) is not None and fn(sel, t)
+            for op, t in checks
+        )
+    if ftype in ("multi_select", "people", "created_by", "last_edited_by", "relation", "files"):
+        items = list(value) if isinstance(value, list) else ([] if empty else [value])
+        return all((fn := _CONTAINS_OPS.get(op)) is not None and fn(items, t) for op, t in checks)
+    return False
+
+
+def _matches_filter(row, props: dict, flt, prop_map: dict[str, tuple[str, str]]) -> bool:
+    if not isinstance(flt, dict) or not flt:
+        return True
+    if "and" in flt or "or" in flt:
+        and_ok = (
+            all(_matches_filter(row, props, sub, prop_map) for sub in flt["and"])
+            if "and" in flt
+            else True
+        )
+        or_ok = (
+            any(_matches_filter(row, props, sub, prop_map) for sub in flt["or"])
+            if "or" in flt
+            else True
+        )
+        return and_ok and or_ok
+    if "timestamp" in flt:
+        ts_kind = flt["timestamp"]
+        return _match_condition(ts_kind, _row_ts(row, ts_kind), flt.get(ts_kind) or {})
+    key, ptype = prop_map.get(flt.get("property"), (None, None))
+    if key == "title":
+        value = row["title"]
+    elif ptype in ("created_time", "last_edited_time"):
+        value = _row_ts(row, ptype)
+    elif ptype in ("created_by", "last_edited_by"):
+        value = props.get(key)
+        if value is None:
+            value = [synth.notion_user_id(row["author_email"] or "")]
+    else:
+        value = props.get(key)
+    for ftype in req._PROPERTY_FILTERS:
+        if ftype in flt:
+            return _match_condition(ftype, value, flt[ftype])
+    return True
+
+
+def _sort_key(value: Any) -> tuple[int, Any]:
+    if isinstance(value, bool):
+        return (0, value)
+    if isinstance(value, (int, float)):
+        return (1, value)
+    if isinstance(value, str):
+        return (2, value.casefold())
+    return (3, str(value))
+
+
+def _filter_and_sort_rows(rows: list, flt, sorts: list | None, db) -> list:
+    if not flt and not sorts:
+        return rows
+    prop_map = _prop_map(db)
+    props_by_id = {r["id"]: store.jcol(r, "properties", {}) for r in rows}
+    if flt:
+        rows = [r for r in rows if _matches_filter(r, props_by_id[r["id"]], flt, prop_map)]
+    if sorts:
+        rows = list(rows)
+        for spec in reversed(sorts):
+            desc = spec.get("direction") == "descending"
+            present: list[tuple[tuple[int, Any], Any]] = []
+            missing = []
+            for r in rows:
+                if "timestamp" in spec:
+                    val = _row_ts(r, spec["timestamp"])
+                else:
+                    key, ptype = prop_map.get(spec.get("property"), (None, None))
+                    if key == "title":
+                        val = r["title"]
+                    elif ptype in ("created_time", "last_edited_time"):
+                        val = _row_ts(r, ptype)
+                    else:
+                        val = props_by_id[r["id"]].get(key)
+                if val is None or (isinstance(val, float) and math.isnan(val)):
+                    missing.append(r)
+                else:
+                    present.append((_sort_key(val), r))
+            present.sort(key=lambda pair: pair[0], reverse=desc)
+            rows = [r for _k, r in present] + missing
+    return rows
+
+
 async def _query_rows(request: Request, row_id: str, *, data_sources: bool):
     """The rows of one database, reached by whichever of the two query paths the caller's version
     serves. ``row_id`` is the id as spelled in the path -- a data source's under ``data_sources``,
@@ -1374,7 +1595,8 @@ async def _query_rows(request: Request, row_id: str, *, data_sources: bool):
     (2026-10-21): an unknown data source with `{"sorts":[{}]}` or `{"page_size":0}` is the 400,
     with `{"start_cursor":"bogus"}` or a filter on `Nope` the 404; a sort on an unknown property
     comes ahead of a filter on one, a filter's ahead of a cursor, and a cursor ahead of a
-    `filter_properties` naming nothing. Neither `filter` nor `sorts` is applied to the rows."""
+    `filter_properties` naming nothing. `filter` and `sorts` are applied in Python over the data
+    source's rows."""
     caller = auth.resolve_bearer(request)
     if (refusal := _refusal(request, caller)) is not None:
         return refusal
@@ -1411,6 +1633,8 @@ async def _query_rows(request: Request, row_id: str, *, data_sources: bool):
     rows = store.children(conn, "notion", db_id, visible, limit=-1)
     if body.get("result_type") == "data_source":
         rows = []  # a database here holds pages, never a data source
+    else:
+        rows = _filter_and_sort_rows(rows, body.get("filter"), body.get("sorts"), db)
     ids = [r["id"] for r in rows]
     start, session, named = _row_start(ids, body.get("start_cursor"), _query_session(db))
     if start is None:

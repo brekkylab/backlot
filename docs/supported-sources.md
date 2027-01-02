@@ -958,9 +958,9 @@ or a refusal, route by route as real answers it.
 | `blocks/{id}` | |
 | `blocks/{id}/children` | A heading is never toggleable (`is_toggleable: false`) and a paragraph has no icon (`icon: null`) |
 | `databases/{id}` | Version-aware: `data_sources` from `2025-09-03`, inline `properties` before it |
-| `POST databases/{id}/query` | Versions before `2025-09-03` only |
+| `POST databases/{id}/query` | Versions before `2025-09-03` only. `filter` and `sorts` are refused where real refuses them and applied to the rows; `filter_properties` narrows each row |
 | `data_sources/{id}` | `2025-09-03` and later only |
-| `POST data_sources/{id}/query` | `2025-09-03` and later only. `filter` and `sorts` are refused where real refuses them, a property the data source does not have included, and are not applied; `filter_properties` narrows each row |
+| `POST data_sources/{id}/query` | `2025-09-03` and later only. `filter` and `sorts` are refused where real refuses them, a property the data source does not have included, and applied to the rows; `filter_properties` narrows each row |
 | `users[/{id}]` | |
 | `users/me` | |
 | `comments` | |

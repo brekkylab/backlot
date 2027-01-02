@@ -27,6 +27,7 @@ import re
 import secrets
 import time
 import unicodedata
+import urllib.parse
 import uuid
 from collections import deque
 from collections.abc import Callable
@@ -596,6 +597,43 @@ def _record_id(record_id: str) -> str | JSONResponse:
         },
         headers=_NOT_FOUND,
     )
+
+
+#: The scope key set where a record id was sent with an escaped slash, so the route receives the
+#: id as sent and decodes it once (:func:`record_id_from_path`).
+RECORD_ID_AS_SENT = "hubspot_record_id_as_sent"
+
+
+def record_id_path_as_sent(raw_path: bytes) -> str | None:
+    """The routed path for a HubSpot record id holding an escaped slash, or None for any other
+    path. A `%2F` in the record id stays in it while a bare `/` still splits the path, so the
+    record route captures the whole id; the handler decodes the escapes once
+    (:func:`record_id_from_path`). The bare slashes at the end of the path are dropped, as they are
+    from every other HubSpot path: on 2027-01-02 (UTC) `nope%2Fx/` was the 404 naming `nope/x`."""
+    sent = raw_path.decode("latin-1").rstrip("/")
+    parts = sent.split("/")
+    if len(parts) == 7 and parts[1:5] == ["hubspot", "crm", "v3", "objects"]:
+        record = 6
+    elif (
+        len(parts) == 9
+        and parts[1:5] == ["hubspot", "crm", "v4", "objects"]
+        and parts[7] == "associations"
+    ):
+        record = 6
+    else:
+        return None
+    if re.search(r"%2[fF]", parts[record]) is None:
+        return None
+    decoded = [urllib.parse.unquote(part) if i != record else part for i, part in enumerate(parts)]
+    return "/".join(decoded)
+
+
+def record_id_from_path(request: Request, record_id: str) -> str:
+    """``record_id`` as the route captured it, decoded once where the route was given the path as
+    sent because the id held an escaped slash (:func:`record_id_path_as_sent`)."""
+    if request.scope.get(RECORD_ID_AS_SENT):
+        return urllib.parse.unquote(record_id)
+    return record_id
 
 
 def _existing_id(request: Request, record_id: str) -> str | None:
@@ -2800,6 +2838,7 @@ async def get_object(object_type: str, record_id: str, request: Request):
     caller = _caller(request)
     if caller is None:
         return _unauthenticated()
+    record_id = record_id_from_path(request, record_id)
     # The type is resolved ahead of the record: on api.hubapi.com, `/crm/v3/objects/nosuch/{id}`
     # answered `Unable to infer object type from: nosuch` for a contact's id (2026-09-30) and for a
     # non-numeric and a negative one (2026-10-12).
@@ -3072,6 +3111,7 @@ async def list_associations(
     caller = _caller(request)
     if caller is None:
         return _unauthenticated()
+    record_id = record_id_from_path(request, record_id)
     # In the order real answers them (api.hubapi.com, 2026-09-30 for the types and the empty page,
     # 2026-10-12 and 2026-10-14 for the rest): a type real cannot infer is its 400 on either side of
     # the path, the source's when both are; a record id it won't look up is the 404 `_record_id`

@@ -1043,6 +1043,24 @@ _CORRELATED = [
     ("GET", "/crm/v3/objects/contacts/-1", "key", None, 404, _JSON, {_ID, _NOT_FOUND}),
     (
         "GET",
+        "/crm/v3/objects/contacts/nope%2Fx",
+        "key",
+        None,
+        404,
+        _JSON,
+        {_ID, _NOT_FOUND},
+    ),
+    (
+        "GET",
+        "/crm/v4/objects/contacts/nope%2Fx/associations/companies",
+        "key",
+        None,
+        404,
+        _JSON,
+        {_ID, _NOT_FOUND},
+    ),
+    (
+        "GET",
         "/crm/v4/objects/contacts/abc/associations/companies",
         "key",
         None,
@@ -2075,6 +2093,23 @@ _OBJECT_TYPE_ROWS = [
     (_assoc("abc") + "?after=bogus", 404, _not_looked_up("abc", "numeric")),
     ("/crm/v3/objects/contacts/0{ava}", 200, "/crm/v3/objects/contacts/{ava}"),
     ("/crm/v3/objects/contacts/abc", 404, _not_looked_up("abc", "numeric")),
+    ("/crm/v3/objects/contacts/nope%2Fx", 404, _not_looked_up("nope/x", "numeric")),
+    ("/crm/v3/objects/contacts/nope%2fx", 404, _not_looked_up("nope/x", "numeric")),
+    ("/crm/v3/objects/contacts/nope%2Fx/", 404, _not_looked_up("nope/x", "numeric")),
+    ("/crm/v3/objects/contacts/{ava}%2F", 404, _not_looked_up("{ava}/", "numeric")),
+    ("/crm/v3/objects/contacts/{ava}%2F/", 404, _not_looked_up("{ava}/", "numeric")),
+    ("/crm/v3/objects/contacts/%2F/", 404, _not_looked_up("/", "numeric")),
+    ("/crm/v3/objects/contacts/nope/x", 404, {"detail": "Not Found"}),
+    (
+        "/crm/v4/objects/contacts/nope%2Fx/associations/companies",
+        404,
+        _not_looked_up("nope/x", "numeric"),
+    ),
+    (
+        "/crm/v4/objects/contacts/nope%2Fx/associations/companies/",
+        404,
+        _not_looked_up("nope/x", "numeric"),
+    ),
     ("/crm/v3/objects/contacts/1.0", 404, _not_looked_up("1.0", "numeric")),
     ("/crm/v3/objects/contacts/+1", 404, _not_looked_up("+1", "numeric")),
     ("/crm/v3/objects/contacts/\u0661", 404, _not_looked_up("\u0661", "numeric")),
@@ -2133,6 +2168,7 @@ def test_hubspot_object_types_resolve_as_real_resolves_them(client, admin_h, ava
             answered[path] = (r.status_code, list(_body(r).items()), control != _EMPTY)
             expected[path] = (status, list(control.items()), True)
         else:
+            want = json.loads(json.dumps(want).replace("{ava}", ava))
             answered[path] = (r.status_code, list(_body(r).items()))
             expected[path] = (status, list(want.items()))
     assert answered == expected

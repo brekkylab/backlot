@@ -276,6 +276,14 @@ def _drive_batch_refusal(query: str) -> gerr.GoogleError | None:
     return None
 
 
+def _drive_batch_refused(exc: gerr.GoogleError) -> Response:
+    """The answer that refuses a whole Drive batch: a list of one error, where a part's own refusal
+    is the error alone. www.googleapis.com writes the brackets against the error's own braces,
+    `[{` and `}` with the `]` on the next line, and no line break after it (2027-01-02 UTC)."""
+    error = gerr.respond(gerr.http_body("/drive/v3", exc), status_code=400)
+    return Response(b"[" + error.body + b"]", status_code=400, media_type=error.media_type)
+
+
 def _batch_part_refusal(api: str, version: str, target: str, query: str) -> Response | None:
     """A part outside the API the batch names is a 404, without dispatching it.
 
@@ -333,24 +341,28 @@ def _batch_sub_response(r, base: str) -> str:
 @router.post("/batch/{api}/{version}")
 async def batch(request: Request, api: str = "", version: str = "") -> Response:
     if api == "drive" and (refused := _drive_batch_refusal(request.url.query)) is not None:
-        # a list of one error, where a part's own refusal is the error alone
-        return gerr.respond([gerr.http_body("/drive/v3", refused)], status_code=400)
+        return _drive_batch_refused(refused)
     raw = await request.body()
     ctype = request.headers.get("content-type", "")
-    if "multipart/mixed" not in ctype:
-        return Response("expected multipart/mixed", status_code=400)
     # the email parser needs the Content-Type (with the boundary) as a header to split the parts
     parsed = BytesParser().parsebytes(b"Content-Type: " + ctype.encode() + b"\r\n\r\n" + raw)
+    drive_v3 = (api, version) == ("drive", "v3")
+    if drive_v3 and parsed.get_boundary() is None:
+        # Measured on www.googleapis.com on 2027-01-02 (UTC) with no `Content-Type`, and with
+        # `multipart/mixed`, `application/json` and `text/plain` naming no boundary.
+        return _drive_batch_refused(gerr.invalid_argument("Failed to get multipart boundary."))
+    if "multipart/mixed" not in ctype:
+        return Response("expected multipart/mixed", status_code=400)
     if not parsed.is_multipart():
-        if api == "drive" and version == "v3":
-            # Measured on www.googleapis.com on 2026-10-30 (UTC): a Drive batch body holding no
-            # part answered this 400 on `application/json; charset=UTF-8`, 387 bytes.
-            message = (
-                "Failed to parse batch request, error:  0 items. "
-                f"Received batch body: ({len(raw)}) bytes redacted"
+        if drive_v3:
+            # Measured on www.googleapis.com on 2027-01-02 (UTC): the count is 0 with no body, with
+            # `hello` and with 220 bytes that hold no boundary.
+            return _drive_batch_refused(
+                gerr.invalid_argument(
+                    "Failed to parse batch request, error:  0 items. "
+                    "Received batch body: (0) bytes redacted"
+                )
             )
-            error = gerr.GoogleError(400, message, reason="invalidQuery", status="INVALID_ARGUMENT")
-            return gerr.respond(gerr.http_body("/drive/v3", error), status_code=400)
         return Response("not multipart/mixed", status_code=400)
 
     import httpx  # lazy: keep httpx out of app-import so a runtime image lacking it degrades only

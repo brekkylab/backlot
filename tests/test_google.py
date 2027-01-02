@@ -3371,22 +3371,52 @@ _BATCH_SUBPATH_ESCAPES = (
 )
 
 
+def _drive_batch_400(message):
+    """The bytes of a Drive batch's own 400: the error between `[` and `]`, no space around it."""
+    error = {
+        "code": 400,
+        "message": message,
+        "errors": [{"message": message, "domain": "global", "reason": "badRequest"}],
+        "status": "INVALID_ARGUMENT",
+    }
+    return ("[" + json.dumps({"error": error}, indent=2) + "\n]").encode()
+
+
+_NO_PARTS = _drive_batch_400(
+    "Failed to parse batch request, error:  0 items. Received batch body: (0) bytes redacted"
+)
+_NO_BOUNDARY = _drive_batch_400("Failed to get multipart boundary.")
+
+
+@pytest.mark.parametrize(
+    "content_type, content, expected, length",
+    [
+        ("multipart/mixed; boundary=b", b"", _NO_PARTS, 387),
+        ("multipart/mixed; boundary=b", b"hello", _NO_PARTS, 387),
+        ("multipart/mixed; boundary=b", b"x" * 220, _NO_PARTS, 387),
+        ("multipart/mixed", b"", _NO_BOUNDARY, 279),
+        ("application/json", b"{}", _NO_BOUNDARY, 279),
+        ("text/plain", b"", _NO_BOUNDARY, 279),
+        (None, b"", _NO_BOUNDARY, 279),
+    ],
+)
+def test_google_drive_batch_with_no_part_to_read(
+    client, admin_h, content_type, content, expected, length
+):
+    """Byte for byte what `batch` in `backlot.routers.google` records of real."""
+    headers = {**admin_h, **({"Content-Type": content_type} if content_type else {})}
+    r = client.post("/batch/drive/v3", headers=headers, content=content)
+    assert (r.status_code, r.headers["content-type"], r.content) == (
+        400,
+        "application/json; charset=UTF-8",
+        expected,
+    )
+    assert len(r.content) == length
+
+
 def test_google_drive_batch_subpaths_answer_an_empty_body_as_the_endpoint(client, admin_h):
     """Every path below Drive's batch endpoint, with a body holding no part, answers the batch
-    endpoint's 400: `application/json; charset=UTF-8`, 387 bytes."""
-    message = (
-        "Failed to parse batch request, error:  0 items. Received batch body: (0) bytes redacted"
-    )
-    error = {
-        "error": {
-            "code": 400,
-            "message": message,
-            "errors": [{"message": message, "domain": "global", "reason": "invalidQuery"}],
-            "status": "INVALID_ARGUMENT",
-        }
-    }
-    expected_body = (json.dumps(error, ensure_ascii=False, indent=2) + "\n").encode()
-    assert len(expected_body) == 387
+    endpoint's 400, `Server: ESF` and the three headers that come with it included."""
     paths = [
         "/batch/drive/v3/",
         "/batch/drive/v3/nopex",
@@ -3395,9 +3425,11 @@ def test_google_drive_batch_subpaths_answer_an_empty_body_as_the_endpoint(client
     ]
     headers = {**admin_h, "Content-Type": "multipart/mixed; boundary=b"}
     got = {path: client.post(path, headers=headers) for path in paths}
+    named = ("server", "x-xss-protection", "x-frame-options", "x-content-type-options")
     assert {
-        path: (r.status_code, r.headers["content-type"], r.content) for path, r in got.items()
-    } == {path: (400, "application/json; charset=UTF-8", expected_body) for path in paths}
+        path: (r.status_code, r.content, *(r.headers.get(name) for name in named))
+        for path, r in got.items()
+    } == {path: (400, _NO_PARTS, "ESF", *_ESF_THREE) for path in paths}
 
 
 def test_user_cannot_fetch_others_private_gmail(client, tokens_yaml, admin_h, ro_conn):
@@ -7261,7 +7293,7 @@ def test_a_target_the_front_end_answers_is_answered_as_it_does(client):
     }
     # a `POST` is the batch endpoint's own
     posted = client.post("/batch/drive/v3", content=b"x", headers={"Content-Type": "text/plain"})
-    assert (posted.status_code, posted.text) == (400, "expected multipart/mixed")
+    assert (posted.status_code, posted.content) == (400, _NO_BOUNDARY)
     # the uploads' 405 has an id of its own on each answer
     ids = {client.get("/upload/drive/v3/files").headers["x-guploader-uploadid"] for _ in range(3)}
     assert len(ids) == 3

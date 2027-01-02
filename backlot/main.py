@@ -1676,7 +1676,10 @@ async def refuse_a_head_on_the_google_editor_hosts(request: Request, call_next):
 def _a_google_operation(scope: Scope) -> bool:
     """Whether real reads this request on a Google family's path as an operation: a method and path
     a route here serves or Google publishes (``google.is_an_unserved_operation``), the path's
-    trailing slashes dropped (:func:`route_a_google_path_the_way_google_does`)."""
+    trailing slashes dropped (:func:`route_a_google_path_the_way_google_does`), or a path below
+    Drive's batch endpoint (:func:`route_a_drive_batch_subpath_as_the_endpoint`)."""
+    if _a_drive_batch_subpath(scope):
+        return True
     path = scope["path"]
     raw = scope.get("raw_path") or path.encode()
     slashes = len(raw) - len(raw.rstrip(b"/"))

@@ -470,7 +470,7 @@ def test_fireflies_offset_walk_visits_every_transcript_once(db):
 def test_hubspot_search_after_is_an_offset(client, admin_h):
     """A HubSpot search's `after` is how many matches come before the page, where a listing's is an
     id. `_unreadable_int`, `_search_int` and `search_objects` in `backlot.routers.hubspot` say what
-    was measured; `-1`, `9999`, the array and the number past Java's int were not."""
+    was measured."""
     url = "/hubspot/crm/v3/objects/companies/search"
     every = [r["id"] for r in client.post(url, headers=admin_h, json={}).json()["results"]]
     assert len(every) == 3
@@ -481,6 +481,10 @@ def test_hubspot_search_after_is_an_offset(client, admin_h):
     )
     past_int = "Numeric value (2147483648) out of range of int (-2147483648 - 2147483647)"
     problem = "There was a problem with the request."
+    past_cap = (
+        "This endpoint is limited to 10000 total results for any given query. "
+        "Try adding filters or updating your query to return fewer results."
+    )
     rows = [
         ({"limit": 1}, every[:1], {"next": {"after": "1"}}),
         ({"limit": 1, "after": "0"}, every[:1], {"next": {"after": "1"}}),
@@ -489,11 +493,13 @@ def test_hubspot_search_after_is_an_offset(client, admin_h):
         ({"limit": 1, "after": "2"}, every[2:], None),
         ({"limit": 2, "after": "1"}, every[1:], None),
         ({"after": "3"}, [], None),
-        ({"after": "9999"}, [], None),
+        ({"after": "9990"}, [], None),
+        ({"limit": 0, "after": "10000"}, [], None),
         ({"limit": 0}, [], {"next": {"after": "0"}}),
         ({"limit": 0, "after": "2"}, [], {"next": {"after": "2"}}),
         ({"after": "bogus"}, unread + "bogus", "VALIDATION_ERROR"),
-        ({"after": "10000"}, problem, None),
+        ({"after": "9991"}, problem, None),
+        ({"limit": 0, "after": "10001"}, past_cap, "API_LIMIT"),
         ({"after": "-1"}, problem, None),
         ({"after": []}, unread_at + "10: " + not_an_int, "VALIDATION_ERROR"),
         ({"after": 2147483648}, unread_at + "20: " + past_int, None),

@@ -691,8 +691,8 @@ def _unreadable_int(
     just past it, with no `category` (`_past_int`); and a string that, trimmed (`_TRIM`), is not
     empty, not `null` and not read by `Integer.parseInt` (`_java_int`), such as `abc`, `1.5`, `+`
     and `2147483648`, by its field, echoed trimmed (`_unreadable_field`). An `after` of `bogus`
-    (2026-09-30) and of `abc` (2026-11-12) got that last 400; its other values, and which refusal
-    a body with another unreadable value gets, are unmeasured and answered as `limit`'s."""
+    (2026-09-30) and of `abc` (2026-11-12) got that last 400, and one of `true`, `[]`, `{}`,
+    `2147483648` and `"2147483648"` the one `limit` gets (2027-01-01)."""
     if isinstance(value, (bool, list, dict)):
         kind, token = _json_kind(value)
         text = (
@@ -715,7 +715,8 @@ def _search_int(body: dict, key: str, default: int) -> int:
     against api.hubapi.com on 2026-11-13: `null`, `""`, `"  "`, `"null"`, `-0.5` and `"-0"`
     answered the empty page `0` does and `1.5` the page `1` does; `"5"`, `" 5"`, `"+5"`, `"05"` and
     `"٥"` were served; `"201"` and `"0201"` got the range 400 for 201, and `300.5` and `-1.5` the
-    one for 300 and -1. Measured on `after` on 2026-09-30: `1` and `"1"` are the same offset."""
+    one for 300 and -1. Measured on `after`: `1` and `"1"` are the same offset (2026-09-30), and
+    `null` and `""` are 0 and `1.5` is 1 (2027-01-01)."""
     if key not in body:
         return default
     value = body[key]
@@ -2878,9 +2879,16 @@ async def search_objects(object_type: str, request: Request):
     limit, offset = _search_int(body, "limit", 10), _search_int(body, "after", 0)
     # After the whole body is read: real named the `query` of `{"limit": 201, "query": ["x"]}` and
     # the `filterGroups` of `{"limit": 201, "filterGroups": "x"}` (2026-11-13).
+    refusals = []
     if not 0 <= limit <= _SEARCH_PAGE_MAX:
         message = f"limit must be in range [0..{_SEARCH_PAGE_MAX}] (actual value: {limit})"
-        return _limit_out_of_range(message, limit)
+        refusals.append({"message": message, "context": {"limit": [str(limit)]}})
+    if offset > _SEARCH_RESULTS_MAX:
+        message = (
+            f"This endpoint is limited to {_SEARCH_RESULTS_MAX} total results for any given query. "
+            "Try adding filters or updating your query to return fewer results."
+        )
+        refusals.append({"message": message, "context": {"after": [str(offset)]}})
     visible = auth.visible_ids(request, caller)
     conn = auth.conn(request)
     # Real counts each property and direction once, however often and in whichever form `sorts`
@@ -2890,10 +2898,22 @@ async def search_objects(object_type: str, request: Request):
     fields = dict.fromkeys(_sort_field(s) for s in (sorts if isinstance(sorts, list) else []))
     fields.pop(None, None)
     if len(fields) > 1:
-        return _error(400, f"too many sorts (count: {len(fields)}, max allowed: 1)")
-    # Real refused an `after` of "10000" over five contacts (2026-09-30). Whether a lower one is too
-    # when its page runs past 10,000, and a negative one, are unmeasured.
-    if not 0 <= offset < _SEARCH_RESULTS_MAX:
+        refusals.append({"message": f"too many sorts (count: {len(fields)}, max allowed: 1)"})
+    # Two or three of these came as one 400 listing them in this order: `limit` and `sorts` on
+    # 2026-11-12, and `after` with either and with both on 2027-01-01.
+    if refusals:
+        content, category = refusals[0], "VALIDATION_ERROR"
+        if len(refusals) > 1:
+            content = {"message": "Error validating request.", "errors": refusals}
+        elif offset > _SEARCH_RESULTS_MAX:
+            category = "API_LIMIT"
+        return JSONResponse(
+            status_code=400, content={"status": "error", **content, "category": category}
+        )
+    # Over five contacts on 2027-01-01, real served `after` 9800 with `limit` 200, 9900 with 100,
+    # 9999 with 1 and 10000 with 0, and gave this 400 to 9801 with 200, 9901 with 100, 9990 with 30,
+    # 9999 and 10000 with no `limit`, and -1. 10001 got the one above with a `limit` of 0 too.
+    if offset < 0 or offset + limit > _SEARCH_RESULTS_MAX:
         return _bare_error(400, {"message": "There was a problem with the request."})
 
     # Filters may name ANY property, so they are evaluated over the JSON column rather than compiled

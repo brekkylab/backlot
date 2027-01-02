@@ -20,6 +20,7 @@ omit it. :func:`_page` decides this for a listing and :func:`search_objects` for
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import json
 import math
@@ -1285,6 +1286,57 @@ def _num(v):
         return None
 
 
+# The types whose creation time is `createdate`; on the others it is `hs_createdate`. Measured on
+# contacts, companies, deals, tickets, notes and tasks (api.hubapi.com, 2026-09-30). The rest are as
+# HubSpot's Search the CRM guide lists each type's default properties, and a custom object as its
+# custom objects guide answers one. A type neither guide names is read as `hs_createdate`. Whether a
+# type also has the other types' name for a time is unmeasured, and it is read as not having it.
+_CREATEDATE_TYPES = frozenset(
+    "contacts companies deals tickets carts discounts fees invoices leads line_items orders"
+    " commerce_payments payments products taxes".split()
+)
+_TIMES = frozenset({"createdate", "hs_createdate", "lastmodifieddate", "hs_lastmodifieddate"})
+
+
+def _searched(row, props: dict, name):
+    """The value of ``name`` a search filters and sorts ``row`` by: the one the corpus states in
+    ``props``, or the record's id or one of its two times, which real holds as properties of every
+    record. Measured against api.hubapi.com on 2026-09-30 over five contacts: `hs_object_id EQ` an
+    id found one, `createdate GT 2000-01-01T00:00:00Z` and `lastmodifieddate HAS_PROPERTY` all five,
+    and a descending sort on `createdate` put the newest first. In the responses of HubSpot's Search
+    the CRM guide the two times are the record's `createdAt` and `updatedAt`."""
+    if props.get(name) is not None:
+        return props[name]
+    if name == "hs_object_id":
+        return row["id"]
+    kind = _canonical(row["object_type"])
+    if name == ("createdate" if kind in _CREATEDATE_TYPES else "hs_createdate"):
+        return _crm_time(row["created_ts"])
+    if name == ("lastmodifieddate" if kind == "contacts" else "hs_lastmodifieddate"):
+        return _crm_time(row["created_ts"] if row["updated_ts"] is None else row["updated_ts"])
+    return None
+
+
+def _millis(value) -> float | None:
+    """A time as epoch milliseconds, or None for a value that is none: a number as it is, which is
+    how the Search the CRM guide sends a `BETWEEN` on `hs_lastmodifieddate`, or an ISO 8601 date or
+    time, in UTC where it names no offset."""
+    number = _num(value)
+    if number is not None:
+        return number
+    try:
+        when = datetime.datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return round((when if when.tzinfo else when.replace(tzinfo=datetime.UTC)).timestamp() * 1000)
+
+
+def _time_fold(value: str) -> float | str:
+    """A time as `EQ` and `IN` compare it: its milliseconds, or its text when it is no time."""
+    millis = _millis(value)
+    return _hubspot_fold(value) if millis is None else millis
+
+
 def _values_of(prop):
     """A property may hold a list (our custom CRM properties do); a filter matches if ANY element
     matches, which is how HubSpot treats multi-value properties."""
@@ -2134,7 +2186,9 @@ def _match_one(prop, f: dict) -> bool:
     # (`/crm/v3/properties`, 2026-10-16) among the properties the bundled records carry. A string
     # property is compared through :func:`_hubspot_fold`.
     exact = f.get("propertyName") in {"lifecyclestage", "dealstage", "pipeline", "industry"}
-    fold = str if exact else _hubspot_fold
+    fold, number = str if exact else _hubspot_fold, _num
+    if f.get("propertyName") in _TIMES:
+        fold, number = _time_fold, _millis
     if op in ("EQ", "NEQ"):
         hit = any(fold(c) == fold(str(target)) for c in cands)
         return hit if op == "EQ" else not hit
@@ -2151,9 +2205,9 @@ def _match_one(prop, f: dict) -> bool:
         # use. Without it an ISO-8601 range returns nothing while `GT` on the same property works,
         # which bites Backlot's own `hs_timestamp` values.
         hi_raw = f.get("highValue")
-        lo_n, hi_n = _num(target), _num(hi_raw)
+        lo_n, hi_n = number(target), number(hi_raw)
         for c in cands:
-            c_n = _num(c)
+            c_n = number(c)
             if None not in (lo_n, hi_n, c_n):
                 if lo_n <= c_n <= hi_n:
                     return True
@@ -2163,9 +2217,9 @@ def _match_one(prop, f: dict) -> bool:
     if op in ("LT", "LTE", "GT", "GTE"):
         # numeric when both sides parse as numbers, else a string comparison — HubSpot property
         # types are not declared to Backlot, so the values decide.
-        t_num = _num(target)
+        t_num = number(target)
         for c in cands:
-            c_num = _num(c)
+            c_num = number(c)
             a, b = (c_num, t_num) if c_num is not None and t_num is not None else (c, str(target))
             if (
                 (op == "LT" and a < b)
@@ -2202,17 +2256,18 @@ def _sorted(rows, field: tuple[str, bool] | None):
     name, descending = field
     # Decorate once: the properties JSON is parsed per row here, and re-parsing it inside the sort
     # key would double that over the whole match set (15k+ rows at the scale measured).
-    decorated = [(_props(r).get(name), r) for r in rows]
+    decorated = [(_searched(r, _props(r), name), r) for r in rows]
     vals = [v for v, _ in decorated]
+    number = _millis if name in _TIMES else _num
     numeric = any(v is not None for v in vals) and all(
-        _num(v) is not None for v in vals if v is not None
+        number(v) is not None for v in vals if v is not None
     )
 
     def key(pair):
         v = pair[0]
         if v is None:
             return (0, 0.0 if numeric else "")
-        return (1, _num(v) if numeric else str(v).lower())
+        return (1, number(v) if numeric else str(v).lower())
 
     decorated.sort(key=key, reverse=descending)
     return [r for _, r in decorated]
@@ -2260,6 +2315,8 @@ def _sql_prefilter(body: dict):
         if not isinstance(f, dict) or not f.get("propertyName"):
             return None
         name, op = f["propertyName"], _operator(f)
+        if name == "hs_object_id" or name in _TIMES:
+            continue  # `_searched` may read these outside the stored properties
         if not name.isascii() or not name.replace("_", "").isalnum():
             return None  # keep the JSON path a literal we can trust
         path = f"$.{name}"
@@ -2365,7 +2422,10 @@ def _matches(row, body: dict) -> bool:
         return True
     props = _props(row)
     return any(
-        all(_match_one(props.get(f.get("propertyName")), f) for f in (g.get("filters") or []))
+        all(
+            _match_one(_searched(row, props, f.get("propertyName")), f)
+            for f in (g.get("filters") or [])
+        )
         for g in groups
     )
 

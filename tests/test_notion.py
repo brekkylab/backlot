@@ -257,6 +257,99 @@ def test_notion_an_oauth_client_endpoint_refuses_as_a_client(client, notion_h, o
         assert r.headers["www-authenticate"] == 'Basic realm="OAuth"', headers
 
 
+_OTHER_CASE_ROWS = [
+    ("GET", "/notion/v1/Users/me", "bearer"),
+    ("GET", "/notion/v1/USERS/ME", "bearer"),
+    ("GET", "/notion/V1/users/me", "bearer"),
+    ("GET", f"/notion/v1/Pages/{_ID}", "bearer"),
+    ("POST", "/notion/v1/Search", "bearer"),
+    ("PATCH", f"/notion/v1/Pages/{_ID}", "bearer"),
+    ("GET", "/notion/v1/USERS/ME/", "bearer"),
+    ("GET", "/notion/v1/PAGES/ab%63", "bearer"),
+    ("POST", "/notion/v1/OAUTH/TOKEN", "client"),
+    ("GET", "/notion/v1/NONEXISTENT/xyz", "url"),
+    ("GET", "/notion/v1/u%53ers/me", "url"),
+    ("POST", "/notion/v1/\u017fearch", "url"),
+    ("GET", "/notion/v1/USERS/ME//", "url"),
+    ("GET", "/notion/v1/SEARCH", "url"),
+    ("PROPFIND", "/notion/v1/USERS/ME", "url"),
+]
+
+
+def test_notion_a_published_path_in_another_case_answers_the_credential(client, notion_h):
+    """Pins ``backlot.routers.notion.unmatched_path`` for a published path in another ASCII case:
+    it answers the credential's 401 to a missing or unresolved bearer (and `invalid_client` on the
+    OAuth client endpoint), and `invalid_request_url` to a token that resolves (with or without
+    `Notion-Version`). An unpublished path, an escape inside a segment name, a non-ASCII lookalike
+    (`ſ`), a double trailing slash and a wrong method stay `invalid_request_url`."""
+    credentials = {
+        "none": {},
+        "bad": {"Authorization": "Bearer nope"},
+        "token": notion_h,
+        "token_no_version": {"Authorization": notion_h["Authorization"]},
+    }
+    got, expected = {}, {}
+    for method, path, kind in _OTHER_CASE_ROWS:
+        body = {} if method in ("POST", "PATCH") else None
+        for cred, headers in credentials.items():
+            r = client.request(method, path, json=body, headers=headers, follow_redirects=False)
+            payload = r.json()
+            got[(method, path, cred)] = (
+                r.status_code,
+                payload.get("code") or payload.get("error"),
+                payload.get("message"),
+                payload.get("additional_data"),
+                r.headers.get("www-authenticate"),
+            )
+            if kind == "client":
+                expected[(method, path, cred)] = (
+                    401,
+                    "invalid_client",
+                    None,
+                    None,
+                    'Basic realm="OAuth"',
+                )
+            elif kind == "bearer" and cred == "none":
+                expected[(method, path, cred)] = (401, "unauthorized", _NOT_A_BEARER, None, None)
+            elif kind == "bearer" and cred == "bad":
+                expected[(method, path, cred)] = (
+                    401,
+                    "unauthorized",
+                    "API token is invalid.",
+                    {"reason": "token_invalid"},
+                    None,
+                )
+            else:
+                expected[(method, path, cred)] = (
+                    400,
+                    "invalid_request_url",
+                    "Invalid request URL.",
+                    None,
+                    None,
+                )
+    assert got == expected
+
+
+_FRONT_DOOR_PASSED_METHODS = (
+    "ACL",
+    "CHECKOUT",
+    "COPY",
+    "LOCK",
+    "MERGE",
+    "MKACTIVITY",
+    "MKCOL",
+    "MOVE",
+    "NOTIFY",
+    "PROPFIND",
+    "PROPPATCH",
+    "QUERY",
+    "REPORT",
+    "SEARCH",
+    "SUBSCRIBE",
+    "UNLOCK",
+    "UNSUBSCRIBE",
+)
+
 _WRONG_METHOD_ROWS = [
     ("GET", "/notion/v1/search", 400),
     ("GET", "/notion/v1/pages", 400),
@@ -264,6 +357,13 @@ _WRONG_METHOD_ROWS = [
     ("PUT", "/notion/v1/users/me", 400),
     ("PATCH", "/notion/v1/users/me", 400),
     ("OPTIONS", "/notion/v1/users/me", 400),
+    *((method, "/notion/v1/users/me", 400) for method in _FRONT_DOOR_PASSED_METHODS),
+    ("PROPFIND", "/notion/v1/nope", 400),
+    ("BIND", "/notion/v1/users/me", 405),
+    ("LINK", "/notion/v1/users/me", 405),
+    ("MKCALENDAR", "/notion/v1/users/me", 405),
+    ("CONNECT", "/notion/v1/users/me", 405),
+    ("PURGE", "/notion/v1/users/me", 405),
     ("TRACE", "/notion/v1/users/me", 405),
     ("TRACE", "/notion/v1/nope", 405),
     ("TRACE", "/notion/v1/nope%80x", 405),
@@ -409,7 +509,17 @@ def test_notion_the_root_redirects_to_the_marketing_site_as_real_does(client, no
 
     observed, wanted = [], []
     for headers in ({}, notion_h):
-        for method in ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+        for method in (
+            "GET",
+            "HEAD",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE",
+            "OPTIONS",
+            "PROPFIND",
+            "QUERY",
+        ):
             for path in ("/notion", "/notion/", "/notion?x=1", "/notion/?x=1"):
                 r = client.request(method, path, headers=headers, follow_redirects=False)
                 observed.append((method, path, bool(headers), answer(r)))
@@ -627,6 +737,8 @@ def test_notion_json_carries_the_charset_and_the_headers_real_sends(client, noti
         ("GET", "/notion/v1/nope%80x", notion_h, None, 400, refused),
         ("GET", "/notion/v1/users/nope%80x", notion_h, None, 400, refused),
         ("HEAD", "/notion/v1/users/nope%80x", notion_h, None, 400, refused),
+        ("PROPFIND", "/notion/v1/users/me", notion_h, None, 400, app),
+        ("PROPFIND", "/notion/v1/nope%80x", notion_h, None, 400, refused),
     ]
     for method, path, headers, body, status, sent in rows:
         r = client.request(method, path, headers=headers, content=body)
@@ -769,6 +881,11 @@ def test_notion_cors_headers_preflight_and_vary_are_reals(client, notion_h):
             "Origin",
         ),
         ("TRACE", "/notion/v1/users/me", {**notion_h, **origin}, None, 405, none, None),
+        *(
+            (method, "/notion/v1/users/me", {**notion_h, **origin}, None, 400, five, both)
+            for method in _FRONT_DOOR_PASSED_METHODS
+        ),
+        ("PROPFIND", "/notion/v1/users/me", notion_h, None, 400, none, both),
         ("OPTIONS", "/notion/v1/search", preflight, None, 204, five, "Origin"),
         ("OPTIONS", "/notion/v1/nonexistent_thing/xyz", preflight, None, 204, five, "Origin"),
         (
@@ -3961,6 +4078,7 @@ _REQUEST_ROWS = [
     ("undecodable in an id", "GET", "/users/nope%80x", "", None, {}, 400, _UNDECODABLE),
     ("undecodable in a page id", "GET", "/pages/nope%80x", "", None, {}, 400, _UNDECODABLE),
     ("undecodable beside %01", "GET", "/users/nope%01%80x", "", None, {}, 400, _UNDECODABLE),
+    ("undecodable on PROPFIND", "PROPFIND", "/nope%80x", "", None, {}, 400, _UNDECODABLE),
     *[
         (f"undecodable {path}, no token", "GET", path, "", None, _NO_TOKEN, 400, _UNDECODABLE)
         for path in ("/nope%80x", "/users/nope%80x")

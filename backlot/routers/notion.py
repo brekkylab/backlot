@@ -380,6 +380,18 @@ def _unknown_version(value: str) -> str:
     )
 
 
+def _credential_refusal(request: Request, caller) -> JSONResponse | None:
+    """Notion's credential 401 (format or unresolved token), or None when ``caller`` resolved."""
+    if _bearer_credential(request) is None:
+        return _error(request, 401, "unauthorized", _BEARER_REQUIRED)
+    if caller is None:
+        # api.notion.com on 2026-10-22 answered a bearer it could not resolve with
+        # `additional_data` `{"reason": "token_invalid"}` on users, users/me and search, under
+        # 2025-09-03, 2022-06-28 and no version; the format's 401 above carries none.
+        return _error(request, 401, "unauthorized", _TOKEN_INVALID, {"reason": "token_invalid"})
+    return None
+
+
 def _refusal(request: Request, caller) -> JSONResponse | None:
     """What a request is answered before any route reads a row -- None when it may go on. Every
     route calls this, so the two checks are in one place and in the order the real API applies
@@ -403,13 +415,8 @@ def _refusal(request: Request, caller) -> JSONResponse | None:
     An empty header value is a value rather than a missing one, and real answers it the
     enumerating way -- so it is refused here too, which is what keeps it from sorting below
     2025-09-03 and quietly picking the legacy model for a caller that named nothing."""
-    if _bearer_credential(request) is None:
-        return _error(request, 401, "unauthorized", _BEARER_REQUIRED)
-    if caller is None:
-        # api.notion.com on 2026-10-22 answered a bearer it could not resolve with
-        # `additional_data` `{"reason": "token_invalid"}` on users, users/me and search, under
-        # 2025-09-03, 2022-06-28 and no version; the format's 401 above carries none.
-        return _error(request, 401, "unauthorized", _TOKEN_INVALID, {"reason": "token_invalid"})
+    if (refusal := _credential_refusal(request, caller)) is not None:
+        return refusal
     version = request.headers.get("notion-version")
     if version is None:
         return _error(
@@ -1726,8 +1733,40 @@ def _invalid_client(request: Request) -> JSONResponse:
     )
 
 
-#: The methods the catch-all below takes; :func:`unmatched_path` has why these six.
-ROUTED_METHODS = ("GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS")
+#: The methods real's front door passes on to the API; :func:`unmatched_path` has why these 23.
+ROUTED_METHODS = (
+    "GET",
+    "POST",
+    "PATCH",
+    "PUT",
+    "DELETE",
+    "OPTIONS",
+    "ACL",
+    "CHECKOUT",
+    "COPY",
+    "LOCK",
+    "MERGE",
+    "MKACTIVITY",
+    "MKCOL",
+    "MOVE",
+    "NOTIFY",
+    "PROPFIND",
+    "PROPPATCH",
+    "QUERY",
+    "REPORT",
+    "SEARCH",
+    "SUBSCRIBE",
+    "UNLOCK",
+    "UNSUBSCRIBE",
+)
+
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _matches_served_route(scope, path: str) -> bool:
+    """Whether ``path`` (with the ``/notion`` mount) matches a route on ``router``."""
+    probe = {**scope, "path": path}
+    return any(route.matches(probe)[0] is Match.FULL for route in router.routes)
 
 
 _MARKETING_SITE = "https://www.notion.so"
@@ -1810,23 +1849,34 @@ async def unmatched_path(request: Request, rest: str) -> JSONResponse:
     The method is part of the URL that check reads: `GET /v1/search` and `GET /v1/pages`, both POST
     routes, `DELETE`, `PUT`, `PATCH` and `OPTIONS` on `/v1/users/me`, a GET route, and `PUT` on
     `/v1/pages/{id}`, which Notion publishes for `GET` and `PATCH`, are each that same 400 rather
-    than a 405 — which is why this route takes the six methods below rather than the ones the
-    routes above happen to declare, and why no `method_not_allowed` envelope is needed for this
-    vendor. `TRACE` is left off: real refuses it at the front door with Cloudflare's own `405 Not
-    Allowed` HTML page, never reaching the API, so leaving it unrouted keeps the framework's 405
-    here rather than trading it for a 400. An invented method such as `FOO` is a bare 501 there,
-    and over uvicorn it never reaches this app: the server's parser answers it 400 `Invalid HTTP
-    request received.` (both measured 2026-09-28). A `HEAD` arrives as the GET it is rewritten to
+    than a 405 — and so are the 17 other methods real's front door passes on to the API (`ACL`,
+    `CHECKOUT`, `COPY`, `LOCK`, `MERGE`, `MKACTIVITY`, `MKCOL`, `MOVE`, `NOTIFY`, `PROPFIND`,
+    `PROPPATCH`, `QUERY`, `REPORT`, `SEARCH`, `SUBSCRIBE`, `UNLOCK` and `UNSUBSCRIBE`, measured
+    on 2026-09-28, 2026-10-27 and 2026-10-28 with `APPLICATION_HEADERS`, `CORS_HEADERS` and
+    :func:`undecodable_url`), which is why :data:`ROUTED_METHODS` lists those 23 methods and no
+    `method_not_allowed` envelope is needed for this vendor. `TRACE` is left off: real refuses it
+    at the front door with Cloudflare's own `405 Not Allowed` HTML page, never reaching the API, so
+    leaving it unrouted keeps the framework's 405 here rather than trading it for a 400. The
+    remaining methods real refuses at its front door (the 501 row including `BIND`, `LINK`,
+    `M-SEARCH`, `MKCALENDAR`, `REBIND`, `SOURCE`, `UNBIND` and `UNLINK`, plus `CONNECT` and
+    `PURGE`) are left off as well. An invented method such as `FOO` is a bare 501 there, and over
+    uvicorn it never reaches this app: the server's parser answers it 400 `Invalid HTTP request
+    received.` (both measured 2026-09-28). A `HEAD` arrives as the GET it is rewritten to
     (`backlot.main.answer_head_as_the_get_without_its_body`), and one trailing slash is dropped
     before routing, so a slashed spelling of a served path does not land here
     (`backlot.main.serve_a_slashed_notion_path_as_the_path_without_it`).
 
-    Not reproduced here: the credential's refusal of a published path in another case. Real answers
-    `GET /v1/USERS/ME` the lower-case path's 401 with no header and with `Bearer nope`, and the
-    URL's 400 with a token that resolves (2026-12-30), where this answers all three that 400. Nor is
-    a method outside the six that the front door passes on to the API, `PROPFIND` and `QUERY` among
-    them, which real answered the URL's 400 on 2026-09-28 and the root's redirect on 2026-10-31
-    (:func:`root`), and this answers the framework's 405.
+    Measured against api.notion.com on 2026-12-30 with `Notion-Version: 2025-09-03`: `GET
+    /v1/Users/me`, `GET /v1/USERS/ME`, `GET /V1/users/me`, `GET /v1/Pages/{id}` and `POST
+    /v1/Search` answered the lower-case path's credential 401 with no credential and with `Bearer
+    nope`, and `400 invalid_request_url` with a token that resolves. `PATCH /v1/Pages/{id}` and
+    `POST /v1/OAUTH/TOKEN` were measured with no credential only, where they answered the format's
+    401 and `401 invalid_client` respectively; neither was measured with `Bearer nope` or a token
+    that resolves. Here, a published path spelled in another ASCII case follows its lower-case
+    route: `_CLIENT_AUTH_OPERATIONS` answers `401 invalid_client` whatever the credential (matching
+    `POST /v1/oauth/token`), and every other served or published operation runs
+    :func:`_credential_refusal` without checking `Notion-Version`, so a token that resolves gets
+    `400 invalid_request_url`.
     """
     path = request.url.path.removeprefix("/notion")
     if published.includes(_PUBLISHED_NOT_SERVED, request.method, path):
@@ -1834,23 +1884,48 @@ async def unmatched_path(request: Request, rest: str) -> JSONResponse:
             return _invalid_client(request)
         if (refusal := _refusal(request, auth.resolve_bearer(request))) is not None:
             return refusal
+    else:
+        lowered = path.translate(_ASCII_LOWER)
+        if lowered != path:
+            if (request.method, lowered) in _CLIENT_AUTH_OPERATIONS:
+                return _invalid_client(request)
+            if _matches_served_route(request.scope, f"/notion{lowered}") or published.includes(
+                _PUBLISHED_NOT_SERVED, request.method, lowered
+            ):
+                if (
+                    refusal := _credential_refusal(request, auth.resolve_bearer(request))
+                ) is not None:
+                    return refusal
     return _error(request, 400, "invalid_request_url", "Invalid request URL.")
 
 
 def reading(scope, path: str):
     """What answers a `/notion` request whose path is read as ``path``: the route that matches
-    it, or, where the catch-all (:func:`unmatched_path`) is the one, the two readings that
-    handler takes off the spelling — a published operation it names, and one of the OAuth
-    client endpoints."""
+    it, or, where the catch-all (:func:`unmatched_path`) is the one, the readings that handler
+    takes off the spelling — a published operation it names (exact or ASCII-folded), and one of the
+    OAuth client endpoints (exact or ASCII-folded)."""
     probe = {**scope, "path": path}
     for route in (*router.routes, *unmatched_router.routes):
         if route.matches(probe)[0] is Match.FULL:
             if route.endpoint is unmatched_path:
                 rest = path.removeprefix("/notion")
+                method = scope["method"]
+                exact = published.includes(_PUBLISHED_NOT_SERVED, method, rest)
+                lowered = rest.translate(_ASCII_LOWER)
+                folded = (
+                    not exact
+                    and lowered != rest
+                    and (
+                        _matches_served_route(scope, f"/notion{lowered}")
+                        or published.includes(_PUBLISHED_NOT_SERVED, method, lowered)
+                    )
+                )
                 return (
                     "unmatched",
-                    published.includes(_PUBLISHED_NOT_SERVED, scope["method"], rest),
-                    (scope["method"], rest) in _CLIENT_AUTH_OPERATIONS,
+                    exact,
+                    (method, rest) in _CLIENT_AUTH_OPERATIONS,
+                    folded,
+                    (method, lowered) in _CLIENT_AUTH_OPERATIONS,
                 )
             return ("route", route.path, tuple(sorted(route.methods or ())))
     return None

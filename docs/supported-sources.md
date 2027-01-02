@@ -921,17 +921,20 @@ The three OAuth client endpoints among them, `POST oauth/token`, `oauth/introspe
 `oauth/revoke`, answer `{"error":"invalid_client"}` at 401 instead, whatever the credential, as
 Backlot registers no OAuth client. One trailing slash is not part of a URL (`users/me/` is served
 as `users/me`, where a second slash is a segment and gets the 400), and a `HEAD` is the `GET` with
-the body left off. A path in another case, `USERS/ME` for one, is the 400 here, where real gives a
-missing or unresolved credential the lower-case path's 401 and only a token that resolves the 400,
-and `PROPFIND` or `QUERY` is the framework's 405 here, where real answers the URL's 400. A
+the body left off. A published path in another ASCII case, `USERS/ME` for one, answers a missing
+or unresolved credential the lower-case path's 401 and a token that resolves the 400; the OAuth
+client endpoints in another ASCII case answer `invalid_client` whatever the credential, matching
+their lower-case spelling. The 17 other methods real's front door passes on to the API (`PROPFIND`
+and `QUERY` among them, listed in `backlot.routers.notion.ROUTED_METHODS`) also answer the URL's
+400, while `TRACE` and the methods real refuses at its front door stay 405. A
 credential that is not `Bearer <token>` (no header, no scheme, `Basic`, GitHub's legacy
 `token <t>`, or a bearer with a second word after its token) is refused by naming the format, where
 a bearer whose token does not resolve is `API token is invalid.`, with `additional_data`
 `{"reason":"token_invalid"}` ahead of the `request_id`. Each refusal named here but the
 framework's 405 carries a `request_id` in the body and `x-notion-request-id` on the response, one
 value; real's differs per response and this one is derived from the request, so a corpus served
-twice answers the same id. Past the front door, an answer to a `GET`, `HEAD`, `POST`, `PATCH`,
-`PUT`, `DELETE` or `OPTIONS` carries the eight headers real's application sets
+twice answers the same id. Past the front door, an answer to `HEAD` or any method in
+`backlot.routers.notion.ROUTED_METHODS` carries the eight headers real's application sets
 (`x-frame-options: SAMEORIGIN`, `content-security-policy: default-src 'none'` and the rest of
 `backlot.routers.notion.APPLICATION_HEADERS`), and the body reader's refusals below carry none, as
 on real. Each JSON answer to those methods carries Express's weak `ETag` over its body, the body
